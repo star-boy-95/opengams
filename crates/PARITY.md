@@ -19,3 +19,5 @@ unmeasured. See [STATUS.md](STATUS.md) for reproduction and coverage limits.
 Tests are distinct source jobs recorded during discovery. Tutorials count
 runnable GAMS blocks. The steel row repeats one program from the public
 corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
+MANAGE counts source invocations replayed with captured inputs. These are
+intermediate checks. An end-to-end run must produce its own inputs for later steps.

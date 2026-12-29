@@ -82,9 +82,6 @@ impl<'a> Runtime<'a> {
     }
 
     pub fn run(&mut self) -> Result<()> {
-        if self.options.allow_exec {
-            return Err(Diagnostic::gap(1, "external execution needs a host"));
-        }
         if self
             .options
             .param_overrides

@@ -92,3 +92,17 @@ verdicts are too confident. Tighten this check first, then broaden
 preprocessing, control flow, GDX and nonlinear generation. The private
 Python Ghana 2015–2050 baseline with scenario none completed in 241.67 s.
 Use the private project copy and keep fixtures and observations outside git.
+
+## Private parity
+
+Run `python crates/parity/manage_capture.py --work "$WORK" --trust-model`
+only with the trusted, separate project copy at `$WORK/manage`. The two
+default scenarios are none and numtest for Ghana through 2050. Capture
+uses the unchanged reference, recording the inputs to each invocation,
+its first pre-solve snapshot, all solve records, final symbols and hashes
+of changed files. Reuse these observations with
+`python crates/parity/run.py --work "$WORK" manage --report`. The private
+group redacts diagnostics in verbose mode and keeps only aggregate counts
+in git. Its Python times exclude writing the snapshots. This step measures
+replay with reference inputs. A full Rust integration still has to build
+the next step's inputs and compare the final artifacts.

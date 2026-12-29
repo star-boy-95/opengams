@@ -1,7 +1,11 @@
+import gzip
+import json
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from reference import observe
-from run import before_solve, classify, diff, reference_worker
+from run import before_solve, classify, diff, private_reference, reference_worker
 
 
 class CompareTests(unittest.TestCase):
@@ -51,3 +55,15 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(out["before"]["params"]["p"]["records"][0][1], "EPS")
         self.assertEqual(out["state"]["params"]["p"]["records"][0][1], 4)
         self.assertEqual(out["solves"][0]["model_status"], 14)
+
+    def test_private_replay_needs_the_reference_for_any_verdict(self):
+        with TemporaryDirectory() as tmp:
+            inputs = Path(tmp, "inputs")
+            expected = {"solves": [], "state": {"example": "x" * 100}}
+            with gzip.open(inputs.parent / "expected.gz", "wt") as f:
+                json.dump([expected, 1.234], f)
+            for gap in ({"unsupported": {}}, {"failure": "timeout"}):
+                self.assertEqual(private_reference(inputs, gap), ({}, 1.234))
+            obs, seconds = private_reference(inputs, {})
+            self.assertEqual(obs, expected)
+            self.assertEqual(seconds, 1.234)

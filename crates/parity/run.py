@@ -80,6 +80,15 @@ def cases(group, args):
         for name, job, folder in public(args.work, args.cache):
             if group == "public" or name.startswith(STEEL + "/"):
                 yield name, job, folder
+    elif group == "manage":
+        root = args.work / "private" / "manage"
+        if not root.is_dir():
+            raise SystemExit("Run manage_capture.py with a private project copy first")
+        if root.resolve() != root or root.parent.stat().st_mode & 0o077:
+            raise SystemExit("Use a private capture directory with mode 0700")
+        for n, folder in enumerate(sorted(root.glob("job-*")), 1):
+            job = json.loads((folder / "job.json").read_text())
+            yield f"step-{n:03}", job, folder / "inputs"
     elif group == "random":
         for seed in range(args.start, args.start + args.count):
             yield (
@@ -158,7 +167,10 @@ def hashes(root):
 def isolated(job, folder, work):
     with tempfile.TemporaryDirectory(dir=work) as temp:
         dest = Path(temp, "run")
-        if folder:
+        if folder and work / "private" in folder.parents:
+            shutil.copytree(folder, dest)
+            cwd = dest
+        elif folder:
             root = work / "public" / folder.relative_to(work / "public").parts[0]
             shutil.copytree(root, dest)
             cwd = dest / folder.relative_to(root)
@@ -295,6 +307,22 @@ def reference(job, name, args, folder):
         return json.load(f)
 
 
+def private_reference(folder, out):
+    """Skip materializing huge snapshots only when no comparison is possible."""
+    cache = folder.parent / "expected.gz"
+    if "unsupported" in out or "failure" in out:
+        timing = folder.parent / "seconds"
+        if timing.is_file():
+            return {}, float(timing.read_text())
+        with gzip.open(cache) as stream:
+            stream.seek(-64, 2)
+            seconds = float(stream.read().rsplit(b",", 1)[1].rstrip(b"]"))
+        timing.write_text(str(seconds))
+        return {}, seconds
+    with gzip.open(cache, "rt") as stream:
+        return json.load(stream)
+
+
 def report(work):
     rows = []
     for group in GROUPS:
@@ -331,6 +359,8 @@ unmeasured. See [STATUS.md](STATUS.md) for reproduction and coverage limits.
 Tests are distinct source jobs recorded during discovery. Tutorials count
 runnable GAMS blocks. The steel row repeats one program from the public
 corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
+MANAGE counts source invocations replayed with captured inputs. These are
+intermediate checks. An end-to-end run must produce its own inputs for later steps.
 """
     )
 
@@ -372,14 +402,27 @@ def main():
             mode="w", dir=args.work, prefix=group + "-", delete=not save
         ) as log:
             for name, job, folder in items:
-                if args.only and not re.search(args.only, name + "\n" + job["source"]):
+                private = group == "manage"
+                search = name if private else name + "\n" + job["source"]
+                if args.only and not re.search(args.only, search):
                     continue
-                ref, rt = reference(job, name, args, folder)
+                if private:
+                    if args.refresh:
+                        parser.error("Use manage_capture.py to refresh private inputs")
+                    out, et = (
+                        ({"unsupported": {}}, 0)
+                        if args.oracle_only
+                        else attempt(job, "rust", args, folder)
+                    )
+                    ref, rt = private_reference(folder, out)
+                else:
+                    ref, rt = reference(job, name, args, folder)
                 seconds[0] += rt
                 if args.oracle_only:
                     stats["failures" if "failure" in ref else "reference"] += 1
                     continue
-                out, et = attempt(job, "rust", args, folder)
+                if not private:
+                    out, et = attempt(job, "rust", args, folder)
                 seconds[1] += et
                 status, why = classify(ref, out)
                 stats[status] += 1
@@ -394,11 +437,17 @@ def main():
                     "oracle_failure": ref.get("failure"),
                     "before_difference": before_solve(ref, out),
                 }
+                if private:
+                    entry = {
+                        k: entry[k] for k in ("name", "status", "reference", "engine")
+                    }
+                    why = ""
                 print(json.dumps(entry), file=log, flush=True)
                 if args.verbose and (status != "equal" or args.verbose > 1):
                     print(name, status, why, flush=True)
-                if args.verbose > 1:
+                if args.verbose > 1 and not private:
                     print(job["source"], "\nPython", ref, "\nRust", out)
+                del ref, out
         print(
             group,
             dict(stats),
