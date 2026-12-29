@@ -49,22 +49,63 @@ fn read_job() -> Result<Job, String> {
 
 // Trusted replay protocol. The driver supplies a fresh working directory per
 // line. Only the single-threaded CLI changes directory, never the library.
-fn batch() -> io::Result<()> {
-    let mut input = io::stdin().lock();
-    let mut out = io::BufWriter::new(io::stdout().lock());
+fn receive() -> io::Result<String> {
     let mut line = String::new();
+    let size = io::stdin()
+        .lock()
+        .take(MAX_INPUT + 1)
+        .read_line(&mut line)?;
+    if size as u64 > MAX_INPUT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Message too large",
+        ));
+    }
+    Ok(line)
+}
+
+fn send(value: &impl serde::Serialize) -> io::Result<()> {
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    serde_json::to_writer(&mut out, value)?;
+    writeln!(out)?;
+    out.flush()
+}
+
+#[derive(Debug)]
+struct Bridge;
+impl opengams_engine::host::Host for Bridge {
+    fn invoke(
+        &self,
+        request: &serde_json::Value,
+        lookup: &dyn Fn(&str, bool) -> serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        send(&json!({"host":request})).map_err(|why| why.to_string())?;
+        loop {
+            let reply: serde_json::Value =
+                serde_json::from_str(&receive().map_err(|why| why.to_string())?)
+                    .map_err(|why| why.to_string())?;
+            if let Some(name) = reply.get("get").and_then(|v| v.as_str()) {
+                let records = reply["records"].as_bool().unwrap_or(true);
+                send(&lookup(name, records)).map_err(|why| why.to_string())?;
+            } else {
+                return Ok(reply);
+            }
+        }
+    }
+}
+
+fn batch(hosted: bool) -> io::Result<()> {
     let home = std::env::current_dir()?;
     loop {
-        line.clear();
-        let size = input.by_ref().take(MAX_INPUT + 1).read_line(&mut line)?;
-        if size == 0 {
+        let line = receive()?;
+        if line.is_empty() {
             return Ok(());
         }
-        if size as u64 > MAX_INPUT {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Job too large"));
-        }
         let (output, elapsed) = match serde_json::from_str::<(std::path::PathBuf, Job)>(&line) {
-            Ok((dir, job)) => {
+            Ok((dir, mut job)) => {
+                if hosted && job.options.allow_exec && job.options.allow_file_io {
+                    job.options.host = Some(std::rc::Rc::new(Bridge));
+                }
                 std::env::set_current_dir(dir)?;
                 let start = std::time::Instant::now();
                 let result = run(&job);
@@ -77,15 +118,16 @@ fn batch() -> io::Result<()> {
                 0.0,
             ),
         };
-        serde_json::to_writer(&mut out, &(output, elapsed))?;
-        writeln!(out)?;
-        out.flush()?;
+        send(&(output, elapsed))?;
     }
 }
 
 fn main() -> io::Result<()> {
     if std::env::args_os().skip(1).eq(["--batch"]) {
-        return batch();
+        return batch(false);
+    }
+    if std::env::args_os().skip(1).eq(["--batch-host"]) {
+        return batch(true);
     }
     let output = match read_job() {
         Ok(job) => run(&job),

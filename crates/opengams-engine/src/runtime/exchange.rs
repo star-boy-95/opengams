@@ -93,7 +93,7 @@ impl Runtime<'_> {
             .cloned()
             .unwrap_or_else(|| name.into())
     }
-    fn symbols_in_order(&self) -> Vec<LoadItem> {
+    pub(crate) fn symbols_in_order(&self) -> Vec<LoadItem> {
         let mut groups: [Vec<LoadItem>; 5] = Default::default();
         let mut seen = HashSet::<&str>::new();
         let mut add = |name: &str| {

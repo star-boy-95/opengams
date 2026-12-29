@@ -205,10 +205,60 @@ class Runner:
             self.proc.stdout.close()
             self.proc = None
 
-    def run(self, args, data):
+    def send(self, message):
+        self.proc.stdin.write(json.dumps(message, allow_nan=False).encode() + b"\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            raise RuntimeError(f"runner exited with {self.proc.poll()}")
+        return json.loads(line)
+
+    def hosted(self, result):
+        # A fixture may change process globals, install exit handlers, or
+        # deliberately exit. No host state may affect a subsequent replay.
+        with subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                ROOT / "crates/parity/trusted.py",
+                "--trusted",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as host:
+            try:
+                while isinstance(result, dict):
+                    message = result["host"]
+                    while True:
+                        host.stdin.write(
+                            json.dumps(message, allow_nan=False).encode() + b"\n"
+                        )
+                        host.stdin.flush()
+                        line = host.stdout.readline()
+                        if not line:
+                            raise RuntimeError(f"host exited with {host.poll()}")
+                        reply = json.loads(line)
+                        if "reply" in reply:
+                            result = self.send(reply["reply"])
+                            break
+                        message = self.send(reply)
+                host.stdin.close()
+                if host.wait():
+                    raise RuntimeError(f"host exited with {host.returncode}")
+                return result
+            finally:
+                if host.poll() is None:
+                    host.kill()
+
+    def run(self, args, data, trusted=False):
+        if self.proc is not None and trusted != self.trusted:
+            self.close()
+        self.trusted = trusted
         if self.proc is None:
             self.proc = subprocess.Popen(
-                [args.bin, "--batch"],
+                [args.bin, "--batch-host" if trusted else "--batch"],
                 cwd=args.work,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -216,12 +266,10 @@ class Runner:
         signal.signal(signal.SIGALRM, time_limit)
         signal.setitimer(signal.ITIMER_REAL, args.timeout)
         try:
-            self.proc.stdin.write(json.dumps([str(Path.cwd()), data]).encode() + b"\n")
-            self.proc.stdin.flush()
-            line = self.proc.stdout.readline()
-            if not line:
-                raise RuntimeError(f"runner exited with {self.proc.poll()}")
-            return json.loads(line)
+            result = self.send([str(Path.cwd()), data])
+            if trusted and isinstance(result, dict):
+                return self.hosted(result)
+            return result
         except BaseException:
             self.close()
             raise
@@ -233,10 +281,16 @@ runner = Runner()
 atexit.register(runner.close)
 
 
-def reference_worker(data, timeout):
+def reference_worker(data, timeout, *, trusted=False):
     try:
         proc = subprocess.run(
-            [sys.executable, "-I", ROOT / "crates/parity/reference.py"],
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                ROOT / "crates/parity/reference.py",
+                *(["--trusted"] if trusted else []),
+            ],
             input=json.dumps(data).encode(),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -255,11 +309,16 @@ def replay(job, run, args, folder=None):
         return {"failure": "fixture missing"}, 0
     with isolated(job, folder, args.work) as (root, before):
         data = {"source": job["source"], "options": job.get("options", {})}
+        fixture = bool(
+            not folder
+            and getattr(args, "trust_fixtures", False)
+            and data["options"].get("allow_exec")
+        )
         if run == "python":
-            if data["options"].get("allow_exec"):
+            if data["options"].get("allow_exec") and not fixture:
                 return {"failure": "external code disabled"}, 0
-            if folder:
-                obs, seconds = reference_worker(data, args.timeout)
+            if folder or fixture:
+                obs, seconds = reference_worker(data, args.timeout, trusted=fixture)
             else:
                 signal.signal(signal.SIGALRM, time_limit)
                 signal.setitimer(signal.ITIMER_REAL, args.timeout)
@@ -269,7 +328,12 @@ def replay(job, run, args, folder=None):
                     signal.setitimer(signal.ITIMER_REAL, 0)
         else:
             data["options"] = dict(data["options"], io_root=str(root))
-            obs, seconds = runner.run(args, data)
+            trusted = bool(
+                folder
+                and args.work / "private" in folder.parents
+                and getattr(args, "trust_model", False)
+            )
+            obs, seconds = runner.run(args, data, trusted or fixture)
         after = hashes(root)
         outputs = {
             k: after.get(k)
@@ -296,7 +360,14 @@ def cache_key(job, name):
 
 
 def reference(job, name, args, folder):
-    cache = args.work / "oracle" / (cache_key(job, name) + ".gz")
+    trusted = (
+        not folder and args.trust_fixtures and job.get("options", {}).get("allow_exec")
+    )
+    cache = (
+        args.work
+        / "oracle"
+        / (cache_key(job, name) + (".trusted.gz" if trusted else ".gz"))
+    )
     if args.refresh or not cache.exists():
         obs, secs = attempt(job, "python", args, folder)
         tmp = cache.with_suffix(".new")
@@ -391,6 +462,16 @@ def main():
     parser.add_argument("--count", type=int, default=5000)
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--timeout", type=float, default=60)
+    parser.add_argument(
+        "--trust-model",
+        action="store_true",
+        help="allow embedded code in the private MANAGE project only",
+    )
+    parser.add_argument(
+        "--trust-fixtures",
+        action="store_true",
+        help="allow external code in local test and tutorial fixtures only",
+    )
     parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--oracle-only", action="store_true")
     parser.add_argument(

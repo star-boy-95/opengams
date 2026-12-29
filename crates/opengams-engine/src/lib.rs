@@ -10,6 +10,7 @@ pub mod error;
 mod fields;
 pub mod gdx;
 mod generate;
+pub mod host;
 mod index;
 pub mod lexer;
 #[cfg(feature = "native")]
@@ -48,6 +49,8 @@ pub struct Options {
     pub allow_file_io: bool,
     pub io_root: Option<std::path::PathBuf>,
     pub allow_exec: bool,
+    #[serde(skip)]
+    pub host: Option<std::rc::Rc<dyn host::Host>>,
     pub gams_args: Option<std::collections::BTreeMap<String, String>>,
     pub solver: Option<String>,
     pub param_overrides: Option<Value>,
@@ -62,6 +65,7 @@ impl Default for Options {
             allow_file_io: true,
             io_root: None,
             allow_exec: false,
+            host: None,
             gams_args: None,
             solver: None,
             param_overrides: None,

@@ -9,7 +9,7 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 7,387 currently match, of which 5,517 completed without a refusal.
+jobs. 7,401 currently match, of which 5,517 completed without a refusal.
 1,431 need external code and five timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 2,859 match through termination,
 including 1,475 matching refusals, with no differences in that group.
@@ -72,7 +72,10 @@ will be called optimal without verifying the equations as written.
 Reference artifacts are cached under `$WORK/oracle`. Use `--refresh` after
 changing the reference schema, solver environment or fixtures. Each group
 produces a JSON lines file outside git. Use `--only REGEX -vv` for one job.
-Jobs requiring a host for external code stay unmeasured. Python-only tests,
+Use `--trust-fixtures` only with trusted recorded test and tutorial jobs.
+It enables arbitrary code in dedicated subprocesses, with separate oracle
+caches. It never authorizes public programs. The default leaves those
+jobs unmeasured. To opt in for the private group use `--trust-model`. Python-only tests,
 programs parsed without run_source and child interpreters are outside this
 recorder. The public group excludes model library copies as in corpus_sweep.
 Do not interpret the elapsed time of refusals as a speedup.
@@ -100,7 +103,10 @@ additional constraints that become active during exact reconstruction.
 Check the new sweep for remaining status and column-order differences.
 Compile-time evaluation now reads declarations without running assignments.
 Conditional directives, scoped and positional include arguments and nested
-file origins are in place. All four Ghana runs now reach embedded code.
+file origins are in place. All four Ghana runs pass the first compile-time embedded block.
+Trusted callbacks read only the symbols they request. The host returns
+writes for Rust to validate and install at the source position. The
+private jobs next encounter dynamic entry keys and external commands.
 Steel reaches MCP and its pre-solve snapshot matches bit for bit. The engine executes if, while, repeat, for, loop, break,
 continue and abort. The second capture now includes host-wide loop budgets.
 Execution-time GDX load, loadpoint, loaddc and unload support aliases,
@@ -113,7 +119,7 @@ records transitively under $onMultiR. File declarations and put support
 cursor movement, pages, numeric fields, headers, log destinations and
 selected utilities. The compile checker enforces the common symbol namespace. Acronyms
 work in data, expressions, put, mapval and binary exchange. Remaining
-work includes embedded host calls, table defaults, OGDX and nonlinear
+work includes runtime embedded sections, table defaults, OGDX and nonlinear
 generation. The private
 Python Ghana 2015–2050 baseline with scenario none completed in 241.67 s.
 Use the private project copy and keep fixtures and observations outside git.
@@ -126,7 +132,7 @@ default scenarios are none and numtest for Ghana through 2050. Capture
 uses the unchanged reference, recording the inputs to each invocation,
 its first pre-solve snapshot, all solve records, final symbols and hashes
 of changed files. Reuse these observations with
-`python crates/parity/run.py --work "$WORK" manage --report`. The private
+`python crates/parity/run.py --work "$WORK" manage --trust-model --report`. The private
 group currently contains four unsupported source runs (510.01 s reference
 execution in all). The runner redacts diagnostics in verbose mode and keeps only aggregate counts
 in git. Its Python times exclude writing the snapshots. This step measures

@@ -118,7 +118,7 @@ class Oracle(opengams.GAMSRuntime):
         return super()._exec_solve(stmt)
 
 
-def observe(job):
+def observe(job, *, trusted=False):
     if (
         opengams.__version__ != "0.6.3"
         or Path(opengams.__file__).resolve().parent != ROOT / "opengams"
@@ -127,7 +127,7 @@ def observe(job):
             "The reference must be the checkout's unmodified opengams 0.6.3"
         )
     options = dict(job.get("options", {}))
-    if options.get("allow_exec"):
+    if options.get("allow_exec") and not trusted:
         raise ValueError("External execution requires a separate trusted host")
     options["forced_solver"] = options.pop("solver", None)
     if options.get("param_overrides"):
@@ -169,5 +169,5 @@ if __name__ == "__main__":
 
     with os.fdopen(os.dup(1), "w") as protocol:
         os.dup2(2, 1)
-        result = observe(json.load(sys.stdin))
+        result = observe(json.load(sys.stdin), trusted=sys.argv[1:] == ["--trusted"])
         json.dump(result, protocol, allow_nan=False)

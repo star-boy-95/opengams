@@ -83,3 +83,41 @@ class CompareTests(unittest.TestCase):
             obs, seconds = private_reference(inputs, {})
             self.assertEqual(obs, expected)
             self.assertEqual(seconds, 1.234)
+
+
+class TrustedReplayTests(unittest.TestCase):
+    def test_explicit_opt_in(self):
+        from types import SimpleNamespace
+
+        from reference import ROOT
+        from run import replay
+
+        job = {
+            "options": {"allow_exec": True},
+            "source": """Set i /A,b/; Parameter p(i);
+$onEmbeddedCode Python:
+values = [(k, 2) for k in gams.get("i")]
+$offEmbeddedCode
+$onEmbeddedCode Python:
+gams.set("p",values)
+$offEmbeddedCode p
+display p;
+""",
+        }
+        with TemporaryDirectory() as work:
+            args = SimpleNamespace(
+                work=Path(work),
+                timeout=15,
+                bin=ROOT / "target/debug/ogrun",
+                trust_fixtures=False,
+            )
+            self.assertIn("failure", replay(job, "python", args)[0])
+            self.assertIn("unsupported", replay(job, "rust", args)[0])
+            args.trust_fixtures = True
+            expected, _ = replay(job, "python", args)
+            actual, _ = replay(job, "rust", args)
+            self.assertIn("state", expected)
+            self.assertEqual(diff(expected, actual), None)
+            self.assertEqual(
+                actual["state"]["params"]["p"]["records"], [[["a"], 2], [["b"], 2]]
+            )

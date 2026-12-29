@@ -224,7 +224,7 @@ pub enum Control {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct LoadItem {
     pub target: String,
     pub source: String,

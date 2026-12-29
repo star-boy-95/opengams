@@ -2,7 +2,7 @@
 use crate::error::{Diagnostic, Result, quoted};
 use crate::{Job, lexer};
 use condition::{BRANCHES, Branch, Context};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 mod condition;
 mod exchange;
@@ -58,6 +58,7 @@ pub struct Source {
     pub title: String,
     pub(crate) batches: Vec<exchange::Batch>,
     pub compress: Option<bool>,
+    pub(crate) env: BTreeMap<String, Option<String>>,
     pub text: String,
     pub log: Vec<String>,
     modes: Vec<Modes>,
@@ -447,6 +448,47 @@ impl Frame {
             pending: None,
         })
     }
+    fn block_text(
+        &mut self,
+        opener: &str,
+        end: &str,
+        tag: &str,
+        vars: &Variables,
+        source: &mut Source,
+        modes: Modes,
+    ) -> Result<(String, String)> {
+        let start = self.pos;
+        let wanted = if tag.is_empty() {
+            end.to_owned()
+        } else {
+            format!("{end}.{tag}")
+        };
+        let mut lines = Vec::new();
+        source.emit("", modes);
+        while let Some(text) = self.lines.get(self.pos) {
+            self.pos += 1;
+            source.current.1 = self.pos;
+            source.emit("", modes);
+            let expand = |s: &str| {
+                if opener.ends_with('v') {
+                    Ok(s.to_owned())
+                } else {
+                    vars.expand(s, self.pos, source.locations.len())
+                }
+            };
+            if let Some((name, rest, _)) = directive(text)
+                && name == wanted
+            {
+                return Ok((lines.join("\n"), expand(rest)?));
+            }
+            lines.push(expand(text)?);
+        }
+        Err(Diagnostic::lex(
+            start,
+            1,
+            format!("${opener} without matching ${wanted}"),
+        ))
+    }
     fn active(&self) -> bool {
         self.branches.last().is_none_or(|b| b.active)
     }
@@ -721,6 +763,55 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     };
                     tail = datafiles.directive(ctx, rest, result)?;
                 }
+                _ if matches!(
+                    kind,
+                    "onembeddedcode" | "onembeddedcodes" | "onembeddedcodev"
+                ) =>
+                {
+                    if !job.options.allow_exec {
+                        return Err(fail(&crate::host::external_disabled("$onembeddedcode")));
+                    }
+                    if !job.options.allow_file_io {
+                        return Err(fail(
+                            "$onembeddedcode is disabled in restricted/Studio mode",
+                        ));
+                    }
+                    let flat = result.locations.len() + 1;
+                    let (body, outputs) =
+                        frame.block_text(kind, "offembeddedcode", tag, &vars, result, modes)?;
+                    let outputs =
+                        crate::parser::load_items(result, &outputs, "offembeddedcode", frame.pos)?;
+                    let head = rest.split(':').next().unwrap_or("").trim();
+                    let (language, arguments) = head.split_once(' ').unwrap_or((head, ""));
+                    let block = crate::host::Block {
+                        line: flat,
+                        language: language.into(),
+                        arguments: arguments.trim().into(),
+                        body,
+                        outputs,
+                        compile: true,
+                        pause: false,
+                    };
+                    let ctx = exchange::Directive {
+                        line,
+                        name: block.what(),
+                        modes,
+                        opts: &job.options,
+                        parent: &frame.path,
+                    };
+                    exchange::embedded(&ctx, result, &block)?;
+                    for (key, value) in &result.env {
+                        if let Some(value) = value {
+                            vars.env.insert(key.to_lowercase(), value.clone());
+                        } else {
+                            vars.env.remove(&key.to_lowercase());
+                        }
+                    }
+                    continue 'input;
+                }
+                _ if kind == "offembeddedcode" => {
+                    return Err(fail("$offembeddedcode without matching $onembeddedcode"));
+                }
                 "log" => result.log.push(unquote(rest).into()),
                 "macro" => {
                     let mut definition = rest.trim().to_owned();
@@ -892,6 +983,10 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     if key.eq_ignore_ascii_case("gdxcompress") {
                         result.compress = Some(name == "setenv" && unquote(value) == "1");
                     }
+                    result.env.insert(
+                        key.into(),
+                        (name == "setenv").then(|| unquote(value).into()),
+                    );
                     if name == "setenv" {
                         vars.env.insert(key.to_lowercase(), unquote(value).into());
                     } else {
