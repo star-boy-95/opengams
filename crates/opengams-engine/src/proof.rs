@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 
 #[cfg(feature = "native")]
 pub mod certificate;
+#[cfg(feature = "native")]
+pub mod quadratic;
 
 const MAX_BITS: u64 = 32_768;
 fn rational(x: f64) -> Option<Q> {

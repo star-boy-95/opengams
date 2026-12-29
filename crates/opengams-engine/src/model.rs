@@ -266,7 +266,11 @@ impl Runtime<'_> {
             })
             .unwrap_or("auto");
         #[cfg(feature = "native")]
-        if stmt.kind == "cns" && matches!(requested, "ipopt" | "auto") {
+        if matches!(
+            stmt.kind.as_str(),
+            "nlp" | "dnlp" | "qcp" | "cns" | "rminlp" | "rmiqcp"
+        ) && matches!(requested, "ipopt" | "auto")
+        {
             let result = crate::nonlinear::solve(&p, stmt)?;
             return self.accept(stmt, &p, result);
         }

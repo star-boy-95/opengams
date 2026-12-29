@@ -78,6 +78,47 @@ impl Program {
         self.roots.len()
     }
 
+    /// Return a nonnegative diagonal lower bound for the Lagrangian
+    /// Hessian. For nonnegative sums of affine squares, zero suffices even
+    /// when the matrix is rank deficient and not diagonally dominant.
+    pub fn convex_curvature(&mut self, x: &[f64], weights: &[f64]) -> Option<Vec<f64>> {
+        use super::kernel::Kernel;
+        if !self.quadratic() {
+            return None;
+        }
+        let mut h = vec![0.; self.hess.len()];
+        if !self.hessian(x, weights, &mut h) || h.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let mut margin = vec![0.; self.n];
+        let mut off = false;
+        for (&[i, j], &v) in self.hess.iter().zip(&h) {
+            if i == j {
+                margin[i as usize] += v;
+            } else if v != 0. {
+                off = true;
+                margin[i as usize] -= v.abs();
+                margin[j as usize] -= v.abs();
+            }
+        }
+        if margin.iter().all(|&v| v >= 0.) {
+            return Some(margin);
+        }
+        if !off {
+            return None;
+        }
+        for (i, &action) in self.actions.iter().enumerate() {
+            if let Action::Apply(k, _, _) = action
+                && (!matches!(k, Kernel::Square | Kernel::FixedPow(2.))
+                    || !self.adj[i].is_finite()
+                    || self.adj[i] < 0.)
+            {
+                return None;
+            }
+        }
+        Some(vec![0.; self.n])
+    }
+
     fn prepare(&mut self, x: &[f64]) -> bool {
         if x.len() != self.n {
             return false;

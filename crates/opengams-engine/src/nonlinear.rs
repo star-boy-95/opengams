@@ -141,6 +141,61 @@ impl System {
         }
         Ok(cost)
     }
+    /// A convex quadratic Lagrangian bounds the improvement on a box
+    /// extending at most 1000 variable scales. Include the price of
+    /// complementarity and any nonzero stationarity residual.
+    fn dual_bound(&mut self, c: &Candidate, values: &[f64], jac: &[f64]) -> Option<f64> {
+        let x = &c.primal;
+        let problem = &self.problem;
+        let (objective, sign) = problem.objective?;
+        let curvature = self.graph.convex_curvature(x, &c.multipliers)?;
+        let mut residual = vec![0.; x.len()];
+        residual[objective] = sign;
+        let mut gap = 0.;
+        for (i, &m) in c.multipliers.iter().enumerate() {
+            if !m.is_finite()
+                || problem.row_lower[i].is_infinite() && m < 0.
+                || problem.row_upper[i].is_infinite() && m > 0.
+            {
+                return None;
+            }
+            gap += (m * values[i]).abs();
+        }
+        for (j, &v) in x.iter().enumerate() {
+            let (lo, up) = (c.lower_dual[j], c.upper_dual[j]);
+            if lo < 0. || up < 0. || !lo.is_finite() || !up.is_finite() {
+                return None;
+            }
+            if lo != 0. {
+                gap += lo * (v - problem.lower[j]).abs();
+            }
+            if up != 0. {
+                gap += up * (v - problem.upper[j]).abs();
+            }
+            residual[j] = residual[j] - lo + up;
+        }
+        for (&[i, j], &v) in problem.jacobian.iter().zip(jac) {
+            residual[j as usize] += c.multipliers[i as usize] * v;
+        }
+        for (j, &v) in x.iter().enumerate() {
+            let reach = (v - problem.lower[j])
+                .max(problem.upper[j] - v)
+                .max(0.)
+                .min(1e3 * v.abs().max(1.));
+            let slope = residual[j].abs();
+            if !slope.is_finite() || !reach.is_finite() {
+                return None;
+            }
+            let floor = if curvature[j] >= f64::MIN_POSITIVE {
+                0.5 * slope * (slope / curvature[j])
+            } else {
+                f64::INFINITY
+            };
+            gap += (slope * reach).min(floor);
+        }
+        gap.is_finite().then_some(gap)
+    }
+
     fn verify(&mut self, p: &Problem, c: &Candidate) -> Result<Vec<f64>> {
         let x = &c.primal;
         if x.len() != p.cols.len()
@@ -169,6 +224,7 @@ impl System {
         let folded = self.graph.enclosures(x).ok_or_else(|| {
             Diagnostic::gap(self.line, "cannot enclose collected nonlinear residuals")
         })?;
+        let mut tolerances = Vec::with_capacity(values.len());
         let mut levels = Vec::with_capacity(p.rows.len());
         let mut i = 0;
         for r in &p.rows {
@@ -194,6 +250,7 @@ impl System {
                 };
                 tol = tol.min(norms[i] * unit);
             }
+            tolerances.push(tol);
             let holds = |[lo, hi]: [f64; 2]| {
                 (r.sense == "l" || lo >= -tol) && (r.sense == "g" || hi <= tol)
             };
@@ -215,6 +272,29 @@ impl System {
         if levels.iter().any(|v| !v.is_finite()) {
             return Err(Diagnostic::gap(self.line, "non-finite equation level"));
         }
+        if self.problem.objective.is_some() {
+            if self.leak(c)? > self.allowed_leak(c) {
+                return Err(Diagnostic::gap(
+                    self.line,
+                    "nonlinear feasibility tolerance changes the objective",
+                ));
+            }
+            if !self
+                .dual_bound(c, &values, &jac)
+                .is_some_and(|gap| gap <= TOL)
+            {
+                return Err(Diagnostic::gap(
+                    self.line,
+                    "nonlinear minimum needs a local descent check",
+                ));
+            }
+            if crate::proof::quadratic::unchanged(p, &self.graph, x, &tolerances) != Some(true) {
+                return Err(Diagnostic::gap(
+                    self.line,
+                    "cannot confirm original quadratic coefficients",
+                ));
+            }
+        }
         Ok(levels)
     }
 }
@@ -234,29 +314,89 @@ pub fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
     }
     let mut system = System::new(p, s)?;
     let start = p.cols.iter().map(|v| v.initial).collect::<Vec<_>>();
-    let c = system.candidate(&start, false)?;
-    if !matches!(c.status, 0 | 1 | 6) {
+    let mut c = system.candidate(&start, false)?;
+    let square = s.kind == "cns";
+    if !square
+        && matches!(c.status, 1 | 6)
+        && system.iterations < system.limit.iterations
+        && system.remaining() > 0.
+    {
+        let polished = system.candidate(&c.primal, true)?;
+        if polished.status == 0 {
+            c = polished;
+        }
+    }
+    if c.status != 0 && !(square && matches!(c.status, 1 | 6)) {
         return Err(Diagnostic::gap(
             s.line,
             format!("unconfirmed IPOPT status {}", c.status),
         ));
     }
     let levels = system.verify(p, &c)?;
-    Ok(Solution {
+    let mut solution = Solution {
         solver: "ipopt",
-        model_status: 16,
+        model_status: if square { 16 } else { 2 },
         solve_status: 1,
-        primal: c.primal,
         levels,
         iterations: system.iterations,
         ..Default::default()
-    })
+    };
+    if !square {
+        let sign = if s.maximize { -1. } else { 1. };
+        solution.objective = Some(c.primal[0]);
+        solution.reduced = c
+            .lower_dual
+            .iter()
+            .zip(&c.upper_dual)
+            .map(|(l, u)| sign * (l - u))
+            .collect();
+        let mut lam = c.multipliers.into_iter();
+        for r in &p.rows {
+            solution.duals.push(if r.sense == "n" {
+                0.
+            } else {
+                -sign
+                    * lam
+                        .next()
+                        .ok_or_else(|| Diagnostic::gap(s.line, "missing IPOPT row multiplier"))?
+            });
+        }
+    }
+    solution.primal = c.primal;
+    Ok(solution)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Job, run};
+    #[test]
+    fn quadratic_optima_require_convexity_and_unchanged_coefficients() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        for (expr, direction, accepted) in [
+            ("sqr(x-2)", "min", true),
+            ("-sqr(x-2)", "max", true),
+            ("-sqr(x)", "min", false),
+            ("sqr(x)-2*((1e16+1)-1e16)*sqr(x)", "min", false),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "variables z,x; equation e; e.. z=e={expr}; model m/all/; solve m using qcp {direction} z;"
+                ),
+                ..Default::default()
+            });
+            if accepted {
+                let r = &out["solves"][0];
+                assert_eq!(r["model_status"], 2, "{out}");
+                assert!((r["primal"][1].as_f64().unwrap() - 2.).abs() < 1e-8);
+                assert!((r["duals"][0].as_f64().unwrap() - 1.).abs() < 1e-8);
+            } else {
+                assert!(out["unsupported"].is_object(), "{out}");
+            }
+        }
+    }
     #[test]
     fn square_solution_requires_the_written_equation() {
         if !ipopt::available() || !opengams_native::precise::available() {

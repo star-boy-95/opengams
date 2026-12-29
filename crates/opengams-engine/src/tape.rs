@@ -2,7 +2,7 @@
 //! Column encounter order fixes both the Jacobian order and the reduction order.
 use std::collections::BTreeMap;
 
-mod compile;
+pub(crate) mod compile;
 #[cfg(feature = "native")]
 pub mod enclosure;
 mod execute;
