@@ -563,10 +563,18 @@ class RefusalTests(unittest.TestCase):
                     self.assertEqual(failures(body, x * factor), [])
         # Exactly 0 as written, while floats divide by 0
         self.assertEqual(failures("1/(p - 1 + (1e16 + 1 - 1e16)) =e= 1", 1.0), [])
-        # A small flow x next to a quantity y of about 1
-        coupled = generate("Positive Variables x, y; Equations e, h; e.. 1e-10*x + y =e= 1; h.. y + 1e-7/x =e= 2;"
-                           "Model m / e.x, h.y /; Solve m using MCP;")
-        self.assertEqual(complementarity_failures(coupled, [1e-7, 1.0]), [])
+
+    def test_small_flow_is_an_interior_solution(self):
+        # At x = 1e-7 the correction to y is too small to represent. Projecting x to zero would invalidate h.
+        source = """Positive Variables x, y; Equations e, h; x.l = 1e-7; y.l = 1;
+        e.. 1e-10*x + y =e= 1; h.. y + 1e-7/x =e= 2;
+        Model m / e.x, h.y /; Solve m using MCP;"""
+        for solver in (*SOLVERS, None):
+            with self.subTest(solver=solver):
+                result = outcome(run(source, solver))
+                self.assertTrue(result.is_optimal, result.message)
+                self.assertAlmostEqual(result.primal[0], 1e-7, delta=1e-19)
+                self.assertAlmostEqual(result.primal[1], 1.0, delta=1e-12)
 
     def test_equation_of_a_fixed_variable_needs_no_slope(self):
         for solver in SOLVERS:
