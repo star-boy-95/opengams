@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 mod condition;
 pub(crate) mod files;
+mod macros;
 
 const SWITCHES: &str = "checkerrorlevel delim digit dollar dotl dotscale ecimplicitload embedded empty end eolcom eps epstozero externalinput externaloutput filtered global idcprotect implicitassign include inline listing local log macro margin multi multir order recurse strictsingleton suffixalgebravars suffixdlvars symlist symxref troll uellist uelxref undf uni upper verbatim warning";
 const ENABLED: &str = "ecimplicitload empty filtered idcprotect include listing local log macro order strictsingleton suffixalgebravars symlist";
@@ -104,6 +105,7 @@ struct Variables {
     scoped: Vars,
     global: Vars,
     env: Vars,
+    macros: HashMap<String, macros::Macro>,
     parents: Vec<Vars>,
     args: Option<Vec<String>>,
     path: PathBuf,
@@ -595,6 +597,9 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 return Err(Diagnostic::gap(line, "nested directive limit"));
             }
             let Some((name, rest, col)) = directive(&text) else {
+                if modes.enabled("macro") {
+                    text = macros::expand(&vars.macros, text, &result.text, line)?;
+                }
                 result.emit(&text, modes);
                 continue 'input;
             };
@@ -701,6 +706,43 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
             }
             let mut tail = "";
             match name.as_str() {
+                "macro" => {
+                    let mut definition = rest.trim().to_owned();
+                    let mut count = 1;
+                    while definition.ends_with('\\') {
+                        let Some(next) = frame.lines.get(frame.pos) else {
+                            return Err(fail("$macro continuation at end of file"));
+                        };
+                        frame.pos += 1;
+                        count += 1;
+                        let part = comments.strip(next, frame.pos, modes);
+                        let part = vars.expand(&part, frame.pos, result.locations.len() + 1)?;
+                        definition.pop();
+                        definition.push_str(part.trim());
+                        if definition.len() > 320_000 {
+                            return Err(too_long(line));
+                        }
+                    }
+                    let (key, m) = macros::Macro::parse(&definition, line)?;
+                    let normalized = key.to_lowercase();
+                    if vars
+                        .macros
+                        .get(&normalized)
+                        .is_some_and(|prior| prior != &m)
+                        && !modes.enabled("multir")
+                    {
+                        return Err(fail(&format!(
+                            "Macro {} is already defined (use $onmultir to redefine it)",
+                            quoted(key)
+                        )));
+                    }
+                    vars.macros.insert(normalized, m);
+                    for i in 0..count {
+                        result.current.1 = line + i;
+                        result.emit("", modes);
+                    }
+                    continue 'input;
+                }
                 "title" => {
                     if result.title.is_empty() {
                         result.title = rest.trim_end().into();

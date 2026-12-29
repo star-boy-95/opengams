@@ -205,9 +205,10 @@ impl Context<'_> {
             "setlocal" => self.vars.local.contains_key(&key),
             "setglobal" => self.vars.global.contains_key(&key),
             "setenv" => self.vars.env.contains_key(&key),
+            "declared" if self.vars.macros.contains_key(&key) => true,
             "defined" | "declared" | "settype" | "partype" | "vartype" | "equtype" | "modtype"
             | "filtype" | "acrtype" | "uelexist" => symbol(self.source, name, &key)?.is_some(),
-            "mactype" => false,
+            "mactype" => self.vars.macros.contains_key(&key),
             "dimension" => {
                 let (s, r) = word(rest);
                 rest = r;
