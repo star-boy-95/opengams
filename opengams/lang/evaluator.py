@@ -572,7 +572,7 @@ class Evaluator:
             if sc.in_equation:
                 raise EvaluationError(
                     f"Decision variable {name!r} cannot appear in an endogenous condition or unsupported function "
-                    "inside an equation", line)
+                    "inside an equation. To switch between two formulas, as with ifthen, use min, max or abs where possible", line)
             raise EvaluationError(
                 f"{kind.capitalize()} {name!r} cannot be referenced in a numeric expression without an attribute "
                 f"suffix (use {name}.l, {name}.m, {name}.lo, or {name}.up)", line)
