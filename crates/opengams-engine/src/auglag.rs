@@ -3,6 +3,7 @@
 mod box_search;
 mod descent;
 mod escape;
+mod identity;
 mod objective;
 mod offsets;
 mod prices;

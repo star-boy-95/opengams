@@ -196,7 +196,9 @@ pub(super) fn unchanged(p: &Problem, x: &[f64], local: bool, line: usize) -> Res
                 tol = tol.min(allowed);
             }
         }
-        if r.expression != r.folded {
+        if r.expression != r.folded
+            && !super::identity::identical(p.cols.len(), &r.expression, &r.folded)
+        {
             subset.rows.push(r.clone());
             tolerances.push(tol);
         }
