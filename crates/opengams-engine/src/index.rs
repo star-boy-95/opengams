@@ -142,6 +142,38 @@ impl Domain {
             }
             return Ok(());
         }
+        if (129..=MAX_VISITS).contains(&size)
+            && self.implied.is_empty()
+            && let Some((axis, predicate)) = self.projection(rt)
+        {
+            // Keep the first use at its place in the Cartesian walk. A
+            // failing predicate cannot mask an earlier failure in visit.
+            let mut selected = std::collections::HashMap::new();
+            let outer = Self {
+                axes: self.axes.clone(),
+                ..Self::default()
+            };
+            return outer.walk(rt, env, &mut |scope| {
+                let key = scope
+                    .get(axis)
+                    .and_then(|k| k.first())
+                    .copied()
+                    .ok_or_else(|| {
+                        Diagnostic::gap(rt.program.exprs[predicate].line, "missing reduction index")
+                    })?;
+                let take = if let Some(&v) = selected.get(&key) {
+                    v
+                } else {
+                    let v = rt.condition(predicate, scope)?;
+                    selected.insert(key, v);
+                    v
+                };
+                if take {
+                    visit(scope)?;
+                }
+                Ok(())
+            });
+        }
         if size > 16
             && let Some(scan) = self.scan(rt, env)
         {

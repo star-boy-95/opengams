@@ -36,6 +36,46 @@ fn rows<T>(map: &BTreeMap<Key, T>, prefix: Key) -> Box<dyn Iterator<Item = Label
 }
 
 impl Domain {
+    /// Identify an aggregate predicate that depends on one outer axis
+    /// only. Restrict its inputs to numbers, sets and parameters so it
+    /// cannot read a clock, change a random stream or expand a field.
+    pub fn projection(&self, rt: &Runtime<'_>) -> Option<(&str, Id)> {
+        let [id] = self.filters.as_slice() else {
+            return None;
+        };
+        if self.axes.len() < 2 || !matches!(&rt.program.exprs[*id].expr,Expr::Call(n,_) if n=="sum")
+        {
+            return None;
+        }
+        let mut axis = None;
+        let mut pending = vec![*id];
+        while let Some(node) = pending.pop() {
+            match &rt.program.exprs[node].expr {
+                Expr::Number(_) | Expr::Text(_) => (),
+                Expr::Tuple(ids) => pending.extend(ids.iter().copied()),
+                Expr::Neg(a) | Expr::Not(a) => pending.push(*a),
+                Expr::Binary(_, a, b) => pending.extend([*a, *b]),
+                Expr::Call(n, args) if n == "sum" => pending.extend(args.iter().copied()),
+                Expr::Ref(r)
+                    if r.attr.is_empty()
+                        && (rt.params.contains_key(&r.name) || rt.set(&r.name).is_some()) =>
+                {
+                    if let Some(name) = self.axes.iter().find(|k| **k == r.name) {
+                        if axis.is_some_and(|a| a != name.as_str()) {
+                            return None;
+                        }
+                        axis = Some(name.as_str());
+                    }
+                    pending.extend(r.args.iter().copied());
+                }
+                _ => return None,
+            }
+        }
+        let axis = axis?;
+        let set = rt.set(axis)?;
+        (set.dim == 1 && set.elements.len() <= 100_000).then_some((axis, *id))
+    }
+
     /// Intersect a single axis with one already constrained row or
     /// column. Stop at any predicate that could raise an error, since
     /// later filters must not short-circuit evaluation of earlier ones.
@@ -374,6 +414,21 @@ fn plain(rt: &Runtime<'_>, r: &Reference) -> bool {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn only_a_repeated_read_only_reduction_is_shared() {
+        let src = "set i/i1*i31/,j/j1*j21/,k/k1*k40/, a(j,k)/j2.k3,j9.k7/, s(i,j); s(i,j)$sum(k,a(j,k))=yes;scalar n;n=card(s);";
+        let out = run(&Job {
+            source: src.into(),
+            ..Default::default()
+        });
+        assert_eq!(out["state"]["params"]["n"]["records"][0][1], 62., "{out}");
+        let src = "set i /i1*i31/,j /j1*j21/,k /k1*k40/, a(i,j,k)/i1.j2.k3,i2.j9.k7/, s(i,j); s(i,j)$sum(k,a(i,j,k))=yes; scalar n;n=card(s);";
+        let out = run(&Job {
+            source: src.into(),
+            ..Default::default()
+        });
+        assert_eq!(out["state"]["params"]["n"]["records"][0][1], 2., "{out}");
+    }
     #[test]
     fn subset_walks_do_not_clear_the_rest_of_a_parameter() {
         let src = "set i /i1*i50/, j(i)/i1*i30/; parameter p(i),q(*); p(i)=4; q('i3')=2; p(j)=q(j); scalar t; t=sum(i,p(i));";
