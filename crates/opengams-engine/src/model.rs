@@ -393,7 +393,9 @@ impl Runtime<'_> {
             "nlp" | "dnlp" | "qcp" | "cns" | "rminlp" | "rmiqcp"
         ) && matches!(requested, "ipopt" | "auto")
         {
-            return crate::nonlinear::solve(p, stmt, requested == "auto");
+            let settings = &self.options.ipopt_tolerances;
+            let targets = settings.get(&stmt.name).or_else(|| settings.get("*"));
+            return crate::nonlinear::solve(p, stmt, requested == "auto", targets.copied());
         }
         if !matches!(requested, "highs" | "auto") {
             return Err(Diagnostic::gap(

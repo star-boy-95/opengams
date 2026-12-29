@@ -63,9 +63,26 @@ def capture(work, scenarios):
             folder.mkdir()
             shutil.copytree(base, folder / "inputs")
             before = hashes(base)
-            start = time.perf_counter()
-            ctx = super().run_source(source)
+            # MANAGE tightens its convergence targets in a callback after
+            # model generation. These are inputs from the host, separate
+            # from the GAMS program and the reference solution.
+            tighten = runner._with_tight_sam_options
+            targets = {}
+
+            def tightened(problem, **settings):
+                result = tighten(problem, **settings)
+                options = result.options["ipopt_options"]
+                targets[problem.model_name.lower()] = {
+                    k: options[k] for k in ("tol", "constr_viol_tol")
+                }
+                return result
+
+            with patch.object(runner, "_with_tight_sam_options", tightened):
+                start = time.perf_counter()
+                ctx = super().run_source(source)
             duration = time.perf_counter() - start - self.observation - self.record_time
+            if targets:
+                job["options"]["ipopt_tolerances"] = targets
             job["system_inputs"] = self.system_inputs
             job["solve_times"] = self.solve_times
             (folder / "job.json").write_text(json.dumps(job))

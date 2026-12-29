@@ -357,7 +357,12 @@ impl System {
     }
 }
 
-pub fn solve(p: &Problem, s: &Solve, automatic: bool) -> Result<Solution> {
+pub fn solve(
+    p: &Problem,
+    s: &Solve,
+    automatic: bool,
+    targets: Option<crate::IpoptTolerances>,
+) -> Result<Solution> {
     if !ipopt::available() {
         return Err(Diagnostic::gap(
             s.line,
@@ -371,6 +376,10 @@ pub fn solve(p: &Problem, s: &Solve, automatic: bool) -> Result<Solution> {
         ));
     }
     let mut system = System::new(p, s)?;
+    if let Some(targets) = targets {
+        system.limit.tol = targets.tol;
+        system.limit.constr_viol_tol = targets.constr_viol_tol;
+    }
     let second = automatic && s.kind != "cns" && p.cols.len() <= 500 && p.rows.len() <= 500;
     if system.limit.iterations > 3000
         && (second || matches!(s.kind.as_str(), "nlp" | "dnlp") && unreachable(p))

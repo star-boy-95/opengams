@@ -27,6 +27,8 @@ pub struct Options {
     pub seconds: f64,
     pub bound_relax: f64,
     pub local: bool,
+    pub tol: f64,
+    pub constr_viol_tol: f64,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -35,6 +37,8 @@ impl Default for Options {
             seconds: 60.,
             bound_relax: 1e-10,
             local: false,
+            tol: 1e-9,
+            constr_viol_tol: 1e-7,
         }
     }
 }
@@ -106,6 +110,9 @@ impl Problem {
             || options.iterations < 0
             || !options.bound_relax.is_finite()
             || options.bound_relax < 0.
+            || [options.tol, options.constr_viol_tol]
+                .iter()
+                .any(|&v| !v.is_finite() || v <= 0.)
         {
             return Err("invalid nonlinear solver limits");
         }
@@ -161,6 +168,19 @@ mod tests {
     fn rejects_bad_indices_and_lengths_before_loading() {
         let mut p = square();
         let opts = Options::default();
+        for bad in [0., f64::INFINITY, f64::NAN, -1.] {
+            assert!(p.validate(&[1., 2.], Options { tol: bad, ..opts }).is_err());
+            assert!(
+                p.validate(
+                    &[1., 2.],
+                    Options {
+                        constr_viol_tol: bad,
+                        ..opts
+                    }
+                )
+                .is_err()
+            );
+        }
         assert!(p.validate(&[1.], opts).is_err());
         p.hessian[0] = [0, 1];
         assert!(p.validate(&[1., 2.], opts).is_err());

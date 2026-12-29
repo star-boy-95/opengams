@@ -42,6 +42,15 @@ pub struct Job {
     pub options: Options,
 }
 
+/// Solver convergence targets supplied by the calling application.
+/// These do not change the independent solution verification tolerances.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IpoptTolerances {
+    pub tol: f64,
+    pub constr_viol_tol: f64,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
@@ -55,6 +64,8 @@ pub struct Options {
     pub host: Option<std::rc::Rc<dyn host::Host>>,
     pub gams_args: Option<std::collections::BTreeMap<String, String>>,
     pub solver: Option<String>,
+    /// Keys are lower-case model names. A star supplies the default.
+    pub ipopt_tolerances: std::collections::BTreeMap<String, IpoptTolerances>,
     pub param_overrides: Option<Value>,
     /// Optional ordered measurements of time and process memory for deterministic replay.
     pub system_inputs: Option<Vec<(String, f64)>>,
@@ -74,6 +85,7 @@ impl Default for Options {
             host: None,
             gams_args: None,
             solver: None,
+            ipopt_tolerances: Default::default(),
             param_overrides: None,
             system_inputs: None,
             solve_times: None,
