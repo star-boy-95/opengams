@@ -1,6 +1,8 @@
 //! Built-in Powell–Hestenes–Rockafellar solver for continuous nonlinear
 //! models. The inner solver works only with box constraints.
 mod box_search;
+#[cfg(test)]
+mod curvature;
 mod descent;
 mod escape;
 mod identity;
@@ -789,6 +791,30 @@ mod tests {
         for (x, expected) in [([1., 0., 1.], false), ([0.5, 0.5, 0.5], true)] {
             let d = vec![(1, 1.), (2, -1.)];
             assert_eq!(m.joint(&x, &[(1, 1.)], d, &clock()), Some(expected));
+        }
+    }
+
+    #[test]
+    fn curvature_rules_out_saddles_and_unpriced_flat_axes() {
+        if !opengams_native::precise::available()
+            || opengams_native::dense::symmetric(vec![1.], 1).is_err()
+        {
+            return;
+        }
+        for (factor, pass) in [(1., true), (-1., false), (0., false)] {
+            let p = problem(vec![
+                Column(0),
+                Column(1),
+                Function("sqr"),
+                Number(factor),
+                Column(2),
+                Function("sqr"),
+                Binary(Op::Mul),
+                Binary(Op::Add),
+                Binary(Op::Sub),
+            ]);
+            let m = Model::new(&p, false);
+            assert_eq!(m.curvature(&[0., 0., 0.], &clock(), 1), Some(pass));
         }
     }
 }
