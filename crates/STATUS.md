@@ -17,11 +17,11 @@ latest test replay reached 6,407 matching pre-solve states in 6,423
 comparable programs. The 7,904 matching test successes took 71.53 s
 Python and 65.30 s Rust during the OGDX work. That sweep overlapped a
 rebuild. Rerun with a dedicated copy of the binary before using its timing.
-94 public programs ran through successfully, another 114 refusals matched,
+98 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
-can support a speed claim. The 94 matching public successes took 57.62 s
-in Python and 25.38 s in Rust. Replaying all public jobs took 2,013 s
-including timed out jobs. This sweep used 02d3bf9 and matched 125 of
+can support a speed claim. The 98 matching public successes took 106.86 s
+in Python and 62.19 s in Rust. Replaying all public jobs took 2,070 s
+including 13 Rust timeouts. This sweep used 2ad317c and matched 125 of
 130 available pre-solve snapshots.
 
 The portable record and derivative scheduling kernels are from 3605439.
