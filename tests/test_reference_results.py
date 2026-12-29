@@ -239,3 +239,102 @@ class NothingElseChanges(unittest.TestCase):
             with self.subTest(row):
                 c = run_gams(f"variable x; x.l={start}; equation f; f.. {row} =e= 0; model p /all/; p.iterlim=500; solve p using cns;")
                 self.assertAlmostEqual(c.vars["x"].level[()], root, places=5)
+
+
+class ComplementarityResidual(unittest.TestCase):
+    def test_projected_residual(self):
+        for bounds, start, rhs, expected in (("", 3, 10, 7), ("x.up=4;", 3, 10, 1), ("", 3, -9, 3)):
+            c = run_gams(f"""
+                positive variable x; x.l={start}; {bounds}
+                equation f; f.. x =g= {rhs}; model p /f.x/;
+                p.iterlim=0; solve p using mcp;
+            """, solver="mcp")
+            self.assertEqual(c.models["p"].results["objval"], expected)
+            self.assertIsNone(c.solves[0].result.objective_value)
+
+
+class DeclareAndLoad(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+
+        from opengams.gdx.binary import write_gdx
+        from opengams.gdx.model import GdxSymbol
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = folder.name
+        write_gdx(Path(self.root, "input.gdx"), [
+            GdxSymbol("i", "set", 1, records={("z",): "", ("a",): ""}),
+            GdxSymbol("j", "alias", 1, alias_of="i"),
+            GdxSymbol("p", "par", 1, "prices", ["i"], records={("z",): 2.0, ("a",): 4.0}),
+            GdxSymbol("v", "var", 1, domain=["i"], subtype="positive"),
+        ])
+
+    def test_domains_alias_and_order(self):
+        c = run_gams("""
+            variable v;
+            $declareAndLoad 'input.gdx'
+            $if not declared p $abort missing
+            scalar s; s=sum(j,ord(j)*p(j));
+        """, base_dir=self.root)
+        self.assertEqual(c.params["s"].values[()], 10)
+        self.assertEqual(c.params["p"].domain, ["i"])
+        self.assertEqual(c.params["p"].description, "prices")
+        self.assertEqual(c.vars["v"].var_type.value, "positive")
+
+    def test_multi_and_errors(self):
+        from opengams.errors import OpenGAMSError
+
+        for mode, count in (("onMulti", 3), ("onMultiR", 2)):
+            c = run_gams(f"set i /b/;\n${mode}\n$declareAndLoad input\n", base_dir=self.root)
+            self.assertEqual(len(c.sets["i"].elements), count)
+        for before in ("set i /b/;", "set k; parameter p(k);", "scalar p;", "binary variable v;", "set p;"):
+            with self.subTest(before=before), self.assertRaises(OpenGAMSError):
+                run_gams(before+"\n$declareAndLoad input\n", base_dir=self.root)
+
+    def test_outer_file_and_quoted_description(self):
+        from pathlib import Path
+
+        from opengams.gdx.binary import write_gdx
+        from opengams.gdx.model import GdxSymbol
+
+        description = 'A "quoted" price; "two"'
+        write_gdx(Path(self.root, "more.gdx"), [GdxSymbol("q", "par", text=description, records={(): 7.0})])
+        c = run_gams("""
+            $gdxin more
+            $declareAndLoad input.gdx
+            scalar s;
+            $load s=q
+            $gdxin
+            $declareAndLoad more
+        """, base_dir=self.root)
+        self.assertEqual(c.params["s"].values[()], 7)
+        self.assertEqual(c.params["q"].description, description)
+
+    def test_bad_arguments(self):
+        from opengams.errors import OpenGAMSError
+
+        for args in ("", "missing", "input p"):
+            with self.subTest(args=args), self.assertRaises(OpenGAMSError):
+                run_gams(f"$declareAndLoad {args}\n", base_dir=self.root)
+
+
+class LinearVerification(unittest.TestCase):
+    def test_literal_terms_and_cancellation(self):
+        from unittest.mock import patch
+
+        from opengams.ir import EqSense, EquationIR, _linear_row_differs
+        from opengams.lang.ad import NLBinOp, NLConst, NLVar
+
+        x, y = NLVar(0), NLVar(1)
+        total = NLBinOp("+", NLBinOp("*", NLConst(.45), x), y)
+        row = EquationIR(0, "e", (), EqSense.EQ, {0: .45, 1: 1}, 1,
+                         exact=lambda: NLBinOp("-", total, NLConst(1)))
+        with patch("opengams.ir.affine_intervals", side_effect=AssertionError):
+            self.assertFalse(_linear_row_differs(row, [], {}, [0, 0]))
+        large = NLConst(1e16)
+        lost = NLBinOp("-", NLBinOp("+", large, NLConst(1)), large)
+        row.exact = lambda: NLBinOp("-", total, lost)
+        row.rhs = 0
+        self.assertTrue(_linear_row_differs(row, [], {}, [0, 0]))

@@ -3179,7 +3179,14 @@ class GAMSRuntime:
                 count, total, worst = float(len(violations)), sum(violations), max(violations, default=0.0)
         objective = result.objective_value
         if objective is None:
-            objective = 0.0 if problem.problem_type in NO_OBJECTIVE_TYPES else NA
+            objective = 0.0 if problem.problem_type == ProblemType.CNS else NA
+        # PATH's generalized minimum map x - project(x - F). Clamp F instead
+        # to avoid losing small residuals at large x.
+        if (problem.problem_type == ProblemType.MCP and len(result.primal) == len(result.reduced_costs) == problem.num_vars
+                and all(map(math.isfinite, result.primal)) and all(map(math.isfinite, result.reduced_costs))):
+            residual = max((abs(max(x - v.upper, min(f, x - v.lower)))
+                            for v, x, f in zip(problem.variables, result.primal, result.reduced_costs)), default=0.0)
+            objective = residual if residual or result.is_optimal else NA
         bound = result.best_bound
         if bound is None and problem.problem_type in DISCRETE_TYPES and result.model_status == ModelStatus.OPTIMAL:
             bound = objective
