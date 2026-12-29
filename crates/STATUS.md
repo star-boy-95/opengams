@@ -278,7 +278,7 @@ shared 119 of these. At b79f22c Rust withholds all 122 and confirms all
 optimum. Of these, 26 differ in the unconfirmed objective or bound.
 The table therefore shows 4,852 matches and 148 differences, including
 122 intentional refusals. The mathematical audit runs even when Python
-and Rust agree. Reproduce one case with `--only '^cancellation[.]69$'`
+and Rust agree. Reproduce one case with `--only '(?m)^cancellation[.]69$'`
 and the `random-review` group.
 
 ## Path to a single engine

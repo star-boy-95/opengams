@@ -143,15 +143,19 @@ impl Runtime<'_> {
                 }
                 Value::Array(records) => {
                     for row in records {
-                        let [Value::Array(key), v] =
-                            row.as_array().ok_or_else(incompatible)?.as_slice()
-                        else {
+                        let [key, v] = row.as_array().ok_or_else(incompatible)?.as_slice() else {
                             return Err(incompatible());
                         };
-                        let key = key
-                            .iter()
-                            .map(|v| v.as_str().map(part).unwrap_or_else(|| v.to_string()))
-                            .collect();
+                        // A pair list preserves both kinds of key in a
+                        // mixed mapping. Only a text key needs splitting.
+                        let key = match key {
+                            Value::String(s) => self.override_key(s, &domain, line)?,
+                            Value::Array(parts) => parts
+                                .iter()
+                                .map(|v| v.as_str().map(part).unwrap_or_else(|| v.to_string()))
+                                .collect(),
+                            _ => return Err(incompatible()),
+                        };
                         rows.push((key, number(v)?));
                     }
                 }
@@ -225,6 +229,33 @@ mod tests {
             "{a}"
         );
     }
+    #[test]
+    fn text_and_tuple_override_keys_keep_distinct_boundaries_and_order() {
+        let out = override_data(
+            "set i /'a.1',b/,j/x,y/; parameter p(i,j); scalar t; t=sum((i,j),p(i,j));",
+            json!({"p":[["a.1.x",100],[["b","y"],200]]}),
+        );
+        assert_eq!(
+            out["state"]["params"]["t"]["records"],
+            json!([[[], 300.]]),
+            "{out}"
+        );
+        let out = override_data(
+            "set i /'a.1',b/,j/x,y/; parameter p(i,j);",
+            json!({"p":[[["a.1","x"],100],["a.1.x",3]]}),
+        );
+        assert_eq!(
+            out["state"]["params"]["p"]["records"],
+            json!([[["a.1", "x"], 3.]]),
+            "{out}"
+        );
+        let out = override_data("set i /a/; parameter p(i);", json!({"p":[[null,1]]}));
+        assert_eq!(
+            out["error"]["message"],
+            "Incompatible override type for parameter 'p'"
+        );
+    }
+
     #[test]
     fn dotted_labels_and_unknown_universe_members() {
         let a = override_data(

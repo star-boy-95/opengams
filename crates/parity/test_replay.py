@@ -3,8 +3,10 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from capture import inputs
 from reference import observe
 from run import (
     before_solve,
@@ -22,6 +24,29 @@ from run import (
 
 
 class CompareTests(unittest.TestCase):
+    def test_capture_preserves_mixed_override_keys_for_both_engines(self):
+        source = (
+            "set i /'a.1',b/, j /x,y/; parameter p(i,j); scalar t; t=sum((i,j),p(i,j));"
+        )
+        with TemporaryDirectory() as folder:
+            runtime = SimpleNamespace(
+                base_dir=folder,
+                forced_solver=None,
+                check_only=False,
+                allow_file_io=False,
+                allow_exec=False,
+                gams_args=None,
+                filename=None,
+                max_passes=float("inf"),
+                param_overrides={"p": {"a.1.x": 100, ("b", "y"): 200}},
+            )
+            job = json.loads(inputs(runtime, source))
+        self.assertEqual(
+            job["options"]["param_overrides"]["p"], [["a.1.x", 100], [["b", "y"], 200]]
+        )
+        expected, _ = observe(job)
+        self.assertEqual(expected["state"]["params"]["t"]["records"], [[[], 300.0]])
+
     def test_public_recheck_is_paired_by_job_and_never_duplicated(self):
         a = {"key": "a", "status": "equal"}
         b = {"key": "b", "status": "different"}
