@@ -37,25 +37,22 @@ recursive visits down the left side. Native call depth is still bounded.
 Near the reference's host-dependent recursion limit the engine reports
 an explicit gap when it cannot decide whether Python would accept a job.
 
-The full 0.6.4 repository replay at 7582193 matched 14,047 of 14,870
-jobs on the original measure and 14,529 for users. There were 281 user
-differences, one independently verified other optimum and 59 unsupported
-jobs. The previous sweep at 5f066fb had 88 unsupported. Of the 59 new
-user matches, 27 were previously unsupported. All earlier matches held.
-All 6,513 paired pre-solve states matched exactly and there were no wrong
+The full 0.6.4 repository replay at c9dd96c matched 14,073 of 14,870
+jobs on the original measure and 14,546 for users. There were 278 user
+differences, one independently verified other optimum and 45 unsupported
+jobs. All 14,529 previous user matches held. Fifteen deep inputs and
+two repeated CNS solves now agree. One already different asynchronous
+job exhausted the recorded clock reads, bringing that group to eight.
+All 6,520 paired pre-solve states matched exactly and there were no wrong
 solve claims. A time-limited MINLP found an incumbent only in Rust.
-The remaining unsupported cases include 15 deep parser inputs and seven
-host observation sequences. An asynchronous loop can poll the clock a
-different number of times on repeated runs. Keep replay strict while
-investigating a separate recording of the ready queue.
 
-The 11,267 successful user matches took 231.89 s Rust and 373.10 s Python.
-The 10,789 successes matching the original measure took 224.57 s versus
-334.32 s. Across all jobs including different outcomes and refusals,
-the totals were 449.64 s and 432.08 s. The Rust sweep took 506.42 s wall
+The 11,283 successful user matches took 215.35 s Rust and 376.13 s Python.
+The 10,814 successes matching the original measure took 208.60 s versus
+337.47 s. Across all jobs including different outcomes and refusals,
+the totals were 422.37 s and 432.08 s. The Rust sweep took 470.93 s wall
 time. These include startup of isolated Python processes on the enabled
 host paths. The current priorities are public solver inputs, matching
-solver verification decisions and guarded handling of deep expressions.
+solver verification decisions and replaying asynchronous job readiness.
 
 The complete public replay at ad13407 matched 252/304 on the original
 measure and 267/304 for users. The 14 new user matches preserved all 253
@@ -74,17 +71,16 @@ and writes `public-recheck.jsonl` without replacing `public.jsonl`. Those
 same inputs had 236 original and 249 user matches in the complete run.
 The other 32 programs have only the earlier measurement.
 
-At e938cc7 the 272-program recheck matched 251 on the original measure
-and 261 for users. Seven user matches were added since 5f066fb and none
-lost. Three reference timeouts stayed unmeasured, eight user comparisons
-differed and 133 paired pre-solve states matched. There were no wrong
-claims in 269 audits. The second solve of one time-limited job found a new
-incumbent. Engine times were 538.74 s Rust and 1,118.39 s Python. The 146
-successful user matches alone took 131.32 s and 392.42 s. Wall time of
-1,075.05 s includes waiting for other replays on the shared machine.
-At 3886192 an additional power-model replay matched the user measure.
-Both engines withheld prices when the fixed LP could not reconstruct
-a vertex. This targeted rerun is outside the table until the next sweep.
+The 272-program recheck with long operator chains and balanced groups,
+before the final conservative nesting limit in c9dd96c, matched 252 on
+the original measure and 262 for users. All 261 previous user matches
+held. A power model now agrees on withholding prices when the fixed LP
+could not reconstruct a vertex. Three reference timeouts stayed unmeasured,
+seven user comparisons differed and 133 paired pre-solve states matched.
+There were no wrong claims in 269 audits. The second solve of one
+time-limited job found a new incumbent. Engine times were 531.70 s Rust
+and 1,118.39 s Python. The 147 successful user matches alone took 134.94 s
+and 401.07 s. Rust wall time was 553.42 s on this shared host.
 
 The 289 audited jobs took 950.27 s in Rust and 1,416.44 s in Python.
 Among the 143 successful user matches, the times were 326.63 s and

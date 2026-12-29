@@ -2,11 +2,11 @@
 
 | Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| tests | 14870 | 14047 | 764 | 59 | 14529 | 1 | 0/14870 | 6513/6513 |
+| tests | 14870 | 14073 | 752 | 45 | 14546 | 1 | 0/14870 | 6520/6520 |
 | library | 7 | 7 | 0 | 0 | 7 | 0 | 0/7 | 7/7 |
 | tutorials | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
 | public | 304 | 252 | 39 | 13 | 267 | 0 | 0/289 | 143/143 |
-| public recheck | 272 | 251 | 18 | 3 | 261 | 0 | 0/269 | 133/133 |
+| public recheck | 272 | 252 | 17 | 3 | 262 | 0 | 0/269 | 133/133 |
 | random | 5000 | 5000 | 0 | 0 | 5000 | 0 | 0/5000 | 5000/5000 |
 | steel | 1 | 1 | 0 | 0 | 1 | 0 | 0/1 | 1/1 |
 | manage | 4 | 4 | 0 | 0 | 4 | 0 | 0/4 | 4/4 |
@@ -59,10 +59,9 @@ once. A missing Python observation does not establish a need for fallback.
 A matching refusal is a completed comparison. Ordinary differences and
 engine failures remain separate from this list.
 
-- **Parser nesting** — 15 (tests 15). Distinguish accepted deep inputs from deliberate recursion limits.
 - **Missing Python observation** — 12 (public 12). Measure separately before attributing a Rust gap.
 - **Nonfinite data or invalid bounds** — 11 (tests 11). Match the reference refusal or evaluation status.
-- **Host input replay** — 8 (public 1, tests 7). Reconcile the order of clock and memory reads.
+- **Host input replay** — 9 (public 1, tests 8). Reconcile the order of clock and memory reads.
 - **Square system enclosures** — 6 (tests 6). Extend the interval checks for original and free rows.
 - **Host job management** — 5 (tests 5). Implement only through an explicitly enabled host.
 - **External function directives** — 4 (tests 4). Match declarations and refusals without loading untrusted code.
