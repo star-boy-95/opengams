@@ -109,12 +109,22 @@ impl Domain {
             }
         }
         for &cond in &self.filters {
-            if !rt.condition(cond, env)? {
+            if !rt.domain_guard(cond, env)? {
                 return Ok(false);
             }
         }
         Ok(true)
     }
+    /// A sum's outer dollar conditions select tuples before the term
+    /// is evaluated. Other aggregates keep their conditional zero terms.
+    pub(crate) fn sum_body(&mut self, rt: &Runtime<'_>, mut body: Id) -> Id {
+        while let Expr::Binary(Op::When, term, guard) = rt.program.exprs[body].expr {
+            self.filters.push(guard);
+            body = term;
+        }
+        body
+    }
+
     pub fn walk(
         &self,
         rt: &Runtime<'_>,
@@ -166,7 +176,7 @@ impl Domain {
                 let take = if let Some(&v) = selected.get(&key) {
                     v
                 } else {
-                    let v = rt.condition(predicate, scope)?;
+                    let v = rt.domain_guard(predicate, scope)?;
                     selected.insert(key, v);
                     v
                 };
@@ -551,22 +561,32 @@ impl Runtime<'_> {
     }
 
     pub fn condition(&self, id: Id, env: &Env) -> Result<bool> {
-        if let Expr::Binary(Op::And, a, b) = &self.program.exprs[id].expr {
-            return Ok(self.condition(*a, env)? && self.condition(*b, env)?);
-        }
         self.eval(id, env).map(truth)
+    }
+
+    /// Domain filters are successive restrictions on the current tuple.
+    /// Test the outer dollar guard first. Ordinary boolean expressions
+    /// still evaluate both operands, including any errors on the right.
+    pub(crate) fn domain_guard(&self, id: Id, env: &Env) -> Result<bool> {
+        match self.program.exprs[id].expr {
+            Expr::Binary(Op::And, first, second) | Expr::Binary(Op::When, second, first) => {
+                Ok(self.domain_guard(first, env)? && self.domain_guard(second, env)?)
+            }
+            _ => self.condition(id, env),
+        }
     }
 
     pub fn aggregate(
         &self,
         name: &str,
         domain: Id,
-        body: Id,
+        mut body: Id,
         env: &Env,
         line: usize,
     ) -> Result<f64> {
         let mut plan = Domain::build(self, &[domain], env, true)?;
         if name == "sum" {
+            body = plan.sum_body(self, body);
             if let Some(value) = plan.parameter_sum(self, body, env, line) {
                 return value;
             }
@@ -795,6 +815,36 @@ mod tests {
             json!([[["a"], 4.0], [["b"], 2.0]])
         );
     }
+    #[test]
+    fn domain_conjunctions_skip_later_filters_in_dollar_order() {
+        let out = sample(
+            "set i /a,b/; scalar x /2/, y, z;
+             x$((0 and 1/0)$1)=5;
+             y=sum(i$((1/0 and 1)$0),1);
+             z=sum(i,1$(0 and 1/0));",
+        );
+        let p = &out["state"]["params"];
+        assert_eq!(p["x"]["records"], json!([[[], 2.]]), "{out}");
+        for name in ["y", "z"] {
+            assert_eq!(p[name]["records"], json!([]), "{out}");
+        }
+    }
+
+    #[test]
+    fn only_a_domain_conjunction_skips_a_failing_right_operand() {
+        for stmt in [
+            "x$((0 and 1/0)$(1/0))=1;",
+            "x$((1/0 and 0)$1)=1;",
+            "x=(0 and 1/0);",
+            "if(0 and 1/0,x=1;);",
+            "abort$(0 and 1/0);",
+            "x=prod(i,1$(0 and 1/0));",
+        ] {
+            let out = sample(&format!("set i /a,b/; scalar x; {stmt}"));
+            assert_eq!(out["error"]["message"], "Division by zero", "{stmt}: {out}");
+        }
+    }
+
     #[test]
     fn literal_and_index_equalities_keep_the_relation_binding() {
         use super::{Domain, Env, Expr, Runtime, Segment, Statement};

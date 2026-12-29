@@ -200,7 +200,7 @@ pub(super) fn walk(
         if let Some(id) = eq.condition {
             let take = match guard.as_mut() {
                 Some(g) => g.test(rt, env)?,
-                None => rt.condition(id, env)?,
+                None => rt.domain_guard(id, env)?,
             };
             if !take {
                 return Ok(());

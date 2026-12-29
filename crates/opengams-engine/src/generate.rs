@@ -436,13 +436,11 @@ impl<'a> Builder<'a> {
                     "prod" => (Step::Binary(Op::Mul), 1.),
                     _ => (Step::Binary(Op::Add), 0.),
                 };
-                let mut body = args[1];
-                if sum {
-                    while let Expr::Binary(Op::When, term, guard) = rt.program.exprs[body].expr {
-                        domain.filters.push(guard);
-                        body = term;
-                    }
-                }
+                let body = if sum {
+                    domain.sum_body(rt, args[1])
+                } else {
+                    args[1]
+                };
                 let checks = conditions::deferred(rt, &mut domain);
                 if sum && checks.is_empty() {
                     domain.filter_sum(rt, body, env, true);

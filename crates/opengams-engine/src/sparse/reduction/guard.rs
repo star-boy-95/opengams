@@ -167,7 +167,7 @@ mod tests {
         plan.walk(&rt, &env, &mut |scope| {
             let key = rt.key(&target.args, scope)?.unwrap();
             let take = guard.accepts(&key)?;
-            assert_eq!(take, rt.condition(*id, scope)?);
+            assert_eq!(take, rt.domain_guard(*id, scope)?);
             accepted += usize::from(take);
             Ok(())
         })
