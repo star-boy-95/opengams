@@ -220,14 +220,12 @@ pub(crate) fn confirms(p: &Problem, maximize: bool, out: &Solution) -> Option<()
         }
     }
     cert.bounds = bounds;
-    let mut limits = cert.bounds.clone();
-    if cert.tighten(&mut limits, 16).is_none() || limits.iter().any(Range::empty) {
-        return Some(());
-    }
     if let Some(target) = &target {
-        // A variable bound or a signed combination of the outer rows
-        // can settle a claim without enumerating any integer slices.
-        if limits
+        // The signed combination uses exactly the box on which the
+        // minorants were constructed. Try that certificate before doing
+        // more propagation, which can create very large denominators.
+        if cert
+            .bounds
             .first()?
             .end(maximize)
             .is_some_and(|x| &cert.sign * x >= *target)
@@ -245,6 +243,18 @@ pub(crate) fn confirms(p: &Problem, maximize: bool, out: &Solution) -> Option<()
         {
             return Some(());
         }
+    }
+    let mut limits = cert.bounds.clone();
+    if cert.tighten(&mut limits, 16).is_none() || limits.iter().any(Range::empty) {
+        return Some(());
+    }
+    if let Some(target) = &target
+        && limits
+            .first()?
+            .end(maximize)
+            .is_some_and(|x| &cert.sign * x >= *target)
+    {
+        return Some(());
     }
     cert.excludes_below(
         target.as_ref(),

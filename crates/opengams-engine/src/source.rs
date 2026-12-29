@@ -15,7 +15,7 @@ mod macros;
 mod modes;
 pub(crate) use modes::Mode;
 pub use modes::Modes;
-const DIRECTIVES: &str = "set setlocal setglobal drop droplocal dropglobal eval evallocal evalglobal setddlist setenv dropenv setargs shift macro include batinclude libinclude if ifi ife ifthen ifthene iftheni elseif elseifi elseife else endif stop error exit abort label goto ontext offtext title stitle hidden double single eject lines stars remark show showfiles showmacros showvariables use999 maxgoto comment log funclibin eolcom inlinecom onecho onechos onechov offecho echo echon onput onputs onputv offput clear gdxin gdxout gdxload load loaddc loaddcm loaddcr loadm loadr unload call onembeddedcode onembeddedcodes onembeddedcodev offembeddedcode";
+const DIRECTIVES: &str = "set setlocal setglobal drop droplocal dropglobal eval evallocal evalglobal setddlist setenv dropenv setargs shift macro include batinclude libinclude if ifi ife ifthen ifthene iftheni elseif elseifi elseife else endif stop error exit abort label goto ontext offtext title stitle hidden double single eject lines stars remark show showfiles showmacros showvariables use999 maxgoto comment log funclibin eolcom inlinecom onecho onechos onechov offecho echo echon onput onputs onputv offput clear gdxin gdxout gdxload declareandload load loaddc loaddcm loaddcr loadm loadr unload call onembeddedcode onembeddedcodes onembeddedcodev offembeddedcode";
 const REFUSED: &str = "calltool clearerror clearerrors compress decompress dollar encrypt escape expose gdxloadall gdxunload hiddencall hiddencalltool hide kill loadfiltered loadfilteredm loadfilteredr loadidx maxcol mincol offexpand offnestcom onexpand onnestcom phantom prefixpath protect purge save scratchfilename setcomps setnames slice splitoption sysinclude terminate use205 use225 version xsave";
 
 fn listed(list: &str, key: &str) -> bool {
@@ -30,6 +30,9 @@ struct Input {
 
 #[derive(Default, Debug)]
 pub struct Source {
+    // Only the built-in stochastic library can be registered. No path is
+    // resolved and no caller-provided code is loaded.
+    pub(crate) libraries: std::collections::BTreeSet<String>,
     pub(crate) scratch: std::rc::Rc<files::Scratch>,
     // All directives and includes of a job share a stream. Runtime draws
     // use an independent generator with the same initial seed.
@@ -89,6 +92,14 @@ impl Source {
             .copied()
             .unwrap_or_default()
     }
+    fn check_space(&self, line: usize, extra: usize) -> Result<()> {
+        if self.locations.len() >= 4_000_000
+            || self.text.len().saturating_add(extra) > 128 * 1024 * 1024
+        {
+            return Err(Diagnostic::gap(line, "expanded program limit"));
+        }
+        Ok(())
+    }
     fn emit(&mut self, text: &str, modes: Modes) {
         if !self.modes.is_empty() {
             self.text.push('\n');
@@ -116,6 +127,7 @@ struct Variables {
     primary: PathBuf,
     gams: Vars,
     io: bool,
+    allow_exec: bool,
 }
 impl Variables {
     fn get(&self, name: &str) -> Option<&str> {
@@ -192,6 +204,10 @@ impl Variables {
                         }
                     }
                     out.push_str(value);
+                } else if key == "gamsexe" && self.allow_exec {
+                    // The opt-in host treats this as a nested model
+                    // request. An explicit compile-time value wins.
+                    out.push_str("gams");
                 } else if let Some((family, k)) = key.split_once('.') {
                     let require = |key: &str| {
                         if !self.io {
@@ -702,6 +718,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
         path: path.clone(),
         primary: path.clone(),
         io: job.options.allow_file_io,
+        allow_exec: job.options.allow_exec,
         ..Variables::default()
     };
     if let Some(args) = &job.options.gams_args {
@@ -744,9 +761,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
         }
         let line = frame.pos;
         result.current = (frame.id, line);
-        if result.locations.len() >= 4_000_000 || result.text.len() > 128 * 1024 * 1024 {
-            return Err(Diagnostic::gap(line, "expanded program limit"));
-        }
+        result.check_space(line, 0)?;
         let raw = pending.as_deref().unwrap_or(&frame.lines[line - 1]);
         let fail = |s: &str| Diagnostic::lex(line, 1, s);
         if frame.skip {
@@ -932,8 +947,27 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
             }
             let mut tail = "";
             match name.as_str() {
-                "gdxin" | "gdxout" | "gdxload" | "load" | "loaddc" | "loadm" | "loadr"
-                | "loaddcm" | "loaddcr" | "unload" | "clear" => {
+                "funclibin" => {
+                    let (internal, rest) = word(rest);
+                    let (external, rest) = word(rest);
+                    if external.is_empty() {
+                        return Err(fail(
+                            "$funcLibIn needs an internal and an external library name",
+                        ));
+                    }
+                    if !external.eq_ignore_ascii_case("stodclib") {
+                        return Err(Diagnostic::new(
+                            "NotSupportedError",
+                            line,
+                            0,
+                            format!("Function library {} is not supported", quoted(external)),
+                        ));
+                    }
+                    result.libraries.insert(internal.to_ascii_lowercase());
+                    tail = rest;
+                }
+                "gdxin" | "gdxout" | "gdxload" | "declareandload" | "load" | "loaddc" | "loadm"
+                | "loadr" | "loaddcm" | "loaddcr" | "unload" | "clear" => {
                     let ctx = exchange::Directive {
                         line,
                         name: &name,
@@ -1432,6 +1466,19 @@ mod tests {
             ..Job::default()
         })
     }
+    #[test]
+    fn command_placeholder_is_only_supplied_to_trusted_jobs() {
+        assert_eq!(pp("%gamsexe%").unwrap().text.trim(), "%gamsexe%");
+        let mut job = Job {
+            source: "%GAMSEXE%".into(),
+            ..Job::default()
+        };
+        job.options.allow_exec = true;
+        assert_eq!(preprocess(&job).unwrap().text.trim(), "gams");
+        job.source = "$setlocal gamsexe custom\n%gamsexe%".into();
+        assert_eq!(preprocess(&job).unwrap().text.trim(), "custom");
+    }
+
     #[test]
     fn a_substitution_in_column_one_can_start_a_comment() {
         let src = pp("$setglobal off '*'\n$oninline\n%off%$include missing.gms\n%off% /*\n a = 1 %off% 3;\n%off% */").unwrap();

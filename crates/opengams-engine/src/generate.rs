@@ -4,8 +4,10 @@ mod conditions;
 mod heads;
 mod matching;
 mod order;
+use crate::index::reads;
 pub(crate) use order::Orders;
-mod reads;
+#[cfg(test)]
+mod read_tests;
 pub(crate) mod residual;
 mod rewrites;
 mod vanished;
@@ -801,12 +803,13 @@ impl<'a> Builder<'a> {
             .get(name)
             .ok_or_else(|| Diagnostic::gap(line, "missing equation"))?;
         let plan = self.prepare(rt, eq)?;
+        let validate = rt.key_check(name, &f.domain, line, true);
         let mut seen = HashSet::new();
         heads::walk(rt, eq, &plan, &mut |env| {
             let Some(key) = rt.key(&head.args, env)? else {
                 return Ok(());
             };
-            rt.validate_key(name, &f.domain, &key, line, true)?;
+            validate(&key)?;
             if !seen.insert(key.clone()) {
                 return Err(Diagnostic::eval(
                     line,

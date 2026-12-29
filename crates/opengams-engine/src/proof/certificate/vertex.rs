@@ -24,13 +24,41 @@ fn residual(sense: &str) -> Range {
 }
 
 impl Certificate {
+    /// Strict integer gaps require a simultaneous reconstruction of the
+    /// primal point. Pin the rounded integers before forming residuals.
+    /// A MIP has no row prices, so none of its inequalities can be
+    /// ignored on the strength of a zero marginal.
+    pub(super) fn integer_vertex(&self, primal: &[f64]) -> Option<Vec<Q>> {
+        if primal.len() != self.bounds.len() {
+            return None;
+        }
+        let mut limits = self.bounds.clone();
+        let mut point = Vec::with_capacity(primal.len());
+        for (&v, b) in primal.iter().zip(&mut limits) {
+            let x = Q::from_float(if b.integer { v.round_ties_even() } else { v })?;
+            if b.integer {
+                if !b.contains(&x) {
+                    return None;
+                }
+                b.lower = Some(x.clone());
+                b.upper = Some(x.clone());
+            }
+            point.push(x);
+        }
+        self.transposed(&limits, &point, None)
+    }
+
     pub(super) fn vertex_point(&self, primal: &[Q], duals: &[f64]) -> Option<Vec<Q>> {
         if self.bounds.len() != primal.len() || self.rows.len() != duals.len() {
             return None;
         }
+        self.transposed(&self.bounds, primal, Some(duals))
+    }
+
+    fn transposed(&self, limits: &[Range], primal: &[Q], duals: Option<&[f64]>) -> Option<Vec<Q>> {
         let mut columns = Vec::with_capacity(primal.len() + 1);
         let mut ends = Vec::with_capacity(primal.len());
-        for b in &self.bounds {
+        for b in limits {
             ends.push(
                 b.lower
                     .as_ref()
@@ -50,17 +78,17 @@ impl Certificate {
         let mut bounds = Vec::with_capacity(self.rows.len() + 1);
         let mut constants = coordinate("l");
         let offsets = &mut constants.form.coefficients;
-        for (row, &price) in self.rows.iter().zip(duals) {
+        for (r, row) in self.rows.iter().enumerate() {
             if row.sense == "n" {
                 continue;
             }
             let i = bounds.len();
-            if row.sense != "e" && price == 0. {
+            if row.sense != "e" && duals.is_some_and(|prices| prices[r] == 0.) {
                 loose.insert(i);
             }
             offsets.insert(i, row.value(&ends)?);
             for (&j, v) in &row.form.coefficients {
-                if !self.bounds.get(j)?.fixed() {
+                if !limits.get(j)?.fixed() {
                     columns[j].form.coefficients.insert(i, v.clone());
                 }
             }
@@ -68,7 +96,7 @@ impl Certificate {
         }
         // The lower endpoint already restricts the sign of a step.
         // Add the upper limit on that step as an extra inequality.
-        for (j, bound) in self.bounds.iter().enumerate() {
+        for (j, bound) in limits.iter().enumerate() {
             if let (Some(lo), Some(hi)) = (&bound.lower, &bound.upper)
                 && lo != hi
             {
@@ -128,6 +156,42 @@ mod tests {
 
     fn q(n: i64) -> Q {
         Q::from_integer(n.into())
+    }
+
+    #[test]
+    fn discrete_coordinates_are_pinned_before_continuous_reconstruction() {
+        let cert = Certificate {
+            rows: vec![Cut {
+                sense: "e",
+                form: Exact {
+                    offset: q(-1),
+                    coefficients: [(0, q(3)), (1, q(-1))].into(),
+                },
+            }],
+            bounds: vec![
+                Range::default(),
+                Range {
+                    lower: Some(q(0)),
+                    upper: Some(q(1)),
+                    integer: true,
+                },
+            ],
+            sign: q(1),
+            strict: true,
+            tolerance: q(0),
+            small_problem: true,
+        };
+        assert_eq!(
+            cert.integer_vertex(&[0.66666666666666, 0.999999999]),
+            Some(vec![q(2) / q(3), q(1)])
+        );
+        assert_eq!(
+            cert.integer_vertex(&[0.33333333333333, 0.]),
+            Some(vec![q(1) / q(3), q(0)])
+        );
+        assert_eq!(cert.integer_vertex(&[0.66666666666666, 2.]), None);
+        assert_eq!(cert.integer_vertex(&[0.]), None);
+        assert_eq!(cert.integer_vertex(&[f64::NAN, 1.]), None);
     }
 
     #[test]

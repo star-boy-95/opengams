@@ -384,6 +384,9 @@ impl<'a> Model<'a> {
             }
             previous = v.scaled;
         }
+        if interrupt.is_none() && !unbounded && !clock.expired() {
+            self.finish_box_step(&mut x);
+        }
         self.obj.recover(self.p, &mut x)?;
         Some(Outcome {
             x,

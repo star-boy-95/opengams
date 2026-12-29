@@ -1,6 +1,7 @@
 //! Domain sets, alias resolution and the declarations pass.
 mod equation;
 mod implicit;
+mod keys;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::runtime::Runtime;
@@ -151,77 +152,6 @@ impl Runtime<'_> {
         Ok(())
     }
 
-    pub fn validate_key(
-        &self,
-        name: &str,
-        domain: &[String],
-        key: &[Label],
-        line: usize,
-        declared: bool,
-    ) -> Result<()> {
-        let expected = self.dimension(domain);
-        if key.len() != expected {
-            let found = key.len();
-            let message = if declared {
-                let hint = if expected == 0 {
-                    ", since it is a scalar".into()
-                } else {
-                    format!(". It is declared as {name}({})", domain.join(","))
-                };
-                format!(
-                    "Index arity mismatch for '{name}': expected {expected}, got {found} (GAMS error 148){hint}"
-                )
-            } else if domain.is_empty() {
-                format!("Index arity mismatch for scalar '{name}': expected 0, got {found}")
-            } else {
-                format!("Index arity mismatch for '{name}': expected {expected}, got {found}")
-            };
-            return Err(Diagnostic::eval(line, message));
-        }
-        if let Some((d, part)) = self.domain_miss(name, domain, key, line)? {
-            let label = quoted(&self.labels.key(part).join("."));
-            // Only a literal checked during compilation gets error 170.
-            // This one depends on the records present at execution.
-            return Err(Diagnostic::eval(
-                line,
-                format!("Domain violation for '{name}': {label} is not a member of set '{d}'"),
-            ));
-        }
-        Ok(())
-    }
-
-    /// A projection drops a key outside its domain. An assignment or
-    /// index match reports the same missing member as an error.
-    pub(crate) fn domain_miss<'a>(
-        &self,
-        name: &str,
-        domain: &'a [String],
-        key: &'a [Label],
-        line: usize,
-    ) -> Result<Option<(&'a str, &'a [Label])>> {
-        if self.source.modes(line).has(Mode::Uni) {
-            return Ok(None);
-        }
-        let mut start = 0;
-        for d in domain {
-            if self.root(d) == "*" {
-                start += 1;
-                continue;
-            }
-            let set = self.set(d).ok_or_else(|| {
-                Diagnostic::eval(line, format!("Unknown domain set '{d}' for '{name}'"))
-            })?;
-            let end = start + set.dim.max(1);
-            let part = key.get(start..end).ok_or_else(|| {
-                Diagnostic::gap(line, format!("inconsistent dimension of '{name}'"))
-            })?;
-            if !set.contains(part) {
-                return Ok(Some((d, part)));
-            }
-            start = end;
-        }
-        Ok(None)
-    }
     pub fn declare(&mut self, item: &Declaration) -> Result<()> {
         let line = item.line;
         let name = &item.name;

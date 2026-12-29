@@ -20,6 +20,8 @@ pub(crate) mod exact_lp;
 #[cfg(feature = "native")]
 mod feasibility;
 #[cfg(feature = "native")]
+pub(crate) mod form;
+#[cfg(feature = "native")]
 pub mod quadratic;
 #[cfg(feature = "native")]
 pub(crate) use feasibility::{RowLimits, RowSlack};

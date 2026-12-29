@@ -183,6 +183,43 @@ fn positive(h: &[f64], n: usize, tangent: &[f64], eps: f64) -> Option<bool> {
 }
 
 impl Model<'_> {
+    /// A step to the edge of a box can round one representable number
+    /// short of the bound. Move the point itself before recovering the
+    /// objective, prices and residuals. A nearby point cannot inherit
+    /// the smaller tangent space of the active face.
+    pub(super) fn finish_box_step(&self, x: &mut [f64]) {
+        if self.obj.row.is_none() || !self.constraints.is_empty() || self.coords.is_some() {
+            return;
+        }
+        let edge = |j: usize| {
+            let v = &self.p.cols[j];
+            if v.lo.is_finite() && x[j].next_down() == v.lo {
+                Some(v.lo)
+            } else if v.up.is_finite() && x[j].next_up() == v.up {
+                Some(v.up)
+            } else {
+                None
+            }
+        };
+        if !self.bounds.free.iter().any(|&j| edge(j).is_some()) {
+            return;
+        }
+        let Some(old) = self.objective(x) else { return };
+        let mut trial = x.to_vec();
+        let mut changed = false;
+        for &j in &self.bounds.free {
+            if let Some(bound) = edge(j)
+                && ((bound < x[j] && old.g[j] > 0.) || (bound > x[j] && old.g[j] < 0.))
+            {
+                trial[j] = bound;
+                changed = true;
+            }
+        }
+        if changed && self.objective(&trial).is_some_and(|new| new.f <= old.f) {
+            x.copy_from_slice(&trial);
+        }
+    }
+
     /// Once the objective definition is eliminated, a box minimum must
     /// have nonnegative curvature on its free face. Check joint directions
     /// even when the search did not have a budget for pairwise probes.
@@ -221,9 +258,15 @@ impl Model<'_> {
                 entries.push(([j, k], num_rational::BigRational::from_float(value)?));
             }
         }
-        Some(crate::proof::curvature::nonnegative(entries, || {
-            clock.expired()
-        }))
+        Some(crate::proof::curvature::box_nonnegative(
+            self.p,
+            row,
+            self.obj.coefficient,
+            weight,
+            &free,
+            entries,
+            || clock.expired(),
+        ))
     }
 
     pub(super) fn curvature(&self, x: &[f64], clock: &Clock, line: usize) -> Option<bool> {

@@ -1,7 +1,10 @@
 //! Indexed operations share a domain walk. An evaluation frame belongs to the
 //! inner scope and may be reused across tuples. Writes are staged separately.
 mod membership;
+pub(crate) mod reads;
 mod sum;
+mod value;
+pub(crate) use value::Value as AssignmentValue;
 
 use crate::arithmetic::{self, Op, flag, truth};
 use crate::ast::*;
@@ -114,6 +117,15 @@ impl Domain {
         Ok(d)
     }
     pub fn accepts(&self, rt: &Runtime<'_>, env: &mut Env) -> Result<bool> {
+        self.accepts_with(rt, env, &mut [])
+    }
+
+    fn accepts_with(
+        &self,
+        rt: &Runtime<'_>,
+        env: &mut Env,
+        reads: &mut [Option<reads::Read<'_>>],
+    ) -> Result<bool> {
         for &id in &self.implied {
             if let Expr::Ref(r) = &rt.program.exprs[id].expr
                 && !self.axes.contains(&r.name)
@@ -124,8 +136,16 @@ impl Domain {
                 env.bind(&r.name, key, true);
             }
         }
-        for &cond in &self.filters {
-            if !rt.domain_guard(cond, env)? {
+        for (i, &cond) in self.filters.iter().enumerate() {
+            if let Some(value) = reads
+                .get_mut(i)
+                .and_then(Option::as_mut)
+                .and_then(|r| r.value(rt, env))
+            {
+                if !truth(value) {
+                    return Ok(false);
+                }
+            } else if !rt.domain_guard(cond, env)? {
                 return Ok(false);
             }
         }
@@ -242,11 +262,32 @@ impl Domain {
                 Ok(())
             });
         }
+        // A walk borrows the store until its staged writes commit.
+        // Resolve simple guards once, after choosing the driving axes.
+        // On failed binding use the full guard, including the rules for
+        // stale subsets, tuple controls and omitted singleton labels.
+        let mut reads: Vec<_> = if size > 16 {
+            self.filters
+                .iter()
+                .map(|&id| match &rt.program.exprs[id].expr {
+                    Expr::Ref(r) => reads::Read::resolve(rt, r),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut accepted = |scope: &mut Env| {
+            if self.accepts_with(rt, scope, &mut reads)? {
+                visit(scope)?;
+            }
+            Ok(())
+        };
         if size > 16
             && let Some(scan) = self.scan(rt, env)
         {
             if let Some(bound) = self.bound_relation(rt, env) {
-                return self.step(rt, 0, &mut frame, visit, &bound);
+                return self.step(rt, 0, &mut frame, &mut accepted, &bound);
             }
             for key in scan.tuples() {
                 if key.len() != self.axes.len() {
@@ -264,8 +305,8 @@ impl Domain {
                         slot.push(label);
                     }
                 }
-                if present && self.accepts(rt, &mut frame)? {
-                    visit(&frame)?;
+                if present {
+                    accepted(&mut frame)?;
                 }
             }
             return Ok(());
@@ -281,21 +322,18 @@ impl Domain {
                 "dense domain exceeds the visit limit",
             ));
         }
-        self.step(rt, 0, &mut frame, visit, &plan)
+        self.step(rt, 0, &mut frame, &mut accepted, &plan)
     }
     fn step(
         &self,
         rt: &Runtime<'_>,
         pos: usize,
         env: &mut Env,
-        visit: &mut dyn FnMut(&Env) -> Result<()>,
+        visit: &mut dyn FnMut(&mut Env) -> Result<()>,
         plan: &[Option<Segment<'_>>],
     ) -> Result<()> {
         let Some(name) = self.axes.get(pos) else {
-            if self.accepts(rt, env)? {
-                visit(env)?;
-            }
-            return Ok(());
+            return visit(env);
         };
         if let Some(Some(segment)) = plan.get(pos) {
             match segment {

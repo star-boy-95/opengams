@@ -2,7 +2,7 @@
 //! Quadratic curvature, tangents and McCormick planes use exact arithmetic.
 //! Floating point scores choose among valid inequalities only.
 use super::domain::Span;
-use super::form::{Atom, Curve, Form, Line, Quadratic, accumulate, small};
+use crate::proof::form::{Atom, Curve, Form, Line, Quadratic, accumulate, small};
 use num_rational::BigRational as Q;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::BTreeSet;
@@ -382,7 +382,7 @@ mod tests {
         );
     }
 
-    use crate::minlp::form::Terms;
+    use crate::proof::form::Terms;
 
     #[test]
     fn product_planes_respect_both_signs_over_the_box() {

@@ -338,7 +338,7 @@ impl<'a> Runtime<'a> {
         self.finish_set_reads(stmt.line())?;
         self.flush_expansions(stmt.line())?;
         match stmt {
-            Statement::Files(_, _) | Statement::Acronyms(_, _) => {}
+            Statement::Files(_, _) | Statement::Acronyms(_, _) | Statement::Functions(_) => {}
             Statement::Command {
                 line,
                 command,
@@ -474,9 +474,16 @@ impl<'a> Runtime<'a> {
         }
         let mut staged = Vec::new();
         let mut reduction = None;
+        let validate = if is_set {
+            None
+        } else {
+            let p = self.parameter(target)?;
+            Some(self.key_check(name, &p.domain, line, !p.inferred))
+        };
         let relation = (!is_set && !plan.axes.is_empty())
             .then(|| self.tuple_factor(value))
             .flatten();
+        let mut rhs = crate::index::AssignmentValue::prepare(self, &plan, value);
         plan.walk_assignment(self, env, is_set, &mut |scope| {
             let Some(key) = self.key(&target.args, scope)? else {
                 return Ok(());
@@ -486,11 +493,10 @@ impl<'a> Runtime<'a> {
             {
                 return Ok(());
             }
-            if is_set {
-                self.set_key(target, &key)?;
+            if let Some(check) = &validate {
+                check(&key)?;
             } else {
-                let p = self.parameter(target)?;
-                self.validate_key(name, &p.domain, &key, line, !p.inferred)?;
+                self.set_key(target, &key)?;
             }
             if staged.len() >= MAX_ASSIGNMENT_RECORDS {
                 return Err(Diagnostic::gap(line, "assignment record limit"));
@@ -504,11 +510,12 @@ impl<'a> Runtime<'a> {
             let sum = reduction.get_or_insert_with(|| plan.prepare_sum(self, target, value, scope));
             let x = match sum {
                 Some(sum) => sum.evaluate(&key)?,
-                None => self.eval(value, scope)?,
+                None => rhs.evaluate(self, scope)?,
             };
             staged.push((key, x));
             Ok(())
         })?;
+        drop(validate);
         if is_set {
             let root = self.root(name).to_owned();
             if self.sets.get(&root).is_some_and(|s| s.singleton) {

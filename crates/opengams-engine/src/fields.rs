@@ -183,7 +183,6 @@ impl Runtime<'_> {
         let name = &r.name;
         let attr = self.attr(r);
         let line = r.line;
-        let kind = if f.equation { "equation" } else { "variable" };
         if attr.is_empty() {
             let what = if f.equation { "Equation" } else { "Variable" };
             return Err(Diagnostic::eval(
@@ -198,7 +197,23 @@ impl Runtime<'_> {
             return Ok(if which == Some(SCALE) { 1.0 } else { 0.0 });
         };
         self.validate_key(name, &f.domain, &k, line, f.declared_domain)?;
-        if let Some(fields) = self.pending_fields(name, f, &k) {
+        self.field_at(r, f, which, &k)
+    }
+
+    /// The caller has already checked the domain. Both prepared reads
+    /// and ordinary evaluation must consult pending results first.
+    pub(crate) fn field_at(
+        &self,
+        r: &Reference,
+        f: &Fields,
+        which: Option<usize>,
+        k: &Key,
+    ) -> Result<f64> {
+        let name = &r.name;
+        let attr = self.attr(r);
+        let line = r.line;
+        let kind = if f.equation { "equation" } else { "variable" };
+        if let Some(fields) = self.pending_fields(name, f, k) {
             if let Some(n) = which
                 && let Some(&v) = fields.get(n)
             {
@@ -209,11 +224,11 @@ impl Runtime<'_> {
             }
         }
         match which {
-            Some(LOWER) => Ok(f.bounds(&k).0),
-            Some(UPPER) => Ok(f.bounds(&k).1),
-            Some(n) => Ok(f.get(n, &k)),
+            Some(LOWER) => Ok(f.bounds(k).0),
+            Some(UPPER) => Ok(f.bounds(k).1),
+            Some(n) => Ok(f.get(n, k)),
             None if matches!(attr, "range" | "slacklo" | "slackup" | "slack" | "infeas") => {
-                f.derived(attr, &k, line)
+                f.derived(attr, k, line)
             }
             None => Err(Diagnostic::eval(
                 line,
@@ -260,18 +275,21 @@ impl Runtime<'_> {
             return Ok(());
         }
         let mut staged = Vec::new();
+        let validate = self.key_check(name, &f.domain, line, f.declared_domain);
+        let mut rhs = crate::index::AssignmentValue::prepare(self, &plan, value);
         plan.walk_field(self, env, r, value, &mut |scope| {
             let Some(k) = self.key(&r.args, scope)? else {
                 return Ok(());
             };
-            self.validate_key(name, &f.domain, &k, line, f.declared_domain)?;
-            let v = self.eval(value, scope)?;
+            validate(&k)?;
+            let v = rhs.evaluate(self, scope)?;
             if staged.len() >= crate::runtime::MAX_ASSIGNMENT_RECORDS {
                 return Err(Diagnostic::gap(line, "field assignment record limit"));
             }
             staged.push((k, v));
             Ok(())
         })?;
+        drop(validate);
         // Evaluate the entire right hand side before checking the records.
         // An expression error in a later row takes precedence over a bad
         // field value, and no part of the assignment has taken effect yet.

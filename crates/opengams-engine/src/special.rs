@@ -1,6 +1,7 @@
 //! Gamma family and the Gaussian CDF. Scalar evaluation uses the same
 //! double-precision Lanczos approximation as the reference interpreter.
 //! Independent verification uses directed MPFR functions instead.
+pub(crate) mod normal;
 use num_traits::{One, ToPrimitive};
 use std::f64::consts::PI;
 
