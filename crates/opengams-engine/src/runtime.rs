@@ -88,6 +88,7 @@ pub struct Runtime<'a> {
     pub solves: Vec<Value>,
     pub before: Option<Value>,
     pub(crate) card_expansions: std::cell::RefCell<BTreeMap<String, usize>>,
+    pub(crate) inferred_sets: std::cell::RefCell<BTreeMap<String, usize>>,
     pub(crate) put: crate::put::Books,
     passes: usize,
     transfer: Option<Transfer>,
@@ -126,6 +127,7 @@ impl<'a> Runtime<'a> {
             solves: Vec::new(),
             before: None,
             card_expansions: Default::default(),
+            inferred_sets: Default::default(),
             put: Default::default(),
             passes: 0,
             transfer: None,
@@ -306,6 +308,7 @@ impl<'a> Runtime<'a> {
     }
 
     fn execute(&mut self, stmt: &Statement, env: &mut Env) -> Result<()> {
+        self.finish_set_reads(stmt.line())?;
         self.flush_expansions(stmt.line())?;
         match stmt {
             Statement::Files(_, _) | Statement::Acronyms(_, _) => {}
@@ -345,6 +348,7 @@ impl<'a> Runtime<'a> {
                 }
             }
         }
+        self.finish_set_reads(stmt.line())?;
         self.flush_expansions(stmt.line())
     }
     fn assign(

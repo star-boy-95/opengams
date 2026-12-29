@@ -15,6 +15,7 @@ pub(super) fn message(line: usize, text: &str) -> Value {
 impl Runtime<'_> {
     pub(super) fn display_items(&mut self, line: usize, items: &[Id], env: &Env) -> Result<()> {
         for (n, &id) in items.iter().enumerate() {
+            self.finish_set_reads(line)?;
             let item = &self.program.exprs[id].expr;
             let (mut shown, name) = match item {
                 Expr::Text(s) => (message(line, s), ""),
