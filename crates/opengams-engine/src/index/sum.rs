@@ -190,7 +190,7 @@ impl Domain {
             size = size.saturating_mul(set.elements.len());
             controls.push(set);
         }
-        if !(17..=MAX_VISITS).contains(&size) {
+        if size <= 16 || size > MAX_VISITS && self.filters.is_empty() {
             return None;
         }
         let (mut key, free) = self.projected_key(rt, env, r, &source.domain)?;
@@ -208,6 +208,11 @@ impl Domain {
         }
         // Keep domain order regardless of predicate or subscript order.
         let rows = self.mapped_rows(rt, env)?;
+        // A sparse walk may be much smaller than the Cartesian product.
+        // Keep the general walk's visit limit, including its refusals.
+        if size > MAX_VISITS && self.visits(rt, &self.segments(rt, env)) > MAX_VISITS {
+            return None;
+        }
         let mut axes = Vec::with_capacity(rows.len());
         for ((set, slot), (relation, prefix)) in controls.into_iter().zip(slots).zip(rows) {
             let mut labels = Vec::new();
@@ -231,6 +236,31 @@ impl Domain {
                 slot: slot?,
                 labels,
             });
+        }
+        // With the free slots in control order, matching records in the
+        // parameter have exactly the order of the nested loops. If there
+        // are fewer records than combinations, visit only stored values.
+        let combinations = axes
+            .iter()
+            .fold(1usize, |n, a| n.saturating_mul(a.labels.len()));
+        if source.values.len() < combinations && axes.is_sorted_by_key(|a| a.slot) {
+            let mut selected = source.values.iter().filter(|(record, _)| {
+                if record.len() != key.len() {
+                    return false;
+                }
+                for axis in &axes {
+                    key[axis.slot] = record[axis.slot];
+                }
+                // Compare the remaining (fixed) positions as well, even
+                // when they are interleaved with the reduction indices.
+                *record == &key
+                    && axes
+                        .iter()
+                        .all(|axis| axis.labels.binary_search(&record[axis.slot]).is_ok())
+            });
+            return Some(selected.try_fold(0., |total, (_, &value)| {
+                arithmetic::binary(Op::Add, total, value, line)
+            }));
         }
         Some(reduce(&axes, &mut key, source, 0., line))
     }
@@ -302,6 +332,42 @@ mod tests {
             v["error"]["message"]
                 .as_str()
                 .is_some_and(|s| s.contains("is not a member of set 'sub'")),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn sparse_rows_preserve_the_general_walk_budget() {
+        let source = "set i /n1*n400/,active(i) /n1*n3/;alias(i,j,k);
+                      parameter x(i,i,i) /n1.n1.n1 7,n399.n3.n4 -5/;scalar total;
+                      total=sum((i,j,k)$(active(i) and active(j) and active(k)),x(i,j,k));";
+        let v = sample(source);
+        assert_eq!(
+            v["state"]["params"]["total"]["records"],
+            json!([[[], 7.]]),
+            "{v}"
+        );
+        let v = sample(&source.replace("/n1*n3/", "/n1*n400/"));
+        assert_eq!(
+            v["unsupported"]["message"], "dense domain exceeds the visit limit",
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn sparse_intersection_respects_both_masks_and_interleaved_fixed_positions() {
+        let v = sample(
+            "set i /i1*i30/, a(i) /i1*i20/, b(i) /i2*i30/, g /u,v/; alias(i,j);
+             parameter x(i,g,j) /i1.u.i2 1e16, i1.u.i3 1, i2.u.i2 -1e16,
+                  i1.u.i1 7, i30.u.i2 9, i1.v.i2 eps/, y(g), z(g);
+             y(g)=sum((i,j)$(a(i) and b(j)),x(i,g,j));
+             z(g)=sum((j,i)$(a(i) and b(j)),x(i,g,j));",
+        );
+        let p = &v["state"]["params"];
+        assert_eq!(p["y"]["records"], json!([[["v"], "EPS"]]), "{v}");
+        assert_eq!(
+            p["z"]["records"],
+            json!([[["u"], 1.], [["v"], "EPS"]]),
             "{v}"
         );
     }
