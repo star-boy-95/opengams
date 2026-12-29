@@ -1092,12 +1092,10 @@ def _failures(
                 max(allowed, tol / below if below > 0.0 else INF) if below <= near else allowed)
         verdict = _settle((low, high), accepted)
         if verdict:
-            if var is not None:
-                # Below ``allowed``, F = 0 may still be further away than the bound: then it is the bound, too
-                slope = abs(grad.get(var.col, 0.0))
-                for bound, distance, size in ((var.lower, below, high), (var.upper, above, -low)):
-                    if 0.0 < distance <= near and size > (min(allowed, slope * distance) if slope else allowed):
-                        held[var.col] = bound, size
+            if var is not None and (high > allowed or low < -allowed):
+                bound = var.lower if high > allowed else var.upper
+                if x[var.col] != bound:
+                    held[var.col] = bound, max(low, -high)
             continue
         if verdict is None:
             yield 0.0, f"{eq.full_name} is between {low:.3e} and {high:.3e}, too uncertain to check it"
