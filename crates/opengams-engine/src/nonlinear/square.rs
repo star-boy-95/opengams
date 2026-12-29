@@ -28,15 +28,24 @@ fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
     }
     let mut verdict = Verdict::Solved;
     for r in &p.rows {
-        let Some(at) = r.evaluate(x) else {
-            if r.sense == "n" && r.interval(x).is_some() {
-                continue;
-            }
-            return Ok(Verdict::Undefined);
-        };
         if r.sense == "n" {
+            // A free inequality still has a domain. A singular derivative
+            // alone (for example sqrt(0)) does not make its value undefined.
+            if r.interval(x).is_none()
+                || (r.affine.is_none() && crate::tape::enclosure::original(&r.folded, x).is_none())
+            {
+                if r.affine.is_none()
+                    && crate::algebra::activity::value(&r.folded, x, r.line).is_err()
+                {
+                    return Ok(Verdict::Undefined);
+                }
+                return Err(Diagnostic::gap(r.line, "cannot enclose free CNS equation"));
+            }
             continue;
         }
+        let Some(at) = r.evaluate(x) else {
+            return Ok(Verdict::Undefined);
+        };
         // The folded gradient sets the scale. Only the interval of the
         // equation as written judges a root. A large cancelled offset
         // can leave the solver's reported activity far from zero.

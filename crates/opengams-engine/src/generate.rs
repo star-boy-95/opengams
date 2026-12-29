@@ -515,9 +515,38 @@ impl Builder {
             let mut expression = Vec::new();
             self.sums.clear();
             self.expr(rt, eq.left, env, &mut expression)?;
+            // Only a constant side of an inequality with a variable on
+            // the other side can make the row free. Keep the finite side
+            // for its reported activity and for checking its domain.
+            let limit = match eq.relation {
+                "l" => Some(f64::INFINITY),
+                "g" => Some(f64::NEG_INFINITY),
+                _ => None,
+            };
+            let mut sense = eq.relation;
+            if let Some(inf) = limit
+                && !self.varying[eq.left] && self.varying[eq.right]
+                && expression.iter().any(|op| matches!(op, Step::Number(x) if x.is_infinite()))
+                && rt.eval(eq.left, env)? == -inf
+            {
+                self.truncate(&mut expression, 0);
+                expression.push(Step::Number(0.));
+                sense = "n";
+            }
             let split = expression.len();
             self.expr(rt, eq.right, env, &mut expression)?;
-            let mut sense = eq.relation;
+            if let Some(inf) = limit
+                && self.varying[eq.left] && !self.varying[eq.right]
+                && expression[split..].iter().any(|op| matches!(op, Step::Number(x) if x.is_infinite()))
+                && rt.eval(eq.right, env)? == inf
+            {
+                self.truncate(&mut expression, split);
+                expression.push(Step::Number(0.));
+                sense = "n";
+            }
+            if sense != eq.relation && matched {
+                return Err(Diagnostic::eval(line, "An infinite side is not possible in an equation that is matched with a variable"));
+            }
             let rhs = match &expression[split..] {
                 [Step::Number(n)] => *n,
                 ops if !self.varying[eq.right]
@@ -528,23 +557,6 @@ impl Builder {
                 }
                 _ => 0.,
             };
-            let mut vacuous = false;
-            if matches!(sense, "l" | "g") {
-                let inf = if sense == "l" {
-                    f64::INFINITY
-                } else {
-                    f64::NEG_INFINITY
-                };
-                if rhs == inf {
-                    self.truncate(&mut expression, split);
-                    expression.push(Step::Number(0.0));
-                    vacuous = true;
-                }
-                if split == 1 && matches!(expression[0],Step::Number(x) if x==-inf) {
-                    expression[0] = Step::Number(0.0);
-                    vacuous = true;
-                }
-            }
             if flip {
                 sense = match sense {
                     "l" => "g",
@@ -575,7 +587,7 @@ impl Builder {
                     ));
                 }
                 if a.terms.is_empty() && self.hold && !matched {
-                    if vacuous || sense == "n" {
+                    if sense == "n" {
                         return Ok(());
                     }
                     return crate::proof::eliminated(

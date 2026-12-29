@@ -311,7 +311,10 @@ impl System {
                 original?;
                 let mut free = compile(x.len(), [r], r.line)?;
                 let mut v = [0.];
-                if !free.constraints(x, &mut v) || !v[0].is_finite() || free.enclosures(x).is_none()
+                if !free.constraints(x, &mut v)
+                    || !v[0].is_finite()
+                    || free.enclosures(x).is_none()
+                    || (r.affine.is_none() && enclosure::original(&r.folded, x).is_none())
                 {
                     return Err(Diagnostic::gap(r.line, "undefined free row"));
                 }
@@ -428,6 +431,34 @@ impl System {
     }
 }
 
+// A free row contributes no constraint to IPOPT. An undefined value at
+// an otherwise successful iterate still precludes a solution. Failure to
+// enclose a *defined* value remains an unsupported proof in inspect().
+fn undefined_free_row(p: &Problem, x: &[f64]) -> bool {
+    p.rows.iter().any(|r| {
+        r.sense == "n"
+            && r.affine.is_none()
+            && crate::algebra::activity::value(&r.folded, x, r.line).is_err()
+            && r.interval(x).is_none()
+    })
+}
+
+// With an objective fixed by an equation, the reference solves the
+// equations without an objective first. IPOPT can declare the ordinary
+// formulation locally infeasible even where that solve finds a root.
+fn fixed_by_equation(p: &Problem) -> bool {
+    p.rows.iter().any(|r| {
+        r.sense == "e"
+            && r.affine.as_ref().is_some_and(|a| a.terms.contains_key(&0))
+            && crate::proof::slopes(&r.expression).is_some_and(|terms| {
+                terms.iter().any(|&(j, a)| j == 0 && a != 0.)
+                    && terms
+                        .iter()
+                        .all(|&(j, _)| j == 0 || p.cols.get(j).is_some_and(|v| v.lo == v.up))
+            })
+    })
+}
+
 pub fn solve(
     p: &Problem,
     s: &Solve,
@@ -471,12 +502,14 @@ pub fn solve(
             c = polished;
         }
     }
-    let (model_status, solve_status, levels) = if c.status == 0 {
+    let undefined = c.status == 0 && undefined_free_row(p, &c.primal);
+    let (model_status, solve_status, levels) = if c.status == 0 && !undefined {
         system.verify(p, &mut c)?
     } else {
         // Iteration, resource and evaluation failures still carry the
         // final iterate. It can seed another solve but is never optimal.
         let (ms, ss) = match c.status {
+            0 if undefined => (13, 4),
             -1 => (13, 2),
             5 | -4 | -5 => (13, 3),
             -10 => (14, 6),
@@ -509,6 +542,12 @@ pub fn solve(
             .collect();
         (ms, ss, levels)
     };
+    if model_status == 5 && p.rows.iter().any(|r| r.affine.is_none()) && fixed_by_equation(p) {
+        return Err(Diagnostic::gap(
+            s.line,
+            "constant objective requires the IPOPT equation solve before declaring local infeasibility",
+        ));
+    }
     // The active branch alone can have positive curvature at a saddle
     // of min/max. Automatic solver selection also needs the independent
     // auglag search on these models before keeping a local optimum.
@@ -560,6 +599,55 @@ pub fn solve(
 mod tests {
     use super::*;
     use crate::{Job, run};
+    #[test]
+    fn a_free_row_keeps_its_domain_and_activity() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        for (row, value) in [
+            ("x =l= inf", Some(1.)),
+            ("inf =g= sqr(x)", Some(-1.)),
+            ("-inf =l= 1/(x-1)", None),
+            ("log(-x) =g= -inf", None),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "variable x; x.l=-1; equations e,f; e..x=e=1; f..{row}; model m/all/; option nlp=ipopt; solve m using nlp min x;"
+                ),
+                ..Default::default()
+            });
+            let result = &out["solves"][0];
+            assert_eq!(result["primal"][0], 1., "{out}");
+            assert_eq!(result["duals"][1], 0.);
+            if let Some(value) = value {
+                assert_eq!(result["model_status"], 2);
+                assert_eq!(result["equation_levels"][1], value);
+            } else {
+                assert_eq!(result["model_status"], 13);
+                assert_eq!(result["solve_status"], 4);
+                assert_eq!(result["equation_levels"][1], "UNDF");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_objective_solve_alone_cannot_disprove_a_root() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "variables x,d; equations f,o; f.. sqr(x)=e=4; o..d=e=0; model m/all/; option nlp=ipopt; solve m using nlp min d;".into(),
+            ..Default::default()
+        });
+        assert!(
+            out["unsupported"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("IPOPT equation solve"))
+                || out["solves"][0]["model_status"] == 2,
+            "{out}"
+        );
+    }
+
     #[test]
     fn singular_derivative_at_an_interrupted_point_has_no_level() {
         if !ipopt::available() || !opengams_native::precise::available() {
