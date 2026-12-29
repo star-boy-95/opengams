@@ -328,6 +328,73 @@ fn dimensions(runtime: &Runtime<'_>, name: &str, domain: &[String]) -> Option<us
             .and_then(|f| (f.scalar || has_records(runtime, name)).then_some(0))
     }
 }
+struct Filter<'a, 'p> {
+    rt: &'a Runtime<'p>,
+    labels: &'a [String],
+    file_labels: &'a Labels,
+    strict: bool,
+    uni: bool,
+    action: &'a str,
+}
+type Check<'a> = (usize, usize, &'a crate::store::Set);
+impl<'a> Filter<'a, '_> {
+    fn checks(&self, name: &str, skip: &HashSet<&str>) -> gdx::FileResult<Vec<Check<'a>>> {
+        let mut checks = vec![];
+        if self.uni {
+            return Ok(checks);
+        }
+        let mut start = 0;
+        if let Some((_, domain)) = self.rt.meta(name) {
+            for d in domain {
+                let root = self.rt.root(d);
+                let end = start + self.rt.sets.get(root).map_or(1, |s| s.dim.max(1));
+                if root != "*" && !skip.contains(root) {
+                    let set = self.rt.sets.get(root).ok_or_else(|| {
+                        format!(
+                            "{}: the elements of '{d}', the domain of '{name}', are not known",
+                            self.action
+                        )
+                    })?;
+                    checks.push((start, end, set));
+                }
+                start = end;
+            }
+        }
+        Ok(checks)
+    }
+    fn accepts(&self, name: &str, key: &[u32], checks: &[Check<'_>]) -> gdx::FileResult<bool> {
+        for &(start, end, set) in checks {
+            let part = key
+                .get(start..end)
+                .ok_or_else(|| format!("Invalid index for '{name}'"))?;
+            let ids: Option<Key> = part
+                .iter()
+                .map(|&n| self.file_labels.find(&self.labels[n as usize]))
+                .collect();
+            if !ids.is_some_and(|ids| set.elements.contains_key(&ids)) {
+                if self.strict {
+                    let spell = |k: &[u32]| {
+                        quoted(
+                            &k.iter()
+                                .map(|&n| self.labels[n as usize].as_str())
+                                .collect::<Vec<_>>()
+                                .join("."),
+                        )
+                    };
+                    return Err(format!(
+                        "Domain violation loading '{name}': {} (element {} in position {} is not in the domain)",
+                        spell(key),
+                        spell(part),
+                        start + 1
+                    ));
+                }
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 impl Load<'_, '_> {
     fn read(
         &mut self,
@@ -357,8 +424,10 @@ impl Load<'_, '_> {
             action.to_owned()
         };
         let mut inserted = HashSet::new();
-        for item in rt.ordered_items(items) {
-            let name = rt.root(&item.target.to_ascii_lowercase()).to_owned();
+        let mut fetched = std::collections::HashMap::new();
+        for step in rt.load_order(items, true).map_err(error)? {
+            let item = &items[step.item];
+            let mut name = rt.root(&item.target.to_ascii_lowercase()).to_owned();
             let (kind, domain) = rt.meta(&name).ok_or_else(|| {
                 error(format!(
                     "{} is not a declared set, parameter, variable or equation",
@@ -366,195 +435,135 @@ impl Load<'_, '_> {
                 ))
             })?;
             let dim = dimensions(rt, &name, domain);
-            let (mut symbol, labels, strict, merge, replace) = match &mut input {
-                Records::File(f) => (
-                    f.file
-                        .select(item, kind, dim, &rt.program.acronyms)
-                        .map_err(error)?,
-                    &f.file.labels,
-                    strict,
-                    merge,
-                    replace,
-                ),
-                Records::Host(reply) => {
-                    let w = reply.take(item, kind, dim).map_err(error)?;
-                    (
-                        w.symbol,
-                        &reply.labels,
-                        w.strict.unwrap_or(strict),
-                        w.replace.is_some() || merge,
-                        w.replace.unwrap_or(replace),
-                    )
-                }
-            };
-            if !merge && has_records(rt, &name) {
-                return Err(ctx.fail(format!("{action}: '{name}' already has data (use $onMulti to merge or $onMultiR to replace)")));
-            }
-            let implicit = if item.domain.is_empty() {
-                rt.program
-                    .statements
-                    .iter()
-                    .filter_map(|s| {
-                        if let Statement::Declare(v) = s {
-                            v.iter().find(|d| d.name == name)
-                        } else {
-                            None
+            let (mut symbol, strict, merge, mut replace) =
+                if let Some(row) = fetched.remove(&step.item) {
+                    row
+                } else {
+                    match &mut input {
+                        Records::File(f) => (
+                            f.file
+                                .select(item, kind, dim, &rt.program.acronyms)
+                                .map_err(error)?,
+                            strict,
+                            merge,
+                            replace,
+                        ),
+                        Records::Host(reply) => {
+                            let w = reply.take(item, kind, dim).map_err(error)?;
+                            (
+                                w.symbol,
+                                w.strict.unwrap_or(strict),
+                                w.replace.is_some() || merge,
+                                w.replace.unwrap_or(replace),
+                            )
                         }
-                    })
-                    .next_back()
-                    .map_or(&[][..], |d| d.implicit.as_slice())
-            } else {
-                item.implicit.as_slice()
+                    }
+                };
+            let labels = match &input {
+                Records::File(f) => &f.file.labels,
+                Records::Host(r) => &r.labels,
             };
-            let entries = if item.domain.is_empty() {
-                domain
-            } else {
-                &item.domain
+            let filter = Filter {
+                rt,
+                labels,
+                file_labels: self.labels,
+                strict,
+                uni: ctx.modes.enabled("uni"),
+                action: &action,
             };
-            let mut fill = Vec::<(String, Vec<usize>)>::new();
-            if !implicit.is_empty() {
+            if let Some(target) = step.fill {
+                let (entries, implicit) = rt.load_domains(item, &name);
+                let mut skip = HashSet::new();
+                let mut positions = vec![];
                 let mut at = 0;
                 for (n, d) in entries.iter().enumerate() {
                     if implicit.contains(&n) {
                         if rt.aliases.contains_key(d) {
-                            return Err(ctx.fail(format!(
+                            return Err(error(format!(
                                 "{action}: implicit domain '{d}' cannot be an alias"
                             )));
                         }
                         let Some(set) = rt.sets.get(d) else {
-                            return Err(ctx.fail(format!(
-                                "{action}: implicit domain set '{d}' is not declared"
-                            )));
+                            let why = if let Some((kind, _)) = rt.meta(d) {
+                                format!(
+                                    "implicit domain '{d}' is declared as {}, not a set",
+                                    kind.name()
+                                )
+                            } else {
+                                format!("implicit domain set '{d}' is not declared")
+                            };
+                            return Err(error(format!("{action}: {why}")));
                         };
                         if set.dim > 1 {
-                            return Err(ctx.fail(format!("{action}: implicit domain set '{d}' must be 1-dimensional, not {}-dimensional",set.dim)));
+                            return Err(error(format!(
+                                "{action}: implicit domain set '{d}' must be 1-dimensional, not {}-dimensional",
+                                set.dim
+                            )));
                         }
-                        if let Some((_, positions)) = fill.iter_mut().find(|(k, _)| k == d) {
+                        skip.insert(d.as_str());
+                        if *d == target {
                             positions.push(at);
-                        } else {
-                            fill.push((d.clone(), vec![at]));
                         }
                         at += 1;
                     } else {
                         at += rt.set(d).map_or(1, |s| s.dim.max(1));
                     }
                 }
-                if at != symbol.domain.len() {
+                if symbol.domain.len() != at {
                     return Err(error(format!(
                         "{}: expected {} domain position(s), got {at}",
                         symbol.name,
                         symbol.domain.len()
                     )));
                 }
-            }
-
-            // Reject or skip bad tuples before interning any new labels.
-            let mut checks = Vec::new();
-            let mut start = 0;
-            if !ctx.modes.enabled("uni") {
-                for d in domain {
-                    let root = rt.root(d);
-                    let end = start + rt.sets.get(root).map_or(1, |s| s.dim.max(1));
-                    if root != "*" && !fill.iter().any(|(k, _)| k == root) {
-                        let set=rt.sets.get(root).ok_or_else(||ctx.fail(format!("{action}: the elements of '{d}', the domain of '{name}', are not known")))?;
-                        checks.push((start, end, set));
-                    }
-                    start = end;
-                }
-            }
-            if !checks.is_empty() {
-                let mut kept = Vec::new();
-                let mut dropped = 0;
-                'record: for (k, v) in symbol.records {
-                    for &(start, end, set) in &checks {
-                        let part = k
-                            .get(start..end)
-                            .ok_or_else(|| error(format!("Invalid index for '{name}'")))?;
-                        let ids: Option<Key> = part
-                            .iter()
-                            .map(|&n| self.labels.find(&labels[n as usize]))
-                            .collect();
-                        if !ids.is_some_and(|ids| set.elements.contains_key(&ids)) {
-                            if strict {
-                                let spell = |k: &[u32]| {
-                                    quoted(
-                                        &k.iter()
-                                            .map(|&i| labels[i as usize].as_str())
-                                            .collect::<Vec<_>>()
-                                            .join("."),
-                                    )
-                                };
-                                return Err(error(format!(
-                                    "Domain violation loading '{name}': {} (element {} in position {} is not in the domain)",
-                                    spell(&k),
-                                    spell(part),
-                                    start + 1
-                                )));
+                // The original rows are also needed by the actual symbol
+                // store and by other columns that populate different sets.
+                let mut set = Symbol::new(&target, Kind::Set, vec!["*".into()]);
+                let mut seen = HashSet::new();
+                let checks = filter.checks(&name, &skip).map_err(error)?;
+                for pos in positions {
+                    for (key, _) in &symbol.records {
+                        if filter.accepts(&name, key, &checks).map_err(error)? {
+                            let &id = key
+                                .get(pos)
+                                .ok_or_else(|| error(format!("Invalid index for '{name}'")))?;
+                            if seen.insert(id) {
+                                set.records.push((vec![id], Value::Text(String::new())));
                             }
-                            dropped += 1;
-                            continue 'record;
                         }
                     }
-                    kept.push((k, v));
                 }
+                fetched.insert(step.item, (symbol, strict, merge, replace));
+                symbol = set;
+                name = target;
+                replace &= !inserted.contains(&name);
+                if !merge && has_records(rt, &name) {
+                    return Err(error(format!(
+                        "{action}: implicit set '{name}' already has data (use $onMulti to merge or $onMultiR to replace)"
+                    )));
+                }
+            }
+            if !merge && has_records(rt, &name) {
+                return Err(error(format!(
+                    "{action}: '{name}' already has data (use $onMulti to merge or $onMultiR to replace)"
+                )));
+            }
+            let checks = filter.checks(&name, &HashSet::new()).map_err(error)?;
+            if !checks.is_empty() {
+                let total = symbol.records.len();
+                let mut kept = Vec::new();
+                for (key, value) in symbol.records {
+                    if filter.accepts(&name, &key, &checks).map_err(error)? {
+                        kept.push((key, value));
+                    }
+                }
+                let dropped = total - kept.len();
                 if dropped > 0 {
                     self.messages.push(format!(
                         "{action} {name}: {dropped} record(s) outside the domain left out"
                     ));
                 }
                 symbol.records = kept;
-            }
-            for (target, positions) in fill {
-                if !merge && has_records(rt, &target) {
-                    return Err(ctx.fail(format!("{action}: implicit set '{target}' already has data (use $onMulti to merge or $onMultiR to replace)")));
-                }
-                let mut set = Symbol::new(&target, Kind::Set, vec!["*".into()]);
-                let mut seen = HashSet::new();
-                for (k, _) in &symbol.records {
-                    for &n in &positions {
-                        if seen.insert(k[n]) {
-                            set.records.push((vec![k[n]], Value::Text(String::new())));
-                        }
-                    }
-                }
-                let mut clear = replace && inserted.insert(target.clone());
-                self.singleton(rt, &target, &mut set, labels, &mut clear)
-                    .map_err(error)?;
-                for (k, _) in &mut set.records {
-                    k[0] = self.labels.intern(&labels[k[0] as usize]);
-                }
-                self.store(rt, target.clone(), set, clear);
-                if rt.sets.get(&target).is_some_and(|s| s.singleton) && !ctx.modes.enabled("uni") {
-                    let set = &rt.sets[&target];
-                    let mut kept = Vec::new();
-                    'record: for (k, v) in symbol.records {
-                        for &at in &positions {
-                            let label = &labels[k[at] as usize];
-                            if self
-                                .labels
-                                .find(label)
-                                .is_none_or(|id| !set.elements.contains_key(&[id][..]))
-                            {
-                                if strict {
-                                    let key = k
-                                        .iter()
-                                        .map(|&i| labels[i as usize].as_str())
-                                        .collect::<Vec<_>>()
-                                        .join(".");
-                                    return Err(error(format!(
-                                        "Domain violation loading '{name}': {} (element {} in position {} is not in the domain)",
-                                        quoted(&key),
-                                        quoted(label),
-                                        at + 1
-                                    )));
-                                }
-                                continue 'record;
-                            }
-                        }
-                        kept.push((k, v));
-                    }
-                    symbol.records = kept;
-                }
             }
             let mut clear = replace;
             self.singleton(rt, &name, &mut symbol, labels, &mut clear)

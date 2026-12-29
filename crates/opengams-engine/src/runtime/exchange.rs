@@ -1,5 +1,6 @@
 //! Translate between the program's interned keys and each file's own
 //! label order. Select and validate a whole statement before committing.
+mod order;
 use super::Runtime;
 use crate::ast::{Exchange, LoadItem, Statement};
 use crate::error::{Diagnostic, Result, quoted};
@@ -302,38 +303,6 @@ impl Runtime<'_> {
             })
         }
     }
-    pub(crate) fn ordered_items<'i>(&self, items: &'i [LoadItem]) -> Vec<&'i LoadItem> {
-        let mut waiting = std::collections::HashMap::<String, Vec<&LoadItem>>::new();
-        let mut todo = Vec::new();
-        for item in items {
-            let key = self.root(&item.target.to_ascii_lowercase()).to_owned();
-            let list = waiting.entry(key.clone()).or_default();
-            if list.is_empty() {
-                todo.push((key, false));
-            }
-            list.push(item);
-        }
-        let mut seen = HashSet::new();
-        let mut result = Vec::new();
-        todo.reverse();
-        while let Some((name, finish)) = todo.pop() {
-            if finish {
-                if let Some(list) = waiting.remove(&name) {
-                    result.extend(list);
-                }
-            } else if seen.insert(name.clone()) {
-                let domain = self.meta(&name).map_or(&[][..], |(_, d)| d);
-                todo.push((name, true));
-                todo.extend(
-                    domain
-                        .iter()
-                        .rev()
-                        .map(|d| (self.root(d).to_owned(), false)),
-                );
-            }
-        }
-        result
-    }
     fn load(&mut self, file: &mut Reader<File>, e: &Exchange) -> Result<()> {
         let point = e.action == "loadpoint";
         let defaults;
@@ -392,7 +361,8 @@ impl Runtime<'_> {
         let mut sets = std::collections::HashMap::<String, (usize, HashSet<Key>)>::new();
         let mut staged = Vec::new();
         let mut messages = Vec::new();
-        for item in self.ordered_items(items) {
+        for step in self.load_order(items, false).map_err(err)? {
+            let item = &items[step.item];
             let name = self.root(&item.target.to_ascii_lowercase()).to_owned();
             let Some((kind, domain)) = self.meta(&name) else {
                 return Err(err(format!(
