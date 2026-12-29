@@ -67,9 +67,9 @@ and finite values are checked before returning solved status. Convex quadratic
 minima require a dual bound on objective improvement and a separate
 directed comparison of source and folded polynomials. Local checks use bounded feasible directions, weak curvature probes
 and two nearby starts. Scaled starts and failure statuses need more work.
-The native adapter can use an optional [vector power kernel](opengams-native/README.md)
+The native adapter can use an optional [vector math library](opengams-native/README.md)
 for float64 arrays. On this host set `OPENGAMS_SVML_DIR=$WORK/vector`
-before building to enable it. The sweeps in this table used scalar power.
+before building to enable it. The public and test sweeps in this table still used scalar power.
 The verification paths now evaluate both source instructions and the
 collected graph with 448-bit directed rounding. A discarded variable must
 first cancel exactly, and an undefined interval cannot certify a point.
@@ -195,8 +195,8 @@ its first pre-solve snapshot, all solve records, final symbols and hashes
 of changed files. Reuse these observations with
 `python crates/parity/run.py --work "$WORK" manage --trust-model --timeout 420 --report`.
 The runner redacts diagnostics in verbose mode. Its Python times exclude
-writing the snapshots. A full Rust integration still has to build the next
-step's inputs and compare the final artifacts.
+writing the snapshots. The integrated comparison below also tests the
+handoff of generated files between steps.
 
 New private captures provide the same scratch name and implicit ZIP
 member clock to the Python reference and the trusted Rust host. Explicit
@@ -211,16 +211,36 @@ All 113 solves in invocations 2–4 now run. The first and third invocations mat
 | Invocation | Python s | Rust s | Outstanding comparisons |
 | --- | ---: | ---: | --- |
 | 1 | 8.67 | 16.73 | All solve vectors, all symbols, the log and all 16 files match, including two workbooks. |
-| 2 | 150.45 | 164.30 | All 39 solves finish. The three NLP iteration counts match, including two restarts in the third. The annual solves have 105 primal differences outside relative tolerance, all below 1e-10 absolute. One GDX differs. |
+| 2 | 150.45 | 162.00 | All 39 solves finish. The three NLP iteration counts match, including two restarts in the third. The first four solve records match. A sigmoid differs on the next solve. One GDX differs. |
 | 3 | 127.85 | 91.36 | Bitwise equal, including the 37 complete solve records, all symbols, displays, log and hashes of both compressed GDX files. |
-| 4 | 135.17 | 95.37 | All 37 solves run. Some near-zero entries and final symbols differ. |
+| 4 | 135.17 | 91.25 | All 37 solves run. The first 17 solve records match. A sigmoid differs on the next solve. |
 
-These are separate replays of captured inputs, with clock readings treated
-as external inputs. They do not measure an integrated Rust workflow.
-Invocation 1 still takes longer than Python. The last three replays
-now also use the controlled file inputs. In a separate derivative
-comparison the vector power kernel removed all differences in constraint
-values at both sampled points in invocation 4. Some Jacobian entries still
-differed. Next compare the grouped sums of derivatives and rerun the
-affected steps before testing fresh output handoff. Built-in solvers,
-including the steel MCP, are still outstanding.
+These are separate replays of captured inputs. Invocation 1 still takes
+longer than Python. With native vector power, root-first factors and
+grouped Jacobian sums, the first divergent solves in steps 2 and 4 had
+just one different residual and two different derivatives at the initial
+point. Using the reference's float64 exponential operation removed these
+differences in every sampled IPOPT trial for both solves.
+
+## Integrated workflow
+
+Use a fresh private project copy at `$FLOW/manage` outside the repository.
+The following command runs the original application with a local adapter
+for native program execution, the application's existing checks and actual
+GDX files from preceding invocations. It needs the complete trusted project.
+
+```sh
+python crates/parity/manage_replay.py --work "$FLOW" --trust-model --compare "$WORK/private/manage"
+```
+
+With `--compare`, only system and solve clock readings are replayed from
+the recording, along with identical scratch and ZIP clock settings.
+The runner checks source and host options and compares every full
+observation, including file hashes. Without that flag it uses live clocks
+and compact solve reports. The first live run (prior to the vector
+exponential change) completed all four steps and 114 solves in 370.01 s.
+It is a throughput observation only. A complete controlled comparison is
+in progress. The adapter runs serially, requires the native libraries and
+uses a shorter failure explanation. Application progress callbacks, custom
+solve wrappers and general project support have yet to be tested.
+Built-in solvers, especially the steel MCP, are next.
