@@ -46,6 +46,12 @@ _EXTERNAL = re.compile(
     r"\b(?:execute(?:_async|tool)?|put_utilit(?:y|ies)|(?:on)?embeddedcode|shell|stdin)\b|\$call",
     re.IGNORECASE,
 )
+# Only the speculative route can skip these matches. It has no command
+# host even if preprocessing changes the meaning of the source later.
+_SAFE_AUTO = re.compile(
+    r"""^\*[^\n]*|\bput_utilit(?:y|ies)\s+(['"])(?:log|msg|msglog|gdxin|gdxout)\1\s*/""",
+    re.IGNORECASE | re.MULTILINE,
+)
 _FILES = re.compile(
     r"[$%]|\b(?:files?|put\w*|execute_\w+|embeddedcode|execute)\b", re.IGNORECASE
 )
@@ -126,7 +132,10 @@ def run(rt, source, *, manage_targets=None, on_report=None):
             fallback(reason, filename=rt.filename)
             return None
         raise NotSupportedError(f"Rust engine unsupported: {reason}")
-    external = _EXTERNAL.search(source)
+    scan = source
+    if mode == "auto":
+        scan = _SAFE_AUTO.sub(lambda m: " " * len(m[0]), source)
+    external = _EXTERNAL.search(scan)
     if mode == "auto" and external:
         fallback(
             "external effect", source.count("\n", 0, external.start()) + 1, rt.filename

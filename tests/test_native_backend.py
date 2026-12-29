@@ -270,6 +270,26 @@ class Native(unittest.TestCase):
                 self.assertEqual(ctx.params["p"].get(("a.1", "x")), 100)
                 self.assertEqual(ctx.params["p"].get(("b", "y")), 200)
 
+    def test_auto_comments_and_noncommand_utilities_stay_native(self):
+        with tempfile.TemporaryDirectory() as folder, backend("auto"), patch.object(
+            _backend, "fallback", side_effect=AssertionError
+        ), patch.object(_backend, "invoke", wraps=_backend.invoke) as attempt:
+            ctx = opengams.run_gams(
+                "* execute shell stdin $call embeddedcode\n"
+                "put_utility 'log' / 'hello'; scalar n /2/;",
+                base_dir=folder, allow_exec=True,
+            )
+            self.assertIn("hello", ctx.log)
+            self.assertFalse(json.loads(attempt.call_args.args[1])["options"]["attach_host"])
+
+    def test_auto_command_utility_still_selects_python_first(self):
+        with backend("auto"), patch.object(_backend, "invoke", side_effect=AssertionError), patch(
+            "sys.stderr", new_callable=io.StringIO
+        ) as log:
+            rt = opengams.GAMSRuntime(allow_exec=True)
+            self.assertIsNone(_backend.run(rt, "* shell\nput_utility 'exec' / 'echo once';"))
+            self.assertIn(":2 using Python (external effect)", log.getvalue())
+
     def test_expanded_absolute_paths_use_the_staged_tree(self):
         for mode in ("python", "rust", "auto"):
             with self.subTest(mode=mode), backend(mode), tempfile.TemporaryDirectory() as folder:

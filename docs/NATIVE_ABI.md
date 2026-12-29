@@ -10,8 +10,9 @@ the default even if the extension is installed.
 ## Choosing once and falling back safely
 
 In `auto`, obvious commands, terminal input, embedded code and custom
-callbacks go straight to Python. A keyword in a comment can also trigger
-this conservative check. The engine already parses the whole program
+callbacks go straight to Python. The command scan skips lines starting
+with an asterisk and literal put utility commands for logging and GDX
+file selection. Other comments and strings may still trigger the check. The engine already parses the whole program
 before running statements. Preprocessing itself can write files, so we
 start isolation before preprocessing and never run a separate dry pass.
 Loops and solves can run natively.
