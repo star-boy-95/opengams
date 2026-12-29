@@ -339,6 +339,15 @@ class LinearVerification(unittest.TestCase):
         row.rhs = 0
         self.assertTrue(_linear_row_differs(row, [], {}, [0, 0]))
 
+    def test_literal_products_only_change_sign(self):
+        from opengams.ir import EqSense, EquationIR, _literal_row
+        from opengams.lang.ad import NLBinOp, NLConst, NLVar
+
+        row = EquationIR(0, "e", (), EqSense.EQ, {0: .45})
+        for a, b, literal in ((-1, -.45, True), (.45, 1, True), (.9, .5, False), (-1, .45, False)):
+            term = NLBinOp("*", NLBinOp("*", NLConst(a), NLConst(b)), NLVar(0))
+            self.assertEqual(_literal_row(term, row), literal)
+
 
 class SecondRound(unittest.TestCase):
     """Published programs of GAMS that 0.6.4 refused, and prices that it lost."""
@@ -364,3 +373,7 @@ class SecondRound(unittest.TestCase):
             cap.. sum(i,ord(i)*b(i)) =l= 20; gain.. z =e= sum(i,mod(7*ord(i),11)*b(i));
             model m /all/; solve m using mip maximizing z;""", solver="highs")
         self.assertAlmostEqual(c.eqs["gain"].marginal[()], 1)
+
+    def test_ifthen_with_a_variable_names_the_way_out(self):
+        with self.assertRaisesRegex(Exception, "min, max or abs"):
+            run_gams("variables x,z; equation f; f.. z =e= ifthen(x > 0, x, -x); model p /all/; solve p using dnlp minimizing z;")

@@ -843,10 +843,18 @@ def _literal_row(node: NLNode, eq: EquationIR) -> bool:
             pending.append((term.right, sign if term.op == "+" else -sign))
             pending.append((term.left, sign))
             continue
-        if type(term) is NLBinOp and term.op == "*" and type(term.left) is NLConst:
-            if abs(term.left.value) != 1 and type(term.right) is not NLVar:
+        if type(term) is NLBinOp and term.op == "*":
+            factor = term.left
+            if type(factor) is NLConst:
+                value = factor.value
+            elif (type(factor) is NLBinOp and factor.op == "*" and type(factor.left) is NLConst
+                  and type(factor.right) is NLConst and 1 in (abs(factor.left.value), abs(factor.right.value))):
+                value = factor.left.value * factor.right.value
+            else:
                 return False
-            pending.append((term.right, sign * term.left.value))
+            if abs(value) != 1 and type(term.right) is not NLVar:
+                return False
+            pending.append((term.right, sign * value))
             continue
         if type(term) is NLConst and constant is None and abs(term.value) <= 1e6:
             constant = sign * term.value

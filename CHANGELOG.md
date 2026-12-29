@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Checking the linear equations of large models takes less time where coefficients are plain numbers times 1 or -1.
+- The error for `ifthen` with variables in its condition says what can be used instead.
+
 ### Fixed
 
 - The shadow prices of a model with integer variables were `NA` if the search had used up `iterLim`, 100,000 iterations by default. The solve for the prices now has its own count.
