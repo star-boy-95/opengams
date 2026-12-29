@@ -1418,7 +1418,7 @@ def _execute_step(
                 subject = "On the last solve of this model, the solver"
         return f"{heading}\n{subject} {reports[id(solve)]}"
 
-    def _solve_hook(problem: OptimizationProblem, solver_pref: Optional[str]) -> SolveResult:
+    def _started(problem: OptimizationProblem) -> Optional[str]:
         nonlocal solve_counter, year_counter
         solve_counter += 1
         if threading.get_ident() != thread:
@@ -1452,6 +1452,10 @@ def _execute_step(
             ),
         )
 
+        return year
+
+    def _solve_hook(problem: OptimizationProblem, solver_pref: Optional[str]) -> SolveResult:
+        year = _started(problem)
         is_sam_bal = _is_sam_balancing_problem(step_name, problem)
         effective_problem = (
             _with_tight_sam_options(
@@ -1517,6 +1521,10 @@ def _execute_step(
         if not _evaluate_record(summary)[0]:
             reports[id(summary)] = _solver_report(problem, other if other is not None else res, own_sam)
 
+        _completed(problem, res, year)
+        return res
+
+    def _completed(problem: OptimizationProblem, res: SolveResult, year: Optional[str]) -> None:
         done_frac = 0.5
         if expected_years and year_counter > 0:
             done_frac = min(0.99, year_counter / expected_years)
@@ -1543,7 +1551,6 @@ def _execute_step(
                 elapsed_seconds=time.perf_counter() - run_started_perf,
             ),
         )
-        return res
 
     def record_solve(rec: SolveRecord) -> None:
         # Async results can be collected out of order or left uncollected. Retain only summaries.
@@ -1572,7 +1579,23 @@ def _execute_step(
 
     source = read_source(str(entry_path))
     try:
-        ctx = rt.run_source(source)
+        from opengams._backend import run
+
+        ctx = None
+        if custom_solve_wrapper is None and os.environ.get("OPENGAMS_BACKEND", "").strip().lower() == "rust":
+            targets = ("*",) if step_name == "data" else ("hpd", "sam", "sambal", "sam_balance")
+            ctx = run(rt, source, manage_targets={
+                name: {"tol": project.sam_tol, "constr_viol_tol": project.sam_constr_viol_tol}
+                for name in targets
+            })
+        if ctx is None:
+            ctx = rt.run_source(source)
+        else:
+            for rec in ctx.solves:
+                year = _started(rec.problem)
+                record_solve(rec)
+                _completed(rec.problem, rec.result, year)
+            ctx.solves.clear()
     except BaseException as exc:
         wall = time.perf_counter() - step_started
         if isinstance(exc, EvaluationError):

@@ -413,6 +413,17 @@ def _check_python() -> CheckResult:
     )
 
 
+def _check_engine() -> CheckResult:
+    from opengams._backend import select
+
+    try:
+        mode, engine = select()
+    except OpenGAMSError as exc:
+        return CheckResult("engine", "fail", str(exc), "", "Set OPENGAMS_BACKEND=python")
+    name = f"Rust {engine.__version__}" if engine else f"Python {__version__}"
+    return CheckResult("engine", "ok", f"Engine {name} ({mode})", "", "")
+
+
 def _check_opengams() -> CheckResult:
     return CheckResult(
         name="opengams",
@@ -859,6 +870,7 @@ def run_doctor(
     checks: list[CheckResult] = [
         _check_python(),
         _check_opengams(),
+        _check_engine(),
     ]
     ipopt_check, ipopt_ok = _check_ipopt(required=manage)
     excel_check, excel_ok = _check_openpyxl(required=manage)
@@ -907,6 +919,7 @@ def preflight_check(
     checks: list[CheckResult] = [
         _check_python(),
         _check_opengams(),
+        _check_engine(),
     ]
     ipopt_check, ipopt_ok = _check_ipopt(required=require_ipopt)
     excel_check, excel_ok = _check_openpyxl(required=require_excel)

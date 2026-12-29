@@ -31,6 +31,9 @@ fn run(py: Python<'_>, payload: String, exchange: Option<Py<PyAny>>) -> PyResult
     py.detach(move || {
         let mut job: Job =
             serde_json::from_str(&payload).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        if let Some(root) = &mut job.options.io_root {
+            *root = root.canonicalize()?;
+        }
         if job.options.allow_exec && job.options.allow_file_io {
             job.options.host = exchange.map(|x| std::rc::Rc::new(Bridge(x)) as _);
         }

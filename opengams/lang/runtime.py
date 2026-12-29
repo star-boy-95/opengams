@@ -468,6 +468,11 @@ class GAMSRuntime:
         self._gdx: dict[str, str] = {}  # files named by put_utility 'gdxin' and 'gdxout'
 
     def run_source(self, source: str) -> ExecutionContext:
+        from opengams._backend import run
+
+        ctx = run(self, source)
+        if ctx is not None:
+            return ctx
         program = parse_gams(
             source,
             base_dir=self.base_dir,

@@ -1,0 +1,137 @@
+"""Backend policy tests also run with a standard-library-only installation."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import opengams
+from opengams import _backend
+from opengams.doctor import _check_engine
+from opengams.errors import EvaluationError, NotSupportedError, OpenGAMSError
+from opengams.studio.server import handle_run_request
+
+WHEEL = importlib.util.find_spec("opengams_fast") is not None
+DIAGNOSTIC = dict(kind="EvaluationError", message="original", line=3, col=0, file="inner.inc", chain=[["main.gms", 2]])
+LP = "variable z; equation e; e.. z=g=3; model m/all/; solve m using lp min z;"
+
+
+def backend(mode):
+    return patch.dict(os.environ, OPENGAMS_BACKEND=mode)
+
+
+class Selection(unittest.TestCase):
+    def test_default_and_configuration(self):
+        with patch.dict(os.environ), patch.dict(sys.modules, opengams_fast=None):
+            os.environ.pop("OPENGAMS_BACKEND", None)
+            self.assertEqual(_backend.select(), ("python", None))
+            self.assertIn(f"Python {opengams.__version__}", _check_engine().summary)
+            with backend("auto"):
+                self.assertEqual(opengams.run_gams("scalar x /2/;").params["x"].get(()), 2)
+            with backend("rust"):
+                self.assertEqual(_check_engine().status, "fail")
+                with self.assertRaisesRegex(OpenGAMSError, "Install opengams-fast"):
+                    opengams.run_gams("")
+            with backend("native"), self.assertRaisesRegex(OpenGAMSError, "python, rust or auto"):
+                opengams.run_gams("")
+
+    def test_version_gate(self):
+        for abi, version in ((1, opengams.__version__), (2, "wrong")):
+            fake = SimpleNamespace(ABI_VERSION=abi, __version__=version)
+            with patch.dict(sys.modules, opengams_fast=fake), backend("auto"):
+                self.assertEqual(_backend.select(), ("auto", None))
+                with backend("rust"), self.assertRaisesRegex(OpenGAMSError, "incompatible"):
+                    _backend.select()
+
+    def test_only_explicit_gap_can_retry(self):
+        source = "scalar x /17/;"
+        with patch.object(_backend, "select", return_value=("auto", object())), patch.object(_backend, "invoke") as call:
+            call.return_value = {"unsupported": DIAGNOSTIC}
+            self.assertEqual(opengams.run_gams(source).params["x"].get(()), 17)
+            opts = json.loads(call.call_args.args[1])["options"]
+            self.assertFalse(opts["allow_file_io"] or opts["allow_exec"])
+            call.return_value = {"error": DIAGNOSTIC}
+            with self.assertRaises(EvaluationError) as caught:
+                opengams.run_gams(source)
+            self.assertEqual(caught.exception.include_chain, (("main.gms", 2),))
+            call.side_effect = OpenGAMSError("worker failed")
+            with self.assertRaisesRegex(OpenGAMSError, "worker failed"):
+                opengams.run_gams(source)
+        with patch.object(_backend, "select", return_value=("rust", object())), patch.object(
+            _backend, "invoke", return_value={"unsupported": DIAGNOSTIC}
+        ), self.assertRaisesRegex(NotSupportedError, "Rust engine unsupported"):
+            opengams.run_gams(source)
+
+    def test_auto_decides_before_files_commands_and_budgets(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            _backend, "select", return_value=("auto", object())
+        ), patch.object(_backend, "invoke", side_effect=AssertionError("speculative execution")):
+            path = Path(folder, "note.txt")
+            path.write_text("before\n")
+            opengams.run_gams("$echo once >> note.txt\n", base_dir=folder)
+            self.assertEqual(path.read_text().splitlines(), ["before", "once"])
+            opengams.run_gams("execute 'echo once >> note.txt';", base_dir=folder, allow_exec=True)
+            self.assertEqual(len(path.read_text().splitlines()), 3)
+            opengams.run_gams("scalar x /0/; while(x<1, x=x+1);", base_dir=folder)
+            self.assertEqual(len(opengams.run_gams(LP, check_only=True).solves), 1)
+
+
+@unittest.skipUnless(WHEEL, "install opengams-fast for integration tests")
+class Native(unittest.TestCase):
+    def setUp(self):
+        mode = backend("rust")
+        mode.start()
+        self.addCleanup(mode.stop)
+
+    def test_doctor_and_studio(self):
+        self.assertIn(f"Rust {opengams.__version__}", _check_engine().summary)
+        status, data = handle_run_request({"source": LP})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["solves"][0]["objective_value"], 3)
+        self.assertEqual(handle_run_request({"source": "$include missing.inc"})[0], 400)
+
+    def test_multiple_solves_and_overrides(self):
+        src = ("scalar a /2/; variable z; equation e; e..z=g=a; model m/all/; solve m using lp min z;"
+               "a=4; solve m using lp min z; display z.l;")
+        ctx = opengams.run_gams(src, param_overrides={"a": 3, "missing": 1})
+        self.assertEqual(ctx.unknown_param_overrides, ["missing"])
+        self.assertEqual(ctx.initial_params["a"].get(()), 3)
+        self.assertEqual([s.problem.equations[0].rhs for s in ctx.solves], [3, 4])
+        self.assertEqual(ctx.displays[0].data, 4)
+        self.assertIn("SOLVE #2", opengams.generate_listing(ctx))
+        self.assertEqual(opengams.run_gams(src, check_only=True).solves[0].result.solver_name, "check-only")
+
+    def test_files_and_diagnostic(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "child.inc").write_text("scalar a;\na=missing;")
+            with self.assertRaises(EvaluationError) as caught:
+                opengams.run_gams("$include child.inc", base_dir=folder, filename="outer.gms")
+            exc = caught.exception
+            self.assertEqual((exc.file, exc.line, exc.include_chain), ("child.inc", 2, (("outer.gms", 1),)))
+            opengams.run_gams("file f /out.txt/; put f 'hello'/; putclose; scalar a /42/;"
+                              "execute_unload 'data.gdx',a;", base_dir=folder)
+            self.assertEqual((root / "out.txt").read_text().strip(), "hello")
+            with backend("python"):
+                ctx = opengams.run_gams("scalar a; execute_load 'data.gdx',a;", base_dir=folder)
+            self.assertEqual(ctx.params["a"].get(()), 42)
+
+    def test_trusted_host_and_disabled_exec(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = "execute 'echo once >> out.txt';"
+            with self.assertRaises(EvaluationError):
+                opengams.run_gams(source, base_dir=folder)
+            opengams.run_gams(source, base_dir=folder, allow_exec=True)
+            self.assertEqual(Path(folder, "out.txt").read_text().strip(), "once")
+            src = """scalar a /42/, b;
+embeddedCode Python:
+gams.set('b', [next(iter(gams.get('a'))) + 1])
+endEmbeddedCode b;"""
+            self.assertEqual(opengams.run_gams(src, base_dir=folder, allow_exec=True).params["b"].get(()), 43)
