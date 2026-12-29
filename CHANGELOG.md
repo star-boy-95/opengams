@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-29
+
+This version closes most of the remaining known differences from GAMS. **Some programs that ran before can now stop with an error or give another result**, where GAMS does the same; see "Changed". The solver library `opengams-ipopt` is the same as in 0.6.1.
+
 ### Changed
 
 - **Order of labels.** Sets are visited, displayed and written in the order in which their labels first appear anywhere in the program, as in GAMS. Before, labels in an earlier `p('b') = 1`, in blank rows or columns of a table and in groups such as `(a,b).(c,d)` did not count in this order.
