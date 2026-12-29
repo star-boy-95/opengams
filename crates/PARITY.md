@@ -44,6 +44,28 @@ MANAGE counts the source invocations of a complete workflow. Later steps
 consume Rust-generated files. The comparison supplies the same external
 clock and memory readings, scratch name and workbook clock to each side.
 
+## Fallback causes
+
+Each unsupported or unmeasured job contributes its first stopping condition
+once. A missing Python observation does not establish a need for fallback.
+A matching refusal is a completed comparison. Ordinary differences and
+engine failures remain separate from this list.
+
+- **Local descent or independent retry** — 111 (public 13, tests 98). Complete the search within the existing limits.
+- **Nonlinear feasibility or coefficient evidence** — 90 (random 2, tests 88). Keep both checks and report a failed verification when it is conclusive.
+- **IPOPT termination** — 32 (public 1, tests 31). Return the verified status and retain the last iterate.
+- **Equation functions** — 28 (tests 28). Support the existing functions in generation, differentiation and verification together.
+- **Objective units** — 19 (tests 19). Retry in scaled units and verify after restoring the original model.
+- **Missing Python observation** — 17 (public 17). Measure separately before attributing a Rust gap.
+- **Parser nesting** — 15 (tests 15). Distinguish accepted deep inputs from deliberate recursion limits.
+- **Nonfinite data or invalid bounds** — 12 (tests 12). Match the reference refusal or evaluation status.
+- **Host input replay** — 7 (public 1, tests 6). Reconcile the order of clock and memory reads.
+- **Square system enclosures** — 6 (tests 6). Extend the interval checks for original and free rows.
+- **Host job management** — 5 (tests 5). Implement only through an explicitly enabled host.
+- **External function directives** — 4 (tests 4). Match declarations and refusals without loading untrusted code.
+- **Solver routing or unavailable backend** — 4 (tests 4). Match supported routes and preserve explicit failures.
+- **Set attributes** — 2 (tests 2). Complete the supported attribute semantics.
+
 ## Solve claims
 
 The audit includes completed solves before a later failure. The table counts

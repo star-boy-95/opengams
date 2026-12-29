@@ -1,3 +1,4 @@
+//! Parse file declarations, put items and per-field formatting expressions.
 use super::*;
 
 impl Parser<'_> {

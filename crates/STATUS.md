@@ -80,7 +80,7 @@ directed comparison of source and folded polynomials. Local checks use bounded f
 and two nearby starts. Scaled starts and failure statuses need more work.
 The native adapter can use an optional [vector math library](opengams-native/README.md)
 for float64 arrays. On this host set `OPENGAMS_SVML_DIR=$WORK/vector`
-before building to enable it. The public sweep in this table still used scalar power.
+before building to enable it. The 0.6.4 replays on this host use the optional vector library.
 The verification paths now evaluate both source instructions and the
 collected graph with 448-bit directed rounding. A discarded variable must
 first cancel exactly, and an undefined interval cannot certify a point.
@@ -132,6 +132,63 @@ fixtures, observations or MANAGE data.
   Secondary confirmation of a disputed minimum can require both.
   Without MPFR the solver returns `unsupported`. The no-default-features
   WebAssembly build does not yet include this solver.
+
+## Path to a single engine
+
+The [transition plan](https://github.com/star-boy-95/opengams/issues/184)
+keeps Rust optional in 0.7.0. Before switching the default, account for
+every public difference, maintain zero wrong solve claims and keep all
+four integrated MANAGE invocations equal. An independent review and
+feedback from users running the optional engine are separate release
+conditions. No default changes here. New features wait until after 0.7.0.
+
+[Fallback causes](PARITY.md#fallback-causes) counts the first obstacle in
+each replay and gives a recommendation. Prioritize a correct solver
+verdict and complete equation evaluation. Keep external execution behind
+the opt-in host boundary. Missing observations require evidence from
+Python. A timeout alone says nothing about Rust support. Before removing
+Python, retain redistributable public reference results and a Rust test
+suite. Private workflows must remain outside source control.
+
+### Python compatibility to revisit
+
+Keep these until their observable effects can be reviewed independently.
+The list excludes solution tolerances, directed rounding and checks of
+the original equations, which remain necessary for correctness.
+
+- The optional vector kernels in `opengams-native/src/vector_math.rs`
+  reproduce the last bits of array powers, logarithms and exponentials on
+  the reference host. Scalar arithmetic is separate. Reassess the extra
+  build dependency only with a full replay including sparse derivatives,
+  solver claims and the annual workflow.
+- The integer seed expansion, float construction and rejection sampling
+  in `opengams-engine/src/random.rs` preserve the seeded Python stream.
+  Keep the ordering of draws stable if a simpler implementation replaces it.
+- `parser.rs` keeps a separate spelling map when an alias or file
+  declaration omits its semicolon. This preserves extra names seen by
+  the reference's line scanner without letting them shadow built-ins.
+- `source/echo.rs` renders OS errors in the reference format.
+  `parser/constant.rs` copies a 20-character operand excerpt. Both are
+  needed for exact diagnostics. The error class, location, include chain
+  and explanation must survive any wording change.
+
+### Documented GAMS differences
+
+Match Python 0.6.4 for now. These are comparisons with documentation.
+No proprietary runtime was used. Reassess each after 0.7.0.
+
+- **Compile-time text length.** The [dollar control options for
+  `$setGlobal`](https://www.gams.com/latest/docs/UG_DollarControlOptions.html)
+  limit the text to 255 characters. Generate the example with
+  `"$setglobal a " + "x" * 256 + "\nscalar ok /1/; display ok;"`.
+  Both engines accept it and display 1.
+- **Stored zero in arithmetic.** The [extended arithmetic multiplication
+  and division tables](https://www.gams.com/latest/docs/UG_Parameters.html)
+  give ordinary zero for a finite nonzero number multiplied by EPS and
+  for EPS divided by that number. With `scalar a,b; a=3*eps; b=eps/3;
+  display a,b;` both engines retain EPS for both results. A dollar
+  condition can observe the distinction. The project's feature notes
+  report the same behavior for 55.2. Check that evidence before changing it.
 
 ## Observations
 

@@ -1,3 +1,4 @@
+//! Parse GDX transfers and share the load list grammar with compile-time directives.
 use super::*;
 
 impl Parser<'_> {

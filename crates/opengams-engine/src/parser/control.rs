@@ -1,3 +1,4 @@
+//! Parse indexed domains, loop bodies and the two forms of conditional blocks.
 use super::*;
 
 impl Parser<'_> {

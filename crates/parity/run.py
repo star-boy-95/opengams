@@ -23,6 +23,7 @@ from collections import Counter
 from pathlib import Path
 
 import equivalence
+import gaps
 import output_files
 import steel
 from claims import audit
@@ -513,6 +514,7 @@ def summary_row(group, observations):
 
 
 def report(work):
+    fallback = {}
     rows = []
     issues = []
     steel_results = work / "steel.jsonl"
@@ -540,6 +542,7 @@ def report(work):
             with path.open() as stream:
                 data = list(map(json.loads, stream))
                 row = summary_row(group, data)
+                gaps.count(group, data, fallback)
                 for r in data:
                     claims = r.get("claims") or {}
                     if not any(claims.values()):
@@ -602,6 +605,7 @@ corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
 """
         + comparison
         + manage_note
+        + gaps.note(fallback)
         + "\n## Solve claims\n\n"
         + "The audit includes completed solves before a later failure. The table counts\n"
         + "programs claiming an optimum or solved system without corresponding reference\n"
