@@ -9,13 +9,14 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 8,875 currently match, of which 6,364 completed without a refusal.
+jobs. 8,956 currently match, of which 6,443 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
-have identical pre-solve snapshots. 3,674 match through termination,
-including 1,464 matching refusals. The group has 250 differences. The
+have identical pre-solve snapshots. 3,765 match through termination,
+including 1,464 matching refusals. The group has 159 differences. The
 latest test replay reached 6,210 matching pre-solve states in 6,210
-comparable programs. Tests still need replay after the IPOPT failure
-handling change.
+comparable programs. The 6,443 matching test successes took 47.73 s
+Python and 41.74 s Rust. Both counts precede the solver option notices,
+NLP iteration limit and ordered sum change.
 57 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim. The 57 matching public successes took 25.56 s
@@ -193,22 +194,23 @@ The runner redacts diagnostics in verbose mode. Its Python times exclude
 writing the snapshots. A full Rust integration still has to build the next
 step's inputs and compare the final artifacts.
 
-The latest four independent replays used the sparse walk and ordered
-linear terms, before adding solve timers and the folded activity tree.
-The first, third and fourth finished. None matches completely.
+The current reference includes observed solve clock readings. The four
+independent replays now match the complete state before the first solve.
+The third and fourth cover 37 solves apiece. No full match yet.
 
 | Invocation | Python s | Rust s | Outstanding comparisons |
 | --- | ---: | ---: | --- |
-| 1 | 7.96 | 18.49 | Identical initial state and statuses. The objective agrees, but some primals and multipliers differ. Flatness has not been demonstrated. |
-| 2 | 160.88 | 95.98 partial | Two missing symbol spellings. Rust stops on the first IPOPT failure. Python records the failed attempt and continues. |
-| 3 | 124.22 | 71.93 | All 37 statuses and primals agree. Equation levels differ by less than 1e-13 in absolute terms but fail the relative check. |
-| 4 | 134.35 | 72.20 | All 37 solves run. Some primals and equation levels differ. |
+| 1 | 8.90 | 16.55 | Status and objective agree. Some primals and multipliers differ. Flatness has not been demonstrated. |
+| 2 | 152.73 | 176.60 partial | Rust records the first failed NLP and the next optimum, then cannot enclose an original residual in the third attempt. |
+| 3 | 133.02 | 73.16 | All 37 statuses and all primal bits agree. Final symbols agree. One indexed equation, a solver notice and file hashes still differ. |
+| 4 | 138.81 | 78.19 | All 37 solves run. 107 primal entries differ at relative tolerance, all by less than 1e-10 in absolute terms. Some final symbols differ. |
 
-Invocations 3 and 4 also differ in one indexed parameter before solving.
-Recheck those records, logs, file hashes and nonzero counts after
-recapturing generation and solver clocks. The new handoff of interrupted
-IPOPT points now reports row and bound violations. A newer activity
-check declines the first CNS point of invocation 3 even when the exact
-source and folded expressions both pass. Check how the reference uses
-rounded activities for reporting. Follow with the 3,000 iteration cap on
-provably impossible linear rows of NLPs and general local minimum checks. Do not treat these times as end-to-end speedups.
+These are separate replays of captured inputs, with clock readings treated
+as external inputs. They do not measure an integrated Rust workflow.
+The timings for 1, 3 and 4 precede the single-use solver notices and
+ordered sum fix. Recheck the equation levels and GDX output bytes.
+For invocation 2, inspect lost columns and speed up the nested sparse
+reductions before the first solve. The first failed attempt returned
+the expected status after capping IPOPT iterations, with different final
+iterates. The second agrees on the primal point. Also continue local
+minimum verification, built-in solver dispatch and the steel MCP.
