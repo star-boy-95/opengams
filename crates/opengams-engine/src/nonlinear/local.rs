@@ -263,7 +263,8 @@ impl System {
         let weak = !modes.flat.is_empty();
         self.weak = weak;
         self.descent = modes.negative || probe.descent.is_some();
-        if x.len() > SMALL && inertia && !weak && !modes.negative {
+        let large = x.len().max(at.values.len()) > DENSE;
+        if x.len() > SMALL && inertia && !self.descent && (large || !weak) {
             return Ok(Minimum::Confirmed);
         }
         let mut starts = self.nearby(x);
@@ -310,7 +311,10 @@ impl System {
                 "nonlinear stationary point has a feasible descent or negative curvature",
             ));
         }
-        if unresolved || !solved && (weak || !inertia) || probe.incomplete && !returned {
+        if unresolved
+            || !solved && (weak || !inertia)
+            || (probe.incomplete || large && !inertia) && !returned
+        {
             return Ok(Minimum::Rejected(
                 "inconclusive restarts near nonlinear point",
             ));

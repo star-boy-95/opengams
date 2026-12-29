@@ -538,3 +538,17 @@ recording and comparison. Time the uninstrumented workflow separately.
 The targeted replay passed 3,394 of 3,418 exactly with 22 differences,
 two feature gaps and no flagged claims. The workspace passed 489 engine,
 12 native and 40 harness tests.
+
+## Sparse local descent checks
+
+Remove isolated positively curved coordinates before factoring the tangent
+system. When the remaining matrix would exceed the reference cap, probe the
+least diagonal curvature and a spread of free coordinates. Large problems
+still need inertia evidence or successful returning restarts. The dense
+restoration limit is checked before allocation.
+
+All eight previously blocked public programs now finish, four match the
+user criterion and four have differences in levels or reduced costs.
+None matches the stricter column and none has a wrong claim. A focused
+994-test replay recorded 726 exact matches and 785 user matches, with zero
+wrong claims. The full public row awaits a complete replay.
