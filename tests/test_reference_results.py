@@ -239,3 +239,15 @@ class NothingElseChanges(unittest.TestCase):
             with self.subTest(row):
                 c = run_gams(f"variable x; x.l={start}; equation f; f.. {row} =e= 0; model p /all/; p.iterlim=500; solve p using cns;")
                 self.assertAlmostEqual(c.vars["x"].level[()], root, places=5)
+
+
+class ComplementarityResidual(unittest.TestCase):
+    def test_projected_residual(self):
+        for bounds, start, rhs, expected in (("", 3, 10, 7), ("x.up=4;", 3, 10, 1), ("", 3, -9, 3)):
+            c = run_gams(f"""
+                positive variable x; x.l={start}; {bounds}
+                equation f; f.. x =g= {rhs}; model p /f.x/;
+                p.iterlim=0; solve p using mcp;
+            """, solver="mcp")
+            self.assertEqual(c.models["p"].results["objval"], expected)
+            self.assertIsNone(c.solves[0].result.objective_value)
