@@ -34,20 +34,11 @@ pub(super) fn destination(
                 .and_then(|dir| cwd.join(dir).canonicalize().ok())
                 .is_some_and(|dir| real.starts_with(dir))
     };
-    // The writer renames a temporary file over the selected directory
-    // entry. Check both the parent and any existing symlink destination.
-    let parent = path
-        .parent()
-        .and_then(files::resolve_target)
-        .ok_or_else(denied)?;
-    if !opts.allow_file_io
-        || !allowed(&parent)
-        || !files::resolve_target(&path).as_deref().is_some_and(allowed)
-    {
+    if !opts.allow_file_io {
         return Err(denied());
     }
-    parent
-        .join(path.file_name().ok_or_else(denied)?)
+    files::checked_destination(&path, allowed)
+        .ok_or_else(denied)?
         .into_os_string()
         .into_string()
         .map_err(|_| denied())

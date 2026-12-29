@@ -683,6 +683,60 @@ mod tests {
     }
 
     #[test]
+    fn parent_output_is_permitted_only_without_a_conflicting_root() {
+        let tmp = crate::source::files::Scratch::default();
+        let base = tmp.directory(None, 1).unwrap();
+        let root = base.join("work");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join(r"..\results\summary.gdx");
+        let write = |io_root| {
+            run(&Job {
+                source: format!("scalar a/1/; execute_unload '{}', a;", file.display()),
+                options: Options {
+                    io_root,
+                    ..Default::default()
+                },
+            })
+        };
+        let denied = write(Some(root.clone()));
+        assert!(denied.get("error").is_some(), "{denied}");
+        assert!(!base.join("results").exists());
+        let ok = write(None);
+        assert!(ok.get("state").is_some(), "{ok}");
+        assert!(base.join("results/summary.gdx").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_unloads_leave_external_links_intact() {
+        let tmp = crate::source::files::Scratch::default();
+        let base = tmp.directory(None, 1).unwrap();
+        let root = base.join("work");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("result.gdx");
+        let target = base.join("external.gdx");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        for existing in [false, true] {
+            if existing {
+                std::fs::write(&target, b"keep").unwrap();
+            }
+            let out = run(&Job {
+                source: format!("scalar a /1/;\nexecute_unload '{}', a;", path.display()),
+                options: Options {
+                    io_root: Some(root.clone()),
+                    ..Default::default()
+                },
+            });
+            assert_eq!(out["error"]["line"], 2, "{out}");
+            assert!(path.is_symlink());
+            assert_eq!(target.exists(), existing);
+            if existing {
+                assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+            }
+        }
+    }
+
+    #[test]
     fn a_missing_indirect_load_counts_until_execerror_is_reset() {
         let tmp = crate::source::files::Scratch::default();
         let root = tmp.directory(None, 1).unwrap();

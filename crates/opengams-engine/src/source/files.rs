@@ -266,28 +266,32 @@ pub(crate) fn resolve_target(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Materialize under an existing, canonical ancestor. Reject parent paths
-/// that could escape the run root before creating any directories.
+/// A GDX writer replaces a directory entry by rename. Require both the
+/// selected directory and any existing link target to be allowed. Keep
+/// the final name so a successful rename replaces that entry.
+pub(crate) fn checked_destination(path: &Path, allowed: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let parent = resolve_target(path.parent()?)?;
+    if !allowed(&parent) || !allowed(&resolve_target(path)?) {
+        return None;
+    }
+    Some(parent.join(path.file_name()?))
+}
+
+/// Runtime execute_unload permits parent paths in unrestricted jobs.
+/// For a confined job check the destination before creating directories.
 pub(crate) fn output(filename: &str, opts: &Options) -> std::io::Result<PathBuf> {
     use std::io::{Error, ErrorKind};
     let denied = || Error::from(ErrorKind::PermissionDenied);
     if !opts.allow_file_io {
         return Err(denied());
     }
-    let path = std::env::current_dir()?.join(filename.replace('\\', "/"));
+    let path = absolute(&working_directory()?, filename);
+    let path = if let Some(root) = &opts.io_root {
+        checked_destination(&path, |real| real.starts_with(root)).ok_or_else(denied)?
+    } else {
+        path
+    };
     let parent = path.parent().ok_or_else(denied)?;
-    if let Some(root) = &opts.io_root {
-        let first = parent.ancestors().find(|p| p.exists()).ok_or_else(denied)?;
-        if !first.canonicalize()?.starts_with(root)
-            || parent
-                .strip_prefix(first)
-                .map_err(|_| denied())?
-                .components()
-                .any(|c| !matches!(c, Component::Normal(_)))
-        {
-            return Err(denied());
-        }
-    }
     std::fs::create_dir_all(parent)?;
     if !permitted(parent, opts) {
         return Err(denied());
