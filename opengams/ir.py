@@ -12,7 +12,16 @@ from typing import Any, Callable, Container, Iterable, Iterator, Mapping, Option
 
 from opengams.errors import ModelError, OpenGAMSError
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, remap_columns
-from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_interval
+from opengams.lang.precise import (
+    Interval,
+    absent_bounds,
+    affine_intervals,
+    approaching,
+    has_limit,
+    loses_constants,
+    middle,
+    precise_interval,
+)
 
 
 INF = float("inf")
@@ -1065,6 +1074,7 @@ def _failures(
         outside = max(v.lower - x[v.col], x[v.col] - v.upper)
         if outside > 0.0:
             yield outside, f"{v.full_name} = {x[v.col]} is outside its bounds [{v.lower}, {v.upper}]"
+    held: dict[int, tuple[float, float]] = {}  # bound and F of the variables that only a bound nearby holds in place
     for eq in problem.equations:
         grad = eq.eval_residual(x)[1]  # type: ignore[arg-type]
         low, high = residual_interval(eq, x)
@@ -1087,9 +1097,8 @@ def _failures(
         if verdict:
             if var is not None and (high > allowed or low < -allowed):
                 bound = var.lower if high > allowed else var.upper
-                if x[var.col] != bound and _blows_up(eq, x, var.col, bound):
-                    yield max(low, -high), (
-                        f"{var.full_name} = {x[var.col]:.6g} is close to its bound {bound:g}, but {eq.full_name} is undefined there")
+                if x[var.col] != bound:
+                    held[var.col] = bound, max(low, -high)
             continue
         if verdict is None:
             yield 0.0, f"{eq.full_name} is between {low:.3e} and {high:.3e}, too uncertain to check it"
@@ -1100,19 +1109,25 @@ def _failures(
                 min(max(low, -high), below if low > 0.0 else above),
                 f"{eq.full_name} = {low if low > 0.0 else high:.3e} is not complementary to {var.full_name} = "
                 f"{x[var.col]:.6g} in [{var.lower:g}, {var.upper:g}]")
-
-
-def _blows_up(eq: EquationIR, x: Sequence[float], col: int, bound: float) -> bool:
-    """Whether F has no value and no limit where column col reaches its bound, as p**(-0.5) at 0. It holds nothing there."""
-    def size(share: float) -> float:
-        point = list(x)
-        point[col] = bound + share * (x[col] - bound)
-        try:
-            return max(map(abs, residual_interval(eq, point)))
-        except (OpenGAMSError, ArithmeticError, ValueError):
-            return INF
-
-    return size(0.0) == INF and not size(1e-3) <= 1.001 * size(1.0)
+    if not held:
+        return
+    # The solution has them at the bound itself. There p**(-0.5) is no large number that holds p at 0, but undefined
+    point = list(x)
+    for col, (bound, _) in held.items():
+        point[col] = bound
+    points = approaching(x, {col: bound for col, (bound, _) in held.items()})
+    for eq in problem.equations:
+        if eq.pair_col >= 0 and problem.variables[eq.pair_col].lower == problem.variables[eq.pair_col].upper:
+            continue
+        if is_defined(eq, point):
+            continue
+        node = eq.exact() if eq.exact is not None else eq.nl_node
+        if node is None or not has_limit(node, points):
+            col = next((col for col in eq.eval_residual(x)[1] if col in held), eq.pair_col)  # type: ignore[arg-type]
+            bound, amount = held.get(col, (0.0, 1.0))
+            yield amount, (
+                f"{problem.variables[col].full_name} = {x[col]:.6g} is close to its bound {bound:g}, "
+                f"but {eq.full_name} is undefined there")
 
 
 def row_violations(problem: OptimizationProblem, x: list[float], tol: float = 1e-6) -> Optional[list[float]]:

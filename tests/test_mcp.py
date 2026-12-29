@@ -511,16 +511,32 @@ class RefusalTests(unittest.TestCase):
 
     def test_bound_at_which_the_equation_is_undefined(self):
         """A price index p**(-0.5) is +inf at p = 0, which must not count as a price held at its lower bound."""
-        def failures(body, x):
-            problem = generate(f"Positive Variable p; Equation e; p.l = 1; e.. {body}; Model m / e.p /; Solve m using MCP;")
+        def failures(body, x, bounds=""):
+            problem = generate(f"Positive Variable p; Equation e; {bounds} e.. {body}; Model m / e.p /; Solve m using MCP;")
             return complementarity_failures(problem, [x])
 
         self.assertEqual(failures("p**(-0.5) =e= 0.8", 1.5625), [])
-        self.assertIn("undefined there", failures("p**(-0.5) =e= 0.8", 1e-15)[0][1])
-        self.assertIn("undefined there", failures("-log(p) =g= 2", 1e-15)[0][1])
-        # A value or a limit at the bound can hold the price there
-        self.assertEqual(failures("p + 1 =g= 0", 1e-15), [])
-        self.assertEqual(failures("p*log(p) + 1 =g= 0", 1e-15), [])
+        for body in ("p**(-0.5) =e= 0.8", "p**(-0.0001) =e= p", "-log(p) =g= 2", "10000 - log(p) =e= 10000*p", "log(-log(p)) =g= 1"):
+            with self.subTest(body):
+                self.assertIn("undefined there", failures(body, 1e-15)[0][1])
+        self.assertIn("undefined there", failures("log(1 - p) =e= 0.5 - p", 1 - 1e-15, "p.up = 1;")[0][1])
+        # A value or a finite limit at the bound can hold the price there
+        for body in ("p + 1 =g= 0", "p*log(p) + 1 =g= 0", "(p - p**1.1)/p =e= 0", "1 + 1/log(p) =g= 0", "exp(-1/p) + 1 =g= 0"):
+            with self.subTest(body):
+                self.assertEqual(failures(body, 1e-15), [])
+        self.assertEqual(failures("-1 - (1 - p)*log(1 - p) =e= 0", 1 - 1e-15, "p.up = 1;"), [])
+
+    def test_several_variables_at_bounds_where_an_equation_is_undefined(self):
+        source = """Positive Variables x, y; Equations e, h; e.. {}; h.. {}; Model m / e.x, h.y /; Solve m using MCP;"""
+        for first, second, count in (
+            ("(x + y)**(-0.5) =e= 1", "(x + y)**(-0.5) =e= 1", 2),
+            ("x + 1 =g= 0", "y =e= x**(-0.5)", 1),  # y belongs to x = 1e-15, but not to x = 0
+            ("x + 1 =g= 0", "y + 1 =g= x*log(x)", 0),
+        ):
+            with self.subTest(first):
+                y = 1e-15 if count != 1 else 1e-15**-0.5
+                found = complementarity_failures(generate(source.format(first, second)), [1e-15, y])
+                self.assertEqual(len(found), count, found)
 
     def assertUnsolved(self, source, *statuses):
         for solver in SOLVERS:
