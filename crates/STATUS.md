@@ -21,22 +21,24 @@ shared-host run used the same clock and memory inputs. The previous
 measured Rust baseline was 100.85 s at d87906c. Verify performance on a
 quiet host before using these figures to predict deployment times.
 
-The full 0.6.4 run at f6665e3 matched 13,952 of 14,870 jobs
-on the original measure and 14,373 for users. This gained 195 user
-matches over 101fc49 with no losses. One other optimum was verified
-separately. All 6,513 paired pre-solve states matched exactly and there
-were no incorrect solve claims. One time-limited MINLP has an incumbent
-only in Rust. Of the 176 unsupported jobs, 91 concern nonlinear
-feasibility or coefficient evidence. These come first. The remaining
-parallel-solve differences include host clock reads, solver choices
-and different intermediate points.
+The full 0.6.4 repository replay at 5f066fb matched 14,019 of 14,870
+jobs on the original measure and 14,470 for users. There were 311 user
+differences, one independently verified other optimum and 88 unsupported
+jobs. The previous sweep at f6665e3 had 176 unsupported. All 6,513 paired
+pre-solve states matched exactly and there were no wrong solve claims.
+A time-limited MINLP found an incumbent only in Rust. Of 98 new user
+matches, 85 were previously unsupported. One earlier match was lost when
+an asynchronous loop polled the clock once too often. That test produced
+both outcomes with the same executable. Keep replay strict and investigate
+a separate recording of the ready queue.
 
-On this shared host the entire repository replay took 506.85 s in Rust
-versus 432.08 s for Python. The 10,701 exactly matching successes took
-244.48 s versus 326.52 s. The first pair includes refusals, different
-outcomes and resource-limited searches. A single unsuccessful conic
-solver fallback took 35.23 s in Rust versus 0.68 s for Python. Resolve
-these cases before inferring a general speedup.
+The 11,212 successful user matches took 213.69 s Rust and 372.75 s Python.
+The 10,768 successes matching the original measure took 207.00 s versus
+334.11 s. Across all jobs including different outcomes and refusals,
+the totals were 418.00 s and 432.08 s. The Rust sweep took 467.67 s wall
+time. These include startup of isolated Python processes on the enabled
+host paths. The current priorities are public solver inputs, discontinuous
+equation functions and guarded handling of deep expressions.
 
 The complete public replay at ad13407 matched 252/304 on the original
 measure and 267/304 for users. The 14 new user matches preserved all 253
