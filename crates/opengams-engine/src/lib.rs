@@ -3,6 +3,8 @@
 pub mod arithmetic;
 pub mod ast;
 mod check;
+mod data;
+mod domains;
 pub mod error;
 pub mod gdx;
 pub mod lexer;

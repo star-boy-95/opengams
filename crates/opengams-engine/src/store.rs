@@ -51,3 +51,24 @@ mod tests {
         assert_eq!(p.get(&[2]).to_bits(), (-0.0_f64).to_bits());
     }
 }
+
+#[derive(Default, Debug)]
+pub struct Set {
+    pub description: String,
+    pub domain: Vec<String>,
+    pub elements: BTreeMap<Key, String>,
+    pub singleton: bool,
+    pub unordered: bool,
+    pub dim: usize,
+}
+
+impl Set {
+    pub fn snapshot(&self, labels: &Labels) -> Value {
+        let records: Vec<_> = self
+            .elements
+            .iter()
+            .map(|(key, text)| json!([labels.key(key), text]))
+            .collect();
+        json!({"description":self.description,"domain":self.domain,"singleton":self.singleton,"unordered":self.unordered,"records":records})
+    }
+}

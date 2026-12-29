@@ -1,0 +1,443 @@
+//! Slash data has its own grammar. In particular a minus sign or spaces can
+//! be part of a label and separators inside quotes or groups do not end a row.
+use crate::arithmetic::{self, EPS};
+use crate::ast::{Key, Labels, Record, SymbolKind, too_deep};
+use crate::error::{Diagnostic, Result, quoted};
+use crate::source::Source;
+use std::collections::BTreeSet;
+
+const MAX_PRODUCT: usize = 10_000_000;
+const MAX_RANGE: u64 = 1_000_000;
+
+fn digits(s: &str) -> Option<(&str, &str, &str)> {
+    let end = s.rfind(|c: char| c.is_ascii_digit())? + 1;
+    let start = s[..end]
+        .trim_end_matches(|c: char| c.is_ascii_digit())
+        .len();
+    Some((&s[..start], &s[start..end], &s[end..]))
+}
+
+fn range(left: &str, right: &str, line: usize) -> Result<Vec<String>> {
+    let token = quoted(&format!("{left}*{right}").to_ascii_lowercase());
+    if left.len() == 1
+        && right.len() == 1
+        && left != right
+        && left.as_bytes()[0].is_ascii_alphabetic()
+        && right.as_bytes()[0].is_ascii_alphabetic()
+    {
+        let a = left.as_bytes()[0];
+        let b = right.as_bytes()[0].to_ascii_lowercase();
+        let delta = b as i32 - a.to_ascii_lowercase() as i32;
+        return Ok((0..=delta.abs())
+            .map(|i| ((i32::from(a) + i * delta.signum()) as u8 as char).to_string())
+            .collect());
+    }
+    let invalid = || {
+        Diagnostic::parse(
+            line,
+            0,
+            format!("Invalid set range {token}: its ends must differ in one number only"),
+        )
+    };
+    let (prefix, d1, suffix) = digits(left).ok_or_else(invalid)?;
+    let (other, d2, last) = digits(right).ok_or_else(invalid)?;
+    if !prefix.eq_ignore_ascii_case(other) || !suffix.eq_ignore_ascii_case(last) {
+        return Err(invalid());
+    }
+    let a = d1.parse::<u64>().map_err(|_| invalid())?;
+    let b = d2.parse::<u64>().map_err(|_| invalid())?;
+    let size = a.abs_diff(b);
+    if size > MAX_RANGE {
+        return Err(Diagnostic::parse(
+            line,
+            0,
+            format!(
+                "Set range {token} expands to {} elements, exceeding maximum of {MAX_RANGE}",
+                size as u128 + 1
+            ),
+        ));
+    }
+    let width = [d1, d2]
+        .iter()
+        .filter(|s| s.starts_with('0') && s.len() > 1)
+        .map(|s| s.len())
+        .max()
+        .unwrap_or(0);
+    if format!("{a:0width$}") != d1 || format!("{b:0width$}") != d2 {
+        return Err(Diagnostic::parse(
+            line,
+            0,
+            format!("Invalid set range {token}: its numbers have leading zeros of different width"),
+        ));
+    }
+    Ok((0..=size)
+        .map(|i| {
+            let x = if a <= b { a + i } else { a - i };
+            format!("{prefix}{x:0width$}{suffix}")
+        })
+        .collect())
+}
+
+pub struct Data<'a> {
+    pub source: &'a Source,
+    pub labels: &'a mut Labels,
+    pub rest: &'a str,
+    pub line: usize,
+}
+impl<'a> Data<'a> {
+    fn fail(&self, msg: impl Into<String>) -> Diagnostic {
+        Diagnostic::parse(self.line, 0, msg)
+    }
+    fn advance(&mut self, len: usize) -> &'a str {
+        let (head, rest) = self.rest.split_at(len);
+        self.line += head.as_bytes().iter().filter(|&&b| b == b'\n').count();
+        self.rest = rest;
+        head
+    }
+    fn skip(&mut self, pattern: impl Fn(char) -> bool) {
+        self.advance(self.rest.len() - self.rest.trim_start_matches(pattern).len());
+    }
+    fn take(&mut self, c: char) -> bool {
+        if self.rest.starts_with(c) {
+            self.advance(c.len_utf8());
+            true
+        } else {
+            false
+        }
+    }
+    fn label(&mut self) -> Result<String> {
+        let Some(ch) = self.rest.chars().next() else {
+            return Err(self.fail("Expected label in data block"));
+        };
+        let label = if matches!(ch, '\'' | '"') {
+            self.advance(1);
+            let mut s = String::new();
+            loop {
+                let Some(i) = self.rest.find(ch) else {
+                    return Err(self.fail("Unterminated quoted label in data block"));
+                };
+                s.push_str(self.advance(i));
+                self.advance(1);
+                if !self.take(ch) {
+                    break;
+                }
+                s.push(ch);
+            }
+            s.trim_end().to_owned()
+        } else {
+            if ch == '#' {
+                return Err(Diagnostic::gap(self.line, "set reference in data"));
+            }
+            let n = self
+                .rest
+                .find(|c: char| c.is_whitespace() || ".:,()='\"*".contains(c))
+                .unwrap_or(self.rest.len());
+            if n == 0 {
+                return Err(self.fail(format!(
+                    "Unexpected character {} in data label",
+                    quoted(&ch.to_string())
+                )));
+            }
+            let atom = self.advance(n);
+            if atom.eq_ignore_ascii_case("set") && self.rest.trim_start().starts_with('.') {
+                return Err(Diagnostic::gap(self.line, "set reference in data"));
+            }
+            if !ch.is_alphanumeric()
+                || atom
+                    .chars()
+                    .any(|c| !(c.is_alphanumeric() || "_+-".contains(c)))
+            {
+                return Err(self.fail(format!("Label {} needs quotes: without them, a label has only letters, digits, '_', '+' and '-', and starts with a letter or digit",quoted(&atom.to_ascii_lowercase()))));
+            }
+            atom.to_owned()
+        };
+        let n = label.chars().count();
+        if n > 63 {
+            return Err(self.fail(format!(
+                "Label {} has {n} characters; GAMS allows 63",
+                quoted(&label)
+            )));
+        }
+        Ok(label)
+    }
+    fn factor(&mut self, depth: usize) -> Result<Vec<Key>> {
+        if depth > 40 {
+            return Err(too_deep(self.line));
+        }
+        if self.take('(') {
+            let mut out = Vec::new();
+            loop {
+                self.skip(char::is_whitespace);
+                if self.take(')') {
+                    break;
+                }
+                if self.rest.is_empty() {
+                    return Err(self.fail("Unterminated '(' in tuple group"));
+                }
+                let inner = self.keys(0, depth + 1)?;
+                if inner.len() + out.len() > MAX_PRODUCT {
+                    return Err(Diagnostic::gap(self.line, "too many labels in tuple group"));
+                }
+                out.extend(inner);
+                self.skip(char::is_whitespace);
+                if self.take(')') {
+                    break;
+                }
+                if !self.take(',') {
+                    return Err(Diagnostic::gap(
+                        self.line,
+                        "embedded values in tuple groups",
+                    ));
+                }
+            }
+            if out.is_empty() {
+                return Err(self.fail("Empty tuple group '()' in data block"));
+            }
+            return Ok(out);
+        }
+        let left = self.label()?;
+        let tail = self.rest.trim_start_matches([' ', '\t']);
+        if let Some(after) = tail.strip_prefix('*') {
+            self.rest = after.trim_start_matches([' ', '\t']);
+            if self.rest.is_empty() {
+                return Err(self.fail(format!(
+                    "Expected a label after '*' in the set range {}*",
+                    quoted(&left)
+                )));
+            }
+            let right = self.label()?;
+            return Ok(range(&left, &right, self.line)?
+                .iter()
+                .map(|s| vec![self.labels.intern(s)])
+                .collect());
+        }
+        Ok(vec![vec![self.labels.intern(&left)]])
+    }
+    pub fn keys(&mut self, dim: usize, depth: usize) -> Result<Vec<Key>> {
+        let mut keys = self.factor(depth)?;
+        loop {
+            let tail = self.rest.trim_start_matches([' ', '\t']);
+            let pair = tail.starts_with(':');
+            if !pair && !tail.starts_with('.') {
+                break;
+            }
+            if !pair
+                && tail.len() != self.rest.len()
+                && tail.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+                && keys.first().is_none_or(|k| k.len() >= dim)
+            {
+                break;
+            }
+            self.rest = &tail[1..];
+            self.skip(char::is_whitespace);
+            let right = self.factor(depth)?;
+            if pair {
+                keys = keys
+                    .into_iter()
+                    .zip(right)
+                    .map(|(mut a, b)| {
+                        a.extend(b);
+                        a
+                    })
+                    .collect();
+            } else {
+                let count = keys.len().saturating_mul(right.len());
+                if count > MAX_PRODUCT {
+                    return Err(self.fail(format!("{} times {} elements in one data entry, exceeding maximum of {MAX_PRODUCT}",keys.len(),right.len())));
+                }
+                let mut product = Vec::with_capacity(count);
+                for a in &keys {
+                    for b in &right {
+                        if a.len() + b.len() > 20 {
+                            return Err(Diagnostic::gap(
+                                self.line,
+                                "more than 20 labels in a data tuple",
+                            ));
+                        }
+                        product.push(a.iter().chain(b).copied().collect());
+                    }
+                }
+                keys = product;
+            }
+        }
+        Ok(keys)
+    }
+    fn text(&mut self) -> Result<String> {
+        self.skip(|c| c == ' ' || c == '\t');
+        let mut quote = None;
+        let mut stop = self.rest.len();
+        for (i, c) in self.rest.char_indices() {
+            if c == '\n' || (quote.is_none() && c == ',') {
+                stop = i;
+                break;
+            }
+            if quote == Some(c) {
+                quote = None;
+            } else if quote.is_none()
+                && matches!(c, '\'' | '"')
+                && !(c == '\'' && crate::lexer::apostrophe(self.rest, i))
+            {
+                quote = Some(c);
+            }
+        }
+        let s = self.advance(stop).trim();
+        if s.starts_with(['\'', '"'])
+            && (s.len() < 2 || s.as_bytes().first() != s.as_bytes().last())
+        {
+            return Err(Diagnostic::gap(self.line, "malformed quoted element text"));
+        }
+        Ok(s.trim_matches(['\'', '"']).into())
+    }
+    fn numeric(&mut self, raw: &str, scalar: bool) -> Result<f64> {
+        let modes = self.source.modes(self.line);
+        let s = raw.trim();
+        let x = if s.starts_with(['[', '{']) {
+            crate::parser::constant(s, self.line, self.source)?
+        } else {
+            arithmetic::literal(raw, self.line, modes, true)?
+        };
+        if !scalar && x == 0.0 && modes.enabled("eps") {
+            Ok(EPS)
+        } else {
+            Ok(x)
+        }
+    }
+    fn value(&mut self, keys: &[Key]) -> Result<f64> {
+        self.skip(char::is_whitespace);
+        if self.take('=') {
+            self.skip(char::is_whitespace);
+        }
+        let n = if self.rest.starts_with(['[', '{']) {
+            let mut level = 0;
+            let mut end = self.rest.len();
+            for (i, c) in self.rest.char_indices() {
+                if matches!(c, '[' | '{') {
+                    level += 1;
+                }
+                if matches!(c, ']' | '}') {
+                    level -= 1;
+                    if level == 0 {
+                        end = i + 1;
+                        break;
+                    }
+                }
+            }
+            end
+        } else {
+            self.rest
+                .find(|c: char| c.is_whitespace() || c == ',')
+                .unwrap_or(self.rest.len())
+        };
+        if n == 0 {
+            let label = keys
+                .first()
+                .map(|key| self.labels.key(key).join("."))
+                .unwrap_or_default();
+            return Err(self.fail(format!(
+                "Malformed parameter data entry: missing value after {}",
+                quoted(&label)
+            )));
+        }
+        let raw = self.advance(n);
+        self.numeric(raw, false)
+    }
+    pub fn parse(&mut self, kind: SymbolKind, dim: usize, scalar: bool) -> Result<Vec<Record>> {
+        let mut records = Vec::new();
+        let mut seen = BTreeSet::new();
+        let text = self.rest.trim();
+        if text.is_empty() {
+            if !self.source.modes(self.line).enabled("empty") {
+                return Err(
+                    self.fail("Empty data statement: not allowed after $offEmpty (GAMS error 460)")
+                );
+            }
+            return Ok(records);
+        }
+        let looks_scalar = (text.starts_with(['[', '{'])
+            || text.split_whitespace().count() == 1
+            || matches!(text.split_whitespace().next(), Some("+") | Some("-")))
+            && !text.contains(['\'', '"', '=', ',']);
+        if scalar || (kind == SymbolKind::Param && dim == 0 && looks_scalar) {
+            let raw = self.rest;
+            self.skip(char::is_whitespace);
+            let value = self.numeric(raw, true)?;
+            return Ok(vec![Record {
+                line: self.line,
+                key: vec![],
+                value,
+                text: String::new(),
+            }]);
+        }
+        loop {
+            self.skip(|c| c.is_whitespace() || c == ',');
+            if self.rest.is_empty() {
+                return Ok(records);
+            }
+            let line = self.line;
+            let modes = self.source.modes(line);
+            if modes.enabled("delim") {
+                return Err(Diagnostic::gap(line, "delimited data lists"));
+            }
+            let keys = self.keys(dim, 0)?;
+            let (value, text, what) = if kind == SymbolKind::Set {
+                (1.0, self.text()?, "Element")
+            } else {
+                (self.value(&keys)?, String::new(), "Label")
+            };
+            for key in keys {
+                if kind == SymbolKind::Param && key.len() < dim {
+                    return Err(self.fail(format!(
+                        "Parameter data entry {} has dimension {}, expected {dim}",
+                        quoted(&self.labels.key(&key).join(".")),
+                        key.len()
+                    )));
+                }
+                if !modes.enabled("multi") && !seen.insert(key.clone()) {
+                    return Err(Diagnostic::parse(
+                        line,
+                        0,
+                        format!(
+                            "{what} {} appears more than once in the data of one statement. Remove one of them",
+                            quoted(&self.labels.key(&key).join("."))
+                        ),
+                    ));
+                }
+                if records.len() >= MAX_PRODUCT {
+                    return Err(Diagnostic::gap(line, "too many data records"));
+                }
+                records.push(Record {
+                    line,
+                    key,
+                    value,
+                    text: text.clone(),
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn padded_ranges_and_limits() {
+        assert_eq!(range("y03", "y01", 1).unwrap(), ["y03", "y02", "y01"]);
+        assert!(range("1", "1000000000", 3).is_err());
+        assert!(range("y01", "y2", 1).is_err());
+    }
+    #[test]
+    fn cross_and_match() {
+        let mut labels = Labels::default();
+        let src = Source::default();
+        let mut reader = Data {
+            source: &src,
+            labels: &mut labels,
+            line: 1,
+            rest: "(a,b).(c,d), (a,b):(e,f)",
+        };
+        let data = reader.parse(SymbolKind::Set, 2, false).unwrap();
+        assert_eq!(data.len(), 6);
+        assert_eq!(labels.key(&data[4].key), ["a", "e"]);
+        assert_eq!(labels.key(&data[5].key), ["b", "f"]);
+    }
+}

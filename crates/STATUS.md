@@ -1,12 +1,13 @@
 # Rust engine handoff
 
 The default interpreter and all Python packages are still OpenGAMS 0.6.3.
-This branch is experimental. Scalar programs now reach sparse parameter storage, extended arithmetic,
+This branch is experimental. Programs now reach sets, aliases, range and tuple expansion, sparse parameter storage, extended arithmetic,
 lazy dollar conditions, assignments and display records. The expression
 parser keeps nodes in one arena. The reference capture ran all 2,136 tests
 (58 skipped) and produced 14,772 unique jobs including inputs and options.
-The source-order checker reduced the first 14 differences to one malformed
-bracketed data expression. 996 jobs now match including refusals. Reference execution for 1,430 jobs needs external code and
+The checker tracks visibility and data in source order. The first declaration
+sweep matches 1,195 jobs including refusals. Of 64 differences, the main
+groups are diagnostics and data expressions. Reference execution for 1,430 jobs needs external code and
 nine timed out. The complete public sweep is still running.
 The portable record and derivative scheduling kernels are from 3605439.
 They have unit tests but are not yet wired to statements or solvers.
@@ -60,7 +61,7 @@ Do not interpret the elapsed time of refusals as a speedup.
 
 ## Next
 
-Next add data lists, sets, indexed assignments and
+Next add indexed assignments and
 aggregates, followed by a small checked LP. The first solver milestone will use a
 separate C boundary. Keep exact verification independent of folded rows.
 The PyO3 sparse prototype is only a design reference. The engine needs

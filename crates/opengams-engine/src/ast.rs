@@ -130,6 +130,7 @@ pub struct Declaration {
 #[derive(Debug)]
 pub enum Statement {
     Declare(Vec<Declaration>),
+    Alias(usize, Vec<Vec<String>>),
     Assign {
         target: Reference,
         condition: Option<Id>,

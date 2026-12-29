@@ -4,7 +4,7 @@ use crate::arithmetic::{self, Op, flag, number, truth};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::source::Source;
-use crate::store::{Parameter, records};
+use crate::store::{Parameter, Set, records};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -14,6 +14,8 @@ pub struct Runtime<'a> {
     pub program: &'a Program,
     pub source: &'a Source,
     pub options: &'a Options,
+    pub sets: BTreeMap<String, Set>,
+    pub aliases: BTreeMap<String, String>,
     pub params: BTreeMap<String, Parameter>,
     pub displays: Vec<Value>,
     pub log: Vec<String>,
@@ -27,6 +29,8 @@ impl<'a> Runtime<'a> {
             program,
             source,
             options,
+            sets: BTreeMap::new(),
+            aliases: BTreeMap::new(),
             params: BTreeMap::new(),
             displays: Vec::new(),
             log: Vec::new(),
@@ -42,8 +46,13 @@ impl<'a> Runtime<'a> {
             .iter()
             .map(|(name, s)| (name, s.snapshot(&p.labels)))
             .collect();
-        json!({"title":self.source.title,"labels":p.labels.spelling,"names":p.names,"aliases":{},"acronyms":[],
-            "sets":{},"params":params,"vars":{},"eqs":{},"models":{},"displays":self.displays,"log":self.log})
+        let sets: BTreeMap<_, _> = self
+            .sets
+            .iter()
+            .map(|(name, s)| (name, s.snapshot(&p.labels)))
+            .collect();
+        json!({"title":self.source.title,"labels":p.labels.spelling,"names":p.names,"aliases":self.aliases,"acronyms":[],
+            "sets":sets,"params":params,"vars":{},"eqs":{},"models":{},"displays":self.displays,"log":self.log})
     }
 
     pub fn run(&mut self) -> Result<()> {
@@ -61,6 +70,11 @@ impl<'a> Runtime<'a> {
         crate::check::check(self.program, self.source)?;
         let mut env = Env::new();
         for stmt in &self.program.statements {
+            if let Statement::Alias(line, groups) = stmt {
+                for names in groups {
+                    self.alias(*line, names)?;
+                }
+            }
             if let Statement::Declare(items) = stmt {
                 for item in items {
                     self.declare(item)?;
@@ -73,34 +87,9 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
-    fn declare(&mut self, item: &Declaration) -> Result<()> {
-        if item.kind != SymbolKind::Param || !item.domain.is_empty() || !item.implicit.is_empty() {
-            return Err(Diagnostic::gap(
-                item.line,
-                "indexed or non-parameter declaration",
-            ));
-        }
-        let p = self.params.entry(item.name.clone()).or_default();
-        let modes = self.source.modes(item.line);
-        if p.description.is_empty() {
-            p.description.clone_from(&item.description);
-        }
-        p.scalar |= item.subtype == "scalar";
-        if let Some(data) = &item.data {
-            p.data = true;
-            p.given = true;
-            if modes.enabled("multir") {
-                p.values.clear();
-            }
-            for record in data {
-                p.set(record.key.clone(), record.value);
-            }
-        }
-        Ok(())
-    }
     fn execute(&mut self, stmt: &Statement, env: &mut Env) -> Result<()> {
         match stmt {
-            Statement::Declare(_) => {}
+            Statement::Declare(_) | Statement::Alias(_, _) => {}
             Statement::Assign {
                 target,
                 condition,
@@ -128,6 +117,9 @@ impl<'a> Runtime<'a> {
         env: &mut Env,
     ) -> Result<()> {
         let name = &target.name;
+        if self.set(name).is_some() {
+            return Err(Diagnostic::gap(target.line, "set assignment"));
+        }
         if !self.params.contains_key(name) {
             return Err(Diagnostic::eval(
                 target.line,
@@ -229,6 +221,21 @@ impl<'a> Runtime<'a> {
                 label.clear();
                 json!(s)
             }
+            Expr::Ref(r) if r.args.is_empty() && self.set(&r.name).is_some() => {
+                let s = self
+                    .set(&r.name)
+                    .ok_or_else(|| Diagnostic::gap(line, "set display"))?;
+                kind = "SET";
+                text = &s.description;
+                label.clone_from(&r.name);
+                dim = s.dim;
+                json!(
+                    s.elements
+                        .keys()
+                        .map(|k| self.program.labels.key(k))
+                        .collect::<Vec<_>>()
+                )
+            }
             Expr::Ref(r) if r.args.is_empty() => {
                 let p = self.parameter(r)?;
                 label.clone_from(&r.name);
@@ -238,7 +245,7 @@ impl<'a> Runtime<'a> {
                 }
                 kind = "PARAMETER";
                 text = &p.description;
-                dim = p.domain.len();
+                dim = self.dimension(&p.domain);
                 if dim == 0 {
                     number(p.get(&[]))
                 } else {

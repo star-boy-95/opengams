@@ -32,8 +32,36 @@ impl Checker<'_> {
     fn body(&mut self, statements: &[Statement]) -> Result<()> {
         for stmt in statements {
             match stmt {
+                Statement::Alias(_, groups) => {
+                    for names in groups {
+                        for name in names {
+                            if !self.symbols.contains_key(name) {
+                                self.symbols.insert(
+                                    name.clone(),
+                                    Symbol {
+                                        kind: SymbolKind::Set,
+                                        comma: false,
+                                        has_records: false,
+                                    },
+                                );
+                                self.given.insert(name.clone());
+                            }
+                        }
+                    }
+                }
                 Statement::Declare(items) => {
                     for (n, item) in items.iter().enumerate() {
+                        for &k in &item.implicit {
+                            let name = &item.domain[k];
+                            self.symbols.entry(name.clone()).or_insert(Symbol {
+                                kind: SymbolKind::Set,
+                                comma: false,
+                                has_records: false,
+                            });
+                            if item.data.is_some() {
+                                self.given.insert(name.clone());
+                            }
+                        }
                         let name = &item.name;
                         let comma = !item.description.is_empty()
                             && item.data.is_none()

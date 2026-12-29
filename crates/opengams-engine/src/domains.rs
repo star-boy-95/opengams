@@ -1,0 +1,281 @@
+//! Domain sets, alias resolution and the declarations pass.
+use crate::ast::*;
+use crate::error::{Diagnostic, Result, quoted};
+use crate::runtime::Runtime;
+use crate::store::Set;
+
+impl Runtime<'_> {
+    pub fn root<'a>(&'a self, name: &'a str) -> &'a str {
+        self.aliases.get(name).map_or(name, String::as_str)
+    }
+    pub fn set(&self, name: &str) -> Option<&Set> {
+        self.sets.get(self.root(name))
+    }
+    pub fn dimension(&self, domain: &[String]) -> usize {
+        domain
+            .iter()
+            .map(|name| self.set(name).map_or(1, |s| s.dim.max(1)))
+            .sum()
+    }
+    pub fn alias(&mut self, line: usize, names: &[String]) -> Result<()> {
+        if names.len() < 2 {
+            return Err(Diagnostic::eval(
+                line,
+                "Alias requires at least 2 set names",
+            ));
+        }
+        let what = format!("Alias({})", names.join(", "));
+        let mut known = Vec::new();
+        for name in names {
+            let root = self.root(name);
+            if (root == "*" || self.sets.contains_key(root)) && !known.iter().any(|k| k == root) {
+                known.push(root.to_owned());
+            }
+        }
+        let Some(root) = known.first() else {
+            return Err(Diagnostic::eval(line, format!("Unknown set in {what}")));
+        };
+        if known.len() > 1 {
+            if let Some(name) = names.iter().find(|n| self.set(n).is_some())
+                && names.iter().any(|n| n == "*")
+            {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!("{what}: '{name}' is already a set"),
+                ));
+            }
+            return Err(Diagnostic::eval(
+                line,
+                format!("{what} references multiple distinct sets"),
+            ));
+        }
+        for name in names {
+            if self.params.contains_key(name) {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!(
+                        "'{name}' is already declared as parameter, so it cannot be declared as alias"
+                    ),
+                ));
+            }
+            if name != root {
+                self.aliases.insert(name.clone(), root.clone());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_key(
+        &self,
+        name: &str,
+        domain: &[String],
+        key: &[Label],
+        line: usize,
+        literal: bool,
+    ) -> Result<()> {
+        let expected = self.dimension(domain);
+        if key.len() != expected {
+            let found = key.len();
+            let message = if literal {
+                let hint = if expected == 0 {
+                    ", since it is a scalar".into()
+                } else {
+                    format!(". It is declared as {name}({})", domain.join(","))
+                };
+                format!(
+                    "Index arity mismatch for '{name}': expected {expected}, got {found} (GAMS error 148){hint}"
+                )
+            } else if domain.is_empty() {
+                format!("Index arity mismatch for scalar '{name}': expected 0, got {found}")
+            } else {
+                format!("Index arity mismatch for '{name}': expected {expected}, got {found}")
+            };
+            return Err(Diagnostic::eval(line, message));
+        }
+        if self.source.modes(line).enabled("uni") {
+            return Ok(());
+        }
+        let mut start = 0;
+        for d in domain {
+            if self.root(d) == "*" {
+                start += 1;
+                continue;
+            }
+            let set = self.set(d).ok_or_else(|| {
+                Diagnostic::eval(line, format!("Unknown domain set '{d}' for '{name}'"))
+            })?;
+            let end = start + set.dim.max(1);
+            let part = &key[start..end];
+            if !set.elements.contains_key(part) {
+                let label = quoted(&self.program.labels.key(part).join("."));
+                let code = if literal { " (GAMS error 170)" } else { "" };
+                return Err(Diagnostic::eval(
+                    line,
+                    format!(
+                        "Domain violation for '{name}': {label} is not a member of set '{d}'{code}"
+                    ),
+                ));
+            }
+            start = end;
+        }
+        Ok(())
+    }
+    pub fn declare(&mut self, item: &Declaration) -> Result<()> {
+        let line = item.line;
+        let name = &item.name;
+        let replace = self.source.modes(line).enabled("multir");
+        let mut domain = item.domain.clone();
+        let data = item.data.as_deref().unwrap_or_default();
+        if self.aliases.contains_key(name) {
+            return Err(Diagnostic::gap(line, "redeclaration of an alias"));
+        }
+        if item.kind == SymbolKind::Set && !self.sets.contains_key(name) {
+            for d in &mut domain {
+                if d == name {
+                    *d = "*".to_owned();
+                }
+            }
+        }
+        if domain.is_empty()
+            && item.kind == SymbolKind::Param
+            && data.first().is_some_and(|r| !r.key.is_empty())
+        {
+            domain = self
+                .params
+                .get(name)
+                .map(|p| p.domain.clone())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| {
+                    vec!["*".into(); data.iter().map(|r| r.key.len()).max().unwrap_or(0)]
+                });
+        }
+        for (n, d) in domain.iter().enumerate() {
+            if self.root(d) == "*" {
+                continue;
+            }
+            if item.implicit.contains(&n) {
+                let key = self.root(d).to_owned();
+                let set = self.sets.entry(key).or_insert_with(|| Set {
+                    dim: 1,
+                    ..Set::default()
+                });
+                if set.dim > 1 {
+                    return Err(Diagnostic::gap(line, "multi-dimensional implicit set"));
+                }
+                for row in data {
+                    if let Some(&v) = row.key.get(n) {
+                        set.elements.entry(vec![v]).or_default();
+                    }
+                }
+            }
+            if self.set(d).is_none() {
+                return Err(Diagnostic::eval(line, format!("Unknown domain set '{d}'")));
+            }
+        }
+        if !domain.is_empty() || item.kind == SymbolKind::Param {
+            for rec in data {
+                self.validate_key(name, &domain, &rec.key, rec.line, false)?;
+            }
+        }
+        let dim = self.dimension(&domain);
+        if dim > 20 {
+            return Err(Diagnostic::gap(line, "expanded dimension exceeds 20"));
+        }
+        match item.kind {
+            SymbolKind::Param => {
+                let p = self.params.entry(name.clone()).or_default();
+                if !p.domain.is_empty()
+                    && (!domain.is_empty() || item.subtype == "scalar")
+                    && p.domain != domain
+                {
+                    return Err(Diagnostic::gap(line, "domain change on redeclaration"));
+                }
+                if p.description.is_empty() || replace {
+                    p.description.clone_from(&item.description);
+                }
+                if !domain.is_empty() {
+                    p.domain = domain;
+                }
+                p.scalar |= item.subtype == "scalar";
+                if item.data.is_some() {
+                    p.data = true;
+                    p.given = true;
+                    if replace {
+                        p.values.clear();
+                    }
+                    for rec in data {
+                        p.set(rec.key.clone(), rec.value);
+                    }
+                }
+            }
+            SymbolKind::Set => {
+                let s = self.sets.entry(name.clone()).or_default();
+                if !domain.is_empty() {
+                    s.domain = domain;
+                }
+                if !item.description.is_empty() {
+                    s.description.clone_from(&item.description);
+                }
+                if item.data.is_some() && replace {
+                    s.elements.clear();
+                    s.unordered = false;
+                }
+                s.singleton |= item.subtype == "singleton";
+                s.dim = if dim > 0 {
+                    dim
+                } else {
+                    data.first().map_or(s.dim.max(1), |r| r.key.len())
+                };
+                for rec in data {
+                    if rec.key.len() != s.dim {
+                        return Err(Diagnostic::gap(rec.line, "mixed dimensions in set data"));
+                    }
+                    if let Some((last, _)) = s.elements.last_key_value()
+                        && &rec.key < last
+                        && !s.elements.contains_key(&rec.key)
+                    {
+                        s.unordered = true;
+                    }
+                    let value = s.elements.entry(rec.key.clone()).or_default();
+                    if !rec.text.is_empty() {
+                        value.clone_from(&rec.text);
+                    }
+                }
+                if s.singleton && s.elements.len() > 1 {
+                    if self.source.modes(line).enabled("strictsingleton") {
+                        return Err(Diagnostic::eval(
+                            line,
+                            format!(
+                                "Singleton set '{name}' with more than one element (see $onStrictSingleton)"
+                            ),
+                        ));
+                    }
+                    while s.elements.len() > 1 {
+                        s.elements.pop_last();
+                    }
+                }
+            }
+            _ => return Err(Diagnostic::gap(line, "variable or equation declaration")),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Job, run};
+    use serde_json::json;
+    #[test]
+    fn labels_aliases_and_domains() {
+        let v = run(&Job {
+            source:
+                "set i /Y1*Y3/; alias(i,j); set s(j) /y3,y1/; parameter p(i) /Y2 3/; display s;"
+                    .into(),
+            ..Job::default()
+        });
+        assert_eq!(v["state"]["labels"], json!(["Y1", "Y2", "Y3"]));
+        assert_eq!(v["state"]["sets"]["s"]["unordered"], true);
+        assert_eq!(v["state"]["displays"][0]["data"], json!([["y1"], ["y3"]]));
+        assert_eq!(v["state"]["params"]["p"]["records"], json!([[["y2"], 3.0]]));
+    }
+}

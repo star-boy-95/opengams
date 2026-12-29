@@ -126,6 +126,40 @@ impl Parser<'_> {
                     token.describe()
                 )))
             }
+            "set" | "sets" => self.declarations(SymbolKind::Set, ""),
+            "singleton" => {
+                self.next();
+                if !(self.at("set") || self.at("sets")) {
+                    return Err(self.peek().error(format!(
+                        "Expected 'Set(s)' after 'singleton', got {}",
+                        self.peek().describe()
+                    )));
+                }
+                self.declarations(SymbolKind::Set, "singleton")
+            }
+            "alias" => {
+                self.next();
+                let mut groups = Vec::new();
+                while groups.is_empty() || self.at("(") {
+                    self.expect("(")?;
+                    let mut group = Vec::new();
+                    loop {
+                        group.push(if self.take("*") {
+                            "*".into()
+                        } else {
+                            self.declare_name()?
+                        });
+                        if !self.take(",") {
+                            break;
+                        }
+                    }
+                    self.expect(")")?;
+                    groups.push(group);
+                    self.take(",");
+                }
+                self.take(";");
+                Ok(Statement::Alias(line, groups))
+            }
             "scalar" | "scalars" => self.declarations(SymbolKind::Param, "scalar"),
             "parameter" | "parameters" => self.declarations(SymbolKind::Param, ""),
             "display" => {
@@ -250,48 +284,41 @@ impl Parser<'_> {
             } else {
                 self.domain()?
             };
+            for &n in &implicit {
+                self.program
+                    .names
+                    .entry(domain[n].clone())
+                    .or_insert_with(|| domain[n].clone());
+            }
             let description = self.description()?;
             let data = if self.take("/") {
                 let start = self.prev().clone();
-                if !domain.is_empty() {
-                    return Err(Diagnostic::gap(line, "indexed data"));
+                let mut depth = 0usize;
+                while !self.end() {
+                    let tok = self.peek();
+                    if depth == 0 && tok.is("/") {
+                        break;
+                    }
+                    if kind != SymbolKind::Set && tok.kind == Kind::Op {
+                        match &self.source.text[tok.start..tok.end] {
+                            "[" | "{" if tok.is("(") => depth += 1,
+                            "]" | "}" if tok.is(")") => depth = depth.saturating_sub(1),
+                            _ => {}
+                        }
+                    }
+                    self.pos += 1;
                 }
-                let mut entries = Vec::new();
-                if self.at("/") {
-                    if !self.source.modes(start.line).enabled("empty") {
-                        return Err(Diagnostic::parse(
-                            start.line,
-                            0,
-                            "Empty data statement: not allowed after $offEmpty (GAMS error 460)",
-                        ));
-                    }
-                } else {
-                    let data_line = self.peek().line;
-                    if self.at("(") {
-                        return Err(Diagnostic::gap(
-                            data_line,
-                            "compile-time expression in data",
-                        ));
-                    }
-                    while !self.end() && !self.at("/") {
-                        self.pos += 1;
-                    }
-                    if self.end() {
-                        return Err(Diagnostic::gap(start.line, "unclosed data block"));
-                    }
-                    let raw = &self.source.text[start.end..self.peek().start];
-                    if subtype != "scalar" && raw.split_whitespace().count() > 1 {
-                        return Err(Diagnostic::gap(data_line, "implicit domain in data"));
-                    }
-                    let value =
-                        arithmetic::literal(raw, data_line, self.source.modes(data_line), true)?;
-                    entries.push(Record {
-                        line: data_line,
-                        key: Vec::new(),
-                        text: String::new(),
-                        value,
-                    });
+                if self.end() {
+                    return Err(start.error("Unterminated '/' data block"));
                 }
+                let raw = &self.source.text[start.end..self.peek().start];
+                let entries = crate::data::Data {
+                    source: self.source,
+                    labels: &mut self.program.labels,
+                    rest: raw,
+                    line: start.line,
+                }
+                .parse(kind, domain.len(), subtype == "scalar")?;
                 self.expect("/")?;
                 Some(entries)
             } else {
@@ -475,6 +502,61 @@ impl Parser<'_> {
             attr,
             args,
         })
+    }
+}
+
+// Constant expressions in slash data cannot reference runtime symbols.
+pub fn constant(text: &str, line: usize, source: &Source) -> Result<f64> {
+    let s = text.trim().to_ascii_lowercase();
+    let fail = |msg: &str| {
+        Diagnostic::parse(
+            line,
+            0,
+            format!("Invalid constant expression {}: {msg}", quoted(&s)),
+        )
+    };
+    if !(s.starts_with('[') && s.ends_with(']') || s.starts_with('{') && s.ends_with('}')) {
+        return Err(Diagnostic::parse(
+            line,
+            0,
+            format!("Invalid numeric literal {}", quoted(text)),
+        ));
+    }
+    let inner = s[1..s.len() - 1]
+        .replace(['[', '{'], "(")
+        .replace([']', '}'], ")");
+    if matches!(inner.trim(), "eps" | "na" | "undf") {
+        return arithmetic::literal(inner.trim(), line, source.modes(line), true);
+    }
+    let mut tokens = lex(&inner)?;
+    for tok in &mut tokens {
+        tok.line = line;
+    }
+    let mut parser = Parser {
+        source,
+        tokens,
+        pos: 0,
+        program: Program::default(),
+    };
+    let id = parser.expr(0, 0).map_err(|e| {
+        if e.message.starts_with("expected ')'") {
+            fail("missing ')'")
+        } else {
+            e
+        }
+    })?;
+    if !parser.end() {
+        return Err(fail(&format!(
+            "unexpected {}",
+            quoted(&inner[parser.peek().start..])
+        )));
+    }
+    let opts = crate::Options::default();
+    let rt = crate::runtime::Runtime::new(&parser.program, source, &opts);
+    match rt.eval(id, &Default::default()) {
+        Ok(value) => Ok(value),
+        Err(e) if e.kind == "Unsupported" => Err(e),
+        Err(e) => Err(fail(&e.message)),
     }
 }
 
