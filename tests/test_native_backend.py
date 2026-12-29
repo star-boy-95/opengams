@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -81,18 +82,38 @@ class Selection(unittest.TestCase):
         ), self.assertRaisesRegex(NotSupportedError, "Rust engine unsupported"):
             opengams.run_gams(source)
 
-    def test_auto_decides_before_files_commands_and_budgets(self):
+    def test_auto_external_before_execution(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(
             _backend, "select", return_value=("auto", object())
         ), patch.object(_backend, "invoke", side_effect=AssertionError("speculative execution")):
-            path = Path(folder, "note.txt")
-            path.write_text("before\n")
-            opengams.run_gams("$echo once >> note.txt\n", base_dir=folder)
-            self.assertEqual(path.read_text().splitlines(), ["before", "once"])
             opengams.run_gams("execute 'echo once >> note.txt';", base_dir=folder, allow_exec=True)
-            self.assertEqual(len(path.read_text().splitlines()), 3)
-            opengams.run_gams("scalar x /0/; while(x<1, x=x+1);", base_dir=folder)
-            self.assertEqual(len(opengams.run_gams(LP, check_only=True).solves), 1)
+            self.assertEqual(Path(folder, "note.txt").read_text().strip(), "once")
+
+    def test_publish_rolls_back(self):
+        from opengams._native_files import publish, snapshot
+
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as work:
+            root, stage = Path(folder), Path(work)
+            for name in ("first", "second"):
+                (root / name).write_text("before")
+            before = snapshot(root, stage)
+            for name in ("first", "second"):
+                (stage / name).write_text("after")
+            replace = os.replace
+            calls = []
+
+            def fail_second(src, dest):
+                calls.append(dest)
+                if len(calls) == 2:
+                    raise OSError("failed")
+                replace(src, dest)
+
+            with patch("os.replace", fail_second), self.assertRaisesRegex(OSError, "failed"):
+                publish(root, stage, before)
+            self.assertEqual([x.read_text() for x in root.iterdir()], ["before", "before"])
+            (root / "first").write_text("concurrent")
+            with self.assertRaisesRegex(OSError, "output changed"):
+                publish(root, stage, before)
 
 
 @unittest.skipUnless(WHEEL, "install opengams-fast for integration tests")
@@ -101,6 +122,44 @@ class Native(unittest.TestCase):
         mode = backend("rust")
         mode.start()
         self.addCleanup(mode.stop)
+
+    def test_auto_staged_reads_loops_and_solves(self):
+        with tempfile.TemporaryDirectory() as folder, backend("auto"), patch(
+            "opengams.lang.runtime.parse_gams", side_effect=AssertionError
+        ):
+            src = ("$echo scalar a /0/; > child.inc\n$include child.inc\n"
+                   "while(a<2, a=a+1); execute_unload 'data.gdx',a; a=0; execute_load 'data.gdx',a;"
+                   "file f /out.txt/; put f 'hello'/; putclose;" + LP)
+            ctx = opengams.run_gams(src, base_dir=folder)
+            self.assertEqual(ctx.params["a"].get(()), 2)
+            self.assertEqual(ctx.solves[0].result.objective_value, 3)
+            self.assertEqual(Path(folder, "out.txt").read_text().strip(), "hello")
+
+    def test_error_publishes_gap_discards(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder, "note.txt")
+            target.write_text("before\n")
+            src = "$echo once >> note.txt\n" + LP + "\nexecseed=1e21;"
+            with self.assertRaises(NotSupportedError):
+                opengams.run_gams(src, base_dir=folder)
+            self.assertEqual(target.read_text(), "before\n")
+            with backend("auto"), patch("sys.stderr", new_callable=io.StringIO) as log:
+                ctx = opengams.run_gams(src, base_dir=folder)
+                self.assertEqual(len(ctx.solves), 1)
+                self.assertEqual(len(log.getvalue().splitlines()), 1)
+                self.assertIn(":3", log.getvalue())
+            self.assertEqual(target.read_text().splitlines(), ["before", "once"])
+            with backend("auto"), self.assertRaises(EvaluationError):
+                opengams.run_gams("$echo error >> note.txt\nabort 'stop';", base_dir=folder)
+            self.assertEqual(target.read_text().splitlines(), ["before", "once", "error"])
+
+    def test_indirect_command_only_gets_python_host(self):
+        with tempfile.TemporaryDirectory() as folder, backend("auto"):
+            Path(folder, "child.inc").write_text("execute 'echo once >> out.txt';")
+            with patch("sys.stderr", new_callable=io.StringIO) as log:
+                opengams.run_gams("$include child.inc", base_dir=folder, allow_exec=True)
+                self.assertIn("child.inc:1", log.getvalue())
+            self.assertEqual(Path(folder, "out.txt").read_text().strip(), "once")
 
     def test_auto_pure_job_uses_native(self):
         with backend("auto"), patch("opengams.lang.runtime.parse_gams", side_effect=AssertionError):

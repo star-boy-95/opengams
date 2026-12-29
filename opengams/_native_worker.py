@@ -52,6 +52,7 @@ def main():
                 os.environ["OPENGAMS_IPOPT_LIB"] = str(opengams_ipopt.library_path())
             except (ImportError, OSError, RuntimeError):
                 pass  # The engine will decline jobs that require IPOPT.
-        opts = json.loads(payload)["options"]
-        host = exchange() if opts["allow_file_io"] and opts["allow_exec"] else None
+        job = json.loads(payload)
+        host = exchange() if job["options"].pop("attach_host") else None
+        payload = json.dumps(job, allow_nan=False)
         result.write(opengams_fast.run(payload, host).encode())

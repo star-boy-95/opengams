@@ -9,26 +9,37 @@ the default even if the extension is installed.
 
 ## Choosing once and falling back safely
 
-In `auto`, the dispatcher first checks the extension version and ABI.
-It sends programs with directives, substitutions, files, commands,
-callbacks, loops, time readings or solves straight to Python. The check
-is deliberately conservative. A keyword in a comment can select Python.
-This keeps one solver time budget and avoids trying to undo a command or
-reconstructing files that a later statement already read.
+In `auto`, obvious commands, terminal input, embedded code and custom
+callbacks go straight to Python. A keyword in a comment can also trigger
+this conservative check. The engine already parses the whole program
+before running statements. Preprocessing itself can write files, so we
+start isolation before preprocessing and never run a separate dry pass.
+Loops and solves can run natively.
 
-For the remaining jobs the worker gets no file or execution permission
-and no host. The permission boundary is enforced by the engine even if
-the initial text check misses a spelling. A native attempt can compute
-private values, but cannot publish displays, files or callbacks. Only
-an explicit `unsupported` reply discards those values and runs Python
-with the original arguments. This can spend extra CPU on pure expressions.
+A speculative worker has no command host. Indirect commands introduced
+by includes or substitutions cannot escape through a missed keyword.
+For file programs it gets a private copy of the model directory as its
+working directory and I/O root. Echo, put and GDX writes are immediately
+visible to later reads there. Use relative paths inside a regular model
+tree. Links, special files, more than 10,000 entries or more than 512 MiB
+select Python before execution in auto. Studio retains its I/O restrictions.
 
-Program diagnostics (including language-level NotSupportedError), worker
-failures and invalid replies propagate. Explicit Rust runs never retry.
-These have ordinary source-order I/O semantics, so a command or a file
-written before a later failure can remain visible. There is no transaction
-around arbitrary external commands. Studio disables both permissions
-regardless of the requested backend.
+Success or a real program error publishes completed file changes. We
+prepare whole files alongside their destinations, check for changed
+outputs, and roll back earlier replacements if a later one fails.
+Replacement is atomic per file. A crash or concurrent writer during
+publication can still interrupt a multi-file update. The CLI writes a
+listing only after backend selection has finished. Explicit Rust runs
+never retry and normally use the same staging. Trusted explicit runs
+with external commands or possible indirect commands use the original
+directory because arbitrary external effects cannot be rolled back.
+
+Only an explicit unsupported reply discards speculative files, reports
+and displays and restarts in Python. Errors and worker failures propagate.
+The stderr line gives the reason and source location when available.
+Pass and solver limits apply separately to each attempt. A late refusal
+can cost the elapsed time of the native attempt plus the Python run.
+Use an explicit backend when a single attempt is required.
 
 ## ABI 2
 
