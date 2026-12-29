@@ -7,14 +7,13 @@ use super::{Schedule, compile::Action};
 /// the accumulator. The remaining products are reduced pairwise in
 /// blocks of at most 128, with eight independent sums in each block.
 /// A different grouping can change IPOPT's search even for affine rows.
-fn weighted_sum(values: &[f64], terms: &[(usize, f64)]) -> f64 {
-    fn pairwise(values: &[f64], terms: &[(usize, f64)]) -> f64 {
+fn reduce<T>(terms: &[T], product: impl Fn(&T) -> f64) -> f64 {
+    fn pairwise<T>(terms: &[T], product: &impl Fn(&T) -> f64) -> f64 {
         let n = terms.len();
         if n > 128 {
             let (left, right) = terms.split_at(n / 2 / 8 * 8);
-            return pairwise(values, left) + pairwise(values, right);
+            return pairwise(left, product) + pairwise(right, product);
         }
-        let product = |&(i, a): &(usize, f64)| a * values[i];
         let (blocks, remainder) = terms.as_chunks::<8>();
         let start = if let Some((first, rest)) = blocks.split_first() {
             let mut lanes: [f64; 8] = std::array::from_fn(|i| product(&first[i]));
@@ -32,8 +31,23 @@ fn weighted_sum(values: &[f64], terms: &[(usize, f64)]) -> f64 {
     }
     match terms {
         [] => 0.,
-        [(j, c)] => values[*j] * c,
-        [(j, c), rest @ ..] => values[*j] * c + pairwise(values, rest),
+        [only] => product(only),
+        [first, rest @ ..] => product(first) + pairwise(rest, &product),
+    }
+}
+
+fn weighted_sum(values: &[f64], terms: &[(usize, f64)]) -> f64 {
+    reduce(terms, |&(i, a)| a * values[i])
+}
+
+/// A node owns a distinct slot for each variable it depends on. All
+/// contributions to that slot appear together in stable edge order.
+/// Use the same grouping as for node values, including the first seed.
+fn propagate(grad: &mut [f64], partials: &[f64], edges: &[[usize; 3]]) {
+    for group in edges.chunk_by(|x, y| x[0] == y[0]) {
+        grad[group[0][0]] = reduce(group, |&[_, factor, source]| {
+            partials[factor] * grad[source]
+        });
     }
 }
 
@@ -191,11 +205,8 @@ impl Program {
             return false;
         }
         if !self.gradients {
-            self.grad[self.n..].fill(0.);
             for group in self.schedule.forward.values() {
-                for &[dest, factor, source] in group {
-                    self.grad[dest] += self.first[factor] * self.grad[source];
-                }
+                propagate(&mut self.grad, &self.first, group);
             }
             self.gradients = true;
         }
@@ -314,6 +325,16 @@ mod tests {
             (4097, 2226.),
         ] {
             assert_eq!(super::weighted_sum(&values, &terms[..n]), expected);
+            let mut edges = terms[..n]
+                .iter()
+                .map(|&(i, _)| [7, 0, i])
+                .collect::<Vec<_>>();
+            edges.push([8, 1, 3]);
+            let mut grad = [0.; 9];
+            grad[..7].copy_from_slice(&values);
+            grad[7..].fill(f64::NAN);
+            super::propagate(&mut grad, &[0.5, -1.], &edges);
+            assert_eq!(grad[7..], [expected, -2.]);
         }
     }
     #[test]
