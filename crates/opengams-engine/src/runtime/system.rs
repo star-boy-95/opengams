@@ -5,7 +5,7 @@ use crate::error::{Diagnostic, Result};
 use std::cell::Cell;
 
 pub(crate) struct System {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
     start: std::time::Instant,
     #[cfg(feature = "native")]
     cpu: Option<f64>,
@@ -18,7 +18,7 @@ pub(crate) struct System {
 impl Default for System {
     fn default() -> Self {
         Self {
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
             start: std::time::Instant::now(),
             #[cfg(feature = "native")]
             cpu: opengams_native::clock::cpu_seconds(),
@@ -32,11 +32,11 @@ impl Default for System {
 
 impl System {
     pub(crate) fn elapsed(&self) -> f64 {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
         {
             self.start.elapsed().as_secs_f64()
         }
-        #[cfg(target_family = "wasm")]
+        #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
         {
             0.
         }
@@ -45,7 +45,7 @@ impl System {
         #[cfg(feature = "native")]
         use opengams_native::clock;
         match name {
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
             "timeelapsed" => Some(self.start.elapsed().as_secs_f64()),
             #[cfg(feature = "native")]
             "timeexec" => Some(clock::cpu_seconds()? - self.cpu?),
