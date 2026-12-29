@@ -279,12 +279,22 @@ impl Curve {
                     ANY
                 }
             }
-            Entropy => Span {
-                lo: left
-                    .map_or(-INF, |a| a.lo)
-                    .min(right.map_or(-INF, |b| b.lo)),
-                hi: 1.,
-            },
+            Entropy => {
+                let peak = Exp.value(-1.).unwrap_or(Span { lo: 0., hi: 1. });
+                let high = if u.hi <= peak.lo {
+                    right.map_or(peak.hi, |v| v.hi)
+                } else if u.lo >= peak.hi {
+                    left.map_or(peak.hi, |v| v.hi)
+                } else {
+                    peak.hi
+                };
+                Span {
+                    lo: left
+                        .map_or(-INF, |a| a.lo)
+                        .min(right.map_or(-INF, |b| b.lo)),
+                    hi: high,
+                }
+            }
             _ => ANY,
         })
     }
@@ -292,6 +302,64 @@ impl Curve {
     fn even_positive(self) -> bool {
         matches!(self, Self::Cosh | Self::Abs)
             || matches!(self, Self::Power(p) if p > 0. && p % 2. == 0.)
+    }
+
+    /// Enclose the real root of a nonnegative argument. Rounding
+    /// 1/p to a double first could discard a feasible endpoint when
+    /// the argument is very small or large.
+    fn root(x: f64, power: f64) -> Span {
+        if x == 0. || x == INF {
+            return if (x == 0.) == (power > 0.) {
+                ZERO
+            } else {
+                Span::point(INF)
+            };
+        }
+        let enclose = || {
+            let exponent = Range::number(1.)?.binary(B::Div, &Range::number(power)?)?;
+            let [lo, hi] = Range::number(x)?.binary(B::Pow, &exponent)?.ends()?;
+            Some(Span { lo, hi })
+        };
+        enclose().unwrap_or(Span { lo: 0., hi: INF })
+    }
+
+    fn inverse_power(p: f64, mut need: Span, u: Span) -> Possible<Span> {
+        let even = p % 2. == 0.;
+        if u.lo < 0. && u.hi > 0. && !even {
+            // Odd positive powers are increasing across zero. A
+            // reciprocal with two possible signs has a split domain.
+            if p < 0. {
+                return Ok(u);
+            }
+            let root = |x: f64| {
+                if x < 0. {
+                    Self::root(-x, p).neg()
+                } else {
+                    Self::root(x, p)
+                }
+            };
+            return Ok(Span {
+                lo: root(need.lo).lo,
+                hi: root(need.hi).hi,
+            });
+        }
+        if !even && u.hi <= 0. && u.lo < 0. {
+            need = need.neg();
+        }
+        if need.hi < 0. || need.hi == 0. && p < 0. {
+            return Err(Empty);
+        }
+        let low = Self::root(need.lo.max(0.), p);
+        let high = Self::root(need.hi, p);
+        let (near, far) = if p > 0. {
+            (low.lo, high.hi)
+        } else {
+            (high.lo, low.hi)
+        };
+        Ok(Span {
+            lo: if u.lo >= 0. { near } else { -far },
+            hi: if u.hi <= 0. { -near } else { far },
+        })
     }
 
     fn inverse(self, need: Span, u: Span) -> Possible<Span> {
@@ -308,6 +376,10 @@ impl Curve {
                 }
             }
             Log => Exp.range(need)?,
+            Log2 | Log10 => {
+                let base = if self == Log2 { 2. } else { 10. };
+                Exp.range(need.times(Log.value(base).unwrap_or(ANY)))?
+            }
             Sqrt if need.hi < 0. => return Err(Empty),
             Sqrt => Span {
                 lo: need.lo.max(0.),
@@ -330,6 +402,7 @@ impl Curve {
                     hi: if u.hi <= 0. { -v.lo } else { v.hi },
                 }
             }
+            Power(p) if p != 0. => Self::inverse_power(p, need, u)?,
             _ => u,
         })
     }
@@ -554,5 +627,44 @@ mod tests {
             .unwrap();
             assert!(bounds[0].lo <= -100. && bounds[0].hi >= -100., "{bounds:?}");
         }
+    }
+
+    #[test]
+    fn inverse_ranges_keep_points_on_both_sides_of_zero() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for f in [
+            Curve::Power(4.),
+            Curve::Power(3.),
+            Curve::Power(-3.),
+            Curve::Power(-2.),
+            Curve::Power(0.3),
+            Curve::Power(-0.2),
+            Curve::Log2,
+            Curve::Log10,
+        ] {
+            for x in [-1e60, -4., -1., -0.1, 0., 0.1, 1., 4., 1e60] {
+                let Some(value) = f.value(x) else { continue };
+                for u in [ANY, Span { lo: 0., hi: INF }, Span { lo: -INF, hi: 0. }] {
+                    if x < u.lo || x > u.hi {
+                        continue;
+                    }
+                    let Ok(u) = f.domain(u) else { continue };
+                    if x < u.lo || x > u.hi {
+                        continue;
+                    }
+                    let inverse = f.inverse(value, u).unwrap();
+                    assert!(
+                        inverse.lo <= x && x <= inverse.hi,
+                        "{f:?} {x} {value:?} {u:?} {inverse:?}"
+                    );
+                }
+            }
+        }
+        let quartic = Curve::Power(4.)
+            .inverse(Span { lo: -INF, hi: 16. }, ANY)
+            .unwrap();
+        assert_eq!(quartic, Span { lo: -2., hi: 2. });
     }
 }

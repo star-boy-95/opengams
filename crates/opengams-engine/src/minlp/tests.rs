@@ -77,6 +77,11 @@ fn nonconvex_leaves_and_limits_keep_their_gaps() {
         assert_eq!(sol["model_status"], ms, "{sol}");
         assert_eq!(sol["solve_status"], ss, "{sol}");
         assert_eq!(!sol["primal"].as_array().unwrap().is_empty(), ms == 8);
+        if ms == 8 {
+            let value = sol["objective"].as_f64().unwrap();
+            let lower = sol["best_bound"].as_f64().unwrap();
+            assert!(value < -21. && lower < value && lower > -62., "{sol}");
+        }
     }
 }
 
