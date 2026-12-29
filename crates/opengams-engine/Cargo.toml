@@ -1,0 +1,14 @@
+[package]
+name = "opengams-engine"
+version = "0.0.0"
+license = "MIT"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[[bin]]
+name = "ogrun"
+path = "src/main.rs"

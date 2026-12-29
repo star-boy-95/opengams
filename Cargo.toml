@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = ["crates/opengams-engine"]
+
+[profile.release]
+debug = "line-tables-only"

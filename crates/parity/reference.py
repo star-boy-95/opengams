@@ -1,0 +1,161 @@
+"""Lossless observations of the unmodified OpenGAMS 0.6.3 interpreter."""
+
+from __future__ import annotations
+
+import math
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+import opengams
+from opengams.errors import OpenGAMSError
+from opengams.gdx.model import FIELDS, is_eps, is_na
+
+
+def number(x):
+    if x is None:
+        return None
+    if math.isnan(x):
+        return "NA" if is_na(x) else "UNDF"
+    if math.isinf(x):
+        return "INF" if x > 0 else "-INF"
+    return "EPS" if is_eps(x) else float(x)
+
+
+def state(c):
+    def records(values):
+        return [[list(key), number(values[key])] for key in c.in_order(values)]
+
+    def symbol(s):
+        return {"domain": list(s.domain), "description": s.description}
+
+    def fields(s, kind):
+        return dict(
+            **symbol(s),
+            type=kind,
+            defaults=[number(f.default) for f in s.fields()],
+            **{name: records(getattr(s, name)) for name in FIELDS},
+        )
+
+    def display(d):
+        data = d.data
+        if isinstance(data, dict):
+            data = records(data)
+        elif isinstance(data, (int, float)):
+            data = number(data)
+        return dict(vars(d), default=number(d.default), data=data)
+
+    def model(s):
+        timers = {"resusd", "resgen", "etsolver", "etsolve", "etalg"}
+        return {
+            "description": s.description,
+            "equations": list(s.equations),
+            "excluded": list(s.excluded_equations),
+            "options": dict(s.options),
+            "pairs": {k: v.text(k) for k, v in s.pairs.items()},
+            "results": {k: number(v) for k, v in s.results.items() if k not in timers},
+        }
+
+    return {
+        "title": c.title,
+        "labels": list(c.labels.values()),
+        "names": dict(c.names),
+        "aliases": dict(c.aliases),
+        "acronyms": list(c.acronyms),
+        "sets": {
+            k: dict(
+                **symbol(s),
+                singleton=s.singleton,
+                unordered=s.unordered,
+                records=[[list(i), s.element_descs.get(i, "")] for i in s.elements],
+            )
+            for k, s in c.sets.items()
+        },
+        "params": {
+            k: dict(**symbol(s), records=records(s.values)) for k, s in c.params.items()
+        },
+        "vars": {k: fields(s, s.var_type.value) for k, s in c.vars.items()},
+        "eqs": {k: fields(s, s.type_letter) for k, s in c.eqs.items()},
+        "models": {k: model(s) for k, s in c.models.items()},
+        "displays": [display(d) for d in c.displays],
+        "log": list(c.log),
+    }
+
+
+def solve(s):
+    r = s.result
+    return dict(
+        model=s.model_name,
+        line=s.line,
+        type=s.problem.problem_type.value,
+        solver=r.solver_name,
+        solve_status=int(r.solve_status),
+        model_status=int(r.model_status),
+        objective=number(r.objective_value),
+        best_bound=number(r.best_bound),
+        mip_gap=number(r.mip_gap),
+        columns=[[v.symbol, v.indices] for v in s.problem.variables],
+        rows=[[e.symbol, e.indices] for e in s.problem.equations],
+        **{
+            k: list(map(number, getattr(r, k)))
+            for k in ("primal", "reduced_costs", "equation_levels", "duals")
+        },
+    )
+
+
+class Oracle(opengams.GAMSRuntime):
+    before = None
+    observation = 0.0
+
+    def _exec_solve(self, stmt):
+        if self.before is None:
+            start = time.perf_counter()
+            self.before = state(self.ctx)
+            self.observation = time.perf_counter() - start
+        return super()._exec_solve(stmt)
+
+
+def observe(job):
+    if (
+        opengams.__version__ != "0.6.3"
+        or Path(opengams.__file__).resolve().parent != ROOT / "opengams"
+    ):
+        raise RuntimeError(
+            "The reference must be the checkout's unmodified opengams 0.6.3"
+        )
+    options = dict(job.get("options", {}))
+    if options.get("allow_exec"):
+        raise ValueError("External execution requires a separate trusted host")
+    options["forced_solver"] = options.pop("solver", None)
+    if options.get("param_overrides"):
+        options["param_overrides"] = {
+            k: {tuple(key): val for key, val in v} if isinstance(v, list) else v
+            for k, v in options["param_overrides"].items()
+        }
+    rt = Oracle(**options)
+    start = time.perf_counter()
+    error = None
+    try:
+        rt.run_source(job["source"])
+    except OpenGAMSError as e:
+        error = {
+            "kind": type(e).__name__,
+            "line": getattr(e, "line", 0),
+            "col": getattr(e, "col", 0),
+            "file": getattr(e, "file", None),
+            "chain": getattr(e, "include_chain", ()),
+            "message": getattr(e, "message", str(e)),
+        }
+    elapsed = time.perf_counter() - start - rt.observation
+    out = {"solves": [solve(s) for s in rt.ctx.solves]}
+    if rt.before is not None:
+        out["before"] = rt.before
+    if error is not None:
+        out["error"] = error
+        out["displays"] = state(rt.ctx)["displays"]
+    else:
+        out["state"] = state(rt.ctx)
+    return out, elapsed

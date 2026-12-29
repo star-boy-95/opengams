@@ -1,0 +1,353 @@
+"""Differential replay. Keep the case store and all artifacts outside the checkout."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import gzip
+import hashlib
+import json
+import math
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from pathlib import Path
+
+from random_models import program
+from reference import ROOT, observe
+
+from scripts import corpus_sweep as corpus
+
+GROUPS = ("tests", "library", "tutorials", "public", "random", "steel", "manage")
+STEEL = "eunseong-park/mm2004-replication"
+
+
+def public(work, cache):
+    for repo, commit, _ in corpus.CORPUS:
+        slug = corpus.slug(repo, commit)
+        folder = work / "public" / slug
+        if not folder.exists():
+            folder.parent.mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=work) as tmp:
+                out = Path(tmp, "models")
+                corpus.unpack(cache / (slug + ".git"), commit, out)
+                out.rename(folder)
+        for file in corpus.main_files(folder)[0]:
+            job = {
+                "source": file.read_text(errors="replace"),
+                "options": {"filename": file.name},
+            }
+            yield repo + "/" + str(file.relative_to(folder)), job, file.parent
+
+
+def cases(group, args):
+    if group == "tests":
+        files = sorted((args.work / "cases").glob("*.json"))
+        if not files:
+            raise SystemExit("Record the test jobs with capture.py first")
+        for path in files:
+            job = json.loads(path.read_text())
+            yield job.pop("test") + "." + path.stem[:12], job, None
+    elif group == "library":
+        for path in sorted((ROOT / "opengams/models").glob("*.gms")):
+            yield path.stem, {"source": path.read_text()}, None
+    elif group == "tutorials":
+        sys.path.insert(0, str(ROOT / "tests"))
+        from test_tutorials import extract_code_blocks
+
+        for path in sorted((ROOT / "docs/tutorials").glob("*.md")):
+            for block in extract_code_blocks(path):
+                if block.lang == "gams":
+                    yield (
+                        f"{path.stem}/{block.index}",
+                        {
+                            "source": block.code,
+                            "options": {"allow_exec": block.allow_exec},
+                        },
+                        None,
+                    )
+    elif group in ("public", "steel"):
+        if not args.cache:
+            raise SystemExit("Use --cache with a pinned corpus_sweep.py cache")
+        for name, job, folder in public(args.work, args.cache):
+            if group == "public" or name.startswith(STEEL + "/"):
+                yield name, job, folder
+    elif group == "random":
+        for seed in range(args.start, args.start + args.count):
+            yield (
+                str(seed),
+                {"source": program(seed), "options": {"allow_file_io": False}},
+                None,
+            )
+
+
+def diff(a, b, relaxed=False, path=""):
+    """First differing observation. Never compare JSON numbers with Python's == alone."""
+    if (
+        isinstance(a, (int, float))
+        and not isinstance(a, bool)
+        and type(b) in (int, float)
+    ):
+        if struct.pack("!d", a) == struct.pack("!d", b):
+            return
+        if relaxed and math.isclose(a, b, rel_tol=1e-6):
+            return
+    elif isinstance(a, dict) and isinstance(b, dict):
+        if a.keys() != b.keys():
+            return f"{path} keys: missing {sorted(a.keys() - b.keys())}, extra {sorted(b.keys() - a.keys())}"
+        for k in a:
+            why = diff(
+                a[k],
+                b[k],
+                relaxed
+                and k not in ("before", "line", "col", "model_status", "solve_status"),
+                f"{path}.{k}",
+            )
+            if why:
+                return why
+        return
+    elif isinstance(a, list) and isinstance(b, list):
+        if len(a) != len(b):
+            return f"{path} length {len(a)} != {len(b)}"
+        for i, (x, y) in enumerate(zip(a, b)):
+            why = diff(x, y, relaxed, f"{path}[{i}]")
+            if why:
+                return why
+        return
+    elif type(a) is type(b) and a == b:
+        return
+    return f"{path}: {str(a)[:180]!r} != {str(b)[:180]!r}"
+
+
+def classify(ref, out):
+    if "failure" in out:
+        return "different", "engine " + out["failure"]
+    if "unsupported" in out:
+        problem = out["unsupported"]
+        return "unsupported", f"{problem['line']}: {problem['message']}"
+    if "failure" in ref:
+        return "unsupported", "reference " + ref["failure"]
+    why = diff(ref, out, bool(ref.get("solves")))
+    return ("different", why) if why else ("equal", "")
+
+
+def hashes(root):
+    return {
+        str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in root.rglob("*")
+        if not p.is_symlink() and p.is_file()
+    }
+
+
+@contextlib.contextmanager
+def isolated(job, folder, work):
+    with tempfile.TemporaryDirectory(dir=work) as temp:
+        dest = Path(temp, "run")
+        if folder:
+            root = work / "public" / folder.relative_to(work / "public").parts[0]
+            shutil.copytree(root, dest)
+            cwd = dest / folder.relative_to(root)
+        else:
+            cwd = dest
+            cwd.mkdir()
+            for name, data in job.get("files", {}).items():
+                file = cwd / name
+                if cwd not in file.resolve().parents:
+                    raise ValueError("invalid fixture path")
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(base64.b64decode(data))
+        with contextlib.chdir(cwd):
+            before = hashes(dest)
+            yield dest, before
+
+
+def time_limit(signum, frame):
+    raise TimeoutError("reference time limit")
+
+
+def replay(job, run, args, folder=None):
+    if "unavailable" in job:
+        return {"failure": "fixture missing"}, 0
+    with isolated(job, folder, args.work) as (root, before):
+        data = {"source": job["source"], "options": job.get("options", {})}
+        if run == "python":
+            if data["options"].get("allow_exec"):
+                return {"failure": "external code disabled"}, 0
+            signal.signal(signal.SIGALRM, time_limit)
+            signal.setitimer(signal.ITIMER_REAL, args.timeout)
+            try:
+                obs, seconds = observe(data)
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+        else:
+            t = time.perf_counter()
+            result = subprocess.run(
+                [args.bin, "--json"],
+                check=False,
+                input=json.dumps(data).encode(),
+                capture_output=True,
+                timeout=args.timeout,
+            )
+            seconds = time.perf_counter() - t
+            if result.returncode:
+                raise RuntimeError(f"exit {result.returncode} {result.stderr[:300]!r}")
+            obs = json.loads(result.stdout)
+        after = hashes(root)
+        outputs = {
+            k: after.get(k)
+            for k in before.keys() | after.keys()
+            if after.get(k) != before.get(k)
+        }
+        if outputs:
+            obs["files"] = outputs
+        # The two isolated directory names are the only path substitutions.
+        encoded = json.dumps(obs, ensure_ascii=False, allow_nan=False)
+        return json.loads(encoded.replace(str(root), "<work>")), seconds
+
+
+def attempt(*args):
+    try:
+        return replay(*args)
+    except Exception as exc:  # noqa: BLE001 - record crashes and continue the sweep
+        return {"failure": f"{type(exc).__name__} {str(exc)[:250]}"}, 0
+
+
+def cache_key(job, name):
+    payload = json.dumps([job, name], sort_keys=True).encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def reference(job, name, args, folder):
+    cache = args.work / "oracle" / (cache_key(job, name) + ".gz")
+    if args.refresh or not cache.exists():
+        obs, secs = attempt(job, "python", args, folder)
+        tmp = cache.with_suffix(".new")
+        with gzip.open(tmp, "wt", compresslevel=2) as f:
+            json.dump([obs, secs], f)
+        tmp.replace(cache)
+        return obs, secs
+    with gzip.open(cache, "rt") as f:
+        return json.load(f)
+
+
+def report(work):
+    rows = []
+    for group in GROUPS:
+        path = work / (group + ".jsonl")
+        if path.exists():
+            summary = Counter(
+                json.loads(line)["status"] for line in path.read_text().splitlines()
+            )
+            row = [
+                group,
+                sum(summary.values()),
+                summary["equal"],
+                summary["different"],
+                summary["unsupported"],
+            ]
+        else:
+            row = [group, "—", "—", "—", "—"]
+        rows.append("| " + " | ".join(map(str, row)) + " |")
+    (ROOT / "crates/PARITY.md").write_text(
+        """# Engine parity against OpenGAMS 0.6.3
+
+| Source | Programs | Equal | Different | Unsupported or unmeasured |
+| --- | ---: | ---: | ---: | ---: |
+"""
+        + "\n".join(rows)
+        + """
+
+A dash means no completed sweep. An equal refusal matches the diagnostic,
+including its class, message, original position and include chain. A Rust
+feature gap never counts as a matching refusal. Crashes are differences.
+An unavailable reference, timeout or job requiring external execution stays
+unmeasured. See [STATUS.md](STATUS.md) for reproduction and coverage limits.
+
+Tests are distinct source jobs recorded during discovery. Tutorials count
+runnable GAMS blocks. The steel row repeats one program from the public
+corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
+"""
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("groups", nargs="+", choices=GROUPS)
+    parser.add_argument("--work", type=Path, required=True)
+    parser.add_argument("--bin", type=Path, default=ROOT / "target/release/ogrun")
+    parser.add_argument("--cache", type=Path)
+    parser.add_argument("--count", type=int, default=5000)
+    parser.add_argument("--start", type=int, default=0)
+    parser.add_argument("--timeout", type=float, default=60)
+    parser.add_argument("--refresh", action="store_true")
+    parser.add_argument("--oracle-only", action="store_true")
+    parser.add_argument(
+        "--only", help="regex on the case name or source, no report update"
+    )
+    parser.add_argument("--report", action="store_true")
+    parser.add_argument("--verbose", "-v", action="count", default=0)
+    args = parser.parse_args()
+    args.bin = args.bin.resolve()
+    args.work = args.work.resolve()
+    if args.work == ROOT or ROOT in args.work.parents:
+        parser.error("keep inputs and observations outside the checkout")
+    (args.work / "oracle").mkdir(parents=True, exist_ok=True)
+    for group in args.groups:
+        items = list(cases(group, args))
+        if not items:
+            print(group, "no inputs")
+            continue
+        path = args.work / (group + ".jsonl")
+        stats = Counter()
+        start = time.perf_counter()
+        seconds = [0.0, 0.0]
+        print(group, len(items), "jobs", flush=True)
+        with path.with_suffix(".partial").open("w") as log:
+            for name, job, folder in items:
+                if args.only and not re.search(args.only, name + "\n" + job["source"]):
+                    continue
+                ref, rt = reference(job, name, args, folder)
+                seconds[0] += rt
+                if args.oracle_only:
+                    stats["failures" if "failure" in ref else "reference"] += 1
+                    continue
+                out, et = attempt(job, "rust", args, folder)
+                seconds[1] += et
+                status, why = classify(ref, out)
+                stats[status] += 1
+                entry = {
+                    "name": name,
+                    "key": cache_key(job, name),
+                    "status": status,
+                    "reason": why,
+                    "reference": rt,
+                    "engine": et,
+                    "reference_error": ref.get("error", {}).get("kind"),
+                    "oracle_failure": ref.get("failure"),
+                }
+                print(json.dumps(entry), file=log, flush=True)
+                if args.verbose and (status != "equal" or args.verbose > 1):
+                    print(name, status, why, flush=True)
+                if args.verbose > 1:
+                    print(job["source"], "\nPython", ref, "\nRust", out)
+        print(
+            group,
+            dict(stats),
+            f"Python {seconds[0]:.3f}s | Rust {seconds[1]:.3f}s | sweep wall {time.perf_counter() - start:.3f}s",
+            flush=True,
+        )
+        if not args.only and not args.oracle_only and not args.start:
+            path.with_suffix(".partial").replace(path)
+            if args.report:
+                report(args.work)
+
+
+if __name__ == "__main__":
+    main()

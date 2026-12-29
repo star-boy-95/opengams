@@ -1,0 +1,21 @@
+# Engine parity against OpenGAMS 0.6.3
+
+| Source | Programs | Equal | Different | Unsupported or unmeasured |
+| --- | ---: | ---: | ---: | ---: |
+| tests | — | — | — | — |
+| library | 7 | 0 | 0 | 7 |
+| tutorials | 7 | 0 | 0 | 7 |
+| public | — | — | — | — |
+| random | — | — | — | — |
+| steel | — | — | — | — |
+| manage | — | — | — | — |
+
+A dash means no completed sweep. An equal refusal matches the diagnostic,
+including its class, message, original position and include chain. A Rust
+feature gap never counts as a matching refusal. Crashes are differences.
+An unavailable reference, timeout or job requiring external execution stays
+unmeasured. See [STATUS.md](STATUS.md) for reproduction and coverage limits.
+
+Tests are distinct source jobs recorded during discovery. Tutorials count
+runnable GAMS blocks. The steel row repeats one program from the public
+corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.

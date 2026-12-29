@@ -1,0 +1,61 @@
+# Rust engine handoff
+
+The default interpreter and all Python packages are still OpenGAMS 0.6.3.
+This branch is experimental. The first checkpoint establishes the reference
+and a CLI that accepts empty programs and explicitly declines statements.
+The portable record and derivative scheduling kernels are from 3605439.
+They have unit tests but are not yet wired to statements or solvers.
+
+## Build and test
+
+Use Rust stable with the wasm32-unknown-unknown target and Python 3.12
+with the 0.6.3 solver extras. Run from the repository root.
+
+```sh
+cargo build --locked --release
+sh crates/check.sh
+python crates/parity/run.py --work "$WORK" --cache "$CACHE" library tutorials tests random public steel --report
+```
+
+On the development host use `WORK=/data/workspace/engine`,
+`CACHE=/data/workspace/zcode/corpus-cache`, activate `$WORK/venv`,
+and set `TMPDIR=$WORK/tmp`, `PYTHONDONTWRITEBYTECODE=1`,
+`PYTHONHASHSEED=0`, `OMP_NUM_THREADS=1` and `OPENBLAS_NUM_THREADS=1`.
+Limit Cargo parallelism to three jobs. To start elsewhere, make a private
+work directory, run the library, tutorial and random groups without a
+cache, and use the pinned cache of scripts/corpus_sweep.py for public and
+steel. To record tests, export the absolute path of this checkout as
+`ENGINE`, extract `git archive 719404a` into an empty directory outside
+the checkout and run `python "$ENGINE/crates/parity/capture.py" "$WORK/cases"`
+from there with a dedicated empty temporary directory. Replays use the
+unmodified Python package in the engine checkout. Do not commit any jobs,
+fixtures, observations or MANAGE data.
+
+## Observations
+
+`target/release/ogrun [file.gms]` accepts source from a file or stdin.
+`--json` reads a JSON object with `source` and optional `options`.
+A feature gap has a separate `unsupported` key. A matching Python refusal
+requires the actual diagnostic. The oracle saves all labels in entry order,
+spelling, sparse fields in label order, model attributes except clocks,
+displays, logs, solve statuses, primal and dual vectors, and output file
+hashes. It snapshots the state before the first solve. Timing and solver
+messages are not equality criteria. The comparator checks binary64 bits
+until a solve and uses a relative tolerance of 1e-6 after that. No solution
+will be called optimal without verifying the equations as written.
+
+Reference artifacts are cached under `$WORK/oracle`. Use `--refresh` after
+changing the reference schema, solver environment or fixtures. Each group
+produces a JSON lines file outside git. Use `--only REGEX -vv` for one job.
+Jobs requiring a host for external code stay unmeasured. Python-only tests,
+programs parsed without run_source and child interpreters are outside this
+recorder. The public group excludes model library copies as in corpus_sweep.
+Do not interpret the elapsed time of refusals as a speedup.
+
+## Next
+
+Finish baseline sweeps, then work from source locations through data
+execution to a small checked LP. The first solver milestone will use a
+separate C boundary. Keep exact verification independent of folded rows.
+The PyO3 sparse prototype is only a design reference. The engine needs
+resident labels and records with no conversion at a statement boundary.

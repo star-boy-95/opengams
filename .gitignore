@@ -17,3 +17,4 @@ venv/
 *.ogdx.json
 .DS_Store
 .serena/
+/target/
