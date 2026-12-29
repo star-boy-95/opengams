@@ -12,6 +12,15 @@ HiGHS runs through a small native boundary. The harness compares all
 symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
+The integrated MANAGE replay at 5f066fb matched all four programs,
+114 solves, pre-solve states and generated files on 0.6.4. The 39-solve
+baseline took 73.83 s in Rust and 159.45 s in Python. All four engine
+calls took 172.60 s and 420.49 s respectively. The Rust workflow including
+the application, recording and comparisons took 281.62 s. This single
+shared-host run used the same clock and memory inputs. The previous
+measured Rust baseline was 100.85 s at d87906c. Verify performance on a
+quiet host before using these figures to predict deployment times.
+
 The full 0.6.4 run at f6665e3 matched 13,952 of 14,870 jobs
 on the original measure and 14,373 for users. This gained 195 user
 matches over 101fc49 with no losses. One other optimum was verified
