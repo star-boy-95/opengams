@@ -259,7 +259,7 @@ impl Runtime<'_> {
             return Ok(());
         }
         let mut staged = Vec::new();
-        plan.walk(self, env, &mut |scope| {
+        plan.walk_field(self, env, r, value, &mut |scope| {
             let Some(k) = self.key(&r.args, scope)? else {
                 return Ok(());
             };
