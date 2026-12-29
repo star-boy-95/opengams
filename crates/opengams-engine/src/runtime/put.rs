@@ -19,7 +19,8 @@ fn status(number: f64, model: bool) -> String {
         (true, 8) => "Integer Solution",
         (true, 9) => "Intermediate Non-Integer",
         (true, 10) => "Integer Infeasible",
-        (true, 13) => "Error Unknown",
+        (true, 12) => "Error Unknown",
+        (true, 13) => "Error No Solution",
         (true, 14) => "No Solution Returned",
         (true, 16) => "Solved",
         (false, 1) => "Normal Completion",
@@ -119,6 +120,9 @@ impl Runtime<'_> {
                 };
                 return Ok((OutputValue::Text(s.into()), "set"));
             }
+            // A bare variable or equation is its declaration spelling,
+            // formatted with the text width and justification.
+            "" if args.is_empty() && self.field(name).is_some() => self.spelling(name),
             _ => return number(),
         };
         Ok((OutputValue::Text(text), attr))
@@ -322,6 +326,33 @@ impl Runtime<'_> {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn bare_field_names_use_text_formatting_and_keep_declaration_case() {
+        let out = run(&Job {
+            source: "Variable FR_A; FR_A.l=3.5; Equation Row; Row.. FR_A=e=1;
+                     File f / /; f.nd=15; f.nw=21; put f; put fr_a FR_A.l / row /;
+                     f.tw=8; f.tj=1; f.sw=1; f.sj=2; put fr_a ROW /;"
+                .into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            out["state"]["log"],
+            json!(["FR_A    3.500000000000000", "Row", "    FR_A     Row"]),
+            "{out}"
+        );
+        let out = run(&Job {
+            source: "set i /a/; variable x(i); file f / /; put f; loop(i, put x(i));".into(),
+            ..Default::default()
+        });
+        assert_eq!(out["error"]["kind"], "EvaluationError", "{out}");
+    }
+
+    #[test]
+    fn model_status_text_distinguishes_the_error_codes() {
+        assert_eq!(super::status(12., true), "12 Error Unknown");
+        assert_eq!(super::status(13., true), "13 Error No Solution");
+    }
+
     #[test]
     fn text_values_cursors_and_utility() {
         let src = "set i /One 'first', Two/; File f / /; put f; loop(i,put i.tl:0 ':' i.te:0 @12 ord(i):0:0 /;); putclose; put_utility 'log' / 'a ' 3:0:1;";
