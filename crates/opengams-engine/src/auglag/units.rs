@@ -12,6 +12,16 @@ use std::collections::BTreeMap;
 
 pub(super) type Sizes = BTreeMap<usize, f64>;
 
+/// Reporting may collect offsets through multiplication and division.
+/// The solver only centers direct addends, exactly as centered() does.
+pub(super) fn solver_shift(r: &Row) -> Option<f64> {
+    if r.affine.is_some() {
+        Some(r.level_shift)
+    } else {
+        activity::shift(&r.folded, r.rhs, r.line).ok()
+    }
+}
+
 pub(super) fn nearby_slopes(
     p: &Problem,
     r: &Row,
@@ -41,7 +51,7 @@ pub(super) fn nearby_slopes(
 }
 
 impl Model<'_> {
-    fn demand(&self, r: &Row) -> f64 {
+    fn demand(&self, r: &Row) -> Option<f64> {
         let terms = self
             .p
             .cols
@@ -55,7 +65,7 @@ impl Model<'_> {
                 };
                 Some(-a * v.lo)
             });
-        sum(std::iter::once(r.rhs - r.level_shift).chain(terms)).abs()
+        Some(sum(std::iter::once(r.rhs - solver_shift(r)?).chain(terms)).abs())
     }
 
     pub(super) fn balance_units(&self, x: &[f64], duals: &[f64]) -> Option<Sizes> {
@@ -63,8 +73,8 @@ impl Model<'_> {
         let mut pending = self
             .constraints
             .iter()
-            .map(|c| (c, self.demand(c.row)))
-            .collect::<Vec<_>>();
+            .map(|c| Some((c, self.demand(c.row)?)))
+            .collect::<Option<Vec<_>>>()?;
         let small = TOL.sqrt();
         while !pending.is_empty() {
             let before = sizes.len();
@@ -332,7 +342,7 @@ impl Retry {
             }
         }
         let mut shift = 0.;
-        let offset = r.level_shift - r.rhs;
+        let offset = solver_shift(r)? - r.rhs;
         if r.affine.is_none() && ulp(offset) > TOL {
             shift = offset / coef;
             r.folded = centered(&r.folded)?;

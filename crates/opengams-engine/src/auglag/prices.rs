@@ -126,7 +126,7 @@ impl Model<'_> {
             if r.sense != "n" {
                 let residual = r.accurate(x, &r.evaluate(x)?);
                 let terms = maximum(grad.iter().map(|(&j, &a)| a * x[j]))
-                    .max((r.rhs - r.level_shift).abs());
+                    .max((r.rhs - super::units::solver_shift(r)?).abs());
                 let sign = if r.sense == "g" { -1. } else { 1. };
                 let error = if r.sense == "e" {
                     residual.abs()

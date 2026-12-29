@@ -13,8 +13,8 @@ pub(super) fn active(r: &Row, x: &[f64]) -> Option<bool> {
         "n" => Some(false),
         _ => {
             let grad = all_slopes(r, x)?;
-            let scale =
-                maximum(grad.iter().map(|(&j, &g)| g * x[j])).max((r.rhs - r.level_shift).abs());
+            let scale = maximum(grad.iter().map(|(&j, &g)| g * x[j]))
+                .max((r.rhs - super::units::solver_shift(r)?).abs());
             let residual = r.accurate(x, &r.evaluate(x)?);
             Some(residual.abs() <= TOL * scale)
         }

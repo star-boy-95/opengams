@@ -124,6 +124,34 @@ pub(super) fn primal(p: &Problem, x: &[f64], values: &[Evaluation<'_>]) -> Resul
     })
 }
 
+/// The translated rows have already passed both arithmetic checks. After
+/// undoing a large fixed offset, also check the source expression in the
+/// original coordinates and its own tolerance. The old unshifted affine
+/// RHS can itself have lost a digit and was never used in the search.
+pub(super) fn restored(p: &Problem, x: &[f64], infeasible: bool) -> Option<bool> {
+    if x.len() != p.cols.len() || x.iter().any(|a| !a.is_finite()) {
+        return Some(false);
+    }
+    let mut violation = p
+        .cols
+        .iter()
+        .zip(x)
+        .any(|(v, &a)| (v.lo - a).max(a - v.up) > TOL);
+    for r in &p.rows {
+        let at = r.evaluate(x)?;
+        let original = r.interval(x)?;
+        if r.sense == "n" {
+            continue;
+        }
+        let limits = Limits::new(p, r, &at, x)?;
+        if !infeasible && !limits.holds(original) {
+            return Some(false);
+        }
+        violation |= limits.violated(original);
+    }
+    Some(infeasible == violation)
+}
+
 pub(super) fn supports(p: &Problem, x: &[f64]) -> bool {
     let Some(rows) = p
         .rows

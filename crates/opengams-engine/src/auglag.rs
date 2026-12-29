@@ -556,7 +556,8 @@ pub(crate) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
     if let Some(shift) = shifted {
         shift.restore(p, &mut solution)?;
         if matches!(solution.model_status, 2 | 3 | 5)
-            && !verify::unchanged(p, &solution.primal, solution.model_status == 2, s.line)?
+            && (verify::restored(p, &solution.primal, solution.model_status == 5) != Some(true)
+                || !verify::unchanged(p, &solution.primal, solution.model_status == 2, s.line)?)
         {
             solution.model_status = 7;
             solution.solve_status = 4;
@@ -1018,5 +1019,23 @@ mod tests {
         assert!((r["primal"][1].as_f64().unwrap() - 2e-4 / 3.).abs() < 1e-11);
         assert_eq!(r["primal"][3], 0.0001);
         assert!((r["duals"][1].as_f64().unwrap() - 7e6 / 3.).abs() < 0.1);
+    }
+
+    #[test]
+    fn solver_centering_ignores_scaled_constants_in_reported_levels() {
+        let mut p = problem(vec![
+            Column(0),
+            Number(2.),
+            Column(1),
+            Function("sqr"),
+            Number(3.),
+            Binary(Op::Add),
+            Binary(Op::Mul),
+            Binary(Op::Sub),
+        ]);
+        let r = &mut p.rows[0];
+        r.level_shift = -6.;
+        assert_eq!(units::solver_shift(r), Some(0.));
+        assert_eq!(r.level_shift, -6.);
     }
 }
