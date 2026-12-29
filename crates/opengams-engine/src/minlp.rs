@@ -1,8 +1,11 @@
 //! Built-in MINLP and MIQCP search. IPOPT proposes points. Only bounds
 //! derived separately from the original expressions may prune a box.
 //! Keep even the weakest bound of every unresolved leaf in the final gap.
+mod curves;
+mod cuts;
 mod domain;
 mod form;
+mod lp;
 mod point;
 
 use crate::algebra::Step;
@@ -316,7 +319,7 @@ impl Search<'_> {
         for &j in &self.integers {
             fixed[j] = Span::point(bounds[j].clamp(x[j]).round_ties_even());
         }
-        if self.tighten(&mut fixed).is_err() {
+        if self.tighten(&mut fixed).is_err() || self.linear_bound(&fixed, x, -INF, 2).is_err() {
             return Ok(false);
         }
         let point = self.fixed(&fixed, x)?;
@@ -327,27 +330,28 @@ impl Search<'_> {
         &mut self,
         bounds: Vec<Span>,
         point: Vec<f64>,
+        other: Option<&[f64]>,
         bound: f64,
         estimate: f64,
     ) -> Result<()> {
-        let mut fractional = None;
-        let mut largest = TOL;
-        let mut shortest = None;
-        for &j in &self.integers {
-            let b = bounds[j];
-            if b.lo == b.hi {
-                continue;
+        let split = |x: &[f64]| {
+            let mut largest = TOL;
+            let mut chosen = None;
+            for &j in &self.integers {
+                let b = bounds[j];
+                if b.lo == b.hi {
+                    continue;
+                }
+                let value = b.clamp(x[j]);
+                let delta = (value - value.round()).abs();
+                if delta > largest {
+                    largest = delta;
+                    chosen = Some((j, value));
+                }
             }
-            let value = b.clamp(point[j]);
-            let delta = (value - value.round()).abs();
-            if delta > largest {
-                largest = delta;
-                fractional = Some((j, value));
-            }
-            if shortest.is_none_or(|(_, width)| b.hi - b.lo < width) {
-                shortest = Some((j, b.hi - b.lo));
-            }
-        }
+            chosen
+        };
+        let fractional = split(&point).or_else(|| other.and_then(split));
         let mut pieces;
         let column;
         if let Some((j, value)) = fractional {
@@ -366,7 +370,13 @@ impl Search<'_> {
                 pieces.reverse();
             }
         } else {
-            let (j, _) = shortest
+            let width = |j: usize| bounds[j].hi - bounds[j].lo;
+            let j = self
+                .integers
+                .iter()
+                .copied()
+                .filter(|&j| width(j) > 0.)
+                .min_by(|&a, &b| width(a).total_cmp(&width(b)))
                 .ok_or_else(|| Diagnostic::gap(self.stmt.line, "no MINLP branch column"))?;
             column = j;
             let v = bounds[j].clamp(point[j]).round_ties_even();
@@ -426,7 +436,9 @@ impl Search<'_> {
             let span = self.objective(&bounds);
             self.width = (span.hi - span.lo).max(0.);
         }
-        let mut bound = self.bound(&bounds).max(node.bound);
+        let Ok((mut bound, _)) = self.linear_bound(&bounds, &node.start, -INF, 2) else {
+            return Ok(());
+        };
         if self.enough(bound) {
             self.floor = self.floor.min(bound);
             return Ok(());
@@ -439,7 +451,7 @@ impl Search<'_> {
         };
         let local = trial.local;
         let point = trial.x.clone();
-        let estimate = match local {
+        let mut estimate = match local {
             Local::Minimum => self.sign * point[0],
             Local::Infeasible => INF,
             Local::Unknown => -INF,
@@ -461,8 +473,40 @@ impl Search<'_> {
                 return Ok(());
             }
             leaf = self.is_fixed(&bounds);
-            bound = bound.max(self.bound(&bounds));
         }
+        let target = if leaf { -INF } else { estimate };
+        let Ok((found, other)) = self.linear_bound(&bounds, &point, target, 30) else {
+            return Ok(());
+        };
+        bound = bound.max(found);
+        if let Some(alternate) = &other
+            && (leaf || self.heuristic)
+            && !self.enough(bound)
+            && !self.stopped()
+        {
+            // The LP can point to a different basin. An LP point still
+            // has to pass the same checks as a local solution.
+            if leaf {
+                self.accept(Trial::at(alternate.clone()), TOL * self.scale());
+            }
+            if !self.enough(bound) {
+                let retry = self.relaxation(&bounds, alternate)?;
+                if retry.local == Local::Minimum {
+                    estimate = estimate.min(self.sign * retry.x[0]);
+                }
+                if leaf {
+                    self.accept(retry, 0.);
+                }
+            }
+        }
+        if self.nodes == 1
+            && self.best.is_none()
+            && !self.stopped()
+            && let Some(x) = self.integer_start(&bounds, &point)
+        {
+            self.rounded(&bounds, &x)?;
+        }
+        bound = bound.max(node.bound);
         if leaf || self.enough(bound) || self.heuristic && self.enough(estimate) {
             self.floor = self.floor.min(bound);
             if leaf && !self.enough(bound) {
@@ -482,7 +526,7 @@ impl Search<'_> {
             }
             return Ok(());
         }
-        self.branch(bounds, point, bound, estimate)
+        self.branch(bounds, point, other.as_deref(), bound, estimate)
     }
 
     fn run(mut self) -> Result<Solution> {
@@ -583,7 +627,22 @@ impl Search<'_> {
             } else {
                 &out.primal
             };
-            let tolerances = vec![TOL; self.graph.rows()];
+            let tolerances: Vec<_> = self
+                .p
+                .rows
+                .iter()
+                .filter(|r| r.sense != "n")
+                .map(|r| {
+                    let norm = r.affine.as_ref().map_or(1., |line| {
+                        line.terms.values().fold(0f64, |v, c| v.max(c.abs()))
+                    });
+                    if norm > 0. && norm < 1. {
+                        TOL * norm
+                    } else {
+                        TOL
+                    }
+                })
+                .collect();
             let agrees = self
                 .p
                 .rows

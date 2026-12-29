@@ -111,3 +111,130 @@ fn cancellation_at_the_start_prevents_a_definite_claim() {
         assert_eq!(sol["solve_status"], 4, "{sol}");
     }
 }
+
+#[test]
+fn large_opposite_coordinates_cannot_excuse_an_infeasible_incumbent() {
+    if !available() {
+        return;
+    }
+    let out = run_model(
+        "variables x,y,z; binary variable b; equations o,e;
+         o.. z=e=sqr(b)+sqr(x+y-2)+8*x+8*y;
+         e.. 3*x+3*y=g=1.5; model m/all/; m.optca=0; m.optcr=0;
+         solve m using miqcp min z;",
+    );
+    let sol = &out["solves"][0];
+    if let Some(value) = sol["objective"].as_f64() {
+        assert!(value >= 6.25 - 2e-6, "{sol}");
+        let sum = sol["primal"][2].as_f64().unwrap() + sol["primal"][3].as_f64().unwrap();
+        assert!(3. * sum >= 1.5 - 1e-6, "{sol}");
+    }
+    assert!(
+        !matches!(sol["model_status"].as_i64(), Some(4 | 10)),
+        "{sol}"
+    );
+}
+
+#[test]
+fn branch_and_bound_portfolio() {
+    if !available() {
+        return;
+    }
+    let out = run_model(
+        "set i /1*5/; parameter s(i) /1 0.09,2 0.04,3 0.16,4 0.05,5 0.02/;
+         positive variable w(i); binary variable y(i); variable z;
+         equations budget,link(i),few,risk; budget..sum(i,w(i))=e=1;
+         link(i)..w(i)=l=y(i); few..sum(i,y(i))=l=2;
+         risk..z=e=sum(i,s(i)*sqr(w(i))); model m/all/; solve m using miqcp min z;",
+    );
+    let sol = &out["solves"][0];
+    assert_eq!(sol["model_status"], 1, "{sol}");
+    let best = 1. / (1. / 0.04 + 1. / 0.02);
+    assert!(
+        (sol["objective"].as_f64().unwrap() - best).abs() < 1e-6,
+        "{sol}"
+    );
+    assert!(sol["best_bound"].as_f64().unwrap() <= best + 1e-6, "{sol}");
+    assert!(
+        out["state"]["models"]["m"]["results"]["nodusd"]
+            .as_f64()
+            .unwrap()
+            > 1.
+    );
+}
+
+#[test]
+fn process_design_and_node_limit() {
+    if !available() {
+        return;
+    }
+    let model = "positive variables x1,x2,x3; binary variables y1,y2,y3; variable z;
+        x1.up=2; x2.up=2; x3.up=1; equations o,c1,c2,c3,c4,c5,c6;
+        o.. z=e=5*y1+6*y2+8*y3+10*x1-7*x3-18*log(x2+1)-19.2*log(x1-x2+1)+10;
+        c1.. 0.8*log(x2+1)+0.96*log(x1-x2+1)-0.8*x3=g=0;
+        c2.. log(x2+1)+1.2*log(x1-x2+1)-x3-2*y3=g=-2;
+        c3.. x2-x1=l=0; c4..x2-2*y1=l=0; c5..x1-x2-2*y2=l=0; c6..y1+y2=l=1;
+        model m/all/;";
+    for (limits, ms, ss) in [("", 1, 1), ("m.nodlim=1;", 8, 3)] {
+        let out = run_model(&format!("{model} {limits} solve m using minlp min z;"));
+        let sol = &out["solves"][0];
+        assert_eq!(sol["model_status"], ms, "{sol}");
+        assert_eq!(sol["solve_status"], ss, "{sol}");
+        if ms == 1 {
+            assert!(
+                (sol["objective"].as_f64().unwrap() - 6.00976).abs() < 1e-5,
+                "{sol}"
+            );
+        } else {
+            assert!(sol["best_bound"].as_f64().unwrap() < 6.00976, "{sol}");
+            assert!(sol["mip_gap"].as_f64().unwrap() > 0., "{sol}");
+        }
+    }
+}
+
+#[test]
+fn free_columns_require_an_exactly_bounded_objective() {
+    if !available() {
+        return;
+    }
+    for (expression, status) in [
+        ("sqr(b-0.3)+sqr(x-1)+10*x-10*y", 1),
+        ("sqr(b)+1000*x-1000.0000000001*y", 8),
+    ] {
+        let v = run_model(&format!(
+            "binary variable b; variables x,y,z; equations o,e;
+            o..z=e={expression}; e..x=e=y; model m/all/;
+            m.optca=0; m.optcr=0; solve m using miqcp min z;"
+        ));
+        let sol = &v["solves"][0];
+        assert_eq!(sol["model_status"], status, "{sol}");
+        if status == 1 {
+            assert!((sol["best_bound"].as_f64().unwrap() - 0.09).abs() < 1e-6);
+        } else {
+            assert!(sol["best_bound"].is_null(), "{sol}");
+            assert!(sol["mip_gap"].is_null(), "{sol}");
+        }
+    }
+}
+
+#[test]
+fn maximizing_binary_products_respects_capacity() {
+    if !available() {
+        return;
+    }
+    let v = run_model(
+        "set i /1*6/; binary variable x(i); variable z;
+         parameter w(i) /1 2,2 1,3 4,4 3,5 1,6 3/;
+         parameter v(i) /1 5,2 3,3 8,4 6,5 2,6 7/; equations c,o;
+         c..sum(i,w(i)*x(i))=l=8; o..z=e=sum(i,v(i)*x(i))
+         +4*x('1')*x('2')+3*x('2')*x('5')+x('3')*x('6')-5*x('4')*x('6');
+         model m/all/; solve m using miqcp max z;",
+    );
+    let sol = &v["solves"][0];
+    assert_eq!(sol["model_status"], 1, "{sol}");
+    assert_eq!(sol["objective"], 25.);
+    assert!(sol["best_bound"].as_f64().unwrap() >= 25.);
+    for item in &sol["primal"].as_array().unwrap()[1..] {
+        assert!(item == 0. || item == 1.);
+    }
+}

@@ -303,6 +303,11 @@ fn verify(p: &Problem, graph: &Program, x: &[f64]) -> Option<Vec<f64>> {
                 Some(at) => allowances(p, r, x, &at.gradient)?,
                 None => [TOL; 2],
             };
+            // The interval proof only allows an absolute row tolerance.
+            // Match it here. Opposite free columns can be arbitrarily
+            // large and still sum to zero, so a relative test alone can
+            // turn an infeasible point into a spurious optimum.
+            let (neg, pos) = (neg.min(TOL), pos.min(TOL));
             let holds = |[lo, hi]: [f64; 2]| {
                 lo.is_finite()
                     && hi.is_finite()

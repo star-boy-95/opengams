@@ -6,7 +6,7 @@ use crate::scaling::{self, Scales};
 use opengams_native::Limits;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Interface {
+pub(crate) enum Interface {
     Highs,
     Scipy,
 }

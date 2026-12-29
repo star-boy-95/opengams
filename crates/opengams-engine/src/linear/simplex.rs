@@ -230,7 +230,7 @@ fn exit(stop: Stop, phase_one: bool, iterations: i32) -> Solution {
     }
 }
 
-pub(super) fn search(p: &Problem, s: &Solve) -> Result<Solution> {
+pub(crate) fn search(p: &Problem, s: &Solve) -> Result<Solution> {
     let mut budget = Budget {
         started: Instant::now(),
         seconds: p.options.get("reslim").copied().unwrap_or(60.),
