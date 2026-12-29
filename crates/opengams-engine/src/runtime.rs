@@ -452,7 +452,14 @@ impl<'a> Runtime<'a> {
             }
         }
         let mut plan = Domain::build(self, &target.args, env, false)?;
-        plan.filters.extend(cond);
+        let mut guard = if is_set {
+            cond.and_then(|id| plan.prepare_guard(self, target, id, env))
+        } else {
+            None
+        };
+        if guard.is_none() {
+            plan.filters.extend(cond);
+        }
         let replacement = plan.replacement(self, target, value, env);
         if let Some(update) = &replacement {
             plan.filters.push(update.filter);
@@ -463,6 +470,11 @@ impl<'a> Runtime<'a> {
             let Some(key) = self.key(&target.args, scope)? else {
                 return Ok(());
             };
+            if let Some(guard) = &mut guard
+                && !guard.accepts(&key)?
+            {
+                return Ok(());
+            }
             if is_set {
                 self.set_key(target, &key)?;
             } else {

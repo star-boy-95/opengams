@@ -740,3 +740,13 @@ path at solve 117. The controlled two-core replay matched all 5,000
 random programs on both measures. All 893 previous user matches on
 the 922 integer and proof cases remained, with zero wrong claims.
 The 304-program row above still describes ad13407.
+
+## Sparse guard recheck
+
+Set guards can stop at the first qualifying tuple when every term is
+a validated membership test. Numeric sums retain ordered addition.
+A parameter range larger than the current axis now returns to the
+ordinary domain walker. Both paths discard partial local results before
+fallback. All 1,089 focused jobs matched on both measures. The 20.97 s
+Rust total versus 2.74 s Python includes isolated Python host startup in
+the data-route tests. Earlier Rust runs already showed that cost.

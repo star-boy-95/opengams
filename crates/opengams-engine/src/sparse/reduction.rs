@@ -1,6 +1,7 @@
-//! Filtered sums in indexed assignments. Resolve tables and key positions
-//! once, using the target key for the outer labels. The ordinary assignment
-//! walk still checks the target and stages the writes.
+//! Resolve tables and key positions once for sums and set counts in
+//! indexed assignments. The target key supplies the outer labels. The
+//! ordinary assignment walk still checks the target and stages writes.
+mod guard;
 use super::{rows, segment::compatible};
 use crate::arithmetic::{self, Op, flag, truth};
 use crate::ast::{Expr, Id, Key, Label, Reference};
@@ -28,7 +29,7 @@ impl<'a> Read<'a> {
         id: Id,
         scope: &Env,
         outer: &[Option<&str>],
-        axis: &str,
+        axis: Option<&str>,
         filters: &[Id],
     ) -> Option<Self> {
         let Expr::Ref(r) = &rt.program.exprs[id].expr else {
@@ -55,7 +56,7 @@ impl<'a> Read<'a> {
                 Expr::Ref(x) if x.args.is_empty() && x.attr.is_empty() => {
                     // Verify *all* values of each moving index, not just
                     // the one bound at the first visit to the statement.
-                    if x.name == axis {
+                    if Some(x.name.as_str()) == axis {
                         if input.axis.replace(slot).is_some()
                             || !compatible(rt, &x.name, d, &Env::default())
                         {
@@ -107,6 +108,10 @@ impl<'a> Read<'a> {
         if let Some(slot) = self.axis {
             self.key[slot] = label;
         }
+        self.current()
+    }
+
+    fn current(&self) -> f64 {
         match self.table {
             Table::Set(s) => flag(s.elements.contains_key(&self.key)),
             Table::Parameter(p) => p.get(&self.key),
@@ -193,7 +198,7 @@ impl Domain {
                 _ => return None,
             }
         }
-        let read = |id| Read::prepare(rt, id, scope, &outer, axis, &inner.filters);
+        let read = |id| Read::prepare(rt, id, scope, &outer, Some(axis), &inner.filters);
         let driver = read(*first)?;
         driver.axis?;
         let filter = match rest {
