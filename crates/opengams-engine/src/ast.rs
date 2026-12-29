@@ -71,6 +71,18 @@ pub struct Reference {
     pub args: Vec<Id>,
 }
 
+impl Reference {
+    /// Simple indices do not evaluate an offset expression. Computed
+    /// lags can fail even in a term with a zero coefficient.
+    pub(crate) fn simple_indices(&self, expressions: &Expressions) -> bool {
+        self.args.iter().all(|&id| match &expressions[id].expr {
+            Expr::Text(_) => true,
+            Expr::Ref(r) => r.args.is_empty() && r.attr.is_empty(),
+            _ => false,
+        })
+    }
+}
+
 /// One left-associative run of operators of the same precedence.
 /// Each operand still belongs to the ordinary expression arena. Retain
 /// the line of every operator so a late arithmetic error can locate it.

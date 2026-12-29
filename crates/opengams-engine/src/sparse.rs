@@ -317,7 +317,11 @@ impl Domain {
             if !rt.params.contains_key(&r.name) || self.prefix(rt, r, env).is_none() {
                 continue;
             }
-            if equation && x.attr.is_empty() && rt.vars.contains_key(&x.name) {
+            if equation
+                && x.attr.is_empty()
+                && rt.vars.contains_key(&x.name)
+                && x.simple_indices(&rt.program.exprs)
+            {
                 self.filters.push(factor);
                 return;
             }

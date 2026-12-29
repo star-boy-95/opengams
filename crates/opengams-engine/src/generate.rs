@@ -205,6 +205,7 @@ struct Builder<'a> {
     constants: crate::proof::Decisions,
     lookup: HashMap<String, HashMap<Key, usize>>,
     hold: bool,
+    checking_omitted: bool,
     instructions: usize,
     varying: Vec<bool>,
     planner: order::Planner,
@@ -304,9 +305,18 @@ impl<'a> Builder<'a> {
                 // can contain a domain error or a zero denominator.
                 let cols = self.p.cols.len();
                 for &(_, term) in factors.iter().rev() {
-                    if self.varying[term] && !matches!(rt.program.exprs[term].expr, Expr::Ref(_)) {
+                    if !self.varying[term] {
+                        continue;
+                    }
+                    if let Expr::Ref(r) = &rt.program.exprs[term].expr {
+                        if !r.simple_indices(&rt.program.exprs) {
+                            rt.key(&r.args, env)?;
+                        }
+                    } else {
                         let pos = ops.len();
+                        let outer = std::mem::replace(&mut self.checking_omitted, true);
                         self.expr(rt, term, env, ops)?;
+                        self.checking_omitted = outer;
                         self.collect(ops, pos, line)?;
                         self.truncate(ops, pos);
                     }
@@ -422,6 +432,20 @@ impl<'a> Builder<'a> {
     fn expr(&mut self, rt: &Runtime<'_>, id: Id, env: &Env, ops: &mut Vec<Step>) -> Result<()> {
         let node = &rt.program.exprs[id];
         let line = node.line;
+        if self.checking_omitted && !self.varying[id] {
+            // Validate each maximal data operand under its own guards.
+            // Extended arithmetic can turn an infinite intermediate
+            // into a finite result, for example INF - INF. This operand
+            // will never be part of a candidate or its verification.
+            let start = ops.len();
+            self.checking_omitted = false;
+            self.expr(rt, id, env, ops)?;
+            self.checking_omitted = true;
+            let value = algebra::activity::constant(&ops[start..], line)?;
+            self.truncate(ops, start);
+            ops.push(Step::Number(value));
+            return Ok(());
+        }
         self.instructions += match &node.expr {
             Expr::Chain(chain) => chain.links.len(),
             _ => 1,
@@ -1085,6 +1109,30 @@ impl Problem {
 mod tests {
     use crate::{Job, Options, run};
     use serde_json::json;
+    #[test]
+    fn a_zero_coefficient_still_checks_lags_and_complete_data_operands() {
+        let check = |term: &str| {
+            run(&Job {
+                source: format!(
+                    "set i/a,b/; parameter p(i)/a 1/, c(i)/a 2,b inf/;
+                 variables x(i),z; equation f; f.. z=e=sum(i,p(i)*{term});
+                 model m/all/; solve m using nlp min z;"
+                ),
+                options: Options {
+                    check_only: true,
+                    ..Default::default()
+                },
+            })
+        };
+        for term in ["x(i+(1/p(i)))", "(1*x(i+(1/p(i))))"] {
+            let out = check(term);
+            assert_eq!(out["error"]["message"], "Division by zero", "{term}: {out}");
+        }
+        let out = check("((c(i)-c(i)+1)*x(i))");
+        assert!(out["state"].is_object(), "{out}");
+        let out = check("(c(i)+x(i))");
+        assert_eq!(out["error"]["kind"], "EvaluationError", "{out}");
+    }
     #[test]
     fn infinite_divisors_leave_the_rest_of_the_equation_for_verification() {
         for (rhs, status) in [
