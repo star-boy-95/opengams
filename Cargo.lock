@@ -102,6 +102,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "opengams-web"
+version = "0.0.0"
+dependencies = [
+ "opengams-engine",
+ "serde_json",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.113"
 source = "registry+https://github.com/rust-lang/crates.io-index"

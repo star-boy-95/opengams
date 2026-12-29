@@ -1,0 +1,16 @@
+[package]
+name = "opengams-web"
+version = "0.0.0"
+license = "MIT"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+opengams-engine = { path = "../opengams-engine", default-features = false }
+serde_json = "1"
+
+[features]
+solvers = ["opengams-engine/native"]
