@@ -1,7 +1,7 @@
 //! Built-in Powell–Hestenes–Rockafellar solver for continuous nonlinear
 //! models. The inner solver works only with box constraints.
 mod box_search;
-#[cfg(test)]
+mod confirm;
 mod curvature;
 mod descent;
 mod escape;
@@ -815,6 +815,31 @@ mod tests {
             ]);
             let m = Model::new(&p, false);
             assert_eq!(m.curvature(&[0., 0., 0.], &clock(), 1), Some(pass));
+        }
+    }
+
+    #[test]
+    fn corroboration_must_fit_the_remaining_budget() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        for limit in [3, 200] {
+            let out = solve_source(&format!(
+                "positive variable x; variable z; equations o,b; o..z=e=log(x); b..x=l=1e6; x.l=1e6; model m/all/; m.iterlim={limit}; solve m using nlp max z;"
+            ));
+            let r = &out["solves"][0];
+            let used = out["state"]["models"]["m"]["results"]["iterusd"]
+                .as_f64()
+                .unwrap();
+            assert!(used <= f64::from(limit));
+            if limit == 3 {
+                assert_eq!(r["model_status"], 7, "{out}");
+            } else {
+                assert_eq!(r["model_status"], 2, "{out}");
+                assert!(used > 3.);
+                assert_eq!(r["primal"][1], 1e6);
+                assert_eq!(r["duals"][1], 1e-6);
+            }
         }
     }
 }

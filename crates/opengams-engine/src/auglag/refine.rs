@@ -182,7 +182,7 @@ impl Refinement<'_> {
         if !linear && sizes.is_empty() {
             sizes = large_units(m.p, start);
         }
-        let mut retry = Retry::new(m, start, sizes)?;
+        let mut retry = Retry::new(m, start, sizes, true)?;
         let solution = if linear {
             retry.p.options.insert("iterlim".into(), f64::from(left));
             retry.p.options.insert(
@@ -236,7 +236,17 @@ impl Refinement<'_> {
         }
         x[0] = 0.;
         x[0] = -m.p.rows[row].evaluate(&x)?.value / m.obj.coefficient;
-        if !m.admissible(&first.primal, &mut x)? || !verify::supports(m.p, &x) {
+        if first.model_status == 2 {
+            if !m.admissible(&first.primal, &mut x)? {
+                return None;
+            }
+        } else {
+            let mut origin = m.p.cols.iter().map(|v| v.initial).collect::<Vec<_>>();
+            if m.admissible(&x, &mut origin) == Some(true) && m.improves(&x, &origin, TOL)? {
+                return None;
+            }
+        }
+        if !verify::supports(m.p, &x) {
             return None;
         }
         let prices = m.fit_prices(&x, self.clock, first.model_status != 2)?;
@@ -280,8 +290,18 @@ impl Model<'_> {
         limit: i32,
         solve: &Solve,
     ) -> Result<Solution> {
-        if first.model_status != 2
-            || self.obj.row.is_none()
+        let accepted = first.model_status == 2;
+        if !matches!(first.model_status, 2 | 5 | 6 | 7)
+            || !matches!(first.solve_status, 1 | 4)
+            || first.primal.is_empty()
+            || !accepted && !self.smooth()
+            || self.obj.row.is_none_or(|i| {
+                self.p.rows[i].affine.as_ref().is_some_and(|a| {
+                    a.terms
+                        .keys()
+                        .all(|&j| j == 0 || self.p.cols[j].lo == self.p.cols[j].up)
+                })
+            })
             || first.primal.len() > 16
             || self.p.rows.len() > 500
         {
@@ -296,27 +316,41 @@ impl Model<'_> {
         };
         let x = &first.primal;
         let unknown = || Diagnostic::gap(solve.line, "cannot check auglag balance errors");
-        let cost = self.balance_error(x, &first.duals).ok_or_else(unknown)?;
+        let cost = if accepted {
+            self.balance_error(x, &first.duals).ok_or_else(unknown)?
+        } else {
+            0.
+        };
         let restart = if cost == 0. {
             self.nearby(x, clock)
         } else {
             None
         };
         let sizes = self.balance_units(x, &first.duals).ok_or_else(unknown)?;
-        if cost == 0. && restart.is_none() && sizes.is_empty() {
+        if accepted && cost == 0. && restart.is_none() && sizes.is_empty() {
             return Ok(first);
         }
-        let material = if let Some(y) = &restart {
-            self.improves(x, y, TOL).ok_or_else(unknown)?
-        } else {
-            cost > TOL * self.centered_value(x).ok_or_else(unknown)?.abs().max(1.)
+        let material = accepted
+            && if let Some(y) = &restart {
+                self.improves(x, y, TOL).ok_or_else(unknown)?
+            } else {
+                cost > TOL * self.centered_value(x).ok_or_else(unknown)?.abs().max(1.)
+            };
+        let checked = |done| {
+            if accepted {
+                Some(done)
+            } else {
+                self.confirm(done, clock, limit, solve)
+            }
         };
         let point = restart.as_deref().unwrap_or(x);
-        if let Some(done) = search.candidate(&first, point, cost == 0.) {
-            return Ok(done);
+        if matches!(first.model_status, 2 | 7)
+            && let Some(done) = search.candidate(&first, point, accepted && cost == 0.)
+        {
+            return Ok(checked(done).unwrap_or(first));
         }
         let origin = self.p.cols.iter().map(|v| v.initial).collect::<Vec<_>>();
-        if let (Some(row), Some(y)) = (self.obj.row, &restart) {
+        if accepted && let (Some(row), Some(y)) = (self.obj.row, &restart) {
             // A flat start can yield a reflected descent with different
             // signs at a corner. Price both before attempting a retry.
             let mut opposite = origin
@@ -337,9 +371,9 @@ impl Model<'_> {
             .as_deref()
             .unwrap_or(if sizes.is_empty() { x } else { &origin });
         if let Some(y) = search.retry(start, sizes)
-            && let Some(done) = search.candidate(&first, &y, cost == 0.)
+            && let Some(done) = search.candidate(&first, &y, accepted && cost == 0.)
         {
-            return Ok(done);
+            return Ok(checked(done).unwrap_or(first));
         }
         // A failed correction is not grounds to discard a verified
         // incumbent unless there was a material priced error or gain.

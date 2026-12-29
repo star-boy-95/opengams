@@ -190,7 +190,12 @@ fn objective_factor(p: &Problem, row: usize, coef: f64) -> f64 {
 }
 
 impl Retry {
-    pub(super) fn new(model: &Model<'_>, start: &[f64], units: Sizes) -> Option<Self> {
+    pub(super) fn new(
+        model: &Model<'_>,
+        start: &[f64],
+        units: Sizes,
+        scale_objective: bool,
+    ) -> Option<Self> {
         let mut p = model.p.clone();
         let row = model.obj.row?;
         let coef = model.obj.coefficient;
@@ -217,7 +222,11 @@ impl Retry {
                 }
             }
         }
-        let factor = objective_factor(&p, row, coef);
+        let factor = if scale_objective {
+            objective_factor(&p, row, coef)
+        } else {
+            1.
+        };
         let r = &mut p.rows[row];
         if factor != 1. {
             // The new coordinate is factor * z. Transform both the
