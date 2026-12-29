@@ -8,6 +8,7 @@ mod objective;
 mod offsets;
 mod prices;
 mod refine;
+mod rounding;
 mod stationarity;
 mod units;
 mod verify;

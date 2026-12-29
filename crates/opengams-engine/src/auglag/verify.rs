@@ -148,6 +148,30 @@ fn row_slack(r: &Row, at: &Evaluation<'_>, x: &[f64]) -> f64 {
     }
 }
 
+/// A negative verdict depends on the entire domain. A single witness
+/// to coefficient drift is enough to reject it, but never to certify it.
+fn far_disagreement(p: &Problem, r: &Row, tolerance: f64) -> bool {
+    use crate::{algebra::Step, arithmetic::Op};
+    if r.expression.len() + r.folded.len() > 4096 || p.cols.len() > 4096 {
+        return false;
+    }
+    let mut diff = r.expression.clone();
+    diff.extend_from_slice(&r.folded);
+    diff.push(Step::Binary(Op::Sub));
+    for size in [f64::EPSILON.recip(), -f64::EPSILON.recip()] {
+        let at = p
+            .cols
+            .iter()
+            .map(|v| size.max(v.lo).min(v.up))
+            .collect::<Vec<_>>();
+        if enclosure::original(&diff, &at).is_some_and(|[lo, hi]| lo > tolerance || hi < -tolerance)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Agreement at a single point cannot spot a lost curvature or derivative.
 /// Check affine coefficients using exact arithmetic. For a changed tree,
 /// expand the original and the folded expression independently.
@@ -199,6 +223,12 @@ pub(super) fn unchanged(p: &Problem, x: &[f64], local: bool, line: usize) -> Res
         if r.expression != r.folded
             && !super::identity::identical(p.cols.len(), &r.expression, &r.folded)
         {
+            if super::rounding::bounded(p, r, x, tol, local) {
+                continue;
+            }
+            if !local && far_disagreement(p, r, tol) {
+                return Ok(false);
+            }
             subset.rows.push(r.clone());
             tolerances.push(tol);
         }
