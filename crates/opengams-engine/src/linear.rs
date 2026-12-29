@@ -110,7 +110,7 @@ fn raw(p: &Problem, s: &Solve) -> Result<Solution> {
         }
         if lo > up + 1e-9 {
             return Ok(Solution {
-                solver: "highs",
+                solver: "highs".into(),
                 model_status: if integer { 10 } else { 4 },
                 solve_status: 1,
                 ..Default::default()
@@ -183,7 +183,7 @@ fn raw(p: &Problem, s: &Solve) -> Result<Solution> {
     };
     let shift = scales.shift.map_or(0.0, |(_, x)| x);
     let mut out = Solution {
-        solver: "highs",
+        solver: "highs".into(),
         solve_status,
         model_status,
         iterations: c.iterations,

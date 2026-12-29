@@ -94,7 +94,7 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
         duals.push(x[j]);
     }
     Ok(Solution {
-        solver: "mcp",
+        solver: "mcp".into(),
         model_status,
         solve_status,
         iterations,
@@ -115,7 +115,7 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let budget = Budget::new(if fallback { 0.5 * seconds } else { seconds }, limit);
     if p.cols.iter().any(|v| v.lo > v.up) {
         return Ok(Solution {
-            solver: if direct { "ipopt" } else { "mcp" },
+            solver: if direct { "ipopt" } else { "mcp" }.into(),
             solve_status: 1,
             model_status: 5,
             ..Default::default()
@@ -129,14 +129,14 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     if certificate::solved(p, &x) {
         let mut result = finish(p, s, x, 1, 0)?;
         if direct {
-            result.solver = "ipopt";
+            result.solver = "ipopt".into();
         }
         return Ok(result);
     }
     let attempt = |used: i32| -> Result<_> {
         let (point, stop, total) = complementarity::candidate(p, s, &x, started, used)?;
         let mut result = finish(p, s, point, stop, total)?;
-        result.solver = "ipopt";
+        result.solver = "ipopt".into();
         Ok(result)
     };
     if direct {

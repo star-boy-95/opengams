@@ -1,5 +1,6 @@
 //! Model lists are resolved where they are declared. In particular "all"
 //! cannot include equations introduced later.
+mod selection;
 use crate::arithmetic::number;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
@@ -358,38 +359,14 @@ impl Runtime<'_> {
         Ok(())
     }
 
-    fn candidate(
+    fn backend(
         &self,
         stmt: &Solve,
         p: &crate::generate::Problem,
+        requested: &str,
     ) -> Result<crate::results::Solution> {
-        let requested = self
-            .options
-            .solver
-            .as_deref()
-            .or_else(|| {
-                self.solver_names
-                    .get(&stmt.kind)
-                    .or_else(|| self.solver_names.get("solver"))
-                    .map(String::as_str)
-            })
-            .unwrap_or("auto");
-        if matches!(requested, "bnb" | "simplex" | "highs" | "ipopt" | "auto")
-            && crate::proof::infeasible_constant(p)?
-        {
-            return Ok(crate::results::Solution {
-                model_status: 4,
-                solve_status: 1,
-                solver: match requested {
-                    "highs" => "highs",
-                    "simplex" => "simplex",
-                    "bnb" => "bnb",
-                    "ipopt" => "ipopt",
-                    _ => "auto",
-                },
-                ..Default::default()
-            });
-        }
+        #[cfg(not(feature = "native"))]
+        let _ = p;
         #[cfg(feature = "native")]
         if stmt.kind == "cns"
             && (requested == "mcp"

@@ -87,6 +87,9 @@ impl Source {
         err
     }
     pub fn locate(&self, mut err: Diagnostic) -> Diagnostic {
+        if err.line == 0 {
+            return err;
+        }
         if let Some(&(id, n)) = self.locations.get(err.line.saturating_sub(1)) {
             err.line = n;
             return self.location(err, id);

@@ -94,7 +94,7 @@ fn assemble(p: &Problem, x: Vec<f64>, duals: Vec<f64>) -> Option<Solution> {
         return None;
     }
     Some(Solution {
-        solver: "simplex",
+        solver: "simplex".into(),
         model_status: 1,
         solve_status: 1,
         objective: Some(x[0]),
@@ -248,7 +248,7 @@ fn exit(stop: Stop, phase_one: bool, iterations: i32) -> Solution {
         _ => (7, 4),
     };
     Solution {
-        solver: "simplex",
+        solver: "simplex".into(),
         iterations,
         model_status,
         solve_status,
