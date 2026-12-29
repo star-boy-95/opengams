@@ -2,11 +2,11 @@
 
 | Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| tests | 14870 | 14019 | 763 | 88 | 14470 | 1 | 0/14870 | 6513/6513 |
+| tests | 14870 | 14047 | 764 | 59 | 14529 | 1 | 0/14870 | 6513/6513 |
 | library | 7 | 7 | 0 | 0 | 7 | 0 | 0/7 | 7/7 |
 | tutorials | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
 | public | 304 | 252 | 39 | 13 | 267 | 0 | 0/289 | 143/143 |
-| public recheck | 272 | 238 | 31 | 3 | 254 | 0 | 0/269 | 133/133 |
+| public recheck | 272 | 251 | 18 | 3 | 261 | 0 | 0/269 | 133/133 |
 | random | 5000 | 5000 | 0 | 0 | 5000 | 0 | 0/5000 | 5000/5000 |
 | steel | 1 | 1 | 0 | 0 | 1 | 0 | 0/1 | 1/1 |
 | manage | 4 | 4 | 0 | 0 | 4 | 0 | 0/4 | 4/4 |
@@ -59,16 +59,15 @@ once. A missing Python observation does not establish a need for fallback.
 A matching refusal is a completed comparison. Ordinary differences and
 engine failures remain separate from this list.
 
-- **Equation functions** — 20 (tests 20). Support the existing functions in generation, differentiation and verification together.
 - **Parser nesting** — 15 (tests 15). Distinguish accepted deep inputs from deliberate recursion limits.
 - **Missing Python observation** — 12 (public 12). Measure separately before attributing a Rust gap.
-- **Nonfinite data or invalid bounds** — 12 (tests 12). Match the reference refusal or evaluation status.
-- **Host input replay** — 10 (public 1, tests 9). Reconcile the order of clock and memory reads.
-- **Other engine gaps** — 8 (tests 8). Review the first unsupported operation in each replay.
+- **Nonfinite data or invalid bounds** — 11 (tests 11). Match the reference refusal or evaluation status.
+- **Host input replay** — 8 (public 1, tests 7). Reconcile the order of clock and memory reads.
 - **Square system enclosures** — 6 (tests 6). Extend the interval checks for original and free rows.
 - **Host job management** — 5 (tests 5). Implement only through an explicitly enabled host.
 - **External function directives** — 4 (tests 4). Match declarations and refusals without loading untrusted code.
 - **Solver routing or unavailable backend** — 4 (tests 4). Match supported routes and preserve explicit failures.
+- **Other engine gaps** — 2 (tests 2). Review the first unsupported operation in each replay.
 - **Set attributes** — 2 (tests 2). Complete the supported attribute semantics.
 - **IPOPT termination** — 1 (tests 1). Return the verified status and retain the last iterate.
 - **Nonlinear feasibility or coefficient evidence** — 1 (tests 1). Keep both checks and report a failed verification when it is conclusive.
