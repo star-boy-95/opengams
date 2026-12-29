@@ -2,7 +2,7 @@
 
 | Source | Programs | Equal | Different | Unsupported or unmeasured | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| tests | 14773 | 10919 | 1086 | 2768 | 6426/6426 |
+| tests | 14773 | 11322 | 913 | 2538 | 6426/6426 |
 | library | 7 | 7 | 0 | 0 | 7/7 |
 | tutorials | 7 | 6 | 1 | 0 | 7/7 |
 | public | 304 | 212 | 40 | 52 | 125/130 |
