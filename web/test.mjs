@@ -1,0 +1,75 @@
+import {chromium} from 'playwright-core';
+import assert from 'node:assert/strict';
+import {createServer} from 'node:http';
+import {readFileSync, existsSync} from 'node:fs';
+import {extname} from 'node:path';
+
+const requests = [];
+const types = {'.html':'text/html','.css':'text/css','.js':'text/javascript',
+  '.mjs':'text/javascript','.wasm':'application/wasm'};
+const server = createServer((req,res) => {
+  requests.push(req.url);
+  const name = req.url === '/' ? 'index.html' : req.url.slice(1);
+  const file = 'dist/' + name;
+  if (!types[extname(name)] && name !== 'licenses.txt' || name.includes('..') || !existsSync(file)) {
+    res.writeHead(404).end();
+    return;
+  }
+  res.setHeader('Content-Type',types[extname(name)] || 'text/plain');
+  res.end(readFileSync(file));
+});
+await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+let browser;
+try {
+  browser = await chromium.launch({executablePath:process.env.CHROMIUM || '/usr/bin/chromium',
+    headless:true, args:process.env.SINGLE_PROCESS ? ['--single-process','--no-zygote','--disable-gpu'] : []});
+  const page = await browser.newPage({acceptDownloads:true});
+  page.on('pageerror',console.error);
+  page.on('console',m=>{ if (m.type()==='error') console.error(m.text()); });
+  page.setDefaultTimeout(10000);
+  const ready = async () => {
+    await page.waitForFunction(()=>!document.querySelector('#run').disabled);
+    return page.evaluate(()=>performance.now());
+  };
+  await page.goto('http://127.0.0.1:'+server.address().port+'/');
+  console.log('Cold ready ms', await ready());
+  await page.getByText('Available offline').waitFor();
+  await page.context().setOffline(true);
+  await page.reload();
+  console.log('Offline ready ms', await ready());
+  const count = requests.length;
+  async function solve() {
+    await page.click('#run');
+    await ready();
+    const text = await page.locator('#results').innerText();
+    assert.equal(await page.innerText('#status'), 'Done',text);
+    return text;
+  }
+  assert.match(await solve(), /Objective 40/);
+  const input = (name, body) => ({name, mimeType:'text/plain',buffer:Buffer.from(body)});
+  await page.setInputFiles('#program',input('test.gms',
+    '$include cost.inc\ninteger variable x; equation cap; cap.. x =l= limit; model m/all/; solve m using mip max x;'));
+  await page.setInputFiles('#includes',input('cost.inc','scalar limit /3.5/;'));
+  assert.match(await solve(),/Objective 3/);
+  const download = page.waitForEvent('download');
+  await page.getByText('results.json').click();
+  assert.equal(JSON.parse(readFileSync(await (await download).path())).solves[0].objective,3);
+  await page.fill('#source','file report /out.txt/; put report; put "hello"; putclose;');
+  assert.match(await solve(),/out.txt/);
+  await page.fill('#source','scalar a;\na = ;');
+  await page.click('#run');
+  await page.getByText(/Line 2/).waitFor();
+  await page.fill('#source','variable x; equation e; e.. sqr(x)=e=4; model m/all/; solve m using cns;');
+  await page.click('#run');
+  await page.getByText('Declined').waitFor();
+  await page.fill('#source','scalar i; while(1, i=i+1;);');
+  await page.evaluate(() => {document.querySelector('#run').click(); document.querySelector('#stop').click();});
+  await page.getByText('Stopped').waitFor();
+  await page.fill('#source','scalar y /12/; display y;');
+  assert.match(await solve(),/12/);
+  assert.equal(requests.length,count);
+  console.log('Offline run, include, download, output, error, refusal, cancellation and restart passed');
+} finally {
+  await browser?.close();
+  server.close();
+}

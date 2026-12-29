@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>OpenGAMS · Local runner</title>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+<header><strong>OpenGAMS</strong><span id="offline" role="status">Preparing offline files…</span></header>
+<main>
+<h1>Run a model</h1>
+<p>LP and MIP prototype. Your files stay on this computer.</p>
+<section>
+<label>Program <input type="file" id="program" accept=".gms,.txt"></label>
+<label>Include files <input type="file" id="includes" multiple></label>
+</section>
+<label for="source">Source</label>
+<textarea spellcheck="false" id="source" rows="12">* Maximize production with a limited supply of labour.
+positive variable units;
+equation labour;
+labour.. 3 * units =l= 120;
+model factory /all/;
+solve factory using lp maximizing units;
+display units.l;</textarea>
+<section><button id="run" disabled>Run</button><button id="stop" disabled>Stop</button>
+<span id="status" role="status">Loading engine…</span></section>
+<div id="results"></div>
+<footer><a href="licenses.txt">Licences</a></footer>
+</main>
+</html>

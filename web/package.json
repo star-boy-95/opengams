@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {"build": "sh build.sh", "test": "node test.mjs"},
+  "dependencies": {"@bjorn3/browser_wasi_shim": "0.4.2", "highs": "1.16.1"},
+  "devDependencies": {"playwright-core": "1.58.2"}
+}
