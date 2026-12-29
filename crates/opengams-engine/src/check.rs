@@ -94,7 +94,7 @@ impl<'a> Checker<'a> {
                 self.position = i;
             }
             match stmt {
-                Statement::Command { .. } => {}
+                Statement::Command { .. } | Statement::Tool { .. } => {}
                 Statement::Files(_, specs) => {
                     for spec in specs {
                         self.free(&spec.name, "file", spec.line)?;

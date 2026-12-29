@@ -384,6 +384,11 @@ pub enum Statement {
         check: bool,
         wait: bool,
     },
+    Tool {
+        line: usize,
+        command: String,
+        check: bool,
+    },
     Put(Put),
     Files(usize, Vec<FileSpec>),
     Acronyms(usize, Vec<String>),
@@ -413,7 +418,7 @@ impl Statement {
         match self {
             Self::Put(s) => s.line,
             Self::Embedded(line) => *line,
-            Self::Command { line, .. } => *line,
+            Self::Command { line, .. } | Self::Tool { line, .. } => *line,
             Self::Acronyms(line, _)
             | Self::Files(line, _)
             | Self::Control(line, _)

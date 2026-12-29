@@ -353,19 +353,31 @@ impl Parser<'_> {
                 self.take(";");
                 Ok(Statement::Embedded(line))
             }
-            "execute" => {
-                self.next();
+            "execute" | "executetool"
+                if token.is("execute")
+                    || self.tokens.get(self.pos + 1).is_some_and(|t| {
+                        t.kind == Kind::Text
+                            || t.is(".")
+                                && self
+                                    .tokens
+                                    .get(self.pos + 2)
+                                    .is_some_and(|a| a.is("async") || a.is("checkerrorlevel"))
+                    }) =>
+            {
+                let keyword = self.next();
+                let tool = keyword.is("executetool");
                 let mut check = false;
                 let mut wait = true;
                 if self.peek().line == line && self.take(".") {
                     let attr = self.name()?;
                     match attr.text.to_ascii_lowercase().as_str() {
                         "checkerrorlevel" => check = true,
-                        "async" => wait = false,
+                        "async" if !tool => wait = false,
                         _ => {
-                            return Err(
-                                attr.error(format!("Unsupported statement execute.{}", attr.text))
-                            );
+                            return Err(attr.error(format!(
+                                "Unsupported statement {}.{}",
+                                keyword.text, attr.text
+                            )));
                         }
                     }
                 }
@@ -374,6 +386,13 @@ impl Parser<'_> {
                 }
                 let command = self.next().text;
                 self.take(";");
+                if tool {
+                    return Ok(Statement::Tool {
+                        line,
+                        command,
+                        check,
+                    });
+                }
                 Ok(Statement::Command {
                     line,
                     command,

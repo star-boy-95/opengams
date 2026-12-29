@@ -345,6 +345,11 @@ impl<'a> Runtime<'a> {
                 check,
                 wait,
             } => self.execute_command(*line, "execute", command, *check, *wait)?,
+            Statement::Tool {
+                line,
+                command,
+                check,
+            } => self.tool(*line, command, *check)?,
             Statement::Embedded(line) => self.embedded(*line)?,
             Statement::Put(p) => self.put_statement(p, env)?,
             Statement::Exchange(e) => {
