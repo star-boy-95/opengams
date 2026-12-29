@@ -1,0 +1,258 @@
+//! Reproduce the decimal interval midpoint used for reported MCP
+//! marginals. Even a mathematically zero residual can have a nonzero
+//! midpoint after directed decimal rounding. Certification stays on the
+//! independent source enclosure and never uses the reported midpoint.
+mod number;
+use crate::algebra::Step;
+use crate::arithmetic::Op;
+use crate::generate::residual::ulp;
+use number::{
+    Context, Decimal as D,
+    Side::{self, *},
+};
+use opengams_native::precise::Unary;
+
+#[derive(Clone, Debug)]
+struct Range {
+    lo: D,
+    hi: D,
+}
+
+impl Range {
+    fn point(d: D) -> Self {
+        Self {
+            lo: d.clone(),
+            hi: d,
+        }
+    }
+    fn number(v: f64) -> Option<Self> {
+        Some(Self::point(D::from_double(v)?))
+    }
+    fn single(&self) -> bool {
+        self.lo.cmp(&self.hi).is_eq()
+    }
+    fn spans_zero(&self) -> bool {
+        (self.lo.negative() || self.lo.zero()) && !self.hi.negative()
+    }
+    fn neg(&self) -> Self {
+        Self {
+            lo: self.hi.neg(),
+            hi: self.lo.neg(),
+        }
+    }
+    fn abs(&self) -> Self {
+        if self.hi.negative() {
+            return self.neg();
+        }
+        if !self.lo.negative() {
+            return self.clone();
+        }
+        Self {
+            lo: D::integer(0),
+            hi: extreme(self.lo.abs(), self.hi.abs(), false),
+        }
+    }
+    fn add(&self, b: &Self, c: Context) -> Option<Self> {
+        Some(Self {
+            lo: self.lo.add(&b.lo, c, Lower)?,
+            hi: self.hi.add(&b.hi, c, Upper)?,
+        })
+    }
+    fn product(&self, b: &Self, divide: bool, c: Context) -> Option<Self> {
+        if divide && b.spans_zero() {
+            return None;
+        }
+        let op = if divide { D::div } else { D::mul };
+        let mut lo = op(&self.lo, &b.lo, c, Lower)?;
+        let mut hi = op(&self.lo, &b.lo, c, Upper)?;
+        if !self.single() || !b.single() {
+            for (p, q) in [(&self.lo, &b.hi), (&self.hi, &b.lo), (&self.hi, &b.hi)] {
+                lo = extreme(lo, op(p, q, c, Lower)?, true);
+                hi = extreme(hi, op(p, q, c, Upper)?, false);
+            }
+        }
+        Some(Self { lo, hi })
+    }
+    fn square(&self, c: Context) -> Option<Self> {
+        let a = self.abs();
+        Some(Self {
+            lo: a.lo.mul(&a.lo, c, Lower)?,
+            hi: a.hi.mul(&a.hi, c, Upper)?,
+        })
+    }
+    fn rounded(&self, op: Unary, c: Context) -> Option<Self> {
+        let one = |v: &D, side: Side| {
+            let input = if op == Unary::Sqrt {
+                v.clone()
+            } else {
+                v.clone().rounded(c, side)?
+            };
+            if op == Unary::Exp && input.abs().cmp(&D::integer(1422)).is_gt() {
+                return None;
+            }
+            let out = input.function(op, c)?;
+            if op == Unary::Sqrt && out.pow(2)?.cmp(v).is_eq() {
+                Some(out)
+            } else {
+                out.adjacent(c, side)
+            }
+        };
+        let lo = one(&self.lo, Lower)?;
+        let hi = if op == Unary::Exp && !self.single() {
+            // The reference uses exp(l) * (1 + 2 * (h-l)) as a safe
+            // upper bound when the input interval is narrow.
+            let spread = self.hi.add(&self.lo.neg(), c, Upper)?;
+            if spread.cmp(&D::from_double(0.5)?).is_lt() {
+                let factor = D::integer(1).add(&spread.mul(&D::integer(2), c, Upper)?, c, Upper)?;
+                one(&self.lo, Upper)?.mul(&factor, c, Upper)?
+            } else {
+                one(&self.hi, Upper)?
+            }
+        } else {
+            one(&self.hi, Upper)?
+        };
+        Some(Self { lo, hi })
+    }
+    fn power(&self, b: &Self, c: Context) -> Option<Self> {
+        if b.single() {
+            if b.lo.zero() {
+                return Self::number(1.);
+            }
+            let n = b.lo.out(Lower)?;
+            if n.fract() == 0. && n.abs() <= 4096. && b.lo.cmp(&D::integer(n as i32)).is_eq() {
+                let power = |d: &D| {
+                    if d.zero() && n < 0. {
+                        return None;
+                    }
+                    let exact = d.pow(n.abs() as u32)?;
+                    let (lo, hi) = if n < 0. {
+                        let one = D::integer(1);
+                        (one.div(&exact, c, Lower)?, one.div(&exact, c, Upper)?)
+                    } else {
+                        (exact.clone().rounded(c, Lower)?, exact.rounded(c, Upper)?)
+                    };
+                    if lo.cmp(&hi).is_eq() {
+                        Some(Self::point(lo))
+                    } else {
+                        Some(Self {
+                            lo: lo.adjacent(c, Lower)?,
+                            hi: lo.adjacent(c, Upper)?,
+                        })
+                    }
+                };
+                let (l, r) = (power(&self.lo)?, power(&self.hi)?);
+                return Some(Self {
+                    lo: if self.spans_zero() && n as i32 % 2 == 0 {
+                        D::integer(0)
+                    } else {
+                        extreme(l.lo, r.lo, true)
+                    },
+                    hi: extreme(l.hi, r.hi, false),
+                });
+            }
+        }
+        if self.single() && self.lo.zero() && !b.lo.negative() && !b.lo.zero() {
+            return Self::number(0.);
+        }
+        self.rounded(Unary::Log, c)?
+            .product(b, false, c)?
+            .rounded(Unary::Exp, c)
+    }
+}
+
+fn extreme(l: D, r: D, minimum: bool) -> D {
+    if if minimum {
+        r.cmp(&l).is_lt()
+    } else {
+        r.cmp(&l).is_gt()
+    } {
+        r
+    } else {
+        l
+    }
+}
+
+fn evaluate(ops: &[Step], x: &[f64], c: Context) -> Option<Range> {
+    let mut stack: Vec<Range> = vec![];
+    for &step in ops {
+        let v = match step {
+            // EPS is zero in numerical expressions. Preserve the sign
+            // of actual iterates, which can themselves be minus zero.
+            Step::Number(v) => Range::number(v + 0.)?,
+            Step::Column(j) => Range::number(*x.get(j)?)?,
+            Step::Neg => stack.pop()?.neg(),
+            Step::Function(name) => {
+                let a = stack.pop()?;
+                match name {
+                    "abs" => a.abs(),
+                    "sqr" => a.square(c)?,
+                    "sqrt" => a.rounded(Unary::Sqrt, c)?,
+                    "log" => a.rounded(Unary::Log, c)?,
+                    "exp" => a.rounded(Unary::Exp, c)?,
+                    _ => return None,
+                }
+            }
+            Step::Binary(op) => {
+                let (b, a) = (stack.pop()?, stack.pop()?);
+                match op {
+                    Op::Add => a.add(&b, c)?,
+                    Op::Sub => a.add(&b.neg(), c)?,
+                    Op::Mul | Op::Div => a.product(&b, op == Op::Div, c)?,
+                    Op::Pow => a.power(&b, c)?,
+                    _ => return None,
+                }
+            }
+            Step::Extremum(minimum) => {
+                let (b, a) = (stack.pop()?, stack.pop()?);
+                Range {
+                    lo: extreme(a.lo, b.lo, minimum),
+                    hi: extreme(a.hi, b.hi, minimum),
+                }
+            }
+            _ => return None,
+        };
+        stack.push(v);
+    }
+    if stack.len() != 1 {
+        return None;
+    }
+    stack.pop()
+}
+
+pub(super) fn middle(ops: &[Step], x: &[f64]) -> Option<f64> {
+    let mut value = evaluate(ops, x, Context(40))?;
+    let width = value.hi.add(&value.lo.neg(), Context(40), Upper)?;
+    if width.out(Upper)? > 1e-20 {
+        value = evaluate(ops, x, Context(128))?;
+    }
+    let (a, b) = (value.lo.out(Lower)?, value.hi.out(Upper)?);
+    if !a.is_finite() || !b.is_finite() || a > b || b - a > 1e-9f64.max(4. * ulp(a)) {
+        return None;
+    }
+    Some(if a == b { a } else { 0.5 * a + 0.5 * b })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Step::*;
+    #[test]
+    fn cancellation_and_last_decimal_place() {
+        let a = 0.2478885888207567;
+        let x = 0.6837805491812312;
+        let expression = [
+            Number(a),
+            Column(0),
+            Binary(Op::Add),
+            Number(a),
+            Binary(Op::Sub),
+            Number(x),
+            Binary(Op::Sub),
+        ];
+        assert_eq!(middle(&expression, &[x]), Some(6.787109374999995e-42));
+        let eps = [Column(0), Number(-0.), Binary(Op::Sub)];
+        assert_eq!(middle(&eps, &[0.]).unwrap().to_bits(), (-0f64).to_bits());
+        let log = [Column(0), Function("log"), Number(0.), Binary(Op::Sub)];
+        assert_eq!(middle(&log, &[1.]).unwrap().to_bits(), 0);
+    }
+}

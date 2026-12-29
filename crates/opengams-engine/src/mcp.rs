@@ -1,6 +1,7 @@
 //! Mixed complementarity problems. Solver candidates and the exact
 //! complementarity certificate use separate representations of each row.
 pub(crate) mod certificate;
+mod decimal;
 mod newton;
 mod sparse;
 use crate::ast::Solve;
@@ -84,8 +85,8 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
     let mut levels = Vec::with_capacity(p.rows.len());
     let mut duals = Vec::with_capacity(p.rows.len());
     for (r, j) in p.rows.iter().zip(pairs) {
-        let f = r
-            .middle(&x)
+        let f = decimal::middle(&r.expression, &x)
+            .or_else(|| r.middle(&x))
             .or_else(|| r.residual(&x).ok())
             .unwrap_or(f64::NAN);
         reduced[j] = f;

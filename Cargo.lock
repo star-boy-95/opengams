@@ -85,6 +85,8 @@ name = "opengams-engine"
 version = "0.0.0"
 dependencies = [
  "miniz_oxide",
+ "num-bigint",
+ "num-integer",
  "num-rational",
  "num-traits",
  "opengams-native",
