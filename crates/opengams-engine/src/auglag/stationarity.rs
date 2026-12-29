@@ -97,7 +97,7 @@ impl Model<'_> {
         reduced: &[f64],
         clock: &Clock,
     ) -> Option<bool> {
-        let obj = self.obj.evaluate(self.p, self.sign, x)?;
+        let obj = self.objective(x)?;
         let gradient_scale = maximum(obj.g.iter().copied()).max(1.);
         let violates = |j: usize, mut slope: f64| {
             let v = &self.p.cols[j];
@@ -231,7 +231,7 @@ impl Model<'_> {
     }
 
     pub(super) fn movement(&self, x: &[f64], reduced: &[f64], clock: &Clock) -> Option<Movement> {
-        let obj = self.obj.evaluate(self.p, self.sign, x)?;
+        let obj = self.objective(x)?;
         let mut probes = 0;
         let mut rays = 0;
         let mut descent = false;
@@ -328,9 +328,9 @@ impl Model<'_> {
                 step *= 0.5;
                 continue;
             }
-            let small = self.obj.evaluate(self.p, self.sign, &y)?;
+            let small = self.objective(&y)?;
             y[j] = x[j] + direction * step;
-            let large = self.obj.evaluate(self.p, self.sign, &y)?;
+            let large = self.objective(&y)?;
             let improving = small.f < f - 1e-9f64.max(16. * spacing)
                 && large.f < small.f.min(f - TOL.max(64. * spacing));
             let falling = g * direction < 0.

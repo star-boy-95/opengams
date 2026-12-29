@@ -4,9 +4,10 @@ use super::descent::centered;
 use super::{
     Model, Problem, Row, TOL, maximum, objective::linear_term, stationarity::all_slopes, sum,
 };
-use crate::algebra::Step;
+use crate::algebra::{Step, activity};
 use crate::arithmetic::Op;
-use crate::generate::residual::ulp;
+use crate::generate::residual::{Evaluation, ulp};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 pub(super) type Sizes = BTreeMap<usize, f64>;
@@ -119,6 +120,68 @@ impl Model<'_> {
             pending = linked;
         }
         Some(sizes)
+    }
+}
+
+/// A conversion is common to every occurrence of its column. Sum the
+/// adjoints in physical units first. Applying the conversion separately
+/// on each path loses digits in the projected gradient at a balance.
+pub(super) struct Coordinates<'a> {
+    units: &'a Sizes,
+    original: &'a Problem,
+    objective: Vec<Step>,
+}
+
+pub(super) struct Point<'a> {
+    pub x: &'a [f64],
+    physical: Option<(&'a Coordinates<'a>, Vec<f64>)>,
+}
+
+impl<'a> Point<'a> {
+    pub(super) fn new(x: &'a [f64], coords: Option<&'a Coordinates<'_>>) -> Self {
+        let physical = coords.map(|c| {
+            let mut y = x.to_vec();
+            for (&j, &scale) in c.units {
+                y[j] *= scale;
+            }
+            (c, y)
+        });
+        Self { x, physical }
+    }
+
+    fn nonlinear(&self, ops: &[Step], line: usize) -> Option<Evaluation<'static>> {
+        let y = self.physical.as_ref().map_or(self.x, |(_, y)| y.as_slice());
+        let (value, mut grad) = activity::gradient(ops, y, line).ok()?;
+        if let Some((c, _)) = &self.physical {
+            for (j, a) in &mut grad {
+                if let Some(scale) = c.units.get(j) {
+                    *a *= scale;
+                }
+                if !a.is_finite() {
+                    return None;
+                }
+            }
+        }
+        grad.retain(|_, a| a.abs() > 1e-18);
+        Some(Evaluation {
+            value,
+            gradient: Cow::Owned(grad),
+        })
+    }
+
+    pub(super) fn row<'r>(&self, i: usize, row: &'r Row) -> Option<Evaluation<'r>> {
+        if let Some((c, _)) = &self.physical
+            && row.affine.is_none()
+        {
+            self.nonlinear(&c.original.rows[i].folded, row.line)
+        } else {
+            row.evaluate(self.x)
+        }
+    }
+
+    pub(super) fn objective(&self, rest: &[Step], line: usize) -> Option<Evaluation<'static>> {
+        let ops = self.physical.as_ref().map_or(rest, |(c, _)| &c.objective);
+        self.nonlinear(ops, line)
     }
 }
 
@@ -283,6 +346,26 @@ impl Retry {
             factor,
             shift,
         })
+    }
+
+    pub(super) fn solver<'a>(&'a self, original: &'a Model<'_>) -> Option<Model<'a>> {
+        let mut m = Model::new(&self.p, original.sign < 0.);
+        if !self.units.is_empty() {
+            let mut objective = original.obj.rest.clone();
+            if self.factor != 1. && !objective.is_empty() {
+                objective.insert(0, Step::Number(self.factor));
+                objective.push(Step::Binary(Op::Mul));
+            }
+            if self.shift != 0. {
+                objective = centered(&objective)?;
+            }
+            m.coords = Some(Coordinates {
+                units: &self.units,
+                original: original.p,
+                objective,
+            });
+        }
+        Some(m)
     }
 
     pub(super) fn restore(&self, mut x: Vec<f64>) -> Option<Vec<f64>> {

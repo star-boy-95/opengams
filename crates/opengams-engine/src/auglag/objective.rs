@@ -1,6 +1,6 @@
 //! Eliminate a free objective variable only when a single equality
 //! determines it with a nonzero constant coefficient.
-use super::{Problem, Value};
+use super::{Problem, Value, units::Point};
 use crate::algebra::{Step, activity};
 use crate::arithmetic::{Op, compensated as sum};
 
@@ -110,7 +110,8 @@ impl Objective {
         })
     }
 
-    pub(super) fn evaluate(&self, p: &Problem, sign: f64, x: &[f64]) -> Option<Value> {
+    pub(super) fn evaluate(&self, p: &Problem, sign: f64, at: &Point<'_>) -> Option<Value> {
+        let x = at.x;
         let mut g = vec![0.; x.len()];
         let free = |j: usize| p.cols[j].lo < p.cols[j].up;
         let f = if let Some(i) = self.row {
@@ -126,13 +127,13 @@ impl Objective {
                 }
                 factor * value
             } else {
-                let (value, grad) = activity::gradient(&self.rest, x, r.line).ok()?;
-                for (j, c) in grad {
-                    if free(j) && c.abs() > 1e-18 {
+                let eval = at.objective(&self.rest, r.line)?;
+                for (&j, &c) in eval.gradient.iter() {
+                    if free(j) {
                         g[j] = factor * c;
                     }
                 }
-                factor * value
+                factor * eval.value
             }
         } else {
             if free(0) {

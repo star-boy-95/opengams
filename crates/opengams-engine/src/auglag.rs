@@ -27,6 +27,7 @@ use box_search::Stop;
 use objective::Objective;
 use stationarity::Movement;
 use std::time::Instant;
+use units::{Coordinates, Point};
 
 struct Clock {
     started: Instant,
@@ -92,12 +93,12 @@ impl Constraint<'_> {
         self.lambda = value.clamp(minimum, MAX_PENALTY);
     }
 
-    fn estimate_scale(&self, x: &[f64], probe: Option<&[f64]>) -> Option<f64> {
-        let at = self.row.evaluate(x)?;
+    fn estimate_scale(&self, x: &Point<'_>, probe: Option<&Point<'_>>) -> Option<f64> {
+        let at = x.row(self.index, self.row)?;
         let mut norm = maximum(at.gradient.values().copied());
         if norm < 1e-12
             && self.row.affine.is_none()
-            && let Some(other) = probe.and_then(|y| self.row.evaluate(y))
+            && let Some(other) = probe.and_then(|y| y.row(self.index, self.row))
         {
             norm = maximum(other.gradient.values().copied());
         }
@@ -120,6 +121,7 @@ fn objective_scale(g: &[f64]) -> f64 {
 
 struct Model<'a> {
     p: &'a Problem,
+    coords: Option<Coordinates<'a>>,
     sign: f64,
     obj: Objective,
     bounds: Bounds<'a>,
@@ -166,6 +168,7 @@ impl<'a> Model<'a> {
         }
         Self {
             p,
+            coords: None,
             sign: if maximize { -1. } else { 1. },
             obj,
             bounds,
@@ -175,21 +178,31 @@ impl<'a> Model<'a> {
         }
     }
 
+    fn objective(&self, x: &[f64]) -> Option<Value> {
+        self.obj
+            .evaluate(self.p, self.sign, &Point::new(x, self.coords.as_ref()))
+    }
+
     fn valid(&self, x: &[f64]) -> bool {
+        let point = Point::new(x, self.coords.as_ref());
         x.iter().all(|v| v.is_finite())
-            && self.obj.evaluate(self.p, self.sign, x).is_some()
-            && self.constraints.iter().all(|c| c.row.evaluate(x).is_some())
+            && self.obj.evaluate(self.p, self.sign, &point).is_some()
+            && self
+                .constraints
+                .iter()
+                .all(|c| point.row(c.index, c.row).is_some())
     }
 
     fn augmented(&self, x: &[f64]) -> Option<Value> {
-        let mut value = self.obj.evaluate(self.p, self.sign, x)?;
+        let point = Point::new(x, self.coords.as_ref());
+        let mut value = self.obj.evaluate(self.p, self.sign, &point)?;
         let inverse = 1. / self.scale;
         value.f *= inverse;
         for g in &mut value.g {
             *g *= inverse;
         }
         for c in &self.constraints {
-            let at = c.row.evaluate(x)?;
+            let at = point.row(c.index, c.row)?;
             let inverse = 1. / c.scale;
             let residual = c.sign * at.value * inverse;
             let w = c.lambda + self.penalty * residual;
@@ -213,8 +226,9 @@ impl<'a> Model<'a> {
 
     fn violations(&self, x: &[f64]) -> Option<Violations> {
         let mut out = Violations::default();
+        let point = Point::new(x, self.coords.as_ref());
         for c in &self.constraints {
-            let eval = c.row.evaluate(x)?;
+            let eval = point.row(c.index, c.row)?;
             let residual = c.sign * eval.value;
             let error = if c.equality() {
                 residual.abs()
@@ -250,14 +264,17 @@ impl<'a> Model<'a> {
     fn run(&mut self, clock: &Clock, limit: i32) -> Option<Outcome> {
         let mut x = self.bounds.start(|x| self.valid(x))?;
         let unconstrained = self.constraints.is_empty();
-        let initial = self.obj.evaluate(self.p, self.sign, &x)?;
+        let initial = self.objective(&x)?;
         let mut unbounded = false;
         if !unconstrained {
             self.scale = objective_scale(&initial.g);
             let probe = self.bounds.nudge(&x, 1., false);
-            let probe = self.valid(&probe).then_some(probe.as_slice());
+            let probe = self
+                .valid(&probe)
+                .then(|| Point::new(&probe, self.coords.as_ref()));
+            let point = Point::new(&x, self.coords.as_ref());
             for c in &mut self.constraints {
-                c.scale = c.estimate_scale(&x, probe)?;
+                c.scale = c.estimate_scale(&point, probe.as_ref())?;
             }
         }
         let mut previous = f64::INFINITY;
@@ -278,7 +295,7 @@ impl<'a> Model<'a> {
                 break;
             }
             if !unconstrained && outer > 0 {
-                let smaller = objective_scale(&self.obj.evaluate(self.p, self.sign, &x)?.g);
+                let smaller = objective_scale(&self.objective(&x)?.g);
                 if smaller < 0.5 * self.scale {
                     let ratio = self.scale / smaller;
                     for c in &mut self.constraints {
@@ -303,7 +320,7 @@ impl<'a> Model<'a> {
                 interrupt = Some(inner);
                 break;
             }
-            let objective = self.obj.evaluate(self.p, self.sign, &x)?;
+            let objective = self.objective(&x)?;
             let v = self.violations(&x)?;
             let feasible = v.raw < TOL && v.scaled < TOL;
             if norm <= tol.max(TOL) && feasible && saddles < 2 {
@@ -353,8 +370,9 @@ impl<'a> Model<'a> {
                 }
                 continue;
             }
+            let point = Point::new(&x, self.coords.as_ref());
             for c in &mut self.constraints {
-                let value = c.sign * c.row.evaluate(&x)?.value / c.scale;
+                let value = c.sign * point.row(c.index, c.row)?.value / c.scale;
                 c.update(c.lambda + self.penalty * value);
             }
             if (v.raw > TOL || v.scaled > TOL) && v.scaled > 0.25 * previous {
@@ -908,5 +926,19 @@ mod tests {
         );
         assert_eq!(out["solves"][0]["model_status"], 7, "{out}");
         assert_eq!(out["state"]["models"]["m"]["results"]["iterusd"], 1.);
+    }
+
+    #[test]
+    fn repeated_columns_accumulate_their_slope_before_unit_conversion() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let out = solve_source(
+            "positive variables x,y; variable z; equations o,b; o..z=e=1e9*(x+y+(sqr(x)+2*sqr(y))/1e-6); b..x+sqr(x)+y-1e-6=g=0; x.l=4e-7; y.l=6e-7; option iterlim=250; model m/all/; solve m using nlp min z;",
+        );
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 2, "{out}");
+        assert!((r["reduced_costs"][1].as_f64().unwrap() + 111.46256923675537).abs() < 1e-4);
+        assert!((r["reduced_costs"][2].as_f64().unwrap() - 111.46271657943726).abs() < 1e-4);
     }
 }

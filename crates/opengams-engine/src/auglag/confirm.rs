@@ -139,7 +139,7 @@ impl Model<'_> {
                 check.p.options.insert("reslim".into(), seconds);
                 crate::nonlinear::solve(&check.p, s, false, None).ok()?
             } else {
-                let mut m = Model::new(&check.p, self.sign < 0.);
+                let mut m = check.solver(self)?;
                 let out = m.run(clock, left)?;
                 m.finish(out, clock, s.line).ok()?
             };

@@ -191,7 +191,7 @@ impl Refinement<'_> {
             );
             crate::linear::solve(&retry.p, self.solve, "simplex").ok()?
         } else {
-            let mut scaled = Model::new(&retry.p, m.sign < 0.);
+            let mut scaled = retry.solver(m)?;
             let out = scaled.run(self.clock, left)?;
             scaled.finish(out, self.clock, self.solve.line).ok()?
         };
