@@ -205,10 +205,11 @@ impl Runtime<'_> {
         if self.before.is_none() {
             self.before = Some(self.snapshot());
         }
-        Err(Diagnostic::gap(
-            stmt.line,
-            format!("{} model generation", stmt.kind),
-        ))
+        let p = crate::generate::generate(self, stmt)?;
+        if self.options.check_only {
+            return self.accept(stmt, &p, crate::results::Solution::checked_model());
+        }
+        Err(Diagnostic::gap(stmt.line, format!("{} solver", stmt.kind)))
     }
 }
 

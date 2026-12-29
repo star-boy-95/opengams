@@ -1,5 +1,6 @@
 //! Standalone interpreter for OpenGAMS source text.
 #![forbid(unsafe_code)]
+mod algebra;
 pub mod arithmetic;
 pub mod ast;
 mod check;
@@ -8,10 +9,12 @@ mod domains;
 pub mod error;
 mod fields;
 pub mod gdx;
+mod generate;
 mod index;
 pub mod lexer;
 mod model;
 pub mod parser;
+mod results;
 mod runtime;
 pub mod source;
 mod sparse;
@@ -94,7 +97,7 @@ mod tests {
     #[test]
     fn refuses_unhandled_code() {
         let job = Job {
-            source: "* comment\n\nsolve m using mcp;".into(),
+            source: "* comment\n\nexecute_loadpoint 'a.gdx';".into(),
             ..Job::default()
         };
         assert_eq!(run(&job)["unsupported"]["line"], 3);

@@ -1,0 +1,596 @@
+//! Expand equation domains into ordered rows and assign columns at first
+//! use. The objective, when present, is column zero.
+use crate::algebra::{self, Affine, Step};
+use crate::arithmetic::{Op, truth};
+use crate::ast::*;
+use crate::error::{Diagnostic, Result};
+use crate::fields::{LEVEL, SCALE};
+use crate::index::Domain;
+use crate::runtime::{Env, Runtime};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+#[derive(Debug)]
+pub struct Column {
+    pub name: String,
+    pub key: Key,
+    pub lo: f64,
+    pub up: f64,
+    pub initial: f64,
+    pub integer: bool,
+}
+
+#[derive(Debug)]
+pub struct Row {
+    pub name: String,
+    pub key: Key,
+    pub sense: &'static str,
+    pub expression: Vec<Step>,
+    pub affine: Option<Affine>,
+    pub rhs: f64,
+    pub line: usize,
+    pub pair: Option<usize>,
+}
+impl Row {
+    pub fn bounds(&self) -> (f64, f64) {
+        (
+            if matches!(self.sense, "e" | "g") {
+                self.rhs
+            } else {
+                f64::NEG_INFINITY
+            },
+            if matches!(self.sense, "e" | "l") {
+                self.rhs
+            } else {
+                f64::INFINITY
+            },
+        )
+    }
+}
+#[derive(Default, Debug)]
+pub struct Problem {
+    pub cols: Vec<Column>,
+    pub rows: Vec<Row>,
+    pub options: BTreeMap<String, f64>,
+}
+impl Problem {
+    pub fn nonzeros(&self) -> usize {
+        self.rows
+            .iter()
+            .map(|r| {
+                if let Some(a) = &r.affine {
+                    a.terms.len()
+                } else {
+                    r.expression
+                        .iter()
+                        .filter_map(|s| {
+                            if let Step::Column(j) = s {
+                                Some(*j)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<HashSet<_>>()
+                        .len()
+                }
+            })
+            .sum()
+    }
+    fn drop_unused(&mut self, objective: bool) {
+        let mut used = vec![false; self.cols.len()];
+        if objective && let Some(x) = used.first_mut() {
+            *x = true;
+        }
+        for r in &self.rows {
+            if let Some(a) = &r.affine {
+                for &j in a.terms.keys() {
+                    used[j] = true;
+                }
+            } else {
+                for s in &r.expression {
+                    if let Step::Column(j) = s {
+                        used[*j] = true;
+                    }
+                }
+            }
+        }
+        if used.iter().all(|&x| x) {
+            return;
+        }
+        let mut place = vec![None; used.len()];
+        for (i, col) in std::mem::take(&mut self.cols).into_iter().enumerate() {
+            if used[i] {
+                place[i] = Some(self.cols.len());
+                self.cols.push(col);
+            }
+        }
+        for r in &mut self.rows {
+            if let Some(a) = &mut r.affine {
+                a.terms = std::mem::take(&mut a.terms)
+                    .into_iter()
+                    .filter_map(|(j, x)| place[j].map(|p| (p, x)))
+                    .collect();
+            }
+            for step in &mut r.expression {
+                if let Step::Column(j) = step {
+                    *step = place[*j].map_or(Step::Absent, Step::Column);
+                }
+            }
+        }
+    }
+}
+
+fn full(labels: &Labels, name: &str, k: &[Label]) -> String {
+    if k.is_empty() {
+        name.into()
+    } else {
+        format!("{name}({})", labels.key(k).join(","))
+    }
+}
+fn model_error(s: &Solve, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::new("ModelError", s.line, 0, message)
+}
+
+#[derive(Default)]
+struct Builder {
+    p: Problem,
+    lookup: HashMap<String, HashMap<Key, usize>>,
+    hold: bool,
+    instructions: usize,
+}
+impl Builder {
+    fn column(
+        &mut self,
+        rt: &Runtime<'_>,
+        name: &str,
+        key: Key,
+        objective: bool,
+        line: usize,
+    ) -> Result<Step> {
+        let vs = rt
+            .vars
+            .get(name)
+            .ok_or_else(|| Diagnostic::gap(line, "undeclared column"))?;
+        let keys = self.lookup.entry(name.into()).or_default();
+        if let Some(&j) = keys.get(&key) {
+            return Ok(Step::Column(j));
+        }
+        rt.validate_key(name, &vs.domain, &key, line, true)?;
+        let (lo, up) = vs.bounds(&key);
+        if self.hold && !objective && lo == up {
+            return Ok(Step::Number(lo));
+        }
+        let mut initial = vs.get(LEVEL, &key);
+        if lo.is_finite() && initial < lo {
+            initial = lo;
+        }
+        if up.is_finite() && initial > up {
+            initial = up;
+        }
+        let integer = vs.discrete() && vs.get(SCALE, &key) != f64::INFINITY;
+        let j = self.p.cols.len();
+        if j >= 2_000_000 {
+            return Err(Diagnostic::gap(line, "column count limit"));
+        }
+        keys.insert(key.clone(), j);
+        self.p.cols.push(Column {
+            name: name.into(),
+            key,
+            lo,
+            up,
+            initial,
+            integer,
+        });
+        Ok(Step::Column(j))
+    }
+    fn expr(&mut self, rt: &Runtime<'_>, id: Id, env: &Env, ops: &mut Vec<Step>) -> Result<()> {
+        let node = &rt.program.exprs[id];
+        let line = node.line;
+        self.instructions += 1;
+        if self.instructions > 20_000_000 {
+            return Err(Diagnostic::gap(line, "equation operation limit"));
+        }
+        let step = match &node.expr {
+            Expr::Ref(r) if rt.vars.contains_key(&r.name) && r.attr.is_empty() => {
+                if let Some(key) = rt.key(&r.args, env)? {
+                    self.column(rt, &r.name, key, false, line)?
+                } else {
+                    Step::Number(0.0)
+                }
+            }
+            Expr::Neg(a) if let Expr::Number(x) = rt.program.exprs[*a].expr => {
+                Step::Number(crate::arithmetic::neg(x))
+            }
+            Expr::Neg(a) => {
+                self.expr(rt, *a, env, ops)?;
+                Step::Neg
+            }
+            Expr::Binary(Op::When, a, c) => {
+                if rt.condition(*c, env)? {
+                    return self.expr(rt, *a, env, ops);
+                }
+                Step::Number(0.0)
+            }
+            Expr::Binary(op @ (Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Pow), a, b) => {
+                self.expr(rt, *a, env, ops)?;
+                self.expr(rt, *b, env, ops)?;
+                Step::Binary(*op)
+            }
+            Expr::Call(name, args)
+                if matches!(name.as_str(), "sum" | "prod") && args.len() == 2 =>
+            {
+                let domain = Domain::build(rt, &[args[0]], env, true)?;
+                let sum = name == "sum";
+                let mut empty = true;
+                domain.walk(rt, env, &mut |scope| {
+                    self.expr(rt, args[1], scope, ops)?;
+                    if !empty {
+                        ops.push(Step::Binary(if sum { Op::Add } else { Op::Mul }));
+                    }
+                    empty = false;
+                    Ok(())
+                })?;
+                if empty {
+                    ops.push(Step::Number(if sum { 0.0 } else { 1.0 }));
+                }
+                return Ok(());
+            }
+            Expr::Call(name, args)
+                if matches!(name.as_str(), "min" | "max") && !args.is_empty() =>
+            {
+                for (n, &arg) in args.iter().enumerate() {
+                    self.expr(rt, arg, env, ops)?;
+                    if n != 0 {
+                        ops.push(Step::Extremum(name == "min"));
+                    }
+                }
+                return Ok(());
+            }
+            Expr::Call(name, args) if name == "ifthen" && args.len() == 3 => {
+                let branch = if truth(rt.eval(args[0], env)?) {
+                    args[1]
+                } else {
+                    args[2]
+                };
+                return self.expr(rt, branch, env, ops);
+            }
+            Expr::Call(name, args)
+                if matches!(name.as_str(), "power" | "rpower") && args.len() == 2 =>
+            {
+                self.expr(rt, args[0], env, ops)?;
+                self.expr(rt, args[1], env, ops)?;
+                Step::Binary(Op::Pow)
+            }
+            Expr::Call(name, args)
+                if args.len() == 1
+                    && let Some(fun) = unary(name) =>
+            {
+                self.expr(rt, args[0], env, ops)?;
+                Step::Function(fun)
+            }
+            _ => Step::Number(rt.eval(id, env)?),
+        };
+        ops.push(step);
+        Ok(())
+    }
+    fn equation(
+        &mut self,
+        rt: &Runtime<'_>,
+        eq: &Equation,
+        flip: bool,
+        matched: bool,
+    ) -> Result<()> {
+        let head = &eq.head;
+        let name = &head.name;
+        let line = head.line;
+        let f = rt
+            .eqs
+            .get(name)
+            .ok_or_else(|| Diagnostic::gap(line, "missing equation"))?;
+        let outer = Env::new();
+        let mut plan = Domain::build(rt, &head.args, &outer, false)?;
+        plan.filters.extend(eq.condition);
+        let mut seen = HashSet::new();
+        plan.walk(rt, &outer, &mut |env| {
+            let Some(key) = rt.key(&head.args, env)? else {
+                return Ok(());
+            };
+            rt.validate_key(name, &f.domain, &key, line, true)?;
+            if !seen.insert(key.clone()) {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!(
+                        "The lags in the head of equation '{name}' give '{}' twice",
+                        rt.program.labels.key(&key).join(".")
+                    ),
+                ));
+            }
+            let mut expression = Vec::new();
+            self.expr(rt, eq.left, env, &mut expression)?;
+            let split = expression.len();
+            self.expr(rt, eq.right, env, &mut expression)?;
+            let mut sense = eq.relation;
+            let rhs = if split + 1 == expression.len()
+                && let Step::Number(n) = expression[split]
+            {
+                n
+            } else {
+                0.0
+            };
+            let mut vacuous = false;
+            if matches!(sense, "l" | "g") {
+                let inf = if sense == "l" {
+                    f64::INFINITY
+                } else {
+                    f64::NEG_INFINITY
+                };
+                if rhs == inf {
+                    expression[split] = Step::Number(0.0);
+                    vacuous = true;
+                }
+                if split == 1 && matches!(expression[0],Step::Number(x) if x==-inf) {
+                    expression[0] = Step::Number(0.0);
+                    vacuous = true;
+                }
+            }
+            if flip {
+                sense = match sense {
+                    "l" => "g",
+                    "g" => "l",
+                    s => s,
+                };
+                expression.insert(split, Step::Neg);
+                expression.push(Step::Neg);
+            }
+            expression.push(Step::Binary(Op::Sub));
+            let affine = algebra::collect(&expression, line)?;
+            let rhs = if let Some(a) = &affine {
+                if !a.constant.is_finite() || a.terms.values().any(|x| !x.is_finite()) {
+                    return Err(Diagnostic::eval(
+                        line,
+                        format!(
+                            "Overflow in equation {}",
+                            full(&rt.program.labels, name, &key)
+                        ),
+                    ));
+                }
+                if a.terms.is_empty() && self.hold && !matched {
+                    if vacuous || sense == "n" {
+                        return Ok(());
+                    }
+                    return Err(Diagnostic::gap(
+                        line,
+                        "exact check of a row eliminated by holdfixed",
+                    ));
+                }
+                if a.constant == 0.0 { 0.0 } else { -a.constant }
+            } else if flip {
+                -rhs
+            } else {
+                rhs
+            };
+            if self.p.rows.len() >= 2_000_000 {
+                return Err(Diagnostic::gap(line, "row count limit"));
+            }
+            self.p.rows.push(Row {
+                name: name.clone(),
+                key,
+                sense,
+                expression,
+                affine,
+                rhs,
+                line,
+                pair: None,
+            });
+            Ok(())
+        })
+    }
+}
+fn unary(name: &str) -> Option<&'static str> {
+    [
+        "sqr", "sqrt", "exp", "log", "log10", "log2", "sin", "cos", "tan", "abs", "arctan",
+        "arcsin", "arccos", "sinh", "cosh", "tanh",
+    ]
+    .into_iter()
+    .find(|&n| n == name)
+}
+
+pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<Problem> {
+    let name = &s.name;
+    let m = rt
+        .models
+        .list
+        .get(name)
+        .ok_or_else(|| model_error(s, format!("Undeclared model '{name}'")))?;
+    let mut b = Builder::default();
+    b.p.options.clone_from(&rt.settings);
+    b.p.options.extend(m.options.clone());
+    b.hold = b.p.options.get("holdfixed").is_some_and(|&v| v != 0.0);
+    if !s.objective.is_empty() {
+        let obj = &s.objective;
+        let Some(v) = rt.vars.get(obj) else {
+            return Err(model_error(
+                s,
+                format!("Objective variable '{obj}' is not declared"),
+            ));
+        };
+        if !v.domain.is_empty() {
+            return Err(model_error(
+                s,
+                format!("Objective variable '{obj}' must be a scalar variable"),
+            ));
+        }
+        b.column(rt, obj, vec![], true, s.line)?;
+    }
+    for eq in &m.excluded {
+        if !rt.eqs.contains_key(eq) {
+            return Err(model_error(
+                s,
+                format!("Model '{name}' excludes unknown equation '{eq}'"),
+            ));
+        }
+    }
+    let equations = if !m.defined {
+        &rt.models.order
+    } else {
+        &m.equations
+    };
+    for eq in equations {
+        if m.excluded.contains(eq) {
+            continue;
+        }
+        if !rt.eqs.contains_key(eq) {
+            return Err(model_error(
+                s,
+                format!("Model '{name}' references unknown equation '{eq}'"),
+            ));
+        }
+        let Some(def) = rt.models.definitions.get(eq) else {
+            if !m.defined {
+                continue;
+            }
+            return Err(model_error(
+                s,
+                format!("Equation '{eq}' declared but never defined with '..'"),
+            ));
+        };
+        let pair = m.pairs.get(eq).filter(|_| s.kind == "mcp");
+        b.equation(
+            rt,
+            def,
+            pair.is_some_and(|p| p.starts_with('-')),
+            pair.is_some(),
+        )?;
+    }
+    b.p.drop_unused(!s.objective.is_empty());
+    if matches!(s.kind.as_str(), "rmip" | "rminlp" | "rmiqcp") {
+        for col in &mut b.p.cols {
+            col.integer = false;
+        }
+    }
+    if s.kind == "mcp" {
+        b.p.match_pairs(rt, s, &m.pairs)?;
+    }
+    b.p.validate(rt, s)?;
+    Ok(b.p)
+}
+
+impl Problem {
+    fn validate(&self, rt: &Runtime<'_>, s: &Solve) -> Result<()> {
+        let name = &s.name;
+        let kind = s.kind.to_ascii_uppercase();
+        let labels = &rt.program.labels;
+        if s.kind == "cns" {
+            let eq = self.rows.iter().filter(|r| r.sense == "e").count();
+            let free = self.cols.iter().filter(|v| v.lo != v.up).count();
+            if eq != free || eq == 0 {
+                return Err(model_error(
+                    s,
+                    format!(
+                        "CNS model '{name}' is not square: {eq} equality equation(s) but {free} unfixed variable(s)"
+                    ),
+                ));
+            }
+        }
+        if matches!(s.kind.as_str(), "lp" | "mip" | "rmip") {
+            let nl = self
+                .rows
+                .iter()
+                .filter(|r| r.affine.is_none())
+                .take(5)
+                .map(|r| full(labels, &r.name, &r.key))
+                .collect::<Vec<_>>();
+            if !nl.is_empty() {
+                return Err(model_error(
+                    s,
+                    format!(
+                        "Model '{name}' solved as {kind} contains nonlinear equation(s): {}. Use 'using NLP' instead.",
+                        nl.join(", ")
+                    ),
+                ));
+            }
+        }
+        if matches!(
+            s.kind.as_str(),
+            "lp" | "nlp" | "qcp" | "dnlp" | "mcp" | "cns"
+        ) {
+            let discrete = self
+                .cols
+                .iter()
+                .filter(|c| c.integer)
+                .take(5)
+                .map(|v| full(labels, &v.name, &v.key))
+                .collect::<Vec<_>>();
+            if !discrete.is_empty() {
+                let hint = if s.kind == "lp" {
+                    "Use 'using MIP' or 'using RMIP'"
+                } else {
+                    "Discrete variables are not supported in continuous NLP/QCP/DNLP/MCP/CNS; use MINLP or MIQCP, or RMINLP or RMIQCP to relax them"
+                };
+                return Err(model_error(
+                    s,
+                    format!(
+                        "Model '{name}' solved as {kind} contains discrete variable(s): {}. {hint}.",
+                        discrete.join(", ")
+                    ),
+                ));
+            }
+        }
+        for v in &self.cols {
+            if !v.initial.is_finite()
+                || v.lo.is_nan()
+                || v.up.is_nan()
+                || v.lo == f64::INFINITY
+                || v.up == f64::NEG_INFINITY
+            {
+                return Err(Diagnostic::gap(s.line, "invalid bounds or initial level"));
+            }
+        }
+        Ok(())
+    }
+
+    fn match_pairs(
+        &mut self,
+        rt: &Runtime<'_>,
+        s: &Solve,
+        pairs: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let labels = &rt.program.labels;
+        let lookup: HashMap<_, _> = self
+            .cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| ((c.name.as_str(), &c.key), i))
+            .collect();
+        let mut missing = Vec::new();
+        for row in std::mem::take(&mut self.rows) {
+            let mut row = row;
+            if let Some(text) = pairs.get(&row.name)
+                && let Some((_, var)) = text.split_once('.')
+            {
+                row.pair = lookup.get(&(var, &row.key)).copied();
+                if row.pair.is_none() {
+                    if let Some(v) = rt.vars.get(var)
+                        && v.bounds(&row.key).0 == v.bounds(&row.key).1
+                    {
+                        continue;
+                    }
+                    missing.push(format!("{} with {var}", full(labels, &row.name, &row.key)));
+                }
+            }
+            self.rows.push(row);
+        }
+        if !missing.is_empty() {
+            let tail = if missing.len() > 5 { ", ..." } else { "" };
+            return Err(model_error(
+                s,
+                format!(
+                    "MCP model '{}' matches {} equation(s) with variables that do not exist or do not appear in the model: {}{tail}",
+                    s.name,
+                    missing.len(),
+                    missing[..5.min(missing.len())].join(", ")
+                ),
+            ));
+        }
+        Ok(())
+    }
+}

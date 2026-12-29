@@ -5,11 +5,12 @@ This branch is experimental. Programs now reach sets, aliases, range and tuple e
 lazy dollar conditions, assignments and display records. The expression
 parser keeps nodes in one arena. The reference capture ran all 2,136 tests
 (58 skipped) and produced 14,772 unique jobs including inputs and options.
-The checker tracks visibility and data in source order. The first model sweep matches 3,404 jobs including refusals, with 471
+The checker tracks visibility and data in source order. The generation sweep matches 4,226 jobs including refusals, with 776
 differences. Equation definition and mixed-domain checks dominate them.
 The harness separately records the first pre-solve difference. Of 5,846
 paired snapshots from tests, 5,837 matched bit for bit. All 5,000 random
-pre-solve snapshots match. All those solves are still unsupported. Aggregates, filters, subscript shifts and simultaneous writes
+pre-solve snapshots match. 1,475 generated jobs now match at model generation (all refusals), with
+3,525 solves still unsupported. Aggregates, filters, subscript shifts and simultaneous writes
 now share a domain walk. Ordered prefix scans reduced the two slowest
 walks to 0.021 s in one run. Full replacements have a separate proof
 that skipped entries are zero. Nonfinite factors still visit every tuple. Reference execution for 1,430 jobs needs external code and
@@ -77,7 +78,9 @@ Do not interpret the elapsed time of refusals as a speedup.
 ## Next
 
 Fields, equation definitions, model lists and solve clauses reach the point
-of generation. Next expand rows and verify a small LP. The private Python
+of generation. The row builder retains the source operations separately
+from the collected coefficients. Check-only runs emit model attributes
+and ordered columns and rows. Next verify a small LP. The private Python
 Ghana baseline and none scenario completed in 241.67 seconds (one run).
 Public references now run in a worker with a hard timeout. The C bridge in opengams-native has LP and
 MIP tests. It returns an unverified candidate. Keep exact verification independent of folded rows.

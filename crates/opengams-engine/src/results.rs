@@ -1,0 +1,206 @@
+//! Model result attributes and output records. Check-only runs leave all
+//! solution fields untouched while recording the generated model.
+use crate::arithmetic::{NA, number};
+use crate::ast::*;
+use crate::error::{Diagnostic, Result};
+use crate::fields::{LEVEL, LOWER, MARGINAL, UPPER};
+use crate::generate::Problem;
+use crate::runtime::Runtime;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+#[derive(Default, Debug)]
+pub struct Solution {
+    pub solver: &'static str,
+    pub model_status: u8,
+    pub solve_status: u8,
+    pub objective: Option<f64>,
+    pub bound: Option<f64>,
+    pub gap: Option<f64>,
+    pub primal: Vec<f64>,
+    pub reduced: Vec<f64>,
+    pub levels: Vec<f64>,
+    pub duals: Vec<f64>,
+    pub iterations: i32,
+    pub nodes: i64,
+}
+
+impl Solution {
+    pub fn checked_model() -> Self {
+        Self {
+            solver: "check-only",
+            model_status: 14,
+            solve_status: 1,
+            ..Self::default()
+        }
+    }
+
+    fn attrs(&self, s: &Solve, p: &Problem, iteration: f64) -> BTreeMap<String, f64> {
+        let models = "lp mip rmip nlp mcp mpec rmpec cns dnlp rminlp minlp qcp miqcp rmiqcp emp";
+        let proc = models
+            .split_whitespace()
+            .position(|k| k == s.kind)
+            .map_or(0, |i| i + 1);
+        let mut out = BTreeMap::new();
+        for k in "numredef handle domusd numdepnd numvarproj rescalc resderiv resin resout"
+            .split_whitespace()
+        {
+            out.insert(k.into(), 0.0);
+        }
+        for k in "robj sysident sysver rngbndmax rngbndmin rngmatmax rngmatmin rngrhsmax rngrhsmin"
+            .split_whitespace()
+        {
+            out.insert(k.into(), NA);
+        }
+        let nl = if p.rows.iter().any(|r| r.affine.is_none()) {
+            NA
+        } else {
+            0.0
+        };
+        let optimal = matches!(self.model_status, 1 | 2);
+        let valid = if optimal || self.model_status == 16 {
+            0.0
+        } else {
+            NA
+        };
+        let z = self.objective.unwrap_or(0.0);
+        let bound = self.bound.unwrap_or({
+            if optimal && matches!(s.kind.as_str(), "mip" | "minlp" | "miqcp") {
+                z
+            } else {
+                NA
+            }
+        });
+        let gap = if self.primal.is_empty() {
+            NA
+        } else {
+            (z - bound).abs()
+        };
+        let rel = if gap == 0.0 {
+            0.0
+        } else if gap.is_nan() {
+            NA
+        } else {
+            gap / z.abs().max(bound.abs())
+        };
+        for (k, v) in [
+            ("solvestat", self.solve_status as f64),
+            ("modelstat", self.model_status as f64),
+            ("objval", z),
+            ("objest", bound),
+            ("absgap", if gap.is_nan() { NA } else { gap }),
+            ("relgap", rel),
+            ("iterusd", self.iterations as f64),
+            ("nodusd", self.nodes as f64),
+            ("numvar", p.cols.len() as f64),
+            ("numequ", p.rows.len() as f64),
+            (
+                "numdvar",
+                p.cols.iter().filter(|v| v.integer).count() as f64,
+            ),
+            ("numnz", p.nonzeros() as f64),
+            ("numinfes", valid),
+            ("suminfes", valid),
+            ("maxinfes", valid),
+            ("meaninfes", valid),
+            ("numnopt", if optimal { 0.0 } else { NA }),
+            (
+                "marginals",
+                f64::from(!self.duals.is_empty() || !self.reduced.is_empty()),
+            ),
+            ("line", s.line as f64),
+            ("procused", proc as f64),
+            (
+                "linkused",
+                p.options.get("solvelink").copied().unwrap_or(2.0),
+            ),
+            ("number", iteration),
+            ("numnlnz", nl),
+            ("numnlins", nl),
+        ] {
+            out.insert(k.into(), v);
+        }
+        out
+    }
+
+    fn record(&self, s: &Solve, p: &Problem, labels: &Labels) -> Value {
+        let values = |x: &[f64]| x.iter().copied().map(number).collect::<Vec<_>>();
+        let columns = p
+            .cols
+            .iter()
+            .map(|c| json!([c.name, labels.key(&c.key)]))
+            .collect::<Vec<_>>();
+        let rows = p
+            .rows
+            .iter()
+            .map(|r| json!([r.name, labels.key(&r.key)]))
+            .collect::<Vec<_>>();
+        json!({"model":s.name,"line":s.line,"type":s.kind,"solver":self.solver,"solve_status":self.solve_status,"model_status":self.model_status,
+            "objective":self.objective.map(number),"best_bound":self.bound.map(number),"mip_gap":self.gap.map(number),
+            "columns":columns,"rows":rows,"primal":values(&self.primal),"reduced_costs":values(&self.reduced),
+            "equation_levels":values(&self.levels),"duals":values(&self.duals)})
+    }
+}
+impl Runtime<'_> {
+    pub fn accept(&mut self, s: &Solve, p: &Problem, result: Solution) -> Result<()> {
+        if !self.options.check_only {
+            for (j, col) in p.cols.iter().enumerate() {
+                let v = self
+                    .vars
+                    .get_mut(&col.name)
+                    .ok_or_else(|| Diagnostic::gap(s.line, "unknown result column"))?;
+                for (field, values) in [(LEVEL, &result.primal), (MARGINAL, &result.reduced)] {
+                    if let Some(&x) = values.get(j) {
+                        v.values[field].insert(col.key.clone(), x + 0.0);
+                    } else {
+                        v.values[field].remove(&col.key);
+                    }
+                }
+            }
+            for (i, row) in p.rows.iter().enumerate() {
+                let e = self
+                    .eqs
+                    .get_mut(&row.name)
+                    .ok_or_else(|| Diagnostic::gap(row.line, "unknown result row"))?;
+                for (field, values) in [(LEVEL, &result.levels), (MARGINAL, &result.duals)] {
+                    if let Some(&x) = values.get(i) {
+                        e.values[field].insert(row.key.clone(), x + 0.0);
+                    } else {
+                        e.values[field].remove(&row.key);
+                    }
+                }
+                let (lo, up) = row.bounds();
+                e.values[LOWER].insert(row.key.clone(), lo);
+                e.values[UPPER].insert(row.key.clone(), up);
+            }
+        }
+        let m = self
+            .models
+            .list
+            .get_mut(&s.name)
+            .ok_or_else(|| Diagnostic::gap(s.line, "unknown result model"))?;
+        let n = m.results.get("number").copied().unwrap_or(0.0) + 1.0;
+        m.results = result.attrs(s, p, n);
+        self.solves.push(result.record(s, p, &self.program.labels));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Job, Options, run};
+    use serde_json::json;
+    #[test]
+    fn generation_keeps_first_use_and_drops_cancelled_columns() {
+        let v=run(&Job{source:"set i /b,a/; positive variable x(i); variables y,z; equations cost,lim(i); cost..z=e=sum(i,x(i))+y-y;lim(i)..x(i)=g=ord(i); model m/all/; solve m using lp min z;".into(),
+            options:Options{check_only:true,..Options::default()}});
+        assert_eq!(
+            v["solves"][0]["columns"],
+            json!([["z", []], ["x", ["b"]], ["x", ["a"]]]),
+            "{v}"
+        );
+        assert_eq!(v["solves"][0]["model_status"], 14);
+        assert_eq!(v["state"]["models"]["m"]["results"]["numnz"], 5.0);
+        assert_eq!(v["state"]["vars"], v["before"]["vars"]);
+    }
+}
