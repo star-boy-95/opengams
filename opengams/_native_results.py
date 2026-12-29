@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from opengams import errors
-from opengams._version import __version__
 from opengams.gdx.model import EPS, FIELDS, NA, UNDF, fold_label
 from opengams.ir import (
     EqSense,
@@ -180,11 +179,4 @@ def context(out, rt):
             display.data = number(display.data)
         ctx.displays.append(display)
     ctx.solves = [solve(ctx, item) for item in out["solves"]]
-    # The engine follows 0.6.4. The 0.6.3 public model attribute used
-    # zero for an absent objective, while SolveResult retained None.
-    if __version__ == "0.6.3":
-        for name, model in ctx.models.items():
-            if (model.last_result is not None and model.last_result.objective_value is None
-                    and s["models"][name]["results"].get("objval") == "NA"):
-                model.results["objval"] = 0.0
     return ctx
