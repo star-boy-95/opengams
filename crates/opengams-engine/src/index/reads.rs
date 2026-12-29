@@ -3,14 +3,14 @@
 //! Unsupported keys and failed membership checks go back through eval so the
 //! original diagnostic, source mode and singleton handling stay in force.
 use super::{Domain, Env, Expr, Id, Key, Label, Op, Reference, Result, Runtime};
-use crate::fields::{Fields, LEVEL, MARGINAL};
+use crate::fields::Fields;
 use crate::store::{Parameter, Set};
 use std::collections::HashMap;
 
 enum Source<'a> {
     Parameter(&'a Parameter),
     Relation(&'a Set),
-    Field(&'a str, &'a Fields, usize),
+    Field(&'a Reference, &'a Fields, Option<usize>),
 }
 
 pub(crate) struct Read<'a> {
@@ -47,10 +47,13 @@ impl<'a> Read<'a> {
                     (Source::Parameter(p), &p.domain)
                 }
             }
-            "l" | "m" if !rt.put.is_file(&r.name) => {
+            "l" | "m" | "lo" | "up" | "scale" | "prior" | "range" | "slacklo" | "slackup"
+            | "slack" | "infeas"
+                if !rt.put.is_file(&r.name) =>
+            {
                 let f = rt.field(&r.name)?;
-                let n = if r.attr == "l" { LEVEL } else { MARGINAL };
-                (Source::Field(&r.name, f, n), &f.domain)
+                let which = f.which(&r.name, &r.attr, r.line).ok()?;
+                (Source::Field(r, f, which), &f.domain)
             }
             _ => return None,
         };
@@ -104,9 +107,7 @@ impl<'a> Read<'a> {
         Some(match self.source {
             Source::Parameter(p) => p.get(key),
             Source::Relation(s) => crate::arithmetic::flag(s.contains(key)),
-            Source::Field(name, f, n) => rt
-                .pending_fields(name, f, key)
-                .map_or_else(|| f.get(n, key), |pending| pending[n]),
+            Source::Field(r, f, which) => rt.field_at(r, f, which, key).ok()?,
         })
     }
 }

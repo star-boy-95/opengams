@@ -3,6 +3,8 @@
 mod membership;
 pub(crate) mod reads;
 mod sum;
+mod value;
+pub(crate) use value::Value as AssignmentValue;
 
 use crate::arithmetic::{self, Op, flag, truth};
 use crate::ast::*;
