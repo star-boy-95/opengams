@@ -1,9 +1,14 @@
 //! Standalone interpreter for OpenGAMS source text.
 #![forbid(unsafe_code)]
+pub mod arithmetic;
+pub mod ast;
 pub mod error;
 pub mod gdx;
 pub mod lexer;
+pub mod parser;
+mod runtime;
 pub mod source;
+pub mod store;
 pub mod tape;
 
 use serde::Deserialize;
@@ -45,37 +50,34 @@ impl Default for Options {
 }
 
 pub fn run(job: &Job) -> Value {
-    match execute(job) {
-        Ok(v) => v,
-        Err(mut err) => {
-            err.file = job.options.filename.clone();
-            if err.kind == "Unsupported" {
-                json!({"unsupported":err})
-            } else {
-                json!({"error":err,"displays":[],"solves":[]})
-            }
-        }
+    let source = match source::preprocess(job) {
+        Ok(x) => x,
+        Err(e) => return failure(job, e, None),
+    };
+    let program = match parser::parse(&source) {
+        Ok(x) => x,
+        Err(e) => return failure(job, e, None),
+    };
+    let mut rt = runtime::Runtime::new(&program, &source, &job.options);
+    let mut out = match rt.run() {
+        Ok(()) => json!({"state":rt.snapshot(),"solves":rt.solves}),
+        Err(e) => failure(job, e, Some(&rt)),
+    };
+    if let Some(before) = rt.before {
+        out["before"] = before;
     }
+    out
 }
 
-fn execute(job: &Job) -> error::Result<Value> {
-    let source = source::preprocess(job)?;
-    let tokens = lexer::lex(&source.text)?;
-    for tok in tokens {
-        if tok.kind == lexer::Kind::Stray {
-            return Err(tok.error("invalid token"));
-        }
-        if tok.kind != lexer::Kind::End && !tok.is(";") {
-            return Err(error::Diagnostic::gap(
-                tok.line,
-                format!("statement starting with {}", tok.describe()),
-            ));
-        }
+fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&runtime::Runtime<'_>>) -> Value {
+    err.file = job.options.filename.clone();
+    if err.kind == "Unsupported" {
+        json!({"unsupported":err})
+    } else if let Some(r) = rt {
+        json!({"error":err,"displays":r.displays,"solves":r.solves})
+    } else {
+        json!({"error":err,"displays":[],"solves":[]})
     }
-    Ok(
-        json!({"state":{"title":source.title,"labels":[],"names":{},"aliases":{},"acronyms":[],
-        "sets":{},"params":{},"vars":{},"eqs":{},"models":{},"displays":[],"log":source.log},"solves":[]}),
-    )
 }
 
 #[cfg(test)]

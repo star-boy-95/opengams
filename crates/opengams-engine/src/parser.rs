@@ -1,0 +1,501 @@
+//! Recursive descent for statements and precedence climbing for expressions.
+//! A token stream always ends in a sentinel and every loop consumes input.
+use crate::arithmetic::{self, Op};
+use crate::ast::*;
+use crate::error::{Diagnostic, Result, quoted};
+use crate::lexer::{Kind, Token, lex};
+use crate::source::Source;
+
+const STATEMENTS: &str = "set sets alias scalar scalars parameter parameters table variable variables free positive nonnegative negative nonpositive binary integer sos1 sos2 semicont semiint equation equations model models solve display option options loop if while for abort execute_unload execute_load execute_loaddc execute_loadpoint execute_loadhandle execute singleton acronym acronyms file files repeat break continue put puttl puttitle puthd putheader putclose putpage putclear putfmcl put_utility put_utilities embeddedcode";
+const FUNCTIONS: &str = "sum prod smin smax ncpvupow ncpvusin sigmoid exp log log10 log2 sqrt abs sqr power sin cos tan arcsin arccos arctan min max round floor ceil trunc mod sign ord card sameas diag ifthen mapval uniform uniformint normal randtriangle centropy entropy edist errorf frac fact div div0 sinh cosh tanh signpower vcpower rpower cvpower poly arctan2 gamma loggamma binomial slexp sqexp sllog10 sqlog10 slrec sqrec gyear gmonth gday ghour gminute gsecond bool_and bool_or bool_not bool_xor bool_imp bool_eqv jobstatus jobkill jobterminate sleep handlecollect handledelete handlestatus handlesubmit readycollect rel_eq rel_ne rel_gt rel_ge rel_lt rel_le";
+const NULLARY: &str = "timeelapsed timeexec timecomp timestart timeclose execerror errorlevel heapsize heapfree heaplimit jnow jstart execseed gamsrelease gamsversion jobhandle";
+
+fn listed(list: &str, s: &str) -> bool {
+    list.split_ascii_whitespace()
+        .any(|k| k.eq_ignore_ascii_case(s))
+}
+fn reserved(name: &str) -> bool {
+    matches!(name, "eps" | "inf" | "na" | "no" | "undf" | "yes")
+}
+
+pub fn parse(source: &Source) -> Result<Program> {
+    let mut p = Parser {
+        source,
+        tokens: lex(&source.text)?,
+        pos: 0,
+        program: Program::default(),
+    };
+    while !p.end() {
+        if p.take(";") {
+            continue;
+        }
+        let stmt = p.statement()?;
+        p.program.statements.push(stmt);
+    }
+    Ok(p.program)
+}
+
+struct Parser<'s> {
+    source: &'s Source,
+    tokens: Vec<Token>,
+    pos: usize,
+    program: Program,
+}
+
+impl Parser<'_> {
+    fn peek(&self) -> &Token {
+        &self.tokens[self.pos]
+    }
+    fn prev(&self) -> &Token {
+        &self.tokens[self.pos.saturating_sub(1)]
+    }
+    fn end(&self) -> bool {
+        self.peek().kind == Kind::End
+    }
+    fn at(&self, text: &str) -> bool {
+        self.peek().is(text)
+    }
+    fn next(&mut self) -> Token {
+        let token = self.peek().clone();
+        if token.kind != Kind::End {
+            self.pos += 1;
+        }
+        token
+    }
+    fn take(&mut self, text: &str) -> bool {
+        if self.at(text) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn expect(&mut self, text: &str) -> Result<()> {
+        if self.take(text) {
+            Ok(())
+        } else {
+            Err(self.peek().expected(&quoted(text)))
+        }
+    }
+    fn name(&mut self) -> Result<Token> {
+        if self.peek().kind == Kind::Name {
+            Ok(self.next())
+        } else {
+            Err(self.peek().expected("a name"))
+        }
+    }
+    fn keyword(&self) -> bool {
+        self.peek().kind == Kind::Name && listed(STATEMENTS, &self.peek().text)
+    }
+    fn declare_name(&mut self) -> Result<String> {
+        let t = self.name()?;
+        let name = t.text.to_ascii_lowercase();
+        if reserved(&name) {
+            return Err(t.error(format!("{} is a reserved word in GAMS and stands for a value, so it cannot name a symbol. Choose another name",quoted(&t.text))));
+        }
+        if name.len() > 63
+            || !name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            || !name.is_ascii()
+        {
+            return Err(t.error(format!("{} is not a valid name: a letter from a to z comes first, then letters, digits or underscores, 63 characters at most",quoted(&t.text.chars().take(70).collect::<String>()))));
+        }
+        self.program.names.entry(name.clone()).or_insert(t.text);
+        Ok(name)
+    }
+    fn statement(&mut self) -> Result<Statement> {
+        let token = self.peek();
+        let line = token.line;
+        if token.kind != Kind::Name {
+            return Err(token.error(format!(
+                "Unexpected {} at start of statement",
+                token.describe()
+            )));
+        }
+        match token.text.to_ascii_lowercase().as_str() {
+            "scalar" | "scalars" => self.declarations(SymbolKind::Param, "scalar"),
+            "parameter" | "parameters" => self.declarations(SymbolKind::Param, ""),
+            "display" => {
+                self.next();
+                let condition = self.condition()?;
+                let mut items = Vec::new();
+                while !self.end() && !self.at(";") {
+                    items.push(self.expr(0, 0)?);
+                    if !self.take(",") && (self.peek().line == self.prev().line || self.keyword()) {
+                        break;
+                    }
+                }
+                self.take(";");
+                Ok(Statement::Display {
+                    line,
+                    condition,
+                    items,
+                })
+            }
+            kw if listed(STATEMENTS, kw) => Err(Diagnostic::gap(line, format!("{kw} statement"))),
+            _ => {
+                let name = self.name()?;
+                let target = self.reference(name, 0)?;
+                let condition = self.condition()?;
+                if self.at("..") {
+                    return Err(Diagnostic::gap(line, "equation definition"));
+                }
+                self.expect("=")?;
+                let value = self.expr(0, 0)?;
+                self.take(";");
+                Ok(Statement::Assign {
+                    target,
+                    condition,
+                    value,
+                })
+            }
+        }
+    }
+
+    fn description(&mut self) -> Result<String> {
+        if self.peek().line != self.prev().line {
+            return Ok(String::new());
+        }
+        if self.peek().kind == Kind::Text {
+            return Ok(self.next().text);
+        }
+        if self.at("=") || self.at("..") {
+            return Err(self.peek().error(format!(
+                "explanatory text cannot start with {}; is a ';' missing before this statement?",
+                self.peek().describe()
+            )));
+        }
+        let start = self.pos;
+        let line = self.peek().line;
+        while !self.end()
+            && self.peek().line == line
+            && !(self.at(",") || self.at(";") || self.at("/"))
+        {
+            self.pos += 1;
+        }
+        Ok(self.tokens[start..self.pos]
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" "))
+    }
+    fn domain(&mut self) -> Result<(Vec<String>, Vec<usize>)> {
+        let mut domain = Vec::new();
+        let mut implicit = Vec::new();
+        if self.prev().line == self.peek().line && self.take("(") && !self.take(")") {
+            let at = self.prev().clone();
+            loop {
+                if self.at(")") {
+                    return Err(self
+                        .peek()
+                        .error("A set name is missing after ',' in the domain"));
+                }
+                let name = if self.take("*") {
+                    if self.at("<") {
+                        return Err(self
+                            .prev()
+                            .error("Cannot implicitly define the universal set '*<'"));
+                    }
+                    "*".to_owned()
+                } else {
+                    self.name()?.text.to_ascii_lowercase()
+                };
+                if self.take("<") {
+                    implicit.push(domain.len());
+                }
+                domain.push(name);
+                if self.take(")") {
+                    break;
+                }
+                if !self.take(",") {
+                    return Err(self.peek().error(format!(
+                        "Expected ',' or ')' in domain, got {}",
+                        quoted(&self.peek().text)
+                    )));
+                }
+            }
+            if domain.len() > 20 {
+                return Err(at.error(format!(
+                    "{} indices in one domain, but GAMS allows 20",
+                    domain.len()
+                )));
+            }
+        }
+        Ok((domain, implicit))
+    }
+    fn declarations(&mut self, kind: SymbolKind, subtype: &str) -> Result<Statement> {
+        let keyword = self.next();
+        let mut items = Vec::new();
+        while !self.end() && !self.at(";") && (items.is_empty() || !self.keyword()) {
+            if self.take(",") {
+                continue;
+            }
+            let line = self.peek().line;
+            let name = self.declare_name()?;
+            let (domain, implicit) = if subtype == "scalar" {
+                Default::default()
+            } else {
+                self.domain()?
+            };
+            let description = self.description()?;
+            let data = if self.take("/") {
+                let start = self.prev().clone();
+                if !domain.is_empty() {
+                    return Err(Diagnostic::gap(line, "indexed data"));
+                }
+                let mut entries = Vec::new();
+                if self.at("/") {
+                    if !self.source.modes(start.line).enabled("empty") {
+                        return Err(Diagnostic::parse(
+                            start.line,
+                            0,
+                            "Empty data statement: not allowed after $offEmpty (GAMS error 460)",
+                        ));
+                    }
+                } else {
+                    let data_line = self.peek().line;
+                    if self.at("(") {
+                        return Err(Diagnostic::gap(
+                            data_line,
+                            "compile-time expression in data",
+                        ));
+                    }
+                    while !self.end() && !self.at("/") {
+                        self.pos += 1;
+                    }
+                    if self.end() {
+                        return Err(Diagnostic::gap(start.line, "unclosed data block"));
+                    }
+                    let raw = &self.source.text[start.end..self.peek().start];
+                    if subtype != "scalar" && raw.split_whitespace().count() > 1 {
+                        return Err(Diagnostic::gap(data_line, "implicit domain in data"));
+                    }
+                    let value =
+                        arithmetic::literal(raw, data_line, self.source.modes(data_line), true)?;
+                    entries.push(Record {
+                        line: data_line,
+                        key: Vec::new(),
+                        text: String::new(),
+                        value,
+                    });
+                }
+                self.expect("/")?;
+                Some(entries)
+            } else {
+                None
+            };
+            items.push(Declaration {
+                line,
+                name,
+                kind,
+                subtype: subtype.into(),
+                description,
+                domain,
+                implicit,
+                data,
+            });
+        }
+        if items.is_empty() {
+            return Err(keyword.error(format!(
+                "Empty {} declaration: a name is missing",
+                keyword.text
+            )));
+        }
+        self.take(";");
+        Ok(Statement::Declare(items))
+    }
+
+    fn condition(&mut self) -> Result<Option<Id>> {
+        if self.take("$") {
+            Ok(Some(self.expr(10, 0)?))
+        } else {
+            Ok(None)
+        }
+    }
+    // Every operator is left associative, including power. Unary signs bind
+    // less tightly than power, except on the right hand side of a power.
+    fn expr(&mut self, min: u8, depth: usize) -> Result<Id> {
+        if depth >= 96 {
+            return Err(too_deep(self.peek().line));
+        }
+        let line = self.peek().line;
+        let mut left = if self.take("-") || self.take("+") {
+            let negative = self.prev().is("-");
+            let x = self.expr(min.max(7), depth + 1)?;
+            if negative {
+                self.program.exprs.add(line, Expr::Neg(x))?
+            } else {
+                x
+            }
+        } else if self.take("not") {
+            let x = self.expr(3, depth + 1)?;
+            self.program.exprs.add(line, Expr::Not(x))?
+        } else {
+            self.primary(depth + 1)?
+        };
+        loop {
+            let tok = self.peek();
+            if !matches!(tok.kind, Kind::Name | Kind::Op) {
+                break;
+            }
+            let Some((op, prec)) = Op::parse(&tok.text.to_ascii_lowercase()) else {
+                break;
+            };
+            if prec < min {
+                break;
+            }
+            let line = tok.line;
+            self.pos += 1;
+            let right = self.expr(prec + 1, depth + 1)?;
+            left = self
+                .program
+                .exprs
+                .add(line, Expr::Binary(op, left, right))?;
+        }
+        Ok(left)
+    }
+    fn args(&mut self, depth: usize) -> Result<Vec<Id>> {
+        let mut args = Vec::new();
+        if !self.take(")") {
+            loop {
+                args.push(self.expr(0, depth + 1)?);
+                if !self.take(",") {
+                    break;
+                }
+            }
+            self.expect(")")?;
+        }
+        Ok(args)
+    }
+    fn primary(&mut self, depth: usize) -> Result<Id> {
+        let token = self.next();
+        let line = token.line;
+        let expr = match token.kind {
+            Kind::Number => Expr::Number(arithmetic::literal(
+                &token.text,
+                line,
+                self.source.modes(line),
+                false,
+            )?),
+            Kind::Text => Expr::Text(token.text),
+            Kind::Name => {
+                let name = token.text.to_ascii_lowercase();
+                let declared = self.program.names.contains_key(&name);
+                if reserved(&name) {
+                    if name == "undf" && !self.source.modes(line).enabled("undf") {
+                        return Err(Diagnostic::eval(line, "UNDF needs $onUndf"));
+                    }
+                    Expr::Number(arithmetic::literal(
+                        &name,
+                        line,
+                        self.source.modes(line),
+                        false,
+                    )?)
+                } else if !declared && name == "pi" {
+                    Expr::Number(std::f64::consts::PI)
+                } else if !declared
+                    && (listed(NULLARY, &name) || self.at("(") && listed(FUNCTIONS, &name))
+                {
+                    let args = if self.take("(") {
+                        self.args(depth)?
+                    } else {
+                        vec![]
+                    };
+                    Expr::Call(name, args)
+                } else {
+                    Expr::Ref(self.reference(token, depth)?)
+                }
+            }
+            Kind::Op if token.is("(") => {
+                let args = self.args(depth)?;
+                if args.len() == 1 {
+                    return Ok(args[0]);
+                }
+                Expr::Tuple(args)
+            }
+            _ => return Err(token.error(format!("Unexpected {} in expression", token.describe()))),
+        };
+        self.program.exprs.add(line, expr)
+    }
+    fn reference(&mut self, token: Token, depth: usize) -> Result<Reference> {
+        let name = token.text.to_ascii_lowercase();
+        let mut attr = if self.at(".") && self.peek().line == token.line {
+            self.pos += 1;
+            self.name()?.text.to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+        let mut args = Vec::new();
+        if !matches!(attr.as_str(), "ts" | "tl")
+            && self.peek().line == self.prev().line
+            && self.take("(")
+            && !self.take(")")
+        {
+            loop {
+                let t = self.peek();
+                if matches!(t.kind, Kind::Text | Kind::Number) {
+                    let t = self.next();
+                    let text = t.text.trim_end();
+                    self.program.labels.intern(text);
+                    args.push(
+                        self.program
+                            .exprs
+                            .add(t.line, Expr::Text(text.to_ascii_lowercase()))?,
+                    );
+                } else if t.kind == Kind::Name {
+                    args.push(self.expr(5, depth + 1)?);
+                } else {
+                    return Err(t.error(format!("Invalid index argument: {}", t.describe())));
+                }
+                if !self.take(",") {
+                    break;
+                }
+            }
+            self.expect(")")?;
+        }
+        if attr.is_empty() && self.peek().line == self.prev().line && self.take(".") {
+            attr = self.name()?.text.to_ascii_lowercase();
+        }
+        Ok(Reference {
+            line: token.line,
+            name,
+            attr,
+            args,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Job, source::preprocess};
+    #[test]
+    fn statements_and_precedence() {
+        let src = preprocess(&Job {
+            source: "Scalar X A value /3/; x=-2**3**2; display x;".into(),
+            ..Job::default()
+        })
+        .unwrap();
+        let program = parse(&src).unwrap();
+        assert_eq!(program.statements.len(), 3);
+        assert_eq!(program.names["x"], "X");
+        let Statement::Assign { value, .. } = program.statements[1] else {
+            panic!()
+        };
+        let Expr::Neg(base) = program.exprs[value].expr else {
+            panic!()
+        };
+        let Expr::Binary(Op::Pow, a, _) = program.exprs[base].expr else {
+            panic!()
+        };
+        assert!(matches!(program.exprs[a].expr, Expr::Binary(Op::Pow, _, _)));
+    }
+    #[test]
+    fn limits_untrusted_nesting() {
+        let src = preprocess(&Job {
+            source: format!("display {}1{};", "(".repeat(5000), ")".repeat(5000)),
+            ..Job::default()
+        })
+        .unwrap();
+        assert!(parse(&src).is_err());
+    }
+}

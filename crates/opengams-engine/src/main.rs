@@ -3,7 +3,7 @@
 
 use opengams_engine::{Job, run};
 use serde_json::json;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 
 const MAX_INPUT: u64 = 128 * 1024 * 1024;
 
@@ -47,7 +47,46 @@ fn read_job() -> Result<Job, String> {
     Ok(job)
 }
 
+// Trusted replay protocol. The driver supplies a fresh working directory per
+// line. Only the single-threaded CLI changes directory, never the library.
+fn batch() -> io::Result<()> {
+    let mut input = io::stdin().lock();
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let mut line = String::new();
+    let home = std::env::current_dir()?;
+    loop {
+        line.clear();
+        let size = input.by_ref().take(MAX_INPUT + 1).read_line(&mut line)?;
+        if size == 0 {
+            return Ok(());
+        }
+        if size as u64 > MAX_INPUT {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Job too large"));
+        }
+        let (output, elapsed) = match serde_json::from_str::<(std::path::PathBuf, Job)>(&line) {
+            Ok((dir, job)) => {
+                std::env::set_current_dir(dir)?;
+                let start = std::time::Instant::now();
+                let result = run(&job);
+                let elapsed = start.elapsed().as_secs_f64();
+                std::env::set_current_dir(&home)?;
+                (result, elapsed)
+            }
+            Err(err) => (
+                json!({"error":{"kind":"InputError","line":1,"message":err.to_string()},"solves":[]}),
+                0.0,
+            ),
+        };
+        serde_json::to_writer(&mut out, &(output, elapsed))?;
+        writeln!(out)?;
+        out.flush()?;
+    }
+}
+
 fn main() -> io::Result<()> {
+    if std::env::args_os().skip(1).eq(["--batch"]) {
+        return batch();
+    }
     let output = match read_job() {
         Ok(job) => run(&job),
         Err(message) => {

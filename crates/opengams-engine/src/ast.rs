@@ -1,0 +1,165 @@
+//! A program owns a flat arena of expressions. Reusing an expression never
+//! copies its subtree and dropping an untrusted program cannot recurse.
+use crate::arithmetic::Op;
+use crate::error::{Diagnostic, Result};
+use std::collections::{BTreeMap, HashMap};
+
+pub type Id = usize;
+pub type Label = u32;
+pub type Key = Vec<Label>;
+
+#[derive(Debug, Default)]
+pub struct Labels {
+    pub spelling: Vec<String>,
+    pub folded: Vec<String>,
+    ids: HashMap<String, Label>,
+}
+
+impl Labels {
+    pub fn intern(&mut self, text: &str) -> Label {
+        let text = text.trim_end();
+        let key = text.to_ascii_lowercase();
+        if let Some(&id) = self.ids.get(&key) {
+            return id;
+        }
+        let id = self.spelling.len() as Label;
+        self.spelling.push(text.into());
+        self.folded.push(key.clone());
+        self.ids.insert(key, id);
+        id
+    }
+    pub fn key<'a>(&'a self, key: &[Label]) -> Vec<&'a str> {
+        key.iter()
+            .map(|&i| self.folded[i as usize].as_str())
+            .collect()
+    }
+    pub fn find(&self, text: &str) -> Option<Label> {
+        self.ids.get(&text.trim_end().to_ascii_lowercase()).copied()
+    }
+}
+
+#[derive(Debug)]
+pub struct Reference {
+    pub line: usize,
+    pub name: String,
+    pub attr: String,
+    pub args: Vec<Id>,
+}
+
+#[derive(Debug)]
+pub enum Expr {
+    Number(f64),
+    Text(String),
+    Ref(Reference),
+    Call(String, Vec<Id>),
+    Tuple(Vec<Id>),
+    Neg(Id),
+    Not(Id),
+    Binary(Op, Id, Id),
+}
+#[derive(Debug)]
+pub struct Node {
+    pub line: usize,
+    pub expr: Expr,
+    height: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct Expressions(Vec<Node>);
+
+impl std::ops::Index<Id> for Expressions {
+    type Output = Node;
+    fn index(&self, id: Id) -> &Node {
+        &self.0[id]
+    }
+}
+
+impl Expressions {
+    pub fn add(&mut self, line: usize, expr: Expr) -> Result<Id> {
+        let height = 1 + match &expr {
+            Expr::Neg(x) | Expr::Not(x) => self[*x].height,
+            Expr::Binary(_, a, b) => self[*a].height.max(self[*b].height),
+            Expr::Ref(Reference { args, .. }) | Expr::Call(_, args) | Expr::Tuple(args) => {
+                args.iter().map(|&x| self[x].height).max().unwrap_or(0)
+            }
+            _ => 0,
+        };
+        if height > 192 {
+            return Err(too_deep(line));
+        }
+        let id = self.0.len();
+        self.0.push(Node { line, expr, height });
+        Ok(id)
+    }
+}
+pub fn too_deep(line: usize) -> Diagnostic {
+    Diagnostic::gap(
+        line,
+        "This statement is nested too deeply. Split it into several statements",
+    )
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum SymbolKind {
+    Set,
+    Param,
+    Var,
+    Eq,
+}
+
+#[derive(Debug)]
+pub struct Record {
+    pub line: usize,
+    pub key: Key,
+    pub text: String,
+    pub value: f64,
+}
+
+#[derive(Debug)]
+pub struct Declaration {
+    pub line: usize,
+    pub name: String,
+    pub description: String,
+    pub domain: Vec<String>,
+    pub implicit: Vec<usize>,
+    pub kind: SymbolKind,
+    pub subtype: String,
+    pub data: Option<Vec<Record>>,
+}
+
+#[derive(Debug)]
+pub enum Statement {
+    Declare(Vec<Declaration>),
+    Assign {
+        target: Reference,
+        condition: Option<Id>,
+        value: Id,
+    },
+    Display {
+        line: usize,
+        condition: Option<Id>,
+        items: Vec<Id>,
+    },
+}
+
+#[derive(Debug, Default)]
+pub struct Program {
+    pub labels: Labels,
+    pub names: BTreeMap<String, String>,
+    pub exprs: Expressions,
+    pub statements: Vec<Statement>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn label_identity_is_ascii_only() {
+        let mut labels = Labels::default();
+        for word in ["z", "A", "a ", "Ä", "ä"] {
+            labels.intern(word);
+        }
+        assert_eq!(labels.spelling, ["z", "A", "Ä", "ä"]);
+        assert_eq!(labels.key(&[0, 1, 3]), ["z", "a", "ä"]);
+    }
+}

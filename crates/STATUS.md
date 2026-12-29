@@ -1,10 +1,14 @@
 # Rust engine handoff
 
 The default interpreter and all Python packages are still OpenGAMS 0.6.3.
-This branch is experimental. The lexer tracks byte ranges and character columns.
-The preprocessor handles comments, titles, basic variable expansion and
-mode switches. The CLI currently accepts empty jobs, returns diagnostics
-for malformed directives and explicitly declines executable statements.
+This branch is experimental. Scalar programs now reach sparse parameter storage, extended arithmetic,
+lazy dollar conditions, assignments and display records. The expression
+parser keeps nodes in one arena. The reference capture ran all 2,136 tests
+(58 skipped) and produced 14,772 unique jobs including inputs and options.
+The first scalar sweep matched 781 successful runs and 200 refusals. Its
+14 differences include late declarations, number diagnostics and data
+expressions. Reference execution for 1,430 jobs needs external code and
+nine timed out. The complete public sweep is still running.
 The portable record and derivative scheduling kernels are from 3605439.
 They have unit tests but are not yet wired to statements or solvers.
 
@@ -37,7 +41,8 @@ fixtures, observations or MANAGE data.
 
 `target/release/ogrun [file.gms]` accepts source from a file or stdin.
 `--json` reads a JSON object with `source` and optional `options`.
-A feature gap has a separate `unsupported` key. A matching Python refusal
+The parity driver uses a persistent `--batch` process with a fresh working
+directory per job and a timeout. A feature gap has a separate `unsupported` key. A matching Python refusal
 requires the actual diagnostic. The oracle saves all labels in entry order,
 spelling, sparse fields in label order, model attributes except clocks,
 displays, logs, solve statuses, primal and dual vectors, and output file
@@ -56,8 +61,8 @@ Do not interpret the elapsed time of refusals as a speedup.
 
 ## Next
 
-Finish baseline sweeps, then work from source locations through data
-execution to a small checked LP. The first solver milestone will use a
+Next add declaration order checks, sets, indexed assignments and
+aggregates, followed by a small checked LP. The first solver milestone will use a
 separate C boundary. Keep exact verification independent of folded rows.
 The PyO3 sparse prototype is only a design reference. The engine needs
 resident labels and records with no conversion at a statement boundary.

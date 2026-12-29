@@ -1,0 +1,529 @@
+//! GAMS extended-range arithmetic. Only the storage and execution layers
+//! interpret the sign of zero and the two distinct NaN payloads.
+use crate::error::{Diagnostic, Result, quoted};
+use crate::source::Modes;
+use serde_json::{Value, json};
+use std::cmp::Ordering;
+
+pub const NA: f64 = f64::from_bits(0x7ff8_0000_0000_07a2);
+pub const UNDF: f64 = f64::from_bits(0x7ff8_0000_0000_0000);
+pub const EPS: f64 = -0.0;
+pub const INF: f64 = f64::INFINITY;
+
+pub fn eps(x: f64) -> bool {
+    x.to_bits() == EPS.to_bits()
+}
+pub fn is_na(x: f64) -> bool {
+    x.to_bits() == NA.to_bits()
+}
+pub fn truth(x: f64) -> bool {
+    x.to_bits() != 0
+}
+pub fn flag(b: bool) -> f64 {
+    f64::from(b)
+}
+pub fn neg(x: f64) -> f64 {
+    if x == 0.0 || x.is_nan() { x } else { -x }
+}
+pub fn number(x: f64) -> Value {
+    if eps(x) {
+        json!("EPS")
+    } else if is_na(x) {
+        json!("NA")
+    } else if x.is_nan() {
+        json!("UNDF")
+    } else if x == INF {
+        json!("INF")
+    } else if x == -INF {
+        json!("-INF")
+    } else {
+        json!(x)
+    }
+}
+
+pub fn literal(text: &str, line: usize, modes: Modes, data: bool) -> Result<f64> {
+    let s = text.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "yes" => Ok(1.0),
+        "no" => Ok(0.0),
+        "inf" | "+inf" => Ok(INF),
+        "-inf" => Ok(-INF),
+        "eps" => Ok(EPS),
+        "na" => Ok(NA),
+        "undf" if data && !modes.enabled("undf") => Err(Diagnostic::parse(
+            line,
+            0,
+            "UNDF can only be entered after $onUNDF; use NA for a value that is not available",
+        )),
+        "undf" => Ok(UNDF),
+        _ => {
+            let invalid = || format!("Invalid numeric literal {}", quoted(text));
+            let x = s
+                .parse::<f64>()
+                .ok()
+                .filter(|x| {
+                    !x.is_nan()
+                        && s.as_bytes()
+                            .iter()
+                            .all(|c| c.is_ascii_digit() || b"+-.e".contains(c))
+                })
+                .ok_or_else(|| Diagnostic::parse(line, 0, invalid()))?;
+            if x.abs() >= 1e300 {
+                return if modes.enabled("digit") {
+                    Err(Diagnostic::parse(
+                        line,
+                        0,
+                        format!(
+                            "{}: too large, numbers must be smaller than 1e300 (GAMS error 106). Write INF, or $offDigit to read it as UNDF",
+                            invalid()
+                        ),
+                    ))
+                } else {
+                    Ok(UNDF)
+                };
+            }
+            if x.abs() > 1e-285 {
+                return Ok(x);
+            }
+            if s.split('e')
+                .next()
+                .is_none_or(|t| !t.bytes().any(|b| matches!(b, b'1'..=b'9')))
+            {
+                return Ok(0.0);
+            }
+            if modes.enabled("digit") {
+                Err(Diagnostic::parse(
+                    line,
+                    0,
+                    format!(
+                        "{}: too close to 0 (GAMS error 594). Write 0 or EPS, or $offDigit to read it as EPS",
+                        invalid()
+                    ),
+                ))
+            } else {
+                Ok(EPS)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Imp,
+    Eqv,
+    Xor,
+    When,
+    Lead,
+    Lag,
+}
+
+impl Op {
+    pub fn parse(token: &str) -> Option<(Self, u8)> {
+        use Op::*;
+        Some(match token {
+            "or" => (Or, 1),
+            "xor" => (Xor, 1),
+            "imp" | "->" => (Imp, 1),
+            "eqv" | "<=>" => (Eqv, 1),
+            "and" => (And, 2),
+            "=" | "eq" => (Eq, 4),
+            "<>" | "ne" => (Ne, 4),
+            "<" | "lt" => (Lt, 4),
+            "<=" | "le" => (Le, 4),
+            ">" | "gt" => (Gt, 4),
+            ">=" | "ge" => (Ge, 4),
+            "+" => (Add, 5),
+            "-" => (Sub, 5),
+            "++" => (Lead, 5),
+            "--" => (Lag, 5),
+            "*" => (Mul, 6),
+            "/" => (Div, 6),
+            "**" | "^" => (Pow, 8),
+            "$" => (When, 9),
+            _ => return None,
+        })
+    }
+    pub fn text(self) -> &'static str {
+        use Op::*;
+        match self {
+            Add => "+",
+            Sub => "-",
+            Mul => "*",
+            Div => "/",
+            Pow => "**",
+            Eq => "=",
+            Ne => "<>",
+            Lt => "<",
+            Le => "<=",
+            Gt => ">",
+            Ge => ">=",
+            And => "and",
+            Or => "or",
+            Imp => "imp",
+            Eqv => "eqv",
+            Xor => "xor",
+            When => "$",
+            Lead => "++",
+            Lag => "--",
+        }
+    }
+}
+
+fn nan(a: f64, b: f64) -> f64 {
+    if (a.is_nan() && !is_na(a)) || (b.is_nan() && !is_na(b)) {
+        UNDF
+    } else {
+        NA
+    }
+}
+
+fn pow(a: f64, b: f64, integer: bool, line: usize) -> Result<f64> {
+    let fail = |msg: String| Err(Diagnostic::eval(line, msg));
+    if a.is_nan() || b.is_nan() {
+        return Ok(nan(a, b));
+    }
+    if integer && (!b.is_finite() || b.fract() != 0.0) {
+        return fail(format!(
+            "power({a:?},{b:?}): the exponent must be an integer"
+        ));
+    }
+    if !integer && a < 0.0 {
+        return fail(format!(
+            "Domain error: negative base ({a:?}) in {a:?} ** {b:?}; use power(x,n) for integer n"
+        ));
+    }
+    if !b.is_finite() && a > 0.0 && a.is_finite() {
+        return fail(format!("Undefined power {a:?} ** {b:?}"));
+    }
+    if b == 0.0 {
+        return Ok(1.0);
+    }
+    if a == 0.0 {
+        if b < 0.0 {
+            return fail(format!("Division by zero in 0 ** {b:?}"));
+        }
+        return Ok(if b.is_infinite() { 0.0 } else { a });
+    }
+    let y = a.powf(b);
+    if y.is_infinite() && a.is_finite() {
+        return fail(format!("Overflow in {a:?} ** {b:?}"));
+    }
+    Ok(if y == 0.0 { 0.0 } else { y })
+}
+
+pub fn binary(op: Op, a: f64, b: f64, line: usize) -> Result<f64> {
+    use Op::*;
+    let y = match op {
+        Add => a + b,
+        Sub => a - b,
+        Mul => a * b,
+        Div => {
+            if b.abs() <= 1e-300 {
+                return Err(Diagnostic::eval(
+                    line,
+                    if eps(b) {
+                        "Division by EPS"
+                    } else {
+                        "Division by zero"
+                    },
+                ));
+            }
+            a / b
+        }
+        Pow => return pow(a, b, false, line),
+        Eq | Ne => {
+            let equal = a == b || a.is_nan() && b.is_nan() && is_na(a) == is_na(b);
+            return Ok(flag(equal == (op == Eq)));
+        }
+        Lt | Le | Gt | Ge => {
+            let ord = a.partial_cmp(&b).ok_or_else(|| {
+                Diagnostic::eval(
+                    line,
+                    format!("Cannot order NA or UNDF with '{}'", op.text()),
+                )
+            })?;
+            return Ok(flag(match op {
+                Lt => ord == Ordering::Less,
+                Le => ord != Ordering::Greater,
+                Gt => ord == Ordering::Greater,
+                _ => ord != Ordering::Less,
+            }));
+        }
+        And => return Ok(flag(truth(a) && truth(b))),
+        Or => return Ok(flag(truth(a) || truth(b))),
+        Imp => return Ok(flag(!truth(a) || truth(b))),
+        Eqv => return Ok(flag(truth(a) == truth(b))),
+        Xor => return Ok(flag(truth(a) != truth(b))),
+        When => return Ok(if truth(b) { a } else { 0.0 }),
+        Lag | Lead => return Err(Diagnostic::gap(line, "circular lag outside a subscript")),
+    };
+    if y.is_finite() && y != 0.0 {
+        return Ok(y);
+    }
+    if y.is_infinite() {
+        if a.is_finite() && b.is_finite() {
+            return Err(Diagnostic::eval(
+                line,
+                format!("Overflow in {a:?} {} {b:?}", op.text()),
+            ));
+        }
+        return Ok(y);
+    }
+    if y.is_nan() {
+        if a.is_nan() || b.is_nan() {
+            return Ok(nan(a, b));
+        }
+        return match op {
+            Mul => Err(Diagnostic::eval(
+                line,
+                "Undefined multiplication of zero and infinity",
+            )),
+            Div => Ok(if a.is_sign_negative() == b.is_sign_negative() {
+                1.0
+            } else {
+                -1.0
+            }),
+            _ => Ok(0.0),
+        };
+    }
+    let keep = match op {
+        Add | Sub => a == 0.0 && (eps(a) || eps(b)),
+        Mul => (eps(a) && truth(b)) || (eps(b) && truth(a)),
+        Div => eps(a) && b.is_finite(),
+        _ => false,
+    };
+    Ok(if keep { EPS } else { 0.0 })
+}
+
+pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
+    let error =
+        |s: &str| Diagnostic::eval(line, format!("Math domain/overflow error in {name}(): {s}"));
+    let (lo, hi) = match name {
+        "min" | "max" => (1, 99),
+        "round" | "slexp" | "sqexp" => (1, 2),
+        "mod" | "power" | "div" | "div0" | "signpower" | "vcpower" | "rpower" | "cvpower"
+        | "arctan2" => (2, 2),
+        "exp" | "log" | "log10" | "log2" | "sqrt" | "abs" | "sqr" | "sin" | "cos" | "tan"
+        | "arcsin" | "arccos" | "arctan" | "sinh" | "cosh" | "tanh" | "sigmoid" | "floor"
+        | "ceil" | "trunc" | "frac" | "sign" | "mapval" | "entropy" => (1, 1),
+        _ => return Err(Diagnostic::gap(line, format!("function {name}()"))),
+    };
+    if !(lo..=hi).contains(&args.len()) {
+        let count = if lo == hi {
+            lo.to_string()
+        } else if hi == 99 {
+            format!("at least {lo}")
+        } else {
+            format!("{lo} or {hi}")
+        };
+        return Err(Diagnostic::eval(
+            line,
+            format!("{name}() expects {count} argument(s), got {}", args.len()),
+        ));
+    }
+    let a = args[0];
+    let b = args.get(1).copied().unwrap_or(0.0);
+    if name == "mapval" {
+        return Ok(if is_na(a) {
+            5.0
+        } else if a.is_nan() {
+            4.0
+        } else if a == INF {
+            6.0
+        } else if a == -INF {
+            7.0
+        } else if eps(a) {
+            8.0
+        } else if a >= 1e301 {
+            8.0 + (a / 1e301).round_ties_even()
+        } else {
+            0.0
+        });
+    }
+    if name == "round" {
+        if !a.is_finite() {
+            return Ok(a);
+        }
+        if !b.is_finite() {
+            return Err(Diagnostic::eval(
+                line,
+                "round() digits argument must be finite",
+            ));
+        }
+        let scale = 10f64.powf(b.trunc());
+        if scale.is_infinite() {
+            return Err(error("math range error"));
+        }
+        if scale == 0.0 {
+            return Err(error("float division by zero"));
+        }
+        let y = a * scale;
+        if !y.is_finite() {
+            return Ok(a);
+        }
+        return Ok((if a >= 0.0 {
+            (y + 0.5).floor()
+        } else {
+            (y - 0.5).ceil()
+        }) / scale
+            + 0.0);
+    }
+    if name == "power" {
+        return pow(a, b, true, line);
+    }
+    if name == "div" {
+        return Ok(binary(Op::Div, a, b, line)? + 0.0);
+    }
+    if args.iter().any(|a| a.is_nan()) {
+        return Ok(if args.iter().any(|&a| a.is_nan() && !is_na(a)) {
+            UNDF
+        } else {
+            NA
+        });
+    }
+    let y = match name {
+        "min" | "max" => {
+            let v = args
+                .iter()
+                .copied()
+                .fold(a, if name == "min" { f64::min } else { f64::max });
+            return Ok(if v == 0.0 && args.iter().any(|&a| eps(a)) {
+                EPS
+            } else {
+                v
+            });
+        }
+        "exp" => a.exp(),
+        "log" | "log10" | "log2" if a <= 0.0 => return Err(error("math domain error")),
+        "log" => a.ln(),
+        "log10" => a.log10(),
+        "log2" => a.log2(),
+        "sqrt" => a.sqrt(),
+        "abs" => a.abs(),
+        "sqr" => a * a,
+        "sin" => a.sin(),
+        "cos" => a.cos(),
+        "tan" => a.tan(),
+        "arcsin" => a.asin(),
+        "arccos" => a.acos(),
+        "arctan" => a.atan(),
+        "sinh" => a.sinh(),
+        "cosh" => a.cosh(),
+        "tanh" => a.tanh(),
+        "sigmoid" => {
+            if a < 0.0 {
+                a.exp() / (1.0 + a.exp())
+            } else {
+                1.0 / (1.0 + (-a).exp())
+            }
+        }
+        "floor" | "ceil" | "trunc" if a.is_infinite() => {
+            return Err(error("cannot convert float infinity to integer"));
+        }
+        "floor" => a.floor(),
+        "ceil" => a.ceil(),
+        "trunc" => a.trunc(),
+        "frac" if a.is_infinite() => 0.0,
+        "frac" => a.fract(),
+        "sign" => flag(a > 0.0) - flag(a < 0.0),
+        "mod" if b.abs() <= 1e-300 => {
+            return Err(Diagnostic::eval(line, "Division by zero in mod()"));
+        }
+        "mod" => a % b,
+        "div0" if b == 0.0 => 1e299,
+        "div0" => binary(Op::Div, a, b, line)?,
+        "rpower" | "vcpower" if a < 0.0 => return Err(error(&format!("negative base {a:?}"))),
+        "cvpower" if a == 0.0 => 0.0,
+        "rpower" | "vcpower" | "cvpower" => pow(a, b, false, line)?,
+        "signpower" if b <= 0.0 => {
+            return Err(error(&format!("the exponent {b:?} is not above 0")));
+        }
+        "signpower" => pow(a.abs(), b, false, line)?.copysign(a),
+        "arctan2" if a == 0.0 && b == 0.0 => {
+            return Err(Diagnostic::eval(line, "Domain error in arctan2(0, 0)"));
+        }
+        "arctan2" => (a + 0.0).atan2(b + 0.0),
+        "entropy" if a == 0.0 => 0.0,
+        "entropy" => -a * a.ln(),
+        "slexp" | "sqexp" => {
+            let s = args.get(1).copied().unwrap_or(150.0);
+            if a <= s {
+                a.exp()
+            } else {
+                s.exp()
+                    * (1.0
+                        + (a - s)
+                        + if name == "sqexp" {
+                            0.5 * (a - s).powi(2)
+                        } else {
+                            0.0
+                        })
+            }
+        }
+        _ => return Err(Diagnostic::gap(line, format!("function {name}()"))),
+    };
+    if y.is_nan() {
+        return Err(error("math domain error"));
+    }
+    if y.is_infinite() && args.iter().all(|a| a.is_finite()) {
+        return Err(error("math range error"));
+    }
+    let keep = matches!(
+        name,
+        "abs"
+            | "sqr"
+            | "sqrt"
+            | "trunc"
+            | "floor"
+            | "ceil"
+            | "sign"
+            | "sin"
+            | "arctan"
+            | "mod"
+            | "rpower"
+    );
+    Ok(if y != 0.0 {
+        y
+    } else if keep && eps(a) {
+        EPS
+    } else {
+        0.0
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn extended_range() {
+        assert_eq!(binary(Op::Sub, INF, INF, 1).unwrap(), 0.0);
+        assert!(truth(EPS));
+        assert!(eps(binary(Op::Mul, EPS, 3.0, 1).unwrap()));
+        assert!(!eps(binary(Op::Mul, EPS, 0.0, 1).unwrap()));
+        assert_eq!(
+            binary(Op::Mul, NA, UNDF, 1).unwrap().to_bits(),
+            UNDF.to_bits()
+        );
+        assert_eq!(binary(Op::Div, 3.0, EPS, 3).unwrap_err().line, 3);
+        assert_eq!(call("mapval", &[NA], 1).unwrap(), 5.0);
+        assert_eq!(call("round", &[-1.25, 1.0], 1).unwrap(), -1.3);
+    }
+    #[test]
+    fn numeric_literals() {
+        assert!(eps(literal("1e-295", 1, Modes::default(), false).unwrap()));
+        assert!(literal("undf", 1, Modes::default(), true).is_err());
+    }
+}

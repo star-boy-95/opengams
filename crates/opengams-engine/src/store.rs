@@ -1,0 +1,53 @@
+//! Sparse records use numeric label ids. Their lexicographic order is the
+//! entry order, independent of the order in which the records were written.
+use crate::arithmetic::{number, truth};
+use crate::ast::{Key, Labels};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Default)]
+pub struct Parameter {
+    pub description: String,
+    pub domain: Vec<String>,
+    pub values: BTreeMap<Key, f64>,
+    pub data: bool,
+    pub given: bool,
+    pub scalar: bool,
+}
+
+impl Parameter {
+    pub fn get(&self, key: &[u32]) -> f64 {
+        self.values.get(key).copied().unwrap_or(0.0)
+    }
+    pub fn set(&mut self, key: Key, value: f64) {
+        if truth(value) {
+            self.values.insert(key, value);
+        } else {
+            self.values.remove(&key);
+        }
+    }
+    pub fn snapshot(&self, labels: &Labels) -> Value {
+        json!({"description":self.description,"domain":self.domain,"records":records(labels,&self.values)})
+    }
+}
+pub fn records(labels: &Labels, values: &BTreeMap<Key, f64>) -> Vec<Value> {
+    values
+        .iter()
+        .map(|(key, &x)| json!([labels.key(key), number(x)]))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_positive_zero_removes_a_record() {
+        let mut p = Parameter::default();
+        p.set(vec![2], -0.0);
+        p.set(vec![1], 3.0);
+        assert_eq!(p.values.len(), 2);
+        p.set(vec![1], 0.0);
+        assert_eq!(p.values.len(), 1);
+        assert_eq!(p.get(&[2]).to_bits(), (-0.0_f64).to_bits());
+    }
+}

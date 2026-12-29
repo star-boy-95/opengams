@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import base64
 import contextlib
 import gzip
@@ -169,7 +170,48 @@ def isolated(job, folder, work):
 
 
 def time_limit(signum, frame):
-    raise TimeoutError("reference time limit")
+    raise TimeoutError("job time limit")
+
+
+class Runner:
+    """One Rust process, with isolated state and a watchdog for every job."""
+
+    proc = None
+
+    def close(self):
+        if self.proc is not None:
+            self.proc.kill()
+            self.proc.wait()
+            self.proc.stdin.close()
+            self.proc.stdout.close()
+            self.proc = None
+
+    def run(self, args, data):
+        if self.proc is None:
+            self.proc = subprocess.Popen(
+                [args.bin, "--batch"],
+                cwd=args.work,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+            )
+        signal.signal(signal.SIGALRM, time_limit)
+        signal.setitimer(signal.ITIMER_REAL, args.timeout)
+        try:
+            self.proc.stdin.write(json.dumps([str(Path.cwd()), data]).encode() + b"\n")
+            self.proc.stdin.flush()
+            line = self.proc.stdout.readline()
+            if not line:
+                raise RuntimeError(f"runner exited with {self.proc.poll()}")
+            return json.loads(line)
+        except BaseException:
+            self.close()
+            raise
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+runner = Runner()
+atexit.register(runner.close)
 
 
 def replay(job, run, args, folder=None):
@@ -187,18 +229,7 @@ def replay(job, run, args, folder=None):
             finally:
                 signal.setitimer(signal.ITIMER_REAL, 0)
         else:
-            t = time.perf_counter()
-            result = subprocess.run(
-                [args.bin, "--json"],
-                check=False,
-                input=json.dumps(data).encode(),
-                capture_output=True,
-                timeout=args.timeout,
-            )
-            seconds = time.perf_counter() - t
-            if result.returncode:
-                raise RuntimeError(f"exit {result.returncode} {result.stderr[:300]!r}")
-            obs = json.loads(result.stdout)
+            obs, seconds = runner.run(args, data)
         after = hashes(root)
         outputs = {
             k: after.get(k)
@@ -309,7 +340,10 @@ def main():
         start = time.perf_counter()
         seconds = [0.0, 0.0]
         print(group, len(items), "jobs", flush=True)
-        with path.with_suffix(".partial").open("w") as log:
+        save = not args.only and not args.oracle_only and not args.start
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=args.work, prefix=group + "-", delete=not save
+        ) as log:
             for name, job, folder in items:
                 if args.only and not re.search(args.only, name + "\n" + job["source"]):
                     continue
@@ -343,8 +377,8 @@ def main():
             f"Python {seconds[0]:.3f}s | Rust {seconds[1]:.3f}s | sweep wall {time.perf_counter() - start:.3f}s",
             flush=True,
         )
-        if not args.only and not args.oracle_only and not args.start:
-            path.with_suffix(".partial").replace(path)
+        if save:
+            Path(log.name).replace(path)
             if args.report:
                 report(args.work)
 
