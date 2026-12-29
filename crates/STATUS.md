@@ -193,6 +193,10 @@ the original equations, which remain necessary for correctness.
   `parser/constant.rs` copies a 20-character operand excerpt. Both are
   needed for exact diagnostics. The error class, location, include chain
   and explanation must survive any wording change.
+- The literal-row check in `proof::changed` identifies where the
+  reference retries decimal bounds at 128 digits for a direct, positive
+  right-hand literal and distinct columns. Revisit this restriction on
+  when to retry precision, keeping the outward check in all cases.
 
 ### Documented GAMS differences
 
@@ -687,3 +691,18 @@ The final 3,249-program replay gained 98 user matches over f6665e3
 (3,049 total), with no lost user matches or wrong claims. Three of the
 last four random disagreements matched. The table still records complete
 sweeps only.
+
+## Integer bounds and random replay
+
+All 5,000 random seeds now match the 0.6.4 reference exactly, including
+all 5,000 pre-solve states. Rust took 3.39 s and Python 16.16 s.
+For a small integer problem whose first relaxation bound is inconclusive,
+`proof/certificate/projection.rs` projects out continuous variables with
+exact arithmetic and excludes strictly better integer slices. Budget
+exhaustion leaves the claim unproven. Independent variable bounds can
+also give an exact witness at an attained endpoint. Feasibility still
+requires both the original and the generated problem.
+
+A separate set of 922 repository cases gained seven user matches over
+f6665e3 with none lost. It had 847 exact, 893 user matches, one other
+optimum and no wrong claims. The full tests row still uses f6665e3.

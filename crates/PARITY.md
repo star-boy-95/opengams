@@ -6,7 +6,7 @@
 | library | 7 | 7 | 0 | 0 | 7 | 0 | 0/7 | 7/7 |
 | tutorials | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
 | public | 304 | 252 | 39 | 13 | 267 | 0 | 0/289 | 143/143 |
-| random | 5000 | 4996 | 2 | 2 | 4996 | 0 | 0/5000 | 5000/5000 |
+| random | 5000 | 5000 | 0 | 0 | 5000 | 0 | 0/5000 | 5000/5000 |
 | steel | 1 | 1 | 0 | 0 | 1 | 0 | 0/1 | 1/1 |
 | manage | 4 | 4 | 0 | 0 | 4 | 0 | 0/4 | 4/4 |
 
@@ -51,7 +51,7 @@ once. A missing Python observation does not establish a need for fallback.
 A matching refusal is a completed comparison. Ordinary differences and
 engine failures remain separate from this list.
 
-- **Nonlinear feasibility or coefficient evidence** — 93 (random 2, tests 91). Keep both checks and report a failed verification when it is conclusive.
+- **Nonlinear feasibility or coefficient evidence** — 91 (tests 91). Keep both checks and report a failed verification when it is conclusive.
 - **Equation functions** — 20 (tests 20). Support the existing functions in generation, differentiation and verification together.
 - **Parser nesting** — 15 (tests 15). Distinguish accepted deep inputs from deliberate recursion limits.
 - **Missing Python observation** — 12 (public 12). Measure separately before attributing a Rust gap.

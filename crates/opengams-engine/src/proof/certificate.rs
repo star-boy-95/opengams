@@ -4,6 +4,7 @@
 //! as in the reference linear backends. Solver floats only suggest a basis.
 mod cost;
 mod dual;
+mod projection;
 
 use super::decimal;
 use super::{Exact, Q, rational, small, violates};
@@ -528,15 +529,18 @@ impl Certificate {
             .collect::<Option<_>>()?;
         let mut bound = out.bound;
         if closed && out.bound == out.objective {
-            // A closed integer cost has one exported value. At large
-            // magnitudes, even one ulp between independently rounded
-            // copies can look like an open gap. Round the pair outward.
+            // Keep a solver bound that already rounds outward. The primal
+            // independently rounds to the nearest float, unless one ulp
+            // alone exceeds the absolute gap allowed by verify_export.
+            // A replacement for a lost cost uses one outward value.
             let pair = super::outward_pair(x.first()?)?;
             let z = pair[usize::from(self.sign.is_negative())];
             if !z.is_finite() {
                 return None;
             }
-            *primal.first_mut()? = z;
+            if bound != Some(z) || (primal[0] - z).abs() > 1e-7 {
+                primal[0] = z;
+            }
             bound = Some(z);
         }
         let mut levels = out.levels.clone();
@@ -595,7 +599,7 @@ impl Certificate {
         p: &Problem,
         out: &mut Solution,
         relaxation: impl FnMut(Option<&[Q]>) -> Option<Q>,
-        search: impl FnOnce(bool) -> Option<Solution>,
+        search: impl FnOnce(bool, f64) -> Option<Solution>,
     ) -> Option<()> {
         // With a strict gap, even a contradictory objective cutoff is
         // meaningful only at a value attained by an exact integer point.
@@ -617,8 +621,23 @@ impl Certificate {
             &self.sign * (&value + &self.tolerance),
         );
         let near = Q::from_integer(10_000.into());
+        let impossible = !recovered && self.tighten(&mut bounds, 5).is_none();
+        if impossible
+            && !self.strict
+            && let Some(x) = self.attained_bound(&out.primal)
+        {
+            let pair = super::outward_pair(x.first()?)?;
+            let endpoint = pair[usize::from(self.sign.is_negative())];
+            if !endpoint.is_finite() {
+                return None;
+            }
+            self.apply(p, out, &x, false, None)?;
+            out.bound = Some(endpoint);
+            out.gap = Some(0.);
+            return Some(());
+        }
         let settled = !recovered
-            && (self.tighten(&mut bounds, 5).is_none()
+            && (impossible
                 || !self.strict
                     && bounds.iter().all(|r| {
                         r.lower.as_ref().is_some_and(|v| v >= &-&near)
@@ -641,7 +660,7 @@ impl Certificate {
                     .collect::<Option<Vec<_>>>()?;
                 &raw
             };
-            self.integer_verdict(x, &bounds, recovered, relaxation, search)?
+            self.integer_verdict(p, x, &bounds, recovered, relaxation, search)?
         };
         // Keep a rejected solver's actual point available for diagnostics.
         // Never publish changes made while testing a disproved claim.
@@ -676,11 +695,12 @@ impl Certificate {
 
     fn integer_verdict(
         &self,
+        p: &Problem,
         x: &[Q],
         bounds: &[Range],
         recovered: bool,
         mut relaxation: impl FnMut(Option<&[Q]>) -> Option<Q>,
-        search: impl FnOnce(bool) -> Option<Solution>,
+        search: impl FnOnce(bool, f64) -> Option<Solution>,
     ) -> Option<IntegerVerdict> {
         let value = &self.sign * x.first()?;
         let bound = relaxation(None);
@@ -694,8 +714,24 @@ impl Certificate {
         if bound.as_ref().is_some_and(|b| b >= &target) {
             return Some(IntegerVerdict::Optimal);
         }
+        let start = std::time::Instant::now();
+        let budget = p.options.get("reslim").copied().unwrap_or(60.).min(1.);
         if self.small_problem
-            && let Some(other) = search(recovered)
+            && self.strict
+            && !p.options.contains_key("nodlim")
+            && budget > 0.
+            && self
+                .excludes_improvement(
+                    x,
+                    bounds,
+                    start + std::time::Duration::from_secs_f64(budget.min(0.25)),
+                )
+                .is_some()
+        {
+            return Some(IntegerVerdict::Optimal);
+        }
+        if self.small_problem
+            && let Some(other) = search(recovered, budget - start.elapsed().as_secs_f64())
         {
             if other.model_status == 3 {
                 return None;
@@ -796,9 +832,11 @@ mod tests {
                 tolerance: Q::zero(),
                 small_problem: true,
             };
+            let prior =
+                super::super::outward_pair(&cost).unwrap()[usize::from(cert.sign.is_negative())];
             let mut out = Solution {
-                objective: Some(1e10),
-                bound: Some(1e10),
+                objective: Some(prior),
+                bound: Some(prior),
                 ..Solution::default()
             };
             cert.apply(
@@ -813,6 +851,32 @@ mod tests {
             assert_eq!(out.objective, Some(out.primal[0]));
             assert!(cert.sign * (rational(out.primal[0]).unwrap() - &cost) <= q(0));
         }
+    }
+
+    #[test]
+    fn an_existing_outward_bound_can_coexist_with_the_nearest_primal() {
+        let cert = Certificate {
+            rows: Vec::new(),
+            bounds: vec![Range::default()],
+            sign: Q::one(),
+            strict: false,
+            tolerance: q(1),
+            small_problem: true,
+        };
+        let cost = q(1_000_000) + q(3) / q(10);
+        let nearest = cost.to_f64().unwrap();
+        let lower = nearest.next_down();
+        assert!(rational(lower).unwrap() < cost && cost < rational(nearest).unwrap());
+        let mut out = Solution {
+            objective: Some(lower),
+            bound: Some(lower),
+            ..Solution::default()
+        };
+        cert.apply(&Problem::default(), &mut out, &[cost], true, None)
+            .unwrap();
+        assert_eq!(out.objective, Some(nearest));
+        assert_eq!(out.primal, [nearest]);
+        assert_eq!(out.bound, Some(lower));
     }
 
     #[test]

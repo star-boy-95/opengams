@@ -6,6 +6,40 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::VecDeque;
 
 impl Certificate {
+    /// If rounding has put the reported objective beyond a provable
+    /// endpoint, look for a witness attaining it. Propagate from the
+    /// original box, without an objective cutoff. Keep every integer,
+    /// project continuous values into the box, and check all original
+    /// rows exactly. Proximity to the solver point is no proof.
+    pub(super) fn attained_bound(&self, primal: &[f64]) -> Option<Vec<Q>> {
+        let mut bounds = self.bounds.clone();
+        self.tighten(&mut bounds, 5)?;
+        let end = bounds.first()?.end(self.sign.is_negative())?;
+        if &self.sign * (decimal(*primal.first()?)? - end) >= Q::zero() {
+            return None;
+        }
+        let mut x = primal
+            .iter()
+            .map(|&v| decimal(v))
+            .collect::<Option<Vec<_>>>()?;
+        for (r, v) in bounds.iter().zip(&mut x) {
+            if r.integer {
+                if !r.contains(v) {
+                    return None;
+                }
+            } else if let Some(lo) = &r.lower
+                && &*v < lo
+            {
+                *v = lo.clone();
+            } else if let Some(hi) = &r.upper
+                && &*v > hi
+            {
+                *v = hi.clone();
+            }
+        }
+        (x.first()? == end && self.feasible(&x)).then_some(x)
+    }
+
     pub(super) fn defined_cost(&self, primal: &[f64]) -> Option<(Vec<Q>, Vec<bool>)> {
         if self.bounds.len() != primal.len()
             || self.bounds.first()?.integer
@@ -157,6 +191,41 @@ mod tests {
     }
 
     #[test]
+    fn attainable_endpoint_requires_unchanged_integers_and_all_original_rows() {
+        // t >= 300000 and y <= 1 imply v = t - 300000*y >= 0.
+        // Scaling v by a billion magnifies a residual into a false gain.
+        let mut bounds = vec![Range::default(); 5];
+        bounds[1].lower = Some(q(300_000));
+        bounds[2] = Range {
+            integer: true,
+            lower: Some(q(0)),
+            upper: Some(q(1)),
+        };
+        bounds[4].lower = Some(q(0));
+        for sign in [1, -1] {
+            let cert = Certificate {
+                rows: vec![
+                    row(0, &[(0, sign), (3, -1_000_000_000), (4, -1)]),
+                    row(0, &[(3, 1), (1, -1), (2, 300_000)]),
+                ],
+                bounds: bounds.clone(),
+                sign: q(sign),
+                strict: false,
+                tolerance: Q::zero(),
+                small_problem: false,
+            };
+            let mut raw = [-0.1 * sign as f64, 300_000., 1., -1e-10, 0.];
+            let witness = cert.attained_bound(&raw).unwrap();
+            assert_eq!(witness, [q(0), q(300_000), q(1), q(0), q(0)]);
+            raw[4] = 1.;
+            assert!(cert.attained_bound(&raw).is_none());
+            raw[4] = 0.;
+            raw[2] = 0.9999999;
+            assert!(cert.attained_bound(&raw).is_none());
+        }
+    }
+
+    #[test]
     fn only_cost_definitions_are_recovered_and_all_affected_rows_are_checked() {
         let mut c = model();
         let mut p = [67.999992, 8., 67.999992, 1. / 3., 1.];
@@ -183,7 +252,14 @@ mod tests {
         let c = model();
         let initial = vec![67.999992, 8., 67.999992, 1. / 3., 1.];
         let (x, _) = c.defined_cost(&initial).unwrap();
-        let verdict = c.integer_verdict(&x, &c.bounds, true, |_| Some(q(67)), |_| None);
+        let verdict = c.integer_verdict(
+            &Problem::default(),
+            &x,
+            &c.bounds,
+            true,
+            |_| Some(q(67)),
+            |_, _| None,
+        );
         assert!(matches!(verdict, Some(IntegerVerdict::Open(Some(v))) if v == q(67)));
         let mut out = Solution {
             objective: Some(initial[0]),
@@ -201,7 +277,7 @@ mod tests {
                 &Problem::default(),
                 &mut out,
                 |_| Some(q(62)),
-                |_| Some(better)
+                |_, _| Some(better)
             )
             .is_none()
         );
