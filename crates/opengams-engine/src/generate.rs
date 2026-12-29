@@ -1,12 +1,13 @@
 //! Expand equation domains into ordered rows and assign columns at first
 //! use. The objective, when present, is column zero.
+mod conditions;
 mod matching;
 mod order;
 pub(crate) mod residual;
 mod rewrites;
 mod vanished;
 use crate::algebra::{self, Affine, Step};
-use crate::arithmetic::{Op, truth};
+use crate::arithmetic::Op;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
 use crate::fields::{LEVEL, SCALE};
@@ -361,6 +362,21 @@ impl Builder {
                     Step::Number(0.0)
                 }
             }
+            Expr::Ref(r)
+                if r.attr == "range"
+                    && let Some(field) = rt.field(&r.name) =>
+            {
+                let mut bound = r.clone();
+                bound.attr = "up".into();
+                let up = rt.field_value(&bound, field, env)?;
+                bound.attr = "lo".into();
+                let lo = rt.field_value(&bound, field, env)?;
+                ops.extend([Step::Number(up), Step::Number(lo)]);
+                Step::Binary(Op::Sub)
+            }
+            expression if conditions::boolean(expression) => {
+                Step::Number(crate::arithmetic::flag(self.decision(rt, id, env, ops)?))
+            }
             Expr::Neg(a) if let Expr::Number(x) = rt.program.exprs[*a].expr => {
                 Step::Number(crate::arithmetic::neg(x))
             }
@@ -369,7 +385,7 @@ impl Builder {
                 Step::Neg
             }
             Expr::Binary(Op::When, a, c) => {
-                if rt.condition(*c, env)? {
+                if self.decision(rt, *c, env, ops)? {
                     return self.expr(rt, *a, env, ops);
                 }
                 Step::Number(0.0)
@@ -399,6 +415,9 @@ impl Builder {
                         domain.filters.push(guard);
                         body = term;
                     }
+                }
+                let checks = conditions::deferred(rt, &mut domain);
+                if sum && checks.is_empty() {
                     domain.filter_sum(rt, body, env, true);
                 }
                 if self.varying[id] {
@@ -408,6 +427,11 @@ impl Builder {
                 let mut empty = true;
                 let mut first_add = true;
                 domain.walk(rt, env, &mut |scope| {
+                    for &cond in &checks {
+                        if !self.decision(rt, cond, scope, ops)? {
+                            return Ok(());
+                        }
+                    }
                     let offset = ops.len();
                     self.expr(rt, body, scope, ops)?;
                     if neutral.is_infinite()
@@ -493,7 +517,7 @@ impl Builder {
                 Step::SmoothMin(name == "ncpvusin")
             }
             Expr::Call(name, args) if name == "ifthen" && args.len() == 3 => {
-                let branch = if truth(rt.eval(args[0], env)?) {
+                let branch = if self.decision(rt, args[0], env, ops)? {
                     args[1]
                 } else {
                     args[2]

@@ -137,6 +137,19 @@ fn gap_text(gap: f64) -> String {
 }
 
 impl Decisions {
+    /// Sign of the difference in the original comparison. An interval
+    /// containing zero cannot decide a branch unless it is a singleton.
+    pub(crate) fn check_condition(&mut self, ops: &[Step], op: crate::arithmetic::Op, found: bool) {
+        let settled = bounds(ops, &[]).is_some_and(|[lo, hi]| {
+            if lo <= 0. && hi >= 0. && lo < hi {
+                return false;
+            }
+            crate::arithmetic::binary(op, lo, 0., 0)
+                .is_ok_and(|v| crate::arithmetic::truth(v) == found)
+        });
+        self.uncertain |= !settled;
+    }
+
     pub fn eliminated(
         &mut self,
         ops: &[Step],
