@@ -257,6 +257,19 @@ class Native(unittest.TestCase):
         self.assertEqual(ctx.params["n"].get(()), 7)
         self.assertIsNone(_native_client._idle)
 
+    def test_mixed_override_keys_keep_dotted_labels(self):
+        source = ("set i /'a.1', b/, j /x, y/; parameter p(i, j); "
+                  "scalar t; t = sum((i,j), p(i,j));")
+        overrides = {"p": {"a.1.x": 100, ("b", "y"): 200}}
+        for mode in ("python", "rust", "auto"):
+            with self.subTest(mode=mode), backend(mode), patch.object(
+                _backend, "fallback", side_effect=AssertionError
+            ):
+                ctx = opengams.run_gams(source, param_overrides=overrides)
+                self.assertEqual(ctx.params["t"].get(()), 300)
+                self.assertEqual(ctx.params["p"].get(("a.1", "x")), 100)
+                self.assertEqual(ctx.params["p"].get(("b", "y")), 200)
+
     def test_auto_staged_reads_loops_and_solves(self):
         with tempfile.TemporaryDirectory() as folder, backend("auto"), patch(
             "opengams.lang.runtime.parse_gams", side_effect=AssertionError
