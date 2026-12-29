@@ -36,7 +36,7 @@ function project(files, cwd) {
   return root;
 }
 
-async function run({source, files, modules, main = ''}, solver) {
+async function run({source, files, modules, seconds = 60, main = ''}, solver) {
   const path = main.split('/');
   const filename = path.pop();
   const cwd = path.join('/');
@@ -57,7 +57,7 @@ async function run({source, files, modules, main = ''}, solver) {
   const data = new TextEncoder().encode(JSON.stringify({source, options:{filename:filename || null}}));
   const start = e.reserve(data.length);
   new Uint8Array(e.memory.buffer, start, data.length).set(data);
-  const ptr = e.execute();
+  const ptr = e.execute(seconds);
   const result = JSON.parse(new TextDecoder().decode(new Uint8Array(e.memory.buffer, ptr, e.length())));
   if (result.error || result.unsupported) {
     const error = result.error || result.unsupported;

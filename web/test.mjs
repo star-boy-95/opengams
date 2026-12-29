@@ -122,9 +122,17 @@ try {
   await page.fill('#source',"set i /i1*i40/; variables x(i),z; equation f; f.. z=e=sum(i,sqr(x(i)))-2*sqr(x('i40')); model m/all/; solve m using nlp min z;");
   await page.click('#run');
   await page.getByText('Declined').waitFor();
+  const limits = 'variable x; equation e; e.. x=e=1; model m/all/; scalar seconds; seconds=m.reslim; display seconds;';
+  await page.fill('#source',limits);
+  assert.match(await solve(), /\b60\b/);
+  await page.selectOption('#seconds','300');
+  assert.match(await solve(), /\b300\b/);
+  await page.fill('#source',limits.replace('seconds=m.reslim','m.reslim=17; seconds=m.reslim'));
+  assert.match(await solve(), /\b17\b/);
   await page.fill('#source','scalar i; while(1, i=i+1;);');
   await page.evaluate(() => {document.querySelector('#run').click(); document.querySelector('#stop').click();});
   await page.getByText('Stopped').waitFor();
+  await page.selectOption('#seconds','60');
   await page.fill('#source','scalar y /12/; display y;');
   assert.match(await solve(),/12/);
   await page.fill('#source','set i /i1*i10500/; parameter p(i); p(i)=ord(i); display p,i;');

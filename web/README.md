@@ -31,7 +31,10 @@ Paths are relative to the main program's directory. Each run gets a new in-memor
 directory. Only explicitly selected files and pasted content are visible.
 The results JSON includes the engine observation. Newly created working-directory
 files have separate downloads. Edits to input files and nested output paths
-are not exported. A run ends on Stop or after 60 seconds. Keep your own copy
+are not exported. The page stops a run after one minute by default. Choose five
+minutes before Run for a larger model. This also sets the default solver
+reslim to 300 seconds. A program can set its own solver limit. The page
+timer still covers the entire job and Stop remains available. Keep your own copy
 of edits and results before refreshing.
 
 ## Scope

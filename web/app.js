@@ -105,7 +105,8 @@ run.onclick = async () => {
   let current;
   try {
     current = worker = new Worker('./worker.js', {type:'module'});
-    timeout = setTimeout(() => finish('Stopped after 60 seconds'), 60000);
+    const seconds = Number(byId('seconds').value);
+    timeout = setTimeout(() => finish('Stopped after ' + seconds + ' seconds'), seconds * 1000);
     current.onerror = () => finish('Worker failed');
     current.onmessage = ({data}) => {
       if (current !== worker) return;
@@ -125,7 +126,7 @@ run.onclick = async () => {
       if (current !== worker) return;
       files.push([relative(f),await f.arrayBuffer()]);
     }
-    if (current === worker) current.postMessage({source:program, files, modules, main:entry},
+    if (current === worker) current.postMessage({source:program, files, modules, seconds, main:entry},
       files.map(([,buffer]) => buffer));
   } catch (e) { if (!current || current === worker) finish(e.message); }
 };

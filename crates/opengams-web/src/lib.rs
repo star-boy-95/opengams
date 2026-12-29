@@ -11,11 +11,14 @@ pub extern "C" fn reserve(len: usize) -> *mut u8 {
     })
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn execute() -> *const u8 {
+pub extern "C" fn execute(seconds: u32) -> *const u8 {
     BUFFER.with_borrow_mut(|b| {
         let mut job: opengams_engine::Job = serde_json::from_slice(b).unwrap();
         job.options.allow_file_io = cfg!(target_os = "wasi");
         job.options.allow_exec = false;
+        if seconds == 300 {
+            job.options.default_reslim = Some(seconds);
+        }
         job.options.display_limit = Some(500);
         *b = serde_json::to_vec(&opengams_engine::run(&job)).unwrap();
         b.as_ptr()

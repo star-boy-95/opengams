@@ -32,6 +32,10 @@ labour.. 3 * units =l= 120;
 model factory /all/;
 solve factory using lp maximizing units;
 display units.l;</textarea>
+<label>Run limit <select id="seconds">
+<option value="60">1 minute</option>
+<option value="300">5 minutes</option>
+</select></label>
 <section><button id="run" disabled>Run</button><button id="stop" disabled>Stop</button>
 <span id="status" role="status">Loading engine…</span></section>
 <div id="results"></div>
