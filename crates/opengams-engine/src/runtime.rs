@@ -170,7 +170,10 @@ impl<'a> Runtime<'a> {
     }
 
     pub(crate) fn install_declarations(&mut self) -> Result<()> {
+        // A directive can inspect declarations in an earlier input file.
+        // Their diagnostics belong to the declaration, not the directive.
         self.install_checked_declarations(None)
+            .map_err(|e| self.source.locate(e))
     }
 
     fn install_checked_declarations(

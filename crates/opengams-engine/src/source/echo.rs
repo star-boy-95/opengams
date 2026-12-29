@@ -2,7 +2,7 @@
 //! include sees the new contents. Outputs are confined to work or scratch.
 use super::{unquote, word};
 use crate::Options;
-use crate::error::{Diagnostic, Result};
+use crate::error::{Diagnostic, Result, quoted};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -10,7 +10,7 @@ pub(super) struct Target<'a> {
     name: &'a str,
     path: PathBuf,
     append: bool,
-    line: usize,
+    parent_error: Option<std::io::Error>,
 }
 impl<'a> Target<'a> {
     pub fn parse(
@@ -56,20 +56,6 @@ impl<'a> Target<'a> {
                 "${kind} may only write below the working or scratch directory, not {name}"
             ))
         };
-        let base = path.parent().and_then(|p| p.canonicalize().ok());
-        let Some(base) = base else {
-            if path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-                || !path.starts_with(&cwd)
-            {
-                return Err(denied());
-            }
-            return Err(fail(format!(
-                "Cannot write {name}: [Errno 2] No such file or directory: '{}'",
-                path.display()
-            )));
-        };
         let scratch = opts
             .gams_args
             .as_ref()
@@ -81,34 +67,60 @@ impl<'a> Target<'a> {
                 || scratch.as_ref().is_some_and(|s| path.starts_with(s)))
                 && super::files::permitted(path, opts)
         };
-        if !allowed(&base) || path.is_symlink() && !path.canonicalize().is_ok_and(|p| allowed(&p)) {
+        // Check confinement at the opener. An unavailable directory is an
+        // I/O error at the write, after reading the complete echo block.
+        let parent = path.parent().ok_or_else(denied)?;
+        let base = parent.canonicalize();
+        let inside = match &base {
+            Ok(dir) => allowed(dir),
+            Err(_) => {
+                !parent
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                    && parent
+                        .ancestors()
+                        .skip(1)
+                        .find_map(|p| p.canonicalize().ok())
+                        .is_some_and(|p| allowed(&p))
+            }
+        };
+        if !inside || path.is_symlink() && !path.canonicalize().is_ok_and(|p| allowed(&p)) {
             return Err(denied());
         }
         Ok((
             Self {
                 name,
                 path,
-                line,
+                parent_error: base.err(),
                 append,
             },
             body,
         ))
     }
-    pub fn write(&self, text: &str) -> Result<()> {
+    pub fn write(self, text: &str, line: usize) -> Result<()> {
         // Python opens echo output in text mode with platform newlines.
         // Put output has its own newline policy.
         #[cfg(windows)]
         let text = text.replace('\n', "\r\n");
-        std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(!self.append)
-            .append(self.append)
-            .open(&self.path)
-            .and_then(|mut f| f.write_all(text.as_bytes()))
-            .map_err(|why| {
-                Diagnostic::lex(self.line, 1, format!("Cannot write {}: {why}", self.name))
-            })
+        match self.parent_error {
+            Some(why) => Err(why),
+            None => std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(!self.append)
+                .append(self.append)
+                .open(&self.path)
+                .and_then(|mut f| f.write_all(text.as_bytes())),
+        }
+        .map_err(|why| {
+            let mut reason = why.to_string();
+            if let Some(errno) = why.raw_os_error() {
+                let message = reason.split(" (os error ").next().unwrap_or(&reason);
+                let file = quoted(&self.path.to_string_lossy());
+                reason = format!("[Errno {errno}] {message}: {file}");
+            }
+            Diagnostic::lex(line, 1, format!("Cannot write {}: {reason}", self.name))
+        })
     }
 }
 #[cfg(test)]
@@ -123,5 +135,26 @@ mod tests {
         assert_eq!(target.name, "with space");
         assert!(target.append);
         assert!(Target::parse("onecho", 2, "> ../outside", &opts, None).is_err());
+    }
+
+    #[test]
+    fn write_errors_follow_the_block_but_confinement_precedes_it() {
+        let failure = |source: &str| {
+            crate::source::preprocess(&crate::Job {
+                source: source.into(),
+                ..Default::default()
+            })
+            .unwrap_err()
+        };
+        let block = "$onecho > %gams.scrdir%missing/out\ntext";
+        assert!(failure(block).message.contains("without matching $offecho"));
+        let err = failure(&format!("{block}\n$offecho"));
+        assert_eq!((err.line, err.col), (3, 1));
+        assert!(err.message.contains("Cannot write"));
+        assert!(err.message.contains("missing/out"));
+        let err = failure("$onecho > ../outside\ntext");
+        assert_eq!(err.line, 1);
+        assert!(err.message.contains("may only write below"));
+        assert_eq!(failure("$echo test > %gams.scrdir%missing/out").line, 1);
     }
 }

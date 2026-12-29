@@ -206,14 +206,20 @@ impl Runtime<'_> {
     pub fn declare(&mut self, item: &Declaration) -> Result<()> {
         let line = item.line;
         let name = &item.name;
+        if self.aliases.contains_key(name) {
+            return Err(Diagnostic::eval(
+                line,
+                format!(
+                    "'{name}' is already declared as alias, so it cannot be declared as {}",
+                    item.kind.name()
+                ),
+            ));
+        }
         let replace = self.source.modes(line).enabled("multir");
         let mut domain = item.domain.clone();
         let raw = item.data.as_deref().unwrap_or_default();
         let resolved = crate::data::expand(self, raw)?;
         let data = resolved.as_deref().unwrap_or(raw);
-        if self.aliases.contains_key(name) {
-            return Err(Diagnostic::gap(line, "redeclaration of an alias"));
-        }
         if item.kind == SymbolKind::Set && (!self.sets.contains_key(name) || domain.len() == 1) {
             for d in &mut domain {
                 if d == name {
