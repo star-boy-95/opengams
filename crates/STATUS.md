@@ -237,6 +237,19 @@ changes in dynamic sets and $onUni records (254a26f), tuple subsets
 zero coefficients (9a5d3e1). Commit 2b0a907 adds regression tests for
 the two findings which had already been corrected before review.
 
+The override reader and recorder preserve mixed text and tuple keys
+(b6ebf28). All 26 focused observations matched. Dense-domain limits and
+embedded data errors carry the source position of the owning expression
+or statement through includes (09efc28). The included malformed entry
+`parameter p(*) / (a 2,b 3) = /;` reports line 4 of the included file
+in the regression case. Python reports line 0 without a file. The
+comparison continues to count this as a difference.
+
+Runtime GDX output permits parent paths such as `..\results` without
+`io_root`. With a root, both the parent and any existing link destination
+must resolve inside it (9178900). A dangling link is refused as well.
+The 105 selected file and data transfer observations matched.
+
 ## Intentional verification differences
 
 The independent review found three classes of false confirmations shared
@@ -347,8 +360,15 @@ the original equations, which remain necessary for correctness.
 
 ### Documented GAMS differences
 
-Match Python 0.6.4 for now. These are comparisons with documentation.
-No proprietary runtime was used. Reassess each after 0.7.0.
+These are comparisons with documentation. No proprietary runtime was
+used. The first difference is intentional. The remaining cases follow
+Python 0.6.4 pending review after 0.7.0.
+
+- **Trailing blanks in labels.** The [label rules for GAMS programs](https://www.gams.com/latest/docs/UG_GAMSPrograms.html)
+  ignore trailing blanks and retain leading ones. In
+  `scalar s; s=sameas('a','a ');`, Rust returns 1 and Python returns 0.
+  Keep this difference visible in parity. Literal `diag` operands retain
+  their blanks. A range like `A*c` follows Python and spells `a,b,c`.
 
 - **Compile-time text length.** The [dollar control options for
   `$setGlobal`](https://www.gams.com/latest/docs/UG_DollarControlOptions.html)

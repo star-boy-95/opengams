@@ -34,13 +34,19 @@ fn range(left: &str, right: &str, line: usize) -> Result<Vec<String>> {
     let token = quoted(&format!("{left}*{right}").to_ascii_lowercase());
     if left.len() == 1
         && right.len() == 1
-        && left != right
+        && !left.eq_ignore_ascii_case(right)
         && left.as_bytes()[0].is_ascii_alphabetic()
         && right.as_bytes()[0].is_ascii_alphabetic()
     {
-        let a = left.as_bytes()[0];
-        let b = right.as_bytes()[0].to_ascii_lowercase();
-        let delta = b as i32 - a.to_ascii_lowercase() as i32;
+        // Only a pair of upper-case endpoints spells the entire range
+        // in upper case. Mixed endpoints use the canonical lower case.
+        let (a, b) = (left.as_bytes()[0], right.as_bytes()[0]);
+        let (a, b) = if a.is_ascii_uppercase() && b.is_ascii_uppercase() {
+            (a, b)
+        } else {
+            (a.to_ascii_lowercase(), b.to_ascii_lowercase())
+        };
+        let delta = i32::from(b) - i32::from(a);
         return Ok((0..=delta.abs())
             .map(|i| ((i32::from(a) + i * delta.signum()) as u8 as char).to_string())
             .collect());
@@ -624,6 +630,23 @@ mod tests {
             serde_json::json!(["a", "b", "x", "y", "z"])
         );
     }
+    #[test]
+    fn letter_ranges_fold_mixed_endpoints_before_expansion() {
+        assert_eq!(range("A", "c", 1).unwrap(), ["a", "b", "c"]);
+        assert_eq!(range("a", "C", 1).unwrap(), ["a", "b", "c"]);
+        assert_eq!(range("C", "a", 1).unwrap(), ["c", "b", "a"]);
+        assert_eq!(range("C", "A", 1).unwrap(), ["C", "B", "A"]);
+        assert_eq!(range("X1", "x3", 1).unwrap(), ["X1", "X2", "X3"]);
+        for (left, right) in [("A", "a"), ("a", "A")] {
+            let err = range(left, right, 8).unwrap_err();
+            assert_eq!(err.line, 8);
+            assert_eq!(
+                err.message,
+                "Invalid set range 'a*a': its ends must differ in one number only"
+            );
+        }
+    }
+
     #[test]
     fn padded_ranges_and_limits() {
         assert_eq!(range("y03", "y01", 1).unwrap(), ["y03", "y02", "y01"]);

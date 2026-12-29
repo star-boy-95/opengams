@@ -654,10 +654,10 @@ impl<'a> Runtime<'a> {
             }
             ("ord" | "card", _) => return self.order_or_card(name, args, env, line),
             ("sameas" | "diag", [a, b]) => {
-                // Quoted arguments here are raw text. Only fold ASCII case,
-                // keeping trailing blanks distinct from a stored label.
+                // sameas compares labels, including their trailing-blank
+                // rule. diag retains raw blanks on literal operands.
                 let text = |id| match &self.program.exprs[id].expr {
-                    Expr::Text(s) => Ok(s.to_ascii_lowercase()),
+                    Expr::Text(s) if name == "diag" => Ok(s.to_ascii_lowercase()),
                     _ => self.label_text(id, env),
                 };
                 return Ok(flag(text(*a)? == text(*b)?));
@@ -696,20 +696,20 @@ mod tests {
         assert_eq!(v["state"]["names"]["x"], "X");
     }
     #[test]
-    fn sameas_and_diag_keep_trailing_blanks_in_text() {
+    fn sameas_ignores_only_trailing_blanks_and_diag_retains_raw_text() {
         let out = sample(
             "scalar same, different;
-             same=sameas('A  ','a  ')+diag('A','a')+sameas('New ','NEW ');
-             different=diag('A ','a')+sameas('a','A ')+diag('New ','new  ');",
+             same=sameas('A  ','a  ')+diag('A','a')+sameas('New ','NEW ')+sameas('a','A ');
+             different=diag('A ','a')+sameas(' a','A ')+diag('New ','new  ');",
         );
         let p = &out["state"]["params"];
-        assert_eq!(p["same"]["records"], json!([[[], 3.]]), "{out}");
+        assert_eq!(p["same"]["records"], json!([[[], 4.]]), "{out}");
         assert_eq!(p["different"]["records"], json!([]), "{out}");
         assert_eq!(out["state"]["labels"], json!([]), "{out}");
     }
 
     #[test]
-    fn comparison_guards_distinguish_raw_text_from_an_alias_label() {
+    fn padded_sameas_guards_match_an_alias_label() {
         let out = sample(
             "set i /n1*n20/; alias(i,j);
              parameter known(i) /n2 7/, matched(i), padded(i); scalar copies;
@@ -720,7 +720,7 @@ mod tests {
         let p = &out["state"]["params"];
         assert_eq!(p["matched"]["records"], json!([[["n2"], 7.]]), "{out}");
         assert_eq!(p["padded"]["records"], json!([]), "{out}");
-        assert_eq!(p["copies"]["records"], json!([[[], 1.]]), "{out}");
+        assert_eq!(p["copies"]["records"], json!([[[], 2.]]), "{out}");
     }
 
     #[test]
