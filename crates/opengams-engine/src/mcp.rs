@@ -85,6 +85,18 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
     };
     let pairs =
         matching(p, true).ok_or_else(|| Diagnostic::gap(s.line, "incomplete MCP matching"))?;
+    // The CNS caller clears both price vectors and recomputes levels using
+    // all original rows. Keep the certificate and matching checks above.
+    if cfg!(target_os = "wasi") && s.kind == "cns" {
+        return Ok(Solution {
+            solver: "mcp".into(),
+            model_status,
+            solve_status,
+            iterations,
+            primal: x,
+            ..Default::default()
+        });
+    }
     let mut reduced = vec![0.; p.cols.len()];
     let mut levels = Vec::with_capacity(p.rows.len());
     let mut duals = Vec::with_capacity(p.rows.len());
