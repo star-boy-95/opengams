@@ -33,7 +33,7 @@ fn step(v: &Column) -> f64 {
 
 /// A tiny slope narrows the allowed absolute residual. A large slope on
 /// a different variable pinned at its bound cannot mask a violation.
-fn zero_tolerance(p: &Problem, r: &Row, grad: &BTreeMap<usize, f64>, x: &[f64]) -> f64 {
+pub(crate) fn zero_tolerance(p: &Problem, r: &Row, grad: &BTreeMap<usize, f64>, x: &[f64]) -> f64 {
     let own = r.pair;
     if own.is_none()
         && r.affine

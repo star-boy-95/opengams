@@ -1,5 +1,6 @@
 //! Generate a solver problem and check its candidate in the model's own
 //! units. The solver sees a flat constraint graph, never the source tape.
+pub(crate) mod complementarity;
 mod local;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};

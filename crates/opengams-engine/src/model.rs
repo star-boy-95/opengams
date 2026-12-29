@@ -388,9 +388,8 @@ impl Runtime<'_> {
             });
         }
         #[cfg(feature = "native")]
-        if stmt.kind == "mcp" && (requested == "mcp" || requested == "auto" && p.rows.len() <= 500)
-        {
-            return crate::mcp::solve(p, stmt, requested == "auto");
+        if stmt.kind == "mcp" && matches!(requested, "auto" | "ipopt" | "mcp") {
+            return crate::mcp::solve(p, stmt, requested);
         }
         #[cfg(feature = "native")]
         if matches!(

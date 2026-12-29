@@ -44,14 +44,14 @@ impl Affine {
             order: Vec::new(),
         }
     }
-    fn column(j: usize) -> Self {
+    pub(crate) fn column(j: usize) -> Self {
         Self {
             constant: 0.0,
             terms: BTreeMap::from([(j, 1.0)]),
             order: vec![j],
         }
     }
-    fn scaled(mut self, x: f64) -> Self {
+    pub(crate) fn scaled(mut self, x: f64) -> Self {
         if x == 0.0 {
             return Self::default();
         }
@@ -86,7 +86,7 @@ impl Affine {
         self.ordered()
             .try_fold(self.constant, |v, (j, c)| Some(v + c * x.get(j)?))
     }
-    fn add(mut self, other: Self, subtract: bool) -> Self {
+    pub(crate) fn add(mut self, other: Self, subtract: bool) -> Self {
         let sign = if subtract { -1.0 } else { 1.0 };
         self.constant += sign * other.constant;
         for (k, v) in other.ordered() {

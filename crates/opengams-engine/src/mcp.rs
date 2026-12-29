@@ -6,6 +6,7 @@ mod sparse;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::Problem;
+use crate::nonlinear::complementarity;
 use crate::results::Solution;
 
 #[derive(Debug)]
@@ -104,13 +105,16 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
     })
 }
 
-pub fn solve(p: &Problem, s: &Solve, automatic: bool) -> Result<Solution> {
+pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
+    let started = std::time::Instant::now();
+    let fallback = requested == "auto" && opengams_native::nonlinear::available();
+    let direct = requested == "ipopt" || fallback && p.rows.len() > 500;
     let seconds = p.options.get("reslim").copied().unwrap_or(60.);
     let limit = p.options.get("iterlim").copied().unwrap_or(100000.) as i32;
-    let budget = Budget::new(if automatic { 0.5 * seconds } else { seconds }, limit);
+    let budget = Budget::new(if fallback { 0.5 * seconds } else { seconds }, limit);
     if p.cols.iter().any(|v| v.lo > v.up) {
         return Ok(Solution {
-            solver: "mcp",
+            solver: if direct { "ipopt" } else { "mcp" },
             solve_status: 1,
             model_status: 5,
             ..Default::default()
@@ -122,21 +126,38 @@ pub fn solve(p: &Problem, s: &Solve, automatic: bool) -> Result<Solution> {
         .map(|v| v.initial.max(v.lo).min(v.up))
         .collect::<Vec<_>>();
     if certificate::solved(p, &x) {
-        return finish(p, s, x, 1, 0);
+        let mut result = finish(p, s, x, 1, 0)?;
+        if direct {
+            result.solver = "ipopt";
+        }
+        return Ok(result);
+    }
+    let attempt = |used: i32| -> Result<_> {
+        let (point, stop, total) = complementarity::candidate(p, s, &x, started, used)?;
+        let mut result = finish(p, s, point, stop, total)?;
+        result.solver = "ipopt";
+        Ok(result)
+    };
+    if direct {
+        return attempt(0);
     }
     if p.rows.len() > 2000 {
         return Err(Diagnostic::gap(s.line, "built-in MCP search size limit"));
     }
-    let (point, stop, iterations) = newton::candidate(p, x, budget)
+    let (point, stop, iterations) = newton::candidate(p, x.clone(), budget)
         .ok_or_else(|| Diagnostic::gap(s.line, "incomplete MCP system"))?;
-    let result = finish(p, s, point, stop, iterations)?;
-    if automatic
+    let mut result = finish(p, s, point, stop, iterations)?;
+    if fallback
         && result.model_status != 1
         && result.solve_status != 2
         && iterations < limit
-        && opengams_native::nonlinear::available()
+        && started.elapsed().as_secs_f64() < seconds
     {
-        return Err(Diagnostic::gap(s.line, "MCP fallback through IPOPT"));
+        let second = attempt(iterations)?;
+        if second.model_status == 1 || matches!(second.solve_status, 2 | 3) {
+            return Ok(second);
+        }
+        result.iterations = second.iterations;
     }
     Ok(result)
 }
