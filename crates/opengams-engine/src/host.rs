@@ -2,6 +2,7 @@
 //! execute and an explicit, per-job host are required. The interpreter
 //! never starts a subprocess or dynamically loads code for a source job.
 mod dimensions;
+mod jobs;
 use crate::arithmetic::{EPS, NA, UNDF, number};
 use crate::ast::{Labels, LoadItem};
 use crate::error::{Diagnostic, Result};
@@ -9,6 +10,7 @@ use crate::gdx::{self, Kind, Symbol, Value as Record};
 use crate::runtime::Runtime;
 use crate::source::Mode;
 use dimensions::Dimensions;
+pub(crate) use jobs::Jobs;
 use serde_json::{Value, json};
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -136,6 +138,31 @@ pub(crate) fn external_disabled(what: &str) -> String {
     )
 }
 
+fn command_reply(
+    options: &crate::Options,
+    line: usize,
+    request: &Value,
+    fail: &dyn Fn(String) -> Diagnostic,
+) -> Result<Value> {
+    let host = options
+        .host
+        .as_ref()
+        .ok_or_else(|| Diagnostic::gap(line, "external commands require the host"))?;
+    let reply = host
+        .invoke(request, &|_, _| Value::Null)
+        .map_err(|why| Diagnostic::gap(line, why))?;
+    if let Some(reason) = reply["unsupported"].as_str() {
+        return Err(Diagnostic::gap(line, reason));
+    }
+    if let Some(reason) = reply["error"].as_str() {
+        if reply["kind"] == "NotSupportedError" {
+            return Err(Diagnostic::new("NotSupportedError", line, 0, reason));
+        }
+        return Err(fail(reason.into()));
+    }
+    Ok(reply)
+}
+
 pub(crate) fn command(
     options: &crate::Options,
     env: &BTreeMap<String, Option<String>>,
@@ -158,23 +185,8 @@ pub(crate) fn command(
     if !compile && options.check_only {
         return Ok((0, None));
     }
-    let host = options
-        .host
-        .as_ref()
-        .ok_or_else(|| Diagnostic::gap(line, "external commands require the host"))?;
     let request = json!({"command":text,"compile":compile,"env":env});
-    let reply = host
-        .invoke(&request, &|_, _| Value::Null)
-        .map_err(|why| Diagnostic::gap(line, why))?;
-    if let Some(reason) = reply["unsupported"].as_str() {
-        return Err(Diagnostic::gap(line, reason));
-    }
-    if let Some(reason) = reply["error"].as_str() {
-        if reply["kind"] == "NotSupportedError" {
-            return Err(Diagnostic::new("NotSupportedError", line, 0, reason));
-        }
-        return Err(fail(reason.into()));
-    }
+    let reply = command_reply(options, line, &request, &fail)?;
     let status = reply["code"]
         .as_i64()
         .and_then(|n| i32::try_from(n).ok())
@@ -211,7 +223,7 @@ impl Runtime<'_> {
         if self.options.check_only {
             return Ok(());
         }
-        self.errorlevel = 1;
+        self.errorlevel.set(1);
         if check {
             return Err(Diagnostic::eval(
                 line,
@@ -236,7 +248,7 @@ impl Runtime<'_> {
             && self.options.allow_file_io
             && !self.options.check_only
         {
-            return Err(Diagnostic::gap(line, "asynchronous external command"));
+            return self.start_command(line, command);
         }
         let check = check
             || self
@@ -245,7 +257,7 @@ impl Runtime<'_> {
                 .is_some_and(|x| *x != 0.);
         let (status, log) =
             crate::host::command(self.options, &self.env, line, what, command, check)?;
-        self.errorlevel = status;
+        self.errorlevel.set(status);
         self.log.extend(log);
         Ok(())
     }

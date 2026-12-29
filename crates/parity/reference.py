@@ -140,6 +140,16 @@ class Oracle(opengams.GAMSRuntime):
 
         # Only record external readings, never symbol or expression results.
         self.system.function = measured
+        start = self.system.start_job
+
+        def started(job):
+            # A process number is an external input. The Rust host must
+            # launch its own child, observe its status and read its files.
+            # Only the number visible to the model is replayed.
+            start(job)
+            reads.append(["jobpid", job.pid])
+
+        self.system.start_job = started
 
     def _solve_results(self, job, result):
         # Durations are external clock samples. The model still computes

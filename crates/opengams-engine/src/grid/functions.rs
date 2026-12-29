@@ -12,6 +12,9 @@ pub(crate) fn function(name: &str) -> bool {
             | "handlesubmit"
             | "handledelete"
             | "readycollect"
+            | "jobstatus"
+            | "jobkill"
+            | "jobterminate"
             | "sleep"
     )
 }
@@ -104,6 +107,9 @@ impl Runtime<'_> {
             return Err(signature(name, args.len(), line));
         };
         let n = self.eval(*arg, env)?;
+        if matches!(name, "jobstatus" | "jobkill" | "jobterminate") {
+            return self.command_job(name, n, line);
+        }
         if name == "sleep" {
             if !(0. ..1e6).contains(&n) {
                 return Err(Diagnostic::eval(

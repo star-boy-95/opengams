@@ -22,6 +22,7 @@ from opengams.lang.external import (
     _redirect,
     ignore_case,
     run_command,
+    start_command,
 )
 from opengams.lang.preprocessor import scratch_dir
 
@@ -76,6 +77,30 @@ class Session:
         self.shared = PythonGlobals()
         self.runtime = None
         self.paused = None
+        self.jobs = {}
+
+    def _job(self, action, handle):
+        # Never pass a request's number to the operating system. The child
+        # object must have been registered in this particular session.
+        child = self.jobs.get(handle)
+        if child is None or action not in ("jobstatus", "jobkill", "jobterminate"):
+            return {"unsupported": "unknown job or job operation"}
+        code = child.poll()
+        if code is not None:
+            return {"code": code}
+        if action == "jobkill":
+            child.kill()
+        elif action == "jobterminate":
+            child.terminate()
+        return {"running": True}
+
+    def close(self):
+        """Reap children at the end of an isolated host session."""
+        for child in self.jobs.values():
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+        self.jobs.clear()
 
     def names(self):
         return self.request["names"].copy()
@@ -99,8 +124,11 @@ class Session:
         self.log = []
         self.labels = set(request.get("labels") or ())
         try:
-            if "command" in request:
-                command = request["command"]
+            if "job" in request:
+                return self._job(request["job"], request["pid"])
+            if "command" in request or "start" in request:
+                background = "start" in request
+                command = request["start" if background else "command"]
                 cwd = str(Path.cwd())
                 plain, _ = _redirect(command, cwd)
                 if _is_program(plain, "gams", "gams.exe"):
@@ -109,6 +137,10 @@ class Session:
                     # Never execute the Python CLI returned by this parser.
                     _gams_command(plain, cwd, find_file)
                     return {"unsupported": "nested model execution needs a Rust job"}
+                if background:
+                    child = start_command(command, cwd, request["env"], find_file)
+                    self.jobs[child.pid] = child
+                    return {"pid": child.pid}
                 code, output = run_command(command, cwd, request["env"], find_file)
                 return {"code": code, "output": output}
             writes, changes = self._run()

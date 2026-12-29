@@ -44,10 +44,10 @@ if __name__ == "__main__":
         host_io(Path.cwd()) if controlled else contextlib.nullcontext(),
     ):
         os.dup2(2, 1)
-        session = Session(ask)
-        while True:
-            try:
-                request = receive()
-            except EOFError:
-                break
-            send({"reply": session.handle(request)})
+        with contextlib.closing(Session(ask)) as session:
+            while True:
+                try:
+                    request = receive()
+                except EOFError:
+                    break
+                send({"reply": session.handle(request)})

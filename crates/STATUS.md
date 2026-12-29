@@ -212,6 +212,13 @@ fixtures, observations or MANAGE data.
   `ipopt_tolerances`, `check_only` and a shared loop budget `max_passes`.
   Enforce a separate wall timeout in the host. `system_inputs` and
   `solve_times` are ordered measurements for deterministic replay.
+- An opt-in host receives `{"start": command, "env": ..., "compile": false}`
+  for a background job and returns a positive `pid`. The requests
+  `{"job": "jobstatus", "pid": ...}`, `jobkill` and `jobterminate` take
+  only jobs owned by this session. Return `{"running": true}` for a live
+  job or `{"code": exit_code}` after exit. The latter sets `errorlevel`.
+  Close the session after the job. A recorded `jobpid` is a model-visible
+  process number only, never a request to operate on an external process.
 - The default `full` output contains `state` and `solves`, plus `before`
   when the program reached a solve. `replay` adds per-solve reports
   and `values_read`. `detailed` also includes preprocessed `source`,

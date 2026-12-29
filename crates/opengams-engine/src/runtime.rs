@@ -87,7 +87,8 @@ pub struct Runtime<'a> {
     pub(crate) system: System,
     pub(crate) grid: std::cell::RefCell<crate::grid::Grid>,
     pub(crate) loads: usize,
-    pub(crate) errorlevel: i32,
+    pub(crate) errorlevel: std::cell::Cell<i32>,
+    pub(crate) jobs: crate::host::Jobs,
     pub solves: Vec<Value>,
     pub before: Option<Value>,
     pub initial_params: Value,
@@ -128,7 +129,8 @@ impl<'a> Runtime<'a> {
             notices: Default::default(),
             env: source.env.clone(),
             system: Default::default(),
-            errorlevel: 0,
+            errorlevel: Default::default(),
+            jobs: Default::default(),
             grid: Default::default(),
             loads: 0,
             solves: Vec::new(),
@@ -645,10 +647,11 @@ impl<'a> Runtime<'a> {
             ("ifthen", [c, t, f]) => {
                 return self.eval(if truth(self.eval(*c, env)?) { *t } else { *f }, env);
             }
-            ("timecomp" | "timestart" | "timeclose" | "jobhandle", []) => {
+            ("timecomp" | "timestart" | "timeclose", []) => {
                 return Ok(0.0);
             }
-            ("errorlevel", []) => return Ok(self.errorlevel as f64),
+            ("jobhandle", []) => return Ok(f64::from(self.jobs.last())),
+            ("errorlevel", []) => return Ok(f64::from(self.errorlevel.get())),
             ("execseed", []) => return Ok(self.system.seed as f64),
             ("execerror", []) => return Ok(self.system.errors()),
             ("timeelapsed" | "timeexec" | "heapsize" | "jnow", []) => {
