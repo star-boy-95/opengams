@@ -192,6 +192,8 @@ impl Builder {
             (Op::Add | Op::Sub, _, _) => self.linear(Linear::Add(a, b, op == Op::Sub)),
             (Op::Mul, Number(c), p) | (Op::Mul, p, Number(c)) => self.scaled(p, c),
             (Op::Div, _, Number(c)) if c.abs() > 1e-300 => self.scaled(a, 1. / c),
+            (Op::SignPow, _, Number(p)) if p > 0. => self.apply(Kernel::SignPow(p), a, None),
+            (Op::Atan2, _, _) => self.apply(Kernel::Atan2, a, Some(b)),
             (Op::Pow, _, Number(c)) => self.apply(Kernel::FixedPow(c), a, None),
             (Op::Mul, _, _) => self.apply(Kernel::Mul, a, Some(b)),
             (Op::Div, _, _) => self.apply(Kernel::Div, a, Some(b)),

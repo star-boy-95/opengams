@@ -25,6 +25,8 @@ pub(crate) enum Kernel {
     Div,
     Pow,
     FixedPow(f64),
+    SignPow(f64),
+    Atan2,
     SmoothMin(bool, f64),
     Min,
     Max,
@@ -82,7 +84,7 @@ impl Kernel {
         match self {
             Mul => (2, Degree::Product),
             Div => (6, Degree::Other),
-            Pow | SmoothMin(..) => (7, Degree::Other),
+            Pow | Atan2 | SmoothMin(..) => (7, Degree::Other),
             Min | Max | Abs => (0, Degree::Other),
             Square | FixedPow(2.) => (1, Degree::Square),
             _ => (1, Degree::Other),
@@ -125,6 +127,29 @@ impl Kernel {
                     value: v,
                     first: [y * p, v * log],
                     second: [y * (y - 1.) * second, p * (1. + y * log), v * log * log],
+                }
+            }
+            SignPow(p) => {
+                let [v, d, dd] = powers(x.abs(), p);
+                let sign = f64::from(x > 0.) - f64::from(x < 0.);
+                let q = p * (p - 1.);
+                unary(sign * v, p * d, if q == 0. { 0. } else { q * sign * dd })
+            }
+            Atan2 => {
+                let scale = x.abs().max(y.abs());
+                let (u, v) = (y / scale, x / scale);
+                let norm = u * u + v * v;
+                let square = norm * norm;
+                let inv = 1. / scale;
+                let xx = (-2. * u * v / square) * inv * inv;
+                Local {
+                    value: if scale == 0. {
+                        f64::NAN
+                    } else {
+                        (x + 0.).atan2(y + 0.)
+                    },
+                    first: [(u / norm) / scale, (-v / norm) / scale],
+                    second: [xx, ((v * v - u * u) / square) * inv * inv, -xx],
                 }
             }
             FixedPow(p) => {
@@ -230,6 +255,14 @@ impl Kernel {
 mod tests {
     use super::Kernel;
     #[test]
+    fn signed_power_curvature_is_odd() {
+        let f = Kernel::SignPow(2.).at(-3., 0.);
+        assert_eq!((f.value, f.first[0], f.second[0]), (-9., 6., -2.));
+        assert_eq!(Kernel::SignPow(1.).at(0., 0.).first[0], 1.);
+        assert!(!Kernel::SignPow(0.5).at(0., 0.).first[0].is_finite());
+        assert!(!Kernel::Atan2.at(0., 0.).value.is_finite());
+    }
+    #[test]
     fn finite_difference_each_smooth_kernel() {
         use Kernel::*;
         for op in [
@@ -237,6 +270,8 @@ mod tests {
             Div,
             Pow,
             FixedPow(3.2),
+            SignPow(2.5),
+            Atan2,
             SmoothMin(true, 1.2),
             SmoothMin(false, 1.2),
             Min,

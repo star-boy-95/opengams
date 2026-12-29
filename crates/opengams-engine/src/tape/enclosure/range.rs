@@ -111,6 +111,15 @@ impl Range {
                 lo: self.lo.binary(op, &rhs.hi, Down)?,
                 hi: self.hi.binary(op, &rhs.lo, Up)?,
             }),
+            // The angle is monotone on each edge away from the origin
+            // and its negative-axis cut. Exact zero has the +pi convention.
+            B::Atan2 if self.crosses_zero() && rhs.lo.double(Down) <= 0. => {
+                if rhs.crosses_zero() || !self.point() {
+                    return None;
+                }
+                Self::number(0.)?.corners(op, rhs)
+            }
+            B::Atan2 => self.corners(op, rhs),
             B::Div if rhs.crosses_zero() => None,
             B::Pow => {
                 if self.lo.double(Down) < 0. && (!rhs.point() || !rhs.lo.is_integer()) {
@@ -128,6 +137,13 @@ impl Range {
             }
             B::Mul | B::Div => self.corners(op, rhs),
         }
+    }
+    pub fn sign_power(&self, exponent: &Self) -> Option<Self> {
+        if exponent.lo.double(Down) <= 0. {
+            return None;
+        }
+        self.sign()?
+            .binary(B::Mul, &self.abs()?.binary(B::Pow, exponent)?)
     }
     pub fn scale(&self, c: f64) -> Option<Self> {
         let factor = Real::new(c, BITS)?;

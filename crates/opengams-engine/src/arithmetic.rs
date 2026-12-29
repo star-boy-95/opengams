@@ -134,6 +134,8 @@ pub enum Op {
     Mul,
     Div,
     Pow,
+    SignPow,
+    Atan2,
     Eq,
     Ne,
     Lt,
@@ -184,6 +186,8 @@ impl Op {
             Mul => "*",
             Div => "/",
             Pow => "**",
+            SignPow => "signpower",
+            Atan2 => "arctan2",
             Eq => "=",
             Ne => "<>",
             Lt => "<",
@@ -275,6 +279,8 @@ pub fn binary(op: Op, a: f64, b: f64, line: usize) -> Result<f64> {
             a / b
         }
         Pow => return pow(a, b, false, line),
+        SignPow => return call("signpower", &[a, b], line),
+        Atan2 => return call("arctan2", &[a, b], line),
         Eq | Ne => {
             let equal = a == b || a.is_nan() && b.is_nan() && is_na(a) == is_na(b);
             return Ok(flag(equal == (op == Eq)));

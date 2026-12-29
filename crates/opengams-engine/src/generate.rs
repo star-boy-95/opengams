@@ -428,11 +428,18 @@ impl Builder {
             }
             Expr::Call(name, args) if self.expand(rt, env, name, args, ops)? => return Ok(()),
             Expr::Call(name, args)
-                if matches!(name.as_str(), "power" | "rpower") && args.len() == 2 =>
+                if matches!(
+                    name.as_str(),
+                    "power" | "rpower" | "signpower" | "arctan2" | "vcpower"
+                ) && args.len() == 2 =>
             {
                 self.expr(rt, args[0], env, ops)?;
                 self.expr(rt, args[1], env, ops)?;
-                Step::Binary(Op::Pow)
+                Step::Binary(match name.as_str() {
+                    "signpower" => Op::SignPow,
+                    "arctan2" => Op::Atan2,
+                    _ => Op::Pow,
+                })
             }
             Expr::Call(name, args)
                 if args.len() == 1

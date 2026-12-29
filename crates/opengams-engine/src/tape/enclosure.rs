@@ -49,6 +49,8 @@ pub(crate) fn apply(k: Kernel, x: &Range, y: Option<&Range>) -> Option<Range> {
         Mul => x.binary(B::Mul, y?),
         Div => x.binary(B::Div, y?),
         Pow => x.binary(B::Pow, y?),
+        Atan2 => x.binary(B::Atan2, y?),
+        SignPow(p) => x.sign_power(&Range::number(p)?),
         FixedPow(p) => x.binary(B::Pow, &Range::number(p)?),
         Min => x.binary(B::Min, y?),
         Max => x.binary(B::Max, y?),
@@ -85,6 +87,10 @@ pub fn original(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
             Step::Column(j) => Range::number(*x.get(j)?)?,
             Step::Absent(_) => return crate::proof::affine_enclosure(ops, x),
             Step::Neg => stack.pop()?.neg()?,
+            Step::Binary(Op::SignPow) => {
+                let b = stack.pop()?;
+                stack.pop()?.sign_power(&b)?
+            }
             Step::Binary(op) => {
                 let k = match op {
                     Op::Add => B::Add,
@@ -92,6 +98,7 @@ pub fn original(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
                     Op::Mul => B::Mul,
                     Op::Div => B::Div,
                     Op::Pow => B::Pow,
+                    Op::Atan2 => B::Atan2,
                     _ => return None,
                 };
                 let b = stack.pop()?;
@@ -171,6 +178,23 @@ mod tests {
     use super::super::Builder;
     use super::*;
     use Step::*;
+    #[test]
+    fn signed_power_and_angle_cover_negative_arguments_and_the_axis() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        assert_eq!(
+            original(&[Number(-3.), Number(2.), Binary(Op::SignPow)], &[]),
+            Some([-9., -9.])
+        );
+        let angle = [Column(0), Column(1), Binary(Op::Atan2)];
+        for y in [0., -0., -1., 1.] {
+            let [lo, hi] = original(&angle, &[y, -1.]).unwrap();
+            let a = (y + 0.).atan2(-1.);
+            assert!(lo <= a && a <= hi && hi - lo <= a.abs() * 1e-15);
+        }
+        assert!(original(&angle, &[0., 0.]).is_none());
+    }
     #[test]
     fn smoothing_retains_the_original_width() {
         if !opengams_native::precise::available() {

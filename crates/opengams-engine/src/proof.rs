@@ -107,6 +107,12 @@ impl Exact {
             Op::Mul if b.constant() => self.scale(&b.offset),
             Op::Mul if self.constant() => b.scale(&self.offset),
             Op::Div if b.constant() && !b.offset.is_zero() => self.scale(&b.offset.recip()),
+            Op::SignPow if b.constant() && b.offset.is_one() => Some(self),
+            Op::SignPow if self.constant() && b.constant() && b.offset.is_positive() => {
+                let sign = self.offset.signum();
+                let a = Self::number(self.offset.abs());
+                a.operation(Op::Pow, b)?.scale(&sign)
+            }
             Op::Pow if b.constant() && b.offset.is_one() => Some(self),
             Op::Pow if b.constant() && b.offset.is_zero() => Some(Self::number(Q::one())),
             Op::Pow if b.constant() && self.constant() && b.offset.is_integer() => {

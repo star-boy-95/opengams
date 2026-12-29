@@ -67,7 +67,7 @@ operators!(Unary,
 );
 operators!(Binary,
     Add => c"mpfr_add", Sub => c"mpfr_sub", Mul => c"mpfr_mul", Div => c"mpfr_div",
-    Pow => c"mpfr_pow", Min => c"mpfr_min", Max => c"mpfr_max",
+    Atan2 => c"mpfr_atan2", Pow => c"mpfr_pow", Min => c"mpfr_min", Max => c"mpfr_max",
 );
 
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]

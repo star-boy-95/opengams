@@ -37,6 +37,8 @@ fn forward(steps: &[Step], x: &[f64], line: usize, mut save: impl FnMut(&[f64]))
                     Op::Div => a / b,
                     Op::Pow if a < 0. && (b - b.round()).abs() < 1e-12 => a.powf(b.round()),
                     Op::Pow => a.powf(b),
+                    Op::SignPow => a.abs().powf(b).copysign(a),
+                    Op::Atan2 if a != 0. || b != 0. => (a + 0.).atan2(b + 0.),
                     _ => return Err(bad()),
                 }
             }
@@ -143,6 +145,16 @@ pub(crate) fn gradient_with(
                     }
                     [adj * d, 0.]
                 }
+                Op::SignPow if a != 0. || b >= 1. => [adj * b * a.abs().powf(b - 1.), 0.],
+                Op::Atan2 => {
+                    let scale = a.abs().max(b.abs());
+                    if scale == 0. {
+                        return Err(bad());
+                    }
+                    let (u, v) = (b / scale, a / scale);
+                    let norm = u * u + v * v;
+                    [adj * ((u / norm) / scale), adj * ((-v / norm) / scale)]
+                }
                 Op::Pow if a > 0. => [adj * b * a.powf(b - 1.), adj * a.powf(b) * a.ln()],
                 _ => return Err(bad()),
             },
@@ -196,6 +208,18 @@ pub fn shift(steps: &[Step], rhs: f64, line: usize) -> Result<f64> {
 mod tests {
     use super::*;
     use Step::*;
+    #[test]
+    fn signed_power_and_scaled_angle_slopes() {
+        let (y, g) = gradient(&[Column(0), Number(2.), Binary(Op::SignPow)], &[-2.], 1).unwrap();
+        assert_eq!((y, g[&0]), (-4., 4.));
+        let (_, g) = gradient(
+            &[Column(0), Column(1), Binary(Op::Atan2)],
+            &[1e200, 1e200],
+            1,
+        )
+        .unwrap();
+        assert_eq!((g[&0], g[&1]), (5e-201, -5e-201));
+    }
     #[test]
     fn reverse_sweep_records_each_column_once() {
         let steps = [

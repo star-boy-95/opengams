@@ -217,6 +217,12 @@ impl Form {
     }
     fn combine(self, op: Op, other: Self, line: usize) -> Result<Self> {
         let step = Step::Binary(op);
+        if op == Op::SignPow && !other.constant().is_some_and(|p| p > 0.) {
+            return Err(Diagnostic::eval(
+                line,
+                "signpower() needs a constant exponent above 0 inside an equation",
+            ));
+        }
         Ok(match (self, other) {
             (Linear(a), Linear(b)) if matches!(op, Op::Add | Op::Sub) => {
                 Linear(a.add(b, op == Op::Sub))

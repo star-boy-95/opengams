@@ -177,6 +177,22 @@ impl Poly {
                         Op::Mul => atoms.take(Kernel::Mul, &a, Some(&b))?,
                         Op::Div if b.is_constant() => a.divide(&b.constant()?)?,
                         Op::Div => atoms.take(Kernel::Div, &a, Some(&b))?,
+                        Op::Atan2 if a.is_constant() && b.is_constant() => {
+                            Self::scalar(a.constant()?.binary(B::Atan2, &b.constant()?)?)?
+                        }
+                        Op::Atan2 => atoms.take(Kernel::Atan2, &a, Some(&b))?,
+                        Op::SignPow => {
+                            let exponent = b.constant()?;
+                            if a.is_constant() {
+                                Self::scalar(a.constant()?.sign_power(&exponent)?)?
+                            } else {
+                                let [lo, hi] = exponent.ends()?;
+                                if lo != hi || lo <= 0. {
+                                    return None;
+                                }
+                                atoms.take(Kernel::SignPow(lo), &a, None)?
+                            }
+                        }
                         Op::Pow if !b.is_constant() => atoms.take(Kernel::Pow, &a, Some(&b))?,
                         Op::Pow => {
                             let c = b.constant()?;
