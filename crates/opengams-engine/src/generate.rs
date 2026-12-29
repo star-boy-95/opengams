@@ -28,6 +28,35 @@ pub struct Column {
     pub integer: bool,
 }
 
+impl Column {
+    // Infinite endpoints are valid only on their open side. Finite
+    // contradictory bounds are passed to the chosen solver for a verdict.
+    fn invalid(&self) -> Option<String> {
+        let show = |v: f64| {
+            if v.is_nan() {
+                "nan".to_owned()
+            } else {
+                crate::arithmetic::repr(v)
+            }
+        };
+        if self.lo.is_nan() || self.up.is_nan() {
+            Some(format!(
+                "NaN bound ([{}, {}])",
+                show(self.lo),
+                show(self.up)
+            ))
+        } else if self.lo == f64::INFINITY {
+            Some("invalid lower bound +INF".into())
+        } else if self.up == f64::NEG_INFINITY {
+            Some("invalid upper bound -INF".into())
+        } else if !self.initial.is_finite() {
+            Some(format!("non-finite initial level ({})", show(self.initial)))
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Row {
     pub name: String,
@@ -369,6 +398,23 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn quotient(&mut self, ops: &mut Vec<Step>, start: usize) {
+        // A finite data leaf divided by either infinity is exactly zero in
+        // both forms. Keep compound numerators intact for the original check.
+        match ops[start..] {
+            [Step::Number(a), Step::Number(b)] | [Step::Number(a), Step::Number(b), Step::Neg]
+                if a.is_finite() && b.is_infinite() =>
+            {
+                ops.truncate(start);
+                ops.push(Step::Number(0.));
+            }
+            _ => {
+                self.reductions.push((ops.len(), Reduction::Quotient));
+                ops.push(Step::Binary(Op::Div));
+            }
+        }
+    }
+
     fn expr(&mut self, rt: &Runtime<'_>, id: Id, env: &Env, ops: &mut Vec<Step>) -> Result<()> {
         let node = &rt.program.exprs[id];
         let line = node.line;
@@ -430,13 +476,15 @@ impl<'a> Builder<'a> {
                 return self.product(rt, id, env, ops);
             }
             Expr::Chain(chain) if !chain.logical() => {
+                let start = ops.len();
                 self.expr(rt, chain.first, env, ops)?;
                 for link in &chain.links {
                     self.expr(rt, link.right, env, ops)?;
                     if link.op == Op::Div {
-                        self.reductions.push((ops.len(), Reduction::Quotient));
+                        self.quotient(ops, start);
+                    } else {
+                        ops.push(Step::Binary(link.op));
                     }
-                    ops.push(Step::Binary(link.op));
                 }
                 return Ok(());
             }
@@ -444,11 +492,13 @@ impl<'a> Builder<'a> {
                 return self.product(rt, id, env, ops);
             }
             Expr::Binary(op @ (Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Pow), a, b) => {
+                let start = ops.len();
                 self.expr(rt, *a, env, ops)?;
                 self.expr(rt, *b, env, ops)?;
                 if *op == Op::Div {
                     // Products with a variable take the separate path above.
-                    self.reductions.push((ops.len(), Reduction::Quotient));
+                    self.quotient(ops, start);
+                    return Ok(());
                 }
                 Step::Binary(*op)
             }
@@ -765,9 +815,9 @@ impl<'a> Builder<'a> {
             side(eq.right, eq.left, limit, &mut expression)?;
             let rhs = match &expression[split..] {
                 [Step::Number(n)] => *n,
-                ops if !self.varying[eq.right]
-                    || self.vanished.from(split)
-                        && !ops.iter().any(|op| matches!(op, Step::Column(_))) =>
+                ops if !self.varying[eq.right] => algebra::activity::constant(ops, line)?,
+                ops if self.vanished.from(split)
+                    && !ops.iter().any(|op| matches!(op, Step::Column(_))) =>
                 {
                     algebra::activity::value(ops, &[], line)?
                 }
@@ -1018,13 +1068,9 @@ impl Problem {
             }
         }
         for v in &self.cols {
-            if !v.initial.is_finite()
-                || v.lo.is_nan()
-                || v.up.is_nan()
-                || v.lo == f64::INFINITY
-                || v.up == f64::NEG_INFINITY
-            {
-                return Err(Diagnostic::gap(s.line, "invalid bounds or initial level"));
+            if let Some(reason) = v.invalid() {
+                let name = full(labels, &v.name, &v.key);
+                return Err(model_error(s, format!("Variable {name} has {reason}")));
             }
         }
         Ok(())
@@ -1035,6 +1081,43 @@ impl Problem {
 mod tests {
     use crate::{Job, Options, run};
     use serde_json::json;
+    #[test]
+    fn infinite_divisors_leave_the_rest_of_the_equation_for_verification() {
+        for (rhs, status) in [
+            ("1/inf", 1),
+            ("-2/(-inf)", 1),
+            ("5/inf + ((1e16 + 1)-1e16)", 5),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "positive variable x; equation e; e.. -x =n= {rhs};
+                     model m/e.x/; solve m using mcp;"
+                ),
+                ..Job::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], status, "{rhs}: {out}");
+        }
+    }
+    #[test]
+    fn wrong_way_infinite_bounds_report_the_column_at_solve_time() {
+        for (attr, value, reason) in [
+            ("lo", "inf", "invalid lower bound +INF"),
+            ("up", "-inf", "invalid upper bound -INF"),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "set i/a/; variables z,x(i); x.{attr}(i)={value};\n\
+                     equation cost; cost..z=e=sum(i,x(i)); model m/all/;\n\
+                     solve m using lp min z;"
+                ),
+                ..Job::default()
+            });
+            let error = &out["error"];
+            assert_eq!(error["kind"], "ModelError", "{out}");
+            assert_eq!(error["line"], 3);
+            assert_eq!(error["message"], format!("Variable x(a) has {reason}"));
+        }
+    }
     #[test]
     fn data_quotients_and_symbolic_products_round_at_different_steps() {
         use super::{Builder, Env, Op, Step, algebra};

@@ -451,6 +451,22 @@ pub fn solve(
     automatic: bool,
     targets: Option<crate::IpoptTolerances>,
 ) -> Result<Solution> {
+    // IPOPT cannot construct a problem with an empty interval. There
+    // is no iterate or objective to write back when this happens.
+    if let Some(v) = p.cols.iter().find(|v| v.lo > v.up) {
+        return Ok(Solution {
+            solver: "ipopt".into(),
+            model_status: 5,
+            solve_status: 1,
+            message: format!(
+                "Conflicting variable bounds on {}: [{}, {}]",
+                v.name,
+                crate::arithmetic::repr(v.lo),
+                crate::arithmetic::repr(v.up)
+            ),
+            ..Solution::default()
+        });
+    }
     let started = Instant::now();
     let scaling::Decision {
         mut result,
@@ -662,6 +678,21 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
 mod tests {
     use super::*;
     use crate::{Job, run};
+    #[test]
+    fn conflicting_bounds_have_no_candidate() {
+        let out = run(&Job {
+            source: "variables x,z; x.lo=2; x.up=1; equation f; f.. z=e=sqr(x);
+                model m/all/; solve m using nlp min z;"
+                .into(),
+            ..Default::default()
+        });
+        let s = &out["solves"][0];
+        assert_eq!(s["solver"], "ipopt", "{out}");
+        assert_eq!(s["model_status"], 5);
+        assert_eq!(s["solve_status"], 1);
+        assert_eq!(s["primal"], serde_json::json!([]));
+        assert!(s["objective"].is_null());
+    }
     #[test]
     fn tiny_slope_along_a_free_ray_disproves_a_bounded_neighborhood_check() {
         if !ipopt::available() || !opengams_native::precise::available() {

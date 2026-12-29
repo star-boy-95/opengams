@@ -386,19 +386,7 @@ pub(super) fn fold_marked(
     let mut markers = reductions[first..].iter().copied().peekable();
     for (i, &op) in ops.iter().enumerate().skip(start) {
         let top = match op {
-            Step::Number(x) if !x.is_finite() => {
-                let what = if x.is_nan() {
-                    "nan"
-                } else if x > 0. {
-                    "inf"
-                } else {
-                    "-inf"
-                };
-                return Err(Diagnostic::eval(
-                    line,
-                    format!("Non-finite numeric value ({what}) in equation expression"),
-                ));
-            }
+            Step::Number(x) if !x.is_finite() => return Err(activity::nonfinite(x, line)),
             Step::Number(x) => Form::number(x),
             Step::Column(j) => Linear(Affine::column(j)),
             Step::Absent(_) => return Err(bad()),
