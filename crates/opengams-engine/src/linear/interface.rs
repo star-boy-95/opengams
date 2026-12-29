@@ -119,7 +119,7 @@ impl Interface {
             7 if integer && gap.is_some_and(|g| g > 1e-9) => (8, 1),
             7 => (1, 1),
             8 => (if integer { 10 } else { 4 }, 1),
-            9 if !scipy => (13, 1),
+            9 if !scipy => (12, 1),
             10 => (3, 1),
             13 | 14 | 16 => {
                 let solver = match code {
@@ -139,7 +139,7 @@ impl Interface {
             }
             1..=5 | 15 => (7, 4),
             _ if scipy && integer && !feasible => (14, 4),
-            _ if scipy => (13, 4),
+            _ if scipy => (12, 4),
             _ => (14, 1),
         }
     }

@@ -8,6 +8,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from crates.parity.reference_pin import selected
+
+# The host can run Python-backed Connect and embedded code. Use the same
+# package as the reference for their exchange formats and diagnostics.
+selected().load()
+
 from crates.host import Session
 from crates.parity.controlled import host_io
 

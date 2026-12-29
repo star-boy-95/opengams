@@ -600,11 +600,11 @@ fn optimize(
         // Iteration, resource and evaluation failures still carry the
         // final iterate. It can seed another solve but is never optimal.
         let (ms, ss) = match c.status {
-            0 if undefined => (13, 4),
-            -1 => (13, 2),
-            5 | -4 | -5 => (13, 3),
+            0 if undefined => (12, 4),
+            -1 => (12, 2),
+            5 | -4 | -5 => (12, 3),
             -10 => (14, 6),
-            -13 => (13, 5),
+            -13 => (12, 5),
             1 => (7, 4),
             2 => system.infeasibility(p, &c.primal)?,
             status => {
@@ -614,7 +614,8 @@ fn optimize(
                 ));
             }
         };
-        if !c.primal.iter().all(|x| x.is_finite()) {
+        // IPOPT echoes the input buffers if the first evaluation failed.
+        if (ss == 5 && system.iterations == 0) || !c.primal.iter().all(|x| x.is_finite()) {
             return Ok(Solution {
                 solver: "ipopt".into(),
                 model_status: ms,
@@ -692,7 +693,7 @@ mod tests {
                 assert_eq!(result["model_status"], 2);
                 assert_eq!(result["equation_levels"][1], value);
             } else {
-                assert_eq!(result["model_status"], 13);
+                assert_eq!(result["model_status"], 12);
                 assert_eq!(result["solve_status"], 4);
                 assert_eq!(result["equation_levels"][1], "UNDF");
             }
@@ -737,9 +738,10 @@ mod tests {
             ..Default::default()
         });
         let first = &out["solves"][0];
-        assert_eq!(first["model_status"], 13, "{out}");
+        assert_eq!(first["model_status"], 12, "{out}");
         assert_eq!(first["solve_status"], 5);
-        assert_eq!(first["equation_levels"][0], "UNDF");
+        assert_eq!(first["primal"], serde_json::json!([]));
+        assert_eq!(first["equation_levels"], serde_json::json!([]));
         assert_eq!(out["state"]["models"]["m"]["results"]["numinfes"], "NA");
     }
 
@@ -817,7 +819,7 @@ mod tests {
             ..Default::default()
         });
         let first = &out["solves"][0];
-        assert_eq!(first["model_status"], 13, "{out}");
+        assert_eq!(first["model_status"], 12, "{out}");
         assert_eq!(first["solve_status"], 2);
         assert_eq!(first["primal"][0], 1.);
         assert_eq!(first["equation_levels"][0], 1.);
@@ -1021,7 +1023,7 @@ mod tests {
                     source: job.source.replace("solve m", "option cns=ipopt; solve m"),
                     ..Default::default()
                 });
-                assert_eq!(explicit["solves"][0]["model_status"], 13, "{explicit}");
+                assert_eq!(explicit["solves"][0]["model_status"], 12, "{explicit}");
                 assert_eq!(explicit["solves"][0]["solve_status"], 4);
             }
         }

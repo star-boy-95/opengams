@@ -52,7 +52,9 @@ class CompareTests(unittest.TestCase):
             {"status": "different", "before_difference": ".state"},
             {"status": "unsupported"},
         ]
-        self.assertEqual(summary_row("sample", rows), ["sample", 4, 1, 1, 2, "2/3"])
+        self.assertEqual(
+            summary_row("sample", rows), ["sample", 4, 1, 1, 2, "—", "—", "—", "2/3"]
+        )
 
     def test_strict_before_solve(self):
         ref = {"before": {"x": 1.0}, "solves": [{"objective": 1.0}]}

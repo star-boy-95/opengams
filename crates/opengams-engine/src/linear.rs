@@ -51,7 +51,7 @@ fn choose(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     };
     let out = external(p, s, interface)?;
     if requested == "auto"
-        && (out.model_status == 13 || out.model_status == 7 && out.solve_status == 4)
+        && (out.model_status == 12 || out.model_status == 7 && out.solve_status == 4)
         && small_problem(p)
     {
         let second = if integer {
@@ -59,7 +59,7 @@ fn choose(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         } else {
             simplex::verified(p, s)?
         };
-        if out.model_status == 13 || matches!(second.model_status, 1 | 3 | 4 | 10) {
+        if out.model_status == 12 || matches!(second.model_status, 1 | 3 | 4 | 10) {
             return Ok(second);
         }
     }
@@ -127,7 +127,7 @@ fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
         if out.model_status == 8
             && crate::proof::verify_export(p, &out, s.maximize, s.line).is_err()
         {
-            out.model_status = 13;
+            out.model_status = 12;
             out.solve_status = 4;
         }
         return Ok(out);
@@ -178,7 +178,7 @@ fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
     } else if crate::proof::verify_export(p, &out, s.maximize, s.line).is_err() {
         // A certified bound does not certify the exported binary point.
         // Leave the primal available for diagnostics and an automatic retry.
-        out.model_status = 13;
+        out.model_status = 12;
         out.solve_status = 4;
     }
     Ok(out)
@@ -214,7 +214,7 @@ fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
     let Some(scales) = interface.scales(p, &bounds, integer) else {
         return Ok(Solution {
             solver: interface.name().into(),
-            model_status: 13,
+            model_status: 12,
             solve_status: 4,
             ..Default::default()
         });

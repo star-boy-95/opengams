@@ -18,7 +18,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from controlled import SCRATCH, host_io, scratch
-from reference import ROOT, Oracle, solve, state
+from output_files import retain
+from reference import REFERENCE, ROOT, Oracle, solve, state
 from run import hashes
 
 from opengams.manage import runner
@@ -29,6 +30,7 @@ def capture(work, scenarios):
     project = (work / "manage").resolve()
     if work == ROOT or ROOT in work.parents or project.parent != work:
         raise ValueError("Use a private working directory and a separate project copy")
+    REFERENCE.check_cache(work)
     private = work / "private"
     private.mkdir(mode=0o700, exist_ok=True)
     if private.is_symlink() or private.stat().st_mode & 0o077:
@@ -109,6 +111,7 @@ def capture(work, scenarios):
                 if after.get(k) != before.get(k)
             }
             if changed:
+                retain(work, base, changed)
                 output["files"] = changed
             with gzip.open(folder / "expected.gz", "wt", compresslevel=2) as stream:
                 encoder = json.JSONEncoder(
@@ -125,6 +128,9 @@ def capture(work, scenarios):
     with tempfile.TemporaryDirectory(dir=private) as temp:
         out = Path(temp) / "recording"
         out.mkdir()
+        (out / "reference.json").write_text(
+            json.dumps({"commit": REFERENCE.commit, "version": REFERENCE.version})
+        )
         with patch.object(runner, "GAMSRuntime", Capture):
             result = runner.run_project(
                 project,

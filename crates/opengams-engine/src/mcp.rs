@@ -50,18 +50,22 @@ impl Budget {
 
 /// Explicit matches own their column. The remaining free columns take
 /// the unmatched rows in model order. Unmatched fixed columns have no row.
-fn matching(p: &Problem) -> Option<Vec<usize>> {
+fn matching(p: &Problem, reporting: bool) -> Option<Vec<usize>> {
     let mut paired = vec![false; p.cols.len()];
     for j in p.rows.iter().filter_map(|r| r.pair) {
         if std::mem::replace(paired.get_mut(j)?, true) {
             return None;
         }
     }
-    let mut free = p
-        .cols
-        .iter()
-        .enumerate()
-        .filter_map(|(j, v)| (!paired[j] && v.lo != v.up).then_some(j));
+    let mut free = (0..p.cols.len()).filter_map(|k| {
+        let j = if reporting {
+            p.mcp_columns.get(k).copied().unwrap_or(k)
+        } else {
+            k
+        };
+        let v = p.cols.get(j)?;
+        (!paired[j] && v.lo != v.up).then_some(j)
+    });
     p.rows
         .iter()
         .map(|r| r.pair.or_else(|| free.next()))
@@ -79,7 +83,8 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
     } else {
         (6, status)
     };
-    let pairs = matching(p).ok_or_else(|| Diagnostic::gap(s.line, "incomplete MCP matching"))?;
+    let pairs =
+        matching(p, true).ok_or_else(|| Diagnostic::gap(s.line, "incomplete MCP matching"))?;
     let mut reduced = vec![0.; p.cols.len()];
     let mut levels = Vec::with_capacity(p.rows.len());
     let mut duals = Vec::with_capacity(p.rows.len());

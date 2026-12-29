@@ -58,6 +58,16 @@ class Reference:
             raise RuntimeError(f"Expected OpenGAMS {self.version} from {self.root}")
         return opengams
 
+    def check_recording(self, recording):
+        marker = recording / "reference.json"
+        if not marker.exists() and self.commit == LEGACY:
+            return
+        if not marker.is_file() or json.loads(marker.read_text()) != {
+            "commit": self.commit,
+            "version": self.version,
+        }:
+            raise ValueError("Different or missing MANAGE reference pin")
+
     def check_cache(self, work):
         """Only 0.6.3 predates the marker. Never relabel an unmarked old cache."""
         oracle = work / "oracle"

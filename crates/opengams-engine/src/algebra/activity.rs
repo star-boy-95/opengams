@@ -213,14 +213,91 @@ pub fn shift(steps: &[Step], rhs: f64, line: usize) -> Result<f64> {
     if !pending.is_empty() {
         return Err(bad());
     }
+    sum_shift(&terms).ok_or_else(bad)
+}
+
+/// A reported equation level also subtracts additive terms under
+/// multiplication or division by a constant. Keep the unscaled shift
+/// for solver centering and for offsets that hide meaningful digits.
+pub fn level_shift(steps: &[Step], rhs: f64, line: usize) -> Result<f64> {
+    let bad = || Diagnostic::gap(line, "invalid scaled equation level adjustment");
+    if !steps
+        .iter()
+        .any(|op| matches!(op, Step::Binary(Op::Mul | Op::Div)))
+    {
+        return shift(steps, rhs, line);
+    }
+    // A postfix subtree is contiguous. One forward pass locates the
+    // left operand of each operator without recursion or rescanning.
+    let mut starts: Vec<usize> = Vec::with_capacity(steps.len());
+    for (i, &op) in steps.iter().enumerate() {
+        let mut start = i;
+        for _ in 0..op.arity() {
+            start = starts[start.checked_sub(1).ok_or_else(bad)?];
+        }
+        starts.push(start);
+    }
+    if starts.last() != Some(&0) {
+        return Err(bad());
+    }
+    let mut terms = vec![rhs];
+    let mut pending = vec![(steps.len() - 1, 1.)];
+    while let Some((i, weight)) = pending.pop() {
+        if !f64::is_finite(weight) {
+            return shift(steps, rhs, line);
+        }
+        match steps[i] {
+            Step::Number(x) => terms.push(weight * x),
+            Step::Neg => pending.push((i - 1, -weight)),
+            Step::Binary(op @ (Op::Add | Op::Sub | Op::Mul | Op::Div)) => {
+                let right = i - 1;
+                let left = starts[right] - 1;
+                match op {
+                    Op::Add | Op::Sub => {
+                        pending.push((left, weight));
+                        pending.push((right, if op == Op::Add { weight } else { -weight }));
+                    }
+                    Op::Mul | Op::Div
+                        if let Step::Number(x) = steps[right]
+                            && (op == Op::Mul || x != 0.) =>
+                    {
+                        pending.push((
+                            left,
+                            if op == Op::Mul {
+                                weight * x
+                            } else {
+                                weight / x
+                            },
+                        ));
+                    }
+                    Op::Mul if let Step::Number(x) = steps[left] => {
+                        pending.push((right, weight * x))
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(value) = sum_shift(&terms) else {
+        return shift(steps, rhs, line);
+    };
+    if crate::generate::residual::ulp(value) <= 1e-7 {
+        Ok(value)
+    } else {
+        shift(steps, rhs, line)
+    }
+}
+
+fn sum_shift(terms: &[f64]) -> Option<f64> {
     if terms.len() < 3 {
-        return Ok(terms.iter().sum());
+        return Some(terms.iter().sum());
     }
     let mut exact = BigRational::default();
-    for v in terms {
-        exact += BigRational::from_float(v).ok_or_else(bad)?;
+    for &v in terms {
+        exact += BigRational::from_float(v)?;
     }
-    exact.to_f64().filter(|x| x.is_finite()).ok_or_else(bad)
+    exact.to_f64().filter(|x| x.is_finite())
 }
 
 #[cfg(test)]
@@ -292,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn constants_below_a_product_do_not_move_to_the_bound() {
+    fn scaled_additive_terms_affect_levels_but_not_solver_centering() {
         let expr = [
             Column(0),
             Number(5.),
@@ -307,6 +384,25 @@ mod tests {
         ];
         assert_eq!(value(&expr, &[1.], 1).unwrap(), -7.);
         assert_eq!(shift(&expr, 3., 1).unwrap(), 8.);
+        assert_eq!(level_shift(&expr, 3., 1).unwrap(), -2.);
+        let scaled = [
+            Number(2.),
+            Column(0),
+            Number(5.),
+            Binary(Op::Sub),
+            Binary(Op::Mul),
+            Number(4.),
+            Binary(Op::Div),
+        ];
+        assert_eq!(level_shift(&scaled, 0., 1).unwrap(), -2.5);
+        let huge = [
+            Column(0),
+            Number(5e19),
+            Binary(Op::Add),
+            Number(2.),
+            Binary(Op::Mul),
+        ];
+        assert_eq!(level_shift(&huge, 0., 1).unwrap(), 0.);
     }
     #[test]
     fn ill_conditioned_activity_is_distinct_from_the_constant_shift() {

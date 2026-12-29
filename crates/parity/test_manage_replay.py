@@ -71,6 +71,10 @@ class NativeReports(unittest.TestCase):
             self.assertNotIn("private marker", text)
             self.assertIn('"integrated": true', text)
             with self.assertRaises(ValueError):
+                update_report(root, [dict(item, claims={"wrong": ["private marker"]})])
+            with self.assertRaises(ValueError):
+                update_report(root, [dict(item, user="private marker")])
+            with self.assertRaises(ValueError):
                 update_report(root, [item, item])
             with self.assertRaises(ValueError):
                 update_report(root, [dict(item, files=False)])

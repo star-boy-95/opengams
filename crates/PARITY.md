@@ -1,14 +1,26 @@
 # Engine parity against OpenGAMS 0.6.3
 
-| Source | Programs | Equal | Different | Unsupported or unmeasured | Exact before solve |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| tests | 14773 | 12892 | 844 | 1037 | 6445/6445 |
-| library | 7 | 7 | 0 | 0 | 7/7 |
-| tutorials | 7 | 6 | 1 | 0 | 7/7 |
-| public | 304 | 212 | 40 | 52 | 125/130 |
-| random | 5000 | 4932 | 66 | 2 | 5000/5000 |
-| steel | 1 | 1 | 0 | 0 | 1/1 |
-| manage | 4 | 4 | 0 | 0 | 4/4 |
+| Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| tests | 14773 | 12892 | 844 | 1037 | — | — | — | 6445/6445 |
+| library | 7 | 7 | 0 | 0 | 7 | 0 | 0/7 | 7/7 |
+| tutorials | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
+| public | 304 | 212 | 40 | 52 | — | — | — | 125/130 |
+| random | 5000 | 4932 | 66 | 2 | 4997 | 0 | 0/5000 | 5000/5000 |
+| steel | 1 | 1 | 0 | 0 | — | — | — | 1/1 |
+| manage | 4 | 4 | 0 | 0 | — | — | — | 4/4 |
+
+The first three outcome columns preserve the original comparison. This
+requires exact pre-solve values and diagnostics, with the original 1e-6
+relative tolerance after a solve. The user comparison is independent.
+It requires identical pre-solve bits, model and solve status and verification
+verdict. After a solve each value must agree within 1e-8 relative or 1e-10
+absolute, including displays and generated data. Measured resource use,
+iterations, the sign of a post-solve zero and GDX compression are ignored.
+Only reviewed equivalent diagnostics can differ in wording. Missing file
+evidence cannot turn a difference into a match. A distinct optimum needs
+independent verification on the Python problem at the same objective.
+It never counts toward either equality total.
 
 The last column counts identical states immediately before the first
 solve, over jobs where both runs supplied that snapshot. It includes
@@ -31,3 +43,12 @@ This comparison is independent of the Python parity score.
 MANAGE counts the source invocations of a complete workflow. Later steps
 consume Rust-generated files. The comparison supplies the same external
 clock and memory readings, scratch name and workbook clock to each side.
+
+## Solve claims
+
+The audit includes completed solves before a later failure. The table counts
+programs claiming an optimum or solved system without corresponding reference
+confirmation, over jobs with observations on both sides. A timeout can hide
+earlier results. The list also flags stronger claims and new incumbents.
+
+No flags in the audited observations.

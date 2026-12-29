@@ -33,6 +33,7 @@ fn equation(r: &Row) -> Row {
 
 fn system(p: &Problem, x: &[f64]) -> Problem {
     let mut q = Problem {
+        mcp_columns: Vec::new(),
         cols: p.cols.clone(),
         options: p.options.clone(),
         rows: Vec::with_capacity(p.rows.len()),
