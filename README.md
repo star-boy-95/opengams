@@ -34,6 +34,16 @@ Repeat the second line, which activates the environment, in every new terminal. 
 
 `[ipopt]` adds the solver IPOPT, which you want for nonlinear (CGE) models. `pip install opengams` alone also works and installs no other package. For Excel, HiGHS and other solvers, see [Installation](https://github.com/star-boy-95/opengams/blob/main/docs/GETTING_STARTED.md#1-installation).
 
+### Try the optional Rust engine
+
+Python stays the default. For a development build, install the matching
+`opengams-fast` wheel alongside OpenGAMS. Set `OPENGAMS_BACKEND=rust`
+before starting the CLI, Studio or Python. Run `opengams doctor` to see
+the selected engine and version. Rust reports features it cannot handle.
+Use `auto` to let Python handle unsupported programs and jobs with files,
+commands, loops or solves from the start. Set `python` to switch back.
+See [native installation and limits](docs/NATIVE_ABI.md).
+
 ## Run a model
 
 OpenGAMS contains seven small example models. This saves one as a file and solves it:
