@@ -749,6 +749,21 @@ impl Parser<'_> {
                 } else if !declared && name == "pi" {
                     Expr::Number(std::f64::consts::PI)
                 } else if !declared
+                    && self.compile_time.is_none()
+                    && matches!(name.as_str(), "sum" | "prod" | "smin" | "smax")
+                    && self.at("(")
+                {
+                    if self.has_domain_separator() {
+                        self.pos += 1;
+                        let domain = self.indexed_domain(depth + 1)?;
+                        self.expect(",")?;
+                        let body = self.expr(0, depth + 1)?;
+                        self.expect(")")?;
+                        Expr::Call(name, vec![domain, body])
+                    } else {
+                        Expr::Ref(self.reference(token, depth)?)
+                    }
+                } else if !declared
                     && (listed(NULLARY, &name)
                         || self.at("(")
                             && (self.compile_time.is_some() || listed(FUNCTIONS, &name)))
@@ -787,12 +802,25 @@ impl Parser<'_> {
         } else {
             String::new()
         };
+        let args = if matches!(attr.as_str(), "ts" | "tl") {
+            Vec::new()
+        } else {
+            self.index_arguments(depth)?
+        };
+        if attr.is_empty() && self.peek().line == self.prev().line && self.take(".") {
+            attr = self.name()?.text.to_ascii_lowercase();
+        }
+        Ok(Reference {
+            line: token.line,
+            name,
+            attr,
+            args,
+        })
+    }
+
+    fn index_arguments(&mut self, depth: usize) -> Result<Vec<Id>> {
         let mut args = Vec::new();
-        if !matches!(attr.as_str(), "ts" | "tl")
-            && self.peek().line == self.prev().line
-            && self.take("(")
-            && !self.take(")")
-        {
+        if self.peek().line == self.prev().line && self.take("(") && !self.take(")") {
             loop {
                 let t = self.peek();
                 if matches!(t.kind, Kind::Text | Kind::Number) {
@@ -835,15 +863,7 @@ impl Parser<'_> {
             }
             self.expect(")")?;
         }
-        if attr.is_empty() && self.peek().line == self.prev().line && self.take(".") {
-            attr = self.name()?.text.to_ascii_lowercase();
-        }
-        Ok(Reference {
-            line: token.line,
-            name,
-            attr,
-            args,
-        })
+        Ok(args)
     }
 }
 
