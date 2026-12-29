@@ -54,7 +54,7 @@ impl Solution {
             #[cfg(not(feature = "native"))]
             diagnostics(p, &self.primal)
         };
-        json!({
+        let mut report = json!({
             "model_name":s.name,"problem_type":s.kind.to_ascii_uppercase(),"year":year,
             "num_eqs":p.rows.len(),"num_vars":p.cols.len(),"solver_name":self.solver,
             "solve_status_code":self.solve_status,"model_status_code":self.model_status,
@@ -62,7 +62,11 @@ impl Solution {
             "primal_violations":stats.map_or(usize::from(!feasible),|v|v.0),
             "iterations":self.iterations,"solve_time":elapsed,
             "objective_value":self.objective,"max_residual":stats.map(|v|v.1)
-        })
+        });
+        if !self.message.is_empty() {
+            report["message"] = json!(self.message);
+        }
+        report
     }
 }
 

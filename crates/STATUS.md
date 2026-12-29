@@ -111,6 +111,10 @@ fixtures, observations or MANAGE data.
   each solve's generated `problem` and `nodes`. Row expressions use flat
   postfix instructions. `summary` omits symbol tables and returns reports,
   `log` and `values_read`. Files remain in the job directory.
+- Reports may include a nonempty `message`. When requested discrete
+  prices are unavailable, the discrete incumbent and status stand.
+  Dual and reduced cost vectors contain `NA` and the report explains
+  the missing prices. Setting `requestmarginals=0` skips pricing.
 - `error` is a language or solver diagnostic. `unsupported` denotes a
   gap. Each diagnostic carries `kind`, `message`, `line`, `col`, `file`
   and an include `chain`. Completed solves and displays can precede
@@ -439,3 +443,10 @@ feature gap. Among 44 user-visible differences, 28 concerned reduced
 costs and six concerned MIP bounds. Repeat the affected jobs and the
 timings before comparing speeds. Never use execution flags for public
 programs.
+
+Both synchronous and queued discrete solves price the fixed incumbent
+with the remaining time. An independent comparison on the pricing branch
+recovered the 393 random price differences. The first combined 889-job
+MIP and linear proof check had 790 original matches, 94 differences and
+five gaps with no flagged solve claims. See the interface note above
+for missing prices and the next full report for the integrated counts.

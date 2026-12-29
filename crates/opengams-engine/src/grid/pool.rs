@@ -67,7 +67,7 @@ impl Pool {
                                 ref solver,
                                 ..
                             } = job.task;
-                            constants.solve(p, |model, bad| solver.candidate(s, model, bad))
+                            solver.solve(s, p, constants)
                         }))
                         .unwrap_or_else(|_| {
                             Err(Diagnostic::gap(
