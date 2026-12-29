@@ -2,14 +2,15 @@
 
 Every operation gets the leading terms c * t**a * L**k of its value, with the distance t -> 0 of the variables to their
 bounds and L = -log(t). So the answer rests on which term dominates in the end, not on values close to the bound.
-Exponents, and coefficients as far as they are rational, are exact. Irrational ones have 60 digits, or 700 if some seem
-to cancel: no two numbers made of a few floats differ by so little. What cannot be decided counts as no limit.
+Exponents, and coefficients as far as they are rational, are exact. Irrational ones have 60 digits, or 700 if a sum
+needs more: no two numbers made of a few floats differ by so little. What cannot be decided counts as no limit.
 """
 
 from __future__ import annotations
 
 from decimal import Context, Decimal, DivisionByZero, InvalidOperation, Overflow, getcontext, localcontext
 from fractions import Fraction
+from functools import lru_cache
 from typing import Mapping, NamedTuple, Optional, Sequence, Union
 
 from opengams.lang.ad import NLAbsent, NLBinOp, NLConst, NLNode, NLSmoothMin, NLVar
@@ -36,7 +37,7 @@ _CONTINUOUS = frozenset({
 
 
 class _Doubt(Exception):
-    """Two irrational numbers are equal in almost all digits."""
+    """A sum of irrational numbers has lost almost all digits, or one of the numbers."""
 
 
 def _decimal(value: _Factor) -> Decimal:
@@ -51,6 +52,16 @@ def _product(a: _Factor, b: _Factor) -> _Factor:
     if isinstance(a, Fraction) and isinstance(b, Fraction):
         return _short(a * b)
     return _decimal(a) * _decimal(b) if a and b else _ZERO
+
+
+@lru_cache(maxsize=4096)
+def _function(name: str, a: Decimal, b: Decimal, digits: int) -> Decimal:
+    """Thousands of rows often share their constants, and 700 digits take time."""
+    return a.ln() if name == "ln" else a.exp() if name == "exp" else a**b
+
+
+def _irrational(name: str, a: _Factor, b: _Factor = _ZERO) -> Decimal:
+    return _function(name, _decimal(a), _decimal(b), getcontext().prec)
 
 
 class _Series(NamedTuple):
@@ -110,12 +121,16 @@ def _add(a: _Series, b: _Series) -> _Series:
         if isinstance(known, Fraction) and isinstance(factor, Fraction):
             terms[order] = _short(known + factor)
             continue
-        total, digits = _decimal(known) + _decimal(factor), getcontext().prec
-        if known and abs(total) <= abs(_decimal(factor)).scaleb(20 - digits):
-            if digits < _PRECISIONS[-1]:
-                raise _Doubt
-            total = Decimal(0)
-        terms[order] = total
+        if not known:
+            terms[order] = factor
+            continue
+        one, two, digits = abs(_decimal(known)), abs(_decimal(factor)), getcontext().prec
+        total, lost = _decimal(known) + _decimal(factor), max(one, two).scaleb(20 - digits)
+        if digits < _PRECISIONS[-1] and min(one, two, abs(total)) <= lost:
+            raise _Doubt
+        if min(one, two) <= lost:
+            raise _Undecided("numbers of too different size")
+        terms[order] = Decimal(0) if abs(total) <= lost else total
     return _series(terms, a.rest, b.rest)
 
 
@@ -165,7 +180,7 @@ def _power(a: _Series, exponent: _Factor) -> _Series:
     elif whole and abs(power) <= 8 and isinstance(size, Fraction):
         head = _short(size ** int(power))
     else:
-        head = _decimal(size) ** _decimal(exponent)
+        head = _irrational("**", size, exponent)
     if factor < 0 and power % 2:
         head = _product(head, -_ONE)
     factors: list[_Factor] = [_ONE]
@@ -180,7 +195,9 @@ def _log(a: _Series) -> _Series:
     if factor < 0 or lead[1]:
         raise _Undecided("log of a negative number, or of a logarithm")
     factors = [_ZERO, *(Fraction((-1) ** (n + 1), n) for n in range(1, _TERMS + 1))]
-    head: _Factor = _ZERO if factor == 1 else _decimal(factor).ln()
+    head: _Factor = _ZERO if isinstance(factor, Fraction) and factor == 1 else _irrational("ln", factor)
+    if head == 0 and isinstance(head, Decimal) and getcontext().prec < _PRECISIONS[-1]:
+        raise _Doubt  # the number may differ from 1 beyond its digits
     return _add(_series({_CONSTANT: head, _LOG: -lead[0]}), _compose(factors, small))
 
 
@@ -197,7 +214,7 @@ def _exp(a: _Series) -> _Series:
     for n in range(1, _TERMS + 1):
         factors.append(factors[-1] / n)
     constant = a.terms.get(_CONSTANT, _ZERO)
-    head = _decimal(constant).exp() if constant else _ONE
+    head = _irrational("exp", constant) if constant else _ONE
     return _mul(_Series({(-Fraction(large.get(_LOG, _ZERO)), _ZERO): head}), _compose(factors, small))  # exp(c*L) = t**(-c)
 
 
@@ -231,7 +248,7 @@ def _operation(node: NLNode, args: list[_Series]) -> _Series:
         return _exp(a)
     if name in ("log", "log2", "log10"):
         base = {"log2": Decimal(2), "log10": Decimal(10)}.get(name)
-        return _log(a) if base is None else _mul(_log(a), _number(1 / base.ln()))
+        return _log(a) if base is None else _mul(_log(a), _number(1 / _irrational("ln", base)))
     if name == "entropy" and a.sign:
         return _mul(_mul(a, _MINUS), _log(a))
     if name in ("abs", "min", "max") and not isinstance(node, NLSmoothMin):
