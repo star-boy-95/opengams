@@ -608,7 +608,7 @@ impl Certificate {
         // With a strict gap, even a contradictory objective cutoff is
         // meaningful only at a value attained by an exact integer point.
         let (mut point, affected) = if self.strict {
-            (Some(self.snap(&out.primal, &[])?), None)
+            (Some(self.integer_vertex(&out.primal)?), None)
         } else if let Some((x, rows)) = self.defined_cost(&out.primal) {
             (Some(x), Some(rows))
         } else {
