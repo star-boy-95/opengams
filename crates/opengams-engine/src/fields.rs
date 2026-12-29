@@ -2,6 +2,7 @@
 //! exceptions to the default. Solver records preserve explicit zeroes.
 use crate::arithmetic::{self, Op, number};
 mod bulk;
+mod declaration;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
 use crate::index::Domain;
@@ -29,6 +30,7 @@ pub struct Fields {
     pub scalar: bool,
     pub declared_domain: bool,
     pub loaded_type: bool,
+    explicit_bounds: BTreeSet<(usize, Key)>,
 }
 impl Fields {
     pub fn new(item: &Declaration, domain: Vec<String>) -> Self {
@@ -43,6 +45,7 @@ impl Fields {
             scalar: false,
             declared_domain: !item.domain.is_empty(),
             loaded_type: false,
+            explicit_bounds: Default::default(),
         };
         f.set_type(&item.subtype);
         f
@@ -236,15 +239,19 @@ impl Runtime<'_> {
             return Ok(());
         }
         let mut staged = Vec::new();
-        plan.walk(self,env,&mut |scope|{
-            let Some(k)=self.key(&r.args,scope)?else{return Ok(());};
+        plan.walk(self, env, &mut |scope| {
+            let Some(k) = self.key(&r.args, scope)? else {
+                return Ok(());
+            };
             self.validate_key(name, &f.domain, &k, line, f.declared_domain)?;
-            let v=self.eval(value,scope)?;
-            if attr=="scale"&&f.discrete()&&(v==f64::INFINITY||f.get(SCALE,&k)==f64::INFINITY){
-                return Err(Diagnostic::eval(line,format!("{name}.scale: a binary or integer variable has no scale factor, and .prior = inf, which shares its place, relaxes it. Use .prior")));
+            let v = self.eval(value, scope)?;
+            if attr == "scale" {
+                f.check_scale(name, &k, v, line)?;
             }
-            if staged.len()>=5_000_000{return Err(Diagnostic::gap(line,"field assignment record limit"));}
-            staged.push((k,v));
+            if staged.len() >= 5_000_000 {
+                return Err(Diagnostic::gap(line, "field assignment record limit"));
+            }
+            staged.push((k, v));
             Ok(())
         })?;
         let out = self

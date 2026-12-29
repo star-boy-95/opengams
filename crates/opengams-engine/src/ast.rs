@@ -145,6 +145,7 @@ pub struct Record {
     pub(crate) expansion: Option<Box<crate::data::Keys>>,
     pub line: usize,
     pub key: Key,
+    /// Set element text, or the field attribute on a variable or equation.
     pub text: String,
     pub value: f64,
 }

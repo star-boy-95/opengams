@@ -1,5 +1,6 @@
 //! Slash data has its own grammar. In particular a minus sign or spaces can
 //! be part of a label and separators inside quotes or groups do not end a row.
+mod fields;
 use crate::arithmetic::{self, EPS};
 use crate::ast::{Key, Labels, Record, SymbolKind, too_deep};
 use crate::error::{Diagnostic, Result, quoted};
@@ -495,6 +496,9 @@ impl<'a> Data<'a> {
                 );
             }
             return Ok(records);
+        }
+        if matches!(kind, SymbolKind::Eq | SymbolKind::Var) {
+            return self.fields(kind, dim);
         }
         let looks_scalar = (text.starts_with(['[', '{'])
             || text.split_whitespace().count() == 1

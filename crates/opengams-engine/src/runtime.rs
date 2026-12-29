@@ -220,7 +220,7 @@ impl<'a> Runtime<'a> {
         self.install_declarations()?;
         for (name, def) in &self.models.definitions {
             if let Some(eq) = self.eqs.get_mut(name) {
-                eq.set_type(def.relation);
+                eq.define_equation(def.relation);
                 if eq.domain.is_empty() && !def.head.args.is_empty() && !eq.scalar {
                     eq.domain = def
                         .head

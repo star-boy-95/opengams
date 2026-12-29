@@ -456,9 +456,6 @@ impl Parser<'_> {
             }
             let description = self.description()?;
             let data = if self.take("/") {
-                if matches!(kind, SymbolKind::Var | SymbolKind::Eq) {
-                    return Err(Diagnostic::gap(line, "field declaration data"));
-                }
                 let start = self.prev().clone();
                 let mut depth = 0usize;
                 while !self.end() {

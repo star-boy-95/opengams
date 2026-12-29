@@ -253,7 +253,7 @@ impl Runtime<'_> {
                 return Err(Diagnostic::eval(line, format!("Unknown domain set '{d}'")));
             }
         }
-        if !domain.is_empty() || item.kind == SymbolKind::Param {
+        if item.kind == SymbolKind::Set && !domain.is_empty() || item.kind == SymbolKind::Param {
             for rec in data {
                 self.validate_key(name, &domain, &rec.key, rec.line, false)?;
             }
@@ -348,26 +348,7 @@ impl Runtime<'_> {
                     }
                 }
             }
-            SymbolKind::Var | SymbolKind::Eq => {
-                let target = if item.kind == SymbolKind::Var {
-                    &mut self.vars
-                } else {
-                    &mut self.eqs
-                };
-                if let Some(f) = target.get_mut(name) {
-                    if !domain.is_empty() && domain != f.domain {
-                        return Err(Diagnostic::gap(line, "field domain change"));
-                    }
-                    if f.description.is_empty() {
-                        f.description.clone_from(&item.description);
-                    }
-                    if !f.equation && item.subtype != "free" {
-                        f.set_type(&item.subtype);
-                    }
-                } else {
-                    target.insert(name.clone(), crate::fields::Fields::new(item, domain));
-                }
-            }
+            SymbolKind::Var | SymbolKind::Eq => return self.declare_field(item, data, replace),
         }
         Ok(())
     }
