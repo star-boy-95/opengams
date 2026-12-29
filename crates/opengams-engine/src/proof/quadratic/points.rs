@@ -121,8 +121,17 @@ impl Limits {
     /// An entire nonlinear branch may have disappeared from the folded
     /// form. A disjoint pair of outward enclosures anywhere in the box
     /// refutes full-box agreement. Overlap never establishes agreement.
-    pub(super) fn refuted_at_bound(&self, p: &Problem, row: &Row, x: &[f64]) -> bool {
-        if self.local || row.folded.is_empty() || row.expression == row.folded {
+    pub(super) fn refuted_at_bound(
+        &self,
+        p: &Problem,
+        row: &Row,
+        x: &[f64],
+        missing: bool,
+    ) -> bool {
+        // Even a local verdict needs full-box agreement for a branch
+        // which the graph has lost entirely. Ordinary operand rounding
+        // outside that neighborhood cannot refute a local verdict.
+        if self.local && !missing || row.folded.is_empty() || row.expression == row.folded {
             return false;
         }
         let mut point = x.to_vec();
