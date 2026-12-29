@@ -1,9 +1,10 @@
+import {relative, join, sep} from 'node:path';
 import {createHash} from 'node:crypto';
 import {readFileSync, readdirSync, writeFileSync} from 'node:fs';
 
 const files = readdirSync('dist', {recursive:true, withFileTypes:true})
   .filter(entry => entry.isFile() && entry.name !== 'sw.js')
-  .map(entry => entry.parentPath.slice(5) + (entry.parentPath === 'dist' ? '' : '/') + entry.name)
+  .map(entry => relative('dist', join(entry.parentPath,entry.name)).split(sep).join('/'))
   .sort();
 const hash = createHash('sha256');
 for (const name of files) hash.update(name).update(readFileSync('dist/'+name));
