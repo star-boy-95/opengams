@@ -1,0 +1,186 @@
+//! Minimal HiGHS 1.x C ABI. The build checks that HighsInt is a 32-bit int.
+use crate::{Candidate, Limits, Linear, Result};
+use std::ffi::{CStr, c_char, c_void};
+use std::ptr::NonNull;
+
+type Ptr = *mut c_void;
+unsafe extern "C" {
+    fn Highs_create() -> Ptr;
+    fn Highs_destroy(h: Ptr);
+    fn Highs_setBoolOptionValue(h: Ptr, k: *const c_char, v: i32) -> i32;
+    fn Highs_setIntOptionValue(h: Ptr, k: *const c_char, v: i32) -> i32;
+    fn Highs_setDoubleOptionValue(h: Ptr, k: *const c_char, v: f64) -> i32;
+    fn Highs_setStringOptionValue(h: Ptr, k: *const c_char, v: *const c_char) -> i32;
+    fn Highs_passMip(
+        h: Ptr,
+        n: i32,
+        m: i32,
+        nnz: i32,
+        format: i32,
+        sense: i32,
+        offset: f64,
+        cost: *const f64,
+        lo: *const f64,
+        up: *const f64,
+        rlo: *const f64,
+        rup: *const f64,
+        start: *const i32,
+        index: *const i32,
+        value: *const f64,
+        integer: *const i32,
+    ) -> i32;
+    fn Highs_run(h: Ptr) -> i32;
+    fn Highs_getModelStatus(h: Ptr) -> i32;
+    fn Highs_getObjectiveValue(h: Ptr) -> f64;
+    fn Highs_getSolution(h: Ptr, x: *mut f64, rc: *mut f64, level: *mut f64, dual: *mut f64)
+    -> i32;
+    fn Highs_getDoubleInfoValue(h: Ptr, k: *const c_char, v: *mut f64) -> i32;
+    fn Highs_getIntInfoValue(h: Ptr, k: *const c_char, v: *mut i32) -> i32;
+    fn Highs_getInt64InfoValue(h: Ptr, k: *const c_char, v: *mut i64) -> i32;
+}
+
+struct Instance(NonNull<c_void>);
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // SAFETY: exactly one Instance owns this non-null Highs_create result.
+        unsafe { Highs_destroy(self.0.as_ptr()) }
+    }
+}
+fn ok(status: i32) -> Result<()> {
+    if status < 0 {
+        Err("HiGHS rejected a call")
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn run(p: &Linear, limits: &Limits) -> Result<Candidate> {
+    // SAFETY: constructor takes no pointers. A null result is never passed on.
+    let h =
+        Instance(NonNull::new(unsafe { Highs_create() }).ok_or("cannot create HiGHS instance")?);
+    let ptr = h.0.as_ptr();
+    let n = p.cost.len();
+    let m = p.row_lower.len();
+    let mip = p.integer.contains(&1);
+    // SAFETY: the owner lives until the end of this call. Keys and string
+    // values are static nul-terminated C strings. No callbacks are registered.
+    unsafe {
+        ok(Highs_setBoolOptionValue(ptr, c"output_flag".as_ptr(), 0))?;
+        ok(Highs_setIntOptionValue(ptr, c"threads".as_ptr(), 1))?;
+        let real = |key: &CStr, v| ok(Highs_setDoubleOptionValue(ptr, key.as_ptr(), v));
+        real(c"primal_feasibility_tolerance", 1e-9)?;
+        real(c"dual_feasibility_tolerance", 1e-9)?;
+        real(c"mip_feasibility_tolerance", 1e-9)?;
+        real(c"small_matrix_value", 1e-12)?;
+        if let Some(t) = limits.time {
+            real(c"time_limit", t)?;
+        }
+        if let Some(g) = limits.relative_gap {
+            real(c"mip_rel_gap", g)?;
+        }
+        if let Some(g) = limits.absolute_gap {
+            real(c"mip_abs_gap", g)?;
+        }
+        if let Some(n) = limits.iterations {
+            ok(Highs_setIntOptionValue(
+                ptr,
+                c"simplex_iteration_limit".as_ptr(),
+                n,
+            ))?;
+        }
+        if let Some(n) = limits.nodes {
+            ok(Highs_setIntOptionValue(ptr, c"mip_max_nodes".as_ptr(), n))?;
+        }
+        if limits.disable_presolve {
+            ok(Highs_setStringOptionValue(
+                ptr,
+                c"presolve".as_ptr(),
+                c"off".as_ptr(),
+            ))?;
+        }
+    }
+    // SAFETY: Linear::validate checked every length, i32 conversion, CSR
+    // offset and column before entry. The borrowed arrays outlive the solve.
+    unsafe {
+        ok(Highs_passMip(
+            ptr,
+            n as i32,
+            m as i32,
+            p.values.len() as i32,
+            2,
+            if p.maximize { -1 } else { 1 },
+            0.0,
+            p.cost.as_ptr(),
+            p.lower.as_ptr(),
+            p.upper.as_ptr(),
+            p.row_lower.as_ptr(),
+            p.row_upper.as_ptr(),
+            p.starts.as_ptr(),
+            p.indices.as_ptr(),
+            p.values.as_ptr(),
+            p.integer.as_ptr(),
+        ))?;
+        ok(Highs_run(ptr))?;
+    }
+    let mut primal = vec![0.0; n];
+    let mut reduced = vec![0.0; n];
+    let mut levels = vec![0.0; m];
+    let mut duals = vec![0.0; m];
+    let mut iterations = 0;
+    let mut nodes = 0;
+    let mut bound = 0.0;
+    let mut feasible = 0;
+    // SAFETY: each output buffer is distinct, initialized, and sized to the
+    // original columns or rows. Native info calls write one typed scalar.
+    let (status, objective) = unsafe {
+        let status = Highs_getModelStatus(ptr);
+        ok(Highs_getIntInfoValue(
+            ptr,
+            c"primal_solution_status".as_ptr(),
+            &mut feasible,
+        ))?;
+        if feasible == 2 {
+            ok(Highs_getSolution(
+                ptr,
+                primal.as_mut_ptr(),
+                reduced.as_mut_ptr(),
+                levels.as_mut_ptr(),
+                duals.as_mut_ptr(),
+            ))?;
+        } else {
+            primal.clear();
+            reduced.clear();
+            levels.clear();
+            duals.clear();
+        }
+        ok(Highs_getIntInfoValue(
+            ptr,
+            c"simplex_iteration_count".as_ptr(),
+            &mut iterations,
+        ))?;
+        if mip {
+            ok(Highs_getInt64InfoValue(
+                ptr,
+                c"mip_node_count".as_ptr(),
+                &mut nodes,
+            ))?;
+            ok(Highs_getDoubleInfoValue(
+                ptr,
+                c"mip_dual_bound".as_ptr(),
+                &mut bound,
+            ))?;
+        }
+        (status, Highs_getObjectiveValue(ptr))
+    };
+    Ok(Candidate {
+        status,
+        primal,
+        reduced,
+        levels,
+        duals,
+        objective,
+        bound: (mip && bound.is_finite()).then_some(bound),
+        iterations,
+        nodes,
+    })
+}

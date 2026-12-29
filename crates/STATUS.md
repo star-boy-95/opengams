@@ -32,7 +32,15 @@ On the development host use `WORK=/data/workspace/engine`,
 `CACHE=/data/workspace/zcode/corpus-cache`, activate `$WORK/venv`,
 and set `TMPDIR=$WORK/tmp`, `PYTHONDONTWRITEBYTECODE=1`,
 `PYTHONHASHSEED=0`, `OMP_NUM_THREADS=1` and `OPENBLAS_NUM_THREADS=1`.
-Limit Cargo parallelism to three jobs. To start elsewhere, make a private
+Limit Cargo parallelism to three jobs. For native HiGHS testing export
+`OPENGAMS_HIGHS_DIR=$WORK/highs` before building. It holds the unmodified
+library from the upstream 1.16.1 x86_64 Linux static MIT archive (SHA256
+`c642f5d8115eed942be9a94f625eef05469a36a7bb93aeb7fb428a55bd906f5f`,
+unpacked with one leading directory removed). This is the same ae2dc9e
+revision as the reference highspy. It uses 32-bit HighsInt, libstdc++
+and zlib. Omitting the variable builds a solver-unavailable adapter.
+The portable engine builds with `--no-default-features`.
+ To start elsewhere, make a private
 work directory, run the library, tutorial and random groups without a
 cache, and use the pinned cache of scripts/corpus_sweep.py for public and
 steel. To record tests, export the absolute path of this checkout as
@@ -70,7 +78,7 @@ Fields, equation definitions, model lists and solve clauses reach the point
 of generation. Next expand rows and verify a small LP. The private Python
 Ghana baseline and none scenario completed in 241.67 seconds (one run).
 The native solver in one public job exceeded Python's alarm. The harness
-needs an external deadline there. The first solver milestone will use a
-separate C boundary. Keep exact verification independent of folded rows.
+needs an external deadline there. The C bridge in opengams-native has LP and
+MIP tests. It returns an unverified candidate. Keep exact verification independent of folded rows.
 The PyO3 sparse prototype is only a design reference. The engine needs
 resident labels and records with no conversion at a statement boundary.

@@ -1,0 +1,148 @@
+//! Checked interfaces to optional native libraries. Only the FFI modules
+//! may dereference a raw pointer or invoke a foreign function.
+#![deny(unsafe_op_in_unsafe_fn)]
+#[cfg(has_highs)]
+mod highs;
+
+#[derive(Default, Debug)]
+pub struct Linear {
+    pub maximize: bool,
+    pub cost: Vec<f64>,
+    pub lower: Vec<f64>,
+    pub upper: Vec<f64>,
+    pub integer: Vec<i32>,
+    pub row_lower: Vec<f64>,
+    pub row_upper: Vec<f64>,
+    /// CSR offsets include the terminal offset, even for an empty matrix.
+    pub starts: Vec<i32>,
+    pub indices: Vec<i32>,
+    pub values: Vec<f64>,
+}
+
+#[derive(Default, Debug)]
+pub struct Limits {
+    pub time: Option<f64>,
+    pub iterations: Option<i32>,
+    pub nodes: Option<i32>,
+    pub relative_gap: Option<f64>,
+    pub absolute_gap: Option<f64>,
+    pub disable_presolve: bool,
+}
+
+#[derive(Debug)]
+pub struct Candidate {
+    pub status: i32,
+    pub primal: Vec<f64>,
+    pub reduced: Vec<f64>,
+    pub levels: Vec<f64>,
+    pub duals: Vec<f64>,
+    pub objective: f64,
+    pub bound: Option<f64>,
+    pub iterations: i32,
+    pub nodes: i64,
+}
+
+pub type Result<T> = std::result::Result<T, &'static str>;
+
+impl Linear {
+    fn validate(&self) -> Result<()> {
+        let n = self.cost.len();
+        let m = self.row_lower.len();
+        let nnz = self.values.len();
+        if n == 0
+            || n > i32::MAX as usize
+            || m > i32::MAX as usize
+            || nnz > i32::MAX as usize
+            || self.lower.len() != n
+            || self.upper.len() != n
+            || self.integer.len() != n
+            || self.row_upper.len() != m
+            || self.indices.len() != nnz
+            || self.starts.len() != m + 1
+        {
+            return Err("invalid LP dimensions");
+        }
+        if self.starts.first() != Some(&0)
+            || self.starts.last() != Some(&(nnz as i32))
+            || !self.starts.is_sorted()
+            || self.indices.iter().any(|&i| i < 0 || i as usize >= n)
+            || self.integer.iter().any(|&i| !(0..=1).contains(&i))
+        {
+            return Err("invalid sparse LP index");
+        }
+        if self.values.iter().chain(&self.cost).any(|x| !x.is_finite())
+            || self
+                .lower
+                .iter()
+                .chain(&self.upper)
+                .chain(&self.row_lower)
+                .chain(&self.row_upper)
+                .any(|x| x.is_nan())
+        {
+            return Err("invalid LP coefficient or bound");
+        }
+        Ok(())
+    }
+
+    /// The candidate has not been verified. In particular no native status
+    /// suffices on its own to accept a solution in the model's original units.
+    pub fn solve(&self, limits: &Limits) -> Result<Candidate> {
+        self.validate()?;
+        #[cfg(has_highs)]
+        {
+            highs::run(self, limits)
+        }
+        #[cfg(not(has_highs))]
+        {
+            let _ = limits;
+            Err("HiGHS is unavailable in this build")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn lp() -> Linear {
+        Linear {
+            maximize: true,
+            cost: vec![1.0],
+            lower: vec![0.0],
+            upper: vec![2.0],
+            integer: vec![0],
+            row_lower: vec![f64::NEG_INFINITY],
+            row_upper: vec![3.0],
+            starts: vec![0, 1],
+            indices: vec![0],
+            values: vec![2.0],
+        }
+    }
+    #[test]
+    fn csr_checks_before_foreign_calls() {
+        for offset in [-1, 0, 2] {
+            let mut p = lp();
+            p.starts[1] = offset;
+            assert!(p.solve(&Limits::default()).is_err());
+        }
+        let mut p = lp();
+        p.indices[0] = 1;
+        assert!(p.validate().is_err());
+        let mut p = lp();
+        p.lower.clear();
+        assert!(p.validate().is_err());
+    }
+    #[cfg(has_highs)]
+    #[test]
+    fn relaxation_and_integer() {
+        let mut p = lp();
+        let l = Limits::default();
+        let a = p.solve(&l).unwrap();
+        assert_eq!(a.status, 7);
+        assert_eq!(a.primal, [1.5]);
+        assert_eq!(a.duals, [0.5]);
+        p.integer[0] = 1;
+        let b = p.solve(&l).unwrap();
+        assert_eq!(b.primal, [1.0]);
+        assert_eq!(b.bound, Some(1.0));
+    }
+}

@@ -12,3 +12,11 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 [[bin]]
 name = "ogrun"
 path = "src/main.rs"
+
+[features]
+default = ["native"]
+native = ["dep:opengams-native"]
+
+[dependencies.opengams-native]
+path = "../opengams-native"
+optional = true
