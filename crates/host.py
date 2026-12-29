@@ -16,7 +16,13 @@ from opengams.gdx.connect import run_block
 from opengams.gdx.exchange import LoadItem
 from opengams.gdx.model import EPS, NA, UNDF, GdxSymbol, fold_label, is_eps, is_na
 from opengams.lang.embedded import EmbeddedPython, PythonGlobals
-from opengams.lang.external import _is_program, ignore_case, run_command
+from opengams.lang.external import (
+    _gams_command,
+    _is_program,
+    _redirect,
+    ignore_case,
+    run_command,
+)
 from opengams.lang.preprocessor import scratch_dir
 
 SPECIAL = {"NA": NA, "UNDF": UNDF, "EPS": EPS, "INF": math.inf, "-INF": -math.inf}
@@ -95,11 +101,15 @@ class Session:
         try:
             if "command" in request:
                 command = request["command"]
-                if _is_program(command, "gams", "gams.exe"):
+                cwd = str(Path.cwd())
+                plain, _ = _redirect(command, cwd)
+                if _is_program(plain, "gams", "gams.exe"):
+                    # Parse arguments and resolve the input here so even
+                    # an unavailable nested worker reports a missing file.
+                    # Never execute the Python CLI returned by this parser.
+                    _gams_command(plain, cwd, find_file)
                     return {"unsupported": "nested model execution needs a Rust job"}
-                code, output = run_command(
-                    command, str(Path.cwd()), request["env"], find_file
-                )
+                code, output = run_command(command, cwd, request["env"], find_file)
                 return {"code": code, "output": output}
             writes, changes = self._run()
             return {

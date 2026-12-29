@@ -116,6 +116,7 @@ struct Variables {
     primary: PathBuf,
     gams: Vars,
     io: bool,
+    allow_exec: bool,
 }
 impl Variables {
     fn get(&self, name: &str) -> Option<&str> {
@@ -192,6 +193,10 @@ impl Variables {
                         }
                     }
                     out.push_str(value);
+                } else if key == "gamsexe" && self.allow_exec {
+                    // The opt-in host treats this as a nested model
+                    // request. An explicit compile-time value wins.
+                    out.push_str("gams");
                 } else if let Some((family, k)) = key.split_once('.') {
                     let require = |key: &str| {
                         if !self.io {
@@ -702,6 +707,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
         path: path.clone(),
         primary: path.clone(),
         io: job.options.allow_file_io,
+        allow_exec: job.options.allow_exec,
         ..Variables::default()
     };
     if let Some(args) = &job.options.gams_args {
@@ -1432,6 +1438,19 @@ mod tests {
             ..Job::default()
         })
     }
+    #[test]
+    fn command_placeholder_is_only_supplied_to_trusted_jobs() {
+        assert_eq!(pp("%gamsexe%").unwrap().text.trim(), "%gamsexe%");
+        let mut job = Job {
+            source: "%GAMSEXE%".into(),
+            ..Job::default()
+        };
+        job.options.allow_exec = true;
+        assert_eq!(preprocess(&job).unwrap().text.trim(), "gams");
+        job.source = "$setlocal gamsexe custom\n%gamsexe%".into();
+        assert_eq!(preprocess(&job).unwrap().text.trim(), "custom");
+    }
+
     #[test]
     fn a_substitution_in_column_one_can_start_a_comment() {
         let src = pp("$setglobal off '*'\n$oninline\n%off%$include missing.gms\n%off% /*\n a = 1 %off% 3;\n%off% */").unwrap();
