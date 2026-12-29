@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 import time
@@ -28,8 +29,11 @@ from opengams.ir import (
     check_constant_rows,
     constant_objective,
     exact_residual,
+    exact_row,
+    is_defined,
     misjudged_rows,
     no_less_feasible,
+    residual_interval,
     validate_problem,
     verify_primal_feasibility,
 )
@@ -42,7 +46,7 @@ from opengams.solvers.confirm import confirm_result, confirmation_budget
 from opengams.solvers.duality import _Claim, is_small, is_unproven
 from opengams.solvers.external import GLPKCliSolver, HiGHSSolver, SciPySolver
 from opengams.solvers.ipopt import (
-    IPOPTSolver, SolveTimer, _Session, _in_units, _restore_objective, _scaled_objective, _variable_sizes, recheck_minimum,
+    IPOPTSolver, SolveTimer, _equation_level, _in_units, _restore_objective, _scaled_objective, _Session, _variable_sizes, recheck_minimum,
 )
 from opengams.solvers.mcp import SemismoothMCPSolver
 from opengams.solvers.minlp import BranchAndBoundMINLPSolver
@@ -862,6 +866,19 @@ def _refinement_limit(problem: OptimizationProblem, solver: str) -> Optimization
     return replace(problem, options={**problem.options, "iterlim": limit})
 
 
+def _is_defined_around(problem: OptimizationProblem, x: list[float]) -> bool:
+    """Whether the equations also have values a little to either side of x, within the bounds.
+
+    IPOPT may stop just beside a point at which a function is undefined, and the solution may be that point.
+    """
+    for even, odd in itertools.product((-1e-5, 1e-5), repeat=2):
+        near = [min(v.upper, max(v.lower, x[v.col] + (odd if v.col % 2 else even) * max(1.0, abs(x[v.col]))))
+                for v in problem.variables]
+        if not all(is_defined(eq, near) for eq in problem.equations):
+            return False
+    return True
+
+
 def _impossible_row(problem: OptimizationProblem) -> Optional[str]:
     """A linear equation that no point comes near to, even one as far outside the bounds as a solver may accept."""
     ranges = [(v.lower, v.upper) if v.lower == v.upper else
@@ -1052,9 +1069,16 @@ class SolverRegistry:
     def solve(self, problem: OptimizationProblem, solver_name: Optional[str] = None) -> SolveResult:
         timer = SolveTimer()
         result = self._solve_model(problem, solver_name)
+        if (result.model_status in _UNSETTLED and not result.rejected
+                and result.solve_status not in (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT)
+                and (solver_name or "auto").lower() in {"auto", "ipopt", "path", "pathc", *IPOPT_STANDS_IN_FOR}):
+            result = self._retry_square(problem, result, timer)
         if problem.problem_type in DISCRETE_TYPES and result.has_feasible_solution and problem.has_discrete_vars:
+            wanted = problem.options.get("requestmarginals") != 0
+            if wanted and result.solver_name == "minlp" and len(result.duals) == problem.num_eqs and any(result.duals):
+                return result  # it has them from its own solve of the continuous rest
             try:
-                prices = self._fixed_prices(problem, result, timer)
+                prices = self._fixed_prices(problem, result, timer) if wanted else None
             except Exception:
                 logger.debug("Fixed solve failed", exc_info=True)
                 prices = None
@@ -1067,12 +1091,71 @@ class SolverRegistry:
             result.solve_time = time.perf_counter() - timer.started
         return result
 
+    def _retry_square(self, problem: OptimizationProblem, first: SolveResult, timer: SolveTimer) -> SolveResult:
+        """Solve a small square system that everything else gave up on from other points, with limited-memory IPOPT.
+
+        A single inequality that bounds only the objective can be tried at equality. A solution
+        that attains the bound is optimal. A failure of this stronger system proves nothing.
+        """
+        if (problem.problem_type not in (ProblemType.CNS, ProblemType.NLP) or "ipopt_options" in problem.options
+                or max(problem.num_vars, problem.num_eqs) > SMALL_NLP or not self._solvers["ipopt"].is_available()
+                or _impossible_row(problem)):
+            return first
+        rows = list(problem.equations)
+        bound = None
+        col = problem.objective_col
+        if problem.problem_type == ProblemType.NLP:
+            inequalities = [eq for eq in rows if eq.sense != EqSense.EQ]
+            if len(inequalities) != 1:
+                return first
+            bound = inequalities[0]
+            a = bound.linear_coeffs.get(col, 0.0)
+            lower = problem.sense == ObjSense.MIN
+            if (not a or len(bound.linear_coeffs) != 1 or bound.nl_node is not None or bound.nl_eval is not None
+                    or bound.sense != (EqSense.GE if lower == (a > 0) else EqSense.LE)
+                    or exact_row(bound, {}) != ((-bound.rhs, -bound.rhs), {col: (a, a)})):
+                return first
+            rows[bound.row] = replace(bound, sense=EqSense.EQ)
+        if sum(eq.sense == EqSense.EQ for eq in rows) != sum(v.lower != v.upper for v in problem.variables):
+            return first
+        system = replace(problem, problem_type=ProblemType.CNS, objective_col=-1, objective_var="", equations=rows)
+        for size in (1.0, 4.0, 16.0):
+            variables = [replace(v, initial=min(v.upper, max(v.lower, -size if v.upper <= 0 else size)))
+                         for v in problem.variables]
+            left = timer.remaining(replace(system, variables=variables), first.iterations)
+            if left is None:
+                break
+            options = {**left.options, "iterlim": min(250, int(left.options["iterlim"])),  # type: ignore[call-overload]
+                       "ipopt_options": {"hessian_approximation": "limited-memory"}}
+            trial = self._solve_model(replace(left, options=options), "ipopt")
+            first.iterations += trial.iterations
+            if not trial.is_optimal or not _is_defined_around(system, trial.primal):
+                continue
+            if bound is not None:
+                x = trial.primal
+                x[col] = bound.rhs / a
+                if not math.isfinite(1.0 / a) or not math.isfinite(x[col]) or residual_interval(bound, x) != (0.0, 0.0):
+                    continue
+                if not verify_primal_feasibility(system, x, feas_tol=1e-6)[0] or not verify_primal_feasibility(
+                        problem, x, feas_tol=1e-6)[0]:
+                    continue
+                trial.objective_value = x[col]
+                trial.model_status = ModelStatus.LOCALLY_OPTIMAL
+                trial.equation_levels = [_equation_level(eq, x) for eq in rows]
+                trial.duals = [0.0] * len(rows)
+                trial.duals[bound.row] = 1.0 / a
+                trial.reduced_costs = [0.0] * len(variables)
+            trial.message = f"solved as a square system from another start, with all variables near {size:g}; {trial.message}"
+            trial.iterations = first.iterations
+            trial.solve_time = time.perf_counter() - timer.started
+            return trial
+        first.solve_time = time.perf_counter() - timer.started
+        return first
+
     def _fixed_prices(
         self, problem: OptimizationProblem, result: SolveResult, timer: SolveTimer,
     ) -> tuple[list[float], list[float]] | None:
         """Price the incumbent without replacing it, even when the continuous optimum differs."""
-        if problem.options.get("requestmarginals") == 0:
-            return None
         variables = []
         fixed = set()
         for v, value in zip(problem.variables, result.primal):
@@ -1105,7 +1188,10 @@ class SolverRegistry:
             return None
         return final.duals, costs
 
-    def _solve_model(self, problem: OptimizationProblem, solver_name: str | None = None) -> SolveResult:
+    def _solve_model(
+        self, problem: OptimizationProblem, solver_name: str | None = None, *, search: bool = True,
+    ) -> SolveResult:
+        """Without ``search``, a solution of IPOPT stands, and the automatic choice only helps after a failure."""
         timer = SolveTimer()
         validate_problem(problem)
         broken, undecided, problem = check_constant_rows(problem)
@@ -1162,7 +1248,7 @@ class SolverRegistry:
                 second.iterations = result.iterations
                 second.message = f"{result.message}; auglag: {second.message}"
                 result = second
-        elif second_chance and result.solver_name == "ipopt" and result.is_optimal and (
+        elif search and second_chance and result.solver_name == "ipopt" and result.is_optimal and (
             _has_kinks(problem) or result.degenerate and (
                 problem.num_vars <= 50  # where auglag takes no time
                 or all(abs(result.primal[v.col] - v.initial) <= 1e-2 * max(1.0, abs(v.initial))
@@ -1549,7 +1635,7 @@ class SolverRegistry:
                 )
             notice = f"Requested solver {solver_name!r} is not available; starting with 'ipopt' under automatic selection"
             logger.warning("%s", notice)
-            result = self._solve_model(problem)
+            result = self._solve_model(problem, search=False)
             result.message = f"{notice}; {result.message}"
             return result
         if (

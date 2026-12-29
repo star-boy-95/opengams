@@ -965,7 +965,8 @@ def additive_constant(node: NLNode, rhs: float, *, scaled: bool = False) -> floa
         value = math.fsum(terms)
     except (OverflowError, ValueError):  # infinite terms
         value = sum(terms)
-    return additive_constant(node, rhs) if scaled and not math.isfinite(value) else value
+    # Beyond 5e8 rounding would hide differences between the level and the bounds that solvers tell apart
+    return additive_constant(node, rhs) if scaled and not math.ulp(value) <= 1e-7 else value
 
 
 def _to_nl(e: SymExpr) -> NLNode:

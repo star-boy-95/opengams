@@ -171,3 +171,54 @@ class SquareRestart(unittest.TestCase):
                 if extra:
                     self.assertEqual(result.objective_value, 0)
                     self.assertEqual(c.eqs["cost"].marginal[()], 1)
+
+
+class NothingElseChanges(unittest.TestCase):
+    """What the solvers already got right before these corrections stays."""
+
+    def setUp(self):
+        from opengams.solvers.ipopt import IPOPTSolver
+        if not IPOPTSolver().is_available():
+            self.skipTest("requires IPOPT")
+
+    def test_prices_of_the_minlp_solver_at_an_iteration_limit(self):
+        c = run_gams("""
+            binary variable b; positive variable x; variables z,y; y.fx=1; equations cost,cap;
+            cost.. z =e= 3*b+5*y+8*sqr(x); cap.. x+b =g= 4;
+            model p /all/; p.iterlim=18; solve p using minlp minimizing z;""", solver="minlp")
+        self.assertAlmostEqual(c.eqs["cap"].marginal[()], 48, places=4)
+        self.assertAlmostEqual(c.vars["b"].marginal[()], -45, places=4)
+        self.assertAlmostEqual(c.vars["y"].marginal[()], 5, places=4)
+
+    def test_slack_next_to_a_large_constant(self):
+        c = run_gams("""
+            variables x,y,z; x.fx=1e8; y.fx=1; equations f,g;
+            f.. 2*(sqr(x)-1e16) =l= y; g.. z =e= y;
+            model p /all/; solve p using nlp minimizing z; scalar s; s = f.slack;""")
+        self.assertEqual(c.params["s"].get(()), 1)
+
+    def test_success_of_a_substitute_stands(self):
+        for objective, limit in (("sqr(x)+max(0,x-1)", 2), ("sqr(x-1)+max(0,x-2)", 5), ("sqr(x-1)+abs(x-2)", 5)):
+            with self.subTest(objective):
+                c = run_gams(f"variables x,z; equation f; f.. z =e= {objective}; model p /all/; option nlp=conopt; "
+                             f"p.iterlim={limit}; solve p using nlp minimizing z;")
+                named = run_gams(f"variables x,z; equation f; f.. z =e= {objective}; model p /all/; "
+                                 f"p.iterlim={limit}; solve p using nlp minimizing z;", solver="ipopt")
+                self.assertEqual(c.solves[0].result.model_status, named.solves[0].result.model_status)
+                self.assertEqual(c.vars["x"].level[()], named.vars["x"].level[()])
+
+    def test_no_solution_where_a_function_is_undefined(self):
+        for row in ("log(x-1) =l= 5", "y =e= log(x-1)", "y =e= (x-1)*log(x-1)", "y*(x-1) =e= 1", "y =e= sqrt(x-1)"):
+            for solver in (None, "ipopt"):
+                with self.subTest(row, solver=solver):
+                    y = "" if row.startswith("log") else ", y"
+                    c = run_gams(f"variable x{y}; equations e, f; e.. x =e= 1; f.. {row}; model p /all/; solve p using cns;",
+                                 solver=solver or "auto")
+                    before = c.solves[0].result
+                    self.assertFalse(before.is_optimal and "another start" in before.message, before.message)
+
+    def test_roots_found_before(self):
+        for row, start, root in (("sqr(x-2)-1", 2, 3), ("sqr(x)-9", 0, 3), ("sqr(x)-sqr(sqr(x))-0.1", 0, 0.335711)):
+            with self.subTest(row):
+                c = run_gams(f"variable x; x.l={start}; equation f; f.. {row} =e= 0; model p /all/; p.iterlim=500; solve p using cns;")
+                self.assertAlmostEqual(c.vars["x"].level[()], root, places=5)
