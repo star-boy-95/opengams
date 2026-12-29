@@ -124,6 +124,30 @@ impl System {
 mod tests {
     use crate::{Job, run};
     #[test]
+    fn a_missing_slope_requires_the_entire_original_box() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        for (bounds, relation, status) in [
+            ("x.lo=2; y.up=-2;", "=g=4", 2),
+            ("x.lo=0; y.lo=0; x.up=1; y.up=1;", "=e=0", 7),
+            ("", "=e=0", 7),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "variables x,y,z; {bounds} equations e,obj;
+                     e.. (1e16+1-1e16)*(x-y) {relation}; obj..z=e=1;
+                     model m/all/; m.holdfixed=0; solve m using nlp min z;"
+                ),
+                ..Default::default()
+            });
+            let result = &out["solves"][0];
+            assert_eq!(result["model_status"], status, "{out}");
+            assert_eq!(result["primal"], serde_json::json!([1.]));
+            assert_eq!(result["duals"], serde_json::json!([0., 1.]));
+        }
+    }
+    #[test]
     fn singular_derivative_does_not_make_a_certified_fixed_value_undefined() {
         if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
             return;

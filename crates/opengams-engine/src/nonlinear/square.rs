@@ -31,7 +31,11 @@ fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
         if r.sense == "n" {
             // A free inequality still has a domain. A singular derivative
             // alone (for example sqrt(0)) does not make its value undefined.
-            if r.interval(x).is_none()
+            // Generation can have certified or deferred a constant row
+            // using bounds of columns that are no longer in the solver.
+            // Only definedness remains to check here. Decisions::solve
+            // restores the sense and vetoes an undecided optimum.
+            if (r.interval(x).is_none() && !crate::proof::defined_affine(&r.expression))
                 || (r.affine.is_none() && crate::tape::enclosure::original(&r.folded, x).is_none())
             {
                 if r.affine.is_none()
