@@ -312,7 +312,13 @@ impl Domain {
     ) -> Option<Id> {
         if self.axes.len() != target.args.len()
             || !self.filters.is_empty()
-            || !rt.params.contains_key(&target.name)
+            || !rt
+                .params
+                .get(&target.name)?
+                .domain
+                .iter()
+                .zip(&self.axes)
+                .all(|(d, a)| rt.root(d) == rt.root(a))
             || !self.prefix(rt, target, env)?.is_empty()
         {
             return None;
@@ -359,8 +365,8 @@ fn plain(rt: &Runtime<'_>, r: &Reference) -> bool {
         && r.args.len() == domain.len()
         && r.args.iter().zip(domain).all(|(&id, d)| {
             matches!(&rt.program.exprs[id].expr,Expr::Ref(a)
-            if a.args.is_empty() && a.attr.is_empty() && rt.root(&a.name)==rt.root(d)
-            && rt.set(d).is_some_and(|s|s.dim==1))
+            if a.args.is_empty() && a.attr.is_empty() && rt.set(&a.name).is_some_and(|s|s.dim==1)
+            && segment::compatible(rt,&a.name,d,&Env::default()))
         })
 }
 
@@ -368,6 +374,30 @@ fn plain(rt: &Runtime<'_>, r: &Reference) -> bool {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn subset_walks_do_not_clear_the_rest_of_a_parameter() {
+        let src = "set i /i1*i50/, j(i)/i1*i30/; parameter p(i),q(*); p(i)=4; q('i3')=2; p(j)=q(j); scalar t; t=sum(i,p(i));";
+        let out = run(&Job {
+            source: src.into(),
+            ..Default::default()
+        });
+        assert_eq!(out["state"]["params"]["t"]["records"][0][1], 82., "{out}");
+    }
+    #[test]
+    fn sparse_subset_filters_must_still_detect_bad_dimensions() {
+        let src = "set i /i1*i50/, j /i1*i51/, r(i)/i1/; scalar n; n=sum(j,r(j));";
+        let out = run(&Job {
+            source: src.into(),
+            ..Default::default()
+        });
+        assert!(
+            out["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("is not a member")),
+            "{out}"
+        );
+    }
+
     #[test]
     fn updates_removals_and_clears_are_visible_to_column_walks() {
         let src = "set i /i1*i200/; alias(i,j); parameter x(i,i), y(i); loop(i,x(i,i)=2; y(i)=sum(j$x(j,i),x(j,i)); x(i,i)=0; y(i)=y(i)+sum(j$x(j,i),1);); scalar s; s=sum(i,y(i));";

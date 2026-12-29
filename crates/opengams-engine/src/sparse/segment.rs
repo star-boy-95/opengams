@@ -50,7 +50,7 @@ fn leaf<'a>(rt: &'a Runtime<'_>, id: Id) -> Option<&'a Reference> {
 // Bypassing the lookup must not suppress a domain violation. A subset
 // need not have the same declaration name as its parent. In that case
 // test actual membership once when building the plan.
-fn compatible(rt: &Runtime<'_>, arg: &str, domain: &str, env: &Env) -> bool {
+pub(super) fn compatible(rt: &Runtime<'_>, arg: &str, domain: &str, env: &Env) -> bool {
     if rt.root(domain) == "*" || rt.root(arg) == rt.root(domain) {
         return true;
     }
