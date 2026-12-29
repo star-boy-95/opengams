@@ -72,6 +72,40 @@ impl Builder {
         Ok(())
     }
 
+    /// Under holdFixed a constant row disappears immediately, before
+    /// restore_columns can reconnect omitted terms. Use temporary local
+    /// coordinates for the proof, preserving each distinct column's
+    /// original bounds without reserving any solver columns.
+    pub(super) fn eliminated(
+        &mut self,
+        mut ops: Vec<Step>,
+        sense: &str,
+        line: usize,
+        name: &str,
+    ) -> Result<()> {
+        if !ops.iter().any(|op| matches!(op, Step::Absent(_))) {
+            return self
+                .constants
+                .eliminated(&ops, &self.p.cols, sense, line, name);
+        }
+        let mut cols = Vec::new();
+        let mut index = std::collections::HashMap::new();
+        for step in &mut ops {
+            let var = match *step {
+                Step::Column(j) => self.p.cols.get(j),
+                Step::Absent(j) => self.vanished.columns.get(j),
+                _ => continue,
+            }
+            .ok_or_else(|| Diagnostic::gap(line, "missing column in eliminated row"))?;
+            let j = index.entry((&var.name, &var.key)).or_insert_with(|| {
+                cols.push(var.clone());
+                cols.len() - 1
+            });
+            *step = Step::Column(*j);
+        }
+        self.constants.eliminated(&ops, &cols, sense, line, name)
+    }
+
     // By now a later term may have brought a missing variable back
     // into the model. Otherwise drop_unused will mark it absent.
     pub(super) fn restore_columns(&mut self, line: usize) -> Result<()> {
@@ -109,6 +143,24 @@ impl Builder {
 mod tests {
     use crate::{Job, Options, run};
     use serde_json::json;
+
+    #[test]
+    fn eliminated_rows_keep_the_bounds_of_columns_lost_in_floating_point() {
+        for other in ["", "equation k; k..x+y=l=100;"] {
+            let v = run(&Job {
+                source: format!(
+                    "variables x,y,z;x.lo=2;y.up=-2;equations e,g; e..(1e16+1-1e16)*(x-y)=l=3;g..z=e=1;{other}model m/all/;m.holdfixed=1;solve m using lp min z;"
+                ),
+                ..Job::default()
+            });
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("is infeasible by 1")),
+                "{v}"
+            );
+        }
+    }
 
     #[test]
     fn only_a_surviving_term_can_reserve_a_column() {

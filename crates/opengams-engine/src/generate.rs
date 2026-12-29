@@ -663,9 +663,8 @@ impl Builder {
                     if sense == "n" {
                         return Ok(());
                     }
-                    return self.constants.eliminated(
-                        &expression,
-                        &self.p.cols,
+                    return self.eliminated(
+                        expression,
                         sense,
                         line,
                         &full(&rt.labels, name, &key),
