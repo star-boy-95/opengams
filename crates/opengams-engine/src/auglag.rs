@@ -10,6 +10,7 @@ mod joint;
 mod objective;
 mod offsets;
 mod prices;
+mod ray;
 mod refine;
 mod rounding;
 mod stationarity;
@@ -24,6 +25,7 @@ use crate::generate::{Problem, Row};
 use crate::results::Solution;
 use box_search::Stop;
 use objective::Objective;
+use stationarity::Movement;
 use std::time::Instant;
 
 struct Clock {
@@ -139,6 +141,7 @@ struct Outcome {
     norm: f64,
     inner: Stop,
     interrupt: Option<Stop>,
+    unbounded: bool,
 }
 
 impl<'a> Model<'a> {
@@ -247,8 +250,10 @@ impl<'a> Model<'a> {
     fn run(&mut self, clock: &Clock, limit: i32) -> Option<Outcome> {
         let mut x = self.bounds.start(|x| self.valid(x))?;
         let unconstrained = self.constraints.is_empty();
+        let initial = self.obj.evaluate(self.p, self.sign, &x)?;
+        let mut unbounded = false;
         if !unconstrained {
-            self.scale = objective_scale(&self.obj.evaluate(self.p, self.sign, &x)?.g);
+            self.scale = objective_scale(&initial.g);
             let probe = self.bounds.nudge(&x, 1., false);
             let probe = self.valid(&probe).then_some(probe.as_slice());
             for c in &mut self.constraints {
@@ -313,6 +318,14 @@ impl<'a> Model<'a> {
                     continue;
                 }
             }
+            if v.raw < 1e-3
+                && v.scaled < 1e-3
+                && (inner == Stop::Diverging || x.iter().any(|a| a.abs() > 1e9))
+                && self.blowup(&x, &objective, initial.f, inner)
+            {
+                unbounded = true;
+                break;
+            }
             if v.raw.max(v.scaled) > 1e-4 && search.iterations <= 1 && norm < 1e-4 && nudges < 4 {
                 let candidate = self.bounds.nudge(&x, 10f64.powi(nudges), false);
                 nudges += 1;
@@ -356,6 +369,7 @@ impl<'a> Model<'a> {
             norm,
             inner,
             interrupt,
+            unbounded,
         })
     }
 }
@@ -377,6 +391,18 @@ impl Model<'_> {
             return Ok(failed());
         }
         let x = &out.x;
+        if out.unbounded && !clock.expired() {
+            let (ms, ss) = if verify::unchanged(self.p, x, false, line)? {
+                (3, 1)
+            } else {
+                (7, 4)
+            };
+            return Ok(Solution {
+                objective: Some(x[0]),
+                primal: out.x,
+                ..empty(ms, ss, out.iterations)
+            });
+        }
         let Some(rows) = self
             .p
             .rows
@@ -410,6 +436,15 @@ impl Model<'_> {
             return Ok(failed());
         }
         let evidence = verify::primal(self.p, x, &rows)?;
+        let movement = if evidence.feasible
+            && evidence.agrees
+            && out.interrupt.is_none()
+            && !clock.expired()
+        {
+            self.movement(x, &reduced, clock)
+        } else {
+            Some(Movement::Still)
+        };
         let stopped = |ss| (if evidence.feasible { 7 } else { 6 }, ss);
         let (mut model_status, mut solve_status) = if out.interrupt == Some(Stop::Time)
             || clock.expired()
@@ -417,11 +452,12 @@ impl Model<'_> {
             stopped(3)
         } else if out.interrupt == Some(Stop::Limit) {
             stopped(2)
-        } else if out.inner == Stop::Diverging {
-            return Err(Diagnostic::gap(
-                line,
-                "auglag ray requires a divergence certificate",
-            ));
+        } else if movement == Some(Movement::Unbounded) {
+            (3, 1)
+        } else if movement == Some(Movement::Descent) {
+            (7, 1)
+        } else if movement.is_none() {
+            return Err(Diagnostic::gap(line, "cannot evaluate auglag descent"));
         } else if !evidence.feasible {
             (5, 1)
         } else if out.inner != Stop::Converged && !(out.inner == Stop::Stalled && out.norm <= 1e-5)
@@ -435,7 +471,7 @@ impl Model<'_> {
                 None => return Err(Diagnostic::gap(line, "cannot evaluate auglag stationarity")),
             }
         };
-        if matches!(model_status, 2 | 5)
+        if matches!(model_status, 2 | 3 | 5)
             && (!evidence.agrees || !verify::unchanged(self.p, x, model_status == 2, line)?)
         {
             (model_status, solve_status) = (7, 4);
@@ -501,7 +537,7 @@ pub(crate) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
     let mut solution = model.refine(first, &clock, limit, s)?;
     if let Some(shift) = shifted {
         shift.restore(p, &mut solution)?;
-        if matches!(solution.model_status, 2 | 5)
+        if matches!(solution.model_status, 2 | 3 | 5)
             && !verify::unchanged(p, &solution.primal, solution.model_status == 2, s.line)?
         {
             solution.model_status = 7;
@@ -840,6 +876,25 @@ mod tests {
                 assert_eq!(r["primal"][1], 1e6);
                 assert_eq!(r["duals"][1], 1e-6);
             }
+        }
+    }
+
+    #[test]
+    fn divergence_needs_a_ray_in_the_model_as_written() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for expr in ["x", "sqrt(x)", "sqr(x)", "abs(x)"] {
+            let out = solve_source(&format!(
+                "positive variable x; x.l=1; variable z; equation e; e.. z=e={expr}; model m/all/; solve m using nlp max z;"
+            ));
+            assert_eq!(out["solves"][0]["model_status"], 3, "{expr} {out}");
+        }
+        for expr in ["x/(1+x)", "sqrt(x)-1e-6*x", "x-exp(x/1e18)"] {
+            let out = solve_source(&format!(
+                "positive variable x; x.l=1; variable z; equation e; e.. z=e={expr}; model m/all/; solve m using nlp max z;"
+            ));
+            assert_ne!(out["solves"][0]["model_status"], 3, "{expr} {out}");
         }
     }
 }

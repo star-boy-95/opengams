@@ -81,6 +81,13 @@ fn root(parent: &mut [usize], mut j: usize) -> usize {
     j
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Movement {
+    Still,
+    Descent,
+    Unbounded,
+}
+
 impl Model<'_> {
     pub(super) fn stationary(
         &self,
@@ -113,33 +120,6 @@ impl Model<'_> {
         if norm > 1e-5 * gradient_scale || v.complementarity > 1e-4 * gradient_scale {
             return Some(false);
         }
-        let mut probes = 0;
-        for (j, &rc) in reduced.iter().enumerate() {
-            if probes == 32 {
-                break;
-            }
-            let col = &self.p.cols[j];
-            if col.lo == col.up || rc == 0. || x[j].abs() <= 10. && rc.abs() >= 1e-3 {
-                continue;
-            }
-            let direction = -(self.sign * rc).signum();
-            let room = if direction > 0. {
-                col.up - x[j]
-            } else {
-                x[j] - col.lo
-            };
-            if room <= 1e-3 {
-                continue;
-            }
-            probes += 1;
-            if self.large_descent(x, &obj, j, direction, room, clock) == Some(true) {
-                return Some(false);
-            }
-        }
-        if clock.expired() {
-            return None;
-        }
-
         // Keep slopes smaller than the search's 1e-18 threshold. Estimate
         // their local scale at the first valid neighboring point.
         let size: Vec<_> = x.iter().map(|v| v.abs().max(1.)).collect();
@@ -248,6 +228,45 @@ impl Model<'_> {
             }
         }
         Some(true)
+    }
+
+    pub(super) fn movement(&self, x: &[f64], reduced: &[f64], clock: &Clock) -> Option<Movement> {
+        let obj = self.obj.evaluate(self.p, self.sign, x)?;
+        let mut probes = 0;
+        let mut rays = 0;
+        let mut descent = false;
+        for (j, &rc) in reduced.iter().enumerate() {
+            let col = &self.p.cols[j];
+            if col.lo == col.up || rc == 0. {
+                continue;
+            }
+            if clock.expired() {
+                return None;
+            }
+            let direction = -(self.sign * rc).signum();
+            let room = if direction > 0. {
+                col.up - x[j]
+            } else {
+                x[j] - col.lo
+            };
+            if probes < 32 && room > 1e-3 && (x[j].abs() > 10. || rc.abs() < 1e-3) {
+                probes += 1;
+                descent |= self.large_descent(x, &obj, j, direction, room, clock) == Some(true);
+            }
+            if rays < 16 && !room.is_finite() && (descent || x[j].abs() > 1e4) {
+                rays += 1;
+                let mut d = vec![0.; x.len()];
+                d[j] = direction;
+                if self.ray(x, &d) == Some(true) {
+                    return Some(Movement::Unbounded);
+                }
+            }
+        }
+        Some(if descent {
+            Movement::Descent
+        } else {
+            Movement::Still
+        })
     }
 
     /// Check a small and a large multiplicative step. Backtrack against
