@@ -6,6 +6,7 @@ use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::index::Domain;
 use crate::runtime::{Env, Runtime};
+use crate::source::Mode;
 
 struct Part<'a> {
     /// Set which supplies this coordinate, and the coordinate in that set.
@@ -21,7 +22,7 @@ impl<'a> Runtime<'a> {
         let head = &def.head;
         let name = &head.name;
         let line = head.line;
-        if self.models.definitions.contains_key(name) && !self.source.modes(line).enabled("multir")
+        if self.models.definitions.contains_key(name) && !self.source.modes(line).has(Mode::MultiR)
         {
             return Err(Diagnostic::eval(
                 line,
@@ -229,7 +230,7 @@ impl<'a> Runtime<'a> {
                 ),
             ));
         }
-        if self.source.modes(line).enabled("uni") {
+        if self.source.modes(line).has(Mode::Uni) {
             return Ok(());
         }
         let mut open = false;

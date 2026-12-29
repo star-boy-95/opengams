@@ -13,6 +13,7 @@ use crate::gdx::{
 use crate::host::{Block, Reply};
 use crate::parser;
 use crate::runtime::Runtime;
+use crate::source::Mode;
 use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::path::Path;
@@ -200,7 +201,7 @@ impl DataFiles {
                     }
                 }
                 let mut data = runtime
-                    .export(&items, ctx.modes.enabled("epstozero"), true)
+                    .export(&items, ctx.modes.has(Mode::EpsToZero), true)
                     .map_err(|why| ctx.fail(naming(why, filename)))?;
                 let mapping = data
                     .labels
@@ -229,7 +230,7 @@ impl DataFiles {
             line: source.locations.len() + 1,
             base: p.labels.spelling.len(),
             clear: name == "clear",
-            protect_dependents: ctx.name.ends_with('r') && !ctx.modes.enabled("multir"),
+            protect_dependents: ctx.name.ends_with('r') && !ctx.modes.has(Mode::MultiR),
             labels: Vec::new(),
             entries: Vec::new(),
         };
@@ -463,9 +464,9 @@ impl Load<'_, '_> {
         let ctx = self.ctx;
         let action = ctx.name;
         let replace =
-            action.ends_with('r') || !action.ends_with('m') && ctx.modes.enabled("multir");
-        let merge = replace || action.ends_with('m') || ctx.modes.enabled("multi");
-        let strict = action.starts_with("loaddc") || !ctx.modes.enabled("filtered");
+            action.ends_with('r') || !action.ends_with('m') && ctx.modes.has(Mode::MultiR);
+        let merge = replace || action.ends_with('m') || ctx.modes.has(Mode::Multi);
+        let strict = action.starts_with("loaddc") || !ctx.modes.has(Mode::Filtered);
         let (filename, target_line) = match &input {
             Records::File(f) => (Some(f.filename.clone()), ctx.line),
             Records::Host { closing, .. } => (None, *closing),
@@ -533,7 +534,7 @@ impl Load<'_, '_> {
                 labels,
                 file_labels: self.labels,
                 strict,
-                uni: ctx.modes.enabled("uni"),
+                uni: ctx.modes.has(Mode::Uni),
                 action: &action,
             };
             if let Some(target) = step.fill {
@@ -633,7 +634,7 @@ impl Load<'_, '_> {
             let mut clear = replace;
             self.singleton(rt, &name, &mut symbol, labels, &mut clear)
                 .map_err(error)?;
-            let eps = ctx.modes.enabled("eps") && !symbol.domain.is_empty();
+            let eps = ctx.modes.has(Mode::Eps) && !symbol.domain.is_empty();
             for (key, value) in &mut symbol.records {
                 for k in key {
                     *k = self.labels.intern(&labels[*k as usize]);
@@ -685,7 +686,7 @@ impl Load<'_, '_> {
         if keys.len() < 2 {
             return Ok(());
         }
-        if self.ctx.modes.enabled("strictsingleton") {
+        if self.ctx.modes.has(Mode::StrictSingleton) {
             return Err(format!(
                 "singleton set '{name}' cannot take more than one element (see $onStrictSingleton)"
             ));

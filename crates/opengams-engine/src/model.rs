@@ -7,6 +7,7 @@ use crate::arithmetic::number;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
 use crate::runtime::Runtime;
+use crate::source::Mode;
 pub(crate) use selection::Solver;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -249,7 +250,7 @@ impl Runtime<'_> {
                 }
             }
         }
-        let phase = if self.source.modes(spec.line).enabled("multir") {
+        let phase = if self.source.modes(spec.line).has(Mode::MultiR) {
             Phase::Replace
         } else {
             Phase::Define

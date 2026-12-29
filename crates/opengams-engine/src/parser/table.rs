@@ -7,6 +7,7 @@ use crate::ast::*;
 use crate::data::Data;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::lexer::Kind;
+use crate::source::Mode;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug)]
@@ -102,7 +103,7 @@ impl TableData {
     fn store(&mut self, reader: &Data<'_>, key: Key, value: f64) -> Result<()> {
         let line = reader.line;
         if let Some(&i) = self.stored.get(&key) {
-            if !reader.source.modes(line).enabled("multi") {
+            if !reader.source.modes(line).has(Mode::Multi) {
                 return Err(Diagnostic::parse(
                     line,
                     0,
@@ -167,7 +168,7 @@ impl Parser<'_> {
             }
         }
         for key in &keys {
-            if !seen.insert(key.clone()) && !self.source.modes(line).enabled("multi") {
+            if !seen.insert(key.clone()) && !self.source.modes(line).has(Mode::Multi) {
                 return Err(Diagnostic::parse(
                     line,
                     0,
@@ -186,7 +187,7 @@ impl Parser<'_> {
         let word = self.peek();
         if word.kind != Kind::Name
             || (!word.is("display") && !listed(DECLARATIONS, &word.text))
-            || self.source.modes(word.line).enabled("delim")
+            || self.source.modes(word.line).has(Mode::Delim)
         {
             return false;
         }
@@ -340,7 +341,7 @@ impl Parser<'_> {
         };
         if data.is_some()
             && !raw.trim().contains('\n')
-            && !self.source.modes(first - 1).enabled("empty")
+            && !self.source.modes(first - 1).has(Mode::Empty)
         {
             return Err(Diagnostic::parse(
                 first - 1,
@@ -378,7 +379,7 @@ impl Parser<'_> {
             .enumerate()
             .filter(|(_, text)| !text.trim().is_empty())
         {
-            let delimited = self.source.modes(first + n).enabled("delim");
+            let delimited = self.source.modes(first + n).has(Mode::Delim);
             if *csv.get_or_insert(delimited) != delimited {
                 return Err(Diagnostic::parse(
                     first - 1,

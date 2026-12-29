@@ -7,6 +7,7 @@ use crate::ast::{Labels, LoadItem};
 use crate::error::{Diagnostic, Result};
 use crate::gdx::{self, Kind, Symbol, Value as Record};
 use crate::runtime::Runtime;
+use crate::source::Mode;
 use dimensions::Dimensions;
 use serde_json::{Value, json};
 use std::cell::OnceCell;
@@ -385,8 +386,8 @@ impl Runtime<'_> {
         let request = json!({
             "language":block.language,"arguments":block.arguments,"body":block.body,"compile":compile,"pause":block.pause,
             "outputs":outputs,"env":env,"names":names,
-            "implicit":if compile{modes.enabled("ecimplicitload")}else{self.settings.get("ecimplicitload").copied()!=Some(0.)},
-            "default_merge":if !compile{"merge"}else if modes.enabled("multir"){"replace"}else if modes.enabled("multi"){"merge"}else{""},
+            "implicit":if compile{modes.has(Mode::EcImplicitLoad)}else{self.settings.get("ecimplicitload").copied()!=Some(0.)},
+            "default_merge":if !compile{"merge"}else if modes.has(Mode::MultiR){"replace"}else if modes.has(Mode::Multi){"merge"}else{""},
             "labels":(!compile).then_some(&self.labels.folded)
         });
         let hints = OnceCell::new();

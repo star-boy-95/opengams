@@ -6,6 +6,7 @@ use crate::arithmetic::{self, Op, flag, truth};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
 use crate::runtime::{Env, Runtime};
+use crate::source::Mode;
 use crate::sparse::Segment;
 
 const UNORDERED: &str = "is not ordered: its labels appear in another order earlier in the program. Declare the set before that place, or write $offOrder to use the order of the labels";
@@ -427,7 +428,7 @@ impl Runtime<'_> {
                             format!("Lag/lead not supported on multi-dimensional set '{name}'"),
                         ));
                     }
-                    if set.unordered && self.source.modes(line).enabled("order") {
+                    if set.unordered && self.source.modes(line).has(Mode::Order) {
                         return Err(Diagnostic::eval(
                             line,
                             format!(
@@ -564,7 +565,7 @@ impl Runtime<'_> {
             ));
         };
         let label = &self.labels.folded[id as usize];
-        if attr == "ord" && s.unordered && self.source.modes(line).enabled("order") {
+        if attr == "ord" && s.unordered && self.source.modes(line).has(Mode::Order) {
             return Err(Diagnostic::eval(
                 line,
                 format!(
@@ -726,7 +727,7 @@ impl Runtime<'_> {
                     format!("ord({index}): only 1-dimensional sets are supported"),
                 ));
             }
-            if s.unordered && self.source.modes(line).enabled("order") {
+            if s.unordered && self.source.modes(line).has(Mode::Order) {
                 return Err(Diagnostic::eval(
                     line,
                     format!("ord({index}): set '{}' {UNORDERED}", self.root(index)),

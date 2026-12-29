@@ -7,7 +7,7 @@ use crate::ast::{Expr, Expressions, Id};
 use crate::error::{Diagnostic, Result, quoted};
 use crate::lexer::{Token, lex};
 use crate::runtime::Runtime;
-use crate::source::{Source, format_number};
+use crate::source::{Mode, Source, format_number};
 
 /// Keep the spelling used in diagnostics separate from the normalized
 /// expression between data brackets. Directives are reported at column 1.
@@ -110,7 +110,7 @@ pub(super) fn evaluate(
         input,
         line,
         runtime,
-        nonstop: runtime.is_none() && source.modes(line).enabled("undf"),
+        nonstop: runtime.is_none() && source.modes(line).has(Mode::Undf),
         dollar_eval: runtime.is_some() && !condition,
     };
     let value = ctx.eval(root)?;

@@ -1,7 +1,7 @@
 //! GAMS extended-range arithmetic. Only the storage and execution layers
 //! interpret the sign of zero and the two distinct NaN payloads.
 use crate::error::{Diagnostic, Result, quoted};
-use crate::source::Modes;
+use crate::source::{Mode, Modes};
 use serde_json::{Value, json};
 use std::cmp::Ordering;
 
@@ -70,7 +70,7 @@ pub fn literal(text: &str, line: usize, modes: Modes, data: bool) -> Result<f64>
         "-inf" => Ok(-INF),
         "eps" => Ok(EPS),
         "na" => Ok(NA),
-        "undf" if data && !modes.enabled("undf") => Err(Diagnostic::parse(
+        "undf" if data && !modes.has(Mode::Undf) => Err(Diagnostic::parse(
             line,
             0,
             "UNDF can only be entered after $onUNDF; use NA for a value that is not available",
@@ -89,7 +89,7 @@ pub fn literal(text: &str, line: usize, modes: Modes, data: bool) -> Result<f64>
                 })
                 .ok_or_else(|| Diagnostic::parse(line, 0, invalid()))?;
             if x.abs() >= 1e300 {
-                return if modes.enabled("digit") {
+                return if modes.has(Mode::Digit) {
                     Err(Diagnostic::parse(
                         line,
                         0,
@@ -111,7 +111,7 @@ pub fn literal(text: &str, line: usize, modes: Modes, data: bool) -> Result<f64>
             {
                 return Ok(0.0);
             }
-            if modes.enabled("digit") {
+            if modes.has(Mode::Digit) {
                 Err(Diagnostic::parse(
                     line,
                     0,

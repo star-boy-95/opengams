@@ -4,6 +4,7 @@ mod implicit;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::runtime::Runtime;
+use crate::source::Mode;
 use crate::store::Set;
 
 impl Runtime<'_> {
@@ -198,7 +199,7 @@ impl Runtime<'_> {
         key: &'a [Label],
         line: usize,
     ) -> Result<Option<(&'a str, &'a [Label])>> {
-        if self.source.modes(line).enabled("uni") {
+        if self.source.modes(line).has(Mode::Uni) {
             return Ok(None);
         }
         let mut start = 0;
@@ -233,7 +234,7 @@ impl Runtime<'_> {
                 ),
             ));
         }
-        let replace = self.source.modes(line).enabled("multir");
+        let replace = self.source.modes(line).has(Mode::MultiR);
         let mut domain = item.domain.clone();
         let raw = item.data.as_deref().unwrap_or_default();
         let resolved = crate::data::expand(self, raw)?;
@@ -308,7 +309,7 @@ impl Runtime<'_> {
             for rec in data {
                 if expanded
                     && !seen.insert(&rec.key)
-                    && !self.source.modes(rec.line).enabled("multi")
+                    && !self.source.modes(rec.line).has(Mode::Multi)
                 {
                     return Err(Diagnostic::eval(
                         rec.line,
@@ -333,7 +334,7 @@ impl Runtime<'_> {
                 // redeclaration keeps the existing explanatory text.
                 let fresh = item.data.is_some()
                     && (replace
-                        || !self.source.modes(line).enabled("multi")
+                        || !self.source.modes(line).has(Mode::Multi)
                         || item.subtype == "scalar" && !data.is_empty())
                     || !domain.is_empty() && p.domain.is_empty();
                 if fresh || p.description.is_empty() {
@@ -415,7 +416,7 @@ impl Runtime<'_> {
                 }
                 s.limit_singleton(
                     name,
-                    self.source.modes(line).enabled("strictsingleton"),
+                    self.source.modes(line).has(Mode::StrictSingleton),
                     line,
                 )?;
             }

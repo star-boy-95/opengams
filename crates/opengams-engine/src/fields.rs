@@ -1,6 +1,7 @@
 //! Variables and equations share five sparse fields. Ordinary writes keep
 //! exceptions to the default. Solver records preserve explicit zeroes.
 use crate::arithmetic::{self, Op, number};
+use crate::source::Mode;
 mod bulk;
 mod declaration;
 use crate::ast::*;
@@ -169,10 +170,10 @@ impl Runtime<'_> {
     fn attr<'a>(&self, r: &'a Reference) -> &'a str {
         if r.attr.is_empty() {
             let modes = self.source.modes(r.line);
-            if modes.enabled("dotscale") {
+            if modes.has(Mode::DotScale) {
                 return "scale";
             }
-            if modes.enabled("dotl") {
+            if modes.has(Mode::DotL) {
                 return "l";
             }
         }

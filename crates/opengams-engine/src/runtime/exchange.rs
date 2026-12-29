@@ -9,6 +9,7 @@ use crate::gdx::{
     self, Dataset, Kind, Reader, Symbol, Value,
     exchange::{extension, naming},
 };
+use crate::source::Mode;
 use crate::source::files;
 use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
@@ -84,7 +85,7 @@ impl Runtime<'_> {
         let file = extension(filename);
         let err = |why| Diagnostic::eval(e.line, naming(why, filename));
         if unload {
-            let eps_to_zero = self.source.modes(e.line).enabled("epstozero");
+            let eps_to_zero = self.source.modes(e.line).has(Mode::EpsToZero);
             let bytes = if file.to_ascii_lowercase().ends_with(".json") {
                 self.ogdx(&e.items, eps_to_zero).map_err(err)?
             } else {
@@ -363,7 +364,7 @@ impl Runtime<'_> {
         let hosted = matches!(input, Input::Host(_));
         let err = |why| Diagnostic::eval(line, if hosted { why } else { naming(why, filename) });
         let point = action == "loadpoint";
-        let uni = self.source.modes(line).enabled("uni");
+        let uni = self.source.modes(line).has(Mode::Uni);
         let labels = match &input {
             Input::File(f) => &f.labels,
             Input::Host(r) => &r.labels,

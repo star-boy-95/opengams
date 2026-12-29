@@ -1,5 +1,6 @@
 //! Parse indexed domains, loop bodies and the two forms of conditional blocks.
 use super::*;
+use crate::source::Mode;
 
 impl Parser<'_> {
     /// Only a comma directly inside the parentheses distinguishes a
@@ -241,7 +242,7 @@ impl Parser<'_> {
     /// its domain, or two indices in "(i,j) do". Only the latter allows
     /// a guard or "do" after the matching parenthesis.
     fn end_form(&self, open: &Token) -> Result<bool> {
-        if !self.source.modes(open.line).enabled("end") {
+        if !self.source.modes(open.line).has(Mode::End) {
             return Ok(false);
         }
         if !self.at("(") {

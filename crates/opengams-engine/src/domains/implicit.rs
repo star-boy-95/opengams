@@ -4,6 +4,7 @@
 use crate::ast::{Declaration, Record, SymbolKind};
 use crate::error::{Diagnostic, Result};
 use crate::runtime::Runtime;
+use crate::source::Mode;
 use std::collections::HashSet;
 
 impl Runtime<'_> {
@@ -79,7 +80,7 @@ impl Runtime<'_> {
             if keys.is_empty() {
                 continue;
             }
-            if !modes.enabled("multi") && !self.sets[&name].elements.is_empty() {
+            if !modes.has(Mode::Multi) && !self.sets[&name].elements.is_empty() {
                 return Err(Diagnostic::eval(
                     line,
                     format!(
@@ -87,7 +88,7 @@ impl Runtime<'_> {
                     ),
                 ));
             }
-            if modes.enabled("multir") {
+            if modes.has(Mode::MultiR) {
                 self.retain_domain(&name, keys.iter().collect(), None, line)?;
             }
             let over = &self.sets[&name].domain;
@@ -100,7 +101,7 @@ impl Runtime<'_> {
                 return Err(Diagnostic::gap(line, "implicit domain disappeared"));
             };
             set.invalidate();
-            if modes.enabled("multir") {
+            if modes.has(Mode::MultiR) {
                 set.elements.clear();
                 set.unordered = false;
             }
@@ -115,7 +116,7 @@ impl Runtime<'_> {
                 }
             }
             set.unordered = unordered;
-            set.limit_singleton(&name, modes.enabled("strictsingleton"), line)?;
+            set.limit_singleton(&name, modes.has(Mode::StrictSingleton), line)?;
         }
         Ok(())
     }

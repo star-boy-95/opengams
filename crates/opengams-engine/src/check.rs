@@ -6,6 +6,7 @@ use crate::arithmetic::Op;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
 use crate::model::Models;
+use crate::source::Mode;
 use crate::source::Source;
 pub(crate) use domains::LabelChecks;
 use std::collections::{HashMap, HashSet};
@@ -170,10 +171,10 @@ impl<'a> Checker<'a> {
                             ));
                         }
                         if e.action != "loadpoint" {
-                            if self.source.modes(e.line).enabled("idcprotect")
+                            if self.source.modes(e.line).has(Mode::IdcProtect)
                                 && self.declared.iter().any(|d| {
                                     d.name == name
-                                        && self.source.modes(d.line).enabled("externalinput")
+                                        && self.source.modes(d.line).has(Mode::ExternalInput)
                                 })
                             {
                                 return Err(Diagnostic::eval(
@@ -408,7 +409,7 @@ impl<'a> Checker<'a> {
                         if let Some(data) = &item.data {
                             if !data.is_empty() {
                                 if symbol.has_records
-                                    && !self.source.modes(item.line).enabled("multi")
+                                    && !self.source.modes(item.line).has(Mode::Multi)
                                 {
                                     return Err(Diagnostic::eval(
                                         item.line,
@@ -526,7 +527,7 @@ impl<'a> Checker<'a> {
         if let Expr::Ref(r) = &self.program.exprs[id].expr
             && r.attr.is_empty()
             && self.dynamic.contains(self.root(&r.name))
-            && self.source.modes(r.line).enabled("order")
+            && self.source.modes(r.line).has(Mode::Order)
         {
             let name = &r.name;
             return Err(Diagnostic::eval(
@@ -701,8 +702,8 @@ impl<'a> Checker<'a> {
                 } else if matches!(symbol.kind, SymbolKind::Param | SymbolKind::Set)
                     && r.attr.is_empty()
                     && !self.given.contains(used)
-                    && !self.source.modes(s.line).enabled("implicitassign")
-                    && !self.source.modes(r.line).enabled("implicitassign")
+                    && !self.source.modes(s.line).has(Mode::ImplicitAssign)
+                    && !self.source.modes(r.line).has(Mode::ImplicitAssign)
                 {
                     let (kind, what, give) = if symbol.kind == SymbolKind::Set {
                         ("set", "elements", "elements")
@@ -826,7 +827,7 @@ impl<'a> Checker<'a> {
                 r.attr.as_str(),
                 "l" | "m" | "infeas" | "slack" | "slacklo" | "slackup"
             )
-            && !self.source.modes(r.line).enabled("implicitassign")
+            && !self.source.modes(r.line).has(Mode::ImplicitAssign)
         {
             let kind = if sym.kind == SymbolKind::Var {
                 "variable"
@@ -844,7 +845,7 @@ impl<'a> Checker<'a> {
         if !r.attr.is_empty() {
             return Ok(());
         }
-        if self.source.modes(r.line).enabled("implicitassign") {
+        if self.source.modes(r.line).has(Mode::ImplicitAssign) {
             self.given.insert(root.clone());
             return Ok(());
         }

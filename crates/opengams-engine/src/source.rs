@@ -12,42 +12,14 @@ mod exchange;
 pub(crate) mod files;
 mod macros;
 
-const SWITCHES: &str = "checkerrorlevel delim digit dollar dotl dotscale ecimplicitload embedded empty end eolcom eps epstozero externalinput externaloutput filtered global idcprotect implicitassign include inline listing local log macro margin multi multir order recurse strictsingleton suffixalgebravars suffixdlvars symlist symxref troll uellist uelxref undf uni upper verbatim warning";
-const ENABLED: &str = "ecimplicitload empty filtered idcprotect include listing local log macro order strictsingleton suffixalgebravars symlist";
+mod modes;
+pub(crate) use modes::Mode;
+pub use modes::Modes;
 const DIRECTIVES: &str = "set setlocal setglobal drop droplocal dropglobal eval evallocal evalglobal setddlist setenv dropenv setargs shift macro include batinclude libinclude if ifi ife ifthen ifthene iftheni elseif elseifi elseife else endif stop error exit abort label goto ontext offtext title stitle hidden double single eject lines stars remark show showfiles showmacros showvariables use999 maxgoto comment log funclibin eolcom inlinecom onecho onechos onechov offecho echo echon onput onputs onputv offput clear gdxin gdxout gdxload load loaddc loaddcm loaddcr loadm loadr unload call onembeddedcode onembeddedcodes onembeddedcodev offembeddedcode";
 const REFUSED: &str = "calltool clearerror clearerrors compress decompress dollar encrypt escape expose gdxloadall gdxunload hiddencall hiddencalltool hide kill loadfiltered loadfilteredm loadfilteredr loadidx maxcol mincol offexpand offnestcom onexpand onnestcom phantom prefixpath protect purge save scratchfilename setcomps setnames slice splitoption sysinclude terminate use205 use225 version xsave";
 
 fn listed(list: &str, key: &str) -> bool {
     list.split_ascii_whitespace().any(|k| k == key)
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Modes(u64);
-
-impl Modes {
-    fn mask(name: &str) -> u64 {
-        SWITCHES
-            .split_ascii_whitespace()
-            .position(|k| k == name)
-            .map_or(0, |i| 1u64 << i)
-    }
-    pub fn enabled(self, name: &str) -> bool {
-        self.0 & Self::mask(name) != 0
-    }
-    fn switch(&mut self, name: &str, value: bool) {
-        let bit = Self::mask(name);
-        if value {
-            self.0 |= bit;
-        } else {
-            self.0 &= !bit;
-        }
-    }
-}
-
-impl Default for Modes {
-    fn default() -> Self {
-        Self(ENABLED.split_ascii_whitespace().map(Self::mask).sum())
-    }
 }
 
 #[derive(Debug)]
@@ -417,8 +389,8 @@ impl Comments {
     }
 
     fn strip(&mut self, text: &str, line: usize, modes: Modes) -> String {
-        let inline = modes.enabled("inline");
-        let eol = modes.enabled("eolcom");
+        let inline = modes.has(Mode::Inline);
+        let eol = modes.has(Mode::EolCom);
         if self.inside.is_none()
             && !(inline && text.contains(&self.open) || eol && text.contains(&self.eol))
         {
@@ -463,11 +435,11 @@ impl Comments {
     }
 }
 
-fn switch(name: &str) -> Option<(&str, bool)> {
+fn switch(name: &str) -> Option<(Mode, bool)> {
     name.strip_prefix("on")
         .map(|x| (x, true))
         .or_else(|| name.strip_prefix("off").map(|x| (x, false)))
-        .filter(|(k, _)| listed(SWITCHES, k))
+        .and_then(|(key, on)| Some((Mode::parse(key)?, on)))
 }
 
 fn directive(text: &str) -> Option<(String, &str, usize)> {
@@ -736,7 +708,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
         for (k, v) in args {
             vars.gams.insert(k.to_lowercase(), v.clone());
             if k.eq_ignore_ascii_case("digit") {
-                modes.switch("digit", v.eq_ignore_ascii_case("on"));
+                modes.switch(Mode::Digit, v.eq_ignore_ascii_case("on"));
             }
             if let Some(name) = k.strip_prefix("--") {
                 vars.scoped.insert(name.to_ascii_lowercase(), v.clone());
@@ -752,7 +724,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
             result.current = (frame.id, frame.pos);
             frame.finish(comments.inside, &comments.open)?;
             if let Some((old, outer, local, args)) = frame.saved.take() {
-                if !modes.enabled("global") {
+                if !modes.has(Mode::Global) {
                     modes = old;
                     comments = outer;
                 }
@@ -851,7 +823,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 if text.contains(':') && frame.embedded(&text, result, &vars, modes)? {
                     continue 'input;
                 }
-                if modes.enabled("macro") {
+                if modes.has(Mode::Macro) {
                     text = macros::expand(&vars.macros, text, &result.text, line)?;
                 }
                 result.emit(&text, modes);
@@ -1102,7 +1074,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         .macros
                         .get(&normalized)
                         .is_some_and(|prior| prior != &m)
-                        && !modes.enabled("multir")
+                        && !modes.has(Mode::MultiR)
                     {
                         return Err(fail(&format!(
                             "Macro {} is already defined (use $onmultir to redefine it)",
@@ -1148,7 +1120,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         return Err(fail("$eolcom needs a comment marker"));
                     }
                     comments.eol = marker.into();
-                    modes.switch("eolcom", true);
+                    modes.switch(Mode::EolCom, true);
                     tail = end;
                 }
                 "inlinecom" => {
@@ -1159,7 +1131,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     }
                     comments.open = open.into();
                     comments.close = close.into();
-                    modes.switch("inline", true);
+                    modes.switch(Mode::Inline, true);
                     tail = end;
                 }
                 "eval" | "evallocal" | "evalglobal" => {
@@ -1329,7 +1301,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                             after = t;
                         }
                     }
-                    if !modes.enabled("recurse") && frames.iter().any(|f| f.path == path) {
+                    if !modes.has(Mode::Recurse) && frames.iter().any(|f| f.path == path) {
                         return Err(fail(&format!("Circular ${name} detected: {arg}")));
                     }
                     if frames.len() >= 40 {
@@ -1386,7 +1358,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         line,
                         "$call",
                         cmd,
-                        !tag.is_empty() || modes.enabled("checkerrorlevel"),
+                        !tag.is_empty() || modes.has(Mode::CheckErrorLevel),
                     )?;
                     result.errorlevel = status;
                     result.log.extend(output);
@@ -1398,17 +1370,17 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 }
                 _ => {
                     if let Some((mode, on)) = switch(&name) {
-                        if mode == "dotl" && on {
-                            modes.switch("dotscale", false);
+                        if mode == Mode::DotL && on {
+                            modes.switch(Mode::DotScale, false);
                         }
-                        if mode == "dotscale" && on {
-                            modes.switch("dotl", false);
+                        if mode == Mode::DotScale && on {
+                            modes.switch(Mode::DotL, false);
                         }
-                        if mode == "multir" {
-                            modes.switch("multi", on);
+                        if mode == Mode::MultiR {
+                            modes.switch(Mode::Multi, on);
                         }
-                        if mode == "multi" {
-                            modes.switch("multir", false);
+                        if mode == Mode::Multi {
+                            modes.switch(Mode::MultiR, false);
                         }
                         modes.switch(mode, on);
                         tail = rest;
@@ -1517,8 +1489,8 @@ mod tests {
     fn scope_and_modes() {
         let p = pp("$set a abc\n$setlocal a z\n$onundf\n%a%\n$droplocal a\n%a%").unwrap();
         assert!(p.text.ends_with("z\n\nabc"));
-        assert!(!p.modes(1).enabled("undf"));
-        assert!(p.modes(4).enabled("undf"));
+        assert!(!p.modes(1).has(Mode::Undf));
+        assert!(p.modes(4).has(Mode::Undf));
         assert!(directive("  $ flag(i)").is_none());
     }
     #[test]

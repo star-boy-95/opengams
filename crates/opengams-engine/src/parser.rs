@@ -12,6 +12,7 @@ use crate::arithmetic::{self, Op};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::lexer::{Kind, Token, lex};
+use crate::source::Mode;
 use crate::source::Source;
 use std::collections::BTreeMap;
 
@@ -231,14 +232,14 @@ impl Parser<'_> {
         }
         match token.text.to_ascii_lowercase().as_str() {
             "endif" | "endloop" | "endwhile" | "endfor"
-                if self.source.modes(line).enabled("end") =>
+                if self.source.modes(line).has(Mode::End) =>
             {
                 Err(token.error(format!(
                     "Unexpected {} without matching opening block",
                     token.describe()
                 )))
             }
-            "else" | "elseif" if self.source.modes(line).enabled("end") => {
+            "else" | "elseif" if self.source.modes(line).has(Mode::End) => {
                 Err(token.error(format!(
                     "Unexpected {} without matching 'if' block",
                     token.describe()
@@ -658,7 +659,7 @@ impl Parser<'_> {
                 let mut dim = domain.len();
                 let delimited = !scalar
                     && (start.line..=self.peek().line)
-                        .any(|n| self.source.modes(n).enabled("delim"));
+                        .any(|n| self.source.modes(n).has(Mode::Delim));
                 let raw = if delimited {
                     if matches!(kind, SymbolKind::Var | SymbolKind::Eq) {
                         return Err(Diagnostic::parse(
@@ -932,7 +933,7 @@ impl Parser<'_> {
                 if reserved(&name) {
                     if name == "undf"
                         && self.compile_time.is_none()
-                        && !self.source.modes(line).enabled("undf")
+                        && !self.source.modes(line).has(Mode::Undf)
                     {
                         return self
                             .program

@@ -5,6 +5,7 @@ use crate::arithmetic::Op;
 use crate::ast::{Expr, Id, Label, Reference};
 use crate::index::Domain;
 use crate::runtime::{Env, Runtime};
+use crate::source::Mode;
 use crate::store::Set;
 
 pub(crate) enum Segment<'a> {
@@ -231,7 +232,7 @@ impl Domain {
             else {
                 break;
             };
-            if !rt.source.modes(r.line).enabled("uni")
+            if !rt.source.modes(r.line).has(Mode::Uni)
                 && !args
                     .iter()
                     .zip(&set.domain)

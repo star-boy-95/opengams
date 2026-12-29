@@ -3,6 +3,7 @@
 //! scanner, even if the runtime can already represent those records.
 use super::{Diagnostic, LoadItem, Options, Result, Runtime, Source, Statement, files, quoted};
 use crate::ast::SymbolKind;
+use crate::source::Mode;
 use std::collections::HashSet;
 
 pub(super) fn destination(
@@ -60,8 +61,8 @@ fn unavailable(rt: &Runtime<'_>) -> HashSet<String> {
                 for d in items {
                     let Some(data) = &d.data else { continue };
                     let modes = rt.source.modes(d.line);
-                    let replace = modes.enabled("multir");
-                    if replace || d.kind == SymbolKind::Param && !modes.enabled("multi") {
+                    let replace = modes.has(Mode::MultiR);
+                    if replace || d.kind == SymbolKind::Param && !modes.has(Mode::Multi) {
                         unknown.remove(&d.name);
                     }
                     // The scanner can collect the labels from variable

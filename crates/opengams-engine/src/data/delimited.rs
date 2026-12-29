@@ -1,6 +1,7 @@
 //! $onDelim changes the cells of each physical line. A dot splits one
 //! cell only when more labels are required by the declaration.
 use crate::error::{Diagnostic, Result, quoted};
+use crate::source::Mode;
 use crate::source::Source;
 
 pub(crate) fn cells(text: &str, line: usize) -> Result<Vec<String>> {
@@ -87,7 +88,7 @@ pub(crate) fn list(
         if offset != 0 {
             out.push('\n');
         }
-        if !source.modes(line).enabled("delim") {
+        if !source.modes(line).has(Mode::Delim) {
             out.push_str(text);
             continue;
         }

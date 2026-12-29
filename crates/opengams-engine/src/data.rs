@@ -6,6 +6,7 @@ pub(crate) mod fields;
 use crate::arithmetic::{self, EPS};
 use crate::ast::{Key, Labels, Record, SymbolKind, too_deep};
 use crate::error::{Diagnostic, Result, quoted};
+use crate::source::Mode;
 use crate::source::Source;
 use embedded::{Choices, Inner};
 use std::collections::BTreeSet;
@@ -485,7 +486,7 @@ impl<'a> Data<'a> {
         } else {
             arithmetic::literal(raw, self.line, modes, true)?
         };
-        if !scalar && x == 0.0 && modes.enabled("eps") {
+        if !scalar && x == 0.0 && modes.has(Mode::Eps) {
             Ok(EPS)
         } else {
             Ok(x)
@@ -497,7 +498,7 @@ impl<'a> Data<'a> {
         let mut references = BTreeSet::new();
         let text = self.rest.trim();
         if text.is_empty() {
-            if !self.source.modes(self.line).enabled("empty") {
+            if !self.source.modes(self.line).has(Mode::Empty) {
                 return Err(
                     self.fail("Empty data statement: not allowed after $offEmpty (GAMS error 460)")
                 );
@@ -528,7 +529,7 @@ impl<'a> Data<'a> {
             let modes = self.source.modes(line);
             let inner = if kind == SymbolKind::Param {
                 Inner::Number
-            } else if modes.enabled("embedded") {
+            } else if modes.has(Mode::Embedded) {
                 Inner::Text
             } else {
                 Inner::None
@@ -548,7 +549,7 @@ impl<'a> Data<'a> {
                 let Keys::Literal(keys) = row.keys else {
                     // A repeated set expression can be refused before its
                     // labels are known. Overlapping expansions are checked later.
-                    if !references.insert(row.keys.clone()) && !modes.enabled("multi") {
+                    if !references.insert(row.keys.clone()) && !modes.has(Mode::Multi) {
                         return Err(Diagnostic::parse(
                             line,
                             0,
@@ -578,7 +579,7 @@ impl<'a> Data<'a> {
                             key.len()
                         )));
                     }
-                    if !seen.insert(key.clone()) && !modes.enabled("multi") {
+                    if !seen.insert(key.clone()) && !modes.has(Mode::Multi) {
                         return Err(Diagnostic::parse(
                             line,
                             0,

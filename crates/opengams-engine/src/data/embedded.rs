@@ -5,6 +5,7 @@ use super::{Data, Keys, MAX_PRODUCT, product};
 use crate::arithmetic::{self, EPS, Op};
 use crate::ast::{Key, Labels, SymbolKind};
 use crate::error::{Diagnostic, Result, quoted};
+use crate::source::Mode;
 
 #[derive(Clone, Copy)]
 pub(super) enum Inner {
@@ -269,7 +270,7 @@ impl<'a> Data<'a> {
         entry: &Choices<'_>,
         line: usize,
     ) -> Result<Option<(&'a str, f64)>> {
-        let complete = entry.complete(self.source.modes(line).enabled("embedded"));
+        let complete = entry.complete(self.source.modes(line).has(Mode::Embedded));
         self.skip(|c| c.is_whitespace() && (!complete || c != '\n'));
         if self.take('=') {
             self.skip(char::is_whitespace);
@@ -297,7 +298,7 @@ impl<'a> Data<'a> {
         let modes = self.source.modes(self.line);
         let mut value = outer.map(|(_, x)| x);
         if !row.factors.is_empty() {
-            if outer.is_some() && !modes.enabled("embedded") {
+            if outer.is_some() && !modes.has(Mode::Embedded) {
                 return Err(self.fail(format!(
                     "Use $onEmbedded to combine inner and outer {} values",
                     kind.name()
@@ -337,7 +338,7 @@ impl<'a> Data<'a> {
                 quoted(&label)
             )));
         };
-        Ok(if value == 0. && modes.enabled("eps") {
+        Ok(if value == 0. && modes.has(Mode::Eps) {
             EPS
         } else {
             value
