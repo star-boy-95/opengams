@@ -222,6 +222,25 @@ impl Curve {
     pub fn range(self, u: Span) -> Possible<Span> {
         use Curve::*;
         let u = self.domain(u)?;
+        if matches!(self, Sin | Cos) {
+            // Both functions are 1-Lipschitz. Enclose the midpoint
+            // value with MPFR, and also cover the small libm padding
+            // used when the expression is evaluated numerically.
+            let whole = Span { lo: -1., hi: 1. };
+            if u.hi - u.lo >= 7. {
+                return Ok(whole);
+            }
+            let center = 0.5 * u.lo + 0.5 * u.hi;
+            let Some(v) = self.value(center) else {
+                return Ok(whole);
+            };
+            let distance = (center - u.lo).max(u.hi - center).next_up();
+            let radius = (distance + 8. * f64::EPSILON).next_up();
+            return Ok(Span {
+                lo: (v.lo - radius).next_down().max(-1.),
+                hi: (v.hi + radius).next_up().min(1.),
+            });
+        }
         if u.lo == u.hi
             && let Some(v) = self.value(u.lo)
         {
@@ -260,7 +279,6 @@ impl Curve {
                     ANY
                 }
             }
-            Sin | Cos => Span { lo: -1., hi: 1. },
             Entropy => Span {
                 lo: left
                     .map_or(-INF, |a| a.lo)
@@ -468,5 +486,30 @@ mod tests {
         assert!(x.restrict(Span::point(2.5), true).is_err());
         assert!(Curve::Log.range(Span { lo: -INF, hi: 0. }).is_err());
         assert!(Curve::Sqrt.range(Span::point(-1.)).is_err());
+    }
+
+    #[test]
+    fn trigonometric_ranges_include_hidden_extrema() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for f in [Curve::Sin, Curve::Cos] {
+            for span in [
+                Span { lo: 0., hi: 2. },
+                Span { lo: 1.5, hi: 1.7 },
+                Span { lo: -3.2, hi: -2.9 },
+                Span { lo: 0., hi: 1000. },
+            ] {
+                let allowed = f.range(span).unwrap();
+                for i in 0..=50 {
+                    let x = span.lo + (span.hi - span.lo) * f64::from(i) / 50.;
+                    let actual = f.value(x).unwrap();
+                    assert!(allowed.lo <= actual.lo && actual.hi <= allowed.hi);
+                }
+            }
+        }
+        let tight = Curve::Sin.range(Span { lo: 0., hi: 1. }).unwrap();
+        assert!(tight.lo > -0.1);
+        assert_eq!(Curve::Cos.range(ANY).unwrap(), Span { lo: -1., hi: 1. });
     }
 }

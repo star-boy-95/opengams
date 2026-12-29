@@ -1,0 +1,221 @@
+//! Confirm that the expressions used for directions and levels agree
+//! with the ones used for proof, including branch operands of min/max.
+use super::{Form, Search, TOL, point};
+use crate::algebra::Step;
+use crate::arithmetic::Op;
+use crate::generate::residual::ulp;
+use crate::tape::{Program, compile::Action, kernel::Kernel};
+use num_rational::BigRational as Q;
+use num_traits::{Signed, ToPrimitive};
+
+enum Visit {
+    Node(usize),
+    Emit(Step),
+}
+
+/// Expand one scheduled root in the solver's actual coefficients. This
+/// is iterative because a long sum or a shared subgraph need not be a
+/// small tree. The budget counts repeated visits as well as output size.
+fn expression(graph: &Program, root: usize, budget: &mut usize) -> Option<Vec<Step>> {
+    use Step::{Binary, Column, Extremum, Function, Number};
+    use Visit::*;
+    let mut pending = vec![Node(root)];
+    let mut out = Vec::new();
+    while let Some(task) = pending.pop() {
+        *budget = budget.checked_sub(1)?;
+        let i = match task {
+            Emit(step) => {
+                out.push(step);
+                continue;
+            }
+            Node(i) => i,
+        };
+        match *graph.actions.get(i)? {
+            Action::Input => out.push(Column(i)),
+            Action::Constant(c) => out.push(Number(c)),
+            Action::Sum {
+                constant,
+                start,
+                end,
+            } => {
+                let terms = graph.terms.get(start..end)?;
+                if terms.len().saturating_mul(4).saturating_add(pending.len()) > *budget {
+                    return None;
+                }
+                out.push(Number(constant));
+                for &(j, c) in terms {
+                    pending.extend([
+                        Emit(Binary(Op::Add)),
+                        Emit(Binary(Op::Mul)),
+                        Emit(Number(c)),
+                        Node(j),
+                    ]);
+                }
+            }
+            Action::Apply(kernel, left, right) => {
+                use Kernel::*;
+                let operation = match kernel {
+                    Mul => Binary(Op::Mul),
+                    Div => Binary(Op::Div),
+                    Pow | FixedPow(_) => Binary(Op::Pow),
+                    Max | Min => Extremum(kernel == Min),
+                    Abs => Function("abs"),
+                    Square => Function("sqr"),
+                    Sqrt => Function("sqrt"),
+                    Exp => Function("exp"),
+                    Log => Function("log"),
+                    Log2 => Function("log2"),
+                    Log10 => Function("log10"),
+                    Entropy => Function("entropy"),
+                    Cosh => Function("cosh"),
+                    Sin => Function("sin"),
+                    Cos => Function("cos"),
+                    _ => return None,
+                };
+                pending.push(Emit(operation));
+                if let FixedPow(p) = kernel {
+                    pending.push(Emit(Number(p)));
+                } else if let Some(j) = right {
+                    pending.push(Node(j));
+                }
+                pending.push(Node(left));
+            }
+        }
+    }
+    Some(out)
+}
+
+// Exact addition is commutative. Compilation can reverse the order
+// of a sum or move all affine terms to one end. Match every nonlinear
+// summand once, keeping the order of its operands intact.
+fn same(written: &Form, mut other: Form, tolerance: f64, budget: &mut usize) -> Option<()> {
+    // A constant subexpression can round when it is folded. Allow at
+    // most four ulps of the resulting bias, and never more than the
+    // shared guard allows for a lost term. No slope gets this allowance.
+    if written.line.b != other.line.b {
+        let room = (4. * ulp(written.line.b.to_f64()?)).min(1e-3 * tolerance);
+        if (&written.line.b - &other.line.b).abs() > Q::from_float(room)? {
+            return None;
+        }
+    }
+    if written.line.a != other.line.a
+        || written.quad != other.quad
+        || written.atoms.len() != other.atoms.len()
+    {
+        return None;
+    }
+    if written.atoms == other.atoms {
+        return Some(());
+    }
+    for atom in &written.atoms {
+        *budget = budget.checked_sub(other.atoms.len())?;
+        let i = other.atoms.iter().position(|v| atom == v)?;
+        other.atoms.swap_remove(i);
+    }
+    Some(())
+}
+
+impl Search<'_> {
+    /// A fallback for operations outside the shared quadratic check.
+    /// Require exact equality of every variable coefficient and of the
+    /// entire tree of non-polynomial factors in all three representations.
+    fn compare_forms(&self, tolerances: &[f64]) -> Option<bool> {
+        let mut budget = 100_000;
+        let mut roots = self.graph.roots.iter().zip(tolerances);
+        for (row, form) in self.p.rows.iter().zip(&self.forms) {
+            if row.sense == "n" {
+                continue;
+            }
+            let written = form.as_ref()?;
+            let (&root, &tol) = roots.next()?;
+            let ops = expression(&self.graph, root, &mut budget)?;
+            same(
+                written,
+                Form::parse(&ops, &self.p.cols, &mut budget)?,
+                tol,
+                &mut budget,
+            )?;
+            if !row.folded.is_empty() && row.expression != row.folded {
+                same(
+                    written,
+                    Form::parse(&row.folded, &self.p.cols, &mut budget)?,
+                    tol,
+                    &mut budget,
+                )?;
+            }
+        }
+        roots.next().is_none().then_some(true)
+    }
+
+    pub(super) fn confirmed(&self, primal: &[f64]) -> Option<bool> {
+        let start: Vec<_> = self
+            .p
+            .cols
+            .iter()
+            .map(|v| {
+                let x = if v.initial == 0. { 1. } else { v.initial };
+                x.max(v.lo).min(v.up)
+            })
+            .collect();
+        let x = if primal.is_empty() { &start } else { primal };
+        let mut tolerances = Vec::with_capacity(self.graph.rows());
+        for r in self.p.rows.iter().filter(|r| r.sense != "n") {
+            if r.affine.is_none() && !point::agrees(r, &start) {
+                return Some(false);
+            }
+            let norm = r.affine.as_ref().map_or(1., |line| {
+                line.terms.values().fold(0f64, |v, c| v.max(c.abs()))
+            });
+            tolerances.push(if norm > 0. && norm < 1. {
+                TOL * norm
+            } else {
+                TOL
+            });
+        }
+        crate::proof::quadratic::unchanged(self.p, &self.graph, x, &tolerances)
+            .or_else(|| self.compare_forms(&tolerances))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generate::Column;
+
+    #[test]
+    fn small_rounding_of_bias_never_excuses_a_changed_operand() {
+        use Step::{Binary, Column as X, Extremum, Number};
+        let columns = [Column {
+            name: String::new(),
+            key: vec![],
+            lo: 0.,
+            up: f64::INFINITY,
+            integer: true,
+            initial: 0.,
+        }];
+        let form = |a, b| {
+            Form::parse(
+                &[
+                    X(0),
+                    Number(2.),
+                    X(0),
+                    Number(a),
+                    Binary(Op::Mul),
+                    Binary(Op::Add),
+                    Extremum(false),
+                    Number(b),
+                    Binary(Op::Add),
+                ],
+                &columns,
+                &mut 100,
+            )
+            .unwrap()
+        };
+        let written = form(0.5, 1.);
+        assert!(same(&written, form(0.5, 1f64.next_up()), TOL, &mut 100).is_some());
+        assert!(same(&written, form(0.5f64.next_up(), 1.), TOL, &mut 100).is_none());
+        assert!(same(&written, form(0.5, 1. + 1e-8), TOL, &mut 100).is_none());
+        let huge = form(0.5, 1e16);
+        assert!(same(&huge, form(0.5, 1e16f64.next_up()), TOL, &mut 100).is_none());
+    }
+}

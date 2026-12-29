@@ -5,6 +5,7 @@ mod curves;
 mod cuts;
 mod domain;
 mod form;
+mod guard;
 mod lp;
 mod point;
 
@@ -21,10 +22,10 @@ use num_traits::ToPrimitive;
 use point::{Incumbent, Local, Trial};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
-const INF: f64 = f64::INFINITY;
 use std::rc::Rc;
 use std::time::Instant;
 
+const INF: f64 = f64::INFINITY;
 const TOL: f64 = 1e-6;
 
 struct Definition {
@@ -613,43 +614,7 @@ impl Search<'_> {
             }
         }
         if matches!(out.model_status, 1 | 2 | 4 | 5 | 8 | 10) {
-            let start: Vec<_> = self
-                .p
-                .cols
-                .iter()
-                .map(|v| {
-                    let x = if v.initial == 0. { 1. } else { v.initial };
-                    x.max(v.lo).min(v.up)
-                })
-                .collect();
-            let x = if out.primal.is_empty() {
-                &start
-            } else {
-                &out.primal
-            };
-            let tolerances: Vec<_> = self
-                .p
-                .rows
-                .iter()
-                .filter(|r| r.sense != "n")
-                .map(|r| {
-                    let norm = r.affine.as_ref().map_or(1., |line| {
-                        line.terms.values().fold(0f64, |v, c| v.max(c.abs()))
-                    });
-                    if norm > 0. && norm < 1. {
-                        TOL * norm
-                    } else {
-                        TOL
-                    }
-                })
-                .collect();
-            let agrees = self
-                .p
-                .rows
-                .iter()
-                .all(|r| r.sense == "n" || r.affine.is_some() || point::agrees(r, &start));
-            let original = crate::proof::quadratic::unchanged(self.p, &self.graph, x, &tolerances);
-            match original.map(|v| v && agrees) {
+            match self.confirmed(&out.primal) {
                 Some(true) => {}
                 Some(false) => {
                     out.model_status = 7;

@@ -238,3 +238,26 @@ fn maximizing_binary_products_respects_capacity() {
         assert!(item == 0. || item == 1.);
     }
 }
+
+#[test]
+fn variable_min_and_max_are_checked_on_both_branches() {
+    if !available() {
+        return;
+    }
+    for (expression, sense, value) in [
+        ("max(x,2*n)+sqr(n-1)", "min", 2.),
+        ("min(x,2*n)-sqr(n-1)", "max", 2.),
+    ] {
+        let out = run_model(&format!(
+            "integer variable n;n.up=3;positive variable x;x.up=2;variable z;
+             equations o,c; c..x+n=g=3; o..z=e={expression}; model m/all/;
+             solve m using minlp {sense} z;"
+        ));
+        let sol = &out["solves"][0];
+        assert!(
+            (sol["objective"].as_f64().unwrap() - value).abs() < 1e-6,
+            "{sol}"
+        );
+        assert!(matches!(sol["model_status"].as_i64(), Some(1 | 8)), "{sol}");
+    }
+}
