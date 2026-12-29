@@ -531,6 +531,26 @@ impl Search<'_> {
     }
 
     fn run(mut self) -> Result<Solution> {
+        if !self.stopped()
+            && self.improving_ray().is_some()
+            && let Some(root) = self.stack.first()
+        {
+            // Also require a verified starting point with exact integer
+            // coordinates. All those coordinates remain fixed on the ray.
+            let mut start: Vec<_> = root.bounds.iter().map(|b| b.clamp(0.)).collect();
+            for &j in &self.integers {
+                start[j] = start[j].round_ties_even();
+            }
+            if self.accept(Trial::at(start), 0.) {
+                return Ok(Solution {
+                    solver: "minlp".into(),
+                    model_status: 3,
+                    solve_status: 1,
+                    nodes: 1,
+                    ..Solution::default()
+                });
+            }
+        }
         while self.nodes < self.nodlim && !self.stopped() {
             let Some(node) = self.stack.pop().or_else(|| self.queue.pop()) else {
                 break;

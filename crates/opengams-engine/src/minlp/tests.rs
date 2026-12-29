@@ -261,3 +261,44 @@ fn variable_min_and_max_are_checked_on_both_branches() {
         assert!(matches!(sol["model_status"].as_i64(), Some(1 | 8)), "{sol}");
     }
 }
+
+#[test]
+fn independent_affine_direction_needs_a_verified_start_and_an_unbounded_end() {
+    if !available() {
+        return;
+    }
+    for (bounds, expression, sense, status) in [
+        ("", "y-sqr(n)", "max", 3),
+        ("y.lo=1;", "-y+sqr(n+1)", "min", 3),
+        ("y.up=3;", "y-sqr(n)", "max", 1),
+        ("n.fx=1.5;", "y+sqr(n)", "min", 10),
+        ("", "sqr(y)+sqr(n)-y", "min", 1),
+    ] {
+        let v = run_model(&format!(
+            "integer variable n;n.up=10;variables y,z;{bounds}equation o;
+            o..z=e={expression};model m/all/;solve m using minlp {sense} z;"
+        ));
+        let sol = &v["solves"][0];
+        assert_eq!(sol["model_status"], status, "{sol}");
+        if status == 3 {
+            assert!(sol["objective"].is_null() && sol["best_bound"].is_null());
+            assert!(sol["primal"].as_array().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn big_m_cannot_use_a_fractional_binary() {
+    if !available() {
+        return;
+    }
+    let out = run_model(
+        "positive variable x;binary variable b;variable z;
+         equations c,o;c..x=l=1e7*b; o..z=e=sqr(x-1)+0.5*b;
+         model m/all/;solve m using minlp min z;",
+    );
+    let sol = &out["solves"][0];
+    assert_eq!(sol["model_status"], 1, "{sol}");
+    assert_eq!(sol["primal"][2], 1.);
+    assert!((sol["objective"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+}

@@ -334,3 +334,59 @@ fn verify(p: &Problem, graph: &Program, x: &[f64]) -> Option<Vec<f64>> {
     }
     Some(levels)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::algebra::Step::*;
+    use crate::arithmetic::Op;
+    use crate::generate::Column as Variable;
+
+    #[test]
+    fn original_folded_and_compiled_constraints_must_all_hold() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let expression = vec![Column(0), Column(1), Function("sqr"), Binary(Op::Sub)];
+        let mut p = Problem::default();
+        for integer in [false, true] {
+            p.cols.push(Variable {
+                name: String::new(),
+                key: vec![],
+                lo: 0.,
+                up: if integer { 3. } else { 100. },
+                initial: 0.,
+                integer,
+            });
+        }
+        p.rows.push(Row {
+            name: String::new(),
+            key: vec![],
+            sense: "e",
+            expression: expression.clone(),
+            folded: expression.clone(),
+            affine: None,
+            rhs: 0.,
+            level_shift: 0.,
+            line: 1,
+            pair: None,
+        });
+        let compile = |p: &Problem| crate::nonlinear::compile(2, &p.rows, 1).unwrap();
+        let correct = compile(&p);
+        assert!(verify(&p, &correct, &[4., 2.]).is_some());
+        // A near integer, a wrong objective, and a bound violation are
+        // separate failures even when the polynomial is evaluated exactly.
+        for point in [[4., 2f64.next_up()], [4.1, 2.], [16., 4.], [f64::NAN, 0.]] {
+            assert!(verify(&p, &correct, &point).is_none());
+        }
+        let extra = [Number(1.), Binary(Op::Add)];
+        p.rows[0].expression.extend(extra);
+        assert!(verify(&p, &correct, &[4., 2.]).is_none());
+        p.rows[0].expression = expression.clone();
+        p.rows[0].folded.extend(extra);
+        assert!(verify(&p, &correct, &[4., 2.]).is_none());
+        let stale = compile(&p);
+        p.rows[0].folded = expression;
+        assert!(verify(&p, &stale, &[4., 2.]).is_none());
+    }
+}

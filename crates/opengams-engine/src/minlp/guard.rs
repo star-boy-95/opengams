@@ -116,6 +116,63 @@ fn same(written: &Form, mut other: Form, tolerance: f64, budget: &mut usize) -> 
 }
 
 impl Search<'_> {
+    /// A single polynomial equality defining an unbounded objective
+    /// leaves an independent affine column free to move forever. Check
+    /// the complete identity first, including its constant. Requiring
+    /// polynomial syntax rules out a hidden pole in a cancelled term.
+    pub(super) fn improving_ray(&self) -> Option<()> {
+        let def = self.definition.as_ref()?;
+        if self.p.rows.len() != 1 || self.graph.rows() != 1 {
+            return None;
+        }
+        let row = &self.p.rows[def.row];
+        let f = self.forms[def.row].as_ref()?;
+        let goal = f.line.a.get(&0)?;
+        let direction = f.line.a.iter().any(|(&j, c)| {
+            let v = &self.p.cols[j];
+            if j == 0 || v.integer || f.nonlinear_in(j) {
+                return false;
+            }
+            // z = -(a*x + rest) / goal. The sign of a/goal
+            // determines which end of x can improve sign*z.
+            let toward_upper = (c.is_positive() == goal.is_positive()) == (self.sign > 0.);
+            if toward_upper {
+                v.up == f64::INFINITY
+            } else {
+                v.lo == f64::NEG_INFINITY
+            }
+        });
+        if !direction {
+            return None;
+        }
+        let polynomial = |ops: &[Step]| {
+            ops.iter().all(|op| {
+                matches!(
+                    op,
+                    Step::Number(_)
+                        | Step::Column(_)
+                        | Step::Neg
+                        | Step::Function("sqr")
+                        | Step::Binary(Op::Add | Op::Sub | Op::Mul)
+                )
+            })
+        };
+        let mut budget = 100_000;
+        let ops = expression(&self.graph, *self.graph.roots.first()?, &mut budget)?;
+        if !polynomial(&row.expression) || !polynomial(&row.folded) || !polynomial(&ops) {
+            return None;
+        }
+        for steps in [row.folded.as_slice(), ops.as_slice()] {
+            same(
+                f,
+                Form::parse(steps, &self.p.cols, &mut budget)?,
+                0.,
+                &mut budget,
+            )?;
+        }
+        Some(())
+    }
+
     /// A fallback for operations outside the shared quadratic check.
     /// Require exact equality of every variable coefficient and of the
     /// entire tree of non-polynomial factors in all three representations.
