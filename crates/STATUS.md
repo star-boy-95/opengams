@@ -12,21 +12,24 @@ HiGHS runs through a small native boundary. The harness compares all
 symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
-The integrated MANAGE replay at 98ad054 matched all four programs,
+The integrated MANAGE replay at ee06317 matched all four programs,
 114 solves, pre-solve states and generated files on 0.6.4. The 39-solve
-baseline took 60.59 s in Rust and 159.45 s in Python. All four engine
-calls took 138.94 s and 420.49 s respectively. The Rust workflow including
-the application, recording and comparisons took 281.95 s. The runs
+baseline took 51.61 s in Rust and 159.45 s in Python. All four engine
+calls took 120.01 s and 420.49 s respectively. The Rust workflow including
+the application, recording and comparisons took 226.85 s. The runs
 used the same clock and memory inputs. Earlier baseline times were
-66.70 s at 17638fc, 69.13 s at d7ad92a and 67.54 s at 7582193.
-The 25–30 s target still needs a further speedup of at least two times.
+60.59 s at 98ad054, 66.70 s at 17638fc and 69.13 s at d7ad92a.
+Reaching 30 s requires cutting another 42% off the current time.
 Repeat on a quiet host before using these figures to predict deployment times.
 
-Single-core diagnostic runs before and after 9c9f4c7 took 68.00 s and
-61.96 s for the baseline with live clocks. Resolving directive names
-once cut assignment time from 39.24 to 33.78 s and generation from 10.26
-to 9.30 s. These instrumented timings are separate from parity. The
-next large cost in the samples is repeated domain validation.
+Single-core diagnostics with live clocks measured the baseline at 68.00 s
+before 9c9f4c7, 61.96 s after resolving directives and 50.58 s after
+d204ede, dc1c8c1 and 3e87bab. A compact index for set membership, one
+domain check per target compiled at the start of the walk and single-pass
+checks on reads brought assignments from 33.78 to 24.48 s and generation
+from 9.30 to 7.34 s. Candidate evaluation took 7.83 s, solving 4.51 s,
+source processing 1.79 s, applying results 1.77 s and verification 0.78 s.
+The next targets are repeated guard lookups and key construction.
 
 The generation change at d7ad92a matched 4,425 of 4,530 focused jobs
 for users, with three gains, no losses and no wrong claims. A release
@@ -49,9 +52,11 @@ jobs. All 6,520 paired pre-solve states matched exactly and there were
 no wrong solve claims. A time-limited MINLP found an incumbent only in
 Rust. Compared with 17638fc, four user matches were gained and nine lost.
 One loss is the deliberate source location correction described below.
-Seven are solutions adjacent to an active lower bound. The last is a
-quadratic with a zero eigenvalue for the exact decimal input. Check these
-with the saddle regressions before changing the curvature decision.
+Seven were solutions adjacent to an active lower bound. The last was a
+quadratic with a zero eigenvalue for the exact decimal input. Commits
+71557c0 and ee06317 recovered all eight in a 361-job release and debug
+replay with no user losses or wrong claims. Saddle checks still reject the
+negative direction. Keep the full replay totals until the next complete run.
 
 The 11,307 successful user matches took 217.00 s Rust and 375.71 s Python.
 The 10,836 successes matching the original measure took 210.20 s versus
@@ -78,16 +83,15 @@ and writes `public-recheck.jsonl` without replacing `public.jsonl`. Those
 same inputs had 236 original and 249 user matches in the complete run.
 The other 32 programs have only the earlier measurement.
 
-The 272-program recheck with long operator chains and balanced groups,
-before the final conservative nesting limit in c9dd96c, matched 252 on
-the original measure and 262 for users. All 261 previous user matches
-held. A power model now agrees on withholding prices when the fixed LP
-could not reconstruct a vertex. Three reference timeouts stayed unmeasured,
-seven user comparisons differed and 133 paired pre-solve states matched.
-There were no wrong claims in 269 audits. The second solve of one
-time-limited job found a new incumbent. Engine times were 531.70 s Rust
-and 1,118.39 s Python. The 147 successful user matches alone took 134.94 s
-and 401.07 s. Rust wall time was 553.42 s on this shared host.
+The 272-program recheck at 98ad054 matched 252 on the original
+measure and 262 for users, unchanged from the previous recheck.
+Three reference timeouts stayed unmeasured, seven user comparisons
+differed and 133 paired pre-solve states matched. There were no wrong
+claims in 269 audits. Engine times were 615.44 s Rust and 1,118.39 s
+Python. The 147 successful user matches alone took 214.69 s and 401.07 s.
+Rust wall time was 728.23 s on this shared host. One matching energy
+model (0118bf01) rose from 6.84 to 89.08 s and took 88.63 s on a repeat
+at ee06317. Investigate before attributing the slowdown to host load.
 
 The 289 audited jobs took 950.27 s in Rust and 1,416.44 s in Python.
 Among the 143 successful user matches, the times were 326.63 s and
