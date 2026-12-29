@@ -347,6 +347,33 @@ pub fn affine_enclosure(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
     let exact = Exact::rebuild(ops)?.value(|j| rational(*x.get(j)?))?;
     outward_pair(&exact)
 }
+
+/// Check the point over every possible value of an omitted column.
+/// A lost coefficient can move the residual in either direction. Keep
+/// repeated occurrences tied to the same value in the original row.
+#[cfg(feature = "native")]
+pub(crate) fn written_range(
+    p: &Problem,
+    row: &crate::generate::Row,
+    x: &[f64],
+) -> Option<[f64; 2]> {
+    if p.omitted.is_empty()
+        || !row
+            .expression
+            .iter()
+            .any(|op| matches!(op, Step::Absent(_)))
+    {
+        return row.interval(x);
+    }
+    let original = Exact::rebuild(&row.expression)?;
+    interval_of(&original, |j| {
+        if j < p.cols.len() {
+            Some([*x.get(j)?; 2])
+        } else {
+            p.omitted.get(&(usize::MAX - j)).copied()
+        }
+    })
+}
 fn outward_pair(exact: &Q) -> Option<[f64; 2]> {
     let v = exact.to_f64()?;
     let rounded = rational(v)?;

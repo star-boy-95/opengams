@@ -124,6 +124,23 @@ impl System {
 mod tests {
     use crate::{Job, run};
     #[test]
+    fn a_lost_variable_in_a_live_row_must_not_be_set_to_zero() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "variables x,y,z; equations e,f;
+                e.. x+(1e16+1-1e16)*y=e=2; f.. z=e=0; y.lo=1; y.up=3;
+                model m/all/; solve m using nlp maximizing z;"
+                .into(),
+            ..Default::default()
+        });
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"], 7, "{out}");
+        assert_eq!(s["solve_status"], 4);
+        assert_eq!(s["primal"], serde_json::json!([0., 2.]));
+    }
+    #[test]
     fn a_missing_slope_requires_the_entire_original_box() {
         if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
             return;

@@ -99,6 +99,9 @@ pub struct Problem {
     pub cols: Vec<Column>,
     pub rows: Vec<Row>,
     pub options: BTreeMap<String, f64>,
+    /// Bounds of unfixed variables that disappeared from the collected
+    /// model. Step::Absent uses their indices before column compaction.
+    pub omitted: BTreeMap<usize, [f64; 2]>,
     /// Presentation order for the free, unmatched MCP columns. The
     /// search continues to use first-appearance order.
     pub mcp_columns: Vec<usize>,
@@ -159,6 +162,7 @@ impl Problem {
                 // constant, even after its collected slope cancels.
                 original.push(Step::Number(col.lo));
             } else {
+                self.omitted.insert(i, [col.lo, col.up]);
                 original.push(Step::Absent(i));
             }
         }
