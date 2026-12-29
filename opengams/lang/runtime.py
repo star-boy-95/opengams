@@ -2430,9 +2430,9 @@ class GAMSRuntime:
             )
 
     def _exec_tool(self, stmt: ast.ExecuteStmt) -> None:
-        """Tools of GAMS are not available. Those of Windows only open or close windows, so the program can go on."""
+        """Tools of GAMS are not available. The program can only go on without the one that opens a file for the user."""
         name = stmt.command.split(maxsplit=1)[0] if stmt.command.strip() else ""
-        if not name.lower().startswith("win32."):
+        if name.lower() != "win32.shellexecute":
             raise NotSupportedError(f"executeTool: the GAMS tool {name!r} is not available in OpenGAMS", stmt.line)
         if self.check_only:
             return

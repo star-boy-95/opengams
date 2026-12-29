@@ -104,6 +104,7 @@ class ModelStatus(int, Enum):
     INTERMEDIATE_NON_INTEGER = 9
     INTEGER_INFEASIBLE = 10
     ERROR_UNKNOWN = 12
+    ERROR_NO_SOLUTION = 13
     NO_SOLUTION = 14
     SOLVED = 16  # CNS only: feasible square system (GAMS "Solved")
 

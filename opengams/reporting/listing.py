@@ -37,6 +37,7 @@ MODEL_STATUS_LABELS = {
     ModelStatus.INTERMEDIATE_NON_INTEGER: "9 Intermediate Non-Integer",
     ModelStatus.INTEGER_INFEASIBLE: "10 Integer Infeasible",
     ModelStatus.ERROR_UNKNOWN: "12 Error Unknown",
+    ModelStatus.ERROR_NO_SOLUTION: "13 Error No Solution",
     ModelStatus.NO_SOLUTION: "14 No Solution Returned",
     ModelStatus.SOLVED: "16 Solved",
 }

@@ -477,8 +477,7 @@ class SymbolScanner:
     def _in_name(self, token: str, low: str) -> None:
         if token == ";":
             self._state = "start"
-        elif low == "table" and self._first_name and (
-                self._kind in ("set", "var", "equ") or self._keyword in ("parameter", "parameters")):  # "Set Table s(i,j)"
+        elif low == "table" and self._first_name and self._kind in ("set", "var", "equ"):  # "Set Table s(i,j)"
             self._table = True
         elif low in _KINDS or low in _PREFIXES:
             self._begin(low)

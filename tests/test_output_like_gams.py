@@ -1195,14 +1195,30 @@ put out; put fr_a FR_A.l / e /;"""), "FR_A    3.500000000000000\ne\n")
                 self.assertEqual(run_gams(program).params["p"].values, {
                     ("a", "x"): 1, ("a", "y"): 2, ("b", "x"): 3, ("b", "y"): 4})
 
+    def test_table_with_a_data_list(self) -> None:
+        """The data were read as text, and the table was empty."""
+        for head in ("Table p(i)", "Parameter Table p(i)"):
+            with self.subTest(head), self.assertRaisesRegex(OpenGAMSError, "between slashes"):
+                run_gams(f"Set i / a /; {head} / a 5 /;")
+        run_gams("Set i / a /; Table p(i,i) cost in $/t of a/b;  Table q(i,i) 'x / y /';")
+
     def test_windows_tools_are_left_out(self) -> None:
         source = "Scalar a; a = 1; executeTool 'win32.ShellExecute \"plot.html\"'; a = errorLevel;"
         with self.assertLogs("opengams", "WARNING") as log:
             self.assertEqual(run_gams(source).params["a"].get(()), 1)
         self.assertIn("win32.ShellExecute", log.output[0])
-        for tool in ("executeTool.checkErrorLevel 'win32.ShellExecute x'", "executeTool 'csvread a.csv'", "executeTool.async 'win32.x'"):
+        for tool in ("executeTool.checkErrorLevel 'win32.ShellExecute x'", "executeTool 'csvread a.csv'", "executeTool 'win32.ExcelMerge a b'", "executeTool.async 'win32.ShellExecute x'"):
             with self.subTest(tool), self.assertRaises(OpenGAMSError):
                 run_gams(tool + ";")
+
+    def test_symbols_named_like_the_new_forms(self) -> None:
+        """Programs with such names ran before."""
+        for source, name, key, value in (
+                ("Parameter table price /5/;", "table", (), 5), ("Set i / a /; Parameter table(i) / a 5 /;", "table", ("a",), 5),
+                ("Scalar executeTool / 2 /; executeTool = 3;", "executetool", (), 3),
+                ("Parameters a / 1 /, executeTool 'win32.ShellExecute'; Scalar r; r = errorLevel;", "r", (), 0)):
+            with self.subTest(source):
+                self.assertEqual(run_gams(source).params[name].get(key), value)
 
     def test_path_for_cns(self) -> None:
         """S_MAIN: PATH solves MCP and CNS."""
