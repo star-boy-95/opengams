@@ -43,6 +43,49 @@ class Selection(unittest.TestCase):
             with backend("native"), self.assertRaisesRegex(OpenGAMSError, "python, rust or auto"):
                 opengams.run_gams("")
 
+    def test_auto_unavailable_reports_import_reason(self):
+        for module, reason in ((None, "opengams_fast"), (object(), "incompatible")):
+            with backend("auto"), patch.dict(sys.modules, opengams_fast=module), patch(
+                "sys.stderr", new_callable=io.StringIO
+            ) as log:
+                opengams.run_gams("scalar x;")
+                self.assertIn(reason, log.getvalue())
+                self.assertEqual(len(log.getvalue().splitlines()), 1)
+
+        import builtins
+
+        original = builtins.__import__
+
+        def broken(name, *args, **kwargs):
+            if name == "opengams_fast":
+                raise OSError("broken library\nsecond line")
+            return original(name, *args, **kwargs)
+
+        with backend("auto"), patch("builtins.__import__", broken), patch(
+            "sys.stderr", new_callable=io.StringIO
+        ) as log:
+            opengams.run_gams("scalar x;")
+            self.assertIn("broken library second line", log.getvalue())
+            self.assertEqual(len(log.getvalue().splitlines()), 1)
+
+    def test_auto_runtime_and_input_notices(self):
+        with patch.object(_backend, "select", return_value=("auto", object())), patch.object(
+            _backend, "invoke", side_effect=AssertionError
+        ), patch("sys.stderr", new_callable=io.StringIO) as log:
+            rt = opengams.GAMSRuntime()
+            with backend("python"), patch.object(_backend, "select", return_value=("python", None)):
+                rt.run_source("scalar x;")
+            rt.run_source("x=2;")
+            for callback in ("record_solve", "solve_callback"):
+                opengams.GAMSRuntime(**{callback: lambda *a: None}).run_source("scalar x;")
+            for value in (float("inf"), float("nan")):
+                opengams.run_gams("scalar a /1/;", param_overrides={"a": value})
+            lines = log.getvalue().splitlines()
+            self.assertEqual(len(lines), 5)
+            for reason, line in zip(["continuing runtime"] + ["custom callbacks"] * 2
+                                    + ["unsupported input"] * 2, lines):
+                self.assertIn(f"using Python ({reason}", line)
+
     def test_version_gate(self):
         for abi, version in ((1, opengams.__version__), (2, "wrong")):
             fake = SimpleNamespace(ABI_VERSION=abi, __version__=version)

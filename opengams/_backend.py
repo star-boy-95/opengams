@@ -35,6 +35,7 @@ def select():
             raise OpenGAMSError(
                 f"Rust engine unavailable. Install opengams-fast=={__version__} ({exc})"
             ) from exc
+        fallback(f"Rust engine unavailable: {exc}")
         return mode, None
     return mode, engine
 
@@ -108,7 +109,8 @@ def run(rt, source, *, manage_targets=None, on_report=None):
     mode, engine = select()
     if engine is None:
         return None
-    if ((rt.solve_callback or rt.record_solve) and manage_targets is None) or any(
+    callbacks = (rt.solve_callback or rt.record_solve) and manage_targets is None
+    if callbacks or any(
         (
             rt.ctx.names,
             rt.ctx.sets,
@@ -119,11 +121,11 @@ def run(rt, source, *, manage_targets=None, on_report=None):
             rt.ctx.source,
         )
     ):
+        reason = "custom callbacks" if callbacks else "continuing runtime"
         if mode == "auto":
+            fallback(reason, filename=rt.filename)
             return None
-        raise NotSupportedError(
-            "Rust engine unsupported: custom callbacks or a continuing runtime"
-        )
+        raise NotSupportedError(f"Rust engine unsupported: {reason}")
     external = _EXTERNAL.search(source)
     if mode == "auto" and external:
         fallback(
@@ -168,6 +170,7 @@ def run(rt, source, *, manage_targets=None, on_report=None):
         payload = json.dumps({"source": source, "options": opts}, allow_nan=False)
     except (ValueError, TypeError) as exc:
         if mode == "auto":
+            fallback(f"unsupported input: {exc}", filename=rt.filename)
             return None
         raise NotSupportedError(f"Rust engine unsupported input: {exc}") from exc
     from opengams._native_results import context, diagnostic
