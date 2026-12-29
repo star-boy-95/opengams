@@ -56,8 +56,10 @@ To enable the native IPOPT tests on this host also export
 The native Unix bridge opens this library only on demand. Supply an
 absolute path to an ABI-compatible shared object with 32-bit indices and
 double numbers. The 3.14.20 wheel passes primal, multiplier and iteration
-limit checks. The C boundary returns unverified candidates. Integrating
-the sparse callbacks with equation generation and verification is next.
+limit checks. The C boundary returns unverified candidates. Square systems
+now run through IPOPT. Bounds, source and collected residuals, row norms
+and finite values are checked before returning solved status. Additional
+work includes scaled starts, failure statuses and minimum confirmation.
 The verification paths now evaluate both source instructions and the
 collected graph with 448-bit directed rounding. A discarded variable must
 first cancel exactly, and an undefined interval cannot certify a point.
@@ -138,11 +140,11 @@ walks and conjunctions without reordering reductions. Large constant
 field writes use a default plus exceptions at the reference threshold
 of 100,000 tuples. Output and card restore the explicit records.
 The preprocessor indexes jump targets per include and can inspect
-prior declarations while an execution block is still open. Three Ghana
+prior declarations while an execution block is still open. All four Ghana
 invocations have reached their first solve. The first pre-solve snapshot
 matches bit for bit. The second has three premature model declarations
 and one parameter description difference. The third differs on a
-description and a scalar record. Equation uses now establish variable
+description and an indexed parameter record. Equation uses now establish variable
 domains before GDX reads. The latest capture recorded wall time, CPU,
 memory and date readings. These are replayed in order as external inputs. An unexpected function or missing reading is a gap and a
 successful run must consume the entire sequence. Clock-dependent
@@ -180,7 +182,8 @@ uses the unchanged reference, recording the inputs to each invocation,
 its first pre-solve snapshot, all solve records, final symbols and hashes
 of changed files. Reuse these observations with
 `python crates/parity/run.py --work "$WORK" manage --trust-model --report`. The private
-group currently contains four unsupported runs. The runner redacts diagnostics in verbose mode and keeps only aggregate counts
+group currently contains four unsupported runs (284.19 s Rust up to the
+unsupported solves, 427.42 s for full reference invocations). The runner redacts diagnostics in verbose mode and keeps only aggregate counts
 in git. Its Python times exclude writing the snapshots. This step measures
 replay with reference inputs. A full Rust integration still has to build
 the next step's inputs and compare the final artifacts.

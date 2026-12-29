@@ -16,6 +16,8 @@ pub mod lexer;
 #[cfg(feature = "native")]
 mod linear;
 mod model;
+#[cfg(feature = "native")]
+mod nonlinear;
 pub mod parser;
 mod proof;
 mod put;

@@ -265,6 +265,11 @@ impl Runtime<'_> {
                     .map(String::as_str)
             })
             .unwrap_or("auto");
+        #[cfg(feature = "native")]
+        if stmt.kind == "cns" && matches!(requested, "ipopt" | "auto") {
+            let result = crate::nonlinear::solve(&p, stmt)?;
+            return self.accept(stmt, &p, result);
+        }
         if !matches!(requested, "highs" | "auto") {
             return Err(Diagnostic::gap(
                 stmt.line,
