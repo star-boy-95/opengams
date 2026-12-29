@@ -32,7 +32,7 @@ pub(crate) enum Kernel {
     Sigmoid,
     Entropy,
 }
-pub(super) struct Local {
+pub(crate) struct Local {
     pub value: f64,
     pub first: [f64; 2],
     pub second: [f64; 3],
@@ -74,7 +74,7 @@ impl Kernel {
         }
     }
 
-    pub(super) fn at(self, x: f64, y: f64) -> Local {
+    pub(crate) fn at(self, x: f64, y: f64) -> Local {
         use Kernel::*;
         let unary = |v, d, dd| Local {
             value: v,

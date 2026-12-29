@@ -3,44 +3,40 @@
 use super::{Op, Step};
 use crate::arithmetic;
 use crate::error::{Diagnostic, Result};
+use crate::tape::kernel::Kernel;
 use num_rational::BigRational;
 use num_traits::ToPrimitive;
+use std::collections::BTreeMap;
 
 /// Evaluate the folded tree without regrouping additions or products.
 pub fn value(steps: &[Step], x: &[f64], line: usize) -> Result<f64> {
+    forward(steps, x, line, |_| {})
+}
+
+fn forward(steps: &[Step], x: &[f64], line: usize, mut save: impl FnMut(&[f64])) -> Result<f64> {
     let bad = || Diagnostic::gap(line, "invalid equation level expression");
     let mut stack: Vec<f64> = Vec::new();
     for &step in steps {
+        let start = stack.len().checked_sub(step.arity()).ok_or_else(bad)?;
+        let args = &stack[start..];
+        save(args);
         let v = match step {
             Step::Number(x) => x,
             Step::Column(j) => *x.get(j).ok_or_else(bad)?,
-            Step::Neg => -stack.pop().ok_or_else(bad)?,
-            Step::Function(name) => arithmetic::call(name, &[stack.pop().ok_or_else(bad)?], line)?,
-            Step::SmoothMin(sine) => {
-                let mu = stack.pop().ok_or_else(bad)?;
-                let b = stack.pop().ok_or_else(bad)?;
-                arithmetic::smooth_min(sine, stack.pop().ok_or_else(bad)?, b, mu).0
-            }
-            Step::Extremum(minimum) => {
-                let b = stack.pop().ok_or_else(bad)?;
-                let a = stack.pop().ok_or_else(bad)?;
-                if minimum { a.min(b) } else { a.max(b) }
-            }
+            Step::Neg => -args[0],
+            Step::Function(name) => arithmetic::call(name, args, line)?,
+            Step::SmoothMin(sine) => arithmetic::smooth_min(sine, args[0], args[1], args[2]).0,
+            Step::Extremum(true) => args[0].min(args[1]),
+            Step::Extremum(false) => args[0].max(args[1]),
             Step::Binary(op) => {
-                let b = stack.pop().ok_or_else(bad)?;
-                let a = stack.pop().ok_or_else(bad)?;
+                let (a, b) = (args[0], args[1]);
                 match op {
                     Op::Add => a + b,
                     Op::Sub => a - b,
                     Op::Mul => a * b,
                     Op::Div => a / b,
-                    Op::Pow => {
-                        if a < 0. && (b - b.round()).abs() < 1e-12 {
-                            a.powf(b.round())
-                        } else {
-                            a.powf(b)
-                        }
-                    }
+                    Op::Pow if a < 0. && (b - b.round()).abs() < 1e-12 => a.powf(b.round()),
+                    Op::Pow => a.powf(b),
                     _ => return Err(bad()),
                 }
             }
@@ -49,12 +45,101 @@ pub fn value(steps: &[Step], x: &[f64], line: usize) -> Result<f64> {
         if !v.is_finite() {
             return Err(Diagnostic::gap(line, "non-finite equation activity"));
         }
+        stack.truncate(start);
         stack.push(v);
     }
     if stack.len() != 1 {
         return Err(bad());
     }
     stack.pop().ok_or_else(bad)
+}
+
+/// Reporting uses the folded expression's value *and* gradient. A
+/// singular derivative at a failed iterate makes the level undefined,
+/// unless its upstream multiplier is zero. Keep the two sweeps in tree
+/// order, separate from the collected derivative schedule used by IPOPT.
+pub fn gradient(steps: &[Step], x: &[f64], line: usize) -> Result<(f64, BTreeMap<usize, f64>)> {
+    let bad = || Diagnostic::gap(line, "undefined derivative in equation activity");
+    let mut inputs = Vec::with_capacity(steps.len());
+    let result = forward(steps, x, line, |args| {
+        let mut saved = [0.; 3];
+        saved[..args.len()].copy_from_slice(args);
+        inputs.push(saved);
+    })?;
+    let mut adjoints = vec![1.];
+    let mut slopes = BTreeMap::new();
+    for (i, (&step, [a, b, mu])) in steps.iter().zip(inputs).enumerate().rev() {
+        let adj = adjoints.pop().ok_or_else(bad)?;
+        if adj == 0. {
+            adjoints.extend(std::iter::repeat_n(0., step.arity()));
+            continue;
+        }
+        let pair = match step {
+            Step::Number(_) => continue,
+            Step::Column(j) => {
+                *slopes.entry(j).or_insert(0.) += adj;
+                continue;
+            }
+            Step::Absent(_) => return Err(bad()),
+            Step::Neg => {
+                adjoints.push(-adj);
+                continue;
+            }
+            Step::Function(name) => {
+                let k = Kernel::unary(name).ok_or_else(bad)?;
+                if k == Kernel::Tan && a.cos().abs() <= 1e-15 {
+                    return Err(bad());
+                }
+                let d = k.at(a, 0.).first[0];
+                if !d.is_finite() {
+                    return Err(bad());
+                }
+                adjoints.push(adj * d);
+                continue;
+            }
+            Step::SmoothMin(sine) => {
+                let [da, db] = arithmetic::smooth_min(sine, a, b, mu).1;
+                adjoints.extend([adj * da, adj * db, 0.]);
+                continue;
+            }
+            Step::Extremum(minimum) => {
+                if if minimum { a <= b } else { a >= b } {
+                    [adj, 0.]
+                } else {
+                    [0., adj]
+                }
+            }
+            Step::Binary(op) => match op {
+                Op::Add => [adj, adj],
+                Op::Sub => [adj, -adj],
+                Op::Mul => [adj * b, adj * a],
+                // Avoid squaring a tiny denominator or taking a reciprocal
+                // before scaling it by an equally small adjoint.
+                Op::Div => [adj / b, -(adj * (a / b)) / b],
+                Op::Pow if i > 0 && matches!(steps[i - 1], Step::Number(_)) => {
+                    let d = if b == 0. {
+                        0.
+                    } else if a < 0. && (b - b.round()).abs() < 1e-12 {
+                        b * a.powf(b.round() - 1.)
+                    } else {
+                        b * a.powf(b - 1.)
+                    };
+                    if !d.is_finite() {
+                        return Err(bad());
+                    }
+                    [adj * d, 0.]
+                }
+                Op::Pow if a > 0. => [adj * b * a.powf(b - 1.), adj * a.powf(b) * a.ln()],
+                _ => return Err(bad()),
+            },
+        };
+        adjoints.extend(pair);
+    }
+    if !adjoints.is_empty() || slopes.values().any(|v| !v.is_finite()) {
+        return Err(bad());
+    }
+    slopes.retain(|_, v| *v != 0.);
+    Ok((result, slopes))
 }
 
 /// Collect only constants reached through +, - and unary negation. The
@@ -97,6 +182,42 @@ pub fn shift(steps: &[Step], rhs: f64, line: usize) -> Result<f64> {
 mod tests {
     use super::*;
     use Step::*;
+    #[test]
+    fn reverse_sweep_visits_only_active_derivatives() {
+        let sqrt = [Column(0), Function("sqrt")];
+        assert_eq!(value(&sqrt, &[0.], 1).unwrap(), 0.);
+        assert!(gradient(&sqrt, &[0.], 1).is_err());
+        let square = [sqrt[0], sqrt[1], Function("sqr")];
+        assert_eq!(gradient(&square, &[0.], 1).unwrap(), (0., BTreeMap::new()));
+        for name in ["arcsin", "arccos"] {
+            assert!(gradient(&[Column(0), Function(name)], &[1.], 1).is_err());
+        }
+        let power = [Column(0), Column(1), Binary(Op::Pow)];
+        assert!(gradient(&power, &[-2., 2.], 1).is_err());
+        let fixed = [Column(0), Number(2.), Binary(Op::Pow)];
+        assert_eq!(gradient(&fixed, &[-2.], 1).unwrap().1[&0], -4.);
+    }
+    #[test]
+    fn repeated_columns_and_small_denominators() {
+        let div = [
+            Column(0),
+            Column(1),
+            Binary(Op::Div),
+            Column(0),
+            Binary(Op::Add),
+        ];
+        let (_, s) = gradient(&div, &[1., 2.], 1).unwrap();
+        assert_eq!(s, BTreeMap::from([(0, 1.5), (1, -0.25)]));
+        let tiny = [
+            Column(0),
+            Number(1e-310),
+            Binary(Op::Div),
+            Number(1e-310),
+            Binary(Op::Mul),
+        ];
+        assert_eq!(gradient(&tiny, &[0.], 1).unwrap().1[&0], 1.);
+    }
+
     #[test]
     fn constants_below_a_product_do_not_move_to_the_bound() {
         let expr = [

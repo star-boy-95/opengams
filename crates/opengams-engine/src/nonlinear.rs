@@ -488,6 +488,23 @@ mod tests {
     use super::*;
     use crate::{Job, run};
     #[test]
+    fn singular_derivative_at_an_interrupted_point_has_no_level() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let source = "variable x; x.l=1; equation e;e..sqrt(x)=e=0; option cns=ipopt; model m/all/; solve m using cns;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        let first = &out["solves"][0];
+        assert_eq!(first["model_status"], 13, "{out}");
+        assert_eq!(first["solve_status"], 5);
+        assert_eq!(first["equation_levels"][0], "UNDF");
+        assert_eq!(out["state"]["models"]["m"]["results"]["numinfes"], "NA");
+    }
+
+    #[test]
     fn impossible_linear_row_must_agree_with_the_source() {
         use crate::algebra::{Step::*, fold};
         use crate::arithmetic::Op;

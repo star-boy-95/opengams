@@ -38,7 +38,7 @@ impl Row {
             a.value(x)
                 .ok_or_else(|| Diagnostic::gap(self.line, "missing activity column"))
         } else {
-            algebra::activity::value(&self.folded, x, self.line)
+            algebra::activity::gradient(&self.folded, x, self.line).map(|(value, _)| value)
         }
     }
     pub fn bounds(&self) -> (f64, f64) {
