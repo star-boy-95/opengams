@@ -267,8 +267,15 @@ fn dimensions(sets: &mut [Symbol], labels: &Labels) -> FileResult<HashMap<String
         .collect::<HashMap<_, _>>();
     let mut sizes = HashMap::from([("*".to_owned(), 1)]);
     let mut opened = HashSet::new();
-    for start in 0..sets.len() {
-        let mut stack = vec![(start, 0)];
+    for symbol in sets.iter() {
+        // Resolve the declared domain first, in the same stack order as
+        // domain_dimension. A circular reference is attributed to the
+        // first name revisited along the domain, including indirect cycles.
+        let mut stack = symbol
+            .domain
+            .iter()
+            .filter_map(|d| index.get(d).map(|&i| (i, 0)))
+            .collect::<Vec<_>>();
         while let Some((i, next)) = stack.last_mut() {
             let s = &sets[*i];
             if sizes.contains_key(&s.name) {
@@ -278,7 +285,7 @@ fn dimensions(sets: &mut [Symbol], labels: &Labels) -> FileResult<HashMap<String
             if *next == 0 && !opened.insert(*i) {
                 return Err(format!("The domain of set '{}' is circular", s.name));
             }
-            if let Some(name) = s.domain.get(*next) {
+            if let Some(name) = s.domain.iter().rev().nth(*next) {
                 *next += 1;
                 if let Some(&j) = index.get(name)
                     && !sizes.contains_key(name)
@@ -292,6 +299,13 @@ fn dimensions(sets: &mut [Symbol], labels: &Labels) -> FileResult<HashMap<String
             sizes.insert(s.name.clone(), n);
             stack.pop();
         }
+        let width = dimension(&symbol.domain, &sizes)?;
+        sizes.entry(symbol.name.clone()).or_insert_with(|| {
+            symbol
+                .records
+                .first()
+                .map_or(width.max(1), |(k, _)| k.len())
+        });
     }
     for s in sets {
         let width = dimension(&s.domain, &sizes)?;

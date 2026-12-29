@@ -412,7 +412,9 @@ impl Runtime<'_> {
             .set(name)
             .ok_or_else(|| Diagnostic::gap(r.line, "undeclared set"))?;
         if !s.domain.is_empty() {
-            return self.validate_key(name, &s.domain, key, r.line, true);
+            // A declared arity mismatch is already reported by the checker.
+            // The execution-time shape can also come from a data load.
+            return self.validate_key(name, &s.domain, key, r.line, false);
         }
         if key.len() != s.dim {
             return Err(Diagnostic::eval(

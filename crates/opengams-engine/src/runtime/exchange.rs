@@ -98,11 +98,25 @@ impl Runtime<'_> {
                 .and_then(|path| files::atomic_write(&path, &bytes))
                 .map_err(|why| err(format!("cannot write GDX file {file}: {why}")))
         } else {
-            let path = files::input(&file, self.options)
-                .ok_or_else(|| err(format!("File not found: {}", e.filename)))?;
+            let Some(path) = files::input(&file, self.options) else {
+                if e.filename.is_empty() {
+                    // Batch programs use execError to inspect a missing
+                    // result selected with put_utility 'gdxin'.
+                    self.log
+                        .push(format!("*** execute_{action}: file not found: {filename}"));
+                    self.system
+                        .set("execerror", self.system.errors() + 1., e.line)?;
+                    return Ok(());
+                }
+                return Err(err(format!("File not found: {filename}")));
+            };
             let input =
                 File::open(&path).map_err(|why| err(format!("Cannot read {file}: {why}")))?;
             let mut reader = Reader::open(input, &file).map_err(err)?;
+            reader.record_path = std::path::Path::new(".")
+                .join(path)
+                .to_string_lossy()
+                .into_owned();
             self.load(&mut reader, e)
         }
     }
@@ -602,6 +616,75 @@ impl Runtime<'_> {
 mod tests {
     use crate::{Job, Options, run};
     use serde_json::json;
+    #[test]
+    fn a_missing_indirect_load_counts_until_execerror_is_reset() {
+        let tmp = crate::source::files::Scratch::default();
+        let root = tmp.directory(None, 1).unwrap();
+        let path = root.join("missing.gdx");
+        let src = format!(
+            "scalar n; parameter p; put_utility 'gdxin' / '{}'; execute_load p;",
+            path.display()
+        );
+        let execute = |text: String| {
+            run(&Job {
+                source: text,
+                options: Options {
+                    io_root: Some(root.clone()),
+                    ..Default::default()
+                },
+            })
+        };
+        let v = execute(src.clone());
+        assert_eq!(
+            v["error"]["message"], "1 execution error(s) (see the log)",
+            "{v}"
+        );
+        let v = execute(format!(
+            "{src} execute_loadpoint p; n = execError; execError = 0; display n;"
+        ));
+        assert_eq!(v["state"]["displays"][0]["data"], 2., "{v}");
+        assert_eq!(
+            v["state"]["log"][0],
+            format!("*** execute_load: file not found: {}", path.display())
+        );
+        let v = execute(format!(
+            "parameter p; execute_load '{}',p; execError=0;",
+            path.display()
+        ));
+        assert_eq!(
+            v["error"]["message"],
+            format!("File not found: {}", path.display())
+        );
+    }
+
+    #[test]
+    fn both_storage_formats_locate_an_undeclared_acronym() {
+        let tmp = crate::source::files::Scratch::default();
+        let root = tmp.directory(None, 1).unwrap();
+        for ext in ["gdx", "json"] {
+            let path = root.join(format!("p.{ext}"));
+            let execute = |text: &str| {
+                run(&Job {
+                    source: text.replace("FILE", &path.to_string_lossy()),
+                    options: Options {
+                        io_root: Some(root.clone()),
+                        ..Default::default()
+                    },
+                })
+            };
+            let v = execute("acronym blue; parameter p /blue/; execute_unload 'FILE',p;");
+            assert!(v["state"].is_object(), "{v}");
+            let v = execute("parameter p; execute_load 'FILE',p;");
+            assert_eq!(
+                v["error"]["message"],
+                format!(
+                    "{}, symbol p: acronym blue is not declared by the reading program",
+                    path.display()
+                ),
+                "{v}"
+            );
+        }
+    }
     #[test]
     fn subsets_and_point_preserve_program_labels_and_bounds() {
         let folder = std::env::temp_dir().join(format!("og-io-{}", std::process::id()));
