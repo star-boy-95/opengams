@@ -4,6 +4,7 @@ use crate::arithmetic::{self, Op, flag, truth};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
 use crate::runtime::{Env, Runtime};
+use crate::sparse::Segment;
 
 const UNORDERED: &str = "is not ordered: its labels appear in another order earlier in the program. Declare the set before that place, or write $offOrder to use the order of the labels";
 const MAX_VISITS: usize = 50_000_000;
@@ -169,10 +170,15 @@ impl Domain {
             }
             return Ok(());
         }
-        if size > MAX_VISITS {
+        let plan = if size > 16 && !self.filters.is_empty() {
+            self.segments(rt, env)
+        } else {
+            Vec::new()
+        };
+        if size > MAX_VISITS && self.visits(rt, &plan) > MAX_VISITS {
             return Err(Diagnostic::gap(1, "dense domain exceeds the visit limit"));
         }
-        self.step(rt, 0, &mut frame, visit)
+        self.step(rt, 0, &mut frame, visit, &plan)
     }
     fn step(
         &self,
@@ -180,6 +186,7 @@ impl Domain {
         pos: usize,
         env: &mut Env,
         visit: &mut dyn FnMut(&Env) -> Result<()>,
+        plan: &[Option<Segment<'_>>],
     ) -> Result<()> {
         let Some(name) = self.axes.get(pos) else {
             if self.accepts(rt, env)? {
@@ -187,6 +194,36 @@ impl Domain {
             }
             return Ok(());
         };
+        if let Some(Some(segment)) = plan.get(pos) {
+            match segment {
+                Segment::Same(other) => {
+                    if let Some(&[x]) = env.get(other).map(Vec::as_slice)
+                        && self.bind_tuple(rt, pos, &[x], env)
+                    {
+                        self.step(rt, pos + 1, env, visit, plan)?;
+                    }
+                }
+                Segment::Rows { set, prefix, width } => {
+                    let key = prefix
+                        .iter()
+                        .map(|n| env.get(n).and_then(|k| k.first()).copied())
+                        .collect::<Option<Key>>()
+                        .ok_or_else(|| Diagnostic::gap(1, "missing relation prefix"))?;
+                    for (tuple, _) in set.elements.range(key.clone()..) {
+                        let Some(tail) = tuple.strip_prefix(key.as_slice()) else {
+                            break;
+                        };
+                        if tail.len() != *width {
+                            return Err(Diagnostic::gap(1, "inconsistent relation arity"));
+                        }
+                        if self.bind_tuple(rt, pos, tail, env) {
+                            self.step(rt, pos + width, env, visit, plan)?;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
         let set = rt
             .set(name)
             .ok_or_else(|| Diagnostic::gap(1, "missing domain"))?;
@@ -201,7 +238,7 @@ impl Domain {
                     slot.clear();
                     slot.push(label);
                 }
-                self.step(rt, pos + 1, env, visit)?;
+                self.step(rt, pos + 1, env, visit, plan)?;
             }
             return Ok(());
         }
@@ -209,7 +246,7 @@ impl Domain {
             if let Some(slot) = env.get_mut(name) {
                 slot.clone_from(key);
             }
-            self.step(rt, pos + 1, env, visit)?;
+            self.step(rt, pos + 1, env, visit, plan)?;
         }
         Ok(())
     }
