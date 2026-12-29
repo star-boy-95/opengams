@@ -326,7 +326,7 @@ impl Parser<'_> {
             }
             "display" => {
                 self.next();
-                let condition = self.condition()?;
+                let condition = self.conjunction()?;
                 let mut items = Vec::new();
                 while !self.end() && !self.at(";") {
                     items.push(self.expr(0, 0)?);
@@ -348,6 +348,18 @@ impl Parser<'_> {
                 let name = self.name()?;
                 let target = self.reference(name, 0)?;
                 let condition = self.condition()?;
+                if let Some(first) = condition
+                    && self.at("$")
+                {
+                    // Equation heads may be guarded several times. An
+                    // assignment accepts only a single dollar condition.
+                    let extra = self.peek().clone();
+                    let joined = self.join_conditions(first)?;
+                    if !self.take("..") {
+                        return Err(extra.expected("'='"));
+                    }
+                    return self.definition(target, Some(joined));
+                }
                 if self.take("..") {
                     return self.definition(target, condition);
                 }
@@ -532,6 +544,21 @@ impl Parser<'_> {
             Ok(None)
         }
     }
+    fn conjunction(&mut self) -> Result<Option<Id>> {
+        self.condition()?
+            .map(|c| self.join_conditions(c))
+            .transpose()
+    }
+    fn join_conditions(&mut self, mut left: Id) -> Result<Id> {
+        let line = self.program.exprs[left].line;
+        while let Some(right) = self.condition()? {
+            left = self
+                .program
+                .exprs
+                .add(line, Expr::Binary(Op::And, left, right))?;
+        }
+        Ok(left)
+    }
     // Every operator is left associative, including power. Unary signs bind
     // less tightly than power, except on the right hand side of a power.
     fn expr(&mut self, min: u8, depth: usize) -> Result<Id> {
@@ -666,7 +693,27 @@ impl Parser<'_> {
                             .add(t.line, Expr::Text(text.to_ascii_lowercase()))?,
                     );
                 } else if t.kind == Kind::Name {
-                    args.push(self.expr(5, depth + 1)?);
+                    let start = self.pos;
+                    let mut arg = self.expr(6, depth + 1)?;
+                    // A subscript can have one lag or lead. Only the
+                    // parenthesized amount can contain additive terms.
+                    if let Some((op, 5)) = Op::parse(&self.peek().text) {
+                        let line = self.next().line;
+                        let amount = self.expr(6, depth + 1)?;
+                        if self.at("+") || self.at("-") {
+                            let ident = &self.tokens[start];
+                            return Err(ident.error(format!(
+                                "A lag or lead of several terms needs parentheses: {}{}(...)",
+                                ident.text,
+                                op.text()
+                            )));
+                        }
+                        arg = self
+                            .program
+                            .exprs
+                            .add(line, Expr::Binary(op, arg, amount))?;
+                    }
+                    args.push(arg);
                 } else {
                     return Err(t.error(format!("Invalid index argument: {}", t.describe())));
                 }
@@ -822,6 +869,30 @@ mod tests {
         };
         assert!(matches!(program.exprs[a].expr, Expr::Binary(Op::Pow, _, _)));
     }
+    #[test]
+    fn index_lags_have_one_multiplicative_amount() {
+        for op in ["+", "-", "++", "--"] {
+            for amount in ["1+1", "(1+1)", "2*j"] {
+                let src = preprocess(&Job {
+                    source: format!("parameter p(i); p(I{op}{amount})=2;"),
+                    ..Default::default()
+                })
+                .unwrap();
+                let result = parse(&src);
+                if amount == "1+1" {
+                    let err = result.unwrap_err();
+                    assert_eq!((err.line, err.col), (1, 19));
+                    assert_eq!(
+                        err.message,
+                        format!("A lag or lead of several terms needs parentheses: I{op}(...)")
+                    );
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+
     #[test]
     fn limits_untrusted_nesting() {
         let src = preprocess(&Job {

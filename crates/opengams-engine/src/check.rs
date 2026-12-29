@@ -307,16 +307,7 @@ impl<'a> Checker<'a> {
                     if self.symbols[name].kind != SymbolKind::Eq {
                         return Err(Diagnostic::gap(line, "equation name conflict"));
                     }
-                    if self.models.definitions.insert(name.clone(), def).is_some()
-                        && !self.source.modes(line).enabled("multir")
-                    {
-                        return Err(Diagnostic::eval(
-                            line,
-                            format!(
-                                "Equation '{name}' is already defined (use $onMultiR to replace it)"
-                            ),
-                        ));
-                    }
+                    self.models.definitions.insert(name.clone(), def);
                     self.reference(&def.head, true)?;
                     for &arg in &def.head.args {
                         self.index_expression(arg, true)?;

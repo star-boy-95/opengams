@@ -159,12 +159,17 @@ impl<'a> Runtime<'a> {
     }
 
     pub(crate) fn install_declarations(&mut self) -> Result<()> {
-        self.install_checked_declarations(&Default::default())
+        self.install_checked_declarations(None)
     }
 
-    fn install_checked_declarations(&mut self, checks: &crate::check::LabelChecks) -> Result<()> {
+    fn install_checked_declarations(
+        &mut self,
+        checks: Option<&crate::check::LabelChecks>,
+    ) -> Result<()> {
         for (position, stmt) in self.program.statements.iter().enumerate() {
-            checks.validate(position, self)?;
+            if let Some(checks) = checks {
+                checks.validate(position, self)?;
+            }
             if let Statement::Files(_, specs) = stmt {
                 for f in specs {
                     self.put.declare(f);
@@ -188,7 +193,12 @@ impl<'a> Runtime<'a> {
                 }
             }
             if let Statement::Define(e) = stmt {
-                self.infer_equation(e)?;
+                if checks.is_none() {
+                    // A preprocessing prefix supplies dimensions for loads.
+                    self.infer_equation(e)?;
+                } else if !self.models.definitions.contains_key(&e.head.name) {
+                    self.install_equation(e)?;
+                }
             }
             if let Statement::Alias(line, groups) = stmt {
                 for names in groups {
@@ -224,36 +234,11 @@ impl<'a> Runtime<'a> {
         )?;
         // First definitions take effect at compile time. Replacements
         // and model lists must wait for their own position in the run.
-        for stmt in &self.program.statements {
-            if let Statement::Define(e) = stmt {
-                self.models
-                    .definitions
-                    .entry(e.head.name.clone())
-                    .or_insert(e);
-            }
-        }
-        let mut env = Env::new();
-        self.install_checked_declarations(&checks)?;
+        self.install_checked_declarations(Some(&checks))?;
         if let Some(values) = overrides {
             self.apply_overrides(values)?;
         }
-        for (name, def) in &self.models.definitions {
-            if let Some(eq) = self.eqs.get_mut(name) {
-                eq.define_equation(def.relation);
-                if eq.domain.is_empty() && !def.head.args.is_empty() && !eq.scalar {
-                    eq.domain = def
-                        .head
-                        .args
-                        .iter()
-                        .map(|&id| match &self.program.exprs[id].expr {
-                            Expr::Ref(r) if r.args.is_empty() => r.name.clone(),
-                            _ => "*".into(),
-                        })
-                        .collect();
-                }
-                eq.scalar = eq.domain.is_empty();
-            }
-        }
+        let mut env = Env::new();
         for stmt in &self.program.statements {
             match stmt {
                 Statement::Declare(items) => {
@@ -270,11 +255,10 @@ impl<'a> Runtime<'a> {
                     }
                 }
                 Statement::Define(e) => {
-                    if let Some(old) = self.models.definitions.insert(e.head.name.clone(), e)
+                    if let Some(&old) = self.models.definitions.get(&e.head.name)
                         && !std::ptr::eq(old, e)
-                        && let Some(eq) = self.eqs.get_mut(&e.head.name)
                     {
-                        eq.set_type(e.relation);
+                        self.install_equation(e)?;
                     }
                 }
                 _ => self.execute(stmt, &mut env)?,

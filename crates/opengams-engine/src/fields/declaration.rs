@@ -147,6 +147,11 @@ impl Runtime<'_> {
                 }
                 return Ok(f.domain.clone());
             }
+            if f.equation
+                && let Some(def) = self.models.definitions.get(name)
+            {
+                self.check_equation_head(def, new, item.line)?;
+            }
             for key in f.keys() {
                 self.validate_key(name, new, key, item.line, false)?;
             }

@@ -1,4 +1,5 @@
 //! Domain sets, alias resolution and the declarations pass.
+mod equation;
 mod implicit;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
