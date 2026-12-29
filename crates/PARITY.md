@@ -2,11 +2,11 @@
 
 | Source | Programs | Equal | Different | Unsupported or unmeasured | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| tests | 14773 | 11649 | 991 | 2133 | 6426/6426 |
+| tests | 14773 | 11986 | 857 | 1930 | 6426/6426 |
 | library | 7 | 7 | 0 | 0 | 7/7 |
 | tutorials | 7 | 6 | 1 | 0 | 7/7 |
 | public | 304 | 212 | 40 | 52 | 125/130 |
-| random | 5000 | 4858 | 90 | 52 | 5000/5000 |
+| random | 5000 | 4869 | 79 | 52 | 5000/5000 |
 | steel | 1 | 1 | 0 | 0 | 1/1 |
 | manage | 4 | 4 | 0 | 0 | 4/4 |
 

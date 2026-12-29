@@ -9,13 +9,13 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 11,649 currently match, of which 8,847 completed without a refusal.
+jobs. 11,986 currently match, of which 9,107 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
-have identical pre-solve snapshots. 4,858 match through termination,
-including 1,464 matching refusals. The group has 90 differences and 52 gaps. The
+have identical pre-solve snapshots. 4,869 match through termination,
+including 1,464 matching refusals. The group has 79 differences and 52 gaps. The
 latest test replay reached 6,426 matching pre-solve states in 6,426
-comparable programs. The 8,847 matching test successes took 82.29 s
-Python and 57.10 s Rust with a pinned copy of 7718aee. These times
+comparable programs. The 9,107 matching test successes took 84.59 s
+Python and 67.73 s Rust with a pinned copy of 68ddd48. These times
 overlap other work and are indicative only.
 98 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
@@ -299,8 +299,13 @@ also compare irrational coefficients independently of the solution.
 The sparse sum merge at 64bea5f preserves all 1,207 focused outcomes.
 Its separate calibration replay matched the complete observation in
 6.87 s vs 8.67 s for Python with concurrent workloads. End-to-end
-comparisons above are still from the earlier builds. Next settle cancelled
-terms over the original variable bounds. Other work covers nonlinear
-proofs, language diagnostics and the built-in augmented Lagrangian solver.
+comparisons above are still from the earlier builds. At 68ddd48 the
+full replay gained 337 matches with no regressions. Cancelled and
+fixed rows are checked before their bounds are discarded. Constant
+objectives use an equation solve and recover the original marginals,
+sharing iteration limits with a possible retry. Infinite bounds,
+indexed extrema and undefined free-row levels have dedicated tests.
+Next improve MCP precision, smooth functions, nonlinear certificates
+and the built-in augmented Lagrangian solver.
 Keep the reference at 0.6.3 through this phase. Re-record the oracle
 against current main in a distinct cache after closing these gaps.
