@@ -427,3 +427,15 @@ the next full sweep. One tiny linear objective still requires a scaled
 proof of unboundedness. The current result withholds optimality there.
 The recording harness now frees the solver process before decoding
 large MANAGE observations to reduce simultaneous memory use.
+
+## Public replay on 0.6.4
+
+The d84e88d replay matched 218/304 programs on the original metric
+and 224/304 for users. 95 of the original matches ran successfully.
+All 141 paired pre-solve states matched. The 286 audited jobs showed
+no unsupported success claims. 17 were still awaiting an observation,
+one Rust run timed out during host memory pressure, and 19 had a Rust
+feature gap. Among 44 user-visible differences, 28 concerned reduced
+costs and six concerned MIP bounds. Repeat the affected jobs and the
+timings before comparing speeds. Never use execution flags for public
+programs.
