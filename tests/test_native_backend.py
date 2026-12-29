@@ -100,7 +100,9 @@ class Selection(unittest.TestCase):
         from opengams._native_files import snapshot
 
         with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as work:
-            root, stage = Path(folder), Path(work)
+            # Match the dispatcher. macOS /var and Windows short temp
+            # names can point to the same folder under a different spelling.
+            root, stage = Path(folder).resolve(), Path(work).resolve()
             (root / "file").touch()
             os.link(root / "file", root / "alias")
             with self.assertRaisesRegex(OSError, "link or special file"):
@@ -110,7 +112,9 @@ class Selection(unittest.TestCase):
         from opengams._native_files import publish, snapshot
 
         with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as work:
-            root, stage = Path(folder), Path(work)
+            # Match the dispatcher. macOS /var and Windows short temp
+            # names can point to the same folder under a different spelling.
+            root, stage = Path(folder).resolve(), Path(work).resolve()
             for name in ("first", "second"):
                 (root / name).write_text("before")
             before = snapshot(root, stage)
