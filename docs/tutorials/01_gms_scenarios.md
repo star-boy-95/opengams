@@ -15,7 +15,7 @@ Two plants produce over three periods (`t1*t3`) and can hold inventories. Demand
 
 - **`$if not set`**: default values for the freight rate (`--freight`) and the longest allowed distance (`--max_dist`), which you can change on the command line.
 - **A dynamic set `route(i,j)`**: the routes allowed in a scenario.
-- **`File` and `put`** with `pc = 5`: writes the CSV file `scenario_summary.csv`.
+- **`File` and `put`** with `pc = 5` (comma-delimited format): writes the CSV file `scenario_summary.csv`.
 
 Save the following model as `scenario_model.gms` (the commands below use that name):
 
@@ -150,6 +150,8 @@ fuel_shock         1.000       1.000     574.452    2490.000
 high_demand        1.000       1.000     476.853    2788.800
 corridor_cut       4.000       1.000
 ```
+
+`end_inv` is zero in every scenario, so `Display` leaves that column out.
 
 **Why is `corridor_cut` infeasible (`modelstat` 4)?** It allows only distances up to 2.4, but New York is 2.5 away from both plants. No route is left to meet its demand. The loop continues after an infeasible solve, as in GAMS, so always check `modelstat`.
 

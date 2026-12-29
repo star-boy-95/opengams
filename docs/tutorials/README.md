@@ -1,6 +1,6 @@
 # OpenGAMS Tutorials
 
-Four complete examples. Install OpenGAMS first, as shown in the [README](../../README.md#install). `pip install opengams` is enough: the examples need no other solver and no other package.
+Five complete examples. Install OpenGAMS first, as shown in the [README](../../README.md#install). `pip install opengams` is enough: the examples need no other solver and no other package.
 
 | Tutorial | What you do | You need to know |
 | --- | --- | --- |
@@ -8,6 +8,7 @@ Four complete examples. Install OpenGAMS first, as shown in the [README](../../R
 | [2. Models in Python](02_opengamspy.md) | An electricity model, a consumer model and a carbon price scenario, written in Python instead of GAMS | Python |
 | [3. Data exchange](03_gdx_ogdx_connect.md) | Read and write GDX, JSON and CSV files; prepare data with GAMS Connect | GAMS and Python |
 | [4. Equilibrium models (MCP)](04_mcp_equilibrium.md) | Trade between regions with a tariff and a quota; a small general equilibrium model with a tax; common errors | GAMS |
+| [5. A small open-economy CGE model](05_small_cge.md) | A three-sector open-economy CGE model calibrated from a SAM, with balance and homogeneity checks, two tariff-removal closures and a CSV results table | GAMS |
 
 Save a `gams` example as a file, for example `model.gms`, and run it with `opengams run model.gms`. Save a `python` example as `example.py` and run it with `python example.py`.
 
