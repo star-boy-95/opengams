@@ -480,6 +480,9 @@ impl System {
                     }
                 }
             }
+            if unchanged {
+                self.check_objective_scale(p, &c.primal, &at)?;
+            }
             // A single active branch can have positive curvature at a
             // saddle of min/max. If the automatic second check has no
             // iterations left, the stationary point is interrupted.
@@ -866,6 +869,39 @@ mod tests {
             ..Default::default()
         });
         assert!(out["unsupported"].is_object(), "{out}");
+    }
+
+    #[test]
+    fn a_flat_start_must_not_hide_the_entire_objective() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        for (objective, start, reason) in [
+            (
+                "0.01*(sqr(x)*(sqr(0.3*y-x)-0.05*sqr(x))+power(x,8)+0.01*power(y,8))",
+                "",
+                "scaled solve",
+            ),
+            ("1e-6*sqr(x)", "z.lo=-1; z.up=1;", "scaled solve"),
+            (
+                "1e-6*(1-exp(-sqr((x-10)/5)))",
+                "x.l=100; x.lo=1e-5; x.up=200;",
+                "plateau",
+            ),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "variables x,y,z; equation f; f.. z=e={objective}; {start} model m/all/; option nlp=ipopt; solve m using nlp min z;"
+                ),
+                ..Default::default()
+            });
+            assert!(
+                out["unsupported"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(reason)),
+                "{out}"
+            );
+        }
     }
 
     #[test]
