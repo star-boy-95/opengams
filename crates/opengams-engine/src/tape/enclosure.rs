@@ -1,0 +1,199 @@
+//! Independent verification paths. The original expression still contains
+//! all factors and offsets. The collected graph instead uses exactly the
+//! coefficients and exponents that went into the solver callbacks.
+mod range;
+
+use super::{Program, Step, compile::Action, kernel::Kernel};
+use crate::arithmetic::Op;
+use opengams_native::precise::{Binary as B, Unary as U};
+use range::Range;
+
+fn apply(k: Kernel, x: &Range, y: Option<&Range>) -> Option<Range> {
+    use Kernel::*;
+    match k {
+        Mul => x.binary(B::Mul, y?),
+        Div => x.binary(B::Div, y?),
+        Pow => x.binary(B::Pow, y?),
+        FixedPow(p) => x.binary(B::Pow, &Range::number(p)?),
+        Min => x.binary(B::Min, y?),
+        Max => x.binary(B::Max, y?),
+        Square => x.binary(B::Pow, &Range::number(2.)?),
+        Sqrt => x.increasing(U::Sqrt),
+        Exp => x.increasing(U::Exp),
+        Log => x.increasing(U::Log),
+        Log2 => x.increasing(U::Log2),
+        Log10 => x.increasing(U::Log10),
+        Abs => x.abs(),
+        Sin => x.trig(U::Sin),
+        Cos => x.trig(U::Cos),
+        Tan => x.trig(U::Tan),
+        Asin => x.increasing(U::Asin),
+        Acos => x.decreasing(U::Acos),
+        Atan => x.increasing(U::Atan),
+        Sinh => x.increasing(U::Sinh),
+        Cosh => x.abs()?.increasing(U::Cosh),
+        Tanh => x.increasing(U::Tanh),
+        Sigmoid => {
+            let one = Range::number(1.)?;
+            one.binary(B::Div, &one.binary(B::Add, &x.neg()?.increasing(U::Exp)?)?)
+        }
+        Entropy if x.ends()? == [0., 0.] => Range::number(0.),
+        Entropy => x.binary(B::Mul, &x.increasing(U::Log)?)?.neg(),
+    }
+}
+
+pub fn original(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
+    let mut stack: Vec<Range> = Vec::new();
+    for &step in ops {
+        let v = match step {
+            Step::Number(x) => Range::number(x)?,
+            Step::Column(j) => Range::number(*x.get(j)?)?,
+            Step::Absent(_) => return crate::proof::affine_enclosure(ops, x),
+            Step::Neg => stack.pop()?.neg()?,
+            Step::Binary(op) => {
+                let k = match op {
+                    Op::Add => B::Add,
+                    Op::Sub => B::Sub,
+                    Op::Mul => B::Mul,
+                    Op::Div => B::Div,
+                    Op::Pow => B::Pow,
+                    _ => return None,
+                };
+                let b = stack.pop()?;
+                stack.pop()?.binary(k, &b)?
+            }
+            Step::Extremum(minimum) => {
+                let b = stack.pop()?;
+                stack
+                    .pop()?
+                    .binary(if minimum { B::Min } else { B::Max }, &b)?
+            }
+            Step::Function(name) => {
+                let a = stack.pop()?;
+                match name {
+                    "sign" => a.sign()?,
+                    "floor" => a.increasing(U::Floor)?,
+                    "ceil" => a.increasing(U::Ceil)?,
+                    "trunc" => a.increasing(U::Trunc)?,
+                    "round" => a.increasing(U::Round)?,
+                    "frac" => a.binary(B::Sub, &a.increasing(U::Trunc)?)?,
+                    _ => apply(Kernel::unary(name)?, &a, None)?,
+                }
+            }
+        };
+        if stack.len() >= super::LIMIT {
+            return None;
+        }
+        stack.push(v);
+    }
+    if stack.len() != 1 {
+        return None;
+    }
+    stack.pop()?.ends()
+}
+
+impl Program {
+    pub fn enclosures(&self, x: &[f64]) -> Option<Vec<[f64; 2]>> {
+        let mut v: Vec<Range> = Vec::with_capacity(self.actions.len());
+        let mut inputs = 0;
+        for &action in &self.actions {
+            let next = match action {
+                Action::Input => {
+                    let value = *x.get(inputs)?;
+                    inputs += 1;
+                    Range::number(value)?
+                }
+                Action::Constant(c) => Range::number(c)?,
+                Action::Sum {
+                    constant,
+                    start,
+                    end,
+                } => {
+                    let mut sum = Range::number(constant)?;
+                    for &(j, c) in &self.terms[start..end] {
+                        sum = sum.binary(B::Add, &v[j].scale(c)?)?;
+                    }
+                    sum
+                }
+                Action::Apply(k, a, b) => apply(k, &v[a], b.map(|j| &v[j]))?,
+            };
+            v.push(next);
+        }
+        if inputs != x.len() {
+            return None;
+        }
+        self.roots.iter().map(|&i| v[i].ends()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Builder;
+    use super::*;
+    use Step::*;
+    #[test]
+    fn folded_and_unfolded_residuals_can_disagree() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let ops = [
+            Number(1e16),
+            Number(1.),
+            Binary(Op::Add),
+            Number(1e16),
+            Binary(Op::Sub),
+            Column(0),
+            Function("sqr"),
+            Binary(Op::Add),
+        ];
+        let mut b = Builder::new(1).unwrap();
+        b.expression(&ops).unwrap();
+        let p = b.finish().unwrap();
+        assert_eq!(p.enclosures(&[0.]).unwrap(), [[0., 0.]]);
+        assert_eq!(original(&ops, &[0.]), Some([1., 1.]));
+        assert_eq!(p.enclosures(&[]), None);
+        assert_eq!(original(&[Column(2)], &[1.]), None);
+        assert_eq!(
+            original(&[Absent(0), Absent(1), Binary(Op::Sub)], &[]),
+            None
+        );
+        assert_eq!(
+            original(&[Absent(0), Absent(0), Binary(Op::Sub)], &[]),
+            Some([0., 0.])
+        );
+    }
+    #[test]
+    fn precise_nonlinear_identities() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let ops = [
+            Column(0),
+            Function("sin"),
+            Function("sqr"),
+            Column(0),
+            Function("cos"),
+            Function("sqr"),
+            Binary(Op::Add),
+            Number(1.),
+            Binary(Op::Sub),
+        ];
+        for x in [0.71, 1e16, -1e20] {
+            let [l, h] = original(&ops, &[x]).unwrap();
+            assert!(l <= 0. && h >= 0. && h - l < 1e-100);
+        }
+        let ops = [Column(0), Function("log"), Function("exp")];
+        let [l, h] = original(&ops, &[2.]).unwrap();
+        assert!(l <= 2. && h >= 2.);
+        assert_eq!(original(&ops, &[0.]), None);
+        let ops = [
+            Number(1e16),
+            Number(1.),
+            Binary(Op::Add),
+            Number(1e16),
+            Binary(Op::Sub),
+            Function("sign"),
+        ];
+        assert_eq!(original(&ops, &[]), Some([1., 1.]));
+    }
+}

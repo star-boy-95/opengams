@@ -1,0 +1,183 @@
+//! Evaluate small intervals, retaining all significant digits until the
+//! final conversion to two doubles. Undefined or unbounded results are
+//! inconclusive and cannot serve as a certificate.
+use opengams_native::precise::{
+    Binary as B,
+    Direction::{Down, Up},
+    Real, Unary as U,
+};
+use std::cmp::Ordering;
+
+// Just over 128 decimal digits. A binary64 input needs at most 53 bits.
+const BITS: u16 = 448;
+pub(super) struct Range {
+    lo: Real,
+    hi: Real,
+}
+
+impl Range {
+    pub fn number(x: f64) -> Option<Self> {
+        Some(Self {
+            lo: Real::new(x, BITS)?,
+            hi: Real::new(x, BITS)?,
+        })
+    }
+    pub fn ends(&self) -> Option<[f64; 2]> {
+        let (a, b) = (self.lo.double(Down), self.hi.double(Up));
+        (a.is_finite() && b.is_finite() && a <= b).then_some([a, b])
+    }
+    pub fn point(&self) -> bool {
+        self.lo.compare(&self.hi) == Ordering::Equal
+    }
+    fn crosses_zero(&self) -> bool {
+        // Including a value that would underflow in binary64 here only
+        // widens the enclosure, or declines to certify a quotient.
+        self.lo.double(Down) <= 0. && self.hi.double(Up) >= 0.
+    }
+    pub fn increasing(&self, op: U) -> Option<Self> {
+        Some(Self {
+            lo: self.lo.unary(op, Down)?,
+            hi: self.hi.unary(op, Up)?,
+        })
+    }
+    pub fn decreasing(&self, op: U) -> Option<Self> {
+        Some(Self {
+            lo: self.hi.unary(op, Down)?,
+            hi: self.lo.unary(op, Up)?,
+        })
+    }
+    pub fn neg(&self) -> Option<Self> {
+        self.decreasing(U::Neg)
+    }
+    pub fn abs(&self) -> Option<Self> {
+        if self.hi.double(Up) <= 0. {
+            return self.neg();
+        }
+        if self.lo.double(Down) >= 0. {
+            return self.increasing(U::Abs);
+        }
+        Some(Self {
+            lo: Real::new(0., BITS)?,
+            hi: self.lo.unary(U::Neg, Up)?.binary(B::Max, &self.hi, Up)?,
+        })
+    }
+    pub fn sign(&self) -> Option<Self> {
+        let zero = Real::new(0., BITS)?;
+        let sign = |x: &Real| Real::new(x.compare(&zero) as i8 as f64, BITS);
+        Some(Self {
+            lo: sign(&self.lo)?,
+            hi: sign(&self.hi)?,
+        })
+    }
+    // Products, quotients away from zero and powers on the positive half
+    // line attain their extrema at corners. Integer powers also need the
+    // interior extremum at zero, handled separately below.
+    fn corners(&self, op: B, rhs: &Self) -> Option<Self> {
+        let mut lo = self.lo.binary(op, &rhs.lo, Down)?;
+        let mut hi = self.lo.binary(op, &rhs.lo, Up)?;
+        let (a, b) = (!self.point(), !rhs.point());
+        let mut include = |x: &Real, y: &Real| -> Option<()> {
+            let l = x.binary(op, y, Down)?;
+            if lo.compare(&l).is_gt() {
+                lo = l;
+            }
+            let h = x.binary(op, y, Up)?;
+            if hi.compare(&h).is_lt() {
+                hi = h;
+            }
+            Some(())
+        };
+        if a {
+            include(&self.hi, &rhs.lo)?;
+        }
+        if b {
+            include(&self.lo, &rhs.hi)?;
+        }
+        if a && b {
+            include(&self.hi, &rhs.hi)?;
+        }
+        Some(Self { lo, hi })
+    }
+    pub fn binary(&self, op: B, rhs: &Self) -> Option<Self> {
+        match op {
+            B::Add | B::Min | B::Max => Some(Self {
+                lo: self.lo.binary(op, &rhs.lo, Down)?,
+                hi: self.hi.binary(op, &rhs.hi, Up)?,
+            }),
+            B::Sub => Some(Self {
+                lo: self.lo.binary(op, &rhs.hi, Down)?,
+                hi: self.hi.binary(op, &rhs.lo, Up)?,
+            }),
+            B::Div if rhs.crosses_zero() => None,
+            B::Pow => {
+                if self.lo.double(Down) < 0. && (!rhs.point() || !rhs.lo.is_integer()) {
+                    return None;
+                }
+                let zero = self.crosses_zero();
+                if zero && rhs.lo.double(Down) < 0. {
+                    return None;
+                }
+                let mut out = self.corners(op, rhs)?;
+                if zero && rhs.hi.double(Up) > 0. {
+                    out.lo = out.lo.binary(B::Min, &Real::new(0., BITS)?, Down)?;
+                }
+                Some(out)
+            }
+            B::Mul | B::Div => self.corners(op, rhs),
+        }
+    }
+    pub fn scale(&self, c: f64) -> Option<Self> {
+        let factor = Real::new(c, BITS)?;
+        let (l, h) = if c < 0. {
+            (&self.hi, &self.lo)
+        } else {
+            (&self.lo, &self.hi)
+        };
+        Some(Self {
+            lo: l.binary(B::Mul, &factor, Down)?,
+            hi: h.binary(B::Mul, &factor, Up)?,
+        })
+    }
+    pub fn trig(&self, op: U) -> Option<Self> {
+        if self.point() {
+            return self.increasing(op);
+        }
+        if op == U::Tan {
+            return self.trig(U::Sin)?.binary(B::Div, &self.trig(U::Cos)?);
+        }
+        // Both sine and cosine are 1-Lipschitz. This also covers a
+        // turning point between endpoints, including for large arguments.
+        let width = self.hi.binary(B::Sub, &self.lo, Up)?;
+        Some(Self {
+            lo: self.lo.unary(op, Down)?.binary(B::Sub, &width, Down)?,
+            hi: self.lo.unary(op, Up)?.binary(B::Add, &width, Up)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn interior_extrema_and_undefined_quotients() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let n = |x| Range::number(x).unwrap();
+        let both = Range {
+            lo: n(-3.).lo,
+            hi: n(2.).hi,
+        };
+        assert_eq!(both.abs().unwrap().ends(), Some([0., 3.]));
+        assert_eq!(both.binary(B::Pow, &n(2.)).unwrap().ends(), Some([0., 9.]));
+        assert_eq!(
+            both.binary(B::Pow, &n(3.)).unwrap().ends(),
+            Some([-27., 8.])
+        );
+        assert!(both.binary(B::Pow, &n(-2.)).is_none());
+        assert!(n(1.).binary(B::Div, &both).is_none());
+        assert!(both.trig(U::Tan).is_none());
+        let [a, b] = both.trig(U::Cos).unwrap().ends().unwrap();
+        assert!(a <= (-3f64).cos() && b >= 1.);
+    }
+}

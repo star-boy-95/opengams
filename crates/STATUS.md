@@ -9,7 +9,7 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 8,662 currently match, of which 6,178 completed without a refusal.
+jobs. 8,689 currently match, of which 6,184 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 2,859 match through termination,
 including 1,475 matching refusals, with no differences in that group.
@@ -58,6 +58,9 @@ absolute path to an ABI-compatible shared object with 32-bit indices and
 double numbers. The 3.14.20 wheel passes primal, multiplier and iteration
 limit checks. The C boundary returns unverified candidates. Integrating
 the sparse callbacks with equation generation and verification is next.
+The verification paths now evaluate both source instructions and the
+collected graph with 448-bit directed rounding. A discarded variable must
+first cancel exactly, and an undefined interval cannot certify a point.
 The portable engine builds with `--no-default-features`.
 To start elsewhere, make a private
 work directory, run the library, tutorial and random groups without a

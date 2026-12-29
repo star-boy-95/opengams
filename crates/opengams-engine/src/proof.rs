@@ -186,6 +186,19 @@ impl Exact {
     }
 }
 
+/// A discarded column is arbitrary. It is safe to remove it only if
+/// its coefficient cancels over exact rationals in the original row.
+#[cfg(feature = "native")]
+pub fn affine_enclosure(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
+    let exact = Exact::rebuild(ops)?.value(|j| rational(*x.get(j)?))?;
+    let v = exact.to_f64()?;
+    let rounded = rational(v)?;
+    Some([
+        if rounded > exact { v.next_down() } else { v },
+        if rounded < exact { v.next_up() } else { v },
+    ])
+}
+
 /// A rounded zero must not erase a column from the original equation.
 pub fn exactly_zero(ops: &[Step]) -> bool {
     if let [Step::Number(x)] = ops {

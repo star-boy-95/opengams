@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 
 mod compile;
+#[cfg(feature = "native")]
+pub mod enclosure;
 mod execute;
 pub(crate) mod kernel;
 pub use crate::algebra::Step;
