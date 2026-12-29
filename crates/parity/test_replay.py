@@ -9,13 +9,37 @@ from run import (
     before_solve,
     classify,
     diff,
+    metrics,
     private_reference,
+    reference,
     reference_worker,
     summary_row,
 )
 
 
 class CompareTests(unittest.TestCase):
+    def test_pending_capture_is_unmeasured_without_a_cached_failure(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as name:
+            work = Path(name)
+            args = SimpleNamespace(
+                work=work, trust_fixtures=False, refresh=False, skip_uncaptured=True
+            )
+            with patch(
+                "run.attempt", side_effect=AssertionError("attempted a pending job")
+            ):
+                ref, elapsed = reference({"source": "scalar x;"}, "pending", args, None)
+            self.assertEqual(elapsed, 0)
+            self.assertFalse(list((work / "oracle").glob("*.gz")))
+            row = {"status": classify(ref, {})[0]}
+            metrics(ref, {}, row, work)
+            self.assertEqual(row["status"], "unsupported")
+            self.assertEqual(row["user"], "unsupported")
+            self.assertIsNone(row["claims"])
+            self.assertIsNone(row["before_difference"])
+
     def test_external_archive_clock_and_scratch_are_scoped(self):
         import zipfile
 
@@ -140,6 +164,23 @@ class CompareTests(unittest.TestCase):
 
 
 class TrustedReplayTests(unittest.TestCase):
+    def test_large_observation_can_release_the_worker_before_decoding(self):
+        from types import SimpleNamespace
+
+        from reference import ROOT
+        from run import Runner
+
+        worker = Runner(release_on_reply=True)
+        with TemporaryDirectory() as work:
+            args = SimpleNamespace(
+                work=Path(work), timeout=15, bin=ROOT / "target/debug/ogrun"
+            )
+            data = {"source": "scalar x /2/;", "options": {"io_root": work}}
+            for _ in range(2):
+                out, _ = worker.run(args, data)
+                self.assertIn("state", out)
+                self.assertIsNone(worker.proc)
+
     def test_explicit_opt_in(self):
         from types import SimpleNamespace
 

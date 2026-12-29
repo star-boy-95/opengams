@@ -1,5 +1,6 @@
 //! Generate a solver problem and check its candidate in the model's own
 //! units. The solver sees a flat constraint graph, never the source tape.
+mod automatic;
 pub(crate) mod complementarity;
 mod constant;
 mod local;
@@ -99,6 +100,8 @@ struct System {
     limit: Options,
     iterations: i32,
     rescale: bool,
+    weak: bool,
+    descent: bool,
     line: usize,
 }
 impl System {
@@ -137,6 +140,8 @@ impl System {
             limit,
             iterations: 0,
             rescale: false,
+            weak: false,
+            descent: false,
             line: s.line,
         })
     }
@@ -477,6 +482,7 @@ impl System {
                     "nearby iterate disproves local minimum",
                 );
             }
+            self.weak = false;
             if !self
                 .dual_bound(c, &at.values, &at.jac)
                 .is_some_and(|gap| gap <= TOL)
@@ -494,19 +500,6 @@ impl System {
             }
             if unchanged {
                 self.rescale = self.objective_needs_rescaling(p, &c.primal, &at)?;
-            }
-            // A single active branch can have positive curvature at a
-            // saddle of min/max. If the automatic second check has no
-            // iterations left, the stationary point is interrupted.
-            if unchanged
-                && second
-                && p.rows.iter().any(|r| {
-                    r.folded
-                        .iter()
-                        .any(|step| matches!(step, crate::algebra::Step::Extremum(_)))
-                })
-            {
-                return self.rejected(p, second, at.levels, "automatic min/max verification");
             }
             // Keep the last iterate for a changed model, but withhold
             // both optimality and normal completion, as for an LP.
@@ -541,19 +534,51 @@ pub fn solve(
     automatic: bool,
     targets: Option<crate::IpoptTolerances>,
 ) -> Result<Solution> {
-    match solve_from(p, s, automatic, targets, false)? {
-        Attempt::Final(result) => Ok(result),
-        Attempt::Rescale { .. } => Err(Diagnostic::gap(
-            s.line,
-            "tiny nonlinear objective requires a scaled solve",
-        )),
+    let started = Instant::now();
+    let (mut result, flat) = match solve_from(p, s, automatic, targets, false)? {
+        Attempt::Final(result) => (result, false),
+        Attempt::Flat(result) => (result, true),
+        Attempt::Rescale { .. } => {
+            return Err(Diagnostic::gap(
+                s.line,
+                "tiny nonlinear objective requires a scaled solve",
+            ));
+        }
+    };
+    if automatic
+        && result.model_status == 2
+        && p.cols.len() <= local::SMALL
+        && p.rows.len() <= local::SMALL
+    {
+        let search = automatic::Search {
+            p,
+            s,
+            started,
+            targets,
+        };
+        result = search.check_flat(result, flat)?;
     }
+    if result.model_status == 2
+        && p.cols.len() <= 16
+        && p.rows.len() <= local::SMALL
+        && p.options.get("iterlim").copied().unwrap_or(100000.) > f64::from(result.iterations)
+        && crate::proof::constant_objective(p).is_none()
+    {
+        let seconds =
+            p.options.get("reslim").copied().unwrap_or(60.) - started.elapsed().as_secs_f64();
+        if crate::auglag::improving_direction(p, s, &result, seconds) {
+            result.model_status = 7;
+            result.solve_status = 4;
+        }
+    }
+    Ok(result)
 }
 
 /// A candidate in tiny objective units can seed a second search. It is
 /// not a solution until that separately scaled attempt also succeeds.
 pub(crate) enum Attempt {
     Final(Solution),
+    Flat(Solution),
     Rescale { point: Vec<f64>, iterations: i32 },
 }
 
@@ -613,7 +638,11 @@ pub(crate) fn solve_from(
             iterations: result.iterations,
         });
     }
-    Ok(Attempt::Final(result))
+    Ok(if system.weak && result.model_status == 2 {
+        Attempt::Flat(result)
+    } else {
+        Attempt::Final(result)
+    })
 }
 
 fn optimize(
@@ -709,6 +738,24 @@ fn optimize(
 mod tests {
     use super::*;
     use crate::{Job, run};
+    #[test]
+    fn tiny_slope_along_a_free_ray_disproves_a_bounded_neighborhood_check() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        for (extra, row) in [("", ""), ("x.lo=0;", ""), ("", "equation c; c..x=e=w;")] {
+            let out = run(&Job {
+                source: format!(
+                    "variables x,w,y,z; {extra} equation f; f..z=e=sqr(y)-1e-11*x; {row} model m/all/; solve m using qcp minimizing z;"
+                ),
+                ..Default::default()
+            });
+            let r = &out["solves"][0];
+            assert_eq!(r["model_status"], 7, "{out}");
+            assert_eq!(r["solve_status"], 4);
+        }
+    }
+
     #[test]
     fn a_free_row_keeps_its_domain_and_activity() {
         if !ipopt::available() || !opengams_native::precise::available() {
@@ -945,7 +992,14 @@ mod tests {
             source: "variables x,y,z; equation e; e.. z=e=sqr(x)+sqr(y)-max(0,4*x*y); x.lo=-1; x.up=1; y.lo=-1; y.up=1; model m/all/; solve m using dnlp min z;".into(),
             ..Default::default()
         });
-        assert!(out["unsupported"].is_object(), "{out}");
+        let result = &out["solves"][0];
+        assert_eq!(result["solver"], "ipopt", "{out}");
+        assert_eq!(result["model_status"], 2);
+        assert_eq!(result["solve_status"], 1);
+        let x = &result["primal"];
+        for (i, expected) in [-2., -1., -1.].into_iter().enumerate() {
+            assert!((x[i].as_f64().unwrap() - expected).abs() < 1e-8, "{out}");
+        }
     }
 
     #[test]

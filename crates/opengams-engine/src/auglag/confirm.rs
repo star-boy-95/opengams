@@ -40,7 +40,7 @@ fn independent(
         p.options.insert("reslim".into(), seconds);
         use crate::nonlinear::Attempt;
         match crate::nonlinear::solve_from(p, s, false, None, near_bound).ok()? {
-            Attempt::Final(result) => {
+            Attempt::Final(result) | Attempt::Flat(result) => {
                 let (x, used) = verdict(result, p.cols.len(), left, clock)?;
                 Some((x, used, false))
             }
@@ -64,19 +64,19 @@ fn independent(
     Some((scaled.restore(y)?, used + extra))
 }
 
-impl Model<'_> {
-    pub(super) fn smooth(&self) -> bool {
-        !self.p.rows.iter().flat_map(|r| &r.folded).any(|s| {
-            matches!(
-                s,
-                Step::Extremum(_)
-                    | Step::SmoothMin(_)
-                    | Step::Binary(Op::Atan2 | Op::SignPow)
-                    | Step::Function("abs" | "sllog10" | "slrec")
-            )
-        })
-    }
+pub(crate) fn smooth(p: &Problem) -> bool {
+    !p.rows.iter().flat_map(|r| &r.folded).any(|s| {
+        matches!(
+            s,
+            Step::Extremum(_)
+                | Step::SmoothMin(_)
+                | Step::Binary(Op::Atan2 | Op::SignPow)
+                | Step::Function("abs" | "sllog10" | "slrec")
+        )
+    })
+}
 
+impl Model<'_> {
     fn same_point(&self, x: &[f64], y: &[f64]) -> Option<bool> {
         if x.len() != y.len() {
             return Some(false);

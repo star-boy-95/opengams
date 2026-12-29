@@ -12,21 +12,22 @@ HiGHS runs through a small native boundary. The harness compares all
 symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
-The previous 0.6.3 capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 12,892 matched, of which 9,720 completed without a refusal.
-1,431 opt-in fixtures have reference observations. 5 reference jobs timed out.
-The generated suite has 5,000 exact pre-solve states in 5,000 comparisons.
-4,932 match through termination, including 1,475 matching refusals.
-The group has 66 differences and 2 gaps. The latest test replay
-reached 6,445 matching pre-solve states in 6,445 comparable programs.
-The 9,720 matching test successes took 97.98 s Python and 72.71 s Rust with a
-pinned copy of cf37c7e. These times overlap other work and are indicative only.
-98 public programs ran through successfully, another 114 refusals matched,
-and 22 reference jobs timed out. No elapsed time for declined programs
-can support a speed claim. The 98 matching public successes took 106.86 s
-in Python and 62.19 s in Rust. Replaying all public jobs took 2,070 s
-including 13 Rust timeouts. This sweep used 2ad317c and matched 125 of
-130 available pre-solve snapshots.
+The first full 0.6.4 run at 2acc0b6 matched 12,658 of 14,870 jobs
+on the original metric and 13,228 for users. One other optimum was
+verified separately. The six remaining wrong claims involve tiny
+unbounded slopes or a flat point near an iteration limit. Every paired
+pre-solve state matched (6,513/6,513). The 0.6.4 public rerun started
+at d84e88d. With `--skip-uncaptured` a missing observation remains in
+the denominator as unmeasured, without writing a failed observation or
+competing with an ongoing Python capture.
+
+For comparison, 0.6.3 had 12,892 matches on 14,773 jobs, including
+9,720 successful runs at cf37c7e. Those successes took 97.98 s for
+Python and 72.71 s for Rust. On the old public run at 2ad317c, 98
+successes matched (106.86 s Python, 62.19 s Rust), another 114 matched
+refusals and 125 of 130 paired pre-solve states matched. The entire
+public replay took 2,070 s including 13 engine timeouts. All of these
+times were measured during concurrent work.
 
 The portable record and derivative scheduling kernels are from 3605439.
 The portable GDX v7 reader and writer now wrap the record kernel.
@@ -47,11 +48,12 @@ with the solver extras. The native IPOPT library is unchanged between the two re
 ```sh
 cargo build --locked --release
 sh crates/check.sh
-python crates/parity/run.py --work "$WORK" --cache "$CACHE" library tutorials tests random public steel --trust-fixtures --report
+python crates/parity/run.py --work "$WORK/current" --cache "$CACHE" library tutorials tests random public steel --trust-fixtures --timeout 180 --report
 ```
 
 On the development host use `WORK=/data/workspace/engine`,
 `CACHE=/data/workspace/zcode/corpus-cache`, activate `$WORK/venv`,
+source `$WORK/team/reference/pin.env` for the verified 0.6.4 archive,
 and set `TMPDIR=$WORK/tmp`, `PYTHONDONTWRITEBYTECODE=1`,
 `PYTHONHASHSEED=0`, `OMP_NUM_THREADS=1` and `OPENBLAS_NUM_THREADS=1`.
 When sharing the host, use one Cargo job per build and at most two concurrent builds. For native HiGHS testing export
@@ -83,10 +85,11 @@ To start elsewhere, make a private
 work directory, run the library, tutorial and random groups without a
 cache, and use the pinned cache of scripts/corpus_sweep.py for public and
 steel. To record tests, export the absolute path of this checkout as
-`ENGINE`, extract `git archive 719404a` into an empty directory outside
-the checkout and run `python "$ENGINE/crates/parity/capture.py" "$WORK/cases"`
-from there with a dedicated empty temporary directory. Replays use the
-unmodified Python package in the engine checkout. Do not commit any jobs,
+`ENGINE`, extract `git archive e1f53d87` into an empty directory outside
+the checkout, and set the pin variables above. From the archive run
+`python "$ENGINE/crates/parity/capture.py" "$WORK/current/cases"`
+with a dedicated empty temporary directory. Replays use the package
+from that archive. Do not commit any jobs,
 fixtures, observations or MANAGE data.
 
 ## Interfaces
@@ -219,6 +222,10 @@ Python Ghana 2015–2050 baseline with scenario none completed in 241.67 s.
 Use the private project copy and keep fixtures and observations outside git.
 
 ## Private parity
+
+For the commands in this and the following section, `$WORK` refers
+to the selected pin's data directory (`/data/workspace/engine/current`
+for 0.6.4). The older workflow timings refer to the 0.6.3 checkout.
 
 Run `python crates/parity/manage_capture.py --work "$WORK" --trust-model`
 only with the trusted, separate project copy at `$WORK/manage`. The two
@@ -375,8 +382,7 @@ fingerprint of the package, tests, tutorials and public runner and refuses
 a mismatched cache even with `--refresh`. Old unmarked captures belong to
 719404a. The new discovery ran 2,174 tests with 58 skips and yielded
 14,870 distinct jobs. The new private recording completed in 420.49 s of measured Python time.
-The 0.6.4 comparisons need this recording. The older tables remain marked
-0.6.3 while the new corpus capture finishes. The GDX writer now emits the
+Keep this recording separate from the previous 0.6.3 workflow. The GDX writer now emits the
 0.6.4 producer string. Scaled additive constants affect reported equation
 levels while the solver uses its original shift. MCP prices of unmatched
 columns follow declaration and label order. An undefined initial evaluation
@@ -405,3 +411,19 @@ the automatic pricing of fixed integer solutions still need integration.
 The first new tables are from the release built at 2acc0b6 and will
 be refreshed after those changes. The new random differences include
 393 jobs with changed prices or price availability.
+
+## Automatic nonlinear solver
+
+A small problem with weak local curvature or a kink now gets a second
+search within the original time and iteration limits. A better feasible
+point refutes a proposed optimum even if the second search runs out of
+iterations. The 15- and 25-iteration cases return the same interrupted
+points as Python. For a nearly flat slope, an independently verified
+descent can also refute the optimum outside the local dual bound.
+
+The 561-job targeted run matched 439 cases and cleared all six wrong
+claims listed in the 2acc0b6 report. This is a focused result pending
+the next full sweep. One tiny linear objective still requires a scaled
+proof of unboundedness. The current result withholds optimality there.
+The recording harness now frees the solver process before decoding
+large MANAGE observations to reduce simultaneous memory use.

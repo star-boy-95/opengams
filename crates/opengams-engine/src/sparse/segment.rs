@@ -73,6 +73,41 @@ pub(super) fn compatible(rt: &Runtime<'_>, arg: &str, domain: &str, env: &Env) -
 }
 
 impl Domain {
+    /// For a plain relation already eligible for a scan, a guard such as
+    /// arc(i,j)$(sameas(i,u)$sameas(j,v)) can leave at most one tuple.
+    /// Walk that candidate through the usual membership and filter checks.
+    pub(crate) fn bound_relation<'a>(
+        &self,
+        rt: &'a Runtime<'_>,
+        env: &Env,
+    ) -> Option<Vec<Option<Segment<'a>>>> {
+        let [first, guards @ ..] = self.filters.as_slice() else {
+            return None;
+        };
+        let Expr::Ref(r) = &rt.program.exprs[*first].expr else {
+            return None;
+        };
+        if guards.is_empty() || r.args.len() != self.axes.len() || rt.set(&r.name).is_none() {
+            return None;
+        }
+        // Other expressions could fail or bind another implied index
+        // before a later equality excludes the row.
+        let mut pending = guards.to_vec();
+        while let Some(id) = pending.pop() {
+            match &rt.program.exprs[id].expr {
+                Expr::Call(name, _) if name == "sameas" => {}
+                Expr::Binary(Op::And | Op::When, a, b) => pending.extend([*a, *b]),
+                _ => return None,
+            }
+        }
+        let plan = self.segments(rt, env);
+        // The relation itself can be rebound to the current tuple by
+        // accepts(), shadowing an implied binding from an outer scope.
+        plan.iter()
+            .all(|p| matches!(p, Some(Segment::Same(other)) if *other != r.name))
+            .then_some(plan)
+    }
+
     pub(crate) fn segments<'a>(&self, rt: &'a Runtime<'_>, env: &Env) -> Vec<Option<Segment<'a>>> {
         let mut plan: Vec<Option<Segment<'a>>> = (0..self.axes.len()).map(|_| None).collect();
         let pos = |n: &str| self.axes.iter().position(|axis| axis == n);

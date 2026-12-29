@@ -294,7 +294,7 @@ impl Model<'_> {
         if !matches!(first.model_status, 2 | 5 | 6 | 7)
             || !matches!(first.solve_status, 1 | 4)
             || first.primal.is_empty()
-            || !accepted && !self.smooth()
+            || !accepted && !super::smooth(self.p)
             || self.obj.row.is_none_or(|i| {
                 self.p.rows[i].affine.as_ref().is_some_and(|a| {
                     a.terms
