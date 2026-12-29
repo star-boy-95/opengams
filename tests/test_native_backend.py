@@ -53,8 +53,8 @@ class Selection(unittest.TestCase):
     def test_platform_verification_limits(self):
         engine = SimpleNamespace(HAS_MPFR=False, __version__=opengams.__version__)
         with patch.object(_backend, "select", return_value=("rust", engine)):
-            for system, missing in (("darwin", "libmpfr.6.dylib"), ("win32", "Windows native IPOPT"),
-                                    ("linux", "libmpfr.so.6")):
+            for system, missing in (("darwin", "MPFR/GMP"), ("win32", "MPFR/GMP"),
+                                    ("linux", "MPFR/GMP")):
                 with patch.object(sys, "platform", system):
                     self.assertIn(missing, _check_engine().detail)
                     with patch.object(_backend, "invoke", return_value={

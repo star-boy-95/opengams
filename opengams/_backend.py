@@ -42,10 +42,7 @@ _SINGLE_PASS = re.compile(
 def verification_limit(engine):
     if engine.HAS_MPFR:
         return ""
-    if sys.platform == "win32":
-        return "Windows native IPOPT unavailable and no Windows directed MPFR adapter. Use OPENGAMS_BACKEND=python."
-    library = "/opt/homebrew/opt/mpfr/lib/libmpfr.6.dylib" if sys.platform == "darwin" else "libmpfr.so.6"
-    return f"Rust nonlinear verification needs MPFR 4 ({library} missing or incompatible). Use OPENGAMS_BACKEND=python."
+    return "Bundled MPFR/GMP unavailable. Reinstall opengams-fast or use OPENGAMS_BACKEND=python."
 
 
 def invoke(engine, payload, directory):

@@ -16,7 +16,14 @@ for package in (opengams, opengams_fast):
     assert Path(package.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), package.__file__
     assert package.__version__ == opengams.__version__
 assert opengams_fast.HAS_HIGHS
-assert opengams_fast.HAS_MPFR == (sys.platform != "win32")
+# Import runs all 33 operations in both directions plus decimal conversion.
+assert opengams_fast.HAS_MPFR
+libs = Path(opengams_fast.__file__).parent / "_libs"
+for prefix in ("libgmp", "libmpfr", "COPYING.LESSER", "COPYING"):
+    assert any(libs.glob(prefix + "*")), prefix
+if sys.platform == "win32":
+    for dll in ("libwinpthread-1.dll", "libgcc_s_seh-1.dll"):
+        assert (libs / dll).is_file()
 wheel, = (ROOT / "dist").glob("opengams_fast-*.whl")
 assert f"-cp310-abi3-{sys.argv[1]}" in wheel.name, wheel
 with zipfile.ZipFile(wheel) as archive:
@@ -45,13 +52,7 @@ def compare(name, source, library=False):
     expected = observe(source, "python")
     if library:
         assert expected["solves"][0]["model_status"] in (1, 2), name
-    try:
-        actual = observe(source, "rust")
-    except NotSupportedError as exc:
-        if sys.platform != "win32" or name not in ("portfolio", "cobb_douglas") or "IPOPT unavailable" not in str(exc):
-            raise
-        print(name, "declined without the native IPOPT adapter")
-        actual = observe(source, "auto")
+    actual = observe(source, "rust")
     why = diff(expected, actual, bool(expected.get("solves")))
     assert not why, (name, why)
     print(name, "matched")

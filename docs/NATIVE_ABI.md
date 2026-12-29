@@ -3,7 +3,7 @@
 The pure Python wheel remains independent. Install the matching
 `opengams-fast` wheel to enable Rust. Once the wheels are published,
 `pip install "opengams[fast]"` will install the pair. For nonlinear models
-also install `opengams-ipopt` and the system MPFR library described below.
+also install `opengams-ipopt` or configure your own IPOPT library.
 Use `OPENGAMS_BACKEND=rust` for explicit native execution. Python remains
 the default even if the extension is installed.
 
@@ -57,13 +57,15 @@ The CI targets are glibc 2.28 on x86-64 and AArch64, macOS 14 on ARM64,
 and Windows x64 with MSVC. A single cp310-abi3 wheel serves standard
 CPython 3.10 and later on each target.
 
-Linux loads system libmpfr.so.6. Apple Silicon can use an existing
-/opt/homebrew/opt/mpfr/lib/libmpfr.6.dylib. The wheel does not install
-Homebrew. Without that library, use Python for nonlinear solves.
-Both have the LP64 layout expected by the native adapter. Windows has
-a different long width and no compatible adapter here. It can use the
-rational linear verifier, but must decline nonlinear solves requiring
-MPFR or IPOPT. Unix workers prefer an absolute OPENGAMS_IPOPT_LIB
+All four wheels ship GMP 6.3.0 and MPFR 4.2.2 from digest-pinned
+gmpy2 2.3.2 wheels. The libraries stay separate in opengams_fast/_libs.
+Replace them with ABI-compatible files of the same names to use a
+modified version. The binding requires 64-bit limbs and C long for
+precision and exponent (32 bits on Windows). Import checks every unary
+and binary operator with both rounding directions and checks decimal
+conversion. A failure disables the extension. No system MPFR is required.
+
+Workers prefer an absolute OPENGAMS_IPOPT_LIB
 path to an ABI-compatible library with 32-bit indices, then the
 opengams-ipopt package. The worker never substitutes a less precise
 verification tolerance. Scalar math uses platform math functions without
@@ -71,11 +73,17 @@ fast-math or optional SVML. The same parity comparator runs everywhere.
 GDX uses system libz.so.1 on Linux when available and miniz_oxide
 otherwise. Equivalent compressed streams can differ in bytes.
 
-No MPFR or GMP binaries ship in these wheels. Bundling either calls for
-a licensing review of the exact builds. Under [LGPLv3 section 4 and section 6
-of the incorporated GPL](https://spdx.org/licenses/LGPL-3.0-or-later.html),
-distributors must preserve notices, provide license texts and make
-corresponding library source available under the applicable distribution
-terms. Users must be able to replace or relink the library and debug
-modifications. Static linking can require supplying relinkable application
-code. Check GMP's license separately before redistributing it.
+Windows loads the configured DLL with LoadLibraryExW, allowing its
+directory and System32 for dependencies. The adjacent openblas.dll
+must provide the same LP64 LAPACKE routines for dense checks.
+
+## Redistribution
+
+Keep the shared libraries replaceable, retain notices and both GNU license
+texts, and permit reverse engineering to debug modifications under
+[LGPLv3 section 4](https://spdx.org/licenses/LGPL-3.0-or-later.html).
+Provide equivalent access to the exact corresponding sources and build
+scripts alongside binary downloads under
+[GPLv3 section 6](https://spdx.org/licenses/GPL-3.0-only.html).
+Before publishing, verify ongoing availability of that source for these
+binaries, including Windows runtime components and their license terms.

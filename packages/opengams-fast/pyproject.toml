@@ -7,8 +7,11 @@ name = "opengams-fast"
 dynamic = ["version"]
 requires-python = ">=3.10"
 license = "MIT"
-license-files = ["LICENSE", "THIRD_PARTY_LICENSES"]
+license-files = ["LICENSE", "THIRD_PARTY_LICENSES", "licenses/*.txt"]
 description = "Optional whole-program engine for OpenGAMS"
 
 [tool.maturin]
 strip = true
+python-source = "python"
+module-name = "opengams_fast._native"
+include = [{path = "python/opengams_fast/_libs/*", format = "wheel"}]

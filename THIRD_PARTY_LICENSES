@@ -250,13 +250,34 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-MPFR (optional system library for the experimental Rust engine)
+opengams-fast shared libraries (separate and replaceable in opengams_fast/_libs)
 
-Linux opens system libmpfr.so.6 and macOS opens Homebrew libmpfr.6.dylib.
-Neither MPFR nor GMP is included in opengams-fast. GNU MPFR is distributed under
-the GNU Lesser General Public License, version 3 or later.
-https://www.mpfr.org/
-https://www.gnu.org/licenses/lgpl-3.0.html
+GNU MPFR 4.2.2 and GNU GMP 6.3.0, Copyright Free Software Foundation, Inc.
+Distributed under LGPL-3.0-or-later. See COPYING.LESSER and COPYING in _libs.
+Source and build instructions:
+https://www.mpfr.org/mpfr-4.2.2/mpfr-4.2.2.tar.xz
+https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz
+https://github.com/gmpy2/gmpy2/tree/v2.3.2
+The shared libraries are copied unchanged from https://pypi.org/project/gmpy2/2.3.2/
+Users may replace them with compatible builds and reverse engineer for
+debugging modifications. No gmpy2 Python extension or MPC is included.
+Windows also includes MinGW winpthreads (see winpthreads.txt) and libgcc_s,
+GPLv3 with GCC Runtime Library Exception 3.1 (see GCC-EXCEPTION.txt).
+https://gcc.gnu.org/git/ and https://www.mingw-w64.org/
+
+libloading (ISC)
+Copyright © 2015, Simonas Kazlauskas
+
+Permission to use, copy, modify, and/or distribute this software for any purpose with or without
+fee is hereby granted, provided that the above copyright notice and this permission notice appear
+in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
+AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
+NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
 
 zlib (optional system library for byte-compatible GDX compression)
 

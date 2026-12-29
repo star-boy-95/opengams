@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import os
+import platform
+import zipfile
 import shutil
 import subprocess
 import sys
@@ -49,10 +51,51 @@ def highs(work):
         shutil.copyfile(path, work / filename)
 
 
+# Only shared libraries and notices are extracted. No CPython code is used.
+MATH = {
+    ('darwin', 'arm64'): (
+        "https://files.pythonhosted.org/packages/b4/a9/f5fd0102385b1e8b757bd7a7685c2dcbebfa539aa43384407afd5fc40f19/gmpy2-2.3.2-cp312-cp312-macosx_11_0_arm64.whl",
+        "063ec72b67018710e95e573f39d2175d139685d88a527b48765f9fb3f9e10a93",
+    ),
+    ('linux', 'aarch64'): (
+        "https://files.pythonhosted.org/packages/09/d1/a852022f360ce73bc56a80964dfbc6146b79592252fb1d4cfa680a0d76a0/gmpy2-2.3.2-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl",
+        "83838f152e2adef68ae8ec7b81109f9cefca1358adb1cbccc6c7960e8794f25e",
+    ),
+    ('linux', 'x86_64'): (
+        "https://files.pythonhosted.org/packages/9c/f8/76dcf2f0ab305725bd6371f4ee6695cefa2aa60d720023dd24493b36f5de/gmpy2-2.3.2-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
+        "c3021ec352e1b26baf4752f99d88adc9e930f115a053162c127d1c1b2f5783c2",
+    ),
+    ('win32', 'amd64'): (
+        "https://files.pythonhosted.org/packages/82/93/a6412972ce31c6ed28a09a23aed1809a20f6556907a503dd83186df39645/gmpy2-2.3.2-cp312-cp312-win_amd64.whl",
+        "753baf48bf00b391297622cecc4d33fb3e10966fe3e61c2e6e22a3f387fa6446",
+    ),
+}
+
+
+def bundle(work):
+    url, digest = MATH[sys.platform, platform.machine().lower()]
+    archive = work / "math.zip"
+    urllib.request.urlretrieve(url, archive)
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != digest:
+        raise ValueError("Unexpected gmpy2 archive")
+    dest = HERE / "python/opengams_fast/_libs"
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir()
+    with zipfile.ZipFile(archive) as wheel:
+        for name in wheel.namelist():
+            file = Path(name).name
+            if name.startswith("gmpy2.libs/") and file.startswith(("libmpfr", "libgmp", "libgcc_s", "libwinpthread")):
+                (dest / file).write_bytes(wheel.read(name))
+            elif file in ("COPYING", "COPYING.LESSER"):
+                (dest / file).write_bytes(wheel.read(name))
+
+
 def main():
     for name in ("LICENSE", "THIRD_PARTY_LICENSES"):
         shutil.copyfile(ROOT / name, HERE / name)
     with tempfile.TemporaryDirectory() as tmp:
+        bundle(Path(tmp))
         highs(Path(tmp))
         os.environ["OPENGAMS_HIGHS_DIR"] = tmp
         run("maturin", "build", "--release", "--locked", "-j", "2", "-m", HERE / "Cargo.toml",
