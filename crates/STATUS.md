@@ -12,16 +12,30 @@ HiGHS runs through a small native boundary. The harness compares all
 symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
-The integrated MANAGE replay at 7582193 matched all four programs,
+The integrated MANAGE replay at d7ad92a matched all four programs,
 114 solves, pre-solve states and generated files on 0.6.4. The 39-solve
-baseline took 67.54 s in Rust and 159.45 s in Python. All four engine
-calls took 155.34 s and 420.49 s respectively. The Rust workflow including
-the application, recording and comparisons took 263.02 s. This single
-shared-host run used the same clock and memory inputs. The previous
-Rust baseline was 72.63 s at c56b1c0 and 100.85 s at d87906c. These
+baseline took 69.13 s in Rust and 159.45 s in Python. All four engine
+calls took 154.02 s and 420.49 s respectively. The Rust workflow including
+the application, recording and comparisons took 265.87 s. The runs
+used the same clock and memory inputs. Earlier baseline times were
+67.54 s at 7582193, 68.58 s at 7543788 and 72.63 s at c56b1c0. These
 measurements support a budget near 70 s for this workload on this host.
-The 25–30 s target still needs a further speedup of at least 2.25 times.
+The 25–30 s target still needs a further speedup of about 2.3 times.
 Repeat on a quiet host before using these figures to predict deployment times.
+
+The generation change at d7ad92a matched 4,425 of 4,530 focused jobs
+for users, with three gains, no losses and no wrong claims. A release
+build also matched 184 generated sequences of repeated solves. Two
+fixed-variable cancellation cases require distinct orders for the
+generated and original expressions. Reusing the generated order in
+verification incorrectly accepts one case after a parameter fills up.
+
+Changes at 68fa192 and c9dd96c matched all 19 focused parser jobs,
+including the 15 previously unsupported deep inputs. Numeric, logical
+and symbolic operator runs preserve left-to-right evaluation without
+recursive visits down the left side. Native call depth is still bounded.
+Near the reference's host-dependent recursion limit the engine reports
+an explicit gap when it cannot decide whether Python would accept a job.
 
 The full 0.6.4 repository replay at 7582193 matched 14,047 of 14,870
 jobs on the original measure and 14,529 for users. There were 281 user
@@ -232,6 +246,14 @@ the original equations, which remain necessary for correctness.
 - `parser.rs` keeps a separate spelling map when an alias or file
   declaration omits its semicolon. This preserves extra names seen by
   the reference's line scanner without letting them shadow built-ins.
+  Its diagnostic for extreme grouping follows the main interpreter's
+  recursion budget. Replace that estimate with a documented language
+  limit once the two engines no longer have to agree.
+- In `generate/order.rs`, the solver walks symbolic sums in the order
+  chosen when the equation was first compiled. This can affect column
+  order even when no rows existed then. Verification chooses the order
+  again from the current data. Any simplification must preserve independent
+  checks of both forms, including after an empty table fills up.
 - `source/echo.rs` renders OS errors in the reference format.
   `parser/constant.rs` copies a 20-character operand excerpt. Both are
   needed for exact diagnostics. The error class, location, include chain
