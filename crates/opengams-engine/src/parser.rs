@@ -860,6 +860,19 @@ impl Parser<'_> {
         let token = self.next();
         let line = token.line;
         let expr = match token.kind {
+            // Directives read binary64 constants. The model's tighter
+            // numeric-literal range applies only when text is expanded
+            // into model data, not while computing the substitution.
+            Kind::Number if let Some(input @ constant::Input::Directive(_)) = self.compile_time => {
+                let value = token
+                    .text
+                    .parse::<f64>()
+                    .map_err(|_| input.operand_error(&token))?;
+                if !value.is_finite() {
+                    return Err(input.fail(line, "overflow"));
+                }
+                Expr::Number(value)
+            }
             Kind::Number => Expr::Number(arithmetic::literal(
                 &token.text,
                 line,

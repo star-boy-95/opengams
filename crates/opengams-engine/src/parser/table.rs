@@ -240,7 +240,14 @@ impl Parser<'_> {
             }
         }
         let field = matches!(kind, SymbolKind::Eq | SymbolKind::Var);
+        let desc_start = self.pos;
         let description = self.description_text(false)?;
+        let text = &self.tokens[desc_start..self.pos];
+        let closing_slash = text
+            .last()
+            .filter(|t| t.is("/"))
+            .filter(|_| text.iter().filter(|t| t.is("/")).count() > 1)
+            .cloned();
         let mut start = self.prev().end;
         if !self.at(";") && self.peek().line == self.prev().line {
             return Err(Diagnostic::gap(kw.line, "table header"));
@@ -266,6 +273,11 @@ impl Parser<'_> {
             .map_or(end - start, |i| i + 1);
         let raw = &self.source.text[start..end];
         let data = if raw.trim().is_empty() {
+            if let Some(close) = closing_slash {
+                return Err(
+                    close.error("A table takes its data in rows and columns, not between slashes")
+                );
+            }
             None
         } else {
             if field {
@@ -626,6 +638,20 @@ mod tests {
             "{v}"
         );
         assert_eq!(v["state"]["sets"]["m"]["unordered"], false);
+    }
+
+    #[test]
+    fn table_data_cannot_be_a_slash_list() {
+        for keyword in ["table", "parameter table"] {
+            let source = format!("set i/a/; {keyword} p(i) /a 5/;");
+            let end = source.len() - 1;
+            let out = run(&Job {
+                source,
+                ..Job::default()
+            });
+            assert_eq!(out["error"]["kind"], "ParseError", "{out}");
+            assert_eq!(out["error"]["col"], end);
+        }
     }
 
     #[test]

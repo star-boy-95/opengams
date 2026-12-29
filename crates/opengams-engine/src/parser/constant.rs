@@ -340,7 +340,15 @@ impl Context<'_, '_> {
             "tan" => a.tan(),
             "sqr" => a * a,
             "sqrt" => a.sqrt(),
-            "exp" => a.exp(),
+            "exp" => {
+                // Unlike arithmetic overflow in $eval, overflow in
+                // the exponential itself is a compile-time error.
+                let result = a.exp();
+                if a.is_finite() && result.is_infinite() {
+                    return Err(self.fail("overflow"));
+                }
+                result
+            }
             "round" => {
                 let scale = 10_f64.powf(args.get(1).copied().unwrap_or(0.).trunc());
                 if (a * scale).is_infinite() {
@@ -395,6 +403,23 @@ mod tests {
             source: text.into(),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn directive_overflow_is_reported_at_the_directive() {
+        for expr in ["min(1,1e400)", "exp(1000)", "1e308*10", "-1e308 - 1e308"] {
+            let out = evaluate(&format!("\n$eval n {expr}\nscalar v / %n% /;"));
+            let e = &out["error"];
+            assert_eq!(e["kind"], "LexError", "{expr}: {out}");
+            assert_eq!(e["line"], 2);
+            assert_eq!(e["col"], 1);
+            assert_eq!(
+                e["message"],
+                format!("Invalid compile-time expression '{expr}': overflow")
+            );
+        }
+        let out = evaluate("$eval n 1e308/1e308\nscalar v / %n% /;");
+        assert!(out["state"].is_object(), "{out}");
     }
 
     #[test]
