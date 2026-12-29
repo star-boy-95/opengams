@@ -40,6 +40,10 @@ _PAGED = (0, 1, 3)  # print controls that break pages at .ps
 _JUSTIFY = {1: ">", 2: "<", 3: "<>"}
 
 
+class SymbolName(str):
+    """The name of a variable or equation, printed as a text."""
+
+
 class _PageNumber(str):
     """The value of system.page. A title or header shows it with the number of each page."""
 
@@ -350,7 +354,7 @@ class PutFiles:
                 default, justify = attrs["lw"], attrs["lj"]
                 if attrs["lcase"]:
                     text = text.lower() if attrs["lcase"] == 1 else text.upper()
-            elif attr is None:  # set values: YES or NO
+            elif attr is None and not isinstance(text, SymbolName):  # set values: YES or NO
                 default, justify = attrs["sw"], attrs["sj"]
             else:
                 default, justify = attrs["tw"], attrs["tj"]

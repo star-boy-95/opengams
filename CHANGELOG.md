@@ -10,6 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Checking solutions takes less time for equations with scaled terms.
+- The model status "Error Unknown" has the number 12, as in GAMS, not 13. Check programs that test for `modelStat = 13`.
+
+### Fixed
+
+- `Parameter Table p(i,j)` was read as a parameter named `Table`. If `p` already had data, the values of the table were lost without a message.
+- `option cns = path;` stopped with "Unknown solver". The default solver for `CNS` now stands in for PATH, with a notice.
+- `put x x.l x.m /;`, as Pyomo writes it, stopped with an error. The name of a variable or equation without indices now prints as text.
+- `executeTool 'win32...'` stopped the program before it began. OpenGAMS leaves these Windows tools out with a notice and sets `errorLevel` to 1; other GAMS tools are refused by name.
 
 ## [0.6.3] - 2026-12-29
 

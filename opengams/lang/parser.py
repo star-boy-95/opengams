@@ -42,7 +42,7 @@ DECL_KEYWORDS = {
     "while",
     "for",
     "abort",
-    "execute_unload", "execute_load", "execute_loaddc", "execute_loadpoint", "execute_loadhandle", "execute",
+    "execute_unload", "execute_load", "execute_loaddc", "execute_loadpoint", "execute_loadhandle", "execute", "executetool",
     "singleton", "acronym", "acronyms", "file", "files", "repeat", "break", "continue",
     "put", "puttl", "puttitle", "puthd", "putheader", "putclose", "putpage", "put_utility", "put_utilities",
 }
@@ -337,7 +337,7 @@ class GAMSParser:
             return self.parse_function_decl()
         if kw in ("execute_unload", "execute_load", "execute_loaddc", "execute_loadpoint", "execute_loadhandle"):
             return self.parse_gdx_stmt()
-        if kw == "execute":
+        if kw in ("execute", "executetool"):
             return self.parse_execute_stmt()
 
         # Otherwise: either an Equation Definition (`name(i).. lhs =e= rhs;`)
@@ -749,8 +749,11 @@ class GAMSParser:
         self._refuse_empty(kw, items)
         return ast.ScalarDecl(line=kw.line, items=items)
 
-    def parse_param_decl(self) -> ast.ParamDecl:
+    def parse_param_decl(self) -> ast.ParamDecl | ast.TableDecl:
         kw = self.advance()
+        if self.peek_non_nl().value.lower() == "table":  # "Parameter Table p(i,j)"
+            self.skip_newlines()
+            return self.parse_table_decl()
         items: list[ast.ParamDeclItem] = []
 
         while True:
@@ -1667,11 +1670,11 @@ class GAMSParser:
             tok = self.expect("IDENT", skip_nl=False)
             check = tok.value.lower() == "checkerrorlevel"
             wait = tok.value.lower() != "async"
-            if not check and wait:
-                raise ParseError(f"Unsupported statement execute.{tok.value}", tok.line, tok.col)
+            if not check and (wait or kw.value.lower() == "executetool"):
+                raise ParseError(f"Unsupported statement {kw.value}.{tok.value}", tok.line, tok.col)
         command = self.expect("STRING").value
         self.consume_optional_semicolon()
-        return ast.ExecuteStmt(line=kw.line, command=command, check=check, wait=wait)
+        return ast.ExecuteStmt(line=kw.line, command=command, check=check, wait=wait, tool=kw.value.lower() == "executetool")
 
     def parse_function_decl(self) -> ast.FunctionDecl:
         """``Function pdf / stolib.pdfNormal /;`` names functions of the libraries that $funcLibIn opened."""

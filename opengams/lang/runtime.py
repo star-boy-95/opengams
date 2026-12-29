@@ -62,7 +62,7 @@ from opengams.lang.external import ignore_case, run_command, start_command
 from opengams.lang.grid import ASYNC_LINKS, GRID_TEST, THREADS_TEST, SolveGrid, SolveJob
 from opengams.lang.precise import precise_interval
 from opengams.lang.preprocessor import CompileLoad, ModeLog, scratch_dir
-from opengams.lang.put import PAGE_NUMBER, PutFiles
+from opengams.lang.put import PAGE_NUMBER, PutFiles, SymbolName
 from opengams.lang.symbols import removed_records
 from opengams.lang.storage import FIELD_NAMES, EqSymbol, ParamSymbol, SetSymbol, VarSymbol, restore, snapshot
 
@@ -640,7 +640,7 @@ class GAMSRuntime:
             if stmt.cond is None or self._eval_cond(stmt.cond, env):
                 self._exec_gdx(stmt)
         elif isinstance(stmt, ast.ExecuteStmt):
-            self._exec_execute(stmt)
+            (self._exec_tool if stmt.tool else self._exec_execute)(stmt)
         elif isinstance(stmt, ast.EmbeddedCodeStmt):
             self._exec_embedded(stmt)
         elif isinstance(stmt, ast.PutStmt):
@@ -2323,6 +2323,8 @@ class GAMSRuntime:
             root = self.ctx.resolve_set_name(expr.name)
             if root in self.ctx.sets and expr.indices:  # a set reference prints YES or NO
                 return "YES" if self._eval_cond(expr, env) else "NO"
+            if not expr.indices and (expr.name in self.ctx.vars or expr.name in self.ctx.eqs):
+                return SymbolName(self.ctx.names.get(expr.name, expr.name))  # "put x x.l;", as Pyomo writes it, prints the name
         if isinstance(expr, ast.SymbolRef) and expr.attr == "tn":
             return self._name_with_labels(expr, env)
         if isinstance(expr, ast.SymbolRef) and expr.attr in ("tmodstat", "tsolstat") and expr.name in self.ctx.models:
@@ -2426,6 +2428,20 @@ class GAMSRuntime:
                 "pass --allow-exec (allow_exec=True) to permit it. It is never available in Studio",
                 line,
             )
+
+    def _exec_tool(self, stmt: ast.ExecuteStmt) -> None:
+        """Tools of GAMS are not available. Those of Windows only open or close windows, so the program can go on."""
+        name = stmt.command.split(maxsplit=1)[0] if stmt.command.strip() else ""
+        if not name.lower().startswith("win32."):
+            raise NotSupportedError(f"executeTool: the GAMS tool {name!r} is not available in OpenGAMS", stmt.line)
+        if self.check_only:
+            return
+        self.system.errorlevel = 1
+        if stmt.check:
+            raise EvaluationError(f"executeTool failed: the GAMS tool {name!r} is not available in OpenGAMS", stmt.line)
+        message = f"executeTool: the GAMS tool {name!r} is not available in OpenGAMS and was left out"
+        logger.warning("%s", message)
+        self.ctx.log.append(message)
 
     def _exec_execute(self, stmt: ast.ExecuteStmt, what: str = "execute") -> None:
         self._require_exec(what, stmt.line)

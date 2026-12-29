@@ -1470,8 +1470,8 @@ class SolverRegistry:
         requested = self._solvers.get((solver_name or "").lower())
         if (
             solver_name
-            and problem.problem_type in MINLP_TYPES
-            and solver_name.lower() in OTHER_MINLP_SOLVERS
+            and (problem.problem_type in MINLP_TYPES and solver_name.lower() in OTHER_MINLP_SOLVERS
+                 or problem.problem_type == ProblemType.CNS and solver_name.lower() in ("path", "pathc"))
             and not (requested and requested.is_available() and requested.supports(problem.problem_type))
         ):
             result = self._solve(problem, None)
