@@ -528,15 +528,18 @@ impl Certificate {
             .collect::<Option<_>>()?;
         let mut bound = out.bound;
         if closed && out.bound == out.objective {
-            // A closed integer cost has one exported value. At large
-            // magnitudes, even one ulp between independently rounded
-            // copies can look like an open gap. Round the pair outward.
+            // Keep a solver bound that already rounds outward. The primal
+            // independently rounds to the nearest float, unless one ulp
+            // alone exceeds the absolute gap allowed by verify_export.
+            // A replacement for a lost cost uses one outward value.
             let pair = super::outward_pair(x.first()?)?;
             let z = pair[usize::from(self.sign.is_negative())];
             if !z.is_finite() {
                 return None;
             }
-            *primal.first_mut()? = z;
+            if bound != Some(z) || (primal[0] - z).abs() > 1e-7 {
+                primal[0] = z;
+            }
             bound = Some(z);
         }
         let mut levels = out.levels.clone();
@@ -796,9 +799,11 @@ mod tests {
                 tolerance: Q::zero(),
                 small_problem: true,
             };
+            let prior =
+                super::super::outward_pair(&cost).unwrap()[usize::from(cert.sign.is_negative())];
             let mut out = Solution {
-                objective: Some(1e10),
-                bound: Some(1e10),
+                objective: Some(prior),
+                bound: Some(prior),
                 ..Solution::default()
             };
             cert.apply(
@@ -813,6 +818,32 @@ mod tests {
             assert_eq!(out.objective, Some(out.primal[0]));
             assert!(cert.sign * (rational(out.primal[0]).unwrap() - &cost) <= q(0));
         }
+    }
+
+    #[test]
+    fn an_existing_outward_bound_can_coexist_with_the_nearest_primal() {
+        let cert = Certificate {
+            rows: Vec::new(),
+            bounds: vec![Range::default()],
+            sign: Q::one(),
+            strict: false,
+            tolerance: q(1),
+            small_problem: true,
+        };
+        let cost = q(1_000_000) + q(3) / q(10);
+        let nearest = cost.to_f64().unwrap();
+        let lower = nearest.next_down();
+        assert!(rational(lower).unwrap() < cost && cost < rational(nearest).unwrap());
+        let mut out = Solution {
+            objective: Some(lower),
+            bound: Some(lower),
+            ..Solution::default()
+        };
+        cert.apply(&Problem::default(), &mut out, &[cost], true, None)
+            .unwrap();
+        assert_eq!(out.objective, Some(nearest));
+        assert_eq!(out.primal, [nearest]);
+        assert_eq!(out.bound, Some(lower));
     }
 
     #[test]
