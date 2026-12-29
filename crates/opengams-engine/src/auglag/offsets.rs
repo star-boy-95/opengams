@@ -1,7 +1,7 @@
 //! Subtract large fixed terms before search. Rewrite nonlinear operands
 //! with the original variable plus its offset so their derivatives and
 //! domain are unchanged. Restore levels only after verification.
-use super::{Problem, TOL, sum};
+use super::{Problem, TOL, sum, verify};
 use crate::algebra::Step;
 use crate::arithmetic::Op;
 use crate::error::{Diagnostic, Result};
@@ -9,7 +9,7 @@ use crate::results::Solution;
 use num_rational::BigRational as Q;
 use num_traits::ToPrimitive;
 
-pub(super) struct Offsets {
+pub(crate) struct Offsets {
     pub p: Problem,
     shifted: Vec<Option<f64>>,
 }
@@ -28,7 +28,7 @@ fn translate(ops: &[Step], shifted: &[Option<f64>]) -> Vec<Step> {
 }
 
 impl Offsets {
-    pub(super) fn new(p: &Problem) -> Result<Option<Self>> {
+    pub(crate) fn new(p: &Problem) -> Result<Option<Self>> {
         let mut shifted = vec![None; p.cols.len()];
         for a in p.rows.iter().filter_map(|r| r.affine.as_ref()) {
             for (j, c) in a.ordered() {
@@ -60,7 +60,7 @@ impl Offsets {
                 if !a.terms.keys().any(|&j| shifted[j].is_some()) {
                     continue;
                 }
-                let unknown = || Diagnostic::gap(r.line, "cannot enclose auglag fixed offset");
+                let unknown = || Diagnostic::gap(r.line, "cannot enclose large fixed offset");
                 let constant = original.middle(&fixed).ok_or_else(unknown)?;
                 let mut rhs = -Q::from_float(constant).ok_or_else(unknown)?;
                 for (j, c) in a.ordered().filter(|&(j, _)| shifted[j].is_none()) {
@@ -76,7 +76,9 @@ impl Offsets {
         Ok(Some(Self { p: model, shifted }))
     }
 
-    pub(super) fn restore(&self, p: &Problem, result: &mut Solution) -> Result<()> {
+    /// Both solvers check their translated problem first. A successful
+    /// status also requires the written rows at the original point.
+    pub(crate) fn restore(&self, p: &Problem, result: &mut Solution, line: usize) -> Result<()> {
         if result.primal.is_empty() {
             return Ok(());
         }
@@ -93,10 +95,17 @@ impl Offsets {
                 if !level.is_finite() {
                     return Err(Diagnostic::gap(
                         row.line,
-                        "non-finite restored auglag activity",
+                        "non-finite restored equation activity",
                     ));
                 }
             }
+        }
+        if matches!(result.model_status, 2 | 3 | 5)
+            && (verify::restored(p, &result.primal, result.model_status == 5) != Some(true)
+                || !verify::unchanged(p, &result.primal, result.model_status == 2, line)?)
+        {
+            result.model_status = 7;
+            result.solve_status = 4;
         }
         Ok(())
     }

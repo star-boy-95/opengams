@@ -3,7 +3,7 @@
 //! model. Only the objective column changes units.
 use super::{Attempt, Claim, Diagnostic, Problem, Result, Solution, Solve, System, quadratic};
 use crate::IpoptTolerances;
-use crate::auglag::ObjectiveScale;
+use crate::auglag::{ObjectiveScale, Offsets};
 use std::time::Instant;
 
 pub(super) struct Decision {
@@ -115,6 +115,25 @@ pub(super) fn decide(
     automatic: bool,
     targets: Option<IpoptTolerances>,
 ) -> Result<Decision> {
+    if s.kind != "cns"
+        && let Some(offsets) = Offsets::new(p)?
+        && crate::proof::constant_objective(p).is_none()
+    {
+        let mut decision = in_coordinates(&offsets.p, s, automatic, targets)?;
+        let before = decision.result.model_status;
+        offsets.restore(p, &mut decision.result, s.line)?;
+        decision.disputed |= before != decision.result.model_status;
+        return Ok(decision);
+    }
+    in_coordinates(p, s, automatic, targets)
+}
+
+fn in_coordinates(
+    p: &Problem,
+    s: &Solve,
+    automatic: bool,
+    targets: Option<IpoptTolerances>,
+) -> Result<Decision> {
     let started = Instant::now();
     let attempt = super::solve_from(p, s, automatic, targets, false)?;
     let Attempt::Rescale {
@@ -166,6 +185,24 @@ mod tests {
 
     fn available() -> bool {
         opengams_native::nonlinear::available() && opengams_native::precise::available()
+    }
+
+    #[test]
+    fn large_fixed_terms_do_not_round_away_the_free_variable() {
+        if !available() {
+            return;
+        }
+        let source = "Positive variable x; Variables y,z; y.fx=1e16; Equations c,f;
+                      c..y-x=e=1e16-1; f..z=e=x; Model m/all/; m.holdfixed=0;
+                      option nlp=ipopt; Solve m using nlp minimizing z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        let solved = &out["solves"][0];
+        assert_eq!(solved["model_status"], 2, "{out}");
+        assert_eq!(solved["primal"], serde_json::json!([1., 1e16, 1.]));
+        assert_eq!(solved["equation_levels"][0], 1e16);
     }
 
     #[test]

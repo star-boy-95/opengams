@@ -668,3 +668,22 @@ the objective changes, the 3,138-job test slice matched 2,551 exactly
 and 2,841 for users. This gained 159 user matches over the previous
 full replay with no losses or incorrect solve claims. Full rows are
 updated only by complete replays.
+
+## Nonlinear primal verification
+
+The shared row check uses only this row's gradient. Relative tolerance
+requires room to move in the direction that repairs the residual. Beyond
+the absolute bound tolerance a point must pass a second check on the
+bound itself. Cancellation at large terms triggers the outward math
+library check in addition to the written and collected expression checks.
+Both solvers translate large fixed offsets before search, recheck after
+restoring coordinates and retain the original marginals.
+
+An initial attempt to retain failed iterates allowed an independent
+retry to claim a solution on a different set of coefficients. Regression
+tests cover a rounded square with and without a further free direction.
+A failed restart no longer erases a disagreement about feasibility.
+The final 3,249-program replay gained 98 user matches over f6665e3
+(3,049 total), with no lost user matches or wrong claims. Three of the
+last four random disagreements matched. The table still records complete
+sweeps only.

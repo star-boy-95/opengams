@@ -317,6 +317,42 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_cannot_be_cleared_by_retrying_on_a_different_scale() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let source = "positive variables x,y; x.up=4; y.up=1e9; equation e;
+            e.. sqr(x)=g=2-abs((1+1e-16)*sqr(y)-(sqr(y+1)-2*y-1));
+            model m/all/; solve m using qcp min x;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let result = &out["solves"][0];
+        assert_eq!(result["model_status"], 7, "{out}");
+        assert_eq!(result["solve_status"], 4);
+        assert_eq!(result["solver"], "ipopt");
+    }
+
+    #[test]
+    fn inconclusive_restarts_do_not_erase_a_coefficient_dispute() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let source = "positive variables x,y,w; x.up=4; y.up=1e9; equation e;
+            e.. sqr(x)=g=2-((1+1e-16)*sqr(y)-(sqr(y+1)-2*y-1))+w;
+            model m/all/; solve m using nlp min x;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let result = &out["solves"][0];
+        assert_eq!(result["model_status"], 7, "{out}");
+        assert_eq!(result["solve_status"], 4);
+        assert_eq!(result["solver"], "ipopt");
+    }
+
+    #[test]
     fn a_tiny_concave_objective_cannot_be_accepted_at_its_maximum() {
         if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
             return;

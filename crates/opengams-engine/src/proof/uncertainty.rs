@@ -1,9 +1,9 @@
 //! The reference includes the precision of the math library in its
 //! interval checks. A small uncertainty in sin(x) can become material
 //! inside 1e16*sin(x). Retain the MPFR interval independently.
-use super::Row;
 use crate::algebra::{Step, activity};
 use crate::arithmetic::{self, Op};
+use crate::generate::Row;
 use crate::generate::residual::ulp;
 use crate::tape::enclosure::{self, Range};
 use opengams_native::precise::{Binary as B, Unary as U};
@@ -88,11 +88,11 @@ fn supplement(step: Step, args: &[Range]) -> Option<Option<Range>> {
     }))
 }
 
-pub(super) fn interval(r: &Row, x: &[f64]) -> Option<[f64; 2]> {
+pub(crate) fn interval(r: &Row, x: &[f64]) -> Option<[f64; 2]> {
     enclosure::original_with(&r.expression, x, supplement)
 }
 
-pub(super) fn middle([lo, hi]: [f64; 2]) -> Option<f64> {
+pub(crate) fn middle([lo, hi]: [f64; 2]) -> Option<f64> {
     (hi - lo <= 1e-9f64.max(4. * ulp(lo))).then_some(if lo == hi {
         lo
     } else {
@@ -103,18 +103,11 @@ pub(super) fn middle([lo, hi]: [f64; 2]) -> Option<f64> {
 /// Include the values of interior nodes, even if the final value and
 /// derivatives vanish. This size only triggers an extra check. It never
 /// increases the residual that a solution may have.
-pub(super) fn peak(r: &Row, x: &[f64]) -> Option<f64> {
+pub(crate) fn peak(r: &Row, x: &[f64]) -> Option<f64> {
     if r.affine.is_some() {
         return Some(0.);
     }
-    let mut peak = 0f64;
-    let value = activity::forward(&r.folded, x, r.line, |args| {
-        for &a in args {
-            peak = peak.max(a.abs());
-        }
-    })
-    .ok()?;
-    Some(peak.max(value.abs()))
+    activity::largest(&r.folded, x, r.line)
 }
 
 #[cfg(test)]
