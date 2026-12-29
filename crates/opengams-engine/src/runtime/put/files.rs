@@ -6,23 +6,7 @@ use crate::error::{Diagnostic, Result, quoted};
 use crate::put::MAX_TEXT;
 use crate::source::files;
 use std::io::{self, Read};
-use std::path::{Component, Path, PathBuf};
-
-fn absolute(base: &Path, name: &str) -> PathBuf {
-    // open_path applies abspath before realpath, so link/../file means file
-    // in the original directory even if link itself points elsewhere.
-    let mut result = PathBuf::new();
-    for piece in base.join(name.replace('\\', "/")).components() {
-        match piece {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                result.pop();
-            }
-            _ => result.push(piece.as_os_str()),
-        }
-    }
-    result
-}
+use std::path::{Path, PathBuf};
 
 impl Runtime<'_> {
     pub(super) fn put_path(&self, name: &str, scratch: bool, line: usize) -> Result<PathBuf> {
@@ -39,7 +23,7 @@ impl Runtime<'_> {
         } else {
             std::env::current_dir().map_err(|why| Diagnostic::eval(line, why.to_string()))?
         };
-        self.check_target(name, &absolute(&base, name), line)
+        self.check_target(name, &files::absolute(&base, name), line)
     }
 
     fn check_target(&self, name: &str, path: &Path, line: usize) -> Result<PathBuf> {
@@ -52,15 +36,7 @@ impl Runtime<'_> {
                 ),
             )
         };
-        // A dangling symlink must not count as a missing path component.
-        let mut first = path;
-        while let Err(e) = first.symlink_metadata() {
-            if e.kind() != io::ErrorKind::NotFound {
-                return Err(outside());
-            }
-            first = first.parent().ok_or_else(outside)?;
-        }
-        let real = first.canonicalize().map_err(|_| outside())?;
+        let real = files::resolve_target(path).ok_or_else(outside)?;
         let cwd = std::env::current_dir().map_err(|_| outside())?;
         let allowed = self.options.allow_exec
             || real.starts_with(cwd)
@@ -78,12 +54,7 @@ impl Runtime<'_> {
         {
             return Err(outside());
         }
-        let suffix = path.strip_prefix(first).map_err(|_| outside())?;
-        if suffix.as_os_str().is_empty() {
-            Ok(real)
-        } else {
-            Ok(real.join(suffix))
-        }
+        Ok(real)
     }
 
     pub(super) fn open_output(&mut self, key: &str, line: usize) -> Result<()> {

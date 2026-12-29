@@ -1,6 +1,7 @@
 //! Compile-time data are stored once at the position of each directive.
 //! Parser passes, including those for $eval, replay these loads without
 //! consulting the filesystem or executing any ordinary assignments.
+mod unload;
 use super::{Modes, Source, files, word};
 use crate::Options;
 use crate::ast::{Key, Labels, LoadItem, Statement};
@@ -79,13 +80,27 @@ impl DataFiles {
             let compress = source
                 .compress
                 .unwrap_or_else(|| std::env::var("GDXCOMPRESS").is_ok_and(|s| s == "1"));
+            let filename = unload::destination(&filename, source, opts, line)?;
+            let path = Path::new(&filename);
+            let write_error = |why: std::io::Error| {
+                let text = why.to_string();
+                let reason = text.split(" (os error ").next().unwrap_or(&text);
+                Diagnostic::lex(
+                    line,
+                    1,
+                    format!("cannot write GDX file {filename}: {reason}"),
+                )
+            };
+            // Compile-time GDX output requires an existing parent. An
+            // unavailable destination takes precedence over encoding.
+            if let Some(parent) = path.parent()
+                && !parent.metadata().map_err(write_error)?.is_dir()
+            {
+                return Err(write_error(std::io::ErrorKind::NotADirectory.into()));
+            }
             let bytes = gdx::encode(&dataset, compress)
                 .map_err(|why| Diagnostic::lex(line, 1, naming(why, &filename)))?;
-            files::output(&filename, opts)
-                .and_then(|path| files::atomic_write(&path, &bytes))
-                .map_err(|why| {
-                    Diagnostic::lex(line, 1, format!("cannot write GDX file {filename}: {why}"))
-                })?;
+            files::atomic_write(path, &bytes).map_err(write_error)?;
         }
         Ok(())
     }
@@ -114,7 +129,8 @@ impl DataFiles {
             } else {
                 self.finish(source, ctx.opts, ctx.line)?;
                 if !file.is_empty() {
-                    self.output = Some((extension(file), Dataset::default()));
+                    let path = unload::destination(&extension(file), source, ctx.opts, ctx.line)?;
+                    self.output = Some((path, Dataset::default()));
                 }
             }
             return Ok(tail);
@@ -175,6 +191,7 @@ impl DataFiles {
         runtime.install_declarations()?;
         if name == "unload" {
             if let Some((filename, output)) = &mut self.output {
+                unload::check(&runtime, &items).map_err(|why| ctx.fail(naming(why, filename)))?;
                 for stmt in &p.statements {
                     if let Statement::Define(e) = stmt
                         && let Some(f) = runtime.eqs.get_mut(&e.head.name)
@@ -751,6 +768,14 @@ mod tests {
         assert_eq!(v["error"]["line"], 3, "{v}");
         assert_eq!(v["error"]["kind"], "LexError");
         let v = execute("set i /a/; variable w(i) /a.l 1/;\n$gdxout FILE\n$unload w\n$gdxout");
+        assert_eq!(v["error"]["line"], 3, "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("The content of 'w' is not known at compile time")
+        );
+        let v = execute("set i /a/; variable w(i) /a.l 1/; execute_unload 'FILE',w;");
         assert!(v.get("state").is_some(), "{v}");
         for mode in ["$onMulti", "$onMultiR"] {
             let v = execute(&format!(
