@@ -321,6 +321,12 @@ fn settle(p: &Problem, s: &Solve, out: &Solution, seconds: f64) -> Option<Soluti
             result
         }
     };
+    // A retry can only replace the reported point if it certifies
+    // the very same problem. Otherwise retain the first solver's
+    // diagnostics and withdraw its claim.
+    if crate::proof::changed(p, &result.primal).ok()? {
+        return None;
+    }
     result.iterations =
         if matches!(out.model_status, 3 | 4) && result.model_status == out.model_status {
             out.iterations
@@ -368,6 +374,18 @@ pub(super) fn verified(p: &Problem, s: &Solve) -> Result<Solution> {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn discarded_retry_keeps_first_point_and_derivatives() {
+        let source = "variable x;x.up=1e12;equation e;e..x=g=((1e16+1)-1e16)*(1-x);model m/all/;option lp=simplex;solve m using lp min x;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        let record = &out["solves"][0];
+        assert_eq!(record["model_status"], 7, "{out}");
+        assert_eq!(record["primal"], json!([0.]));
+        assert_eq!(record["duals"], json!([1.]));
+    }
     #[test]
     fn exact_dual_bound_survives_rounding_a_large_multiplier() {
         let source = "positive variables x,y; variable z; equations f,c; f..z=e=y;c..x+1e-11*y=l=1;model m/all/;option lp=simplex;solve m using lp max z;";

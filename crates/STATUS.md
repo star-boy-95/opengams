@@ -291,8 +291,8 @@ the SciPy linprog and milp conventions. It does not import SciPy, so
 differences with the HiGHS version in SciPy remain possible. Negative
 LP claims now require an independent certificate. Integer solves check
 rounded switches and retry large bounds using remaining budgets.
-Resolve three regressions involving a zero node limit and two changed
-coefficients. Next extend intrinsic functions and affine certificates.
+The three regressions involving a zero node limit and two changed
+coefficients in the 6aedf9d table match in a subsequent focused replay. Next extend intrinsic functions and affine certificates.
 Other work in progress covers nonlinear proofs, language diagnostics
 and calibration speed.
 Keep the reference at 0.6.3 through this phase. Re-record the oracle

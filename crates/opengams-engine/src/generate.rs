@@ -607,6 +607,11 @@ pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<Problem> {
     };
     b.p.options.clone_from(&rt.settings);
     b.p.options.extend(m.options.clone());
+    // Zero cancels an inherited node limit. Preserve the setting on
+    // the model, but every solver and independent retry sees no limit.
+    if b.p.options.get("nodlim") == Some(&0.) {
+        b.p.options.remove("nodlim");
+    }
     b.hold = b.p.options.get("holdfixed").is_some_and(|&v| v != 0.0);
     if !s.objective.is_empty() {
         let obj = &s.objective;

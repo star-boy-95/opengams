@@ -479,7 +479,11 @@ mod tests {
 
     #[test]
     fn best_bound_and_node_limit() {
-        for (limit, ms, ss, nodes) in [("", 1, 1, 3.), ("m.nodlim=1;", 14, 3, 1.)] {
+        for (limit, ms, ss, nodes) in [
+            ("", 1, 1, 3.),
+            ("option nodlim=1; m.nodlim=0;", 1, 1, 3.),
+            ("m.nodlim=1;", 14, 3, 1.),
+        ] {
             let source = format!(
                 "integer variable x; variable z; x.lo=0;x.up=4;equations a,b; a..2*x=l=5;b..z=e=x; model m/all/; option mip=bnb; {limit}solve m using mip max z;"
             );
