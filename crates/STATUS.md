@@ -12,13 +12,24 @@ HiGHS runs through a small native boundary. The harness compares all
 symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
-The full 0.6.4 run at 101fc49 matched 13,574 of 14,870 jobs
-on the original measure and 14,178 for users. One other optimum was
-verified separately. All 6,513 paired pre-solve states matched exactly
-and no solve was falsely labelled optimal or solved. The five-millisecond
-limit case now matches. One interrupted MINLP has an incumbent only in
-Rust. One parallel-solve fixture lost its earlier user match and remains
-under investigation. The public row at f3c3d1e matched 246/304 exactly,
+The full 0.6.4 run at f6665e3 matched 13,952 of 14,870 jobs
+on the original measure and 14,373 for users. This gained 195 user
+matches over 101fc49 with no losses. One other optimum was verified
+separately. All 6,513 paired pre-solve states matched exactly and there
+were no incorrect solve claims. One time-limited MINLP has an incumbent
+only in Rust. Of the 176 unsupported jobs, 91 concern nonlinear
+feasibility or coefficient evidence. These come first. The remaining
+parallel-solve differences include host clock reads, solver choices
+and different intermediate points.
+
+On this shared host the entire repository replay took 506.85 s in Rust
+versus 432.08 s for Python. The 10,701 exactly matching successes took
+244.48 s versus 326.52 s. The first pair includes refusals, different
+outcomes and resource-limited searches. A single unsuccessful conic
+solver fallback took 35.23 s in Rust versus 0.68 s for Python. Resolve
+these cases before inferring a general speedup.
+
+The public row at f3c3d1e matched 246/304 exactly,
 253/304 for users. All 224 earlier user matches were preserved, all 141
 paired pre-solve states agreed and 287 audits found no false claims.
 With `--skip-uncaptured` a missing observation remains in
