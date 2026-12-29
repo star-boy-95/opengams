@@ -122,6 +122,8 @@ try {
   await page.fill('#source',"set i /i1*i40/; variables x(i),z; equation f; f.. z=e=sum(i,sqr(x(i)))-2*sqr(x('i40')); model m/all/; solve m using nlp min z;");
   await page.click('#run');
   await page.getByText('Declined').waitFor();
+  await page.fill('#source','option nlp=conopt; positive variable x; equation e; e.. sqr(x)=l=4; x.l=1; model m/all/; solve m using nlp max x;');
+  assert.match(await solve(), /Locally optimal/);
   const limits = 'variable x; equation e; e.. x=e=1; model m/all/; scalar seconds; seconds=m.reslim; display seconds;';
   await page.fill('#source',limits);
   assert.match(await solve(), /\b60\b/);
