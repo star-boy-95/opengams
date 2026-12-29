@@ -1,5 +1,6 @@
 //! Expand equation domains into ordered rows and assign columns at first
 //! use. The objective, when present, is column zero.
+mod order;
 use crate::algebra::{self, Affine, Step};
 use crate::arithmetic::{Op, truth};
 use crate::ast::*;
@@ -147,6 +148,7 @@ struct Builder {
     hold: bool,
     instructions: usize,
     varying: Vec<bool>,
+    planner: order::Planner,
 }
 impl Builder {
     fn column(
@@ -331,12 +333,20 @@ impl Builder {
             {
                 let mut domain = Domain::build(rt, &[args[0]], env, true)?;
                 let sum = name == "sum";
+                let mut body = args[1];
                 if sum {
-                    domain.filter_sum(rt, args[1], env, true);
+                    while let Expr::Binary(Op::When, term, guard) = rt.program.exprs[body].expr {
+                        domain.filters.push(guard);
+                        body = term;
+                    }
+                    domain.filter_sum(rt, body, env, true);
+                }
+                if self.varying[id] {
+                    self.planner.arrange(rt, id, &mut domain);
                 }
                 let mut empty = true;
                 domain.walk(rt, env, &mut |scope| {
-                    self.expr(rt, args[1], scope, ops)?;
+                    self.expr(rt, body, scope, ops)?;
                     if !empty {
                         ops.push(Step::Binary(if sum { Op::Add } else { Op::Mul }));
                     }
