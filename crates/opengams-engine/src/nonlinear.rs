@@ -468,7 +468,7 @@ pub fn solve(
         };
         if !c.primal.iter().all(|x| x.is_finite()) {
             return Ok(Solution {
-                solver: "ipopt",
+                solver: "ipopt".into(),
                 model_status: ms,
                 solve_status: ss,
                 iterations: system.iterations,
@@ -486,7 +486,7 @@ pub fn solve(
         (ms, ss, levels)
     };
     let mut solution = Solution {
-        solver: "ipopt",
+        solver: "ipopt".into(),
         model_status,
         solve_status,
         levels,

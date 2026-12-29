@@ -100,7 +100,7 @@ impl<'a> Search<'a> {
     }
     fn stop(&self, ms: u8, ss: u8) -> Solution {
         Solution {
-            solver: "bnb",
+            solver: "bnb".into(),
             model_status: ms,
             solve_status: ss,
             nodes: self.nodes,
@@ -292,7 +292,7 @@ impl<'a> Search<'a> {
     fn run(&mut self, feasibility: bool) -> Result<Solution> {
         if self.integers.is_empty() {
             let mut out = simplex::verified(self.problem, self.solve)?;
-            out.solver = "bnb";
+            out.solver = "bnb".into();
             return Ok(out);
         }
         let Some(bounds) = self.root() else {
@@ -371,7 +371,7 @@ impl<'a> Search<'a> {
             .min(self.open.peek().map_or(f64::INFINITY, |n| n.bound));
         let distance = (self.best - bound).max(0.);
         let proven = !limit && self.interrupted.is_none() && distance <= self.proof_tol(self.best);
-        out.solver = "bnb";
+        out.solver = "bnb".into();
         out.model_status = if proven { 1 } else { 8 };
         out.solve_status = if limit {
             3

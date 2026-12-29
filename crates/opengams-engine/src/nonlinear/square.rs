@@ -90,7 +90,7 @@ pub(crate) fn builtin(p: &Problem, s: &Solve, remaining: Option<(i32, f64)>) -> 
     for v in &mut equations.cols {
         if v.lo > v.up {
             return Ok(Solution {
-                solver: "mcp",
+                solver: "mcp".into(),
                 model_status: 5,
                 solve_status: 1,
                 ..Default::default()
@@ -153,7 +153,7 @@ pub(super) fn finish(
         }
     }
     let mut result = Solution {
-        solver: "ipopt",
+        solver: "ipopt".into(),
         model_status,
         solve_status,
         iterations,

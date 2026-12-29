@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 #[derive(Default, Debug)]
 pub struct Solution {
-    pub solver: &'static str,
+    pub solver: String,
     pub model_status: u8,
     pub solve_status: u8,
     pub objective: Option<f64>,
@@ -29,7 +29,7 @@ pub struct Solution {
 impl Solution {
     pub fn checked_model() -> Self {
         Self {
-            solver: "check-only",
+            solver: "check-only".into(),
             model_status: 14,
             solve_status: 1,
             ..Self::default()

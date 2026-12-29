@@ -146,7 +146,7 @@ pub fn run(job: &Job) -> Value {
 }
 
 fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&mut runtime::Runtime<'_>>) -> Value {
-    if err.file.is_none() {
+    if err.file.is_none() && err.line != 0 {
         err.file = job.options.filename.clone();
     }
     let mut out = if err.kind == "Unsupported" {
