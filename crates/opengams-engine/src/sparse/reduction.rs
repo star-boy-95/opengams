@@ -29,6 +29,7 @@ impl<'a> Read<'a> {
         scope: &Env,
         outer: &[Option<&str>],
         axis: &str,
+        filters: &[Id],
     ) -> Option<Self> {
         let Expr::Ref(r) = &rt.program.exprs[id].expr else {
             return None;
@@ -69,11 +70,17 @@ impl<'a> Read<'a> {
                         input.fill.push((slot, from));
                         continue;
                     }
-                    // An implied relation can be rebound by the inner walk.
-                    if !scope.controls(&x.name) {
+                    // A nonempty singleton also supplies a fixed label,
+                    // unless the walk binds that name to a relation tuple.
+                    if !scope.controls(&x.name)
+                        && (scope.contains_key(&x.name)
+                            || filters.iter().any(|&id| {
+                                matches!(&rt.program.exprs[id].expr, Expr::Ref(r) if r.name == x.name)
+                            }))
+                    {
                         return None;
                     }
-                    let &[id] = scope.get(&x.name)?.as_slice() else {
+                    let &[id] = rt.bound(x, scope).ok().flatten()?.as_slice() else {
                         return None;
                     };
                     id
@@ -186,7 +193,7 @@ impl Domain {
                 _ => return None,
             }
         }
-        let read = |id| Read::prepare(rt, id, scope, &outer, axis);
+        let read = |id| Read::prepare(rt, id, scope, &outer, axis, &inner.filters);
         let driver = read(*first)?;
         driver.axis?;
         let filter = match rest {
@@ -340,6 +347,69 @@ mod tests {
         assert_eq!(
             out["state"]["params"]["y"]["records"],
             json!([[["a", "i1", "i3", "u"], 3.], [["a", "i2", "i4", "v"], 7.]]),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn singleton_labels_are_resolved_again_at_each_assignment() {
+        let out = run(&job(
+            "set i /a,b/, j /j1*j20/, t /u,v/, arc(i,j) /a.j1,a.j3,b.j2/;
+             singleton set pick(t) /u/;
+             parameter x(i,j,t) /a.j1.u 2,a.j3.u 3,b.j2.u eps,a.j1.v -5,b.j2.v 4/,
+                       first(i), second(i), last(i);
+             first(i)=sum(arc(i,j),x(i,j,pick));
+             pick('v')=yes; second(i)=sum(arc(i,j),x(i,j,pick));
+             pick('v')=no; last(i)=sum(arc(i,j),x(i,j,pick));",
+        ));
+        let p = &out["state"]["params"];
+        assert_eq!(
+            p["first"]["records"],
+            json!([[["a"], 5.], [["b"], "EPS"]]),
+            "{out}"
+        );
+        assert_eq!(
+            p["second"]["records"],
+            json!([[["a"], -5.], [["b"], 4.]]),
+            "{out}"
+        );
+        assert_eq!(p["last"]["records"], json!([]), "{out}");
+    }
+
+    #[test]
+    fn an_implied_binding_cannot_be_frozen_as_a_singleton() {
+        let job = job("set i /a,b/, j /j1*j20/, arc(i,j) /a.j1,b.j2/;
+             singleton set pick(j) /j1/;
+             parameter x(i,j) /a.j1 2,b.j2 3/, y(i), z(i);
+             y(i)=sum(arc(i,j),x(i,pick));
+             z(i)=sum(pick(j),x(i,pick));");
+        let source = crate::source::preprocess(&job).unwrap();
+        let program = crate::parser::parse(&source).unwrap();
+        let mut rt = Runtime::new(&program, &source, &job.options);
+        rt.install_declarations().unwrap();
+        let mut scope = Env::new();
+        scope.bind("i", vec![rt.labels.find("a").unwrap()], false);
+        for stmt in &program.statements {
+            if let Statement::Assign { target, value, .. } = stmt {
+                let plan = Domain::build(&rt, &target.args, &Env::default(), false).unwrap();
+                let prepared = plan.prepare_sum(&rt, target, *value, &scope);
+                assert_eq!(prepared.is_some(), target.name == "y", "{}", target.name);
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_singleton_does_not_skip_the_other_factor() {
+        let out = run(&job(
+            "set i /a,b/, j /j1*j16/, t /u,v/, arc(i,j) /a.j1,b.j2/;
+             singleton set pick(t) /u/;
+             parameter x(i,j,t) /a.j1.u 1/, w(j) /j1 inf/, y(i);
+             pick('u')=no;
+             y(i)=sum(arc(i,j),x(i,j,pick)*w(j));",
+        ));
+        assert_eq!(out["error"]["line"], 5, "{out}");
+        assert_eq!(
+            out["error"]["message"], "Undefined multiplication of zero and infinity",
             "{out}"
         );
     }
