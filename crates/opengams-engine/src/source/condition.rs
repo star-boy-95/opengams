@@ -66,6 +66,9 @@ fn compare(text: &str, line: usize, fold: bool) -> Result<(bool, &str)> {
 /// statements. Executable assignments count as definitions, never as data.
 fn symbol(source: &Source, key: &str, name: &str) -> Result<Option<usize>> {
     let p = crate::parser::parse(source)?;
+    if matches!(key, "filtype" | "declared") && p.files.contains(name) {
+        return Ok(Some(0));
+    }
     if key == "uelexist" {
         return Ok(p.labels.find(name).map(|_| 0));
     }

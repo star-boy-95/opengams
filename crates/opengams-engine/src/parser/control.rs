@@ -20,7 +20,8 @@ impl Parser<'_> {
             let stmt = self.statement()?;
             if matches!(
                 stmt,
-                Statement::Declare(_)
+                Statement::Files(_, _)
+                    | Statement::Declare(_)
                     | Statement::Alias(..)
                     | Statement::Models(_)
                     | Statement::Define(_)
@@ -45,7 +46,7 @@ impl Parser<'_> {
         Ok(statements)
     }
 
-    fn conditions(&mut self) -> Result<Vec<Id>> {
+    pub(super) fn conditions(&mut self) -> Result<Vec<Id>> {
         let mut out = Vec::new();
         while let Some(c) = self.condition()? {
             out.push(c);

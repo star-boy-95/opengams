@@ -21,6 +21,7 @@ pub fn check<'a>(program: &'a Program, source: &'a Source) -> Result<Models<'a>>
         populated: HashSet::new(),
         controls: Vec::new(),
         aliases: HashMap::new(),
+        files: HashSet::new(),
         given: source
             .batches
             .iter()
@@ -39,6 +40,7 @@ struct Checker<'a> {
     declared: Vec<&'a Declaration>,
     populated: HashSet<String>,
     aliases: HashMap<String, String>,
+    files: HashSet<String>,
     controls: Vec<Vec<String>>,
     given: HashSet<String>,
     models: Models<'a>,
@@ -48,6 +50,25 @@ impl<'a> Checker<'a> {
     fn body(&mut self, statements: &'a [Statement]) -> Result<()> {
         for stmt in statements {
             match stmt {
+                Statement::Files(_, specs) => {
+                    self.files.extend(specs.iter().map(|f| f.name.clone()))
+                }
+                Statement::Put(stmt) => {
+                    for &expr in &stmt.conditions {
+                        self.expression(expr)?;
+                    }
+                    if let Some(id) = stmt.utility {
+                        self.expression(id)?;
+                    }
+                    for (name, items) in &stmt.groups {
+                        if !name.is_empty() {
+                            self.visible(name, stmt.line)?;
+                        }
+                        for id in items.iter().flat_map(PutItem::expressions).flatten() {
+                            self.expression(id)?;
+                        }
+                    }
+                }
                 Statement::Compile(_, id) => {
                     for entry in &self.source.batches[*id].entries {
                         let key = &entry.name;
@@ -468,6 +489,7 @@ impl<'a> Checker<'a> {
     }
     fn visible(&self, name: &str, line: usize) -> Result<()> {
         if self.program.names.contains_key(name)
+            && !self.files.contains(name)
             && !self.symbols.contains_key(name)
             && !self.models.list.contains_key(name)
         {

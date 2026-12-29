@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 
 mod control;
 mod exchange;
+mod put;
 mod replacement;
 use control::Transfer;
 
@@ -34,6 +35,7 @@ pub struct Runtime<'a> {
     pub log: Vec<String>,
     pub solves: Vec<Value>,
     pub before: Option<Value>,
+    pub(crate) put: crate::put::Books,
     passes: usize,
     transfer: Option<Transfer>,
 }
@@ -57,6 +59,7 @@ impl<'a> Runtime<'a> {
             log: Vec::new(),
             solves: Vec::new(),
             before: None,
+            put: Default::default(),
             passes: 0,
             transfer: None,
         }
@@ -92,6 +95,11 @@ impl<'a> Runtime<'a> {
 
     pub(crate) fn install_declarations(&mut self) -> Result<()> {
         for stmt in &self.program.statements {
+            if let Statement::Files(_, specs) = stmt {
+                for f in specs {
+                    self.put.declare(f);
+                }
+            }
             if let Statement::Compile(_, id) = stmt {
                 let batch = &self.source.batches[*id];
                 for entry in &batch.entries {
@@ -165,11 +173,13 @@ impl<'a> Runtime<'a> {
                 None => {}
             }
         }
-        Ok(())
+        self.close_outputs()
     }
 
     fn execute(&mut self, stmt: &Statement, env: &mut Env) -> Result<()> {
         match stmt {
+            Statement::Files(_, _) => {}
+            Statement::Put(p) => self.put_statement(p, env)?,
             Statement::Exchange(e) => {
                 if self.test(e.condition, env)? {
                     self.exchange(e)?;
@@ -211,6 +221,13 @@ impl<'a> Runtime<'a> {
     ) -> Result<()> {
         let name = &target.name;
         let line = target.line;
+        if self.put.is_file(name) && !target.attr.is_empty() {
+            if self.test(cond, env)? {
+                self.put
+                    .set(name, &target.attr, self.eval(value, env)?, line)?;
+            }
+            return Ok(());
+        }
         if self.models.list.contains_key(name) {
             if self.test(cond, env)? {
                 self.set_model_attr(target, self.eval(value, env)?)?;
@@ -320,6 +337,9 @@ impl<'a> Runtime<'a> {
     }
 
     fn read(&self, r: &Reference, env: &Env) -> Result<f64> {
+        if self.put.is_file(&r.name) && !r.attr.is_empty() {
+            return self.put.get(&r.name, r.line)?.get(&r.attr, r.line);
+        }
         if self.models.list.contains_key(&r.name) {
             return self.model_value(r);
         }

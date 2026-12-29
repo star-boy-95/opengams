@@ -17,6 +17,7 @@ mod linear;
 mod model;
 pub mod parser;
 mod proof;
+mod put;
 mod results;
 mod runtime;
 #[cfg(feature = "native")]

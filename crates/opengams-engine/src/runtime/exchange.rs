@@ -24,7 +24,17 @@ impl Runtime<'_> {
         if self.options.check_only && (unload || e.filename.is_empty()) {
             return Ok(());
         }
-        if e.filename.is_empty() {
+        let fallback = if unload {
+            &self.put.gdxout
+        } else {
+            &self.put.gdxin
+        };
+        let filename = if e.filename.is_empty() {
+            fallback
+        } else {
+            &e.filename
+        };
+        if filename.is_empty() {
             let directive = if unload { "gdxout" } else { "gdxin" };
             return Err(Diagnostic::eval(
                 e.line,
@@ -33,8 +43,8 @@ impl Runtime<'_> {
                 ),
             ));
         }
-        let file = extension(&e.filename);
-        let err = |why| Diagnostic::eval(e.line, naming(why, &e.filename));
+        let file = extension(filename);
+        let err = |why| Diagnostic::eval(e.line, naming(why, filename));
         if unload {
             if file.to_ascii_lowercase().ends_with(".json") {
                 return Err(Diagnostic::gap(e.line, "OGDX JSON output"));
@@ -287,7 +297,12 @@ impl Runtime<'_> {
     }
     fn load(&mut self, file: &mut Reader<File>, e: &Exchange) -> Result<()> {
         use crate::ast::Key;
-        let err = |why| Diagnostic::eval(e.line, naming(why, &e.filename));
+        let filename = if e.filename.is_empty() {
+            &self.put.gdxin
+        } else {
+            &e.filename
+        };
+        let err = |why| Diagnostic::eval(e.line, naming(why, filename));
         let point = e.action == "loadpoint";
         let strict = e.action == "loaddc";
         let uni = self.source.modes(e.line).enabled("uni");

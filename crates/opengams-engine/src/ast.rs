@@ -246,7 +246,51 @@ pub struct Exchange {
 }
 
 #[derive(Debug)]
+pub struct FileSpec {
+    pub line: usize,
+    pub name: String,
+    pub description: String,
+    pub path: String,
+}
+#[derive(Debug)]
+pub struct Put {
+    pub line: usize,
+    pub action: String,
+    pub conditions: Vec<Id>,
+    pub groups: Vec<(String, Vec<PutItem>)>,
+    pub utility: Option<Id>,
+}
+#[derive(Debug)]
+pub enum PutItem {
+    Newline,
+    At(Id),
+    Row(Id),
+    Value {
+        expr: Id,
+        width: Option<Id>,
+        decimals: Option<Id>,
+        justify: String,
+    },
+}
+impl PutItem {
+    pub fn expressions(&self) -> [Option<Id>; 3] {
+        match self {
+            Self::Newline => [None; 3],
+            Self::At(x) | Self::Row(x) => [Some(*x), None, None],
+            Self::Value {
+                expr,
+                width,
+                decimals,
+                ..
+            } => [Some(*expr), *width, *decimals],
+        }
+    }
+}
+
+#[derive(Debug)]
 pub enum Statement {
+    Put(Put),
+    Files(usize, Vec<FileSpec>),
     Exchange(Exchange),
     Compile(usize, usize),
     Control(usize, Control),
@@ -271,7 +315,9 @@ pub enum Statement {
 impl Statement {
     pub fn line(&self) -> usize {
         match self {
-            Self::Control(line, _)
+            Self::Put(s) => s.line,
+            Self::Files(line, _)
+            | Self::Control(line, _)
             | Self::Compile(line, _)
             | Self::Options(line, _)
             | Self::Alias(line, _)
@@ -290,6 +336,7 @@ impl Statement {
 pub struct Program {
     pub labels: Labels,
     pub names: BTreeMap<String, String>,
+    pub files: std::collections::BTreeSet<String>,
     pub exprs: Expressions,
     pub statements: Vec<Statement>,
 }

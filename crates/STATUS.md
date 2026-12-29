@@ -9,7 +9,7 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 7,078 currently match, of which 5,453 completed without a refusal.
+jobs. 7,119 currently match, of which 5,479 completed without a refusal.
 1,431 need external code and five timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 2,859 match through termination,
 including 1,475 matching refusals, with no differences in that group.
@@ -100,9 +100,8 @@ additional constraints that become active during exact reconstruction.
 Check the new sweep for remaining status and column-order differences.
 Compile-time evaluation now reads declarations without running assignments.
 Conditional directives, scoped and positional include arguments and nested
-file origins are in place. The first Ghana program and steel now reach file declarations. The
-other three Ghana runs reach the embedded host boundary. Steel now gets through macro expansion and its scenario loop to file
-declarations. The engine executes if, while, repeat, for, loop, break,
+file origins are in place. All four Ghana runs now reach embedded code.
+Steel reaches MCP and its pre-solve snapshot matches bit for bit. The engine executes if, while, repeat, for, loop, break,
 continue and abort. The second capture now includes host-wide loop budgets.
 Execution-time GDX load, loadpoint, loaddc and unload support aliases,
 projections, renames, field selection, domain filtering and atomic writes.
@@ -110,8 +109,10 @@ Changed files are hashed by both replays. Compressed byte identity is
 open because the portable deflater can choose different encodings.
 Compile-time GDX files, selection, explicit domains, merge, clear and
 load order are wired through preprocessing. Replacement removes dependent
-records transitively under $onMultiR. Open work includes table defaults,
-OGDX, put and nonlinear generation. The private
+records transitively under $onMultiR. File declarations and put support
+cursor movement, pages, numeric fields, headers, log destinations and
+selected utilities. Remaining work includes name collisions, embedded
+host calls, table defaults, OGDX and nonlinear generation. The private
 Python Ghana 2015–2050 baseline with scenario none completed in 241.67 s.
 Use the private project copy and keep fixtures and observations outside git.
 

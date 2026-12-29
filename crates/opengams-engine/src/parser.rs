@@ -4,6 +4,7 @@ mod control;
 mod exchange;
 pub(crate) use exchange::load_items;
 mod optimization;
+mod put;
 mod table;
 use crate::arithmetic::{self, Op};
 use crate::ast::*;
@@ -158,6 +159,11 @@ impl Parser<'_> {
             "loop" | "if" | "while" | "repeat" | "for" | "abort" | "break" | "continue" => {
                 self.control()
             }
+            "file" | "files" if !self.tokens.get(self.pos + 1).is_some_and(|t| t.is(".")) => {
+                self.file_declaration()
+            }
+            "put" | "puttl" | "puttitle" | "puthd" | "putheader" | "putclose" | "putpage"
+            | "putclear" | "putfmcl" | "put_utility" | "put_utilities" => self.put(),
             "model" | "models" => self.model(),
             "solve" => self.solve(),
             "option" | "options" => self.options(),
@@ -243,7 +249,9 @@ impl Parser<'_> {
                     items,
                 })
             }
-            kw if listed(STATEMENTS, kw) => Err(Diagnostic::gap(line, format!("{kw} statement"))),
+            kw if kw != "file" && listed(STATEMENTS, kw) => {
+                Err(Diagnostic::gap(line, format!("{kw} statement")))
+            }
             _ => {
                 let name = self.name()?;
                 let target = self.reference(name, 0)?;
