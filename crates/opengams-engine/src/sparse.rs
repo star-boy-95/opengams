@@ -98,23 +98,21 @@ impl Domain {
             if fixed.len() + 1 != names.len() {
                 return None;
             }
-            let forward = names.last() == Some(&axis.as_str());
-            if !forward && names.len() != 2 {
-                return None;
-            }
+            let free = names.iter().position(|&n| n == axis)?;
+            let forward = free + 1 == names.len();
             if let Some(p) = rt.params.get(&r.name) {
-                return Some(if forward {
-                    rows(&p.values, fixed)
+                return if forward {
+                    Some(rows(&p.values, fixed))
                 } else {
-                    Box::new(p.reverse.column(&p.values, fixed[0]))
-                });
+                    p.reverse.remaining(&p.values, free, &fixed)
+                };
             }
             let set = rt.set(&r.name)?;
-            return Some(if forward {
-                rows(&set.elements, fixed)
+            return if forward {
+                Some(rows(&set.elements, fixed))
             } else {
-                Box::new(set.reverse.column(&set.elements, fixed[0]))
-            });
+                set.reverse.remaining(&set.elements, free, &fixed)
+            };
         }
         None
     }
@@ -171,11 +169,90 @@ impl Domain {
         Some(prefix)
     }
 
+    /// A positive count over two matching relations is a relational
+    /// composition. Enumerate the pairs once, in outer domain order.
+    /// Staging is important when an assignment also changes a relation.
+    pub fn joined_pairs(
+        &self,
+        rt: &Runtime<'_>,
+        env: &Env,
+    ) -> Option<std::collections::BTreeSet<[Label; 2]>> {
+        let [first, last] = self.axes.as_slice() else {
+            return None;
+        };
+        let [condition] = self.filters.as_slice() else {
+            return None;
+        };
+        let Expr::Call(op, args) = &rt.program.exprs[*condition].expr else {
+            return None;
+        };
+        let [domain, body] = args.as_slice() else {
+            return None;
+        };
+        if op != "sum" || !matches!(rt.program.exprs[*body].expr,Expr::Number(x) if x==1.) {
+            return None;
+        }
+        let Expr::Binary(Op::When, a, b) = rt.program.exprs[*domain].expr else {
+            return None;
+        };
+        let (Expr::Ref(left), Expr::Ref(right)) =
+            (&rt.program.exprs[a].expr, &rt.program.exprs[b].expr)
+        else {
+            return None;
+        };
+        if !plain(rt, left) || !plain(rt, right) {
+            return None;
+        }
+        let ([i, k], [l, j]) = (left.args.as_slice(), right.args.as_slice()) else {
+            return None;
+        };
+        let index = |&id: &Id| match &rt.program.exprs[id].expr {
+            Expr::Ref(r) => Some(r.name.as_str()),
+            _ => None,
+        };
+        let middle = index(k)?;
+        if index(i)? != first
+            || index(j)? != last
+            || index(l)? != middle
+            || env.contains_key(middle)
+            || self.axes.iter().any(|a| a == middle)
+        {
+            return None;
+        }
+        let (left, right) = (rt.set(&left.name)?, rt.set(&right.name)?);
+        let (a, b, c) = (rt.set(first)?, rt.set(middle)?, rt.set(last)?);
+        let mut pairs = std::collections::BTreeSet::new();
+        let mut visits = 0;
+        for key in left.elements.keys() {
+            let &[i, k] = key.as_slice() else {
+                return None;
+            };
+            if !a.elements.contains_key(&[i][..]) || !b.elements.contains_key(&[k][..]) {
+                continue;
+            }
+            for j in rows(&right.elements, vec![k]) {
+                visits += 1;
+                if visits > 5_000_000 || pairs.len() > 1_000_000 {
+                    return None;
+                }
+                if c.elements.contains_key(&[j][..]) {
+                    pairs.insert([i, j]);
+                }
+            }
+        }
+        Some(pairs)
+    }
+
     /// Treat a missing coefficient as an exact zero only when the
     /// other factor is a direct variable in a generated row (the same
     /// rule as Builder::product) or a known finite, valid data lookup.
     pub fn filter_sum(&mut self, rt: &Runtime<'_>, body: Id, env: &Env, equation: bool) {
         if !self.filters.is_empty() || self.axes.is_empty() {
+            return;
+        }
+        if !equation && let Expr::Ref(r)=&rt.program.exprs[body].expr && plain(rt,r) && !r.args.is_empty()
+            && r.args.iter().all(|&id|matches!(&rt.program.exprs[id].expr,Expr::Ref(x) if self.axes.contains(&x.name)||env.contains_key(&x.name))) {
+            self.filters.push(body);
             return;
         }
         let Expr::Binary(Op::Mul, a, b) = rt.program.exprs[body].expr else {
@@ -341,6 +418,35 @@ mod tests {
             "{v}"
         );
         assert_eq!(v["state"]["params"]["t"]["records"], json!([[[], 1.0]]));
+    }
+    #[test]
+    fn reflexive_join_updates_are_staged_and_ordered() {
+        let src = "set i /i1*i200/; alias(i,j,k); set edges(i,i) /i1.i3,i3.i5,i5.i6/; edges(i,j)$sum(edges(i,k)$edges(k,j),1)=yes;";
+        let out = run(&Job {
+            source: src.into(),
+            ..Default::default()
+        });
+        let rows = &out["state"]["sets"]["edges"]["records"];
+        assert_eq!(
+            *rows,
+            json!([
+                [["i1", "i3"], ""],
+                [["i1", "i5"], ""],
+                [["i3", "i5"], ""],
+                [["i3", "i6"], ""],
+                [["i5", "i6"], ""]
+            ]),
+            "{out}"
+        );
+    }
+    #[test]
+    fn remaining_position_updates_in_both_indexes() {
+        let src = "set i /i1*i30/;alias(i,j,k);parameter p(i,i,i) /i1.i2.i3 5/;scalar s;s=sum(i,p(i,'i2','i3'));loop(k$(ord(k)=3),loop(j$(ord(j)=2),s=s+sum(i,p(i,j,k)););loop(i$(ord(i)=1),s=s+sum(j,p(i,j,k));););p('i1','i2','i3')=0;loop(k$(ord(k)=3),loop(j$(ord(j)=2),s=s+sum(i,p(i,j,k));););";
+        let out = run(&Job {
+            source: src.into(),
+            ..Default::default()
+        });
+        assert_eq!(out["state"]["params"]["s"]["records"][0][1], 15., "{out}");
     }
     #[test]
     fn zero_factor_in_a_sum_cannot_suppress_an_error() {

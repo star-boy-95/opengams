@@ -111,6 +111,20 @@ impl Domain {
             size = size.saturating_mul(set.elements.len());
             frame.insert(name.clone(), Vec::with_capacity(set.dim));
         }
+        if size > 128
+            && let Some(pairs) = self.joined_pairs(rt, env)
+        {
+            for pair in pairs {
+                for (axis, x) in self.axes.iter().zip(pair) {
+                    if let Some(slot) = frame.get_mut(axis) {
+                        slot.clear();
+                        slot.push(x);
+                    }
+                }
+                visit(&frame)?;
+            }
+            return Ok(());
+        }
         if size > 16
             && let Some(scan) = self.scan(rt, env)
         {

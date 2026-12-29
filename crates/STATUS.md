@@ -121,13 +121,16 @@ walks and conjunctions without reordering reductions. Large constant
 field writes use a default plus exceptions at the reference threshold
 of 100,000 tuples. Output and card restore the explicit records.
 The preprocessor indexes jump targets per include and can inspect
-prior declarations while an execution block is still open. In a separate
-private replay the first Ghana invocation matched the whole pre-solve
-snapshot bit for bit in the release build and then stopped at its
-solver request. Two later steps reach an arity error reading GDX.
-The remaining invocation needs faster indexed operations. The table
-uses full group sweeps. Rerun the private group once domains inferred
-from equation definitions are available before execution-time loads.
+prior declarations while an execution block is still open. The first two Ghana invocations now reach a solve. The first
+pre-solve snapshot matches bit for bit. The second still differs and
+needs a detailed comparison. Equation uses now establish variable
+domains before GDX reads. This clears both later arity errors. The next
+gap there is timeElapsed. The latest full private replay took 285.10 s
+and stopped before any solver ran. The full Python replay took 510.01 s,
+including solves. Neither is an end-to-end comparison of engine speed.
+All ten focused sparse speed cases now match, including the 16 million
+tuple model. Three-dimensional indexes and ordered relation composition
+are in the next replay.
 Steel reaches MCP and its pre-solve snapshot matches bit for bit. The engine executes if, while, repeat, for, loop, break,
 continue and abort. The second capture now includes host-wide loop budgets.
 Execution-time GDX load, loadpoint, loaddc and unload support aliases,

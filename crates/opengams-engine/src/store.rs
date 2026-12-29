@@ -6,38 +6,80 @@ use serde_json::{Value, json};
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// A lazy column index for two-dimensional guards. Existing indexes
-/// receive individual parameter updates in the same commit as the rows.
+/// Lazy secondary indexes for the common cases where the remaining
+/// free position is not the final one. Existing indexes receive point
+/// updates in the same commit as the primary parameter records.
 #[derive(Debug, Default)]
-pub struct Reverse(OnceCell<BTreeSet<[u32; 2]>>);
+pub struct Reverse {
+    binary: OnceCell<BTreeSet<[u32; 2]>>,
+    ternary: [OnceCell<BTreeSet<[u32; 3]>>; 2],
+}
+
+fn permute([a, b, c]: [u32; 3], axis: usize) -> [u32; 3] {
+    if axis == 0 { [b, c, a] } else { [a, c, b] }
+}
+fn set_member<T: Ord>(set: &mut BTreeSet<T>, key: T, present: bool) {
+    if present {
+        set.insert(key);
+    } else {
+        set.remove(&key);
+    }
+}
 impl Reverse {
-    pub fn column<'a, V>(
+    pub fn remaining<'a, V>(
         &'a self,
         rows: &BTreeMap<Key, V>,
-        column: u32,
-    ) -> impl Iterator<Item = u32> + 'a {
-        let keys = self.0.get_or_init(|| {
-            rows.keys()
-                .filter_map(|k| match k.as_slice() {
-                    [a, b] => Some([*b, *a]),
-                    _ => None,
-                })
-                .collect()
-        });
-        keys.range([column, 0]..=[column, u32::MAX]).map(|k| k[1])
+        axis: usize,
+        fixed: &[u32],
+    ) -> Option<Box<dyn Iterator<Item = u32> + 'a>> {
+        match *fixed {
+            [column] if axis == 0 => {
+                let keys = self.binary.get_or_init(|| {
+                    rows.keys()
+                        .filter_map(|k| match k.as_slice() {
+                            [a, b] => Some([*b, *a]),
+                            _ => None,
+                        })
+                        .collect()
+                });
+                Some(Box::new(
+                    keys.range([column, 0]..=[column, u32::MAX]).map(|k| k[1]),
+                ))
+            }
+            [x, y] => {
+                let keys = self.ternary.get(axis)?.get_or_init(|| {
+                    rows.keys()
+                        .filter_map(|k| Some(permute(k.as_slice().try_into().ok()?, axis)))
+                        .collect()
+                });
+                Some(Box::new(
+                    keys.range([x, y, 0]..=[x, y, u32::MAX]).map(|k| k[2]),
+                ))
+            }
+            _ => None,
+        }
     }
     pub fn invalidate(&mut self) {
-        self.0.take();
+        self.binary.take();
+        for index in &mut self.ternary {
+            index.take();
+        }
     }
     fn update(&mut self, key: &Key, present: bool) {
-        if let Some(keys) = self.0.get_mut()
-            && let [a, b] = key.as_slice()
-        {
-            if present {
-                keys.insert([*b, *a]);
-            } else {
-                keys.remove(&[*b, *a]);
+        match key.as_slice() {
+            [a, b] => {
+                if let Some(index) = self.binary.get_mut() {
+                    set_member(index, [*b, *a], present)
+                }
             }
+            [a, b, c] => {
+                for (axis, index) in self.ternary.iter_mut().enumerate() {
+                    if let Some(keys) = index.get_mut() {
+                        set_member(keys, permute([*a, *b, *c], axis), present);
+                    }
+                }
+            }
+            _ => (),
         }
     }
 }
