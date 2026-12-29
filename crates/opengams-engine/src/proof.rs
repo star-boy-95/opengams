@@ -189,7 +189,8 @@ impl Exact {
     }
     fn with_numbers(ops: &[Step], read: fn(f64) -> Option<Q>) -> Option<Self> {
         let mut stack: Vec<Self> = Vec::new();
-        for &op in ops {
+        let mut budget = ops.len().saturating_mul(8);
+        for (i, &op) in ops.iter().enumerate() {
             let x = match op {
                 Step::Number(x) => Self::number(read(x)?),
                 Step::Column(j) => Self::column(j),
@@ -258,6 +259,14 @@ impl Exact {
                     Self::number(value)
                 }
             };
+            // A rational equality cannot stand in for the whole interval
+            // when binary64 evaluation crossed a discontinuity.
+            if op.discontinuous() {
+                let rounded = crate::algebra::activity::data_value(&ops[..=i], &mut budget)?;
+                if !x.constant() || x.offset != read(rounded)? {
+                    return None;
+                }
+            }
             stack.push(x);
         }
         if stack.len() != 1 {
@@ -445,6 +454,15 @@ pub fn slopes(steps: &[Step]) -> Option<Vec<(usize, f64)>> {
 #[cfg(feature = "native")]
 pub fn defined_affine(ops: &[Step]) -> bool {
     Exact::rebuild(ops).is_some()
+}
+
+/// A remainder is one step, not a division rounded to binary64 followed
+/// by an independent truncation. For example, 1 % 0.1 is just below 0.1.
+pub(crate) fn exact_remainder(x: f64, y: f64, value: f64) -> bool {
+    let (Some(a), Some(b), Some(r)) = (rational(x), rational(y), rational(value)) else {
+        return false;
+    };
+    !b.is_zero() && &a - (&a / &b).trunc() * b == r
 }
 
 /// A rounded zero must not erase a column from the original equation.

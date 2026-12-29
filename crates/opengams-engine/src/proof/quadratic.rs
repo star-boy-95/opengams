@@ -325,7 +325,7 @@ impl Poly {
         atoms: &mut Atoms,
     ) -> Option<Self> {
         let mut stack: Vec<Self> = Vec::new();
-        for &op in ops {
+        for (i, &op) in ops.iter().enumerate() {
             let value = match op {
                 Step::Number(x) => Self::number(x)?,
                 Step::Column(j) => Self::column(j)?,
@@ -413,7 +413,12 @@ impl Poly {
                 Step::Function(name) => {
                     let a = stack.pop()?;
                     if a.is_constant() {
-                        Self::scalar(crate::tape::enclosure::function(name, &a.constant()?)?)?
+                        let value = crate::tape::enclosure::function(name, &a.constant()?)?;
+                        Self::scalar(if op.discontinuous() {
+                            crate::tape::enclosure::include_observed(value, &ops[..=i], budget)?
+                        } else {
+                            value
+                        })?
                     } else {
                         atoms.take(Kernel::unary(name)?, a, None)?
                     }
@@ -617,6 +622,37 @@ mod tests {
         );
         assert_eq!(p.rows[0].expression, p.rows[0].folded);
         assert_eq!(unchanged(&p, &mut t, &[0.], Claim::Infeasible), Some(false));
+    }
+
+    #[test]
+    fn a_rounded_step_can_remove_an_entire_branch_at_a_bound() {
+        use Step::*;
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let (p, mut t) = single_row(
+            vec![
+                Column(0),
+                Function("sqr"),
+                Number(1e16),
+                Number(1.),
+                Binary(Op::Add),
+                Number(1e16),
+                Binary(Op::Sub),
+                Function("round"),
+                Number(0.),
+                Number(0.5),
+                Column(0),
+                Binary(Op::Sub),
+                Extremum(false),
+                Function("sqr"),
+                Binary(Op::Mul),
+                Binary(Op::Add),
+            ],
+            1.,
+        );
+        assert_eq!(p.rows[0].interval(&[0.]), Some([0., 0.25]));
+        assert_eq!(unchanged(&p, &mut t, &[1.], Claim::Infeasible), Some(false));
     }
 
     #[test]

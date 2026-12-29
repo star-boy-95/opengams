@@ -13,6 +13,14 @@ pub fn value(steps: &[Step], x: &[f64], line: usize) -> Result<f64> {
     forward(steps, x, line, |_| {})
 }
 
+/// Re-evaluate only the data subtree of a discontinuous operation.
+/// Bound the total work for nested steps and refuse variable operands.
+pub(crate) fn data_value(ops: &[Step], budget: &mut usize) -> Option<f64> {
+    let part = super::suffix(ops)?;
+    *budget = budget.checked_sub(part.len())?;
+    value(part, &[], 0).ok()
+}
+
 #[cfg(feature = "native")]
 pub(crate) fn largest(steps: &[Step], x: &[f64], line: usize) -> Option<f64> {
     let mut size = 0f64;

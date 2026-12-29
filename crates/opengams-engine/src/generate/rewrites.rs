@@ -54,19 +54,7 @@ impl Builder<'_> {
                 let r = crate::arithmetic::call("mod", &[x, y], line)?;
                 // A binary64 division can round across a jump, as in
                 // 1 / 0.1. Reconstruct the quotient over exact rationals.
-                use Step::{Binary, Function, Number};
-                let proved = crate::proof::exactly_zero(&[
-                    Number(x),
-                    Number(y),
-                    Number(x),
-                    Number(y),
-                    Binary(Op::Div),
-                    Function("trunc"),
-                    Binary(Op::Mul),
-                    Binary(Op::Sub),
-                    Number(r),
-                    Binary(Op::Sub),
-                ]);
+                let proved = crate::proof::exact_remainder(x, y, r);
                 #[cfg(feature = "native")]
                 let proved = proved && crate::decimal::confirms_remainder(x, y, r);
                 if !proved {
@@ -75,7 +63,7 @@ impl Builder<'_> {
                         "unverified constant remainder in mod()",
                     ));
                 }
-                ops.push(Number(r));
+                ops.push(Step::Number(r));
             }
             ("poly", [x, coefficients @ ..]) if (3..=21).contains(&coefficients.len()) => {
                 // Emit a0 + x * (a1 + x * (...)) in postfix order. The

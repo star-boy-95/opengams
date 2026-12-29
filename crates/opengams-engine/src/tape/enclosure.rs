@@ -109,10 +109,38 @@ pub fn original(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
 pub(crate) fn original_with(
     ops: &[Step],
     x: &[f64],
+    uncertainty: impl FnMut(Step, &[Range]) -> Option<Option<Range>>,
+) -> Option<[f64; 2]> {
+    evaluate(ops, x, true, uncertainty)
+}
+
+/// Disagreement at one point rules out an unchanged equation. For this
+/// negative test compare the directed evaluation alone with the folded
+/// form. The hull with the rounded step could mask a lost branch. The
+/// narrower interval must never be used to confirm a candidate.
+pub(crate) fn disagrees(ops: &[Step], folded: &[Step], x: &[f64], tolerance: f64) -> bool {
+    let Some([a, b]) = evaluate(ops, x, false, |_, _| Some(None))
+        .or_else(|| crate::proof::affine_enclosure(ops, x))
+    else {
+        return false;
+    };
+    original(folded, x).is_some_and(|[c, d]| (a - d).max(c - b).next_down() > tolerance)
+}
+
+pub(crate) fn include_observed(value: Range, ops: &[Step], budget: &mut usize) -> Option<Range> {
+    let rounded = crate::algebra::activity::data_value(ops, budget)?;
+    Some(value.hull(Range::number(rounded)?))
+}
+
+fn evaluate(
+    ops: &[Step],
+    x: &[f64],
+    include_steps: bool,
     mut uncertainty: impl FnMut(Step, &[Range]) -> Option<Option<Range>>,
 ) -> Option<[f64; 2]> {
     let mut stack: Vec<Range> = Vec::new();
-    for &step in ops {
+    let mut budget = ops.len().saturating_mul(8);
+    for (i, &step) in ops.iter().enumerate() {
         let start = stack.len().checked_sub(step.arity())?;
         let extra = uncertainty(step, &stack[start..])?;
         let v = match step {
@@ -164,6 +192,11 @@ pub(crate) fn original_with(
         if stack.len() >= super::LIMIT {
             return None;
         }
+        let v = if include_steps && step.discontinuous() {
+            include_observed(v, &ops[..=i], &mut budget)?
+        } else {
+            v
+        };
         stack.push(if let Some(e) = extra { v.hull(e) } else { v });
     }
     if stack.len() != 1 {
@@ -251,6 +284,32 @@ mod tests {
     use super::super::Builder;
     use super::*;
     use Step::*;
+    #[test]
+    fn a_rounded_step_encloses_both_sides_before_outer_arithmetic() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for name in ["sign", "floor", "ceil", "trunc", "round"] {
+            let ops = [
+                Number(1e16),
+                Number(1.),
+                Binary(Op::Add),
+                Number(1e16),
+                Binary(Op::Sub),
+                Function(name),
+                Number(-3.),
+                Binary(Op::Mul),
+                Number(4.),
+                Binary(Op::Add),
+            ];
+            assert_eq!(original(&ops, &[]), Some([1., 4.]));
+            assert!(crate::proof::affine_enclosure(&ops, &[]).is_none());
+        }
+        let ops = [Number(2.5), Function("round"), Number(3.), Binary(Op::Sub)];
+        assert_eq!(original(&ops, &[]), Some([0., 0.]));
+        assert_eq!(crate::proof::affine_enclosure(&ops, &[]), Some([0., 0.]));
+    }
+
     #[test]
     fn continuations_use_the_threshold_as_written() {
         if !opengams_native::precise::available() {
@@ -431,6 +490,6 @@ mod tests {
             Binary(Op::Sub),
             Function("sign"),
         ];
-        assert_eq!(original(&ops, &[]), Some([1., 1.]));
+        assert_eq!(original(&ops, &[]), Some([0., 1.]));
     }
 }
