@@ -4,8 +4,10 @@ mod conditions;
 mod heads;
 mod matching;
 mod order;
+use crate::index::reads;
 pub(crate) use order::Orders;
-mod reads;
+#[cfg(test)]
+mod read_tests;
 pub(crate) mod residual;
 mod rewrites;
 mod vanished;
