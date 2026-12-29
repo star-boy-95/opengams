@@ -19,7 +19,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from controlled import SCRATCH, scratch
-from run import ROOT, Runner, before_solve, classify, hashes, private_reference, report
+from output_files import retain
+from reference import REFERENCE
+from run import ROOT, Runner, classify, hashes, metrics, private_reference, report
 
 from opengams.ir import ModelStatus, SolveStatus
 from opengams.manage import runner
@@ -75,6 +77,21 @@ def update_report(work, observations):
             raise ValueError("Missing or out-of-order integrated observation")
         if o["status"] == "equal" and (o["before"] is False or not o["files"]):
             raise ValueError("Inconsistent observation")
+        if o.get("user") not in {
+            None,
+            "equal",
+            "different",
+            "unsupported",
+            "alternate",
+        }:
+            raise ValueError("Invalid user comparison")
+        claims = o.get("claims")
+        if claims is not None and (
+            not isinstance(claims, dict)
+            or claims.keys() != {"wrong", "incumbents", "stronger"}
+            or not all(type(count) is int and count >= 0 for count in claims.values())
+        ):
+            raise ValueError("Only aggregate solve claim counts may be reported")
         rows.append(
             {
                 "name": f"step-{i:03}",
@@ -82,6 +99,8 @@ def update_report(work, observations):
                 "reference": o["reference"],
                 "engine": o["engine"],
                 "integrated": True,
+                "user": o.get("user"),
+                "claims": o.get("claims"),
                 "before_difference": (
                     None if o["before"] is None else "" if o["before"] else "different"
                 ),
@@ -113,9 +132,11 @@ def workflow(args):
         or recording.parent.name != "private"
     ):
         raise ValueError("--report requires --compare WORK/private/manage")
+    if recording:
+        REFERENCE.check_recording(recording)
     if recording and not (recording / "job-001" / "expected.gz").is_file():
         raise ValueError("Supply the capture directory WORK/private/manage")
-    engine = Runner()
+    engine = Runner(release_on_reply=bool(recording))
     observations = []
     step_args = {}
     execute = runner._execute_step
@@ -180,7 +201,7 @@ def workflow(args):
             opts.update(
                 ipopt_tolerances=options,
                 io_root=str(self.base),
-                output="detailed" if recording else "summary",
+                output="replay" if recording else "summary",
             )
             with (
                 contextlib.chdir(self.base),
@@ -217,11 +238,17 @@ def workflow(args):
             if recording:
                 files = changed(before, hashes(self.base))
                 if files:
+                    retain(recording.parent.parent, self.base, files)
                     out["files"] = files
                 expected, ref_seconds = private_reference(folder / "inputs", out)
                 status, _ = classify(expected, out)
-                strict = before_solve(expected, out)
+                detail = {}
+                metrics(expected, out, detail, recording.parent.parent)
+                strict = detail["before_difference"]
+                claims = detail["claims"]
                 observation.update(
+                    user=detail["user"],
+                    claims={k: len(v) for k, v in claims.items()} if claims else None,
                     reference=ref_seconds,
                     status=status,
                     before=None if strict is None else strict == "",

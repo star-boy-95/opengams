@@ -64,10 +64,15 @@ impl System {
     // the start, the proposed point, and a nearby point. Such models
     // need a solve in different units before keeping an optimum. Even
     // smaller nonzero slopes can signal descent off a rounded plateau.
-    pub(super) fn check_objective_scale(&self, p: &Problem, x: &[f64], at: &Primal) -> Result<()> {
+    pub(super) fn objective_needs_rescaling(
+        &self,
+        p: &Problem,
+        x: &[f64],
+        at: &Primal,
+    ) -> Result<bool> {
         const TINY_OBJECTIVE: f64 = 1e-2;
         let Some((i, objective, coefficient)) = self.objective_equation(at) else {
-            return Ok(());
+            return Ok(false);
         };
         let row = p
             .rows
@@ -76,7 +81,7 @@ impl System {
             .nth(i)
             .ok_or_else(|| Diagnostic::gap(self.line, "missing nonlinear objective row"))?;
         if row.affine.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let size_at = |point: &[f64]| {
             let Ok((_, slopes)) = crate::algebra::activity::gradient(&row.folded, point, row.line)
@@ -93,25 +98,22 @@ impl System {
         };
         let size = size_at(x);
         if size >= TINY_OBJECTIVE {
-            return Ok(());
+            return Ok(false);
         }
         let mut sample: Vec<_> = p.cols.iter().map(|v| v.initial).collect();
         let size = size.max(size_at(&sample));
         if size >= TINY_OBJECTIVE {
-            return Ok(());
+            return Ok(false);
         }
         for ((y, &a), v) in sample.iter_mut().zip(x).zip(&p.cols) {
             *y = (a + 0.01 * a.abs().max(1.)).max(v.lo).min(v.up);
         }
         let size = size.max(size_at(&sample));
         if size >= TINY_OBJECTIVE {
-            return Ok(());
+            return Ok(false);
         }
         if size > 1e-100 {
-            return Err(Diagnostic::gap(
-                row.line,
-                "tiny nonlinear objective requires a scaled solve",
-            ));
+            return Ok(true);
         }
         if size > 0. && p.cols.len() <= 16 && p.rows.len() <= SMALL {
             return Err(Diagnostic::gap(
@@ -119,7 +121,7 @@ impl System {
                 "rounded objective plateau requires a descent check in original units",
             ));
         }
-        Ok(())
+        Ok(false)
     }
 
     fn face(&self, c: &Candidate, at: &Primal) -> Face {
@@ -259,6 +261,8 @@ impl System {
         self.time_left()?;
         let inertia = c.iterations > 0 && c.regularization == 0.;
         let weak = !modes.flat.is_empty();
+        self.weak = weak;
+        self.descent = modes.negative || probe.descent.is_some();
         if x.len() > SMALL && inertia && !weak && !modes.negative {
             return Ok(Minimum::Confirmed);
         }

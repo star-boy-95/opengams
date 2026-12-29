@@ -88,7 +88,10 @@ impl Source {
     }
 
     fn location(&self, mut err: Diagnostic, mut id: usize) -> Diagnostic {
-        if let Some(file) = self.inputs.get(id) {
+        if !err.located
+            && let Some(file) = self.inputs.get(id)
+        {
+            err.located = true;
             err.file.clone_from(&file.name);
             while let Some((parent, line)) = self.inputs[id].parent {
                 err.chain.push((self.inputs[parent].name.clone(), line));
@@ -99,7 +102,7 @@ impl Source {
         err
     }
     pub fn locate(&self, mut err: Diagnostic) -> Diagnostic {
-        if err.line == 0 {
+        if err.located || err.line == 0 {
             return err;
         }
         if let Some(&(id, n)) = self.locations.get(err.line.saturating_sub(1)) {
@@ -1013,16 +1016,16 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     if !lines.is_empty() {
                         text.push('\n');
                     }
-                    target.write(&text)?;
+                    target.write(&text, frame.pos)?;
                     continue 'input;
                 }
                 "echo" | "echon" => {
                     let (target, body) =
                         echo::Target::parse(kind, line, rest, &job.options, vars.scratch.path())?;
                     if kind == "echo" {
-                        target.write(&format!("{body}\n"))?;
+                        target.write(&format!("{body}\n"), line)?;
                     } else {
-                        target.write(body)?;
+                        target.write(body, line)?;
                     }
                 }
                 _ if matches!(kind, "onput" | "onputs" | "onputv") => {
@@ -1324,7 +1327,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         return Err(fail(&format!("${name} nested deeper than 40 files")));
                     }
                     let source = files::read(&path, line, &mut remaining)?;
-                    let shown = std::env::current_dir()
+                    let shown = files::working_directory()
                         .ok()
                         .and_then(|p| path.strip_prefix(p).ok())
                         .unwrap_or(&path);
@@ -1536,6 +1539,38 @@ mod tests {
         assert_eq!(err.chain, vec![(None, 2)]);
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+    #[test]
+    fn directives_keep_the_origin_of_earlier_declaration_errors() {
+        let err = pp(
+            "set i /a/;\nparameter p(missing);\n$onechov > %gams.scrdir%probe.inc\n$eval n card(i)\n$offecho\n$include %gams.scrdir%probe.inc",
+        )
+        .unwrap_err();
+        assert_eq!(err.message, "Unknown domain set 'missing'");
+        assert_eq!((err.file, err.line, err.chain), (None, 2, vec![]));
+
+        for (declaration, kind, message) in [
+            (
+                "alias(i,j); set j;",
+                "EvaluationError",
+                "'j' is already declared as alias, so it cannot be declared as set",
+            ),
+            (
+                "scalar ;",
+                "ParseError",
+                "Empty scalar declaration: a name is missing",
+            ),
+        ] {
+            let err = pp(&format!(
+                "$onechov > %gams.scrdir%data.inc\nset i /a/;\n{declaration}\n$offecho\n$include %gams.scrdir%data.inc\n$eval n card(i)"
+            ))
+            .unwrap_err();
+            assert_eq!(err.kind, kind);
+            assert_eq!(err.message, message);
+            assert!(err.file.as_ref().unwrap().ends_with("data.inc"));
+            assert_eq!(err.line, 2);
+            assert_eq!(err.chain, vec![(None, 5)]);
+        }
     }
     #[test]
     fn code_after_ife_stays_in_its_original_column() {

@@ -54,11 +54,12 @@ pub(crate) fn load_items(
 ) -> Result<Vec<LoadItem>> {
     let code = text.trim().trim_end_matches([';', ' ', '\t']);
     let mut p = Parser {
-        compile_time: false,
+        compile_time: None,
         source,
         tokens: lex(code)?,
         pos: 0,
         nesting: 0,
+        next_batch: 0,
         program: Program::default(),
     };
     let mut items = Vec::new();

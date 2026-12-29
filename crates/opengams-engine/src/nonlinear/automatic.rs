@@ -1,0 +1,226 @@
+//! Small nonlinear models can be checked by a second solver. All of the
+//! attempts draw from the same time and iteration budgets.
+use super::{Attempt, Candidate, Problem, Result, Solution, Solve, System, TOL, local};
+use crate::auglag;
+use crate::error::Diagnostic;
+use std::time::Instant;
+
+pub(super) struct Search<'a> {
+    pub p: &'a Problem,
+    pub s: &'a Solve,
+    pub started: Instant,
+    pub targets: Option<crate::IpoptTolerances>,
+}
+
+impl Search<'_> {
+    fn limit(&self) -> i32 {
+        self.p.options.get("iterlim").copied().unwrap_or(100000.) as i32
+    }
+
+    fn seconds(&self) -> f64 {
+        self.p.options.get("reslim").copied().unwrap_or(60.) - self.started.elapsed().as_secs_f64()
+    }
+
+    fn remaining(&self, used: i32, cap: f64) -> Option<Problem> {
+        let steps = self.limit().saturating_sub(used);
+        let seconds = self.seconds().min(cap);
+        if steps <= 0 || seconds <= 0. {
+            return None;
+        }
+        let mut next = self.p.clone();
+        next.options.insert("iterlim".into(), f64::from(steps));
+        next.options.insert("reslim".into(), seconds);
+        Some(next)
+    }
+
+    fn interrupted(&self, mut first: Solution) -> Solution {
+        first.model_status = 7;
+        first.solve_status = if first.iterations >= self.limit() {
+            2
+        } else {
+            3
+        };
+        first
+    }
+
+    /// Require a gain greater than the value of all residuals allowed by
+    /// the row and bound tolerances. Multipliers are in the original units.
+    fn better(&self, candidate: &Solution, current: &Solution) -> bool {
+        let (Some(a), Some(b)) = (candidate.objective, current.objective) else {
+            return false;
+        };
+        let gain = if self.s.maximize { a - b } else { b - a };
+        let x = &candidate.primal;
+        if gain <= TOL || !auglag::supported(self.p, x) {
+            return false;
+        }
+        let mut worth = 0.;
+        for ((c, &v), &price) in self.p.cols.iter().zip(x).zip(&candidate.reduced) {
+            if price != 0. {
+                worth += price.abs() * (c.lo - v).max(v - c.up).max(0.);
+            }
+        }
+        for (row, &price) in self.p.rows.iter().zip(&candidate.duals) {
+            if row.sense == "n" || price == 0. {
+                continue;
+            }
+            let Ok(v) = row.residual(x) else {
+                return false;
+            };
+            let amount = match row.sense {
+                "l" => v,
+                "g" => -v,
+                _ => v.abs(),
+            };
+            worth += price.abs() * amount.max(0.);
+        }
+        gain > TOL + worth
+    }
+
+    fn try_ipopt(&self, first: &mut Solution, start: &[f64]) -> Result<Option<Solution>> {
+        let Some(mut next) = self.remaining(first.iterations, f64::INFINITY) else {
+            return Ok(None);
+        };
+        for (c, &v) in next.cols.iter_mut().zip(start) {
+            c.initial = v;
+        }
+        let mut third = match super::solve_from(&next, self.s, false, self.targets, false)? {
+            Attempt::Final(result) | Attempt::Flat(result) => result,
+            Attempt::Rescale { .. } => {
+                return Err(Diagnostic::gap(
+                    self.s.line,
+                    "secondary IPOPT objective needs rescaling",
+                ));
+            }
+        };
+        first.iterations = first.iterations.saturating_add(third.iterations);
+        third.iterations = first.iterations;
+        Ok(Some(third))
+    }
+
+    /// The built-in solver checks stationarity. Probe a claimed minimum
+    /// again from its own primal and multipliers to catch a saddle.
+    fn descent_from(&self, first: &mut Solution, other: &Solution) -> Result<bool> {
+        let Some(left) = self.remaining(first.iterations, f64::INFINITY) else {
+            return Ok(false);
+        };
+        if other.primal.len() != left.cols.len()
+            || other.duals.len() != left.rows.len()
+            || other.reduced.len() != left.cols.len()
+        {
+            return Err(Diagnostic::gap(
+                self.s.line,
+                "incomplete multipliers for descent check",
+            ));
+        }
+        let sign = if self.s.maximize { -1. } else { 1. };
+        let c = Candidate {
+            status: 0,
+            primal: other.primal.clone(),
+            lower_dual: other.reduced.iter().map(|r| (sign * r).max(0.)).collect(),
+            upper_dual: other.reduced.iter().map(|r| (-sign * r).max(0.)).collect(),
+            multipliers: left
+                .rows
+                .iter()
+                .zip(&other.duals)
+                .filter(|(r, _)| r.sense != "n")
+                .map(|(_, price)| -sign * price)
+                .collect(),
+            iterations: 0,
+            regularization: 0.,
+        };
+        let mut session = System::new(&left, self.s)?;
+        let at = session.primal(&left, &c.primal)?;
+        if session
+            .dual_bound(&c, &at.values, &at.jac)
+            .is_some_and(|gap| gap <= TOL)
+        {
+            return Ok(false);
+        }
+        let minimum = session.local_minimum(&left, &c, &at)?;
+        first.iterations = first.iterations.saturating_add(session.iterations);
+        Ok(match minimum {
+            local::Minimum::Better(trial) => trial
+                .primal
+                .iter()
+                .zip(&c.primal)
+                .any(|(new, old)| (new - old).abs() > 1e-4 * old.abs().max(1.)),
+            local::Minimum::Rejected(_) => session.descent,
+            local::Minimum::Confirmed => false,
+        })
+    }
+
+    pub(super) fn check_flat(&self, mut first: Solution, flat: bool) -> Result<Solution> {
+        let x = &first.primal;
+        let near_start = self.p.cols.len() <= 50
+            || x.iter()
+                .zip(&self.p.cols)
+                .skip(1)
+                .all(|(&v, c)| (v - c.initial).abs() <= 0.01 * c.initial.abs().max(1.));
+        if !(flat && near_start) && auglag::smooth(self.p) {
+            return Ok(first);
+        }
+        let alone = first.iterations;
+        let Some(left) = self.remaining(alone, 5.) else {
+            return Ok(self.interrupted(first));
+        };
+        let mut second = auglag::probe(&left, self.s)?;
+        first.iterations = alone.saturating_add(second.iterations);
+        second.iterations = first.iterations;
+        if second.model_status == 3 {
+            return Ok(second);
+        }
+        if !self.better(&second, &first) {
+            if matches!(second.solve_status, 2 | 3)
+                && (first.iterations >= self.limit() || self.seconds() <= 0.)
+                && first.iterations < alone.saturating_mul(2)
+            {
+                return Ok(self.interrupted(first));
+            }
+            return Ok(first);
+        }
+        let third = self.try_ipopt(&mut first, &second.primal)?;
+        if let Some(third) = third {
+            if third.model_status == 3 || third.model_status == 2 && self.better(&third, &first) {
+                return Ok(third);
+            }
+            if second.model_status != 2 && third.model_status == 2 && !self.better(&first, &third) {
+                return Ok(first);
+            }
+        }
+        if second.model_status == 2 && self.descent_from(&mut first, &second)? {
+            second.model_status = 7;
+            second.solve_status = 4;
+        }
+        second.iterations = first.iterations;
+        Ok(second)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Job, run};
+    #[test]
+    fn a_better_unfinished_point_refutes_a_flat_minimum() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        for limit in [15, 25] {
+            let v = run(&Job {
+                source: format!(
+                    "variables x,y,z; equation f; f..z=e=sqr(y-power(x,3))+power(x,6)*(sqr(x)-0.5); option iterlim={limit}; model m/all/; solve m using nlp min z;"
+                ),
+                ..Job::default()
+            });
+            let r = &v["solves"][0];
+            assert_eq!(r["model_status"], 7, "{v}");
+            assert_eq!(r["solve_status"], 2);
+            assert_eq!(r["solver"], "auglag");
+            assert!(r["objective"].as_f64().unwrap() < -1e-6);
+            assert_eq!(
+                v["state"]["models"]["m"]["results"]["iterusd"],
+                f64::from(limit)
+            );
+        }
+    }
+}

@@ -1,6 +1,7 @@
 //! Compile-time data are stored once at the position of each directive.
 //! Parser passes, including those for $eval, replay these loads without
 //! consulting the filesystem or executing any ordinary assignments.
+mod unload;
 use super::{Modes, Source, files, word};
 use crate::Options;
 use crate::ast::{Key, Labels, LoadItem, Statement};
@@ -79,13 +80,27 @@ impl DataFiles {
             let compress = source
                 .compress
                 .unwrap_or_else(|| std::env::var("GDXCOMPRESS").is_ok_and(|s| s == "1"));
+            let filename = unload::destination(&filename, source, opts, line)?;
+            let path = Path::new(&filename);
+            let write_error = |why: std::io::Error| {
+                let text = why.to_string();
+                let reason = text.split(" (os error ").next().unwrap_or(&text);
+                Diagnostic::lex(
+                    line,
+                    1,
+                    format!("cannot write GDX file {filename}: {reason}"),
+                )
+            };
+            // Compile-time GDX output requires an existing parent. An
+            // unavailable destination takes precedence over encoding.
+            if let Some(parent) = path.parent()
+                && !parent.metadata().map_err(write_error)?.is_dir()
+            {
+                return Err(write_error(std::io::ErrorKind::NotADirectory.into()));
+            }
             let bytes = gdx::encode(&dataset, compress)
                 .map_err(|why| Diagnostic::lex(line, 1, naming(why, &filename)))?;
-            files::output(&filename, opts)
-                .and_then(|path| files::atomic_write(&path, &bytes))
-                .map_err(|why| {
-                    Diagnostic::lex(line, 1, format!("cannot write GDX file {filename}: {why}"))
-                })?;
+            files::atomic_write(path, &bytes).map_err(write_error)?;
         }
         Ok(())
     }
@@ -114,7 +129,8 @@ impl DataFiles {
             } else {
                 self.finish(source, ctx.opts, ctx.line)?;
                 if !file.is_empty() {
-                    self.output = Some((extension(file), Dataset::default()));
+                    let path = unload::destination(&extension(file), source, ctx.opts, ctx.line)?;
+                    self.output = Some((path, Dataset::default()));
                 }
             }
             return Ok(tail);
@@ -175,6 +191,7 @@ impl DataFiles {
         runtime.install_declarations()?;
         if name == "unload" {
             if let Some((filename, output)) = &mut self.output {
+                unload::check(&runtime, &items).map_err(|why| ctx.fail(naming(why, filename)))?;
                 for stmt in &p.statements {
                     if let Statement::Define(e) = stmt
                         && let Some(f) = runtime.eqs.get_mut(&e.head.name)
@@ -226,7 +243,14 @@ impl DataFiles {
                         quoted(&item.target)
                     ))
                 })?;
-                let mut symbol = Symbol::new(&name, kind, domain.to_vec());
+                // Clearing a set drops the records but retains a known
+                // tuple width even if no explicit domain was declared.
+                let shape = if let Some(set) = runtime.sets.get(&name) {
+                    runtime.file_domain(domain, set.dim.max(1))
+                } else {
+                    domain.to_vec()
+                };
+                let mut symbol = Symbol::new(&name, kind, shape);
                 if let Some(f) = runtime.field(&name) {
                     symbol.subtype.clone_from(&f.kind);
                 }
@@ -255,7 +279,10 @@ impl DataFiles {
 
 enum Records<'a> {
     File(&'a mut Input),
-    Host(&'a mut Reply),
+    Host {
+        reply: &'a mut Reply,
+        closing: usize,
+    },
 }
 
 /// The engine supplies the compile-time symbol store. The host can only
@@ -268,6 +295,26 @@ pub(super) fn embedded(ctx: &Directive<'_>, source: &mut Source, block: &Block) 
         e.line = ctx.line.saturating_add(e.line.saturating_sub(block.line));
         e
     })?;
+    let closing = source.current.1;
+    if block.language.eq_ignore_ascii_case("connect") && !block.outputs.is_empty() {
+        let written = data
+            .writes
+            .iter()
+            .map(|w| rt.root(&w.name.to_ascii_lowercase()).to_owned())
+            .collect::<HashSet<_>>();
+        for item in &block.outputs {
+            if !written.contains(rt.root(&item.target.to_ascii_lowercase())) {
+                return Err(Diagnostic::lex(
+                    closing,
+                    1,
+                    format!(
+                        "{} is listed after the Connect code, but no GAMSWriter wrote it",
+                        quoted(&item.target)
+                    ),
+                ));
+            }
+        }
+    }
     let mut labels = p.labels.clone();
     let mut batch = Batch {
         line: block.line,
@@ -285,7 +332,14 @@ pub(super) fn embedded(ctx: &Directive<'_>, source: &mut Source, block: &Block) 
         entries: &mut batch.entries,
         messages: &mut messages,
     };
-    load.read(&mut rt, Records::Host(&mut data), &items)?;
+    load.read(
+        &mut rt,
+        Records::Host {
+            reply: &mut data,
+            closing,
+        },
+        &items,
+    )?;
     batch.labels = labels.spelling.split_off(batch.base);
     source.log.extend(messages);
     source.env.extend(data.env);
@@ -412,15 +466,22 @@ impl Load<'_, '_> {
             action.ends_with('r') || !action.ends_with('m') && ctx.modes.enabled("multir");
         let merge = replace || action.ends_with('m') || ctx.modes.enabled("multi");
         let strict = action.starts_with("loaddc") || !ctx.modes.enabled("filtered");
-        let filename = match &input {
-            Records::File(f) => Some(f.filename.clone()),
-            Records::Host(_) => None,
+        let (filename, target_line) = match &input {
+            Records::File(f) => (Some(f.filename.clone()), ctx.line),
+            Records::Host { closing, .. } => (None, *closing),
         };
         let error = |msg: String| {
             ctx.fail(match &filename {
                 Some(path) => naming(msg, path),
                 None => msg,
             })
+        };
+        // Declaration and merge conflicts are errors in the output
+        // list. Record conversion failures still refer to the block.
+        let target_error = |msg| {
+            let mut err = error(msg);
+            err.line = target_line;
+            err
         };
         let action = if filename.is_some() {
             format!("${action}")
@@ -433,7 +494,7 @@ impl Load<'_, '_> {
             let item = &items[step.item];
             let mut name = rt.root(&item.target.to_ascii_lowercase()).to_owned();
             let (kind, domain) = rt.meta(&name).ok_or_else(|| {
-                error(format!(
+                target_error(format!(
                     "{} is not a declared set, parameter, variable or equation",
                     quoted(&item.target)
                 ))
@@ -452,7 +513,7 @@ impl Load<'_, '_> {
                             merge,
                             replace,
                         ),
-                        Records::Host(reply) => {
+                        Records::Host { reply, .. } => {
                             let w = reply.take(item, kind, dim).map_err(error)?;
                             (
                                 w.symbol,
@@ -465,7 +526,7 @@ impl Load<'_, '_> {
                 };
             let labels = match &input {
                 Records::File(f) => &f.file.labels,
-                Records::Host(r) => &r.labels,
+                Records::Host { reply, .. } => &reply.labels,
             };
             let filter = Filter {
                 rt,
@@ -542,13 +603,13 @@ impl Load<'_, '_> {
                 name = target;
                 replace &= !inserted.contains(&name);
                 if !merge && has_records(rt, &name) {
-                    return Err(error(format!(
+                    return Err(target_error(format!(
                         "{action}: implicit set '{name}' already has data (use $onMulti to merge or $onMultiR to replace)"
                     )));
                 }
             }
             if !merge && has_records(rt, &name) {
-                return Err(error(format!(
+                return Err(target_error(format!(
                     "{action}: '{name}' already has data (use $onMulti to merge or $onMultiR to replace)"
                 )));
             }
@@ -590,7 +651,7 @@ impl Load<'_, '_> {
                 }
             }
             inserted.insert(name.clone());
-            self.store(rt, name, symbol, clear);
+            self.store(rt, name, symbol, clear).map_err(error)?;
         }
         Ok(())
     }
@@ -637,13 +698,20 @@ impl Load<'_, '_> {
         }
         Ok(())
     }
-    fn store(&mut self, rt: &mut Runtime<'_>, name: String, symbol: Symbol, replace: bool) {
-        rt.import_declaration(&name, &symbol, replace, false);
+    fn store(
+        &mut self,
+        rt: &mut Runtime<'_>,
+        name: String,
+        symbol: Symbol,
+        replace: bool,
+    ) -> gdx::FileResult<()> {
+        rt.import_declaration(&name, &symbol, replace, false)?;
         self.entries.push(Entry {
             name,
             symbol,
             replace,
         });
+        Ok(())
     }
 }
 
@@ -670,6 +738,21 @@ mod tests {
             "set I /B,a,C/; parameter p(i) /B 2, a 4, C 6/; p(i)=99;\n$gdxout FILE\n$unload I p\n$gdxout",
         );
         assert!(v.get("state").is_some(), "{v}");
+        let v = execute("set k /First/, i\n$gdxin FILE\n$load i\n sub(i) /c/, last /Last/;");
+        assert_eq!(
+            v["state"]["labels"],
+            json!(["First", "B", "a", "C", "Last"]),
+            "{v}"
+        );
+        assert_eq!(v["state"]["sets"]["sub"]["records"][0][0], json!(["c"]));
+        let v = execute("set i\n$gdxin FILE\n$load i\n sub(i) /unknown/;");
+        assert_eq!(v["error"]["line"], 4, "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("Domain violation")),
+            "{v}"
+        );
         let v = execute(
             "set known /a/; set i; parameter p(i);\n$gdxin FILE\n$load p i\n$gdxin\n$eval total sum(i,p(i))\nscalar t /%total%/;",
         );
@@ -685,6 +768,14 @@ mod tests {
         assert_eq!(v["error"]["line"], 3, "{v}");
         assert_eq!(v["error"]["kind"], "LexError");
         let v = execute("set i /a/; variable w(i) /a.l 1/;\n$gdxout FILE\n$unload w\n$gdxout");
+        assert_eq!(v["error"]["line"], 3, "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("The content of 'w' is not known at compile time")
+        );
+        let v = execute("set i /a/; variable w(i) /a.l 1/; execute_unload 'FILE',w;");
         assert!(v.get("state").is_some(), "{v}");
         for mode in ["$onMulti", "$onMultiR"] {
             let v = execute(&format!(

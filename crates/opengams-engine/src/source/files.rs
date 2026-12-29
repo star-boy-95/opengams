@@ -25,7 +25,7 @@ impl Scratch {
         self.0.get().map(PathBuf::as_path)
     }
 
-    pub(super) fn directory(&self, root: Option<&Path>, line: usize) -> Result<PathBuf> {
+    pub(crate) fn directory(&self, root: Option<&Path>, line: usize) -> Result<PathBuf> {
         use std::fs::DirBuilder;
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -69,6 +69,16 @@ impl Drop for Scratch {
             let _ = std::fs::remove_dir_all(path);
         }
     }
+}
+
+/// Windows canonical paths use a verbatim prefix. Match that spelling
+/// when comparing against canonical file names, without requiring
+/// realpath from WASI hosts that only supply a preopened directory.
+pub(crate) fn working_directory() -> std::io::Result<PathBuf> {
+    let cwd = std::env::current_dir()?;
+    #[cfg(windows)]
+    let cwd = cwd.canonicalize()?;
+    Ok(cwd)
 }
 
 pub(crate) fn permitted(path: &Path, opts: &Options) -> bool {
@@ -219,6 +229,41 @@ pub(super) fn read(path: &Path, line: usize, remaining: &mut usize) -> Result<St
 pub(crate) fn input(filename: &str, opts: &Options) -> Option<PathBuf> {
     let path = by_case(Path::new(&filename.replace('\\', "/")))?;
     (path.is_file() && permitted(&path, opts)).then_some(path)
+}
+
+/// Normalize before resolving symlinks, as abspath followed by realpath
+/// would do. In particular, link/../file stays in the original directory.
+pub(crate) fn absolute(base: &Path, name: &str) -> PathBuf {
+    let mut result = PathBuf::new();
+    for piece in base.join(name.replace('\\', "/")).components() {
+        match piece {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                result.pop();
+            }
+            _ => result.push(piece.as_os_str()),
+        }
+    }
+    result
+}
+
+/// Resolve the existing part of a normalized absolute path without
+/// creating anything. A dangling symlink is not a missing path component.
+pub(crate) fn resolve_target(path: &Path) -> Option<PathBuf> {
+    let mut first = path;
+    while let Err(e) = first.symlink_metadata() {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return None;
+        }
+        first = first.parent()?;
+    }
+    let real = first.canonicalize().ok()?;
+    let suffix = path.strip_prefix(first).ok()?;
+    if suffix.as_os_str().is_empty() {
+        Some(real)
+    } else {
+        Some(real.join(suffix))
+    }
 }
 
 /// Materialize under an existing, canonical ancestor. Reject parent paths

@@ -179,6 +179,9 @@ impl Domain {
         if size > 16
             && let Some(scan) = self.scan(rt, env)
         {
+            if let Some(bound) = self.bound_relation(rt, env) {
+                return self.step(rt, 0, &mut frame, visit, &bound);
+            }
             for key in scan.tuples() {
                 if key.len() != self.axes.len() {
                     return Err(Diagnostic::gap(1, "sparse index arity"));
@@ -412,7 +415,36 @@ impl Runtime<'_> {
             .set(name)
             .ok_or_else(|| Diagnostic::gap(r.line, "undeclared set"))?;
         if !s.domain.is_empty() {
-            return self.validate_key(name, &s.domain, key, r.line, true);
+            // A declared arity mismatch is already reported by the checker.
+            // The execution-time shape can also come from a data load.
+            return self.validate_key(name, &s.domain, key, r.line, false);
+        }
+        // A read with several indices can determine the shape of an
+        // empty set. Single-index uses leave the shape open. Evaluation
+        // has a shared borrow of the store, so defer installing the domain
+        // until the statement boundary while checking later reads here.
+        if s.elements.is_empty() {
+            let root = self.root(name);
+            let mut pending = self.inferred_sets.borrow_mut();
+            if let Some(&dim) = pending.get(root) {
+                if dim != key.len() {
+                    return Err(Diagnostic::eval(
+                        r.line,
+                        format!(
+                            "Index arity mismatch for '{name}': expected {dim}, got {}",
+                            key.len()
+                        ),
+                    ));
+                }
+                return Ok(());
+            }
+            if key.len() > 20 {
+                return Err(Diagnostic::gap(r.line, "expanded dimension exceeds 20"));
+            }
+            if key.len() > 1 {
+                pending.insert(root.to_owned(), key.len());
+                return Ok(());
+            }
         }
         if key.len() != s.dim {
             return Err(Diagnostic::eval(
@@ -423,6 +455,21 @@ impl Runtime<'_> {
                     key.len()
                 ),
             ));
+        }
+        Ok(())
+    }
+    pub(crate) fn finish_set_reads(&mut self, line: usize) -> Result<()> {
+        for (name, width) in std::mem::take(self.inferred_sets.get_mut()) {
+            if self.sets.get(&name).is_some_and(|s| !s.elements.is_empty()) {
+                return Err(Diagnostic::gap(
+                    line,
+                    format!("assignment and read of '{name}' infer different dimensions"),
+                ));
+            }
+            self.size_for_keys(&name, Some(width), line)?;
+            if let Some(set) = self.sets.get_mut(&name) {
+                set.infer_dimension(width);
+            }
         }
         Ok(())
     }
@@ -633,6 +680,23 @@ mod tests {
         })
     }
     #[test]
+    fn multi_index_reads_size_an_empty_set_only_when_evaluated() {
+        let v = sample(
+            "set u/a,b/; alias(u,v); set s; option clear=s; display$0 s('a','b');
+             display s, s('a','b'), s; scalar n; n=sum(s(u,v),1);",
+        );
+        let display = &v["state"]["displays"];
+        assert_eq!(display[0]["dim"], 1, "{v}");
+        assert_eq!(display[2]["dim"], 2);
+        assert_eq!(v["state"]["sets"]["s"]["domain"], json!(["*", "*"]));
+        let v = sample("set s; option clear=s; display s('a','b'),s('a');");
+        assert_eq!(
+            v["error"]["message"], "Index arity mismatch for 's': expected 2, got 1",
+            "{v}"
+        );
+    }
+
+    #[test]
     fn relation_names_bind_their_key_and_allow_fresh_control() {
         let v = sample(
             "set i/a,b,c/,t(i)/a,c/; parameter v(i)/a 1,b 2,c 3/,p(i),r(i),u(i); p(t(i))=v(t);scalar q; q=sum(t(i),v(t));loop(t(i),r(t)=v(i););u(t(i))=sum(t,v(t));",
@@ -643,6 +707,75 @@ mod tests {
         assert_eq!(p["q"]["records"], json!([[[], 4.]]));
         assert_eq!(p["u"]["records"], json!([[["a"], 4.], [["c"], 4.]]));
     }
+    #[test]
+    fn sameas_restricts_a_relation_without_losing_its_tuple_or_subsets() {
+        let v = sample(
+            "set i/i1*i6/,s(i)/i1,i2,i5/,a(i,i)/i1.i3,i2.i4,i3.i5,i5.i5/;
+             alias(i,j,u,v);
+             parameter x(i,i),p(i,i),q(i,i),d(i);
+             x(i,j)=10*ord(i)+ord(j);
+             p(i,j)=sum(a(s,v)$(sameas(s,i)$sameas(j,v)),x(a));
+             q(i,j)=sum(a(s,v)$(sameas(v,j) and sameas(i,s)),x(s,v));
+             d(i)=sum(a(u,v)$(sameas(i,u) and sameas(v,u)),x(a));",
+        );
+        let p = &v["state"]["params"];
+        assert_eq!(
+            p["p"]["records"],
+            json!([
+                [["i1", "i3"], 13.],
+                [["i2", "i4"], 24.],
+                [["i5", "i5"], 55.]
+            ]),
+            "{v}"
+        );
+        assert_eq!(p["q"], p["p"]);
+        assert_eq!(p["d"]["records"], json!([[["i5"], 55.]]));
+    }
+
+    #[test]
+    fn sameas_equation_guard_preserves_column_order() {
+        let v = run(&Job {
+            source: "set i/i1*i6/,a(i,i)/i4.i1,i1.i5,i2.i4/; alias(i,j,u,v);
+                     variable x(i,i),z; equation row(i,i),obj;
+                     row(i,j)$sum(a(u,v)$(sameas(u,i)$sameas(v,j)),1).. x(i,j)=e=1;
+                     obj.. z=e=0; model m/all/; solve m using lp minimizing z;"
+                .into(),
+            options: crate::Options {
+                check_only: true,
+                ..Default::default()
+            },
+        });
+        assert_eq!(
+            v["solves"][0]["columns"],
+            json!([
+                ["z", []],
+                ["x", ["i1", "i5"]],
+                ["x", ["i2", "i4"]],
+                ["x", ["i4", "i1"]]
+            ]),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn sameas_cannot_hide_a_failing_predicate_or_rebind_itself() {
+        let v = sample(
+            "set i/i1*i6/, a(i,i)/i3.i5/; alias(i,j,u,v);
+             parameter p(i,i);
+             p(i,j)$(ord(i)=1)=sum(a(u,v)$((1/0) and sameas(i,u) and sameas(j,v)),1);",
+        );
+        assert_eq!(v["error"]["message"], "Division by zero", "{v}");
+        let v = sample(
+            "set i/i1*i20/, a(i)/i3,i5/; alias(i,j);
+             parameter p(i); p(a(i))=sum(a(j)$sameas(j,a),1);",
+        );
+        assert_eq!(
+            v["state"]["params"]["p"]["records"],
+            json!([[["i3"], 2.], [["i5"], 2.]]),
+            "{v}"
+        );
+    }
+
     #[test]
     fn shift_and_stage() {
         let v =

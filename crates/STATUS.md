@@ -1,28 +1,36 @@
 # Rust engine handoff
 
-The default interpreter and all Python packages are still OpenGAMS 0.6.3.
-This branch is experimental. The first complete source-to-results path
-matches all seven library programs, including both nonlinear examples. The engine owns its parser,
+The Rust engine now targets main at e1f53d87 (OpenGAMS 0.6.4). The Python
+package in this worktree remains at 0.6.3 and is unchanged. Set
+`OPENGAMS_REFERENCE_ROOT` to an unmodified git archive of e1f53d87 and
+`OPENGAMS_REFERENCE_COMMIT` to the full revision before running parity.
+The harness checks the pin and refuses to reuse a mismatched cache.
+This branch is experimental. Five of seven library programs match
+both criteria on the new pin. The engine owns its parser,
 interned labels, sparse records, indexed statements and generated rows.
 HiGHS runs through a small native boundary. The harness compares all
 symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
-The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 12,892 currently match, of which 9,720 completed without a refusal.
-1,431 opt-in fixtures have reference observations. 5 reference jobs timed out.
-The generated suite has 5,000 exact pre-solve states in 5,000 comparisons.
-4,932 match through termination, including 1,475 matching refusals.
-The group has 66 differences and 2 gaps. The latest test replay
-reached 6,445 matching pre-solve states in 6,445 comparable programs.
-The 9,720 matching test successes took 97.98 s Python and 72.71 s Rust with a
-pinned copy of cf37c7e. These times overlap other work and are indicative only.
-98 public programs ran through successfully, another 114 refusals matched,
-and 22 reference jobs timed out. No elapsed time for declined programs
-can support a speed claim. The 98 matching public successes took 106.86 s
-in Python and 62.19 s in Rust. Replaying all public jobs took 2,070 s
-including 13 Rust timeouts. This sweep used 2ad317c and matched 125 of
-130 available pre-solve snapshots.
+The full 0.6.4 test run at dbb64ad matched 13,035 of 14,870 jobs
+on the original metric and 13,593 for users. One other optimum was
+verified separately. Every prior user match at 2acc0b6 was preserved.
+All six previous wrong claims were removed. The new flag was c76fe038d9ed
+with a five-millisecond limit. Python reported a resource interruption
+at the same feasible point where optimized Rust declared a local minimum.
+All paired pre-solve states matched (6,513/6,513). Pricing, MINLP and data
+changes still need the full replay. The 0.6.4 public row is from d84e88d.
+With `--skip-uncaptured` a missing observation remains in
+the denominator as unmeasured, without writing a failed observation or
+competing with an ongoing Python capture.
+
+For comparison, 0.6.3 had 12,892 matches on 14,773 jobs, including
+9,720 successful runs at cf37c7e. Those successes took 97.98 s for
+Python and 72.71 s for Rust. On the old public run at 2ad317c, 98
+successes matched (106.86 s Python, 62.19 s Rust), another 114 matched
+refusals and 125 of 130 paired pre-solve states matched. The entire
+public replay took 2,070 s including 13 engine timeouts. All of these
+times were measured during concurrent work.
 
 The portable record and derivative scheduling kernels are from 3605439.
 The portable GDX v7 reader and writer now wrap the record kernel.
@@ -38,16 +46,17 @@ rounding, cancellation, undefined functions and subnormal input.
 ## Build and test
 
 Use Rust stable with the wasm32-unknown-unknown target and Python 3.12
-with the 0.6.3 solver extras. Run from the repository root.
+with the solver extras. The native IPOPT library is unchanged between the two releases. Run from the repository root.
 
 ```sh
 cargo build --locked --release
 sh crates/check.sh
-python crates/parity/run.py --work "$WORK" --cache "$CACHE" library tutorials tests random public steel --trust-fixtures --report
+python crates/parity/run.py --work "$WORK/current" --cache "$CACHE" library tutorials tests random public steel --trust-fixtures --timeout 180 --report
 ```
 
 On the development host use `WORK=/data/workspace/engine`,
 `CACHE=/data/workspace/zcode/corpus-cache`, activate `$WORK/venv`,
+source `$WORK/team/reference/pin.env` for the verified 0.6.4 archive,
 and set `TMPDIR=$WORK/tmp`, `PYTHONDONTWRITEBYTECODE=1`,
 `PYTHONHASHSEED=0`, `OMP_NUM_THREADS=1` and `OPENBLAS_NUM_THREADS=1`.
 When sharing the host, use one Cargo job per build and at most two concurrent builds. For native HiGHS testing export
@@ -79,10 +88,11 @@ To start elsewhere, make a private
 work directory, run the library, tutorial and random groups without a
 cache, and use the pinned cache of scripts/corpus_sweep.py for public and
 steel. To record tests, export the absolute path of this checkout as
-`ENGINE`, extract `git archive 719404a` into an empty directory outside
-the checkout and run `python "$ENGINE/crates/parity/capture.py" "$WORK/cases"`
-from there with a dedicated empty temporary directory. Replays use the
-unmodified Python package in the engine checkout. Do not commit any jobs,
+`ENGINE`, extract `git archive e1f53d87` into an empty directory outside
+the checkout, and set the pin variables above. From the archive run
+`python "$ENGINE/crates/parity/capture.py" "$WORK/current/cases"`
+with a dedicated empty temporary directory. Replays use the package
+from that archive. Do not commit any jobs,
 fixtures, observations or MANAGE data.
 
 ## Interfaces
@@ -98,9 +108,16 @@ fixtures, observations or MANAGE data.
   Enforce a separate wall timeout in the host. `system_inputs` and
   `solve_times` are ordered measurements for deterministic replay.
 - The default `full` output contains `state` and `solves`, plus `before`
-  when the program reached a solve. `detailed` adds per-solve reports
-  and `values_read`. `summary` omits symbol tables and returns reports,
+  when the program reached a solve. `replay` adds per-solve reports
+  and `values_read`. `detailed` also includes preprocessed `source`,
+  `initial_params`, the effective options, formats and solver names, and
+  each solve's generated `problem` and `nodes`. Row expressions use flat
+  postfix instructions. `summary` omits symbol tables and returns reports,
   `log` and `values_read`. Files remain in the job directory.
+- Reports may include a nonempty `message`. When requested discrete
+  prices are unavailable, the discrete incumbent and status stand.
+  Dual and reduced cost vectors contain `NA` and the report explains
+  the missing prices. Setting `requestmarginals=0` skips pricing.
 - `error` is a language or solver diagnostic. `unsupported` denotes a
   gap. Each diagnostic carries `kind`, `message`, `line`, `col`, `file`
   and an include `chain`. Completed solves and displays can precede
@@ -212,6 +229,10 @@ Python Ghana 2015–2050 baseline with scenario none completed in 241.67 s.
 Use the private project copy and keep fixtures and observations outside git.
 
 ## Private parity
+
+For the commands in this and the following section, `$WORK` refers
+to the selected pin's data directory (`/data/workspace/engine/current`
+for 0.6.4). The older workflow timings refer to the 0.6.3 checkout.
 
 Run `python crates/parity/manage_capture.py --work "$WORK" --trust-model`
 only with the trusted, separate project copy at `$WORK/manage`. The two
@@ -343,14 +364,119 @@ original and collected operations to the compiled graph. It checks losses
 over the full bounds, limits ordinary rounding to the neighborhood only
 for a local solution, and tracks separate copies of the same term.
 A focused replay gained 457 matches out of 2,364 cases without losses.
-The complete replay at cf37c7e gained 489 matches and lost 29. All
-losses involve eliminated constant rows under holdFixed. Preserve the
-bounds of columns which occur only in a rounded-away coefficient.
-The 156 focused MCP matching jobs pass, including alternative variables.
-The new steel replay still matches every scenario and both files.
+The complete replay at cf37c7e gained 489 matches and lost 29.
+b8f6b71 recovered those 29 eliminated constant rows under holdFixed.
+The asynchronous engine snapshots each generated problem on submission,
+executes bounded jobs, projects collections into active expressions and
+joins outstanding workers at exit. Completion order and clock reads can
+differ for independent solves. A focused 922-job replay gained 91
+matches with no losses. The integrated cf37c7e Ghana rerun matched
+all four invocations and 114 solves including output hashes, with
+321.58 s of engine time and 422.15 s of Python time on the shared host.
 
-First audit claims of success that Python refuses, and resolve the
-holdFixed regressions. The reference capture for main at e1f53d87 is
-now in progress in a separate directory. Keep both sets of comparisons.
-The public refresh and a second measure for user-visible results are
-in progress. Reserve timing claims until the host is quiet.
+At 808492a a directed sign check precedes removal of a numeric condition
+and preserves arithmetic in variable ranges. All 60 MCP overclaims in
+the previous audit disappeared. The 921-job replay gained 30 exact
+matches with no losses. Remaining known test overclaims concern
+unbounded descent and interrupted local searches. The new archive at
+e1f53d87 changes a public RMINLP refusal to a confirmed optimum.
+The third solve there is still unsupported.
+
+Use separate work directories for each Python pin. Set
+`OPENGAMS_REFERENCE_ROOT` to a clean git archive of the reference and
+`OPENGAMS_REFERENCE_COMMIT` to its full commit ID. The harness verifies a
+fingerprint of the package, tests, tutorials and public runner and refuses
+a mismatched cache even with `--refresh`. Old unmarked captures belong to
+719404a. The new discovery ran 2,174 tests with 58 skips and yielded
+14,870 distinct jobs. The new private recording completed in 420.49 s of measured Python time.
+Keep this recording separate from the previous 0.6.3 workflow. The GDX writer now emits the
+0.6.4 producer string. Scaled additive constants affect reported equation
+levels while the solver uses its original shift. MCP prices of unmatched
+columns follow declaration and label order. An undefined initial evaluation
+leaves no spurious iterate, and unknown errors now use status 12. Keep diagnostic and numerical proof gaps visible in both
+comparisons. Timing claims need an uncontended repeat.
+
+## Reference switch and nonlinear search
+
+The 0.6.4 capture ran 2,174 tests with 58 skips. It yielded 14,870
+distinct jobs. Replaying all 14,773 older inputs with the original
+cf37c7e binary isolates the reference change. Exact matches went from
+12,892 on 0.6.3 to 9,985 on 0.6.4. The new comparison counted 11,177
+user matches and one other verified optimum on this frozen binary.
+81 runs had a wrong claim. Most of these are old MCP and asynchronous
+failures corrected since cf37c7e. All 6,450 paired pre-solve states
+matched. Changes include unavailable objectives, GDX producer strings,
+unknown error status and fixed-integer pricing. Keep the two caches apart.
+
+Explicit auglag runs natively and verifies both expression trees.
+IPOPT confirmations preserve tiny bound distances. A tiny objective
+can supply a starting point for a separately scaled confirmation but
+cannot produce an optimum on its own. Of 299 captured explicit jobs,
+293 matched the original metric on 0.6.4 with no flagged solve claims.
+Automatic second attempts, independent nonlinear refinement, MINLP and
+the automatic pricing of fixed integer solutions still need integration.
+The first new tables are from the release built at 2acc0b6 and will
+be refreshed after those changes. The new random differences include
+393 jobs with changed prices or price availability.
+
+## Automatic nonlinear solver
+
+A small problem with weak local curvature or a kink now gets a second
+search within the original time and iteration limits. A better feasible
+point refutes a proposed optimum even if the second search runs out of
+iterations. The 15- and 25-iteration cases return the same interrupted
+points as Python. For a nearly flat slope, an independently verified
+descent can also refute the optimum outside the local dual bound.
+
+The 561-job targeted run matched 439 cases and cleared all six wrong
+claims listed in the 2acc0b6 report. This is a focused result pending
+the next full sweep. One tiny linear objective still requires a scaled
+proof of unboundedness. The current result withholds optimality there.
+The recording harness now frees the solver process before decoding
+large MANAGE observations to reduce simultaneous memory use.
+
+## Public replay on 0.6.4
+
+The d84e88d replay matched 218/304 programs on the original metric
+and 224/304 for users. 95 of the original matches ran successfully.
+All 141 paired pre-solve states matched. The 286 audited jobs showed
+no unsupported success claims. 17 were still awaiting an observation,
+one Rust run timed out during host memory pressure, and 19 had a Rust
+feature gap. Among 44 user-visible differences, 28 concerned reduced
+costs and six concerned MIP bounds. Repeat the affected jobs and the
+timings before comparing speeds. Never use execution flags for public
+programs.
+
+Both synchronous and queued discrete solves price the fixed incumbent
+with the remaining time. An independent comparison on the pricing branch
+recovered the 393 random price differences. The first combined 889-job
+MIP and linear proof check had 790 original matches, 94 differences and
+five gaps with no flagged solve claims. See the interface note above
+for missing prices and the next full report for the integrated counts.
+
+## Mixed-integer nonlinear solver
+
+Native MINLP and MIQCP support includes propagation, relaxations,
+branching and independent incumbent checks. A numerical local candidate
+can guide the search without certifying a minimum or a bound. The current
+combined targeted run had 372 exact matches in 497 jobs, 92 differences
+and 33 feature gaps. No flagged claims occurred in that slice.
+The workspace check passed 441 engine tests, 12 native tests and 40
+harness tests including pricing of a binary incumbent with a free row.
+
+The first complete Ghana comparison against 0.6.4 used d84e88d with
+the 0cf3990 subset update now in 9bbff83. Two of four invocations
+matched fully. Both scenarios diverged before their first solves and
+in their file hashes. All 114 solves finished with zero flagged claims.
+Investigate this separately from pricing and the new solver.
+
+
+## Options and data exchange
+
+The runtime can project and match sets, clear records, declare and load,
+and stage compile-time GDX exports. Assignments validate scales before
+mutating any record. Embedded dimension hints and put file controls go
+through the existing host and I/O restrictions. After merging this work,
+1,273 of 1,278 targeted inputs matched exactly, four differed in Connect
+diagnostics and one reached the parser depth limit. The broader workspace
+check passed 477 engine tests, 12 native tests and 40 harness tests.

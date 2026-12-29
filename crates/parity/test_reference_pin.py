@@ -73,6 +73,19 @@ class CacheTests(unittest.TestCase):
                     marker, {"commit": first.commit, "version": first.version}
                 )
 
+    def test_manage_recordings_are_bound_to_their_own_reference(self):
+        with TemporaryDirectory() as work:
+            folder = Path(work)
+            self.old.check_recording(folder)
+            with self.assertRaises(ValueError):
+                self.new.check_recording(folder)
+            (folder / "reference.json").write_text(
+                json.dumps({"commit": self.new.commit, "version": self.new.version})
+            )
+            self.new.check_recording(folder)
+            with self.assertRaises(ValueError):
+                self.old.check_recording(folder)
+
     def test_unmarked_cache_is_legacy_only(self):
         for existing in ("oracle/job.gz", "oracle/job.trusted.gz", "tests.jsonl"):
             with TemporaryDirectory() as tmp:

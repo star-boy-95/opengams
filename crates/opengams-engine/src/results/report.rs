@@ -54,7 +54,7 @@ impl Solution {
             #[cfg(not(feature = "native"))]
             diagnostics(p, &self.primal)
         };
-        json!({
+        let mut report = json!({
             "model_name":s.name,"problem_type":s.kind.to_ascii_uppercase(),"year":year,
             "num_eqs":p.rows.len(),"num_vars":p.cols.len(),"solver_name":self.solver,
             "solve_status_code":self.solve_status,"model_status_code":self.model_status,
@@ -62,14 +62,77 @@ impl Solution {
             "primal_violations":stats.map_or(usize::from(!feasible),|v|v.0),
             "iterations":self.iterations,"solve_time":elapsed,
             "objective_value":self.objective,"max_residual":stats.map(|v|v.1)
-        })
+        });
+        if !self.message.is_empty() {
+            report["message"] = json!(self.message);
+        }
+        report
     }
+}
+
+/// Snapshot generated rows here, before a later solve changes symbols.
+/// Flat postfix instructions keep deeply nested expressions out of JSON recursion.
+pub(super) fn problem(rt: &crate::runtime::Runtime<'_>, s: &Solve, p: &Problem) -> Value {
+    use crate::algebra::Step;
+    use crate::arithmetic::number;
+    use crate::fields::SCALE;
+    let columns = p
+        .cols
+        .iter()
+        .map(|c| {
+            let v = &rt.vars[&c.name];
+            json!({"lower":number(c.lo),"upper":number(c.up),"initial":number(c.initial),
+               "type":v.kind,"scale":number(v.get(SCALE,&c.key)),"description":v.description})
+        })
+        .collect::<Vec<_>>();
+    let rows = p
+        .rows
+        .iter()
+        .map(|r| {
+            let e = &rt.eqs[&r.name];
+            let mut row = json!({"sense":r.sense,"rhs":number(r.rhs),"shift":number(r.level_shift),
+            "pair":r.pair,"scale":number(e.get(SCALE,&r.key)),"description":e.description});
+            if let Some(a) = &r.affine {
+                row["terms"] = a.ordered().map(|(j, x)| json!([j, number(x)])).collect();
+            } else {
+                row["steps"] = r
+                    .folded
+                    .iter()
+                    .map(|step| match *step {
+                        Step::Number(x) => json!(["number", number(x)]),
+                        Step::Column(j) => json!(["column", j]),
+                        Step::Absent(j) => json!(["absent", j]),
+                        Step::Neg => json!(["unary", "-"]),
+                        Step::Function(f) => json!(["unary", f]),
+                        Step::Binary(op) => json!(["binary", op.text()]),
+                        Step::Extremum(min) => json!(["binary", if min { "min" } else { "max" }]),
+                        Step::SmoothMin(sin) => {
+                            json!(["smooth", if sin { "ncpvusin" } else { "ncpvupow" }])
+                        }
+                    })
+                    .collect();
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    json!({"objective":s.objective,"maximize":s.maximize,"options":p.options,
+        "columns":columns,"rows":rows})
 }
 
 #[cfg(test)]
 mod tests {
     use crate::{Job, Options, Output, run};
     use serde_json::json;
+    #[test]
+    fn detailed_keeps_each_generated_problem() {
+        let out = run(&Job {
+            source: "scalar a /2/; variable z; equation e; e.. z=g=a; model m/all/; solve m using lp min z; a=4; solve m using lp min z;".into(),
+            options:Options{check_only:true,output:Output::Detailed,..Default::default()}
+        });
+        assert_eq!(out["initial_params"]["a"]["records"][0][1], 2., "{out}");
+        assert_eq!(out["solves"][0]["problem"]["rows"][0]["rhs"], 2.);
+        assert_eq!(out["solves"][1]["problem"]["rows"][0]["rhs"], 4.);
+    }
     #[test]
     fn report_only_skips_snapshots_and_matches_detailed_observation() {
         let mut job=Job{
@@ -78,6 +141,12 @@ mod tests {
         };
         let full = run(&job);
         assert!(full.get("before").is_some(), "{full}");
+        job.options.output = Output::Replay;
+        let replay = run(&job);
+        assert!(replay["solves"][0].get("problem").is_none());
+        assert!(replay.get("initial_params").is_none());
+        assert!(replay["before"].get("formats").is_none());
+        assert_eq!(replay["solves"][0]["report"], full["solves"][0]["report"]);
         job.options.output = Output::Summary;
         let summary = run(&job);
         assert!(summary.get("before").is_none() && summary.get("state").is_none());

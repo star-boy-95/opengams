@@ -1,5 +1,7 @@
 //! Model lists are resolved where they are declared. In particular "all"
 //! cannot include equations introduced later.
+#[cfg(feature = "native")]
+mod prices;
 mod selection;
 use crate::arithmetic::number;
 use crate::ast::*;
@@ -434,9 +436,7 @@ impl Runtime<'_> {
         let result = if self.options.check_only {
             crate::results::Solution::checked_model()
         } else {
-            constants.solve(&mut p, |model, infeasible| {
-                solver.candidate(stmt, model, infeasible)
-            })?
+            solver.solve(stmt, &mut p, &constants)?
         };
         let observed = [generated, self.system.elapsed() - ready];
         self.submitted(stmt, 0.)?;
@@ -465,6 +465,10 @@ impl Solver {
         #[cfg(not(feature = "native"))]
         let _ = (p, self.targets);
         #[cfg(feature = "native")]
+        if requested == "auglag" {
+            return crate::auglag::solve(p, stmt);
+        }
+        #[cfg(feature = "native")]
         if stmt.kind == "cns"
             && (requested == "mcp"
                 || requested == "auto"
@@ -484,6 +488,13 @@ impl Solver {
         ) && matches!(requested, "ipopt" | "auto")
         {
             return crate::nonlinear::solve(p, stmt, requested == "auto", self.targets);
+        }
+        #[cfg(feature = "native")]
+        if matches!(stmt.kind.as_str(), "minlp" | "miqcp")
+            && matches!(requested, "minlp" | "auto")
+            && p.rows.iter().any(|r| r.affine.is_none())
+        {
+            return crate::minlp::solve(p, stmt);
         }
         if !matches!(requested, "highs" | "scipy" | "simplex" | "bnb" | "auto") {
             return Err(Diagnostic::gap(

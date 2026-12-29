@@ -3,6 +3,8 @@
 mod algebra;
 pub mod arithmetic;
 pub mod ast;
+#[cfg(feature = "native")]
+mod auglag;
 mod check;
 mod data;
 #[cfg(feature = "native")]
@@ -20,6 +22,8 @@ pub mod lexer;
 mod linear;
 #[cfg(feature = "native")]
 mod mcp;
+#[cfg(feature = "native")]
+mod minlp;
 mod model;
 #[cfg(feature = "native")]
 mod nonlinear;
@@ -65,7 +69,10 @@ pub struct IpoptTolerances {
 pub enum Output {
     #[default]
     Full,
+    /// Full observations plus host metadata and each generated problem.
     Detailed,
+    /// Full observations plus per-solve reports for integrated comparison.
+    Replay,
     Summary,
 }
 
@@ -136,6 +143,10 @@ pub fn run(job: &Job) -> Value {
                 out["log"] = json!(rt.log);
             } else {
                 out["state"] = rt.snapshot();
+                if job.options.output == Output::Detailed {
+                    out["initial_params"] = rt.initial_params.take();
+                    out["source"] = json!(source.text);
+                }
             }
             if job.options.output != Output::Full {
                 out["values_read"] = json!(source.values_read);

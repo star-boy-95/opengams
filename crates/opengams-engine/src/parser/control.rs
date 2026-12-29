@@ -1,6 +1,101 @@
 use super::*;
 
 impl Parser<'_> {
+    /// Only a comma directly inside the parentheses distinguishes a
+    /// reduction from a symbol such as prod(arc(i,j)).
+    pub(super) fn has_domain_separator(&self) -> bool {
+        let mut depth = 0;
+        for token in &self.tokens[self.pos + 1..] {
+            if token.is("(") {
+                depth += 1;
+            } else if token.is(")") {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            } else if depth == 0 && token.is(",") {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Loop and aggregate domains allow nested groups, set filters and
+    /// conditions. A literal may restrict a filter but cannot control a loop.
+    pub(super) fn indexed_domain(&mut self, depth: usize) -> Result<Id> {
+        let line = self.peek().line;
+        if depth >= 96 {
+            return Err(too_deep(line));
+        }
+        let mut domain = if self.take("(") {
+            let first = self.indexed_domain(depth + 1)?;
+            let group = if self.take(",") {
+                let mut items = vec![first];
+                loop {
+                    items.push(self.indexed_domain(depth + 1)?);
+                    if !self.take(",") {
+                        break;
+                    }
+                }
+                self.program.exprs.add(line, Expr::Tuple(items))?
+            } else {
+                first
+            };
+            self.expect(")")?;
+            group
+        } else {
+            let token = self.next();
+            let invalid = || {
+                Diagnostic::parse(
+                    line,
+                    0,
+                    "Expected a set or index in the domain of a loop or aggregation",
+                )
+            };
+            if matches!(token.kind, Kind::Number | Kind::Text) {
+                return Err(invalid());
+            }
+            if token.kind != Kind::Name {
+                return Err(token.error(format!("Invalid index argument: {}", token.describe())));
+            }
+            let args = self.index_arguments(depth)?;
+            if matches!(self.peek().text.as_str(), "+" | "-" | "++" | "--") {
+                return Err(invalid());
+            }
+            let attr = if self.at(".") && self.tokens[self.pos + 1].is("local") {
+                self.pos += 2;
+                "local".into()
+            } else {
+                String::new()
+            };
+            let name = token.text.to_ascii_lowercase();
+            // sameas is also the built-in set of equal label pairs.
+            let item = if name == "sameas"
+                && !args.is_empty()
+                && !self.program.names.contains_key(&name)
+            {
+                Expr::Call(name, args)
+            } else {
+                Expr::Ref(Reference {
+                    line,
+                    name,
+                    attr,
+                    args,
+                })
+            };
+            self.program.exprs.add(line, item)?
+        };
+        while self.take("$") {
+            let at = self.prev().line;
+            let condition = self.expr(10, depth + 1)?;
+            domain = self
+                .program
+                .exprs
+                .add(at, Expr::Binary(Op::When, domain, condition))?;
+        }
+        Ok(domain)
+    }
+
     fn body(&mut self, open: &Token, end: &[&str]) -> Result<Vec<Statement>> {
         let mut statements = Vec::new();
         while !end.iter().any(|t| self.at(t)) {
@@ -221,7 +316,7 @@ impl Parser<'_> {
             });
         }
         let kind = match name {
-            "loop" => Loop::Domain(self.expr(0, 0)?),
+            "loop" => Loop::Domain(self.indexed_domain(0)?),
             "while" => Loop::While(self.expr(0, 0)?),
             "for" => {
                 let var = self.name()?.text.to_ascii_lowercase();
@@ -308,6 +403,73 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use crate::{Job, run};
+
+    #[test]
+    fn loop_and_aggregate_domains_require_controlling_indices() {
+        for statement in [
+            "loop('a', n=1;);",
+            "loop(i-1, n=1;);",
+            "n=sum(i+1, 1);",
+            "n=prod((i,'a'), 1);",
+            "n=smin(1, 1);",
+            "n=smax((i, j++1), 1);",
+        ] {
+            let v = run(&Job {
+                source: format!("set i /a,b/; alias(i,j); scalar n;\n{statement}"),
+                ..Job::default()
+            });
+            let error = &v["error"];
+            assert_eq!(error["kind"], "ParseError", "{statement}: {v}");
+            assert_eq!(error["line"], 2);
+            assert_eq!(error["col"], 0);
+            assert_eq!(
+                error["message"],
+                "Expected a set or index in the domain of a loop or aggregation"
+            );
+        }
+        for (statement, col) in [("loop((%1),n=1;);", 7), ("n=sum((i,%2), 1);", 10)] {
+            let v = run(&Job {
+                source: statement.into(),
+                ..Job::default()
+            });
+            assert_eq!(v["error"]["col"], col, "{v}");
+            assert_eq!(v["error"]["message"], "Invalid index argument: '%'");
+        }
+        for (statement, col) in [("loop(i(),n=1;);", 8), ("n=sum(i(),1);", 9)] {
+            let v = run(&Job {
+                source: format!("set i /a,b/; scalar n;\n{statement}"),
+                ..Job::default()
+            });
+            assert_eq!(v["error"]["kind"], "ParseError", "{v}");
+            assert_eq!(v["error"]["line"], 2);
+            assert_eq!(v["error"]["col"], col);
+            assert_eq!(v["error"]["message"], "Invalid index argument: ')'");
+        }
+    }
+
+    #[test]
+    fn filter_labels_and_conditional_subgroups_are_valid_domains() {
+        let v = run(&Job {
+            source: "set i /a,b/, j /x,y/, k /1,2/, arc(i,j) /a.x,b.y/;
+                scalar n /0/, q;
+                loop(arc('a',j), n=n+1;);
+                q=sum(((i,j)$arc(i,j),k)$(ord(k)=1), ord(i));"
+                .into(),
+            ..Job::default()
+        });
+        assert_eq!(v["state"]["params"]["n"]["records"][0][1], 1., "{v}");
+        assert_eq!(v["state"]["params"]["q"]["records"][0][1], 3., "{v}");
+    }
+
+    #[test]
+    fn an_inner_comma_does_not_make_an_aggregate() {
+        let v = run(&Job {
+            source: "set i /a,b/; alias(i,j); set arc(i,j) /a.b/; scalar n; n=prod(arc(i,j));"
+                .into(),
+            ..Job::default()
+        });
+        assert_eq!(v["error"]["message"], "Undeclared symbol 'prod'", "{v}");
+    }
 
     #[test]
     fn tuple_loop_headers_and_ordinary_calls_can_coexist() {

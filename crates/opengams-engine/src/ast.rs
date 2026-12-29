@@ -100,6 +100,10 @@ impl std::ops::Index<Id> for Expressions {
 }
 
 impl Expressions {
+    pub(crate) fn nodes(&self) -> impl Iterator<Item = (Id, &Expr)> {
+        self.0.iter().enumerate().map(|(id, node)| (id, &node.expr))
+    }
+
     /// Topological order makes variable dependence a single linear pass.
     /// Conditions and the domain of a reduction do not contribute a term.
     pub(crate) fn varying(&self, variable: impl Fn(&str) -> bool) -> Vec<bool> {

@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 #[derive(Default, Debug)]
 pub struct Solution {
     pub solver: String,
+    /// Additional diagnostics for host-facing solve reports.
+    pub message: String,
     pub model_status: u8,
     pub solve_status: u8,
     pub objective: Option<f64>,
@@ -129,7 +131,29 @@ impl Solution {
         } else {
             total / count
         };
-        let z = self.objective.unwrap_or(0.0);
+        let mut z = self
+            .objective
+            .unwrap_or(if s.kind == "cns" { 0. } else { NA });
+        if s.kind == "mcp"
+            && self.primal.len() == p.cols.len()
+            && self.reduced.len() == p.cols.len()
+            && self
+                .primal
+                .iter()
+                .chain(&self.reduced)
+                .all(|x| x.is_finite())
+        {
+            // Clamp the residual instead of subtracting nearly equal
+            // levels. A returned zero needs a confirmed solution.
+            let norm = p
+                .cols
+                .iter()
+                .zip(&self.primal)
+                .zip(&self.reduced)
+                .map(|((v, &x), &f)| (x - v.up).max(f.min(x - v.lo)).abs())
+                .fold(0., f64::max);
+            z = if norm != 0. || optimal { norm } else { NA };
+        }
         let bound = self.bound.unwrap_or({
             if optimal && matches!(s.kind.as_str(), "mip" | "minlp" | "miqcp") {
                 z
@@ -173,7 +197,15 @@ impl Solution {
             ("numnopt", if optimal { 0.0 } else { NA }),
             (
                 "marginals",
-                f64::from(!self.duals.is_empty() || !self.reduced.is_empty()),
+                f64::from(
+                    (if self.duals.is_empty() {
+                        &self.reduced
+                    } else {
+                        &self.duals
+                    })
+                    .iter()
+                    .any(|&v| !crate::arithmetic::is_na(v)),
+                ),
             ),
             ("line", s.line as f64),
             ("procused", proc as f64),
@@ -310,8 +342,12 @@ impl Runtime<'_> {
         let record = match self.options.output {
             Output::Full => result.record(s, p, &self.labels),
             Output::Summary => result.report(s, p, &self.labels, elapsed),
-            Output::Detailed => {
+            Output::Detailed | Output::Replay => {
                 let mut record = result.record(s, p, &self.labels);
+                if self.options.output == Output::Detailed {
+                    record["problem"] = report::problem(self, s, p);
+                    record["nodes"] = json!(result.nodes);
+                }
                 record["report"] = result.report(s, p, &self.labels, elapsed);
                 record
             }
@@ -325,6 +361,27 @@ impl Runtime<'_> {
 mod tests {
     use crate::{Job, Options, run};
     use serde_json::json;
+    #[test]
+    #[cfg(feature = "native")]
+    fn complementarity_objective_is_projected_and_free_prices_use_declaration_order() {
+        let v=run(&Job{source:"positive variable x; x.l=3; x.up=4; equation f; f..x=g=10; model p/f.x/;p.iterlim=0;option mcp=mcp; solve p using mcp;".into(),..Default::default()});
+        assert_eq!(v["state"]["models"]["p"]["results"]["objval"], 1., "{v}");
+        assert!(v["solves"][0]["objective"].is_null());
+        let v=run(&Job{source:"variables a,b; equations first,second; first..b=e=2; second..a=e=1; model m/all/; option mcp=mcp; solve m using mcp;".into(),..Default::default()});
+        let record = &v["solves"][0];
+        assert_eq!(record["columns"], json!([["b", []], ["a", []]]), "{v}");
+        assert_eq!(record["duals"][0], record["primal"][1]);
+        assert_eq!(record["duals"][1], record["primal"][0]);
+        assert_ne!(record["duals"][0], record["duals"][1]);
+    }
+
+    #[test]
+    #[cfg(feature = "native")]
+    fn infeasibility_does_not_leave_the_last_objective_in_the_model() {
+        let v=run(&Job{source:"variables x,z; equations cost,b; cost..z=e=2*x; b..x=g=4;model p/all/; option lp=simplex; solve p using lp min z; x.fx=1; solve p using lp min z;".into(),..Default::default()});
+        assert_eq!(v["state"]["models"]["p"]["results"]["objval"], "NA", "{v}");
+    }
+
     #[test]
     fn generation_keeps_first_use_and_drops_cancelled_columns() {
         let v=run(&Job{source:"set i /b,a/; positive variable x(i); variables y,z; equations cost,lim(i); cost..z=e=sum(i,x(i))+y-y;lim(i)..x(i)=g=ord(i); model m/all/; solve m using lp min z;".into(),

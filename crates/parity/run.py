@@ -22,6 +22,8 @@ import time
 from collections import Counter
 from pathlib import Path
 
+import equivalence
+import output_files
 import steel
 from claims import audit
 from controlled import scratch
@@ -100,6 +102,7 @@ def cases(group, args):
             raise SystemExit("Run manage_capture.py with a private project copy first")
         if root.resolve() != root or root.parent.stat().st_mode & 0o077:
             raise SystemExit("Use a private capture directory with mode 0700")
+        REFERENCE.check_recording(root)
         for n, folder in enumerate(sorted(root.glob("job-*")), 1):
             job = json.loads((folder / "job.json").read_text())
             yield f"step-{n:03}", job, folder / "inputs"
@@ -209,7 +212,9 @@ def time_limit(signum, frame):
 class Runner:
     """One Rust process, with isolated state and a watchdog for every job."""
 
-    proc = None
+    def __init__(self, *, release_on_reply=False):
+        self.proc = None
+        self.release_on_reply = release_on_reply
 
     def close(self):
         if self.proc is not None:
@@ -229,6 +234,11 @@ class Runner:
         # snapshot can contain millions of records. Host messages are
         # objects and must keep the actual paths until execution ends.
         if line.startswith(b"["):
+            # Once the final reply has arrived, a large recording need
+            # not keep the worker's heap while decoding both snapshots.
+            # Host requests are objects and must keep the worker alive.
+            if self.release_on_reply:
+                self.close()
             line = line.replace(self.root, b"<work>")
         return json.loads(line)
 
@@ -375,6 +385,7 @@ def replay(job, run, args, folder=None, published=None):
             if after.get(k) != before.get(k)
         }
         if outputs:
+            output_files.retain(args.work, root, outputs)
             obs["files"] = outputs
         if run == "rust":
             if (
@@ -417,6 +428,8 @@ def reference(job, name, args, folder):
         / (cache_key(job, name) + (".trusted.gz" if trusted else ".gz"))
     )
     if args.refresh or not cache.exists():
+        if getattr(args, "skip_uncaptured", False):
+            return {"failure": "observation not yet recorded"}, 0
         obs, secs = attempt(job, "python", args, folder)
         tmp = cache.with_suffix(".new")
         with gzip.open(tmp, "wt", compresslevel=2) as f:
@@ -443,11 +456,45 @@ def private_reference(folder, out):
         return json.load(stream)
 
 
+def metrics(ref, out, observed, work):
+    first = before_solve(ref, out)
+    user, reason = equivalence.classify(ref, out, work, first)
+    observed.update(
+        before_difference=first, claims=audit(ref, out), user=user, user_reason=reason
+    )
+
+
+def verify_other_optimum(job, folder, args, ref, candidate):
+    if job.get("options", {}).get("allow_exec"):
+        return False
+    # This run serves only as an independent certificate. The candidate
+    # vector is checked after the reference solver has returned.
+    data = {
+        "source": job["source"],
+        "options": job.get("options", {}),
+        "verify_alternative": candidate,
+    }
+    with isolated(job, folder, args.work):
+        result, _ = reference_worker(data, args.timeout)
+    return bool(
+        result.get("alternative_verified")
+        and not diff(result["before"], ref["before"])
+        and not diff(result["solves"], ref["solves"])
+    )
+
+
 def summary_row(group, observations):
     results = Counter()
-    compared = matches = 0
+    compared = matches = audited = wrong = measured = users = alternate = 0
     for entry in observations:
         results[entry["status"]] += 1
+        if entry.get("user"):
+            measured += 1
+            users += entry["user"] == "equal"
+            alternate += entry["user"] == "alternate"
+        if entry.get("claims") is not None:
+            audited += 1
+            wrong += bool(entry["claims"]["wrong"])
         snapshot = entry.get("before_difference")
         if snapshot is not None:
             compared += 1
@@ -458,12 +505,16 @@ def summary_row(group, observations):
         results["equal"],
         results["different"],
         results["unsupported"],
+        users if measured == sum(results.values()) else "—",
+        alternate if measured == sum(results.values()) else "—",
+        f"{wrong}/{audited}" if audited else "—",
         f"{matches}/{compared}" if compared else "—",
     ]
 
 
 def report(work):
     rows = []
+    issues = []
     steel_results = work / "steel.jsonl"
     comparison = (
         steel.note(list(map(json.loads, steel_results.read_text().splitlines())))
@@ -487,18 +538,52 @@ def report(work):
         path = work / (group + ".jsonl")
         if path.exists():
             with path.open() as stream:
-                row = summary_row(group, map(json.loads, stream))
+                data = list(map(json.loads, stream))
+                row = summary_row(group, data)
+                for r in data:
+                    claims = r.get("claims") or {}
+                    if not any(claims.values()):
+                        continue
+                    key = {
+                        "tests": r["name"].rsplit(".", 1)[-1],
+                        "random": r["name"],
+                        "manage": "private invocation",
+                    }.get(group, r.get("key", "")[:12])
+                    for k, label in [
+                        ("wrong", "unconfirmed optimal or solved"),
+                        ("incumbents", "unconfirmed incumbent"),
+                        ("stronger", "global vs local"),
+                    ]:
+                        if claims.get(k):
+                            detail = (
+                                ""
+                                if group == "manage"
+                                else " at solve " + ", ".join(map(str, claims[k]))
+                            )
+                            issues.append(f"- {group} `{key}` {label}{detail}")
         else:
-            row = [group, "—", "—", "—", "—", "—"]
+            row = [group] + ["—"] * 8
         rows.append("| " + " | ".join(map(str, row)) + " |")
     (ROOT / "crates/PARITY.md").write_text(
         f"""# Engine parity against OpenGAMS {REFERENCE.version}
 
-| Source | Programs | Equal | Different | Unsupported or unmeasured | Exact before solve |
-| --- | ---: | ---: | ---: | ---: | ---: |
+| Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 """
         + "\n".join(rows)
         + """
+
+The first three outcome columns preserve the original comparison. This
+requires exact pre-solve values and diagnostics, with the original 1e-6
+relative tolerance after a solve. The user comparison is independent.
+It requires identical pre-solve bits, model and solve status and verification
+verdict. After a solve each value must agree within 1e-8 relative or 1e-10
+absolute, including displays and generated data. Measured resource use,
+iterations, the sign of a post-solve zero and GDX compression are ignored.
+Only reviewed equivalent diagnostics can differ in wording. Missing file
+evidence cannot turn a difference into a match. A distinct optimum needs
+independent verification on the Python problem at the same objective.
+It never counts toward either equality total.
 
 The last column counts identical states immediately before the first
 solve, over jobs where both runs supplied that snapshot. It includes
@@ -517,6 +602,13 @@ corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
 """
         + comparison
         + manage_note
+        + "\n## Solve claims\n\n"
+        + "The audit includes completed solves before a later failure. The table counts\n"
+        + "programs claiming an optimum or solved system without corresponding reference\n"
+        + "confirmation, over jobs with observations on both sides. A timeout can hide\n"
+        + "earlier results. The list also flags stronger claims and new incumbents.\n\n"
+        + ("\n".join(issues) if issues else "No flags in the audited observations.")
+        + "\n"
     )
 
 
@@ -539,7 +631,13 @@ def main():
         action="store_true",
         help="allow external code in local test and tutorial fixtures only",
     )
-    parser.add_argument("--refresh", action="store_true")
+    evidence = parser.add_mutually_exclusive_group()
+    evidence.add_argument("--refresh", action="store_true")
+    evidence.add_argument(
+        "--skip-uncaptured",
+        action="store_true",
+        help="count missing reference observations as unmeasured while another capture runs",
+    )
     parser.add_argument("--oracle-only", action="store_true")
     parser.add_argument(
         "--only", help="regex on the case name or source, no report update"
@@ -591,7 +689,9 @@ def main():
                     stats["failures" if "failure" in ref else "reference"] += 1
                     continue
                 published = {} if group == "steel" else None
-                if not private:
+                if not private and args.skip_uncaptured and "failure" in ref:
+                    out, et = {}, 0
+                elif not private:
                     for inputs in ("system_inputs", "solve_times"):
                         if inputs in ref:
                             job = dict(job, **{inputs: ref.pop(inputs)})
@@ -608,9 +708,21 @@ def main():
                     "engine": et,
                     "reference_error": ref.get("error", {}).get("kind"),
                     "oracle_failure": ref.get("failure"),
-                    "before_difference": before_solve(ref, out),
-                    "claims": audit(ref, out),
                 }
+                metrics(ref, out, entry, args.work)
+                if not private and entry["user_reason"] == "output bytes unavailable":
+                    # Legacy caches store just hashes. Replay without
+                    # replacing the original observation or timings.
+                    attempt(job, "python", args, folder)
+                    metrics(ref, out, entry, args.work)
+                if not private and entry["user"] == "different":
+                    candidate = equivalence.alternate_candidate(
+                        ref, out, entry["before_difference"]
+                    )
+                    if candidate and verify_other_optimum(
+                        job, folder, args, ref, candidate
+                    ):
+                        entry["user"] = "alternate"
                 if published:
                     entry["published"] = published
                     entry["same_csv"] = (
@@ -627,6 +739,7 @@ def main():
                             "engine",
                             "before_difference",
                             "claims",
+                            "user",
                         )
                     }
                     if entry["before_difference"]:

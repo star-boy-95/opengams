@@ -155,6 +155,29 @@ class Oracle(opengams.GAMSRuntime):
         return super()._exec_solve(stmt)
 
 
+def verifies_alternative(records, primal):
+    """Check a different optimal point on the unmodified reference problem."""
+    from opengams.ir import verify_primal_feasibility
+
+    if len(records) != 1:
+        return False
+    record = records[0]
+    p, result = record.problem, record.result
+    if (
+        p.problem_type.value not in {"lp", "mip", "rmip"}
+        or result.model_status != 1
+        or result.solve_status != 1
+    ):
+        return False
+    if len(primal) != p.num_vars or not 0 <= p.objective_col < len(primal):
+        return False
+    if not all(type(v) in (float, int) and math.isfinite(v) for v in primal):
+        return False
+    if primal[p.objective_col] != result.objective_value or result.primal == primal:
+        return False
+    return verify_primal_feasibility(p, primal)[0]
+
+
 def observe(job, *, trusted=False):
     options = dict(job.get("options", {}))
     if options.get("allow_exec") and not trusted:
@@ -192,6 +215,10 @@ def observe(job, *, trusted=False):
         out["system_inputs"] = rt.system_inputs
     if rt.solve_times:
         out["solve_times"] = rt.solve_times
+    if "verify_alternative" in job:
+        out["alternative_verified"] = verifies_alternative(
+            rt.ctx.solves, job["verify_alternative"]
+        )
     return out, elapsed
 
 

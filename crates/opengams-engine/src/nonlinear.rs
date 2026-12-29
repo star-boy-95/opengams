@@ -1,5 +1,6 @@
 //! Generate a solver problem and check its candidate in the model's own
 //! units. The solver sees a flat constraint graph, never the source tape.
+mod automatic;
 pub(crate) mod complementarity;
 mod constant;
 mod local;
@@ -92,16 +93,19 @@ struct Primal {
     norms: Vec<f64>,
 }
 
-struct System {
+pub(crate) struct System {
     graph: Program,
     problem: ipopt::Problem,
     started: Instant,
     limit: Options,
-    iterations: i32,
+    pub(crate) iterations: i32,
+    rescale: bool,
+    weak: bool,
+    descent: bool,
     line: usize,
 }
 impl System {
-    fn new(p: &Problem, s: &Solve) -> Result<Self> {
+    pub(crate) fn new(p: &Problem, s: &Solve) -> Result<Self> {
         let rows = p.rows.iter().filter(|r| r.sense != "n");
         let graph = compile(p.cols.len(), rows.clone(), s.line)?;
         let mut problem = ipopt::Problem {
@@ -135,13 +139,21 @@ impl System {
             started: Instant::now(),
             limit,
             iterations: 0,
+            rescale: false,
+            weak: false,
+            descent: false,
             line: s.line,
         })
     }
     fn remaining(&self) -> f64 {
         (self.limit.seconds - self.started.elapsed().as_secs_f64()).max(0.)
     }
-    fn candidate(&mut self, p: &Problem, initial: &[f64], local: bool) -> Result<Candidate> {
+    pub(crate) fn candidate(
+        &mut self,
+        p: &Problem,
+        initial: &[f64],
+        local: bool,
+    ) -> Result<Candidate> {
         let mut options = self.limit;
         options.local = local;
         loop {
@@ -437,6 +449,13 @@ impl System {
         Ok((7, status, levels))
     }
 
+    /// A feasible point can seed branching without certifying a local
+    /// optimum. In particular the unscaled search cannot decide this for
+    /// a tiny objective, even when the solver returns a success code.
+    pub(crate) fn certifies_minimum(&mut self, p: &Problem, c: &mut Candidate) -> bool {
+        matches!(self.verify(p, c, false), Ok((2, 1, _))) && !self.rescale
+    }
+
     fn verify(
         &mut self,
         p: &Problem,
@@ -475,6 +494,7 @@ impl System {
                     "nearby iterate disproves local minimum",
                 );
             }
+            self.weak = false;
             if !self
                 .dual_bound(c, &at.values, &at.jac)
                 .is_some_and(|gap| gap <= TOL)
@@ -491,20 +511,7 @@ impl System {
                 }
             }
             if unchanged {
-                self.check_objective_scale(p, &c.primal, &at)?;
-            }
-            // A single active branch can have positive curvature at a
-            // saddle of min/max. If the automatic second check has no
-            // iterations left, the stationary point is interrupted.
-            if unchanged
-                && second
-                && p.rows.iter().any(|r| {
-                    r.folded
-                        .iter()
-                        .any(|step| matches!(step, crate::algebra::Step::Extremum(_)))
-                })
-            {
-                return self.rejected(p, second, at.levels, "automatic min/max verification");
+                self.rescale = self.objective_needs_rescaling(p, &c.primal, &at)?;
             }
             // Keep the last iterate for a changed model, but withhold
             // both optimality and normal completion, as for an LP.
@@ -539,6 +546,63 @@ pub fn solve(
     automatic: bool,
     targets: Option<crate::IpoptTolerances>,
 ) -> Result<Solution> {
+    let started = Instant::now();
+    let (mut result, flat) = match solve_from(p, s, automatic, targets, false)? {
+        Attempt::Final(result) => (result, false),
+        Attempt::Flat(result) => (result, true),
+        Attempt::Rescale { .. } => {
+            return Err(Diagnostic::gap(
+                s.line,
+                "tiny nonlinear objective requires a scaled solve",
+            ));
+        }
+    };
+    if automatic
+        && result.model_status == 2
+        && p.cols.len() <= local::SMALL
+        && p.rows.len() <= local::SMALL
+    {
+        let search = automatic::Search {
+            p,
+            s,
+            started,
+            targets,
+        };
+        result = search.check_flat(result, flat)?;
+    }
+    if result.model_status == 2
+        && p.cols.len() <= 16
+        && p.rows.len() <= local::SMALL
+        && p.options.get("iterlim").copied().unwrap_or(100000.) > f64::from(result.iterations)
+        && crate::proof::constant_objective(p).is_none()
+    {
+        let seconds =
+            p.options.get("reslim").copied().unwrap_or(60.) - started.elapsed().as_secs_f64();
+        if crate::auglag::improving_direction(p, s, &result, seconds) {
+            result.model_status = 7;
+            result.solve_status = 4;
+        }
+    }
+    Ok(result)
+}
+
+/// A candidate in tiny objective units can seed a second search. It is
+/// not a solution until that separately scaled attempt also succeeds.
+pub(crate) enum Attempt {
+    Final(Solution),
+    Flat(Solution),
+    Rescale { point: Vec<f64>, iterations: i32 },
+}
+
+/// An independent confirmation must start at the actual candidate, even
+/// when IPOPT's usual interior push would move it away from a bound.
+pub(crate) fn solve_from(
+    p: &Problem,
+    s: &Solve,
+    automatic: bool,
+    targets: Option<crate::IpoptTolerances>,
+    near_bound: bool,
+) -> Result<Attempt> {
     if !ipopt::available() {
         return Err(Diagnostic::gap(
             s.line,
@@ -552,6 +616,10 @@ pub fn solve(
         ));
     }
     let mut system = System::new(p, s)?;
+    if near_bound {
+        system.limit.near_bound = true;
+        system.limit.bound_relax = 0.;
+    }
     if let Some(targets) = targets {
         system.limit.tol = targets.tol;
         system.limit.constr_viol_tol = targets.constr_viol_tol;
@@ -568,12 +636,25 @@ pub fn solve(
     let start = p.cols.iter().map(|v| v.initial).collect::<Vec<_>>();
     if s.kind == "cns" {
         let c = system.candidate(p, &start, false)?;
-        return square::finish(p, s, &mut system, c, automatic);
+        return square::finish(p, s, &mut system, c, automatic).map(Attempt::Final);
     }
     if let Some((row, price)) = crate::proof::constant_objective(p) {
-        return system.equations(p, s, &start, row, price, second);
+        return system
+            .equations(p, s, &start, row, price, second)
+            .map(Attempt::Final);
     }
-    optimize(&mut system, p, s, &start, second)
+    let result = optimize(&mut system, p, s, &start, second)?;
+    if system.rescale && result.model_status == 2 {
+        return Ok(Attempt::Rescale {
+            point: result.primal,
+            iterations: result.iterations,
+        });
+    }
+    Ok(if system.weak && result.model_status == 2 {
+        Attempt::Flat(result)
+    } else {
+        Attempt::Final(result)
+    })
 }
 
 fn optimize(
@@ -600,11 +681,11 @@ fn optimize(
         // Iteration, resource and evaluation failures still carry the
         // final iterate. It can seed another solve but is never optimal.
         let (ms, ss) = match c.status {
-            0 if undefined => (13, 4),
-            -1 => (13, 2),
-            5 | -4 | -5 => (13, 3),
+            0 if undefined => (12, 4),
+            -1 => (12, 2),
+            5 | -4 | -5 => (12, 3),
             -10 => (14, 6),
-            -13 => (13, 5),
+            -13 => (12, 5),
             1 => (7, 4),
             2 => system.infeasibility(p, &c.primal)?,
             status => {
@@ -614,7 +695,8 @@ fn optimize(
                 ));
             }
         };
-        if !c.primal.iter().all(|x| x.is_finite()) {
+        // IPOPT echoes the input buffers if the first evaluation failed.
+        if (ss == 5 && system.iterations == 0) || !c.primal.iter().all(|x| x.is_finite()) {
             return Ok(Solution {
                 solver: "ipopt".into(),
                 model_status: ms,
@@ -669,6 +751,24 @@ mod tests {
     use super::*;
     use crate::{Job, run};
     #[test]
+    fn tiny_slope_along_a_free_ray_disproves_a_bounded_neighborhood_check() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        for (extra, row) in [("", ""), ("x.lo=0;", ""), ("", "equation c; c..x=e=w;")] {
+            let out = run(&Job {
+                source: format!(
+                    "variables x,w,y,z; {extra} equation f; f..z=e=sqr(y)-1e-11*x; {row} model m/all/; solve m using qcp minimizing z;"
+                ),
+                ..Default::default()
+            });
+            let r = &out["solves"][0];
+            assert_eq!(r["model_status"], 7, "{out}");
+            assert_eq!(r["solve_status"], 4);
+        }
+    }
+
+    #[test]
     fn a_free_row_keeps_its_domain_and_activity() {
         if !ipopt::available() || !opengams_native::precise::available() {
             return;
@@ -692,7 +792,7 @@ mod tests {
                 assert_eq!(result["model_status"], 2);
                 assert_eq!(result["equation_levels"][1], value);
             } else {
-                assert_eq!(result["model_status"], 13);
+                assert_eq!(result["model_status"], 12);
                 assert_eq!(result["solve_status"], 4);
                 assert_eq!(result["equation_levels"][1], "UNDF");
             }
@@ -737,9 +837,10 @@ mod tests {
             ..Default::default()
         });
         let first = &out["solves"][0];
-        assert_eq!(first["model_status"], 13, "{out}");
+        assert_eq!(first["model_status"], 12, "{out}");
         assert_eq!(first["solve_status"], 5);
-        assert_eq!(first["equation_levels"][0], "UNDF");
+        assert_eq!(first["primal"], serde_json::json!([]));
+        assert_eq!(first["equation_levels"], serde_json::json!([]));
         assert_eq!(out["state"]["models"]["m"]["results"]["numinfes"], "NA");
     }
 
@@ -817,7 +918,7 @@ mod tests {
             ..Default::default()
         });
         let first = &out["solves"][0];
-        assert_eq!(first["model_status"], 13, "{out}");
+        assert_eq!(first["model_status"], 12, "{out}");
         assert_eq!(first["solve_status"], 2);
         assert_eq!(first["primal"][0], 1.);
         assert_eq!(first["equation_levels"][0], 1.);
@@ -903,7 +1004,14 @@ mod tests {
             source: "variables x,y,z; equation e; e.. z=e=sqr(x)+sqr(y)-max(0,4*x*y); x.lo=-1; x.up=1; y.lo=-1; y.up=1; model m/all/; solve m using dnlp min z;".into(),
             ..Default::default()
         });
-        assert!(out["unsupported"].is_object(), "{out}");
+        let result = &out["solves"][0];
+        assert_eq!(result["solver"], "ipopt", "{out}");
+        assert_eq!(result["model_status"], 2);
+        assert_eq!(result["solve_status"], 1);
+        let x = &result["primal"];
+        for (i, expected) in [-2., -1., -1.].into_iter().enumerate() {
+            assert!((x[i].as_f64().unwrap() - expected).abs() < 1e-8, "{out}");
+        }
     }
 
     #[test]
@@ -1021,7 +1129,7 @@ mod tests {
                     source: job.source.replace("solve m", "option cns=ipopt; solve m"),
                     ..Default::default()
                 });
-                assert_eq!(explicit["solves"][0]["model_status"], 13, "{explicit}");
+                assert_eq!(explicit["solves"][0]["model_status"], 12, "{explicit}");
                 assert_eq!(explicit["solves"][0]["solve_status"], 4);
             }
         }

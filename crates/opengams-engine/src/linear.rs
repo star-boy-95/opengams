@@ -1,9 +1,9 @@
 //! Convert a generated model to the solver's units and independently check
 //! the result in original units before exposing the solution to statements.
 mod branch;
-mod interface;
+pub(crate) mod interface;
 mod recheck;
-mod simplex;
+pub(crate) mod simplex;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::Problem;
@@ -51,7 +51,7 @@ fn choose(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     };
     let out = external(p, s, interface)?;
     if requested == "auto"
-        && (out.model_status == 13 || out.model_status == 7 && out.solve_status == 4)
+        && (out.model_status == 12 || out.model_status == 7 && out.solve_status == 4)
         && small_problem(p)
     {
         let second = if integer {
@@ -59,7 +59,7 @@ fn choose(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         } else {
             simplex::verified(p, s)?
         };
-        if out.model_status == 13 || matches!(second.model_status, 1 | 3 | 4 | 10) {
+        if out.model_status == 12 || matches!(second.model_status, 1 | 3 | 4 | 10) {
             return Ok(second);
         }
     }
@@ -127,7 +127,7 @@ fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
         if out.model_status == 8
             && crate::proof::verify_export(p, &out, s.maximize, s.line).is_err()
         {
-            out.model_status = 13;
+            out.model_status = 12;
             out.solve_status = 4;
         }
         return Ok(out);
@@ -178,13 +178,13 @@ fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
     } else if crate::proof::verify_export(p, &out, s.maximize, s.line).is_err() {
         // A certified bound does not certify the exported binary point.
         // Leave the primal available for diagnostics and an automatic retry.
-        out.model_status = 13;
+        out.model_status = 12;
         out.solve_status = 4;
     }
     Ok(out)
 }
 
-fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
+pub(crate) fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
     let gap = |why: &str| Diagnostic::gap(s.line, why);
     let integer = p.cols.iter().any(|v| v.integer);
     if p.cols.is_empty() {
@@ -214,7 +214,7 @@ fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
     let Some(scales) = interface.scales(p, &bounds, integer) else {
         return Ok(Solution {
             solver: interface.name().into(),
-            model_status: 13,
+            model_status: 12,
             solve_status: 4,
             ..Default::default()
         });

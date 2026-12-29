@@ -15,7 +15,7 @@ type Line = BTreeMap<usize, Q>;
 /// Find one exact solution using sparse elimination. Missing unknowns are
 /// zero. A fill or precision budget stops proof attempts on pathological
 /// matrices. No partial result may be used as a certificate.
-fn solve(mut equations: Vec<(Line, Q)>) -> Option<Line> {
+pub(crate) fn solve(mut equations: Vec<(Line, Q)>) -> Option<Line> {
     let mut users = BTreeMap::<usize, BTreeSet<usize>>::new();
     let mut queue = BinaryHeap::new();
     let mut work = 0usize;
