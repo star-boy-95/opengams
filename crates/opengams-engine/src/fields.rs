@@ -120,7 +120,9 @@ impl Fields {
     }
     pub fn derived(&self, attr: &str, k: &[Label], line: usize) -> Result<f64> {
         let (lo, up) = self.bounds(k);
-        let level = self.get(LEVEL, k);
+        Self::derive(attr, self.get(LEVEL, k), lo, up, line)
+    }
+    pub(crate) fn derive(attr: &str, level: f64, lo: f64, up: f64, line: usize) -> Result<f64> {
         let excess = |a, b| -> Result<f64> {
             let v = arithmetic::binary(Op::Sub, a, b, line)?;
             Ok(if v > 0.0 || v.is_nan() { v } else { 0.0 })
@@ -253,15 +255,35 @@ impl Runtime<'_> {
             };
             self.validate_key(name, &f.domain, &k, line, f.declared_domain)?;
             let v = self.eval(value, scope)?;
-            if attr == "scale" {
-                f.check_scale(name, &k, v, line)?;
-            }
             if staged.len() >= 5_000_000 {
                 return Err(Diagnostic::gap(line, "field assignment record limit"));
             }
             staged.push((k, v));
             Ok(())
         })?;
+        // Evaluate the entire right hand side before checking the records.
+        // An expression error in a later row takes precedence over a bad
+        // field value, and no part of the assignment has taken effect yet.
+        if attr == "scale" && f.discrete() {
+            for (key, value) in &staged {
+                f.check_scale(name, key, *value, line)?;
+            }
+        }
+        for &(_, v) in &staged {
+            if v.is_nan() {
+                let field = if attr == "prior" { "scale" } else { attr };
+                return Err(Diagnostic::eval(
+                    line,
+                    format!("NaN is not allowed for {name}.{field}"),
+                ));
+            }
+            if attr == "fx" && !v.is_finite() {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!("Variable bound {name}.fx must be finite, got {v}"),
+                ));
+            }
+        }
         let out = self
             .vars
             .get_mut(name)
@@ -317,6 +339,35 @@ mod tests {
         assert_eq!(state["vars"]["x"]["level"], json!([[["b"], 3.0]]), "{v}");
         assert_eq!(state["vars"]["x"]["lower"], json!([[["b"], 2.0]]));
         assert_eq!(state["displays"][1]["default"], "INF");
+    }
+    #[test]
+    fn nonfinite_assignments_fail_after_evaluating_all_rows() {
+        for (src, want) in [
+            (
+                "set i /a,b/; variable x(i); x.fx(i)=inf;",
+                "Variable bound x.fx must be finite, got inf",
+            ),
+            (
+                "integer variable x; x.prior=na;",
+                "NaN is not allowed for x.scale",
+            ),
+            ("equation e; e.l=na;", "NaN is not allowed for e.l"),
+            (
+                "set i /a,b/; variable x(i); x.l(i)=ifthen(ord(i)=1,na,1/0);",
+                "Division by zero",
+            ),
+        ] {
+            let v = run(&Job {
+                source: src.into(),
+                ..Job::default()
+            });
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(want)),
+                "{v}"
+            );
+        }
     }
     #[test]
     fn priority_guard() {
