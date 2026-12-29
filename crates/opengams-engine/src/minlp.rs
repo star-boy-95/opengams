@@ -93,6 +93,7 @@ struct Search<'a> {
     p: &'a Problem,
     stmt: &'a Solve,
     graph: Program,
+    centered: Option<Problem>,
     forms: Vec<Option<Form>>,
     definition: Option<Definition>,
     integers: Vec<usize>,
@@ -194,6 +195,7 @@ pub(crate) fn solve(p: &Problem, stmt: &Solve) -> Result<Solution> {
         p,
         stmt,
         graph,
+        centered: point::centered(p, &forms),
         forms,
         definition,
         integers,
@@ -592,13 +594,20 @@ impl Search<'_> {
                 .best
                 .take()
                 .ok_or_else(|| Diagnostic::gap(self.stmt.line, "missing MINLP incumbent"))?;
-            let floor = self
+            let lower = self
                 .stack
                 .iter()
                 .chain(&self.queue)
-                .fold(self.floor.min(best.value), |v, n| v.min(n.bound));
+                .fold(self.floor, |v, n| v.min(n.bound));
+            let floor = lower.min(best.value);
             let gap = best.value - floor;
-            if !open && gap.is_finite() && gap <= tolerance {
+            // Do not turn a contradiction between the exact bound and
+            // an approximately feasible point into a zero gap.
+            let conflict = lower - best.value > tolerance;
+            if conflict {
+                out.model_status = 7;
+                out.solve_status = 4;
+            } else if !open && gap.is_finite() && gap <= tolerance {
                 out.model_status = 1;
             } else if let Some(interrupt) = limit {
                 out.model_status = 8;
@@ -616,8 +625,10 @@ impl Search<'_> {
             out.duals = best.point.duals;
             out.reduced = best.point.reduced;
             out.levels = best.levels;
-            out.bound = floor.is_finite().then_some(self.sign * floor);
-            out.gap = gap.is_finite().then_some(gap / best.value.abs().max(1.));
+            if !conflict {
+                out.bound = floor.is_finite().then_some(self.sign * floor);
+                out.gap = gap.is_finite().then_some(gap / best.value.abs().max(1.));
+            }
         } else if let Some(interrupt) = limit
             && (open || self.unresolved.is_some())
         {

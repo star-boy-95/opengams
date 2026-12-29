@@ -1,13 +1,15 @@
 //! Numerical relaxations provide starting points, branching estimates
 //! and marginals. They cannot close a node or establish a global bound.
-use super::{Search, TOL, domain::Span};
-use crate::algebra::activity;
-use crate::arithmetic::UNDF;
+use super::{Form, Search, TOL, domain::Span};
+use crate::algebra::{Step, activity};
+use crate::arithmetic::{Op, UNDF};
 use crate::error::Result;
 use crate::generate::{Problem, Row};
 use crate::nonlinear::System;
 use crate::tape::{Program, enclosure};
-use std::collections::BTreeMap;
+use num_rational::BigRational as Q;
+use num_traits::ToPrimitive;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq, Default)]
 pub(super) enum Local {
@@ -40,9 +42,82 @@ pub(super) struct Incumbent {
     pub levels: Vec<f64>,
 }
 
+/// The numerical subproblem can lose all the low digits of an affine
+/// residual when a large fixed column cancels its RHS. Count that column
+/// from its fixed value. Keep its slope for pricing, including in other
+/// nonlinear rows. The proof and all incumbent tests still use the
+/// original problem and original coordinates.
+pub(super) fn centered(p: &Problem, forms: &[Option<Form>]) -> Option<Problem> {
+    let shifts: BTreeSet<_> = p
+        .rows
+        .iter()
+        .filter_map(|r| r.affine.as_ref())
+        .flat_map(|a| a.ordered())
+        .filter_map(|(j, c)| {
+            let v = &p.cols[j];
+            (j != 0 && !v.integer && v.lo == v.up && 1e-13 * (v.lo * c).abs() > TOL).then_some(j)
+        })
+        .collect();
+    if shifts.is_empty()
+        || p.rows
+            .iter()
+            .map(|r| r.expression.len() + r.folded.len())
+            .sum::<usize>()
+            > 1_000_000
+    {
+        return None;
+    }
+    let mut shifted = p.clone();
+    for &j in &shifts {
+        let v = &mut shifted.cols[j];
+        v.initial = 0.;
+        v.lo = 0.;
+        v.up = 0.;
+    }
+    for (r, form) in shifted.rows.iter_mut().zip(forms) {
+        if let Some(a) = &mut r.affine
+            && a.terms.keys().any(|j| shifts.contains(j))
+        {
+            let f = form.as_ref()?;
+            if !f.affine() {
+                return None;
+            }
+            // The form already includes every column fixed at generation.
+            let mut bias = f.line.b.clone();
+            for (j, c) in a.ordered() {
+                let v = &shifted.cols[j];
+                if v.lo == v.up {
+                    bias -= Q::from_float(c)? * Q::from_float(v.lo)?;
+                }
+            }
+            a.constant = bias.to_f64()?;
+            if !a.constant.is_finite() {
+                return None;
+            }
+            r.rhs = -a.constant;
+        }
+        for steps in [&mut r.expression, &mut r.folded] {
+            if steps
+                .iter()
+                .any(|s| matches!(s, Step::Column(j) if shifts.contains(j)))
+            {
+                for step in std::mem::take(steps) {
+                    steps.push(step);
+                    if let Step::Column(j) = step
+                        && shifts.contains(&j)
+                    {
+                        steps.extend([Step::Number(p.cols[j].lo), Step::Binary(Op::Add)]);
+                    }
+                }
+            }
+        }
+    }
+    Some(shifted)
+}
+
 impl Search<'_> {
     pub(super) fn relaxation(&mut self, bounds: &[Span], start: &[f64]) -> Result<Trial> {
-        let mut p = self.p.clone();
+        let mut p = self.centered.as_ref().unwrap_or(self.p).clone();
         let mut initial = Vec::with_capacity(p.cols.len());
         // A tightened continuous bound is useful for the proof, but
         // changes the prices of the original continuous subproblem.
@@ -55,9 +130,19 @@ impl Search<'_> {
             v.initial = x.max(v.lo).min(v.up);
             initial.push(v.initial);
         }
+        let restore = |mut x: Vec<f64>| {
+            if self.centered.is_some() {
+                for (a, v) in x.iter_mut().zip(&self.p.cols) {
+                    if v.lo == v.up {
+                        *a = v.lo;
+                    }
+                }
+            }
+            x
+        };
         let remaining = 0.5 * self.remaining();
         if remaining == 0. || self.iterations >= self.iterlim {
-            return Ok(Trial::at(initial));
+            return Ok(Trial::at(restore(initial)));
         }
         let iterations = (self.iterlim - self.iterations).min(1000);
         p.options.insert("reslim".into(), remaining);
@@ -66,7 +151,7 @@ impl Search<'_> {
         let numerical = system.candidate(&p, &initial, false);
         self.iterations = self.iterations.saturating_add(system.iterations);
         let Ok(mut c) = numerical else {
-            return Ok(Trial::at(initial));
+            return Ok(Trial::at(restore(initial)));
         };
         let used = system.iterations;
         if matches!(c.status, 1 | 6)
@@ -85,14 +170,14 @@ impl Search<'_> {
         };
         self.iterations = self.iterations.saturating_add(system.iterations - used);
         if c.primal.len() != p.cols.len() || !c.primal.iter().all(|v| v.is_finite()) {
-            return Ok(Trial::at(initial));
+            return Ok(Trial::at(restore(initial)));
         }
         for (x, v) in c.primal.iter_mut().zip(&p.cols) {
             *x = x.max(v.lo).min(v.up);
         }
         let mut multipliers = c.multipliers.into_iter();
         let mut point = Trial {
-            x: c.primal,
+            x: restore(c.primal),
             local,
             ..Trial::default()
         };
@@ -142,7 +227,13 @@ impl Search<'_> {
         {
             // No continuous choices remain. Even an undefined derivative
             // (sqrt at zero) does not prevent checking a value.
-            Trial::at(self.p.cols.iter().map(|v| v.initial).collect())
+            Trial::at(
+                self.p
+                    .cols
+                    .iter()
+                    .map(|v| v.initial.max(v.lo).min(v.up))
+                    .collect(),
+            )
         } else {
             let mut first = self.relaxation(bounds, start)?;
             if first.local != Local::Minimum && !self.stopped() {

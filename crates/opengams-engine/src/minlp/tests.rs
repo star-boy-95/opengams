@@ -302,3 +302,33 @@ fn big_m_cannot_use_a_fractional_binary() {
     assert_eq!(sol["primal"][2], 1.);
     assert!((sol["objective"].as_f64().unwrap() - 0.5).abs() < 1e-6);
 }
+
+#[test]
+fn centered_fixed_columns_are_restored_and_checked_in_original_units() {
+    if !available() {
+        return;
+    }
+    let source = "integer variable n;n.up=3;positive variable x;variables y,z;
+        y.fx=1e16;equations o,e; o..z=e=sqr(n)+sqr(x)+y/1e16+log(y)*x;";
+    let solve = |rhs: &str| {
+        let v = run_model(&format!(
+            "{source} e..y-x=e={rhs}; model m/all/; solve m using minlp min z;"
+        ));
+        v["solves"][0].clone()
+    };
+    let sol = solve("1e16-4");
+    assert_eq!(sol["model_status"], 1, "{sol}");
+    assert_eq!(sol["primal"][3], 1e16);
+    assert!((sol["objective"].as_f64().unwrap() - (17. + 4. * 1e16_f64.ln())).abs() < 1e-6);
+    let price = sol["duals"][1].as_f64().unwrap();
+    assert!((price + 8. + 1e16_f64.ln()).abs() < 1e-5, "{sol}");
+    // An unrepresentable RHS changes the folded constraint. A good
+    // numerical solve in centered coordinates must not conceal that.
+    let shifted = solve("1e16-1");
+    assert_eq!(shifted["model_status"], 7, "{shifted}");
+    let impossible = solve("1e16+8");
+    assert!(
+        !matches!(impossible["model_status"].as_i64(), Some(1 | 2 | 8)),
+        "{impossible}"
+    );
+}
