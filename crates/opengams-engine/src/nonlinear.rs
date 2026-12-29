@@ -6,6 +6,7 @@ pub(crate) mod square;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::{Problem, Row};
+use crate::proof::quadratic::{self, Claim};
 use crate::results::Solution;
 use crate::tape::{Builder, Program, enclosure};
 use opengams_native::nonlinear::{self as ipopt, Candidate, Options};
@@ -345,7 +346,23 @@ impl System {
         })
     }
 
-    fn verify(&mut self, p: &Problem, c: &mut Candidate) -> Result<Vec<f64>> {
+    /// A local infeasibility verdict makes no claim to a neighborhood
+    /// with a verified solution. Check rounding over the full bounds.
+    fn infeasibility(&mut self, p: &Problem, x: &[f64]) -> Result<(u8, u8)> {
+        let same = if p.rows.iter().all(|r| r.sense == "n" || r.affine.is_some()) {
+            !crate::proof::changed(p, x)?
+        } else {
+            quadratic::unchanged(p, &mut self.graph, x, Claim::Infeasible).ok_or_else(|| {
+                Diagnostic::gap(
+                    self.line,
+                    "cannot confirm local infeasibility of original rows",
+                )
+            })?
+        };
+        Ok(if same { (5, 1) } else { (7, 4) })
+    }
+
+    fn verify(&mut self, p: &Problem, c: &mut Candidate) -> Result<(u8, u8, Vec<f64>)> {
         // A better point reached from a nearby start must pass every
         // feasibility and coefficient check again in the original units.
         for _ in 0..5 {
@@ -356,25 +373,30 @@ impl System {
                     "nonlinear feasibility tolerance changes the objective",
                 ));
             }
-            if crate::proof::quadratic::unchanged(p, &self.graph, &c.primal, &at.tolerances)
-                != Some(true)
-            {
-                return Err(Diagnostic::gap(
-                    self.line,
-                    "cannot confirm original nonlinear coefficients",
-                ));
-            }
-            if self
+            let unchanged = quadratic::unchanged(
+                p,
+                &mut self.graph,
+                &c.primal,
+                Claim::Minimum(&at.tolerances),
+            )
+            .ok_or_else(|| {
+                Diagnostic::gap(self.line, "cannot confirm original nonlinear coefficients")
+            })?;
+            if !self
                 .dual_bound(c, &at.values, &at.jac)
                 .is_some_and(|gap| gap <= TOL)
+                && let Some(better) = self.local_minimum(p, c, &at)?
             {
-                return Ok(at.levels);
-            }
-            if let Some(better) = self.local_minimum(p, c, &at)? {
                 *c = better;
-            } else {
-                return Ok(at.levels);
+                continue;
             }
+            // Keep the last iterate for a changed model, but withhold
+            // both optimality and normal completion, as for an LP.
+            return Ok(if unchanged {
+                (2, 1, at.levels)
+            } else {
+                (7, 4, at.levels)
+            });
         }
         Err(Diagnostic::gap(
             self.line,
@@ -415,7 +437,7 @@ pub fn solve(
     let start = p.cols.iter().map(|v| v.initial).collect::<Vec<_>>();
     let mut c = system.candidate(p, &start, false)?;
     if s.kind == "cns" {
-        return square::finish(p, s, &system, c, automatic);
+        return square::finish(p, s, &mut system, c, automatic);
     }
     if matches!(c.status, 1 | 6)
         && system.iterations < system.limit.iterations
@@ -427,7 +449,7 @@ pub fn solve(
         }
     }
     let (model_status, solve_status, levels) = if c.status == 0 {
-        (2, 1, system.verify(p, &mut c)?)
+        system.verify(p, &mut c)?
     } else {
         // Iteration, resource and evaluation failures still carry the
         // final iterate. It can seed another solve but is never optimal.
@@ -437,28 +459,7 @@ pub fn solve(
             -10 => (14, 6),
             -13 => (13, 5),
             1 => (7, 4),
-            2 => {
-                // Even a local infeasibility verdict needs evidence that
-                // the solver saw the original equations.
-                if p.rows.iter().all(|r| r.affine.is_some()) {
-                    if crate::proof::changed(p, &c.primal)? {
-                        (7, 4)
-                    } else {
-                        (5, 1)
-                    }
-                } else if p
-                    .rows
-                    .iter()
-                    .all(|r| r.sense == "n" || r.expression == r.folded)
-                {
-                    (5, 1)
-                } else {
-                    return Err(Diagnostic::gap(
-                        s.line,
-                        "cannot confirm local infeasibility of original rows",
-                    ));
-                }
-            }
+            2 => system.infeasibility(p, &c.primal)?,
             status => {
                 return Err(Diagnostic::gap(
                     s.line,
@@ -485,6 +486,22 @@ pub fn solve(
             .collect();
         (ms, ss, levels)
     };
+    // The active branch alone can have positive curvature at a saddle
+    // of min/max. Automatic solver selection also needs the independent
+    // auglag search on these models before keeping a local optimum.
+    if model_status == 2
+        && second
+        && p.rows.iter().any(|r| {
+            r.folded
+                .iter()
+                .any(|step| matches!(step, crate::algebra::Step::Extremum(_)))
+        })
+    {
+        return Err(Diagnostic::gap(
+            s.line,
+            "automatic min/max verification requires auglag",
+        ));
+    }
     let mut solution = Solution {
         solver: "ipopt".into(),
         model_status,
@@ -654,11 +671,47 @@ mod tests {
                 assert_eq!(r["model_status"], 2, "{out}");
                 assert!((r["primal"][1].as_f64().unwrap() - 2.).abs() < 1e-8);
                 assert!((r["duals"][0].as_f64().unwrap() - 1.).abs() < 1e-8);
-            } else {
+            } else if expr == "-sqr(x)" {
                 assert!(out["unsupported"].is_object(), "{out}");
+            } else {
+                let r = &out["solves"][0];
+                assert_eq!(r["model_status"], 7, "{out}");
+                assert_eq!(r["solve_status"], 4);
+                assert_eq!(r["primal"][1], 0.);
             }
         }
     }
+    #[test]
+    fn a_single_active_branch_cannot_confirm_a_kink_in_automatic_mode() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "variables x,y,z; equation e; e.. z=e=sqr(x)+sqr(y)-max(0,4*x*y); x.lo=-1; x.up=1; y.lo=-1; y.up=1; model m/all/; solve m using dnlp min z;".into(),
+            ..Default::default()
+        });
+        assert!(out["unsupported"].is_object(), "{out}");
+    }
+
+    #[test]
+    fn infeasibility_is_withheld_if_a_lost_square_can_restore_feasibility() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        for (rhs, ms, ss) in [("2", 5, 1), ("2 - (10 + 1e-16 - 10)*sqr(y)", 7, 4)] {
+            let out = run(&Job {
+                source: format!(
+                    "positive variables x,y; x.up=1; y.up=1e9; equation e; e.. sqr(x)=g={rhs}; model m/all/; option nlp=ipopt; solve m using nlp min x;"
+                ),
+                ..Default::default()
+            });
+            let r = &out["solves"][0];
+            assert_eq!(r["model_status"], ms, "{out}");
+            assert_eq!(r["solve_status"], ss);
+            assert!(r["primal"][0].is_number());
+        }
+    }
+
     #[test]
     fn square_solution_requires_the_written_equation() {
         if !ipopt::available() || !opengams_native::precise::available() {

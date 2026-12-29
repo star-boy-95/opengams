@@ -121,7 +121,7 @@ pub(crate) fn builtin(p: &Problem, s: &Solve, remaining: Option<(i32, f64)>) -> 
 pub(super) fn finish(
     p: &Problem,
     s: &Solve,
-    session: &System,
+    session: &mut System,
     c: Candidate,
     automatic: bool,
 ) -> Result<Solution> {
@@ -164,31 +164,7 @@ pub(super) fn finish(
         result.primal = c.primal;
     }
     if result.model_status == 5 {
-        let unchanged = if p.rows.iter().all(|r| r.affine.is_some()) {
-            !crate::proof::changed(p, &result.primal)?
-        } else if p
-            .rows
-            .iter()
-            .all(|r| r.sense == "n" || r.expression == r.folded)
-        {
-            true
-        } else {
-            crate::proof::quadratic::unchanged(
-                p,
-                &session.graph,
-                &result.primal,
-                &vec![TOL; session.graph.rows()],
-            )
-            .ok_or_else(|| {
-                Diagnostic::gap(
-                    s.line,
-                    "cannot confirm local infeasibility of original CNS equations",
-                )
-            })?
-        };
-        if !unchanged {
-            (result.model_status, result.solve_status) = (7, 4);
-        }
+        (result.model_status, result.solve_status) = session.infeasibility(p, &result.primal)?;
     }
     Ok(result)
 }

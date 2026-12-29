@@ -8,7 +8,7 @@ use crate::arithmetic::Op;
 use opengams_native::precise::{Binary as B, Unary as U};
 pub(crate) use range::Range;
 
-fn smooth_min(sine: bool, x: &Range, y: &Range, mu: &Range) -> Option<Range> {
+pub(crate) fn smooth_min(sine: bool, x: &Range, y: &Range, mu: &Range) -> Option<Range> {
     let d = x.binary(B::Sub, y)?;
     let size = d.abs()?;
     let [l, h] = size.ends()?;
@@ -77,6 +77,18 @@ pub(crate) fn apply(k: Kernel, x: &Range, y: Option<&Range>) -> Option<Range> {
     }
 }
 
+pub(crate) fn function(name: &str, a: &Range) -> Option<Range> {
+    Some(match name {
+        "sign" => a.sign()?,
+        "floor" => a.increasing(U::Floor)?,
+        "ceil" => a.increasing(U::Ceil)?,
+        "trunc" => a.increasing(U::Trunc)?,
+        "round" => a.increasing(U::Round)?,
+        "frac" => a.binary(B::Sub, &a.increasing(U::Trunc)?)?,
+        _ => apply(Kernel::unary(name)?, a, None)?,
+    })
+}
+
 pub fn original(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
     let mut stack: Vec<Range> = Vec::new();
     for &step in ops {
@@ -110,15 +122,7 @@ pub fn original(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
             }
             Step::Function(name) => {
                 let a = stack.pop()?;
-                match name {
-                    "sign" => a.sign()?,
-                    "floor" => a.increasing(U::Floor)?,
-                    "ceil" => a.increasing(U::Ceil)?,
-                    "trunc" => a.increasing(U::Trunc)?,
-                    "round" => a.increasing(U::Round)?,
-                    "frac" => a.binary(B::Sub, &a.increasing(U::Trunc)?)?,
-                    _ => apply(Kernel::unary(name)?, &a, None)?,
-                }
+                function(name, &a)?
             }
         };
         if stack.len() >= super::LIMIT {

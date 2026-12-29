@@ -3,14 +3,17 @@
 //! unchanged while turning a maximum into a minimum. A non-polynomial
 //! operation can be treated as an independent variable only when both
 //! forms apply exactly the same function to exactly the same operands.
+mod points;
 use crate::algebra::Step;
 use crate::arithmetic::Op;
 use crate::generate::Problem;
 use crate::tape::enclosure::{Range, apply};
 use crate::tape::{Program, compile::Action, kernel::Kernel};
 use opengams_native::precise::Binary as B;
+pub(crate) use points::Claim;
+use points::{Activities, Limits};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 // Each key is a sorted pair of columns. ONE is the factor 1.
 const ONE: usize = usize::MAX;
@@ -27,24 +30,86 @@ struct Atom {
 /// Original expressions and compiled actions visit children before their
 /// parents. Require the same order. No derivative estimate can safely
 /// carry a rounding allowance through a possible pole or singular power.
-#[derive(Clone, Default)]
-struct Atoms<'a> {
-    inputs: &'a [Poly],
-    pending: &'a [Atom],
+#[derive(Default)]
+struct Atoms {
+    inputs: BTreeMap<usize, Poly>,
+    pending: Vec<Atom>,
+    used: usize,
 }
-impl Atoms<'_> {
+impl Atoms {
     fn take(&mut self, k: Kernel, a: &Poly, b: Option<&Poly>) -> Option<Poly> {
-        let (op, rest) = self.pending.split_first()?;
-        if op.kernel != k || !a.identical(self.inputs.get(op.left)?) {
+        let op = self.pending.get(self.used)?;
+        if op.kernel != k || !a.identical(self.inputs.get(&op.left)?) {
             return None;
         }
         match (b, op.right) {
             (None, None) => {}
-            (Some(b), Some(j)) if b.identical(self.inputs.get(j)?) => {}
+            (Some(b), Some(j)) if b.identical(self.inputs.get(&j)?) => {}
             _ => return None,
         }
-        self.pending = rest;
+        self.used += 1;
         Poly::column(op.result)
+    }
+
+    // Retain expanded forms only for the current row. A model can have
+    // many thousands of columns, yet only a handful in any one row.
+    fn compiled(t: &Program, root: usize, budget: &mut usize) -> Option<Self> {
+        let mut order = BTreeSet::new();
+        let mut todo = vec![root];
+        while let Some(i) = todo.pop() {
+            if !order.insert(i) {
+                continue;
+            }
+            *budget = budget.checked_sub(1)?;
+            match *t.actions.get(i)? {
+                Action::Input | Action::Constant(_) => (),
+                Action::Sum { start, end, .. } => {
+                    todo.extend(t.terms.get(start..end)?.iter().map(|&(j, _)| j));
+                }
+                Action::Apply(_, left, right) => {
+                    todo.push(left);
+                    todo.extend(right);
+                }
+            }
+        }
+        let mut out = Self::default();
+        for i in order {
+            let inputs = &out.inputs;
+            let value = match t.actions[i] {
+                Action::Input => Poly::column(i)?,
+                Action::Constant(c) => Poly::number(c)?,
+                Action::Sum {
+                    constant,
+                    start,
+                    end,
+                } => {
+                    let mut sum = Poly::number(constant)?;
+                    for &(j, c) in &t.terms[start..end] {
+                        sum.accumulate(inputs.get(&j)?, c, budget)?;
+                    }
+                    sum
+                }
+                Action::Apply(Kernel::Mul, a, Some(b)) if inputs.get(&a)?.fits(inputs.get(&b)?) => {
+                    inputs[&a].times(&inputs[&b], budget)?
+                }
+                Action::Apply(Kernel::Square | Kernel::FixedPow(2.), a, None)
+                    if inputs.get(&a)?.linear() =>
+                {
+                    inputs[&a].times(&inputs[&a], budget)?
+                }
+                Action::Apply(kernel, left, right) => {
+                    out.pending.push(Atom {
+                        result: i,
+                        kernel,
+                        left,
+                        right,
+                    });
+                    Poly::column(i)?
+                }
+            };
+            out.inputs.insert(i, value);
+        }
+        Some(out)
     }
 }
 // A long sum of independently normalized squares may have a common
@@ -155,7 +220,7 @@ impl Poly {
         }
         Some(out)
     }
-    fn original(ops: &[Step], budget: &mut usize, atoms: &mut Atoms<'_>) -> Option<Self> {
+    fn original(ops: &[Step], budget: &mut usize, atoms: &mut Atoms) -> Option<Self> {
         let mut stack: Vec<Self> = Vec::new();
         for &op in ops {
             let value = match op {
@@ -202,31 +267,41 @@ impl Poly {
                     }
                 }
                 Step::Extremum(minimum) => {
-                    let b = stack.pop()?.constant()?;
-                    Self::scalar(
-                        stack
-                            .pop()?
-                            .constant()?
-                            .binary(if minimum { B::Min } else { B::Max }, &b)?,
-                    )?
+                    let b = stack.pop()?;
+                    let a = stack.pop()?;
+                    let k = if minimum { Kernel::Min } else { Kernel::Max };
+                    if a.is_constant() && b.is_constant() {
+                        Self::scalar(apply(k, &a.constant()?, Some(&b.constant()?))?)?
+                    } else {
+                        atoms.take(k, &a, Some(&b))?
+                    }
                 }
                 Step::Function(name) => {
                     let a = stack.pop()?;
-                    let k = Kernel::unary(name)?;
                     if a.is_constant() {
-                        Self::scalar(apply(k, &a.constant()?, None)?)?
+                        Self::scalar(crate::tape::enclosure::function(name, &a.constant()?)?)?
                     } else {
-                        atoms.take(k, &a, None)?
+                        atoms.take(Kernel::unary(name)?, &a, None)?
                     }
                 }
                 Step::SmoothMin(sine) => {
-                    let [mu, upper] = stack.pop()?.constant()?.ends()?;
-                    if mu != upper {
-                        return None;
-                    }
+                    let width = stack.pop()?.constant()?;
                     let b = stack.pop()?;
                     let a = stack.pop()?;
-                    atoms.take(Kernel::SmoothMin(sine, mu), &a, Some(&b))?
+                    if a.is_constant() && b.is_constant() {
+                        Self::scalar(crate::tape::enclosure::smooth_min(
+                            sine,
+                            &a.constant()?,
+                            &b.constant()?,
+                            &width,
+                        )?)?
+                    } else {
+                        let [mu, upper] = width.ends()?;
+                        if mu != upper {
+                            return None;
+                        }
+                        atoms.take(Kernel::SmoothMin(sine, mu), &a, Some(&b))?
+                    }
                 }
             };
             stack.push(value);
@@ -240,7 +315,7 @@ impl Poly {
     /// Rounding within the neighborhood of the point may cost at most
     /// the row tolerance. A lost coefficient must be harmless throughout
     /// the full variable bounds, even if its value here is zero.
-    fn agrees(mut self, rounded: &Self, p: &Problem, x: &[f64], tolerance: f64) -> Option<bool> {
+    fn agrees(mut self, rounded: &Self, p: &Problem, x: &[f64], limits: Limits) -> Option<bool> {
         for (&key, c) in &rounded.0 {
             self.add(key, c.neg()?)?;
         }
@@ -271,96 +346,166 @@ impl Poly {
                 if j == ONE {
                     continue;
                 }
-                let v = p.cols.get(j)?;
+                let Some(v) = p.cols.get(j) else {
+                    // A nonzero change to the factor of an unbounded
+                    // nonlinear expression or vanished column is unsafe.
+                    return Some(false);
+                };
                 let a = x.get(j)?.abs();
-                let bound = v.lo.abs().max(v.up.abs());
+                let bound = v.lo.abs().max(v.up.abs()).max(a);
                 extent = (extent * bound).next_up();
-                nearby = (nearby * bound.min((a + if a == 0. { 1e-3 } else { 0.5 * a }).next_up()))
-                    .next_up();
+                let half = 0.5 * a;
+                let reach = if half == 0. { 1e-3 } else { half.next_up() };
+                nearby = (nearby * bound.min((a + reach).next_up())).next_up();
             }
             if error > 1e-12 * coefficient {
                 lost = (lost + (error * extent).next_up()).next_up();
             }
-            local = (local + (error * nearby).next_up()).next_up();
+            let reach = if limits.local { nearby } else { extent };
+            local = (local + (error * reach).next_up()).next_up();
         }
-        Some(lost <= 1e-3 * tolerance && local <= tolerance)
+        Some(lost <= limits.lost && local <= limits.rounded)
     }
 }
 
 /// Expand the folded actions independently, with checked work limits on
 /// outer products. An inconclusive comparison leaves the verdict open.
-pub fn unchanged(p: &Problem, t: &Program, x: &[f64], tolerances: &[f64]) -> Option<bool> {
-    if tolerances.len() != t.rows() {
-        return None;
-    }
-    let mut budget = LIMIT;
-    let mut polys: Vec<Poly> = Vec::with_capacity(t.actions.len());
-    let mut pending = Vec::new();
-    for (i, &action) in t.actions.iter().enumerate() {
-        let value = match action {
-            Action::Input => Poly::column(i)?,
-            Action::Constant(c) => Poly::number(c)?,
-            Action::Sum {
-                constant,
-                start,
-                end,
-            } => {
-                let mut out = Poly::number(constant)?;
-                for &(j, c) in &t.terms[start..end] {
-                    out.accumulate(&polys[j], c, &mut budget)?;
-                }
-                out
-            }
-            Action::Apply(Kernel::Mul, a, Some(b)) if polys[a].fits(&polys[b]) => {
-                polys[a].times(&polys[b], &mut budget)?
-            }
-            Action::Apply(Kernel::Square | Kernel::FixedPow(2.), a, None) if polys[a].linear() => {
-                polys[a].times(&polys[a], &mut budget)?
-            }
-            Action::Apply(kernel, left, right) => {
-                pending.push(Atom {
-                    result: i,
-                    kernel,
-                    left,
-                    right,
-                });
-                Poly::column(i)?
-            }
-        };
-        polys.push(value);
-    }
-    let mut atoms = Atoms {
-        inputs: &polys,
-        pending: &pending,
+pub(crate) fn unchanged(p: &Problem, t: &mut Program, x: &[f64], claim: Claim<'_>) -> Option<bool> {
+    let Activities::Checked(limits) = claim.limits(p, t, x)? else {
+        return Some(false);
     };
-    for ((r, &root), &tol) in p
+    let mut budget = LIMIT;
+    for ((r, &root), tol) in p
         .rows
         .iter()
         .filter(|r| r.sense != "n")
         .zip(&t.roots)
-        .zip(tolerances)
+        .zip(limits)
     {
-        let mut folded = atoms.clone();
-        let original = Poly::original(&r.expression, &mut budget, &mut atoms)?;
-        if !original.agrees(&polys[root], p, x, tol)? {
-            return Some(false);
-        }
-        if !r.folded.is_empty() && r.expression != r.folded {
-            let collected = Poly::original(&r.folded, &mut budget, &mut folded)?;
-            if folded.pending.len() != atoms.pending.len()
-                || !collected.agrees(&polys[root], p, x, tol)?
-            {
+        let mut atoms = Atoms::compiled(t, root, &mut budget)?;
+        for ops in std::iter::once(&r.expression)
+            .chain((!r.folded.is_empty() && r.expression != r.folded).then_some(&r.folded))
+        {
+            atoms.used = 0;
+            let original = Poly::original(ops, &mut budget, &mut atoms)?;
+            if atoms.used != atoms.pending.len() {
+                return None;
+            }
+            if !original.agrees(atoms.inputs.get(&root)?, p, x, tol)? {
                 return Some(false);
             }
         }
     }
-    Some(atoms.pending.is_empty())
+    Some(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::generate::Column as Variable;
+    fn single_row(expression: Vec<Step>, upper: f64) -> (Problem, Program) {
+        let (affine, folded) = crate::algebra::fold(&expression, 1).unwrap();
+        let problem = Problem {
+            cols: vec![Variable {
+                name: "x".into(),
+                key: vec![],
+                lo: 0.,
+                up: upper,
+                initial: 0.,
+                integer: false,
+            }],
+            rows: vec![crate::generate::Row {
+                name: "e".into(),
+                key: vec![],
+                sense: "e",
+                expression,
+                folded,
+                affine,
+                rhs: 0.,
+                level_shift: 0.,
+                line: 1,
+                pair: None,
+            }],
+            ..Default::default()
+        };
+        let graph = crate::nonlinear::compile(1, &problem.rows, 1).unwrap();
+        (problem, graph)
+    }
+
+    #[test]
+    fn only_a_local_minimum_limits_the_reach_of_ordinary_rounding() {
+        use Step::*;
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let rounded = vec![Column(0), Function("sqr"), Number(3.), Binary(Op::Div)];
+        let (p, mut t) = single_row(rounded, 1e9);
+        let local = || Claim::Minimum(&[1e-6]);
+        assert_eq!(unchanged(&p, &mut t, &[0.], local()), Some(true));
+        assert_eq!(unchanged(&p, &mut t, &[0.], Claim::Infeasible), Some(false));
+        assert_eq!(unchanged(&p, &mut t, &[1e9], local()), Some(false));
+        // A factor that rounded to zero needs the full box in both cases.
+        let lost = vec![
+            Number(10.),
+            Number(1e-16),
+            Binary(Op::Add),
+            Number(10.),
+            Binary(Op::Sub),
+            Column(0),
+            Function("sqr"),
+            Binary(Op::Mul),
+        ];
+        let (p, mut t) = single_row(lost, 1e9);
+        assert_eq!(unchanged(&p, &mut t, &[0.], local()), Some(false));
+        assert_eq!(unchanged(&p, &mut t, &[0.], Claim::Infeasible), Some(false));
+    }
+
+    #[test]
+    fn same_source_and_folded_tree_do_not_certify_the_compiled_sum() {
+        use Step::*;
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The start exposes a lost square invisible at the returned point.
+        let (p, mut t) = single_row(
+            vec![
+                Column(0),
+                Function("sqr"),
+                Number(1e16),
+                Binary(Op::Add),
+                Number(1e16),
+                Binary(Op::Sub),
+            ],
+            2.,
+        );
+        assert_eq!(p.rows[0].expression, p.rows[0].folded);
+        assert_eq!(unchanged(&p, &mut t, &[0.], Claim::Infeasible), Some(false));
+    }
+
+    #[test]
+    fn both_branches_of_an_extremum_are_checked_away_from_a_tie() {
+        use Step::*;
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for min in [false, true] {
+            let sign = if min { -1. } else { 1. };
+            let (mut p, mut t) = single_row(
+                vec![
+                    Number(sign),
+                    Number(0.5 * sign),
+                    Column(0),
+                    Binary(Op::Mul),
+                    Extremum(min),
+                ],
+                4.,
+            );
+            assert_eq!(unchanged(&p, &mut t, &[0.], Claim::Infeasible), Some(true));
+            p.rows[0].expression[1] = Number(0.25 * sign);
+            assert_ne!(unchanged(&p, &mut t, &[0.], Claim::Infeasible), Some(true));
+        }
+    }
+
     #[test]
     fn nonlinear_operands_require_exact_agreement_even_at_a_flat_point() {
         use Step::*;
@@ -378,7 +523,7 @@ mod tests {
         ];
         let mut builder = crate::tape::Builder::new(2).unwrap();
         builder.expression(&expression).unwrap();
-        let graph = builder.finish().unwrap();
+        let mut graph = builder.finish().unwrap();
         let mut p = Problem::default();
         for name in ["x", "y"] {
             p.cols.push(Variable {
@@ -402,7 +547,7 @@ mod tests {
             line: 1,
             pair: None,
         });
-        let check = |p: &Problem| unchanged(p, &graph, &[0., 1.], &[1e-6]);
+        let mut check = |p: &Problem| unchanged(p, &mut graph, &[0., 1.], Claim::Minimum(&[1e-6]));
         assert_eq!(check(&p), Some(true));
         // All three expressions have the same residual and gradient here.
         // Even a single ulp in the denominator cannot be propagated safely.
@@ -462,16 +607,21 @@ mod tests {
             }],
             ..Default::default()
         };
+        let limits = Limits {
+            lost: 1e-9,
+            rounded: 1e-6,
+            local: true,
+        };
         assert_eq!(
             Poly::original(&ops, &mut 10, &mut Atoms::default())
                 .unwrap()
-                .agrees(&Poly::default(), &p, &[0.], 1e-6),
+                .agrees(&Poly::default(), &p, &[0.], limits),
             Some(false)
         );
         assert_eq!(
             Poly::original(&ops, &mut 10, &mut Atoms::default())
                 .unwrap()
-                .agrees(&q, &p, &[0.], 1e-6),
+                .agrees(&q, &p, &[0.], limits),
             Some(true)
         );
         assert!(q.times(&q, &mut budget).is_none());
