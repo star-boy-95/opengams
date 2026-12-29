@@ -87,8 +87,20 @@ pub(crate) fn apply(k: Kernel, x: &Range, y: Option<&Range>) -> Option<Range> {
 }
 
 pub fn original(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
+    original_with(ops, x, |_, _| Some(None))
+}
+
+/// Include additional uncertainty at individual operations. Always
+/// retain the outward MPFR enclosure of the operation itself.
+pub(crate) fn original_with(
+    ops: &[Step],
+    x: &[f64],
+    mut uncertainty: impl FnMut(Step, &[Range]) -> Option<Option<Range>>,
+) -> Option<[f64; 2]> {
     let mut stack: Vec<Range> = Vec::new();
     for &step in ops {
+        let start = stack.len().checked_sub(step.arity())?;
+        let extra = uncertainty(step, &stack[start..])?;
         let v = match step {
             Step::Number(x) => Range::number(x)?,
             Step::Column(j) => Range::number(*x.get(j)?)?,
@@ -143,7 +155,7 @@ pub fn original(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
         if stack.len() >= super::LIMIT {
             return None;
         }
-        stack.push(v);
+        stack.push(if let Some(e) = extra { v.hull(e) } else { v });
     }
     if stack.len() != 1 {
         return None;

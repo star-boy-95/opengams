@@ -14,6 +14,7 @@ mod ray;
 mod refine;
 mod rounding;
 mod stationarity;
+mod uncertainty;
 mod units;
 mod verify;
 
@@ -1081,5 +1082,19 @@ mod tests {
             "variables x,z; equation f; f.. z=e=1e16*sqr(x)-1e16*sqr(x)+sqr(x); x.lo=-1e-4; x.up=1e-4; model m/all/; solve m using nlp min z;",
         );
         assert_eq!(out["solves"][0]["model_status"], 2, "{out}");
+    }
+
+    #[test]
+    fn large_intermediate_products_retain_math_library_uncertainty() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let out = solve_source(
+            "variables x,z; equation f; f..z=e=1e16*sin(x)-1e16*sin(x)+sin(x); x.lo=-1e-4; x.up=1e-4; model m/all/; solve m using nlp min z;",
+        );
+        // The wider interval cannot establish feasibility, while MPFR
+        // does not show a violation. Neither verdict is justified.
+        assert_eq!(out["solves"][0]["model_status"], 7, "{out}");
+        assert_eq!(out["solves"][0]["solve_status"], 4);
     }
 }

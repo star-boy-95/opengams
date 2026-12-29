@@ -13,7 +13,12 @@ pub fn value(steps: &[Step], x: &[f64], line: usize) -> Result<f64> {
     forward(steps, x, line, |_| {})
 }
 
-fn forward(steps: &[Step], x: &[f64], line: usize, mut save: impl FnMut(&[f64])) -> Result<f64> {
+pub(crate) fn forward(
+    steps: &[Step],
+    x: &[f64],
+    line: usize,
+    mut save: impl FnMut(&[f64]),
+) -> Result<f64> {
     let bad = || Diagnostic::gap(line, "invalid equation level expression");
     let mut stack: Vec<f64> = Vec::new();
     for &step in steps {

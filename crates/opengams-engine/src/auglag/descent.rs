@@ -1,7 +1,9 @@
 //! Independent small-model improvement test. Compare the defining
 //! expression before adding its offset. Follow only downhill directions
 //! and require an admissible witness before rejecting an incumbent.
-use super::{Clock, Model, Problem, Row, maximum, stationarity::all_slopes, sum, verify};
+use super::{
+    Clock, Model, Problem, Row, maximum, stationarity::all_slopes, sum, uncertainty, verify,
+};
 use crate::algebra::{Step, activity};
 use crate::arithmetic::Op;
 use crate::generate::residual::ulp;
@@ -26,8 +28,8 @@ pub(super) fn centered(ops: &[Step]) -> Option<Vec<Step>> {
 }
 
 fn written(r: &Row, x: &[f64]) -> Option<f64> {
-    let [lo, hi] = r.interval(x)?;
-    let v = r.middle(x)?;
+    let [lo, hi] = uncertainty::interval(r, x)?;
+    let v = uncertainty::middle([lo, hi])?;
     if lo <= 0. && hi >= 0. && v.abs() <= 8. * f64::EPSILON && r.residual(x).ok()? == 0. {
         Some(0.)
     } else {
@@ -92,7 +94,8 @@ fn rounding(p: &Problem, x: &[f64], i: usize, objective: usize, residual: f64) -
 impl Model<'_> {
     pub(super) fn admissible(&self, x: &[f64], y: &mut [f64]) -> Option<bool> {
         let i = self.obj.row?;
-        y[0] -= self.p.rows[i].middle(y)? / self.obj.coefficient;
+        y[0] -=
+            uncertainty::middle(uncertainty::interval(&self.p.rows[i], y)?)? / self.obj.coefficient;
         for ((col, &a), &b) in self.p.cols.iter().zip(x).zip(y.iter()) {
             if !b.is_finite() || b < col.lo.min(a) || b > col.up.max(a) {
                 return Some(false);

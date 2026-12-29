@@ -1,7 +1,7 @@
 //! Check candidates independently of the penalty function. Preserve
 //! the distinction between an infeasible iterate, a disagreement between
 //! representations, and a residual that could not be enclosed.
-use super::{Problem, Row, TOL, maximum};
+use super::{Problem, Row, TOL, maximum, uncertainty};
 use crate::error::{Diagnostic, Result};
 use crate::generate::residual::Evaluation;
 use crate::proof;
@@ -109,8 +109,9 @@ pub(super) fn primal(p: &Problem, x: &[f64], values: &[Evaluation<'_>]) -> Resul
             continue;
         }
         let limits = Limits::new(p, r, at, x).ok_or_else(unknown)?;
-        let tested = if 1e-13 * limits.peak > TOL {
-            original
+        let peak = uncertainty::peak(r, x).ok_or_else(unknown)?;
+        let tested = if 1e-13 * limits.peak.max(peak) > TOL {
+            uncertainty::interval(r, x).ok_or_else(unknown)?
         } else {
             [at.value; 2]
         };
