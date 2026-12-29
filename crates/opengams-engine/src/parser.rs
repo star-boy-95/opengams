@@ -278,15 +278,26 @@ impl Parser<'_> {
             "variable" | "variables" => self.declarations(SymbolKind::Var, ""),
             "equation" | "equations" => self.declarations(SymbolKind::Eq, "e"),
             kind @ ("positive" | "negative" | "binary" | "integer" | "free" | "nonnegative"
-            | "nonpositive") => {
+            | "nonpositive" | "sos1" | "sos2" | "semicont" | "semiint") => {
                 let subtype = match kind {
                     "nonnegative" => "positive",
                     "nonpositive" => "negative",
                     x => x,
                 };
-                self.next();
+                let prefix = self.next();
                 if !self.at("variable") && !self.at("variables") {
-                    return Err(Diagnostic::gap(line, "typed declaration without Variables"));
+                    return Err(self.peek().error(format!(
+                        "Expected 'Variable(s)' after {}",
+                        quoted(&prefix.text)
+                    )));
+                }
+                if matches!(kind, "sos1" | "sos2" | "semicont" | "semiint") {
+                    return Err(Diagnostic::new(
+                        "NotSupportedError",
+                        line,
+                        0,
+                        format!("{} variables are not supported", prefix.text),
+                    ));
                 }
                 self.declarations(SymbolKind::Var, subtype)
             }
@@ -334,7 +345,12 @@ impl Parser<'_> {
                 let mut items = Vec::new();
                 while !self.end() && !self.at(";") {
                     items.push(self.expr(0, 0)?);
-                    if !self.take(",") && (self.peek().line == self.prev().line || self.keyword()) {
+                    if !self.take(",")
+                        && (self.peek().line == self.prev().line
+                            || !matches!(self.peek().kind, Kind::Name | Kind::Text)
+                            || self.keyword()
+                            || self.starts_assignment())
+                    {
                         break;
                     }
                 }
@@ -379,14 +395,40 @@ impl Parser<'_> {
         }
     }
 
+    // A new physical line can introduce the next display item or a
+    // separate assignment. Operators inside indices belong to the item.
+    fn starts_assignment(&self) -> bool {
+        let line = self.peek().line;
+        let mut depth = 0usize;
+        for t in &self.tokens[self.pos..] {
+            if t.line != line || depth == 0 && (t.is(",") || t.is(";")) {
+                break;
+            }
+            if t.is("(") {
+                depth += 1;
+            } else if t.is(")") {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0 && (t.is("=") || t.is("..") || t.is("$")) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn description(&mut self) -> Result<String> {
+        self.description_text(true)
+    }
+    fn description_text(&mut self, stop_at_slash: bool) -> Result<String> {
         if self.peek().line != self.prev().line {
             return Ok(String::new());
         }
         if self.peek().kind == Kind::Text {
             return Ok(self.next().text);
         }
-        if self.at("=") || self.at("..") {
+        let dots = self.at("..")
+            && !self.tokens[self.pos + 1].is(".")
+            && !self.tokens[self.pos + 1].is("..");
+        if self.at("=") || dots {
             return Err(self.peek().error(format!(
                 "explanatory text cannot start with {}; is a ';' missing before this statement?",
                 self.peek().describe()
@@ -396,7 +438,7 @@ impl Parser<'_> {
         let line = self.peek().line;
         while !self.end()
             && self.peek().line == line
-            && !(self.at(",") || self.at(";") || self.at("/"))
+            && !(self.at(",") || self.at(";") || stop_at_slash && self.at("/"))
         {
             self.pos += 1;
         }
@@ -977,5 +1019,38 @@ mod tests {
         })
         .unwrap();
         assert!(parse(&src).is_err());
+    }
+
+    #[test]
+    fn typed_declarations_preserve_the_prefix_spelling() {
+        for name in ["sOs1", "SOS2", "SemiCont", "SemiInt"] {
+            let v = crate::run(&Job {
+                source: format!("{name} variable x;"),
+                ..Default::default()
+            });
+            assert_eq!(v["error"]["kind"], "NotSupportedError", "{v}");
+            assert_eq!(
+                v["error"]["message"],
+                format!("{name} variables are not supported")
+            );
+        }
+        let v = crate::run(&Job {
+            source: "Positive x;".into(),
+            ..Default::default()
+        });
+        assert_eq!(v["error"]["col"], 10, "{v}");
+        assert_eq!(
+            v["error"]["message"],
+            "Expected 'Variable(s)' after 'Positive'"
+        );
+    }
+
+    #[test]
+    fn display_can_continue_across_lines_and_end_before_an_assignment() {
+        let v = crate::run(&Job {
+            source: "scalars a /1/, b /2/; display a\nb\n'comment'; display a\nb = 3;".into(),
+            ..Default::default()
+        });
+        assert_eq!(v["state"]["params"]["b"]["records"][0][1], 3., "{v}");
     }
 }

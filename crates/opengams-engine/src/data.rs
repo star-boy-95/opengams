@@ -367,6 +367,20 @@ impl<'a> Data<'a> {
                 return Ok(Keys::Set(tail[..n].to_ascii_lowercase()));
             }
         }
+        let atom = rest
+            .split(|c: char| c.is_whitespace() || ".:,()='\"".contains(c))
+            .next()
+            .unwrap_or_default();
+        if atom.starts_with('*')
+            || atom
+                .split_once('*')
+                .is_some_and(|(_, right)| right.contains('*'))
+        {
+            return Err(self.fail(format!(
+                "Unexpected '*' in data label {}",
+                quoted(&atom.to_ascii_lowercase())
+            )));
+        }
         let left = self.label()?;
         let tail = self.rest.trim_start_matches([' ', '\t']);
         if let Some(after) = tail.strip_prefix('*') {
@@ -630,5 +644,20 @@ mod tests {
         assert_eq!(data.len(), 6);
         assert_eq!(labels.key(&data[4].key), ["a", "e"]);
         assert_eq!(labels.key(&data[5].key), ["b", "f"]);
+    }
+
+    #[test]
+    fn invalid_ranges_point_to_the_entire_atom() {
+        for name in ["*3", "1**3", "a1*b2*c3"] {
+            let v = crate::run(&crate::Job {
+                source: format!("set s / {name} /;"),
+                ..Default::default()
+            });
+            assert_eq!(
+                v["error"]["message"],
+                format!("Unexpected '*' in data label '{name}'"),
+                "{v}"
+            );
+        }
     }
 }

@@ -240,7 +240,7 @@ impl Parser<'_> {
             }
         }
         let field = matches!(kind, SymbolKind::Eq | SymbolKind::Var);
-        let description = self.description()?;
+        let description = self.description_text(false)?;
         let mut start = self.prev().end;
         if !self.at(";") && self.peek().line == self.prev().line {
             return Err(Diagnostic::gap(kw.line, "table header"));
@@ -626,5 +626,17 @@ mod tests {
             "{v}"
         );
         assert_eq!(v["state"]["sets"]["m"]["unordered"], false);
+    }
+
+    #[test]
+    fn slash_can_be_part_of_the_table_description() {
+        let v = run(&Job {
+            source: "table t(*,*) cost / unit\n   x\na  4;".into(),
+            ..Job::default()
+        });
+        assert_eq!(
+            v["state"]["params"]["t"]["description"], "cost / unit",
+            "{v}"
+        );
     }
 }
