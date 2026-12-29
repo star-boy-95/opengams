@@ -552,6 +552,31 @@ class RefusalTests(unittest.TestCase):
         calibrated = "Scalars rho / 0.424050331465 /, inverse; inverse = -1/rho;"
         self.assertEqual(failures("1 + (0.5*p**(-rho) + 0.5)**inverse/p =e= 0", 1e-15, calibrated), [])
 
+    def test_small_residuals_close_to_a_bound(self):
+        def failures(body, x):
+            problem = generate(f"Positive Variable p; Equation e; e.. {body}; Model m / e.p /; Solve m using MCP;")
+            return complementarity_failures(problem, [x])
+
+        # In small units F looks like 0, but the equation is as undefined at 0 as in large ones
+        for body in ("1e-8*(p**(-0.01) - p) =e= 0", "-1e-9*log(p) =e= 0"):
+            for x in (1e-7, 1e-9, 1e-15):
+                with self.subTest(body, x=x):
+                    self.assertIn("undefined there", failures(body, x)[0][1])
+            self.assertEqual(failures(body, 1.0), [])
+        # A solution close to such a bound stays one, also where floats leave a small F
+        for body, x in (("p**(-0.5) =e= 1e4", 1e-8), ("1e-3*p**(-0.5) =e= 1e3", 1e-12)):
+            for factor in (1.0, 1 - 1e-12, 1 + 1e-12):
+                with self.subTest(body, factor=factor):
+                    self.assertEqual(failures(body, x * factor), [])
+        # Exactly 0 as written, while floats divide by 0
+        self.assertEqual(failures("1/(p - 1 + (1e16 + 1 - 1e16)) =e= 1", 1.0), [])
+
+    def test_equation_of_a_fixed_variable_needs_no_slope(self):
+        for solver in SOLVERS:
+            result = outcome(run("Positive Variables p, q; Equations e, h; p.fx = 0; e.. sqrt(p) =e= 0; h.. q =e= 1;"
+                                 "Model m / e.p, h.q /; m.holdfixed = 0; Solve m using MCP;", solver))
+            self.assertTrue(result.is_optimal, result.message)
+
     def test_several_variables_at_bounds_where_an_equation_is_undefined(self):
         source = """Positive Variables x, y; Equations e, h; e.. {}; h.. {}; Model m / e.x, h.y /; Solve m using MCP;"""
         for first, second, count in (

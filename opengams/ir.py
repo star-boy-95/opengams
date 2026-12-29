@@ -1069,30 +1069,35 @@ def _failures(
     held: dict[int, tuple[float, float]] = {}  # bound and F of the variables that only a bound nearby holds in place
     rows: list[tuple[EquationIR, Mapping[int, float]]] = []
     for eq in problem.equations:
-        grad = eq.eval_residual(x)[1]  # type: ignore[arg-type]
+        var = problem.variables[eq.pair_col] if eq.pair_col >= 0 else None
+        if var is not None and var.lower == var.upper:
+            continue
         low, high = residual_interval(eq, x)
+        if low == high == 0.0:  # floats may have no value or slope there
+            rows.append((eq, {}))
+            continue
+        grad = eq.eval_residual(x)[1]  # type: ignore[arg-type]
+        rows.append((eq, grad))
         allowed = zero_tolerance(eq, grad, x, problem.variables, tol)
         if last_digit:
             allowed += sum(abs(g) * math.ulp(x[col]) for col, g in grad.items()
                            if problem.variables[col].lower < problem.variables[col].upper)
         accepted = -allowed, allowed
-        var = problem.variables[eq.pair_col] if eq.pair_col >= 0 else None
         if var is not None:
-            if var.lower == var.upper:
-                continue
             # At a bound F may have the sign that holds the variable there, as long as F times the distance is small
             near = min(tol, 1e-3 * (var.upper - var.lower))
             below, above = x[var.col] - var.lower, var.upper - x[var.col]
             accepted = (
                 -max(allowed, tol / above if above > 0.0 else INF) if above <= near else -allowed,
                 max(allowed, tol / below if below > 0.0 else INF) if below <= near else allowed)
-        rows.append((eq, grad))
         verdict = _settle((low, high), accepted)
         if verdict:
-            if var is not None and (high > allowed or low < -allowed):
-                bound = var.lower if high > allowed else var.upper
-                if x[var.col] != bound:
-                    held[var.col] = bound, max(low, -high)
+            if var is not None:
+                # Below ``allowed``, F = 0 may still be further away than the bound: then it is the bound, too
+                slope = abs(grad.get(var.col, 0.0))
+                for bound, distance, size in ((var.lower, below, high), (var.upper, above, -low)):
+                    if 0.0 < distance <= near and size > (min(allowed, slope * distance) if slope else allowed):
+                        held[var.col] = bound, size
             continue
         if verdict is None:
             yield 0.0, f"{eq.full_name} is between {low:.3e} and {high:.3e}, too uncertain to check it"
