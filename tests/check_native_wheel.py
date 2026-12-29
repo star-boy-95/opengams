@@ -26,8 +26,7 @@ print(wheel.name, wheel.stat().st_size, "bytes", flush=True)
 # Load the generator and comparator only after both installed modules.
 sys.path.insert(0, str(ROOT / "crates/parity"))
 from random_models import program
-from reference import solve, state
-from run import diff
+from observations import diff, solve, state
 
 
 def observe(source, backend):
