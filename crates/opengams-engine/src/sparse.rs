@@ -5,9 +5,14 @@ mod segment;
 use crate::arithmetic::Op;
 use crate::ast::*;
 use crate::index::Domain;
-use crate::runtime::{Env, Runtime};
+use crate::runtime::{Env, MAX_ASSIGNMENT_RECORDS, Runtime};
 pub(crate) use segment::Segment;
 use std::collections::BTreeMap;
+
+pub(crate) struct Replacement {
+    pub filter: Id,
+    pub clear: bool,
+}
 
 pub struct Scan<'a> {
     prefix: Key,
@@ -341,28 +346,27 @@ impl Domain {
         }
     }
 
-    /// The caller can clear a complete parameter and store just the nonzero
-    /// replacements. No subsetting, shifts, attributes or computed operands.
+    /// Omit implicit zeroes when replacing a complete parameter or updating
+    /// a subset from the value already stored at each target key.
     pub fn replacement(
         &self,
         rt: &Runtime<'_>,
         target: &Reference,
         value: Id,
         env: &Env,
-    ) -> Option<Id> {
+    ) -> Option<Replacement> {
+        let parameter = rt.params.get(&target.name)?;
         if self.axes.len() != target.args.len()
             || !self.filters.is_empty()
-            || !rt
-                .params
-                .get(&target.name)?
-                .domain
-                .iter()
-                .zip(&self.axes)
-                .all(|(d, a)| rt.root(d) == rt.root(a))
             || !self.prefix(rt, target, env)?.is_empty()
         {
             return None;
         }
+        let clear = parameter
+            .domain
+            .iter()
+            .zip(&self.axes)
+            .all(|(d, a)| rt.root(d) == rt.root(a));
         let factor = match rt.program.exprs[value].expr {
             Expr::Binary(Op::Mul | Op::When, a, b) => {
                 let Expr::Ref(r) = &rt.program.exprs[b].expr else {
@@ -402,7 +406,17 @@ impl Domain {
         };
         rt.params.get(&r.name)?;
         self.prefix(rt, r, env)?;
-        Some(factor)
+        // For a subset, both plain references must address the same
+        // parameter in the same axis order. Absent records then stay
+        // positive zero. Keep records outside the subset and preserve
+        // the dense assignment's record limit.
+        if !clear && (r.name != target.name || self.visits(rt, &[]) > MAX_ASSIGNMENT_RECORDS) {
+            return None;
+        }
+        Some(Replacement {
+            filter: factor,
+            clear,
+        })
     }
 }
 
@@ -451,6 +465,59 @@ mod tests {
         });
         assert_eq!(out["state"]["params"]["t"]["records"][0][1], 82., "{out}");
     }
+    #[test]
+    fn subset_scaling_preserves_other_keys_and_distinguishes_eps_from_zero() {
+        let out = run(&Job {
+            source: "set i/i1*i8/,s(i)/i1*i3/; alias(i,j);
+                     parameter p(i,i) /i1.i1 eps,i1.i2 4,i1.i3 eps,i2.i1 3,i8.i1 7/,
+                               q(i,i) /i1.i1 -2,i2.i2 eps/;
+                     p(s,j)=p(s,j)*q(j,j);"
+                .into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            out["state"]["params"]["p"]["records"],
+            json!([
+                [["i1", "i1"], "EPS"],
+                [["i1", "i2"], "EPS"],
+                [["i2", "i1"], -6.],
+                [["i8", "i1"], 7.]
+            ]),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn repeated_indices_do_not_imply_a_pointwise_update() {
+        let out = run(&Job {
+            source: "set i/i1*i6/,s(i)/i1*i3/; alias(i,j);
+                     parameter p(i,i) /i1.i1 3,i1.i5 9,i2.i4 1,i5.i1 7/,q(i)/i1 -2,i2 4/;
+                     p(s,j)=p(s,s)*q(j);
+                     p(s,s)=p(s,s)*q(s);"
+                .into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            out["state"]["params"]["p"]["records"],
+            json!([[["i1", "i1"], 12.], [["i1", "i2"], 12.], [["i5", "i1"], 7.]]),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn subset_scaling_cannot_skip_errors_at_missing_keys() {
+        let out = run(&Job {
+            source: "set i/i1*i6/,s(i)/i1*i3/; alias(i,j);
+                     parameter p(i,i)/i4.i1 5/,q(i)/i3 inf/; p(s,j)=p(s,j)*q(j);"
+                .into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            out["error"]["message"], "Undefined multiplication of zero and infinity",
+            "{out}"
+        );
+    }
+
     #[test]
     fn sparse_subset_filters_must_still_detect_bad_dimensions() {
         let src = "set i /i1*i50/, j /i1*i51/, r(i)/i1/; scalar n; n=sum(j,r(j));";
