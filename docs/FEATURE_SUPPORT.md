@@ -101,7 +101,8 @@ A feature that is not listed stops the model with an error, too.
 | Feature | Status | Test Coverage | Tracking Issue |
 |---|---|---|---|
 | `sum`, `min`, `max`, `abs`, `sign`, `mod`, `round`, `floor`, `ceil`, `trunc`, `sqr`, `sqrt`, `exp`, `log`, `log10`, `log2`, `power`, trig | Supported | `tests/test_opengams.py`, `tests/test_reaudit_fixes.py` | — |
-| `ord`, `card`, `sameas`, `diag`, `ifthen` | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py` | — |
+| `ord`, `card`, `sameas`, `diag`, `ifthen` with a condition known at model generation | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py` | — |
+| `ifthen` with decision variables in the condition | Unsupported | [GAMS classifies this as DNLP](https://www.gams.com/latest/docs/UG_Parameters.html#UG_Parameters_Functions). OpenGAMS rejects the condition before solving or exporting the model. | — |
 | `ncpvupow`, `ncpvusin`, `sigmoid` (numeric + AD 1st/2nd derivatives) | Supported | `tests/test_m1_nonlinear.py` (smoothing parameter must be constant in equations) | [#7](https://github.com/star-boy-95/opengams/issues/7) |
 | `sllog10`, `sqlog10`, `slrec`, `sqrec` (numeric + AD 1st/2nd derivatives + interval checks) | Supported | `tests/test_smooth_and_special_ad.py` (optional smoothing parameter `s > 0`, defaults `1e-150` for `sllog10`/`sqlog10` and `1e-10` for `slrec`/`sqrec`; must be constant in equations) | [#44](https://github.com/star-boy-95/opengams/issues/44) |
 | `signpower`, `entropy`, `centropy`, `sinh`, `cosh`, `tanh`, `errorf`, `poly`, `div`, `div0` (numeric + AD 1st/2nd derivatives + interval checks) | Supported | `tests/test_p2_corpus_coverage.py`. The exponent of `signpower` must be a positive constant | [#20](https://github.com/star-boy-95/opengams/issues/20) |

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Clarified which `ifthen` conditions OpenGAMS accepts in equations.
 - Checking solutions takes less time for equations with scaled terms.
 - The model status "Error Unknown" has the number 12, as in GAMS, not 13. Check programs that test for `modelStat = 13`.
 
