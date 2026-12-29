@@ -5,6 +5,7 @@ Set OPENGAMS_REFERENCE_COMMIT to require a specific full commit ID.
 
 from __future__ import annotations
 
+import math
 import sys
 import time
 from pathlib import Path
