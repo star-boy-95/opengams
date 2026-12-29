@@ -51,7 +51,6 @@ impl System {
         start: &[f64],
         row: usize,
         price: f64,
-        second: bool,
     ) -> Result<Solution> {
         let limit = self.limit;
         let objective = self.problem.objective.take();
@@ -111,7 +110,7 @@ impl System {
         };
         self.limit = limit;
         self.problem.objective = objective;
-        let result = super::optimize(self, p, s, start, second)?;
+        let result = super::optimize(self, p, s, start)?;
         if first.model_status == 5 && result.model_status != 2 {
             first.iterations = self.iterations;
             Ok(first)

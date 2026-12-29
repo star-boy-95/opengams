@@ -14,7 +14,7 @@ mod ray;
 mod refine;
 mod rounding;
 mod stationarity;
-mod uncertainty;
+use crate::proof::uncertainty;
 mod units;
 mod verify;
 
@@ -27,8 +27,10 @@ use crate::results::Solution;
 use box_search::Stop;
 pub(crate) use confirm::smooth;
 use objective::Objective;
+pub(crate) use offsets::Offsets;
 use stationarity::Movement;
 use std::time::Instant;
+pub(crate) use units::ObjectiveScale;
 use units::{Coordinates, Point};
 
 struct Clock {
@@ -491,10 +493,17 @@ impl Model<'_> {
                 None => return Err(Diagnostic::gap(line, "cannot evaluate auglag stationarity")),
             }
         };
+        if model_status == 2 && self.axis_descent(x, clock) {
+            (model_status, solve_status) = (7, 4);
+        }
         if matches!(model_status, 2 | 3 | 5)
             && (!evidence.agrees || !verify::unchanged(self.p, x, model_status == 2, line)?)
         {
             (model_status, solve_status) = (7, 4);
+        }
+        // The last derivative or interval check can exhaust the clock.
+        if solve_status == 1 && clock.expired() {
+            (model_status, solve_status) = stopped(3);
         }
         for r in &mut reduced {
             if r.abs() < 1e-8 {
@@ -592,7 +601,7 @@ fn solve_inner(p: &Problem, s: &Solve, refine: bool) -> Result<Solution> {
         seconds: p.options.get("reslim").copied().unwrap_or(60.),
     };
     let limit = p.options.get("iterlim").copied().unwrap_or(100000.) as i32;
-    let shifted = offsets::Offsets::new(p)?;
+    let shifted = Offsets::new(p)?;
     let search = shifted.as_ref().map_or(p, |v| &v.p);
     let mut model = Model::new(search, s.maximize);
     let Some(out) = model.run(&clock, limit) else {
@@ -605,14 +614,7 @@ fn solve_inner(p: &Problem, s: &Solve, refine: bool) -> Result<Solution> {
         first
     };
     if let Some(shift) = shifted {
-        shift.restore(p, &mut solution)?;
-        if matches!(solution.model_status, 2 | 3 | 5)
-            && (verify::restored(p, &solution.primal, solution.model_status == 5) != Some(true)
-                || !verify::unchanged(p, &solution.primal, solution.model_status == 2, s.line)?)
-        {
-            solution.model_status = 7;
-            solution.solve_status = 4;
-        }
+        shift.restore(p, &mut solution, s.line)?;
     }
     Ok(solution)
 }

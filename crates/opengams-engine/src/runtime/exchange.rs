@@ -1,6 +1,7 @@
 //! Translate between the program's interned keys and each file's own
 //! label order. Select and validate a whole statement before committing.
 mod order;
+mod widths;
 use super::Runtime;
 use crate::ast::{Exchange, LoadItem, Statement};
 use crate::error::{Diagnostic, Result, quoted};
@@ -98,11 +99,25 @@ impl Runtime<'_> {
                 .and_then(|path| files::atomic_write(&path, &bytes))
                 .map_err(|why| err(format!("cannot write GDX file {file}: {why}")))
         } else {
-            let path = files::input(&file, self.options)
-                .ok_or_else(|| err(format!("File not found: {}", e.filename)))?;
+            let Some(path) = files::input(&file, self.options) else {
+                if e.filename.is_empty() {
+                    // Batch programs use execError to inspect a missing
+                    // result selected with put_utility 'gdxin'.
+                    self.log
+                        .push(format!("*** execute_{action}: file not found: {filename}"));
+                    self.system
+                        .set("execerror", self.system.errors() + 1., e.line)?;
+                    return Ok(());
+                }
+                return Err(err(format!("File not found: {filename}")));
+            };
             let input =
                 File::open(&path).map_err(|why| err(format!("Cannot read {file}: {why}")))?;
             let mut reader = Reader::open(input, &file).map_err(err)?;
+            reader.record_path = std::path::Path::new(".")
+                .join(path)
+                .to_string_lossy()
+                .into_owned();
             self.load(&mut reader, e)
         }
     }
@@ -358,7 +373,8 @@ impl Runtime<'_> {
             .map(|s| self.labels.find(s))
             .collect::<Vec<_>>();
         let mut next_labels = self.labels.clone();
-        let mut sets = std::collections::HashMap::<String, (usize, HashSet<Key>)>::new();
+        let mut sets = std::collections::HashMap::<String, HashSet<Key>>::new();
+        let mut widths = widths::Widths::default();
         let mut staged = Vec::new();
         let mut messages = Vec::new();
         for step in self.load_order(items, false).map_err(err)? {
@@ -370,10 +386,7 @@ impl Runtime<'_> {
                     quoted(&item.target)
                 )));
             };
-            let size = |n: &str| {
-                sets.get(self.root(n))
-                    .map_or_else(|| self.set(n).map_or(1, |s| s.dim.max(1)), |s| s.0)
-            };
+            let size = |n: &str| widths.get(self, n);
             let dim = if domain.is_empty() && kind == Kind::Set {
                 self.sets[&name].elements.keys().next().map(Vec::len)
             } else {
@@ -388,11 +401,8 @@ impl Runtime<'_> {
                     !point,
                 ),
                 Input::Host(reply) => {
-                    let dim = if domain.is_empty()
-                        && self
-                            .params
-                            .get(&name)
-                            .is_some_and(|p| !p.data && !p.scalar && p.values.is_empty())
+                    let dim = if (action == "embeddedCode" || kind == Kind::Parameter)
+                        && self.open_dimension(&name)
                     {
                         None
                     } else {
@@ -419,6 +429,8 @@ impl Runtime<'_> {
             }
             let mut dropped = 0;
             let mut kept = Vec::new();
+            let singleton = hosted && self.sets.get(&name).is_some_and(|s| s.singleton);
+            let mut candidates = Vec::new();
             for (key, value) in symbol.records {
                 let mut k = Vec::with_capacity(key.len());
                 let mut start = 0;
@@ -443,7 +455,7 @@ impl Runtime<'_> {
                                         .get(root)
                                         .is_none_or(|s| s.elements.contains_key(&k[start..end]))
                                 },
-                                |s| s.1.contains(&k[start..end]),
+                                |s| s.contains(&k[start..end]),
                             )
                     {
                         if strict {
@@ -471,8 +483,21 @@ impl Runtime<'_> {
                     if hosted {
                         for (id, &foreign) in k.iter_mut().zip(&key) {
                             if *id == u32::MAX {
-                                *id = next_labels.to_mut().intern(&labels[foreign as usize]);
-                                map[foreign as usize] = Some(*id);
+                                // Rank new labels provisionally for singleton
+                                // selection. A losing key must not introduce
+                                // labels into the program or subsequent loads.
+                                let slot = &mut map[foreign as usize];
+                                *id = if let Some(known) = *slot {
+                                    known
+                                } else if singleton {
+                                    let rank = next_labels.spelling.len() + candidates.len();
+                                    candidates.push(foreign);
+                                    u32::try_from(rank)
+                                        .map_err(|_| err("Too many labels".into()))?
+                                } else {
+                                    next_labels.to_mut().intern(&labels[foreign as usize])
+                                };
+                                *slot = Some(*id);
                             }
                         }
                     }
@@ -500,10 +525,8 @@ impl Runtime<'_> {
                 let mut members = if replace {
                     HashSet::new()
                 } else {
-                    sets.get(&name).map_or_else(
-                        || original.elements.keys().cloned().collect(),
-                        |s| s.1.clone(),
-                    )
+                    sets.get(&name)
+                        .map_or_else(|| original.elements.keys().cloned().collect(), Clone::clone)
                 };
                 members.extend(kept.iter().map(|(k, _)| k.clone()));
                 if original.singleton && members.len() > 1 {
@@ -518,7 +541,25 @@ impl Runtime<'_> {
                         replace |= !kept.is_empty();
                     }
                 }
-                sets.insert(name.clone(), (arity, members));
+                if !candidates.is_empty() {
+                    for &foreign in &candidates {
+                        map[foreign as usize] = None;
+                    }
+                    let base = next_labels.spelling.len();
+                    for (key, _) in &mut kept {
+                        members.remove(key);
+                        for id in &mut *key {
+                            if let Some(index) = (*id as usize).checked_sub(base) {
+                                let foreign = candidates[index] as usize;
+                                *id = next_labels.to_mut().intern(&labels[foreign]);
+                                map[foreign] = Some(*id);
+                            }
+                        }
+                        members.insert(key.clone());
+                    }
+                }
+                widths.stage(self, &name, arity).map_err(err)?;
+                sets.insert(name.clone(), members);
             }
             symbol.records = kept;
             staged.push((name, symbol, replace));
@@ -530,6 +571,7 @@ impl Runtime<'_> {
         for (name, symbol, replace) in staged {
             self.import(&name, &symbol, replace, point);
         }
+        widths.apply(self);
         self.log.extend(messages);
         Ok(())
     }
@@ -541,10 +583,7 @@ impl Runtime<'_> {
             if replace {
                 s.elements.clear();
             }
-            if s.domain.is_empty() && dim > 1 {
-                s.domain = vec!["*".into(); dim];
-            }
-            s.dim = dim;
+            s.infer_dimension(dim);
             s.invalidate();
             for (key, v) in &symbol.records {
                 if let Value::Text(t) = v {
@@ -603,6 +642,115 @@ mod tests {
     use crate::{Job, Options, run};
     use serde_json::json;
     #[test]
+    fn singleton_selection_only_interns_the_retained_labels() {
+        use super::{Input, Kind, Runtime, Symbol, Value};
+        use crate::host::{Reply, Write};
+
+        let job = Job {
+            source: "singleton set s(*,*); parameter p(s); option strictSingleton=0;".into(),
+            ..Default::default()
+        };
+        let src = crate::source::preprocess(&job).unwrap();
+        let program = crate::parser::parse(&src).unwrap();
+        let mut rt = Runtime::new(&program, &src, &job.options);
+        rt.run().unwrap();
+        let mut s = Symbol::new("s", Kind::Set, vec!["*".into(); 2]);
+        s.records.push((vec![1, 1], Value::Text("keep".into())));
+        s.records.push((vec![0, 1], Value::Text("drop".into())));
+        let mut p = Symbol::new("p", Kind::Parameter, vec!["*".into(); 2]);
+        p.records.push((vec![0, 1], Value::Number(1.)));
+        p.records.push((vec![1, 1], Value::Number(2.)));
+        let write = |name: &str, symbol| Write {
+            name: name.into(),
+            symbol,
+            replace: None,
+            strict: None,
+        };
+        let mut reply = Reply {
+            labels: vec!["b".into(), "a".into()],
+            writes: vec![write("p", p), write("s", s)],
+            env: Default::default(),
+            log: Vec::new(),
+        };
+        let items = reply.items();
+        rt.apply(Input::Host(&mut reply), &items, 1, "embeddedCode", "")
+            .unwrap();
+        assert_eq!(rt.labels.spelling, ["a"]);
+        assert_eq!(rt.sets["s"].elements[&vec![0, 0]], "keep");
+        assert_eq!(rt.params["p"].get(&[0, 0]), 2.);
+        assert_eq!(rt.params["p"].values.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_indirect_load_counts_until_execerror_is_reset() {
+        let tmp = crate::source::files::Scratch::default();
+        let root = tmp.directory(None, 1).unwrap();
+        let path = root.join("missing.gdx");
+        let src = format!(
+            "scalar n; parameter p; put_utility 'gdxin' / '{}'; execute_load p;",
+            path.display()
+        );
+        let execute = |text: String| {
+            run(&Job {
+                source: text,
+                options: Options {
+                    io_root: Some(root.clone()),
+                    ..Default::default()
+                },
+            })
+        };
+        let v = execute(src.clone());
+        assert_eq!(
+            v["error"]["message"], "1 execution error(s) (see the log)",
+            "{v}"
+        );
+        let v = execute(format!(
+            "{src} execute_loadpoint p; n = execError; execError = 0; display n;"
+        ));
+        assert_eq!(v["state"]["displays"][0]["data"], 2., "{v}");
+        assert_eq!(
+            v["state"]["log"][0],
+            format!("*** execute_load: file not found: {}", path.display())
+        );
+        let v = execute(format!(
+            "parameter p; execute_load '{}',p; execError=0;",
+            path.display()
+        ));
+        assert_eq!(
+            v["error"]["message"],
+            format!("File not found: {}", path.display())
+        );
+    }
+
+    #[test]
+    fn both_storage_formats_locate_an_undeclared_acronym() {
+        let tmp = crate::source::files::Scratch::default();
+        let root = tmp.directory(None, 1).unwrap();
+        for ext in ["gdx", "json"] {
+            let path = root.join(format!("p.{ext}"));
+            let execute = |text: &str| {
+                run(&Job {
+                    source: text.replace("FILE", &path.to_string_lossy()),
+                    options: Options {
+                        io_root: Some(root.clone()),
+                        ..Default::default()
+                    },
+                })
+            };
+            let v = execute("acronym blue; parameter p /blue/; execute_unload 'FILE',p;");
+            assert!(v["state"].is_object(), "{v}");
+            let v = execute("parameter p; execute_load 'FILE',p;");
+            assert_eq!(
+                v["error"]["message"],
+                format!(
+                    "{}, symbol p: acronym blue is not declared by the reading program",
+                    path.display()
+                ),
+                "{v}"
+            );
+        }
+    }
+    #[test]
     fn subsets_and_point_preserve_program_labels_and_bounds() {
         let folder = std::env::temp_dir().join(format!("og-io-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
@@ -630,6 +778,14 @@ mod tests {
         );
         assert_eq!(out["state"]["vars"]["x"]["upper"][0][1], 6.);
         assert_eq!(out["state"]["vars"]["x"]["level"][0][1], 3.);
+        let out = execute(
+            "set i /b,a/; parameter q(*); scalar t; t=sum(sameas(i,'c'),1); execute_load 'FILE', q=p;",
+        );
+        assert_eq!(out["state"]["labels"], json!(["b", "a"]), "{out}");
+        assert_eq!(
+            out["state"]["params"]["q"]["records"],
+            json!([[["b"], 3.], [["a"], 2.]])
+        );
         let out = execute("set i /a/; parameter q(i); execute_loaddc 'FILE',q=p;");
         assert!(
             out["error"]["message"]

@@ -129,6 +129,39 @@ class FileTests(unittest.TestCase):
         packed.pop("solves")
         self.assertEqual(users(ref, packed, self.work), "equal")
 
+    def test_gdx_sparse_parameters_use_implicit_zero_only_after_solving(self):
+        def gdx(records, text=""):
+            labels = GdxSymbol("i", "set", 1, records={(n,): "" for n in "abcd"})
+            p = GdxSymbol("p", "par", 1, text=text, domain=["i"], records=records)
+            write_gdx(self.root / "x.gdx", [labels, p])
+            return self.observation()
+
+        shared = {("a",): 1.0, ("c",): 2.0}
+        ref = gdx({**shared, ("b",): -1e-10})
+        other = gdx({**shared, ("d",): 9e-11})
+        self.assertEqual(classify(ref, other)[0], "different")
+        self.assertEqual(users(ref, other, self.work), "equal")
+        self.assertEqual(users(ref, gdx(shared), self.work), "equal")
+        for value in (1.01e-10, float("inf"), -0.0, 0.0):
+            changed = gdx({**shared, ("d",): value})
+            self.assertEqual(users(ref, changed, self.work), "different")
+        self.assertEqual(users(ref, gdx(shared, "note"), self.work), "different")
+        ref.pop("solves")
+        other.pop("solves")
+        self.assertEqual(users(ref, other, self.work), "different")
+
+    def test_gdx_sparse_alignment_preserves_shared_order_and_multiplicity(self):
+        def matches(x, y):
+            return output_files._parameter_records(
+                x, y, equivalence.compare, equivalence.close
+            )
+
+        a, b, c = [["a"], 1.0], [["b"], 1e-11], [["c"], 2.0]
+        self.assertTrue(matches([a, b, c], [a, c]))
+        self.assertFalse(matches([a, b, c], [c, a]))
+        self.assertFalse(matches([a, b, c], [a, c, c]))
+        self.assertFalse(matches([a, b, c], [a, [["c"], 2.1]]))
+
     def test_numbers_do_not_mask_integer_labels_or_overflows(self):
         for x, y in [
             ("1111111111", "1111111112"),

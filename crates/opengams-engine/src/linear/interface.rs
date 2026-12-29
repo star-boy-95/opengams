@@ -3,12 +3,23 @@
 //! in linprog and calls milp without presolve. Never change column order.
 use crate::generate::Problem;
 use crate::scaling::{self, Scales};
-use opengams_native::Limits;
+use opengams_native::{Candidate, Limits, Linear};
+use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Interface {
+pub(crate) enum Interface {
     Highs,
     Scipy,
+}
+
+/// Positive counts request workers. Negative counts leave that many
+/// processors unused. Only a MIP defaults to the native scheduler.
+fn worker_count(request: i32, integer: bool, available: i32) -> i32 {
+    match request {
+        0 => i32::from(!integer),
+        n if n > 0 => n.min(available),
+        n => (available + n).max(1),
+    }
 }
 
 impl Interface {
@@ -49,10 +60,82 @@ impl Interface {
         map
     }
 
-    pub fn limits(self, p: &Problem, integer: bool) -> Limits {
+    /// Postsolve may lose an LP point entirely. In a scaled MIP the
+    /// default feasibility tolerance may also allow a switch that violates
+    /// the original row. Retry once within the remaining budgets, leaving
+    /// a feasible but unproven point to the ordinary proof process.
+    pub fn run(
+        self,
+        p: &Problem,
+        integer: bool,
+        lp: &Linear,
+        scales: &Scales,
+    ) -> opengams_native::Result<Candidate> {
+        let start = Instant::now();
+        let mut limits = self.limits(p, integer);
+        let first = lp.solve(&limits)?;
+        if first.status != 7 {
+            return Ok(first);
+        }
+        let feasible = |c: &Candidate| {
+            let x = super::restore_primal(&c.primal, scales);
+            super::simplex::feasible(p, &x, 1e-7, true)
+        };
+        if !integer && !limits.disable_presolve && first.primal.is_empty() {
+            limits.disable_presolve = true;
+        } else if integer
+            && limits.default_feasibility
+            && crate::proof::certificate::strict_gap(p)
+            && !first.primal.is_empty()
+            && first.gap.is_none_or(|g| g <= 1e-9)
+            && feasible(&first) == Some(false)
+        {
+            limits.default_feasibility = false;
+        } else {
+            return Ok(first);
+        }
+        limits.time = limits.time.map(|s| s - start.elapsed().as_secs_f64());
+        limits.iterations = limits
+            .iterations
+            .map(|n| n.saturating_sub(first.iterations.max(0)));
+        limits.nodes = limits
+            .nodes
+            .map(|n| n.saturating_sub(i32::try_from(first.nodes.max(0)).unwrap_or(i32::MAX)));
+        if limits.time.is_some_and(|s| s <= 0.)
+            || limits.iterations.is_some_and(|n| n <= 0)
+            || limits.nodes.is_some_and(|n| n <= 0)
+        {
+            return Ok(first);
+        }
+        let Ok(mut retry) = lp.solve(&limits) else {
+            return Ok(first);
+        };
+        if retry.status != 7 || retry.primal.is_empty() || integer && feasible(&retry) != Some(true)
+        {
+            return Ok(first);
+        }
+        retry.iterations = retry.iterations.saturating_add(first.iterations);
+        retry.nodes = retry.nodes.saturating_add(first.nodes.max(0));
+        Ok(retry)
+    }
+
+    fn limits(self, p: &Problem, integer: bool) -> Limits {
         let scipy_mip = self == Self::Scipy && integer;
         let option = |key: &str, fallback: f64| p.options.get(key).copied().unwrap_or(fallback);
+        let threads = (self == Self::Highs).then(|| {
+            let request = option("threads", 0.) as i32;
+            let available = if request == 0 {
+                1
+            } else {
+                std::thread::available_parallelism()
+                    .ok()
+                    .and_then(|n| i32::try_from(n.get()).ok())
+                    .unwrap_or(1)
+            };
+            worker_count(request, integer, available)
+        });
         Limits {
+            threads,
             iterations: (!scipy_mip).then(|| option("iterlim", 100000.) as i32),
             time: Some(option("reslim", 60.)),
             nodes: p
@@ -171,6 +254,18 @@ fn extreme(p: &Problem, bounds: &[(f64, f64)]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::Interface::*;
+    #[test]
+    fn only_a_native_mip_requests_automatic_workers() {
+        use super::{Problem, worker_count};
+        let p = Problem::default();
+        assert_eq!(Highs.limits(&p, true).threads, Some(0));
+        assert_eq!(Highs.limits(&p, false).threads, Some(1));
+        assert_eq!(Scipy.limits(&p, true).threads, None);
+        for (request, expected) in [(12, 8), (3, 3), (-2, 6), (-10, 1), (i32::MIN, 1)] {
+            assert_eq!(worker_count(request, true, 8), expected);
+        }
+    }
+
     #[test]
     fn gap_and_interrupt_preserve_only_an_available_incumbent() {
         assert_eq!(Scipy.status(7, true, true, Some(1e-6)), (8, 1));

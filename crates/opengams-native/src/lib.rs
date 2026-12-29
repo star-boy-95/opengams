@@ -52,6 +52,9 @@ pub struct Linear {
 
 #[derive(Default, Debug)]
 pub struct Limits {
+    /// None selects one worker. Zero requests the library's automatic
+    /// scheduler on builds that own a scheduler per calling thread.
+    pub threads: Option<i32>,
     pub time: Option<f64>,
     pub iterations: Option<i32>,
     pub nodes: Option<i32>,
@@ -167,6 +170,37 @@ mod tests {
         p.lower.clear();
         assert!(p.validate().is_err());
     }
+    #[cfg(has_highs_thread_scheduler)]
+    #[test]
+    fn successive_solves_can_switch_scheduler_sizes_on_the_same_thread() {
+        let mut p = lp();
+        assert!(
+            p.solve(&Limits {
+                threads: Some(-1),
+                ..Limits::default()
+            })
+            .is_err()
+        );
+        assert!(
+            p.solve(&Limits {
+                threads: Some(i32::MAX),
+                ..Limits::default()
+            })
+            .is_err()
+        );
+        for workers in [Some(1), Some(0), Some(1), Some(0), None] {
+            p.integer[0] = i32::from(workers == Some(0));
+            let out = p
+                .solve(&Limits {
+                    threads: workers,
+                    ..Limits::default()
+                })
+                .unwrap();
+            assert_eq!(out.status, 7);
+            assert_eq!(out.primal, [if p.integer[0] == 1 { 1. } else { 1.5 }]);
+        }
+    }
+
     #[cfg(has_highs)]
     #[test]
     fn relaxation_and_integer() {

@@ -139,10 +139,10 @@ impl System {
             return Ok(Probe::default());
         }
         let mut sample = Vec::new();
-        if flat.len() >= 2 {
+        if !modes.sampled && flat.len() >= 2 {
             sample.push(mix(flat, std::iter::repeat(1.)));
         }
-        if flat.len() > 2 {
+        if !modes.sampled && flat.len() > 2 {
             let dir = mix(flat, (0..flat.len()).map(|i| (i as f64).cos()));
             sample.push(dir.clone());
             if flat.len() <= 32 {
@@ -150,7 +150,9 @@ impl System {
             }
         }
         let mut combinations = Vec::new();
-        pairs(flat, &mut combinations);
+        if !modes.sampled {
+            pairs(flat, &mut combinations);
+        }
         let mut result = Probe {
             incomplete: flat.len() > 32,
             descent: None,

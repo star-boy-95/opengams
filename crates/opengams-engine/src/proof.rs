@@ -16,7 +16,13 @@ pub mod certificate;
 #[cfg(feature = "native")]
 pub(crate) mod exact_lp;
 #[cfg(feature = "native")]
+mod feasibility;
+#[cfg(feature = "native")]
 pub mod quadratic;
+#[cfg(feature = "native")]
+pub(crate) use feasibility::{RowLimits, RowSlack};
+#[cfg(feature = "native")]
+pub(crate) mod uncertainty;
 
 mod constants;
 pub(crate) use constants::Decisions;
@@ -467,6 +473,40 @@ mod linear {
     /// A solver can prove the wrong linear model infeasible just as it can
     /// optimize the wrong model. Compare *coefficients* even without a point.
     pub fn changed(p: &Problem, primal: &[f64]) -> Result<bool> {
+        // Recognize a sum or difference of distinct literal multiples and
+        // one small literal offset. The affine reconstruction already
+        // checked the stack. Counting the variable occurrences against
+        // its distinct columns excludes repetitions and cancellation.
+        // A folded negative number may have come from unary arithmetic,
+        // so leave it to the ordinary interval guard.
+        fn literal_row(mut ops: &[Step], columns: usize) -> bool {
+            let mut terms = 0;
+            let mut offset = false;
+            while !ops.is_empty() {
+                ops = match ops {
+                    [
+                        Step::Number(k),
+                        Step::Column(_),
+                        Step::Binary(Op::Mul),
+                        rest @ ..,
+                    ] if *k > 0. && k.is_normal() => {
+                        terms += 1;
+                        rest
+                    }
+                    [Step::Column(_), rest @ ..] => {
+                        terms += 1;
+                        rest
+                    }
+                    [Step::Number(k), rest @ ..] if !offset && (0.0..=1e6).contains(k) => {
+                        offset = true;
+                        rest
+                    }
+                    [Step::Binary(Op::Add | Op::Sub), rest @ ..] => rest,
+                    _ => return false,
+                };
+            }
+            offset && terms == columns
+        }
         let mut origin = None;
         for row in &p.rows {
             if row.sense == "n" {
@@ -548,8 +588,15 @@ mod linear {
                         .map(|v| if v.lo == v.up { v.lo } else { 0. })
                         .collect::<Vec<_>>()
                 });
-                if let Some(ends) = crate::decimal::interval(&row.expression, x)
-                    && ends.into_iter().any(|v| (v - value).abs() > slack)
+                // Even a decimal interval much narrower than one ulp may
+                // straddle the exact binary offset. Try more digits before
+                // rejecting it, with the same slack and outward rounding.
+                let exceeds = |ends: [f64; 2]| ends.into_iter().any(|v| (v - value).abs() > slack);
+                if crate::decimal::interval(&row.expression, x).is_some_and(exceeds)
+                    && (original.offset != constant
+                        || !literal_row(&row.expression, original.coefficients.len())
+                        || p.cols.iter().any(|v| v.lo == v.up)
+                        || crate::decimal::refined_interval(&row.expression, x).is_none_or(exceeds))
                 {
                     return Ok(true);
                 }
@@ -559,64 +606,6 @@ mod linear {
             }
         }
         Ok(false)
-    }
-
-    /// Relative roundoff is local to one row and one direction. For a
-    /// positive residual only a change that lowers it can count. A fixed
-    /// column, an integer or a constant offset can never create room.
-    pub(crate) struct RowSlack {
-        pub peak: f64,
-        norm: f64,
-        largest: f64,
-        room: [f64; 2],
-    }
-
-    impl RowSlack {
-        pub(crate) fn new(
-            p: &Problem,
-            row: &crate::generate::Row,
-            x: &[f64],
-            integer: bool,
-        ) -> Option<Self> {
-            let mut size = Self {
-                peak: row.rhs.abs(),
-                norm: 0.,
-                largest: 1.,
-                room: [0.; 2],
-            };
-            for (j, g) in row.affine.as_ref()?.ordered() {
-                let v = p.cols.get(j)?;
-                let a = *x.get(j)?;
-                let term = (g * a).abs();
-                if !term.is_finite() {
-                    return None;
-                }
-                size.peak = size.peak.max(term);
-                size.largest = size.largest.max(a.abs());
-                size.norm = size.norm.max(g.abs());
-                if (integer && v.integer) || v.lo == v.up {
-                    continue;
-                }
-                let radius = 1e-9 * a.abs();
-                let down = (a - v.lo).max(0.).min(radius);
-                let up = (v.up - a).max(0.).min(radius);
-                let sign = usize::from(g > 0.);
-                size.room[sign] += g.abs() * down;
-                size.room[1 - sign] += g.abs() * up;
-            }
-            Some(size)
-        }
-
-        pub(crate) fn allowed(&self, base: f64, positive: bool) -> f64 {
-            let room = self.room[usize::from(positive)];
-            let absolute = base.max(room.min(1e-9 * self.peak));
-            if self.norm > 0. && self.norm < 1. {
-                let scaled = base.max((room / self.norm).min(1e-9 * self.largest));
-                absolute.min(scaled * self.norm)
-            } else {
-                absolute
-            }
-        }
     }
 
     // Test both the original and the generated equation in exact binary
@@ -733,7 +722,7 @@ mod linear {
     }
 }
 #[cfg(feature = "native")]
-pub(crate) use linear::{RowSlack, changed, verify_export};
+pub(crate) use linear::{changed, verify_export};
 
 #[cfg(test)]
 mod tests {

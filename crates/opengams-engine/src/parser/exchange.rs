@@ -1,3 +1,4 @@
+//! Parse GDX transfers and share the load list grammar with compile-time directives.
 use super::*;
 
 impl Parser<'_> {
@@ -59,6 +60,7 @@ pub(crate) fn load_items(
         tokens: lex(code)?,
         pos: 0,
         nesting: 0,
+        next_batch: 0,
         program: Program::default(),
     };
     let mut items = Vec::new();

@@ -4,13 +4,15 @@ mod automatic;
 pub(crate) mod complementarity;
 mod constant;
 mod local;
+mod primal;
+mod scaling;
 pub(crate) mod square;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::{Problem, Row};
 use crate::proof::quadratic::{self, Claim};
 use crate::results::Solution;
-use crate::tape::{Builder, Program, enclosure};
+use crate::tape::{Builder, Program};
 use opengams_native::nonlinear::{self as ipopt, Candidate, Options};
 use std::time::Instant;
 
@@ -93,19 +95,19 @@ struct Primal {
     norms: Vec<f64>,
 }
 
-struct System {
+pub(crate) struct System {
     graph: Program,
     problem: ipopt::Problem,
     started: Instant,
     limit: Options,
-    iterations: i32,
-    rescale: bool,
+    pub(crate) iterations: i32,
+    disputed: bool,
     weak: bool,
     descent: bool,
     line: usize,
 }
 impl System {
-    fn new(p: &Problem, s: &Solve) -> Result<Self> {
+    pub(crate) fn new(p: &Problem, s: &Solve) -> Result<Self> {
         let rows = p.rows.iter().filter(|r| r.sense != "n");
         let graph = compile(p.cols.len(), rows.clone(), s.line)?;
         let mut problem = ipopt::Problem {
@@ -139,7 +141,7 @@ impl System {
             started: Instant::now(),
             limit,
             iterations: 0,
-            rescale: false,
+            disputed: false,
             weak: false,
             descent: false,
             line: s.line,
@@ -148,7 +150,12 @@ impl System {
     fn remaining(&self) -> f64 {
         (self.limit.seconds - self.started.elapsed().as_secs_f64()).max(0.)
     }
-    fn candidate(&mut self, p: &Problem, initial: &[f64], local: bool) -> Result<Candidate> {
+    pub(crate) fn candidate(
+        &mut self,
+        p: &Problem,
+        initial: &[f64],
+        local: bool,
+    ) -> Result<Candidate> {
         let mut options = self.limit;
         options.local = local;
         loop {
@@ -272,118 +279,6 @@ impl System {
         gap.is_finite().then_some(gap)
     }
 
-    fn primal(&mut self, p: &Problem, x: &[f64]) -> Result<Primal> {
-        let (at, written) = self.inspect(p, x)?;
-        written?;
-        Ok(at)
-    }
-
-    // A solver-feasible point can fail the written equations. Keep the
-    // reason separate so a coefficient dispute can retain the iterate
-    // without ever treating it as feasible during local searches.
-    fn inspect(&mut self, p: &Problem, x: &[f64]) -> Result<(Primal, Result<()>)> {
-        if x.len() != p.cols.len()
-            || p.cols
-                .iter()
-                .zip(x)
-                .any(|(v, &a)| !a.is_finite() || (v.lo - a).max(a - v.up) > TOL)
-        {
-            return Err(Diagnostic::gap(
-                self.line,
-                "nonlinear solution violates a bound",
-            ));
-        }
-        let values = self.residuals(x)?;
-        let mut jac = vec![0.; self.problem.jacobian.len()];
-        if !self.graph.jacobian(x, &mut jac) || jac.iter().any(|g| !g.is_finite()) {
-            return Err(Diagnostic::gap(self.line, "undefined solution derivative"));
-        }
-        let mut norms = vec![0f64; values.len()];
-        for (&[i, _], &g) in self.problem.jacobian.iter().zip(&jac) {
-            let i = i as usize;
-            norms[i] = norms[i].max(g.abs());
-        }
-        let folded = self.graph.enclosures(x).ok_or_else(|| {
-            Diagnostic::gap(self.line, "cannot enclose collected nonlinear residuals")
-        })?;
-        let mut tolerances = Vec::with_capacity(values.len());
-        let mut levels = Vec::with_capacity(p.rows.len());
-        let mut i = 0;
-        let mut written = Ok(());
-        for r in &p.rows {
-            let original = enclosure::original(&r.expression, x);
-            if r.sense == "n" {
-                if original.is_none() && !crate::proof::defined_affine(&r.expression) {
-                    return Err(Diagnostic::gap(r.line, "undefined original free row"));
-                }
-                let mut free = compile(x.len(), [r], r.line)?;
-                let mut v = [0.];
-                if !free.constraints(x, &mut v)
-                    || !v[0].is_finite()
-                    || free.enclosures(x).is_none()
-                    || (r.affine.is_none() && enclosure::original(&r.folded, x).is_none())
-                {
-                    return Err(Diagnostic::gap(r.line, "undefined free row"));
-                }
-                // A fixed row may have a finite value and a singular
-                // derivative. The reference reports an undefined level.
-                levels.push(r.residual(x).map_or(crate::arithmetic::UNDF, |v| v + r.rhs));
-                continue;
-            }
-            let original = original.ok_or_else(|| {
-                Diagnostic::gap(r.line, "cannot enclose original nonlinear residual")
-            });
-            let residual = r.residual(x)?;
-            let mut tol = TOL;
-            if norms[i] > 0. && norms[i] < 1. {
-                tol *= norms[i];
-            }
-            tolerances.push(tol);
-            let holds = |[lo, hi]: [f64; 2]| {
-                (r.sense == "l" || lo >= -tol) && (r.sense == "g" || hi <= tol)
-            };
-            written = written.and_then(|()| {
-                if holds(original?) {
-                    Ok(())
-                } else {
-                    Err(Diagnostic::gap(
-                        r.line,
-                        "original equation does not certify the nonlinear point",
-                    ))
-                }
-            });
-            if !holds(folded[i])
-                || !holds([values[i]; 2])
-                || !holds([residual; 2])
-                || (r.affine.is_none() && !enclosure::original(&r.folded, x).is_some_and(holds))
-            {
-                return Err(Diagnostic::gap(
-                    r.line,
-                    "collected equation does not certify the nonlinear point",
-                ));
-            }
-            levels.push(residual + r.rhs);
-            i += 1;
-        }
-        if levels
-            .iter()
-            .zip(&p.rows)
-            .any(|(v, r)| !v.is_finite() && !(v.is_nan() && r.sense == "n"))
-        {
-            return Err(Diagnostic::gap(self.line, "non-finite equation level"));
-        }
-        Ok((
-            Primal {
-                levels,
-                tolerances,
-                values,
-                jac,
-                norms,
-            },
-            written,
-        ))
-    }
-
     /// A local infeasibility verdict makes no claim to a neighborhood
     /// with a verified solution. Check rounding over the full bounds.
     fn infeasibility(&mut self, p: &Problem, x: &[f64]) -> Result<(u8, u8)> {
@@ -400,84 +295,102 @@ impl System {
         Ok(if same { (5, 1) } else { (7, 4) })
     }
 
-    // IPOPT can disprove a minimum without obtaining a new stationary
-    // point. Preserve its last checked iterate, but never claim success.
-    // Small automatic models still need a second solver. So do small
-    // models where an unbounded objective could be proved symbolically.
+    /// A diverging iterate or a failed descent check is evidence against
+    /// optimality only. The built-in solver can establish an unbounded
+    /// ray independently, using what remains of this attempt's budget.
+    fn proven_unbounded(&mut self, p: &Problem, s: &Solve) -> Result<bool> {
+        let steps = self.limit.iterations.saturating_sub(self.iterations);
+        let seconds = self.remaining().min(5.);
+        if p.cols.len() > local::SMALL || steps <= 0 || seconds <= 0. {
+            return Ok(false);
+        }
+        let mut next = p.clone();
+        next.options.insert("iterlim".into(), f64::from(steps));
+        next.options.insert("reslim".into(), seconds);
+        let other = crate::auglag::probe(&next, s)?;
+        self.iterations = self.iterations.saturating_add(other.iterations);
+        Ok(other.model_status == 3)
+    }
+
     fn rejected(
-        &self,
+        &mut self,
         p: &Problem,
-        second: bool,
+        solver: Option<&Solve>,
         levels: Vec<f64>,
         why: &str,
     ) -> Result<(u8, u8, Vec<f64>)> {
-        let (j, sign) = self
-            .problem
-            .objective
-            .ok_or_else(|| Diagnostic::gap(self.line, "missing nonlinear objective"))?;
-        let bound = if sign < 0. {
-            p.cols[j].up
-        } else {
-            p.cols[j].lo
-        };
-        let status = if self.iterations >= self.limit.iterations {
-            if p.options
-                .get("iterlim")
-                .is_none_or(|&n| n > f64::from(self.iterations))
-            {
-                return Err(Diagnostic::gap(
-                    self.line,
-                    "IPOPT attempt exhausted before the model iteration limit",
-                ));
-            }
-            2
+        // A branch candidate is only being tested for a local minimum.
+        // An auxiliary proof must never be attributed to the whole tree.
+        let s = solver.ok_or_else(|| Diagnostic::gap(self.line, why))?;
+        let (ms, ss) = if self.proven_unbounded(p, s)? {
+            (3, 1)
+        } else if self.iterations >= self.limit.iterations {
+            (7, 2)
         } else if self.remaining() == 0. {
-            3
-        } else if second || p.cols.len() <= local::SMALL && !bound.is_finite() {
-            return Err(Diagnostic::gap(
-                self.line,
-                format!("{why}: requires auglag"),
-            ));
+            (7, 3)
         } else {
-            4
+            (7, 4)
         };
-        Ok((7, status, levels))
+        Ok((ms, ss, levels))
+    }
+
+    /// A feasible point can seed branching without certifying a local
+    /// optimum. In particular the unscaled search cannot decide this for
+    /// a tiny objective, even when the solver returns a success code.
+    pub(crate) fn certifies_minimum(&mut self, p: &Problem, c: &mut Candidate) -> bool {
+        matches!(self.verify(p, c, None), Ok((2, 1, _)))
+            && matches!(
+                crate::auglag::ObjectiveScale::detect(p, &c.primal),
+                Ok(None)
+            )
     }
 
     fn verify(
         &mut self,
         p: &Problem,
         c: &mut Candidate,
-        second: bool,
+        solver: Option<&Solve>,
     ) -> Result<(u8, u8, Vec<f64>)> {
         // A better point reached from a nearby start must pass every
         // feasibility and coefficient check again in the original units.
         for _ in 0..5 {
-            let (at, written) = self.inspect(p, &c.primal)?;
+            let Some(primal::Inspection {
+                at,
+                written,
+                collected,
+            }) = self.inspect(p, &c.primal)?
+            else {
+                return Ok((12, 4, primal::levels(p, &c.primal)));
+            };
             if self.leak(c)? > self.allowed_leak(c) {
-                return Err(Diagnostic::gap(
-                    self.line,
+                return self.rejected(
+                    p,
+                    solver,
+                    at.levels,
                     "nonlinear feasibility tolerance changes the objective",
-                ));
+                );
             }
-            let unchanged = quadratic::unchanged(
-                p,
-                &mut self.graph,
-                &c.primal,
-                Claim::Minimum(&at.tolerances),
-            )
-            .ok_or_else(|| {
-                Diagnostic::gap(self.line, "cannot confirm original nonlinear coefficients")
-            })?;
-            // The search can still disprove a disputed point. No point
-            // can be accepted unless it passes both checks independently.
-            if unchanged || c.status != 0 {
-                written?;
-            }
+            let unchanged = if p.rows.iter().all(|r| r.sense == "n" || r.affine.is_some()) {
+                !crate::proof::changed(p, &c.primal)?
+            } else {
+                quadratic::unchanged(
+                    p,
+                    &mut self.graph,
+                    &c.primal,
+                    Claim::Minimum(&at.tolerances),
+                )
+                .ok_or_else(|| {
+                    Diagnostic::gap(self.line, "cannot confirm original nonlinear coefficients")
+                })?
+            };
+            // A disagreement on feasibility survives an inconclusive
+            // restart. If both representations agree here, an independent
+            // search can still try a different point with its own checks.
+            self.disputed = !unchanged && !collected;
             if c.status != 0 {
                 return self.rejected(
                     p,
-                    second,
+                    solver,
                     at.levels,
                     "nearby iterate disproves local minimum",
                 );
@@ -490,7 +403,7 @@ impl System {
                 match self.local_minimum(p, c, &at)? {
                     local::Minimum::Confirmed => {}
                     local::Minimum::Rejected(why) => {
-                        return self.rejected(p, second, at.levels, why);
+                        return self.rejected(p, solver, at.levels, why);
                     }
                     local::Minimum::Better(better) => {
                         *c = better;
@@ -498,21 +411,25 @@ impl System {
                     }
                 }
             }
-            if unchanged {
-                self.rescale = self.objective_needs_rescaling(p, &c.primal, &at)?;
-            }
-            // Keep the last iterate for a changed model, but withhold
-            // both optimality and normal completion, as for an LP.
-            return Ok(if unchanged {
-                (2, 1, at.levels)
-            } else {
-                (7, 4, at.levels)
-            });
+            // A point violating the written equations has failed
+            // verification. A point satisfying them but obtained on
+            // different coefficients carries no optimality claim.
+            self.disputed = !unchanged;
+            let (ms, ss) = match written {
+                Ok(false) if !collected => (12, 4),
+                _ if !unchanged => (7, 4),
+                Ok(true) if collected => (2, 1),
+                Ok(_) => (12, 4),
+                Err(why) => return Err(why),
+            };
+            return Ok((ms, ss, at.levels));
         }
-        Err(Diagnostic::gap(
-            self.line,
+        self.rejected(
+            p,
+            solver,
+            primal::levels(p, &c.primal),
             "continued descent near successive stationary points",
-        ))
+        )
     }
 }
 
@@ -535,18 +452,17 @@ pub fn solve(
     targets: Option<crate::IpoptTolerances>,
 ) -> Result<Solution> {
     let started = Instant::now();
-    let (mut result, flat) = match solve_from(p, s, automatic, targets, false)? {
-        Attempt::Final(result) => (result, false),
-        Attempt::Flat(result) => (result, true),
-        Attempt::Rescale { .. } => {
-            return Err(Diagnostic::gap(
-                s.line,
-                "tiny nonlinear objective requires a scaled solve",
-            ));
-        }
-    };
+    let scaling::Decision {
+        mut result,
+        flat,
+        disputed,
+    } = scaling::decide(p, s, automatic, targets)?;
+    if disputed {
+        return Ok(result);
+    }
     if automatic
-        && result.model_status == 2
+        && s.kind != "cns"
+        && result.solver == "ipopt"
         && p.cols.len() <= local::SMALL
         && p.rows.len() <= local::SMALL
     {
@@ -556,7 +472,11 @@ pub fn solve(
             started,
             targets,
         };
-        result = search.check_flat(result, flat)?;
+        if result.model_status == 2 {
+            result = search.check_flat(result, flat)?;
+        } else if matches!(result.model_status, 5 | 6 | 7 | 12 | 14) && result.solve_status != 3 {
+            result = search.retry(result)?;
+        }
     }
     if result.model_status == 2
         && p.cols.len() <= 16
@@ -578,8 +498,15 @@ pub fn solve(
 /// not a solution until that separately scaled attempt also succeeds.
 pub(crate) enum Attempt {
     Final(Solution),
+    /// A solver reached a conclusion on different coefficients. This
+    /// verdict belongs after solver selection and cannot trigger a retry.
+    Disputed(Solution),
     Flat(Solution),
-    Rescale { point: Vec<f64>, iterations: i32 },
+    Rescale {
+        first: Solution,
+        scale: crate::auglag::ObjectiveScale,
+        limit: i32,
+    },
 }
 
 /// An independent confirmation must start at the actual candidate, even
@@ -628,14 +555,22 @@ pub(crate) fn solve_from(
     }
     if let Some((row, price)) = crate::proof::constant_objective(p) {
         return system
-            .equations(p, s, &start, row, price, second)
+            .equations(p, s, &start, row, price)
             .map(Attempt::Final);
     }
-    let result = optimize(&mut system, p, s, &start, second)?;
-    if system.rescale && result.model_status == 2 {
+    let result = optimize(&mut system, p, s, &start)?;
+    if system.disputed {
+        return Ok(Attempt::Disputed(result));
+    }
+    if !matches!(result.model_status, 3 | 5)
+        && (result.model_status == 2 || !system.descent)
+        && !result.primal.is_empty()
+        && let Some(scale) = crate::auglag::ObjectiveScale::detect(p, &result.primal)?
+    {
         return Ok(Attempt::Rescale {
-            point: result.primal,
-            iterations: result.iterations,
+            first: result,
+            scale,
+            limit: system.limit.iterations,
         });
     }
     Ok(if system.weak && result.model_status == 2 {
@@ -645,13 +580,7 @@ pub(crate) fn solve_from(
     })
 }
 
-fn optimize(
-    system: &mut System,
-    p: &Problem,
-    s: &Solve,
-    start: &[f64],
-    second: bool,
-) -> Result<Solution> {
+fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Result<Solution> {
     let mut c = system.candidate(p, start, false)?;
     if matches!(c.status, 1 | 6)
         && system.iterations < system.limit.iterations
@@ -664,7 +593,7 @@ fn optimize(
     }
     let undefined = c.status == 0 && undefined_free_row(p, &c.primal);
     let (model_status, solve_status, levels) = if c.status == 0 && !undefined {
-        system.verify(p, &mut c, second)?
+        system.verify(p, &mut c, Some(s))?
     } else {
         // Iteration, resource and evaluation failures still carry the
         // final iterate. It can seed another solve but is never optimal.
@@ -675,6 +604,8 @@ fn optimize(
             -10 => (14, 6),
             -13 => (12, 5),
             1 => (7, 4),
+            4 if system.proven_unbounded(p, s)? => (3, 1),
+            -2 | 4 | 6 => (12, 4),
             2 => system.infeasibility(p, &c.primal)?,
             status => {
                 return Err(Diagnostic::gap(
@@ -693,14 +624,7 @@ fn optimize(
                 ..Default::default()
             });
         }
-        let levels = p
-            .rows
-            .iter()
-            .map(|r| {
-                r.residual(&c.primal)
-                    .map_or(crate::arithmetic::UNDF, |v| v + r.rhs)
-            })
-            .collect();
+        let levels = primal::levels(p, &c.primal);
         (ms, ss, levels)
     };
     let mut solution = Solution {
@@ -974,7 +898,10 @@ mod tests {
                 assert!((r["primal"][1].as_f64().unwrap() - 2.).abs() < 1e-8);
                 assert!((r["duals"][0].as_f64().unwrap() - 1.).abs() < 1e-8);
             } else if expr == "-sqr(x)" {
-                assert!(out["unsupported"].is_object(), "{out}");
+                let r = &out["solves"][0];
+                assert_eq!(r["model_status"], 3, "{out}");
+                assert_eq!(r["solve_status"], 1);
+                assert_eq!(r["solver"], "ipopt");
             } else {
                 let r = &out["solves"][0];
                 assert_eq!(r["model_status"], 7, "{out}");
@@ -999,39 +926,6 @@ mod tests {
         let x = &result["primal"];
         for (i, expected) in [-2., -1., -1.].into_iter().enumerate() {
             assert!((x[i].as_f64().unwrap() - expected).abs() < 1e-8, "{out}");
-        }
-    }
-
-    #[test]
-    fn a_flat_start_must_not_hide_the_entire_objective() {
-        if !ipopt::available() || !opengams_native::precise::available() {
-            return;
-        }
-        for (objective, start, reason) in [
-            (
-                "0.01*(sqr(x)*(sqr(0.3*y-x)-0.05*sqr(x))+power(x,8)+0.01*power(y,8))",
-                "",
-                "scaled solve",
-            ),
-            ("1e-6*sqr(x)", "z.lo=-1; z.up=1;", "scaled solve"),
-            (
-                "1e-6*(1-exp(-sqr((x-10)/5)))",
-                "x.l=100; x.lo=1e-5; x.up=200;",
-                "plateau",
-            ),
-        ] {
-            let out = run(&Job {
-                source: format!(
-                    "variables x,y,z; equation f; f.. z=e={objective}; {start} model m/all/; option nlp=ipopt; solve m using nlp min z;"
-                ),
-                ..Default::default()
-            });
-            assert!(
-                out["unsupported"]["message"]
-                    .as_str()
-                    .is_some_and(|s| s.contains(reason)),
-                "{out}"
-            );
         }
     }
 

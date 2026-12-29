@@ -134,12 +134,31 @@ impl Runtime<'_> {
 }
 
 impl Solver {
-    pub(crate) fn candidate(
+    /// Both synchronous and queued jobs price only the incumbent that
+    /// survives the original model's constant-row decisions.
+    pub(crate) fn solve(
         &self,
         stmt: &Solve,
-        p: &Problem,
-        infeasible: bool,
+        p: &mut Problem,
+        constants: &crate::proof::Decisions,
     ) -> Result<Solution> {
+        #[cfg(feature = "native")]
+        let started = std::time::Instant::now();
+        let result = constants.solve(p, |model, bad| self.candidate(stmt, model, bad))?;
+        #[cfg(feature = "native")]
+        let result = super::prices::attach(stmt, p, result, started, |s, model, bad| {
+            // Pricing always uses automatic selection for the continuous
+            // problem. Enter below this wrapper so it cannot price again.
+            Self {
+                name: "auto".into(),
+                targets: self.targets,
+            }
+            .candidate(s, model, bad)
+        });
+        Ok(result)
+    }
+
+    fn candidate(&self, stmt: &Solve, p: &Problem, infeasible: bool) -> Result<Solution> {
         let kind = &stmt.kind;
         let name = self.name.as_str();
         if infeasible {

@@ -98,6 +98,16 @@ impl Decimal {
     pub fn abs(&self) -> Self {
         Self::new(self.coefficient.abs(), self.exponent, false)
     }
+    pub fn trunc(&self) -> Self {
+        if self.exponent >= 0 {
+            self.clone()
+        } else if self.order() < 0 {
+            Self::new(BigInt::ZERO, 0, self.sign())
+        } else {
+            // BigInt division truncates toward zero for both signs.
+            Self::new(&self.coefficient / ten(-self.exponent), 0, self.sign())
+        }
+    }
     pub fn cmp(&self, b: &Self) -> Ordering {
         let signs = self.coefficient.sign().cmp(&b.coefficient.sign());
         if signs != Ordering::Equal || self.zero() {

@@ -176,8 +176,29 @@ impl Runtime<'_> {
             };
             return Err(Diagnostic::eval(line, message));
         }
+        if let Some((d, part)) = self.domain_miss(name, domain, key, line)? {
+            let label = quoted(&self.labels.key(part).join("."));
+            // Only a literal checked during compilation gets error 170.
+            // This one depends on the records present at execution.
+            return Err(Diagnostic::eval(
+                line,
+                format!("Domain violation for '{name}': {label} is not a member of set '{d}'"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A projection drops a key outside its domain. An assignment or
+    /// index match reports the same missing member as an error.
+    pub(crate) fn domain_miss<'a>(
+        &self,
+        name: &str,
+        domain: &'a [String],
+        key: &'a [Label],
+        line: usize,
+    ) -> Result<Option<(&'a str, &'a [Label])>> {
         if self.source.modes(line).enabled("uni") {
-            return Ok(());
+            return Ok(None);
         }
         let mut start = 0;
         for d in domain {
@@ -189,19 +210,15 @@ impl Runtime<'_> {
                 Diagnostic::eval(line, format!("Unknown domain set '{d}' for '{name}'"))
             })?;
             let end = start + set.dim.max(1);
-            let part = &key[start..end];
+            let part = key.get(start..end).ok_or_else(|| {
+                Diagnostic::gap(line, format!("inconsistent dimension of '{name}'"))
+            })?;
             if !set.elements.contains_key(part) {
-                let label = quoted(&self.labels.key(part).join("."));
-                // Only a literal checked during compilation gets error 170.
-                // This one depends on the records present at execution.
-                return Err(Diagnostic::eval(
-                    line,
-                    format!("Domain violation for '{name}': {label} is not a member of set '{d}'"),
-                ));
+                return Ok(Some((d, part)));
             }
             start = end;
         }
-        Ok(())
+        Ok(None)
     }
     pub fn declare(&mut self, item: &Declaration) -> Result<()> {
         let line = item.line;
@@ -366,6 +383,9 @@ impl Runtime<'_> {
                 } else {
                     data.first().map_or(s.dim.max(1), |r| r.key.len())
                 };
+                if item.data.is_some() {
+                    s.stated_dim = Some(s.dim);
+                }
                 // A table's final keys determine set order. An element
                 // deleted later in this table must not affect that check.
                 let table = item.subtype == "table";

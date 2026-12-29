@@ -1,22 +1,24 @@
 //! Compile declarations once and execute statements against the same store.
 use crate::Options;
-use crate::arithmetic::{self, Op, flag, number, truth};
+use crate::arithmetic::{self, Op, flag, truth};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::fields::Fields;
 use crate::index::Domain;
 use crate::source::Source;
-use crate::store::{Parameter, Set, records};
+use crate::store::{Parameter, Set};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
 mod control;
+mod display;
 mod exchange;
 pub(crate) mod options;
 mod overrides;
 mod put;
 mod replacement;
 mod system;
+mod text;
 use control::Transfer;
 pub(crate) use system::System;
 
@@ -89,6 +91,7 @@ pub struct Runtime<'a> {
     pub before: Option<Value>,
     pub initial_params: Value,
     pub(crate) card_expansions: std::cell::RefCell<BTreeMap<String, usize>>,
+    pub(crate) inferred_sets: std::cell::RefCell<BTreeMap<String, usize>>,
     pub(crate) put: crate::put::Books,
     passes: usize,
     transfer: Option<Transfer>,
@@ -130,6 +133,7 @@ impl<'a> Runtime<'a> {
             before: None,
             initial_params: Value::Null,
             card_expansions: Default::default(),
+            inferred_sets: Default::default(),
             put: Default::default(),
             passes: 0,
             transfer: None,
@@ -205,7 +209,8 @@ impl<'a> Runtime<'a> {
                             batch.line.saturating_sub(1),
                         )?;
                     }
-                    self.import_declaration(&entry.name, &entry.symbol, entry.replace, batch.clear);
+                    self.import_declaration(&entry.name, &entry.symbol, entry.replace, batch.clear)
+                        .map_err(|why| Diagnostic::eval(batch.line, why))?;
                 }
             }
             if let Statement::Define(e) = stmt {
@@ -268,6 +273,18 @@ impl<'a> Runtime<'a> {
                 .map(|(k, v)| (k.clone(), v.snapshot(&self.labels)))
                 .collect();
         }
+        let execution = self.execute_statements();
+        // Keep output explaining a runtime error, without replacing the
+        // original error if a deferred write itself fails. An engine gap
+        // is not a completed run of the program.
+        if matches!(&execution, Err(e) if e.kind == "Unsupported") {
+            return execution;
+        }
+        execution.and(self.close_outputs())?;
+        self.finish_system()
+    }
+
+    fn execute_statements(&mut self) -> Result<()> {
         let mut env = Env::new();
         for stmt in &self.program.statements {
             match stmt {
@@ -304,9 +321,7 @@ impl<'a> Runtime<'a> {
             }
         }
         self.flush_grid()?;
-        self.finish_grid()?;
-        self.close_outputs()?;
-        self.finish_system()
+        self.finish_grid()
     }
 
     pub(crate) fn notice(&mut self, message: String) {
@@ -317,6 +332,7 @@ impl<'a> Runtime<'a> {
 
     fn execute(&mut self, stmt: &Statement, env: &mut Env) -> Result<()> {
         self.flush_grid()?;
+        self.finish_set_reads(stmt.line())?;
         self.flush_expansions(stmt.line())?;
         match stmt {
             Statement::Files(_, _) | Statement::Acronyms(_, _) => {}
@@ -356,18 +372,12 @@ impl<'a> Runtime<'a> {
                 items,
             } => {
                 if self.test(*condition, env)? {
-                    for (n, &id) in items.iter().enumerate() {
-                        if let Expr::Ref(r) = &self.program.exprs[id].expr
-                            && r.args.is_empty()
-                        {
-                            self.expand_fields(&r.name, *line)?;
-                        }
-                        self.displays.push(self.display(*line, id, env, n > 0)?);
-                    }
+                    self.display_items(*line, items, env)?;
                 }
             }
         }
         self.flush_grid()?;
+        self.finish_set_reads(stmt.line())?;
         self.flush_expansions(stmt.line())
     }
     fn assign(
@@ -424,17 +434,47 @@ impl<'a> Runtime<'a> {
                 ),
             ));
         }
+        if self
+            .sets
+            .get(self.root(name))
+            .is_some_and(|s| s.domain.is_empty() && s.elements.is_empty())
+        {
+            let dim = self.arity(&target.args);
+            if dim > 20 {
+                return Err(Diagnostic::gap(line, "expanded dimension exceeds 20"));
+            }
+            if dim > 1 {
+                let root = self.root(name).to_owned();
+                self.size_for_keys(&root, Some(dim), line)?;
+                if let Some(s) = self.sets.get_mut(&root) {
+                    s.infer_dimension(dim);
+                }
+            }
+        }
         let mut plan = Domain::build(self, &target.args, env, false)?;
-        plan.filters.extend(cond);
+        let mut guard = if is_set {
+            cond.and_then(|id| plan.prepare_guard(self, target, id, env))
+        } else {
+            None
+        };
+        if guard.is_none() {
+            plan.filters.extend(cond);
+        }
         let replacement = plan.replacement(self, target, value, env);
         if let Some(update) = &replacement {
             plan.filters.push(update.filter);
         }
         let mut staged = Vec::new();
+        let mut reduction = None;
         plan.walk(self, env, &mut |scope| {
             let Some(key) = self.key(&target.args, scope)? else {
                 return Ok(());
             };
+            if let Some(guard) = &mut guard
+                && !guard.accepts(&key)?
+            {
+                return Ok(());
+            }
             if is_set {
                 self.set_key(target, &key)?;
             } else {
@@ -444,33 +484,38 @@ impl<'a> Runtime<'a> {
             if staged.len() >= MAX_ASSIGNMENT_RECORDS {
                 return Err(Diagnostic::gap(line, "assignment record limit"));
             }
-            staged.push((key, self.eval(value, scope)?));
+            let sum = reduction.get_or_insert_with(|| plan.prepare_sum(self, target, value, scope));
+            let x = match sum {
+                Some(sum) => sum.evaluate(&key)?,
+                None => self.eval(value, scope)?,
+            };
+            staged.push((key, x));
             Ok(())
         })?;
         if is_set {
             let root = self.root(name).to_owned();
+            if self.sets.get(&root).is_some_and(|s| s.singleton) {
+                let members = staged
+                    .into_iter()
+                    .filter(|(_, x)| truth(*x))
+                    .map(|(key, _)| (key, String::new()))
+                    .collect();
+                return self.replace_members(&root, members, None, line);
+            }
             let set = self
                 .sets
                 .get_mut(&root)
                 .ok_or_else(|| Diagnostic::gap(line, "assignment to universe"))?;
             set.invalidate();
-            if set.singleton {
-                set.elements.clear();
-                if staged.iter().filter(|(_, x)| truth(*x)).take(2).count() > 1 {
-                    return Err(Diagnostic::eval(
-                        line,
-                        format!(
-                            "Multiple assignment to singleton set '{root}' not allowed (see option strictSingleton)"
-                        ),
-                    ));
-                }
-            }
             for (key, x) in staged {
                 if truth(x) {
                     set.elements.entry(key).or_default();
                 } else {
                     set.elements.remove(&key);
                 }
+            }
+            if set.elements.is_empty() {
+                self.size_for_keys(&root, None, line)?;
             }
         } else if let Some(p) = self.params.get_mut(name) {
             if replacement.is_some_and(|update| update.clear) {
@@ -601,93 +646,6 @@ impl<'a> Runtime<'a> {
             return self.system.random.borrow_mut().draw(name, &values, line);
         }
         arithmetic::call(name, &values, line)
-    }
-    fn display(&self, line: usize, id: Id, env: &Env, follows: bool) -> Result<Value> {
-        let mut kind = "";
-        let mut label = "expr".to_owned();
-        let mut text = "";
-        let mut dim = 0;
-        let mut default = number(0.0);
-        let data = match &self.program.exprs[id].expr {
-            Expr::Text(s) => {
-                label.clear();
-                json!(s)
-            }
-            Expr::Ref(r) if self.models.list.contains_key(&r.name) => {
-                kind = "MODEL";
-                label = format!("{}.{}", r.name, r.attr);
-                number(self.model_value(r)?)
-            }
-            Expr::Ref(r) if r.args.is_empty() && self.field(&r.name).is_some() => {
-                let f = self
-                    .field(&r.name)
-                    .ok_or_else(|| Diagnostic::gap(line, "field display"))?;
-                let attr = if r.attr.is_empty() {
-                    "l"
-                } else {
-                    r.attr.as_str()
-                };
-                let n = f
-                    .which(&r.name, attr, line)?
-                    .ok_or_else(|| Diagnostic::gap(line, "display of derived field"))?;
-                kind = if f.equation { "EQUATION" } else { "VARIABLE" };
-                text = &f.description;
-                label = format!("{}.{attr}", r.name);
-                dim = self.dimension(&f.domain);
-                if dim == 0 {
-                    number(f.get(n, &[]))
-                } else {
-                    default = number(f.defaults[n]);
-                    Value::Array(records(&self.labels, &f.values[n]))
-                }
-            }
-            Expr::Ref(r) if r.args.is_empty() && self.set(&r.name).is_some() => {
-                let s = self
-                    .set(&r.name)
-                    .ok_or_else(|| Diagnostic::gap(line, "set display"))?;
-                kind = "SET";
-                text = &s.description;
-                label.clone_from(&r.name);
-                dim = s.dim;
-                json!(
-                    s.elements
-                        .keys()
-                        .map(|k| self.labels.key(k))
-                        .collect::<Vec<_>>()
-                )
-            }
-            Expr::Ref(r) if r.args.is_empty() => {
-                let p = self.parameter(r)?;
-                label.clone_from(&r.name);
-                if !r.attr.is_empty() {
-                    label.push('.');
-                    label.push_str(&r.attr);
-                }
-                kind = "PARAMETER";
-                text = &p.description;
-                dim = self.dimension(&p.domain);
-                if dim == 0 {
-                    number(p.get(&[]))
-                } else {
-                    Value::Array(records(&self.labels, &p.values))
-                }
-            }
-            _ => number(self.eval(id, env)?),
-        };
-        let format = self
-            .formats
-            .get(self.root(label.split('.').next().unwrap_or_default()))
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let decimals = format
-            .first()
-            .copied()
-            .unwrap_or_else(|| self.settings.get("decimals").copied().unwrap_or(3.) as u32);
-        let width = self.settings.get("dispwidth").copied().unwrap_or(10.) as u32;
-        Ok(
-            json!({"line":line,"label":label,"kind":kind,"dim":dim,"text":text,"data":data,
-            "default":default,"decimals":decimals,"layout":format.get(1..).unwrap_or_default(),"width":width,"follows":follows}),
-        )
     }
 }
 

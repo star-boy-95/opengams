@@ -5,7 +5,7 @@ use crate::ast::FileSpec;
 use crate::error::{Diagnostic, Result};
 use std::collections::BTreeMap;
 
-const MAX_TEXT: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_TEXT: usize = 128 * 1024 * 1024;
 const TITLE: usize = 0;
 const HEADER: usize = 1;
 pub(crate) const WINDOW: usize = 2;
@@ -259,7 +259,8 @@ pub(crate) enum OutputValue {
 pub(crate) struct Output {
     pub name: String,
     pub path: String,
-    pub opened: bool,
+    // Selected on first use. Later changes to .pdir apply after putclose.
+    pub target: Option<std::path::PathBuf>,
     pub attrs: BTreeMap<&'static str, usize>,
     tolerance: f64,
     areas: [Area; 3],
@@ -272,7 +273,7 @@ impl Output {
         Self {
             name: name.into(),
             path: path.into(),
-            opened: false,
+            target: None,
             attrs: ATTRS
                 .iter()
                 .map(|&(key, default, _, _)| (key, default))
@@ -675,7 +676,6 @@ impl Output {
     }
     pub fn finish(&mut self, line: usize) -> Result<String> {
         self.page(line)?;
-        self.opened = false;
         self.count = 0;
         self.areas = Default::default();
         Ok(std::mem::take(&mut self.pages))

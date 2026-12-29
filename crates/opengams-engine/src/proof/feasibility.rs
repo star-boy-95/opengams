@@ -1,0 +1,169 @@
+//! Feasibility tolerances for exact linear and nonlinear residuals.
+//! Magnitudes and directions are local to the row under consideration.
+use crate::generate::{Problem, Row, residual::Evaluation};
+
+/// Relative roundoff is local to one row and one direction. For a
+/// positive residual only a change that lowers it can count. A fixed
+/// column, an integer or a constant offset can never create room.
+pub(crate) struct RowSlack {
+    pub peak: f64,
+    norm: f64,
+    largest: f64,
+    room: [f64; 2],
+}
+
+impl RowSlack {
+    pub(crate) fn new(p: &Problem, row: &Row, x: &[f64], integer: bool) -> Option<Self> {
+        Self::from_gradient(p, row.rhs, x, integer, row.affine.as_ref()?.ordered())
+    }
+
+    fn from_gradient(
+        p: &Problem,
+        rhs: f64,
+        x: &[f64],
+        integer: bool,
+        terms: impl IntoIterator<Item = (usize, f64)>,
+    ) -> Option<Self> {
+        let mut size = Self {
+            peak: rhs.abs(),
+            norm: 0.,
+            largest: 1.,
+            room: [0.; 2],
+        };
+        for (j, g) in terms {
+            let v = p.cols.get(j)?;
+            let a = *x.get(j)?;
+            let term = (g * a).abs();
+            if !term.is_finite() {
+                return None;
+            }
+            size.peak = size.peak.max(term);
+            size.largest = size.largest.max(a.abs());
+            size.norm = size.norm.max(g.abs());
+            if (integer && v.integer) || v.lo == v.up {
+                continue;
+            }
+            let radius = 1e-9 * a.abs();
+            let down = (a - v.lo).max(0.).min(radius);
+            let up = (v.up - a).max(0.).min(radius);
+            let sign = usize::from(g > 0.);
+            size.room[sign] += g.abs() * down;
+            size.room[1 - sign] += g.abs() * up;
+        }
+        Some(size)
+    }
+
+    pub(crate) fn allowed(&self, base: f64, positive: bool) -> f64 {
+        let room = self.room[usize::from(positive)];
+        let absolute = base.max(room.min(1e-9 * self.peak));
+        if self.norm > 0. && self.norm < 1. {
+            let scaled = base.max((room / self.norm).min(1e-9 * self.largest));
+            absolute.min(scaled * self.norm)
+        } else {
+            absolute
+        }
+    }
+}
+
+/// A one-sided row leaves the opposite end open. An interval crossing
+/// a finite limit establishes neither feasibility nor a violation.
+pub(crate) struct RowLimits {
+    low: f64,
+    high: f64,
+    pub(crate) peak: f64,
+}
+
+impl RowLimits {
+    pub(crate) fn new(
+        p: &Problem,
+        r: &Row,
+        at: &Evaluation<'_>,
+        x: &[f64],
+        tol: f64,
+    ) -> Option<Self> {
+        let slack = if r.affine.is_some() {
+            RowSlack::new(p, r, x, false)?
+        } else {
+            let terms = at.gradient.iter().map(|(&j, &g)| (j, g));
+            RowSlack::from_gradient(p, r.rhs, x, false, terms)?
+        };
+        let peak = slack.peak;
+        let down = slack.allowed(tol, false);
+        let up = slack.allowed(tol, true);
+        (down.is_finite() && up.is_finite() && peak.is_finite()).then_some(Self {
+            low: if r.sense == "l" {
+                f64::NEG_INFINITY
+            } else {
+                -down
+            },
+            high: if r.sense == "g" { f64::INFINITY } else { up },
+            peak,
+        })
+    }
+
+    pub(crate) fn holds(&self, [lo, hi]: [f64; 2]) -> bool {
+        self.low <= lo && hi <= self.high
+    }
+
+    pub(crate) fn violated(&self, [lo, hi]: [f64; 2]) -> bool {
+        lo > self.high || hi < self.low
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generate::Column;
+
+    fn point(lo: f64, up: f64) -> Problem {
+        Problem {
+            cols: vec![Column {
+                name: "x".into(),
+                key: vec![],
+                lo,
+                up,
+                initial: 1e12,
+                integer: false,
+            }],
+            ..Problem::default()
+        }
+    }
+
+    #[test]
+    fn only_a_repair_in_the_required_direction_earns_relative_slack() {
+        let p = point(1e12, 1e12 + 5.);
+        for g in [-1., 1.] {
+            let s = RowSlack::from_gradient(&p, 1e12, &[1e12], false, [(0, g)]).unwrap();
+            assert_eq!(s.allowed(1e-6, g > 0.), 1e-6);
+            assert_eq!(s.allowed(1e-6, g < 0.), 5.);
+        }
+    }
+
+    #[test]
+    fn only_movable_continuous_columns_in_this_row_can_help() {
+        let mut p = point(0., f64::INFINITY);
+        p.cols[0].integer = true;
+        let fixed = point(1e12, 1e12);
+        for (problem, discrete) in [(&p, true), (&fixed, false)] {
+            let s = RowSlack::from_gradient(problem, 1e18, &[1e12], discrete, [(0, 0.25)]).unwrap();
+            for positive in [false, true] {
+                assert_eq!(s.allowed(1e-6, positive), 2.5e-7);
+            }
+        }
+        let s = RowSlack::from_gradient(&p, 1e18, &[1e12], false, []).unwrap();
+        assert_eq!(s.allowed(1e-6, true), 1e-6);
+    }
+
+    #[test]
+    fn an_overlapping_interval_is_unverified_in_both_directions() {
+        let limits = RowLimits {
+            low: -1.,
+            high: 2.,
+            peak: 0.,
+        };
+        assert!(limits.holds([-1., 2.]));
+        assert!(limits.violated([2.1, 3.]));
+        assert!(!limits.violated([-2., 1.]));
+        assert!(!limits.holds([-2., 1.]));
+    }
+}

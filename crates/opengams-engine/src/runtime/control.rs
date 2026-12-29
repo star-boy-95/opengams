@@ -15,6 +15,20 @@ pub(super) enum Transfer {
     Jump(usize, usize),
 }
 
+fn limit_text(value: f64) -> String {
+    let rounded = format!("{value:.5e}");
+    let Some((mantissa, exponent)) = rounded.split_once('e') else {
+        return rounded;
+    };
+    let power = exponent.parse::<i32>().unwrap_or_default();
+    if (-4..6).contains(&power) {
+        rounded.parse::<f64>().unwrap_or(value).to_string()
+    } else {
+        let digits = mantissa.trim_end_matches('0').trim_end_matches('.');
+        format!("{digits}e{power:+03}")
+    }
+}
+
 impl Runtime<'_> {
     pub(super) fn control(&mut self, line: usize, c: &Control, env: &mut Env) -> Result<()> {
         match c {
@@ -49,16 +63,16 @@ impl Runtime<'_> {
                 }
                 let mut words = Vec::new();
                 let mut names = Vec::new();
-                if let Some(id) = message {
-                    if let Expr::Text(s) = &self.program.exprs[*id].expr {
-                        words.push(s.as_str());
-                    }
-                    if *normal {
-                        self.displays.push(self.display(line, *id, env, false)?);
+                if let Some(id) = message
+                    && let Expr::Text(s) = &self.program.exprs[*id].expr
+                {
+                    words.push(s.as_str());
+                    if *normal && !s.is_empty() {
+                        self.displays.push(super::display::message(line, s));
                     }
                 }
-                for (n, &id) in items.iter().enumerate() {
-                    self.displays.push(self.display(line, id, env, n > 0)?);
+                self.display_items(line, items, env)?;
+                for &id in items {
                     match &self.program.exprs[id].expr {
                         Expr::Text(s) => words.push(s.as_str()),
                         Expr::Ref(r) => names.push(r.name.as_str()),
@@ -151,9 +165,34 @@ impl Runtime<'_> {
             .settings
             .get("forlim")
             .copied()
+            .or_else(|| {
+                self.options
+                    .gams_args
+                    .as_ref()?
+                    .iter()
+                    .find_map(|(key, value)| {
+                        // A double dash introduces a preprocessor definition.
+                        if !key
+                            .strip_prefix('-')
+                            .unwrap_or(key)
+                            .eq_ignore_ascii_case("forlim")
+                        {
+                            return None;
+                        }
+                        value.trim().parse::<f64>().ok().filter(|x| *x >= 0.)
+                    })
+            })
             .unwrap_or(f64::INFINITY);
+        // A call option may be fractional. Repeat compares the number of
+        // completed passes, while for and while compare the next pass.
+        let passes = if matches!(kind, Loop::Repeat(_)) {
+            limit.ceil()
+        } else {
+            limit.floor()
+        };
         let check = |word: &str, n: usize| {
-            if n as f64 >= limit {
+            if n as f64 >= passes {
+                let limit = limit_text(limit);
                 Err(Diagnostic::eval(
                     line,
                     format!(
@@ -367,6 +406,45 @@ mod tests {
             "repeat loop exceeded maximum iteration limit (2), see option forLim",
             "{v}"
         );
+    }
+    #[test]
+    fn call_option_limits_loops_but_not_set_traversal() {
+        for (command, passes) in [
+            ("while(n<4, n=n+1; display n;);", 2),
+            ("for(k=1 to 4, n=n+1; display n;);", 2),
+            ("repeat(n=n+1; display n; until n>=4);", 3),
+            ("loop(i, n=n+1; display n;);", 4),
+            ("option forlim=5; while(n<4, n=n+1; display n;);", 4),
+        ] {
+            let mut job = Job {
+                source: format!("set i /a*d/; scalar n /0/,k; {command}"),
+                ..Job::default()
+            };
+            job.options.gams_args = Some(
+                [
+                    ("--forlim".into(), "1".into()),
+                    ("-forLim".into(), "2.5".into()),
+                ]
+                .into(),
+            );
+            let v = run(&job);
+            let result = if passes == 4 {
+                &v["state"]
+            } else {
+                assert!(
+                    v["error"]["message"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("(2.5), see option forLim")),
+                    "{v}"
+                );
+                &v
+            };
+            assert_eq!(
+                result["displays"].as_array().map(Vec::len),
+                Some(passes),
+                "{v}"
+            );
+        }
     }
     #[test]
     fn host_pass_budget_is_shared_by_nested_loops() {

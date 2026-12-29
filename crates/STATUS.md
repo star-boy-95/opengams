@@ -5,21 +5,58 @@ package in this worktree remains at 0.6.3 and is unchanged. Set
 `OPENGAMS_REFERENCE_ROOT` to an unmodified git archive of e1f53d87 and
 `OPENGAMS_REFERENCE_COMMIT` to the full revision before running parity.
 The harness checks the pin and refuses to reuse a mismatched cache.
-This branch is experimental. The first complete source-to-results path
-matches all seven library programs, including both nonlinear examples. The engine owns its parser,
+This branch is experimental. All seven library and seven tutorial
+programs match the user criterion on the current pin. The engine owns its parser,
 interned labels, sparse records, indexed statements and generated rows.
 HiGHS runs through a small native boundary. The harness compares all
 symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
-The first full 0.6.4 run at 2acc0b6 matched 12,658 of 14,870 jobs
-on the original metric and 13,228 for users. One other optimum was
-verified separately. The six remaining wrong claims involve tiny
-unbounded slopes or a flat point near an iteration limit. Every paired
-pre-solve state matched (6,513/6,513). The 0.6.4 public rerun started
-at d84e88d. With `--skip-uncaptured` a missing observation remains in
-the denominator as unmeasured, without writing a failed observation or
-competing with an ongoing Python capture.
+The integrated MANAGE replay at 5f066fb matched all four programs,
+114 solves, pre-solve states and generated files on 0.6.4. The 39-solve
+baseline took 73.83 s in Rust and 159.45 s in Python. All four engine
+calls took 172.60 s and 420.49 s respectively. The Rust workflow including
+the application, recording and comparisons took 281.62 s. This single
+shared-host run used the same clock and memory inputs. The previous
+measured Rust baseline was 100.85 s at d87906c. Verify performance on a
+quiet host before using these figures to predict deployment times.
+
+The full 0.6.4 repository replay at 5f066fb matched 14,019 of 14,870
+jobs on the original measure and 14,470 for users. There were 311 user
+differences, one independently verified other optimum and 88 unsupported
+jobs. The previous sweep at f6665e3 had 176 unsupported. All 6,513 paired
+pre-solve states matched exactly and there were no wrong solve claims.
+A time-limited MINLP found an incumbent only in Rust. Of 98 new user
+matches, 85 were previously unsupported. One earlier match was lost when
+an asynchronous loop polled the clock once too often. That test produced
+both outcomes with the same executable. Keep replay strict and investigate
+a separate recording of the ready queue.
+
+The 11,212 successful user matches took 213.69 s Rust and 372.75 s Python.
+The 10,768 successes matching the original measure took 207.00 s versus
+334.11 s. Across all jobs including different outcomes and refusals,
+the totals were 418.00 s and 432.08 s. The Rust sweep took 467.67 s wall
+time. These include startup of isolated Python processes on the enabled
+host paths. The current priorities are public solver inputs, discontinuous
+equation functions and guarded handling of deep expressions.
+
+The complete public replay at ad13407 matched 252/304 on the original
+measure and 267/304 for users. The 14 new user matches preserved all 253
+previous matches. All 143 paired pre-solve states matched exactly. No
+wrong claims in the 289 audits. Of the 37 remaining jobs, 12 Python
+runs timed out, three Rust jobs hit the 220 s limit, one stopped on
+different host clock reads, and 21 had other differences. Four reference
+timeouts were still pending when this sweep started. A missing reference
+stays unmeasured with `--skip-uncaptured`.
+
+The 289 audited jobs took 950.27 s in Rust and 1,416.44 s in Python.
+Among the 143 successful user matches, the times were 326.63 s and
+486.68 s respectively. The Rust sweep took 1,635.61 s including timeouts
+and comparison. This shared-host observation does not establish a speed
+ratio for the whole corpus. A separate experiment on three mismatching
+integer models made both engines use one HiGHS thread. All three then
+agreed on primal values and prices, independently of coefficient order.
+The official replay still uses the original Python solver settings.
 
 For comparison, 0.6.3 had 12,892 matches on 14,773 jobs, including
 9,720 successful runs at cf37c7e. Those successes took 97.98 s for
@@ -76,7 +113,7 @@ directed comparison of source and folded polynomials. Local checks use bounded f
 and two nearby starts. Scaled starts and failure statuses need more work.
 The native adapter can use an optional [vector math library](opengams-native/README.md)
 for float64 arrays. On this host set `OPENGAMS_SVML_DIR=$WORK/vector`
-before building to enable it. The public sweep in this table still used scalar power.
+before building to enable it. The 0.6.4 replays on this host use the optional vector library.
 The verification paths now evaluate both source instructions and the
 collected graph with 448-bit directed rounding. A discarded variable must
 first cancel exactly, and an undefined interval cannot certify a point.
@@ -111,6 +148,10 @@ fixtures, observations or MANAGE data.
   each solve's generated `problem` and `nodes`. Row expressions use flat
   postfix instructions. `summary` omits symbol tables and returns reports,
   `log` and `values_read`. Files remain in the job directory.
+- Reports may include a nonempty `message`. When requested discrete
+  prices are unavailable, the discrete incumbent and status stand.
+  Dual and reduced cost vectors contain `NA` and the report explains
+  the missing prices. Setting `requestmarginals=0` skips pricing.
 - `error` is a language or solver diagnostic. `unsupported` denotes a
   gap. Each diagnostic carries `kind`, `message`, `line`, `col`, `file`
   and an include `chain`. Completed solves and displays can precede
@@ -119,6 +160,85 @@ fixtures, observations or MANAGE data.
   `OPENGAMS_IPOPT_LIB` path at runtime. Directed verification uses system
   MPFR. The optional `OPENGAMS_SVML_DIR` archive is a build-time input.
   The portable engine checks with `--no-default-features`.
+- HiGHS 1.16 and later use the calling thread’s scheduler. A native MIP
+  requests automatic workers by default, an LP requests one, and an
+  explicit GAMS `threads` value selects a count or reserves cores when
+  negative. Use process affinity to limit a shared host. The SciPy
+  compatibility route keeps one worker. On earlier 1.x libraries the
+  bridge uses one worker and refuses explicit parallel requests.
+- Explicit `solver="auglag"` is in the native build since a2b182b.
+  Direct box searches and primal checks run without IPOPT or LAPACK.
+  Secondary confirmation of a disputed minimum can require both.
+  Without MPFR the solver returns `unsupported`. The no-default-features
+  WebAssembly build does not yet include this solver.
+
+## Path to a single engine
+
+The [transition plan](https://github.com/star-boy-95/opengams/issues/184)
+keeps Rust optional in 0.7.0. Before switching the default, account for
+every public difference, maintain zero wrong solve claims and keep all
+four integrated MANAGE invocations equal. An independent review and
+feedback from users running the optional engine are separate release
+conditions. No default changes here. New features wait until after 0.7.0.
+
+[Fallback causes](PARITY.md#fallback-causes) counts the first obstacle in
+each replay and gives a recommendation. Prioritize a correct solver
+verdict and complete equation evaluation. Keep external execution behind
+the opt-in host boundary. Missing observations require evidence from
+Python. A timeout alone says nothing about Rust support. Before removing
+Python, retain redistributable public reference results and a Rust test
+suite. Private workflows must remain outside source control.
+
+### Python compatibility to revisit
+
+Keep these until their observable effects can be reviewed independently.
+The list excludes solution tolerances, directed rounding and checks of
+the original equations, which remain necessary for correctness.
+
+- The optional vector kernels in `opengams-native/src/vector_math.rs`
+  reproduce the last bits of array powers, logarithms and exponentials on
+  the reference host. Scalar arithmetic is separate. Reassess the extra
+  build dependency only with a full replay including sparse derivatives,
+  solver claims and the annual workflow.
+- The integer seed expansion, float construction and rejection sampling
+  in `opengams-engine/src/random.rs` preserve the seeded Python stream.
+  Keep the ordering of draws stable if a simpler implementation replaces it.
+- `parser.rs` keeps a separate spelling map when an alias or file
+  declaration omits its semicolon. This preserves extra names seen by
+  the reference's line scanner without letting them shadow built-ins.
+- `source/echo.rs` renders OS errors in the reference format.
+  `parser/constant.rs` copies a 20-character operand excerpt. Both are
+  needed for exact diagnostics. The error class, location, include chain
+  and explanation must survive any wording change.
+- The literal-row check in `proof::changed` identifies where the
+  reference retries decimal bounds at 128 digits for a direct, positive
+  right-hand literal and distinct columns. Revisit this restriction on
+  when to retry precision, keeping the outward check in all cases.
+- `algebra::Reduction::Quotient` preserves direct division in numeric
+  subexpressions, while symbolic division scales by a reciprocal. For
+  example, `x*(3/10)` and `x*3/10` get coefficients one binary64 step
+  apart. Review the latter rule only with a full solver replay. In a
+  public LP, 256 changed bounds moved thousands of prices despite an
+  unchanged matrix. Separate rounding fixed all seven affected power
+  examples on both measures.
+
+### Documented GAMS differences
+
+Match Python 0.6.4 for now. These are comparisons with documentation.
+No proprietary runtime was used. Reassess each after 0.7.0.
+
+- **Compile-time text length.** The [dollar control options for
+  `$setGlobal`](https://www.gams.com/latest/docs/UG_DollarControlOptions.html)
+  limit the text to 255 characters. Generate the example with
+  `"$setglobal a " + "x" * 256 + "\nscalar ok /1/; display ok;"`.
+  Both engines accept it and display 1.
+- **Stored zero in arithmetic.** The [extended arithmetic multiplication
+  and division tables](https://www.gams.com/latest/docs/UG_Parameters.html)
+  give ordinary zero for a finite nonzero number multiplied by EPS and
+  for EPS divided by that number. With `scalar a,b; a=3*eps; b=eps/3;
+  display a,b;` both engines retain EPS for both results. A dollar
+  condition can observe the distinction. The project's feature notes
+  report the same behavior for 55.2. Check that evidence before changing it.
 
 ## Observations
 
@@ -427,3 +547,224 @@ the next full sweep. One tiny linear objective still requires a scaled
 proof of unboundedness. The current result withholds optimality there.
 The recording harness now frees the solver process before decoding
 large MANAGE observations to reduce simultaneous memory use.
+
+## Public replay on 0.6.4
+
+The d84e88d replay matched 218/304 programs on the original metric
+and 224/304 for users. 95 of the original matches ran successfully.
+All 141 paired pre-solve states matched. The 286 audited jobs showed
+no unsupported success claims. 17 were still awaiting an observation,
+one Rust run timed out during host memory pressure, and 19 had a Rust
+feature gap. Among 44 user-visible differences, 28 concerned reduced
+costs and six concerned MIP bounds. Repeat the affected jobs and the
+timings before comparing speeds. Never use execution flags for public
+programs.
+
+Both synchronous and queued discrete solves price the fixed incumbent
+with the remaining time. An independent comparison on the pricing branch
+recovered the 393 random price differences. The first combined 889-job
+MIP and linear proof check had 790 original matches, 94 differences and
+five gaps with no flagged solve claims. See the interface note above
+for missing prices and the next full report for the integrated counts.
+
+## Mixed-integer nonlinear solver
+
+Native MINLP and MIQCP support includes propagation, relaxations,
+branching and independent incumbent checks. A numerical local candidate
+can guide the search without certifying a minimum or a bound. The current
+combined targeted run had 372 exact matches in 497 jobs, 92 differences
+and 33 feature gaps. No flagged claims occurred in that slice.
+The workspace check passed 441 engine tests, 12 native tests and 40
+harness tests including pricing of a binary incumbent with a free row.
+
+The first complete Ghana comparison against 0.6.4 used d84e88d with
+the 0cf3990 subset update now in 9bbff83. Two of four invocations
+matched fully. Both scenarios diverged before their first solves and
+in their file hashes. All 114 solves finished with zero flagged claims.
+The scenario label regression and its fix are described below.
+
+
+## Options and data exchange
+
+The runtime can project and match sets, clear records, declare and load,
+and stage compile-time GDX exports. Assignments validate scales before
+mutating any record. Embedded dimension hints and put file controls go
+through the existing host and I/O restrictions. After merging this work,
+1,273 of 1,278 targeted inputs matched exactly, four differed in Connect
+diagnostics and one reached the parser depth limit. The broader workspace
+check passed 477 engine tests, 12 native tests and 40 harness tests.
+
+
+## Independent saddle check
+
+The augmented Lagrangian search samples 32 axes plus diagonals. In
+a separate 40-variable example minimizing the sum of squares less
+twice the last square, the diagonals curve up but the last axis
+curves down. Python 0.6.4 and the earlier Rust build both accepted
+zero. Rust now withholds the minimum after finding two downhill steps
+on an unsampled axis and verifying feasibility. The positive control
+still passes. This deliberate safety difference is outside the corpus.
+
+The additional checks share the time limit. A release replay of
+c76fe038d9ed now returns the same resource interruption and iterate
+as the reference. The full replay at 101fc49 matched 13,574 exactly and
+14,178 for users in 14,870 tests. All 6,513 paired pre-solve states
+matched exactly and no incorrect solve claims were found. One more
+interrupted incumbent was feasible. The library now matches
+7/7 exactly, the tutorials 6/7 exactly and 7/7 for users, and the
+random stream 4,931/5,000 exactly and 4,996/5,000 for users.
+The workspace check passed 478 engine, 12 native and 40 harness tests.
+
+
+## Exact price correction
+
+The bound search corrects candidate duals on the original decimal rows.
+A candidate basis is only a hint. Every reported bound uses valid
+multipliers over the entire box, rounded outward. An optimal HiGHS status
+without a primal can trigger a single LP retry without presolve under the
+remaining limits. The combined check passed 483 engine, 12 native and 40
+harness tests. A targeted replay matched 804 of 881 jobs exactly with 73
+differences, four gaps and no flagged claims. The full public and test
+rows still precede these changes.
+
+## Scenario label regression
+
+Literals in a built-in `sameas` used as a loop or aggregate domain are
+comparisons. Interning them during parsing let a subsequent `execute_load`
+accept wildcard records outside the program universe. The parser now
+distinguishes those calls from declared symbols. The integrated replay
+of d87906c against 0.6.4 restored 4/4 exact and user matches. All 114
+solves, every pre-solve state and all generated files matched. The
+workflow ran in a clean private copy with its own earlier outputs.
+The four engine calls took 243.21 s in Rust and 420.49 s in Python.
+The 39-solve baseline took 100.85 s and 159.45 s respectively. These
+are shared-host measurements with controlled clock and heap inputs.
+The wall time of 381.51 s for the Rust replay includes the application,
+recording and comparison. Time the uninstrumented workflow separately.
+
+The targeted replay passed 3,394 of 3,418 exactly with 22 differences,
+two feature gaps and no flagged claims. The workspace passed 489 engine,
+12 native and 40 harness tests.
+
+## Sparse local descent checks
+
+Remove isolated positively curved coordinates before factoring the tangent
+system. When the remaining matrix would exceed the reference cap, probe the
+least diagonal curvature and a spread of free coordinates. Large problems
+still need inertia evidence or successful returning restarts. The dense
+restoration limit is checked before allocation.
+
+All eight previously blocked public programs now finish, four match the
+user criterion and four have differences in levels or reduced costs.
+None matches the stricter column and none has a wrong claim. A focused
+994-test replay recorded 726 exact matches and 785 user matches, with zero
+wrong claims. The full public row awaits a complete replay.
+
+## Integer costs and nonlinear refusals
+
+The integer cost change in 1e56da4 retries a strict MIP only after an
+infeasible returned point. Equality chains can recover a rounded integer
+cost but still require an independent bound. Integrated checks passed 1,052
+of 1,127 for users with one separate alternate optimum and no wrong claims.
+The 13 affected public jobs matched four for users with zero wrong claims.
+
+Nonlinear rejection now retains the iterate, accounts for a separate
+symbolic unboundedness proof and lets the automatic solver try a second
+search within the original limits. The final coefficient verdict cannot
+be reversed by a retry. The alternate point passes the original and
+collected equations plus a separate audit of the compiled coefficients.
+This caught four instances of a rounded factor inside a square in the
+development build. A tiny objective still needs a scaled check before
+any alternate optimality claim. The 215-job targeted replay gained
+94 user matches without a loss and recorded zero wrong claims. Workspace
+checks include 500 engine, 12 native and 40 harness tests. Rerun the
+complete corpus after the objective scaling pass.
+
+## Small objective units
+
+Objective scaling now uses the largest slope per relative step at the
+start, the candidate and a nearby point. Changing units also rescales
+objective bounds, the starting point and the other rows’ multipliers.
+After the retry, restore the original units and repeat the original and
+collected equation checks. The independent solver still uses binary
+powers for its separate confirmation. An extremely flat nonzero slope
+below the supported range remains an explicit gap.
+
+At ad13407's retry stage, a focused public release run matched five of
+the six blocked nonlinear programs for users and four exactly. Including
+the objective changes, the 3,138-job test slice matched 2,551 exactly
+and 2,841 for users. This gained 159 user matches over the previous
+full replay with no losses or incorrect solve claims. Full rows are
+updated only by complete replays.
+
+## Nonlinear primal verification
+
+The shared row check uses only this row's gradient. Relative tolerance
+requires room to move in the direction that repairs the residual. Beyond
+the absolute bound tolerance a point must pass a second check on the
+bound itself. Cancellation at large terms triggers the outward math
+library check in addition to the written and collected expression checks.
+Both solvers translate large fixed offsets before search, recheck after
+restoring coordinates and retain the original marginals.
+
+An initial attempt to retain failed iterates allowed an independent
+retry to claim a solution on a different set of coefficients. Regression
+tests cover a rounded square with and without a further free direction.
+A failed restart no longer erases a disagreement about feasibility.
+The final 3,249-program replay gained 98 user matches over f6665e3
+(3,049 total), with no lost user matches or wrong claims. Three of the
+last four random disagreements matched. The table still records complete
+sweeps only.
+
+## Integer bounds and random replay
+
+All 5,000 random seeds now match the 0.6.4 reference exactly, including
+all 5,000 pre-solve states. Rust took 3.39 s and Python 16.16 s.
+For a small integer problem whose first relaxation bound is inconclusive,
+`proof/certificate/projection.rs` projects out continuous variables with
+exact arithmetic and excludes strictly better integer slices. Budget
+exhaustion leaves the claim unproven. Independent variable bounds can
+also give an exact witness at an attained endpoint. Feasibility still
+requires both the original and the generated problem.
+
+A separate set of 922 repository cases gained seven user matches over
+f6665e3 with none lost. It had 847 exact, 893 user matches, one other
+optimum and no wrong claims. The full tests row still uses f6665e3.
+
+## Typed sparse assignments
+
+Independent indexed sums bind their key slots once per statement and
+preserve the ordered sparse walk. A singleton binding is read again for
+each execution. The ordinary evaluator handles rebinding, unproven domains
+and unsupported expressions. Of 2,826 selected repository cases, 2,809
+matched both measures, none lost a user match and none had a wrong claim.
+
+## Equation generation
+
+Generation now resolves ordinary parameter and field keys once per
+generation and streams independent relations through ordered, bound
+frames. Sums preserve operand order. A field lookup sees pending grid
+updates. Mixed sparse restrictions and unproven bindings retain the
+general walk, including its diagnostics. All 911 selected equation and
+domain cases matched both measures, with no wrong claims.
+
+## Native solver workers
+
+With the same HiGHS library, forcing a single worker on the Python
+side reproduced three different MIP solutions returned by the original
+bridge. Allowing two cores on the Rust side reproduced the recorded
+Python values on all three. One other public search still took another
+path at solve 117. The controlled two-core replay matched all 5,000
+random programs on both measures. All 893 previous user matches on
+the 922 integer and proof cases remained, with zero wrong claims.
+The 304-program row above still describes ad13407.
+
+## Sparse guard recheck
+
+Set guards can stop at the first qualifying tuple when every term is
+a validated membership test. Numeric sums retain ordered addition.
+A parameter range larger than the current axis now returns to the
+ordinary domain walker. Both paths discard partial local results before
+fallback. All 1,089 focused jobs matched on both measures. The 20.97 s
+Rust total versus 2.74 s Python includes isolated Python host startup in
+the data-route tests. Earlier Rust runs already showed that cost.

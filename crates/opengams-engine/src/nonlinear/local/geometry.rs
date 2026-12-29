@@ -14,6 +14,8 @@ pub(super) struct Modes {
     pub flat: Vec<Vec<f64>>,
     pub endpoint: Option<Vec<f64>>,
     pub negative: bool,
+    /// Explicit probes from the sparse fallback are already fully formed.
+    pub sampled: bool,
 }
 
 pub(super) fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -46,6 +48,68 @@ fn project(h: &[f64], n: usize, basis: &[f64]) -> Vec<f64> {
 
 fn finite(v: &[f64]) -> bool {
     v.iter().all(|x| x.is_finite())
+}
+
+/// A large problem can have a small coupled subsystem. A coordinate
+/// is isolated only if the Lagrangian has no mixed derivatives there
+/// and no inactive row depends on it. A zero slope only suffices on
+/// active rows, and its own scaled curvature must be strictly positive.
+fn reduce(
+    model: &opengams_native::nonlinear::Problem,
+    h: &[f64],
+    jac: &[f64],
+    face: &Face,
+    free: &mut Vec<usize>,
+) -> Option<Modes> {
+    let n = face.scale.len();
+    let mut diagonal = vec![0.; n];
+    let mut coupled = vec![false; n];
+    for (&[i, j], &v) in model.hessian.iter().zip(h) {
+        if i == j {
+            diagonal[i as usize] = v;
+        } else {
+            coupled[i as usize] = true;
+            coupled[j as usize] = true;
+        }
+    }
+    for (&[i, j], &v) in model.jacobian.iter().zip(jac) {
+        if v != 0. || !face.active[i as usize] {
+            coupled[j as usize] = true;
+        }
+    }
+    free.retain(|&j| coupled[j] || diagonal[j] * face.scale[j].powi(2) <= 2. * TOL);
+    if face.active.len().max(free.len()) <= DENSE && n.saturating_mul(free.len()) <= DENSE * DENSE {
+        return None;
+    }
+
+    // Above the dense limit, probe the smallest diagonal and a spread
+    // of coordinates. Neither test alone warrants accepting a minimum.
+    let mut modes = Modes {
+        sampled: true,
+        ..Default::default()
+    };
+    let movable = |j: usize| !face.pinned[j] && model.objective.is_none_or(|(col, _)| j != col);
+    if let Some(j) = (0..n).filter(|&j| movable(j)).min_by(|&i, &j| {
+        diagonal[i]
+            .partial_cmp(&diagonal[j])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    }) {
+        let mut axis = vec![0.; n];
+        axis[j] = face.scale[j];
+        modes.flat.push(axis);
+        modes.flat.push(
+            (0..n)
+                .map(|i| {
+                    if movable(i) {
+                        (i as f64).cos() * face.scale[i]
+                    } else {
+                        0.
+                    }
+                })
+                .collect(),
+        );
+    }
+    Some(modes)
 }
 
 impl System {
@@ -186,15 +250,15 @@ impl System {
     ) -> Result<Modes> {
         let x = &c.primal;
         let size = x.len().max(at.values.len());
-        if size > DENSE {
-            return Err(Diagnostic::gap(
-                self.line,
-                "active system exceeds dense tangent check limit",
-            ));
-        }
-        let free = (0..x.len())
+        let mut free = (0..x.len())
             .filter(|&j| !face.pinned[j])
             .collect::<Vec<_>>();
+        if size > DENSE || x.len() > super::SMALL && face.active.iter().all(|&active| active) {
+            let h = self.hessian(x, &c.multipliers)?;
+            if let Some(modes) = reduce(&self.problem, &h, &at.jac, face, &mut free) {
+                return Ok(modes);
+            }
+        }
         let n = free.len();
         let mut modes = Modes::default();
         if n == 0 {
@@ -204,12 +268,11 @@ impl System {
         let (rank, tangent) = self.tangent(at, face, &free, eps)?;
         if tangent.is_empty() {
             if rank < face.active.iter().filter(|&&v| v).count()
-                && n < x.len()
-                && !self
-                    .problem
-                    .hessian
-                    .iter()
-                    .any(|&[r, j]| !face.pinned[r as usize] && !face.pinned[j as usize])
+                && face.pinned.iter().any(|&v| v)
+                && !self.problem.hessian.iter().any(|&[r, j]| {
+                    free.binary_search(&(r as usize)).is_ok()
+                        && free.binary_search(&(j as usize)).is_ok()
+                })
             {
                 for upper in [false, true] {
                     let mut y = x.clone();
@@ -309,6 +372,45 @@ impl System {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn isolation_requires_a_positive_diagonal_and_no_cross_terms() {
+        let model = opengams_native::nonlinear::Problem {
+            jacobian: vec![[0, 0], [0, 1], [1, 2], [0, 3]],
+            hessian: vec![[1, 1], [2, 2], [3, 3], [4, 4], [5, 4], [5, 5], [6, 6]],
+            objective: Some((0, 1.)),
+            ..Default::default()
+        };
+        let mut face = Face {
+            scale: vec![1.; 7],
+            pinned: vec![false; 7],
+            active: vec![true, false],
+            near: vec![],
+            equal: vec![],
+            fixed: vec![],
+        };
+        let h = [2., 2., 2., 2., 0., 2., -3.];
+        let jac = [1., 0., 0., 1.];
+        let mut free = (0..7).collect();
+        assert!(reduce(&model, &h, &jac, &face, &mut free).is_none());
+        assert_eq!(free, [0, 2, 3, 4, 5, 6]);
+        face.active.resize(DENSE + 1, true);
+        let sampled = reduce(&model, &h, &jac, &face, &mut free).unwrap();
+        assert!(sampled.sampled);
+        assert_eq!(sampled.flat.len(), 2);
+        assert_eq!(sampled.flat[0], [0., 0., 0., 0., 0., 0., 1.]);
+        assert_eq!(sampled.flat[1][0], 0.);
+        // Isolation narrows the SVD only. The sparse probe at full
+        // width must still sample an isolated coordinate.
+        assert_eq!(sampled.flat[1][1], 1f64.cos());
+        face.pinned.fill(true);
+        assert!(
+            reduce(&model, &h, &jac, &face, &mut free)
+                .unwrap()
+                .flat
+                .is_empty()
+        );
+    }
+
     #[test]
     fn projection_keeps_cross_terms_and_negative_curvature() {
         let h = [2., 0., 1., 0., -3., 0., 1., 0., 1.];

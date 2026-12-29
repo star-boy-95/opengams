@@ -1,3 +1,4 @@
+//! Exercise the built-in nonlinear search, its stationarity checks and its refusal paths.
 use super::*;
 use crate::algebra::{Step::*, fold};
 use crate::arithmetic::Op;
@@ -559,5 +560,18 @@ fn better_point_at_the_iteration_limit_is_not_yet_a_minimum() {
         let y = r["primal"][1].as_f64().unwrap();
         assert!((f - expected).abs() < 1e-12);
         assert!((f - ((y - x.powi(3)).powi(2) + x.powi(6) * (x * x - 0.5))).abs() < 1e-15);
+    }
+}
+
+#[test]
+fn positive_diagonals_do_not_mask_a_late_downhill_axis() {
+    if !opengams_native::precise::available() {
+        return;
+    }
+    for (term, status) in [("-2*sqr(x('i40'))", 7), ("+2*sqr(x('i40'))", 2)] {
+        let out = solve_source(&format!(
+            "Set i /i1*i40/; Variable x(i),z; Equation f; f.. z=e=sum(i, sqr(x(i))){term}; Model m/all/; Solve m using NLP minimizing z;"
+        ));
+        assert_eq!(out["solves"][0]["model_status"], status, "{term}");
     }
 }
