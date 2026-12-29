@@ -399,6 +399,7 @@ impl<'a> Runtime<'a> {
             plan.filters.push(update.filter);
         }
         let mut staged = Vec::new();
+        let mut reduction = None;
         plan.walk(self, env, &mut |scope| {
             let Some(key) = self.key(&target.args, scope)? else {
                 return Ok(());
@@ -412,7 +413,12 @@ impl<'a> Runtime<'a> {
             if staged.len() >= MAX_ASSIGNMENT_RECORDS {
                 return Err(Diagnostic::gap(line, "assignment record limit"));
             }
-            staged.push((key, self.eval(value, scope)?));
+            let sum = reduction.get_or_insert_with(|| plan.prepare_sum(self, target, value, scope));
+            let x = match sum {
+                Some(sum) => sum.evaluate(&key)?,
+                None => self.eval(value, scope)?,
+            };
+            staged.push((key, x));
             Ok(())
         })?;
         if is_set {

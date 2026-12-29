@@ -1,6 +1,7 @@
 //! Fast paths for sparse domains. Only skip a tuple when the first test is
 //! false there, or a zero factor provably makes a full replacement zero.
 //! The record order must be the same as the original nested loops.
+mod reduction;
 mod segment;
 use crate::arithmetic::Op;
 use crate::ast::*;

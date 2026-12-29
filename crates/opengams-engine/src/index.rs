@@ -9,7 +9,7 @@ use crate::runtime::{Env, Runtime};
 use crate::sparse::Segment;
 
 const UNORDERED: &str = "is not ordered: its labels appear in another order earlier in the program. Declare the set before that place, or write $offOrder to use the order of the labels";
-const MAX_VISITS: usize = 50_000_000;
+pub(crate) const MAX_VISITS: usize = 50_000_000;
 
 #[derive(Default, Debug)]
 pub struct Domain {
