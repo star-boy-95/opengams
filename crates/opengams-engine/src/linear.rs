@@ -359,6 +359,29 @@ mod tests {
     use crate::{Job, run};
     use serde_json::json;
     #[test]
+    fn a_numerical_stop_does_not_certify_the_rounded_incumbent() {
+        if !opengams_native::HAS_HIGHS || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "variables x,y,z; x.lo=-1e12; x.up=1e12; y.lo=-1e12; y.up=1e12;
+                binary variable b; equations obj,e;
+                obj.. z=e=b+1000*x-1000.0000000001*y; e..x=e=y;
+                model m/all/; option mip=highs; solve m using mip min z;"
+                .into(),
+            ..Default::default()
+        });
+        let r = &out["solves"][0];
+        assert_eq!(r["solver"], "highs", "{out}");
+        if r["model_status"] == 1 {
+            // A solver able to settle the tiny slope must use the far bound.
+            assert!(r["objective"].as_f64().is_some_and(|v| v < -99.), "{r}");
+        } else {
+            assert_eq!(r["model_status"], 7, "{r}");
+            assert_eq!(r["solve_status"], 4, "{r}");
+        }
+    }
+    #[test]
     fn irrational_coefficients_are_checked_before_accepting_a_basis() {
         if !opengams_native::precise::available() {
             return;
