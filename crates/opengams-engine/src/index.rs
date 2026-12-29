@@ -179,6 +179,9 @@ impl Domain {
         if size > 16
             && let Some(scan) = self.scan(rt, env)
         {
+            if let Some(bound) = self.bound_relation(rt, env) {
+                return self.step(rt, 0, &mut frame, visit, &bound);
+            }
             for key in scan.tuples() {
                 if key.len() != self.axes.len() {
                     return Err(Diagnostic::gap(1, "sparse index arity"));
@@ -643,6 +646,75 @@ mod tests {
         assert_eq!(p["q"]["records"], json!([[[], 4.]]));
         assert_eq!(p["u"]["records"], json!([[["a"], 4.], [["c"], 4.]]));
     }
+    #[test]
+    fn sameas_restricts_a_relation_without_losing_its_tuple_or_subsets() {
+        let v = sample(
+            "set i/i1*i6/,s(i)/i1,i2,i5/,a(i,i)/i1.i3,i2.i4,i3.i5,i5.i5/;
+             alias(i,j,u,v);
+             parameter x(i,i),p(i,i),q(i,i),d(i);
+             x(i,j)=10*ord(i)+ord(j);
+             p(i,j)=sum(a(s,v)$(sameas(s,i)$sameas(j,v)),x(a));
+             q(i,j)=sum(a(s,v)$(sameas(v,j) and sameas(i,s)),x(s,v));
+             d(i)=sum(a(u,v)$(sameas(i,u) and sameas(v,u)),x(a));",
+        );
+        let p = &v["state"]["params"];
+        assert_eq!(
+            p["p"]["records"],
+            json!([
+                [["i1", "i3"], 13.],
+                [["i2", "i4"], 24.],
+                [["i5", "i5"], 55.]
+            ]),
+            "{v}"
+        );
+        assert_eq!(p["q"], p["p"]);
+        assert_eq!(p["d"]["records"], json!([[["i5"], 55.]]));
+    }
+
+    #[test]
+    fn sameas_equation_guard_preserves_column_order() {
+        let v = run(&Job {
+            source: "set i/i1*i6/,a(i,i)/i4.i1,i1.i5,i2.i4/; alias(i,j,u,v);
+                     variable x(i,i),z; equation row(i,i),obj;
+                     row(i,j)$sum(a(u,v)$(sameas(u,i)$sameas(v,j)),1).. x(i,j)=e=1;
+                     obj.. z=e=0; model m/all/; solve m using lp minimizing z;"
+                .into(),
+            options: crate::Options {
+                check_only: true,
+                ..Default::default()
+            },
+        });
+        assert_eq!(
+            v["solves"][0]["columns"],
+            json!([
+                ["z", []],
+                ["x", ["i1", "i5"]],
+                ["x", ["i2", "i4"]],
+                ["x", ["i4", "i1"]]
+            ]),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn sameas_cannot_hide_a_failing_predicate_or_rebind_itself() {
+        let v = sample(
+            "set i/i1*i6/, a(i,i)/i3.i5/; alias(i,j,u,v);
+             parameter p(i,i);
+             p(i,j)$(ord(i)=1)=sum(a(u,v)$((1/0) and sameas(i,u) and sameas(j,v)),1);",
+        );
+        assert_eq!(v["error"]["message"], "Division by zero", "{v}");
+        let v = sample(
+            "set i/i1*i20/, a(i)/i3,i5/; alias(i,j);
+             parameter p(i); p(a(i))=sum(a(j)$sameas(j,a),1);",
+        );
+        assert_eq!(
+            v["state"]["params"]["p"]["records"],
+            json!([[["i3"], 2.], [["i5"], 2.]]),
+            "{v}"
+        );
+    }
+
     #[test]
     fn shift_and_stage() {
         let v =
