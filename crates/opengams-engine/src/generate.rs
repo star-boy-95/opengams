@@ -96,7 +96,7 @@ impl Problem {
                     used[j] = true;
                 }
             } else {
-                for s in &r.expression {
+                for s in &r.folded {
                     if let Step::Column(j) = s {
                         used[*j] = true;
                     }
@@ -121,6 +121,9 @@ impl Problem {
                 if let Step::Column(j) = step {
                     *step = place[*j].map_or(Step::Absent(*j), Step::Column);
                 }
+            }
+            if r.affine.is_none() {
+                crate::proof::remove_additive_cancellations(&mut r.expression);
             }
         }
     }

@@ -261,9 +261,12 @@ impl System {
                     "original equation does not certify the nonlinear point",
                 ));
             }
+            // For a square system the reference uses the interval of
+            // the written equation. Its displayed value can lose a small
+            // term to cancellation even when both exact forms agree.
             if !holds(folded[i])
                 || !holds([values[i]; 2])
-                || !holds([residual; 2])
+                || (self.problem.objective.is_some() && !holds([residual; 2]))
                 || (r.affine.is_none() && !enclosure::original(&r.folded, x).is_some_and(holds))
             {
                 return Err(Diagnostic::gap(
@@ -428,6 +431,33 @@ pub fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
 mod tests {
     use super::*;
     use crate::{Job, run};
+    #[test]
+    fn rounded_square_activity_does_not_replace_the_interval_verdict() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let source = "variables x,y; x.l=1;y.l=1; equations a,b; a..x=e=1;b..sqr(x)+1e16-1e16-y=e=0; model m/all/; option cns=ipopt;solve m using cns;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        assert_eq!(out["solves"][0]["model_status"], 16, "{out}");
+        assert_eq!(out["solves"][0]["equation_levels"][1], -1.);
+    }
+
+    #[test]
+    fn cancelled_columns_inside_a_square_can_be_dropped_exactly() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let source = "variable x,y;y.fx=1; x.l=1;equation e;e..sqr(x+y-y)=e=1;model m/all/; option cns=ipopt; solve m using cns;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        assert_eq!(out["solves"][0]["model_status"], 16, "{out}");
+        assert_eq!(out["solves"][0]["columns"].as_array().unwrap().len(), 1);
+    }
     #[test]
     fn interrupted_points_feed_reporting_and_the_next_solve() {
         if !ipopt::available() || !opengams_native::precise::available() {

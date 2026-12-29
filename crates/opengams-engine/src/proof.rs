@@ -224,6 +224,67 @@ pub fn affine_enclosure(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
     ])
 }
 
+/// A dropped column may still occur below a nonlinear operator in the
+/// original expression. Track its signed multiplicity through additions
+/// and negations. Only substitute zero if it cancels *before* every other
+/// operation, independent of all remaining variables. Other expressions
+/// retain Absent markers and cannot certify a point by substitution.
+pub fn remove_additive_cancellations(steps: &mut [Step]) {
+    if !steps.iter().any(|op| matches!(op, Step::Absent(_))) {
+        return;
+    }
+    let mut stack: Vec<BTreeMap<usize, i64>> = Vec::new();
+    for &step in steps.iter() {
+        let value = match step {
+            Step::Number(_) | Step::Column(_) => BTreeMap::new(),
+            Step::Absent(j) => BTreeMap::from([(j, 1)]),
+            Step::Neg => {
+                let Some(mut a) = stack.pop() else {
+                    return;
+                };
+                for v in a.values_mut() {
+                    *v = -*v;
+                }
+                a
+            }
+            Step::Binary(op @ (Op::Add | Op::Sub)) => {
+                let (Some(b), Some(mut a)) = (stack.pop(), stack.pop()) else {
+                    return;
+                };
+                for (j, v) in b {
+                    let slot = a.entry(j).or_default();
+                    *slot += if op == Op::Add { v } else { -v };
+                    if *slot == 0 {
+                        a.remove(&j);
+                    }
+                }
+                a
+            }
+            other => {
+                let count = match other {
+                    Step::Function(_) => 1,
+                    Step::SmoothMin(_) => 3,
+                    _ => 2,
+                };
+                for _ in 0..count {
+                    if !stack.pop().is_some_and(|a| a.is_empty()) {
+                        return;
+                    }
+                }
+                BTreeMap::new()
+            }
+        };
+        stack.push(value);
+    }
+    if stack.len() == 1 && stack[0].is_empty() {
+        for step in steps {
+            if matches!(step, Step::Absent(_)) {
+                *step = Step::Number(0.);
+            }
+        }
+    }
+}
+
 /// A rounded zero must not erase a column from the original equation.
 pub fn exactly_zero(ops: &[Step]) -> bool {
     if let [Step::Number(x)] = ops {
@@ -507,6 +568,16 @@ pub use linear::{changed, verify};
 mod tests {
     use super::*;
     use Step::*;
+    #[test]
+    fn elimination_keeps_independent_unknowns_and_nonlinear_operands() {
+        use Step::*;
+        let mut mixed = [Absent(0), Absent(1), Binary(Op::Sub), Function("sqr")];
+        remove_additive_cancellations(&mut mixed);
+        assert!(matches!(mixed[0], Absent(_)));
+        let mut square = [Absent(0), Function("sqr"), Absent(0), Binary(Op::Sub)];
+        remove_additive_cancellations(&mut square);
+        assert!(matches!(square[0], Absent(_)));
+    }
     #[test]
     fn exact_before_collection() {
         let ops = [
