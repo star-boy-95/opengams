@@ -343,21 +343,32 @@ pub fn collect(ops: &[Step], line: usize) -> Result<Option<Affine>> {
 }
 
 pub fn fold(ops: &[Step], line: usize) -> Result<(Option<Affine>, Vec<Step>)> {
-    fold_sums(ops, line, &[])
+    fold_marked(ops, line, &[], 0)
 }
 
-/// Each marker identifies an addition between iterations. A true flag
-/// begins a new total. Markers are consumed only while generating the
-/// solver form. The source tape is kept intact for exact verification.
-pub(super) fn fold_sums(
+/// Instructions whose solver interpretation depends on the source
+/// expression. The independent verifier keeps the unmodified operations.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Reduction {
+    /// An addition between iterations. A true flag starts a new total.
+    Sum(bool),
+    /// Divide two data values directly. An affine expression divided by
+    /// a scalar instead scales its coefficients by the reciprocal.
+    Quotient,
+}
+
+/// Fold the suffix starting at `start`, including nested reductions.
+pub(super) fn fold_marked(
     ops: &[Step],
     line: usize,
-    sums: &[(usize, bool)],
+    reductions: &[(usize, Reduction)],
+    start: usize,
 ) -> Result<(Option<Affine>, Vec<Step>)> {
     let bad = || Diagnostic::gap(line, "invalid equation instruction sequence");
     let mut stack: Vec<Item> = Vec::new();
-    let mut markers = sums.iter().copied().peekable();
-    for (i, &op) in ops.iter().enumerate() {
+    let first = reductions.partition_point(|&(i, _)| i < start);
+    let mut markers = reductions[first..].iter().copied().peekable();
+    for (i, &op) in ops.iter().enumerate().skip(start) {
         let top = match op {
             Step::Number(x) if !x.is_finite() => {
                 let what = if x.is_nan() {
@@ -385,16 +396,24 @@ pub(super) fn fold_sums(
             Step::Binary(operator) => {
                 let b = stack.pop().ok_or_else(bad)?.finish();
                 let left = stack.pop().ok_or_else(bad)?;
-                if let Some((_, first)) = markers.next_if(|&(at, _)| at == i) {
-                    if operator != Op::Add {
-                        return Err(bad());
-                    }
-                    let total = if first {
-                        Item::Term(left.finish())
-                    } else {
-                        left
+                if let Some((_, reduction)) = markers.next_if(|&(at, _)| at == i) {
+                    let result = match (operator, reduction) {
+                        (Op::Add, Reduction::Sum(first)) => {
+                            let total = if first {
+                                Item::Term(left.finish())
+                            } else {
+                                left
+                            };
+                            total.accumulate(b)
+                        }
+                        (Op::Div, Reduction::Quotient) => {
+                            let x = left.finish().constant().ok_or_else(bad)?;
+                            let y = b.constant().ok_or_else(bad)?;
+                            Item::Term(Form::number(arithmetic::binary(Op::Div, x, y, line)?))
+                        }
+                        _ => return Err(bad()),
                     };
-                    stack.push(total.accumulate(b));
+                    stack.push(result);
                     continue;
                 }
                 let a = left.finish();
@@ -479,7 +498,7 @@ pub(super) fn fold_sums(
 mod tests {
     #[test]
     fn aggregate_collects_its_affine_part_across_nonlinear_terms() {
-        use super::{Step::*, fold, fold_sums};
+        use super::{Reduction::Sum, Step::*, fold, fold_marked};
         use crate::arithmetic::Op;
         let add = Binary(Op::Add);
         let q = Function("sqr");
@@ -494,7 +513,13 @@ mod tests {
             Number(1.),
             add,
         ];
-        let (linear, solver) = fold_sums(&source, 1, &[(3, true), (6, false), (8, false)]).unwrap();
+        let (linear, solver) = fold_marked(
+            &source,
+            1,
+            &[(3, Sum(true)), (6, Sum(false)), (8, Sum(false))],
+            0,
+        )
+        .unwrap();
         assert!(linear.is_none());
         assert_eq!(
             solver,
@@ -511,9 +536,14 @@ mod tests {
             ]
         );
         assert_eq!(fold(&source, 1).unwrap().1, source);
-        let nested = fold_sums(&source, 1, &[(3, true), (6, true), (8, false)])
-            .unwrap()
-            .1;
+        let nested = fold_marked(
+            &source,
+            1,
+            &[(3, Sum(true)), (6, Sum(true)), (8, Sum(false))],
+            0,
+        )
+        .unwrap()
+        .1;
         assert_eq!(
             nested,
             [

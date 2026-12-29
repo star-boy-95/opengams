@@ -214,6 +214,13 @@ the original equations, which remain necessary for correctness.
   reference retries decimal bounds at 128 digits for a direct, positive
   right-hand literal and distinct columns. Revisit this restriction on
   when to retry precision, keeping the outward check in all cases.
+- `algebra::Reduction::Quotient` preserves direct division in numeric
+  subexpressions, while symbolic division scales by a reciprocal. For
+  example, `x*(3/10)` and `x*3/10` get coefficients one binary64 step
+  apart. Review the latter rule only with a full solver replay. In a
+  public LP, 256 changed bounds moved thousands of prices despite an
+  unchanged matrix. Separate rounding fixed all seven affected power
+  examples on both measures.
 
 ### Documented GAMS differences
 

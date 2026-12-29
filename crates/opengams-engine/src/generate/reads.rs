@@ -367,9 +367,9 @@ mod tests {
             }
             let mut ops = Vec::new();
             b.expr(&rt, e.right, &Env::new(), &mut ops).unwrap();
-            let (_, folded) = algebra::fold_sums(&ops, e.head.line, &b.sums).unwrap();
+            let (_, folded) = algebra::fold_marked(&ops, e.head.line, &b.reductions, 0).unwrap();
             let keys = b.p.cols.into_iter().map(|c| c.key).collect::<Vec<_>>();
-            (ops, folded, b.sums, keys, b.instructions)
+            (ops, folded, b.reductions, keys, b.instructions)
         };
         assert_eq!(evaluate(true), evaluate(false));
     }
@@ -509,7 +509,7 @@ mod tests {
         let mut ops = Vec::new();
         b.expr(&rt, eq.right, &Env::new(), &mut ops).unwrap();
         assert_eq!(b.p.cols.len(), 4);
-        assert_eq!(b.sums.len(), 6);
+        assert_eq!(b.reductions.len(), 6);
     }
 
     #[test]
