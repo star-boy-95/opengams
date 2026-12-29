@@ -43,6 +43,12 @@ impl Token {
             Diagnostic::parse(self.line, self.col, msg)
         }
     }
+    pub fn empty_declaration(&self) -> Diagnostic {
+        self.error(format!(
+            "Empty {} declaration: a name is missing",
+            self.text
+        ))
+    }
     pub fn expected(&self, what: &str) -> Diagnostic {
         self.error(format!("expected {what} but found {}", self.describe()))
     }

@@ -3,6 +3,7 @@
 mod control;
 mod exchange;
 pub(crate) use exchange::load_items;
+mod model_list;
 mod optimization;
 mod put;
 mod table;
@@ -219,7 +220,7 @@ impl Parser<'_> {
                 }
                 self.take(";");
                 if names.is_empty() {
-                    return Err(kw.error(format!("Expected a name after {}", kw.text)));
+                    return Err(kw.empty_declaration());
                 }
                 Ok(Statement::Acronyms(kw.line, names))
             }
@@ -447,6 +448,7 @@ impl Parser<'_> {
         Ok((domain, implicit))
     }
     fn declarations(&mut self, kind: SymbolKind, subtype: &str) -> Result<Statement> {
+        let start = self.pos;
         let keyword = self.next();
         if matches!(kind, SymbolKind::Var | SymbolKind::Eq) && self.at("table") {
             return self.table(kind, subtype);
@@ -528,10 +530,15 @@ impl Parser<'_> {
             });
         }
         if items.is_empty() {
-            return Err(keyword.error(format!(
-                "Empty {} declaration: a name is missing",
-                keyword.text
-            )));
+            if kind == SymbolKind::Var {
+                let at = if subtype.is_empty() {
+                    &keyword
+                } else {
+                    &self.tokens[start - 1]
+                };
+                return Err(at.error("Empty Variable declaration: a name is missing"));
+            }
+            return Err(keyword.empty_declaration());
         }
         self.take(";");
         Ok(Statement::Declare(items))
@@ -889,6 +896,30 @@ mod tests {
                 } else {
                     result.unwrap();
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_declarations_use_the_start_of_the_keyword() {
+        for (input, name) in [
+            ("Model", "Model"),
+            ("Positive Variables", "Variable"),
+            ("File", "File"),
+            ("Acronym", "Acronym"),
+        ] {
+            for tail in [";", ""] {
+                let src = preprocess(&Job {
+                    source: format!("scalar n;\n  {input}{tail}"),
+                    ..Default::default()
+                })
+                .unwrap();
+                let err = parse(&src).unwrap_err();
+                assert_eq!((err.line, err.col), (2, 3));
+                assert_eq!(
+                    err.message,
+                    format!("Empty {name} declaration: a name is missing")
+                );
             }
         }
     }

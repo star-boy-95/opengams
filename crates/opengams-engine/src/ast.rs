@@ -207,7 +207,9 @@ pub struct ModelSpec {
 pub struct ModelEntry {
     pub symbol: String,
     pub negative: bool,
-    pub pair: Option<String>,
+    /// Empty for a plain inclusion or exclusion, otherwise the variables
+    /// matched to this equation in source order.
+    pub variables: Vec<String>,
 }
 #[derive(Debug)]
 pub struct Solve {

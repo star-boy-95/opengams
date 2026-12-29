@@ -250,8 +250,7 @@ impl<'a> Runtime<'a> {
                 }
                 Statement::Models(items) => {
                     for item in items {
-                        self.models
-                            .declare(item, self.source.modes(item.line).enabled("multir"))?;
+                        self.declare_model(item)?;
                     }
                 }
                 Statement::Define(e) => {

@@ -1,6 +1,7 @@
 //! Check visibility and data availability in textual order. Declarations are
 //! installed before execution, so runtime lookups alone cannot enforce this.
 mod domains;
+mod models;
 use crate::arithmetic::Op;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
@@ -233,8 +234,8 @@ impl<'a> Checker<'a> {
                 Statement::Models(items) => {
                     for item in items {
                         self.free(&item.name, "model", item.line)?;
-                        self.models
-                            .declare(item, self.source.modes(item.line).enabled("multir"))?;
+                        self.check_matches(item)?;
+                        self.models.declare(item, crate::model::Phase::Check)?;
                     }
                 }
                 Statement::Options(line, items) => {
@@ -314,7 +315,8 @@ impl<'a> Checker<'a> {
                         return Err(Diagnostic::eval(
                             line,
                             format!(
-                                "Equation '{name}' is defined, but was never declared (GAMS error 140). Add it to an Equation statement, or correct the name"
+                                "Equation '{name}' is defined, but was never declared (GAMS error 140). Add it to an Equation statement, or correct the name{}",
+                                self.suggestion(name)
                             ),
                         ));
                     }
@@ -662,6 +664,14 @@ impl<'a> Checker<'a> {
         let Some(model) = self.models.list.get(name) else {
             return Ok(());
         };
+        // The row matcher accepts a single column name per equation.
+        // Never allow an alternatives list to be read as an unmatched row.
+        if s.kind == "mcp" && model.pairs.values().any(|text| text.contains(':')) {
+            return Err(Diagnostic::gap(
+                s.line,
+                "MCP matches with alternative variables",
+            ));
+        }
         self.given.insert(s.objective.clone());
         for eq in &model.equations {
             if !self
