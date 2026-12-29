@@ -105,10 +105,7 @@ impl Problem {
         }
         for r in &mut self.rows {
             if let Some(a) = &mut r.affine {
-                a.terms = std::mem::take(&mut a.terms)
-                    .into_iter()
-                    .filter_map(|(j, x)| place[j].map(|p| (p, x)))
-                    .collect();
+                a.remap(&place);
             }
             for step in &mut r.expression {
                 if let Step::Column(j) = step {

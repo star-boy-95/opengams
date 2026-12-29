@@ -19,7 +19,7 @@ pub(crate) fn compile<'a>(
         Builder::new(n).ok_or_else(|| Diagnostic::gap(line, "nonlinear column count limit"))?;
     for r in rows {
         if let Some(a) = &r.affine {
-            b.affine(a.constant, a.terms.iter().map(|(&j, &c)| (j, c)))
+            b.affine(a.constant, a.ordered())
         } else {
             b.expression(&r.expression)
         }
@@ -266,7 +266,13 @@ impl System {
                     "collected equation does not certify the nonlinear point",
                 ));
             }
-            levels.push(values[i] + r.rhs);
+            let residual = if let Some(a) = &r.affine {
+                a.value(x)
+                    .ok_or_else(|| Diagnostic::gap(r.line, "missing activity column"))?
+            } else {
+                values[i]
+            };
+            levels.push(residual + r.rhs);
             i += 1;
         }
         if levels.iter().any(|v| !v.is_finite()) {

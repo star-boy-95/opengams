@@ -20,39 +20,79 @@ pub enum Step {
 pub struct Affine {
     pub constant: f64,
     pub terms: BTreeMap<usize, f64>,
+    // Column numbers follow first appearance anywhere in the problem.
+    // Residuals are evaluated in first appearance order within each row.
+    order: Vec<usize>,
 }
 impl Affine {
     fn number(x: f64) -> Self {
         Self {
             constant: x,
             terms: BTreeMap::new(),
+            order: Vec::new(),
         }
     }
     fn column(j: usize) -> Self {
         Self {
             constant: 0.0,
             terms: BTreeMap::from([(j, 1.0)]),
+            order: vec![j],
         }
     }
     fn scaled(mut self, x: f64) -> Self {
         if x == 0.0 {
             return Self::default();
         }
-        self.constant *= x;
+        self.constant = self.constant * x + 0.0;
         self.terms.retain(|_, a| {
             *a *= x;
             *a != 0.0
         });
+        if self.order.len() != self.terms.len() {
+            self.order.retain(|j| self.terms.contains_key(j));
+        }
         self
+    }
+    pub fn ordered(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+        self.order.iter().map(|&j| (j, self.terms[&j]))
+    }
+    pub fn remap(&mut self, place: &[Option<usize>]) {
+        self.order.retain_mut(|j| {
+            if let Some(new) = place[*j] {
+                *j = new;
+                true
+            } else {
+                false
+            }
+        });
+        self.terms = std::mem::take(&mut self.terms)
+            .into_iter()
+            .filter_map(|(j, x)| place[j].map(|p| (p, x)))
+            .collect();
+    }
+    #[cfg(any(test, feature = "native"))]
+    pub fn value(&self, x: &[f64]) -> Option<f64> {
+        self.ordered()
+            .try_fold(self.constant, |v, (j, c)| Some(v + c * x.get(j)?))
     }
     fn add(mut self, other: Self, subtract: bool) -> Self {
         let sign = if subtract { -1.0 } else { 1.0 };
         self.constant += sign * other.constant;
-        for (k, v) in other.terms {
-            let at = self.terms.entry(k).or_default();
-            *at += sign * v;
-            if *at == 0.0 {
-                self.terms.remove(&k);
+        for (k, v) in other.ordered() {
+            use std::collections::btree_map::Entry;
+            match self.terms.entry(k) {
+                Entry::Vacant(slot) => {
+                    slot.insert(sign * v);
+                    self.order.push(k);
+                }
+                Entry::Occupied(mut slot) => {
+                    let at = slot.get_mut();
+                    *at += sign * v;
+                    if *at == 0. {
+                        slot.remove();
+                        self.order.retain(|&j| j != k);
+                    }
+                }
             }
         }
         self
@@ -187,6 +227,25 @@ pub fn collect(ops: &[Step], line: usize) -> Result<Option<Affine>> {
 mod tests {
     use super::*;
     use Step::*;
+    #[test]
+    fn cancellation_and_reinsertion_change_the_evaluation_order() {
+        let terms = [
+            Column(2),
+            Column(0),
+            Binary(Op::Add),
+            Column(2),
+            Binary(Op::Sub),
+            Column(1),
+            Binary(Op::Add),
+            Column(2),
+            Binary(Op::Add),
+        ];
+        let mut a = collect(&terms, 1).unwrap().unwrap();
+        assert_eq!(a.order, [0, 1, 2]);
+        a.remap(&[Some(2), Some(0), Some(1)]);
+        assert_eq!(a.order, [2, 0, 1]);
+        assert_eq!(a.value(&[-1e16, 1., 1e16]), Some(1.));
+    }
     #[test]
     fn cancelled_terms_leave_the_original_intact() {
         let ops = [
