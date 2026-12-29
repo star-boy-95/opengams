@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "opengams-fast"
+dynamic = ["version"]
+description = "Optional native kernels for OpenGAMS"
+requires-python = ">=3.10"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_LICENSES"]
+
+[project.urls]
+Repository = "https://github.com/star-boy-95/opengams"

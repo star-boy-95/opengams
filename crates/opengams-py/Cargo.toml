@@ -1,0 +1,14 @@
+[package]
+name = "opengams-fast"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "opengams_fast"
+crate-type = ["cdylib"]
+
+[dependencies]
+opengams-core = { path = "../opengams-core" }
+pyo3 = { version = "0.28", features = ["abi3-py310"] }

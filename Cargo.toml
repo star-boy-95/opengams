@@ -1,0 +1,8 @@
+[workspace]
+members = ["crates/opengams-core", "crates/opengams-py"]
+resolver = "2"
+
+[workspace.package]
+version = "0.7.0"
+edition = "2021"
+license = "MIT"

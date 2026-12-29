@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from opengams import _backend as _backend
 from opengams.api import Container, Equation, Model, Parameter, Set, Sum, Variable, exp, log, sqr, sqrt
 from opengams.ir import ModelStatus, OptimizationProblem, ProblemType, SolveResult, SolveStatus
 from opengams.lang.runtime import ExecutionContext, GAMSRuntime

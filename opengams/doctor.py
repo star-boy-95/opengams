@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
 
+from opengams._backend import native
 from opengams._version import __version__
 from opengams.errors import OpenGAMSError
 
@@ -109,6 +110,7 @@ class DoctorReport:
         lines = [
             f"OpenGAMS Doctor (v{og_ver})",
             f"Platform: {sys_name} ({arch}) | Python {py_ver}",
+            f"Backend: {self.platform_info.get('backend', 'python')}",
             f"Status: {core_badge} | MANAGE workflows: {manage_badge} | Elapsed: {self.elapsed_seconds:.3f}s",
             "",
         ]
@@ -233,6 +235,7 @@ def _collect_platform_info() -> dict[str, str]:
         "python_version": platform.python_version(),
         "python_executable": sys.executable,
         "opengams_version": __version__,
+        "backend": "rust" if native is not None else "python",
     }
 
 
