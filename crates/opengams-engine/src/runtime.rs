@@ -20,6 +20,8 @@ mod system;
 use control::Transfer;
 pub(crate) use system::System;
 
+pub(crate) const MAX_ASSIGNMENT_RECORDS: usize = 5_000_000;
+
 /// A relation filter R(i,j) also binds R to the pair (i,j). A nested
 /// reduction may control R afresh. A loop-body assignment inherits it.
 #[derive(Clone, Default)]
@@ -392,8 +394,10 @@ impl<'a> Runtime<'a> {
         }
         let mut plan = Domain::build(self, &target.args, env, false)?;
         plan.filters.extend(cond);
-        let full = plan.replacement(self, target, value, env);
-        plan.filters.extend(full);
+        let replacement = plan.replacement(self, target, value, env);
+        if let Some(update) = &replacement {
+            plan.filters.push(update.filter);
+        }
         let mut staged = Vec::new();
         plan.walk(self, env, &mut |scope| {
             let Some(key) = self.key(&target.args, scope)? else {
@@ -405,7 +409,7 @@ impl<'a> Runtime<'a> {
                 let p = self.parameter(target)?;
                 self.validate_key(name, &p.domain, &key, line, !p.inferred)?;
             }
-            if staged.len() >= 5_000_000 {
+            if staged.len() >= MAX_ASSIGNMENT_RECORDS {
                 return Err(Diagnostic::gap(line, "assignment record limit"));
             }
             staged.push((key, self.eval(value, scope)?));
@@ -437,7 +441,7 @@ impl<'a> Runtime<'a> {
                 }
             }
         } else if let Some(p) = self.params.get_mut(name) {
-            if full.is_some() {
+            if replacement.is_some_and(|update| update.clear) {
                 p.clear();
             }
             for (key, x) in staged {
