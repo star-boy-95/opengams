@@ -99,7 +99,12 @@ fn error(msg: String) -> Diagnostic {
 }
 
 impl Runtime<'_> {
-    pub(super) fn candidate(&self, stmt: &Solve, p: &Problem) -> Result<Solution> {
+    pub(super) fn candidate(
+        &self,
+        stmt: &Solve,
+        p: &Problem,
+        infeasible: bool,
+    ) -> Result<Solution> {
         let kind = &stmt.kind;
         let name = self
             .options
@@ -114,7 +119,7 @@ impl Runtime<'_> {
                     .filter(|n| applies(n, kind))
             })
             .unwrap_or("auto");
-        if crate::proof::infeasible_constant(p)? {
+        if infeasible {
             return Ok(Solution {
                 model_status: 4,
                 solve_status: 1,

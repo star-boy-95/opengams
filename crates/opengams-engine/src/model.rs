@@ -320,13 +320,15 @@ impl Runtime<'_> {
         }
         self.system.check(stmt.line)?;
         let start = self.system.elapsed();
-        let p = crate::generate::generate(self, stmt)?;
+        let (mut p, constants) = crate::generate::generate(self, stmt)?;
         let ready = self.system.elapsed();
         self.solve_notices(&stmt.name, &p);
         let result = if self.options.check_only {
             crate::results::Solution::checked_model()
         } else {
-            self.candidate(stmt, &p)?
+            constants.solve(&mut p, |model, infeasible| {
+                self.candidate(stmt, model, infeasible)
+            })?
         };
         let observed = [ready - start, self.system.elapsed() - ready];
         let [generated, solved] = if let Some(times) = &self.options.solve_times {

@@ -3,7 +3,9 @@
 //! participates in deciding whether the equation as written holds.
 use crate::algebra::Step;
 use crate::arithmetic::Op;
+#[cfg(feature = "native")]
 use crate::error::{Diagnostic, Result};
+#[cfg(feature = "native")]
 use crate::generate::Problem;
 use num_rational::BigRational as Q;
 use num_traits::{One, Signed, ToPrimitive, Zero};
@@ -15,6 +17,9 @@ pub mod certificate;
 pub(crate) mod exact_lp;
 #[cfg(feature = "native")]
 pub mod quadratic;
+
+mod constants;
+pub(crate) use constants::Decisions;
 
 const MAX_BITS: u64 = 32_768;
 fn rational(x: f64) -> Option<Q> {
@@ -227,6 +232,7 @@ impl Exact {
         }
         stack.pop()
     }
+    #[cfg(feature = "native")]
     fn value(&self, mut read: impl FnMut(usize) -> Option<Q>) -> Option<Q> {
         let mut value = self.offset.clone();
         for (&j, coeff) in &self.coefficients {
@@ -257,7 +263,11 @@ pub(crate) fn affine_box(steps: &[Step], bounds: &[[f64; 2]]) -> Option<[f64; 2]
             _ => (),
         }
     }
-    let written = Exact::rebuild(&ops)?;
+    interval_of(&Exact::rebuild(&ops)?, |j| {
+        bounds.get(*columns.get(j)?).copied()
+    })
+}
+fn interval_of(written: &Exact, bounds: impl Fn(usize) -> Option<[f64; 2]>) -> Option<[f64; 2]> {
     let mut ends = [0.0_f64; 2];
     for (i, end) in ends.iter_mut().enumerate() {
         let mut v = written.offset.clone();
@@ -268,7 +278,7 @@ pub(crate) fn affine_box(steps: &[Step], bounds: &[[f64; 2]]) -> Option<[f64; 2]
         };
         for (&j, c) in &written.coefficients {
             let at = i ^ usize::from(c.is_negative());
-            let x = bounds.get(*columns.get(j)?)?[at];
+            let x = bounds(j)?[at];
             if x.is_infinite() {
                 if (c.is_negative() ^ x.is_sign_negative()) != outward.is_sign_negative() {
                     return None;
@@ -402,6 +412,7 @@ pub fn exactly_zero(ops: &[Step]) -> bool {
     Exact::rebuild(ops).is_some_and(|x| x.constant() && x.offset.is_zero())
 }
 
+#[cfg(feature = "native")]
 fn violates(sense: &str, v: &Q, tol: &Q) -> bool {
     match sense {
         "l" => v > tol,
@@ -409,77 +420,6 @@ fn violates(sense: &str, v: &Q, tol: &Q) -> bool {
         "e" => v.abs() > *tol,
         _ => false,
     }
-}
-
-pub fn eliminated(ops: &[Step], sense: &str, line: usize, name: &str) -> Result<()> {
-    let Some(eq) = Exact::rebuild(ops).filter(Exact::constant) else {
-        return Err(Diagnostic::gap(
-            line,
-            "cannot certify a row eliminated by holdfixed",
-        ));
-    };
-    let tol = rational(1e-6).ok_or_else(|| Diagnostic::gap(line, "invalid tolerance"))?;
-    if violates(sense, &eq.offset, &tol) {
-        let size = eq
-            .offset
-            .abs()
-            .to_f64()
-            .ok_or_else(|| Diagnostic::gap(line, "row residual too large"))?;
-        return Err(Diagnostic::eval(
-            line,
-            format!(
-                "Equation {name} has only fixed variables or terms that cancel and is infeasible by {size}"
-            ),
-        ));
-    }
-    Ok(())
-}
-
-pub fn infeasible_constant(p: &Problem) -> Result<bool> {
-    #[cfg(feature = "native")]
-    let fixed = std::cell::OnceCell::new();
-    for row in &p.rows {
-        if row.sense == "n" || row.pair.is_some() {
-            continue;
-        }
-        let Some(a) = &row.affine else {
-            #[cfg(feature = "native")]
-            if row.expression.iter().all(|op| match op {
-                Step::Column(j) => p.cols[*j].lo == p.cols[*j].up,
-                Step::Absent(_) => false,
-                _ => true,
-            }) {
-                let x = fixed.get_or_init(|| {
-                    p.cols
-                        .iter()
-                        .map(|v| if v.lo == v.up { v.lo } else { 0. })
-                        .collect::<Vec<_>>()
-                });
-                if let Some([low, high]) = crate::tape::enclosure::original(&row.expression, x)
-                    && (row.sense != "g" && low > 1e-6 || row.sense != "l" && high < -1e-6)
-                {
-                    return Ok(true);
-                }
-            }
-            continue;
-        };
-        if a.terms.keys().any(|&j| p.cols[j].lo != p.cols[j].up) {
-            continue;
-        }
-        let Some(value) = Exact::rebuild(&row.expression).and_then(|f| {
-            f.value(|j| {
-                let v = p.cols.get(j)?;
-                if v.lo == v.up { rational(v.lo) } else { None }
-            })
-        }) else {
-            continue;
-        };
-        let tol = rational(1e-6).ok_or_else(|| Diagnostic::gap(row.line, "invalid tolerance"))?;
-        if violates(row.sense, &value, &tol) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 #[cfg(feature = "native")]
@@ -694,6 +634,16 @@ mod linear {
             return Err(gap("invalid reduced costs"));
         }
         for (i, row) in p.rows.iter().enumerate() {
+            if row.sense == "n" {
+                // A free row must retain a well-defined value. It has no
+                // residual constraint and its multiplier has to vanish.
+                if !row.residual(&result.primal)?.is_finite()
+                    || !integer && result.duals.get(i) != Some(&0.)
+                {
+                    return Err(gap("invalid free row"));
+                }
+                continue;
+            }
             let size = RowSlack::new(p, row, &result.primal, integer)
                 .ok_or_else(|| gap("invalid coefficient or point"))?;
             let allowed = |v: &Q| q(size.allowed(1e-7, v.is_positive()));
@@ -814,14 +764,15 @@ mod tests {
             crate::algebra::collect(&ops, 1).unwrap().unwrap().constant,
             0.0
         );
-        assert!(eliminated(&ops, "e", 1, "e").is_err());
-        assert!(eliminated(&ops, "g", 1, "e").is_ok());
+        let mut d = Decisions::default();
+        assert!(d.eliminated(&ops, &[], "e", 1, "e").is_err());
+        assert!(d.eliminated(&ops, &[], "g", 1, "e").is_ok());
     }
     #[test]
     fn absent_columns_are_distinct() {
         let same = [Absent(0), Absent(0), Binary(Op::Sub)];
-        assert!(eliminated(&same, "e", 1, "e").is_ok());
+        assert!(Exact::rebuild(&same).unwrap().constant());
         let other = [Absent(0), Absent(1), Binary(Op::Sub)];
-        assert!(eliminated(&other, "e", 1, "e").is_err());
+        assert!(!Exact::rebuild(&other).unwrap().constant());
     }
 }

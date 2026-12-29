@@ -73,6 +73,21 @@ impl Range {
         }
         Some(Self { lo, hi })
     }
+    // The reference allows 2^-49 absolute libm error, plus the
+    // distance from the rounded midpoint (both functions are 1-Lipschitz).
+    fn trig(&self, cosine: bool, c: Context) -> Option<Self> {
+        let center = 0.5 * self.lo.nearest()? + 0.5 * self.hi.nearest()?;
+        let mid = D::from_double(center)?;
+        let d = self.hi.add(&mid.neg(), c, Upper)?;
+        let e = mid.add(&self.lo.neg(), c, Upper)?;
+        let r = extreme(d, e, false).add(&D::from_double(2f64.powi(-49))?, c, Upper)?;
+        let v = D::from_double(if cosine { center.cos() } else { center.sin() })?;
+        Some(Self {
+            lo: extreme(v.add(&r.neg(), c, Lower)?, D::integer(-1), false),
+            hi: extreme(v.add(&r, c, Upper)?, D::integer(1), true),
+        })
+    }
+
     fn square(&self, c: Context) -> Option<Self> {
         let a = self.abs();
         Some(Self {
@@ -186,6 +201,7 @@ fn evaluate(ops: &[Step], x: &[f64], c: Context) -> Option<Range> {
                 match name {
                     "abs" => a.abs(),
                     "sqr" => a.square(c)?,
+                    "sin" | "cos" => a.trig(name == "cos", c)?,
                     "sqrt" => a.rounded(Unary::Sqrt, c)?,
                     "log" => a.rounded(Unary::Log, c)?,
                     "exp" => a.rounded(Unary::Exp, c)?,

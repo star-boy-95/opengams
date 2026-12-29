@@ -120,11 +120,15 @@ impl Decimal {
     fn text(&self) -> String {
         format!("{}e{}", self.coefficient, self.exponent)
     }
-    pub fn out(&self, side: Side) -> Option<f64> {
+    pub fn nearest(&self) -> Option<f64> {
         if self.zero() {
             return Some(if self.minus_zero { -0. } else { 0. });
         }
-        let nearest = self.text().parse::<f64>().ok()?;
+        let v = self.text().parse::<f64>().ok()?;
+        v.is_finite().then_some(v)
+    }
+    pub fn out(&self, side: Side) -> Option<f64> {
+        let nearest = self.nearest()?;
         let actual = Self::from_double(nearest)?;
         Some(match (side, actual.cmp(self)) {
             (Lower, Ordering::Greater) => nearest.next_down(),

@@ -234,13 +234,20 @@ impl Certificate {
         let mut offset = None;
         let mut obj_rows = 0;
         for row in &p.rows {
+            if row.sense == "n" {
+                // Retain the dual coordinate, but a free row supplies
+                // no constraint and cannot contribute any bound.
+                rows.push(Cut {
+                    sense: "n",
+                    form: Exact::default(),
+                });
+                continue;
+            }
             let form = Exact::written(row)?;
             if form.coefficients.keys().any(|&j| j >= p.cols.len()) {
                 return None;
             }
-            if row.sense != "n"
-                && let Some(coef) = row.affine.as_ref()?.terms.get(&0)
-            {
+            if let Some(coef) = row.affine.as_ref()?.terms.get(&0) {
                 obj_rows += 1;
                 if row.sense == "e" {
                     offset = Some(row.rhs / coef);

@@ -160,6 +160,7 @@ fn model_error(s: &Solve, message: impl Into<String>) -> Diagnostic {
 #[derive(Default)]
 struct Builder {
     p: Problem,
+    constants: crate::proof::Decisions,
     lookup: HashMap<String, HashMap<Key, usize>>,
     hold: bool,
     instructions: usize,
@@ -555,8 +556,9 @@ impl Builder {
                     if vacuous || sense == "n" {
                         return Ok(());
                     }
-                    return crate::proof::eliminated(
+                    return self.constants.eliminated(
                         &expression,
+                        &self.p.cols,
                         sense,
                         line,
                         &full(&rt.labels, name, &key),
@@ -602,7 +604,7 @@ fn unary(name: &str) -> Option<&'static str> {
     .find(|&n| n == name)
 }
 
-pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<Problem> {
+pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<(Problem, crate::proof::Decisions)> {
     let name = &s.name;
     let m = rt
         .models
@@ -677,7 +679,11 @@ pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<Problem> {
             pair.is_some(),
         )?;
     }
-    b.p.drop_unused(!s.objective.is_empty());
+    let objective = !s.objective.is_empty();
+    if s.kind != "mcp" && !rt.options.check_only {
+        b.constants.check(&b.p, objective);
+    }
+    b.p.drop_unused(objective);
     if matches!(s.kind.as_str(), "rmip" | "rminlp" | "rmiqcp") {
         for col in &mut b.p.cols {
             col.integer = false;
@@ -685,9 +691,12 @@ pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<Problem> {
     }
     if s.kind == "mcp" {
         b.p.match_pairs(rt, s, &m.pairs)?;
+        if !rt.options.check_only {
+            b.constants.check(&b.p, false);
+        }
     }
     b.p.validate(rt, s)?;
-    Ok(b.p)
+    Ok((b.p, b.constants))
 }
 
 impl Problem {
