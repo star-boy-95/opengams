@@ -40,7 +40,7 @@ pub(crate) fn prefix(source: &Source) -> Result<Program> {
 }
 fn parse_program(source: &Source, partial: bool) -> Result<Program> {
     let mut p = Parser {
-        compile_time: false,
+        compile_time: None,
         source,
         tokens: lex(&source.text)?,
         pos: 0,
@@ -107,7 +107,7 @@ fn parse_program(source: &Source, partial: bool) -> Result<Program> {
 }
 
 struct Parser<'s> {
-    compile_time: bool,
+    compile_time: Option<constant::Input<'s>>,
     source: &'s Source,
     tokens: Vec<Token>,
     pos: usize,
@@ -683,7 +683,9 @@ impl Parser<'_> {
             let Some((op, prec)) = Op::parse(&tok.text.to_ascii_lowercase()) else {
                 break;
             };
-            if prec < min || self.compile_time && op == Op::When && tok.start != self.prev().end {
+            if prec < min
+                || self.compile_time.is_some() && op == Op::When && tok.start != self.prev().end
+            {
                 break;
             }
             let line = tok.line;
@@ -705,6 +707,11 @@ impl Parser<'_> {
                     break;
                 }
             }
+            if let Some(input) = self.compile_time
+                && !self.at(")")
+            {
+                return Err(input.fail(self.peek().line, "missing ')'"));
+            }
             self.expect(")")?;
         }
         Ok(args)
@@ -725,7 +732,7 @@ impl Parser<'_> {
                 let declared = self.program.names.contains_key(&name);
                 if reserved(&name) {
                     if name == "undf"
-                        && !self.compile_time
+                        && self.compile_time.is_none()
                         && !self.source.modes(line).enabled("undf")
                     {
                         return self
@@ -743,7 +750,8 @@ impl Parser<'_> {
                     Expr::Number(std::f64::consts::PI)
                 } else if !declared
                     && (listed(NULLARY, &name)
-                        || self.at("(") && (self.compile_time || listed(FUNCTIONS, &name)))
+                        || self.at("(")
+                            && (self.compile_time.is_some() || listed(FUNCTIONS, &name)))
                 {
                     let args = if self.take("(") {
                         self.args(depth)?
@@ -762,7 +770,12 @@ impl Parser<'_> {
                 }
                 Expr::Tuple(args)
             }
-            _ => return Err(token.error(format!("Unexpected {} in expression", token.describe()))),
+            _ => {
+                if let Some(input) = self.compile_time {
+                    return Err(input.operand_error(&token));
+                }
+                return Err(token.error(format!("Unexpected {} in expression", token.describe())));
+            }
         };
         self.program.exprs.add(line, expr)
     }
@@ -856,7 +869,7 @@ pub(super) fn compile_value(
         prefix(source)?
     };
     let mut parser = Parser {
-        compile_time: true,
+        compile_time: Some(constant::Input::Directive(text)),
         source,
         tokens,
         pos: 0,
@@ -872,20 +885,13 @@ pub(super) fn compile_value(
     let options = crate::Options::default();
     let mut rt = crate::runtime::Runtime::new(&parser.program, source, &options);
     rt.install_declarations()?;
-    let value = constant::evaluate(&parser, id, text, line, Some(&rt), condition)?;
+    let value = constant::evaluate(&parser, id, line, Some(&rt), condition)?;
     Ok((value, end))
 }
 
 // Constant expressions in slash data cannot reference runtime symbols.
 pub fn constant(text: &str, line: usize, source: &Source) -> Result<f64> {
     let s = text.trim().to_ascii_lowercase();
-    let fail = |msg: &str| {
-        Diagnostic::parse(
-            line,
-            0,
-            format!("Invalid constant expression {}: {msg}", quoted(&s)),
-        )
-    };
     if !(s.starts_with('[') && s.ends_with(']') || s.starts_with('{') && s.ends_with('}')) {
         return Err(Diagnostic::parse(
             line,
@@ -900,28 +906,26 @@ pub fn constant(text: &str, line: usize, source: &Source) -> Result<f64> {
         return arithmetic::literal(inner.trim(), line, source.modes(line), true);
     }
     let tokens = constant::tokens(&inner, line)?;
+    let input = constant::Input::Data {
+        raw: &s,
+        body: &inner,
+    };
     let mut parser = Parser {
-        compile_time: true,
+        compile_time: Some(input),
         source,
         tokens,
         pos: 0,
         nesting: 0,
         program: Program::default(),
     };
-    let id = parser.expr(0, 0).map_err(|e| {
-        if e.message.starts_with("expected ')'") {
-            fail("missing ')'")
-        } else {
-            e
-        }
-    })?;
+    let id = parser.expr(0, 0)?;
     if !parser.end() {
-        return Err(fail(&format!(
-            "unexpected {}",
-            quoted(&inner[parser.peek().start..])
-        )));
+        return Err(input.fail(
+            line,
+            format!("unexpected {}", quoted(&inner[parser.peek().start..])),
+        ));
     }
-    constant::evaluate(&parser, id, &s, line, None, false)
+    constant::evaluate(&parser, id, line, None, false)
 }
 
 #[cfg(test)]

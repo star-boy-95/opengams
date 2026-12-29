@@ -9,6 +9,49 @@ use crate::lexer::{Token, lex};
 use crate::runtime::Runtime;
 use crate::source::{Source, format_number};
 
+/// Keep the spelling used in diagnostics separate from the normalized
+/// expression between data brackets. Directives are reported at column 1.
+#[derive(Clone, Copy)]
+pub(super) enum Input<'a> {
+    Directive(&'a str),
+    Data { raw: &'a str, body: &'a str },
+}
+
+impl<'a> Input<'a> {
+    fn body(self) -> &'a str {
+        match self {
+            Self::Directive(text) => text,
+            Self::Data { body, .. } => body,
+        }
+    }
+
+    pub(super) fn fail(self, line: usize, message: impl std::fmt::Display) -> Diagnostic {
+        match self {
+            Self::Directive(text) => Diagnostic::lex(
+                line,
+                1,
+                format!(
+                    "Invalid compile-time expression {}: {message}",
+                    quoted(text.trim())
+                ),
+            ),
+            Self::Data { raw, .. } => Diagnostic::parse(
+                line,
+                0,
+                format!("Invalid constant expression {}: {message}", quoted(raw)),
+            ),
+        }
+    }
+
+    pub(super) fn operand_error(self, token: &Token) -> Diagnostic {
+        let near: String = self.body()[token.start..].chars().take(20).collect();
+        self.fail(
+            token.line,
+            format!("expected a number, function or '(' at {}", quoted(&near)),
+        )
+    }
+}
+
 /// Directive comparisons accept == and !=. The operands of sameas are
 /// words even when they could spell a number or a declaration name.
 pub(super) fn tokens(text: &str, line: usize) -> Result<Vec<Token>> {
@@ -53,16 +96,18 @@ pub(super) fn tokens(text: &str, line: usize) -> Result<Vec<Token>> {
 pub(super) fn evaluate(
     parser: &Parser<'_>,
     root: Id,
-    text: &str,
     line: usize,
     runtime: Option<&Runtime<'_>>,
     condition: bool,
 ) -> Result<f64> {
     let source = parser.source;
+    let input = parser
+        .compile_time
+        .ok_or_else(|| Diagnostic::gap(line, "missing constant input"))?;
     let ctx = Context {
         source,
         exprs: &parser.program.exprs,
-        text,
+        input,
         line,
         runtime,
         nonstop: runtime.is_none() && source.modes(line).enabled("undf"),
@@ -82,7 +127,7 @@ pub(super) fn evaluate(
     if !ctx.nonstop
         && !converted
         && !is_na(value)
-        && (value.is_nan() || value.is_infinite() && !text.contains("inf"))
+        && (value.is_nan() || value.is_infinite() && !input.body().contains("inf"))
     {
         return Err(ctx.fail("the result is undefined, which data can only be after $onUNDF"));
     }
@@ -100,7 +145,7 @@ pub(super) fn evaluate(
 struct Context<'a, 'r> {
     source: &'a Source,
     exprs: &'a Expressions,
-    text: &'a str,
+    input: Input<'a>,
     line: usize,
     runtime: Option<&'a Runtime<'r>>,
     nonstop: bool,
@@ -109,20 +154,7 @@ struct Context<'a, 'r> {
 
 impl Context<'_, '_> {
     fn fail(&self, message: impl std::fmt::Display) -> Diagnostic {
-        let expr = quoted(self.text.trim());
-        if self.runtime.is_some() {
-            Diagnostic::lex(
-                self.line,
-                1,
-                format!("Invalid compile-time expression {expr}: {message}"),
-            )
-        } else {
-            Diagnostic::parse(
-                self.line,
-                0,
-                format!("Invalid constant expression {expr}: {message}"),
-            )
-        }
+        self.input.fail(self.line, message)
     }
 
     fn checked(&self, value: f64, args: &[f64]) -> Result<f64> {
@@ -357,6 +389,40 @@ mod tests {
             source: text.into(),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn malformed_operands_are_reported_in_their_expression_context() {
+        for (text, why) in [
+            (
+                "1 + %x% + 2",
+                "expected a number, function or '(' at '%x% + 2'",
+            ),
+            ("abs(2+)", "expected a number, function or '(' at ')'"),
+            ("2 +", "expected a number, function or '(' at ''"),
+            ("(3+4", "missing ')'"),
+            (
+                "1 + %ébcdefghijklmnopqrstuv",
+                "expected a number, function or '(' at '%ébcdefghijklmnopqrs'",
+            ),
+        ] {
+            let v = evaluate(&format!("\n$eval n {text}"));
+            let error = &v["error"];
+            assert_eq!(error["kind"], "LexError", "{v}");
+            assert_eq!(error["line"], 2);
+            assert_eq!(error["col"], 1);
+            assert_eq!(
+                error["message"],
+                format!("Invalid compile-time expression '{text}': {why}")
+            );
+        }
+        let v = evaluate("scalar a /[1+%x%]/;");
+        assert_eq!(v["error"]["kind"], "ParseError");
+        assert_eq!(v["error"]["col"], 0);
+        assert_eq!(
+            v["error"]["message"],
+            "Invalid constant expression '[1+%x%]': expected a number, function or '(' at '%x%'"
+        );
     }
 
     #[test]
