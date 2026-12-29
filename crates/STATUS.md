@@ -12,24 +12,24 @@ HiGHS runs through a small native boundary. The harness compares all
 symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
-The integrated MANAGE replay at ee06317 matched all four programs,
+The integrated MANAGE replay at b224c04 matched all four programs,
 114 solves, pre-solve states and generated files on 0.6.4. The 39-solve
-baseline took 51.61 s in Rust and 159.45 s in Python. All four engine
-calls took 120.01 s and 420.49 s respectively. The Rust workflow including
-the application, recording and comparisons took 226.85 s. The runs
+baseline took 46.32 s in Rust and 159.45 s in Python. All four engine
+calls took 107.19 s and 420.49 s respectively. The Rust workflow including
+the application, recording and comparisons took 218.94 s. The runs
 used the same clock and memory inputs. Earlier baseline times were
-60.59 s at 98ad054, 66.70 s at 17638fc and 69.13 s at d7ad92a.
-Reaching 30 s requires cutting another 42% off the current time.
+51.61 s at ee06317, 60.59 s at 98ad054 and 66.70 s at 17638fc.
+Reaching 30 s requires cutting another 35% off the current time.
 Repeat on a quiet host before using these figures to predict deployment times.
 
 Single-core diagnostics with live clocks measured the baseline at 68.00 s
-before 9c9f4c7, 61.96 s after resolving directives and 50.58 s after
-d204ede, dc1c8c1 and 3e87bab. A compact index for set membership, one
-domain check per target compiled at the start of the walk and single-pass
-checks on reads brought assignments from 33.78 to 24.48 s and generation
-from 9.30 to 7.34 s. Candidate evaluation took 7.83 s, solving 4.51 s,
-source processing 1.79 s, applying results 1.77 s and verification 0.78 s.
-The next targets are repeated guard lookups and key construction.
+before 9c9f4c7, 61.96 s after resolving directives, 50.58 s with compact
+membership indexes and single-pass checks, 45.92 s after planning filter
+reads (4a518fd) and 44.63 s after planning repeated assignments (b224c04).
+Assignments dropped from 33.78 to 19.14 s and equation generation from
+9.30 to 6.62 s. Candidate evaluation took 7.94 s, solving 4.62 s, applying
+results 1.79 s, source processing 1.72 s and verification 0.79 s.
+The next targets are field reads, subscript resolution and candidate evaluation.
 
 The generation change at d7ad92a matched 4,425 of 4,530 focused jobs
 for users, with three gains, no losses and no wrong claims. A release
@@ -45,26 +45,29 @@ recursive visits down the left side. Native call depth is still bounded.
 Near the reference's host-dependent recursion limit the engine reports
 an explicit gap when it cannot decide whether Python would accept a job.
 
-The full 0.6.4 repository replay at 98ad054 matched 14,124 of 14,870
-jobs on the original measure and 14,599 for users. There were 249 user
-differences, one independently verified other optimum and 21 unsupported
-jobs. All 6,520 paired pre-solve states matched exactly and there were
-no wrong solve claims. A time-limited MINLP found an incumbent only in
-Rust. Compared with 17638fc, four user matches were gained and nine lost.
-One loss is the deliberate source location correction described below.
-Seven were solutions adjacent to an active lower bound. The last was a
-quadratic with a zero eigenvalue for the exact decimal input. Commits
-71557c0 and ee06317 recovered all eight in a 361-job release and debug
-replay with no user losses or wrong claims. Saddle checks still reject the
-negative direction. Keep the full replay totals until the next complete run.
+The full 0.6.4 repository replay with the b224c04 binary matched 14,132
+of 14,870 inputs on the original measure and 14,607 for users. There
+were 242 user differences, one independently verified other optimum
+and 20 unsupported jobs. All 6,520 paired pre-solve states matched exactly
+and there were no wrong solve claims. Compared with 98ad054, eight user
+matches were gained and none lost. The recovered optima include seven
+points adjacent to a bound (71557c0) and one quadratic with an exact
+zero eigenvalue (ee06317). An asynchronous job consumed all its host
+readings in this run but had a different objective and remains a mismatch.
 
-The 11,307 successful user matches took 217.00 s Rust and 375.71 s Python.
-The 10,836 successes matching the original measure took 210.20 s versus
-337.03 s. Across all jobs including different outcomes and refusals,
-the totals were 426.59 s and 432.08 s. The Rust sweep took 477.50 s wall
+The 11,315 successful user matches took 217.12 s Rust and 376.27 s Python.
+The 10,844 successes matching the original measure took 210.33 s versus
+337.59 s. Across all jobs including different outcomes and refusals,
+the totals were 427.68 s and 432.08 s. The Rust sweep took 478.93 s wall
 time. These include startup of isolated Python processes on the enabled
 host paths. The current priorities are public solver inputs, matching
 solver verification decisions and replaying asynchronous job readiness.
+
+The new GDX declaration directive (f5e0241) gained all 12 reference
+cases on a separate replay of 1,596 inputs, with 1,589 matches and no
+losses. It validates metadata, emits declarations in dependency order
+and reuses the ordinary load path while preserving an open input file.
+Include those gains in the table only after a new complete replay.
 
 The complete public replay at ad13407 matched 252/304 on the original
 measure and 267/304 for users. The 14 new user matches preserved all 253
@@ -91,7 +94,17 @@ claims in 269 audits. Engine times were 615.44 s Rust and 1,118.39 s
 Python. The 147 successful user matches alone took 214.69 s and 401.07 s.
 Rust wall time was 728.23 s on this shared host. One matching energy
 model (0118bf01) rose from 6.84 to 89.08 s and took 88.63 s on a repeat
-at ee06317. Investigate before attributing the slowdown to host load.
+at ee06317. Most time was spent propagating source bounds after every
+round. Revisiting only affected rows (1e0a452) and trying the exact dual
+bound before the extra rounds (1364b2e) brought this input to 11.89 s
+versus 21.32 s in Python. Both comparisons still match and all 1,983
+linear matches held across 2,023 focused inputs.
+
+For 6958bcef the Python reference with six workers returned 7/4 on the
+second solve, while the two-core Rust run returned 8/1. Repeating Python
+with two workers also returned 8/1. On either candidate the two exact
+checks agree on whether an incumbent can be certified. Recheck with six
+cores available to Rust. The recorded comparison stays different.
 
 The 289 audited jobs took 950.27 s in Rust and 1,416.44 s in Python.
 Among the 143 successful user matches, the times were 326.63 s and
