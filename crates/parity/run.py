@@ -21,6 +21,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
+import steel
 from controlled import scratch
 from random_models import program
 from reference import ROOT, observe
@@ -315,7 +316,7 @@ def reference_worker(data, timeout, *, trusted=False):
     return json.loads(proc.stdout)
 
 
-def replay(job, run, args, folder=None):
+def replay(job, run, args, folder=None, published=None):
     if "unavailable" in job:
         return {"failure": "fixture missing"}, 0
     with isolated(job, folder, args.work) as (root, before):
@@ -359,6 +360,14 @@ def replay(job, run, args, folder=None):
         if outputs:
             obs["files"] = outputs
         if run == "rust":
+            if (
+                published is not None
+                and "state" in obs
+                and "gams/results.csv" in outputs
+            ):
+                published.update(
+                    steel.compare(folder / "published.csv", Path("results.csv"))
+                )
             return obs, seconds
         # The two isolated directory names are the only path substitutions.
         encoded = json.dumps(obs, ensure_ascii=False, allow_nan=False)
@@ -437,6 +446,12 @@ def summary_row(group, observations):
 
 def report(work):
     rows = []
+    steel_results = work / "steel.jsonl"
+    comparison = (
+        steel.note(list(map(json.loads, steel_results.read_text().splitlines())))
+        if steel_results.exists()
+        else ""
+    )
     flow = work / "manage.jsonl"
     integrated = False
     if flow.exists():
@@ -482,6 +497,7 @@ Tests are distinct source jobs recorded during discovery. Tutorials count
 runnable GAMS blocks. The steel row repeats one program from the public
 corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
 """
+        + comparison
         + manage_note
     )
 
@@ -553,11 +569,12 @@ def main():
                 if args.oracle_only:
                     stats["failures" if "failure" in ref else "reference"] += 1
                     continue
+                published = {} if group == "steel" else None
                 if not private:
                     for inputs in ("system_inputs", "solve_times"):
                         if inputs in ref:
                             job = dict(job, **{inputs: ref.pop(inputs)})
-                    out, et = attempt(job, "rust", args, folder)
+                    out, et = attempt(job, "rust", args, folder, published)
                 seconds[1] += et
                 status, why = classify(ref, out)
                 stats[status] += 1
@@ -572,6 +589,12 @@ def main():
                     "oracle_failure": ref.get("failure"),
                     "before_difference": before_solve(ref, out),
                 }
+                if published:
+                    entry["published"] = published
+                    entry["same_csv"] = (
+                        ref.get("files", {}).get("gams/results.csv")
+                        == out["files"]["gams/results.csv"]
+                    )
                 if private:
                     entry = {
                         k: entry[k]

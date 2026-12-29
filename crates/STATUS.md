@@ -9,13 +9,13 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 9,405 currently match, of which 6,878 completed without a refusal.
+jobs. 9,601 currently match, of which 7,074 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
-have identical pre-solve snapshots. 4,403 match through termination,
-including 1,464 matching refusals. The group has 287 differences. The
+have identical pre-solve snapshots. 4,483 match through termination,
+including 1,464 matching refusals. The group has 207 differences. The
 latest test replay reached 6,216 matching pre-solve states in 6,216
-comparable programs. The 6,878 matching test successes took 62.00 s
-Python and 58.99 s Rust with the built-in MCP solver.
+comparable programs. The 7,074 matching test successes took 66.68 s
+Python and 54.03 s Rust with the built-in MCP solver.
 94 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim. The 94 matching public successes took 57.62 s
@@ -253,10 +253,16 @@ and sparse elimination. It can minimize the complementarity gap with
 IPOPT and refine the active bounds. Both paths check complementarity in
 the original equations before returning optimal status.
 
-Steel completes all 29 scenarios in 32.68 s against 47.47 s Python. All
-29 solver choices and statuses match, including one IPOPT fallback. The
-largest relative difference in a primal value is 2.76e-15 or less. All
-three CSV files match byte for byte. Steel still counts as different.
-Some near-zero marginals differ by up to 2.98e-12 in absolute terms and
-the GDX hashes differ. Next match pivot selection and decimal residuals,
-then extend the CNS fallback, built-in linear solvers and language coverage.
+Steel passes the full comparison for all 29 scenarios. It took 34.30 s
+against 47.47 s Python. An additional strict replay matched every
+binary64 value, the 28 built-in solves, one IPOPT solve, all CSV hashes
+and the GDX hash. Sparse pivot selection depends on the order in which
+the reference visits sets of row indices. Reported marginals can be
+smaller than 1e-36, so decimal interval midpoints matter too. The engine
+evaluates those at 40 and 128 decimal digits on supported expressions.
+The original-row certificate is independent of the reported midpoint.
+
+The steel replay separately matches results.csv against the 175 published
+percentages supplied with the pinned project. Both engines have the same
+deviations from those targets. See the note under [PARITY.md](PARITY.md).
+Next extend CNS fallback, built-in linear solvers and language coverage.
