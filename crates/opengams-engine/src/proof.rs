@@ -462,6 +462,7 @@ mod linear {
     /// A solver can prove the wrong linear model infeasible just as it can
     /// optimize the wrong model. Compare *coefficients* even without a point.
     pub fn changed(p: &Problem, primal: &[f64]) -> Result<bool> {
+        let mut origin = None;
         for row in &p.rows {
             if row.sense == "n" {
                 continue;
@@ -515,6 +516,23 @@ mod linear {
                 if col.lo != col.up
                     && !original.coefficients.contains_key(&j)
                     && coef.abs() * col.lo.abs().max(col.up.abs()) > slack
+                {
+                    return Ok(true);
+                }
+            }
+            // For a small slope, even the spacing of the floating-point
+            // endpoints of the decimal constant can exceed the slack.
+            // Substitute zero only after establishing affinity above.
+            let value = constant.to_f64().ok_or_else(uncertain)?;
+            if slack < crate::generate::residual::ulp(value).max(1e-20) {
+                let x = origin.get_or_insert_with(|| {
+                    p.cols
+                        .iter()
+                        .map(|v| if v.lo == v.up { v.lo } else { 0. })
+                        .collect::<Vec<_>>()
+                });
+                if let Some(ends) = crate::decimal::interval(&row.expression, x)
+                    && ends.into_iter().any(|v| (v - value).abs() > slack)
                 {
                     return Ok(true);
                 }

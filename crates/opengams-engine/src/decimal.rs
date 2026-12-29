@@ -1,5 +1,5 @@
-//! Reproduce the decimal interval midpoint used for reported MCP
-//! marginals. Even a mathematically zero residual can have a nonzero
+//! Directed decimal arithmetic for small residuals and offsets.
+//! Even a mathematically zero residual can have a nonzero
 //! midpoint after directed decimal rounding. Certification stays on the
 //! independent source enclosure and never uses the reported midpoint.
 mod number;
@@ -219,13 +219,17 @@ fn evaluate(ops: &[Step], x: &[f64], c: Context) -> Option<Range> {
     stack.pop()
 }
 
-pub(super) fn middle(ops: &[Step], x: &[f64]) -> Option<f64> {
+pub fn interval(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
     let mut value = evaluate(ops, x, Context(40))?;
     let width = value.hi.add(&value.lo.neg(), Context(40), Upper)?;
     if width.out(Upper)? > 1e-20 {
         value = evaluate(ops, x, Context(128))?;
     }
-    let (a, b) = (value.lo.out(Lower)?, value.hi.out(Upper)?);
+    Some([value.lo.out(Lower)?, value.hi.out(Upper)?])
+}
+
+pub fn middle(ops: &[Step], x: &[f64]) -> Option<f64> {
+    let [a, b] = interval(ops, x)?;
     if !a.is_finite() || !b.is_finite() || a > b || b - a > 1e-9f64.max(4. * ulp(a)) {
         return None;
     }

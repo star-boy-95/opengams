@@ -1,7 +1,7 @@
 //! Mixed complementarity problems. Solver candidates and the exact
 //! complementarity certificate use separate representations of each row.
 pub(crate) mod certificate;
-mod decimal;
+use crate::decimal;
 mod newton;
 mod sparse;
 use crate::ast::Solve;

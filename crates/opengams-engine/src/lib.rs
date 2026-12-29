@@ -5,6 +5,8 @@ pub mod arithmetic;
 pub mod ast;
 mod check;
 mod data;
+#[cfg(feature = "native")]
+mod decimal;
 mod domains;
 pub mod error;
 mod fields;

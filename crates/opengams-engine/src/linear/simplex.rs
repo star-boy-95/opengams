@@ -310,6 +310,15 @@ mod tests {
     use crate::{Job, run};
     use serde_json::json;
     #[test]
+    fn small_slope_exposes_rounding_in_the_equation_offset() {
+        let src = "variables x,z; x.lo=-2;x.up=2; equations a,b; a..1e-16*x=e=-0.8430026786836033; b..z=e=x; model m/all/; option lp=simplex; solve m using lp min z;";
+        let out = run(&Job {
+            source: src.into(),
+            ..Default::default()
+        });
+        assert_eq!(out["solves"][0]["model_status"], 7, "{out}");
+    }
+    #[test]
     fn signs_bounds_and_free_columns() {
         let source = "variables x, y, z; x.lo=-2;x.up=2;y.up=7; equations a,b,c; a..x+y=l=4;b..y=g=1;c..z=e=3*x+2*y; model m/all/; option lp=simplex; solve m using lp max z;";
         let out = run(&Job {
