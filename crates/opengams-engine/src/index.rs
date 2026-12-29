@@ -111,6 +111,34 @@ impl Domain {
             size = size.saturating_mul(set.elements.len());
             frame.insert(name.clone(), Vec::with_capacity(set.dim));
         }
+        if size > 16
+            && let Some(scan) = self.scan(rt, env)
+        {
+            for key in scan.tuples() {
+                if key.len() != self.axes.len() {
+                    return Err(Diagnostic::gap(1, "sparse index arity"));
+                }
+                let mut present = true;
+                for (name, &label) in self.axes.iter().zip(key) {
+                    let value = [label];
+                    if !rt
+                        .set(name)
+                        .is_some_and(|s| s.elements.contains_key(value.as_slice()))
+                    {
+                        present = false;
+                        break;
+                    }
+                    if let Some(slot) = frame.get_mut(name) {
+                        slot.clear();
+                        slot.push(label);
+                    }
+                }
+                if present && self.accepts(rt, &frame)? {
+                    visit(&frame)?;
+                }
+            }
+            return Ok(());
+        }
         if size > MAX_VISITS {
             return Err(Diagnostic::gap(1, "dense domain exceeds the visit limit"));
         }

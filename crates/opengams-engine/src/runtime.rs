@@ -138,13 +138,13 @@ impl<'a> Runtime<'a> {
                 ),
             ));
         }
-        let plan = Domain::build(self, &target.args, env, false)?;
+        let mut plan = Domain::build(self, &target.args, env, false)?;
+        plan.filters.extend(cond);
+        let full = plan.replacement(self, target, value, env);
+        plan.filters.extend(full);
         let mut staged = Vec::new();
         let mut inferred = None;
         plan.walk(self, env, &mut |scope| {
-            if !self.test(cond, scope)? {
-                return Ok(());
-            }
             let Some(key) = self.key(&target.args, scope)? else {
                 return Ok(());
             };
@@ -195,6 +195,9 @@ impl<'a> Runtime<'a> {
                 }
             }
         } else if let Some(p) = self.params.get_mut(name) {
+            if full.is_some() {
+                p.values.clear();
+            }
             if let Some(domain) = inferred {
                 p.domain = domain;
             }

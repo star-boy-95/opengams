@@ -12,6 +12,7 @@ pub mod lexer;
 pub mod parser;
 mod runtime;
 pub mod source;
+mod sparse;
 pub mod store;
 pub mod tape;
 
