@@ -318,3 +318,23 @@ class DeclareAndLoad(unittest.TestCase):
         for args in ("", "missing", "input p"):
             with self.subTest(args=args), self.assertRaises(OpenGAMSError):
                 run_gams(f"$declareAndLoad {args}\n", base_dir=self.root)
+
+
+class LinearVerification(unittest.TestCase):
+    def test_literal_terms_and_cancellation(self):
+        from unittest.mock import patch
+
+        from opengams.ir import EqSense, EquationIR, _linear_row_differs
+        from opengams.lang.ad import NLBinOp, NLConst, NLVar
+
+        x, y = NLVar(0), NLVar(1)
+        total = NLBinOp("+", NLBinOp("*", NLConst(.45), x), y)
+        row = EquationIR(0, "e", (), EqSense.EQ, {0: .45, 1: 1}, 1,
+                         exact=lambda: NLBinOp("-", total, NLConst(1)))
+        with patch("opengams.ir.affine_intervals", side_effect=AssertionError):
+            self.assertFalse(_linear_row_differs(row, [], {}, [0, 0]))
+        large = NLConst(1e16)
+        lost = NLBinOp("-", NLBinOp("+", large, NLConst(1)), large)
+        row.exact = lambda: NLBinOp("-", total, lost)
+        row.rhs = 0
+        self.assertTrue(_linear_row_differs(row, [], {}, [0, 0]))

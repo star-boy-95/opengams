@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from decimal import DefaultContext, DivisionByZero, InvalidOperation, Overflow, getcontext
@@ -815,11 +816,46 @@ def _slack_unless_different(eq: EquationIR, point: Sequence[float]) -> Optional[
 
 def exact_row(eq: EquationIR, fixed: Mapping[int, float]) -> Optional[tuple[Interval, dict[int, Interval]]]:
     """Constant and coefficients of lhs - rhs of a linear row as written, or None if they cannot be determined."""
-    node = eq.exact() if eq.exact is not None else None
+    return _row_intervals(eq, fixed, eq.exact() if eq.exact is not None else None)
+
+
+def _row_intervals(
+    eq: EquationIR, fixed: Mapping[int, float], node: NLNode | None,
+) -> tuple[Interval, dict[int, Interval]] | None:
     if node is None:
         constant = -eq.rhs + math.fsum(c * fixed[col] for col, c in eq.linear_coeffs.items() if col in fixed)
         return (constant,) * 2, {col: (c, c) for col, c in eq.linear_coeffs.items() if col not in fixed}
     return affine_intervals(node, fixed)
+
+
+def _literal_row(node: NLNode, eq: EquationIR) -> bool:
+    """Match sums of distinct literal multiples of variables and at most one constant.
+
+    Only signs change, so no addition or multiplication can round a coefficient.
+    Leave subnormal coefficients and very large offsets to the interval check.
+    """
+    pending = [(node, 1.0)]
+    seen: set[int] = set()
+    constant = None
+    while pending:
+        term, sign = pending.pop()
+        if type(term) is NLBinOp and term.op in ("+", "-"):
+            pending.append((term.right, sign if term.op == "+" else -sign))
+            pending.append((term.left, sign))
+            continue
+        if type(term) is NLBinOp and term.op == "*" and type(term.left) is NLConst:
+            if abs(term.left.value) != 1 and type(term.right) is not NLVar:
+                return False
+            pending.append((term.right, sign * term.left.value))
+            continue
+        if type(term) is NLConst and constant is None and abs(term.value) <= 1e6:
+            constant = sign * term.value
+        elif (type(term) is NLVar and term.col not in seen and abs(sign) >= sys.float_info.min
+              and eq.linear_coeffs.get(term.col) == sign):
+            seen.add(term.col)
+        else:
+            return False
+    return len(seen) == len(eq.linear_coeffs) and (constant or 0.0) == -eq.rhs
 
 
 def _linear_row_differs(
@@ -828,7 +864,10 @@ def _linear_row_differs(
     """Whether a linear row is, or may be, another one than the equation as written."""
     if eq.exact is None:
         return False
-    exact = exact_row(eq, fixed)
+    node = eq.exact()
+    if node is not None and not fixed and _literal_row(node, eq):
+        return False
+    exact = _row_intervals(eq, fixed, node)
     if exact is None:  # not linear as written, such as x**(1 - sum of shares), where the exponent is 0 in floats
         return _nonlinear_row_differs(eq, variables, [x])
     constant = float(sum((Fraction(c) * Fraction(fixed[col]) for col, c in eq.linear_coeffs.items() if col in fixed),

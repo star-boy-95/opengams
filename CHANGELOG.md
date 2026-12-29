@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Verifying linear rows with distinct literal coefficients takes less time.
 - `$declareAndLoad` declares GDX symbols and loads their records at compile time.
 - MCP `objVal` reports the maximum absolute projected residual, or NA when it is unavailable.
 - Clarified which `ifthen` conditions OpenGAMS accepts in equations.
