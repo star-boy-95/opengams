@@ -136,6 +136,60 @@ pub fn normal_cdf(_x: f64) -> Option<f64> {
     None
 }
 
+/// First and second derivatives of ln(abs(Gamma)). Shift the argument
+/// with the recurrence, then evaluate the Bernoulli expansions together.
+pub fn psi(mut x: f64) -> (f64, f64) {
+    if !x.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    if x <= 0. {
+        let r = x - (x + 0.5).floor();
+        if r == 0. {
+            return (f64::NAN, f64::NAN);
+        }
+        let (p, q) = psi(1. - x);
+        let (cot, csc) = if r.abs() == 0.5 {
+            (0., PI)
+        } else {
+            let (s, c) = (PI * r).sin_cos();
+            (PI * (c / s), PI / s)
+        };
+        return (p - cot, csc * csc - q);
+    }
+    let (mut p, mut q) = (0., 0.);
+    while x < 12. {
+        let inv = 1. / x;
+        p -= inv;
+        q += inv * inv;
+        x += 1.;
+    }
+    let inv = 1. / x;
+    let u = inv * inv;
+    let mut d = 0.;
+    let mut dd = 0.;
+    for (i, c) in [
+        1. / 6.,
+        -1. / 30.,
+        1. / 42.,
+        -1. / 30.,
+        5. / 66.,
+        -691. / 2730.,
+        7. / 6.,
+        -3617. / 510.,
+    ]
+    .into_iter()
+    .enumerate()
+    .rev()
+    {
+        d = d * u - c / (2 * (i + 1)) as f64;
+        dd = dd * u + c;
+    }
+    (
+        p + x.ln() - 0.5 * inv + u * d,
+        q + inv * (1. + 0.5 * inv + u * dd),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

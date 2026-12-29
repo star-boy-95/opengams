@@ -27,6 +27,10 @@ pub(crate) enum Kernel {
     FixedPow(f64),
     SignPow(f64),
     Atan2,
+    Binomial,
+    Gamma,
+    LogGamma,
+    NormalCdf,
     SmoothMin(bool, f64),
     Min,
     Max,
@@ -75,6 +79,9 @@ impl Kernel {
             "tanh" => Self::Tanh,
             "sigmoid" => Self::Sigmoid,
             "entropy" => Self::Entropy,
+            "gamma" => Self::Gamma,
+            "loggamma" => Self::LogGamma,
+            "errorf" => Self::NormalCdf,
             _ => return None,
         })
     }
@@ -84,7 +91,7 @@ impl Kernel {
         match self {
             Mul => (2, Degree::Product),
             Div => (6, Degree::Other),
-            Pow | Atan2 | SmoothMin(..) => (7, Degree::Other),
+            Pow | Atan2 | Binomial | SmoothMin(..) => (7, Degree::Other),
             Min | Max | Abs => (0, Degree::Other),
             Square | FixedPow(2.) => (1, Degree::Square),
             _ => (1, Degree::Other),
@@ -128,6 +135,36 @@ impl Kernel {
                     first: [y * p, v * log],
                     second: [y * (y - 1.) * second, p * (1. + y * log), v * log * log],
                 }
+            }
+            Binomial => {
+                let v = crate::special::binomial(x, y);
+                let (pn, qn) = crate::special::psi(x + 1.);
+                let (pk, qk) = crate::special::psi(y + 1.);
+                let (pd, qd) = crate::special::psi(x - y + 1.);
+                let (n, k) = (pn - pd, pd - pk);
+                Local {
+                    value: v,
+                    first: [v * n, v * k],
+                    second: [
+                        v * (n * n + qn - qd),
+                        v * (n * k + qd),
+                        v * (k * k - qk - qd),
+                    ],
+                }
+            }
+            Gamma | LogGamma => {
+                let (d, dd) = crate::special::psi(x);
+                if self == Gamma {
+                    let v = crate::special::gamma(x);
+                    unary(v, v * d, v * (dd + d * d))
+                } else {
+                    unary(crate::special::log_gamma(x), d, dd)
+                }
+            }
+            NormalCdf => {
+                let v = crate::special::normal_cdf(x).unwrap_or(f64::NAN);
+                let d = exp(-0.5 * x * x) / (2. * std::f64::consts::PI).sqrt();
+                unary(v, d, -x * d)
             }
             SignPow(p) => {
                 let [v, d, dd] = powers(x.abs(), p);
@@ -271,6 +308,11 @@ mod tests {
             Pow,
             FixedPow(3.2),
             SignPow(2.5),
+            Binomial,
+            Gamma,
+            LogGamma,
+            #[cfg(all(feature = "native", unix))]
+            NormalCdf,
             Atan2,
             SmoothMin(true, 1.2),
             SmoothMin(false, 1.2),

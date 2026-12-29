@@ -136,6 +136,7 @@ pub enum Op {
     Pow,
     SignPow,
     Atan2,
+    Binomial,
     Eq,
     Ne,
     Lt,
@@ -188,6 +189,7 @@ impl Op {
             Pow => "**",
             SignPow => "signpower",
             Atan2 => "arctan2",
+            Binomial => "binomial",
             Eq => "=",
             Ne => "<>",
             Lt => "<",
@@ -281,6 +283,7 @@ pub fn binary(op: Op, a: f64, b: f64, line: usize) -> Result<f64> {
         Pow => return pow(a, b, false, line),
         SignPow => return call("signpower", &[a, b], line),
         Atan2 => return call("arctan2", &[a, b], line),
+        Binomial => return call("binomial", &[a, b], line),
         Eq | Ne => {
             let equal = a == b || a.is_nan() && b.is_nan() && is_na(a) == is_na(b);
             return Ok(flag(equal == (op == Eq)));
@@ -387,7 +390,7 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
         "ncpvupow" | "ncpvusin" | "centropy" => (2, 3),
         "poly" => (4, 22),
         "binomial" => (2, 2),
-        "gamma" | "loggamma" | "errorf" => (1, 1),
+        "gamma" | "loggamma" | "errorf" | "fact" => (1, 1),
         "round" | "slexp" | "sqexp" => (1, 2),
         "mod" | "power" | "div" | "div0" | "signpower" | "vcpower" | "rpower" | "cvpower"
         | "arctan2" => (2, 2),
@@ -471,6 +474,7 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
     }
     let y = match name {
         "gamma" => crate::special::gamma(a),
+        "fact" => crate::special::gamma(a + 1.),
         "loggamma" if a <= 0. => {
             return Err(error(&format!(
                 "loggamma needs an argument above 0, got {a:?}"

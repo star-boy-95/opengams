@@ -138,6 +138,31 @@ impl Range {
             B::Mul | B::Div => self.corners(op, rhs),
         }
     }
+    /// On the positive axis the digamma function is increasing.
+    /// Its endpoint signs certify monotonicity on either side of the
+    /// minimum. A non-point interval straddling a pole is inconclusive.
+    pub fn gamma(&self, log: bool) -> Option<Self> {
+        let op = if log { U::LogGamma } else { U::Gamma };
+        if self.lo.double(Down) <= 0. && (log || !self.point()) {
+            return None;
+        }
+        if self.point() || self.lo.unary(U::Digamma, Down)?.double(Down) >= 0. {
+            self.increasing(op)
+        } else if self.hi.unary(U::Digamma, Up)?.double(Up) <= 0. {
+            self.decreasing(op)
+        } else {
+            None
+        }
+    }
+
+    pub fn binomial(&self, k: &Self) -> Option<Self> {
+        let one = Self::number(1.)?;
+        let n = self.binary(B::Add, &one)?.gamma(true)?;
+        let a = k.binary(B::Add, &one)?.gamma(true)?;
+        let b = self.binary(B::Sub, k)?.binary(B::Add, &one)?.gamma(true)?;
+        n.binary(B::Sub, &a)?.binary(B::Sub, &b)?.increasing(U::Exp)
+    }
+
     pub fn sign_power(&self, exponent: &Self) -> Option<Self> {
         if exponent.lo.double(Down) <= 0. {
             return None;

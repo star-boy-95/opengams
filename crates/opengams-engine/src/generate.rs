@@ -430,7 +430,7 @@ impl Builder {
             Expr::Call(name, args)
                 if matches!(
                     name.as_str(),
-                    "power" | "rpower" | "signpower" | "arctan2" | "vcpower"
+                    "power" | "rpower" | "signpower" | "arctan2" | "binomial" | "vcpower"
                 ) && args.len() == 2 =>
             {
                 self.expr(rt, args[0], env, ops)?;
@@ -438,6 +438,7 @@ impl Builder {
                 Step::Binary(match name.as_str() {
                     "signpower" => Op::SignPow,
                     "arctan2" => Op::Atan2,
+                    "binomial" => Op::Binomial,
                     _ => Op::Pow,
                 })
             }
@@ -594,8 +595,8 @@ impl Builder {
 fn unary(name: &str) -> Option<&'static str> {
     [
         "sqr", "sqrt", "exp", "log", "log10", "log2", "sin", "cos", "tan", "abs", "arctan",
-        "arcsin", "arccos", "sinh", "cosh", "tanh", "sigmoid", "entropy", "sign", "floor", "ceil",
-        "round", "trunc", "frac",
+        "arcsin", "arccos", "sinh", "cosh", "tanh", "sigmoid", "entropy", "gamma", "loggamma",
+        "errorf", "fact", "sign", "floor", "ceil", "round", "trunc", "frac",
     ]
     .into_iter()
     .find(|&n| n == name)

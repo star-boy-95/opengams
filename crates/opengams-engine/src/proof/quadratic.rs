@@ -177,6 +177,10 @@ impl Poly {
                         Op::Mul => atoms.take(Kernel::Mul, &a, Some(&b))?,
                         Op::Div if b.is_constant() => a.divide(&b.constant()?)?,
                         Op::Div => atoms.take(Kernel::Div, &a, Some(&b))?,
+                        Op::Binomial if a.is_constant() && b.is_constant() => {
+                            Self::scalar(a.constant()?.binomial(&b.constant()?)?)?
+                        }
+                        Op::Binomial => atoms.take(Kernel::Binomial, &a, Some(&b))?,
                         Op::Atan2 if a.is_constant() && b.is_constant() => {
                             Self::scalar(a.constant()?.binary(B::Atan2, &b.constant()?)?)?
                         }

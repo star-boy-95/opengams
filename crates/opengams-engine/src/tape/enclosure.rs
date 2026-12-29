@@ -50,6 +50,13 @@ pub(crate) fn apply(k: Kernel, x: &Range, y: Option<&Range>) -> Option<Range> {
         Div => x.binary(B::Div, y?),
         Pow => x.binary(B::Pow, y?),
         Atan2 => x.binary(B::Atan2, y?),
+        Gamma | LogGamma => x.gamma(k == LogGamma),
+        Binomial => x.binomial(y?),
+        NormalCdf => x
+            .neg()?
+            .binary(B::Div, &Range::number(2.)?.increasing(U::Sqrt)?)?
+            .decreasing(U::Erfc)?
+            .scale(0.5),
         SignPow(p) => x.sign_power(&Range::number(p)?),
         FixedPow(p) => x.binary(B::Pow, &Range::number(p)?),
         Min => x.binary(B::Min, y?),
@@ -87,6 +94,10 @@ pub fn original(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
             Step::Column(j) => Range::number(*x.get(j)?)?,
             Step::Absent(_) => return crate::proof::affine_enclosure(ops, x),
             Step::Neg => stack.pop()?.neg()?,
+            Step::Binary(Op::Binomial) => {
+                let k = stack.pop()?;
+                stack.pop()?.binomial(&k)?
+            }
             Step::Binary(Op::SignPow) => {
                 let b = stack.pop()?;
                 stack.pop()?.sign_power(&b)?
@@ -119,6 +130,7 @@ pub fn original(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
                 let a = stack.pop()?;
                 match name {
                     "sign" => a.sign()?,
+                    "fact" => a.binary(B::Add, &Range::number(1.)?)?.gamma(false)?,
                     "floor" => a.increasing(U::Floor)?,
                     "ceil" => a.increasing(U::Ceil)?,
                     "trunc" => a.increasing(U::Trunc)?,
@@ -178,6 +190,23 @@ mod tests {
     use super::super::Builder;
     use super::*;
     use Step::*;
+    #[test]
+    fn gamma_and_probability_bounds_are_independent_of_scalar_roundoff() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let eval = |f| original(&[Column(0), Function(f)], &[0.5]).unwrap();
+        let [lo, hi] = eval("gamma");
+        assert!(lo <= std::f64::consts::PI.sqrt() && hi >= std::f64::consts::PI.sqrt());
+        let [lo, hi] = eval("loggamma");
+        assert!(lo <= 0.5723649429247001 && hi >= 0.5723649429247001);
+        let [lo, hi] = eval("errorf");
+        assert!(lo <= 0.6914624612740131 && hi >= 0.6914624612740131);
+        let [lo, hi] = original(&[Number(10.), Number(3.), Binary(Op::Binomial)], &[]).unwrap();
+        assert!(lo <= 120. && 120. <= hi && hi - lo < 1e-12);
+        assert!(original(&[Number(-1.), Function("gamma")], &[]).is_none());
+        assert!(original(&[Number(-0.25), Function("loggamma")], &[]).is_none());
+    }
     #[test]
     fn signed_power_and_angle_cover_negative_arguments_and_the_axis() {
         if !opengams_native::precise::available() {
