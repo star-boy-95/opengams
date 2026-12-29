@@ -215,6 +215,12 @@ impl<'a> Runtime<'a> {
     }
 
     pub fn run(&mut self) -> Result<()> {
+        // $abort.noError ends compilation after parsing. Names and
+        // labels are visible, but no declarations or writes take effect.
+        if self.source.aborted_no_error {
+            self.log.clone_from(&self.source.log);
+            return Ok(());
+        }
         let overrides = self
             .options
             .param_overrides

@@ -5,6 +5,7 @@ use condition::{BRANCHES, Branch, Context};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 mod condition;
+mod constants;
 mod echo;
 mod embedded;
 mod exchange;
@@ -61,6 +62,7 @@ pub struct Source {
     // All directives and includes of a job share a stream. Runtime draws
     // use an independent generator with the same initial seed.
     random: std::cell::OnceCell<std::cell::RefCell<crate::random::Generator>>,
+    pub(crate) aborted_no_error: bool,
     pub title: String,
     pub values_read: BTreeMap<String, Vec<String>>,
     pub(crate) blocks: BTreeMap<usize, crate::host::Block>,
@@ -280,7 +282,7 @@ impl Variables {
                                 ),
                             ));
                         }
-                        _ => format!("%{name}%"),
+                        _ => constants::expand(family, k, name, line)?,
                     };
                     out.push_str(&value);
                 } else {
@@ -1052,6 +1054,20 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     }
                     let (key, m) = macros::Macro::parse(&definition, line)?;
                     let normalized = key.to_lowercase();
+                    // A directive can occur in an unfinished data block.
+                    // Only a parsed declaration can establish a conflict.
+                    if result
+                        .text
+                        .split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .any(|word| word.eq_ignore_ascii_case(key))
+                        && crate::parser::prefix(result)
+                            .is_ok_and(|program| program.names.contains_key(&normalized))
+                    {
+                        return Err(fail(&format!(
+                            "Macro name {} is already used by a symbol",
+                            quoted(key)
+                        )));
+                    }
                     if vars
                         .macros
                         .get(&normalized)
@@ -1178,6 +1194,15 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     } else {
                         map.insert(key.to_lowercase(), unquote(value).into());
                     }
+                }
+                "abort.noerror" => {
+                    let msg = unquote(rest);
+                    if !msg.is_empty() {
+                        result.log.push(msg.into());
+                    }
+                    result.aborted_no_error = true;
+                    result.emit("", modes);
+                    break 'input;
                 }
                 "error" | "abort" => {
                     let mut msg = unquote(rest);
@@ -1501,5 +1526,32 @@ mod tests {
     #[test]
     fn code_after_ife_stays_in_its_original_column() {
         assert_eq!(pp("$ife 2+3=5 x=1;").unwrap().text, "           x=1;");
+    }
+
+    #[test]
+    fn a_macro_cannot_shadow_a_declared_symbol() {
+        let e = pp("scalar a /1/;\n$macro A 2\nscalar b; b=A;").unwrap_err();
+        assert_eq!(e.line, 2);
+        assert_eq!(e.message, "Macro name 'A' is already used by a symbol");
+        assert!(pp("set i /A/;\n$macro a 4\nscalar v /a/;").is_ok());
+    }
+
+    #[test]
+    fn compile_abort_keeps_names_and_log_but_skips_execution() {
+        let v = crate::run(&Job{
+            source: "$log start\nset i /a,b/; scalar x /2/; x=1/0;\n$ifthen 1==1\n$abort.noError 'dry run'\n$endif\nscalar later;".into(),
+            ..Job::default()
+        });
+        let s = &v["state"];
+        assert_eq!(s["names"], serde_json::json!({"i":"i","x":"x"}), "{v}");
+        assert_eq!(s["log"], serde_json::json!(["start", "dry run"]));
+        assert_eq!(s["labels"], serde_json::json!(["a", "b"]));
+        assert_eq!(s["sets"], serde_json::json!({}));
+        assert_eq!(s["params"], serde_json::json!({}));
+        let v = crate::run(&Job {
+            source: "scalar x /2/;\n$stop\nx=3;".into(),
+            ..Job::default()
+        });
+        assert_eq!(v["state"]["params"]["x"]["records"][0][1], 2., "{v}");
     }
 }
