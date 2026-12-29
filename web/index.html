@@ -14,6 +14,11 @@
 <label>Program <input type="file" id="program" accept=".gms,.txt"></label>
 <label>Include files <input type="file" id="includes" multiple></label>
 </section>
+<details>
+<summary>Paste include files</summary>
+<div id="pasted"></div>
+<button id="add">Add include</button>
+</details>
 <label for="source">Source</label>
 <textarea spellcheck="false" id="source" rows="12">* Maximize production with a limited supply of labour.
 positive variable units;

@@ -1,0 +1,49 @@
+# OpenGAMS offline prototype
+
+Build with Rust stable (including the wasm32-wasip1 target), Node 22 and npm.
+From this directory run
+
+```sh
+rustup target add wasm32-wasip1
+npm ci --ignore-scripts
+npm run build
+npm test
+```
+
+The test uses /usr/bin/chromium or the executable in CHROMIUM and a temporary
+loopback HTTP listener. It loads the site once, takes the context offline,
+reloads and exercises the page. No browser download is needed.
+
+The static site is in `dist/`. It requires HTTPS or localhost and the
+application/wasm MIME type. Opening index.html directly cannot install a
+service worker. Use a dedicated origin. Serve worker scripts with the same
+CSP as the page, since the document's meta policy does not propagate to
+external workers. No isolation headers, backend, accounts or external
+assets are required. The build hashes the assets for cache updates. Close
+old tabs before switching versions. Clearing site data or browser storage
+eviction removes the offline copy.
+
+Wait for “Available offline” and “Ready”. Paste a program or load a UTF-8
+file. Supply includes by their base names. Each run gets a new in-memory
+directory. Only explicitly selected files and pasted content are visible.
+The results JSON includes the engine observation. Newly created top-level
+files have separate downloads. Edits to input files and nested output paths
+are not exported. A run ends on Stop or after 60 seconds. Keep your own copy
+of edits and results before refreshing.
+
+## Scope
+
+The page accepts successful LP, MIP and relaxed MIP solves with both status
+codes equal to 1. It declines all other solve records, even if an intermediate
+solve failed and a later one succeeded. No host callbacks, Python, IPOPT or
+MPFR are provided. No support for general nonlinear models is implied.
+The Rust module is limited to 96 MiB. HiGHS, JS and the browser have their
+own allocations. Large jobs can still exhaust memory.
+
+The worker uses the same HiGHS C ABI as the engine. A bridge copies CSR
+arrays into a separate Wasm heap and returns primal and dual vectors to
+Rust for checking. Keep the pinned HiGHS version and the declarations in
+sync. The browser WASI shim supplies clocks and a memory-only directory.
+The engine-only build for size comparisons uses the same Cargo profile
+without the solvers feature, RUSTFLAGS or extra linker arguments, targeting
+wasm32-unknown-unknown.

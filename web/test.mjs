@@ -54,6 +54,15 @@ try {
   const download = page.waitForEvent('download');
   await page.getByText('results.json').click();
   assert.equal(JSON.parse(readFileSync(await (await download).path())).solves[0].objective,3);
+  await page.click('summary');
+  await page.click('#add');
+  await page.fill('#pasted input','cost.inc');
+  await page.fill('#pasted textarea','scalar limit /8.5/;');
+  await page.click('#run');
+  await page.getByText('Duplicate file name').waitFor();
+  await page.setInputFiles('#includes',[]);
+  assert.match(await solve(), /Objective 8/);
+  await page.getByText('Remove').click();
   await page.fill('#source','file report /out.txt/; put report; put "hello"; putclose;');
   assert.match(await solve(),/out.txt/);
   await page.fill('#source','scalar a;\na = ;');

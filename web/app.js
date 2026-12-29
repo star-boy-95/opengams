@@ -46,6 +46,15 @@ function report(result, files) {
     show('pre', JSON.stringify(d.data, null, 2));
   }
 }
+byId('add').onclick = () => {
+  const block = show('div', '', byId('pasted'));
+  const name = show('input', '', show('label', 'File name', block));
+  name.placeholder = 'data.inc';
+  const text = show('textarea', '', show('label', 'Contents', block));
+  text.spellcheck = false;
+  show('button', 'Remove', block).onclick = () => block.remove();
+  name.focus();
+};
 function finish(message) {
   clearTimeout(timeout);
   worker?.terminate();
@@ -69,8 +78,9 @@ run.onclick = async () => {
   run.disabled = true;
   stop.disabled = false;
   status.textContent = 'Running…';
+  let current;
   try {
-    const current = worker = new Worker('./worker.js', {type:'module'});
+    current = worker = new Worker('./worker.js', {type:'module'});
     timeout = setTimeout(() => finish('Stopped after 60 seconds'), 60000);
     current.onerror = () => finish('Worker failed');
     current.onmessage = ({data}) => {
@@ -79,21 +89,36 @@ run.onclick = async () => {
       report(data.result, data.files);
     };
     const selected = [...byId('includes').files];
+    for (const block of byId('pasted').children) {
+      const name = block.querySelector('input').value.trim();
+      if (!name || ['.', '..'].includes(name) || /[\\/]/.test(name)) throw Error('Enter a file name without folders');
+      selected.push(new File([block.querySelector('textarea').value], name));
+    }
     if (new Set(selected.map(f => f.name)).size !== selected.length) throw Error('Duplicate file name');
     const files = await Promise.all(selected.map(async f => [f.name, await f.arrayBuffer()]));
     if (current === worker) current.postMessage({source:source.value, files, modules});
-  } catch (e) { finish(e.message); }
+  } catch (e) { if (!current || current === worker) finish(e.message); }
 };
 
 async function prepare() {
   const offline = byId('offline');
   try {
-    await navigator.serviceWorker.register('./sw.js');
-    await navigator.serviceWorker.ready;
+    const registration = await navigator.serviceWorker.register('./sw.js');
+    if (!registration.active) {
+      const installing = registration.installing || registration.waiting;
+      await new Promise((resolve, reject) => {
+        function check() {
+          if (installing.state === 'activated') resolve();
+          if (installing.state === 'redundant') reject();
+        }
+        installing.addEventListener('statechange', check);
+        check();
+      });
+    }
     offline.textContent = 'Available offline';
   } catch { offline.textContent = 'Offline storage unavailable'; }
 }
-prepare();
+await prepare();
 try {
   modules = await Promise.all(['engine.wasm','highs.wasm'].map(path =>
     WebAssembly.compileStreaming(fetch(path))));
