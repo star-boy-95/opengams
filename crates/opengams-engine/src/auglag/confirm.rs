@@ -44,10 +44,9 @@ fn independent(
                 let (x, used) = verdict(result, p.cols.len(), left, clock)?;
                 Some((x, used, false))
             }
-            Attempt::Rescale { point, iterations }
-                if (0..=left).contains(&iterations) && !clock.expired() =>
-            {
-                Some((point, iterations, true))
+            Attempt::Rescale { first, .. } => {
+                let (x, used) = verdict(first, p.cols.len(), left, clock)?;
+                Some((x, used, true))
             }
             _ => None,
         }

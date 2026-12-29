@@ -68,15 +68,15 @@ pub(super) fn linear_term(steps: &[Step], target: usize) -> Option<f64> {
 
 impl Objective {
     pub(super) fn new(p: &Problem) -> Self {
-        Self::eliminate(p).unwrap_or(Self {
+        Self::eliminate(p, true).unwrap_or(Self {
             row: None,
             coefficient: 1.,
             rest: Vec::new(),
         })
     }
-    fn eliminate(p: &Problem) -> Option<Self> {
+    pub(super) fn eliminate(p: &Problem, require_free: bool) -> Option<Self> {
         let v = p.cols.first()?;
-        if v.lo.is_finite() || v.up.is_finite() {
+        if require_free && (v.lo.is_finite() || v.up.is_finite()) {
             return None;
         }
         let mut rows = p.rows.iter().enumerate().filter(|(_, r)| match &r.affine {

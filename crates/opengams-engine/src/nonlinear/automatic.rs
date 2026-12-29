@@ -1,6 +1,6 @@
 //! Small nonlinear models can be checked by a second solver. All of the
 //! attempts draw from the same time and iteration budgets.
-use super::{Attempt, Candidate, Problem, Result, Solution, Solve, System, TOL, local};
+use super::{Candidate, Problem, Result, Solution, Solve, System, TOL, local};
 use crate::auglag;
 use crate::error::Diagnostic;
 use std::time::Instant;
@@ -90,15 +90,7 @@ impl Search<'_> {
         for (c, &v) in next.cols.iter_mut().zip(start) {
             c.initial = v;
         }
-        let mut third = match super::solve_from(&next, self.s, false, self.targets, false)? {
-            Attempt::Final(result) | Attempt::Flat(result) | Attempt::Disputed(result) => result,
-            Attempt::Rescale { .. } => {
-                return Err(Diagnostic::gap(
-                    self.s.line,
-                    "secondary IPOPT objective needs rescaling",
-                ));
-            }
-        };
+        let mut third = super::scaling::decide(&next, self.s, false, self.targets)?.result;
         first.iterations = first.iterations.saturating_add(third.iterations);
         third.iterations = first.iterations;
         Ok(Some(third))
@@ -119,7 +111,7 @@ impl Search<'_> {
             ));
         }
         let sign = if self.s.maximize { -1. } else { 1. };
-        let c = Candidate {
+        let mut c = Candidate {
             status: 0,
             primal: other.primal.clone(),
             lower_dual: other.reduced.iter().map(|r| (sign * r).max(0.)).collect(),
@@ -135,7 +127,7 @@ impl Search<'_> {
             regularization: 0.,
         };
         let mut session = System::new(left, self.s)?;
-        let at = session.primal(left, &c.primal)?;
+        let mut at = session.primal(left, &c.primal)?;
         // The second solver uses a different evaluation tree. Audit the
         // coefficients as seen by this graph as well, even for a point
         // with a satisfactory dual bound.
@@ -151,9 +143,38 @@ impl Search<'_> {
         }
         // A downhill direction can disappear in the original units.
         // Never promote the alternate result without a scaled check.
-        if session.objective_needs_rescaling(left, &c.primal, &at)? {
-            return Ok(Recheck::Unconfirmed);
-        }
+        let scaled;
+        let left = if let Some(unit) = crate::auglag::ObjectiveScale::detect(left, &c.primal)? {
+            if budget.is_none() {
+                return Ok(Recheck::Unconfirmed);
+            }
+            scaled = super::scaling::in_units(left, &c.primal, unit)?;
+            c.primal[0] *= unit.factor;
+            for value in c
+                .lower_dual
+                .iter_mut()
+                .skip(1)
+                .chain(c.upper_dual.iter_mut().skip(1))
+            {
+                *value *= unit.factor;
+            }
+            for ((i, _), v) in left
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.sense != "n")
+                .zip(&mut c.multipliers)
+            {
+                if i != unit.row {
+                    *v *= unit.factor;
+                }
+            }
+            session = System::new(&scaled, self.s)?;
+            at = session.primal(&scaled, &c.primal)?;
+            &scaled
+        } else {
+            left
+        };
         // The built-in solver already checked stationarity. At the
         // iteration boundary still require the independent feasibility
         // and coefficient audit above, but do not launch more solves.

@@ -629,3 +629,20 @@ any alternate optimality claim. The 215-job targeted replay gained
 94 user matches without a loss and recorded zero wrong claims. Workspace
 checks include 500 engine, 12 native and 40 harness tests. Rerun the
 complete corpus after the objective scaling pass.
+
+## Small objective units
+
+Objective scaling now uses the largest slope per relative step at the
+start, the candidate and a nearby point. Changing units also rescales
+objective bounds, the starting point and the other rows’ multipliers.
+After the retry, restore the original units and repeat the original and
+collected equation checks. The independent solver still uses binary
+powers for its separate confirmation. An extremely flat nonzero slope
+below the supported range remains an explicit gap.
+
+At ad13407's retry stage, a focused public release run matched five of
+the six blocked nonlinear programs for users and four exactly. Including
+the objective changes, the 3,138-job test slice matched 2,551 exactly
+and 2,841 for users. This gained 159 user matches over the previous
+full replay with no losses or incorrect solve claims. Full rows are
+updated only by complete replays.

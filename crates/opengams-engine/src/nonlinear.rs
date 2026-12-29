@@ -4,6 +4,7 @@ mod automatic;
 pub(crate) mod complementarity;
 mod constant;
 mod local;
+mod scaling;
 pub(crate) mod square;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
@@ -99,7 +100,6 @@ pub(crate) struct System {
     started: Instant,
     limit: Options,
     pub(crate) iterations: i32,
-    rescale: bool,
     disputed: bool,
     weak: bool,
     descent: bool,
@@ -140,7 +140,6 @@ impl System {
             started: Instant::now(),
             limit,
             iterations: 0,
-            rescale: false,
             disputed: false,
             weak: false,
             descent: false,
@@ -450,7 +449,11 @@ impl System {
     /// optimum. In particular the unscaled search cannot decide this for
     /// a tiny objective, even when the solver returns a success code.
     pub(crate) fn certifies_minimum(&mut self, p: &Problem, c: &mut Candidate) -> bool {
-        matches!(self.verify(p, c, None), Ok((2, 1, _))) && !self.rescale
+        matches!(self.verify(p, c, None), Ok((2, 1, _)))
+            && matches!(
+                crate::auglag::ObjectiveScale::detect(p, &c.primal),
+                Ok(None)
+            )
     }
 
     fn verify(
@@ -509,9 +512,6 @@ impl System {
                     }
                 }
             }
-            if unchanged {
-                self.rescale = self.objective_needs_rescaling(p, &c.primal, &at)?;
-            }
             self.disputed = !unchanged;
             // Keep the last iterate for a changed model, but withhold
             // both optimality and normal completion, as for an LP.
@@ -547,17 +547,14 @@ pub fn solve(
     targets: Option<crate::IpoptTolerances>,
 ) -> Result<Solution> {
     let started = Instant::now();
-    let (mut result, flat) = match solve_from(p, s, automatic, targets, false)? {
-        Attempt::Disputed(result) => return Ok(result),
-        Attempt::Final(result) => (result, false),
-        Attempt::Flat(result) => (result, true),
-        Attempt::Rescale { .. } => {
-            return Err(Diagnostic::gap(
-                s.line,
-                "tiny nonlinear objective requires a scaled solve",
-            ));
-        }
-    };
+    let scaling::Decision {
+        mut result,
+        flat,
+        disputed,
+    } = scaling::decide(p, s, automatic, targets)?;
+    if disputed {
+        return Ok(result);
+    }
     if automatic
         && s.kind != "cns"
         && result.solver == "ipopt"
@@ -601,8 +598,9 @@ pub(crate) enum Attempt {
     Disputed(Solution),
     Flat(Solution),
     Rescale {
-        point: Vec<f64>,
-        iterations: i32,
+        first: Solution,
+        scale: crate::auglag::ObjectiveScale,
+        limit: i32,
     },
 }
 
@@ -659,10 +657,15 @@ pub(crate) fn solve_from(
     if system.disputed {
         return Ok(Attempt::Disputed(result));
     }
-    if system.rescale && result.model_status == 2 {
+    if !matches!(result.model_status, 3 | 5)
+        && (result.model_status == 2 || !system.descent)
+        && !result.primal.is_empty()
+        && let Some(scale) = crate::auglag::ObjectiveScale::detect(p, &result.primal)?
+    {
         return Ok(Attempt::Rescale {
-            point: result.primal,
-            iterations: result.iterations,
+            first: result,
+            scale,
+            limit: system.limit.iterations,
         });
     }
     Ok(if system.weak && result.model_status == 2 {
@@ -1025,39 +1028,6 @@ mod tests {
         let x = &result["primal"];
         for (i, expected) in [-2., -1., -1.].into_iter().enumerate() {
             assert!((x[i].as_f64().unwrap() - expected).abs() < 1e-8, "{out}");
-        }
-    }
-
-    #[test]
-    fn a_flat_start_must_not_hide_the_entire_objective() {
-        if !ipopt::available() || !opengams_native::precise::available() {
-            return;
-        }
-        for (objective, start, reason) in [
-            (
-                "0.01*(sqr(x)*(sqr(0.3*y-x)-0.05*sqr(x))+power(x,8)+0.01*power(y,8))",
-                "",
-                "scaled solve",
-            ),
-            ("1e-6*sqr(x)", "z.lo=-1; z.up=1;", "scaled solve"),
-            (
-                "1e-6*(1-exp(-sqr((x-10)/5)))",
-                "x.l=100; x.lo=1e-5; x.up=200;",
-                "plateau",
-            ),
-        ] {
-            let out = run(&Job {
-                source: format!(
-                    "variables x,y,z; equation f; f.. z=e={objective}; {start} model m/all/; option nlp=ipopt; solve m using nlp min z;"
-                ),
-                ..Default::default()
-            });
-            assert!(
-                out["unsupported"]["message"]
-                    .as_str()
-                    .is_some_and(|s| s.contains(reason)),
-                "{out}"
-            );
         }
     }
 

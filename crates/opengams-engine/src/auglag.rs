@@ -29,6 +29,7 @@ pub(crate) use confirm::smooth;
 use objective::Objective;
 use stationarity::Movement;
 use std::time::Instant;
+pub(crate) use units::ObjectiveScale;
 use units::{Coordinates, Point};
 
 struct Clock {
