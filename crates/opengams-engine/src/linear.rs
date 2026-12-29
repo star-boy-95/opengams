@@ -17,27 +17,29 @@ fn clean(x: f64, tol: f64) -> f64 {
 pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let builtin = requested == "simplex"
         || requested == "auto" && (scaling::needs_builtin(p) || !opengams_native::HAS_HIGHS);
-    let mut out = if builtin {
+    if builtin {
         if p.cols.iter().any(|v| v.integer) {
             return Err(Diagnostic::gap(s.line, "built-in branch and bound"));
         }
-        let mut candidate = simplex::search(p, s)?;
-        if candidate.model_status == 3 {
-            return Err(Diagnostic::gap(s.line, "unverified simplex ray"));
+        return simplex::verified(p, s);
+    }
+    let out = external(p, s)?;
+    if requested == "auto"
+        && (out.model_status == 13 || out.model_status == 7 && out.solve_status == 4)
+        && p.cols.len() <= 250
+        && p.rows.len() <= 250
+        && !p.cols.iter().any(|v| v.integer)
+    {
+        let second = simplex::verified(p, s)?;
+        if out.model_status == 13 || matches!(second.model_status, 1 | 3 | 4) {
+            return Ok(second);
         }
-        if candidate.model_status == 4
-            && !Certificate::new(p, s.maximize, 0.).is_some_and(|c| c.infeasible())
-        {
-            return Err(Diagnostic::gap(s.line, "unverified simplex infeasibility"));
-        }
-        if matches!(candidate.model_status, 1 | 4) && crate::proof::changed(p, &candidate.primal)? {
-            candidate.model_status = 7;
-            candidate.solve_status = 4;
-        }
-        candidate
-    } else {
-        raw(p, s)?
-    };
+    }
+    Ok(out)
+}
+
+fn external(p: &Problem, s: &Solve) -> Result<Solution> {
+    let mut out = raw(p, s)?;
     if out.model_status != 1 {
         return Ok(out);
     }

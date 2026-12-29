@@ -65,6 +65,13 @@ fn extract(p: &Problem, form: &Form, t: &Tableau) -> Option<Solution> {
             }
         }
     }
+    assemble(p, x, duals)
+}
+
+fn assemble(p: &Problem, x: Vec<f64>, duals: Vec<f64>) -> Option<Solution> {
+    if x.len() != p.cols.len() || x.is_empty() || duals.len() != p.rows.len() {
+        return None;
+    }
     let (mut reduced, mut size) = (vec![0.; x.len()], vec![0f64; x.len()]);
     reduced[0] = 1.;
     size[0] = 1.;
@@ -305,6 +312,78 @@ pub(super) fn search(p: &Problem, s: &Solve) -> Result<Solution> {
     Ok(out)
 }
 
+/// A conflicting LP verdict can be retried on the exact coefficients
+/// of the original model. Accept an improving ray only with an exact
+/// feasible base and a direction checked on every original row.
+fn settle(p: &Problem, s: &Solve, out: &Solution, seconds: f64) -> Option<Solution> {
+    use crate::proof::exact_lp::{self, Verdict};
+    let exact = exact_lp::solve(p, s.maximize, seconds)?;
+    let mut result = match exact.verdict {
+        Verdict::Infeasible if out.model_status == 4 => exit(Stop::Infeasible, true, 0),
+        Verdict::Infeasible => return None,
+        Verdict::Unbounded { base } => {
+            if base.len() != p.cols.len() {
+                return None;
+            }
+            exit(Stop::Unbounded, false, 0)
+        }
+        Verdict::Optimal { point, duals } => {
+            let to_float = |v: Vec<BigRational>| {
+                v.iter()
+                    .map(ToPrimitive::to_f64)
+                    .collect::<Option<Vec<f64>>>()
+            };
+            let result = assemble(p, to_float(point)?, to_float(duals)?)?;
+            if !feasible(p, &result.primal, 1e-5, false)? {
+                return None;
+            }
+            crate::proof::verify(p, &result, s.maximize, s.line).ok()?;
+            result
+        }
+    };
+    result.iterations =
+        if matches!(out.model_status, 3 | 4) && result.model_status == out.model_status {
+            out.iterations
+        } else {
+            out.iterations.saturating_add(exact.iterations)
+        };
+    Some(result)
+}
+
+pub(super) fn verified(p: &Problem, s: &Solve) -> Result<Solution> {
+    use crate::proof::certificate::Certificate;
+    let started = Instant::now();
+    let mut out = search(p, s)?;
+    let certified = match out.model_status {
+        1 => {
+            out.objective
+                .and_then(|z| Certificate::new(p, s.maximize, z))
+                .and_then(|cert| cert.lp(p, &mut out))
+                .is_some()
+                && crate::proof::verify(p, &out, s.maximize, s.line).is_ok()
+        }
+        3 => false,
+        4 => Certificate::new(p, s.maximize, 0.).is_some_and(|cert| cert.infeasible()),
+        7 if out.solve_status == 4 => false,
+        _ => return Ok(out),
+    };
+    if !certified {
+        let left =
+            p.options.get("reslim").copied().unwrap_or(60.) - started.elapsed().as_secs_f64();
+        if let Some(result) = settle(p, s, &out, left) {
+            out = result;
+        } else {
+            out.model_status = 7;
+            out.solve_status = 4;
+        }
+    }
+    if matches!(out.model_status, 1 | 3 | 4) && crate::proof::changed(p, &out.primal)? {
+        out.model_status = 7;
+        out.solve_status = 4;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{Job, run};
@@ -317,6 +396,19 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(out["solves"][0]["model_status"], 7, "{out}");
+    }
+    #[test]
+    fn exact_ray_and_inconsistent_constraints() {
+        for (restriction, expected) in [("", 3), ("equation b; b..x=l=0;", 4)] {
+            let source = format!(
+                "variables x,z; equations a,c; a..x=g=1;c..z=e=x; {restriction} model m/all/;option lp=simplex;solve m using lp max z;"
+            );
+            let out = run(&Job {
+                source,
+                ..Default::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], expected, "{out}");
+        }
     }
     #[test]
     fn signs_bounds_and_free_columns() {

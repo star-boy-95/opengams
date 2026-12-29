@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 #[cfg(feature = "native")]
 pub mod certificate;
 #[cfg(feature = "native")]
+pub(crate) mod exact_lp;
+#[cfg(feature = "native")]
 pub mod quadratic;
 
 const MAX_BITS: u64 = 32_768;
