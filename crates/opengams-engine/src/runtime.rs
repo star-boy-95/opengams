@@ -130,6 +130,9 @@ impl<'a> Runtime<'a> {
                     self.import(&entry.name, &entry.symbol, entry.replace, false);
                 }
             }
+            if let Statement::Define(e) = stmt {
+                self.infer_equation(e)?;
+            }
             if let Statement::Alias(line, groups) = stmt {
                 for names in groups {
                     self.alias(*line, names)?;
@@ -260,6 +263,7 @@ impl<'a> Runtime<'a> {
             }
             return Ok(());
         }
+        self.infer_ref(target)?;
         if self.field(name).is_some() {
             return self.assign_field(target, cond, value, env);
         }
@@ -285,7 +289,6 @@ impl<'a> Runtime<'a> {
         let full = plan.replacement(self, target, value, env);
         plan.filters.extend(full);
         let mut staged = Vec::new();
-        let mut inferred = None;
         plan.walk(self, env, &mut |scope| {
             let Some(key) = self.key(&target.args, scope)? else {
                 return Ok(());
@@ -294,16 +297,7 @@ impl<'a> Runtime<'a> {
                 self.set_key(target, &key)?;
             } else {
                 let p = self.parameter(target)?;
-                if !key.is_empty()
-                    && p.domain.is_empty()
-                    && !p.scalar
-                    && !p.data
-                    && p.values.is_empty()
-                {
-                    inferred = Some(vec!["*".to_owned(); key.len()]);
-                } else {
-                    self.validate_key(name, &p.domain, &key, line, true)?;
-                }
+                self.validate_key(name, &p.domain, &key, line, true)?;
             }
             if staged.len() >= 5_000_000 {
                 return Err(Diagnostic::gap(line, "assignment record limit"));
@@ -339,9 +333,6 @@ impl<'a> Runtime<'a> {
         } else if let Some(p) = self.params.get_mut(name) {
             if full.is_some() {
                 p.clear();
-            }
-            if let Some(domain) = inferred {
-                p.domain = domain;
             }
             for (key, x) in staged {
                 p.set(key, x);

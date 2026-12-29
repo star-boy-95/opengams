@@ -23,6 +23,73 @@ impl Runtime<'_> {
         }
         self.sets.get(root)
     }
+    /// A declaration without a domain can acquire one from its first
+    /// indexed use. Count the components of a tuple set even when it is
+    /// empty and an assignment never visits a record.
+    pub(crate) fn arity(&self, args: &[Id]) -> usize {
+        args.iter()
+            .map(|&id| match &self.program.exprs[id].expr {
+                Expr::Ref(r) if r.args.is_empty() => self.set(&r.name).map_or(1, |s| s.dim.max(1)),
+                Expr::Ref(r) => self.arity(&r.args),
+                Expr::Tuple(ids) => self.arity(ids),
+                _ => 1,
+            })
+            .sum()
+    }
+    pub(crate) fn infer_ref(&mut self, r: &Reference) -> Result<()> {
+        if r.args.is_empty() {
+            return Ok(());
+        }
+        let assignable = if let Some(p) = self.params.get(&r.name) {
+            p.domain.is_empty() && !p.scalar && !p.data && p.values.is_empty()
+        } else {
+            self.field(&r.name).is_some_and(|v| {
+                v.domain.is_empty() && !v.scalar && v.values.iter().all(|v| v.is_empty())
+            })
+        };
+        if !assignable {
+            return Ok(());
+        }
+        let arity = self.arity(&r.args);
+        if arity > 20 {
+            return Err(Diagnostic::gap(r.line, "expanded dimension exceeds 20"));
+        }
+        let domain = vec!["*".into(); arity];
+        if let Some(p) = self.params.get_mut(&r.name) {
+            p.domain = domain;
+        } else if let Some(v) = self
+            .vars
+            .get_mut(&r.name)
+            .or_else(|| self.eqs.get_mut(&r.name))
+        {
+            v.domain = domain;
+        }
+        Ok(())
+    }
+
+    /// Equation definitions are compiled before the first executable
+    /// statement, including execute_load. Visit the right hand side first
+    /// to preserve the reference's first-use order on inconsistent input.
+    pub(crate) fn infer_equation(&mut self, e: &Equation) -> Result<()> {
+        let mut todo = e.head.args.clone();
+        todo.extend(e.condition);
+        todo.extend([e.left, e.right]);
+        while let Some(id) = todo.pop() {
+            match &self.program.exprs[id].expr {
+                Expr::Ref(r) => {
+                    if !self.eqs.contains_key(&r.name) {
+                        self.infer_ref(r)?;
+                    }
+                    todo.extend_from_slice(&r.args);
+                }
+                Expr::Call(_, args) | Expr::Tuple(args) => todo.extend_from_slice(args),
+                Expr::Binary(_, a, b) => todo.extend([a, b]),
+                Expr::Neg(a) | Expr::Not(a) => todo.push(*a),
+                _ => (),
+            }
+        }
+        Ok(())
+    }
     pub fn dimension(&self, domain: &[String]) -> usize {
         domain
             .iter()
@@ -302,6 +369,34 @@ impl Runtime<'_> {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn equation_uses_supply_domains_before_execution() {
+        let src = "set i /a,b/,j /c,d/, arc(i,j) /a.c/; variable x,y; equation e(i,j); e(arc(i,j))..x(arc(i,j))=e=y(i);";
+        let result = run(&Job {
+            source: src.into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            result["state"]["vars"]["x"]["domain"],
+            serde_json::json!(["*", "*"]),
+            "{result}"
+        );
+        assert_eq!(
+            result["state"]["vars"]["y"]["domain"],
+            serde_json::json!(["*"])
+        );
+    }
+    #[test]
+    fn inference_precedes_filtered_assignment() {
+        let src = "set i /a,b/; variable x; parameter p; x.l(i)$0=1; p(i)$0=2;";
+        let out = run(&Job {
+            source: src.into(),
+            ..Default::default()
+        });
+        for (kind, name) in [("vars", "x"), ("params", "p")] {
+            assert_eq!(out["state"][kind][name]["domain"][0], "*", "{out}");
+        }
+    }
     #[test]
     fn labels_aliases_and_domains() {
         let v = run(&Job {

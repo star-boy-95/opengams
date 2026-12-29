@@ -236,14 +236,9 @@ impl Runtime<'_> {
             return Ok(());
         }
         let mut staged = Vec::new();
-        let mut inferred = None;
         plan.walk(self,env,&mut |scope|{
             let Some(k)=self.key(&r.args,scope)?else{return Ok(());};
-            if !k.is_empty()&&f.domain.is_empty()&&!f.scalar&&f.values.iter().all(BTreeMap::is_empty){
-                inferred=Some(vec!["*".into();k.len()]);
-            }else{
-                self.validate_key(name, &f.domain, &k, line, f.declared_domain)?;
-            }
+            self.validate_key(name, &f.domain, &k, line, f.declared_domain)?;
             let v=self.eval(value,scope)?;
             if attr=="scale"&&f.discrete()&&(v==f64::INFINITY||f.get(SCALE,&k)==f64::INFINITY){
                 return Err(Diagnostic::eval(line,format!("{name}.scale: a binary or integer variable has no scale factor, and .prior = inf, which shares its place, relaxes it. Use .prior")));
@@ -257,9 +252,6 @@ impl Runtime<'_> {
             .get_mut(name)
             .or_else(|| self.eqs.get_mut(name))
             .ok_or_else(|| Diagnostic::gap(line, "unknown assignment field"))?;
-        if let Some(domain) = inferred {
-            out.domain = domain;
-        }
         if out.domain.is_empty() {
             out.scalar = true;
         }
