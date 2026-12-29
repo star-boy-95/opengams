@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 
 // Just over 128 decimal digits. A binary64 input needs at most 53 bits.
 const BITS: u16 = 448;
-pub(super) struct Range {
+pub(crate) struct Range {
     lo: Real,
     hi: Real,
 }

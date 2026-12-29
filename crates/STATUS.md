@@ -9,7 +9,7 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 8,761 currently match, of which 6,249 completed without a refusal.
+jobs. 8,821 currently match, of which 6,309 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 3,288 match through termination,
 including 1,475 matching refusals. The group has 60 differences.
@@ -60,7 +60,7 @@ limit checks. The C boundary returns unverified candidates. Square systems
 now run through IPOPT. Bounds, source and collected residuals, row norms
 and finite values are checked before returning solved status. Convex quadratic
 minima require a dual bound on objective improvement and a separate
-rational comparison of source and folded polynomials. Work remains on
+directed comparison of source and folded polynomials. Work remains on
 scaled starts, failure statuses and local descent checks.
 The verification paths now evaluate both source instructions and the
 collected graph with 448-bit directed rounding. A discarded variable must

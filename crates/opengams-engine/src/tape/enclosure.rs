@@ -6,7 +6,7 @@ mod range;
 use super::{Program, Step, compile::Action, kernel::Kernel};
 use crate::arithmetic::Op;
 use opengams_native::precise::{Binary as B, Unary as U};
-use range::Range;
+pub(crate) use range::Range;
 
 fn smooth_min(sine: bool, x: &Range, y: &Range, mu: &Range) -> Option<Range> {
     let d = x.binary(B::Sub, y)?;
@@ -42,7 +42,7 @@ fn smooth_min(sine: bool, x: &Range, y: &Range, mu: &Range) -> Option<Range> {
     }
 }
 
-fn apply(k: Kernel, x: &Range, y: Option<&Range>) -> Option<Range> {
+pub(crate) fn apply(k: Kernel, x: &Range, y: Option<&Range>) -> Option<Range> {
     use Kernel::*;
     match k {
         SmoothMin(sine, mu) => smooth_min(sine, x, y?, &Range::number(mu)?),
