@@ -42,20 +42,21 @@ recursive visits down the left side. Native call depth is still bounded.
 Near the reference's host-dependent recursion limit the engine reports
 an explicit gap when it cannot decide whether Python would accept a job.
 
-The full 0.6.4 repository replay at 17638fc matched 14,129 of 14,870
-jobs on the original measure and 14,604 for users. There were 243 user
-differences, one independently verified other optimum and 22 unsupported
-jobs. All 14,546 previous user matches held. The 58 gains include
-23 formerly unsupported inputs. Changes cover directive arithmetic,
-table declarations, comments, display and external tool handling,
-computed lags under zero coefficients and solver completion checks.
-All 6,520 paired pre-solve states matched exactly and there were no wrong
-solve claims. A time-limited MINLP found an incumbent only in Rust.
+The full 0.6.4 repository replay at 98ad054 matched 14,124 of 14,870
+jobs on the original measure and 14,599 for users. There were 249 user
+differences, one independently verified other optimum and 21 unsupported
+jobs. All 6,520 paired pre-solve states matched exactly and there were
+no wrong solve claims. A time-limited MINLP found an incumbent only in
+Rust. Compared with 17638fc, four user matches were gained and nine lost.
+One loss is the deliberate source location correction described below.
+Seven are solutions adjacent to an active lower bound. The last is a
+quadratic with a zero eigenvalue for the exact decimal input. Check these
+with the saddle regressions before changing the curvature decision.
 
-The 11,311 successful user matches took 220.48 s Rust and 376.25 s Python.
-The 10,840 successes matching the original measure took 213.44 s versus
-337.57 s. Across all jobs including different outcomes and refusals,
-the totals were 430.49 s and 432.08 s. The Rust sweep took 483.31 s wall
+The 11,307 successful user matches took 217.00 s Rust and 375.71 s Python.
+The 10,836 successes matching the original measure took 210.20 s versus
+337.03 s. Across all jobs including different outcomes and refusals,
+the totals were 426.59 s and 432.08 s. The Rust sweep took 477.50 s wall
 time. These include startup of isolated Python processes on the enabled
 host paths. The current priorities are public solver inputs, matching
 solver verification decisions and replaying asynchronous job readiness.
