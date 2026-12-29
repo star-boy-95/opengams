@@ -9,19 +9,19 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 8,970 currently match, of which 6,457 completed without a refusal.
+jobs. 9,001 currently match, of which 6,488 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 3,765 match through termination,
 including 1,464 matching refusals. The group has 159 differences. The
 latest test replay reached 6,210 matching pre-solve states in 6,210
-comparable programs. The 6,457 matching test successes took 47.83 s
-Python and 44.33 s Rust. This test replay includes derivative checks of
-interrupted points and precedes the zlib, scratch and subset changes.
-57 public programs ran through successfully, another 114 refusals matched,
+comparable programs. The 6,488 matching test successes took 50.48 s
+Python and 50.18 s Rust with the pairwise tape reduction.
+63 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
-can support a speed claim. The 57 matching public successes took 25.56 s
-in Python and 13.11 s in Rust. Replaying all public jobs took 1,899 s
-including timed out jobs.
+can support a speed claim. The 63 matching public successes took 31.49 s
+in Python and 19.04 s in Rust. Replaying all public jobs took 1,962 s
+including timed out jobs. This sweep used eff721c and matched 125 of
+130 available pre-solve snapshots.
 
 The portable record and derivative scheduling kernels are from 3605439.
 The portable GDX v7 reader and writer now wrap the record kernel.
@@ -201,18 +201,17 @@ The third and fourth cover 37 solves apiece. The third matches in full.
 
 | Invocation | Python s | Rust s | Outstanding comparisons |
 | --- | ---: | ---: | --- |
-| 1 | 8.90 | 16.55 | Status and objective agree. Some primals and multipliers differ. Flatness has not been demonstrated. |
+| 1 | 8.90 | 16.47 | Pairwise reduction gives an exact primal match against standalone Python. MANAGE uses tighter IPOPT options and takes one more iteration. |
 | 2 | 152.73 | 176.60 partial | Rust records the first failed NLP and the next optimum, then cannot enclose an original residual in the third attempt. |
 | 3 | 133.02 | 77.41 | Bitwise equal, including the 37 complete solve records, all symbols, displays, log and hashes of both compressed GDX files. |
-| 4 | 138.81 | 78.19 | All 37 solves run. 107 primal entries differ at relative tolerance, all by less than 1e-10 in absolute terms. Some final symbols differ. |
+| 4 | 138.81 | 79.68 | All 37 solves run. 107 primal entries differ at relative tolerance, all by less than 1e-10 in absolute terms. Some final symbols differ. |
 
 These are separate replays of captured inputs, with clock readings treated
 as external inputs. They do not measure an integrated Rust workflow.
-The timings for 1 and 4 precede the single-use solver notices and
-ordered sum fix. The third includes these fixes, zlib, per-job scratch
-files and scanner ordering in the embedded host.
-For invocation 2, inspect lost columns and speed up the nested sparse
-reductions before the first solve. The first failed attempt returned
-the expected status after capping IPOPT iterations, with different final
-iterates. The second agrees on the primal point. Also continue local
-minimum verification, built-in solver dispatch and the steel MCP.
+Invocation 1 includes pairwise reductions. Invocations 3 and 4 include
+single-use solver notices, zlib, per-job scratch and scanner ordering in
+the embedded host. Invocation 2 reached a third NLP candidate after the
+recorded replay. It now needs local optimality checks on weak curvature
+directions and two nearby starts. Supply the MANAGE solver options from
+the shell, compare the symbolic join order and continue built-in solver
+dispatch and the steel MCP.
