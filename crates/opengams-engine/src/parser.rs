@@ -1,6 +1,7 @@
 //! Recursive descent for statements and precedence climbing for expressions.
 //! A token stream always ends in a sentinel and every loop consumes input.
 mod optimization;
+mod table;
 use crate::arithmetic::{self, Op};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
@@ -130,6 +131,17 @@ impl Parser<'_> {
             "model" | "models" => self.model(),
             "solve" => self.solve(),
             "option" | "options" => self.options(),
+            "table" => self.table(SymbolKind::Param),
+            "set" | "sets" | "parameter" | "parameters"
+                if self.tokens.get(self.pos + 1).is_some_and(|t| t.is("table")) =>
+            {
+                let kind = if self.next().text.to_ascii_lowercase().starts_with('s') {
+                    SymbolKind::Set
+                } else {
+                    SymbolKind::Param
+                };
+                self.table(kind)
+            }
             "set" | "sets" => self.declarations(SymbolKind::Set, ""),
             "singleton" => {
                 self.next();

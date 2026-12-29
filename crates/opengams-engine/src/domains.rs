@@ -239,6 +239,10 @@ impl Runtime<'_> {
                     data.first().map_or(s.dim.max(1), |r| r.key.len())
                 };
                 for rec in data {
+                    if item.subtype == "table" && !crate::arithmetic::truth(rec.value) {
+                        s.elements.remove(&rec.key);
+                        continue;
+                    }
                     if rec.key.len() != s.dim {
                         return Err(Diagnostic::gap(rec.line, "mixed dimensions in set data"));
                     }

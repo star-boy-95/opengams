@@ -2,18 +2,18 @@
 
 The default interpreter and all Python packages are still OpenGAMS 0.6.3.
 This branch is experimental. The first complete source-to-results path
-matches production (LP) and knapsack (MIP). The engine owns its parser,
+matches all five LP and MIP library programs. The engine owns its parser,
 interned labels, sparse records, indexed statements and generated rows.
 HiGHS runs through a small native boundary. The harness compares all
 symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,772 unique
-jobs. 4,889 currently match, of which 3,999 completed without a refusal.
+jobs. 4,970 currently match, of which 4,061 completed without a refusal.
 1,430 need external code and nine timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 2,859 match through termination,
 including 1,475 matching refusals, with no differences in that group.
-15 public programs ran through successfully, another 32 refusals matched,
+26 public programs ran through successfully, another 34 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim.
 
@@ -87,7 +87,8 @@ This is a first path. Full MIP confirmation, non-affine verification,
 nonlinear solvers, built-in backends, scaling edge cases and the remaining
 diagnostic differences still need work.
 
-Next add tables for three more LP/MIP library cases, then broaden
+Tables work in the three additional library cases. Seven public MIP
+verdicts are too confident. Tighten this check first, then broaden
 preprocessing, control flow, GDX and nonlinear generation. The private
 Python Ghana 2015–2050 baseline with scenario none completed in 241.67 s.
 Use the private project copy and keep fixtures and observations outside git.

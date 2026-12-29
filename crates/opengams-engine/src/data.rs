@@ -288,7 +288,7 @@ impl<'a> Data<'a> {
         }
         Ok(s.trim_matches(['\'', '"']).into())
     }
-    fn numeric(&mut self, raw: &str, scalar: bool) -> Result<f64> {
+    pub fn numeric(&mut self, raw: &str, scalar: bool) -> Result<f64> {
         let modes = self.source.modes(self.line);
         let s = raw.trim();
         let x = if s.starts_with(['[', '{']) {
