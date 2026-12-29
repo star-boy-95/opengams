@@ -3,6 +3,40 @@
 //! their contribution to the requested linear combination of rows.
 use super::{Schedule, compile::Action};
 
+/// Match the reference's float64 add.reduceat. The first product seeds
+/// the accumulator. The remaining products are reduced pairwise in
+/// blocks of at most 128, with eight independent sums in each block.
+/// A different grouping can change IPOPT's search even for affine rows.
+fn weighted_sum(values: &[f64], terms: &[(usize, f64)]) -> f64 {
+    fn pairwise(values: &[f64], terms: &[(usize, f64)]) -> f64 {
+        let n = terms.len();
+        if n > 128 {
+            let (left, right) = terms.split_at(n / 2 / 8 * 8);
+            return pairwise(values, left) + pairwise(values, right);
+        }
+        let product = |&(i, a): &(usize, f64)| a * values[i];
+        let (blocks, remainder) = terms.as_chunks::<8>();
+        let start = if let Some((first, rest)) = blocks.split_first() {
+            let mut lanes: [f64; 8] = std::array::from_fn(|i| product(&first[i]));
+            for block in rest {
+                for (sum, term) in lanes.iter_mut().zip(block) {
+                    *sum += product(term);
+                }
+            }
+            let [a, b, c, d, e, f, g, h] = lanes;
+            ((a + b) + (c + d)) + ((e + f) + (g + h))
+        } else {
+            -0.0
+        };
+        remainder.iter().map(product).fold(start, |a, b| a + b)
+    }
+    match terms {
+        [] => 0.,
+        [(j, c)] => values[*j] * c,
+        [(j, c), rest @ ..] => values[*j] * c + pairwise(values, rest),
+    }
+}
+
 pub struct Program {
     n: usize,
     pub(crate) actions: Vec<Action>,
@@ -138,13 +172,7 @@ impl Program {
                     constant,
                     start,
                     end,
-                } => {
-                    let mut sum = 0.;
-                    for &(j, c) in &self.terms[start..end] {
-                        sum += self.values[j] * c;
-                    }
-                    constant + sum
-                }
+                } => constant + weighted_sum(&self.values, &self.terms[start..end]),
                 Action::Apply(k, a, b) => {
                     let f = k.at(self.values[a], b.map_or(0., |j| self.values[j]));
                     self.first[i] = f.first[0];
@@ -229,6 +257,23 @@ impl opengams_native::nonlinear::Evaluate for Program {
 mod tests {
     use crate::arithmetic::Op;
     use crate::tape::{Builder, Step::*};
+    #[test]
+    fn cancellation_across_reduction_blocks() {
+        let terms = (0..4097).map(|i| (i % 7, 0.5)).collect::<Vec<_>>();
+        let values = [2e16, -2e16, 2., 2., 2., 2., 2.];
+        for (n, expected) in [
+            (3, 0.),
+            (9, 4.),
+            (13, 4.),
+            (35, 16.),
+            (129, 60.),
+            (130, 68.),
+            (320, 180.),
+            (4097, 2226.),
+        ] {
+            assert_eq!(super::weighted_sum(&values, &terms[..n]), expected);
+        }
+    }
     #[test]
     fn weighted_mixed_repeated_and_linear_rows() {
         let mut b = Builder::new(2).unwrap();
