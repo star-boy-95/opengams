@@ -75,6 +75,7 @@ pub struct Runtime<'a> {
     pub params: BTreeMap<String, Parameter>,
     pub displays: Vec<Value>,
     pub log: Vec<String>,
+    notices: std::collections::HashSet<String>,
     pub(crate) env: BTreeMap<String, Option<String>>,
     pub(crate) system: System,
     pub(crate) errorlevel: i32,
@@ -111,6 +112,7 @@ impl<'a> Runtime<'a> {
             params: BTreeMap::new(),
             displays: Vec::new(),
             log: Vec::new(),
+            notices: Default::default(),
             env: source.env.clone(),
             system: Default::default(),
             errorlevel: 0,
@@ -271,6 +273,12 @@ impl<'a> Runtime<'a> {
         }
         self.close_outputs()?;
         self.finish_system()
+    }
+
+    pub(crate) fn notice(&mut self, message: String) {
+        if self.notices.insert(message.clone()) {
+            self.log.push(message);
+        }
     }
 
     fn execute(&mut self, stmt: &Statement, env: &mut Env) -> Result<()> {

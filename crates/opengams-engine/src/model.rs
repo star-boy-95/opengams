@@ -154,6 +154,19 @@ fn default_attr(name: &str) -> f64 {
     }
 }
 
+/// optfile is an unsigned integer, printed with six significant digits.
+fn option_number(n: f64) -> String {
+    if n < 1e6 {
+        return n.to_string();
+    }
+    let raw = format!("{n:.5e}");
+    let Some((mantissa, exponent)) = raw.split_once('e') else {
+        return raw;
+    };
+    let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+    format!("{mantissa}e+{exponent:0>2}")
+}
+
 impl Runtime<'_> {
     pub fn set_model_attr(&mut self, r: &Reference, value: f64) -> Result<()> {
         let line = r.line;
@@ -252,6 +265,54 @@ impl Runtime<'_> {
             format!("Unknown model attribute '.{attr}' on model '{name}'"),
         ))
     }
+    fn solve_notices(&mut self, name: &str, p: &crate::generate::Problem) {
+        use crate::fields::SCALE;
+        let Some(model) = self.models.list.get(name) else {
+            return;
+        };
+        let option = |key: &str| model.options.get(key).copied().unwrap_or_default();
+        let mut notices = Vec::new();
+        if option("scaleopt") != 0.
+            && (p.cols.iter().any(|c| {
+                self.vars
+                    .get(&c.name)
+                    .is_some_and(|f| f.get(SCALE, &c.key) != 1.)
+            }) || p.rows.iter().any(|r| {
+                self.eqs
+                    .get(&r.name)
+                    .is_some_and(|f| f.get(SCALE, &r.key) != 1.)
+            }))
+        {
+            notices.push(format!("{name}.scaleOpt: the solvers of OpenGAMS scale the model themselves; .scale is not used"));
+        }
+        let number = option("optfile");
+        if number != 0. {
+            notices.push(format!(
+                "{name}.optfile = {}: solver option files are not read by OpenGAMS",
+                option_number(number)
+            ));
+        }
+        for (attr, reason) in [
+            (
+                "cheat",
+                "every solution counts, however small the improvement",
+            ),
+            ("cutoff", "no part of the search is left out"),
+            ("defpoint", "solvers start from the current levels"),
+            ("prioropt", "solvers choose the branching order themselves"),
+            ("tolinfeas", "rows without variables may be off by 1e-6"),
+            ("tolproj", "levels are stored as the solver returns them"),
+            ("tryint", "solvers start from the current levels"),
+        ] {
+            if option(attr) != 0. {
+                notices.push(format!("{name}.{attr} has no effect: {reason}"));
+            }
+        }
+        for message in notices {
+            self.notice(message);
+        }
+    }
+
     pub fn solve(&mut self, stmt: &Solve) -> Result<()> {
         if self.before.is_none() {
             self.before = Some(self.snapshot());
@@ -260,6 +321,7 @@ impl Runtime<'_> {
         let start = self.system.elapsed();
         let p = crate::generate::generate(self, stmt)?;
         let ready = self.system.elapsed();
+        self.solve_notices(&stmt.name, &p);
         let result = if self.options.check_only {
             crate::results::Solution::checked_model()
         } else {
@@ -351,6 +413,24 @@ impl Runtime<'_> {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn solve_notices_are_ordered_and_deduplicated() {
+        let out=run(&Job{
+            source:"variable x;equation e;e..x=e=0;x.scale=2;model TestM/all/;TestM.optfile=12345678;TestM.scaleOpt=1;TestM.tolproj=1;solve TestM using cns;solve TestM using cns;".into(),
+            options:crate::Options{check_only:true,..Default::default()}
+        });
+        assert_eq!(
+            out["state"]["log"],
+            json!([
+                "testm.scaleOpt: the solvers of OpenGAMS scale the model themselves; .scale is not used",
+                "testm.optfile = 1.23457e+07: solver option files are not read by OpenGAMS",
+                "testm.tolproj has no effect: levels are stored as the solver returns them"
+            ]),
+            "{out}"
+        );
+        assert_eq!(super::option_number(1e6), "1e+06");
+        assert_eq!(super::option_number(3.), "3");
+    }
     #[test]
     fn solve_clocks_are_inputs_and_model_overrides_are_local() {
         let mut job=Job{
