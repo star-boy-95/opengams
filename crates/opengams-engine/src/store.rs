@@ -107,6 +107,13 @@ impl Parameter {
         self.values.clear();
         self.special = false;
     }
+    pub fn replace(&mut self, mut values: BTreeMap<Key, f64>) {
+        self.reverse.invalidate();
+        values.retain(|_, v| truth(*v));
+        self.special = values.values().any(|x| !x.is_finite());
+        self.values = values;
+        self.given = true;
+    }
     pub fn set(&mut self, key: Key, value: f64) {
         self.reverse.update(&key, truth(value));
         self.special |= !value.is_finite();
@@ -132,8 +139,11 @@ fn key_value(labels: &Labels, key: &Key) -> Value {
 pub fn records(labels: &Labels, values: &BTreeMap<Key, f64>) -> Vec<Value> {
     values
         .iter()
-        .map(|(key, &x)| Value::Array(vec![key_value(labels, key), number(x)]))
+        .map(|(key, &x)| record(labels, key, x))
         .collect()
+}
+pub(crate) fn record(labels: &Labels, key: &Key, x: f64) -> Value {
+    Value::Array(vec![key_value(labels, key), number(x)])
 }
 
 #[cfg(test)]
@@ -160,11 +170,31 @@ pub struct Set {
     pub singleton: bool,
     pub unordered: bool,
     pub dim: usize,
+    /// An embedded write can still use the most recently stated width
+    /// after a clear removes every record of a domainless set.
+    pub stated_dim: Option<usize>,
     pub positions: OnceCell<HashMap<Key, usize>>,
     pub ordered: OnceCell<Vec<Key>>,
 }
 
 impl Set {
+    pub fn infer_dimension(&mut self, dim: usize) {
+        self.dim = dim;
+        self.stated_dim = Some(dim);
+        if self.domain.is_empty() && dim > 1 {
+            self.domain = vec!["*".into(); dim];
+        }
+    }
+    pub fn replace(&mut self, elements: BTreeMap<Key, String>) {
+        self.invalidate();
+        // A tuple list alone does not declare a domain. Once cleared,
+        // its width is open again until the next indexed assignment.
+        if self.domain.is_empty() {
+            self.dim = elements.keys().next().map_or(1, Vec::len);
+        }
+        self.elements = elements;
+        self.unordered = false;
+    }
     pub fn invalidate(&mut self) {
         self.reverse.invalidate();
         self.positions.take();

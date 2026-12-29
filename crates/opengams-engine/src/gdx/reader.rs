@@ -149,7 +149,8 @@ struct Info {
 }
 pub struct Reader<R> {
     file: Sections<R>,
-    json: Option<(String, Vec<String>)>,
+    json: Option<Vec<String>>,
+    pub(crate) record_path: String,
     pub producer: String,
     pub labels: Vec<String>,
     pub symbols: Vec<Symbol>,
@@ -167,7 +168,9 @@ impl<R: Read + Seek> Reader<R> {
         let n = stream.read(&mut probe).map_err(|why| why.to_string())?;
         stream.rewind().map_err(|why| why.to_string())?;
         if probe[..n].starts_with(&[2]) {
-            return Self::new(stream);
+            let mut reader = Self::new(stream)?;
+            reader.record_path = filename.into();
+            return Ok(reader);
         }
         if !String::from_utf8_lossy(&probe[..n])
             .trim_start_matches('\u{feff}')
@@ -200,7 +203,8 @@ impl<R: Read + Seek> Reader<R> {
                 offsets: Vec::new(),
                 packed: false,
             },
-            json: Some((filename.into(), acronyms)),
+            json: Some(acronyms),
+            record_path: filename.into(),
             producer: String::new(),
             labels,
             symbols,
@@ -435,6 +439,7 @@ impl<R: Read + Seek> Reader<R> {
         Ok(Self {
             file,
             json: None,
+            record_path: String::new(),
             producer,
             labels,
             symbols,
@@ -466,16 +471,21 @@ impl<R: Read + Seek> Reader<R> {
             .get(i)
             .ok_or_else(|| bad("symbol index"))?
             .clone();
-        if let Some((filename, names)) = &self.json {
+        let result = if let Some(names) = &self.json {
             ogdx::adopt(&mut symbol, names, declared)
-                .map_err(|why| format!("{filename}, symbol {}: {why}", symbol.name))?;
-            return Ok(symbol);
-        }
-        if symbol.kind == Kind::Alias {
-            return Ok(symbol);
-        }
-        self.read_records(&mut symbol, self.info[i], declared)
-            .map_err(|why| format!("symbol {}: {why}", symbol.name))?;
+        } else if symbol.kind == Kind::Alias {
+            Ok(())
+        } else {
+            self.read_records(&mut symbol, self.info[i], declared)
+        };
+        result.map_err(|why| {
+            let message = format!("symbol {}: {why}", symbol.name);
+            if self.record_path.is_empty() {
+                message
+            } else {
+                format!("{}, {message}", self.record_path)
+            }
+        })?;
         Ok(symbol)
     }
     fn read_records(&mut self, s: &mut Symbol, info: Info, declared: &[String]) -> FileResult<()> {

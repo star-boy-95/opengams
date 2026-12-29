@@ -5,19 +5,22 @@ package in this worktree remains at 0.6.3 and is unchanged. Set
 `OPENGAMS_REFERENCE_ROOT` to an unmodified git archive of e1f53d87 and
 `OPENGAMS_REFERENCE_COMMIT` to the full revision before running parity.
 The harness checks the pin and refuses to reuse a mismatched cache.
-This branch is experimental. The first complete source-to-results path
-matches all seven library programs, including both nonlinear examples. The engine owns its parser,
+This branch is experimental. Five of seven library programs match
+both criteria on the new pin. The engine owns its parser,
 interned labels, sparse records, indexed statements and generated rows.
 HiGHS runs through a small native boundary. The harness compares all
 symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
-The first full 0.6.4 run at 2acc0b6 matched 12,658 of 14,870 jobs
-on the original metric and 13,228 for users. One other optimum was
-verified separately. The six remaining wrong claims involve tiny
-unbounded slopes or a flat point near an iteration limit. Every paired
-pre-solve state matched (6,513/6,513). The 0.6.4 public rerun started
-at d84e88d. With `--skip-uncaptured` a missing observation remains in
+The full 0.6.4 test run at dbb64ad matched 13,035 of 14,870 jobs
+on the original metric and 13,593 for users. One other optimum was
+verified separately. Every prior user match at 2acc0b6 was preserved.
+All six previous wrong claims were removed. The new flag was c76fe038d9ed
+with a five-millisecond limit. Python reported a resource interruption
+at the same feasible point where optimized Rust declared a local minimum.
+All paired pre-solve states matched (6,513/6,513). Pricing, MINLP and data
+changes still need the full replay. The 0.6.4 public row is from d84e88d.
+With `--skip-uncaptured` a missing observation remains in
 the denominator as unmeasured, without writing a failed observation or
 competing with an ongoing Python capture.
 
@@ -466,3 +469,14 @@ the 0cf3990 subset update now in 9bbff83. Two of four invocations
 matched fully. Both scenarios diverged before their first solves and
 in their file hashes. All 114 solves finished with zero flagged claims.
 Investigate this separately from pricing and the new solver.
+
+
+## Options and data exchange
+
+The runtime can project and match sets, clear records, declare and load,
+and stage compile-time GDX exports. Assignments validate scales before
+mutating any record. Embedded dimension hints and put file controls go
+through the existing host and I/O restrictions. After merging this work,
+1,273 of 1,278 targeted inputs matched exactly, four differed in Connect
+diagnostics and one reached the parser depth limit. The broader workspace
+check passed 477 engine tests, 12 native tests and 40 harness tests.

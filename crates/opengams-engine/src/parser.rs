@@ -46,9 +46,9 @@ fn parse_program(source: &Source, partial: bool) -> Result<Program> {
         tokens: lex(&source.text)?,
         pos: 0,
         nesting: 0,
+        next_batch: 0,
         program: Program::default(),
     };
-    let mut batches = source.batches.iter().enumerate().peekable();
     // The line-oriented declaration scanner can still be in a declaration
     // after the parser has started a new statement. Keep any extra spellings
     // separate during parsing so they cannot shadow built-in functions.
@@ -56,24 +56,7 @@ fn parse_program(source: &Source, partial: bool) -> Result<Program> {
     let mut alias_end = 0;
     let mut open_declaration = false;
     loop {
-        while let Some(&(id, batch)) = batches.peek() {
-            if !p.end() && batch.line >= p.peek().line {
-                break;
-            }
-            if batch.base != p.program.labels.spelling.len() {
-                return Err(Diagnostic::gap(
-                    batch.line,
-                    "data directive in an unfinished declaration",
-                ));
-            }
-            for label in &batch.labels {
-                p.program.labels.intern(label);
-            }
-            p.program
-                .statements
-                .push(Statement::Compile(batch.line, id));
-            batches.next();
-        }
+        p.emit_batches()?;
         if p.end() {
             break;
         }
@@ -143,10 +126,39 @@ struct Parser<'s> {
     tokens: Vec<Token>,
     pos: usize,
     nesting: usize,
+    next_batch: usize,
     program: Program,
 }
 
 impl Parser<'_> {
+    fn pending_batch(&self) -> bool {
+        self.source
+            .batches
+            .get(self.next_batch)
+            .is_some_and(|batch| self.end() || batch.line < self.peek().line)
+    }
+
+    fn emit_batches(&mut self) -> Result<()> {
+        while self.pending_batch() {
+            let id = self.next_batch;
+            let batch = &self.source.batches[id];
+            if batch.base != self.program.labels.spelling.len() {
+                return Err(Diagnostic::gap(
+                    batch.line,
+                    "data directive in an unfinished declaration",
+                ));
+            }
+            for label in &batch.labels {
+                self.program.labels.intern(label);
+            }
+            self.program
+                .statements
+                .push(Statement::Compile(batch.line, id));
+            self.next_batch += 1;
+        }
+        Ok(())
+    }
+
     fn peek(&self) -> &Token {
         &self.tokens[self.pos]
     }
@@ -554,6 +566,14 @@ impl Parser<'_> {
             if self.take(",") {
                 continue;
             }
+            // A load between two entries of the same declaration must
+            // supply its labels and domains before the next data list.
+            if !items.is_empty() && self.pending_batch() {
+                self.program
+                    .statements
+                    .push(Statement::Declare(std::mem::take(&mut items)));
+                self.emit_batches()?;
+            }
             let line = self.peek().line;
             let name = self.declare_name()?;
             let (domain, implicit) = if subtype == "scalar" {
@@ -925,6 +945,7 @@ pub(super) fn compile_value(
         tokens,
         pos: 0,
         nesting: 0,
+        next_batch: 0,
         program,
     };
     let id = parser.expr(0, 0)?;
@@ -967,6 +988,7 @@ pub fn constant(text: &str, line: usize, source: &Source) -> Result<f64> {
         tokens,
         pos: 0,
         nesting: 0,
+        next_batch: 0,
         program: Program::default(),
     };
     let id = parser.expr(0, 0)?;

@@ -203,32 +203,7 @@ impl<'a> Checker<'a> {
                             }
                         }
                     }
-                    for item in &e.items {
-                        let name = item.target.to_ascii_lowercase();
-                        self.populated.insert(self.root(&name).to_owned());
-                        if let Some(domain) = item
-                            .implicit
-                            .first()
-                            .and_then(|&n| item.domain.get(n))
-                            .or_else(|| {
-                                self.fills.get(&name)?.iter().find(|d| {
-                                    !self.given.contains(*d)
-                                        && !e
-                                            .items
-                                            .iter()
-                                            .any(|other| other.target.eq_ignore_ascii_case(d))
-                                })
-                            })
-                        {
-                            return Err(Diagnostic::eval(
-                                e.line,
-                                format!(
-                                    "Cannot define implicit set '{domain}' from '{name}' at execution time. Use $load at compile time or load the set explicitly"
-                                ),
-                            ));
-                        }
-                        self.assigned(&name, e.line, true)?;
-                    }
+                    self.outputs(&e.items, e.line)?;
                 }
                 Statement::Control(line, control) => self.control(*line, control)?,
                 Statement::Models(items) => {
@@ -260,6 +235,7 @@ impl<'a> Checker<'a> {
                                 if op == ">=" { source } else { key }.clone()
                             }
                             Setting::Match(groups) => {
+                                self.visible(key, *line)?;
                                 for name in groups.iter().flatten() {
                                     if name != "*" {
                                         self.visible(name, *line)?;
@@ -301,11 +277,7 @@ impl<'a> Checker<'a> {
                             self.given.extend(self.symbols.keys().cloned());
                         }
                     }
-                    for item in &block.outputs {
-                        let key = item.target.to_ascii_lowercase();
-                        self.visible(&key, *line)?;
-                        self.assigned(&key, *line, true)?;
-                    }
+                    self.outputs(&block.outputs, *line)?;
                 }
                 Statement::Define(def) => {
                     let name = &def.head.name;
@@ -493,6 +465,39 @@ impl<'a> Checker<'a> {
     fn root<'n>(&'n self, name: &'n str) -> &'n str {
         self.aliases.get(name).map_or(name, String::as_str)
     }
+    /// Only a compile-time load can implicitly fill a domain. A runtime
+    /// output can use an existing set or one listed in the same statement.
+    fn outputs(&mut self, items: &[LoadItem], line: usize) -> Result<()> {
+        let targets = items
+            .iter()
+            .map(|item| item.target.to_ascii_lowercase())
+            .collect::<HashSet<_>>();
+        for item in items {
+            let name = item.target.to_ascii_lowercase();
+            self.visible(&name, line)?;
+            if let Some(domain) = item
+                .implicit
+                .first()
+                .and_then(|&n| item.domain.get(n))
+                .or_else(|| {
+                    self.fills
+                        .get(&name)?
+                        .iter()
+                        .find(|d| !self.given.contains(*d) && !targets.contains(*d))
+                })
+            {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!(
+                        "Cannot define implicit set '{domain}' from '{name}' at execution time. Use $load at compile time or load the set explicitly"
+                    ),
+                ));
+            }
+            self.assigned(&name, line, true)?;
+        }
+        Ok(())
+    }
+
     fn assigned(&mut self, name: &str, line: usize, loaded: bool) -> Result<()> {
         let root = self.root(name).to_owned();
         self.given.insert(root.clone());
@@ -948,6 +953,19 @@ mod tests {
             "{v}"
         );
     }
+    #[test]
+    fn embedded_outputs_cannot_fill_an_implicit_domain_at_execution() {
+        let v = run(&Job {
+            source: "set i; parameter p(i<);\nembeddedCode Python:\n\nendEmbeddedCode p\n".into(),
+            ..Default::default()
+        });
+        assert_eq!(v["error"]["line"], 2, "{v}");
+        assert_eq!(
+            v["error"]["message"],
+            "Cannot define implicit set 'i' from 'p' at execution time. Use $load at compile time or load the set explicitly",
+        );
+    }
+
     #[test]
     fn rejects_late_declarations_and_data() {
         for (src, code) in [

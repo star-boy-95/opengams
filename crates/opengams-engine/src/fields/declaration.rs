@@ -98,11 +98,15 @@ impl Runtime<'_> {
         symbol: &crate::gdx::Symbol,
         replace: bool,
         clear: bool,
-    ) {
+    ) -> crate::gdx::FileResult<()> {
+        if self.sets.contains_key(name) {
+            self.resize_set(name, symbol.domain.len())?;
+        }
         self.import(name, symbol, replace, false);
         if let Some(eq) = self.eqs.get_mut(name) {
             eq.declaration_load(symbol, replace, clear);
         }
+        Ok(())
     }
     fn supplied_domain(
         &self,

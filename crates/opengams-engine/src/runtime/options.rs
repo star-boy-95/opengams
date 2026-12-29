@@ -1,7 +1,11 @@
 //! Run options affect following statements, in the order written.
+mod matching;
+mod projection;
+
 use super::Runtime;
-use crate::ast::Setting;
+use crate::ast::{Key, Setting};
 use crate::error::{Diagnostic, Result, quoted};
+use std::collections::BTreeMap;
 
 pub(crate) fn limits(key: &str) -> Option<(bool, f64, f64)> {
     let inf = f64::INFINITY;
@@ -75,8 +79,14 @@ impl Runtime<'_> {
                     self.display_format(key, parts, line)?;
                     continue;
                 }
-                Setting::Project { .. } => return Err(Diagnostic::gap(line, "option projection")),
-                Setting::Match(_) => return Err(Diagnostic::gap(line, "option matching")),
+                Setting::Project { op, source } => {
+                    self.project(key, op, source, line)?;
+                    continue;
+                }
+                Setting::Match(groups) => {
+                    self.match_indices(key, groups, line)?;
+                    continue;
+                }
                 _ => (),
             }
             match key.as_str() {
@@ -145,6 +155,54 @@ impl Runtime<'_> {
         Ok(())
     }
 
+    /// Replace the whole set after validation. The first key in the map
+    /// is the first in label order, even after reordering coordinates.
+    pub(super) fn replace_members(
+        &mut self,
+        name: &str,
+        mut members: BTreeMap<Key, String>,
+        inferred_dim: Option<usize>,
+        line: usize,
+    ) -> Result<()> {
+        let set = self
+            .sets
+            .get_mut(name)
+            .ok_or_else(|| Diagnostic::gap(line, "assignment to universe"))?;
+        if set.singleton && members.len() > 1 {
+            if self.settings.get("strictsingleton").copied() != Some(0.) {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!(
+                        "Multiple assignment to singleton set '{name}' not allowed (see option strictSingleton)"
+                    ),
+                ));
+            }
+            members = members.pop_first().into_iter().collect();
+        }
+        set.stated_dim = Some(set.dim.max(1));
+        self.install_members(name, members, inferred_dim, line)
+    }
+
+    fn install_members(
+        &mut self,
+        name: &str,
+        members: BTreeMap<Key, String>,
+        inferred_dim: Option<usize>,
+        line: usize,
+    ) -> Result<()> {
+        let width = inferred_dim.or_else(|| members.keys().next().map(Vec::len));
+        self.size_for_keys(name, width, line)?;
+        let set = self
+            .sets
+            .get_mut(name)
+            .ok_or_else(|| Diagnostic::gap(line, "assignment to universe"))?;
+        if let Some(dim) = inferred_dim {
+            set.infer_dimension(dim);
+        }
+        set.replace(members);
+        Ok(())
+    }
+
     fn clear_symbol(&mut self, target: &str, op: &str, line: usize) -> Result<()> {
         let (name, attr) = target.split_once('.').unwrap_or((target, ""));
         if attr.is_empty() {
@@ -154,11 +212,8 @@ impl Runtime<'_> {
                 return Ok(());
             }
             let root = self.root(name).to_owned();
-            if let Some(set) = self.sets.get_mut(&root) {
-                set.elements.clear();
-                set.invalidate();
-                set.unordered = false;
-                return Ok(());
+            if self.sets.contains_key(&root) {
+                return self.install_members(&root, BTreeMap::new(), None, line);
             }
         }
         let Some(f) = self.vars.get_mut(name).or_else(|| self.eqs.get_mut(name)) else {
