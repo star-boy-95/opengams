@@ -4,7 +4,7 @@
 //! The C ABI below is the standard LP64 build of libmpfr.so.6 on Linux,
 //! with both mpfr_prec_t and mpfr_exp_t configured as signed long.
 use std::cmp::Ordering;
-use std::ffi::{c_int, c_long, c_ulong};
+use std::ffi::{CString, c_char, c_int, c_long, c_ulong};
 use std::mem::MaybeUninit;
 use std::sync::OnceLock;
 
@@ -25,6 +25,9 @@ pub enum Direction {
 
 type UnaryFn = unsafe extern "C" fn(*mut Raw, *const Raw, c_int) -> c_int;
 type BinaryFn = unsafe extern "C" fn(*mut Raw, *const Raw, *const Raw, c_int) -> c_int;
+type SetStr = unsafe extern "C" fn(*mut Raw, *const c_char, c_int, c_int) -> c_int;
+type GetStr =
+    unsafe extern "C" fn(*mut c_char, *mut c_long, c_int, usize, *const Raw, c_int) -> *mut c_char;
 type Pred = unsafe extern "C" fn(*const Raw) -> c_int;
 
 struct Api {
@@ -32,6 +35,8 @@ struct Api {
     clear: unsafe extern "C" fn(*mut Raw),
     get: unsafe extern "C" fn(*const Raw, c_int) -> f64,
     set: unsafe extern "C" fn(*mut Raw, f64, c_int) -> c_int,
+    read_decimal: SetStr,
+    write_decimal: GetStr,
     number: Pred,
     integer: Pred,
     cmp: unsafe extern "C" fn(*const Raw, *const Raw) -> c_int,
@@ -113,6 +118,8 @@ fn load() -> Option<Api> {
             c"mpfr_get_d",
             unsafe extern "C" fn(*const Raw, c_int) -> f64
         ),
+        read_decimal: function!(c"mpfr_set_str", SetStr),
+        write_decimal: function!(c"mpfr_get_str", GetStr),
         number: function!(c"mpfr_number_p", Pred),
         integer: function!(c"mpfr_integer_p", Pred),
         cmp: function!(
@@ -206,8 +213,79 @@ impl Real {
     }
 }
 
+/// Evaluate a monotone elementary function of a finite decimal, rounded
+/// to the nearest decimal with the given number of significant figures.
+/// Return no result unless both directed evaluations round identically.
+/// The value of the returned pair is integer(digits) * 10^exponent.
+pub fn decimal_function(input: &str, operation: Unary, digits: usize) -> Option<(String, i32)> {
+    if !matches!(operation, Unary::Exp | Unary::Log | Unary::Sqrt)
+        || !(2..=128).contains(&digits)
+        || input.len() > 2048
+    {
+        return None;
+    }
+    let input = CString::new(input).ok()?;
+    let eval = |direction: Direction| {
+        let mut a = Real::new(0., 1024)?;
+        // SAFETY: CString supplies a live, terminated input. The output
+        // belongs exclusively to a and is initialized for this precision.
+        if unsafe { (a.api.read_decimal)(&mut a.value, input.as_ptr(), 10, direction as c_int) }
+            != 0
+        {
+            return None;
+        }
+        let y = a.finite()?.unary(operation, direction)?;
+        let mut exponent = 0;
+        // mpfr_get_str needs space for n digits, a sign and a trailing
+        // NUL. The rounding constant zero is nearest, with ties to even.
+        let mut buf = [0u8; 130];
+        // SAFETY: digits is bounded by 128, the argument is finite, and
+        // the two disjoint output buffers are valid throughout the call.
+        let result = unsafe {
+            (y.api.write_decimal)(
+                buf.as_mut_ptr().cast(),
+                &mut exponent,
+                10,
+                digits,
+                &y.value,
+                0,
+            )
+        };
+        if result.is_null() {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0)?;
+        let mantissa = std::str::from_utf8(&buf[..end]).ok()?.to_owned();
+        Some((
+            mantissa,
+            i32::try_from(exponent).ok()?.checked_sub(digits as i32)?,
+        ))
+    };
+    let rounded = eval(Direction::Down)?;
+    (rounded == eval(Direction::Up)?).then_some(rounded)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decimal_precision_requires_agreement_of_both_bounds() {
+        use super::{Unary, decimal_function};
+        if !super::available() {
+            return;
+        }
+        assert_eq!(
+            decimal_function("2", Unary::Sqrt, 10),
+            Some(("1414213562".into(), -9))
+        );
+        assert_eq!(
+            decimal_function("0.5", Unary::Log, 8),
+            Some(("-69314718".into(), -8))
+        );
+        assert_eq!(decimal_function("-1", Unary::Sqrt, 40), None);
+        assert_eq!(decimal_function("0", Unary::Exp, 129), None);
+        assert_eq!(decimal_function("1", Unary::Sin, 40), None);
+    }
+
     use super::*;
     use Direction::*;
     #[test]
