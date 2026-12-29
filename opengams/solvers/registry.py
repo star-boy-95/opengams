@@ -1025,15 +1025,20 @@ class SolverRegistry:
     def _solve_mcp(self, problem: OptimizationProblem) -> SolveResult:
         timer = SolveTimer()
         results: list[SolveResult] = []
-        for backend in self._mcp_solvers(problem):
+        backends = self._mcp_solvers(problem)
+        for backend in backends:
             used = results[-1].iterations if results else 0
             left = timer.remaining(problem, used) if results else problem
             if left is None:
                 break
+            last = backend is backends[-1]
+            if not last:  # a solver that gets lost leaves half of the time to the next one
+                left = replace(left, options={**left.options, "reslim": 0.5 * float(left.options.get("reslim", 60.0))})  # type: ignore[arg-type]
             result = self.solve(left, backend.name)
             result.iterations += used
             result.solve_time = time.perf_counter() - timer.started
-            interrupted = result.solve_status in (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT)
+            interrupted = result.solve_status == SolveStatus.ITERATION_INTERRUPT or (
+                last and result.solve_status == SolveStatus.RESOURCE_INTERRUPT)
             if result.is_optimal or interrupted:
                 return result
             results.append(result)

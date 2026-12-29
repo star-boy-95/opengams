@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Equilibrium models (`MCP`) could end with a price of practically zero and the status Optimal.** This happened with price indices such as `p**(1-sigma) =e= ...` and an elasticity between 1 and 2, with the built-in solver and with IPOPT. The equation is undefined at `p = 0`, so this is no equilibrium. OpenGAMS now goes on to look for the right one, or reports that it found none. **Please solve such models again.**
+- If the built-in solver for equilibrium models finds nothing in half of the time limit, IPOPT now gets the other half. Before, the built-in solver used all of it.
 - `put j.tl:0:30` stopped with "Invalid put number of decimals". The limit of 20 decimals now counts only for numbers; for labels and texts the decimals have no effect.
 
 ## [0.6.2] - 2026-12-29

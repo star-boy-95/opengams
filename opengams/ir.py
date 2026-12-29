@@ -1085,6 +1085,11 @@ def _failures(
                 max(allowed, tol / below if below > 0.0 else INF) if below <= near else allowed)
         verdict = _settle((low, high), accepted)
         if verdict:
+            if var is not None and (high > allowed or low < -allowed):
+                bound = var.lower if high > allowed else var.upper
+                if x[var.col] != bound and _blows_up(eq, x, var.col, bound):
+                    yield max(low, -high), (
+                        f"{var.full_name} = {x[var.col]:.6g} is close to its bound {bound:g}, but {eq.full_name} is undefined there")
             continue
         if verdict is None:
             yield 0.0, f"{eq.full_name} is between {low:.3e} and {high:.3e}, too uncertain to check it"
@@ -1095,6 +1100,19 @@ def _failures(
                 min(max(low, -high), below if low > 0.0 else above),
                 f"{eq.full_name} = {low if low > 0.0 else high:.3e} is not complementary to {var.full_name} = "
                 f"{x[var.col]:.6g} in [{var.lower:g}, {var.upper:g}]")
+
+
+def _blows_up(eq: EquationIR, x: Sequence[float], col: int, bound: float) -> bool:
+    """Whether F has no value and no limit where column col reaches its bound, as p**(-0.5) at 0. It holds nothing there."""
+    def size(share: float) -> float:
+        point = list(x)
+        point[col] = bound + share * (x[col] - bound)
+        try:
+            return max(map(abs, residual_interval(eq, point)))
+        except (OpenGAMSError, ArithmeticError, ValueError):
+            return INF
+
+    return size(0.0) == INF and not size(1e-3) <= 1.001 * size(1.0)
 
 
 def row_violations(problem: OptimizationProblem, x: list[float], tol: float = 1e-6) -> Optional[list[float]]:

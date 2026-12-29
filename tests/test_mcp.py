@@ -509,6 +509,19 @@ class SolutionTests(unittest.TestCase):
 class RefusalTests(unittest.TestCase):
     """A point that is not a solution is never reported as one."""
 
+    def test_bound_at_which_the_equation_is_undefined(self):
+        """A price index p**(-0.5) is +inf at p = 0, which must not count as a price held at its lower bound."""
+        def failures(body, x):
+            problem = generate(f"Positive Variable p; Equation e; p.l = 1; e.. {body}; Model m / e.p /; Solve m using MCP;")
+            return complementarity_failures(problem, [x])
+
+        self.assertEqual(failures("p**(-0.5) =e= 0.8", 1.5625), [])
+        self.assertIn("undefined there", failures("p**(-0.5) =e= 0.8", 1e-15)[0][1])
+        self.assertIn("undefined there", failures("-log(p) =g= 2", 1e-15)[0][1])
+        # A value or a limit at the bound can hold the price there
+        self.assertEqual(failures("p + 1 =g= 0", 1e-15), [])
+        self.assertEqual(failures("p*log(p) + 1 =g= 0", 1e-15), [])
+
     def assertUnsolved(self, source, *statuses):
         for solver in SOLVERS:
             with self.subTest(solver=solver, source=source):
@@ -865,11 +878,13 @@ class RoutingTests(unittest.TestCase):
 
             def __init__(self, name, status):
                 self.name, self.status, self.calls = name, status, 0
+                self.solve_status = SolveStatus.NORMAL_COMPLETION
 
             def solve(self, problem):
                 self.calls += 1
+                self.reslim = problem.options.get("reslim")
                 x = [2.0 if self.status == ModelStatus.OPTIMAL else 0.0] * problem.num_vars
-                return SolveResult(self.name, SolveStatus.NORMAL_COMPLETION, self.status, primal=x)
+                return SolveResult(self.name, self.solve_status, self.status, primal=x)
 
         def problem(n):
             return OptimizationProblem(
@@ -887,6 +902,18 @@ class RoutingTests(unittest.TestCase):
             registry.register(second)
             result = registry.solve(problem(n))
             self.assertEqual(((first.calls, second.calls), result.solver_name, result.is_optimal), (calls, chosen, True))
+
+        # A solver that gets lost leaves half of the time to the next one
+        registry = SolverRegistry()
+        first, second = Fake("mcp", ModelStatus.INTERMEDIATE_INFEASIBLE), Fake("ipopt", ModelStatus.OPTIMAL)
+        first.solve_status = SolveStatus.RESOURCE_INTERRUPT
+        registry.register(first)
+        registry.register(second)
+        limited = problem(2)
+        limited.options["reslim"] = 10.0
+        self.assertEqual(registry.solve(limited).solver_name, "ipopt")
+        self.assertEqual(first.reslim, 5.0)
+        self.assertGreater(second.reslim, 5.0)
 
     @unittest.skipUnless(HAS_IPOPT, "IPOPT not installed")
     def test_large_model_uses_ipopt(self):
