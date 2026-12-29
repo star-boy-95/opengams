@@ -190,7 +190,16 @@ impl Builder {
                     let b = stack.pop()?;
                     self.binary(op, stack.pop()?, b)?
                 }
-                Step::Function(name) => self.apply(Kernel::unary(name)?, stack.pop()?, None)?,
+                Step::Function(name) => {
+                    let child = stack.pop()?;
+                    if let Some(op) = Kernel::unary(name) {
+                        self.apply(op, child, None)?
+                    } else if child.terms.is_empty() {
+                        Part::number(crate::arithmetic::call(name, &[child.constant], 0).ok()?)
+                    } else {
+                        return None;
+                    }
+                }
                 Step::Extremum(minimum) => {
                     let b = stack.pop()?;
                     self.apply(

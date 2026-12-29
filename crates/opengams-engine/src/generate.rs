@@ -234,6 +234,33 @@ impl Builder {
         Ok(())
     }
 
+    fn endogenous(&self, rt: &Runtime<'_>, mut id: Id) -> Diagnostic {
+        loop {
+            let node = &rt.program.exprs[id];
+            id = match &node.expr {
+                Expr::Ref(r) => {
+                    return Diagnostic::eval(
+                        r.line,
+                        format!(
+                            "Decision variable '{}' cannot appear in an endogenous condition or unsupported function inside an equation",
+                            r.name
+                        ),
+                    );
+                }
+                Expr::Neg(a) | Expr::Not(a) => *a,
+                Expr::Binary(_, a, b) => {
+                    if self.varying[*a] {
+                        *a
+                    } else {
+                        *b
+                    }
+                }
+                Expr::Call(_, args) if let Some(&j) = args.iter().find(|&&j| self.varying[j]) => j,
+                _ => return Diagnostic::gap(node.line, "endogenous function"),
+            };
+        }
+    }
+
     fn expr(&mut self, rt: &Runtime<'_>, id: Id, env: &Env, ops: &mut Vec<Step>) -> Result<()> {
         let node = &rt.program.exprs[id];
         let line = node.line;
@@ -322,6 +349,11 @@ impl Builder {
                 if args.len() == 1
                     && let Some(fun) = unary(name) =>
             {
+                if matches!(fun, "sign" | "floor" | "ceil" | "round" | "trunc" | "frac")
+                    && self.varying[args[0]]
+                {
+                    return Err(self.endogenous(rt, args[0]));
+                }
                 self.expr(rt, args[0], env, ops)?;
                 Step::Function(fun)
             }
@@ -454,7 +486,8 @@ impl Builder {
 fn unary(name: &str) -> Option<&'static str> {
     [
         "sqr", "sqrt", "exp", "log", "log10", "log2", "sin", "cos", "tan", "abs", "arctan",
-        "arcsin", "arccos", "sinh", "cosh", "tanh",
+        "arcsin", "arccos", "sinh", "cosh", "tanh", "sigmoid", "entropy", "sign", "floor", "ceil",
+        "round", "trunc", "frac",
     ]
     .into_iter()
     .find(|&n| n == name)
@@ -668,6 +701,30 @@ impl Problem {
 mod tests {
     use crate::{Job, Options, run};
     use serde_json::json;
+    #[test]
+    fn discontinuous_functions_must_be_exogenous() {
+        for arg in ["p", "p+z"] {
+            let job = Job {
+                source: format!(
+                    "scalar p/-2/; variable z; equation e; e.. z=e=sign({arg}); model m/all/; solve m using lp min z;"
+                ),
+                options: Options {
+                    check_only: true,
+                    ..Default::default()
+                },
+            };
+            let out = run(&job);
+            if arg == "p" {
+                assert_eq!(out["solves"][0]["columns"], json!([["z", []]]), "{out}");
+            } else {
+                assert_eq!(
+                    out["error"]["message"],
+                    "Decision variable 'z' cannot appear in an endogenous condition or unsupported function inside an equation",
+                    "{out}"
+                );
+            }
+        }
+    }
     #[test]
     fn zero_factors_do_not_reserve_column_positions() {
         for expr in ["0*x", "x*0", "x*2*0", "x/2*0", "0*(x+y)"] {

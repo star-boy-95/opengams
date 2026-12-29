@@ -152,6 +152,12 @@ impl Exact {
                     }
                     let value = match name {
                         "abs" => a.offset.abs(),
+                        "sign" => a.offset.signum(),
+                        "floor" => a.offset.floor(),
+                        "ceil" => a.offset.ceil(),
+                        "trunc" => a.offset.trunc(),
+                        "round" => a.offset.round(),
+                        "frac" => a.offset.fract(),
                         "sqr" => a.offset.pow(2),
                         _ => return None,
                     };
