@@ -8,7 +8,7 @@
 | public | 304 | 246 | 26 | 32 | 253 | 0 | 0/287 | 141/141 |
 | random | 5000 | 4931 | 67 | 2 | 4996 | 0 | 0/5000 | 5000/5000 |
 | steel | 1 | 1 | 0 | 0 | 1 | 0 | 0/1 | 1/1 |
-| manage | 4 | 2 | 2 | 0 | 2 | 0 | 0/4 | 2/4 |
+| manage | 4 | 4 | 0 | 0 | 4 | 0 | 0/4 | 4/4 |
 
 The first three outcome columns preserve the original comparison. This
 requires exact pre-solve values and diagnostics, with the original 1e-6

@@ -474,7 +474,7 @@ The first complete Ghana comparison against 0.6.4 used d84e88d with
 the 0cf3990 subset update now in 9bbff83. Two of four invocations
 matched fully. Both scenarios diverged before their first solves and
 in their file hashes. All 114 solves finished with zero flagged claims.
-Investigate this separately from pricing and the new solver.
+The scenario label regression and its fix are described below.
 
 
 ## Options and data exchange
@@ -500,11 +500,13 @@ still passes. This deliberate safety difference is outside the corpus.
 
 The additional checks share the time limit. A release replay of
 c76fe038d9ed now returns the same resource interruption and iterate
-as the reference. The full audit is running. The library now matches
+as the reference. The full replay at 101fc49 matched 13,574 exactly and
+14,178 for users in 14,870 tests. All 6,513 paired pre-solve states
+matched exactly and no incorrect solve claims were found. One more
+interrupted incumbent was feasible. The library now matches
 7/7 exactly, the tutorials 6/7 exactly and 7/7 for users, and the
 random stream 4,931/5,000 exactly and 4,996/5,000 for users.
 The workspace check passed 478 engine, 12 native and 40 harness tests.
-The two Ghana scenarios take priority before further rare language cases.
 
 
 ## Exact price correction
@@ -523,10 +525,16 @@ rows still precede these changes.
 Literals in a built-in `sameas` used as a loop or aggregate domain are
 comparisons. Interning them during parsing let a subsequent `execute_load`
 accept wildcard records outside the program universe. The parser now
-distinguishes those calls from declared symbols. Both scenario pre-solve
-snapshots match in isolated probes that stop before any results are
-accepted. These probes are diagnostic only. The table still records the
-last complete integrated workflow until the fresh four-step run finishes.
+distinguishes those calls from declared symbols. The integrated replay
+of d87906c against 0.6.4 restored 4/4 exact and user matches. All 114
+solves, every pre-solve state and all generated files matched. The
+workflow ran in a clean private copy with its own earlier outputs.
+The four engine calls took 243.21 s in Rust and 420.49 s in Python.
+The 39-solve baseline took 100.85 s and 159.45 s respectively. These
+are shared-host measurements with controlled clock and heap inputs.
+The wall time of 381.51 s for the Rust replay includes the application,
+recording and comparison. Time the uninstrumented workflow separately.
+
 The targeted replay passed 3,394 of 3,418 exactly with 22 differences,
 two feature gaps and no flagged claims. The workspace passed 489 engine,
 12 native and 40 harness tests.
