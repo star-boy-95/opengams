@@ -179,10 +179,26 @@ impl Runtime<'_> {
             }
             members = members.pop_first().into_iter().collect();
         }
+        set.stated_dim = Some(set.dim.max(1));
+        self.install_members(name, members, inferred_dim, line)
+    }
+
+    fn install_members(
+        &mut self,
+        name: &str,
+        members: BTreeMap<Key, String>,
+        inferred_dim: Option<usize>,
+        line: usize,
+    ) -> Result<()> {
+        let width = inferred_dim.or_else(|| members.keys().next().map(Vec::len));
+        self.size_for_keys(name, width, line)?;
+        let set = self
+            .sets
+            .get_mut(name)
+            .ok_or_else(|| Diagnostic::gap(line, "assignment to universe"))?;
         if let Some(dim) = inferred_dim {
             set.infer_dimension(dim);
         }
-        set.stated_dim = Some(set.dim.max(1));
         set.replace(members);
         Ok(())
     }
@@ -196,9 +212,8 @@ impl Runtime<'_> {
                 return Ok(());
             }
             let root = self.root(name).to_owned();
-            if let Some(set) = self.sets.get_mut(&root) {
-                set.replace(BTreeMap::new());
-                return Ok(());
+            if self.sets.contains_key(&root) {
+                return self.install_members(&root, BTreeMap::new(), None, line);
             }
         }
         let Some(f) = self.vars.get_mut(name).or_else(|| self.eqs.get_mut(name)) else {

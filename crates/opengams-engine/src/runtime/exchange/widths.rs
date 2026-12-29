@@ -1,4 +1,4 @@
-//! A load may fix an open set's width even when it brings no records.
+//! A load, assignment or indexed read can change an open set's width.
 //! Follow dependencies of empty sets without expanding a product or using
 //! recursion. The live widths change only after every item validates.
 use crate::gdx::FileResult;
@@ -69,13 +69,30 @@ impl Widths {
 }
 
 impl Runtime<'_> {
-    /// Compile-time loads use a separate runtime for their prefix. Later
-    /// entries and the final declarations pass both need the updated shape.
-    pub(crate) fn resize_loaded_set(&mut self, name: &str, width: usize) -> FileResult<()> {
+    /// Propagate a single change through dependent domains. Multi-symbol
+    /// loads instead stage the whole list before applying any changes.
+    pub(crate) fn resize_set(&mut self, name: &str, width: usize) -> FileResult<()> {
         let mut sizes = Widths::default();
         sizes.stage(self, name, width)?;
         sizes.apply(self);
         Ok(())
+    }
+
+    pub(crate) fn size_for_keys(
+        &mut self,
+        name: &str,
+        width: Option<usize>,
+        line: usize,
+    ) -> crate::error::Result<()> {
+        // A tuple list alone does not declare a domain. When its last
+        // member goes away, use the declared domain or one open position.
+        let width = width.unwrap_or_else(|| {
+            self.sets
+                .get(name)
+                .map_or(1, |s| self.dimension(&s.domain).max(1))
+        });
+        self.resize_set(name, width)
+            .map_err(|why| crate::error::Diagnostic::eval(line, why))
     }
 }
 
@@ -84,6 +101,29 @@ mod tests {
     use crate::source::files::Scratch;
     use crate::{Job, Options, run};
     use serde_json::json;
+
+    #[test]
+    fn empty_dependents_follow_width_changes_without_a_file_load() {
+        for (initial, change, expected) in [
+            ("set s /a.b/;", "option clear=s;", 1),
+            ("set s /a.b/;", "s(i,j)=no;", 1),
+            ("set s(i,j) /a.b/;", "s(i,j)=no;", 2),
+            ("set s;", "s(i,j)=no;", 2),
+            ("set s;", "s(i,j)=yes;", 2),
+            ("set s;", "option s(i:j);", 2),
+        ] {
+            let v = run(&Job {
+                source: format!(
+                    "set i /a,b/; alias(i,j); {initial} alias(s,w); set q(w),t(q);
+                     option clear=t; {change} display t,s;"
+                ),
+                ..Default::default()
+            });
+            let shown = &v["state"]["displays"];
+            assert_eq!(shown[0]["dim"], expected, "{initial} {change}: {v}");
+            assert_eq!(shown[1]["dim"], expected);
+        }
+    }
 
     #[test]
     fn dimensions_flow_through_aliases_and_nested_empty_sets() {

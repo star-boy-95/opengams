@@ -413,8 +413,9 @@ impl<'a> Runtime<'a> {
                 return Err(Diagnostic::gap(line, "expanded dimension exceeds 20"));
             }
             if dim > 1 {
-                let root = self.aliases.get(name).unwrap_or(name);
-                if let Some(s) = self.sets.get_mut(root) {
+                let root = self.root(name).to_owned();
+                self.size_for_keys(&root, Some(dim), line)?;
+                if let Some(s) = self.sets.get_mut(&root) {
                     s.infer_dimension(dim);
                 }
             }
@@ -461,6 +462,9 @@ impl<'a> Runtime<'a> {
                 } else {
                     set.elements.remove(&key);
                 }
+            }
+            if set.elements.is_empty() {
+                self.size_for_keys(&root, None, line)?;
             }
         } else if let Some(p) = self.params.get_mut(name) {
             if full.is_some() {

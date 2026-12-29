@@ -77,10 +77,7 @@ impl Runtime<'_> {
             }
             Output::Members(members) => {
                 // Permutations list every pair, even for a singleton target.
-                self.sets
-                    .get_mut(&name)
-                    .ok_or_else(|| Diagnostic::gap(line, "missing permutation target"))?
-                    .replace(members);
+                self.install_members(&name, members, None, line)?;
             }
             Output::Values(values) => {
                 self.params

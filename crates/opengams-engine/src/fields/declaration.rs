@@ -100,7 +100,7 @@ impl Runtime<'_> {
         clear: bool,
     ) -> crate::gdx::FileResult<()> {
         if self.sets.contains_key(name) {
-            self.resize_loaded_set(name, symbol.domain.len())?;
+            self.resize_set(name, symbol.domain.len())?;
         }
         self.import(name, symbol, replace, false);
         if let Some(eq) = self.eqs.get_mut(name) {

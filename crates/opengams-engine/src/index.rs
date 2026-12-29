@@ -463,8 +463,7 @@ impl Runtime<'_> {
                     format!("assignment and read of '{name}' infer different dimensions"),
                 ));
             }
-            self.resize_loaded_set(&name, width)
-                .map_err(|why| Diagnostic::eval(line, why))?;
+            self.size_for_keys(&name, Some(width), line)?;
             if let Some(set) = self.sets.get_mut(&name) {
                 set.infer_dimension(width);
             }
