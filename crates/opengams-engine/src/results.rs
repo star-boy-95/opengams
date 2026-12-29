@@ -255,6 +255,8 @@ impl Runtime<'_> {
             Output::Summary => result.report(s, p, &self.labels, elapsed),
             Output::Detailed => {
                 let mut record = result.record(s, p, &self.labels);
+                record["problem"] = report::problem(self, s, p);
+                record["nodes"] = json!(result.nodes);
                 record["report"] = result.report(s, p, &self.labels, elapsed);
                 record
             }

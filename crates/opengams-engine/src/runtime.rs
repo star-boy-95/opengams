@@ -83,6 +83,7 @@ pub struct Runtime<'a> {
     pub(crate) errorlevel: i32,
     pub solves: Vec<Value>,
     pub before: Option<Value>,
+    pub initial_params: Value,
     pub(crate) card_expansions: std::cell::RefCell<BTreeMap<String, usize>>,
     pub(crate) put: crate::put::Books,
     passes: usize,
@@ -121,6 +122,7 @@ impl<'a> Runtime<'a> {
             errorlevel: 0,
             solves: Vec::new(),
             before: None,
+            initial_params: Value::Null,
             card_expansions: Default::default(),
             put: Default::default(),
             passes: 0,
@@ -133,6 +135,11 @@ impl<'a> Runtime<'a> {
         // Move each table into the result. Serializing an already assembled
         // Value through json! would duplicate every record and label.
         let mut out = json!({"title":self.source.title,"labels":self.labels.visible(),"names":p.names,"aliases":self.aliases,"acronyms":p.acronyms,"displays":self.displays,"log":self.log});
+        if self.options.output == crate::Output::Detailed {
+            out["options"] = json!(self.settings);
+            out["formats"] = json!(self.formats);
+            out["solvers"] = json!(self.solver_names);
+        }
         out["params"] = self
             .params
             .iter()
@@ -243,6 +250,14 @@ impl<'a> Runtime<'a> {
         self.install_checked_declarations(Some(&checks))?;
         if let Some(values) = overrides {
             self.apply_overrides(values)?;
+        }
+        if self.options.output == crate::Output::Detailed {
+            self.initial_params = self
+                .params
+                .iter()
+                .filter(|(k, v)| v.data || overrides.is_some_and(|o| o.contains_key(*k)))
+                .map(|(k, v)| (k.clone(), v.snapshot(&self.labels)))
+                .collect();
         }
         let mut env = Env::new();
         for stmt in &self.program.statements {
