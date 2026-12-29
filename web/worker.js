@@ -24,7 +24,7 @@ async function run({source, files, modules}) {
     return {result:{error}, files:[]};
   }
   for (const s of result.solves || []) {
-    if (!['lp','mip','rmip'].includes(s.type) || s.model_status !== 1 || s.solve_status !== 1) {
+    if (!['lp','mip','rmip','mcp','cns'].includes(s.type) || s.model_status !== (s.type === 'cns' ? 16 : 1) || s.solve_status !== 1) {
       return {result:{unsupported: {line:s.line, message:'This solve could not be confirmed in the browser.'}}, files:[]};
     }
   }

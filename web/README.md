@@ -33,8 +33,8 @@ of edits and results before refreshing.
 
 ## Scope
 
-The page accepts successful LP, MIP and relaxed MIP solves with both status
-codes equal to 1. It declines all other solve records, even if an intermediate
+The page accepts successful LP, MIP, relaxed MIP and MCP solves with both status
+codes equal to 1 and CNS with model status 16 and solve status 1. It declines all other solve records, even if an intermediate
 solve failed and a later one succeeded. No host callbacks, Python, IPOPT or
 MPFR are provided. No support for general nonlinear models is implied.
 The Rust module is limited to 96 MiB. HiGHS, JS and the browser have their

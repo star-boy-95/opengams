@@ -28,8 +28,8 @@ function report(result, files) {
   download('results.json', JSON.stringify(result, null, 2));
   for (const [name, data] of files) download(name, data);
   for (const s of result.solves) {
-    show('h2', s.model + ' · Optimal');
-    show('p', 'Objective ' + s.objective + ' · Solve status ' + s.solve_status + ' · Model status ' + s.model_status);
+    show('h2', s.model + (s.type === 'cns' || s.type === 'mcp' ? ' · Solved' : ' · Optimal'));
+    show('p', (s.objective == null ? '' : 'Objective ' + s.objective + ' · ') + 'Solve status ' + s.solve_status + ' · Model status ' + s.model_status);
     const table = show('table', '');
     const head = show('tr', '', table);
     for (const label of ['Variable','Level','Reduced cost']) show('th', label, head);
