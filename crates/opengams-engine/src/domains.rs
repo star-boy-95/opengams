@@ -215,7 +215,7 @@ impl Runtime<'_> {
                     p.data = true;
                     p.given = true;
                     if replace {
-                        p.values.clear();
+                        p.clear();
                     }
                     for rec in data {
                         p.set(rec.key.clone(), rec.value);

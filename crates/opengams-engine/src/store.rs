@@ -4,10 +4,47 @@ use crate::arithmetic::{number, truth};
 use crate::ast::{Key, Labels};
 use serde_json::{Value, json};
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// A lazy column index for two-dimensional guards. Existing indexes
+/// receive individual parameter updates in the same commit as the rows.
+#[derive(Debug, Default)]
+pub struct Reverse(OnceCell<BTreeSet<[u32; 2]>>);
+impl Reverse {
+    pub fn column<'a, V>(
+        &'a self,
+        rows: &BTreeMap<Key, V>,
+        column: u32,
+    ) -> impl Iterator<Item = u32> + 'a {
+        let keys = self.0.get_or_init(|| {
+            rows.keys()
+                .filter_map(|k| match k.as_slice() {
+                    [a, b] => Some([*b, *a]),
+                    _ => None,
+                })
+                .collect()
+        });
+        keys.range([column, 0]..=[column, u32::MAX]).map(|k| k[1])
+    }
+    pub fn invalidate(&mut self) {
+        self.0.take();
+    }
+    fn update(&mut self, key: &Key, present: bool) {
+        if let Some(keys) = self.0.get_mut()
+            && let [a, b] = key.as_slice()
+        {
+            if present {
+                keys.insert([*b, *a]);
+            } else {
+                keys.remove(&[*b, *a]);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct Parameter {
+    pub reverse: Reverse,
     pub description: String,
     pub domain: Vec<String>,
     pub values: BTreeMap<Key, f64>,
@@ -20,7 +57,12 @@ impl Parameter {
     pub fn get(&self, key: &[u32]) -> f64 {
         self.values.get(key).copied().unwrap_or(0.0)
     }
+    pub fn clear(&mut self) {
+        self.reverse.invalidate();
+        self.values.clear();
+    }
     pub fn set(&mut self, key: Key, value: f64) {
+        self.reverse.update(&key, truth(value));
         if truth(value) {
             self.values.insert(key, value);
         } else {
@@ -55,6 +97,7 @@ mod tests {
 
 #[derive(Default, Debug)]
 pub struct Set {
+    pub reverse: Reverse,
     pub description: String,
     pub domain: Vec<String>,
     pub elements: BTreeMap<Key, String>,
@@ -67,6 +110,7 @@ pub struct Set {
 
 impl Set {
     pub fn invalidate(&mut self) {
+        self.reverse.invalidate();
         self.positions.take();
         self.ordered.take();
     }

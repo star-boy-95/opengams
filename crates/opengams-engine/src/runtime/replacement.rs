@@ -107,6 +107,7 @@ impl Runtime<'_> {
                     set.invalidate();
                     queue.push((other.clone(), gone));
                 } else if let Some(p) = self.params.get_mut(other) {
+                    p.reverse.invalidate();
                     p.values.retain(|k, _| !gone.contains(k));
                 } else if let Some(f) = self.vars.get_mut(other).or_else(|| self.eqs.get_mut(other))
                 {

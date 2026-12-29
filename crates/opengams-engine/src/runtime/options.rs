@@ -146,7 +146,7 @@ impl Runtime<'_> {
         let (name, attr) = target.split_once('.').unwrap_or((target, ""));
         if attr.is_empty() {
             if let Some(p) = self.params.get_mut(name) {
-                p.values.clear();
+                p.clear();
                 p.given = true;
                 return Ok(());
             }

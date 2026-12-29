@@ -160,6 +160,21 @@ impl Domain {
         let set = rt
             .set(name)
             .ok_or_else(|| Diagnostic::gap(1, "missing domain"))?;
+        if set.elements.len() >= 8
+            && let Some(scan) = self.axis_scan(rt, pos, env)
+        {
+            for label in scan {
+                if !set.elements.contains_key(&[label][..]) {
+                    continue;
+                }
+                if let Some(slot) = env.get_mut(name) {
+                    slot.clear();
+                    slot.push(label);
+                }
+                self.step(rt, pos + 1, env, visit)?;
+            }
+            return Ok(());
+        }
         for key in set.elements.keys() {
             if let Some(slot) = env.get_mut(name) {
                 slot.clone_from(key);

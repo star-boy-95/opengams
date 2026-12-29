@@ -328,7 +328,7 @@ impl<'a> Runtime<'a> {
             }
         } else if let Some(p) = self.params.get_mut(name) {
             if full.is_some() {
-                p.values.clear();
+                p.clear();
             }
             if let Some(domain) = inferred {
                 p.domain = domain;

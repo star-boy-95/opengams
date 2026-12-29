@@ -24,7 +24,88 @@ impl<'a> Scan<'a> {
     }
 }
 
+fn rows<T>(map: &BTreeMap<Key, T>, prefix: Key) -> Box<dyn Iterator<Item = Label> + '_> {
+    let n = prefix.len();
+    Box::new(
+        map.range(prefix.clone()..)
+            .take_while(move |(k, _)| k.starts_with(&prefix))
+            .filter_map(move |(k, _)| k.get(n).copied()),
+    )
+}
+
 impl Domain {
+    /// Intersect a single axis with one already constrained row or
+    /// column. Stop at any predicate that could raise an error, since
+    /// later filters must not short-circuit evaluation of earlier ones.
+    pub fn axis_scan<'a>(
+        &self,
+        rt: &'a Runtime<'_>,
+        pos: usize,
+        env: &Env,
+    ) -> Option<Box<dyn Iterator<Item = Label> + 'a>> {
+        let axis = &self.axes[pos];
+        for &id in &self.filters {
+            let mut first = id;
+            while let Expr::Binary(Op::And, a, _) = rt.program.exprs[first].expr {
+                first = a;
+            }
+            let Expr::Ref(r) = &rt.program.exprs[first].expr else {
+                return None;
+            };
+            if !plain(rt, r) {
+                return None;
+            }
+            let names = r
+                .args
+                .iter()
+                .map(|&id| match &rt.program.exprs[id].expr {
+                    Expr::Ref(a) => Some(a.name.as_str()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            if !names.contains(&axis.as_str()) {
+                if first != id {
+                    return None;
+                }
+                continue;
+            }
+            let mut fixed = Vec::new();
+            for name in &names {
+                if name == axis {
+                    continue;
+                }
+                if self.axes[pos + 1..].iter().any(|a| a == name) {
+                    return None;
+                }
+                let &[label] = env.get(*name)?.as_slice() else {
+                    return None;
+                };
+                fixed.push(label);
+            }
+            if fixed.len() + 1 != names.len() {
+                return None;
+            }
+            let forward = names.last() == Some(&axis.as_str());
+            if !forward && names.len() != 2 {
+                return None;
+            }
+            if let Some(p) = rt.params.get(&r.name) {
+                return Some(if forward {
+                    rows(&p.values, fixed)
+                } else {
+                    Box::new(p.reverse.column(&p.values, fixed[0]))
+                });
+            }
+            let set = rt.set(&r.name)?;
+            return Some(if forward {
+                rows(&set.elements, fixed)
+            } else {
+                Box::new(set.reverse.column(&set.elements, fixed[0]))
+            });
+        }
+        None
+    }
+
     pub fn scan<'a>(&self, rt: &'a Runtime<'_>, env: &Env) -> Option<Scan<'a>> {
         let mut id = *self.filters.first()?;
         while let Expr::Binary(Op::And, a, _) = rt.program.exprs[id].expr {
@@ -147,6 +228,31 @@ fn plain(rt: &Runtime<'_>, r: &Reference) -> bool {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn updates_removals_and_clears_are_visible_to_column_walks() {
+        let src = "set i /i1*i200/; alias(i,j); parameter x(i,i), y(i); loop(i,x(i,i)=2; y(i)=sum(j$x(j,i),x(j,i)); x(i,i)=0; y(i)=y(i)+sum(j$x(j,i),1);); scalar s; s=sum(i,y(i));";
+        let result = run(&Job {
+            source: src.into(),
+            ..Job::default()
+        });
+        assert_eq!(
+            result["state"]["params"]["s"]["records"][0][1], 400.,
+            "{result}"
+        );
+    }
+    #[test]
+    fn two_independent_join_filters_keep_program_order() {
+        let src = "set i /a,b/,j /j1*j80/,k /k1*k80/,m(i,j) /a.j2,b.j34/,n(i,k) /a.k2,a.k3,b.k6/; parameter y(i); y(i)=sum((m(i,j),n(i,k)),ord(j)+ord(k));";
+        let result = run(&Job {
+            source: src.into(),
+            ..Job::default()
+        });
+        assert_eq!(
+            result["state"]["params"]["y"]["records"],
+            json!([[["a"], 9.], [["b"], 40.]]),
+            "{result}"
+        );
+    }
     #[test]
     fn large_sparse_walk_and_replacement() {
         let v=run(&Job{source:"set i /i1*i1000/; alias(i,j,k); parameter p(i,j,k)/i5.i6.i7 4/, q(i), x(i,j,k) /i1.i1.i1 8/; q(i)=sum((j,k)$p(i,j,k),p(i,j,k)); x(i,j,k)=p(i,j,k)*q(i); scalar t; t=sum((i,j,k)$x(i,j,k),1);".into(),..Job::default()});

@@ -571,7 +571,7 @@ impl Runtime<'_> {
             }
         } else if let Some(p) = self.params.get_mut(name) {
             if replace {
-                p.values.clear();
+                p.clear();
             }
             if p.domain.is_empty() && dim != 0 {
                 p.domain = vec!["*".into(); dim];
