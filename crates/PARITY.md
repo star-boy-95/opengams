@@ -2,7 +2,7 @@
 
 | Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| tests | 14870 | 14073 | 752 | 45 | 14546 | 1 | 0/14870 | 6520/6520 |
+| tests | 14870 | 14129 | 719 | 22 | 14604 | 1 | 0/14870 | 6520/6520 |
 | library | 7 | 7 | 0 | 0 | 7 | 0 | 0/7 | 7/7 |
 | tutorials | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
 | public | 304 | 252 | 39 | 13 | 267 | 0 | 0/289 | 143/143 |
@@ -60,14 +60,10 @@ A matching refusal is a completed comparison. Ordinary differences and
 engine failures remain separate from this list.
 
 - **Missing Python observation** — 12 (public 12). Measure separately before attributing a Rust gap.
-- **Nonfinite data or invalid bounds** — 11 (tests 11). Match the reference refusal or evaluation status.
 - **Host input replay** — 9 (public 1, tests 8). Reconcile the order of clock and memory reads.
-- **Square system enclosures** — 6 (tests 6). Extend the interval checks for original and free rows.
 - **Host job management** — 5 (tests 5). Implement only through an explicitly enabled host.
 - **External function directives** — 4 (tests 4). Match declarations and refusals without loading untrusted code.
-- **Solver routing or unavailable backend** — 4 (tests 4). Match supported routes and preserve explicit failures.
 - **Other engine gaps** — 2 (tests 2). Review the first unsupported operation in each replay.
-- **Set attributes** — 2 (tests 2). Complete the supported attribute semantics.
 - **IPOPT termination** — 1 (tests 1). Return the verified status and retain the last iterate.
 - **Nonlinear feasibility or coefficient evidence** — 1 (tests 1). Keep both checks and report a failed verification when it is conclusive.
 - **Objective units** — 1 (tests 1). Retry in scaled units and verify after restoring the original model.
