@@ -50,9 +50,8 @@ impl Runtime<'_> {
                 "put files are disabled in restricted/Studio mode",
             ));
         }
-        let cwd = std::env::current_dir()
-            .and_then(|p| p.canonicalize())
-            .map_err(|why| Diagnostic::eval(line, why.to_string()))?;
+        let cwd =
+            files::working_directory().map_err(|why| Diagnostic::eval(line, why.to_string()))?;
         let path = cwd.join(name.replace('\\', "/"));
         let outside = || {
             Diagnostic::eval(

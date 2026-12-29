@@ -180,7 +180,7 @@ def workflow(args):
             opts.update(
                 ipopt_tolerances=options,
                 io_root=str(self.base),
-                output="detailed" if recording else "summary",
+                output="replay" if recording else "summary",
             )
             with (
                 contextlib.chdir(self.base),

@@ -65,7 +65,10 @@ pub struct IpoptTolerances {
 pub enum Output {
     #[default]
     Full,
+    /// Full observations plus host metadata and each generated problem.
     Detailed,
+    /// Full observations plus per-solve reports for integrated comparison.
+    Replay,
     Summary,
 }
 

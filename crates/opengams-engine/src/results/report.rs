@@ -137,6 +137,12 @@ mod tests {
         };
         let full = run(&job);
         assert!(full.get("before").is_some(), "{full}");
+        job.options.output = Output::Replay;
+        let replay = run(&job);
+        assert!(replay["solves"][0].get("problem").is_none());
+        assert!(replay.get("initial_params").is_none());
+        assert!(replay["before"].get("formats").is_none());
+        assert_eq!(replay["solves"][0]["report"], full["solves"][0]["report"]);
         job.options.output = Output::Summary;
         let summary = run(&job);
         assert!(summary.get("before").is_none() && summary.get("state").is_none());
