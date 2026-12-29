@@ -511,6 +511,39 @@ impl Model<'_> {
     }
 }
 
+/// A small residual in the optimality equations can hide a real gain
+/// along a nearly flat, unbounded direction. A feasible witness refutes
+/// the proposed optimum even if the second search itself will not finish.
+pub(crate) fn improving_direction(
+    p: &Problem,
+    stmt: &Solve,
+    solution: &Solution,
+    seconds: f64,
+) -> bool {
+    if solution.primal.len() != p.cols.len() || p.cols.is_empty() || seconds <= 0. {
+        return false;
+    }
+    let clock = Clock {
+        started: Instant::now(),
+        seconds,
+    };
+    let m = Model::new(p, stmt.maximize);
+    let x = &solution.primal;
+    if m.obj.row.is_none() {
+        return false;
+    }
+    if let Some(error) = m.balance_error(x, &solution.duals)
+        && error > 0.
+    {
+        return m
+            .centered_value(x)
+            .is_some_and(|value| error > TOL * value.abs().max(1.));
+    }
+    m.nearby(x, &clock).is_some_and(|trial| {
+        m.improves(x, &trial, TOL) == Some(true) && verify::supports(p, &trial)
+    })
+}
+
 /// Explicit solver selection only. Solver selection and any budget
 /// sharing between backends belong to the caller.
 pub(crate) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {

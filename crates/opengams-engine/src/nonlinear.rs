@@ -541,13 +541,30 @@ pub fn solve(
     automatic: bool,
     targets: Option<crate::IpoptTolerances>,
 ) -> Result<Solution> {
-    match solve_from(p, s, automatic, targets, false)? {
-        Attempt::Final(result) => Ok(result),
-        Attempt::Rescale { .. } => Err(Diagnostic::gap(
-            s.line,
-            "tiny nonlinear objective requires a scaled solve",
-        )),
+    let started = Instant::now();
+    let mut result = match solve_from(p, s, automatic, targets, false)? {
+        Attempt::Final(result) => result,
+        Attempt::Rescale { .. } => {
+            return Err(Diagnostic::gap(
+                s.line,
+                "tiny nonlinear objective requires a scaled solve",
+            ));
+        }
+    };
+    if result.model_status == 2
+        && p.cols.len() <= 16
+        && p.rows.len() <= local::SMALL
+        && p.options.get("iterlim").copied().unwrap_or(100000.) > f64::from(result.iterations)
+        && crate::proof::constant_objective(p).is_none()
+    {
+        let seconds =
+            p.options.get("reslim").copied().unwrap_or(60.) - started.elapsed().as_secs_f64();
+        if crate::auglag::improving_direction(p, s, &result, seconds) {
+            result.model_status = 7;
+            result.solve_status = 4;
+        }
     }
+    Ok(result)
 }
 
 /// A candidate in tiny objective units can seed a second search. It is
@@ -709,6 +726,24 @@ fn optimize(
 mod tests {
     use super::*;
     use crate::{Job, run};
+    #[test]
+    fn tiny_slope_along_a_free_ray_disproves_a_bounded_neighborhood_check() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        for (extra, row) in [("", ""), ("x.lo=0;", ""), ("", "equation c; c..x=e=w;")] {
+            let out = run(&Job {
+                source: format!(
+                    "variables x,w,y,z; {extra} equation f; f..z=e=sqr(y)-1e-11*x; {row} model m/all/; solve m using qcp minimizing z;"
+                ),
+                ..Default::default()
+            });
+            let r = &out["solves"][0];
+            assert_eq!(r["model_status"], 7, "{out}");
+            assert_eq!(r["solve_status"], 4);
+        }
+    }
+
     #[test]
     fn a_free_row_keeps_its_domain_and_activity() {
         if !ipopt::available() || !opengams_native::precise::available() {
