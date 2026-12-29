@@ -2,30 +2,30 @@
 
 Every operation gets the leading terms c * t**a * L**k of its value, with the distance t -> 0 of the variables to their
 bounds and L = -log(t). So the answer rests on which term dominates in the end, not on values close to the bound.
-Exponents, and coefficients as far as they are rational, are exact. What cannot be decided counts as no limit.
+Exponents, and coefficients as far as they are rational, are exact. Irrational ones have 60 digits, or 700 if some seem
+to cancel: no two numbers made of a few floats differ by so little. What cannot be decided counts as no limit.
 """
 
 from __future__ import annotations
 
-from decimal import Context, Decimal, DivisionByZero, InvalidOperation, Overflow
+from decimal import Context, Decimal, DivisionByZero, InvalidOperation, Overflow, getcontext, localcontext
 from fractions import Fraction
 from typing import Mapping, NamedTuple, Optional, Sequence, Union
 
 from opengams.lang.ad import NLAbsent, NLBinOp, NLConst, NLNode, NLSmoothMin, NLVar
 from opengams.lang.precise import _post_order, _Rules, _Undecided
 
-_Factor = Union[Fraction, Decimal]  # Decimal: irrational, to 60 digits
+_Factor = Union[Fraction, Decimal]  # Decimal: irrational
 _Order = tuple[Fraction, Fraction]  # (a, -k) of t**a * L**k: the smaller, the larger the term as t -> 0
 
-# All decimal arithmetic goes through this context: a plain -a or a*b would round to the 28 digits of the default one
-_DIGITS = Context(prec=60, traps=[DivisionByZero, InvalidOperation, Overflow])
+_PRECISIONS = (60, 700)
 _ZERO, _ONE = Fraction(0), Fraction(1)
 _CONSTANT: _Order = (_ZERO, _ZERO)
 _LOG: _Order = (_ZERO, -_ONE)
 _VANISHES: _Order = (Fraction(10**6), _ZERO)  # exp(-1/t): below any power that an equation contains
 _TERMS = 6  # kept of each series: so many can cancel, as in (exp(t) - 1 - t)/t**2
-_CANCELLED = Decimal("1e-45")  # two irrational coefficients whose sum is smaller than this, relative to them, may be equal
-_ROUNDED = Fraction(1, 2**50)  # the same for exponents that floats have rounded, such as rho and a parameter 1/rho
+_SAME = Fraction(1, 2**50)  # exponents may be off by so much of their size, as floats have rounded 0.7 + 0.3 or rho * (1/rho)
+_SIMPLE = 1000  # largest denominator of a fraction that such an exponent is taken for
 _LONG = 2000  # bits of a fraction that is not worth keeping exact
 
 # Continuous wherever they are defined. The others jump, so that their value depends on the side of the approach
@@ -35,8 +35,12 @@ _CONTINUOUS = frozenset({
 })
 
 
+class _Doubt(Exception):
+    """Two irrational numbers are equal in almost all digits."""
+
+
 def _decimal(value: _Factor) -> Decimal:
-    return value if isinstance(value, Decimal) else _DIGITS.divide(Decimal(value.numerator), Decimal(value.denominator))
+    return value if isinstance(value, Decimal) else Decimal(value.numerator) / Decimal(value.denominator)
 
 
 def _short(value: Fraction) -> _Factor:
@@ -46,11 +50,7 @@ def _short(value: Fraction) -> _Factor:
 def _product(a: _Factor, b: _Factor) -> _Factor:
     if isinstance(a, Fraction) and isinstance(b, Fraction):
         return _short(a * b)
-    return _DIGITS.multiply(_decimal(a), _decimal(b)) if a and b else _ZERO
-
-
-def _inverse(a: _Factor) -> _Factor:
-    return 1 / a if isinstance(a, Fraction) else _DIGITS.divide(Decimal(1), a)
+    return _decimal(a) * _decimal(b) if a and b else _ZERO
 
 
 class _Series(NamedTuple):
@@ -89,33 +89,34 @@ def _number(value: _Factor) -> _Series:
 _MINUS = _number(-_ONE)
 
 
-def _exponent(a: Fraction, b: Fraction) -> Fraction:
-    """a + b; exactly 0 if they differ no more than by the rounding of floats"""
-    total = a + b
-    if abs(total) <= _ROUNDED * max(abs(a), abs(b)):
-        return _ZERO
-    return total if total.denominator.bit_length() < _LONG else total.limit_denominator(10**80)
+def _exponent(value: Fraction, *sources: Fraction) -> Fraction:
+    """The exponent that is meant by a value computed from those sources: a simple fraction if only rounding is between."""
+    spread = _SAME * sum(abs(source) for source in sources if source.denominator > _SIMPLE)
+    simple = value.limit_denominator(_SIMPLE)
+    if abs(simple - value) <= spread:
+        return simple
+    return value if value.denominator.bit_length() < _LONG else value.limit_denominator(10**80)
 
 
 def _times(a: _Order, b: _Order) -> _Order:
-    return _exponent(a[0], b[0]), _exponent(a[1], b[1])
+    return (a[0] + b[0] if not a[0] or not b[0] else _exponent(a[0] + b[0], a[0], b[0]),
+            a[1] + b[1] if not a[1] or not b[1] else _exponent(a[1] + b[1], a[1], b[1]))
 
 
 def _add(a: _Series, b: _Series) -> _Series:
     terms = dict(a.terms)
-    rests = [a.rest, b.rest]
     for order, factor in b.terms.items():
-        order = next((known for known in terms if _times(known, (-order[0], -order[1])) == _CONSTANT), order)
-        known = terms.pop(order, _ZERO)
+        known = terms.get(order, _ZERO)
         if isinstance(known, Fraction) and isinstance(factor, Fraction):
-            total = _short(known + factor)
-        else:
-            total = _DIGITS.add(_decimal(known), _decimal(factor))
-            if known and total.copy_abs() <= _DIGITS.multiply(_CANCELLED, _decimal(factor).copy_abs()):
-                rests.append(order)  # it may be 0 or not
-                continue
+            terms[order] = _short(known + factor)
+            continue
+        total, digits = _decimal(known) + _decimal(factor), getcontext().prec
+        if known and abs(total) <= abs(_decimal(factor)).scaleb(20 - digits):
+            if digits < _PRECISIONS[-1]:
+                raise _Doubt
+            total = Decimal(0)
         terms[order] = total
-    return _series(terms, *rests)
+    return _series(terms, a.rest, b.rest)
 
 
 def _mul(a: _Series, b: _Series) -> _Series:
@@ -143,7 +144,7 @@ def _split(a: _Series) -> tuple[_Order, _Factor, _Series]:
     lead = a.lead()
     factor = a.terms[lead]
     others = _Series({order: other for order, other in a.terms.items() if order != lead}, a.rest)
-    return lead, factor, _mul(others, _Series({(-lead[0], -lead[1]): _inverse(factor)}))
+    return lead, factor, _mul(others, _Series({(-lead[0], -lead[1]): 1 / factor}))
 
 
 def _power(a: _Series, exponent: _Factor) -> _Series:
@@ -158,19 +159,20 @@ def _power(a: _Series, exponent: _Factor) -> _Series:
     whole = power.denominator == 1
     if factor < 0 and not whole:
         raise _Undecided("a negative base")
-    size = abs(factor) if isinstance(factor, Fraction) else factor.copy_abs()
+    size = abs(factor)
     if size == 1:
         head: _Factor = _ONE
     elif whole and abs(power) <= 8 and isinstance(size, Fraction):
         head = _short(size ** int(power))
     else:
-        head = _DIGITS.power(_decimal(size), _decimal(exponent))
+        head = _decimal(size) ** _decimal(exponent)
     if factor < 0 and power % 2:
         head = _product(head, -_ONE)
     factors: list[_Factor] = [_ONE]
     for n in range(_TERMS):
         factors.append(_product(factors[-1], _short((power - n) / (n + 1))))
-    return _mul(_Series({(lead[0] * power, lead[1] * power): head}), _compose(factors, small))
+    order = _exponent(lead[0] * power, lead[0] * power), _exponent(lead[1] * power, lead[1] * power)
+    return _mul(_Series({order: head}), _compose(factors, small))
 
 
 def _log(a: _Series) -> _Series:
@@ -178,7 +180,7 @@ def _log(a: _Series) -> _Series:
     if factor < 0 or lead[1]:
         raise _Undecided("log of a negative number, or of a logarithm")
     factors = [_ZERO, *(Fraction((-1) ** (n + 1), n) for n in range(1, _TERMS + 1))]
-    head: _Factor = _ZERO if factor == 1 else _DIGITS.ln(_decimal(factor))
+    head: _Factor = _ZERO if factor == 1 else _decimal(factor).ln()
     return _add(_series({_CONSTANT: head, _LOG: -lead[0]}), _compose(factors, small))
 
 
@@ -195,7 +197,7 @@ def _exp(a: _Series) -> _Series:
     for n in range(1, _TERMS + 1):
         factors.append(factors[-1] / n)
     constant = a.terms.get(_CONSTANT, _ZERO)
-    head = _DIGITS.exp(_decimal(constant)) if constant else _ONE
+    head = _decimal(constant).exp() if constant else _ONE
     return _mul(_Series({(-Fraction(large.get(_LOG, _ZERO)), _ZERO): head}), _compose(factors, small))  # exp(c*L) = t**(-c)
 
 
@@ -229,7 +231,7 @@ def _operation(node: NLNode, args: list[_Series]) -> _Series:
         return _exp(a)
     if name in ("log", "log2", "log10"):
         base = {"log2": Decimal(2), "log10": Decimal(10)}.get(name)
-        return _log(a) if base is None else _mul(_log(a), _number(_DIGITS.divide(Decimal(1), _DIGITS.ln(base))))
+        return _log(a) if base is None else _mul(_log(a), _number(1 / base.ln()))
     if name == "entropy" and a.sign:
         return _mul(_mul(a, _MINUS), _log(a))
     if name in ("abs", "min", "max") and not isinstance(node, NLSmoothMin):
@@ -246,27 +248,37 @@ def _operation(node: NLNode, args: list[_Series]) -> _Series:
     ends = [_decimal(_limit(arg)) for arg in args]
     if orders and name not in _CONTINUOUS and not (name == "arctan2" and (ends[0] or ends[-1] > 0)):
         raise _Undecided("a function that may jump")
-    low, high = _Rules(60).constant(node, {id(child): (end, end) for child, end in zip(node.children(), ends)}, {})
+    low, high = _Rules(getcontext().prec).constant(node, {id(child): (end, end) for child, end in zip(node.children(), ends)}, {})
     rest = (min(orders)[0] / 2, min(orders)[1] / 2) if orders else None
-    return _series({_CONSTANT: _DIGITS.divide(_DIGITS.add(low, high), Decimal(2))}, rest)
+    return _series({_CONSTANT: (low + high) / 2}, rest)
 
 
 def has_limit(root: NLNode, x: Sequence[float], bounds: Mapping[int, float]) -> bool:
     """Whether the graph tends to a finite value as the variables in ``bounds`` go there from x, equally far from them."""
+    order = _post_order(root)
+    for digits in _PRECISIONS:
+        try:
+            with localcontext(Context(prec=digits, traps=[DivisionByZero, InvalidOperation, Overflow])):
+                largest = _expand(order, x, bounds).largest()
+            return largest is None or largest >= _CONSTANT
+        except _Doubt:
+            continue
+        except (_Undecided, ArithmeticError, ValueError):
+            break
+    return False
+
+
+def _expand(order: list[NLNode], x: Sequence[float], bounds: Mapping[int, float]) -> _Series:
     found: dict[int, _Series] = {}
-    try:
-        for node in _post_order(root):
-            if isinstance(node, NLAbsent):
-                raise _Undecided("a variable without a value")
-            if isinstance(node, NLVar):
-                bound = bounds.get(node.col)
-                found[id(node)] = _number(Fraction(x[node.col])) if bound is None else _series(
-                    {_CONSTANT: Fraction(bound), (_ONE, _ZERO): Fraction(1 if x[node.col] > bound else -1)})
-            elif isinstance(node, NLConst):
-                found[id(node)] = _number(Fraction(node.value))
-            else:
-                found[id(node)] = _operation(node, [found[id(child)] for child in node.children()])
-    except (_Undecided, ArithmeticError, ValueError):
-        return False
-    largest = found[id(root)].largest()
-    return largest is None or largest >= _CONSTANT
+    for node in order:
+        if isinstance(node, NLAbsent):
+            raise _Undecided("a variable without a value")
+        if isinstance(node, NLVar):
+            bound = bounds.get(node.col)
+            found[id(node)] = _number(Fraction(x[node.col])) if bound is None else _series(
+                {_CONSTANT: Fraction(bound), (_ONE, _ZERO): Fraction(1 if x[node.col] > bound else -1)})
+        elif isinstance(node, NLConst):
+            found[id(node)] = _number(Fraction(node.value))
+        else:
+            found[id(node)] = _operation(node, [found[id(child)] for child in node.children()])
+    return found[id(order[-1])]
