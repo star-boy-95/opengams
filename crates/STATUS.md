@@ -411,3 +411,19 @@ the automatic pricing of fixed integer solutions still need integration.
 The first new tables are from the release built at 2acc0b6 and will
 be refreshed after those changes. The new random differences include
 393 jobs with changed prices or price availability.
+
+## Automatic nonlinear solver
+
+A small problem with weak local curvature or a kink now gets a second
+search within the original time and iteration limits. A better feasible
+point refutes a proposed optimum even if the second search runs out of
+iterations. The 15- and 25-iteration cases return the same interrupted
+points as Python. For a nearly flat slope, an independently verified
+descent can also refute the optimum outside the local dual bound.
+
+The 561-job targeted run matched 439 cases and cleared all six wrong
+claims listed in the 2acc0b6 report. This is a focused result pending
+the next full sweep. One tiny linear objective still requires a scaled
+proof of unboundedness. The current result withholds optimality there.
+The recording harness now frees the solver process before decoding
+large MANAGE observations to reduce simultaneous memory use.

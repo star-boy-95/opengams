@@ -261,6 +261,8 @@ impl System {
         self.time_left()?;
         let inertia = c.iterations > 0 && c.regularization == 0.;
         let weak = !modes.flat.is_empty();
+        self.weak = weak;
+        self.descent = modes.negative || probe.descent.is_some();
         if x.len() > SMALL && inertia && !weak && !modes.negative {
             return Ok(Minimum::Confirmed);
         }

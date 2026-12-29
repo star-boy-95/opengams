@@ -25,6 +25,7 @@ use crate::generate::Column;
 use crate::generate::{Problem, Row};
 use crate::results::Solution;
 use box_search::Stop;
+pub(crate) use confirm::smooth;
 use objective::Objective;
 use stationarity::Movement;
 use std::time::Instant;
@@ -544,9 +545,21 @@ pub(crate) fn improving_direction(
     })
 }
 
-/// Explicit solver selection only. Solver selection and any budget
-/// sharing between backends belong to the caller.
+pub(crate) fn supported(p: &Problem, x: &[f64]) -> bool {
+    x.len() == p.cols.len() && verify::supports(p, x)
+}
+
 pub(crate) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
+    solve_inner(p, s, true)
+}
+
+/// A second opinion shares the original solve budget. The caller
+/// decides which point to refine after comparing both candidates.
+pub(crate) fn probe(p: &Problem, s: &Solve) -> Result<Solution> {
+    solve_inner(p, s, false)
+}
+
+fn solve_inner(p: &Problem, s: &Solve, refine: bool) -> Result<Solution> {
     if !matches!(
         s.kind.as_str(),
         "nlp" | "qcp" | "dnlp" | "rminlp" | "rmiqcp"
@@ -586,7 +599,11 @@ pub(crate) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
         return Ok(empty(12, 5, 0));
     };
     let first = model.finish(out, &clock, s.line)?;
-    let mut solution = model.refine(first, &clock, limit, s)?;
+    let mut solution = if refine {
+        model.refine(first, &clock, limit, s)?
+    } else {
+        first
+    };
     if let Some(shift) = shifted {
         shift.restore(p, &mut solution)?;
         if matches!(solution.model_status, 2 | 3 | 5)
