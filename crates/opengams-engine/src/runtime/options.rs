@@ -3,7 +3,7 @@ use super::Runtime;
 use crate::ast::Setting;
 use crate::error::{Diagnostic, Result, quoted};
 
-fn limits(key: &str) -> Option<(bool, f64, f64)> {
+pub(crate) fn limits(key: &str) -> Option<(bool, f64, f64)> {
     let inf = f64::INFINITY;
     Some(match key {
         "bratio" | "fddelta" | "optca" | "optcr" | "reslim" | "workfactor" | "workspace"

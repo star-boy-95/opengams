@@ -190,7 +190,7 @@ fn nan(a: f64, b: f64) -> f64 {
     }
 }
 
-fn repr(x: f64) -> String {
+pub(crate) fn repr(x: f64) -> String {
     let s = format!("{x:?}");
     if let Some((head, exp)) = s.split_once('e')
         && let Ok(n) = exp.parse::<i32>()

@@ -19,7 +19,17 @@ pub struct Model {
 }
 impl Model {
     pub fn snapshot(&self) -> Value {
-        let results: BTreeMap<_, _> = self.results.iter().map(|(k, &v)| (k, number(v))).collect();
+        let results: BTreeMap<_, _> = self
+            .results
+            .iter()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.as_str(),
+                    "resusd" | "resgen" | "etsolver" | "etsolve" | "etalg"
+                )
+            })
+            .map(|(k, &v)| (k, number(v)))
+            .collect();
         json!({"description":self.description,"equations":self.equations,"excluded":self.excluded,
             "pairs":self.pairs,"options":self.options,"results":results})
     }
@@ -103,6 +113,40 @@ impl Models<'_> {
     }
 }
 
+const RESULTS: &str = "solvestat modelstat objval objest absgap relgap resusd resgen iterusd numvar numdvar numequ numnz numinfes suminfes maxinfes meaninfes numnopt nodusd numredef marginals line procused linkused etsolve etsolver number handle domusd etalg numdepnd numvarproj numnlnz numnlins rescalc resderiv resin resout robj sysident sysver rngbndmax rngbndmin rngmatmax rngmatmin rngrhsmax rngrhsmin";
+fn result_attr(attr: &str) -> bool {
+    RESULTS.split_whitespace().any(|k| k == attr)
+}
+fn model_limits(attr: &str) -> Option<(bool, f64, f64)> {
+    let inf = f64::INFINITY;
+    match attr {
+        "cheat" | "tolinfeas" | "tolinfrep" | "tolopt" | "tolproj" => Some((false, 0., inf)),
+        "prioropt" | "scaleopt" | "cutoff" | "tryint" | "trylinear" => Some((false, -inf, inf)),
+        "dictfile" | "optfile" => Some((true, 0., inf)),
+        "defpoint" => Some((true, 0., 2.)),
+        "solveopt" => Some((true, 0., 1.)),
+        "bratio" | "domlim" | "fddelta" | "fdopt" | "holdfixed" | "iterlim" | "limcol"
+        | "limrow" | "mcprholdfx" | "nodlim" | "optca" | "optcr" | "reform"
+        | "requestmarginals" | "reslim" | "savepoint" | "solprint" | "solvelink" | "sysout"
+        | "threads" | "workfactor" | "workspace" | "integer1" | "integer2" | "integer3"
+        | "integer4" | "integer5" | "real1" | "real2" | "real3" | "real4" | "real5" => {
+            crate::runtime::options::limits(attr)
+        }
+        _ => None,
+    }
+}
+fn default_attr(name: &str) -> f64 {
+    match name {
+        "bratio" => 0.25,
+        "limcol" | "limrow" => 3.,
+        "requestmarginals" => -1.,
+        "solprint" | "workfactor" | "solveopt" => 1.,
+        "solvelink" => 2.,
+        "tolinfrep" => 1e-13,
+        _ => 0.,
+    }
+}
+
 impl Runtime<'_> {
     pub fn set_model_attr(&mut self, r: &Reference, value: f64) -> Result<()> {
         let line = r.line;
@@ -114,34 +158,61 @@ impl Runtime<'_> {
         if !r.args.is_empty() {
             return Err(Diagnostic::gap(line, "indexed model option"));
         }
-        if !matches!(
-            r.attr.as_str(),
-            "holdfixed"
-                | "optcr"
-                | "optca"
-                | "optfile"
-                | "scaleopt"
-                | "solvelink"
-                | "reslim"
-                | "iterlim"
-                | "nodlim"
-                | "threads"
-                | "limcol"
-                | "limrow"
-                | "solprint"
-                | "bratio"
-                | "domlim"
-                | "tolinf"
-                | "prioropt"
-                | "dictfile"
-                | "trylinear"
-                | "sysout"
-        ) || !value.is_finite()
-            || value < 0.0
-        {
-            return Err(Diagnostic::gap(line, format!("model option .{}", r.attr)));
+        let attr = r.attr.as_str();
+        let result = result_attr(attr);
+        let what = format!("Model attribute {}.{attr}", r.name);
+        if attr == "solveopt" && value != 1. {
+            return Err(Diagnostic::eval(
+                line,
+                format!("{what} = {value} is not supported, only 1 (merge)"),
+            ));
         }
-        model.options.insert(r.attr.clone(), value);
+        let (whole, lo, hi) = if result {
+            if attr != "number" {
+                model.results.insert(r.attr.clone(), value);
+                return Ok(());
+            }
+            (true, 0., f64::INFINITY)
+        } else {
+            let range = model_limits(attr).ok_or_else(|| {
+                Diagnostic::eval(
+                    line,
+                    format!(
+                        "Unknown assignable model attribute '.{attr}' on '{}'",
+                        r.name
+                    ),
+                )
+            })?;
+            if crate::arithmetic::is_na(value) {
+                model.options.remove(attr);
+                return Ok(());
+            }
+            range
+        };
+        let shown = crate::arithmetic::repr(value);
+        if !value.is_finite() || whole && value.fract() != 0. {
+            let kind = if whole { "integer" } else { "numeric" };
+            return Err(Diagnostic::eval(
+                line,
+                format!("{what} requires a finite {kind} value, got {shown}"),
+            ));
+        }
+        if !(lo..=hi).contains(&value) {
+            let range = if hi.is_infinite() {
+                "non-negative".into()
+            } else {
+                format!("between {lo} and {hi}")
+            };
+            return Err(Diagnostic::eval(
+                line,
+                format!("{what} must be {range}, got {shown}"),
+            ));
+        }
+        if result {
+            model.results.insert(r.attr.clone(), value);
+        } else {
+            model.options.insert(r.attr.clone(), value);
+        }
         Ok(())
     }
     pub fn model_value(&self, r: &Reference) -> Result<f64> {
@@ -158,17 +229,20 @@ impl Runtime<'_> {
                 format!("Model attribute {name}.{attr} cannot be indexed"),
             ));
         }
-        if let Some(&v) = model
-            .results
-            .get(attr)
-            .or_else(|| model.options.get(attr))
-            .or_else(|| self.settings.get(attr))
-        {
-            return Ok(v);
+        if result_attr(attr) {
+            return Ok(model.results.get(attr).copied().unwrap_or(0.));
         }
-        Err(Diagnostic::gap(
+        if model_limits(attr).is_some() {
+            return Ok(model
+                .options
+                .get(attr)
+                .or_else(|| self.settings.get(attr))
+                .copied()
+                .unwrap_or_else(|| default_attr(attr)));
+        }
+        Err(Diagnostic::eval(
             r.line,
-            format!("model attribute .{attr} before solve"),
+            format!("Unknown model attribute '.{attr}' on model '{name}'"),
         ))
     }
     pub fn solve(&mut self, stmt: &Solve) -> Result<()> {
@@ -223,6 +297,19 @@ impl Runtime<'_> {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn option_fallback_and_writable_results() {
+        let src = "model m /all/;scalar a,b,c; option limrow=7; m.limrow=3; m.limrow=na; a=m.limrow;b=m.tolinfrep;m.modelstat=5; c=m.modelstat+m.iterusd;";
+        let out = run(&Job {
+            source: src.into(),
+            ..Default::default()
+        });
+        let p = &out["state"]["params"];
+        assert_eq!(p["a"]["records"][0][1], 7., "{out}");
+        assert_eq!(p["b"]["records"][0][1], 1e-13);
+        assert_eq!(p["c"]["records"][0][1], 5.);
+        assert_eq!(out["state"]["models"]["m"]["options"], json!({}));
+    }
     #[test]
     fn all_at_declaration_and_pair() {
         let v=run(&Job{source:"Variable x; equations a,b;a..x=l=1; b..x=g=0; model m/all-b/, n/b.x/; equation c; m.holdfixed=1;".into(),..Job::default()});

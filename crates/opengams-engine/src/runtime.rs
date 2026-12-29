@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 
 mod control;
 mod exchange;
-mod options;
+pub(crate) mod options;
 mod put;
 mod replacement;
 mod system;
