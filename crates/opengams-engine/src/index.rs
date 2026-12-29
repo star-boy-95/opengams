@@ -453,10 +453,17 @@ impl Runtime<'_> {
                     let Some(pos) = set.position(bound) else {
                         return Ok(None);
                     };
-                    let mut at = (pos as i128).saturating_add(shift.round() as i128);
-                    if matches!(op, Op::Lead | Op::Lag) {
-                        at = at.rem_euclid(set.elements.len() as i128);
-                    }
+                    let at = if matches!(op, Op::Lead | Op::Lag) {
+                        // The offset can be much larger than i128. Both
+                        // operands of the remainder are integers and set
+                        // lengths fit exactly in f64. Reduce before casting
+                        // so the current position is never saturated away.
+                        let len = set.elements.len();
+                        let step = (shift.round() % len as f64) as i128;
+                        (pos as i128 + step).rem_euclid(len as i128)
+                    } else {
+                        (pos as i128).saturating_add(shift.round() as i128)
+                    };
                     let Some(v) = usize::try_from(at).ok().and_then(|i| set.at(i)) else {
                         return Ok(None);
                     };
@@ -945,6 +952,26 @@ mod tests {
             json!([[["hello"], 10.], [["world"], 10.]]),
             "{out}"
         );
+    }
+
+    #[test]
+    fn huge_circular_offsets_rotate_every_member() {
+        let out = sample(
+            "set i /a,b,c/; parameter p(i) /a 1,b 2,c 3/,q(i),r(i),s(i);
+            q(i)=p(i++1e40); r(i)=p(i--1e40); s(i)=p(i+1e40);",
+        );
+        let p = &out["state"]["params"];
+        assert_eq!(
+            p["q"]["records"],
+            json!([[["a"], 2.], [["b"], 3.], [["c"], 1.]]),
+            "{out}"
+        );
+        assert_eq!(
+            p["r"]["records"],
+            json!([[["a"], 3.], [["b"], 1.], [["c"], 2.]]),
+            "{out}"
+        );
+        assert_eq!(p["s"]["records"], json!([]), "{out}");
     }
 
     #[test]
