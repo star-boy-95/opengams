@@ -97,7 +97,7 @@ pub fn run(job: &Job) -> Value {
             out["solves"] = Value::Array(std::mem::take(&mut rt.solves));
             out
         }
-        Err(e) => failure(job, source.locate(e), Some(&rt)),
+        Err(e) => failure(job, source.locate(e), Some(&mut rt)),
     };
     if let Some(before) = rt.before {
         out["before"] = before;
@@ -105,23 +105,49 @@ pub fn run(job: &Job) -> Value {
     out
 }
 
-fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&runtime::Runtime<'_>>) -> Value {
+fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&mut runtime::Runtime<'_>>) -> Value {
     if err.file.is_none() {
         err.file = job.options.filename.clone();
     }
-    if err.kind == "Unsupported" {
+    let mut out = if err.kind == "Unsupported" {
         json!({"unsupported":err})
-    } else if let Some(r) = rt {
-        json!({"error":err,"displays":r.displays,"solves":r.solves})
     } else {
-        json!({"error":err,"displays":[],"solves":[]})
-    }
+        json!({"error":err})
+    };
+    // Keep completed solves and displays when a later statement is
+    // unsupported. The harness still classifies the entire job as a gap.
+    let (displays, solves) = rt
+        .map(|r| {
+            (
+                std::mem::take(&mut r.displays),
+                std::mem::take(&mut r.solves),
+            )
+        })
+        .unwrap_or_default();
+    out["displays"] = Value::Array(displays);
+    out["solves"] = Value::Array(solves);
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn gap_does_not_discard_completed_solves() {
+        let source = "variable z; equation e; e.. z=e=1; model m/all/; solve m using lp min z; display z.l; scalar t; t=timeelapsed;";
+        let out = run(&Job {
+            source: source.into(),
+            options: Options {
+                check_only: true,
+                system_inputs: Some(vec![]),
+                ..Default::default()
+            },
+        });
+        assert!(out["unsupported"].is_object(), "{out}");
+        assert_eq!(out["solves"][0]["model_status"], 14, "{out}");
+        assert_eq!(out["displays"].as_array().unwrap().len(), 1);
+    }
     #[test]
     fn refuses_unhandled_code() {
         let job = Job {
