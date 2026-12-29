@@ -9,13 +9,13 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 9,729 currently match, of which 7,202 completed without a refusal.
+jobs. 9,881 currently match, of which 7,354 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
-have identical pre-solve snapshots. 4,636 match through termination,
-including 1,464 matching refusals. The group has 89 differences. The
+have identical pre-solve snapshots. 4,858 match through termination,
+including 1,464 matching refusals. The group has 89 differences and 53 gaps. The
 latest test replay reached 6,216 matching pre-solve states in 6,216
-comparable programs. The 7,202 matching test successes took 68.00 s
-Python and 62.96 s Rust with the CNS fallback.
+comparable programs. The 7,354 matching test successes took 69.04 s
+Python and 55.60 s Rust after adding branch and bound.
 94 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim. The 94 matching public successes took 57.62 s
@@ -268,4 +268,11 @@ deviations from those targets. See the note under [PARITY.md](PARITY.md).
 CNS can now solve the equality rows in free variables and check the
 original equations, inequalities and bounds. Automatic selection spends
 the remaining iteration and time budgets on this fallback after IPOPT.
-Next extend the built-in linear solvers and language coverage.
+The built-in simplex uses a two-phase tableau with scaling and rational
+fallback for small models. Exact primal, dual and improving-ray checks
+protect verdicts on badly scaled LPs. For MIPs a best-bound queue splits
+fractional variables. An improving relaxation ray still requires a
+separate integer feasibility solve and an exact base point. All 110
+generated programs that needed branch and bound now match through the
+end of execution. Remaining differences include solver status, iteration
+counts and nonlinear verification. Next cover field declarations and OGDX.
