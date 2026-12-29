@@ -116,7 +116,7 @@ impl Pivot {
             if row.sense == "n" {
                 continue;
             }
-            let exact = Exact::with_numbers(&row.expression, decimal)?;
+            let exact = Exact::written(row)?;
             let mut terms = Line::new();
             let mut rhs = -exact.offset;
             for (j, c) in exact.coefficients {
@@ -337,7 +337,7 @@ fn feasible(p: &Problem, x: &[Q], direction: bool) -> Option<bool> {
         if r.sense == "n" {
             continue;
         }
-        let mut form = Exact::with_numbers(&r.expression, decimal)?;
+        let mut form = Exact::written(r)?;
         if direction {
             form.offset = Q::zero();
         }
@@ -360,7 +360,7 @@ fn stationary(p: &Problem, x: &[Q], duals: &[Q], sign: &Q) -> Option<bool> {
         {
             return Some(false);
         }
-        let form = Exact::with_numbers(&r.expression, decimal)?;
+        let form = Exact::written(r)?;
         if !form.value(|j| x.get(j).cloned())?.is_zero() {
             return Some(false);
         }

@@ -234,7 +234,7 @@ impl Certificate {
         let mut offset = None;
         let mut obj_rows = 0;
         for row in &p.rows {
-            let form = Exact::with_numbers(&row.expression, decimal)?;
+            let form = Exact::written(row)?;
             if form.coefficients.keys().any(|&j| j >= p.cols.len()) {
                 return None;
             }

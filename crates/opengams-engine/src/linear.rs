@@ -339,6 +339,27 @@ mod tests {
     use crate::{Job, run};
     use serde_json::json;
     #[test]
+    fn irrational_coefficients_are_checked_before_accepting_a_basis() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for (expr, status) in [
+            ("sqrt(2)*x-sqrt(2)*y", 1),
+            ("arctan2(-1,-1)", 1),
+            ("tanh((1e16+1)-1e16)", 7),
+            ("sin((1e16+1)-1e16)*x", 7),
+        ] {
+            let source = format!(
+                "variables x,y,z; equations o,e; o..z=e={expr}; e..x=e=y;model m/all/; option lp=simplex; solve m using lp min z;"
+            );
+            let out = run(&Job {
+                source,
+                ..Default::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], status, "{expr} {out}");
+        }
+    }
+    #[test]
     fn exact_integer_search_can_disprove_a_small_gap_claim() {
         if !opengams_native::HAS_HIGHS {
             return;

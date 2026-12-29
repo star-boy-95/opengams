@@ -303,6 +303,50 @@ impl Poly {
     }
 }
 
+/// Independent coefficient check for linear rows containing constants
+/// such as sqrt(2). Expand the unfurled source with directed intervals.
+/// A coefficient is harmless only if its discrepancy is ordinary rounding
+/// or bounded uniformly over the entire domain, even for an unused column.
+pub(crate) fn affine_agreement(
+    p: &Problem,
+    row: &crate::generate::Row,
+    constant: f64,
+    tolerance: f64,
+) -> Option<bool> {
+    let mut budget = LIMIT;
+    let mut original = Poly::original(&row.expression, &mut budget, &mut Atoms::default())?;
+    if !original.linear() {
+        return None;
+    }
+    let affine = row.affine.as_ref()?;
+    let mut bias = original.0.remove(&CONSTANT).unwrap_or(Range::number(0.)?);
+    for &j in affine.terms.keys() {
+        if p.cols.get(j)?.lo != p.cols[j].up {
+            original.0.entry([j, ONE]).or_insert(Range::number(0.)?);
+        }
+    }
+    for ([j, _], c) in original.0 {
+        let Some(col) = p.cols.get(j) else {
+            return Some(false);
+        };
+        if col.lo == col.up {
+            bias = bias.binary(B::Add, &c.scale(col.lo)?)?;
+            continue;
+        }
+        let have = affine.terms.get(&j).copied().unwrap_or(0.);
+        let [lo, hi] = c.binary(B::Sub, &Range::number(have)?)?.ends()?;
+        let error = lo.abs().max(hi.abs());
+        if error <= 1e-12 * have.abs() || lo <= 0. && hi >= 0. && error <= 1e-60 {
+            continue;
+        }
+        if error * col.lo.abs().max(col.up.abs()) > tolerance {
+            return Some(false);
+        }
+    }
+    let [l, h] = bias.binary(B::Sub, &Range::number(constant)?)?.ends()?;
+    Some(l.abs().max(h.abs()) <= tolerance)
+}
+
 /// Expand the folded actions independently, with checked work limits on
 /// outer products. An inconclusive comparison leaves the verdict open.
 pub fn unchanged(p: &Problem, t: &Program, x: &[f64], tolerances: &[f64]) -> Option<bool> {

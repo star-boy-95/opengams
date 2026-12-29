@@ -126,6 +126,26 @@ impl Exact {
             _ => None,
         }
     }
+    /// Rebuild decimal coefficients for the LP proof. When an elementary
+    /// constant is irrational the linear solver sees its rounded value,
+    /// as in written_row. Both changed() and verify_export() independently
+    /// revisit the full, unrounded expression before accepting any claim.
+    #[cfg(feature = "native")]
+    fn written(row: &crate::generate::Row) -> Option<Self> {
+        if let Some(form) = Self::with_numbers(&row.expression, decimal) {
+            return Some(form);
+        }
+        let a = row.affine.as_ref()?;
+        Some(Self {
+            offset: decimal(a.constant)?,
+            coefficients: a
+                .terms
+                .iter()
+                .map(|(&j, &c)| Some((j, decimal(c)?)))
+                .collect::<Option<_>>()?,
+        })
+    }
+
     fn rebuild(ops: &[Step]) -> Option<Self> {
         Self::with_numbers(ops, rational)
     }
@@ -477,7 +497,6 @@ mod linear {
             }
             let uncertain =
                 || Diagnostic::gap(row.line, "cannot bound rounding in the original equation");
-            let mut original = Exact::rebuild(&row.expression).ok_or_else(uncertain)?;
             let a = row.affine.as_ref().ok_or_else(uncertain)?;
             let mut constant = rational(a.constant).ok_or_else(uncertain)?;
             let mut largest = a.constant.abs();
@@ -502,6 +521,19 @@ mod linear {
             if norm > 0.0 && norm < 1.0 {
                 slack = slack.min(norm * 1e-6_f64.max(1e-9 * extent));
             }
+            let Some(mut original) = Exact::rebuild(&row.expression) else {
+                if !quadratic::affine_agreement(
+                    p,
+                    row,
+                    constant.to_f64().ok_or_else(uncertain)?,
+                    slack,
+                )
+                .ok_or_else(uncertain)?
+                {
+                    return Ok(true);
+                }
+                continue;
+            };
             for (&j, wanted) in &original.coefficients {
                 let Some(col) = p.cols.get(j) else {
                     return Ok(true);
@@ -662,16 +694,27 @@ mod linear {
             return Err(gap("invalid reduced costs"));
         }
         for (i, row) in p.rows.iter().enumerate() {
-            let source = Exact::rebuild(&row.expression)
-                .ok_or_else(|| gap("cannot reconstruct original row"))?;
-            let residual = source
-                .value(|j| x.get(j).cloned())
-                .ok_or_else(|| gap("a dropped column survives in the original equation"))?;
             let size = RowSlack::new(p, row, &result.primal, integer)
                 .ok_or_else(|| gap("invalid coefficient or point"))?;
             let allowed = |v: &Q| q(size.allowed(1e-7, v.is_positive()));
-            if violates(row.sense, &residual, &allowed(&residual)?) {
-                return Err(gap("original equation"));
+            let check = |v: &Q| -> Result<()> {
+                if violates(row.sense, v, &allowed(v)?) {
+                    return Err(gap("original equation"));
+                }
+                Ok(())
+            };
+            if let Some(source) = Exact::rebuild(&row.expression) {
+                let residual = source
+                    .value(|j| x.get(j).cloned())
+                    .ok_or_else(|| gap("a dropped column survives in the original equation"))?;
+                check(&residual)?;
+            } else {
+                let bounds = row
+                    .interval(&result.primal)
+                    .ok_or_else(|| gap("cannot enclose original row"))?;
+                for v in bounds {
+                    check(&q(v)?)?;
+                }
             }
             let generated = row.affine.as_ref().ok_or_else(|| gap("nonlinear term"))?;
             let mut folded = q(generated.constant)?;
