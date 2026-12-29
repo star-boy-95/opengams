@@ -133,6 +133,29 @@ impl Exact {
                     let b = stack.pop()?;
                     stack.pop()?.operation(op, b)?
                 }
+                Step::SmoothMin(sine) => {
+                    let mu = stack.pop()?;
+                    let b = stack.pop()?;
+                    let a = stack.pop()?;
+                    if !mu.constant() || !a.constant() || !b.constant() || mu.offset.is_negative() {
+                        return None;
+                    }
+                    let d = &a.offset - &b.offset;
+                    if d.abs() >= mu.offset {
+                        if d.is_negative() { a } else { b }
+                    } else if sine {
+                        return None;
+                    } else {
+                        let n = |x: i32| Q::from_integer(x.into());
+                        let z2 = (d / &mu.offset).pow(2);
+                        let h = (n(3) + &z2 * (n(6) - &z2)) / n(8);
+                        let value = (a.offset + b.offset - mu.offset * h) / n(2);
+                        if !small(&value) {
+                            return None;
+                        }
+                        Self::number(value)
+                    }
+                }
                 Step::Extremum(minimum) => {
                     let b = stack.pop()?;
                     let a = stack.pop()?;

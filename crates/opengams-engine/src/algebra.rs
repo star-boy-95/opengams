@@ -11,6 +11,7 @@ pub enum Step {
     Absent(usize),
     Neg,
     Extremum(bool),
+    SmoothMin(bool),
     Binary(Op),
     Function(&'static str),
 }
@@ -103,6 +104,30 @@ pub fn collect(ops: &[Step], line: usize) -> Result<Option<Affine>> {
                 ));
             }
             Step::Number(x) => Some(Affine::number(x)),
+            Step::SmoothMin(sine) => {
+                let name = if sine { "ncpvusin" } else { "ncpvupow" };
+                let Some(mu) = stack.pop().ok_or_else(bad)?.filter(|m| m.terms.is_empty()) else {
+                    return Err(Diagnostic::eval(
+                        line,
+                        format!("{name}() smoothing parameter must be constant inside an equation"),
+                    ));
+                };
+                let mu = mu.constant;
+                if mu < 0. {
+                    return Err(Diagnostic::eval(
+                        line,
+                        format!("{name}() requires a smoothing parameter mu >= 0, got {mu:?}"),
+                    ));
+                }
+                let b = stack.pop().ok_or_else(bad)?;
+                let a = stack.pop().ok_or_else(bad)?;
+                match (a, b) {
+                    (Some(a), Some(b)) if a.terms.is_empty() && b.terms.is_empty() => Some(
+                        Affine::number(arithmetic::smooth_min(sine, a.constant, b.constant, mu).0),
+                    ),
+                    _ => None,
+                }
+            }
             Step::Extremum(minimum) => {
                 let b = stack.pop().ok_or_else(bad)?;
                 let a = stack.pop().ok_or_else(bad)?;

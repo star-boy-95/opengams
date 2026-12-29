@@ -8,9 +8,44 @@ use crate::arithmetic::Op;
 use opengams_native::precise::{Binary as B, Unary as U};
 use range::Range;
 
+fn smooth_min(sine: bool, x: &Range, y: &Range, mu: &Range) -> Option<Range> {
+    let d = x.binary(B::Sub, y)?;
+    let size = d.abs()?;
+    let [l, h] = size.ends()?;
+    let [a, b] = mu.ends()?;
+    if a < 0. {
+        return None;
+    }
+    if l >= b {
+        return x.binary(B::Min, y);
+    }
+    let z = d.binary(B::Div, mu)?;
+    let n = Range::number;
+    let h_z = if sine {
+        // acos(-1) supplies an outward enclosure of pi itself.
+        let half_pi = n(-1.)?.decreasing(U::Acos)?.scale(0.5)?;
+        let c = half_pi.binary(B::Mul, &z)?.trig(U::Cos)?;
+        n(1.)?.binary(B::Sub, &c.binary(B::Div, &half_pi)?)?
+    } else {
+        let zz = z.binary(B::Pow, &n(2.)?)?;
+        let p = zz.binary(B::Mul, &n(6.)?.binary(B::Sub, &zz)?)?;
+        n(3.)?.binary(B::Add, &p)?.scale(0.125)?
+    };
+    let value = x
+        .binary(B::Add, y)?
+        .binary(B::Sub, &mu.binary(B::Mul, &h_z)?)?
+        .scale(0.5)?;
+    if h >= a {
+        Some(value.hull(x.binary(B::Min, y)?))
+    } else {
+        Some(value)
+    }
+}
+
 fn apply(k: Kernel, x: &Range, y: Option<&Range>) -> Option<Range> {
     use Kernel::*;
     match k {
+        SmoothMin(sine, mu) => smooth_min(sine, x, y?, &Range::number(mu)?),
         Mul => x.binary(B::Mul, y?),
         Div => x.binary(B::Div, y?),
         Pow => x.binary(B::Pow, y?),
@@ -61,6 +96,11 @@ pub fn original(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
                 };
                 let b = stack.pop()?;
                 stack.pop()?.binary(k, &b)?
+            }
+            Step::SmoothMin(sine) => {
+                let mu = stack.pop()?;
+                let b = stack.pop()?;
+                smooth_min(sine, &stack.pop()?, &b, &mu)?
             }
             Step::Extremum(minimum) => {
                 let b = stack.pop()?;
@@ -131,6 +171,26 @@ mod tests {
     use super::super::Builder;
     use super::*;
     use Step::*;
+    #[test]
+    fn smoothing_retains_the_original_width() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let ops = [
+            Number(0.),
+            Number(0.),
+            Number(1e16),
+            Number(1.),
+            Binary(Op::Add),
+            Number(1e16),
+            Binary(Op::Sub),
+            SmoothMin(false),
+        ];
+        assert_eq!(original(&ops, &[]), Some([-0.1875, -0.1875]));
+        let mut b = Builder::new(0).unwrap();
+        b.expression(&ops).unwrap();
+        assert_eq!(b.finish().unwrap().enclosures(&[]).unwrap(), [[0., 0.]]);
+    }
     #[test]
     fn folded_and_unfolded_residuals_can_disagree() {
         if !opengams_native::precise::available() {

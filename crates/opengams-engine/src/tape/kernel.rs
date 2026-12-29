@@ -10,6 +10,7 @@ pub(crate) enum Kernel {
     Div,
     Pow,
     FixedPow(f64),
+    SmoothMin(bool, f64),
     Min,
     Max,
     Square,
@@ -66,7 +67,7 @@ impl Kernel {
         match self {
             Mul => (2, Degree::Product),
             Div => (6, Degree::Other),
-            Pow => (7, Degree::Other),
+            Pow | SmoothMin(..) => (7, Degree::Other),
             Min | Max | Abs => (0, Degree::Other),
             Square | FixedPow(2.) => (1, Degree::Square),
             _ => (1, Degree::Other),
@@ -81,6 +82,14 @@ impl Kernel {
             second: [dd, 0., 0.],
         };
         match self {
+            SmoothMin(sine, mu) => {
+                let (value, first, c) = crate::arithmetic::smooth_min(sine, x, y, mu);
+                Local {
+                    value,
+                    first,
+                    second: [-c, c, -c],
+                }
+            }
             Mul => Local {
                 value: x * y,
                 first: [y, x],
@@ -221,6 +230,8 @@ mod tests {
             Div,
             Pow,
             FixedPow(3.2),
+            SmoothMin(true, 1.2),
+            SmoothMin(false, 1.2),
             Min,
             Max,
             Square,

@@ -330,6 +330,21 @@ impl Builder {
                 }
                 return Ok(());
             }
+            Expr::Call(name, args) if matches!(name.as_str(), "ncpvupow" | "ncpvusin") => {
+                if !(2..=3).contains(&args.len()) {
+                    return Err(Diagnostic::eval(
+                        line,
+                        format!("{name}() expects 2 to 3 argument(s)"),
+                    ));
+                }
+                for &child in args {
+                    self.expr(rt, child, env, ops)?;
+                }
+                if args.len() == 2 {
+                    ops.push(Step::Number(0.));
+                }
+                Step::SmoothMin(name == "ncpvusin")
+            }
             Expr::Call(name, args) if name == "ifthen" && args.len() == 3 => {
                 let branch = if truth(rt.eval(args[0], env)?) {
                     args[1]

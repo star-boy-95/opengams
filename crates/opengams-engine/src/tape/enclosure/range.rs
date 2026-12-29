@@ -138,6 +138,20 @@ impl Range {
             hi: h.binary(B::Mul, &factor, Up)?,
         })
     }
+    pub fn hull(self, other: Self) -> Self {
+        Self {
+            lo: if self.lo.compare(&other.lo).is_lt() {
+                self.lo
+            } else {
+                other.lo
+            },
+            hi: if self.hi.compare(&other.hi).is_gt() {
+                self.hi
+            } else {
+                other.hi
+            },
+        }
+    }
     pub fn trig(&self, op: U) -> Option<Self> {
         if self.point() {
             return self.increasing(op);

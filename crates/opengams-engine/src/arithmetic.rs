@@ -319,11 +319,46 @@ pub fn binary(op: Op, a: f64, b: f64, line: usize) -> Result<f64> {
     Ok(if keep { EPS } else { 0.0 })
 }
 
+/// Veelken–Ulbrich smoothing. The two first partials sum to one.
+/// The mixed second partial is the negative of either diagonal.
+pub(crate) fn smooth_min(sine: bool, a: f64, b: f64, mu: f64) -> (f64, [f64; 2], f64) {
+    let delta = a - b;
+    if delta.abs() >= mu {
+        let w = if delta < 0. {
+            1.
+        } else if delta > 0. {
+            0.
+        } else {
+            0.5
+        };
+        return (a.min(b), [w, 1. - w], 0.);
+    }
+    let z = delta / mu;
+    let (h, d, dd) = if sine {
+        use std::f64::consts::{FRAC_2_PI, FRAC_PI_2};
+        let angle = FRAC_PI_2 * z;
+        (
+            1. - FRAC_2_PI * angle.cos(),
+            angle.sin(),
+            FRAC_PI_2 * angle.cos(),
+        )
+    } else {
+        let t = z * z;
+        ((3. + t * (6. - t)) / 8., 0.5 * z * (3. - t), 1.5 * (1. - t))
+    };
+    (
+        0.5 * a + 0.5 * b - 0.5 * mu * h,
+        [0.5 * (1. - d), 0.5 * (1. + d)],
+        0.5 * dd / mu,
+    )
+}
+
 pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
     let error =
         |s: &str| Diagnostic::eval(line, format!("Math domain/overflow error in {name}(): {s}"));
     let (lo, hi) = match name {
         "min" | "max" => (1, 99),
+        "ncpvupow" | "ncpvusin" => (2, 3),
         "round" | "slexp" | "sqexp" => (1, 2),
         "mod" | "power" | "div" | "div0" | "signpower" | "vcpower" | "rpower" | "cvpower"
         | "arctan2" => (2, 2),
@@ -406,6 +441,16 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
         });
     }
     let y = match name {
+        "ncpvupow" | "ncpvusin" => {
+            let mu = args.get(2).copied().unwrap_or(0.);
+            if mu < 0. {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!("{name}() requires a smoothing parameter mu >= 0, got {mu:?}"),
+                ));
+            }
+            smooth_min(name == "ncpvusin", a, b, mu).0
+        }
         "min" | "max" => {
             let v = args
                 .iter()
@@ -518,6 +563,13 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn smoothed_minimum_and_tie() {
+        assert_eq!(call("ncpvupow", &[2., 2., 0.8], 1).unwrap(), 1.85);
+        assert_eq!(call("ncpvusin", &[4., 2.], 1).unwrap(), 2.);
+        assert_eq!(smooth_min(true, 3., 3., 0.), (3., [0.5, 0.5], 0.));
+        assert!(call("ncpvusin", &[1., 2., -0.1], 1).is_err());
+    }
     #[test]
     fn extended_range() {
         assert_eq!(binary(Op::Sub, INF, INF, 1).unwrap(), 0.0);

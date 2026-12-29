@@ -200,6 +200,14 @@ impl Builder {
                         return None;
                     }
                 }
+                Step::SmoothMin(sine) => {
+                    let mu = stack.pop()?;
+                    if !mu.terms.is_empty() || mu.constant < 0. || !mu.constant.is_finite() {
+                        return None;
+                    }
+                    let b = stack.pop()?;
+                    self.apply(Kernel::SmoothMin(sine, mu.constant), stack.pop()?, Some(b))?
+                }
                 Step::Extremum(minimum) => {
                     let b = stack.pop()?;
                     self.apply(
