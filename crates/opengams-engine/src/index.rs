@@ -1,5 +1,7 @@
 //! Indexed operations share a domain walk. An evaluation frame belongs to the
 //! inner scope and may be reused across tuples. Writes are staged separately.
+mod sum;
+
 use crate::arithmetic::{self, Op, flag, truth};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
@@ -513,6 +515,9 @@ impl Runtime<'_> {
     ) -> Result<f64> {
         let mut plan = Domain::build(self, &[domain], env, true)?;
         if name == "sum" {
+            if let Some(value) = plan.parameter_sum(self, body, env, line) {
+                return value;
+            }
             plan.filter_sum(self, body, env, false);
         }
         let mut acc = match name {
