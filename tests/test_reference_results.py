@@ -217,6 +217,19 @@ class NothingElseChanges(unittest.TestCase):
                     before = c.solves[0].result
                     self.assertFalse(before.is_optimal and "another start" in before.message, before.message)
 
+    def test_near_misses_are_no_solutions(self):
+        """An undefined point between defined ones, and residuals that come near to 0, but do not reach it."""
+        square = "variable x; x.l={}; equations {}; {} model p /all/; p.iterlim=500; solve p using cns;"
+        for source in (square.format(1, "e,f", "e.. x =e= 1; f.. log(sqr(x-1)) =l= 5;"),
+                       square.format(-1, "f", "f.. 1e-10*(sqr(x-1)+1) =e= 0;"), square.format(-1, "f", "f.. sqr(x-1)+1e-10 =e= 0;"),
+                       "variables x,y,z; x.l=1; equations e,f,cost; e.. x =e= 1; f.. y =e= (x-1)*log(sqr(x-1)); cost.. z =g= 0; "
+                       "model p /all/; p.iterlim=500; solve p using nlp minimizing z;",
+                       "variables x,z; x.l=-1; equations f,cost; f.. sqr(x-1)+1e-10 =e= 0; cost.. z =g= 0; "
+                       "model p /all/; p.iterlim=500; solve p using nlp minimizing z;"):
+            with self.subTest(source):
+                result = run_gams(source, solver="ipopt").solves[0].result
+                self.assertFalse(result.is_optimal, result.message)
+
     def test_roots_found_before(self):
         for row, start, root in (("sqr(x-2)-1", 2, 3), ("sqr(x)-9", 0, 3), ("sqr(x)-sqr(sqr(x))-0.1", 0, 0.335711)):
             with self.subTest(row):

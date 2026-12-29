@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import itertools
 import logging
 import math
 import time
 from collections.abc import Mapping
 from dataclasses import replace
-from typing import Callable, Optional, cast
+from typing import Callable, Optional, Union, cast
 
 from opengams.gdx.model import NA
-from opengams.errors import EvaluationError, SolverError
+from opengams.errors import EvaluationError, OpenGAMSError, SolverError
 from opengams.ir import (
     DISCRETE_TYPES,
     NO_OBJECTIVE_TYPES,
@@ -866,17 +865,46 @@ def _refinement_limit(problem: OptimizationProblem, solver: str) -> Optimization
     return replace(problem, options={**problem.options, "iterlim": limit})
 
 
-def _is_defined_around(problem: OptimizationProblem, x: list[float]) -> bool:
-    """Whether the equations also have values a little to either side of x, within the bounds.
+def _is_true_root(problem: OptimizationProblem, x: list[float]) -> bool:
+    """Whether Newton steps from x, a solution within the tolerances, meet the equations up to rounding close to it.
 
-    IPOPT may stop just beside a point at which a function is undefined, and the solution may be that point.
+    IPOPT also stops where a residual only comes near to 0, or beside a point at which a function is undefined,
+    although that point is the only solution. So all functions need values everywhere around the solution. Redundant
+    equations, as in many CGE models, are no obstacle: the steps are the shortest ones.
     """
-    for even, odd in itertools.product((-1e-5, 1e-5), repeat=2):
-        near = [min(v.upper, max(v.lower, x[v.col] + (odd if v.col % 2 else even) * max(1.0, abs(x[v.col]))))
-                for v in problem.variables]
-        if not all(is_defined(eq, near) for eq in problem.equations):
+    import numpy as np
+
+    free = [v for v in problem.variables if v.lower != v.upper]
+    rows = [eq for eq in problem.equations if eq.sense == EqSense.EQ]
+    size = np.array([max(1.0, abs(x[v.col])) for v in free])
+    point = list(x)
+    try:
+        for _ in range(4):
+            slopes, residuals = np.zeros((len(rows), len(free))), np.zeros(len(rows))
+            place = {v.col: n for n, v in enumerate(free)}
+            for n, eq in enumerate(rows):
+                residuals[n], grad = accurate_residual(eq, point)
+                for col, slope in grad.items():
+                    if col in place:
+                        slopes[n, place[col]] = slope * size[place[col]]
+            if np.all(np.abs(residuals) <= 1e-13 * np.abs(slopes).sum(axis=1)):  # a flat row has to be exactly 0
+                break
+            steps = np.linalg.lstsq(slopes, residuals, rcond=1e-12)[0]
+            for n, v in enumerate(free):
+                point[v.col] -= float(steps[n] * size[n])
+            if not all(abs(point[v.col] - x[v.col]) <= 1e-5 * size[n] for n, v in enumerate(free)):
+                return False
+        else:
             return False
-    return True
+        box: list[Union[float, tuple[float, float]]] = list(point)
+        for n, v in enumerate(free):
+            near = min(v.upper, max(v.lower, point[v.col]))
+            box[v.col] = max(v.lower, near - 1e-6 * size[n]), min(v.upper, near + 1e-6 * size[n])
+        return all(
+            all(map(math.isfinite, residual_interval(eq, box))) if eq.nl_node is not None else is_defined(eq, point)
+            for eq in problem.equations)
+    except (np.linalg.LinAlgError, OpenGAMSError, ArithmeticError, ValueError):
+        return False
 
 
 def _impossible_row(problem: OptimizationProblem) -> Optional[str]:
@@ -1129,7 +1157,7 @@ class SolverRegistry:
                        "ipopt_options": {"hessian_approximation": "limited-memory"}}
             trial = self._solve_model(replace(left, options=options), "ipopt")
             first.iterations += trial.iterations
-            if not trial.is_optimal or not _is_defined_around(system, trial.primal):
+            if not trial.is_optimal or not _is_true_root(system, trial.primal):
                 continue
             if bound is not None:
                 x = trial.primal
