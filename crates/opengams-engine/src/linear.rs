@@ -19,6 +19,16 @@ fn clean(x: f64, tol: f64) -> f64 {
 }
 
 pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
+    let mut out = candidate(p, s, requested)?;
+    if matches!(out.model_status, 1 | 4 | 8 | 10)
+        && crate::proof::certificate::confirms_source(p, s.maximize, &out).is_none()
+    {
+        unproven(&mut out);
+    }
+    Ok(out)
+}
+
+fn candidate(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let start = std::time::Instant::now();
     let integer = s.kind == "mip";
     if requested == "simplex" && integer || requested == "bnb" && !integer {
@@ -358,6 +368,29 @@ pub(crate) fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Soluti
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn a_tiny_offset_can_decide_a_whole_unit_of_objective() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for (domain, kind) in [("positive", "lp"), ("binary", "mip")] {
+            let out = run(&Job {
+                source: format!(
+                    "{domain} variable x; positive variable y; variable z;
+                    equations f,g; f..z=e=x;
+                    g..sqrt(2)*sqrt(2)-2-1e-16+1e-16*x+y=l=0;
+                    x.up=1; model m/all/; solve m using {kind} maximizing z;"
+                ),
+                ..Job::default()
+            });
+            let s = &out["solves"][0];
+            assert!(
+                s["solve_status"] == 4 || s["model_status"] == 1 && s["objective"] == 1.,
+                "{out}"
+            );
+        }
+    }
+
     #[test]
     fn a_recession_direction_must_fit_the_original_cone() {
         if !opengams_native::precise::available() {

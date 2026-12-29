@@ -15,7 +15,7 @@ use crate::tape::{Program, compile::Action, kernel::Kernel};
 use opengams_native::precise::Binary as B;
 pub(crate) use points::Claim;
 use points::{Activities, Limits};
-pub(crate) use witness::original_ray;
+pub(crate) use witness::{Coefficient, affine_terms, original_ray};
 
 use std::collections::{BTreeMap, BTreeSet};
 

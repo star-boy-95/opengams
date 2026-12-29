@@ -161,18 +161,36 @@ impl Certificate {
         bounds: &[Range],
         deadline: Instant,
     ) -> Option<()> {
+        if !self.feasible(x) {
+            return None;
+        }
+        self.excludes_below(Some(&(&self.sign * x.first()?)), bounds, deadline)
+    }
+
+    /// Exclude all points strictly below a signed bound, or all feasible
+    /// points if no bound was supplied. The bound can come from an outer
+    /// relaxation, so no putative primal point is required.
+    pub(super) fn excludes_below(
+        &self,
+        target: Option<&Q>,
+        bounds: &[Range],
+        deadline: Instant,
+    ) -> Option<()> {
         let n = self.bounds.len();
-        if n > 12 || self.rows.len() > 96 || bounds.len() != n || !self.feasible(x) {
+        if n > 12 || self.rows.len() > 96 || bounds.len() != n {
             return None;
         }
         let mut ints = Vec::new();
         let mut continuous = Vec::new();
-        let mut rows = vec![Row::new(
-            n,
-            &Line::from([(0, self.sign.clone())]),
-            &(&self.sign * x.first()?),
-            true,
-        )?];
+        let mut rows = Vec::new();
+        if let Some(target) = target {
+            rows.push(Row::new(
+                n,
+                &Line::from([(0, self.sign.clone())]),
+                target,
+                true,
+            )?);
+        }
         for (j, r) in bounds.iter().enumerate() {
             if r.integer {
                 let lo = r.lower.as_ref()?.ceil().to_integer().to_i64()?;
@@ -193,7 +211,7 @@ impl Certificate {
             }
         }
         ints.sort_by_key(|v| v.hi.abs_diff(v.lo));
-        let last = ints.pop()?;
+        let last = ints.pop();
         let mut slices = 1usize;
         for d in &ints {
             let count = usize::try_from(d.hi.abs_diff(d.lo)).ok()?.checked_add(1)?;
@@ -218,6 +236,11 @@ impl Certificate {
             }
         }
         let rows = project(rows, continuous, deadline)?;
+        let Some(last) = last else {
+            // All columns have been eliminated. A negative RHS means
+            // the remaining constant inequality is impossible.
+            return rows.iter().any(|r| r.b.is_negative()).then_some(());
+        };
         let mut fixed: Vec<_> = ints.iter().map(|d| (d.col, d.lo)).collect();
         for _ in 0..slices {
             if Instant::now() >= deadline || !excluded(&rows, &fixed, &last) {

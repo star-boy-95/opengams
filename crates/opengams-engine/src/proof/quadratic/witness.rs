@@ -1,10 +1,37 @@
-//! Check unboundedness against coefficients that rational elimination
-//! could only approximate. At a finite distance an activity error might
-//! fit within tolerance. Along a ray any outward slope eventually fails.
+//! Bound coefficients that rational elimination could only approximate.
+//! These intervals are independent of the collected solver matrix.
 use super::{Atoms, LIMIT, ONE, Poly};
 use crate::generate::Problem;
 use crate::proof::{Exact, Q, decimal, rational, small, violates};
 use num_traits::{One, Signed, Zero};
+
+pub(crate) struct Coefficient {
+    pub column: Option<usize>,
+    pub lo: Q,
+    pub hi: Q,
+}
+
+pub(crate) fn affine_terms(
+    p: &Problem,
+    expression: &[crate::algebra::Step],
+    budget: &mut usize,
+) -> Option<Vec<Coefficient>> {
+    let form = Poly::original(expression, p, budget, &mut Atoms::default())?;
+    form.terms
+        .into_iter()
+        .map(|([j, k], c)| {
+            if k != ONE {
+                return None;
+            }
+            let [a, b] = c.ends()?;
+            Some(Coefficient {
+                column: (j != ONE).then_some(j),
+                lo: rational(a)?,
+                hi: rational(b)?,
+            })
+        })
+        .collect()
+}
 
 /// The rational solver checks all the rows in its tableau. For a row
 /// with an irrational coefficient the tableau uses the collected value.
@@ -16,16 +43,13 @@ pub(crate) fn original_ray(p: &Problem, base: &[Q], direction: Option<&[Q]>) -> 
         if row.sense == "n" || Exact::with_numbers(&row.expression, decimal).is_some() {
             continue;
         }
-        let form = Poly::original(&row.expression, p, &mut budget, &mut Atoms::default())?;
+        let terms = affine_terms(p, &row.expression, &mut budget)?;
+        let one = Q::one();
         for (x, slope) in std::iter::once((base, false)).chain(direction.map(|d| (d, true))) {
             let mut lo = Q::zero();
             let mut hi = Q::zero();
-            for (&[j, k], c) in &form.terms {
-                if k != ONE {
-                    return None;
-                }
-                let one = Q::one();
-                let v = if j != ONE {
+            for c in &terms {
+                let v = if let Some(j) = c.column {
                     x.get(j)?
                 } else if slope {
                     continue;
@@ -35,10 +59,13 @@ pub(crate) fn original_ray(p: &Problem, base: &[Q], direction: Option<&[Q]>) -> 
                 if v.is_zero() {
                     continue;
                 }
-                let [a, b] = c.ends()?;
-                let (l, h) = if v.is_negative() { (b, a) } else { (a, b) };
-                lo += rational(l)? * v;
-                hi += rational(h)? * v;
+                let (l, h) = if v.is_negative() {
+                    (&c.hi, &c.lo)
+                } else {
+                    (&c.lo, &c.hi)
+                };
+                lo += l * v;
+                hi += h * v;
                 if !small(&lo) || !small(&hi) {
                     return None;
                 }
