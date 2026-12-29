@@ -374,7 +374,7 @@ impl Runtime<'_> {
                     .map(String::as_str)
             })
             .unwrap_or("auto");
-        if matches!(requested, "simplex" | "highs" | "ipopt" | "auto")
+        if matches!(requested, "bnb" | "simplex" | "highs" | "ipopt" | "auto")
             && crate::proof::infeasible_constant(p)?
         {
             return Ok(crate::results::Solution {
@@ -383,6 +383,7 @@ impl Runtime<'_> {
                 solver: match requested {
                     "highs" => "highs",
                     "simplex" => "simplex",
+                    "bnb" => "bnb",
                     "ipopt" => "ipopt",
                     _ => "auto",
                 },
@@ -412,7 +413,7 @@ impl Runtime<'_> {
             let targets = settings.get(&stmt.name).or_else(|| settings.get("*"));
             return crate::nonlinear::solve(p, stmt, requested == "auto", targets.copied());
         }
-        if !matches!(requested, "highs" | "simplex" | "auto") {
+        if !matches!(requested, "highs" | "simplex" | "bnb" | "auto") {
             return Err(Diagnostic::gap(
                 stmt.line,
                 format!("requested solver '{requested}'"),

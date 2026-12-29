@@ -1,5 +1,6 @@
 //! Convert a generated model to the solver's units and independently check
 //! the result in original units before exposing the solution to statements.
+mod branch;
 mod simplex;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
@@ -15,23 +16,34 @@ fn clean(x: f64, tol: f64) -> f64 {
 }
 
 pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
-    let builtin = requested == "simplex"
+    let integer = s.kind == "mip";
+    if requested == "simplex" && integer || requested == "bnb" && !integer {
+        return Err(Diagnostic::gap(
+            s.line,
+            "incompatible built-in linear solver",
+        ));
+    }
+    let builtin = matches!(requested, "simplex" | "bnb")
         || requested == "auto" && (scaling::needs_builtin(p) || !opengams_native::HAS_HIGHS);
     if builtin {
-        if p.cols.iter().any(|v| v.integer) {
-            return Err(Diagnostic::gap(s.line, "built-in branch and bound"));
-        }
-        return simplex::verified(p, s);
+        return if integer {
+            branch::solve(p, s)
+        } else {
+            simplex::verified(p, s)
+        };
     }
     let out = external(p, s)?;
     if requested == "auto"
         && (out.model_status == 13 || out.model_status == 7 && out.solve_status == 4)
         && p.cols.len() <= 250
         && p.rows.len() <= 250
-        && !p.cols.iter().any(|v| v.integer)
     {
-        let second = simplex::verified(p, s)?;
-        if out.model_status == 13 || matches!(second.model_status, 1 | 3 | 4) {
+        let second = if integer {
+            branch::solve(p, s)?
+        } else {
+            simplex::verified(p, s)?
+        };
+        if out.model_status == 13 || matches!(second.model_status, 1 | 3 | 4 | 10) {
             return Ok(second);
         }
     }

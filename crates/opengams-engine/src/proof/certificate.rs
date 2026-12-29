@@ -312,6 +312,10 @@ impl Certificate {
         self.bounds.iter().any(Range::empty) || self.tighten(&mut self.bounds.clone(), 16).is_none()
     }
 
+    pub fn has_exact_point(&self, primal: &[f64]) -> bool {
+        self.snap(primal, &[]).is_some()
+    }
+
     fn feasible(&self, point: &[Q]) -> bool {
         self.bounds.len() == point.len()
             && self.bounds.iter().zip(point).all(|(r, x)| r.contains(x))
