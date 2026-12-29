@@ -14,7 +14,7 @@ impl Runtime<'_> {
             return Some(self.universe.get_or_init(|| {
                 Set {
                     dim: 1,
-                    elements: (0..self.program.labels.spelling.len() as u32)
+                    elements: (0..self.labels.spelling.len() as u32)
                         .map(|id| (vec![id], String::new()))
                         .collect(),
                     ..Set::default()
@@ -119,7 +119,7 @@ impl Runtime<'_> {
             let end = start + set.dim.max(1);
             let part = &key[start..end];
             if !set.elements.contains_key(part) {
-                let label = quoted(&self.program.labels.key(part).join("."));
+                let label = quoted(&self.labels.key(part).join("."));
                 let code = if literal { " (GAMS error 170)" } else { "" };
                 return Err(Diagnostic::eval(
                     line,

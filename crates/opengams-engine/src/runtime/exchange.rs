@@ -11,7 +11,31 @@ use crate::source::files;
 use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 
+enum Input<'a> {
+    File(&'a mut Reader<File>),
+    Host(&'a mut crate::host::Reply),
+}
+
 impl Runtime<'_> {
+    pub(super) fn embedded(&mut self, line: usize) -> Result<()> {
+        let block = &self.source.blocks[&line];
+        if !self.options.allow_exec || !self.options.allow_file_io {
+            return Err(Diagnostic::eval(
+                line,
+                crate::host::external_disabled("embeddedCode"),
+            ));
+        }
+        if self.options.check_only {
+            return Ok(());
+        }
+        let mut reply = self.hosted(block, &self.env)?;
+        let items = reply.items();
+        self.log.append(&mut reply.log);
+        self.apply(Input::Host(&mut reply), &items, line, block.what(), "")?;
+        self.env.extend(reply.env);
+        Ok(())
+    }
+
     pub(super) fn exchange(&mut self, e: &Exchange) -> Result<()> {
         let action = &e.action;
         if !self.options.allow_file_io {
@@ -165,7 +189,7 @@ impl Runtime<'_> {
                 s = Symbol::new(name, Kind::Alias, vec![]);
                 s.alias_of = Some(self.spelling(root));
                 if root == "*" {
-                    used.extend(0..self.program.labels.spelling.len() as u32);
+                    used.extend(0..self.labels.spelling.len() as u32);
                 }
             } else if let Some(set) = self.sets.get(root) {
                 let dim = set.dim.max(1);
@@ -225,12 +249,12 @@ impl Runtime<'_> {
             }
             dataset.symbols.push(s);
         }
-        let mut numbers = vec![0; self.program.labels.spelling.len()];
+        let mut numbers = vec![0; self.labels.spelling.len()];
         for k in used {
             numbers[k as usize] = dataset.labels.len() as u32;
             dataset
                 .labels
-                .push(self.program.labels.spelling[k as usize].clone());
+                .push(self.labels.spelling[k as usize].clone());
         }
         for s in &mut dataset.symbols {
             for (k, _) in &mut s.records {
@@ -299,16 +323,7 @@ impl Runtime<'_> {
         result
     }
     fn load(&mut self, file: &mut Reader<File>, e: &Exchange) -> Result<()> {
-        use crate::ast::Key;
-        let filename = if e.filename.is_empty() {
-            &self.put.gdxin
-        } else {
-            &e.filename
-        };
-        let err = |why| Diagnostic::eval(e.line, naming(why, filename));
         let point = e.action == "loadpoint";
-        let strict = e.action == "loaddc";
-        let uni = self.source.modes(e.line).enabled("uni");
         let defaults;
         let items = if e.items.is_empty() && point {
             defaults = file
@@ -332,11 +347,36 @@ impl Runtime<'_> {
         } else {
             e.items.as_slice()
         };
-        let map: Vec<_> = file
-            .labels
+        let filename = if e.filename.is_empty() {
+            self.put.gdxin.clone()
+        } else {
+            e.filename.clone()
+        };
+        self.apply(Input::File(file), items, e.line, &e.action, &filename)
+    }
+
+    fn apply(
+        &mut self,
+        mut input: Input<'_>,
+        items: &[LoadItem],
+        line: usize,
+        action: &str,
+        filename: &str,
+    ) -> Result<()> {
+        use crate::ast::Key;
+        let hosted = matches!(input, Input::Host(_));
+        let err = |why| Diagnostic::eval(line, if hosted { why } else { naming(why, filename) });
+        let point = action == "loadpoint";
+        let uni = self.source.modes(line).enabled("uni");
+        let labels = match &input {
+            Input::File(f) => &f.labels,
+            Input::Host(r) => &r.labels,
+        };
+        let mut map = labels
             .iter()
-            .map(|s| self.program.labels.find(s))
-            .collect();
+            .map(|s| self.labels.find(s))
+            .collect::<Vec<_>>();
+        let mut next_labels = self.labels.clone();
         let mut sets = std::collections::HashMap::<String, (usize, HashSet<Key>)>::new();
         let mut staged = Vec::new();
         let mut messages = Vec::new();
@@ -357,9 +397,34 @@ impl Runtime<'_> {
             } else {
                 Some(domain.iter().map(|d| size(d)).sum())
             };
-            let mut symbol = file
-                .select(item, kind, dim, &self.program.acronyms)
-                .map_err(err)?;
+            let (mut symbol, labels, strict, mut replace) = match &mut input {
+                Input::File(file) => (
+                    file.select(item, kind, dim, &self.program.acronyms)
+                        .map_err(err)?,
+                    &file.labels,
+                    action == "loaddc",
+                    !point,
+                ),
+                Input::Host(reply) => {
+                    let dim = if domain.is_empty()
+                        && self
+                            .params
+                            .get(&name)
+                            .is_some_and(|p| !p.data && !p.scalar && p.values.is_empty())
+                    {
+                        None
+                    } else {
+                        dim
+                    };
+                    let w = reply.take(item, kind, dim).map_err(err)?;
+                    (
+                        w.symbol,
+                        &reply.labels,
+                        w.strict.unwrap_or(false),
+                        w.replace.unwrap_or(false),
+                    )
+                }
+            };
             let arity = symbol.domain.len();
             let mut checks = Vec::new();
             if !uni && !domain.is_empty() {
@@ -380,10 +445,14 @@ impl Runtime<'_> {
                     let part = key
                         .get(start..end)
                         .ok_or_else(|| err(format!("Invalid key for {name}")))?;
-                    k.extend(
-                        part.iter()
-                            .filter_map(|&i| map.get(i as usize).copied().flatten()),
-                    );
+                    for &id in part {
+                        if let Some(id) = map.get(id as usize).copied().flatten() {
+                            k.push(id);
+                        } else if hosted && root == "*" {
+                            // Intern only after all domain checks have passed.
+                            k.push(u32::MAX);
+                        }
+                    }
                     if k.len() != end
                         || root != "*"
                             && !sets.get(root).map_or_else(
@@ -399,7 +468,7 @@ impl Runtime<'_> {
                             let spell = |k: &[u32]| {
                                 quoted(
                                     &k.iter()
-                                        .map(|&i| file.labels[i as usize].as_str())
+                                        .map(|&i| labels[i as usize].as_str())
                                         .collect::<Vec<_>>()
                                         .join("."),
                                 )
@@ -417,21 +486,33 @@ impl Runtime<'_> {
                     start = end;
                 }
                 if start == arity {
+                    if hosted {
+                        for (id, &foreign) in k.iter_mut().zip(&key) {
+                            if *id == u32::MAX {
+                                *id = next_labels.to_mut().intern(&labels[foreign as usize]);
+                                map[foreign as usize] = Some(*id);
+                            }
+                        }
+                    }
                     kept.push((k, value));
                 }
             }
             if dropped > 0 {
-                let hint = if domain.is_empty() || domain.iter().any(|d| d == "*") {
+                let hint = if !hosted && (domain.is_empty() || domain.iter().any(|d| d == "*")) {
                     " (execute_load adds no labels to the program)"
                 } else {
                     ""
                 };
+                let what = if hosted {
+                    action.to_owned()
+                } else {
+                    format!("execute_{action}")
+                };
                 messages.push(format!(
-                    "execute_{} {}: {dropped} record(s) outside the domain left out{hint}",
-                    e.action, item.target
+                    "{what} {}: {dropped} record(s) outside the domain left out{hint}",
+                    item.target
                 ));
             }
-            let mut replace = !point;
             if kind == Kind::Set {
                 let original = &self.sets[&name];
                 let mut members = if replace {
@@ -459,6 +540,10 @@ impl Runtime<'_> {
             }
             symbol.records = kept;
             staged.push((name, symbol, replace));
+        }
+        if next_labels.spelling.len() != self.labels.spelling.len() {
+            self.labels = next_labels;
+            self.universe.take();
         }
         for (name, symbol, replace) in staged {
             self.import(&name, &symbol, replace, point);

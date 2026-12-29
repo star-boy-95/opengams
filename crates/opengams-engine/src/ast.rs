@@ -300,6 +300,7 @@ impl PutItem {
 
 #[derive(Debug)]
 pub enum Statement {
+    Embedded(usize),
     Command {
         line: usize,
         command: String,
@@ -334,6 +335,7 @@ impl Statement {
     pub fn line(&self) -> usize {
         match self {
             Self::Put(s) => s.line,
+            Self::Embedded(line) => *line,
             Self::Command { line, .. } => *line,
             Self::Acronyms(line, _)
             | Self::Files(line, _)

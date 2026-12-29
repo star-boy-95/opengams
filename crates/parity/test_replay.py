@@ -157,3 +157,36 @@ putclose r:0:0;
             actual, _ = replay(job, "rust", args)
             self.assertEqual(diff(expected, actual), None)
             self.assertEqual(actual["state"]["params"]["r"]["records"], [[[], 44]])
+
+    def test_namespace_pause_and_labels(self):
+        from types import SimpleNamespace
+
+        from reference import ROOT
+        from run import replay
+
+        job = {
+            "options": {"allow_exec": True},
+            "source": """Set i(*); Parameter p(i);
+$onEmbeddedCode Python:
+values=["Late","Later"]
+$offEmbeddedCode
+embeddedCode Python:
+gams.set("i",values)
+pauseEmbeddedCode i;
+continueEmbeddedCode:
+gams.set("p",[(k,3) for k in gams.get("i")])
+endEmbeddedCode p;
+display p;
+""",
+        }
+        with TemporaryDirectory() as work:
+            args = SimpleNamespace(
+                work=Path(work),
+                timeout=15,
+                bin=ROOT / "target/debug/ogrun",
+                trust_fixtures=True,
+            )
+            expected, _ = replay(job, "python", args)
+            actual, _ = replay(job, "rust", args)
+            self.assertEqual(diff(expected, actual), None)
+            self.assertEqual(actual["state"]["labels"], ["Late", "Later"])

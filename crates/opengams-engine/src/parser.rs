@@ -249,6 +249,11 @@ impl Parser<'_> {
             }
             "scalar" | "scalars" => self.declarations(SymbolKind::Param, "scalar"),
             "parameter" | "parameters" => self.declarations(SymbolKind::Param, ""),
+            "embeddedcode" if self.source.blocks.contains_key(&line) => {
+                self.next();
+                self.take(";");
+                Ok(Statement::Embedded(line))
+            }
             "execute" => {
                 self.next();
                 let mut check = false;

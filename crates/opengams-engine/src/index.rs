@@ -196,7 +196,6 @@ impl Runtime<'_> {
             match &node.expr {
                 Expr::Text(s) => {
                     let id = self
-                        .program
                         .labels
                         .find(s)
                         .ok_or_else(|| Diagnostic::gap(line, "unknown index label"))?;
@@ -323,7 +322,7 @@ impl Runtime<'_> {
                 format!("{name}.{attr} requires a 1-dimensional set index"),
             ));
         };
-        let label = &self.program.labels.folded[id as usize];
+        let label = &self.labels.folded[id as usize];
         if attr == "ord" && s.unordered && self.source.modes(line).enabled("order") {
             return Err(Diagnostic::eval(
                 line,
@@ -401,7 +400,7 @@ impl Runtime<'_> {
                 let Some(k) = self.bound(r, env)? else {
                     return Ok(String::new());
                 };
-                Ok(self.program.labels.key(k).join("."))
+                Ok(self.labels.key(k).join("."))
             }
             _ => Ok(format!("{:?}", self.eval(arg, env)?)),
         }

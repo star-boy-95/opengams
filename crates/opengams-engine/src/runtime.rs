@@ -20,6 +20,7 @@ pub type Env = HashMap<String, Key>;
 
 pub struct Runtime<'a> {
     pub program: &'a Program,
+    pub labels: std::borrow::Cow<'a, Labels>,
     pub source: &'a Source,
     pub options: &'a Options,
     pub universe: std::cell::OnceCell<Set>,
@@ -49,6 +50,7 @@ impl<'a> Runtime<'a> {
             source,
             options,
             universe: std::cell::OnceCell::new(),
+            labels: std::borrow::Cow::Borrowed(&program.labels),
             vars: BTreeMap::new(),
             eqs: BTreeMap::new(),
             models: Default::default(),
@@ -74,17 +76,17 @@ impl<'a> Runtime<'a> {
         let params: BTreeMap<_, _> = self
             .params
             .iter()
-            .map(|(name, s)| (name, s.snapshot(&p.labels)))
+            .map(|(name, s)| (name, s.snapshot(&self.labels)))
             .collect();
         let sets: BTreeMap<_, _> = self
             .sets
             .iter()
-            .map(|(name, s)| (name, s.snapshot(&p.labels)))
+            .map(|(name, s)| (name, s.snapshot(&self.labels)))
             .collect();
         let fields = |items: &BTreeMap<String, Fields>| -> BTreeMap<String, Value> {
             items
                 .iter()
-                .map(|(n, f)| (n.clone(), f.snapshot(&p.labels)))
+                .map(|(n, f)| (n.clone(), f.snapshot(&self.labels)))
                 .collect()
         };
         let models: BTreeMap<_, _> = self
@@ -93,7 +95,7 @@ impl<'a> Runtime<'a> {
             .iter()
             .map(|(n, m)| (n, m.snapshot()))
             .collect();
-        json!({"title":self.source.title,"labels":p.labels.spelling,"names":p.names,"aliases":self.aliases,"acronyms":p.acronyms,
+        json!({"title":self.source.title,"labels":self.labels.spelling,"names":p.names,"aliases":self.aliases,"acronyms":p.acronyms,
             "sets":sets,"params":params,"vars":fields(&self.vars),"eqs":fields(&self.eqs),"models":models,"displays":self.displays,"log":self.log})
     }
 
@@ -189,6 +191,7 @@ impl<'a> Runtime<'a> {
                 check,
                 wait,
             } => self.execute_command(*line, "execute", command, *check, *wait)?,
+            Statement::Embedded(line) => self.embedded(*line)?,
             Statement::Put(p) => self.put_statement(p, env)?,
             Statement::Exchange(e) => {
                 if self.test(e.condition, env)? {
@@ -471,7 +474,7 @@ impl<'a> Runtime<'a> {
                     number(f.get(n, &[]))
                 } else {
                     default = number(f.defaults[n]);
-                    json!(records(&self.program.labels, &f.values[n]))
+                    json!(records(&self.labels, &f.values[n]))
                 }
             }
             Expr::Ref(r) if r.args.is_empty() && self.set(&r.name).is_some() => {
@@ -485,7 +488,7 @@ impl<'a> Runtime<'a> {
                 json!(
                     s.elements
                         .keys()
-                        .map(|k| self.program.labels.key(k))
+                        .map(|k| self.labels.key(k))
                         .collect::<Vec<_>>()
                 )
             }
@@ -502,7 +505,7 @@ impl<'a> Runtime<'a> {
                 if dim == 0 {
                     number(p.get(&[]))
                 } else {
-                    json!(records(&self.program.labels, &p.values))
+                    json!(records(&self.labels, &p.values))
                 }
             }
             _ => number(self.eval(id, env)?),

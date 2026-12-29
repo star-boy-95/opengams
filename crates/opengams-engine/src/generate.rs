@@ -364,7 +364,7 @@ impl Builder {
                     line,
                     format!(
                         "The lags in the head of equation '{name}' give '{}' twice",
-                        rt.program.labels.key(&key).join(".")
+                        rt.labels.key(&key).join(".")
                     ),
                 ));
             }
@@ -411,10 +411,7 @@ impl Builder {
                 if !a.constant.is_finite() || a.terms.values().any(|x| !x.is_finite()) {
                     return Err(Diagnostic::eval(
                         line,
-                        format!(
-                            "Overflow in equation {}",
-                            full(&rt.program.labels, name, &key)
-                        ),
+                        format!("Overflow in equation {}", full(&rt.labels, name, &key)),
                     ));
                 }
                 if a.terms.is_empty() && self.hold && !matched {
@@ -425,7 +422,7 @@ impl Builder {
                         &expression,
                         sense,
                         line,
-                        &full(&rt.program.labels, name, &key),
+                        &full(&rt.labels, name, &key),
                     );
                 }
                 if a.constant == 0.0 { 0.0 } else { -a.constant }
@@ -547,7 +544,7 @@ impl Problem {
     fn validate(&self, rt: &Runtime<'_>, s: &Solve) -> Result<()> {
         let name = &s.name;
         let kind = s.kind.to_ascii_uppercase();
-        let labels = &rt.program.labels;
+        let labels = &rt.labels;
         if s.kind == "cns" {
             let eq = self.rows.iter().filter(|r| r.sense == "e").count();
             let free = self.cols.iter().filter(|v| v.lo != v.up).count();
@@ -623,7 +620,7 @@ impl Problem {
         s: &Solve,
         pairs: &BTreeMap<String, String>,
     ) -> Result<()> {
-        let labels = &rt.program.labels;
+        let labels = &rt.labels;
         let lookup: HashMap<_, _> = self
             .cols
             .iter()

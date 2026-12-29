@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 mod condition;
 mod echo;
+mod embedded;
 mod exchange;
 pub(crate) mod files;
 mod macros;
@@ -57,6 +58,7 @@ struct Input {
 #[derive(Default, Debug)]
 pub struct Source {
     pub title: String,
+    pub(crate) blocks: BTreeMap<usize, crate::host::Block>,
     pub(crate) put_blocks: BTreeMap<usize, Vec<String>>,
     pub(crate) batches: Vec<exchange::Batch>,
     pub compress: Option<bool>,
@@ -659,6 +661,9 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 return Err(Diagnostic::gap(line, "nested directive limit"));
             }
             let Some((name, rest, col)) = directive(&text) else {
+                if text.contains(':') && frame.embedded(&text, result, &vars, modes)? {
+                    continue 'input;
+                }
                 if modes.enabled("macro") {
                     text = macros::expand(&vars.macros, text, &result.text, line)?;
                 }

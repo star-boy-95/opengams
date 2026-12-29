@@ -253,9 +253,10 @@ class Runner:
                     host.kill()
 
     def run(self, args, data, trusted=False):
-        if self.proc is not None and trusted != self.trusted:
+        key = (args.bin, args.work, trusted)
+        if self.proc is not None and key != self.key:
             self.close()
-        self.trusted = trusted
+        self.key = key
         if self.proc is None:
             self.proc = subprocess.Popen(
                 [args.bin, "--batch-host" if trusted else "--batch"],

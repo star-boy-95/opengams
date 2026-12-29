@@ -9,7 +9,7 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 7,896 currently match, of which 5,777 completed without a refusal.
+jobs. 8,394 currently match, of which 5,978 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 2,859 match through termination,
 including 1,475 matching refusals, with no differences in that group.
@@ -109,7 +109,11 @@ writes for Rust to validate and install at the source position. The
 entry grammar now defers set references in data, including products and
 pairwise matches, until the declarations have been installed in order.
 Compile-time echo writes feed includes. Runtime put blocks preserve raw
-lines. Synchronous commands and return codes use the opt-in host.
+lines. Runtime embedded sections, pause and continue share the job's
+compile-time Python namespace. Host writes stage a read-only domain view
+and append new labels at runtime. Of 1,431 opt-in fixtures, 936 now match,
+129 differ and 366 remain unavailable. Dedicated host startup is visible
+in replay times and should be excluded from a core-only benchmark. Synchronous commands and return codes use the opt-in host.
 Asynchronous commands and nested model execution remain unavailable.
 The first private step reaches a further unsupported operation in 16.47 s,
 already exceeding its 7.81 s reference runtime. Inspect pass costs and
@@ -126,7 +130,7 @@ records transitively under $onMultiR. File declarations and put support
 cursor movement, pages, numeric fields, headers, log destinations and
 selected utilities. The compile checker enforces the common symbol namespace. Acronyms
 work in data, expressions, put, mapval and binary exchange. Remaining
-work includes runtime embedded sections, table defaults, OGDX and nonlinear
+work includes host error positions, table defaults, OGDX and nonlinear
 generation. The private
 Python Ghana 2015–2050 baseline with scenario none completed in 241.67 s.
 Use the private project copy and keep fixtures and observations outside git.

@@ -339,7 +339,7 @@ impl Runtime<'_> {
             "outputs":block.outputs,"env":env,"names":names,
             "implicit":if compile{modes.enabled("ecimplicitload")}else{self.settings.get("ecimplicitload").copied()!=Some(0.)},
             "default_merge":if !compile{"merge"}else if modes.enabled("multir"){"replace"}else if modes.enabled("multi"){"merge"}else{""},
-            "labels":(!compile).then_some(&self.program.labels.folded)
+            "labels":(!compile).then_some(&self.labels.folded)
         });
         let value = host
             .invoke(&request, &|name, records| {

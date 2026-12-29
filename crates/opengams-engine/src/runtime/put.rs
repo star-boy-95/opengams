@@ -198,7 +198,7 @@ impl Runtime<'_> {
         };
         let spelling = |key: &[u32]| {
             key.iter()
-                .map(|&n| self.program.labels.spelling[n as usize].as_str())
+                .map(|&n| self.labels.spelling[n as usize].as_str())
                 .collect::<Vec<_>>()
         };
         let text = match attr.as_str() {

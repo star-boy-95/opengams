@@ -184,7 +184,7 @@ impl Runtime<'_> {
             .ok_or_else(|| Diagnostic::gap(s.line, "unknown result model"))?;
         let n = m.results.get("number").copied().unwrap_or(0.0) + 1.0;
         m.results = result.attrs(s, p, n);
-        self.solves.push(result.record(s, p, &self.program.labels));
+        self.solves.push(result.record(s, p, &self.labels));
         Ok(())
     }
 }

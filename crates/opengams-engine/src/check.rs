@@ -29,6 +29,7 @@ pub fn check<'a>(program: &'a Program, source: &'a Source) -> Result<Models<'a>>
             .flat_map(|b| b.entries.iter().map(|e| e.name.clone()))
             .collect(),
         models: Default::default(),
+        implicit_off: false,
     };
     c.body(&program.statements)?;
     Ok(c.models)
@@ -46,6 +47,7 @@ struct Checker<'a> {
     controls: Vec<Vec<String>>,
     given: HashSet<String>,
     models: Models<'a>,
+    implicit_off: bool,
 }
 
 impl<'a> Checker<'a> {
@@ -180,7 +182,35 @@ impl<'a> Checker<'a> {
                             .declare(item, self.source.modes(item.line).enabled("multir"))?;
                     }
                 }
-                Statement::Options(_, _) => {}
+                Statement::Options(_, items) => {
+                    for (key, value) in items {
+                        if key == "ecimplicitload" {
+                            self.implicit_off = matches!(value.as_str(), "off" | "0");
+                        }
+                    }
+                }
+                Statement::Embedded(line) => {
+                    let block = &self.source.blocks[line];
+                    if !self.implicit_off || block.language.eq_ignore_ascii_case("connect") {
+                        let body = block.body.to_ascii_lowercase();
+                        for name in
+                            body.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"'))
+                        {
+                            let root = self.root(name);
+                            if self.symbols.contains_key(root) {
+                                self.given.insert(root.to_owned());
+                            }
+                        }
+                        if body.contains("gamswriter") {
+                            self.given.extend(self.symbols.keys().cloned());
+                        }
+                    }
+                    for item in &block.outputs {
+                        let key = item.target.to_ascii_lowercase();
+                        self.visible(&key, *line)?;
+                        self.given.insert(self.root(&key).to_owned());
+                    }
+                }
                 Statement::Define(def) => {
                     let name = &def.head.name;
                     let line = def.head.line;
