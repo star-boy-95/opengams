@@ -149,6 +149,7 @@ struct Info {
 }
 pub struct Reader<R> {
     file: Sections<R>,
+    json: Option<(String, Vec<String>)>,
     pub producer: String,
     pub labels: Vec<String>,
     pub symbols: Vec<Symbol>,
@@ -159,6 +160,57 @@ pub struct Reader<R> {
     clashes: Option<bool>,
 }
 impl<R: Read + Seek> Reader<R> {
+    /// The extension controls output only. A JSON file may have a .gdx
+    /// suffix, so use the same signature probe for both loading phases.
+    pub fn open(mut stream: R, filename: &str) -> FileResult<Self> {
+        let mut probe = [0u8; 64];
+        let n = stream.read(&mut probe).map_err(|why| why.to_string())?;
+        stream.rewind().map_err(|why| why.to_string())?;
+        if probe[..n].starts_with(&[2]) {
+            return Self::new(stream);
+        }
+        if !String::from_utf8_lossy(&probe[..n])
+            .trim_start_matches('\u{feff}')
+            .trim_start()
+            .starts_with('{')
+        {
+            return Err(format!("{filename} is neither a GDX nor an OGDX JSON file"));
+        }
+        let Dataset {
+            symbols,
+            labels,
+            acronyms,
+        } = ogdx::decode(&mut stream).map_err(|why| format!("OGDX file {filename}: {why}"))?;
+        let lookup = symbols
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.name.clone(), i))
+            .collect();
+        let info = symbols
+            .iter()
+            .map(|s| Info {
+                offset: 0,
+                count: s.records.len(),
+                packed: false,
+            })
+            .collect();
+        Ok(Self {
+            file: Sections {
+                stream,
+                offsets: Vec::new(),
+                packed: false,
+            },
+            json: Some((filename.into(), acronyms)),
+            producer: String::new(),
+            labels,
+            symbols,
+            info,
+            lookup,
+            acronyms: HashMap::new(),
+            texts: vec![],
+            clashes: None,
+        })
+    }
     pub fn new(mut stream: R) -> FileResult<Self> {
         let size = stream.seek(SeekFrom::End(0)).map_err(bad)?;
         stream.rewind().map_err(bad)?;
@@ -382,6 +434,7 @@ impl<R: Read + Seek> Reader<R> {
         }
         Ok(Self {
             file,
+            json: None,
             producer,
             labels,
             symbols,
@@ -413,6 +466,11 @@ impl<R: Read + Seek> Reader<R> {
             .get(i)
             .ok_or_else(|| bad("symbol index"))?
             .clone();
+        if let Some((filename, names)) = &self.json {
+            ogdx::adopt(&mut symbol, names, declared)
+                .map_err(|why| format!("{filename}, symbol {}: {why}", symbol.name))?;
+            return Ok(symbol);
+        }
         if symbol.kind == Kind::Alias {
             return Ok(symbol);
         }

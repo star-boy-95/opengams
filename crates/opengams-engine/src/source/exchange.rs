@@ -62,25 +62,9 @@ impl Directive<'_> {
             files::find_with_extension(filename, self.parent, None, self.opts, false, ".gdx")
                 .ok_or_else(|| self.fail(format!("${name} file not found: {filename}")))?;
         let filename = path.to_string_lossy().to_string();
-        let mut f =
+        let f =
             File::open(&path).map_err(|why| self.fail(format!("Cannot read {filename}: {why}")))?;
-        use std::io::{Read, Seek};
-        let mut head = [0; 64];
-        let n = f
-            .read(&mut head)
-            .map_err(|why| self.fail(why.to_string()))?;
-        if head[..n].first() != Some(&2) {
-            if String::from_utf8_lossy(&head[..n])
-                .trim_start_matches('\u{feff}')
-                .trim_start()
-                .starts_with('{')
-            {
-                return Err(Diagnostic::gap(self.line, "OGDX JSON input"));
-            }
-            return Err(self.fail(format!("{filename} is neither a GDX nor an OGDX JSON file")));
-        }
-        f.rewind().map_err(|why| self.fail(why.to_string()))?;
-        let file = Reader::new(f).map_err(|why| self.fail(naming(why, &filename)))?;
+        let file = Reader::open(f, &filename).map_err(|why| self.fail(naming(why, &filename)))?;
         Ok(Input { filename, file })
     }
 }

@@ -98,26 +98,9 @@ impl Runtime<'_> {
         } else {
             let path = files::input(&file, self.options)
                 .ok_or_else(|| err(format!("File not found: {}", e.filename)))?;
-            let mut input =
+            let input =
                 File::open(&path).map_err(|why| err(format!("Cannot read {file}: {why}")))?;
-            use std::io::{Read, Seek};
-            let mut probe = [0u8; 64];
-            let n = input.read(&mut probe).map_err(|why| err(why.to_string()))?;
-            if !probe[..n].starts_with(&[2]) {
-                if String::from_utf8_lossy(&probe[..n])
-                    .trim_start_matches('\u{feff}')
-                    .trim_start()
-                    .starts_with('{')
-                {
-                    return Err(Diagnostic::gap(e.line, "OGDX JSON input"));
-                }
-                return Err(err(format!(
-                    "{} is neither a GDX nor an OGDX JSON file",
-                    path.canonicalize().unwrap_or(path).display()
-                )));
-            }
-            input.rewind().map_err(|why| err(why.to_string()))?;
-            let mut reader = Reader::new(input).map_err(err)?;
+            let mut reader = Reader::open(input, &file).map_err(err)?;
             self.load(&mut reader, e)
         }
     }

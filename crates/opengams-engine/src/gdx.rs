@@ -2,6 +2,7 @@
 //! The reader loads metadata followed by individual bounded sections.
 //! Public record keys index the label table starting at zero.
 pub(crate) mod exchange;
+mod ogdx;
 mod reader;
 mod writer;
 use crate::ast::Key;
