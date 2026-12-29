@@ -7,21 +7,21 @@ bounds and L = -log(t). So the answer rests on which term dominates in the end, 
 from __future__ import annotations
 
 from decimal import Context, Decimal, DivisionByZero, InvalidOperation, Overflow
-from typing import Mapping, NamedTuple, Optional, Sequence
+from fractions import Fraction
+from typing import Mapping, NamedTuple, Optional, Sequence, Union
 
 from opengams.lang.ad import NLAbsent, NLBinOp, NLConst, NLNode, NLSmoothMin, NLUnaryOp, NLVar
 from opengams.lang.precise import _post_order, _Rules, _Undecided
 
-_Order = tuple[Decimal, Decimal]  # (a, -k) of t**a * L**k: the smaller, the larger the term as t -> 0
+_Order = tuple[Fraction, Fraction]  # (a, -k) of t**a * L**k: the smaller, the larger the term as t -> 0
 
 # All arithmetic goes through this context: a plain -a or a*b would round to the 28 digits of the default one
 _DIGITS = Context(prec=60, traps=[DivisionByZero, InvalidOperation, Overflow])
 _ZERO, _ONE = Decimal(0), Decimal(1)
-_CONSTANT: _Order = (_ZERO, _ZERO)
-_LOG: _Order = (_ZERO, -_ONE)
-_VANISHES: _Order = (Decimal(10**6), _ZERO)  # exp(-1/t): below any power that an equation contains
+_CONSTANT: _Order = (Fraction(0), Fraction(0))
+_LOG: _Order = (Fraction(0), Fraction(-1))
+_VANISHES: _Order = (Fraction(10**6), Fraction(0))  # exp(-1/t): below any power that an equation contains
 _TERMS = 6  # kept of each series: so many can cancel, as in (exp(t) - 1 - t)/t**2
-_LAST = Decimal("1e-30")
 _NOTHING = Decimal("1e-45")  # what is left of two equal coefficients, relative to them
 
 
@@ -54,13 +54,20 @@ def _number(value: Decimal) -> _Series:
     return _series({_CONSTANT: value})
 
 
-def _order(a: Decimal, k: Decimal) -> _Order:
-    """Exponents are sums and products of numbers: the same one must not differ in its last digit."""
-    return _DIGITS.quantize(a, _LAST), _DIGITS.quantize(k, _LAST)
+def _exponent(value: Union[Decimal, Fraction]) -> Fraction:
+    """The exponent that is meant: 1/3 and -1/0.3 come rounded to a float, but 3 * (1/3) and 0.3/0.3 have to be 1."""
+    exact = Fraction(value)
+    meant = exact.limit_denominator(10**6)
+    return meant if abs(meant - exact) < Fraction(1, 10**13) else round(exact, 15)
 
 
 def _times(a: _Order, b: _Order) -> _Order:
-    return _order(_DIGITS.add(a[0], b[0]), _DIGITS.add(a[1], b[1]))
+    return _exponent(a[0] + b[0]), _exponent(a[1] + b[1])
+
+
+def _largest(a: _Series) -> Optional[_Order]:
+    """No term is larger than this; None for exactly 0."""
+    return min([*a.terms, *([a.rest] if a.rest is not None else [])], default=None)
 
 
 def _add(a: _Series, b: _Series) -> _Series:
@@ -79,7 +86,7 @@ def _mul(a: _Series, b: _Series) -> _Series:
     rests = [total.rest]
     for one, two in ((a, b), (b, a)):
         if one.rest is not None and (two.terms or two.rest is not None):
-            rests.append(_times(one.rest, min([*two.terms, *([two.rest] if two.rest is not None else [])])))
+            rests.append(_times(one.rest, _largest(two)))  # type: ignore[arg-type]
     return _series(total.terms, *rests)
 
 
@@ -89,15 +96,14 @@ def _compose(factors: Sequence[Decimal], small: _Series) -> _Series:
     for factor in factors:
         total = _add(total, _mul(_number(factor), power))
         power = _mul(power, small)
-    left_out = min([*power.terms, *([power.rest] if power.rest is not None else [])], default=None)
-    return _series(total.terms, total.rest, left_out)
+    return _series(total.terms, total.rest, _largest(power))
 
 
 def _split(a: _Series) -> tuple[_Order, Decimal, _Series]:
     """a = c * t**a * L**k * (1 + small)"""
     lead = a.lead()
     factor = a.terms[lead]
-    inverse = _Series({(lead[0].copy_negate(), lead[1].copy_negate()): _DIGITS.divide(_ONE, factor)})
+    inverse = _Series({(-lead[0], -lead[1]): _DIGITS.divide(_ONE, factor)})
     return lead, factor, _add(_mul(a, inverse), _number(-_ONE))
 
 
@@ -118,7 +124,7 @@ def _power(a: _Series, exponent: Decimal) -> _Series:
     factors = [_ONE]
     for n in range(_TERMS):
         factors.append(_DIGITS.multiply(factors[-1], _DIGITS.divide(_DIGITS.subtract(exponent, n), n + 1)))
-    order = _order(_DIGITS.multiply(lead[0], exponent), _DIGITS.multiply(lead[1], exponent))
+    order = _exponent(lead[0] * _exponent(exponent)), _exponent(lead[1] * _exponent(exponent))
     return _mul(_Series({order: head}), _compose(factors, small))
 
 
@@ -127,7 +133,7 @@ def _log(a: _Series) -> _Series:
     if factor < 0 or lead[1]:
         raise _Undecided("log of a negative number, or of a logarithm")
     factors = [_ZERO, *(_DIGITS.divide(Decimal((-1) ** (n + 1)), n) for n in range(1, _TERMS + 1))]
-    return _add(_Series({_CONSTANT: _DIGITS.ln(factor), _LOG: lead[0].copy_negate()}), _compose(factors, small))
+    return _add(_Series({_CONSTANT: _DIGITS.ln(factor), _LOG: _DIGITS.divide(Decimal(-lead[0].numerator), Decimal(lead[0].denominator))}), _compose(factors, small))
 
 
 def _exp(a: _Series) -> _Series:
@@ -135,15 +141,15 @@ def _exp(a: _Series) -> _Series:
     if a.rest is not None and a.rest <= _CONSTANT:
         raise _Undecided("exp of an unknown number")
     if large and list(large) != [_LOG]:
-        if a.sign > 0:
-            raise _Undecided("exp grows beyond any power")
+        if a.sign > 0 or a.lead() >= _LOG:  # exp(-L**0.5) falls more slowly than any power, exp(-L**2) faster
+            raise _Undecided("exp grows beyond any power, or like none")
         return _Series({}, _VANISHES)
     small = _series({order: factor for order, factor in a.terms.items() if order > _CONSTANT}, a.rest)
     factors = [_ONE]
     for n in range(1, _TERMS + 1):
         factors.append(_DIGITS.divide(factors[-1], n))
     head = _DIGITS.exp(a.terms.get(_CONSTANT, _ZERO))
-    return _mul(_Series({_order(large.get(_LOG, _ZERO).copy_negate(), _ZERO): head}), _compose(factors, small))  # exp(c*L) = t**(-c)
+    return _mul(_Series({(_exponent(-Fraction(large.get(_LOG, _ZERO))), Fraction(0)): head}), _compose(factors, small))  # exp(c*L) = t**(-c)
 
 
 def _limit(a: _Series) -> Decimal:
@@ -181,18 +187,21 @@ def _operation(node: NLNode, args: list[_Series]) -> _Series:
         return _log(a) if base is None else _mul(_log(a), _number(_DIGITS.divide(_ONE, _DIGITS.ln(base))))
     if name == "entropy":
         return _mul(_mul(a, _number(-_ONE)), _log(a))
-    if name == "abs":
-        return _mul(a, _number(Decimal(a.sign)))
-    if name in ("min", "max") and plain:
-        above = _add(a, _mul(b, _number(-_ONE))).sign >= 0
+    if name in ("abs", "min", "max") and plain:
+        gap = a if name == "abs" else _add(a, _mul(b, _number(-_ONE)))
+        try:
+            above = gap.sign >= 0
+        except _Undecided:  # of a sign that is not known, but no larger than its largest term
+            return _series({} if name == "abs" else a.terms, None if name == "abs" else a.rest, _largest(gap))
+        if name == "abs":
+            return a if above else _mul(a, _number(-_ONE))
         return a if above == (name == "max") else b
     # Any other function: its value at the limit of its arguments, which it approaches no slower than their square root
     limits = {id(child): (_limit(arg),) * 2 for child, arg in zip(node.children(), args)}
     low, high = _Rules(60).constant(node, limits, {})
     orders = [order for arg in args for order in (*arg.terms, arg.rest) if order is not None and order > _CONSTANT]
-    half = Decimal("0.5")
-    rest = _order(*(_DIGITS.multiply(half, part) for part in min(orders))) if orders else None
-    return _series({_CONSTANT: _DIGITS.multiply(half, _DIGITS.add(low, high))}, rest)
+    rest = (min(orders)[0] / 2, min(orders)[1] / 2) if orders else None
+    return _series({_CONSTANT: _DIGITS.divide(_DIGITS.add(low, high), 2)}, rest)
 
 
 def has_limit(root: NLNode, x: Sequence[float], bounds: Mapping[int, float]) -> bool:
@@ -206,7 +215,7 @@ def has_limit(root: NLNode, x: Sequence[float], bounds: Mapping[int, float]) -> 
             if isinstance(node, NLVar):
                 bound = bounds.get(node.col)
                 found[id(node)] = _number(Decimal(x[node.col])) if bound is None else _series(
-                    {_CONSTANT: Decimal(bound), (_ONE, _ZERO): Decimal(1 if x[node.col] > bound else -1)})
+                    {_CONSTANT: Decimal(bound), (Fraction(1), Fraction(0)): Decimal(1 if x[node.col] > bound else -1)})
             elif isinstance(node, NLConst):
                 found[id(node)] = _number(Decimal(node.value))
             else:

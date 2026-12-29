@@ -519,6 +519,7 @@ class RefusalTests(unittest.TestCase):
         for body in (
             "p**(-0.5) =e= 0.8", "p**(-0.0001) =e= p", "-log(p) =g= 2", "10000 - log(p) =e= 10000*p", "log(-log(p)) =g= 1",
             "0.001*p**(-0.02) + p**0.02 =e= 1.001*p", "(1 - exp(-p))/p**1.5 =e= 1", "(p + p**2)**(-0.5) =g= 1",
+            "exp(-sqrt(-log(p)))/sqrt(p) =e= 2", "(p**(1/3))**3/p**1.001 =g= 1", "abs(log(p)) =g= 1",
         ):
             with self.subTest(body):
                 self.assertIn("undefined there", failures(body, 1e-15)[0][1])
@@ -528,6 +529,8 @@ class RefusalTests(unittest.TestCase):
             "p + 1 =g= 0", "p*log(p) + 1 =g= 0", "(p - p**1.1)/p =e= 0", "1 + 1/log(p) =g= 0", "exp(-1/p) + 1 =g= 0",
             "1 + 1/(1 + 0.001*p**(-0.05)) =e= 0", "(exp(p) - 1 - p)/p**2 =g= 0", "(p**(-0.5) + 1)/(p**(-0.5) + 2) =g= 0",
             "((p**0.3)**1.5)*log(p) + 1 =g= 0", "max(p, p**2)/p =g= 0", "p**p =g= 0", "log(p + p**2) - log(p) + 1 =g= 0",
+            "1 + (0.5*p**(-1/3) + 0.5)**(-3)/p =e= 0", "1 + (0.5*p**(-0.3) + 0.5)**(-1/0.3)/p =e= 0",
+            "1 + max(0, exp(-1/p)) =e= 0", "1 + abs(exp(-1/p)) =e= 0",
         ):
             with self.subTest(body):
                 self.assertEqual(failures(body, 1e-15), [])
