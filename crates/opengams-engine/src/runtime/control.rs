@@ -178,6 +178,39 @@ impl Runtime<'_> {
                     size = size.saturating_mul(set.elements.len());
                     values.push(set.elements.keys().cloned().collect::<Vec<Key>>());
                 }
+                if size > 16
+                    && let Some(name) = domain.live_guard(self, env).map(str::to_owned)
+                {
+                    use std::ops::Bound::{Excluded, Unbounded};
+                    let mut previous: Option<Key> = None;
+                    loop {
+                        let set = self
+                            .set(&name)
+                            .ok_or_else(|| Diagnostic::gap(line, "missing loop guard"))?;
+                        let lower = previous.as_ref().map_or(Unbounded, Excluded);
+                        let Some((key, _)) =
+                            set.elements.range::<Key, _>((lower, Unbounded)).next()
+                        else {
+                            break;
+                        };
+                        if key.len() != domain.axes.len() {
+                            return Err(Diagnostic::gap(line, "loop guard dimension changed"));
+                        }
+                        previous = Some(key.clone());
+                        if !values.iter().zip(key).all(|(keys, &x)| {
+                            keys.binary_search_by(|k| k.as_slice().cmp(&[x])).is_ok()
+                        }) {
+                            continue;
+                        }
+                        for (axis, &x) in domain.axes.iter().zip(key) {
+                            scope.insert(axis.clone(), vec![x]);
+                        }
+                        if domain.accepts(self, &scope)? && !self.pass(line, body, &mut scope)? {
+                            break;
+                        }
+                    }
+                    return Ok(());
+                }
                 if size > 50_000_000 {
                     return Err(Diagnostic::gap(line, "loop domain exceeds visit limit"));
                 }

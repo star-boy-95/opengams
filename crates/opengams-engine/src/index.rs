@@ -390,7 +390,10 @@ impl Runtime<'_> {
         env: &Env,
         line: usize,
     ) -> Result<f64> {
-        let plan = Domain::build(self, &[domain], env, true)?;
+        let mut plan = Domain::build(self, &[domain], env, true)?;
+        if name == "sum" {
+            plan.filter_sum(self, body, env, false);
+        }
         let mut acc = match name {
             "sum" => 0.0,
             "prod" => 1.0,

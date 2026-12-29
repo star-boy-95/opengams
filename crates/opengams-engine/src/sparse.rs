@@ -47,9 +47,18 @@ impl Domain {
         let mut filters = self.filters.iter().copied();
         let mut later = Vec::new();
         while let Some(mut id) = later.pop().or_else(|| filters.next()) {
-            while let Expr::Binary(Op::And, a, b) = rt.program.exprs[id].expr {
-                later.push(b);
-                id = a;
+            loop {
+                match rt.program.exprs[id].expr {
+                    Expr::Binary(Op::And, a, b) => {
+                        later.push(b);
+                        id = a;
+                    }
+                    Expr::Binary(Op::When, a, b) => {
+                        later.push(a);
+                        id = b;
+                    }
+                    _ => break,
+                }
             }
             let Expr::Ref(r) = &rt.program.exprs[id].expr else {
                 return None;
@@ -112,8 +121,12 @@ impl Domain {
 
     pub fn scan<'a>(&self, rt: &'a Runtime<'_>, env: &Env) -> Option<Scan<'a>> {
         let mut id = *self.filters.first()?;
-        while let Expr::Binary(Op::And, a, _) = rt.program.exprs[id].expr {
-            id = a;
+        loop {
+            match rt.program.exprs[id].expr {
+                Expr::Binary(Op::And, a, _) => id = a,
+                Expr::Binary(Op::When, _, b) => id = b,
+                _ => break,
+            }
         }
         let mut finite = false;
         if let Expr::Binary(Op::Gt | Op::Lt | Op::Ne, a, b) = rt.program.exprs[id].expr
@@ -127,7 +140,7 @@ impl Domain {
         };
         let prefix = self.prefix(rt, r, env)?;
         if let Some(p) = rt.params.get(&r.name) {
-            if finite && p.values.values().any(|v| !v.is_finite()) {
+            if finite && p.special {
                 return None;
             }
             return Some(Scan::new(&p.values, prefix));
@@ -158,6 +171,57 @@ impl Domain {
         Some(prefix)
     }
 
+    /// Treat a missing coefficient as an exact zero only when the
+    /// other factor is a direct variable in a generated row (the same
+    /// rule as Builder::product) or a known finite, valid data lookup.
+    pub fn filter_sum(&mut self, rt: &Runtime<'_>, body: Id, env: &Env, equation: bool) {
+        if !self.filters.is_empty() || self.axes.is_empty() {
+            return;
+        }
+        let Expr::Binary(Op::Mul, a, b) = rt.program.exprs[body].expr else {
+            return;
+        };
+        for (factor, other) in [(a, b), (b, a)] {
+            let (Expr::Ref(r), Expr::Ref(x)) = (
+                &rt.program.exprs[factor].expr,
+                &rt.program.exprs[other].expr,
+            ) else {
+                continue;
+            };
+            if !rt.params.contains_key(&r.name) || self.prefix(rt, r, env).is_none() {
+                continue;
+            }
+            if equation && x.attr.is_empty() && rt.vars.contains_key(&x.name) {
+                self.filters.push(factor);
+                return;
+            }
+            if !equation && rt.params.get(&x.name).is_some_and(|p|!p.special) && plain(rt,x)
+                && x.args.iter().all(|&id|matches!(&rt.program.exprs[id].expr,Expr::Ref(d) if self.axes.contains(&d.name)||env.contains_key(&d.name))) {
+                self.filters.push(factor);
+                return;
+            }
+        }
+    }
+
+    /// The controlling sets are frozen, while the condition set can
+    /// change in the body. A fresh range after each pass also sees new
+    /// records that are later than the current tuple.
+    pub fn live_guard<'a>(&self, rt: &'a Runtime<'_>, env: &Env) -> Option<&'a str> {
+        let mut id = *self.filters.first()?;
+        while let Expr::Binary(Op::And, a, _) = rt.program.exprs[id].expr {
+            id = a;
+        }
+        let Expr::Ref(r) = &rt.program.exprs[id].expr else {
+            return None;
+        };
+        rt.set(&r.name)?;
+        if self.prefix(rt, r, env)?.is_empty() {
+            Some(rt.root(&r.name))
+        } else {
+            None
+        }
+    }
+
     /// The caller can clear a complete parameter and store just the nonzero
     /// replacements. No subsetting, shifts, attributes or computed operands.
     pub fn replacement(
@@ -179,14 +243,7 @@ impl Domain {
                 let Expr::Ref(r) = &rt.program.exprs[b].expr else {
                     return None;
                 };
-                if !plain(rt, r)
-                    || rt
-                        .params
-                        .get(&r.name)?
-                        .values
-                        .values()
-                        .any(|v| !v.is_finite())
-                {
+                if !plain(rt, r) || rt.params.get(&r.name)?.special {
                     return None;
                 }
                 for &arg in &r.args {
@@ -285,6 +342,52 @@ mod tests {
         );
         assert_eq!(v["state"]["params"]["t"]["records"], json!([[[], 1.0]]));
     }
+    #[test]
+    fn zero_factor_in_a_sum_cannot_suppress_an_error() {
+        let src =
+            "set i /i1*i30/; parameter p(i) /i1 2/,q(i) /i2 inf/; scalar s;s=sum(i,p(i)*q(i));";
+        let result = run(&Job {
+            source: src.into(),
+            ..Job::default()
+        });
+        assert_eq!(
+            result["error"]["message"], "Undefined multiplication of zero and infinity",
+            "{result}"
+        );
+    }
+    #[test]
+    fn changing_a_guard_during_a_loop_is_visible() {
+        let src = "set i /i1*i100/, m(i) /i2,i40/; scalar c /0/; loop(i$m(i), c=c+ord(i); m(i)=no;m('i14')=yes;m('i1')=yes;);";
+        let result = run(&Job {
+            source: src.into(),
+            ..Job::default()
+        });
+        assert_eq!(
+            result["state"]["params"]["c"]["records"][0][1], 56.,
+            "{result}"
+        );
+    }
+    #[test]
+    fn sparse_terms_are_generated_in_column_order() {
+        let src = "set i /i1*i500/, j /j1*j500/,k /k1*k250/; parameter p(i,j,k) /i2.j2.k8 3,i1.j3.k7 1/; variable x(i,j,k),z; equation e;e..z=e=sum((i,j,k),p(i,j,k)*x(i,j,k)); model m /all/; solve m using lp minimizing z;";
+        let result = run(&Job {
+            source: src.into(),
+            options: crate::Options {
+                check_only: true,
+                ..Default::default()
+            },
+        });
+        assert_eq!(
+            result["solves"][0]["columns"],
+            json!([
+                ["z", []],
+                ["x", ["i1", "j3", "k7"]],
+                ["x", ["i2", "j2", "k8"]]
+            ]),
+            "{result}"
+        );
+    }
+
     #[test]
     fn zero_must_not_hide_nonfinite_values() {
         let v = run(&Job {

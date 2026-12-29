@@ -273,8 +273,11 @@ impl Builder {
             Expr::Call(name, args)
                 if matches!(name.as_str(), "sum" | "prod") && args.len() == 2 =>
             {
-                let domain = Domain::build(rt, &[args[0]], env, true)?;
+                let mut domain = Domain::build(rt, &[args[0]], env, true)?;
                 let sum = name == "sum";
+                if sum {
+                    domain.filter_sum(rt, args[1], env, true);
+                }
                 let mut empty = true;
                 domain.walk(rt, env, &mut |scope| {
                     self.expr(rt, args[1], scope, ops)?;

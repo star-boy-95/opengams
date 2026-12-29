@@ -51,6 +51,8 @@ pub struct Parameter {
     pub data: bool,
     pub given: bool,
     pub scalar: bool,
+    // Conservative after overwrites. A full reset makes it exact again.
+    pub special: bool,
 }
 
 impl Parameter {
@@ -60,9 +62,11 @@ impl Parameter {
     pub fn clear(&mut self) {
         self.reverse.invalidate();
         self.values.clear();
+        self.special = false;
     }
     pub fn set(&mut self, key: Key, value: f64) {
         self.reverse.update(&key, truth(value));
+        self.special |= !value.is_finite();
         if truth(value) {
             self.values.insert(key, value);
         } else {
