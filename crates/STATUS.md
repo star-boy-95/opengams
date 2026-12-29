@@ -9,13 +9,13 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 9,198 currently match, of which 6,671 completed without a refusal.
+jobs. 9,405 currently match, of which 6,878 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
-have identical pre-solve snapshots. 3,935 match through termination,
-including 1,464 matching refusals. The group has 176 differences. The
-latest test replay reached 6,210 matching pre-solve states in 6,210
-comparable programs. The 6,671 matching test successes took 60.66 s
-Python and 54.64 s Rust with native vector math and MCP start checks.
+have identical pre-solve snapshots. 4,403 match through termination,
+including 1,464 matching refusals. The group has 287 differences. The
+latest test replay reached 6,216 matching pre-solve states in 6,216
+comparable programs. The 6,878 matching test successes took 62.00 s
+Python and 58.99 s Rust with the built-in MCP solver.
 63 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim. The 63 matching public successes took 31.49 s
@@ -168,7 +168,7 @@ attributes. A replay must consume its entire sequence. Clock-dependent
 outputs use the same comparison as other symbols. Live jobs sample their
 own process clocks and memory on Linux and macOS.
 
-Steel reaches MCP and its pre-solve snapshot matches bit for bit. The engine executes if, while, repeat, for, loop, break,
+The initial steel state matches bit for bit. The engine executes if, while, repeat, for, loop, break,
 continue and abort. The second capture now includes host-wide loop budgets.
 Execution-time GDX load, loadpoint, loaddc and unload support aliases,
 projections, renames, field selection, domain filtering and atomic writes.
@@ -245,5 +245,15 @@ and use real clocks. They are separate from the comparison above.
 The adapter runs serially, requires the native libraries and uses a shorter
 failure explanation. It uses the original application checks. Progress
 callbacks, custom solve wrappers and general project support need more
-work. The MCP path checks matching and can certify a starting point.
-Next implement semismooth Newton search, the fallback and the steel MCP.
+work. The MCP solver now uses a scaled semismooth Newton iteration
+and sparse elimination. It can minimize the complementarity gap with
+IPOPT and refine the active bounds. Both paths check complementarity in
+the original equations before returning optimal status.
+
+Steel completes all 29 scenarios in 32.68 s against 47.47 s Python. All
+29 solver choices and statuses match, including one IPOPT fallback. The
+largest relative difference in a primal value is 2.76e-15 or less. All
+three CSV files match byte for byte. Steel still counts as different.
+Some near-zero marginals differ by up to 2.98e-12 in absolute terms and
+the GDX hashes differ. Next match pivot selection and decimal residuals,
+then extend the CNS fallback, built-in linear solvers and language coverage.
