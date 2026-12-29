@@ -98,6 +98,7 @@ struct System {
     started: Instant,
     limit: Options,
     iterations: i32,
+    rescale: bool,
     line: usize,
 }
 impl System {
@@ -135,6 +136,7 @@ impl System {
             started: Instant::now(),
             limit,
             iterations: 0,
+            rescale: false,
             line: s.line,
         })
     }
@@ -491,7 +493,7 @@ impl System {
                 }
             }
             if unchanged {
-                self.check_objective_scale(p, &c.primal, &at)?;
+                self.rescale = self.objective_needs_rescaling(p, &c.primal, &at)?;
             }
             // A single active branch can have positive curvature at a
             // saddle of min/max. If the automatic second check has no
@@ -539,6 +541,31 @@ pub fn solve(
     automatic: bool,
     targets: Option<crate::IpoptTolerances>,
 ) -> Result<Solution> {
+    match solve_from(p, s, automatic, targets, false)? {
+        Attempt::Final(result) => Ok(result),
+        Attempt::Rescale { .. } => Err(Diagnostic::gap(
+            s.line,
+            "tiny nonlinear objective requires a scaled solve",
+        )),
+    }
+}
+
+/// A candidate in tiny objective units can seed a second search. It is
+/// not a solution until that separately scaled attempt also succeeds.
+pub(crate) enum Attempt {
+    Final(Solution),
+    Rescale { point: Vec<f64>, iterations: i32 },
+}
+
+/// An independent confirmation must start at the actual candidate, even
+/// when IPOPT's usual interior push would move it away from a bound.
+pub(crate) fn solve_from(
+    p: &Problem,
+    s: &Solve,
+    automatic: bool,
+    targets: Option<crate::IpoptTolerances>,
+    near_bound: bool,
+) -> Result<Attempt> {
     if !ipopt::available() {
         return Err(Diagnostic::gap(
             s.line,
@@ -552,6 +579,10 @@ pub fn solve(
         ));
     }
     let mut system = System::new(p, s)?;
+    if near_bound {
+        system.limit.near_bound = true;
+        system.limit.bound_relax = 0.;
+    }
     if let Some(targets) = targets {
         system.limit.tol = targets.tol;
         system.limit.constr_viol_tol = targets.constr_viol_tol;
@@ -568,12 +599,21 @@ pub fn solve(
     let start = p.cols.iter().map(|v| v.initial).collect::<Vec<_>>();
     if s.kind == "cns" {
         let c = system.candidate(p, &start, false)?;
-        return square::finish(p, s, &mut system, c, automatic);
+        return square::finish(p, s, &mut system, c, automatic).map(Attempt::Final);
     }
     if let Some((row, price)) = crate::proof::constant_objective(p) {
-        return system.equations(p, s, &start, row, price, second);
+        return system
+            .equations(p, s, &start, row, price, second)
+            .map(Attempt::Final);
     }
-    optimize(&mut system, p, s, &start, second)
+    let result = optimize(&mut system, p, s, &start, second)?;
+    if system.rescale && result.model_status == 2 {
+        return Ok(Attempt::Rescale {
+            point: result.primal,
+            iterations: result.iterations,
+        });
+    }
+    Ok(Attempt::Final(result))
 }
 
 fn optimize(

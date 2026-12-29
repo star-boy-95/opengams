@@ -25,7 +25,12 @@ pub(crate) fn largest(steps: &[Step], x: &[f64], line: usize) -> Option<f64> {
     Some(size.max(last.abs()))
 }
 
-fn forward(steps: &[Step], x: &[f64], line: usize, mut save: impl FnMut(&[f64])) -> Result<f64> {
+pub(crate) fn forward(
+    steps: &[Step],
+    x: &[f64],
+    line: usize,
+    mut save: impl FnMut(&[f64]),
+) -> Result<f64> {
     let bad = || Diagnostic::gap(line, "invalid equation level expression");
     let mut stack: Vec<f64> = Vec::new();
     for &step in steps {

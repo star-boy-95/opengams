@@ -465,6 +465,10 @@ impl Solver {
         #[cfg(not(feature = "native"))]
         let _ = (p, self.targets);
         #[cfg(feature = "native")]
+        if requested == "auglag" {
+            return crate::auglag::solve(p, stmt);
+        }
+        #[cfg(feature = "native")]
         if stmt.kind == "cns"
             && (requested == "mcp"
                 || requested == "auto"
