@@ -32,12 +32,12 @@ fn indexed_sum(
         return Some(records.try_fold(0., |total, (k, &value)| {
             let tail = &k[start..];
             if tail.len() != controls.len() {
-                return Err(Diagnostic::gap(1, "sparse index arity"));
+                return Err(Diagnostic::gap(line, "sparse index arity"));
             }
             if controls
                 .iter()
                 .zip(tail)
-                .all(|(set, &label)| set.elements.contains_key(&[label][..]))
+                .all(|(set, &label)| set.contains(&[label]))
             {
                 arithmetic::binary(Op::Add, total, value, line)
             } else {
@@ -55,7 +55,7 @@ fn indexed_sum(
     fixed.remove(slot);
     let mut labels = source.reverse.remaining(&source.values, slot, &fixed)?;
     Some(labels.try_fold(0., |total, label| {
-        if !set.elements.contains_key(&[label][..]) {
+        if !set.contains(&[label]) {
             return Ok(total);
         }
         key[slot] = label;
@@ -123,7 +123,7 @@ impl Domain {
                 };
                 if root != "*" {
                     let set = rt.set(d)?;
-                    if set.dim != 1 || !set.elements.contains_key(&[label][..]) {
+                    if set.dim != 1 || !set.contains(&[label]) {
                         return None;
                     }
                 }
@@ -225,7 +225,7 @@ impl Domain {
                 };
                 // A controlling set can shrink after the relation is
                 // installed. Only its current members participate.
-                if set.elements.contains_key(tail) {
+                if set.contains(tail) {
                     labels.push(label);
                 }
             }

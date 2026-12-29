@@ -2,11 +2,13 @@
 
 | Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| tests | 14870 | 14019 | 763 | 88 | 14470 | 1 | 0/14870 | 6513/6513 |
+| tests | 14870 | 14129 | 719 | 22 | 14604 | 1 | 0/14870 | 6520/6520 |
 | library | 7 | 7 | 0 | 0 | 7 | 0 | 0/7 | 7/7 |
 | tutorials | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
 | public | 304 | 252 | 39 | 13 | 267 | 0 | 0/289 | 143/143 |
+| public recheck | 272 | 252 | 17 | 3 | 262 | 0 | 0/269 | 133/133 |
 | random | 5000 | 5000 | 0 | 0 | 5000 | 0 | 0/5000 | 5000/5000 |
+| random-review | 5000 | 4852 | 148 | 0 | 4852 | 0 | 0/5000 | 1250/1250 |
 | steel | 1 | 1 | 0 | 0 | 1 | 0 | 0/1 | 1/1 |
 | manage | 4 | 4 | 0 | 0 | 4 | 0 | 0/4 | 4/4 |
 
@@ -36,9 +38,24 @@ feature gap never counts as a matching refusal. Crashes are differences.
 An unavailable reference, timeout or job requiring external execution stays
 unmeasured. See [STATUS.md](STATUS.md) for reproduction and coverage limits.
 
+Two known diagnostic and language differences remain visible to the
+comparator. Rust reports the origin of malformed embedded values where
+Python can return line 0. Rust's `sameas('a','a ')` ignores the trailing
+blank and returns 1. Python 0.6.4 returns 0.
+
 Tests are distinct source jobs recorded during discovery. Tutorials count
 runnable GAMS blocks. The steel row repeats one program from the public
 corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
+The public recheck covers a selected subset.
+On these same 272 inputs the full public run had 236 original
+matches and 249 user matches. Fallback counts use the full run
+and exclude the overlapping recheck.
+The separate random-review series covers changing domains, $onUni,
+tuple filters, text, control flow, cancellation, circular shifts and
+computed subscripts. For the cancellation cases the exact maximum
+is known from the sign of a perturbation. The independent check
+found 122 incorrect Python and 0 incorrect Rust verdicts in 625 cases.
+Withholding a Python verdict still counts as a comparison difference.
 Of 175 published steel percentages, 58 are within half a unit of the last
 printed digit and 0 are missing. The largest absolute deviation is
 2.509196 percentage points. Both engines produced identical results CSV files.
@@ -54,17 +71,11 @@ once. A missing Python observation does not establish a need for fallback.
 A matching refusal is a completed comparison. Ordinary differences and
 engine failures remain separate from this list.
 
-- **Equation functions** — 20 (tests 20). Support the existing functions in generation, differentiation and verification together.
-- **Parser nesting** — 15 (tests 15). Distinguish accepted deep inputs from deliberate recursion limits.
 - **Missing Python observation** — 12 (public 12). Measure separately before attributing a Rust gap.
-- **Nonfinite data or invalid bounds** — 12 (tests 12). Match the reference refusal or evaluation status.
-- **Host input replay** — 10 (public 1, tests 9). Reconcile the order of clock and memory reads.
-- **Other engine gaps** — 8 (tests 8). Review the first unsupported operation in each replay.
-- **Square system enclosures** — 6 (tests 6). Extend the interval checks for original and free rows.
+- **Host input replay** — 9 (public 1, tests 8). Reconcile the order of clock and memory reads.
 - **Host job management** — 5 (tests 5). Implement only through an explicitly enabled host.
 - **External function directives** — 4 (tests 4). Match declarations and refusals without loading untrusted code.
-- **Solver routing or unavailable backend** — 4 (tests 4). Match supported routes and preserve explicit failures.
-- **Set attributes** — 2 (tests 2). Complete the supported attribute semantics.
+- **Other engine gaps** — 2 (tests 2). Review the first unsupported operation in each replay.
 - **IPOPT termination** — 1 (tests 1). Return the verified status and retain the last iterate.
 - **Nonlinear feasibility or coefficient evidence** — 1 (tests 1). Keep both checks and report a failed verification when it is conclusive.
 - **Objective units** — 1 (tests 1). Retry in scaled units and verify after restoring the original model.
@@ -77,6 +88,7 @@ confirmation, over jobs with observations on both sides. A timeout can hide
 earlier results. The list also flags stronger claims and new incumbents.
 
 - tests `519c88670770` unconfirmed incumbent at solve 1
+- public recheck `6958bcef882b` unconfirmed incumbent at solve 2
 
 ## Installed package at engine c56b1c0
 

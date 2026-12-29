@@ -2,42 +2,9 @@
 //! Expand before constant folding. Source certification must still see,
 //! for example, the additions inside a polynomial argument.
 use super::{Builder, Diagnostic, Env, Id, Op, Result, Runtime, Step};
+use crate::arithmetic::DataFunction;
 
 impl Builder<'_> {
-    /// A rounded-away term can put mod on the other side of a jump.
-    /// Only substitute an operand when its value as written agrees.
-    fn mod_operand(
-        &mut self,
-        rt: &Runtime<'_>,
-        env: &Env,
-        id: Id,
-        ops: &mut Vec<Step>,
-    ) -> Result<f64> {
-        if self.varying[id] {
-            return Err(self.endogenous(rt, id));
-        }
-        let start = ops.len();
-        self.expr(rt, id, env, ops)?;
-        let value = if let [Step::Number(n)] = ops[start..]
-            && n.is_finite()
-        {
-            n
-        } else {
-            let value = rt.eval(id, env)?;
-            ops.extend([Step::Number(value), Step::Binary(Op::Sub)]);
-            if !crate::proof::exactly_zero(&ops[start..]) {
-                return Err(Diagnostic::gap(
-                    rt.program.exprs[id].line,
-                    "unverified constant argument to mod()",
-                ));
-            }
-            self.constants.check_condition(&ops[start..], Op::Eq, true);
-            value
-        };
-        self.truncate(ops, start);
-        Ok(value)
-    }
-
     pub(super) fn expand(
         &mut self,
         rt: &Runtime<'_>,
@@ -48,34 +15,48 @@ impl Builder<'_> {
         ops: &mut Vec<Step>,
     ) -> Result<bool> {
         match (name, args) {
-            ("mod", [a, b]) => {
-                let x = self.mod_operand(rt, env, *a, ops)?;
-                let y = self.mod_operand(rt, env, *b, ops)?;
-                let r = crate::arithmetic::call("mod", &[x, y], line)?;
-                // A binary64 division can round across a jump, as in
-                // 1 / 0.1. Reconstruct the quotient over exact rationals.
-                use Step::{Binary, Function, Number};
-                let proved = crate::proof::exactly_zero(&[
-                    Number(x),
-                    Number(y),
-                    Number(x),
-                    Number(y),
-                    Binary(Op::Div),
-                    Function("trunc"),
-                    Binary(Op::Mul),
-                    Binary(Op::Sub),
-                    Number(r),
-                    Binary(Op::Sub),
-                ]);
-                #[cfg(feature = "native")]
-                let proved = proved && crate::decimal::confirms_remainder(x, y, r);
-                if !proved {
-                    return Err(Diagnostic::gap(
-                        line,
-                        "unverified constant remainder in mod()",
-                    ));
+            _ if let Some(f) = DataFunction::from_call(name, args.len())
+                && (f != DataFunction::Div0 || !args.iter().any(|&id| self.varying[id])) =>
+            {
+                let start = ops.len();
+                for &id in args {
+                    if self.varying[id] {
+                        return Err(self.endogenous(rt, id));
+                    }
+                    self.expr(rt, id, env, ops)?;
                 }
-                ops.push(Number(r));
+                // Both exponential continuations default to a threshold of 150.
+                if args.len() == 1 {
+                    ops.push(Step::Number(150.));
+                }
+                // Only fold literal remainders after the rational and
+                // decimal checks. Other data keep their full expression.
+                if f == DataFunction::Remainder
+                    && let [Step::Number(x), Step::Number(y)] = ops[start..]
+                {
+                    let r = crate::arithmetic::call("mod", &[x, y], line)?;
+                    let proved = crate::proof::exact_remainder(x, y, r);
+                    #[cfg(feature = "native")]
+                    let proved = proved && crate::decimal::confirms_remainder(x, y, r);
+                    if !proved {
+                        return Err(Diagnostic::gap(
+                            line,
+                            "unverified constant remainder in mod()",
+                        ));
+                    }
+                    self.truncate(ops, start);
+                    ops.push(Step::Number(r));
+                } else {
+                    ops.push(Step::Binary(Op::Data(f)));
+                }
+            }
+            ("mapval", [id]) => {
+                if self.varying[*id] {
+                    return Err(self.endogenous(rt, *id));
+                }
+                // mapval reads the stored tag, including EPS and NA.
+                let value = rt.eval(*id, env)?;
+                ops.push(Step::Number(crate::arithmetic::call(name, &[value], line)?));
             }
             ("poly", [x, coefficients @ ..]) if (3..=21).contains(&coefficients.len()) => {
                 // Emit a0 + x * (a1 + x * (...)) in postfix order. The
@@ -148,10 +129,76 @@ mod tests {
     }
 
     #[test]
-    fn a_remainder_cannot_hide_cancellation_or_a_decision_variable() {
+    #[cfg(feature = "native")]
+    fn constant_functions_keep_their_tags_and_continuation_points() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for rhs in [
+            "mapval(eps)-8",
+            "mapval(na)-5",
+            "cvpower(0,0)",
+            "div0(1,0)-1e299",
+            "slexp(2)-exp(2)",
+            "sqexp(2)-exp(2)",
+            "slexp(2,0)-3",
+            "sqexp(2,0)-5",
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "positive variable x; equation e; e.. -x=n={rhs};
+                    model m /e.x/; option mcp=mcp; solve m using mcp;"
+                ),
+                ..Default::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], 1, "{rhs}: {out}");
+        }
+        // The printed threshold rounds to zero. The original source
+        // gives one, so the folded zero residual must not be accepted.
+        let out = run(&Job {
+            source: "positive variable x; equation e;
+                e.. -x=n=slexp(1, (1e16+1)-1e16)-2;
+                model m /e.x/; option mcp=mcp; solve m using mcp;"
+                .into(),
+            ..Default::default()
+        });
+        assert_eq!(out["solves"][0]["model_status"], 5, "{out}");
+    }
+
+    #[test]
+    fn numeric_only_calls_reject_variables_inside_arguments() {
+        for rhs in [
+            "cvpower(0,x)",
+            "slexp(x)",
+            "sqexp(2,x)",
+            "mapval(x)",
+            "poly(x,1)",
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "variables x,z; equation e; e.. z=e={rhs};
+                    model p/all/; solve p using lp min z;"
+                ),
+                options: crate::Options {
+                    check_only: true,
+                    ..Default::default()
+                },
+            });
+            assert!(
+                out["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Decision variable 'x'"),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn discrete_data_functions_reject_unsafe_constants_and_decision_variables() {
         for (expr, error) in [
-            ("mod((1e16+1)-1e16,3)", "unsupported"),
-            ("mod(7,(1e16+1)-1e16+2)", "unsupported"),
+            ("round(x,2)", "error"),
+            ("round(0.25,x)", "error"),
             #[cfg(feature = "native")]
             ("mod(1e200,1)", "unsupported"),
             ("mod(x,3)", "error"),
@@ -169,6 +216,45 @@ mod tests {
             assert_eq!(out[error]["line"], 1, "{expr}: {out}");
             assert!(out["solves"].as_array().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    #[cfg(feature = "native")]
+    fn one_rounded_operand_does_not_decide_complementarity() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for rhs in [
+            "mod((1e16+1)-1e16,3)",
+            "mod(8,(1e16+1)-1e16+2)",
+            "round(0.4,(1e16+1)-1e16)",
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "positive variable x; equation e; e.. -x=n={rhs};
+                    model m /e.x/; option mcp=mcp; solve m using mcp;"
+                ),
+                ..Default::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], 7, "{rhs}: {out}");
+            assert_eq!(out["solves"][0]["solve_status"], 4, "{rhs}: {out}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "native")]
+    fn signed_digit_counts_round_half_away_from_zero_inside_rows() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "variable z; equation e; e.. z=e=round(1/3,2) + round(-25,-1);
+                model p/all/; option lp=simplex; solve p using lp min z;"
+                .into(),
+            ..Default::default()
+        });
+        assert_eq!(out["solves"][0]["model_status"], 1, "{out}");
+        assert_eq!(out["solves"][0]["objective"], -29.67, "{out}");
     }
 
     #[test]

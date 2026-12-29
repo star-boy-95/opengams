@@ -5,6 +5,7 @@ use crate::arithmetic::Op;
 use crate::ast::{Expr, Id, Label, Reference};
 use crate::index::Domain;
 use crate::runtime::{Env, Runtime};
+use crate::source::Mode;
 use crate::store::Set;
 
 pub(crate) enum Segment<'a> {
@@ -17,18 +18,19 @@ pub(crate) enum Segment<'a> {
         restrict: Option<(&'a Set, Label)>,
     },
     Same(&'a str),
+    Literal(Label),
 }
 impl Segment<'_> {
     pub fn width(&self) -> usize {
         match self {
             Self::Rows { width, .. } => *width,
-            Self::Same(_) => 1,
+            Self::Same(_) | Self::Literal(_) => 1,
         }
     }
     pub fn size(&self) -> usize {
         match self {
             Self::Rows { set, .. } => set.elements.len(),
-            Self::Same(_) => 1,
+            Self::Same(_) | Self::Literal(_) => 1,
         }
     }
 }
@@ -64,11 +66,10 @@ pub(super) fn compatible(rt: &Runtime<'_>, arg: &str, domain: &str, env: &Env) -
         return false;
     }
     if let Some(key) = env.get(arg) {
-        return parent.elements.contains_key(key);
+        return parent.contains(key);
     }
     rt.set(arg).is_some_and(|s| {
-        s.elements.len() <= parent.elements.len()
-            && s.elements.keys().all(|k| parent.elements.contains_key(k))
+        s.elements.len() <= parent.elements.len() && s.elements.keys().all(|k| parent.contains(k))
     })
 }
 
@@ -108,6 +109,39 @@ impl Domain {
             .then_some(plan)
     }
 
+    // A literal equality can skip entire tuples. Restrict this plan to
+    // total direct lookups and equalities, including implied bindings
+    // which accepts() resolves before checking the first filter.
+    fn literal_filters(&self, rt: &Runtime<'_>, env: &Env) -> bool {
+        let bound = |id: Id| {
+            let Expr::Ref(r) = &rt.program.exprs[id].expr else {
+                return false;
+            };
+            r.args.is_empty()
+                && r.attr.is_empty()
+                && rt.set(&r.name).is_some_and(|s| {
+                    s.dim == 1
+                        && (self.axes.contains(&r.name)
+                            || env.controls(&r.name)
+                                && env.get(&r.name).is_some_and(|k| s.contains(k)))
+                })
+        };
+        self.filters
+            .iter()
+            .all(|&id| match &rt.program.exprs[id].expr {
+                Expr::Call(n, args) if n == "sameas" && args.len() == 2 => args
+                    .iter()
+                    .all(|&a| matches!(rt.program.exprs[a].expr, Expr::Text(_)) || bound(a)),
+                Expr::Ref(r) => {
+                    !r.args.is_empty()
+                        && rt.set(&r.name).is_some_and(|s| s.dim == r.args.len())
+                        && super::plain(rt, r)
+                        && r.args.iter().all(|&a| bound(a))
+                }
+                _ => false,
+            })
+    }
+
     pub(crate) fn segments<'a>(&self, rt: &'a Runtime<'_>, env: &Env) -> Vec<Option<Segment<'a>>> {
         let mut plan: Vec<Option<Segment<'a>>> = (0..self.axes.len()).map(|_| None).collect();
         let pos = |n: &str| self.axes.iter().position(|axis| axis == n);
@@ -136,10 +170,28 @@ impl Domain {
                 && name == "sameas"
                 && args.len() == 2
             {
-                let (Expr::Ref(a), Expr::Ref(b)) = (
+                let pair = (
                     &rt.program.exprs[args[0]].expr,
                     &rt.program.exprs[args[1]].expr,
-                ) else {
+                );
+                if let (Expr::Text(text), Expr::Ref(index)) | (Expr::Ref(index), Expr::Text(text)) =
+                    pair
+                {
+                    let (Some(slot), Some(label)) = (pos(&index.name), rt.labels.find(text)) else {
+                        break;
+                    };
+                    if text != text.trim_end()
+                        || self.visits(rt, &[]) > crate::index::MAX_VISITS
+                        || !self.literal_filters(rt, env)
+                    {
+                        break;
+                    }
+                    // A stored label is trimmed. The raw comparison text
+                    // must match it without adding or trimming a label.
+                    plan[slot].get_or_insert(Segment::Literal(label));
+                    continue;
+                }
+                let (Expr::Ref(a), Expr::Ref(b)) = pair else {
                     break;
                 };
                 if [a, b].iter().any(|r| {
@@ -179,7 +231,7 @@ impl Domain {
             else {
                 break;
             };
-            if !rt.source.modes(r.line).enabled("uni")
+            if !rt.source.modes(r.line).has(Mode::Uni)
                 && !args
                     .iter()
                     .zip(&set.domain)
@@ -254,10 +306,7 @@ impl Domain {
         frame: &mut Env,
     ) -> bool {
         for (axis, &x) in self.axes[pos..].iter().zip(tuple) {
-            if !rt
-                .set(axis)
-                .is_some_and(|s| s.elements.contains_key(&[x][..]))
-            {
+            if !rt.set(axis).is_some_and(|s| s.contains(&[x])) {
                 return false;
             }
             let Some(slot) = frame.get_mut(axis) else {

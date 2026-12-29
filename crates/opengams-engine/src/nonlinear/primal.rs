@@ -92,7 +92,7 @@ impl System {
         let mut written = Ok(true);
         let mut collected = true;
         for r in &p.rows {
-            let original = r.interval(x);
+            let original = crate::proof::written_range(p, r, x);
             if r.sense == "n" {
                 if original.is_none() && !crate::proof::defined_affine(&r.expression) {
                     return Err(Diagnostic::gap(r.line, "undefined original free row"));

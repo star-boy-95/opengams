@@ -163,6 +163,23 @@ impl Range {
         n.binary(B::Sub, &a)?.binary(B::Sub, &b)?.increasing(U::Exp)
     }
 
+    /// Continue exp at the supplied threshold. If the two intervals
+    /// straddle the join we cannot certify the choice of branch.
+    pub fn continued_exp(&self, s: &Self, quadratic: bool) -> Option<Self> {
+        if self.hi.compare(&s.lo) != Ordering::Greater {
+            return self.increasing(U::Exp);
+        }
+        if self.lo.compare(&s.hi) == Ordering::Less {
+            return None;
+        }
+        let delta = self.binary(B::Sub, s)?;
+        let mut factor = Self::number(1.)?.binary(B::Add, &delta)?;
+        if quadratic {
+            factor = factor.binary(B::Add, &delta.binary(B::Mul, &delta)?.scale(0.5)?)?;
+        }
+        s.increasing(U::Exp)?.binary(B::Mul, &factor)
+    }
+
     /// The continuations of log10 increase in both arguments and
     /// those of 1/x decrease in both. Evaluate the matching corners
     /// without rounding the location of the join to a double.

@@ -144,10 +144,7 @@ impl Limits {
                     at.max(v.lo).min(v.up)
                 };
             }
-            if let Some([a, b]) = row.interval(&point)
-                && let Some([c, d]) = enclosure::original(&row.folded, &point)
-                && (a - d).max(c - b).next_down() > self.rounded
-            {
+            if enclosure::disagrees(&row.expression, &row.folded, &point, self.rounded) {
                 return true;
             }
         }

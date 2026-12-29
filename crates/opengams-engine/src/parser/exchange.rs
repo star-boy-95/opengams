@@ -60,6 +60,7 @@ pub(crate) fn load_items(
         tokens: lex(code)?,
         pos: 0,
         nesting: 0,
+        peeled: 0,
         next_batch: 0,
         program: Program::default(),
     };

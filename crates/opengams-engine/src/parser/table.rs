@@ -7,6 +7,7 @@ use crate::ast::*;
 use crate::data::Data;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::lexer::Kind;
+use crate::source::Mode;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug)]
@@ -102,7 +103,7 @@ impl TableData {
     fn store(&mut self, reader: &Data<'_>, key: Key, value: f64) -> Result<()> {
         let line = reader.line;
         if let Some(&i) = self.stored.get(&key) {
-            if !reader.source.modes(line).enabled("multi") {
+            if !reader.source.modes(line).has(Mode::Multi) {
                 return Err(Diagnostic::parse(
                     line,
                     0,
@@ -167,7 +168,7 @@ impl Parser<'_> {
             }
         }
         for key in &keys {
-            if !seen.insert(key.clone()) && !self.source.modes(line).enabled("multi") {
+            if !seen.insert(key.clone()) && !self.source.modes(line).has(Mode::Multi) {
                 return Err(Diagnostic::parse(
                     line,
                     0,
@@ -186,7 +187,7 @@ impl Parser<'_> {
         let word = self.peek();
         if word.kind != Kind::Name
             || (!word.is("display") && !listed(DECLARATIONS, &word.text))
-            || self.source.modes(word.line).enabled("delim")
+            || self.source.modes(word.line).has(Mode::Delim)
         {
             return false;
         }
@@ -220,6 +221,39 @@ impl Parser<'_> {
         Ok(keys.first().map_or(0, Vec::len))
     }
 
+    /// Python's line scanner reads a leading "table" as a keyword even
+    /// when the parser correctly treats it as a parameter name. Keep
+    /// that distinction for the visible names and label order only.
+    pub(super) fn scan_table_spelling(&mut self, start: usize, items: &[Declaration]) {
+        let tokens = &self.tokens[start + 2..self.pos];
+        self.program.names.remove("table");
+        let Some(header) = tokens.iter().find(|t| t.kind == Kind::Name) else {
+            return;
+        };
+        self.program
+            .names
+            .entry(header.text.to_ascii_lowercase())
+            .or_insert_with(|| header.text.clone());
+        if tokens.iter().any(|t| t.line == header.line && t.is(",")) {
+            return;
+        }
+        let Some(body) = tokens.iter().find(|t| t.line > header.line && !t.is(";")) else {
+            return;
+        };
+        for item in items.iter().filter(|d| d.line > header.line) {
+            self.program.names.remove(&item.name);
+        }
+        let end = if self.prev().is(";") {
+            self.prev().start
+        } else {
+            self.prev().end
+        };
+        let raw = &self.source.text[body.start..end];
+        // The metadata pass records the labels it encounters even if
+        // the text cannot be interpreted as a complete table.
+        let _ = self.table_data(raw, body.line, 0, None);
+    }
+
     pub(super) fn table(&mut self, mut kind: SymbolKind, subtype: &str) -> Result<Statement> {
         let kw = self.next();
         let token = self.peek().clone();
@@ -240,7 +274,14 @@ impl Parser<'_> {
             }
         }
         let field = matches!(kind, SymbolKind::Eq | SymbolKind::Var);
+        let desc_start = self.pos;
         let description = self.description_text(false)?;
+        let text = &self.tokens[desc_start..self.pos];
+        let closing_slash = text
+            .last()
+            .filter(|t| t.is("/"))
+            .filter(|_| text.iter().filter(|t| t.is("/")).count() > 1)
+            .cloned();
         let mut start = self.prev().end;
         if !self.at(";") && self.peek().line == self.prev().line {
             return Err(Diagnostic::gap(kw.line, "table header"));
@@ -266,6 +307,11 @@ impl Parser<'_> {
             .map_or(end - start, |i| i + 1);
         let raw = &self.source.text[start..end];
         let data = if raw.trim().is_empty() {
+            if let Some(close) = closing_slash {
+                return Err(
+                    close.error("A table takes its data in rows and columns, not between slashes")
+                );
+            }
             None
         } else {
             if field {
@@ -295,7 +341,7 @@ impl Parser<'_> {
         };
         if data.is_some()
             && !raw.trim().contains('\n')
-            && !self.source.modes(first - 1).enabled("empty")
+            && !self.source.modes(first - 1).has(Mode::Empty)
         {
             return Err(Diagnostic::parse(
                 first - 1,
@@ -333,7 +379,7 @@ impl Parser<'_> {
             .enumerate()
             .filter(|(_, text)| !text.trim().is_empty())
         {
-            let delimited = self.source.modes(first + n).enabled("delim");
+            let delimited = self.source.modes(first + n).has(Mode::Delim);
             if *csv.get_or_insert(delimited) != delimited {
                 return Err(Diagnostic::parse(
                     first - 1,
@@ -626,6 +672,44 @@ mod tests {
             "{v}"
         );
         assert_eq!(v["state"]["sets"]["m"]["unordered"], false);
+    }
+
+    #[test]
+    fn table_can_be_a_parameter_name() {
+        for source in [
+            "set i/a/; parameter table(i) /a 5/;",
+            "parameter table price /5/;",
+            "parameters\n table\n p\n q /5/;",
+            "parameter table",
+        ] {
+            let out = run(&Job {
+                source: source.into(),
+                ..Job::default()
+            });
+            assert!(
+                out["state"]["params"]["table"].is_object(),
+                "{source}: {out}"
+            );
+            assert!(out["state"]["names"].get("table").is_none());
+            if source.starts_with("parameters\n") {
+                assert_eq!(out["state"]["names"], json!({"p":"p"}));
+                assert_eq!(out["state"]["labels"], json!(["q"]));
+            }
+        }
+    }
+
+    #[test]
+    fn table_data_cannot_be_a_slash_list() {
+        for keyword in ["table", "parameter table"] {
+            let source = format!("set i/a/; {keyword} p(i) /a 5/;");
+            let end = source.len() - 1;
+            let out = run(&Job {
+                source,
+                ..Job::default()
+            });
+            assert_eq!(out["error"]["kind"], "ParseError", "{out}");
+            assert_eq!(out["error"]["col"], end);
+        }
     }
 
     #[test]

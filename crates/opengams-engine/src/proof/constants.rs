@@ -38,38 +38,6 @@ fn holds(sense: &str, interval: Option<[f64; 2]>) -> Verdict {
     }
 }
 
-// Compare each discontinuous constant subexpression to its binary64
-// evaluation. Crossing a jump during rounding leaves the row unsettled,
-// even when the most accurate arithmetic alone would give a single value.
-fn stable_steps(ops: &[Step]) -> Option<()> {
-    let mut budget = ops.len().saturating_mul(8);
-    for (i, &step) in ops.iter().enumerate() {
-        if !matches!(
-            step,
-            Step::Function("sign" | "trunc" | "frac" | "floor" | "ceil" | "round")
-        ) {
-            continue;
-        }
-        let mut start = i;
-        let mut need = 1_usize;
-        while need != 0 {
-            start = start.checked_sub(1)?;
-            need = need - 1 + ops[start].arity();
-        }
-        let part = &ops[start..=i];
-        budget = budget.checked_sub(part.len())?;
-        let exact = Exact::rebuild(part)?;
-        let rounded = crate::algebra::collect(part, 0).ok()??;
-        if !exact.constant()
-            || !rounded.terms.is_empty()
-            || exact.offset != super::rational(rounded.constant)?
-        {
-            return None;
-        }
-    }
-    Some(())
-}
-
 fn bounds(ops: &[Step], cols: &[Column]) -> Option<[f64; 2]> {
     let mut point = true;
     let mut leaves = Vec::with_capacity(ops.len());
@@ -99,7 +67,6 @@ fn bounds(ops: &[Step], cols: &[Column]) -> Option<[f64; 2]> {
             point = true;
         }
     }
-    stable_steps(&leaves)?;
     #[cfg(feature = "native")]
     if point {
         // The reference uses two directed decimal precisions. Retain its
@@ -301,7 +268,7 @@ mod tests {
             Binary(Op::Sub),
             Function("round"),
         ];
-        assert!(bounds(&ops, &[]).is_none());
+        assert!(matches!(holds("e", bounds(&ops, &[])), Verdict::Unknown));
         assert_eq!(gap_text(0.000010000000125), "1e-05");
         assert_eq!(gap_text(0.123456789), "0.123457");
         assert_eq!(gap_text(100000.), "100000");

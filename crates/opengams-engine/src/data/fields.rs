@@ -4,6 +4,7 @@
 use super::{Data, Inner, Keys, MAX_PRODUCT};
 use crate::ast::{Label, Labels, Record, SymbolKind};
 use crate::error::{Diagnostic, Result, quoted};
+use crate::source::Mode;
 use std::collections::BTreeSet;
 
 impl Keys {
@@ -127,7 +128,7 @@ impl Data<'_> {
             for (mut terms, mut attrs, value) in rows {
                 terms.visit(&mut |id| *id = ids[*id as usize].unwrap_or_default());
                 if let Keys::Literal(keys) = terms {
-                    let multiple = self.source.modes(line).enabled("multi");
+                    let multiple = self.source.modes(line).has(Mode::Multi);
                     for (key, text) in keys.into_iter().zip(attrs) {
                         if !seen.insert((key.clone(), text.clone())) && !multiple {
                             let mut parts = self.labels.key(&key);

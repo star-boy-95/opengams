@@ -124,6 +124,47 @@ impl System {
 mod tests {
     use crate::{Job, run};
     #[test]
+    fn a_lost_variable_in_a_live_row_must_not_be_set_to_zero() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "variables x,y,z; equations e,f;
+                e.. x+(1e16+1-1e16)*y=e=2; f.. z=e=0; y.lo=1; y.up=3;
+                model m/all/; solve m using nlp maximizing z;"
+                .into(),
+            ..Default::default()
+        });
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"], 7, "{out}");
+        assert_eq!(s["solve_status"], 4);
+        assert_eq!(s["primal"], serde_json::json!([0., 2.]));
+    }
+    #[test]
+    fn a_missing_slope_requires_the_entire_original_box() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        for (bounds, relation, status) in [
+            ("x.lo=2; y.up=-2;", "=g=4", 2),
+            ("x.lo=0; y.lo=0; x.up=1; y.up=1;", "=e=0", 7),
+            ("", "=e=0", 7),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "variables x,y,z; {bounds} equations e,obj;
+                     e.. (1e16+1-1e16)*(x-y) {relation}; obj..z=e=1;
+                     model m/all/; m.holdfixed=0; solve m using nlp min z;"
+                ),
+                ..Default::default()
+            });
+            let result = &out["solves"][0];
+            assert_eq!(result["model_status"], status, "{out}");
+            assert_eq!(result["primal"], serde_json::json!([1.]));
+            assert_eq!(result["duals"], serde_json::json!([0., 1.]));
+        }
+    }
+    #[test]
     fn singular_derivative_does_not_make_a_certified_fixed_value_undefined() {
         if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
             return;

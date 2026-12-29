@@ -12,33 +12,54 @@ HiGHS runs through a small native boundary. The harness compares all
 symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
-The integrated MANAGE replay at 5f066fb matched all four programs,
+The integrated MANAGE replay at 17638fc matched all four programs,
 114 solves, pre-solve states and generated files on 0.6.4. The 39-solve
-baseline took 73.83 s in Rust and 159.45 s in Python. All four engine
-calls took 172.60 s and 420.49 s respectively. The Rust workflow including
-the application, recording and comparisons took 281.62 s. This single
-shared-host run used the same clock and memory inputs. The previous
-measured Rust baseline was 100.85 s at d87906c. Verify performance on a
-quiet host before using these figures to predict deployment times.
+baseline took 66.70 s in Rust and 159.45 s in Python. All four engine
+calls took 151.99 s and 420.49 s respectively. The Rust workflow including
+the application, recording and comparisons took 261.68 s. The runs
+used the same clock and memory inputs. Earlier baseline times were
+69.13 s at d7ad92a, 67.54 s at 7582193 and 68.58 s at 7543788. These
+measurements support a budget near 70 s for this workload on this host.
+The 25–30 s target still needs a further speedup of about 2.3 times.
+Repeat on a quiet host before using these figures to predict deployment times.
 
-The full 0.6.4 repository replay at 5f066fb matched 14,019 of 14,870
-jobs on the original measure and 14,470 for users. There were 311 user
-differences, one independently verified other optimum and 88 unsupported
-jobs. The previous sweep at f6665e3 had 176 unsupported. All 6,513 paired
-pre-solve states matched exactly and there were no wrong solve claims.
-A time-limited MINLP found an incumbent only in Rust. Of 98 new user
-matches, 85 were previously unsupported. One earlier match was lost when
-an asynchronous loop polled the clock once too often. That test produced
-both outcomes with the same executable. Keep replay strict and investigate
-a separate recording of the ready queue.
+Single-core diagnostic runs before and after 9c9f4c7 took 68.00 s and
+61.96 s for the baseline with live clocks. Resolving directive names
+once cut assignment time from 39.24 to 33.78 s and generation from 10.26
+to 9.30 s. These instrumented timings are separate from parity. The
+next large cost in the samples is repeated domain validation.
 
-The 11,212 successful user matches took 213.69 s Rust and 372.75 s Python.
-The 10,768 successes matching the original measure took 207.00 s versus
-334.11 s. Across all jobs including different outcomes and refusals,
-the totals were 418.00 s and 432.08 s. The Rust sweep took 467.67 s wall
+The generation change at d7ad92a matched 4,425 of 4,530 focused jobs
+for users, with three gains, no losses and no wrong claims. A release
+build also matched 184 generated sequences of repeated solves. Two
+fixed-variable cancellation cases require distinct orders for the
+generated and original expressions. Reusing the generated order in
+verification incorrectly accepts one case after a parameter fills up.
+
+Changes at 68fa192 and c9dd96c matched all 19 focused parser jobs,
+including the 15 previously unsupported deep inputs. Numeric, logical
+and symbolic operator runs preserve left-to-right evaluation without
+recursive visits down the left side. Native call depth is still bounded.
+Near the reference's host-dependent recursion limit the engine reports
+an explicit gap when it cannot decide whether Python would accept a job.
+
+The full 0.6.4 repository replay at 17638fc matched 14,129 of 14,870
+jobs on the original measure and 14,604 for users. There were 243 user
+differences, one independently verified other optimum and 22 unsupported
+jobs. All 14,546 previous user matches held. The 58 gains include
+23 formerly unsupported inputs. Changes cover directive arithmetic,
+table declarations, comments, display and external tool handling,
+computed lags under zero coefficients and solver completion checks.
+All 6,520 paired pre-solve states matched exactly and there were no wrong
+solve claims. A time-limited MINLP found an incumbent only in Rust.
+
+The 11,311 successful user matches took 220.48 s Rust and 376.25 s Python.
+The 10,840 successes matching the original measure took 213.44 s versus
+337.57 s. Across all jobs including different outcomes and refusals,
+the totals were 430.49 s and 432.08 s. The Rust sweep took 483.31 s wall
 time. These include startup of isolated Python processes on the enabled
-host paths. The current priorities are public solver inputs, discontinuous
-equation functions and guarded handling of deep expressions.
+host paths. The current priorities are public solver inputs, matching
+solver verification decisions and replaying asynchronous job readiness.
 
 The complete public replay at ad13407 matched 252/304 on the original
 measure and 267/304 for users. The 14 new user matches preserved all 253
@@ -49,6 +70,25 @@ different host clock reads, and 21 had other differences. Four reference
 timeouts were still pending when this sweep started. A missing reference
 stays unmeasured with `--skip-uncaptured`.
 
+The separate public recheck covers 272 jobs from 45 repositories. Use
+`--public-recheck crates/parity/public-recheck.txt` with the public group.
+The harness applies that selection before unpacking or reading any sources,
+checks each job against the original input key when a full run exists,
+and writes `public-recheck.jsonl` without replacing `public.jsonl`. Those
+same inputs had 236 original and 249 user matches in the complete run.
+The other 32 programs have only the earlier measurement.
+
+The 272-program recheck with long operator chains and balanced groups,
+before the final conservative nesting limit in c9dd96c, matched 252 on
+the original measure and 262 for users. All 261 previous user matches
+held. A power model now agrees on withholding prices when the fixed LP
+could not reconstruct a vertex. Three reference timeouts stayed unmeasured,
+seven user comparisons differed and 133 paired pre-solve states matched.
+There were no wrong claims in 269 audits. The second solve of one
+time-limited job found a new incumbent. Engine times were 531.70 s Rust
+and 1,118.39 s Python. The 147 successful user matches alone took 134.94 s
+and 401.07 s. Rust wall time was 553.42 s on this shared host.
+
 The 289 audited jobs took 950.27 s in Rust and 1,416.44 s in Python.
 Among the 143 successful user matches, the times were 326.63 s and
 486.68 s respectively. The Rust sweep took 1,635.61 s including timeouts
@@ -57,6 +97,18 @@ ratio for the whole corpus. A separate experiment on three mismatching
 integer models made both engines use one HiGHS thread. All three then
 agreed on primal values and prices, independently of coefficient order.
 The official replay still uses the original Python solver settings.
+
+Separate two-core repeats left the recorded observations intact. In
+`9dc98e1b` (126 solves) and `f7d329e1` (60 s limit), a second Python
+run differed from its recorded result but matched Rust for users.
+In `f784e3ca`, the repeated Python primal also changed. For `c1209703`
+the Python absolute gap changed from two to four units in the last
+place. Rust reported zero. The difference exceeds the absolute tolerance.
+For `fbfbf34d`, both Python runs chose IPOPT on the fourth solve after
+the built-in MCP search used its budget. Rust completed the search in
+time. Both engines finished all 82 solves and refused external execution.
+These are diagnostics only. Solver identity, time limits and the original
+gap comparison remain in force in the public table.
 
 For comparison, 0.6.3 had 12,892 matches on 14,773 jobs, including
 9,720 successful runs at cf37c7e. Those successes took 97.98 s for
@@ -85,7 +137,7 @@ with the solver extras. The native IPOPT library is unchanged between the two re
 ```sh
 cargo build --locked --release
 sh crates/check.sh
-python crates/parity/run.py --work "$WORK/current" --cache "$CACHE" library tutorials tests random public steel --trust-fixtures --timeout 180 --report
+python crates/parity/run.py --work "$WORK/current" --cache "$CACHE" library tutorials tests random random-review public steel --public-recheck crates/parity/public-recheck.txt --trust-fixtures --timeout 180 --report
 ```
 
 On the development host use `WORK=/data/workspace/engine`,
@@ -116,7 +168,9 @@ for float64 arrays. On this host set `OPENGAMS_SVML_DIR=$WORK/vector`
 before building to enable it. The 0.6.4 replays on this host use the optional vector library.
 The verification paths now evaluate both source instructions and the
 collected graph with 448-bit directed rounding. A discarded variable must
-first cancel exactly, and an undefined interval cannot certify a point.
+cancel exactly or pass a bound over its full declared domain. This
+includes a power whose exponent rounds to zero. An undefined interval
+cannot certify a point.
 The portable engine builds with `--no-default-features`.
 To start elsewhere, make a private
 work directory, run the library, tutorial and random groups without a
@@ -172,6 +226,74 @@ fixtures, observations or MANAGE data.
   Without MPFR the solver returns `unsupported`. The no-default-features
   WebAssembly build does not yet include this solver.
 
+## Independent language checks
+
+The separate `random-review` series uses 5,000 distinct inputs starting
+at seed 0. The original 5,000 seeds are unchanged. Each of seven language
+groups matches Python 0.6.4 in all 625 cases at b79f22c. These cover
+changes in dynamic sets and $onUni records (254a26f), tuple subsets
+(f483314), text functions (a04629c), random draws in scalar conditions
+(edfaf61), circular shifts (b79f22c) and computed subscripts skipped by
+zero coefficients (9a5d3e1). Commit 2b0a907 adds regression tests for
+the two findings which had already been corrected before review.
+
+The override reader and recorder preserve mixed text and tuple keys
+(b6ebf28). All 26 focused observations matched. Dense-domain limits and
+embedded data errors carry the source position of the owning expression
+or statement through includes (09efc28). The included malformed entry
+`parameter p(*) / (a 2,b 3) = /;` reports line 4 of the included file
+in the regression case. Python reports line 0 without a file. The
+comparison continues to count this as a difference.
+
+Runtime GDX output permits parent paths such as `..\results` without
+`io_root`. With a root, both the parent and any existing link destination
+must resolve inside it (9178900). A dangling link is refused as well.
+The 105 selected file and data transfer observations matched.
+
+## Intentional verification differences
+
+The independent review found three classes of false confirmations shared
+with Python 0.6.4. Their individual examples are separate from the repository tests.
+All three now stop with model/solve status 7/4. The retained point is
+unconfirmed. The parity comparison itself still requires identical statuses.
+
+- **LP and MIP coefficient cancellation** (36b27fc). With nonnegative
+  `x,y`, `x.up=1` and `(sqrt(2)*sqrt(2)-2-1e-16)*x+y=l=0`, maximizing
+  `x` gives 1 mathematically. Python confirms 0, including for binary
+  `x`. Multiplying the coefficient by 1e9 and setting `x.lo=0.8` also
+  produces a false infeasibility claim. Rust checks the sign separately
+  from the activity tolerance. Commit 696fba6 also checks the bound or
+  exclusion of feasible points on an outward relaxation of the source
+  rows, including the effect of small offsets on other columns.
+- **Unbounded direction** (cd62c08). The inequalities
+  `2.0000000000000004*x <= y <= sqrt(2)*sqrt(2)*x` force nonnegative
+  `x` to zero. Python reports an unbounded maximum. The Rust check
+  requires both the base and slope to satisfy outward source intervals.
+- **Mixed curvature** (4b7857f). Minimize `sum(i,sqr(x(i)))-3*x('i1')*x('i2')`
+  on 17 coordinates in [-1,1] with auglag. Python accepts the origin,
+  but setting the first two coordinates to the same small value `t`
+  gives `-t²`. A sparse rational check of the computed box Hessian
+  now covers simultaneous changes, including without IPOPT or LAPACK.
+  This is a necessary test for a local minimum. It cannot certify
+  arbitrary higher-order terms or constrained directions on its own.
+
+The linear checks retained all previous user matches across 2,023
+focused jobs. The curvature check gained one match across 709 jobs
+without losing any. Neither comparison flagged a wrong solve claim.
+
+The eighth random-review group includes 625 linear and mixed-integer
+models with a known maximum. In real arithmetic the square of a square
+root cancels the integer exactly. The sign of the remaining term sets
+the largest feasible x to either zero or one. Python incorrectly confirmed
+122 optima, 77 from simplex and 45 from branch and bound. Rust at 17638fc
+shared 119 of these. At b79f22c Rust withholds all 122 and confirms all
+454 correct reference optima. In 49 cases neither engine confirms an
+optimum. Of these, 26 differ in the unconfirmed objective or bound.
+The table therefore shows 4,852 matches and 148 differences, including
+122 intentional refusals. The mathematical audit runs even when Python
+and Rust agree. Reproduce one case with `--only '(?m)^cancellation[.]69$'`
+and the `random-review` group.
+
 ## Path to a single engine
 
 The [transition plan](https://github.com/star-boy-95/opengams/issues/184)
@@ -202,10 +324,24 @@ the original equations, which remain necessary for correctness.
   solver claims and the annual workflow.
 - The integer seed expansion, float construction and rejection sampling
   in `opengams-engine/src/random.rs` preserve the seeded Python stream.
-  Keep the ordering of draws stable if a simpler implementation replaces it.
+  In `index.rs`, unrestricted numeric assignments visit the shortest axis
+  first, keeping the written order for ties. This affects the key that
+  receives each draw and which diagnostic appears first. Set writes,
+  loops and sums still use the written order.
 - `parser.rs` keeps a separate spelling map when an alias or file
   declaration omits its semicolon. This preserves extra names seen by
   the reference's line scanner without letting them shadow built-ins.
+  The scanner also reads a leading parameter called `table` as a
+  table keyword. The parser keeps its runtime declaration separate
+  from the spelling and label effects of that scan.
+  Its diagnostic for extreme grouping follows the main interpreter's
+  recursion budget. Replace that estimate with a documented language
+  limit once the two engines no longer have to agree.
+- In `generate/order.rs`, the solver walks symbolic sums in the order
+  chosen when the equation was first compiled. This can affect column
+  order even when no rows existed then. Verification chooses the order
+  again from the current data. Any simplification must preserve independent
+  checks of both forms, including after an empty table fills up.
 - `source/echo.rs` renders OS errors in the reference format.
   `parser/constant.rs` copies a 20-character operand excerpt. Both are
   needed for exact diagnostics. The error class, location, include chain
@@ -224,8 +360,15 @@ the original equations, which remain necessary for correctness.
 
 ### Documented GAMS differences
 
-Match Python 0.6.4 for now. These are comparisons with documentation.
-No proprietary runtime was used. Reassess each after 0.7.0.
+These are comparisons with documentation. No proprietary runtime was
+used. The first difference is intentional. The remaining cases follow
+Python 0.6.4 pending review after 0.7.0.
+
+- **Trailing blanks in labels.** The [label rules for GAMS programs](https://www.gams.com/latest/docs/UG_GAMSPrograms.html)
+  ignore trailing blanks and retain leading ones. In
+  `scalar s; s=sameas('a','a ');`, Rust returns 1 and Python returns 0.
+  Keep this difference visible in parity. Literal `diag` operands retain
+  their blanks. A range like `A*c` follows Python and spells `a,b,c`.
 
 - **Compile-time text length.** The [dollar control options for
   `$setGlobal`](https://www.gams.com/latest/docs/UG_DollarControlOptions.html)

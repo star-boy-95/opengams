@@ -58,10 +58,7 @@ fn binding<'a>(
             if parent.dim != 1
                 || !std::ptr::eq(parent, *active)
                     && (active.elements.len() > parent.elements.len()
-                        || !active
-                            .elements
-                            .keys()
-                            .all(|key| parent.elements.contains_key(key)))
+                        || !active.elements.keys().all(|key| parent.contains(key)))
             {
                 return None;
             }
@@ -162,7 +159,7 @@ fn expand(
         }
         for part in &group.members {
             let slice = &key[part.positions.clone()];
-            if !part.set.elements.contains_key(slice) {
+            if !part.set.contains(slice) {
                 continue 'tuple;
             }
             if let Some(slot) = frame.get_mut(part.name) {
@@ -200,7 +197,7 @@ pub(super) fn walk(
         if let Some(id) = eq.condition {
             let take = match guard.as_mut() {
                 Some(g) => g.test(rt, env)?,
-                None => rt.condition(id, env)?,
+                None => rt.domain_guard(id, env)?,
             };
             if !take {
                 return Ok(());
@@ -232,7 +229,8 @@ mod tests {
         rt.run().unwrap();
         for name in ["e", "f"] {
             let eq = rt.models.definitions[name];
-            let mut domain = Domain::build(&rt, &eq.head.args, &Env::new(), false).unwrap();
+            let mut domain =
+                Domain::build(&rt, &eq.head.args, &Env::new(), false, eq.head.line).unwrap();
             domain.filters.extend(eq.condition);
             assert!(blocks(&rt, eq, &domain).is_some());
             let tuples = |fast| {
@@ -279,7 +277,7 @@ mod tests {
         rt.run().unwrap();
         let rows = |name: &str| {
             let eq = rt.models.definitions[name];
-            let mut domain = Domain::build(&rt, &eq.head.args, &Env::new(), false)?;
+            let mut domain = Domain::build(&rt, &eq.head.args, &Env::new(), false, eq.head.line)?;
             domain.filters.extend(eq.condition);
             assert!(blocks(&rt, eq, &domain).is_some());
             assert!(super::super::reads::Guard::resolve(&rt, eq.condition.unwrap()).is_some());
@@ -308,7 +306,8 @@ mod tests {
         let mut rt = Runtime::new(&program, &src, &job.options);
         rt.run().unwrap();
         let eq = rt.models.definitions["e"];
-        let mut domain = Domain::build(&rt, &eq.head.args, &Env::new(), false).unwrap();
+        let mut domain =
+            Domain::build(&rt, &eq.head.args, &Env::new(), false, eq.head.line).unwrap();
         domain.filters.extend(eq.condition);
         assert!(blocks(&rt, eq, &domain).is_none());
         let mut n = 0;
@@ -321,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_parent_is_checked_even_when_a_later_guard_is_false() {
+    fn a_controlled_subset_filter_uses_its_own_records_after_parent_removal() {
         let job = Job {
             source: "set i /n1*n10/, parent(i) /n1*n10/, s(parent) /n1*n10/,
                 a(parent) /n1*n4/, t(i) /n1*n6/; alias(i,j);
@@ -335,13 +334,20 @@ mod tests {
         let mut rt = Runtime::new(&program, &src, &job.options);
         rt.run().unwrap();
         let eq = rt.models.definitions["e"];
-        let mut domain = Domain::build(&rt, &eq.head.args, &Env::new(), false).unwrap();
+        let mut domain =
+            Domain::build(&rt, &eq.head.args, &Env::new(), false, eq.head.line).unwrap();
         domain.filters.extend(eq.condition);
         assert!(blocks(&rt, eq, &domain).is_none());
-        let err = walk(&rt, eq, &domain, &mut |_| panic!("unexpected row")).unwrap_err();
-        assert_eq!(
-            err.message,
-            "Domain violation for 'a': 'n5' is not a member of set 'parent'"
-        );
+        walk(&rt, eq, &domain, &mut |_| panic!("unexpected row")).unwrap();
+        // The condition rejected all rows. Without it the four members
+        // of a intersect the ten members of s, crossed with six in t.
+        let open = Domain::build(&rt, &eq.head.args, &Env::new(), false, eq.head.line).unwrap();
+        let mut count = 0;
+        walk(&rt, eq, &open, &mut |_| {
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, 24);
     }
 }

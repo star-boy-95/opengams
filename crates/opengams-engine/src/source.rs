@@ -12,42 +12,14 @@ mod exchange;
 pub(crate) mod files;
 mod macros;
 
-const SWITCHES: &str = "checkerrorlevel delim digit dollar dotl dotscale ecimplicitload embedded empty end eolcom eps epstozero externalinput externaloutput filtered global idcprotect implicitassign include inline listing local log macro margin multi multir order recurse strictsingleton suffixalgebravars suffixdlvars symlist symxref troll uellist uelxref undf uni upper verbatim warning";
-const ENABLED: &str = "ecimplicitload empty filtered idcprotect include listing local log macro order strictsingleton suffixalgebravars symlist";
+mod modes;
+pub(crate) use modes::Mode;
+pub use modes::Modes;
 const DIRECTIVES: &str = "set setlocal setglobal drop droplocal dropglobal eval evallocal evalglobal setddlist setenv dropenv setargs shift macro include batinclude libinclude if ifi ife ifthen ifthene iftheni elseif elseifi elseife else endif stop error exit abort label goto ontext offtext title stitle hidden double single eject lines stars remark show showfiles showmacros showvariables use999 maxgoto comment log funclibin eolcom inlinecom onecho onechos onechov offecho echo echon onput onputs onputv offput clear gdxin gdxout gdxload load loaddc loaddcm loaddcr loadm loadr unload call onembeddedcode onembeddedcodes onembeddedcodev offembeddedcode";
 const REFUSED: &str = "calltool clearerror clearerrors compress decompress dollar encrypt escape expose gdxloadall gdxunload hiddencall hiddencalltool hide kill loadfiltered loadfilteredm loadfilteredr loadidx maxcol mincol offexpand offnestcom onexpand onnestcom phantom prefixpath protect purge save scratchfilename setcomps setnames slice splitoption sysinclude terminate use205 use225 version xsave";
 
 fn listed(list: &str, key: &str) -> bool {
     list.split_ascii_whitespace().any(|k| k == key)
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Modes(u64);
-
-impl Modes {
-    fn mask(name: &str) -> u64 {
-        SWITCHES
-            .split_ascii_whitespace()
-            .position(|k| k == name)
-            .map_or(0, |i| 1u64 << i)
-    }
-    pub fn enabled(self, name: &str) -> bool {
-        self.0 & Self::mask(name) != 0
-    }
-    fn switch(&mut self, name: &str, value: bool) {
-        let bit = Self::mask(name);
-        if value {
-            self.0 |= bit;
-        } else {
-            self.0 &= !bit;
-        }
-    }
-}
-
-impl Default for Modes {
-    fn default() -> Self {
-        Self(ENABLED.split_ascii_whitespace().map(Self::mask).sum())
-    }
 }
 
 #[derive(Debug)]
@@ -410,9 +382,15 @@ impl Default for Comments {
     }
 }
 impl Comments {
+    fn line_comment(&self, text: &str) -> bool {
+        text.chars()
+            .next()
+            .is_some_and(|c| c.eq_ignore_ascii_case(&self.marker))
+    }
+
     fn strip(&mut self, text: &str, line: usize, modes: Modes) -> String {
-        let inline = modes.enabled("inline");
-        let eol = modes.enabled("eolcom");
+        let inline = modes.has(Mode::Inline);
+        let eol = modes.has(Mode::EolCom);
         if self.inside.is_none()
             && !(inline && text.contains(&self.open) || eol && text.contains(&self.eol))
         {
@@ -457,11 +435,11 @@ impl Comments {
     }
 }
 
-fn switch(name: &str) -> Option<(&str, bool)> {
+fn switch(name: &str) -> Option<(Mode, bool)> {
     name.strip_prefix("on")
         .map(|x| (x, true))
         .or_else(|| name.strip_prefix("off").map(|x| (x, false)))
-        .filter(|(k, _)| listed(SWITCHES, k))
+        .and_then(|(key, on)| Some((Mode::parse(key)?, on)))
 }
 
 fn directive(text: &str) -> Option<(String, &str, usize)> {
@@ -730,7 +708,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
         for (k, v) in args {
             vars.gams.insert(k.to_lowercase(), v.clone());
             if k.eq_ignore_ascii_case("digit") {
-                modes.switch("digit", v.eq_ignore_ascii_case("on"));
+                modes.switch(Mode::Digit, v.eq_ignore_ascii_case("on"));
             }
             if let Some(name) = k.strip_prefix("--") {
                 vars.scoped.insert(name.to_ascii_lowercase(), v.clone());
@@ -746,7 +724,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
             result.current = (frame.id, frame.pos);
             frame.finish(comments.inside, &comments.open)?;
             if let Some((old, outer, local, args)) = frame.saved.take() {
-                if !modes.enabled("global") {
+                if !modes.has(Mode::Global) {
                     modes = old;
                     comments = outer;
                 }
@@ -783,12 +761,8 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
             result.emit("", modes);
             continue;
         }
-        if comments.inside.is_none()
-            && raw
-                .chars()
-                .next()
-                .is_some_and(|c| c.eq_ignore_ascii_case(&comments.marker))
-        {
+        let open_before = comments.inside.is_some();
+        if !open_before && comments.line_comment(raw) {
             result.emit("", modes);
             continue;
         }
@@ -832,6 +806,13 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 stripped
             }
         };
+        // A variable in column one can disable a line. An opener on
+        // that line must not comment out the following source.
+        if !open_before && comments.line_comment(&text) {
+            comments.inside = None;
+            result.emit("", modes);
+            continue;
+        }
         let mut depth = 0;
         loop {
             depth += 1;
@@ -842,7 +823,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 if text.contains(':') && frame.embedded(&text, result, &vars, modes)? {
                     continue 'input;
                 }
-                if modes.enabled("macro") {
+                if modes.has(Mode::Macro) {
                     text = macros::expand(&vars.macros, text, &result.text, line)?;
                 }
                 result.emit(&text, modes);
@@ -1093,7 +1074,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         .macros
                         .get(&normalized)
                         .is_some_and(|prior| prior != &m)
-                        && !modes.enabled("multir")
+                        && !modes.has(Mode::MultiR)
                     {
                         return Err(fail(&format!(
                             "Macro {} is already defined (use $onmultir to redefine it)",
@@ -1139,7 +1120,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         return Err(fail("$eolcom needs a comment marker"));
                     }
                     comments.eol = marker.into();
-                    modes.switch("eolcom", true);
+                    modes.switch(Mode::EolCom, true);
                     tail = end;
                 }
                 "inlinecom" => {
@@ -1150,7 +1131,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     }
                     comments.open = open.into();
                     comments.close = close.into();
-                    modes.switch("inline", true);
+                    modes.switch(Mode::Inline, true);
                     tail = end;
                 }
                 "eval" | "evallocal" | "evalglobal" => {
@@ -1320,7 +1301,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                             after = t;
                         }
                     }
-                    if !modes.enabled("recurse") && frames.iter().any(|f| f.path == path) {
+                    if !modes.has(Mode::Recurse) && frames.iter().any(|f| f.path == path) {
                         return Err(fail(&format!("Circular ${name} detected: {arg}")));
                     }
                     if frames.len() >= 40 {
@@ -1377,7 +1358,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         line,
                         "$call",
                         cmd,
-                        !tag.is_empty() || modes.enabled("checkerrorlevel"),
+                        !tag.is_empty() || modes.has(Mode::CheckErrorLevel),
                     )?;
                     result.errorlevel = status;
                     result.log.extend(output);
@@ -1389,17 +1370,17 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 }
                 _ => {
                     if let Some((mode, on)) = switch(&name) {
-                        if mode == "dotl" && on {
-                            modes.switch("dotscale", false);
+                        if mode == Mode::DotL && on {
+                            modes.switch(Mode::DotScale, false);
                         }
-                        if mode == "dotscale" && on {
-                            modes.switch("dotl", false);
+                        if mode == Mode::DotScale && on {
+                            modes.switch(Mode::DotL, false);
                         }
-                        if mode == "multir" {
-                            modes.switch("multi", on);
+                        if mode == Mode::MultiR {
+                            modes.switch(Mode::Multi, on);
                         }
-                        if mode == "multi" {
-                            modes.switch("multir", false);
+                        if mode == Mode::Multi {
+                            modes.switch(Mode::MultiR, false);
                         }
                         modes.switch(mode, on);
                         tail = rest;
@@ -1452,6 +1433,13 @@ mod tests {
         })
     }
     #[test]
+    fn a_substitution_in_column_one_can_start_a_comment() {
+        let src = pp("$setglobal off '*'\n$oninline\n%off%$include missing.gms\n%off% /*\n a = 1 %off% 3;\n%off% */").unwrap();
+        assert_eq!(src.text.trim(), "a = 1 * 3;");
+        let src = pp("$comment !\n$setglobal off '!'\n%off%skip\nscalar x;").unwrap();
+        assert_eq!(src.text.trim(), "scalar x;");
+    }
+    #[test]
     fn scratch_lives_through_execution_and_is_private_to_the_run() {
         let text = "$echo 'scalar x /2/;' > %gams.scrdir%data.inc\n$include %gams.scrdir%data.inc";
         let a = pp(text).unwrap();
@@ -1501,8 +1489,8 @@ mod tests {
     fn scope_and_modes() {
         let p = pp("$set a abc\n$setlocal a z\n$onundf\n%a%\n$droplocal a\n%a%").unwrap();
         assert!(p.text.ends_with("z\n\nabc"));
-        assert!(!p.modes(1).enabled("undf"));
-        assert!(p.modes(4).enabled("undf"));
+        assert!(!p.modes(1).has(Mode::Undf));
+        assert!(p.modes(4).has(Mode::Undf));
         assert!(directive("  $ flag(i)").is_none());
     }
     #[test]
@@ -1516,6 +1504,55 @@ mod tests {
         );
         assert_eq!(err.line, 2);
     }
+    #[test]
+    fn domain_limits_and_embedded_data_errors_keep_the_include_chain() {
+        use crate::{Job, Options, run};
+        use serde_json::json;
+        let root = std::env::temp_dir().join(format!("og-domain-origin-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let child = root.join("child.inc");
+        let job = Job {
+            source: format!(
+                "set i/i1*i400/;alias(i,j,k);\n* 2\n$include '{}'",
+                child.display()
+            ),
+            options: Options {
+                filename: Some("main.gms".to_owned()),
+                ..Default::default()
+            },
+        };
+        for (src, kind, line, message) in [
+            (
+                "* 1\n* 2\n* 3\n* 4\nscalar t; t=sum((i,j,k),1);",
+                "unsupported",
+                5,
+                "dense domain exceeds the visit limit",
+            ),
+            (
+                "* 1\n* 2\nparameter p(i,j,k);\np(i,j,k)=1;",
+                "unsupported",
+                4,
+                "dense domain exceeds the visit limit",
+            ),
+            (
+                "* 1\n* 2\n* 3\nparameter p(*) / (a 2,b 3) = /;",
+                "error",
+                4,
+                "Missing number after '=' in data entry",
+            ),
+        ] {
+            std::fs::write(&child, src).unwrap();
+            let result = run(&job);
+            let diagnostic = &result[kind];
+            assert_eq!(diagnostic["message"], message, "{result}");
+            assert_eq!(diagnostic["line"], line, "{result}");
+            assert_eq!(diagnostic["file"], json!(child), "{result}");
+            assert_eq!(diagnostic["chain"], json!([["main.gms", 3]]), "{result}");
+        }
+        std::fs::remove_file(child).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
     #[test]
     fn includes_keep_origins_and_argument_scopes() {
         let root = std::env::temp_dir().join(format!("og-source-{}", std::process::id()));

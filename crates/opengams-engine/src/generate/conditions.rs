@@ -31,7 +31,7 @@ fn predicate(expr: &Expr) -> Option<Predicate> {
 }
 
 pub(super) fn boolean(expr: &Expr) -> bool {
-    predicate(expr).is_some()
+    matches!(expr,Expr::Chain(chain) if chain.logical()) || predicate(expr).is_some()
 }
 
 fn count(rt: &Runtime<'_>, id: Id) -> bool {
@@ -50,6 +50,7 @@ fn computes(rt: &Runtime<'_>, id: Id) -> bool {
             r.attr.as_str(),
             "range" | "slack" | "slacklo" | "slackup" | "infeas"
         ),
+        Expr::Chain(chain) => !chain.logical() || chain.operands().any(|part| computes(rt, part)),
         Expr::Binary(Op::Add | Op::Sub, _, _) => !count(rt, id),
         Expr::Binary(Op::Mul | Op::Div | Op::Pow, _, _) => true,
         Expr::Neg(a) | Expr::Not(a) => computes(rt, *a),
@@ -68,7 +69,13 @@ pub(super) fn deferred(rt: &Runtime<'_>, domain: &mut Domain) -> Vec<Id> {
         return Vec::new();
     }
     fn split(rt: &Runtime<'_>, id: Id, keep: &mut Vec<Id>, check: &mut Vec<Id>) {
-        if let Expr::Binary(Op::And, a, b) = rt.program.exprs[id].expr {
+        if let Expr::Chain(chain) = &rt.program.exprs[id].expr
+            && chain.links.first().is_some_and(|s| s.op == Op::And)
+        {
+            for part in chain.operands() {
+                split(rt, part, keep, check);
+            }
+        } else if let Expr::Binary(Op::And, a, b) = rt.program.exprs[id].expr {
             split(rt, a, keep, check);
             split(rt, b, keep, check);
         } else if !check.is_empty() || computes(rt, id) {
@@ -93,6 +100,16 @@ impl Builder<'_> {
         ops: &mut Vec<Step>,
     ) -> Result<bool> {
         let node = &rt.program.exprs[id];
+        if let Expr::Chain(chain) = &node.expr
+            && chain.logical()
+        {
+            let mut yes = self.decision(rt, chain.first, env, ops)?;
+            for link in &chain.links {
+                let right = self.decision(rt, link.right, env, ops)?;
+                yes = truth(binary(link.op, flag(yes), flag(right), link.line)?);
+            }
+            return Ok(yes);
+        }
         let (op, a, b) = match predicate(&node.expr) {
             Some(Predicate::Not(a)) => return Ok(!self.decision(rt, a, env, ops)?),
             Some(Predicate::Logical(op, a, b)) => {

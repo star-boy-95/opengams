@@ -16,6 +16,22 @@ fn run_model(source: &str) -> Value {
 }
 
 #[test]
+fn affine_models_keep_the_requested_builtin_search() {
+    for kind in ["minlp", "miqcp"] {
+        let out = run_model(&format!(
+            "binary variable b; variable z; equations f, g;
+             f.. z=e=2*b; g.. b=g=0.25;
+             model m/all/; option {kind}=minlp; solve m using {kind} min z;"
+        ));
+        let result = &out["solves"][0];
+        assert_eq!(result["solver"], "bnb", "{out}");
+        assert_eq!(result["type"], kind);
+        assert_eq!(result["model_status"], 1);
+        assert_eq!(result["objective"], 2.);
+    }
+}
+
+#[test]
 fn integer_domains_and_objective() {
     if !available() {
         return;

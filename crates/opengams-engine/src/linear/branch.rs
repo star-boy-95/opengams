@@ -439,7 +439,7 @@ impl<'a> Search<'a> {
             1 | 8 => {
                 if res.primal.get(1..).is_some_and(|x| {
                     Certificate::new(self.problem, self.solve.maximize, 0.)
-                        .is_some_and(|c| c.has_exact_point(x))
+                        .is_some_and(|c| c.has_ray_base(self.problem, x))
                 }) {
                     self.stop(3, 1)
                 } else {

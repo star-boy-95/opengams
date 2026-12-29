@@ -5,6 +5,9 @@
 mod cost;
 mod dual;
 mod projection;
+mod source;
+mod vertex;
+pub(crate) use source::confirms as confirms_source;
 
 use super::decimal;
 use super::{Exact, Q, rational, small, violates};
@@ -398,8 +401,9 @@ impl Certificate {
         Some(trial)
     }
 
-    pub fn has_exact_point(&self, primal: &[f64]) -> bool {
-        self.snap(primal, &[]).is_some()
+    pub fn has_ray_base(&self, p: &Problem, primal: &[f64]) -> bool {
+        self.snap(primal, &[])
+            .is_some_and(|point| super::quadratic::original_ray(p, &point, None) == Some(true))
     }
 
     fn feasible(&self, point: &[Q]) -> bool {
@@ -574,7 +578,7 @@ impl Certificate {
         {
             return Some(bound);
         }
-        let x = self.snap(&out.primal, &out.duals)?;
+        let x = self.vertex_point(&point, &out.duals)?;
         let bound = self.lower_bound(&x, &out.duals)?;
         if &self.sign * x.first()? - &bound > self.tolerance {
             return None;

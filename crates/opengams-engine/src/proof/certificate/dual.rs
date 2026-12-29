@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 impl Cut {
-    fn accepts(&self, weight: &Q) -> bool {
+    pub(super) fn accepts(&self, weight: &Q) -> bool {
         match self.sense {
             "e" => true,
             "l" => weight.is_positive(),
@@ -42,11 +42,38 @@ impl Certificate {
         }
         Some(y)
     }
+}
+
+/// A multiplier solves the same sign and zero-slope conditions on
+/// either side of an LP. On the transpose a multiplier is the distance
+/// of one primal variable from its chosen finite endpoint.
+pub(super) struct System<'a> {
+    pub(super) rows: &'a [Cut],
+    pub(super) bounds: &'a [Range],
+    pub(super) sign: &'a Q,
+    pub(super) goal: usize,
+    /// The homogeneous coordinate cannot move during elimination.
+    pub(super) fixed: Option<usize>,
+    /// Inequalities without a price need not be tight at the vertex.
+    pub(super) loose: BTreeSet<usize>,
+}
+
+impl<'a> System<'a> {
+    fn new(cert: &'a Certificate) -> Self {
+        Self {
+            rows: &cert.rows,
+            bounds: &cert.bounds,
+            sign: &cert.sign,
+            goal: 0,
+            fixed: None,
+            loose: BTreeSet::new(),
+        }
+    }
 
     /// sign*z + sum(y_i * row_i) is a lower bound on sign*z at every
     /// feasible point. Minimize this affine function over the column box.
     fn cost(&self, y: &Line) -> Option<Exact> {
-        let mut form = Exact::column(0).scale(&self.sign)?;
+        let mut form = Exact::column(self.goal).scale(self.sign)?;
         for (&i, w) in y {
             let row = self.rows.get(i)?;
             if !row.accepts(w) {
@@ -79,12 +106,16 @@ impl Certificate {
         mut level: BTreeSet<usize>,
         all_rows: bool,
         start: Instant,
-    ) -> Option<Q> {
+    ) -> Option<(Line, Exact)> {
         let mut usable: Vec<_> = self
             .rows
             .iter()
             .enumerate()
-            .filter(|(i, r)| r.sense != "n" && (all_rows || r.sense == "e" || y.contains_key(i)))
+            .filter(|(i, r)| {
+                Some(*i) != self.fixed
+                    && r.sense != "n"
+                    && (all_rows || r.sense == "e" || y.contains_key(i))
+            })
             .map(|(i, _)| i)
             .collect();
         for _ in 0..20 {
@@ -98,7 +129,7 @@ impl Certificate {
                 }
             }
             if !form.coefficients.keys().any(|j| level.contains(j)) {
-                return minimum(&form, &self.bounds);
+                return Some((y, form));
             }
             // Prefer equalities, whose prices may have either sign, then
             // large prices. In the first attempts prefer a sparse pivot
@@ -153,7 +184,7 @@ impl Certificate {
     /// which slopes and inequality prices are zero at a degenerate vertex.
     fn sizes(&self, y: &Line) -> Option<Vec<f64>> {
         let mut sizes = vec![0f64; self.bounds.len()];
-        *sizes.first_mut()? = 1.;
+        *sizes.get_mut(self.goal)? = 1.;
         for (&i, w) in y {
             for (&j, a) in &self.rows.get(i)?.form.coefficients {
                 let term = (w * a).to_f64()?.abs();
@@ -166,7 +197,13 @@ impl Certificate {
         Some(sizes)
     }
 
-    fn vertex(&self, y: &Line, sizes: &[f64], rounding: f64, start: Instant) -> Option<Q> {
+    fn vertex(
+        &self,
+        y: &Line,
+        sizes: &[f64],
+        rounding: f64,
+        start: Instant,
+    ) -> Option<(Line, Exact)> {
         let mut kept = y.clone();
         kept.retain(|&i, w| {
             let row = &self.rows[i];
@@ -182,34 +219,53 @@ impl Certificate {
             .iter()
             .enumerate()
             .filter_map(|(j, &size)| {
-                slopes
-                    .get(&j)
-                    .is_none_or(|s| s.to_f64().is_some_and(|v| v.abs() <= rounding * size))
-                    .then_some(j)
+                (!self.loose.contains(&j)
+                    && slopes
+                        .get(&j)
+                        .is_none_or(|s| s.to_f64().is_some_and(|v| v.abs() <= rounding * size)))
+                .then_some(j)
             })
             .collect();
         self.corrected(kept, level, false, start)
     }
 
-    pub(super) fn lower_bound(&self, point: &[Q], duals: &[f64]) -> Option<Q> {
+    /// Try the two sparse bases before allowing any row to take
+    /// part. The caller still has to verify a point or a bound.
+    pub(super) fn candidates<'b>(
+        &'b self,
+        y: &'b Line,
+    ) -> impl Iterator<Item = (Line, Exact)> + 'b {
         let start = Instant::now();
+        let sizes = self.sizes(y);
+        [1e-8, 1e-11]
+            .into_iter()
+            .filter_map(move |rounding| self.vertex(y, sizes.as_deref()?, rounding, start))
+            .chain(
+                std::iter::once_with(move || {
+                    self.corrected(y.clone(), BTreeSet::new(), true, start)
+                })
+                .flatten(),
+            )
+    }
+}
+
+impl Certificate {
+    pub(super) fn lower_bound(&self, point: &[Q], duals: &[f64]) -> Option<Q> {
+        let system = System::new(self);
         let y = self.weights(duals)?;
-        let form = self.cost(&y)?;
+        let form = system.cost(&y)?;
         let target = &self.sign * point.first()? - &self.tolerance;
         let mut best = minimum(&form, &self.bounds);
         if best.as_ref().is_some_and(|b| *b >= target) {
             return best;
         }
-        if let Some(sizes) = self.sizes(&y) {
-            for rounding in [1e-8, 1e-11] {
-                best = best.max(self.vertex(&y, &sizes, rounding, start));
-                if best.as_ref().is_some_and(|b| *b >= target) {
-                    return best;
-                }
+        for (_, corrected) in system.candidates(&y) {
+            best = best.max(minimum(&corrected, &self.bounds));
+            if best.as_ref().is_some_and(|b| *b >= target) {
+                break;
             }
         }
-        // A solver may report a zero price for a necessary inequality.
-        best.max(self.corrected(y, BTreeSet::new(), true, start))
+        best
     }
 }
 
@@ -259,7 +315,7 @@ mod tests {
             ],
         );
         let y = [1., 1. / 3.];
-        let raw = cert.cost(&cert.weights(&y).unwrap()).unwrap();
+        let raw = System::new(&cert).cost(&cert.weights(&y).unwrap()).unwrap();
         assert!(minimum(&raw, &cert.bounds).unwrap() < q(1));
         assert_eq!(cert.lower_bound(&[q(1), q(1)], &y), Some(q(1)));
     }

@@ -159,7 +159,7 @@ impl Domain {
         if name != "sum" || self.axes.is_empty() {
             return None;
         }
-        let inner = Domain::build(rt, &[domain], scope, true).ok()?;
+        let inner = Domain::build(rt, &[domain], scope, true, node.line).ok()?;
         let [axis] = inner.axes.as_slice() else {
             return None;
         };
@@ -306,7 +306,7 @@ mod tests {
             panic!("expected an assignment")
         };
         let env = Env::new();
-        let plan = Domain::build(&rt, &target.args, &env, false).unwrap();
+        let plan = Domain::build(&rt, &target.args, &env, false, target.line).unwrap();
         let mut prepared = None;
         plan.walk(&rt, &env, &mut |scope| {
             let sum = prepared
@@ -396,7 +396,8 @@ mod tests {
         scope.bind("i", vec![rt.labels.find("a").unwrap()], false);
         for stmt in &program.statements {
             if let Statement::Assign { target, value, .. } = stmt {
-                let plan = Domain::build(&rt, &target.args, &Env::default(), false).unwrap();
+                let plan =
+                    Domain::build(&rt, &target.args, &Env::default(), false, target.line).unwrap();
                 let prepared = plan.prepare_sum(&rt, target, *value, &scope);
                 assert_eq!(prepared.is_some(), target.name == "y", "{}", target.name);
             }
@@ -449,7 +450,7 @@ mod tests {
             panic!("expected an assignment")
         };
         let mut scope = Env::new();
-        let plan = Domain::build(&rt, &target.args, &scope, false).unwrap();
+        let plan = Domain::build(&rt, &target.args, &scope, false, target.line).unwrap();
         scope.bind("i", vec![rt.labels.find("a").unwrap()], false);
         assert_eq!(rt.eval(*value, &scope).unwrap(), 2.);
         assert!(plan.prepare_sum(&rt, target, *value, &scope).is_none());

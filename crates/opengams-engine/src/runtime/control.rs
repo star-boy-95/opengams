@@ -206,7 +206,7 @@ impl Runtime<'_> {
         let mut n = 0usize;
         match kind {
             Loop::Domain(id) => {
-                let domain = Domain::build(self, &[*id], env, true)?;
+                let domain = Domain::build(self, &[*id], env, true, line)?;
                 let mut scope = env.clone();
                 let mut size = 1usize;
                 let mut values = Vec::new();
@@ -375,6 +375,33 @@ mod tests {
             ..Job::default()
         })
     }
+    #[test]
+    fn scalar_conditions_evaluate_both_operands_of_and() {
+        for control in [
+            "if(C,x=1;);",
+            "while(C,x=1;);",
+            "repeat(x=x+1;until (C) or 1);",
+        ] {
+            let evaluate = |right: &str| {
+                let stmt = control.replace('C', &format!("0 and {right}"));
+                check(&format!(
+                    "scalar x /0/,y; option forlim=2; {stmt} y=uniform(0,1);"
+                ))
+            };
+            let out = evaluate("uniform(0,1)");
+            assert_eq!(
+                out["state"]["params"]["y"]["records"],
+                json!([[[], 0.21565873891392207]]),
+                "{control}: {out}"
+            );
+            let out = evaluate("(1/0)");
+            assert_eq!(
+                out["error"]["message"], "Division by zero",
+                "{control}: {out}"
+            );
+        }
+    }
+
     #[test]
     fn loop_rechecks_conditions_and_understands_continue() {
         let v = check(

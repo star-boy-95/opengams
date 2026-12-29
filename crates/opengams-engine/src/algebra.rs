@@ -18,6 +18,15 @@ pub enum Step {
 }
 
 impl Step {
+    /// At a jump, certification must cover both the rounded data value
+    /// used during generation and the operation on the written expression.
+    pub(crate) fn discontinuous(self) -> bool {
+        matches!(
+            self,
+            Self::Function("sign" | "trunc" | "frac" | "floor" | "ceil" | "round")
+        ) || matches!(self,Self::Binary(Op::Data(f)) if f.discontinuous())
+    }
+
     pub(crate) fn arity(self) -> usize {
         match self {
             Self::Number(_) | Self::Column(_) | Self::Absent(_) => 0,
@@ -26,6 +35,18 @@ impl Step {
             Self::SmoothMin(_) => 3,
         }
     }
+}
+
+/// Last complete expression on a postfix stack, including its root.
+pub(crate) fn suffix(ops: &[Step]) -> Option<&[Step]> {
+    let mut need = 1_usize;
+    for (i, step) in ops.iter().enumerate().rev() {
+        need = need - 1 + step.arity();
+        if need == 0 {
+            return Some(&ops[i..]);
+        }
+    }
+    None
 }
 
 #[derive(Clone, Default, Debug)]
@@ -152,17 +173,10 @@ fn cancel_offset(ops: &mut Vec<Step>, c: f64) -> bool {
     if op != Op::Add || !matches!(ops.first(),Some(Number(n)) if *n == -c) {
         return false;
     }
-    let mut need = 1_usize;
-    for (i, step) in ops[..ops.len() - 1].iter().enumerate().rev() {
-        need = need - 1 + step.arity();
-        if need == 0 {
-            if i != 1 {
-                return false;
-            }
-            ops.pop();
-            ops.remove(0);
-            return true;
-        }
+    if suffix(&ops[..ops.len() - 1]).is_some_and(|rhs| rhs.len() == ops.len() - 2) {
+        ops.pop();
+        ops.remove(0);
+        return true;
     }
     false
 }
@@ -338,10 +352,12 @@ impl Item {
     }
 }
 
+#[cfg(any(feature = "native", test))]
 pub fn collect(ops: &[Step], line: usize) -> Result<Option<Affine>> {
     fold(ops, line).map(|(affine, _)| affine)
 }
 
+#[cfg(any(feature = "native", test))]
 pub fn fold(ops: &[Step], line: usize) -> Result<(Option<Affine>, Vec<Step>)> {
     fold_marked(ops, line, &[], 0)
 }
@@ -370,19 +386,7 @@ pub(super) fn fold_marked(
     let mut markers = reductions[first..].iter().copied().peekable();
     for (i, &op) in ops.iter().enumerate().skip(start) {
         let top = match op {
-            Step::Number(x) if !x.is_finite() => {
-                let what = if x.is_nan() {
-                    "nan"
-                } else if x > 0. {
-                    "inf"
-                } else {
-                    "-inf"
-                };
-                return Err(Diagnostic::eval(
-                    line,
-                    format!("Non-finite numeric value ({what}) in equation expression"),
-                ));
-            }
+            Step::Number(x) if !x.is_finite() => return Err(activity::nonfinite(x, line)),
             Step::Number(x) => Form::number(x),
             Step::Column(j) => Linear(Affine::column(j)),
             Step::Absent(_) => return Err(bad()),

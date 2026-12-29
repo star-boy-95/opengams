@@ -19,6 +19,16 @@ fn clean(x: f64, tol: f64) -> f64 {
 }
 
 pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
+    let mut out = candidate(p, s, requested)?;
+    if matches!(out.model_status, 1 | 4 | 8 | 10)
+        && crate::proof::certificate::confirms_source(p, s.maximize, &out).is_none()
+    {
+        unproven(&mut out);
+    }
+    Ok(out)
+}
+
+fn candidate(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let start = std::time::Instant::now();
     let integer = s.kind == "mip";
     if requested == "simplex" && integer || requested == "bnb" && !integer {
@@ -358,6 +368,113 @@ pub(crate) fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Soluti
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn a_tiny_offset_can_decide_a_whole_unit_of_objective() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for (domain, kind) in [("positive", "lp"), ("binary", "mip")] {
+            let out = run(&Job {
+                source: format!(
+                    "{domain} variable x; positive variable y; variable z;
+                    equations f,g; f..z=e=x;
+                    g..sqrt(2)*sqrt(2)-2-1e-16+1e-16*x+y=l=0;
+                    x.up=1; model m/all/; solve m using {kind} maximizing z;"
+                ),
+                ..Job::default()
+            });
+            let s = &out["solves"][0];
+            assert!(
+                s["solve_status"] == 4 || s["model_status"] == 1 && s["objective"] == 1.,
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_recession_direction_must_fit_the_original_cone() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for solver in ["simplex", "highs"] {
+            if solver == "highs" && !opengams_native::HAS_HIGHS {
+                continue;
+            }
+            // The collected slope coincides with the larger number,
+            // but the written upper slope is two. Only the zero point
+            // satisfies both inequalities in the first case.
+            for (slope, status) in [("2.0000000000000004", 4), ("1.5", 1)] {
+                let out = run(&Job {
+                    source: format!(
+                        "positive variables x,y; variable z;
+                        equations f,g,h; f.. z=e=x; g.. y=l=sqrt(2)*sqrt(2)*x;
+                        h.. y=g={slope}*x; model m/all/; option lp={solver};
+                        solve m using lp maximizing z;"
+                    ),
+                    ..Job::default()
+                });
+                let s = &out["solves"][0];
+                assert_eq!(s["solve_status"], status, "{out}");
+                assert_eq!(s["model_status"] == 3, status == 1, "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancelled_coefficient_cannot_certify_the_wrong_endpoint() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The exact coefficient is negative, so x=1, y=0 is feasible.
+        // The rounded product is slightly greater than two and excludes
+        // that endpoint even though the row error is less than 1e-15.
+        for (domain, kind, solver) in [
+            ("positive", "lp", "simplex"),
+            ("binary", "mip", "bnb"),
+            ("positive", "lp", "highs"),
+            ("binary", "mip", "highs"),
+        ] {
+            if solver == "highs" && !opengams_native::HAS_HIGHS {
+                continue;
+            }
+            let out = run(&Job {
+                source: format!(
+                    "{domain} variable x; positive variable y; variable z;
+                    equations f,g; f..z=e=x; g..(sqrt(2)*sqrt(2)-2-1e-16)*x+y=l=0;
+                    x.up=1; model m/all/; option {kind}={solver};
+                    solve m using {kind} maximizing z;"
+                ),
+                ..Job::default()
+            });
+            let s = &out["solves"][0];
+            assert_eq!(s["solve_status"], 4, "{out}");
+            assert!(!matches!(s["model_status"].as_u64(), Some(1 | 8)), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_numerical_stop_does_not_certify_the_rounded_incumbent() {
+        if !opengams_native::HAS_HIGHS || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "variables x,y,z; x.lo=-1e12; x.up=1e12; y.lo=-1e12; y.up=1e12;
+                binary variable b; equations obj,e;
+                obj.. z=e=b+1000*x-1000.0000000001*y; e..x=e=y;
+                model m/all/; option mip=highs; solve m using mip min z;"
+                .into(),
+            ..Default::default()
+        });
+        let r = &out["solves"][0];
+        assert_eq!(r["solver"], "highs", "{out}");
+        if r["model_status"] == 1 {
+            // A solver able to settle the tiny slope must use the far bound.
+            assert!(r["objective"].as_f64().is_some_and(|v| v < -99.), "{r}");
+        } else {
+            assert_eq!(r["model_status"], 7, "{r}");
+            assert_eq!(r["solve_status"], 4, "{r}");
+        }
+    }
     #[test]
     fn irrational_coefficients_are_checked_before_accepting_a_basis() {
         if !opengams_native::precise::available() {

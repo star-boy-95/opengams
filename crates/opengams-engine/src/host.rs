@@ -7,6 +7,7 @@ use crate::ast::{Labels, LoadItem};
 use crate::error::{Diagnostic, Result};
 use crate::gdx::{self, Kind, Symbol, Value as Record};
 use crate::runtime::Runtime;
+use crate::source::Mode;
 use dimensions::Dimensions;
 use serde_json::{Value, json};
 use std::cell::OnceCell;
@@ -191,6 +192,37 @@ pub(crate) fn command(
 }
 
 impl Runtime<'_> {
+    /// executeTool names a GAMS utility. It must never dispatch arbitrary
+    /// text to the host. A request to open a local file can be skipped.
+    pub(crate) fn tool(&mut self, line: usize, command: &str, check: bool) -> Result<()> {
+        let name = command.split_whitespace().next().unwrap_or_default();
+        let message = format!(
+            "the GAMS tool {} is not available in OpenGAMS",
+            crate::error::quoted(name)
+        );
+        if !name.eq_ignore_ascii_case("win32.shellexecute") {
+            return Err(Diagnostic::new(
+                "NotSupportedError",
+                line,
+                0,
+                format!("executeTool: {message}"),
+            ));
+        }
+        if self.options.check_only {
+            return Ok(());
+        }
+        self.errorlevel = 1;
+        if check {
+            return Err(Diagnostic::eval(
+                line,
+                format!("executeTool failed: {message}"),
+            ));
+        }
+        self.log
+            .push(format!("executeTool: {message} and was left out"));
+        Ok(())
+    }
+
     pub(crate) fn execute_command(
         &mut self,
         line: usize,
@@ -354,8 +386,8 @@ impl Runtime<'_> {
         let request = json!({
             "language":block.language,"arguments":block.arguments,"body":block.body,"compile":compile,"pause":block.pause,
             "outputs":outputs,"env":env,"names":names,
-            "implicit":if compile{modes.enabled("ecimplicitload")}else{self.settings.get("ecimplicitload").copied()!=Some(0.)},
-            "default_merge":if !compile{"merge"}else if modes.enabled("multir"){"replace"}else if modes.enabled("multi"){"merge"}else{""},
+            "implicit":if compile{modes.has(Mode::EcImplicitLoad)}else{self.settings.get("ecimplicitload").copied()!=Some(0.)},
+            "default_merge":if !compile{"merge"}else if modes.has(Mode::MultiR){"replace"}else if modes.has(Mode::Multi){"merge"}else{""},
             "labels":(!compile).then_some(&self.labels.folded)
         });
         let hints = OnceCell::new();
@@ -454,6 +486,34 @@ impl Reply {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tool_failures_do_not_require_or_invoke_a_host() {
+        let run = |source: &str| {
+            crate::run(&crate::Job {
+                source: source.into(),
+                ..Default::default()
+            })
+        };
+        let out = run(
+            "scalar executeTool; executeTool=3; executeTool 'win32.ShellExecute doc'; executeTool=executeTool+errorLevel;",
+        );
+        assert!(out["state"].is_object(), "{out}");
+        assert_eq!(
+            out["state"]["log"][0],
+            "executeTool: the GAMS tool 'win32.ShellExecute' is not available in OpenGAMS and was left out"
+        );
+        let error = |s: &str| run(s)["error"]["kind"].clone();
+        assert_eq!(error("executeTool 'csvread file';"), "NotSupportedError");
+        assert_eq!(
+            error("executeTool.checkErrorLevel 'win32.ShellExecute file';"),
+            "EvaluationError"
+        );
+        assert_eq!(
+            error("executeTool.async 'win32.ShellExecute file';"),
+            "ParseError"
+        );
+    }
+
     use super::*;
     #[test]
     fn scanner_and_runtime_have_distinct_symbol_orders() {

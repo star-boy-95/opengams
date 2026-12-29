@@ -72,6 +72,7 @@ pub struct Runtime<'a> {
     pub vars: BTreeMap<String, Fields>,
     pub eqs: BTreeMap<String, Fields>,
     pub models: crate::model::Models<'a>,
+    pub(crate) symbolic_orders: crate::generate::Orders,
     pub settings: BTreeMap<String, f64>,
     formats: BTreeMap<String, Vec<u32>>,
     pub solver_names: BTreeMap<String, String>,
@@ -108,6 +109,7 @@ impl<'a> Runtime<'a> {
             vars: BTreeMap::new(),
             eqs: BTreeMap::new(),
             models: Default::default(),
+            symbolic_orders: Default::default(),
             settings: BTreeMap::from([
                 ("decimals".into(), 3.),
                 ("optcr".into(), 1e-6),
@@ -289,6 +291,7 @@ impl<'a> Runtime<'a> {
         for stmt in &self.program.statements {
             match stmt {
                 Statement::Declare(items) => {
+                    self.symbolic_orders.invalidate();
                     for item in items {
                         if item.kind == SymbolKind::Eq && !self.models.order.contains(&item.name) {
                             self.models.order.push(item.name.clone());
@@ -342,6 +345,11 @@ impl<'a> Runtime<'a> {
                 check,
                 wait,
             } => self.execute_command(*line, "execute", command, *check, *wait)?,
+            Statement::Tool {
+                line,
+                command,
+                check,
+            } => self.tool(*line, command, *check)?,
             Statement::Embedded(line) => self.embedded(*line)?,
             Statement::Put(p) => self.put_statement(p, env)?,
             Statement::Exchange(e) => {
@@ -451,7 +459,7 @@ impl<'a> Runtime<'a> {
                 }
             }
         }
-        let mut plan = Domain::build(self, &target.args, env, false)?;
+        let mut plan = Domain::build(self, &target.args, env, false, target.line)?;
         let mut guard = if is_set {
             cond.and_then(|id| plan.prepare_guard(self, target, id, env))
         } else {
@@ -466,7 +474,10 @@ impl<'a> Runtime<'a> {
         }
         let mut staged = Vec::new();
         let mut reduction = None;
-        plan.walk(self, env, &mut |scope| {
+        let relation = (!is_set && !plan.axes.is_empty())
+            .then(|| self.tuple_factor(value))
+            .flatten();
+        plan.walk_assignment(self, env, is_set, &mut |scope| {
             let Some(key) = self.key(&target.args, scope)? else {
                 return Ok(());
             };
@@ -483,6 +494,12 @@ impl<'a> Runtime<'a> {
             }
             if staged.len() >= MAX_ASSIGNMENT_RECORDS {
                 return Err(Diagnostic::gap(line, "assignment record limit"));
+            }
+            if let Some(filter) = relation
+                && !self.domain_guard(filter, scope)?
+            {
+                staged.push((key, 0.));
+                return Ok(());
             }
             let sum = reduction.get_or_insert_with(|| plan.prepare_sum(self, target, value, scope));
             let x = match sum {
@@ -518,8 +535,8 @@ impl<'a> Runtime<'a> {
                 self.size_for_keys(&root, None, line)?;
             }
         } else if let Some(p) = self.params.get_mut(name) {
-            if replacement.is_some_and(|update| update.clear) {
-                p.clear();
+            if let Some(outside) = replacement.and_then(|update| update.outside) {
+                p.replace(outside);
             }
             for (key, x) in staged {
                 p.set(key, x);
@@ -593,6 +610,12 @@ impl<'a> Runtime<'a> {
             Expr::Binary(op, a, b) => {
                 arithmetic::binary(*op, self.eval(*a, env)?, self.eval(*b, env)?, line)
             }
+            Expr::Chain(chain) => chain
+                .links
+                .iter()
+                .try_fold(self.eval(chain.first, env)?, |a, link| {
+                    arithmetic::binary(link.op, a, self.eval(link.right, env)?, link.line)
+                }),
             Expr::Call(name, args) => self.function(name, args, env, line),
             Expr::Ref(r) => self.read(r, env),
             Expr::Tuple(_) | Expr::Text(_) => Err(Diagnostic::gap(line, "non-numeric expression")),
@@ -631,7 +654,13 @@ impl<'a> Runtime<'a> {
             }
             ("ord" | "card", _) => return self.order_or_card(name, args, env, line),
             ("sameas" | "diag", [a, b]) => {
-                return Ok(flag(self.label_text(*a, env)? == self.label_text(*b, env)?));
+                // sameas compares labels, including their trailing-blank
+                // rule. diag retains raw blanks on literal operands.
+                let text = |id| match &self.program.exprs[id].expr {
+                    Expr::Text(s) if name == "diag" => Ok(s.to_ascii_lowercase()),
+                    _ => self.label_text(id, env),
+                };
+                return Ok(flag(text(*a)? == text(*b)?));
             }
             ("sum" | "prod" | "smin" | "smax" | "sameas" | "diag", _) => {
                 return Err(Diagnostic::gap(line, format!("{name}()")));
@@ -666,6 +695,34 @@ mod tests {
         assert_eq!(v["state"]["displays"][1]["data"], -1.0);
         assert_eq!(v["state"]["names"]["x"], "X");
     }
+    #[test]
+    fn sameas_ignores_only_trailing_blanks_and_diag_retains_raw_text() {
+        let out = sample(
+            "scalar same, different;
+             same=sameas('A  ','a  ')+diag('A','a')+sameas('New ','NEW ')+sameas('a','A ');
+             different=diag('A ','a')+sameas(' a','A ')+diag('New ','new  ');",
+        );
+        let p = &out["state"]["params"];
+        assert_eq!(p["same"]["records"], json!([[[], 4.]]), "{out}");
+        assert_eq!(p["different"]["records"], json!([]), "{out}");
+        assert_eq!(out["state"]["labels"], json!([]), "{out}");
+    }
+
+    #[test]
+    fn padded_sameas_guards_match_an_alias_label() {
+        let out = sample(
+            "set i /n1*n20/; alias(i,j);
+             parameter known(i) /n2 7/, matched(i), padded(i); scalar copies;
+             matched(j)$sameas('N2',j)=known('N2   ');
+             padded(j)$diag(j,'n2 ')=1/0;
+             copies=sum(i$sameas(i,'N2 '),1)+sum(j$diag('N2',j),1);",
+        );
+        let p = &out["state"]["params"];
+        assert_eq!(p["matched"]["records"], json!([[["n2"], 7.]]), "{out}");
+        assert_eq!(p["padded"]["records"], json!([]), "{out}");
+        assert_eq!(p["copies"]["records"], json!([[[], 2.]]), "{out}");
+    }
+
     #[test]
     fn lazy_dollar_and_ifthen() {
         let v = sample("scalar a; a=ifthen(0,1/0,3)+(1/0)$0; display a;");

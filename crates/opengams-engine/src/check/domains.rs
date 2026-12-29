@@ -6,6 +6,7 @@ use crate::arithmetic::Op;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::runtime::Runtime;
+use crate::source::Mode;
 use std::collections::HashMap;
 
 struct Literal {
@@ -248,7 +249,7 @@ impl Checker<'_> {
                 ),
             ));
         }
-        if self.source.modes(r.line).enabled("uni") {
+        if self.source.modes(r.line).has(Mode::Uni) {
             return Ok(());
         }
         let mut labels = Vec::new();

@@ -12,6 +12,7 @@ use crate::arithmetic::{self, Op};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::lexer::{Kind, Token, lex};
+use crate::source::Mode;
 use crate::source::Source;
 use std::collections::BTreeMap;
 
@@ -46,6 +47,7 @@ fn parse_program(source: &Source, partial: bool) -> Result<Program> {
         tokens: lex(&source.text)?,
         pos: 0,
         nesting: 0,
+        peeled: 0,
         next_batch: 0,
         program: Program::default(),
     };
@@ -126,6 +128,7 @@ struct Parser<'s> {
     tokens: Vec<Token>,
     pos: usize,
     nesting: usize,
+    peeled: usize,
     next_batch: usize,
     program: Program,
 }
@@ -229,14 +232,14 @@ impl Parser<'_> {
         }
         match token.text.to_ascii_lowercase().as_str() {
             "endif" | "endloop" | "endwhile" | "endfor"
-                if self.source.modes(line).enabled("end") =>
+                if self.source.modes(line).has(Mode::End) =>
             {
                 Err(token.error(format!(
                     "Unexpected {} without matching opening block",
                     token.describe()
                 )))
             }
-            "else" | "elseif" if self.source.modes(line).enabled("end") => {
+            "else" | "elseif" if self.source.modes(line).has(Mode::End) => {
                 Err(token.error(format!(
                     "Unexpected {} without matching 'if' block",
                     token.describe()
@@ -274,15 +277,18 @@ impl Parser<'_> {
             "solve" => self.solve(),
             "option" | "options" => self.options(),
             "table" => self.table(SymbolKind::Param, ""),
-            "set" | "sets" | "parameter" | "parameters"
-                if self.tokens.get(self.pos + 1).is_some_and(|t| t.is("table")) =>
+            "set" | "sets" if self.tokens.get(self.pos + 1).is_some_and(|t| t.is("table")) => {
+                self.next();
+                self.table(SymbolKind::Set, "")
+            }
+            // A parameter may itself be named "table". A table
+            // declaration has a separate name and an index list.
+            "parameter" | "parameters"
+                if matches!(&self.tokens[self.pos + 1..], [table, name, open, ..]
+                    if table.is("table") && name.kind == Kind::Name && open.is("(")) =>
             {
-                let kind = if self.next().text.to_ascii_lowercase().starts_with('s') {
-                    SymbolKind::Set
-                } else {
-                    SymbolKind::Param
-                };
-                self.table(kind, "")
+                self.next();
+                self.table(SymbolKind::Param, "")
             }
             "set" | "sets" => self.declarations(SymbolKind::Set, ""),
             "singleton" => {
@@ -351,19 +357,31 @@ impl Parser<'_> {
                 self.take(";");
                 Ok(Statement::Embedded(line))
             }
-            "execute" => {
-                self.next();
+            "execute" | "executetool"
+                if token.is("execute")
+                    || self.tokens.get(self.pos + 1).is_some_and(|t| {
+                        t.kind == Kind::Text
+                            || t.is(".")
+                                && self
+                                    .tokens
+                                    .get(self.pos + 2)
+                                    .is_some_and(|a| a.is("async") || a.is("checkerrorlevel"))
+                    }) =>
+            {
+                let keyword = self.next();
+                let tool = keyword.is("executetool");
                 let mut check = false;
                 let mut wait = true;
                 if self.peek().line == line && self.take(".") {
                     let attr = self.name()?;
                     match attr.text.to_ascii_lowercase().as_str() {
                         "checkerrorlevel" => check = true,
-                        "async" => wait = false,
+                        "async" if !tool => wait = false,
                         _ => {
-                            return Err(
-                                attr.error(format!("Unsupported statement execute.{}", attr.text))
-                            );
+                            return Err(attr.error(format!(
+                                "Unsupported statement {}.{}",
+                                keyword.text, attr.text
+                            )));
                         }
                     }
                 }
@@ -372,6 +390,13 @@ impl Parser<'_> {
                 }
                 let command = self.next().text;
                 self.take(";");
+                if tool {
+                    return Ok(Statement::Tool {
+                        line,
+                        command,
+                        check,
+                    });
+                }
                 Ok(Statement::Command {
                     line,
                     command,
@@ -387,12 +412,29 @@ impl Parser<'_> {
                 let mut items = Vec::new();
                 while !self.end() && !self.at(";") {
                     items.push(self.expr(0, 0)?);
-                    if !self.take(",")
-                        && (self.peek().line == self.prev().line
-                            || !matches!(self.peek().kind, Kind::Name | Kind::Text)
-                            || self.keyword()
-                            || self.starts_assignment())
+                    if self.take(",") {
+                        continue;
+                    }
+                    let next = self.peek();
+                    if self.keyword() || !matches!(next.kind, Kind::Name | Kind::Text) {
+                        break;
+                    }
+                    if next.line != self.prev().line {
+                        if self.starts_assignment() {
+                            break;
+                        }
+                    } else if next.kind != Kind::Name
+                        || listed(
+                            "else elseif endif endloop endfor endwhile until",
+                            &next.text,
+                        )
+                        || !self
+                            .tokens
+                            .get(self.pos + 1)
+                            .is_some_and(|t| t.line == next.line && (t.is(",") || t.is(";")))
                     {
+                        // On one line only an unambiguous trailing
+                        // bare name can follow without a comma.
                         break;
                     }
                 }
@@ -617,7 +659,7 @@ impl Parser<'_> {
                 let mut dim = domain.len();
                 let delimited = !scalar
                     && (start.line..=self.peek().line)
-                        .any(|n| self.source.modes(n).enabled("delim"));
+                        .any(|n| self.source.modes(n).has(Mode::Delim));
                 let raw = if delimited {
                     if matches!(kind, SymbolKind::Var | SymbolKind::Eq) {
                         return Err(Diagnostic::parse(
@@ -679,6 +721,13 @@ impl Parser<'_> {
             return Err(keyword.empty_declaration());
         }
         self.take(";");
+        if matches!(
+            keyword.text.to_ascii_lowercase().as_str(),
+            "parameter" | "parameters"
+        ) && items[0].name == "table"
+        {
+            self.scan_table_spelling(start, &items);
+        }
         Ok(Statement::Declare(items))
     }
 
@@ -707,7 +756,10 @@ impl Parser<'_> {
     // Every operator is left associative, including power. Unary signs bind
     // less tightly than power, except on the right hand side of a power.
     fn expr(&mut self, min: u8, depth: usize) -> Result<Id> {
-        if depth >= 96 {
+        // The native stack and the reference parser have separate
+        // budgets. Leave room for statement and function frames near
+        // the reference limit, which depends on the invoking host.
+        if depth >= 96 || self.peeled * 10 + depth * 12 >= 9_800 {
             return Err(too_deep(self.peek().line));
         }
         let line = self.peek().line;
@@ -723,14 +775,13 @@ impl Parser<'_> {
             let x = self.expr(3, depth + 1)?;
             self.program.exprs.add(line, Expr::Not(x))?
         } else {
-            self.primary(depth + 1)?
+            // The recursive call in args, an aggregate or a subscript
+            // counts the next level. Entering a primary adds none.
+            self.primary(depth)?
         };
         loop {
             let tok = self.peek();
-            if !matches!(tok.kind, Kind::Name | Kind::Op) {
-                break;
-            }
-            let Some((op, prec)) = Op::parse(&tok.text.to_ascii_lowercase()) else {
+            let Some((op, prec)) = self.infix() else {
                 break;
             };
             if prec < min
@@ -741,13 +792,53 @@ impl Parser<'_> {
             let line = tok.line;
             self.pos += 1;
             let right = self.expr(prec + 1, depth + 1)?;
-            left = self
-                .program
-                .exprs
-                .add(line, Expr::Binary(op, left, right))?;
+            let link = Link { op, right, line };
+            left = self.infix_run(left, link, prec, depth)?;
         }
         Ok(left)
     }
+
+    /// Keep short expressions in the binary form used by sparse pattern
+    /// matching. A long run is one node whose links execute left to right.
+    fn infix_run(&mut self, left: Id, first: Link, prec: u8, depth: usize) -> Result<Id> {
+        let Link { op, right, line } = first;
+        if !matches!(prec, 1 | 2 | 5 | 6 | 8) || matches!(op, Op::Lag | Op::Lead) {
+            return self.program.exprs.add(line, Expr::Binary(op, left, right));
+        }
+        let mut links = Vec::new();
+        while let Some((op, level)) = self.infix() {
+            if level != prec || matches!(op, Op::Lag | Op::Lead) {
+                break;
+            }
+            let line = self.peek().line;
+            self.pos += 1;
+            let right = self.expr(prec + 1, depth + 1)?;
+            links.push(Link { op, right, line });
+        }
+        if links.len() < 32 {
+            return std::iter::once(first)
+                .chain(links)
+                .try_fold(left, |base, next| {
+                    self.program
+                        .exprs
+                        .add(next.line, Expr::Binary(next.op, base, next.right))
+                });
+        }
+        let end = links.last().map_or(line, |link| link.line);
+        links.insert(0, first);
+        self.program
+            .exprs
+            .add(end, Expr::Chain(Chain { first: left, links }))
+    }
+
+    fn infix(&self) -> Option<(Op, u8)> {
+        let tok = self.peek();
+        if !matches!(tok.kind, Kind::Name | Kind::Op) {
+            return None;
+        }
+        Op::parse(&tok.text.to_ascii_lowercase())
+    }
+
     fn args(&mut self, depth: usize) -> Result<Vec<Id>> {
         let mut args = Vec::new();
         if !self.take(")") {
@@ -766,10 +857,69 @@ impl Parser<'_> {
         }
         Ok(args)
     }
+    /// Peel a sequence of redundant parentheses as one group. Only the
+    /// innermost pair may contain operators, commas or other parentheses.
+    /// A sibling operand after one of the closers requires normal parsing.
+    fn group(&mut self, line: usize, depth: usize) -> Result<Vec<Id>> {
+        let tokens = &self.tokens[self.pos..];
+        let extra = tokens.iter().take_while(|t| t.is("(")).count();
+        if extra == 0 {
+            return self.args(depth);
+        }
+        // The reference has a 10,000-frame parser budget and uses at
+        // least ten frames per parenthesized expression. Even when the
+        // groups can be peeled in a loop, reject excessive nesting.
+        if extra >= 999 {
+            return Err(Diagnostic::parse(line, 0, crate::ast::NESTING_ERROR));
+        }
+        let mut open = extra + 1;
+        let mut peel = extra;
+        for token in &tokens[extra..] {
+            if token.is(")") {
+                open -= 1;
+                if open == 0 {
+                    self.pos += peel;
+                    self.peeled += peel;
+                    let args = self.args(depth);
+                    self.peeled -= peel;
+                    let args = args?;
+                    for _ in 0..peel {
+                        self.expect(")")?;
+                    }
+                    return Ok(args);
+                }
+            } else {
+                // In ((a)+(b)) the inner closers do not belong to
+                // the same pair. Only peel levels above every operand.
+                peel = peel.min(open - 1);
+                if peel == 0 || token.is(";") {
+                    break;
+                }
+                if token.is("(") {
+                    open += 1;
+                }
+            }
+        }
+        self.args(depth)
+    }
+
     fn primary(&mut self, depth: usize) -> Result<Id> {
         let token = self.next();
         let line = token.line;
         let expr = match token.kind {
+            // Directives read binary64 constants. The model's tighter
+            // numeric-literal range applies only when text is expanded
+            // into model data, not while computing the substitution.
+            Kind::Number if let Some(input @ constant::Input::Directive(_)) = self.compile_time => {
+                let value = token
+                    .text
+                    .parse::<f64>()
+                    .map_err(|_| input.operand_error(&token))?;
+                if !value.is_finite() {
+                    return Err(input.fail(line, "overflow"));
+                }
+                Expr::Number(value)
+            }
             Kind::Number => Expr::Number(arithmetic::literal(
                 &token.text,
                 line,
@@ -783,7 +933,7 @@ impl Parser<'_> {
                 if reserved(&name) {
                     if name == "undf"
                         && self.compile_time.is_none()
-                        && !self.source.modes(line).enabled("undf")
+                        && !self.source.modes(line).has(Mode::Undf)
                     {
                         return self
                             .program
@@ -829,7 +979,7 @@ impl Parser<'_> {
                 }
             }
             Kind::Op if token.is("(") => {
-                let args = self.args(depth)?;
+                let args = self.group(line, depth)?;
                 if args.len() == 1 {
                     return Ok(args[0]);
                 }
@@ -947,6 +1097,7 @@ pub(super) fn compile_value(
         tokens,
         pos: 0,
         nesting: 0,
+        peeled: 0,
         next_batch: 0,
         program,
     };
@@ -990,6 +1141,7 @@ pub fn constant(text: &str, line: usize, source: &Source) -> Result<f64> {
         tokens,
         pos: 0,
         nesting: 0,
+        peeled: 0,
         next_batch: 0,
         program: Program::default(),
     };
@@ -1007,6 +1159,67 @@ pub fn constant(text: &str, line: usize, source: &Source) -> Result<f64> {
 mod tests {
     use super::*;
     use crate::{Job, source::preprocess};
+
+    #[test]
+    fn long_runs_keep_left_associativity_and_precedence() {
+        let out = crate::run(&Job {
+            source: format!(
+                "scalar r,p,q; r=10{}; p=8{}; q=1$(0{} or 1);",
+                " - 3 + 2 * 1".repeat(3000),
+                " / 4 * 4".repeat(3000),
+                " and 1".repeat(3000),
+            ),
+            ..Default::default()
+        });
+        let scalars = &out["state"]["params"];
+        assert_eq!(scalars["r"]["records"][0][1], -2990., "{out}");
+        assert_eq!(scalars["p"]["records"][0][1], 8.);
+        assert_eq!(scalars["q"]["records"][0][1], 1.);
+    }
+
+    #[test]
+    fn a_late_error_uses_the_operator_line_and_domain_guards_still_short_circuit() {
+        let conditions = " and 1".repeat(2048);
+        let out = crate::run(&Job {
+            source: format!(
+                "scalar p; p$(0{conditions} and 1/0)=1;\np=2{}\n / 0\n * 1;",
+                " * 1".repeat(2048)
+            ),
+            ..Default::default()
+        });
+        assert_eq!(out["error"]["line"], 3, "{out}");
+        assert_eq!(out["error"]["kind"], "EvaluationError");
+        let eager = crate::run(&Job {
+            source: format!("scalar p; p=0{conditions} and 1/0;"),
+            ..Default::default()
+        });
+        assert_eq!(eager["error"]["line"], 1, "{eager}");
+    }
+
+    #[test]
+    fn long_symbolic_sums_keep_the_first_column_and_sign_of_each_term() {
+        let out = crate::run(&Job {
+            source: format!(
+                "variable x,y,z; equations cost,fx,fy; cost..z=e=1{};
+                fx..x=e=3; fy..y=e=5; model m/all/; option lp=simplex;
+                solve m using lp min z;",
+                " + 2*y - x".repeat(2000)
+            ),
+            ..Default::default()
+        });
+        let solve = &out["solves"][0];
+        assert_eq!(
+            solve["columns"],
+            serde_json::json!([["z", []], ["y", []], ["x", []]]),
+            "{out}"
+        );
+        assert_eq!(
+            solve["primal"],
+            serde_json::json!([14001., 5., 3.]),
+            "{out}"
+        );
+    }
+
     #[test]
     fn missing_terminator_preserves_scanner_spellings_only() {
         let src = preprocess(&Job {
@@ -1142,12 +1355,43 @@ mod tests {
 
     #[test]
     fn limits_untrusted_nesting() {
-        let src = preprocess(&Job {
-            source: format!("display {}1{};", "(".repeat(5000), ")".repeat(5000)),
+        let out = crate::run(&Job {
+            source: format!("scalar p;\np={}1{};", "(".repeat(50000), ")".repeat(50000)),
             ..Job::default()
-        })
-        .unwrap();
-        assert!(parse(&src).is_err());
+        });
+        assert_eq!(out["error"]["kind"], "ParseError");
+        assert_eq!(out["error"]["line"], 2);
+        assert_eq!(out["error"]["col"], 0);
+    }
+
+    #[test]
+    fn nested_groups_track_the_total_across_separate_runs() {
+        let out = crate::run(&Job {
+            source: format!(
+                "scalar p; p={0}2*{0}1{1}{1};",
+                "(".repeat(600),
+                ")".repeat(600)
+            ),
+            ..Job::default()
+        });
+        assert_eq!(out["unsupported"]["line"], 1, "{out}");
+    }
+
+    #[test]
+    fn nested_calls_and_groups_preserve_the_enclosing_expression() {
+        let out = crate::run(&Job {
+            source: format!(
+                "scalar r,p; r={}((3+4)*2-15){};p=({}-2{} + 1)*4;",
+                "(".repeat(700),
+                ")".repeat(700),
+                "abs(".repeat(80),
+                ")".repeat(80)
+            ),
+            ..Job::default()
+        });
+        let scalars = &out["state"]["params"];
+        assert_eq!(scalars["r"]["records"][0][1], -1., "{out}");
+        assert_eq!(scalars["p"]["records"][0][1], 12., "{out}");
     }
 
     #[test]
@@ -1172,6 +1416,19 @@ mod tests {
             v["error"]["message"],
             "Expected 'Variable(s)' after 'Positive'"
         );
+    }
+
+    #[test]
+    fn display_can_omit_a_comma_before_a_bare_name() {
+        let out = crate::run(&Job {
+            source: "scalars a /1/, b /2/, c /3/; display a b, c\na; display a b\n=1; a=5;".into(),
+            ..Default::default()
+        });
+        let display = out["state"]["displays"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{out}"));
+        assert_eq!(display.len(), 5);
+        assert_eq!(display[1]["label"], "b");
     }
 
     #[test]

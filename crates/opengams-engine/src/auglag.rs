@@ -616,6 +616,14 @@ fn solve_inner(p: &Problem, s: &Solve, refine: bool) -> Result<Solution> {
     if let Some(shift) = shifted {
         shift.restore(p, &mut solution, s.line)?;
     }
+    // Refined and rescaled candidates need the same final check in
+    // original units. First-order stationarity alone also holds at saddles.
+    if solution.model_status == 2
+        && Model::new(p, s.maximize).box_curvature(&solution.primal, &clock, s.line) != Some(true)
+    {
+        solution.model_status = 7;
+        solution.solve_status = if clock.expired() { 3 } else { 4 };
+    }
     Ok(solution)
 }
 

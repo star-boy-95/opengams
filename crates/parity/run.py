@@ -26,7 +26,7 @@ import output_files
 import steel
 from claims import audit
 from controlled import scratch
-from random_models import program
+from random_models import check_cancellation, program, review
 from reference import REFERENCE, ROOT, observe
 from observations import diff
 
@@ -35,12 +35,28 @@ from scripts import corpus_sweep as corpus
 if corpus.ROOT != REFERENCE.root:
     raise RuntimeError("The corpus script must come from the selected reference")
 
-GROUPS = ("tests", "library", "tutorials", "public", "random", "steel", "manage")
+GROUPS = (
+    "tests",
+    "library",
+    "tutorials",
+    "public",
+    "random",
+    "random-review",
+    "steel",
+    "manage",
+)
 STEEL = "eunseong-park/mm2004-replication"
 
 
-def public(work, cache):
+def public(work, cache, repositories=None):
+    """Apply a repository selection before unpacking or reading any source."""
+    if repositories is not None:
+        unknown = repositories - {name for name, _, _ in corpus.CORPUS}
+        if unknown or not repositories:
+            raise ValueError(f"Empty or unknown public selection: {sorted(unknown)}")
     for repo, commit, _ in corpus.CORPUS:
+        if repositories is not None and repo not in repositories:
+            continue
         slug = corpus.slug(repo, commit)
         folder = work / "public" / slug
         if not folder.exists():
@@ -93,9 +109,8 @@ def cases(group, args):
     elif group in ("public", "steel"):
         if not args.cache:
             raise SystemExit("Use --cache with a pinned corpus_sweep.py cache")
-        for name, job, folder in public(args.work, args.cache):
-            if group == "public" or name.startswith(STEEL + "/"):
-                yield name, job, folder
+        repos = {STEEL} if group == "steel" else getattr(args, "public_recheck", None)
+        yield from public(args.work, args.cache, repos)
     elif group == "manage":
         root = args.work / "private" / "manage"
         if not root.is_dir():
@@ -106,6 +121,10 @@ def cases(group, args):
         for n, folder in enumerate(sorted(root.glob("job-*")), 1):
             job = json.loads((folder / "job.json").read_text())
             yield f"step-{n:03}", job, folder / "inputs"
+    elif group == "random-review":
+        for seed in range(args.start, args.start + args.count):
+            name, job = review(seed)
+            yield name, job, None
     elif group == "random":
         for seed in range(args.start, args.start + args.count):
             yield (
@@ -474,6 +493,19 @@ def summary_row(group, observations):
     ]
 
 
+def public_baseline(full, recheck):
+    """Match a new sample against exactly the same jobs in the earlier run."""
+    previous = {entry["key"]: entry for entry in full}
+    keys = [entry["key"] for entry in recheck]
+    if not keys or len(set(keys)) != len(keys) or len(previous) != len(full):
+        raise ValueError("Empty public recheck or duplicate observation key")
+    if not previous:
+        return []
+    if any(key not in previous for key in keys):
+        raise ValueError("Public recheck does not match the recorded corpus")
+    return [previous[key] for key in keys]
+
+
 def report(work):
     fallback = {}
     rows = []
@@ -497,13 +529,43 @@ def report(work):
         else "MANAGE counts source invocations replayed with captured inputs. These are\n"
         "intermediate checks. An end-to-end run must produce its own inputs for later steps.\n"
     )
-    for group in GROUPS:
-        path = work / (group + ".jsonl")
+    groups = list(GROUPS)
+    if (work / "public-recheck.jsonl").exists():
+        groups.insert(groups.index("public") + 1, "public recheck")
+    public_run = []
+    public_note = ""
+    review_note = ""
+    for group in groups:
+        path = work / (group.replace(" ", "-") + ".jsonl")
         if path.exists():
             with path.open() as stream:
                 data = list(map(json.loads, stream))
                 row = summary_row(group, data)
-                gaps.count(group, data, fallback)
+                if group == "random-review":
+                    checks = [r["analytic"] for r in data if "analytic" in r]
+                    review_note = (
+                        "The separate random-review series covers changing domains, $onUni,\n"
+                        "tuple filters, text, control flow, cancellation, circular shifts and\n"
+                        "computed subscripts. For the cancellation cases the exact maximum\n"
+                        "is known from the sign of a perturbation. The independent check\n"
+                        f"found {sum(c['python'] == 'wrong' for c in checks)} incorrect Python and "
+                        f"{sum(c['rust'] == 'wrong' for c in checks)} incorrect Rust verdicts in {len(checks)} cases.\n"
+                        "Withholding a Python verdict still counts as a comparison difference.\n"
+                    )
+                if group == "public":
+                    public_run = data
+                if group == "public recheck":
+                    earlier = public_baseline(public_run, data)
+                    public_note = "The public recheck covers a selected subset.\n"
+                    if earlier:
+                        prior = summary_row(group, earlier)
+                        public_note += (
+                            f"On these same {prior[1]} inputs the full public run had {prior[2]} original\n"
+                            f"matches and {prior[5]} user matches. Fallback counts use the full run\n"
+                            "and exclude the overlapping recheck.\n"
+                        )
+                if group != "public recheck" or not public_run:
+                    gaps.count(group, data, fallback)
                 for r in data:
                     claims = r.get("claims") or {}
                     if not any(claims.values()):
@@ -511,6 +573,7 @@ def report(work):
                     key = {
                         "tests": r["name"].rsplit(".", 1)[-1],
                         "random": r["name"],
+                        "random-review": r["name"],
                         "manage": "private invocation",
                     }.get(group, r.get("key", "")[:12])
                     for k, label in [
@@ -563,10 +626,17 @@ feature gap never counts as a matching refusal. Crashes are differences.
 An unavailable reference, timeout or job requiring external execution stays
 unmeasured. See [STATUS.md](STATUS.md) for reproduction and coverage limits.
 
+Two known diagnostic and language differences remain visible to the
+comparator. Rust reports the origin of malformed embedded values where
+Python can return line 0. Rust's `sameas('a','a ')` ignores the trailing
+blank and returns 1. Python 0.6.4 returns 0.
+
 Tests are distinct source jobs recorded during discovery. Tutorials count
 runnable GAMS blocks. The steel row repeats one program from the public
 corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
 """
+        + public_note
+        + review_note
         + comparison
         + manage_note
         + gaps.note(fallback)
@@ -586,6 +656,11 @@ def main():
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--bin", type=Path, default=ROOT / "target/release/ogrun")
     parser.add_argument("--cache", type=Path)
+    parser.add_argument(
+        "--public-recheck",
+        type=Path,
+        help="read one pinned repository name per line and save a separate public row",
+    )
     parser.add_argument("--count", type=int, default=5000)
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--timeout", type=float, default=60)
@@ -615,6 +690,10 @@ def main():
     args = parser.parse_args()
     args.bin = args.bin.resolve()
     args.work = args.work.resolve()
+    if args.public_recheck is not None:
+        if "public" not in args.groups:
+            parser.error("--public-recheck requires the public group")
+        args.public_recheck = set(args.public_recheck.read_text().splitlines())
     if any(args.work.is_relative_to(root) for root in (ROOT, REFERENCE.root)):
         parser.error("keep inputs and observations outside the checkout and reference")
     try:
@@ -627,6 +706,14 @@ def main():
             print(group, "no inputs")
             continue
         path = args.work / (group + ".jsonl")
+        if group == "public" and args.public_recheck is not None:
+            if path.exists():
+                with path.open() as stream:
+                    public_baseline(
+                        list(map(json.loads, stream)),
+                        [{"key": cache_key(j, n)} for n, j, _ in items],
+                    )
+            path = args.work / "public-recheck.jsonl"
         stats = Counter()
         users = Counter()
         audited = wrong = 0
@@ -680,6 +767,16 @@ def main():
                     "oracle_failure": ref.get("failure"),
                 }
                 metrics(ref, out, entry, args.work)
+                if group == "random-review" and (
+                    analytic := check_cancellation(name, ref, out)
+                ):
+                    entry["analytic"] = analytic
+                    if (
+                        analytic["rust"] == "wrong"
+                        and entry["claims"] is not None
+                        and 1 not in entry["claims"]["wrong"]
+                    ):
+                        entry["claims"]["wrong"].append(1)
                 if not private and entry["user_reason"] == "output bytes unavailable":
                     # Legacy caches store just hashes. Replay without
                     # replacing the original observation or timings.

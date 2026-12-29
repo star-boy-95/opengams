@@ -1,6 +1,7 @@
 //! Variables and equations share five sparse fields. Ordinary writes keep
 //! exceptions to the default. Solver records preserve explicit zeroes.
 use crate::arithmetic::{self, Op, number};
+use crate::source::Mode;
 mod bulk;
 mod declaration;
 use crate::ast::*;
@@ -169,10 +170,10 @@ impl Runtime<'_> {
     fn attr<'a>(&self, r: &'a Reference) -> &'a str {
         if r.attr.is_empty() {
             let modes = self.source.modes(r.line);
-            if modes.enabled("dotscale") {
+            if modes.has(Mode::DotScale) {
                 return "scale";
             }
-            if modes.enabled("dotl") {
+            if modes.has(Mode::DotL) {
                 return "l";
             }
         }
@@ -250,7 +251,7 @@ impl Runtime<'_> {
                 format!("Unknown {kind} attribute '.{attr}' on '{name}'"),
             ));
         }
-        let mut plan = Domain::build(self, &r.args, env, false)?;
+        let mut plan = Domain::build(self, &r.args, env, false, r.line)?;
         plan.filters.extend(cond);
         if let Some(bulk) = bulk::prepare(self, &plan, r, which, value) {
             if let Some(out) = self.vars.get_mut(name).or_else(|| self.eqs.get_mut(name)) {
@@ -259,7 +260,7 @@ impl Runtime<'_> {
             return Ok(());
         }
         let mut staged = Vec::new();
-        plan.walk(self, env, &mut |scope| {
+        plan.walk_field(self, env, r, value, &mut |scope| {
             let Some(k) = self.key(&r.args, scope)? else {
                 return Ok(());
             };

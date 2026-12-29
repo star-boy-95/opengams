@@ -94,7 +94,9 @@ def observe(job, *, trusted=False):
     options["forced_solver"] = options.pop("solver", None)
     if options.get("param_overrides"):
         options["param_overrides"] = {
-            k: {tuple(key): val for key, val in v} if isinstance(v, list) else v
+            k: {tuple(key) if isinstance(key, list) else key: val for key, val in v}
+            if isinstance(v, list)
+            else v
             for k, v in options["param_overrides"].items()
         }
     rt = Oracle(**options)

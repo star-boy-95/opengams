@@ -64,7 +64,7 @@ impl<'a> Read<'a> {
             parts.push(match &rt.program.exprs[id].expr {
                 Expr::Text(text) => {
                     let label = rt.labels.find(text)?;
-                    if domain.is_some_and(|s| !s.elements.contains_key(&[label][..])) {
+                    if domain.is_some_and(|s| !s.contains(&[label])) {
                         return None;
                     }
                     Part::Literal(label)
@@ -160,10 +160,7 @@ fn records(
             // subset need not still be contained in the declared parent.
             if let Some(set) = parent
                 && !std::ptr::eq(set, members)
-                && !members
-                    .elements
-                    .keys()
-                    .all(|k| set.elements.contains_key(k))
+                && !members.elements.keys().all(|k| set.contains(k))
             {
                 return None;
             }
@@ -189,7 +186,7 @@ fn records(
             };
             budget = budget.checked_sub(1)?;
             let &[label] = tail else { return None };
-            if crate::arithmetic::truth(value) && members.elements.contains_key(tail) {
+            if crate::arithmetic::truth(value) && members.contains(tail) {
                 take(label, value);
             }
         }
@@ -198,7 +195,7 @@ fn records(
         for label in scan {
             budget = budget.checked_sub(1)?;
             fixed[slot] = label;
-            if members.elements.contains_key(&[label][..]) {
+            if members.contains(&[label]) {
                 let value = source.get(&fixed);
                 if crate::arithmetic::truth(value) {
                     take(label, value);
@@ -323,7 +320,7 @@ impl Part<'_> {
                 let &[label] = env.get(name)?.as_slice() else {
                     return None;
                 };
-                if domain.is_some_and(|s| !s.elements.contains_key(&[label][..])) {
+                if domain.is_some_and(|s| !s.contains(&[label])) {
                     return None;
                 }
                 Some(label)
@@ -356,14 +353,17 @@ mod tests {
         let mut rt = Runtime::new(&program, &src, &job.options);
         rt.run().unwrap();
         let e = rt.models.definitions["e"];
-        let evaluate = |resolve| {
+        let evaluate = |resolve: bool| {
             let mut b = Builder {
                 varying: program.exprs.varying(|name| rt.vars.contains_key(name)),
                 ..Builder::default()
             };
-            if resolve {
-                b.prepare(&rt, e).unwrap();
-                assert_eq!(b.reads.len(), 7);
+            // Both paths use the equation's symbolic join order. Disable
+            // only the prepared reads when testing the ordinary evaluator.
+            b.prepare(&rt, e).unwrap();
+            assert_eq!(b.reads.len(), 7);
+            if !resolve {
+                b.reads.clear();
             }
             let mut ops = Vec::new();
             b.expr(&rt, e.right, &Env::new(), &mut ops).unwrap();
