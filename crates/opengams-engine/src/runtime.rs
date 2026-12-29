@@ -159,7 +159,17 @@ impl<'a> Runtime<'a> {
     }
 
     pub(crate) fn install_declarations(&mut self) -> Result<()> {
-        for stmt in &self.program.statements {
+        self.install_checked_declarations(None)
+    }
+
+    fn install_checked_declarations(
+        &mut self,
+        checks: Option<&crate::check::LabelChecks>,
+    ) -> Result<()> {
+        for (position, stmt) in self.program.statements.iter().enumerate() {
+            if let Some(checks) = checks {
+                checks.validate(position, self)?;
+            }
             if let Statement::Files(_, specs) = stmt {
                 for f in specs {
                     self.put.declare(f);
@@ -183,7 +193,12 @@ impl<'a> Runtime<'a> {
                 }
             }
             if let Statement::Define(e) = stmt {
-                self.infer_equation(e)?;
+                if checks.is_none() {
+                    // A preprocessing prefix supplies dimensions for loads.
+                    self.infer_equation(e)?;
+                } else if !self.models.definitions.contains_key(&e.head.name) {
+                    self.install_equation(e)?;
+                }
             }
             if let Statement::Alias(line, groups) = stmt {
                 for names in groups {
@@ -200,6 +215,12 @@ impl<'a> Runtime<'a> {
     }
 
     pub fn run(&mut self) -> Result<()> {
+        // $abort.noError ends compilation after parsing. Names and
+        // labels are visible, but no declarations or writes take effect.
+        if self.source.aborted_no_error {
+            self.log.clone_from(&self.source.log);
+            return Ok(());
+        }
         let overrides = self
             .options
             .param_overrides
@@ -209,7 +230,7 @@ impl<'a> Runtime<'a> {
                     .ok_or_else(|| Diagnostic::eval(1, "Parameter overrides must be an object"))
             })
             .transpose()?;
-        crate::check::check(
+        let checks = crate::check::check(
             self.program,
             self.source,
             overrides
@@ -219,36 +240,11 @@ impl<'a> Runtime<'a> {
         )?;
         // First definitions take effect at compile time. Replacements
         // and model lists must wait for their own position in the run.
-        for stmt in &self.program.statements {
-            if let Statement::Define(e) = stmt {
-                self.models
-                    .definitions
-                    .entry(e.head.name.clone())
-                    .or_insert(e);
-            }
-        }
-        let mut env = Env::new();
-        self.install_declarations()?;
+        self.install_checked_declarations(Some(&checks))?;
         if let Some(values) = overrides {
             self.apply_overrides(values)?;
         }
-        for (name, def) in &self.models.definitions {
-            if let Some(eq) = self.eqs.get_mut(name) {
-                eq.define_equation(def.relation);
-                if eq.domain.is_empty() && !def.head.args.is_empty() && !eq.scalar {
-                    eq.domain = def
-                        .head
-                        .args
-                        .iter()
-                        .map(|&id| match &self.program.exprs[id].expr {
-                            Expr::Ref(r) if r.args.is_empty() => r.name.clone(),
-                            _ => "*".into(),
-                        })
-                        .collect();
-                }
-                eq.scalar = eq.domain.is_empty();
-            }
-        }
+        let mut env = Env::new();
         for stmt in &self.program.statements {
             match stmt {
                 Statement::Declare(items) => {
@@ -260,16 +256,14 @@ impl<'a> Runtime<'a> {
                 }
                 Statement::Models(items) => {
                     for item in items {
-                        self.models
-                            .declare(item, self.source.modes(item.line).enabled("multir"))?;
+                        self.declare_model(item)?;
                     }
                 }
                 Statement::Define(e) => {
-                    if let Some(old) = self.models.definitions.insert(e.head.name.clone(), e)
+                    if let Some(&old) = self.models.definitions.get(&e.head.name)
                         && !std::ptr::eq(old, e)
-                        && let Some(eq) = self.eqs.get_mut(&e.head.name)
                     {
-                        eq.set_type(e.relation);
+                        self.install_equation(e)?;
                     }
                 }
                 _ => self.execute(stmt, &mut env)?,
@@ -409,7 +403,7 @@ impl<'a> Runtime<'a> {
                 self.set_key(target, &key)?;
             } else {
                 let p = self.parameter(target)?;
-                self.validate_key(name, &p.domain, &key, line, true)?;
+                self.validate_key(name, &p.domain, &key, line, !p.inferred)?;
             }
             if staged.len() >= 5_000_000 {
                 return Err(Diagnostic::gap(line, "assignment record limit"));
@@ -495,7 +489,7 @@ impl<'a> Runtime<'a> {
         let Some(k) = self.key(&r.args, env)? else {
             return Ok(0.0);
         };
-        self.validate_key(&r.name, &p.domain, &k, r.line, true)?;
+        self.validate_key(&r.name, &p.domain, &k, r.line, !p.inferred)?;
         Ok(p.get(&k))
     }
     fn test(&self, id: Option<Id>, env: &Env) -> Result<bool> {

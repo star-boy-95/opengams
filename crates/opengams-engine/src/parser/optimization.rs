@@ -1,4 +1,5 @@
 //! Equation definitions, model lists, solve clauses and run options.
+use super::model_list;
 use super::{Kind, Parser, listed};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
@@ -34,35 +35,25 @@ impl Parser<'_> {
         }))
     }
     pub(super) fn model(&mut self) -> Result<Statement> {
-        self.next();
+        let kw = self.next();
         let mut items = Vec::new();
-        loop {
+        while !self.at(";") && !self.end() && (items.is_empty() || !self.keyword()) {
+            if self.take(",") {
+                continue;
+            }
             let line = self.peek().line;
             let name = self.declare_name()?;
             let description = self.description()?;
             let data = if self.take("/") {
-                let mut entries = Vec::new();
-                while !self.take("/") {
-                    if self.take(",") || self.take("+") {
-                        continue;
-                    }
-                    let negative = self.take("-");
-                    let symbol = self.name()?.text.to_ascii_lowercase();
-                    let pair = if self.take(".") {
-                        if self.at("(") {
-                            return Err(Diagnostic::gap(line, "grouped model pairing"));
-                        }
-                        Some(self.name()?.text.to_ascii_lowercase())
-                    } else {
-                        None
-                    };
-                    entries.push(ModelEntry {
-                        symbol,
-                        negative,
-                        pair,
-                    });
+                let start = self.prev().end;
+                while !self.at("/") && !self.end() {
+                    self.pos += 1;
                 }
-                Some(entries)
+                if self.end() {
+                    return Err(Diagnostic::parse(line, 0, "Unterminated /.../ block"));
+                }
+                let end = self.next().start;
+                Some(model_list::parse(&self.source.text[start..end], line)?)
             } else {
                 None
             };
@@ -72,9 +63,10 @@ impl Parser<'_> {
                 description,
                 data,
             });
-            if self.take(";") || self.end() || (!self.take(",") && self.keyword()) {
-                break;
-            }
+        }
+        self.take(";");
+        if items.is_empty() {
+            return Err(kw.empty_declaration());
         }
         Ok(Statement::Models(items))
     }

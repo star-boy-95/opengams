@@ -329,9 +329,9 @@ mod tests {
         );
         assert_eq!(v["error"]["line"], 2, "{v}");
         assert!(
-            v["error"]["message"]
-                .as_str()
-                .is_some_and(|s| s.contains("is not a member of set 'sub'")),
+            v["error"]["message"].as_str().is_some_and(
+                |s| s.contains("declared over 'sub', but 'g' is used here (GAMS error 171)")
+            ),
             "{v}"
         );
     }
@@ -437,9 +437,19 @@ mod tests {
             assert_eq!(v["error"]["line"], 3, "{v}");
             assert_eq!(v["error"]["kind"], "EvaluationError", "{v}");
         }
+        // Even a preceding filter that rules out every offending row
+        // does not change the declared domain of the index.
         let v = sample(&format!(
             "{setup}z=sum((i,j)$(s(i) and bad(i) and b(j)),x(i,j));"
         ));
+        assert_eq!(v["error"]["line"], 3, "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("GAMS error 171")),
+            "{v}"
+        );
+        let v = sample(&format!("{setup}z=sum((s,j)$(bad(s) and b(j)),x(s,j));"));
         assert_eq!(
             v["state"]["params"]["z"]["records"],
             json!([[[], 1.]]),

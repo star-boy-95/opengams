@@ -191,7 +191,7 @@ impl Context<'_> {
             } else {
                 body.split_once('$').map_or(body, |(v, _)| v)
             };
-            let (v, pos) = crate::parser::compile_value(expr, self.line, self.source)?;
+            let (v, pos) = crate::parser::compile_value(expr, self.line, self.source, true)?;
             if v.is_nan() {
                 return Err(Diagnostic::lex(
                     self.line,
@@ -243,7 +243,7 @@ impl Context<'_> {
             "set" => self.vars.get(&key).is_some(),
             "setlocal" => self.vars.local.contains_key(&key),
             "setglobal" => self.vars.global.contains_key(&key),
-            "setenv" => self.vars.env.contains_key(&key),
+            "setenv" => self.vars.environment(arg, self.line)?.is_some(),
             "declared" if self.vars.macros.contains_key(&key) => true,
             "defined" | "declared" | "settype" | "partype" | "vartype" | "equtype" | "modtype"
             | "filtype" | "acrtype" | "uelexist" => symbol(self.source, name, &key)?.is_some(),

@@ -1,11 +1,22 @@
 //! Slash data has its own grammar. In particular a minus sign or spaces can
 //! be part of a label and separators inside quotes or groups do not end a row.
+pub(crate) mod delimited;
+mod embedded;
 pub(crate) mod fields;
 use crate::arithmetic::{self, EPS};
 use crate::ast::{Key, Labels, Record, SymbolKind, too_deep};
 use crate::error::{Diagnostic, Result, quoted};
 use crate::source::Source;
+use embedded::{Choices, Inner};
 use std::collections::BTreeSet;
+
+pub(crate) fn scalar_data(raw: &str) -> bool {
+    let text = raw.trim();
+    text.starts_with(['[', '{']) && text.ends_with([']', '}'])
+        || (text.split_whitespace().count() == 1
+            || matches!(text.split_whitespace().next(), Some("+") | Some("-")))
+            && !text.contains(['\'', '"', '=', ','])
+}
 
 const MAX_PRODUCT: usize = 10_000_000;
 const MAX_RANGE: u64 = 1_000_000;
@@ -81,7 +92,7 @@ fn range(left: &str, right: &str, line: usize) -> Result<Vec<String>> {
 
 /// Keep dynamic entry keys until the declaration pass. A set may have
 /// been populated by an earlier item in this same statement or a load.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Keys {
     Literal(Vec<Key>),
     Set(String),
@@ -93,7 +104,13 @@ pub(crate) enum Keys {
     },
 }
 
-fn combine(left: Vec<Key>, right: Vec<Key>, pair: bool, line: usize) -> Result<Vec<Key>> {
+fn product<T, U>(
+    left: &[T],
+    right: &[T],
+    pair: bool,
+    line: usize,
+    mut join: impl FnMut(&T, &T) -> Result<U>,
+) -> Result<Vec<U>> {
     let count = if pair {
         left.len().min(right.len())
     } else {
@@ -111,28 +128,55 @@ fn combine(left: Vec<Key>, right: Vec<Key>, pair: bool, line: usize) -> Result<V
         ));
     }
     let mut result = Vec::with_capacity(count);
-    let mut push = |a: &Key, b: &Key| -> Result<()> {
-        if a.len() + b.len() > 20 {
-            return Err(Diagnostic::gap(line, "more than 20 labels in a data tuple"));
-        }
-        result.push(a.iter().chain(b).copied().collect());
-        Ok(())
-    };
     if pair {
-        for (a, b) in left.iter().zip(&right) {
-            push(a, b)?;
+        for (a, b) in left.iter().zip(right) {
+            result.push(join(a, b)?);
         }
     } else if !right.is_empty() {
-        for a in &left {
-            for b in &right {
-                push(a, b)?;
+        for a in left {
+            for b in right {
+                result.push(join(a, b)?);
             }
         }
     }
     Ok(result)
 }
 
+fn combine(left: Vec<Key>, right: Vec<Key>, pair: bool, line: usize) -> Result<Vec<Key>> {
+    product(&left, &right, pair, line, |a, b| {
+        if a.len() + b.len() > 20 {
+            return Err(Diagnostic::gap(line, "more than 20 labels in a data tuple"));
+        }
+        Ok(a.iter().chain(b).copied().collect())
+    })
+}
+
 impl Keys {
+    fn shown(&self, labels: &Labels) -> String {
+        match self {
+            Self::Set(name) => format!("#{name}"),
+            Self::Literal(keys) => {
+                let parts: Vec<_> = keys.iter().map(|k| labels.key(k).join(".")).collect();
+                match parts.as_slice() {
+                    [one] => one.clone(),
+                    _ => format!("({})", parts.join(",")),
+                }
+            }
+            Self::Group(group) => format!(
+                "({})",
+                group
+                    .iter()
+                    .map(|g| g.shown(labels))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            Self::Join { left, right, pair } => {
+                let op = if *pair { ":" } else { "." };
+                format!("{}{op}{}", left.shown(labels), right.shown(labels))
+            }
+        }
+    }
+
     fn grouped(mut parts: Vec<Keys>, line: usize) -> Result<Self> {
         if parts.len() == 1 {
             return Ok(parts.remove(0));
@@ -295,38 +339,17 @@ impl<'a> Data<'a> {
         }
         Ok(label)
     }
-    fn factor(&mut self, depth: usize) -> Result<Keys> {
+    fn factor(&mut self, depth: usize, inner: Inner) -> Result<Choices<'a>> {
         if depth > 40 {
             return Err(too_deep(self.line));
         }
         if self.take('(') {
-            let mut out = Vec::new();
-            loop {
-                self.skip(char::is_whitespace);
-                if self.take(')') {
-                    break;
-                }
-                if self.rest.is_empty() {
-                    return Err(self.fail("Unterminated '(' in tuple group"));
-                }
-                let inner = self.expression(0, depth + 1)?;
-                out.push(inner);
-                self.skip(char::is_whitespace);
-                if self.take(')') {
-                    break;
-                }
-                if !self.take(',') {
-                    return Err(Diagnostic::gap(
-                        self.line,
-                        "embedded values in tuple groups",
-                    ));
-                }
-            }
-            if out.is_empty() {
-                return Err(self.fail("Empty tuple group '()' in data block"));
-            }
-            return Keys::grouped(out, self.line);
+            return self.group(depth, inner);
         }
+        self.atom().map(Choices::Plain)
+    }
+
+    fn atom(&mut self) -> Result<Keys> {
         let rest = self.rest;
         let name = rest.strip_prefix('#').or_else(|| {
             if !rest.get(..3)?.eq_ignore_ascii_case("set") {
@@ -343,6 +366,20 @@ impl<'a> Data<'a> {
                 self.advance(rest.len() - tail.len() + n);
                 return Ok(Keys::Set(tail[..n].to_ascii_lowercase()));
             }
+        }
+        let atom = rest
+            .split(|c: char| c.is_whitespace() || ".:,()='\"".contains(c))
+            .next()
+            .unwrap_or_default();
+        if atom.starts_with('*')
+            || atom
+                .split_once('*')
+                .is_some_and(|(_, right)| right.contains('*'))
+        {
+            return Err(self.fail(format!(
+                "Unexpected '*' in data label {}",
+                quoted(&atom.to_ascii_lowercase())
+            )));
         }
         let left = self.label()?;
         let tail = self.rest.trim_start_matches([' ', '\t']);
@@ -365,13 +402,13 @@ impl<'a> Data<'a> {
         Ok(Keys::Literal(vec![vec![self.labels.intern(&left)]]))
     }
     pub fn keys(&mut self, dim: usize, depth: usize) -> Result<Vec<Key>> {
-        match self.expression(dim, depth)? {
-            Keys::Literal(keys) => Ok(keys),
+        match self.expression(dim, depth, Inner::Table)? {
+            Choices::Plain(Keys::Literal(keys)) => Ok(keys),
             _ => Err(self.fail("Set references (set.x, #x) are not supported in table data")),
         }
     }
-    fn expression(&mut self, dim: usize, depth: usize) -> Result<Keys> {
-        let mut keys = self.factor(depth)?;
+    fn expression(&mut self, dim: usize, depth: usize, inner: Inner) -> Result<Choices<'a>> {
+        let mut keys = self.factor(depth, inner)?;
         let mut joins = 0;
         loop {
             let tail = self.rest.trim_start_matches([' ', '\t']);
@@ -382,16 +419,13 @@ impl<'a> Data<'a> {
             if !pair
                 && tail.len() != self.rest.len()
                 && tail.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
-                && match &keys {
-                    Keys::Literal(values) => values.first().is_none_or(|k| k.len() >= dim),
-                    _ => true,
-                }
+                && keys.first().is_none_or(|k| k.len() >= dim)
             {
                 break;
             }
             self.rest = &tail[1..];
             self.skip(char::is_whitespace);
-            let right = self.factor(depth)?;
+            let right = self.factor(depth, inner)?;
             joins += 1;
             if joins > 20 {
                 return Err(too_deep(self.line));
@@ -400,7 +434,7 @@ impl<'a> Data<'a> {
         }
         Ok(keys)
     }
-    fn text(&mut self) -> Result<String> {
+    fn text(&mut self, entry: &Choices<'_>) -> Result<String> {
         self.skip(|c| c == ' ' || c == '\t');
         let mut quote = None;
         let mut stop = self.rest.len();
@@ -419,14 +453,25 @@ impl<'a> Data<'a> {
             }
         }
         let s = self.advance(stop).trim();
-        if s.starts_with(['\'', '"'])
-            && (s.len() < 2 || s.as_bytes().first() != s.as_bytes().last())
-        {
-            return Err(Diagnostic::gap(self.line, "malformed quoted element text"));
+        if let Some(q @ ('\'' | '"')) = s.chars().next() {
+            let mut cursor = &s[1..];
+            while let Some((_, rest)) = cursor.split_once(q) {
+                if let Some(after) = rest.strip_prefix(q) {
+                    cursor = after;
+                } else {
+                    if !rest.trim().is_empty() {
+                        return Err(self.fail(format!(
+                            "Unexpected {} after the text of element {}. Is a comma or a closing quote missing?",
+                            quoted(rest.trim()), quoted(&entry.shown(self.labels)),
+                        )));
+                    }
+                    break;
+                }
+            }
         }
         Ok(s.trim_matches(['\'', '"']).into())
     }
-    pub fn numeric(&mut self, raw: &str, scalar: bool) -> Result<f64> {
+    pub fn numeric(&self, raw: &str, scalar: bool) -> Result<f64> {
         let modes = self.source.modes(self.line);
         let s = raw.trim();
         let x = if s.starts_with(['[', '{']) {
@@ -446,48 +491,10 @@ impl<'a> Data<'a> {
             Ok(x)
         }
     }
-    fn value(&mut self, keys: &[Key]) -> Result<f64> {
-        self.skip(char::is_whitespace);
-        if self.take('=') {
-            self.skip(char::is_whitespace);
-        }
-        let n = if self.rest.starts_with(['[', '{']) {
-            let mut level = 0;
-            let mut end = self.rest.len();
-            for (i, c) in self.rest.char_indices() {
-                if matches!(c, '[' | '{') {
-                    level += 1;
-                }
-                if matches!(c, ']' | '}') {
-                    level -= 1;
-                    if level == 0 {
-                        end = i + 1;
-                        break;
-                    }
-                }
-            }
-            end
-        } else {
-            self.rest
-                .find(|c: char| c.is_whitespace() || c == ',')
-                .unwrap_or(self.rest.len())
-        };
-        if n == 0 {
-            let label = keys
-                .first()
-                .map(|key| self.labels.key(key).join("."))
-                .unwrap_or_default();
-            return Err(self.fail(format!(
-                "Malformed parameter data entry: missing value after {}",
-                quoted(&label)
-            )));
-        }
-        let raw = self.advance(n);
-        self.numeric(raw, false)
-    }
     pub fn parse(&mut self, kind: SymbolKind, dim: usize, scalar: bool) -> Result<Vec<Record>> {
         let mut records = Vec::new();
         let mut seen = BTreeSet::new();
+        let mut references = BTreeSet::new();
         let text = self.rest.trim();
         if text.is_empty() {
             if !self.source.modes(self.line).enabled("empty") {
@@ -500,11 +507,7 @@ impl<'a> Data<'a> {
         if matches!(kind, SymbolKind::Eq | SymbolKind::Var) {
             return self.fields(kind, dim);
         }
-        let looks_scalar = (text.starts_with(['[', '{'])
-            || text.split_whitespace().count() == 1
-            || matches!(text.split_whitespace().next(), Some("+") | Some("-")))
-            && !text.contains(['\'', '"', '=', ',']);
-        if scalar || (kind == SymbolKind::Param && dim == 0 && looks_scalar) {
+        if scalar {
             let raw = self.rest;
             self.skip(char::is_whitespace);
             let value = self.numeric(raw, true)?;
@@ -523,57 +526,79 @@ impl<'a> Data<'a> {
             }
             let line = self.line;
             let modes = self.source.modes(line);
-            if modes.enabled("delim") {
-                return Err(Diagnostic::gap(line, "delimited data lists"));
-            }
-            let entry = self.expression(dim, 0)?;
-            let keys = match &entry {
-                Keys::Literal(values) => values.as_slice(),
-                _ => &[],
-            };
-            let (value, text, what) = if kind == SymbolKind::Set {
-                (1.0, self.text()?, "Element")
+            let inner = if kind == SymbolKind::Param {
+                Inner::Number
+            } else if modes.enabled("embedded") {
+                Inner::Text
             } else {
-                (self.value(keys)?, String::new(), "Label")
+                Inner::None
             };
-            let Keys::Literal(keys) = entry else {
-                records.push(Record {
-                    line,
-                    key: vec![],
-                    value,
-                    text,
-                    expansion: Some(Box::new(entry)),
-                });
-                continue;
+            let entry = self.expression(dim, 0, inner)?;
+            let (outer, description, what) = if kind == SymbolKind::Set {
+                (None, self.text(&entry)?, "Element")
+            } else {
+                (self.outer(&entry, line)?, String::new(), "Label")
             };
-            for key in keys {
-                if kind == SymbolKind::Param && key.len() < dim {
-                    return Err(self.fail(format!(
-                        "Parameter data entry {} has dimension {}, expected {dim}",
-                        quoted(&self.labels.key(&key).join(".")),
-                        key.len()
-                    )));
-                }
-                if !modes.enabled("multi") && !seen.insert(key.clone()) {
-                    return Err(Diagnostic::parse(
+            for row in entry.rows() {
+                let (value, text) = if kind == SymbolKind::Set {
+                    (1.0, row.description(&description))
+                } else {
+                    (self.value(&row, outer, kind)?, String::new())
+                };
+                let Keys::Literal(keys) = row.keys else {
+                    // A repeated set expression can be refused before its
+                    // labels are known. Overlapping expansions are checked later.
+                    if !references.insert(row.keys.clone()) && !modes.enabled("multi") {
+                        return Err(Diagnostic::parse(
+                            line,
+                            0,
+                            format!(
+                                "{what} {} appears more than once in the data of one statement. Remove one of them",
+                                quoted(&row.keys.shown(self.labels))
+                            ),
+                        ));
+                    }
+                    if records.len() >= MAX_PRODUCT {
+                        return Err(Diagnostic::gap(line, "too many data records"));
+                    }
+                    records.push(Record {
                         line,
-                        0,
-                        format!(
-                            "{what} {} appears more than once in the data of one statement. Remove one of them",
-                            quoted(&self.labels.key(&key).join("."))
-                        ),
-                    ));
+                        key: vec![],
+                        value,
+                        text,
+                        expansion: Some(Box::new(row.keys)),
+                    });
+                    continue;
+                };
+                for key in keys {
+                    if kind == SymbolKind::Param && key.len() < dim {
+                        return Err(self.fail(format!(
+                            "Parameter data entry {} has dimension {}, expected {dim}",
+                            quoted(&self.labels.key(&key).join(".")),
+                            key.len()
+                        )));
+                    }
+                    if !seen.insert(key.clone()) && !modes.enabled("multi") {
+                        return Err(Diagnostic::parse(
+                            line,
+                            0,
+                            format!(
+                                "{what} {} appears more than once in the data of one statement. Remove one of them",
+                                quoted(&self.labels.key(&key).join("."))
+                            ),
+                        ));
+                    }
+                    if records.len() >= MAX_PRODUCT {
+                        return Err(Diagnostic::gap(line, "too many data records"));
+                    }
+                    records.push(Record {
+                        expansion: None,
+                        line,
+                        key,
+                        value,
+                        text: text.clone(),
+                    });
                 }
-                if records.len() >= MAX_PRODUCT {
-                    return Err(Diagnostic::gap(line, "too many data records"));
-                }
-                records.push(Record {
-                    expansion: None,
-                    line,
-                    key,
-                    value,
-                    text: text.clone(),
-                });
             }
         }
     }
@@ -619,5 +644,20 @@ mod tests {
         assert_eq!(data.len(), 6);
         assert_eq!(labels.key(&data[4].key), ["a", "e"]);
         assert_eq!(labels.key(&data[5].key), ["b", "f"]);
+    }
+
+    #[test]
+    fn invalid_ranges_point_to_the_entire_atom() {
+        for name in ["*3", "1**3", "a1*b2*c3"] {
+            let v = crate::run(&crate::Job {
+                source: format!("set s / {name} /;"),
+                ..Default::default()
+            });
+            assert_eq!(
+                v["error"]["message"],
+                format!("Unexpected '*' in data label '{name}'"),
+                "{v}"
+            );
+        }
     }
 }

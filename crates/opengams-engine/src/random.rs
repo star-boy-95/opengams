@@ -4,6 +4,7 @@
 use crate::error::{Diagnostic, Result};
 const N: usize = 624;
 const M: usize = 397;
+#[derive(Debug)]
 pub struct Generator {
     words: [u32; N],
     pos: usize,

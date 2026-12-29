@@ -54,6 +54,7 @@ pub(crate) fn load_items(
 ) -> Result<Vec<LoadItem>> {
     let code = text.trim().trim_end_matches([';', ' ', '\t']);
     let mut p = Parser {
+        compile_time: false,
         source,
         tokens: lex(code)?,
         pos: 0,

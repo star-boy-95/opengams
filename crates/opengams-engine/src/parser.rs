@@ -1,8 +1,10 @@
 //! Recursive descent for statements and precedence climbing for expressions.
 //! A token stream always ends in a sentinel and every loop consumes input.
+mod constant;
 mod control;
 mod exchange;
 pub(crate) use exchange::load_items;
+mod model_list;
 mod optimization;
 mod put;
 mod table;
@@ -38,6 +40,7 @@ pub(crate) fn prefix(source: &Source) -> Result<Program> {
 }
 fn parse_program(source: &Source, partial: bool) -> Result<Program> {
     let mut p = Parser {
+        compile_time: false,
         source,
         tokens: lex(&source.text)?,
         pos: 0,
@@ -104,6 +107,7 @@ fn parse_program(source: &Source, partial: bool) -> Result<Program> {
 }
 
 struct Parser<'s> {
+    compile_time: bool,
     source: &'s Source,
     tokens: Vec<Token>,
     pos: usize,
@@ -219,7 +223,7 @@ impl Parser<'_> {
                 }
                 self.take(";");
                 if names.is_empty() {
-                    return Err(kw.error(format!("Expected a name after {}", kw.text)));
+                    return Err(kw.empty_declaration());
                 }
                 Ok(Statement::Acronyms(kw.line, names))
             }
@@ -274,15 +278,26 @@ impl Parser<'_> {
             "variable" | "variables" => self.declarations(SymbolKind::Var, ""),
             "equation" | "equations" => self.declarations(SymbolKind::Eq, "e"),
             kind @ ("positive" | "negative" | "binary" | "integer" | "free" | "nonnegative"
-            | "nonpositive") => {
+            | "nonpositive" | "sos1" | "sos2" | "semicont" | "semiint") => {
                 let subtype = match kind {
                     "nonnegative" => "positive",
                     "nonpositive" => "negative",
                     x => x,
                 };
-                self.next();
+                let prefix = self.next();
                 if !self.at("variable") && !self.at("variables") {
-                    return Err(Diagnostic::gap(line, "typed declaration without Variables"));
+                    return Err(self.peek().error(format!(
+                        "Expected 'Variable(s)' after {}",
+                        quoted(&prefix.text)
+                    )));
+                }
+                if matches!(kind, "sos1" | "sos2" | "semicont" | "semiint") {
+                    return Err(Diagnostic::new(
+                        "NotSupportedError",
+                        line,
+                        0,
+                        format!("{} variables are not supported", prefix.text),
+                    ));
                 }
                 self.declarations(SymbolKind::Var, subtype)
             }
@@ -326,11 +341,16 @@ impl Parser<'_> {
             }
             "display" => {
                 self.next();
-                let condition = self.condition()?;
+                let condition = self.conjunction()?;
                 let mut items = Vec::new();
                 while !self.end() && !self.at(";") {
                     items.push(self.expr(0, 0)?);
-                    if !self.take(",") && (self.peek().line == self.prev().line || self.keyword()) {
+                    if !self.take(",")
+                        && (self.peek().line == self.prev().line
+                            || !matches!(self.peek().kind, Kind::Name | Kind::Text)
+                            || self.keyword()
+                            || self.starts_assignment())
+                    {
                         break;
                     }
                 }
@@ -348,6 +368,18 @@ impl Parser<'_> {
                 let name = self.name()?;
                 let target = self.reference(name, 0)?;
                 let condition = self.condition()?;
+                if let Some(first) = condition
+                    && self.at("$")
+                {
+                    // Equation heads may be guarded several times. An
+                    // assignment accepts only a single dollar condition.
+                    let extra = self.peek().clone();
+                    let joined = self.join_conditions(first)?;
+                    if !self.take("..") {
+                        return Err(extra.expected("'='"));
+                    }
+                    return self.definition(target, Some(joined));
+                }
                 if self.take("..") {
                     return self.definition(target, condition);
                 }
@@ -363,14 +395,40 @@ impl Parser<'_> {
         }
     }
 
+    // A new physical line can introduce the next display item or a
+    // separate assignment. Operators inside indices belong to the item.
+    fn starts_assignment(&self) -> bool {
+        let line = self.peek().line;
+        let mut depth = 0usize;
+        for t in &self.tokens[self.pos..] {
+            if t.line != line || depth == 0 && (t.is(",") || t.is(";")) {
+                break;
+            }
+            if t.is("(") {
+                depth += 1;
+            } else if t.is(")") {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0 && (t.is("=") || t.is("..") || t.is("$")) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn description(&mut self) -> Result<String> {
+        self.description_text(true)
+    }
+    fn description_text(&mut self, stop_at_slash: bool) -> Result<String> {
         if self.peek().line != self.prev().line {
             return Ok(String::new());
         }
         if self.peek().kind == Kind::Text {
             return Ok(self.next().text);
         }
-        if self.at("=") || self.at("..") {
+        let dots = self.at("..")
+            && !self.tokens[self.pos + 1].is(".")
+            && !self.tokens[self.pos + 1].is("..");
+        if self.at("=") || dots {
             return Err(self.peek().error(format!(
                 "explanatory text cannot start with {}; is a ';' missing before this statement?",
                 self.peek().describe()
@@ -380,7 +438,7 @@ impl Parser<'_> {
         let line = self.peek().line;
         while !self.end()
             && self.peek().line == line
-            && !(self.at(",") || self.at(";") || self.at("/"))
+            && !(self.at(",") || self.at(";") || stop_at_slash && self.at("/"))
         {
             self.pos += 1;
         }
@@ -434,7 +492,29 @@ impl Parser<'_> {
         }
         Ok((domain, implicit))
     }
+    fn prior_dim(&self, name: &str, pending: &[Declaration]) -> usize {
+        pending
+            .iter()
+            .rev()
+            .chain(self.program.statements.iter().rev().flat_map(|s| {
+                if let Statement::Declare(items) = s {
+                    items.as_slice()
+                } else {
+                    &[]
+                }
+            }))
+            .filter(|d| d.name == name)
+            .find_map(|d| {
+                if d.domain.is_empty() {
+                    d.data.as_ref()?.first().map(|r| r.key.len())
+                } else {
+                    Some(d.domain.len())
+                }
+            })
+            .unwrap_or(0)
+    }
     fn declarations(&mut self, kind: SymbolKind, subtype: &str) -> Result<Statement> {
+        let start = self.pos;
         let keyword = self.next();
         if matches!(kind, SymbolKind::Var | SymbolKind::Eq) && self.at("table") {
             return self.table(kind, subtype);
@@ -460,18 +540,6 @@ impl Parser<'_> {
             let description = self.description()?;
             let data = if self.take("/") {
                 let start = self.prev().clone();
-                if matches!(kind, SymbolKind::Var | SymbolKind::Eq)
-                    && self.source.modes(start.line).enabled("delim")
-                {
-                    return Err(Diagnostic::parse(
-                        line,
-                        0,
-                        format!(
-                            "Comma delimited data ($onDelim) are not supported for {}s",
-                            kind.name()
-                        ),
-                    ));
-                }
                 let mut depth = 0usize;
                 while !self.end() {
                     let tok = self.peek();
@@ -491,6 +559,40 @@ impl Parser<'_> {
                     return Err(start.error("Unterminated '/' data block"));
                 }
                 let raw = &self.source.text[start.end..self.peek().start];
+                let scalar = subtype == "scalar"
+                    || kind == SymbolKind::Param
+                        && domain.is_empty()
+                        && crate::data::scalar_data(raw);
+                let normalized;
+                let mut dim = domain.len();
+                let delimited = !scalar
+                    && (start.line..=self.peek().line)
+                        .any(|n| self.source.modes(n).enabled("delim"));
+                let raw = if delimited {
+                    if matches!(kind, SymbolKind::Var | SymbolKind::Eq) {
+                        return Err(Diagnostic::parse(
+                            line,
+                            0,
+                            format!(
+                                "Comma delimited data ($onDelim) are not supported for {}s",
+                                kind.name()
+                            ),
+                        ));
+                    }
+                    if dim == 0 {
+                        dim = self.prior_dim(&name, &items);
+                    }
+                    normalized = crate::data::delimited::list(
+                        self.source,
+                        raw,
+                        start.line,
+                        dim,
+                        kind == SymbolKind::Set,
+                    )?;
+                    &normalized
+                } else {
+                    raw
+                };
                 let entries = crate::data::Data {
                     source: self.source,
                     labels: &mut self.program.labels,
@@ -498,7 +600,7 @@ impl Parser<'_> {
                     rest: raw,
                     line: start.line,
                 }
-                .parse(kind, domain.len(), subtype == "scalar")?;
+                .parse(kind, dim, scalar)?;
                 self.expect("/")?;
                 Some(entries)
             } else {
@@ -516,10 +618,15 @@ impl Parser<'_> {
             });
         }
         if items.is_empty() {
-            return Err(keyword.error(format!(
-                "Empty {} declaration: a name is missing",
-                keyword.text
-            )));
+            if kind == SymbolKind::Var {
+                let at = if subtype.is_empty() {
+                    &keyword
+                } else {
+                    &self.tokens[start - 1]
+                };
+                return Err(at.error("Empty Variable declaration: a name is missing"));
+            }
+            return Err(keyword.empty_declaration());
         }
         self.take(";");
         Ok(Statement::Declare(items))
@@ -531,6 +638,21 @@ impl Parser<'_> {
         } else {
             Ok(None)
         }
+    }
+    fn conjunction(&mut self) -> Result<Option<Id>> {
+        self.condition()?
+            .map(|c| self.join_conditions(c))
+            .transpose()
+    }
+    fn join_conditions(&mut self, mut left: Id) -> Result<Id> {
+        let line = self.program.exprs[left].line;
+        while let Some(right) = self.condition()? {
+            left = self
+                .program
+                .exprs
+                .add(line, Expr::Binary(Op::And, left, right))?;
+        }
+        Ok(left)
     }
     // Every operator is left associative, including power. Unary signs bind
     // less tightly than power, except on the right hand side of a power.
@@ -561,7 +683,7 @@ impl Parser<'_> {
             let Some((op, prec)) = Op::parse(&tok.text.to_ascii_lowercase()) else {
                 break;
             };
-            if prec < min {
+            if prec < min || self.compile_time && op == Op::When && tok.start != self.prev().end {
                 break;
             }
             let line = tok.line;
@@ -602,7 +724,10 @@ impl Parser<'_> {
                 let name = token.text.to_ascii_lowercase();
                 let declared = self.program.names.contains_key(&name);
                 if reserved(&name) {
-                    if name == "undf" && !self.source.modes(line).enabled("undf") {
+                    if name == "undf"
+                        && !self.compile_time
+                        && !self.source.modes(line).enabled("undf")
+                    {
                         return self
                             .program
                             .exprs
@@ -617,7 +742,8 @@ impl Parser<'_> {
                 } else if !declared && name == "pi" {
                     Expr::Number(std::f64::consts::PI)
                 } else if !declared
-                    && (listed(NULLARY, &name) || self.at("(") && listed(FUNCTIONS, &name))
+                    && (listed(NULLARY, &name)
+                        || self.at("(") && (self.compile_time || listed(FUNCTIONS, &name)))
                 {
                     let args = if self.take("(") {
                         self.args(depth)?
@@ -666,7 +792,27 @@ impl Parser<'_> {
                             .add(t.line, Expr::Text(text.to_ascii_lowercase()))?,
                     );
                 } else if t.kind == Kind::Name {
-                    args.push(self.expr(5, depth + 1)?);
+                    let start = self.pos;
+                    let mut arg = self.expr(6, depth + 1)?;
+                    // A subscript can have one lag or lead. Only the
+                    // parenthesized amount can contain additive terms.
+                    if let Some((op, 5)) = Op::parse(&self.peek().text) {
+                        let line = self.next().line;
+                        let amount = self.expr(6, depth + 1)?;
+                        if self.at("+") || self.at("-") {
+                            let ident = &self.tokens[start];
+                            return Err(ident.error(format!(
+                                "A lag or lead of several terms needs parentheses: {}{}(...)",
+                                ident.text,
+                                op.text()
+                            )));
+                        }
+                        arg = self
+                            .program
+                            .exprs
+                            .add(line, Expr::Binary(op, arg, amount))?;
+                    }
+                    args.push(arg);
                 } else {
                     return Err(t.error(format!("Invalid index argument: {}", t.describe())));
                 }
@@ -690,11 +836,13 @@ impl Parser<'_> {
 
 /// Parse an expression at a directive. The prefix supplies declaration data
 /// only. Executable assignments and solver calls must never run here.
-pub(super) fn compile_value(text: &str, line: usize, source: &Source) -> Result<(f64, usize)> {
-    let mut tokens = lex(text)?;
-    for tok in &mut tokens {
-        tok.line = line;
-    }
+pub(super) fn compile_value(
+    text: &str,
+    line: usize,
+    source: &Source,
+    condition: bool,
+) -> Result<(f64, usize)> {
+    let tokens = constant::tokens(text, line)?;
     let needs_symbols = tokens.iter().any(|tok| {
         tok.kind == Kind::Name
             && !listed(FUNCTIONS, &tok.text)
@@ -708,6 +856,7 @@ pub(super) fn compile_value(text: &str, line: usize, source: &Source) -> Result<
         prefix(source)?
     };
     let mut parser = Parser {
+        compile_time: true,
         source,
         tokens,
         pos: 0,
@@ -723,7 +872,7 @@ pub(super) fn compile_value(text: &str, line: usize, source: &Source) -> Result<
     let options = crate::Options::default();
     let mut rt = crate::runtime::Runtime::new(&parser.program, source, &options);
     rt.install_declarations()?;
-    let value = rt.eval(id, &crate::runtime::Env::new())?;
+    let value = constant::evaluate(&parser, id, text, line, Some(&rt), condition)?;
     Ok((value, end))
 }
 
@@ -750,11 +899,9 @@ pub fn constant(text: &str, line: usize, source: &Source) -> Result<f64> {
     if matches!(inner.trim(), "eps" | "na" | "undf") {
         return arithmetic::literal(inner.trim(), line, source.modes(line), true);
     }
-    let mut tokens = lex(&inner)?;
-    for tok in &mut tokens {
-        tok.line = line;
-    }
+    let tokens = constant::tokens(&inner, line)?;
     let mut parser = Parser {
+        compile_time: true,
         source,
         tokens,
         pos: 0,
@@ -774,13 +921,7 @@ pub fn constant(text: &str, line: usize, source: &Source) -> Result<f64> {
             quoted(&inner[parser.peek().start..])
         )));
     }
-    let opts = crate::Options::default();
-    let rt = crate::runtime::Runtime::new(&parser.program, source, &opts);
-    match rt.eval(id, &Default::default()) {
-        Ok(value) => Ok(value),
-        Err(e) if e.kind == "Unsupported" => Err(e),
-        Err(e) => Err(fail(&e.message)),
-    }
+    constant::evaluate(&parser, id, &s, line, None, false)
 }
 
 #[cfg(test)]
@@ -823,6 +964,54 @@ mod tests {
         assert!(matches!(program.exprs[a].expr, Expr::Binary(Op::Pow, _, _)));
     }
     #[test]
+    fn index_lags_have_one_multiplicative_amount() {
+        for op in ["+", "-", "++", "--"] {
+            for amount in ["1+1", "(1+1)", "2*j"] {
+                let src = preprocess(&Job {
+                    source: format!("parameter p(i); p(I{op}{amount})=2;"),
+                    ..Default::default()
+                })
+                .unwrap();
+                let result = parse(&src);
+                if amount == "1+1" {
+                    let err = result.unwrap_err();
+                    assert_eq!((err.line, err.col), (1, 19));
+                    assert_eq!(
+                        err.message,
+                        format!("A lag or lead of several terms needs parentheses: I{op}(...)")
+                    );
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_declarations_use_the_start_of_the_keyword() {
+        for (input, name) in [
+            ("Model", "Model"),
+            ("Positive Variables", "Variable"),
+            ("File", "File"),
+            ("Acronym", "Acronym"),
+        ] {
+            for tail in [";", ""] {
+                let src = preprocess(&Job {
+                    source: format!("scalar n;\n  {input}{tail}"),
+                    ..Default::default()
+                })
+                .unwrap();
+                let err = parse(&src).unwrap_err();
+                assert_eq!((err.line, err.col), (2, 3));
+                assert_eq!(
+                    err.message,
+                    format!("Empty {name} declaration: a name is missing")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn limits_untrusted_nesting() {
         let src = preprocess(&Job {
             source: format!("display {}1{};", "(".repeat(5000), ")".repeat(5000)),
@@ -830,5 +1019,38 @@ mod tests {
         })
         .unwrap();
         assert!(parse(&src).is_err());
+    }
+
+    #[test]
+    fn typed_declarations_preserve_the_prefix_spelling() {
+        for name in ["sOs1", "SOS2", "SemiCont", "SemiInt"] {
+            let v = crate::run(&Job {
+                source: format!("{name} variable x;"),
+                ..Default::default()
+            });
+            assert_eq!(v["error"]["kind"], "NotSupportedError", "{v}");
+            assert_eq!(
+                v["error"]["message"],
+                format!("{name} variables are not supported")
+            );
+        }
+        let v = crate::run(&Job {
+            source: "Positive x;".into(),
+            ..Default::default()
+        });
+        assert_eq!(v["error"]["col"], 10, "{v}");
+        assert_eq!(
+            v["error"]["message"],
+            "Expected 'Variable(s)' after 'Positive'"
+        );
+    }
+
+    #[test]
+    fn display_can_continue_across_lines_and_end_before_an_assignment() {
+        let v = crate::run(&Job {
+            source: "scalars a /1/, b /2/; display a\nb\n'comment'; display a\nb = 3;".into(),
+            ..Default::default()
+        });
+        assert_eq!(v["state"]["params"]["b"]["records"][0][1], 3., "{v}");
     }
 }

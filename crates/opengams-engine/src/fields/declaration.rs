@@ -104,9 +104,13 @@ impl Runtime<'_> {
             eq.declaration_load(symbol, replace, clear);
         }
     }
-    fn supplied_domain(&self, item: &Declaration, data: &[Record]) -> Result<Vec<String>> {
+    fn supplied_domain(
+        &self,
+        item: &Declaration,
+        new: &[String],
+        data: &[Record],
+    ) -> Result<Vec<String>> {
         let name = &item.name;
-        let new = &item.domain;
         let old = self.field(name);
         if new.is_empty() {
             if let Some(f) = old
@@ -143,20 +147,26 @@ impl Runtime<'_> {
                 }
                 return Ok(f.domain.clone());
             }
+            if f.equation
+                && let Some(def) = self.models.definitions.get(name)
+            {
+                self.check_equation_head(def, new, item.line)?;
+            }
             for key in f.keys() {
                 self.validate_key(name, new, key, item.line, false)?;
             }
         }
-        Ok(new.clone())
+        Ok(new.to_vec())
     }
     pub(crate) fn declare_field(
         &mut self,
         item: &Declaration,
+        domain: &[String],
         data: &[Record],
         replace: bool,
     ) -> Result<()> {
         let name = &item.name;
-        let domain = self.supplied_domain(item, data)?;
+        let domain = self.supplied_domain(item, domain, data)?;
         for r in data {
             self.validate_key(name, &domain, &r.key, r.line, false)?;
             if r.value.is_nan() {
@@ -240,6 +250,30 @@ mod tests {
             ..Job::default()
         })
     }
+    #[test]
+    fn later_initializers_supply_data_before_execution() {
+        for kind in ["variable", "equation"] {
+            let v = read(&format!(
+                "set i/a/; {kind} x; scalar r; r=x.l('a'); {kind} x(i) /a.l 3/;"
+            ));
+            assert_eq!(
+                v["state"]["params"]["r"]["records"],
+                json!([[[], 3.]]),
+                "{v}"
+            );
+            let v = read(&format!(
+                "set i/a/; scalar r; r=x.l('a'); {kind} x(i) /a.l 3/;"
+            ));
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Undeclared symbol 'x'"),
+                "{v}"
+            );
+        }
+    }
+
     #[test]
     fn attribute_suffixes_never_intern_as_indices() {
         let a = read("variable x(*) / (b,l).up 3, a.l 1, UP.fx -7 /; equation e(*) / m.m 2 /;");

@@ -79,7 +79,7 @@ impl Parser<'_> {
         }
         self.take(";");
         if files.is_empty() {
-            return Err(kw.error(format!("Expected a name after {}", kw.text)));
+            return Err(kw.empty_declaration());
         }
         Ok(Statement::Files(kw.line, files))
     }

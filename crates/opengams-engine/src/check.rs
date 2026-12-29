@@ -1,13 +1,19 @@
 //! Check visibility and data availability in textual order. Declarations are
 //! installed before execution, so runtime lookups alone cannot enforce this.
+mod domains;
+mod models;
+use crate::arithmetic::Op;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
 use crate::model::Models;
 use crate::source::Source;
+pub(crate) use domains::LabelChecks;
 use std::collections::{HashMap, HashSet};
 
 struct Symbol {
     kind: SymbolKind,
+    domain: Option<Vec<String>>,
+    assigned_dim: Option<usize>,
     comma: bool,
     has_records: bool,
 }
@@ -15,9 +21,13 @@ struct Symbol {
 pub fn check(
     program: &Program,
     source: &Source,
-    provided: impl Iterator<Item = String> + Clone,
-) -> Result<()> {
+    provided: impl Iterator<Item = String>,
+) -> Result<LabelChecks> {
     let mut c = Checker {
+        labels: Default::default(),
+        position: 0,
+        changed_sets: HashSet::new(),
+        dynamic: HashSet::new(),
         program,
         source,
         symbols: HashMap::new(),
@@ -36,12 +46,31 @@ pub fn check(
         models: Default::default(),
         implicit_off: false,
     };
-    c.given.extend(provided.clone());
-    c.populated.extend(provided);
-    c.body(&program.statements)
+    // Attribute data, including later initializers, are installed before
+    // execution. Visibility of the names still follows declaration order.
+    for stmt in &program.statements {
+        if let Statement::Declare(items) = stmt {
+            c.given.extend(
+                items
+                    .iter()
+                    .filter(|item| {
+                        matches!(item.kind, SymbolKind::Var | SymbolKind::Eq) && item.data.is_some()
+                    })
+                    .map(|item| item.name.clone()),
+            );
+        }
+    }
+    c.given.extend(provided);
+    c.populated.clone_from(&c.given);
+    c.body(&program.statements)?;
+    Ok(c.labels)
 }
 
 struct Checker<'a> {
+    labels: LabelChecks,
+    position: usize,
+    changed_sets: HashSet<String>,
+    dynamic: HashSet<String>,
     program: &'a Program,
     source: &'a Source,
     symbols: HashMap<String, Symbol>,
@@ -59,7 +88,11 @@ struct Checker<'a> {
 
 impl<'a> Checker<'a> {
     fn body(&mut self, statements: &'a [Statement]) -> Result<()> {
-        for stmt in statements {
+        let top = std::ptr::eq(statements, self.program.statements.as_slice());
+        for (i, stmt) in statements.iter().enumerate() {
+            if top {
+                self.position = i;
+            }
             match stmt {
                 Statement::Command { .. } => {}
                 Statement::Files(_, specs) => {
@@ -79,14 +112,14 @@ impl<'a> Checker<'a> {
                         self.expression(expr)?;
                     }
                     if let Some(id) = stmt.utility {
-                        self.expression(id)?;
+                        self.inspect(id, true, false)?;
                     }
                     for (name, items) in &stmt.groups {
                         if !name.is_empty() {
                             self.visible(name, stmt.line)?;
                         }
                         for id in items.iter().flat_map(PutItem::expressions).flatten() {
-                            self.expression(id)?;
+                            self.inspect(id, true, false)?;
                         }
                     }
                 }
@@ -194,15 +227,15 @@ impl<'a> Checker<'a> {
                                 ),
                             ));
                         }
-                        self.given.insert(name);
+                        self.assigned(&name, e.line, true)?;
                     }
                 }
                 Statement::Control(line, control) => self.control(*line, control)?,
                 Statement::Models(items) => {
                     for item in items {
                         self.free(&item.name, "model", item.line)?;
-                        self.models
-                            .declare(item, self.source.modes(item.line).enabled("multir"))?;
+                        self.check_matches(item)?;
+                        self.models.declare(item, crate::model::Phase::Check)?;
                     }
                 }
                 Statement::Options(line, items) => {
@@ -215,13 +248,7 @@ impl<'a> Checker<'a> {
                                 continue;
                             }
                             Setting::Text(s) if matches!(key.as_str(), "clear" | "kill") => {
-                                let name =
-                                    s.split('.').next().unwrap_or_default().to_ascii_lowercase();
-                                if !s.contains('.') {
-                                    self.populated
-                                        .remove(self.aliases.get(&name).unwrap_or(&name));
-                                }
-                                name
+                                s.split('.').next().unwrap_or_default().to_ascii_lowercase()
                             }
                             Setting::Format(_) => {
                                 self.visible(key, *line)?;
@@ -243,12 +270,24 @@ impl<'a> Checker<'a> {
                             _ => continue,
                         };
                         self.visible(&target, *line)?;
-                        self.given.insert(self.root(&target).to_owned());
+                        self.assigned(&target, *line, false)?;
+                        if matches!(key.as_str(), "clear" | "kill")
+                            && matches!(value, Setting::Text(s) if !s.contains('.'))
+                        {
+                            self.populated
+                                .remove(self.aliases.get(&target).unwrap_or(&target));
+                        }
                     }
                 }
                 Statement::Embedded(line) => {
                     let block = &self.source.blocks[line];
                     if !self.implicit_off || block.language.eq_ignore_ascii_case("connect") {
+                        self.changed_sets.extend(
+                            self.symbols
+                                .iter()
+                                .filter(|(_, s)| s.kind == SymbolKind::Set)
+                                .map(|(name, _)| name.clone()),
+                        );
                         let body = block.body.to_ascii_lowercase();
                         for name in
                             body.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"'))
@@ -265,7 +304,7 @@ impl<'a> Checker<'a> {
                     for item in &block.outputs {
                         let key = item.target.to_ascii_lowercase();
                         self.visible(&key, *line)?;
-                        self.given.insert(self.root(&key).to_owned());
+                        self.assigned(&key, *line, true)?;
                     }
                 }
                 Statement::Define(def) => {
@@ -276,25 +315,24 @@ impl<'a> Checker<'a> {
                         return Err(Diagnostic::eval(
                             line,
                             format!(
-                                "Equation '{name}' is defined, but was never declared (GAMS error 140). Add it to an Equation statement, or correct the name"
+                                "Equation '{name}' is defined, but was never declared (GAMS error 140). Add it to an Equation statement, or correct the name{}",
+                                self.suggestion(name)
                             ),
                         ));
                     }
                     if self.symbols[name].kind != SymbolKind::Eq {
                         return Err(Diagnostic::gap(line, "equation name conflict"));
                     }
-                    if self.models.definitions.insert(name.clone(), def).is_some()
-                        && !self.source.modes(line).enabled("multir")
-                    {
-                        return Err(Diagnostic::eval(
-                            line,
-                            format!(
-                                "Equation '{name}' is already defined (use $onMultiR to replace it)"
-                            ),
-                        ));
+                    self.models.definitions.insert(name.clone(), def);
+                    self.reference(&def.head, true)?;
+                    for &arg in &def.head.args {
+                        self.index_expression(arg, true)?;
                     }
-                    for r in self.references(def)? {
-                        self.visible(&r.name, r.line)?;
+                    // Equation heads check whole tuples against the domain when
+                    // the definition is installed, including inferred domains.
+                    self.labels.discard_head(self.position);
+                    for id in def.condition.into_iter().chain([def.left, def.right]) {
+                        self.inspect(id, false, true)?;
                     }
                 }
                 Statement::Solve(s) => self.solve(s)?,
@@ -309,26 +347,21 @@ impl<'a> Checker<'a> {
                                 self.free(name, "alias", *line)?;
                             }
                         }
-                        if let Some(base) = names
-                            .iter()
-                            .find(|k| self.symbols.contains_key(*k) || *k == "*")
-                        {
+                        if let Some(base) = names.iter().find(|k| {
+                            *k == "*"
+                                || self.aliases.contains_key(*k)
+                                || self
+                                    .symbols
+                                    .get(*k)
+                                    .is_some_and(|s| s.kind == SymbolKind::Set)
+                        }) {
                             let root = self.root(base).to_string();
-                            for name in names.iter().filter(|n| *n != base) {
-                                self.aliases.insert(name.clone(), root.clone());
-                            }
-                        }
-                        for name in names {
-                            if !self.symbols.contains_key(name) {
-                                self.symbols.insert(
-                                    name.clone(),
-                                    Symbol {
-                                        kind: SymbolKind::Set,
-                                        comma: false,
-                                        has_records: false,
-                                    },
-                                );
-                                self.given.insert(name.clone());
+                            for name in names {
+                                if name != "*" && !self.symbols.contains_key(name) {
+                                    self.aliases
+                                        .entry(name.clone())
+                                        .or_insert_with(|| root.clone());
+                                }
                             }
                         }
                     }
@@ -337,6 +370,7 @@ impl<'a> Checker<'a> {
                     for (n, item) in items.iter().enumerate() {
                         self.free(&item.name, item.kind.name(), item.line)?;
                         let name = &item.name;
+                        let domain = self.declared_domain(item)?;
                         if !item.implicit.is_empty() {
                             if !self.fills.contains_key(name)
                                 && let Some(old) = self
@@ -388,8 +422,11 @@ impl<'a> Checker<'a> {
                         let symbol = self.symbols.entry(name.clone()).or_insert(Symbol {
                             kind: item.kind,
                             comma,
+                            domain: None,
+                            assigned_dim: None,
                             has_records: false,
                         });
+                        symbol.domain = domain;
                         if symbol.kind != item.kind {
                             return Err(Diagnostic::gap(
                                 item.line,
@@ -412,6 +449,14 @@ impl<'a> Checker<'a> {
                                 symbol.has_records = true;
                             }
                             self.given.insert(name.clone());
+                            if item.kind == SymbolKind::Var
+                                && item.domain.is_empty()
+                                && data
+                                    .first()
+                                    .is_some_and(|r| r.expansion.is_none() && r.key.is_empty())
+                            {
+                                self.check_scalar_load(name, item.line)?;
+                            }
                         }
                     }
                 }
@@ -420,30 +465,16 @@ impl<'a> Checker<'a> {
                     condition,
                     value,
                 } => {
-                    self.visible(&target.name, target.line)?;
-                    let root = self.root(&target.name);
-                    if self
-                        .controls
-                        .iter()
-                        .any(|names| names.iter().any(|n| n == root))
-                    {
-                        return Err(Diagnostic::eval(
-                            target.line,
-                            format!(
-                                "Set '{}' controls the loop around this statement and cannot change inside it. Loop over a copy of the set, or collect the changes in another set",
-                                target.name
-                            ),
-                        ));
-                    }
+                    self.reference(target, false)?;
+                    self.assignment_width(target);
                     for &arg in &target.args {
-                        self.expression(arg)?;
+                        self.index_expression(arg, false)?;
                     }
                     if let Some(id) = condition {
                         self.expression(*id)?;
                     }
                     self.expression(*value)?;
-                    self.populated.insert(self.root(&target.name).to_owned());
-                    self.given.insert(target.name.clone());
+                    self.assigned(&target.name, target.line, false)?;
                 }
                 Statement::Display {
                     condition, items, ..
@@ -452,7 +483,7 @@ impl<'a> Checker<'a> {
                         self.expression(*id)?;
                     }
                     for &id in items {
-                        self.expression(id)?;
+                        self.inspect(id, true, false)?;
                     }
                 }
             }
@@ -461,6 +492,46 @@ impl<'a> Checker<'a> {
     }
     fn root<'n>(&'n self, name: &'n str) -> &'n str {
         self.aliases.get(name).map_or(name, String::as_str)
+    }
+    fn assigned(&mut self, name: &str, line: usize, loaded: bool) -> Result<()> {
+        let root = self.root(name).to_owned();
+        self.given.insert(root.clone());
+        self.populated.insert(root.clone());
+        if self
+            .symbols
+            .get(&root)
+            .is_some_and(|s| s.kind == SymbolKind::Set)
+        {
+            if self.controls.iter().any(|names| names.contains(&root)) {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!(
+                        "Set '{name}' controls the loop around this statement and cannot change inside it. Loop over a copy of the set, or collect the changes in another set"
+                    ),
+                ));
+            }
+            self.changed_sets.insert(root.clone());
+            if !loaded {
+                self.dynamic.insert(root);
+            }
+        }
+        Ok(())
+    }
+    fn ordered(&self, id: Id, what: &str) -> Result<()> {
+        if let Expr::Ref(r) = &self.program.exprs[id].expr
+            && r.attr.is_empty()
+            && self.dynamic.contains(self.root(&r.name))
+            && self.source.modes(r.line).enabled("order")
+        {
+            let name = &r.name;
+            return Err(Diagnostic::eval(
+                r.line,
+                format!(
+                    "{what} needs a set with a fixed order, but the elements of '{name}' are assigned by the program (GAMS error 198). Use the set that '{name}' was chosen from, or $offOrder if the order of assignment is meant"
+                ),
+            ));
+        }
+        Ok(())
     }
     fn control(&mut self, line: usize, c: &'a Control) -> Result<()> {
         match c {
@@ -477,6 +548,7 @@ impl<'a> Checker<'a> {
             Control::Iterate(kind, body) => {
                 match kind {
                     Loop::Domain(id) => {
+                        self.expression(*id)?;
                         let mut todo = vec![*id];
                         let mut names = Vec::new();
                         while let Some(idx) = todo.pop() {
@@ -487,10 +559,7 @@ impl<'a> Checker<'a> {
                                     todo.extend(r.args.iter().copied());
                                 }
                                 Expr::Tuple(ids) => todo.extend(ids.iter().copied()),
-                                Expr::Binary(crate::arithmetic::Op::When, a, c) => {
-                                    todo.push(*a);
-                                    self.expression(*c)?;
-                                }
+                                Expr::Binary(Op::When, a, _) => todo.push(*a),
                                 _ => {}
                             }
                         }
@@ -536,7 +605,7 @@ impl<'a> Checker<'a> {
                 }
                 if let Control::Abort { items, .. } = c {
                     for &id in items {
-                        self.expression(id)?;
+                        self.inspect(id, true, false)?;
                     }
                 }
                 Ok(())
@@ -595,6 +664,14 @@ impl<'a> Checker<'a> {
         let Some(model) = self.models.list.get(name) else {
             return Ok(());
         };
+        // The row matcher accepts a single column name per equation.
+        // Never allow an alternatives list to be read as an unmatched row.
+        if s.kind == "mcp" && model.pairs.values().any(|text| text.contains(':')) {
+            return Err(Diagnostic::gap(
+                s.line,
+                "MCP matches with alternative variables",
+            ));
+        }
         self.given.insert(s.objective.clone());
         for eq in &model.equations {
             if !self
@@ -614,7 +691,7 @@ impl<'a> Checker<'a> {
             };
             self.given.insert(eq.clone());
             for r in self.references(def)? {
-                let used = &r.name;
+                let used = self.aliases.get(&r.name).unwrap_or(&r.name);
                 let Some(symbol) = self.symbols.get(used) else {
                     continue;
                 };
@@ -683,6 +760,7 @@ impl<'a> Checker<'a> {
     }
     fn visible(&self, name: &str, line: usize) -> Result<()> {
         if self.program.names.contains_key(name)
+            && !self.aliases.contains_key(name)
             && !self.files.contains(name)
             && !self.acronyms.contains(name)
             && !self.symbols.contains_key(name)
@@ -695,13 +773,36 @@ impl<'a> Checker<'a> {
         }
         Ok(())
     }
+    fn check_scalar_load(&self, name: &str, declaration: usize) -> Result<()> {
+        for batch in &self.source.batches {
+            // A compile load is associated with the previous source line.
+            let line = batch.line.saturating_sub(1);
+            if line < declaration {
+                continue;
+            }
+            if let Some(entry) = batch
+                .entries
+                .iter()
+                .find(|e| e.name == name && !e.symbol.domain.is_empty())
+            {
+                let dim = entry.symbol.domain.len();
+                return Err(Diagnostic::eval(
+                    line,
+                    format!("'{name}' is a scalar, but the loaded symbol has {dim} dimension(s)"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn need(&mut self, r: &Reference) -> Result<()> {
         let name = &r.name;
         self.visible(name, r.line)?;
-        let Some(sym) = self.symbols.get(name) else {
+        let root = self.aliases.get(name).unwrap_or(name);
+        let Some(sym) = self.symbols.get(root) else {
             return Ok(());
         };
-        if self.given.contains(name) {
+        if self.given.contains(root) {
             return Ok(());
         }
         if matches!(sym.kind, SymbolKind::Var | SymbolKind::Eq)
@@ -728,7 +829,7 @@ impl<'a> Checker<'a> {
             return Ok(());
         }
         if self.source.modes(r.line).enabled("implicitassign") {
-            self.given.insert(name.clone());
+            self.given.insert(root.clone());
             return Ok(());
         }
         let (kind, what, give) = match sym.kind {
@@ -748,19 +849,39 @@ impl<'a> Checker<'a> {
             ),
         ))
     }
+    fn index_expression(&mut self, id: Id, in_equation: bool) -> Result<()> {
+        match &self.program.exprs[id].expr {
+            Expr::Binary(Op::Add | Op::Sub | Op::Lag | Op::Lead, base, amount) => {
+                self.ordered(*base, "A lag or lead")?;
+                self.inspect(*base, false, in_equation)?;
+                self.inspect(*amount, false, true)
+            }
+            _ => self.inspect(id, false, in_equation),
+        }
+    }
     fn expression(&mut self, id: Id) -> Result<()> {
+        self.inspect(id, false, false)
+    }
+    fn inspect(&mut self, id: Id, bare: bool, in_equation: bool) -> Result<()> {
         let mut todo = vec![id];
         while let Some(id) = todo.pop() {
             match &self.program.exprs[id].expr {
                 Expr::Ref(r) => {
-                    self.need(r)?;
+                    self.reference(r, bare)?;
+                    if !in_equation {
+                        self.need(r)?;
+                    }
                     for &arg in &r.args {
-                        if let Expr::Ref(x) = &self.program.exprs[arg].expr
-                            && x.args.is_empty()
-                        {
-                            self.visible(&x.name, x.line)?;
-                        } else {
-                            todo.push(arg);
+                        match &self.program.exprs[arg].expr {
+                            Expr::Ref(x) if x.args.is_empty() => self.visible(&x.name, x.line)?,
+                            Expr::Binary(Op::Add | Op::Sub | Op::Lag | Op::Lead, base, amount) => {
+                                self.ordered(*base, "A lag or lead")?;
+                                if let Expr::Ref(x) = &self.program.exprs[*base].expr {
+                                    self.visible(&x.name, x.line)?;
+                                }
+                                todo.push(*amount);
+                            }
+                            _ => todo.push(arg),
                         }
                     }
                 }
@@ -784,6 +905,11 @@ impl<'a> Checker<'a> {
                 Expr::Not(x) => todo.push(*x),
                 Expr::Tuple(ids) => todo.extend(ids.iter().rev()),
                 Expr::Call(name, args) => {
+                    if name == "ord"
+                        && let [arg] = args.as_slice()
+                    {
+                        self.ordered(*arg, "Ord")?;
+                    }
                     for &id in args.iter().rev() {
                         if matches!(
                             name.as_str(),

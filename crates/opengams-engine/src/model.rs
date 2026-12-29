@@ -34,6 +34,23 @@ impl Model {
         json!({"description":self.description,"equations":self.equations,"excluded":self.excluded,
             "pairs":self.pairs,"options":self.options,"results":results})
     }
+    fn add_match(&mut self, spec: &ModelSpec, eq: &str, text: String, phase: Phase) -> Result<()> {
+        if let Some(old) = self.pairs.get(eq)
+            && old != &text
+            && phase != Phase::Check
+        {
+            return Err(Diagnostic::eval(
+                spec.line,
+                format!(
+                    "Model '{}' has both '{old}' and '{text}'. Use '-{eq}' first to change the match",
+                    spec.name
+                ),
+            ));
+        }
+        self.pairs.insert(eq.to_owned(), text);
+        Ok(())
+    }
+
     fn include(&mut self, eq: &str, remove: bool) {
         let (yes, no) = if remove {
             self.pairs.remove(eq);
@@ -53,8 +70,17 @@ pub struct Models<'a> {
     pub order: Vec<String>,
     pub definitions: BTreeMap<String, &'a Equation>,
 }
+/// During the visibility pass the list is needed to check later solves.
+/// Conflicting matches are diagnosed when the declaration is executed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Check,
+    Define,
+    Replace,
+}
+
 impl Models<'_> {
-    pub fn declare(&mut self, spec: &ModelSpec, replace: bool) -> Result<()> {
+    pub(crate) fn declare(&mut self, spec: &ModelSpec, phase: Phase) -> Result<()> {
         let line = spec.line;
         let name = &spec.name;
         let mut model = Model {
@@ -67,12 +93,6 @@ impl Models<'_> {
                     old.description.clone_from(&spec.description);
                 }
                 return Ok(());
-            }
-            if old.defined && !replace {
-                return Err(Diagnostic::eval(
-                    line,
-                    format!("Model '{name}' is already defined (use $onMultiR to replace it)"),
-                ));
             }
             if !old.description.is_empty() {
                 model.description.clone_from(&old.description);
@@ -88,22 +108,31 @@ impl Models<'_> {
                         model.include(&n, false);
                     }
                     model.excluded.clear();
-                } else if let Some(v) = &entry.pair {
+                } else if !entry.variables.is_empty() {
                     let sign = if entry.negative { "-" } else { "" };
-                    model.include(eq, false);
-                    if model
-                        .pairs
-                        .insert(eq.clone(), format!("{sign}{eq}.{v}"))
-                        .is_some()
-                    {
-                        return Err(Diagnostic::gap(line, "duplicate model match"));
+                    let text = if let [v] = entry.variables.as_slice() {
+                        format!("{sign}{eq}.{v}")
+                    } else {
+                        format!("{sign}{eq}:({})", entry.variables.join("|"))
+                    };
+                    if phase != Phase::Check && entry.negative && model.equations.contains(eq) {
+                        return Err(Diagnostic::eval(
+                            line,
+                            format!(
+                                "Model '{name}': '{text}' adds the flipped equation, but '{eq}' is already in the model. '-{eq}' removes it, and '-{eq}, {text}' flips it"
+                            ),
+                        ));
                     }
+                    model.include(eq, false);
+                    model.add_match(spec, eq, text, phase)?;
                 } else if let Some(other) = self.list.get(eq) {
                     for n in &other.equations {
                         model.include(n, entry.negative);
                     }
                     if !entry.negative {
-                        model.pairs.extend(other.pairs.clone());
+                        for (eq, text) in &other.pairs {
+                            model.add_match(spec, eq, text.clone(), phase)?;
+                        }
                     }
                 } else {
                     model.include(eq, entry.negative);
@@ -113,6 +142,12 @@ impl Models<'_> {
             model.equations.push("all".into());
         }
         if let Some(old) = self.list.get_mut(name) {
+            if old.defined && phase == Phase::Define {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!("Model '{name}' is already defined (use $onMultiR to replace it)"),
+                ));
+            }
             model.options = std::mem::take(&mut old.options);
             model.results = std::mem::take(&mut old.results);
         }
@@ -169,6 +204,32 @@ fn option_number(n: f64) -> String {
 }
 
 impl Runtime<'_> {
+    pub(crate) fn declare_model(&mut self, spec: &ModelSpec) -> Result<()> {
+        for entry in spec.data.iter().flatten() {
+            for variable in &entry.variables {
+                let equation = &entry.symbol;
+                // The checker has established the kinds and visibility.
+                // A bare declaration may still acquire its width later.
+                if let (Some(e), Some(v)) = (self.eqs.get(equation), self.vars.get(variable))
+                    && (e.scalar || !e.domain.is_empty())
+                    && (v.scalar || !v.domain.is_empty())
+                    && self.dimension(&e.domain) != self.dimension(&v.domain)
+                {
+                    return Err(Diagnostic::eval(
+                        spec.line,
+                        format!("The dimensions of the match {equation}.{variable} do not agree"),
+                    ));
+                }
+            }
+        }
+        let phase = if self.source.modes(spec.line).enabled("multir") {
+            Phase::Replace
+        } else {
+            Phase::Define
+        };
+        self.models.declare(spec, phase)
+    }
+
     pub fn set_model_attr(&mut self, r: &Reference, value: f64) -> Result<()> {
         let line = r.line;
         let model = self
