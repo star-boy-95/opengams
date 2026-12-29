@@ -470,16 +470,29 @@ impl<'a> Runtime<'a> {
             }
         }
         let mut plan = Domain::build(self, &target.args, env, false)?;
-        plan.filters.extend(cond);
+        let mut guard = if is_set {
+            cond.and_then(|id| plan.prepare_guard(self, target, id, env))
+        } else {
+            None
+        };
+        if guard.is_none() {
+            plan.filters.extend(cond);
+        }
         let replacement = plan.replacement(self, target, value, env);
         if let Some(update) = &replacement {
             plan.filters.push(update.filter);
         }
         let mut staged = Vec::new();
+        let mut reduction = None;
         plan.walk(self, env, &mut |scope| {
             let Some(key) = self.key(&target.args, scope)? else {
                 return Ok(());
             };
+            if let Some(guard) = &mut guard
+                && !guard.accepts(&key)?
+            {
+                return Ok(());
+            }
             if is_set {
                 self.set_key(target, &key)?;
             } else {
@@ -489,7 +502,12 @@ impl<'a> Runtime<'a> {
             if staged.len() >= MAX_ASSIGNMENT_RECORDS {
                 return Err(Diagnostic::gap(line, "assignment record limit"));
             }
-            staged.push((key, self.eval(value, scope)?));
+            let sum = reduction.get_or_insert_with(|| plan.prepare_sum(self, target, value, scope));
+            let x = match sum {
+                Some(sum) => sum.evaluate(&key)?,
+                None => self.eval(value, scope)?,
+            };
+            staged.push((key, x));
             Ok(())
         })?;
         if is_set {

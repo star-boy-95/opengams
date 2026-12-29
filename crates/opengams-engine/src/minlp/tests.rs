@@ -1,3 +1,4 @@
+//! Check integer search, certified bounds and interrupted nonlinear subproblems.
 use crate::{Job, run};
 use serde_json::Value;
 

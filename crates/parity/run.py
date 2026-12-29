@@ -23,6 +23,7 @@ from collections import Counter
 from pathlib import Path
 
 import equivalence
+import gaps
 import output_files
 import steel
 from claims import audit
@@ -513,6 +514,7 @@ def summary_row(group, observations):
 
 
 def report(work):
+    fallback = {}
     rows = []
     issues = []
     steel_results = work / "steel.jsonl"
@@ -540,6 +542,7 @@ def report(work):
             with path.open() as stream:
                 data = list(map(json.loads, stream))
                 row = summary_row(group, data)
+                gaps.count(group, data, fallback)
                 for r in data:
                     claims = r.get("claims") or {}
                     if not any(claims.values()):
@@ -580,6 +583,9 @@ It requires identical pre-solve bits, model and solve status and verification
 verdict. After a solve each value must agree within 1e-8 relative or 1e-10
 absolute, including displays and generated data. Measured resource use,
 iterations, the sign of a post-solve zero and GDX compression are ignored.
+Sparse GDX parameter values after a solve use the implicit zero for an
+omitted finite nonzero entry. Shared key order, explicit zero records,
+special values, UELs, symbol metadata and acronyms remain checked.
 Only reviewed equivalent diagnostics can differ in wording. Missing file
 evidence cannot turn a difference into a match. A distinct optimum needs
 independent verification on the Python problem at the same objective.
@@ -602,6 +608,7 @@ corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
 """
         + comparison
         + manage_note
+        + gaps.note(fallback)
         + "\n## Solve claims\n\n"
         + "The audit includes completed solves before a later failure. The table counts\n"
         + "programs claiming an optimum or solved system without corresponding reference\n"
@@ -660,6 +667,8 @@ def main():
             continue
         path = args.work / (group + ".jsonl")
         stats = Counter()
+        users = Counter()
+        audited = wrong = 0
         start = time.perf_counter()
         seconds = [0.0, 0.0]
         print(group, len(items), "jobs", flush=True)
@@ -746,6 +755,10 @@ def main():
                         entry["before_difference"] = "different"
                     why = ""
                 claims = entry["claims"]
+                users[entry["user"]] += 1
+                if claims is not None:
+                    audited += 1
+                    wrong += bool(claims["wrong"])
                 if private and claims is not None:
                     entry["claims"] = {k: len(v) for k, v in claims.items()}
                 if claims and any(claims.values()):
@@ -753,9 +766,19 @@ def main():
                 print(json.dumps(entry), file=log, flush=True)
                 if args.verbose and (status != "equal" or args.verbose > 1):
                     print(name, status, why, flush=True)
+                if args.verbose and not private and entry["user"] == "different":
+                    print(name, "user difference", entry["user_reason"], flush=True)
                 if args.verbose > 1 and not private:
                     print(job["source"], "\nPython", ref, "\nRust", out)
                 del ref, out
+        if users:
+            print(
+                group,
+                "user",
+                dict(users),
+                f"wrong claims {wrong}/{audited}",
+                flush=True,
+            )
         print(
             group,
             dict(stats),

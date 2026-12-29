@@ -855,7 +855,7 @@ impl Parser<'_> {
         let args = if matches!(attr.as_str(), "ts" | "tl") {
             Vec::new()
         } else {
-            self.index_arguments(depth)?
+            self.index_arguments(depth, true)?
         };
         if attr.is_empty() && self.peek().line == self.prev().line && self.take(".") {
             attr = self.name()?.text.to_ascii_lowercase();
@@ -868,7 +868,7 @@ impl Parser<'_> {
         })
     }
 
-    fn index_arguments(&mut self, depth: usize) -> Result<Vec<Id>> {
+    fn index_arguments(&mut self, depth: usize, register_labels: bool) -> Result<Vec<Id>> {
         let mut args = Vec::new();
         // Unlike a function call, a parenthesized index list cannot be empty.
         if self.peek().line == self.prev().line && self.take("(") {
@@ -877,7 +877,9 @@ impl Parser<'_> {
                 if matches!(t.kind, Kind::Text | Kind::Number) {
                     let t = self.next();
                     let text = t.text.trim_end();
-                    self.program.labels.intern(text);
+                    if register_labels {
+                        self.program.labels.intern(text);
+                    }
                     args.push(
                         self.program
                             .exprs

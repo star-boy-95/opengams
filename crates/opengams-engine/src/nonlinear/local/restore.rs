@@ -69,6 +69,11 @@ impl System {
             if rows.iter().all(|&i| values[i] == 0.) {
                 return finish(x);
             }
+            if rows.len() > super::DENSE
+                || rows.len().saturating_mul(n) > super::DENSE * super::DENSE
+            {
+                return Ok(None);
+            }
             let mut matrix = vec![0.; n * rows.len()];
             let mut jac = vec![0.; self.problem.jacobian.len()];
             if !self.graph.jacobian(&x, &mut jac) {

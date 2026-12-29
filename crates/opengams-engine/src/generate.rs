@@ -1,12 +1,14 @@
 //! Expand equation domains into ordered rows and assign columns at first
 //! use. The objective, when present, is column zero.
 mod conditions;
+mod heads;
 mod matching;
 mod order;
+mod reads;
 pub(crate) mod residual;
 mod rewrites;
 mod vanished;
-use crate::algebra::{self, Affine, Step};
+use crate::algebra::{self, Affine, Reduction, Step};
 use crate::arithmetic::Op;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
@@ -163,7 +165,8 @@ fn model_error(s: &Solve, message: impl Into<String>) -> Diagnostic {
 }
 
 #[derive(Default)]
-struct Builder {
+struct Builder<'a> {
+    reads: HashMap<Id, reads::Read<'a>>,
     p: Problem,
     constants: crate::proof::Decisions,
     lookup: HashMap<String, HashMap<Key, usize>>,
@@ -171,16 +174,20 @@ struct Builder {
     instructions: usize,
     varying: Vec<bool>,
     planner: order::Planner,
-    sums: Vec<(usize, bool)>,
+    reductions: Vec<(usize, Reduction)>,
     vanished: vanished::Vanished,
 }
-impl Builder {
+impl<'a> Builder<'a> {
     fn truncate(&mut self, ops: &mut Vec<Step>, n: usize) {
         ops.truncate(n);
         self.vanished.truncate(n);
-        self.sums
-            .truncate(self.sums.partition_point(|&(i, _)| i < n));
+        self.reductions
+            .truncate(self.reductions.partition_point(|&(i, _)| i < n));
     }
+    fn collect(&self, ops: &[Step], start: usize, line: usize) -> Result<Option<Affine>> {
+        algebra::fold_marked(ops, line, &self.reductions, start).map(|(affine, _)| affine)
+    }
+
     fn column(
         &mut self,
         rt: &Runtime<'_>,
@@ -189,14 +196,13 @@ impl Builder {
         objective: bool,
         line: usize,
     ) -> Result<Step> {
+        if let Some(&j) = self.lookup.get(name).and_then(|keys| keys.get(&key)) {
+            return Ok(Step::Column(j));
+        }
         let vs = rt
             .vars
             .get(name)
             .ok_or_else(|| Diagnostic::gap(line, "undeclared column"))?;
-        let keys = self.lookup.entry(name.into()).or_default();
-        if let Some(&j) = keys.get(&key) {
-            return Ok(Step::Column(j));
-        }
         rt.validate_key(name, &vs.domain, &key, line, true)?;
         let (lo, up) = vs.bounds(&key);
         if self.hold && !objective && lo == up {
@@ -214,7 +220,10 @@ impl Builder {
         if j >= 2_000_000 {
             return Err(Diagnostic::gap(line, "column count limit"));
         }
-        keys.insert(key.clone(), j);
+        self.lookup
+            .entry(name.into())
+            .or_default()
+            .insert(key.clone(), j);
         self.p.cols.push(Column {
             name: name.into(),
             key,
@@ -243,7 +252,8 @@ impl Builder {
                 && match &ops[start..] {
                     [] => false,
                     [Step::Number(value)] => *value == 0.,
-                    fixed => algebra::collect(fixed, line)?
+                    _ => self
+                        .collect(ops, start, line)?
                         .is_some_and(|a| a.constant == 0. && a.terms.is_empty()),
                 };
             if zero && crate::proof::exactly_zero(&ops[start..]) {
@@ -254,7 +264,7 @@ impl Builder {
                     if self.varying[term] && !matches!(rt.program.exprs[term].expr, Expr::Ref(_)) {
                         let pos = ops.len();
                         self.expr(rt, term, env, ops)?;
-                        algebra::collect(&ops[pos..], line)?;
+                        self.collect(ops, pos, line)?;
                         self.truncate(ops, pos);
                     }
                 }
@@ -296,7 +306,8 @@ impl Builder {
                     // affine value is identically zero in both arithmetics.
                     if possible_zero
                         && !self.vanished.from(start)
-                        && algebra::collect(&ops[start..], line)?
+                        && self
+                            .collect(ops, start, line)?
                             .is_some_and(|a| a.constant == 0. && a.terms.is_empty())
                         && crate::proof::exactly_zero(&ops[start..])
                     {
@@ -308,7 +319,7 @@ impl Builder {
         }
         if let Some(columns) = omitted {
             // Validate constant subexpressions even on an omitted term.
-            algebra::collect(&ops[start..], line)?;
+            self.collect(ops, start, line)?;
             self.omit_product(ops, start, columns, line)?;
         }
         Ok(())
@@ -341,6 +352,13 @@ impl Builder {
         }
     }
 
+    fn numeric(&mut self, rt: &Runtime<'_>, id: Id, env: &Env) -> Result<f64> {
+        match self.reads.get_mut(&id).and_then(|read| read.value(rt, env)) {
+            Some(x) => Ok(x),
+            None => rt.eval(id, env),
+        }
+    }
+
     fn expr(&mut self, rt: &Runtime<'_>, id: Id, env: &Env, ops: &mut Vec<Step>) -> Result<()> {
         let node = &rt.program.exprs[id];
         let line = node.line;
@@ -358,7 +376,8 @@ impl Builder {
                     format!("{name}() cannot be used in an equation"),
                 ));
             }
-            Expr::Ref(r) if rt.vars.contains_key(&r.name) && r.attr.is_empty() => {
+            Expr::Number(n) => Step::Number(*n),
+            Expr::Ref(r) if self.varying[id] => {
                 if let Some(key) = rt.key(&r.args, env)? {
                     self.column(rt, &r.name, key, false, line)?
                 } else {
@@ -377,6 +396,7 @@ impl Builder {
                 ops.extend([Step::Number(up), Step::Number(lo)]);
                 Step::Binary(Op::Sub)
             }
+            Expr::Ref(_) => Step::Number(self.numeric(rt, id, env)?),
             expression if conditions::boolean(expression) => {
                 Step::Number(crate::arithmetic::flag(self.decision(rt, id, env, ops)?))
             }
@@ -399,6 +419,10 @@ impl Builder {
             Expr::Binary(op @ (Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Pow), a, b) => {
                 self.expr(rt, *a, env, ops)?;
                 self.expr(rt, *b, env, ops)?;
+                if *op == Op::Div {
+                    // Products with a variable take the separate path above.
+                    self.reductions.push((ops.len(), Reduction::Quotient));
+                }
                 Step::Binary(*op)
             }
             Expr::Call(name, args)
@@ -429,7 +453,22 @@ impl Builder {
                 }
                 let mut empty = true;
                 let mut first_add = true;
-                domain.walk(rt, env, &mut |scope| {
+                // A sole field predicate has no sparse parameter or set
+                // driver. Keep the entire walk and test the prepared key
+                // at the same point, after all implied bindings.
+                let field = match domain.filters.as_slice() {
+                    [id] if self.reads.get(id).is_some_and(reads::Read::field) => {
+                        domain.filters.pop()
+                    }
+                    _ => None,
+                };
+                let selected = reads::select(&self.reads, rt, env, args[0], &domain);
+                let mut visit = |scope: &Env| {
+                    if let Some(id) = field
+                        && !crate::arithmetic::truth(self.numeric(rt, id, scope)?)
+                    {
+                        return Ok(());
+                    }
                     for &cond in &checks {
                         if !self.decision(rt, cond, scope, ops)? {
                             return Ok(());
@@ -445,14 +484,19 @@ impl Builder {
                     }
                     if !empty {
                         if sum && self.varying[id] {
-                            self.sums.push((ops.len(), first_add));
+                            self.reductions.push((ops.len(), Reduction::Sum(first_add)));
                             first_add = false;
                         }
                         ops.push(op);
                     }
                     empty = false;
                     Ok(())
-                })?;
+                };
+                if let Some(selection) = selected {
+                    selection.walk(env, &mut visit)?;
+                } else {
+                    domain.walk(rt, env, &mut visit)?;
+                }
                 if empty {
                     if neutral.is_infinite() && self.varying[id] {
                         return Err(Diagnostic::eval(
@@ -527,7 +571,7 @@ impl Builder {
                 };
                 return self.expr(rt, branch, env, ops);
             }
-            Expr::Call(name, args) if self.expand(rt, env, name, args, ops)? => return Ok(()),
+            Expr::Call(name, args) if self.expand(rt, env, name, args, line, ops)? => return Ok(()),
             Expr::Call(name, args)
                 if matches!(
                     name.as_str(),
@@ -571,7 +615,8 @@ impl Builder {
     }
     /// The reference compiles both sides before visiting a single row.
     /// A refused literal is a compilation error even under a false guard.
-    fn check_literals(rt: &Runtime<'_>, eq: &Equation) -> Result<()> {
+    fn prepare(&mut self, rt: &'a Runtime<'_>, eq: &Equation) -> Result<()> {
+        self.reads.clear();
         let mut todo = vec![eq.right, eq.left];
         while let Some(id) = todo.pop() {
             let node = &rt.program.exprs[id];
@@ -579,9 +624,13 @@ impl Builder {
                 Expr::Call(name, _) if name == "$undf" => {
                     return Err(Diagnostic::eval(node.line, "UNDF needs $onUndf"));
                 }
-                Expr::Ref(Reference { args, .. }) | Expr::Tuple(args) | Expr::Call(_, args) => {
-                    todo.extend(args.iter().rev())
+                Expr::Ref(r) => {
+                    if let Some(read) = reads::Read::resolve(rt, r) {
+                        self.reads.insert(id, read);
+                    }
+                    todo.extend(r.args.iter().rev())
                 }
+                Expr::Tuple(args) | Expr::Call(_, args) => todo.extend(args.iter().rev()),
                 Expr::Neg(a) | Expr::Not(a) => todo.push(*a),
                 Expr::Binary(_, a, b) => todo.extend([*b, *a]),
                 _ => (),
@@ -592,7 +641,7 @@ impl Builder {
 
     fn equation(
         &mut self,
-        rt: &Runtime<'_>,
+        rt: &'a Runtime<'_>,
         eq: &Equation,
         flip: bool,
         matched: bool,
@@ -607,9 +656,9 @@ impl Builder {
         let outer = Env::new();
         let mut plan = Domain::build(rt, &head.args, &outer, false)?;
         plan.filters.extend(eq.condition);
-        Self::check_literals(rt, eq)?;
+        self.prepare(rt, eq)?;
         let mut seen = HashSet::new();
-        plan.walk(rt, &outer, &mut |env| {
+        heads::walk(rt, eq, &plan, &mut |env| {
             let Some(key) = rt.key(&head.args, env)? else {
                 return Ok(());
             };
@@ -624,7 +673,7 @@ impl Builder {
                 ));
             }
             let mut expression = Vec::new();
-            self.sums.clear();
+            self.reductions.clear();
             // Drop only the infinite side of a bound. Keep the finite
             // expression for the reported activity and its domain checks.
             let mut sense = eq.relation;
@@ -634,12 +683,15 @@ impl Builder {
                 _ => None,
             };
             let mut side = |id: Id, other: Id, limit: Option<f64>, ops: &mut Vec<Step>| {
-                if let Some(inf) = limit && !self.varying[id] && self.varying[other]
+                if let Some(inf) = limit
+                    && !self.varying[id]
+                    && self.varying[other]
                     && rt.eval(id, env)? == inf
                 {
                     if matched {
                         return Err(Diagnostic::eval(
-                            line, "An infinite side is not possible in an equation that is matched with a variable"
+                            line,
+                            "An infinite side is not possible in an equation that is matched with a variable",
                         ));
                     }
                     ops.push(Step::Number(0.));
@@ -652,13 +704,15 @@ impl Builder {
             side(eq.left, eq.right, limit.map(|x| -x), &mut expression)?;
             let split = expression.len();
             side(eq.right, eq.left, limit, &mut expression)?;
-            let rhs=match &expression[split..] {
-                [Step::Number(n)]=>*n,
-                ops if !self.varying[eq.right] || self.vanished.from(split)
-                    && !ops.iter().any(|op| matches!(op, Step::Column(_))) => {
-                    algebra::activity::value(ops,&[],line)?
+            let rhs = match &expression[split..] {
+                [Step::Number(n)] => *n,
+                ops if !self.varying[eq.right]
+                    || self.vanished.from(split)
+                        && !ops.iter().any(|op| matches!(op, Step::Column(_))) =>
+                {
+                    algebra::activity::value(ops, &[], line)?
                 }
-                _=>0.,
+                _ => 0.,
             };
             if flip {
                 sense = match sense {
@@ -672,7 +726,7 @@ impl Builder {
                         *pos += 1;
                     }
                 }
-                for (pos, _) in &mut self.sums {
+                for (pos, _) in &mut self.reductions {
                     if *pos >= split {
                         *pos += 1;
                     }
@@ -680,7 +734,7 @@ impl Builder {
                 expression.push(Step::Neg);
             }
             expression.push(Step::Binary(Op::Sub));
-            let (affine, folded) = algebra::fold_sums(&expression, line, &self.sums)?;
+            let (affine, folded) = algebra::fold_marked(&expression, line, &self.reductions, 0)?;
             let expression = self.vanished.restore(expression, 0);
             let rhs = if let Some(a) = &affine {
                 if !a.constant.is_finite() || a.terms.values().any(|x| !x.is_finite()) {
@@ -693,12 +747,7 @@ impl Builder {
                     if sense == "n" {
                         return Ok(());
                     }
-                    return self.eliminated(
-                        expression,
-                        sense,
-                        line,
-                        &full(&rt.labels, name, &key),
-                    );
+                    return self.eliminated(expression, sense, line, &full(&rt.labels, name, &key));
                 }
                 if a.constant == 0.0 { 0.0 } else { -a.constant }
             } else if flip {
@@ -709,7 +758,7 @@ impl Builder {
             let level_shift = if affine.is_some() {
                 0.
             } else {
-                algebra::activity::level_shift(&folded,rhs,line)?
+                algebra::activity::level_shift(&folded, rhs, line)?
             };
             if self.p.rows.len() >= 2_000_000 {
                 return Err(Diagnostic::gap(line, "row count limit"));
@@ -931,6 +980,57 @@ impl Problem {
 mod tests {
     use crate::{Job, Options, run};
     use serde_json::json;
+    #[test]
+    fn data_quotients_and_symbolic_products_round_at_different_steps() {
+        use super::{Builder, Env, Op, Step, algebra};
+        use crate::{parser, runtime::Runtime, source};
+        let job = Job {
+            source: "scalar p /3/, q /10/; variables z,x; equations a,b,c;
+                a.. z=e=p/q; b.. z=e=x*(p/q); c.. z=e=x*p/q; model m/all/;"
+                .into(),
+            ..Job::default()
+        };
+        let src = source::preprocess(&job).unwrap();
+        let program = parser::parse(&src).unwrap();
+        let mut rt = Runtime::new(&program, &src, &job.options);
+        rt.run().unwrap();
+        let direct = 3.0_f64 / 10.;
+        let scaled = 3.0 * (1.0 / 10.);
+        assert_ne!(direct, scaled);
+        for (name, expected) in [("a", direct), ("b", direct), ("c", scaled)] {
+            let eq = rt.models.definitions[name];
+            let mut b = Builder {
+                varying: program.exprs.varying(|name| rt.vars.contains_key(name)),
+                ..Builder::default()
+            };
+            b.prepare(&rt, eq).unwrap();
+            let mut ops = Vec::new();
+            b.expr(&rt, eq.right, &Env::new(), &mut ops).unwrap();
+            assert!(ops.contains(&Step::Binary(Op::Div)));
+            let a = b.collect(&ops, 0, 1).unwrap().unwrap();
+            assert_eq!(a.terms.get(&0).copied().unwrap_or(a.constant), expected);
+            assert_eq!(algebra::activity::value(&ops, &[1.], 1).unwrap(), direct);
+        }
+    }
+
+    #[test]
+    fn a_rounded_data_difference_cannot_insert_a_spurious_column() {
+        let out = run(&Job {
+            source: "variables z,x; equation e; e.. z=e=(3/10-0.3)*x; model m/all/;
+            solve m using lp min z;"
+                .into(),
+            options: Options {
+                check_only: true,
+                ..Options::default()
+            },
+        });
+        assert_eq!(
+            out["solves"][0]["columns"].as_array().map(Vec::len),
+            Some(1),
+            "{out}"
+        );
+    }
+
     #[test]
     fn compile_refused_literals_before_evaluating_factors() {
         for expr in ["(x-x)/eps=e=undf", "x=e=undf$0"] {

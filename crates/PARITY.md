@@ -2,13 +2,13 @@
 
 | Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| tests | 14870 | 13035 | 1244 | 591 | 13593 | 1 | 1/14870 | 6513/6513 |
+| tests | 14870 | 14019 | 763 | 88 | 14470 | 1 | 0/14870 | 6513/6513 |
 | library | 7 | 7 | 0 | 0 | 7 | 0 | 0/7 | 7/7 |
 | tutorials | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
-| public | 304 | 218 | 50 | 36 | 224 | 0 | 0/286 | 141/141 |
-| random | 5000 | 4931 | 67 | 2 | 4996 | 0 | 0/5000 | 5000/5000 |
+| public | 304 | 252 | 39 | 13 | 267 | 0 | 0/289 | 143/143 |
+| random | 5000 | 5000 | 0 | 0 | 5000 | 0 | 0/5000 | 5000/5000 |
 | steel | 1 | 1 | 0 | 0 | 1 | 0 | 0/1 | 1/1 |
-| manage | 4 | 2 | 2 | 0 | 2 | 0 | 0/4 | 2/4 |
+| manage | 4 | 4 | 0 | 0 | 4 | 0 | 0/4 | 4/4 |
 
 The first three outcome columns preserve the original comparison. This
 requires exact pre-solve values and diagnostics, with the original 1e-6
@@ -17,6 +17,9 @@ It requires identical pre-solve bits, model and solve status and verification
 verdict. After a solve each value must agree within 1e-8 relative or 1e-10
 absolute, including displays and generated data. Measured resource use,
 iterations, the sign of a post-solve zero and GDX compression are ignored.
+Sparse GDX parameter values after a solve use the implicit zero for an
+omitted finite nonzero entry. Shared key order, explicit zero records,
+special values, UELs, symbol metadata and acronyms remain checked.
 Only reviewed equivalent diagnostics can differ in wording. Missing file
 evidence cannot turn a difference into a match. A distinct optimum needs
 independent verification on the Python problem at the same objective.
@@ -44,6 +47,28 @@ MANAGE counts the source invocations of a complete workflow. Later steps
 consume Rust-generated files. The comparison supplies the same external
 clock and memory readings, scratch name and workbook clock to each side.
 
+## Fallback causes
+
+Each unsupported or unmeasured job contributes its first stopping condition
+once. A missing Python observation does not establish a need for fallback.
+A matching refusal is a completed comparison. Ordinary differences and
+engine failures remain separate from this list.
+
+- **Equation functions** — 20 (tests 20). Support the existing functions in generation, differentiation and verification together.
+- **Parser nesting** — 15 (tests 15). Distinguish accepted deep inputs from deliberate recursion limits.
+- **Missing Python observation** — 12 (public 12). Measure separately before attributing a Rust gap.
+- **Nonfinite data or invalid bounds** — 12 (tests 12). Match the reference refusal or evaluation status.
+- **Host input replay** — 10 (public 1, tests 9). Reconcile the order of clock and memory reads.
+- **Other engine gaps** — 8 (tests 8). Review the first unsupported operation in each replay.
+- **Square system enclosures** — 6 (tests 6). Extend the interval checks for original and free rows.
+- **Host job management** — 5 (tests 5). Implement only through an explicitly enabled host.
+- **External function directives** — 4 (tests 4). Match declarations and refusals without loading untrusted code.
+- **Solver routing or unavailable backend** — 4 (tests 4). Match supported routes and preserve explicit failures.
+- **Set attributes** — 2 (tests 2). Complete the supported attribute semantics.
+- **IPOPT termination** — 1 (tests 1). Return the verified status and retain the last iterate.
+- **Nonlinear feasibility or coefficient evidence** — 1 (tests 1). Keep both checks and report a failed verification when it is conclusive.
+- **Objective units** — 1 (tests 1). Retry in scaled units and verify after restoring the original model.
+
 ## Solve claims
 
 The audit includes completed solves before a later failure. The table counts
@@ -51,4 +76,4 @@ programs claiming an optimum or solved system without corresponding reference
 confirmation, over jobs with observations on both sides. A timeout can hide
 earlier results. The list also flags stronger claims and new incumbents.
 
-- tests `c76fe038d9ed` unconfirmed optimal or solved at solve 1
+- tests `519c88670770` unconfirmed incumbent at solve 1

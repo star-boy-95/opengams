@@ -5,7 +5,7 @@ use super::simplex;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::Problem;
-use crate::proof::certificate::Certificate;
+use crate::proof::certificate::{Certificate, strict_gap};
 use crate::results::Solution;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -73,7 +73,7 @@ impl<'a> Search<'a> {
             nodlim: option("nodlim", 10000.) as i64,
             absolute,
             relative,
-            strict: absolute < 1e-9 || relative < 1e-6,
+            strict: strict_gap(p),
             sign: if s.maximize { -1. } else { 1. },
             integers: p
                 .cols
@@ -453,9 +453,8 @@ impl<'a> Search<'a> {
 
 pub(super) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
     let mut result = Search::new(p, s).run(false)?;
-    if matches!(result.model_status, 1 | 3 | 10) && crate::proof::changed(p, &result.primal)? {
-        result.model_status = 7;
-        result.solve_status = 4;
+    if matches!(result.model_status, 1 | 3 | 8 | 10) && crate::proof::changed(p, &result.primal)? {
+        super::unproven(&mut result);
     }
     if matches!(result.model_status, 1 | 8) {
         crate::proof::verify_export(p, &result, s.maximize, s.line)?;

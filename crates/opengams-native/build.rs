@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(has_highs)");
+    println!("cargo:rustc-check-cfg=cfg(has_highs_thread_scheduler)");
     println!("cargo:rustc-check-cfg=cfg(has_svml)");
     println!("cargo:rerun-if-env-changed=OPENGAMS_SVML_DIR");
     println!("cargo:rerun-if-env-changed=OPENGAMS_HIGHS_DIR");
@@ -65,6 +66,18 @@ fn main() {
             .any(|line| line.trim().starts_with("#define ZLIB_FOUND"))
         {
             println!("cargo:rustc-link-lib=z");
+        }
+        // A per-thread scheduler can be torn down independently of
+        // other Rust jobs. Keep older, process-wide schedulers serial.
+        let minor = header.lines().find_map(|line| {
+            line.trim()
+                .strip_prefix("#define HIGHS_VERSION_MINOR ")?
+                .trim()
+                .parse::<u32>()
+                .ok()
+        });
+        if minor.is_some_and(|version| version >= 16) {
+            println!("cargo:rustc-cfg=has_highs_thread_scheduler");
         }
         println!("cargo:rustc-cfg=has_highs");
     }

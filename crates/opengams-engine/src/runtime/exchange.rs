@@ -778,6 +778,14 @@ mod tests {
         );
         assert_eq!(out["state"]["vars"]["x"]["upper"][0][1], 6.);
         assert_eq!(out["state"]["vars"]["x"]["level"][0][1], 3.);
+        let out = execute(
+            "set i /b,a/; parameter q(*); scalar t; t=sum(sameas(i,'c'),1); execute_load 'FILE', q=p;",
+        );
+        assert_eq!(out["state"]["labels"], json!(["b", "a"]), "{out}");
+        assert_eq!(
+            out["state"]["params"]["q"]["records"],
+            json!([[["b"], 3.], [["a"], 2.]])
+        );
         let out = execute("set i /a/; parameter q(i); execute_loaddc 'FILE',q=p;");
         assert!(
             out["error"]["message"]

@@ -20,14 +20,6 @@ fn clean(x: f64, tol: f64) -> f64 {
 
 pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let start = std::time::Instant::now();
-    let out = choose(p, s, requested)?;
-    if out.model_status == 1 && requested != "bnb" && p.cols.iter().any(|v| v.integer) {
-        return recheck::check(p, s, out, start);
-    }
-    Ok(out)
-}
-
-fn choose(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let integer = s.kind == "mip";
     if requested == "simplex" && integer || requested == "bnb" && !integer {
         return Err(Diagnostic::gap(
@@ -35,31 +27,52 @@ fn choose(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
             "incompatible built-in linear solver",
         ));
     }
-    let builtin = matches!(requested, "simplex" | "bnb")
-        || requested == "auto" && (scaling::needs_builtin(p) || !opengams_native::HAS_HIGHS);
-    if builtin {
-        return if integer {
-            branch::solve(p, s)
+    let builtin = || {
+        if !integer {
+            return simplex::verified(p, s);
+        }
+        let out = branch::solve(p, s)?;
+        if requested == "auto" && out.model_status == 1 && p.cols.iter().any(|v| v.integer) {
+            recheck::check(p, s, out, start)
         } else {
-            simplex::verified(p, s)
-        };
+            Ok(out)
+        }
+    };
+    if matches!(requested, "simplex" | "bnb")
+        || requested == "auto" && (scaling::needs_builtin(p) || !opengams_native::HAS_HIGHS)
+    {
+        return builtin();
     }
     let interface = if requested == "scipy" {
         Interface::Scipy
     } else {
         Interface::Highs
     };
-    let out = external(p, s, interface)?;
+    let mut out = external(p, s, interface)?;
+    let discrete = p.cols.iter().any(|v| v.integer);
+    if out.model_status == 1 && discrete {
+        // The provisional point may have a nearly closed switch carrying
+        // flow. Challenge it before the final gate so a verified replacement
+        // can still be returned within the original limits.
+        out = recheck::check(p, s, out, start)?;
+    }
+    if matches!(out.model_status, 1 | 8)
+        && crate::proof::verify_export(p, &out, s.maximize, s.line).is_err()
+    {
+        // A certified bound does not certify the exported binary point.
+        out.model_status = if discrete && !out.primal.is_empty() {
+            6
+        } else {
+            12
+        };
+        out.solve_status = 4;
+    }
     if requested == "auto"
-        && (out.model_status == 12 || out.model_status == 7 && out.solve_status == 4)
+        && (matches!(out.model_status, 6 | 12) || out.model_status == 7 && out.solve_status == 4)
         && small_problem(p)
     {
-        let second = if integer {
-            branch::solve(p, s)?
-        } else {
-            simplex::verified(p, s)?
-        };
-        if out.model_status == 12 || matches!(second.model_status, 1 | 3 | 4 | 10) {
+        let second = builtin()?;
+        if matches!(out.model_status, 6 | 12) || matches!(second.model_status, 1 | 3 | 4 | 8 | 10) {
             return Ok(second);
         }
     }
@@ -124,12 +137,6 @@ fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
         unproven(&mut out);
     }
     if out.model_status != 1 {
-        if out.model_status == 8
-            && crate::proof::verify_export(p, &out, s.maximize, s.line).is_err()
-        {
-            out.model_status = 12;
-            out.solve_status = 4;
-        }
         return Ok(out);
     }
     let gap = |why: &str| Diagnostic::gap(s.line, why);
@@ -159,9 +166,12 @@ fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
                     }
                     Certificate::new(&lp, s.maximize, candidate.objective?)?.lp(&lp, &mut candidate)
                 },
-                || {
+                |exact, seconds| {
                     let mut check = p.clone();
-                    let seconds = p.options.get("reslim").copied().unwrap_or(60.).min(1.);
+                    if exact {
+                        check.options.insert("optca".into(), 0.);
+                        check.options.insert("optcr".into(), 0.);
+                    }
                     if seconds <= 0. {
                         return None;
                     }
@@ -175,13 +185,20 @@ fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
     };
     if !confirmed {
         unproven(&mut out);
-    } else if crate::proof::verify_export(p, &out, s.maximize, s.line).is_err() {
-        // A certified bound does not certify the exported binary point.
-        // Leave the primal available for diagnostics and an automatic retry.
-        out.model_status = 12;
-        out.solve_status = 4;
     }
     Ok(out)
+}
+
+fn restore_primal(values: &[f64], scales: &scaling::Scales) -> Vec<f64> {
+    let mut x: Vec<_> = values
+        .iter()
+        .zip(&scales.cols)
+        .map(|(&x, &scale)| clean(x, 1e-12) / scale)
+        .collect();
+    if let Some(z) = x.first_mut() {
+        *z += scales.shift.map_or(0.0, |(_, shift)| shift);
+    }
+    x
 }
 
 pub(crate) fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
@@ -256,7 +273,7 @@ pub(crate) fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Soluti
         lp.starts
             .push(i32::try_from(lp.indices.len()).map_err(|_| gap("too many LP coefficients"))?);
     }
-    let c = lp.solve(&interface.limits(p, integer)).map_err(gap)?;
+    let c = interface.run(p, integer, &lp, &scales).map_err(gap)?;
     let (model_status, solve_status) =
         interface.status(c.status, integer, !c.primal.is_empty(), c.gap);
     let shift = scales.shift.map_or(0.0, |(_, x)| x);
@@ -285,13 +302,7 @@ pub(crate) fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Soluti
     if c.primal.len() != p.cols.len() {
         return Err(gap("HiGHS returned no primal solution"));
     }
-    out.primal = c
-        .primal
-        .iter()
-        .zip(&scales.cols)
-        .map(|(&x, &scale)| clean(x, 1e-12) / scale)
-        .collect();
-    out.primal[0] += shift;
+    out.primal = restore_primal(&c.primal, &scales);
     let z = out.primal[0];
     out.objective = Some(z);
     if !integer && model_status == 1 {
@@ -299,7 +310,16 @@ pub(crate) fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Soluti
             .reduced
             .iter()
             .zip(&scales.cols)
-            .map(|(&v, &k)| clean(sign * v, 1e-10) * k)
+            .zip(&bounds)
+            .map(|((&v, &k), &(lo, up))| {
+                // linprog exposes the sum of the two bound marginals.
+                // A free column has neither, even with a nonzero residual.
+                if interface == Interface::Scipy && !lo.is_finite() && !up.is_finite() {
+                    0.
+                } else {
+                    clean(sign * v, 1e-10) * k
+                }
+            })
             .collect();
         out.duals = vec![0.; p.rows.len()];
         if c.duals.len() != rows.len() {
@@ -406,6 +426,22 @@ mod tests {
     }
 
     #[test]
+    fn linprog_free_columns_have_no_bound_marginals() {
+        if !opengams_native::HAS_HIGHS {
+            return;
+        }
+        let source = "variables x,y,z; equations o,e; o..z=e=1000*x-1000.0000000001*y;
+            e..x=e=y; model m/all/; option lp=scipy; solve m using lp min z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 7, "{r}");
+        assert_eq!(r["reduced_costs"], json!([0., 0., 0.]));
+    }
+
+    #[test]
     fn milp_restores_maximized_bound_and_integer_incumbent() {
         if !opengams_native::HAS_HIGHS {
             return;
@@ -455,6 +491,90 @@ mod tests {
             assert_eq!(record["model_status"], expected.0, "{out}");
             assert_eq!(record["solve_status"], expected.1, "{out}");
         }
+    }
+
+    #[test]
+    fn large_fixed_lp_can_recover_prices_after_presolve() {
+        if !opengams_native::HAS_HIGHS {
+            return;
+        }
+        let source = "set i /1*260/; positive variables n,w(i); variables x,y,z;
+            n.fx=15; equations o,a,b,e; o..z=e=4*n+24+sum(i,w(i));
+            a..3*x=e=300000001; b..x-y=e=1e8; e..n+3*y=g=16;
+            model m/all/; solve m using lp minimizing z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 1, "{r}");
+        assert_eq!(r["objective"], 84.);
+        assert_eq!(r["duals"], json!([1., 0., 0., 0.]));
+    }
+
+    #[test]
+    fn automatic_retry_keeps_a_verified_integer_incumbent() {
+        let source = "binary variable b; variable z; equations o,e; o..z=e=b;
+            e..b=g=1e-13; model m/all/; m.optca=0; m.optcr=0; solve m using mip min z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let r = &out["solves"][0];
+        assert_eq!(r["solver"], "bnb", "{r}");
+        assert_eq!(r["model_status"], 8);
+        assert_eq!(r["solve_status"], 4);
+        assert_eq!(r["objective"], 1.);
+        assert_eq!(r["best_bound"], 1e-13);
+    }
+
+    #[test]
+    fn strict_integer_incumbents_expose_only_outward_relaxation_bounds() {
+        if !opengams_native::HAS_HIGHS {
+            return;
+        }
+        // Too large for the independent integer search. Neither LP
+        // optimum is representable, and rounding to nearest is inward.
+        for (sense, limit, objective, bound) in [
+            ("min", "g=1", 1., 0.1f64.next_down()),
+            ("max", "l=3", 0., 0.3f64.next_up()),
+        ] {
+            let sign = if sense == "min" { "+" } else { "-" };
+            let source = format!(
+                "set i /1*251/; positive variable w(i); integer variable n; variable z;
+                 equations o,c; o..z=e=n{sign}sum(i,w(i)); c..10*n={limit};
+                 model m/all/; m.optca=0; m.optcr=0; option mip=highs; solve m using mip {sense} z;"
+            );
+            let out = run(&Job {
+                source,
+                ..Job::default()
+            });
+            let r = &out["solves"][0];
+            assert_eq!(r["model_status"], 8, "{r}");
+            assert_eq!(r["solve_status"], 1);
+            assert_eq!(r["objective"], objective);
+            assert_eq!(r["best_bound"], bound);
+            assert_eq!(r["mip_gap"], (objective - bound).abs());
+        }
+    }
+
+    #[test]
+    fn strict_scipy_mip_keeps_the_switch_after_column_scaling() {
+        if !opengams_native::HAS_HIGHS {
+            return;
+        }
+        let source = "binary variable x; positive variable y; variable z;
+            equations o,c,d; o..z=e=1080*x+4390*y;
+            c..-9490*x+0.00722*y=l=9.5; d..0.009*y=l=0.00939;
+            model m/all/; m.optca=0; m.optcr=0; option mip=scipy; solve m using mip max z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 1, "{r}");
+        assert_eq!(r["primal"][1], 1.);
+        assert!((r["primal"][2].as_f64().unwrap() - 0.00939 / 0.009).abs() < 1e-14);
     }
 
     #[test]

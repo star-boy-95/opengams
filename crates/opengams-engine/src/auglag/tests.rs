@@ -1,3 +1,4 @@
+//! Exercise the built-in nonlinear search, its stationarity checks and its refusal paths.
 use super::*;
 use crate::algebra::{Step::*, fold};
 use crate::arithmetic::Op;

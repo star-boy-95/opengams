@@ -237,7 +237,7 @@ pub(super) fn large_units(p: &Problem, x: &[f64]) -> Sizes {
         .collect()
 }
 
-fn objective_factor(p: &Problem, row: usize, coef: f64, trial: Option<&[f64]>) -> f64 {
+fn objective_size(p: &Problem, row: usize, coef: f64, trial: Option<&[f64]>) -> f64 {
     let r = &p.rows[row];
     let initial = p.cols.iter().map(|v| v.initial).collect::<Vec<_>>();
     let x = trial.unwrap_or(&initial);
@@ -263,10 +263,94 @@ fn objective_factor(p: &Problem, row: usize, coef: f64, trial: Option<&[f64]>) -
             }
         }
     }
+    size
+}
+
+fn objective_factor(p: &Problem, row: usize, coef: f64, trial: Option<&[f64]>) -> f64 {
+    let size = objective_size(p, row, coef, trial);
     if size > 1e-100 && size < 1e-2 {
         1. / size
     } else {
         1.
+    }
+}
+
+/// A change of objective units shared by the independent verifier and
+/// the direct solver. A bounded objective can be rescaled but must not
+/// be eliminated from a bound-constrained search.
+#[derive(Clone, Copy)]
+pub(crate) struct ObjectiveScale {
+    pub row: usize,
+    pub factor: f64,
+    coef: f64,
+}
+
+impl ObjectiveScale {
+    pub fn detect(p: &Problem, x: &[f64]) -> crate::error::Result<Option<Self>> {
+        let Some(objective) = super::Objective::eliminate(p, false) else {
+            return Ok(None);
+        };
+        let Some(row) = objective.row else {
+            return Ok(None);
+        };
+        let coef = objective.coefficient;
+        let size = objective_size(p, row, coef, Some(x));
+        if size > 0. && size <= 1e-100 && p.cols.len() <= 16 && p.rows.len() <= 500 {
+            return Err(crate::error::Diagnostic::gap(
+                p.rows[row].line,
+                "rounded objective plateau requires a descent check in original units",
+            ));
+        }
+        Ok((size > 1e-100 && size < 1e-2).then(|| Self {
+            row,
+            coef,
+            factor: 1. / size,
+        }))
+    }
+
+    pub fn apply(self, p: &mut Problem) {
+        let Self { row, coef, factor } = self;
+        let r = &mut p.rows[row];
+        p.cols[0].lo *= factor;
+        p.cols[0].up *= factor;
+        // The new coordinate is factor * z. Transform both the
+        // original tree and the actual objective used in the search.
+        p.cols[0].initial *= factor;
+        let mut written = vec![Step::Number(factor)];
+        for &step in &r.expression {
+            written.push(step);
+            if step == Step::Column(0) {
+                written.extend([Step::Number(factor), Step::Binary(Op::Div)]);
+            }
+        }
+        written.push(Step::Binary(Op::Mul));
+        r.expression = written;
+        if let Some(a) = &mut r.affine {
+            for (&j, g) in &mut a.terms {
+                if j != 0 {
+                    *g *= factor;
+                }
+            }
+            r.rhs *= factor;
+            a.constant = -r.rhs;
+        } else {
+            let mut folded = vec![Step::Number(factor)];
+            folded.extend(r.folded.iter().map(|&s| {
+                if s == Step::Column(0) {
+                    Step::Number(0.)
+                } else {
+                    s
+                }
+            }));
+            folded.extend([
+                Step::Binary(Op::Mul),
+                Step::Number(coef),
+                Step::Column(0),
+                Step::Binary(Op::Mul),
+                Step::Binary(Op::Add),
+            ]);
+            r.folded = folded;
+        }
     }
 }
 
@@ -320,47 +404,10 @@ impl Retry {
             }
             Scale::AfterSolve => return None,
         };
-        let r = &mut p.rows[row];
         if factor != 1. {
-            // The new coordinate is factor * z. Transform both the
-            // original tree and the actual objective used in the search.
-            p.cols[0].initial *= factor;
-            let mut written = vec![Step::Number(factor)];
-            for &step in &r.expression {
-                written.push(step);
-                if step == Step::Column(0) {
-                    written.extend([Step::Number(factor), Step::Binary(Op::Div)]);
-                }
-            }
-            written.push(Step::Binary(Op::Mul));
-            r.expression = written;
-            if let Some(a) = &mut r.affine {
-                for (&j, g) in &mut a.terms {
-                    if j != 0 {
-                        *g *= factor;
-                    }
-                }
-                r.rhs *= factor;
-                a.constant = -r.rhs;
-            } else {
-                let mut folded = vec![Step::Number(factor)];
-                folded.extend(r.folded.iter().map(|&s| {
-                    if s == Step::Column(0) {
-                        Step::Number(0.)
-                    } else {
-                        s
-                    }
-                }));
-                folded.extend([
-                    Step::Binary(Op::Mul),
-                    Step::Number(coef),
-                    Step::Column(0),
-                    Step::Binary(Op::Mul),
-                    Step::Binary(Op::Add),
-                ]);
-                r.folded = folded;
-            }
+            ObjectiveScale { row, coef, factor }.apply(&mut p);
         }
+        let r = &mut p.rows[row];
         let mut shift = 0.;
         let offset = solver_shift(r)? - r.rhs;
         if r.affine.is_none() && ulp(offset) > TOL {

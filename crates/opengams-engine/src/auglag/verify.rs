@@ -8,65 +8,6 @@ use crate::proof;
 use crate::tape::enclosure::{self, Range};
 use opengams_native::precise::Binary as B;
 
-struct Limits {
-    low: f64,
-    high: f64,
-    peak: f64,
-}
-
-impl Limits {
-    fn new(p: &Problem, r: &Row, at: &Evaluation<'_>, x: &[f64]) -> Option<Self> {
-        let (down, up, peak) = if r.affine.is_some() {
-            let size = proof::RowSlack::new(p, r, x, false)?;
-            (size.allowed(TOL, false), size.allowed(TOL, true), size.peak)
-        } else {
-            // Only a change in the right direction by a variable with
-            // room to move can excuse a relative residual in a large row.
-            let mut norm = 0f64;
-            let mut largest = 1f64;
-            let mut peak = r.rhs.abs();
-            let mut room = [0.; 2];
-            for (&j, &g) in at.gradient.iter() {
-                let v = &p.cols[j];
-                let a = x[j];
-                norm = norm.max(g.abs());
-                largest = largest.max(a.abs());
-                peak = peak.max((g * a).abs());
-                let radius = 1e-9 * a.abs();
-                let direction = usize::from(g > 0.);
-                room[direction] += g.abs() * (a - v.lo).max(0.).min(radius);
-                room[1 - direction] += g.abs() * (v.up - a).max(0.).min(radius);
-            }
-            let allowed = |room: f64| {
-                let cap = TOL.max(room.min(1e-9 * peak));
-                if norm > 0. && norm < 1. {
-                    cap.min(norm * TOL.max((room / norm).min(1e-9 * largest)))
-                } else {
-                    cap
-                }
-            };
-            (allowed(room[0]), allowed(room[1]), peak)
-        };
-        (down.is_finite() && up.is_finite() && peak.is_finite()).then_some(Self {
-            low: if r.sense == "l" {
-                f64::NEG_INFINITY
-            } else {
-                -down
-            },
-            high: if r.sense == "g" { f64::INFINITY } else { up },
-            peak,
-        })
-    }
-
-    fn holds(&self, [lo, hi]: [f64; 2]) -> bool {
-        self.low <= lo && hi <= self.high
-    }
-
-    fn violated(&self, [lo, hi]: [f64; 2]) -> bool {
-        lo > self.high || hi < self.low
-    }
-}
-
 fn folded(r: &Row, x: &[f64]) -> Option<[f64; 2]> {
     if let Some(a) = &r.affine {
         let mut value = Range::number(a.constant)?;
@@ -121,7 +62,7 @@ pub(super) fn primal(p: &Problem, x: &[f64], values: &[Evaluation<'_>]) -> Resul
         if r.sense == "n" {
             continue;
         }
-        let limits = Limits::new(p, r, at, x).ok_or_else(unknown)?;
+        let limits = proof::RowLimits::new(p, r, at, x, TOL).ok_or_else(unknown)?;
         let peak = uncertainty::peak(r, x).ok_or_else(unknown)?;
         let tested = if 1e-13 * limits.peak.max(peak) > TOL {
             uncertainty::interval(r, x).ok_or_else(unknown)?
@@ -157,7 +98,7 @@ pub(super) fn restored(p: &Problem, x: &[f64], infeasible: bool) -> Option<bool>
         if r.sense == "n" {
             continue;
         }
-        let limits = Limits::new(p, r, &at, x)?;
+        let limits = proof::RowLimits::new(p, r, &at, x, TOL)?;
         if !infeasible && !limits.holds(original) {
             return Some(false);
         }

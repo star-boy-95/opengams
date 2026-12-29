@@ -423,6 +423,43 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_must_meet_the_original_limits_and_export_checks() {
+        if !opengams_native::HAS_HIGHS {
+            return;
+        }
+        let source = "integer variable y; positive variables x,u; variable z;
+            equations o,d,c; x.up=1e10; u.up=1e10; y.up=1e10;
+            o..z=e=y+0.01*x+5*u; d..x+u=g=1; c..x=l=1e6*y;
+            model m/all/; option mip=scipy; m.nodlim=1; solve m using mip min z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 8, "{r}");
+        assert_eq!(r["solve_status"], 3);
+        assert_eq!(r["primal"], json!([5., 0., 0., 1.]));
+        assert_eq!(r["best_bound"], json!(null));
+    }
+
+    #[test]
+    fn an_invalid_discrete_point_is_not_an_incumbent() {
+        if !opengams_native::HAS_HIGHS {
+            return;
+        }
+        let source = "binary variable y; positive variable x; variable z; equations o,d,c;
+            o..z=e=59*y+x; d..x=g=5e-4; c..x=l=1e6*y; model m/all/;
+            option mip=highs; m.nodlim=1; solve m using mip min z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 6, "{r}");
+        assert_eq!(r["solve_status"], 4);
+    }
+
+    #[test]
     fn small_switch_cannot_carry_flow_for_free() {
         if !opengams_native::HAS_HIGHS {
             return;
