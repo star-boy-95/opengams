@@ -102,7 +102,7 @@ pub fn schedule(n: usize, nodes: &[Node], level: &[usize], roots: &[usize]) -> O
             Node::Op {
                 left,
                 right,
-                second,
+                second: _,
                 degree: rule,
             } => {
                 let a = *left;
@@ -117,26 +117,6 @@ pub fn schedule(n: usize, nodes: &[Node], level: &[usize], roots: &[usize]) -> O
                     Degree::Other => 3,
                 }
                 .min(3);
-                for (k, (u, v)) in [(a, a), (a, b), (b, b)].into_iter().enumerate() {
-                    if second & (1 << k) == 0 {
-                        continue;
-                    }
-                    for &(ci, si) in &previous[u] {
-                        for &(cj, sj) in &previous[v] {
-                            if k != 1 && ci < cj {
-                                continue;
-                            }
-                            if result.pairs.len() >= LIMIT {
-                                return None;
-                            }
-                            let pair = [i, k * size + i, si, sj, ci.max(cj), ci.min(cj)];
-                            result.pairs.push(pair);
-                            if k == 1 && ci == cj {
-                                result.pairs.push(pair);
-                            }
-                        }
-                    }
-                }
             }
         }
         result.quadratic &= degree[i] <= 2;
@@ -149,6 +129,65 @@ pub fn schedule(n: usize, nodes: &[Node], level: &[usize], roots: &[usize]) -> O
         result
             .jacobian
             .extend(entries.iter().map(|&(col, slot)| [row, col, slot]));
+    }
+    // The reference compiles each row by a right-first postorder
+    // traversal. A reversed sum of partials can move the last bits of
+    // an indefinite Hessian. Visit the already validated graph in that
+    // order, independently of the order used to allocate gradient slots.
+    let mut seen = vec![false; size];
+    let mut stack = Vec::new();
+    for &root in roots {
+        stack.push((root, false));
+        while let Some((i, expanded)) = stack.pop() {
+            if expanded {
+                let Node::Op {
+                    left: a,
+                    right,
+                    second,
+                    ..
+                } = nodes[i]
+                else {
+                    continue;
+                };
+                let b = right.unwrap_or(a);
+                for (k, (u, v)) in [(a, a), (a, b), (b, b)].into_iter().enumerate() {
+                    if second & (1 << k) == 0 {
+                        continue;
+                    }
+                    for &(ci, si) in &slots[u] {
+                        for &(cj, sj) in &slots[v] {
+                            if k != 1 && ci < cj {
+                                continue;
+                            }
+                            if result.pairs.len() + 1 + usize::from(k == 1 && ci == cj) > LIMIT {
+                                return None;
+                            }
+                            let pair = [i, k * size + i, si, sj, ci.max(cj), ci.min(cj)];
+                            result.pairs.push(pair);
+                            if k == 1 && ci == cj {
+                                result.pairs.push(pair);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if i < n || seen[i] {
+                continue;
+            }
+            seen[i] = true;
+            match &nodes[i] {
+                Node::Constant => {}
+                Node::Sum(v) => stack.extend(v.iter().rev().map(|&(j, _)| (j, false))),
+                Node::Op { left, right, .. } => {
+                    stack.push((i, true));
+                    stack.push((*left, false));
+                    if let Some(j) = right {
+                        stack.push((*j, false));
+                    }
+                }
+            }
+        }
     }
     for group in result.forward.values_mut() {
         group.sort_by_key(|edge| edge[0]);

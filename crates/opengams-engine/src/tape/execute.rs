@@ -258,6 +258,31 @@ mod tests {
     use crate::arithmetic::Op;
     use crate::tape::{Builder, Step::*};
     #[test]
+    fn hessian_accumulates_right_children_first_within_a_row() {
+        let mut builder = Builder::new(1).unwrap();
+        builder
+            .expression(&[
+                Column(0),
+                Function("sqr"),
+                Number(1e16),
+                Binary(Op::Mul),
+                Column(0),
+                Function("sqr"),
+                Number(-1e16),
+                Binary(Op::Mul),
+                Binary(Op::Add),
+                Column(0),
+                Function("sqr"),
+                Binary(Op::Add),
+            ])
+            .unwrap();
+        builder.expression(&[Column(0), Function("sqr")]).unwrap();
+        let mut graph = builder.finish().unwrap();
+        let mut h = [0.];
+        assert!(graph.hessian(&[1.], &[1., 2.], &mut h));
+        assert_eq!(h, [4.]);
+    }
+    #[test]
     fn cancellation_across_reduction_blocks() {
         let terms = (0..4097).map(|i| (i % 7, 0.5)).collect::<Vec<_>>();
         let values = [2e16, -2e16, 2., 2., 2., 2., 2.];
