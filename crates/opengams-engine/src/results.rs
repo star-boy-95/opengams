@@ -80,8 +80,8 @@ impl Solution {
             .position(|k| k == s.kind)
             .map_or(0, |i| i + 1);
         let mut out = BTreeMap::new();
-        for k in "numredef handle domusd numdepnd numvarproj rescalc resderiv resin resout"
-            .split_whitespace()
+        for k in
+            "handle domusd numdepnd numvarproj rescalc resderiv resin resout".split_whitespace()
         {
             out.insert(k.into(), 0.0);
         }
@@ -96,7 +96,32 @@ impl Solution {
             0.0
         };
         let optimal = matches!(self.model_status, 1 | 2 | 16);
-        let (count, total, worst) = self.violations(p).unwrap_or((NA, NA, NA));
+        let mut redefined = 0;
+        if s.kind == "mcp" && optimal {
+            for r in &p.rows {
+                if let Some(&v) = r.pair.and_then(|j| self.reduced.get(j)) {
+                    let gap = match r.sense {
+                        "e" => v.abs(),
+                        "g" => -v,
+                        "l" => v,
+                        _ => 0.,
+                    };
+                    redefined += usize::from(gap > 1e-6);
+                }
+            }
+        }
+        let (count, total, worst) = {
+            #[cfg(feature = "native")]
+            if s.kind == "mcp" && !optimal && !self.primal.is_empty() {
+                crate::mcp::certificate::failures(p, &self.primal)
+                    .map(|v| (v.count as f64, v.total, v.worst))
+            } else {
+                self.violations(p)
+            }
+            #[cfg(not(feature = "native"))]
+            self.violations(p)
+        }
+        .unwrap_or((NA, NA, NA));
         let mean = if count.is_nan() {
             NA
         } else if count == 0. {
@@ -140,6 +165,7 @@ impl Solution {
                 p.cols.iter().filter(|v| v.integer).count() as f64,
             ),
             ("numnz", p.nonzeros() as f64),
+            ("numredef", redefined as f64),
             ("numinfes", count),
             ("suminfes", total),
             ("maxinfes", worst),

@@ -15,6 +15,8 @@ mod index;
 pub mod lexer;
 #[cfg(feature = "native")]
 mod linear;
+#[cfg(feature = "native")]
+mod mcp;
 mod model;
 #[cfg(feature = "native")]
 mod nonlinear;

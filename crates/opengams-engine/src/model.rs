@@ -388,6 +388,11 @@ impl Runtime<'_> {
             });
         }
         #[cfg(feature = "native")]
+        if stmt.kind == "mcp" && (requested == "mcp" || requested == "auto" && p.rows.len() <= 500)
+        {
+            return crate::mcp::solve(p, stmt);
+        }
+        #[cfg(feature = "native")]
         if matches!(
             stmt.kind.as_str(),
             "nlp" | "dnlp" | "qcp" | "cns" | "rminlp" | "rmiqcp"

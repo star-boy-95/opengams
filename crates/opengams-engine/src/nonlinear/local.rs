@@ -41,9 +41,7 @@ impl Face {
     }
 }
 
-fn ulp(x: f64) -> f64 {
-    x.abs().next_up() - x.abs()
-}
+use crate::generate::residual::ulp;
 
 fn signs(n: usize) -> impl Iterator<Item = f64> {
     (1..=n).map(|i| {

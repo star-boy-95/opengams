@@ -2,6 +2,7 @@
 //! use. The objective, when present, is column zero.
 mod matching;
 mod order;
+pub(crate) mod residual;
 use crate::algebra::{self, Affine, Step};
 use crate::arithmetic::{Op, truth};
 use crate::ast::*;

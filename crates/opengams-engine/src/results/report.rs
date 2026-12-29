@@ -1,57 +1,7 @@
 //! Host-facing solve diagnostics computed while the generated rows and
 //! point still exist. Nothing here participates in solver certification.
 use super::{Labels, Problem, Solution, Solve};
-use crate::generate::Row;
 use serde_json::{Value, json};
-
-fn ulp(x: f64) -> f64 {
-    let a = x.abs();
-    if a == f64::MAX {
-        a - a.next_down()
-    } else {
-        a.next_up() - a
-    }
-}
-
-/// Like the reference's accurate_residual, revisit rows where cancellation
-/// could overwhelm a reported gap. Never use a wide interval as a number.
-fn residual(row: &Row, x: &[f64]) -> Option<(f64, f64)> {
-    let nonlinear;
-    let (value, gradient) = if let Some(a) = &row.affine {
-        (a.value(x)?, &a.terms)
-    } else {
-        nonlinear = crate::algebra::activity::gradient(&row.folded, x, row.line).ok()?;
-        (nonlinear.0, &nonlinear.1)
-    };
-    if !value.is_finite() {
-        return None;
-    }
-    if !gradient.is_empty() {
-        let scale = gradient
-            .iter()
-            .fold(row.rhs.abs(), |v, (&i, &g)| v.max((g * x[i]).abs()));
-        let threshold = if row.affine.is_none() {
-            1e-9
-        } else {
-            gradient
-                .values()
-                .map(|g| g.abs())
-                .fold(f64::INFINITY, f64::min)
-                * 1e-12
-        };
-        if gradient.len() as f64 * ulp(scale) > threshold {
-            #[cfg(feature = "native")]
-            if let Some([l, h]) = crate::tape::enclosure::original(&row.expression, x)
-                && l.is_finite()
-                && h.is_finite()
-                && h - l <= 1e-9f64.max(4. * ulp(l))
-            {
-                return Some((value, if l == h { l } else { l * 0.5 + h * 0.5 }));
-            }
-        }
-    }
-    Some((value, value))
-}
 
 fn diagnostics(problem: &Problem, x: &[f64]) -> Option<(usize, f64)> {
     if x.is_empty() || x.len() != problem.cols.len() || !x.iter().all(|v| v.is_finite()) {
@@ -71,7 +21,9 @@ fn diagnostics(problem: &Problem, x: &[f64]) -> Option<(usize, f64)> {
             "g" => -v,
             _ => 0.,
         };
-        let (raw, accurate) = residual(row, x)?;
+        let at = row.evaluate(x)?;
+        let raw = at.value;
+        let accurate = row.accurate(x, &at);
         count += usize::from(gap(raw) > 1e-6);
         maximum = maximum.max(gap(accurate));
     }
@@ -92,7 +44,16 @@ impl Solution {
                     && ("1900"..="2200").contains(&last.as_str())
             });
         let feasible = matches!(self.model_status, 1 | 2 | 8 | 16) && !self.primal.is_empty();
-        let stats = diagnostics(p, &self.primal);
+        let stats = {
+            #[cfg(feature = "native")]
+            if s.kind == "mcp" && !self.primal.is_empty() {
+                crate::mcp::certificate::failures(p, &self.primal).map(|v| (v.count, v.worst))
+            } else {
+                diagnostics(p, &self.primal)
+            }
+            #[cfg(not(feature = "native"))]
+            diagnostics(p, &self.primal)
+        };
         json!({
             "model_name":s.name,"problem_type":s.kind.to_ascii_uppercase(),"year":year,
             "num_eqs":p.rows.len(),"num_vars":p.cols.len(),"solver_name":self.solver,
