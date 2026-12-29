@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, Sequence, U
 
 from opengams.errors import EvaluationError
 from opengams.gdx.model import EPS, UNDF, Key, fold_label, is_eps
+from opengams.ir import _cns_decimal_context
 from opengams.lang import ast_nodes as ast
 from opengams.lang.ad import (
     SMOOTH_MIN_FUNCS,
@@ -28,6 +29,7 @@ from opengams.lang.ad import (
     NLConst,
     NLFunction,
     NLNode,
+    NLUnaryOp,
     SymExpr,
     _to_nl,
     sym_binary_func,
@@ -1518,10 +1520,7 @@ class Evaluator:
                 for op, _, factor in fixed:
                     part = _to_nl(factor(f))
                     acc = part if acc is None and op == "*" else NLBinOp(op, acc or NLConst(1.0), part)
-                if acc is not None and varying and (
-                    acc.value == 0.0 if isinstance(acc, NLConst) else precise_interval(acc, ()) == (0.0, 0.0)
-                    and not loses_constants(acc, lambda _: (0.0, 0.0), 0.0, 0.0)
-                ):
+                if acc is not None and varying and _zero_factor(acc):
                     return 0.0
                 for op, _, factor in varying:
                     acc = NLBinOp(op, acc or NLConst(1.0), _to_nl(factor(f)))
@@ -1671,6 +1670,32 @@ class Evaluator:
 
 # Stands for a part of an equation about which nothing can be said
 UNDECIDED = NLFunction("undecided", (), 0.0)
+
+
+def _finite_expression(node: NLNode, depth: int = 6) -> bool:
+    """A small tree of finite constants with no operation that can introduce infinity."""
+    if type(node) is NLConst:
+        return True
+    if not depth:
+        return False
+    if type(node) is NLUnaryOp and node.op in ("abs", "+", "-"):
+        return _finite_expression(node.arg, depth - 1)
+    return (type(node) is NLBinOp and node.op in ("+", "-", "*", "min", "max")
+            and _finite_expression(node.left, depth - 1) and _finite_expression(node.right, depth - 1))
+
+
+def _zero_factor(node: NLNode) -> bool:
+    """Whether the original product can drop the rest of its factors."""
+    if isinstance(node, NLConst):
+        return node.value == 0.0
+    # A nonzero literal divided by a finite expression cannot give [0, 0].
+    # At most 64 binary64 leaves put the denominator below 10**(64*310)
+    # even with directed rounding. A divisor containing zero is undecided.
+    # In either case keep the whole division in the graph for verification.
+    if (type(node) is NLBinOp and node.op == "/" and type(node.left) is NLConst and node.left.value
+            and _finite_expression(node.right) and _cns_decimal_context()):
+        return False
+    return precise_interval(node, ()) == (0.0, 0.0) and not loses_constants(node, lambda _: (0.0, 0.0), 0.0, 0.0)
 
 
 def _constant_node(value: float) -> NLNode:
