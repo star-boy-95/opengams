@@ -220,6 +220,39 @@ impl Parser<'_> {
         Ok(keys.first().map_or(0, Vec::len))
     }
 
+    /// Python's line scanner reads a leading "table" as a keyword even
+    /// when the parser correctly treats it as a parameter name. Keep
+    /// that distinction for the visible names and label order only.
+    pub(super) fn scan_table_spelling(&mut self, start: usize, items: &[Declaration]) {
+        let tokens = &self.tokens[start + 2..self.pos];
+        self.program.names.remove("table");
+        let Some(header) = tokens.iter().find(|t| t.kind == Kind::Name) else {
+            return;
+        };
+        self.program
+            .names
+            .entry(header.text.to_ascii_lowercase())
+            .or_insert_with(|| header.text.clone());
+        if tokens.iter().any(|t| t.line == header.line && t.is(",")) {
+            return;
+        }
+        let Some(body) = tokens.iter().find(|t| t.line > header.line && !t.is(";")) else {
+            return;
+        };
+        for item in items.iter().filter(|d| d.line > header.line) {
+            self.program.names.remove(&item.name);
+        }
+        let end = if self.prev().is(";") {
+            self.prev().start
+        } else {
+            self.prev().end
+        };
+        let raw = &self.source.text[body.start..end];
+        // The metadata pass records the labels it encounters even if
+        // the text cannot be interpreted as a complete table.
+        let _ = self.table_data(raw, body.line, 0, None);
+    }
+
     pub(super) fn table(&mut self, mut kind: SymbolKind, subtype: &str) -> Result<Statement> {
         let kw = self.next();
         let token = self.peek().clone();
@@ -638,6 +671,30 @@ mod tests {
             "{v}"
         );
         assert_eq!(v["state"]["sets"]["m"]["unordered"], false);
+    }
+
+    #[test]
+    fn table_can_be_a_parameter_name() {
+        for source in [
+            "set i/a/; parameter table(i) /a 5/;",
+            "parameter table price /5/;",
+            "parameters\n table\n p\n q /5/;",
+            "parameter table",
+        ] {
+            let out = run(&Job {
+                source: source.into(),
+                ..Job::default()
+            });
+            assert!(
+                out["state"]["params"]["table"].is_object(),
+                "{source}: {out}"
+            );
+            assert!(out["state"]["names"].get("table").is_none());
+            if source.starts_with("parameters\n") {
+                assert_eq!(out["state"]["names"], json!({"p":"p"}));
+                assert_eq!(out["state"]["labels"], json!(["q"]));
+            }
+        }
     }
 
     #[test]

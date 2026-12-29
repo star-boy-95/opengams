@@ -276,15 +276,18 @@ impl Parser<'_> {
             "solve" => self.solve(),
             "option" | "options" => self.options(),
             "table" => self.table(SymbolKind::Param, ""),
-            "set" | "sets" | "parameter" | "parameters"
-                if self.tokens.get(self.pos + 1).is_some_and(|t| t.is("table")) =>
+            "set" | "sets" if self.tokens.get(self.pos + 1).is_some_and(|t| t.is("table")) => {
+                self.next();
+                self.table(SymbolKind::Set, "")
+            }
+            // A parameter may itself be named "table". A table
+            // declaration has a separate name and an index list.
+            "parameter" | "parameters"
+                if matches!(&self.tokens[self.pos + 1..], [table, name, open, ..]
+                    if table.is("table") && name.kind == Kind::Name && open.is("(")) =>
             {
-                let kind = if self.next().text.to_ascii_lowercase().starts_with('s') {
-                    SymbolKind::Set
-                } else {
-                    SymbolKind::Param
-                };
-                self.table(kind, "")
+                self.next();
+                self.table(SymbolKind::Param, "")
             }
             "set" | "sets" => self.declarations(SymbolKind::Set, ""),
             "singleton" => {
@@ -700,6 +703,13 @@ impl Parser<'_> {
             return Err(keyword.empty_declaration());
         }
         self.take(";");
+        if matches!(
+            keyword.text.to_ascii_lowercase().as_str(),
+            "parameter" | "parameters"
+        ) && items[0].name == "table"
+        {
+            self.scan_table_spelling(start, &items);
+        }
         Ok(Statement::Declare(items))
     }
 
