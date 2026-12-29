@@ -5,9 +5,10 @@
 //! in its operands must be bounded and carried through every parent.
 mod effect;
 mod points;
+mod repeated;
 use crate::algebra::Step;
 use crate::arithmetic::Op;
-use crate::generate::Problem;
+use crate::generate::{Column as Variable, Problem};
 use crate::tape::enclosure::{Range, apply};
 use crate::tape::{Program, compile::Action, kernel::Kernel};
 use opengams_native::precise::Binary as B;
@@ -43,8 +44,10 @@ struct Atoms {
     inputs: BTreeMap<usize, Poly>,
     pending: Vec<Atom>,
     changes: BTreeMap<usize, Operands>,
+    repeated: Option<repeated::Repeated>,
     used: usize,
     missing: bool,
+    elided_power: bool,
 }
 impl Atoms {
     fn next(&mut self) -> Option<&Atom> {
@@ -57,7 +60,36 @@ impl Atoms {
         self.pair(k, a, b, None)
     }
 
-    fn power(&mut self, a: Poly, exponent: Range) -> Option<Poly> {
+    fn power(&mut self, a: Poly, exponent: Range, columns: &[Variable]) -> Option<Poly> {
+        // The affine collector can turn x^p into 1 or x when p rounds
+        // to zero or one. Factor out that integer power and enclose the
+        // remaining x^(p-n) over the whole positive finite box. The
+        // resulting interval coefficient must pass the full loss bound.
+        if self.pending.is_empty() && a.terms.len() == 1 {
+            let (&[j, k], coefficient) = a.terms.first_key_value()?;
+            let variable = columns.get(j)?;
+            let [lo, hi] = exponent.ends()?;
+            let n = lo.round();
+            if k == ONE
+                && coefficient.same_point(&Range::number(1.)?)
+                && variable.lo > 0.
+                && variable.lo <= variable.up
+                && variable.up.is_finite()
+                && n == hi.round()
+                && matches!(n, 0. | 1.)
+            {
+                let base = Range::number(variable.lo)?.hull(Range::number(variable.up)?);
+                let factor = base.binary(B::Pow, &exponent.binary(B::Sub, &Range::number(n)?)?)?;
+                self.elided_power = true;
+                if n == 0. {
+                    return Poly::scalar(factor);
+                }
+                return Some(Poly {
+                    terms: BTreeMap::from([([j, ONE], factor)]),
+                    degree: 1,
+                });
+            }
+        }
         let k @ Kernel::FixedPow(c) = self.next()?.kernel else {
             return None;
         };
@@ -282,7 +314,12 @@ impl Poly {
         }
         Some(out)
     }
-    fn original(ops: &[Step], budget: &mut usize, atoms: &mut Atoms) -> Option<Self> {
+    fn original(
+        ops: &[Step],
+        columns: &[Variable],
+        budget: &mut usize,
+        atoms: &mut Atoms,
+    ) -> Option<Self> {
         let mut stack: Vec<Self> = Vec::new();
         for &op in ops {
             let value = match op {
@@ -312,7 +349,7 @@ impl Poly {
                                 [0., 0.] => Self::number(1.)?,
                                 [1., 1.] => a,
                                 [2., 2.] if a.linear() => a.times(&a, budget)?,
-                                _ if !a.is_constant() => atoms.power(a, c)?,
+                                _ if !a.is_constant() => atoms.power(a, c, columns)?,
                                 _ => Self::scalar(a.constant()?.binary(B::Pow, &c)?)?,
                             }
                         }
@@ -393,8 +430,9 @@ pub(crate) fn unchanged(p: &Problem, t: &mut Program, x: &[f64], claim: Claim<'_
             .chain((!r.folded.is_empty() && r.expression != r.folded).then_some(&r.folded))
         {
             atoms.used = 0;
+            atoms.elided_power = false;
             atoms.changes.clear();
-            let Some(original) = Poly::original(ops, &mut budget, &mut atoms) else {
+            let Some(original) = Poly::original(ops, &p.cols, &mut budget, &mut atoms) else {
                 return tol
                     .refuted_at_bound(p, r, x, atoms.missing)
                     .then_some(false);
@@ -402,7 +440,12 @@ pub(crate) fn unchanged(p: &Problem, t: &mut Program, x: &[f64], claim: Claim<'_
             if atoms.used != atoms.pending.len() {
                 return None;
             }
-            if !atoms.agrees(&original, atoms.inputs.get(&root)?, p, x, tol, &mut budget)? {
+            let graph = atoms.inputs.get(&root)?;
+            if atoms.repeated.is_none() && (!atoms.changes.is_empty() || !original.identical(graph))
+            {
+                atoms.repeated = atoms.repeats(t, &mut budget)?;
+            }
+            if !atoms.agrees(&original, graph, p, x, tol, &mut budget)? {
                 return Some(false);
             }
         }
@@ -413,7 +456,6 @@ pub(crate) fn unchanged(p: &Problem, t: &mut Program, x: &[f64], claim: Claim<'_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::generate::Column as Variable;
     fn single_row(expression: Vec<Step>, upper: f64) -> (Problem, Program) {
         let (affine, folded) = crate::algebra::fold(&expression, 1).unwrap();
         let problem = Problem {
@@ -602,6 +644,34 @@ mod tests {
     }
 
     #[test]
+    fn a_power_folded_to_one_must_be_harmless_on_the_whole_positive_box() {
+        use Step::*;
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let (mut p, mut t) = single_row(
+            vec![
+                Column(0),
+                Number(1.),
+                Number(1e-16),
+                Binary(Op::Add),
+                Number(1.),
+                Binary(Op::Sub),
+                Binary(Op::Pow),
+                Column(0),
+                Binary(Op::Mul),
+            ],
+            9.,
+        );
+        let claim = || Claim::Minimum(&[1e-6]);
+        assert_ne!(unchanged(&p, &mut t, &[1.], claim()), Some(true));
+        p.cols[0].lo = 0.1;
+        assert_eq!(unchanged(&p, &mut t, &[1.], claim()), Some(true));
+        p.cols[0].up = 1e12;
+        assert_eq!(unchanged(&p, &mut t, &[1.], claim()), Some(false));
+    }
+
+    #[test]
     fn a_rounded_power_is_bounded_on_the_claims_domain() {
         use Step::*;
         if !opengams_native::precise::available() {
@@ -709,6 +779,37 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_of_separate_copies_of_an_atom_is_a_loss() {
+        use Step::*;
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for (op, accepted) in [(Op::Sub, false), (Op::Add, true)] {
+            // The identical shifted cubes occupy distinct graph slots.
+            // Losing the last coefficient of their difference can hide
+            // 100 at x = 1e6. A sum has only ordinary local rounding.
+            let mut expression = vec![Number(1.), Number(1e-16), Binary(Op::Add)];
+            let cube = [
+                Column(0),
+                Number(1.),
+                Binary(Op::Add),
+                Number(3.),
+                Binary(Op::Pow),
+            ];
+            expression.extend(cube);
+            expression.push(Binary(Op::Mul));
+            expression.extend(cube);
+            expression.push(Binary(op));
+            let (p, mut t) = single_row(expression, 1e6);
+            assert_eq!(
+                unchanged(&p, &mut t, &[0.], Claim::Minimum(&[1e-6])),
+                Some(accepted)
+            );
+            assert_eq!(unchanged(&p, &mut t, &[0.], Claim::Infeasible), Some(false));
+        }
+    }
+
+    #[test]
     fn proportional_rounding_preserves_the_log_domain_but_a_shift_can_move_its_pole() {
         use Step::*;
         if !opengams_native::precise::available() {
@@ -751,7 +852,7 @@ mod tests {
                 Binary(Op::Add),
             ]);
         }
-        let a = Poly::original(&ops, &mut 5000, &mut Atoms::default()).unwrap();
+        let a = Poly::original(&ops, &[], &mut 5000, &mut Atoms::default()).unwrap();
         let [lo, hi] = a.terms[&[0, 0]].ends().unwrap();
         assert!(lo > 798. && hi < 801. && hi - lo < 1e-10);
     }
@@ -772,7 +873,7 @@ mod tests {
             Binary(Op::Mul),
         ];
         let mut budget = 10;
-        let q = Poly::original(&ops, &mut budget, &mut Atoms::default()).unwrap();
+        let q = Poly::original(&ops, &[], &mut budget, &mut Atoms::default()).unwrap();
         assert_eq!(q.terms[&[0, 0]].ends(), Some([1., 1.]));
         let p = Problem {
             cols: vec![Variable {

@@ -61,6 +61,7 @@ struct Domain<'a> {
     p: &'a Problem,
     point: Option<&'a [f64]>,
     lost_only: bool,
+    repeated: Option<&'a super::repeated::Repeated>,
     values: BTreeMap<usize, Effect>,
 }
 
@@ -92,13 +93,16 @@ impl Domain<'_> {
         Some(Effect { span, error: 0. })
     }
 
-    fn difference(&self, written: &Range, compiled: &Range) -> Option<f64> {
+    fn difference(&self, written: &Range, compiled: &Range, total: Option<&Range>) -> Option<f64> {
         if written.same_point(compiled) {
             return Some(0.);
         }
         let delta = magnitude(&written.binary(B::Sub, compiled)?)?;
         // Only a proved relative perturbation can use the local box.
-        let lower = compiled.abs()?.ends()?[0];
+        let mut lower = compiled.abs()?.ends()?[0];
+        if let Some(total) = total {
+            lower = lower.min(total.abs()?.ends()?[0]);
+        }
         if self.lost_only && delta <= (1e-12 * lower).next_down() {
             return Some(0.);
         }
@@ -117,6 +121,14 @@ impl Domain<'_> {
             span: if root { None } else { Some(Range::number(0.)?) },
             error: 0.,
         };
+        let totals = if let Some(names) = self.repeated
+            && compiled.terms.len() > 1
+        {
+            *budget = budget.checked_sub(compiled.terms.len())?;
+            Some((names, names.totals(compiled)?))
+        } else {
+            None
+        };
         let extra = compiled
             .terms
             .keys()
@@ -125,7 +137,10 @@ impl Domain<'_> {
             *budget = budget.checked_sub(1)?;
             let w = written.terms.get(key).unwrap_or(&zero);
             let c = compiled.terms.get(key).unwrap_or(&zero);
-            let delta = self.difference(w, c)?;
+            let total = totals
+                .as_ref()
+                .map(|(names, group)| group.terms.get(&names.key(*key)).unwrap_or(&zero));
+            let delta = self.difference(w, c, total)?;
             let a = self.factor(key[0])?;
             let b = self.factor(key[1])?;
             // |w uv - c u'v'| <= |w-c| |uv| + |c| |uv-u'v'|.
@@ -165,7 +180,7 @@ impl Domain<'_> {
             let mut exponent = Range::number(c)?;
             let mut dp = 0.;
             if let Some(actual) = power {
-                dp = self.difference(actual, &exponent)?;
+                dp = self.difference(actual, &exponent, None)?;
                 exponent = exponent.hull(actual.scale(1.)?);
                 span = a.and_then(|x| x.binary(B::Pow, &exponent));
             }
@@ -296,11 +311,12 @@ impl Atoms {
         for lost_only in [true, false] {
             let domain = Domain {
                 p,
-                point: (limits.local && !lost_only).then_some(x),
+                point: (limits.local && !lost_only && !self.elided_power).then_some(x),
                 lost_only,
+                repeated: self.repeated.as_ref().filter(|_| lost_only),
                 values: BTreeMap::new(),
             };
-            let limit = if lost_only {
+            let limit = if lost_only || self.elided_power {
                 limits.lost
             } else {
                 limits.rounded
