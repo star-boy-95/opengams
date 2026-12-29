@@ -1110,6 +1110,24 @@ mod tests {
     use crate::{Job, Options, run};
     use serde_json::json;
     #[test]
+    fn sparse_equation_checks_computed_indices_without_a_coefficient_record() {
+        for term in ["p(i)*x(i+1/(ord(i)-2))", "x(i+1/(ord(i)-2))*p(i)"] {
+            let out = run(&Job {
+                source: format!(
+                    "set i/i1*i30/; parameter p(i)/i1 2/;
+                    variables x(i),z; equation e;
+                    e.. z=e=sum(i,{term}); model m/all/;solve m using lp min z;"
+                ),
+                options: Options {
+                    check_only: true,
+                    ..Default::default()
+                },
+            });
+            assert_eq!(out["error"]["message"], "Division by zero", "{term}: {out}");
+            assert_eq!(out["error"]["line"], 3, "{term}: {out}");
+        }
+    }
+    #[test]
     fn a_zero_coefficient_still_checks_lags_and_complete_data_operands() {
         let check = |term: &str| {
             run(&Job {
