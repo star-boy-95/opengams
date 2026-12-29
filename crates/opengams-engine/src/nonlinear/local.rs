@@ -9,7 +9,15 @@ use super::{Candidate, Diagnostic, Primal, Problem, Result, System, TOL};
 use std::f64::consts::SQRT_2;
 
 const DENSE: usize = 2000;
-const SMALL: usize = 500;
+pub(super) const SMALL: usize = 500;
+
+// A negative result of a completed descent check is distinct from a
+// missing derivative or an unsupported numerical operation.
+pub(super) enum Minimum {
+    Confirmed,
+    Better(Candidate),
+    Rejected(&'static str),
+}
 
 struct Face {
     scale: Vec<f64>,
@@ -157,11 +165,10 @@ impl System {
         p: &Problem,
         c: &Candidate,
         at: &Primal,
-    ) -> Result<Option<Candidate>> {
+    ) -> Result<Minimum> {
         self.time_left()?;
         if self.iterations >= self.limit.iterations {
-            return Err(Diagnostic::gap(
-                self.line,
+            return Ok(Minimum::Rejected(
                 "iteration limit before local descent check",
             ));
         }
@@ -190,7 +197,7 @@ impl System {
         let inertia = c.iterations > 0 && c.regularization == 0.;
         let weak = !modes.flat.is_empty();
         if x.len() > SMALL && inertia && !weak && !modes.negative {
-            return Ok(None);
+            return Ok(Minimum::Confirmed);
         }
         let mut starts = self.nearby(x);
         if let (Some(last), Some(endpoint)) = (starts.last_mut(), modes.endpoint) {
@@ -225,31 +232,23 @@ impl System {
             let drop = target - (sign * trial.primal[j] + leak);
             if drop > TOL {
                 if self.primal(p, &trial.primal).is_ok() {
-                    if trial.status != 0 {
-                        return Err(Diagnostic::gap(
-                            self.line,
-                            "nearby iterate disproves local minimum",
-                        ));
-                    }
-                    return Ok(Some(trial));
+                    return Ok(Minimum::Better(trial));
                 }
             } else if drop + 64. * ulp(target) > TOL && moved {
                 unresolved = true;
             }
         }
         if descent || modes.negative {
-            return Err(Diagnostic::gap(
-                self.line,
+            return Ok(Minimum::Rejected(
                 "nonlinear stationary point has a feasible descent or negative curvature",
             ));
         }
         if unresolved || !solved && (weak || !inertia) || probe.incomplete && !returned {
-            return Err(Diagnostic::gap(
-                self.line,
+            return Ok(Minimum::Rejected(
                 "inconclusive restarts near nonlinear point",
             ));
         }
-        Ok(None)
+        Ok(Minimum::Confirmed)
     }
 }
 

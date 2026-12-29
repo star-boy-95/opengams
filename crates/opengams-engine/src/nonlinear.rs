@@ -383,7 +383,56 @@ impl System {
         Ok(if same { (5, 1) } else { (7, 4) })
     }
 
-    fn verify(&mut self, p: &Problem, c: &mut Candidate) -> Result<(u8, u8, Vec<f64>)> {
+    // IPOPT can disprove a minimum without obtaining a new stationary
+    // point. Preserve its last checked iterate, but never claim success.
+    // Small automatic models still need a second solver. So do small
+    // models where an unbounded objective could be proved symbolically.
+    fn rejected(
+        &self,
+        p: &Problem,
+        second: bool,
+        levels: Vec<f64>,
+        why: &str,
+    ) -> Result<(u8, u8, Vec<f64>)> {
+        let (j, sign) = self
+            .problem
+            .objective
+            .ok_or_else(|| Diagnostic::gap(self.line, "missing nonlinear objective"))?;
+        let bound = if sign < 0. {
+            p.cols[j].up
+        } else {
+            p.cols[j].lo
+        };
+        let status = if self.iterations >= self.limit.iterations {
+            if p.options
+                .get("iterlim")
+                .is_none_or(|&n| n > f64::from(self.iterations))
+            {
+                return Err(Diagnostic::gap(
+                    self.line,
+                    "IPOPT attempt exhausted before the model iteration limit",
+                ));
+            }
+            2
+        } else if self.remaining() == 0. {
+            3
+        } else if second || p.cols.len() <= local::SMALL && !bound.is_finite() {
+            return Err(Diagnostic::gap(
+                self.line,
+                format!("{why}: requires auglag"),
+            ));
+        } else {
+            4
+        };
+        Ok((7, status, levels))
+    }
+
+    fn verify(
+        &mut self,
+        p: &Problem,
+        c: &mut Candidate,
+        second: bool,
+    ) -> Result<(u8, u8, Vec<f64>)> {
         // A better point reached from a nearby start must pass every
         // feasibility and coefficient check again in the original units.
         for _ in 0..5 {
@@ -405,16 +454,44 @@ impl System {
             })?;
             // The search can still disprove a disputed point. No point
             // can be accepted unless it passes both checks independently.
-            if unchanged {
+            if unchanged || c.status != 0 {
                 written?;
+            }
+            if c.status != 0 {
+                return self.rejected(
+                    p,
+                    second,
+                    at.levels,
+                    "nearby iterate disproves local minimum",
+                );
             }
             if !self
                 .dual_bound(c, &at.values, &at.jac)
                 .is_some_and(|gap| gap <= TOL)
-                && let Some(better) = self.local_minimum(p, c, &at)?
             {
-                *c = better;
-                continue;
+                match self.local_minimum(p, c, &at)? {
+                    local::Minimum::Confirmed => {}
+                    local::Minimum::Rejected(why) => {
+                        return self.rejected(p, second, at.levels, why);
+                    }
+                    local::Minimum::Better(better) => {
+                        *c = better;
+                        continue;
+                    }
+                }
+            }
+            // A single active branch can have positive curvature at a
+            // saddle of min/max. If the automatic second check has no
+            // iterations left, the stationary point is interrupted.
+            if unchanged
+                && second
+                && p.rows.iter().any(|r| {
+                    r.folded
+                        .iter()
+                        .any(|step| matches!(step, crate::algebra::Step::Extremum(_)))
+                })
+            {
+                return self.rejected(p, second, at.levels, "automatic min/max verification");
             }
             // Keep the last iterate for a changed model, but withhold
             // both optimality and normal completion, as for an LP.
@@ -482,7 +559,10 @@ pub fn solve(
         system.limit.tol = targets.tol;
         system.limit.constr_viol_tol = targets.constr_viol_tol;
     }
-    let second = automatic && s.kind != "cns" && p.cols.len() <= 500 && p.rows.len() <= 500;
+    let second = automatic
+        && s.kind != "cns"
+        && p.cols.len() <= local::SMALL
+        && p.rows.len() <= local::SMALL;
     if system.limit.iterations > 3000
         && (second || matches!(s.kind.as_str(), "nlp" | "dnlp") && unreachable(p))
     {
@@ -504,7 +584,7 @@ pub fn solve(
     }
     let undefined = c.status == 0 && undefined_free_row(p, &c.primal);
     let (model_status, solve_status, levels) = if c.status == 0 && !undefined {
-        system.verify(p, &mut c)?
+        system.verify(p, &mut c, second)?
     } else {
         // Iteration, resource and evaluation failures still carry the
         // final iterate. It can seed another solve but is never optimal.
@@ -546,22 +626,6 @@ pub fn solve(
         return Err(Diagnostic::gap(
             s.line,
             "constant objective requires the IPOPT equation solve before declaring local infeasibility",
-        ));
-    }
-    // The active branch alone can have positive curvature at a saddle
-    // of min/max. Automatic solver selection also needs the independent
-    // auglag search on these models before keeping a local optimum.
-    if model_status == 2
-        && second
-        && p.rows.iter().any(|r| {
-            r.folded
-                .iter()
-                .any(|step| matches!(step, crate::algebra::Step::Extremum(_)))
-        })
-    {
-        return Err(Diagnostic::gap(
-            s.line,
-            "automatic min/max verification requires auglag",
         ));
     }
     let mut solution = Solution {
@@ -802,6 +866,36 @@ mod tests {
             ..Default::default()
         });
         assert!(out["unsupported"].is_object(), "{out}");
+    }
+
+    #[test]
+    fn a_descent_check_stopped_at_the_model_limit_is_not_a_minimum() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "variables x,y,z; equation e; e.. z=e=sqr(x)+sqr(y)-max(0,4*x*y); x.lo=-1; x.up=1; y.lo=-1; y.up=1; option iterlim=5; model m/all/; solve m using dnlp min z;".into(),
+            ..Default::default()
+        });
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 7, "{out}");
+        assert_eq!(r["solve_status"], 2);
+        assert_eq!(out["state"]["models"]["m"]["results"]["iterusd"], 5.);
+    }
+
+    #[test]
+    fn a_rejected_bounded_point_keeps_the_last_iterate_without_claiming_optimality() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "positive variables x,y; x.up=4; y.up=1e9; equation e; e.. sqr(x)=g=2-((1+1e-16)*sqr(y)-sqr(y)); model m/all/; option nlp=ipopt; solve m using nlp min x;".into(),
+            ..Default::default()
+        });
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 7, "{out}");
+        assert_eq!(r["solve_status"], 4);
+        assert!(r["primal"][0].is_number());
     }
 
     #[test]
