@@ -9,14 +9,14 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 8,956 currently match, of which 6,443 completed without a refusal.
+jobs. 8,970 currently match, of which 6,457 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 3,765 match through termination,
 including 1,464 matching refusals. The group has 159 differences. The
 latest test replay reached 6,210 matching pre-solve states in 6,210
-comparable programs. The 6,443 matching test successes took 47.73 s
-Python and 41.74 s Rust. Both counts precede the solver option notices,
-NLP iteration limit and ordered sum change.
+comparable programs. The 6,457 matching test successes took 47.83 s
+Python and 44.33 s Rust. This test replay includes derivative checks of
+interrupted points and precedes the zlib, scratch and subset changes.
 57 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim. The 57 matching public successes took 25.56 s
@@ -25,8 +25,9 @@ including timed out jobs.
 
 The portable record and derivative scheduling kernels are from 3605439.
 The portable GDX v7 reader and writer now wrap the record kernel.
-Both compression modes read the Python fixture, and uncompressed bytes
-match the reference. Generated equation schedules now evaluate values,
+Both compression modes read the Python fixture. On Linux, system zlib
+provides byte-identical compressed output. Other targets use the portable
+miniz encoder, whose compressed bytes may differ. Generated equation schedules now evaluate values,
 Jacobians and weighted sparse Hessians. Finite differences check smooth
 operators and tests cover repeated variables, mixed partials and long sums.
 The native verification layer can load the system libmpfr.so.6 on LP64
@@ -196,19 +197,20 @@ step's inputs and compare the final artifacts.
 
 The current reference includes observed solve clock readings. The four
 independent replays now match the complete state before the first solve.
-The third and fourth cover 37 solves apiece. No full match yet.
+The third and fourth cover 37 solves apiece. The third matches in full.
 
 | Invocation | Python s | Rust s | Outstanding comparisons |
 | --- | ---: | ---: | --- |
 | 1 | 8.90 | 16.55 | Status and objective agree. Some primals and multipliers differ. Flatness has not been demonstrated. |
 | 2 | 152.73 | 176.60 partial | Rust records the first failed NLP and the next optimum, then cannot enclose an original residual in the third attempt. |
-| 3 | 133.02 | 73.16 | All 37 statuses and all primal bits agree. Final symbols agree. One indexed equation, a solver notice and file hashes still differ. |
+| 3 | 133.02 | 77.41 | Bitwise equal, including the 37 complete solve records, all symbols, displays, log and hashes of both compressed GDX files. |
 | 4 | 138.81 | 78.19 | All 37 solves run. 107 primal entries differ at relative tolerance, all by less than 1e-10 in absolute terms. Some final symbols differ. |
 
 These are separate replays of captured inputs, with clock readings treated
 as external inputs. They do not measure an integrated Rust workflow.
-The timings for 1, 3 and 4 precede the single-use solver notices and
-ordered sum fix. Recheck the equation levels and GDX output bytes.
+The timings for 1 and 4 precede the single-use solver notices and
+ordered sum fix. The third includes these fixes, zlib, per-job scratch
+files and scanner ordering in the embedded host.
 For invocation 2, inspect lost columns and speed up the nested sparse
 reductions before the first solve. The first failed attempt returned
 the expected status after capping IPOPT iterations, with different final
