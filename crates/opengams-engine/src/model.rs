@@ -1,5 +1,7 @@
 //! Model lists are resolved where they are declared. In particular "all"
 //! cannot include equations introduced later.
+#[cfg(feature = "native")]
+mod prices;
 mod selection;
 use crate::arithmetic::number;
 use crate::ast::*;
@@ -434,9 +436,7 @@ impl Runtime<'_> {
         let result = if self.options.check_only {
             crate::results::Solution::checked_model()
         } else {
-            constants.solve(&mut p, |model, infeasible| {
-                solver.candidate(stmt, model, infeasible)
-            })?
+            solver.solve(stmt, &mut p, &constants)?
         };
         let observed = [generated, self.system.elapsed() - ready];
         self.submitted(stmt, 0.)?;

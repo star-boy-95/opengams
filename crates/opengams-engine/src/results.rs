@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 #[derive(Default, Debug)]
 pub struct Solution {
     pub solver: String,
+    /// Additional diagnostics for host-facing solve reports.
+    pub message: String,
     pub model_status: u8,
     pub solve_status: u8,
     pub objective: Option<f64>,
