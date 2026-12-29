@@ -21,10 +21,22 @@ pub(crate) struct Evaluation<'a> {
 
 impl Row {
     pub(crate) fn evaluate(&self, x: &[f64]) -> Option<Evaluation<'_>> {
+        self.evaluate_with(x, |_| {})
+    }
+
+    pub(crate) fn evaluate_with(
+        &self,
+        x: &[f64],
+        visit: impl FnMut(usize),
+    ) -> Option<Evaluation<'_>> {
         let (value, gradient) = if let Some(a) = &self.affine {
             (a.value(x)?, Cow::Borrowed(&a.terms))
         } else {
-            let (v, g) = crate::algebra::activity::gradient(&self.folded, x, self.line).ok()?;
+            let (v, mut g) =
+                crate::algebra::activity::gradient_with(&self.folded, x, self.line, visit).ok()?;
+            // The interpreted nonlinear gradient drops flat slopes. The
+            // compiled derivative schedule used by IPOPT retains them.
+            g.retain(|_, g| g.abs() > 1e-18);
             (v, Cow::Owned(g))
         };
         value.is_finite().then_some(Evaluation { value, gradient })

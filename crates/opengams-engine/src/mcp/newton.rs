@@ -168,7 +168,8 @@ impl<'a> Newton<'a> {
         let mut grads = Vec::with_capacity(x.len());
         for (k, &i) in self.rows.iter().enumerate() {
             let row = &self.p.rows[i];
-            let eval = row.evaluate(&full)?;
+            let mut order = vec![];
+            let eval = row.evaluate_with(&full, |j| order.push(j))?;
             let v = if self.exact {
                 row.middle(&full).unwrap_or(eval.value)
             } else {
@@ -200,8 +201,10 @@ impl<'a> Newton<'a> {
                     append(j, g)?;
                 }
             } else {
-                for (&j, &g) in eval.gradient.iter() {
-                    append(j, g)?;
+                for j in order {
+                    if let Some(&g) = eval.gradient.get(&j) {
+                        append(j, g)?;
+                    }
                 }
             }
             values.push(v);

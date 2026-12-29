@@ -59,6 +59,17 @@ fn forward(steps: &[Step], x: &[f64], line: usize, mut save: impl FnMut(&[f64]))
 /// unless its upstream multiplier is zero. Keep the two sweeps in tree
 /// order, separate from the collected derivative schedule used by IPOPT.
 pub fn gradient(steps: &[Step], x: &[f64], line: usize) -> Result<(f64, BTreeMap<usize, f64>)> {
+    gradient_with(steps, x, line, |_| {})
+}
+
+/// Report first use in the reverse sweep. The Newton sparse solver
+/// accumulates substitution products in this order.
+pub(crate) fn gradient_with(
+    steps: &[Step],
+    x: &[f64],
+    line: usize,
+    mut visit: impl FnMut(usize),
+) -> Result<(f64, BTreeMap<usize, f64>)> {
     let bad = || Diagnostic::gap(line, "undefined derivative in equation activity");
     let mut inputs = Vec::with_capacity(steps.len());
     let result = forward(steps, x, line, |args| {
@@ -77,7 +88,10 @@ pub fn gradient(steps: &[Step], x: &[f64], line: usize) -> Result<(f64, BTreeMap
         let pair = match step {
             Step::Number(_) => continue,
             Step::Column(j) => {
-                *slopes.entry(j).or_insert(0.) += adj;
+                *slopes.entry(j).or_insert_with(|| {
+                    visit(j);
+                    0.
+                }) += adj;
                 continue;
             }
             Step::Absent(_) => return Err(bad()),
@@ -182,6 +196,22 @@ pub fn shift(steps: &[Step], rhs: f64, line: usize) -> Result<f64> {
 mod tests {
     use super::*;
     use Step::*;
+    #[test]
+    fn reverse_sweep_records_each_column_once() {
+        let steps = [
+            Column(0),
+            Column(3),
+            Binary(Op::Sub),
+            Column(2),
+            Binary(Op::Add),
+            Column(3),
+            Binary(Op::Add),
+        ];
+        let mut order = vec![];
+        let (_, g) = gradient_with(&steps, &[1.; 4], 1, |j| order.push(j)).unwrap();
+        assert_eq!(order, [3, 2, 0]);
+        assert!(!g.contains_key(&3));
+    }
     #[test]
     fn reverse_sweep_visits_only_active_derivatives() {
         let sqrt = [Column(0), Function("sqrt")];
