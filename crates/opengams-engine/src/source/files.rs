@@ -157,6 +157,11 @@ pub(super) fn find_with_extension(
                 path.is_file()
             };
             if ok && permitted(&path, opts) {
+                // WASI preview 1 has no realpath. The preopened directory
+                // confines access, and permitted already checked any explicit root.
+                #[cfg(target_os = "wasi")]
+                return Some(path);
+                #[cfg(not(target_os = "wasi"))]
                 return path.canonicalize().ok();
             }
         }
