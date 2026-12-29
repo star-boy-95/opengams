@@ -526,8 +526,8 @@ impl<'a> Runtime<'a> {
                 self.size_for_keys(&root, None, line)?;
             }
         } else if let Some(p) = self.params.get_mut(name) {
-            if replacement.is_some_and(|update| update.clear) {
-                p.clear();
+            if let Some(outside) = replacement.and_then(|update| update.outside) {
+                p.replace(outside);
             }
             for (key, x) in staged {
                 p.set(key, x);

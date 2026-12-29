@@ -13,7 +13,9 @@ use std::collections::BTreeMap;
 
 pub(crate) struct Replacement {
     pub filter: Id,
-    pub clear: bool,
+    /// A complete sparse assignment writes implicit zeroes only within
+    /// the current Cartesian product. None means a point update.
+    pub outside: Option<BTreeMap<Key, f64>>,
 }
 
 pub struct Scan<'a> {
@@ -368,7 +370,7 @@ impl Domain {
         {
             return None;
         }
-        let clear = parameter
+        let complete = parameter
             .domain
             .iter()
             .zip(&self.axes)
@@ -416,12 +418,36 @@ impl Domain {
         // parameter in the same axis order. Absent records then stay
         // positive zero. Keep records outside the subset and preserve
         // the dense assignment's record limit.
-        if !clear && (r.name != target.name || self.visits(rt, &[]) > MAX_ASSIGNMENT_RECORDS) {
+        if !complete && (r.name != target.name || self.visits(rt, &[]) > MAX_ASSIGNMENT_RECORDS) {
             return None;
         }
+        let outside = if complete {
+            // A domain name stays the same when members are removed.
+            // $onUni can also have populated keys outside that domain.
+            let axes = self
+                .axes
+                .iter()
+                .map(|name| rt.set(name))
+                .collect::<Option<Vec<_>>>()?;
+            Some(
+                parameter
+                    .values
+                    .iter()
+                    .filter(|(key, _)| {
+                        key.len() != axes.len()
+                            || key.iter().zip(&axes).any(|(label, set)| {
+                                !set.elements.contains_key(std::slice::from_ref(label))
+                            })
+                    })
+                    .map(|(key, &v)| (key.clone(), v))
+                    .collect(),
+            )
+        } else {
+            None
+        };
         Some(Replacement {
             filter: factor,
-            clear,
+            outside,
         })
     }
 }
@@ -461,6 +487,44 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(out["state"]["params"]["n"]["records"][0][1], 2., "{out}");
+    }
+    #[test]
+    fn replacement_only_zeroes_keys_in_the_current_product() {
+        for (src, want) in [
+            (
+                "set u /a,b,c/, i(u) /a,b,c/;
+              parameter p(i) /a 1,b 2,c 3/, q(i) /a 10,c 30/;
+              i('c')=no; p(i)=q(i);",
+                json!([[["a"], 10.], [["c"], 3.]]),
+            ),
+            (
+                "set i /a,b,c/; parameter p(i) /a 1,b 2/, q(i) /a 10/;
+              \n$onUni\np('z')=99;\n$offUni\np(i)=q(i);",
+                json!([[["a"], 10.], [["z"], 99.]]),
+            ),
+            (
+                "set i /a,b,c/; alias(i,j);
+              parameter p(i,i) /a.b eps,b.a 3,b.b 4,c.c 5/,q(i,i)/c.c 7/;
+              i('b')=no; p(i,j)=q(i,j);",
+                json!([
+                    [["a", "b"], "EPS"],
+                    [["b", "a"], 3.],
+                    [["b", "b"], 4.],
+                    [["c", "c"], 7.]
+                ]),
+            ),
+            (
+                "set i /a,b/; parameter p(i) /a 5,b 7/, q(i) /a 1/;
+              i('a')=no; i('b')=no; p(i)=q(i);",
+                json!([[["a"], 5.], [["b"], 7.]]),
+            ),
+        ] {
+            let out = run(&Job {
+                source: src.into(),
+                ..Default::default()
+            });
+            assert_eq!(out["state"]["params"]["p"]["records"], want, "{out}");
+        }
     }
     #[test]
     fn subset_walks_do_not_clear_the_rest_of_a_parameter() {
