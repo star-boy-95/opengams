@@ -104,9 +104,13 @@ impl Runtime<'_> {
             eq.declaration_load(symbol, replace, clear);
         }
     }
-    fn supplied_domain(&self, item: &Declaration, data: &[Record]) -> Result<Vec<String>> {
+    fn supplied_domain(
+        &self,
+        item: &Declaration,
+        new: &[String],
+        data: &[Record],
+    ) -> Result<Vec<String>> {
         let name = &item.name;
-        let new = &item.domain;
         let old = self.field(name);
         if new.is_empty() {
             if let Some(f) = old
@@ -147,16 +151,17 @@ impl Runtime<'_> {
                 self.validate_key(name, new, key, item.line, false)?;
             }
         }
-        Ok(new.clone())
+        Ok(new.to_vec())
     }
     pub(crate) fn declare_field(
         &mut self,
         item: &Declaration,
+        domain: &[String],
         data: &[Record],
         replace: bool,
     ) -> Result<()> {
         let name = &item.name;
-        let domain = self.supplied_domain(item, data)?;
+        let domain = self.supplied_domain(item, domain, data)?;
         for r in data {
             self.validate_key(name, &domain, &r.key, r.line, false)?;
             if r.value.is_nan() {

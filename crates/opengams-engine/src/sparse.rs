@@ -454,16 +454,29 @@ mod tests {
     #[test]
     fn sparse_subset_filters_must_still_detect_bad_dimensions() {
         let src = "set i /i1*i50/, j /i1*i51/, r(i)/i1/; scalar n; n=sum(j,r(j));";
-        let out = run(&Job {
+        let job = Job {
             source: src.into(),
             ..Default::default()
-        });
+        };
+        let out = run(&job);
         assert!(
             out["error"]["message"]
                 .as_str()
-                .is_some_and(|s| s.contains("is not a member")),
+                .is_some_and(|s| s.contains("GAMS error 171")),
             "{out}"
         );
+
+        // The compiler now catches this before execution. Exercise the
+        // reduction directly as well, so a sparse walk cannot hide i51.
+        let source = crate::source::preprocess(&job).unwrap();
+        let program = crate::parser::parse(&source).unwrap();
+        let mut rt = crate::runtime::Runtime::new(&program, &source, &job.options);
+        rt.install_declarations().unwrap();
+        let Some(crate::ast::Statement::Assign { value, .. }) = program.statements.last() else {
+            panic!("expected an assignment")
+        };
+        let err = rt.eval(*value, &Default::default()).unwrap_err();
+        assert!(err.message.contains("'i51' is not a member"), "{err:?}");
     }
 
     #[test]

@@ -119,7 +119,7 @@ impl Runtime<'_> {
             return Err(Diagnostic::eval(line, format!("Unknown set in {what}")));
         };
         if known.len() > 1 {
-            if let Some(name) = names.iter().find(|n| self.set(n).is_some())
+            if let Some(name) = names.iter().find(|n| self.sets.contains_key(self.root(n)))
                 && names.iter().any(|n| n == "*")
             {
                 return Err(Diagnostic::eval(
@@ -154,12 +154,12 @@ impl Runtime<'_> {
         domain: &[String],
         key: &[Label],
         line: usize,
-        literal: bool,
+        declared: bool,
     ) -> Result<()> {
         let expected = self.dimension(domain);
         if key.len() != expected {
             let found = key.len();
-            let message = if literal {
+            let message = if declared {
                 let hint = if expected == 0 {
                     ", since it is a scalar".into()
                 } else {
@@ -191,12 +191,11 @@ impl Runtime<'_> {
             let part = &key[start..end];
             if !set.elements.contains_key(part) {
                 let label = quoted(&self.labels.key(part).join("."));
-                let code = if literal { " (GAMS error 170)" } else { "" };
+                // Only a literal checked during compilation gets error 170.
+                // This one depends on the records present at execution.
                 return Err(Diagnostic::eval(
                     line,
-                    format!(
-                        "Domain violation for '{name}': {label} is not a member of set '{d}'{code}"
-                    ),
+                    format!("Domain violation for '{name}': {label} is not a member of set '{d}'"),
                 ));
             }
             start = end;
@@ -214,7 +213,7 @@ impl Runtime<'_> {
         if self.aliases.contains_key(name) {
             return Err(Diagnostic::gap(line, "redeclaration of an alias"));
         }
-        if item.kind == SymbolKind::Set && !self.sets.contains_key(name) {
+        if item.kind == SymbolKind::Set && (!self.sets.contains_key(name) || domain.len() == 1) {
             for d in &mut domain {
                 if d == name {
                     *d = "*".to_owned();
@@ -235,12 +234,29 @@ impl Runtime<'_> {
                 });
         }
         self.implicit_data(item, &domain, data)?;
-        for d in &domain {
+        for d in &mut domain {
             if self.root(d) == "*" {
+                *d = "*".into();
                 continue;
             }
             if self.set(d).is_none() {
                 return Err(Diagnostic::eval(line, format!("Unknown domain set '{d}'")));
+            }
+        }
+        if item.kind == SymbolKind::Set
+            && let Some(old) = self.sets.get(name)
+        {
+            // A late domain narrows a previously open set. Check the existing
+            // members too, and retain an already specified domain.
+            if !domain.is_empty()
+                && (old.domain.is_empty()
+                    || old.domain.len() == domain.len() && old.domain.iter().all(|d| d == "*"))
+            {
+                for key in old.elements.keys() {
+                    self.validate_key(name, &domain, key, line, false)?;
+                }
+            } else {
+                domain.clone_from(&old.domain);
             }
         }
         if item.kind == SymbolKind::Param
@@ -368,7 +384,9 @@ impl Runtime<'_> {
                     line,
                 )?;
             }
-            SymbolKind::Var | SymbolKind::Eq => return self.declare_field(item, data, replace),
+            SymbolKind::Var | SymbolKind::Eq => {
+                return self.declare_field(item, &domain, data, replace);
+            }
         }
         Ok(())
     }
@@ -378,6 +396,47 @@ impl Runtime<'_> {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn universe_aliases_and_late_domains_are_resolved_at_declaration() {
+        let v = run(&Job {
+            source: "set i /a,b/; alias(u,*); parameter p(u) /a 1/; variable x(u); equation e(u);"
+                .into(),
+            ..Default::default()
+        });
+        for (kind, name) in [("params", "p"), ("vars", "x"), ("eqs", "e")] {
+            assert_eq!(v["state"][kind][name]["domain"], json!(["*"]), "{v}");
+        }
+        for source in ["set i/a/, s/b/; set s(i);", "set i/a/, s(i); set s /b/;"] {
+            let v = run(&Job {
+                source: source.into(),
+                ..Default::default()
+            });
+            assert_eq!(
+                v["error"]["message"], "Domain violation for 's': 'b' is not a member of set 'i'",
+                "{v}"
+            );
+        }
+    }
+
+    #[test]
+    fn execution_checks_use_the_records_at_the_assignment() {
+        for (source, message) in [
+            (
+                "set i /a/; parameter p(i); option clear=i; p('a')=2;",
+                "Domain violation for 'p': 'a' is not a member of set 'i'",
+            ),
+            (
+                "parameter p; p('a','b')=1; p('a')=2;",
+                "Index arity mismatch for 'p': expected 2, got 1",
+            ),
+        ] {
+            let v = run(&Job {
+                source: source.into(),
+                ..Default::default()
+            });
+            assert_eq!(v["error"]["message"], message, "{v}");
+        }
+    }
     #[test]
     fn empty_blocks_reset_only_without_merge() {
         for kind in ["parameter", "scalar"] {

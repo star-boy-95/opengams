@@ -159,7 +159,12 @@ impl<'a> Runtime<'a> {
     }
 
     pub(crate) fn install_declarations(&mut self) -> Result<()> {
-        for stmt in &self.program.statements {
+        self.install_checked_declarations(&Default::default())
+    }
+
+    fn install_checked_declarations(&mut self, checks: &crate::check::LabelChecks) -> Result<()> {
+        for (position, stmt) in self.program.statements.iter().enumerate() {
+            checks.validate(position, self)?;
             if let Statement::Files(_, specs) = stmt {
                 for f in specs {
                     self.put.declare(f);
@@ -209,7 +214,7 @@ impl<'a> Runtime<'a> {
                     .ok_or_else(|| Diagnostic::eval(1, "Parameter overrides must be an object"))
             })
             .transpose()?;
-        crate::check::check(
+        let checks = crate::check::check(
             self.program,
             self.source,
             overrides
@@ -228,7 +233,7 @@ impl<'a> Runtime<'a> {
             }
         }
         let mut env = Env::new();
-        self.install_declarations()?;
+        self.install_checked_declarations(&checks)?;
         if let Some(values) = overrides {
             self.apply_overrides(values)?;
         }
@@ -409,7 +414,7 @@ impl<'a> Runtime<'a> {
                 self.set_key(target, &key)?;
             } else {
                 let p = self.parameter(target)?;
-                self.validate_key(name, &p.domain, &key, line, true)?;
+                self.validate_key(name, &p.domain, &key, line, !p.inferred)?;
             }
             if staged.len() >= 5_000_000 {
                 return Err(Diagnostic::gap(line, "assignment record limit"));
@@ -495,7 +500,7 @@ impl<'a> Runtime<'a> {
         let Some(k) = self.key(&r.args, env)? else {
             return Ok(0.0);
         };
-        self.validate_key(&r.name, &p.domain, &k, r.line, true)?;
+        self.validate_key(&r.name, &p.domain, &k, r.line, !p.inferred)?;
         Ok(p.get(&k))
     }
     fn test(&self, id: Option<Id>, env: &Env) -> Result<bool> {
