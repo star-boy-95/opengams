@@ -233,6 +233,11 @@ impl Domain {
         };
         if let Some(Some(segment)) = plan.get(pos) {
             match segment {
+                Segment::Literal(label) => {
+                    if self.bind_tuple(rt, pos, &[*label], env) {
+                        self.step(rt, pos + 1, env, visit, plan)?;
+                    }
+                }
                 Segment::Same(other) => {
                     if let Some(&[x]) = env.get(other).map(Vec::as_slice)
                         && self.bind_tuple(rt, pos, &[x], env)
@@ -729,6 +734,65 @@ mod tests {
             json!([[["a"], 4.0], [["b"], 2.0]])
         );
     }
+    #[test]
+    fn literal_and_index_equalities_keep_the_relation_binding() {
+        use super::{Domain, Env, Expr, Runtime, Segment, Statement};
+        let job = Job {
+            source: "set i /i1*i10/, s(i) /i1*i8/, t /a,b/; alias(i,k,v);
+                     set arc(i,t) /i1.a,i3.a,i7.b/;
+                     parameter x(i,t,i,i) /i1.a.i4.i1 7,i3.a.i4.i3 -2,i7.b.i4.i7 eps/,
+                               y(t), q(t);
+                     q(t)=sum((arc(k,t),s,v)$sameas(s,'i9')$sameas(v,k),1/0);
+                     y(t)=sum((arc(k,t),s,v)$sameas('I4',s)$sameas(k,v),x(arc,s,v));"
+                .into(),
+            ..Job::default()
+        };
+        let result = run(&job);
+        let p = &result["state"]["params"];
+        assert_eq!(
+            p["y"]["records"],
+            json!([[["a"], 5.], [["b"], "EPS"]]),
+            "{result}"
+        );
+        assert_eq!(p["q"]["records"], json!([]), "{result}");
+
+        let source = crate::source::preprocess(&job).unwrap();
+        let program = crate::parser::parse(&source).unwrap();
+        let mut rt = Runtime::new(&program, &source, &job.options);
+        rt.install_declarations().unwrap();
+        let Some(Statement::Assign { value, .. }) = program.statements.last() else {
+            panic!("expected an assignment")
+        };
+        let Expr::Call(_, args) = &program.exprs[*value].expr else {
+            panic!("expected a sum")
+        };
+        let mut scope = Env::new();
+        scope.bind("t", vec![rt.labels.find("a").unwrap()], false);
+        let domain = Domain::build(&rt, &args[..1], &scope, true).unwrap();
+        let plan = domain.segments(&rt, &scope);
+        assert!(
+            matches!(plan.as_slice(), [None, Some(Segment::Literal(label)), Some(Segment::Same("k"))]
+            if Some(*label)==rt.labels.find("i4"))
+        );
+    }
+
+    #[test]
+    fn a_literal_cannot_hide_earlier_errors_or_raise_the_visit_limit() {
+        let v = sample(
+            "set i /i1*i20/, s(i) /i2*i8/; alias(i,k);
+             scalar total; total=sum((s,k)$(1/0)$sameas(s,'i1'),1);",
+        );
+        assert_eq!(v["error"]["message"], "Division by zero", "{v}");
+        let v = sample(
+            "set i /i1*i400/; alias(i,k,u);
+             scalar total; total=sum((i,k,u)$sameas(k,'i2'),1);",
+        );
+        assert_eq!(
+            v["unsupported"]["message"], "dense domain exceeds the visit limit",
+            "{v}"
+        );
+    }
+
     #[test]
     fn filtered_product_and_index_attributes() {
         let v = sample(
