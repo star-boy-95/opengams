@@ -1,6 +1,6 @@
 //! Confirm that the expressions used for directions and levels agree
 //! with the ones used for proof, including branch operands of min/max.
-use super::{Form, Search, TOL, point};
+use super::{Form, Search, TOL, domain::Span, point};
 use crate::algebra::Step;
 use crate::arithmetic::Op;
 use crate::generate::residual::ulp;
@@ -116,6 +116,69 @@ fn same(written: &Form, mut other: Form, tolerance: f64, budget: &mut usize) -> 
 }
 
 impl Search<'_> {
+    /// A large fixed product can change the low digits of an affine
+    /// offset when it is folded. Directly prove a contradiction in
+    /// *both* balances, before using any nonlinear relaxation.
+    pub(super) fn empty_balance(&self, bounds: &[Span]) -> bool {
+        if !self.p.cols.iter().any(|v| v.lo == v.up) {
+            return false;
+        }
+        let mut budget = 100_000;
+        let rows = self
+            .p
+            .rows
+            .iter()
+            .zip(&self.forms)
+            .filter(|(r, _)| r.sense != "n");
+        for ((r, f), &root) in rows.zip(&self.graph.roots) {
+            if self.remaining() == 0. {
+                break;
+            }
+            let (Some(a), Some(f)) = (&r.affine, f) else {
+                continue;
+            };
+            if !f.affine()
+                || !a
+                    .terms
+                    .keys()
+                    .any(|&j| self.p.cols[j].lo == self.p.cols[j].up)
+            {
+                continue;
+            }
+            // At the best endpoint no continuous variable can move to
+            // reduce the violation. Elsewhere the directional allowance
+            // is at most the distance back to that endpoint, measured
+            // in row units, or the scaled absolute tolerance.
+            let norm = a.terms.values().fold(0f64, |v, c| v.max(c.abs()));
+            let tol = (norm.min(1.) * TOL).next_up();
+            let Ok(source) = f.range(bounds) else {
+                continue;
+            };
+            let below = r.sense != "l" && source.hi < -tol;
+            let above = r.sense != "g" && source.lo > tol;
+            if !below && !above {
+                continue;
+            }
+            let Some(steps) = expression(&self.graph, root, &mut budget) else {
+                continue;
+            };
+            let mut excludes = |ops: &[Step]| {
+                let Some(other) = Form::parse(ops, &self.p.cols, &mut budget) else {
+                    return false;
+                };
+                other.affine()
+                    && f.line.a == other.line.a
+                    && other
+                        .range(bounds)
+                        .is_ok_and(|v| below && v.hi < -tol || above && v.lo > tol)
+            };
+            if excludes(&steps) && (r.folded.is_empty() || excludes(&r.folded)) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// A single polynomial equality defining an unbounded objective
     /// leaves an independent affine column free to move forever. Check
     /// the complete identity first, including its constant. Requiring

@@ -361,3 +361,80 @@ fn tiny_objectives_and_large_offsets_do_not_hide_the_binary_choice() {
         assert_eq!(sol["primal"][2], 0.);
     }
 }
+
+#[test]
+fn fixed_affine_balances_need_independent_contradictions() {
+    if !available() {
+        return;
+    }
+    let solve = |row: &str| {
+        let v = run_model(&format!(
+            "integer variable n;n.up=3;positive variable x;variables y,z;
+             y.fx=1e16;equations o,e; e..{row};o..z=e=x+sqr(n);
+             model m/all/;m.holdfixed=0;solve m using miqcp min z;"
+        ));
+        v["solves"][0].clone()
+    };
+    for row in ["1e-9*y-1e-9*x=e=1e7+8e-9", "1e-9*x-1e-9*y=l=-1e7-8e-9"] {
+        let sol = solve(row);
+        assert_eq!(sol["model_status"], 10, "{sol}");
+        assert!(sol["primal"].as_array().unwrap().is_empty());
+    }
+    // A one-unit discrepancy is invisible in only the folded form.
+    // The source is infeasible, the folded row admits x = 0.
+    let sol = solve("y-x=e=1e16+1");
+    assert_eq!(sol["model_status"], 7, "{sol}");
+    let finite = solve("y-x=e=1e16-4");
+    assert_eq!(finite["model_status"], 1, "{finite}");
+}
+
+#[test]
+fn bounded_integer_quadratics_agree_with_enumeration() {
+    if !available() {
+        return;
+    }
+    for (a, q, d) in [(2, -3, 4), (-3, 1, -2), (1, 5, 7), (-1, -5, 2)] {
+        let mut feasible = Vec::new();
+        for n in -2..=3 {
+            for b in 0..=1 {
+                for c in 0..=1 {
+                    if n * n + 2 * b - 3 * c <= 4 {
+                        feasible
+                            .push(a * (n - 1) * (n - 1) + q * b * n + 2 * b - 3 * c + d * b * c);
+                    }
+                }
+            }
+        }
+        for (sense, best) in [
+            ("min", *feasible.iter().min().unwrap()),
+            ("max", *feasible.iter().max().unwrap()),
+        ] {
+            let v = run_model(&format!(
+                "integer variable n;n.lo=-2;n.up=3;binary variables b,c;variable z;
+                 equations budget,o;budget..sqr(n)+2*b-3*c=l=4;
+                 o..z=e=({a})*sqr(n-1)+({q})*b*n+2*b-3*c+({d})*b*c;
+                 model m/all/;m.optca=0;m.optcr=0; solve m using miqcp {sense} z;"
+            ));
+            let sol = &v["solves"][0];
+            assert_eq!(sol["model_status"], 1, "{a} {q} {d} {sense} {sol}");
+            assert_eq!(sol["objective"], f64::from(best), "{sol}");
+        }
+    }
+}
+
+#[test]
+fn infinite_priority_relaxes_just_that_column() {
+    if !available() {
+        return;
+    }
+    let v = run_model(
+        "integer variable n;n.up=3;binary variable b; b.prior=inf;variable z;
+         equation o;o..z=e=sqr(n-1.6)+sqr(b-0.25);
+         model m/all/;solve m using minlp min z;",
+    );
+    let sol = &v["solves"][0];
+    assert_eq!(sol["model_status"], 1, "{sol}");
+    assert_eq!(sol["primal"][1], 2.);
+    assert!((sol["primal"][2].as_f64().unwrap() - 0.25).abs() < 1e-6);
+    assert!((sol["objective"].as_f64().unwrap() - 0.16).abs() < 1e-6);
+}

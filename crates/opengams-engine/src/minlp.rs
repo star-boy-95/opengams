@@ -534,6 +534,20 @@ impl Search<'_> {
 
     fn run(mut self) -> Result<Solution> {
         if !self.stopped()
+            && self
+                .stack
+                .first()
+                .is_some_and(|root| self.empty_balance(&root.bounds))
+        {
+            return Ok(Solution {
+                solver: "minlp".into(),
+                model_status: if self.integers.is_empty() { 4 } else { 10 },
+                solve_status: 1,
+                nodes: 1,
+                ..Solution::default()
+            });
+        }
+        if !self.stopped()
             && self.improving_ray().is_some()
             && let Some(root) = self.stack.first()
         {
