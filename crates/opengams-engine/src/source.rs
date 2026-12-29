@@ -410,6 +410,12 @@ impl Default for Comments {
     }
 }
 impl Comments {
+    fn line_comment(&self, text: &str) -> bool {
+        text.chars()
+            .next()
+            .is_some_and(|c| c.eq_ignore_ascii_case(&self.marker))
+    }
+
     fn strip(&mut self, text: &str, line: usize, modes: Modes) -> String {
         let inline = modes.enabled("inline");
         let eol = modes.enabled("eolcom");
@@ -783,12 +789,8 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
             result.emit("", modes);
             continue;
         }
-        if comments.inside.is_none()
-            && raw
-                .chars()
-                .next()
-                .is_some_and(|c| c.eq_ignore_ascii_case(&comments.marker))
-        {
+        let open_before = comments.inside.is_some();
+        if !open_before && comments.line_comment(raw) {
             result.emit("", modes);
             continue;
         }
@@ -832,6 +834,13 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 stripped
             }
         };
+        // A variable in column one can disable a line. An opener on
+        // that line must not comment out the following source.
+        if !open_before && comments.line_comment(&text) {
+            comments.inside = None;
+            result.emit("", modes);
+            continue;
+        }
         let mut depth = 0;
         loop {
             depth += 1;
@@ -1450,6 +1459,13 @@ mod tests {
             source: text.into(),
             ..Job::default()
         })
+    }
+    #[test]
+    fn a_substitution_in_column_one_can_start_a_comment() {
+        let src = pp("$setglobal off '*'\n$oninline\n%off%$include missing.gms\n%off% /*\n a = 1 %off% 3;\n%off% */").unwrap();
+        assert_eq!(src.text.trim(), "a = 1 * 3;");
+        let src = pp("$comment !\n$setglobal off '!'\n%off%skip\nscalar x;").unwrap();
+        assert_eq!(src.text.trim(), "scalar x;");
     }
     #[test]
     fn scratch_lives_through_execution_and_is_private_to_the_run() {

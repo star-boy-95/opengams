@@ -411,12 +411,29 @@ impl Parser<'_> {
                 let mut items = Vec::new();
                 while !self.end() && !self.at(";") {
                     items.push(self.expr(0, 0)?);
-                    if !self.take(",")
-                        && (self.peek().line == self.prev().line
-                            || !matches!(self.peek().kind, Kind::Name | Kind::Text)
-                            || self.keyword()
-                            || self.starts_assignment())
+                    if self.take(",") {
+                        continue;
+                    }
+                    let next = self.peek();
+                    if self.keyword() || !matches!(next.kind, Kind::Name | Kind::Text) {
+                        break;
+                    }
+                    if next.line != self.prev().line {
+                        if self.starts_assignment() {
+                            break;
+                        }
+                    } else if next.kind != Kind::Name
+                        || listed(
+                            "else elseif endif endloop endfor endwhile until",
+                            &next.text,
+                        )
+                        || !self
+                            .tokens
+                            .get(self.pos + 1)
+                            .is_some_and(|t| t.line == next.line && (t.is(",") || t.is(";")))
                     {
+                        // On one line only an unambiguous trailing
+                        // bare name can follow without a comma.
                         break;
                     }
                 }
@@ -1398,6 +1415,19 @@ mod tests {
             v["error"]["message"],
             "Expected 'Variable(s)' after 'Positive'"
         );
+    }
+
+    #[test]
+    fn display_can_omit_a_comma_before_a_bare_name() {
+        let out = crate::run(&Job {
+            source: "scalars a /1/, b /2/, c /3/; display a b, c\na; display a b\n=1; a=5;".into(),
+            ..Default::default()
+        });
+        let display = out["state"]["displays"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{out}"));
+        assert_eq!(display.len(), 5);
+        assert_eq!(display[1]["label"], "b");
     }
 
     #[test]
