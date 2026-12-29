@@ -10,6 +10,7 @@ use crate::error::{Diagnostic, Result};
 use crate::results::Solution;
 mod escape;
 mod objective;
+mod offsets;
 use crate::arithmetic::compensated as sum;
 use crate::generate::Column;
 use crate::generate::{Problem, Row};
@@ -492,11 +493,23 @@ pub(crate) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
         seconds: p.options.get("reslim").copied().unwrap_or(60.),
     };
     let limit = p.options.get("iterlim").copied().unwrap_or(100000.) as i32;
-    let mut model = Model::new(p, s.maximize);
+    let shifted = offsets::Offsets::new(p)?;
+    let search = shifted.as_ref().map_or(p, |v| &v.p);
+    let mut model = Model::new(search, s.maximize);
     let Some(out) = model.run(&clock, limit) else {
         return Ok(empty(13, 5, 0));
     };
-    model.finish(out, &clock, s.line)
+    let mut solution = model.finish(out, &clock, s.line)?;
+    if let Some(shift) = shifted {
+        shift.restore(p, &mut solution)?;
+        if matches!(solution.model_status, 2 | 5)
+            && !verify::unchanged(p, &solution.primal, solution.model_status == 2, s.line)?
+        {
+            solution.model_status = 7;
+            solution.solve_status = 4;
+        }
+    }
+    Ok(solution)
 }
 
 #[cfg(test)]
@@ -684,5 +697,22 @@ mod tests {
         assert_eq!(r["model_status"], 13, "{out}");
         assert_eq!(r["solve_status"], 5);
         assert!(r["primal"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn large_fixed_terms_leave_small_balances_intact() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let out = solve_source(
+            "positive variable x; variables y,z; y.fx=1e16; equations b,o; b..y-x=e=1e16-1; o..z=e=x; model m/all/; solve m using nlp min z;",
+        );
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 2, "{out}");
+        assert_eq!(r["primal"][1], 1e16);
+        assert_eq!(r["primal"][2], 1.);
+        assert_eq!(r["objective"], 1.);
+        assert_eq!(r["equation_levels"][0], 1e16);
+        assert!((r["duals"][0].as_f64().unwrap() + 1.).abs() < 1e-6);
     }
 }
