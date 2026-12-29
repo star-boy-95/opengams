@@ -114,7 +114,9 @@ fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
         unproven(&mut out);
     }
     if out.model_status != 1 {
-        if out.model_status == 8 && crate::proof::verify(p, &out, s.maximize, s.line).is_err() {
+        if out.model_status == 8
+            && crate::proof::verify_export(p, &out, s.maximize, s.line).is_err()
+        {
             out.model_status = 13;
             out.solve_status = 4;
         }
@@ -150,7 +152,7 @@ fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
     };
     if !confirmed {
         unproven(&mut out);
-    } else if crate::proof::verify(p, &out, s.maximize, s.line).is_err() {
+    } else if crate::proof::verify_export(p, &out, s.maximize, s.line).is_err() {
         // A certified bound does not certify the exported binary point.
         // Leave the primal available for diagnostics and an automatic retry.
         out.model_status = 13;

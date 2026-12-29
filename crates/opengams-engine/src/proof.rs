@@ -606,7 +606,18 @@ mod linear {
 
     // Test both the original and the generated equation in exact binary
     // arithmetic. Each residual gets only its own directional allowance.
-    pub fn verify(p: &Problem, result: &Solution, maximize: bool, line: usize) -> Result<()> {
+    //
+    // This is a feasibility gate, never a proof of optimality. LP callers
+    // must first obtain a rational dual bound (Certificate::lp) or exact
+    // stationarity (exact_lp::solve). Multiplying rounded prices by binary
+    // residuals again can create a fictitious gap in a perfectly certified
+    // basis, e.g. a multiplier of 1e11 on a row with slope 1e-11.
+    pub fn verify_export(
+        p: &Problem,
+        result: &Solution,
+        maximize: bool,
+        line: usize,
+    ) -> Result<()> {
         let gap = |why: &str| {
             Diagnostic::gap(line, format!("linear solution failed verification: {why}"))
         };
@@ -638,9 +649,12 @@ mod linear {
                 return Err(gap("integrality"));
             }
         }
-        let mut gradient = vec![Q::zero(); p.cols.len()];
-        gradient[0] = Q::one();
-        let mut dual_value = Q::zero();
+        if !integer
+            && (result.reduced.len() != p.cols.len()
+                || result.reduced.iter().any(|a| !a.is_finite()))
+        {
+            return Err(gap("invalid reduced costs"));
+        }
         for (i, row) in p.rows.iter().enumerate() {
             let source = Exact::rebuild(&row.expression)
                 .ok_or_else(|| gap("cannot reconstruct original row"))?;
@@ -672,59 +686,18 @@ mod linear {
             {
                 return Err(gap("multiplier sign"));
             }
-            if (&y * &residual).abs() > tol {
-                return Err(gap("row complementarity"));
-            }
-            for (j, a) in source.coefficients {
-                gradient[j] -= a * &y;
-                if !small(&gradient[j]) {
-                    return Err(gap("stationarity precision budget"));
-                }
-            }
-            dual_value -= y * source.offset;
-            if !small(&dual_value) {
-                return Err(gap("dual precision budget"));
-            }
         }
-        if integer && result.model_status == 8 {
-            return Ok(());
-        }
-        if integer {
+        if integer && result.model_status != 8 {
             let bound = q(result.bound.ok_or_else(|| gap("no integer bound"))?)?;
             if (bound - objective).abs() > tol {
                 return Err(gap("open integer gap"));
             }
-            return Ok(());
-        }
-        for (j, (v, g)) in p.cols.iter().zip(gradient).enumerate() {
-            let rc = q(*result
-                .reduced
-                .get(j)
-                .ok_or_else(|| gap("missing reduced cost"))?)?;
-            if (g - &rc).abs() > tol {
-                return Err(gap("stationarity"));
-            }
-            if rc.is_zero() {
-                continue;
-            }
-            let bound = q(if rc.is_positive() != maximize {
-                v.lo
-            } else {
-                v.up
-            })?;
-            if (&rc * (&x[j] - &bound)).abs() > tol {
-                return Err(gap("bound complementarity"));
-            }
-            dual_value += rc * bound;
-        }
-        if (dual_value - objective).abs() > tol {
-            return Err(gap("primal-dual gap"));
         }
         Ok(())
     }
 }
 #[cfg(feature = "native")]
-pub(crate) use linear::{RowSlack, changed, verify};
+pub(crate) use linear::{RowSlack, changed, verify_export};
 
 #[cfg(test)]
 mod tests {

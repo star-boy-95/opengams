@@ -293,7 +293,7 @@ fn settle(p: &Problem, s: &Solve, out: &Solution, seconds: f64) -> Option<Soluti
     use crate::proof::exact_lp::{self, Verdict};
     // A built-in retry has a tighter row limit than checking the
     // direction of an external solver's ray in a narrow problem.
-    if p.rows.len() > 250 {
+    if p.rows.len() > 250 && out.model_status != 3 {
         return None;
     }
     let exact = exact_lp::solve(p, s.maximize, seconds)?;
@@ -306,6 +306,7 @@ fn settle(p: &Problem, s: &Solve, out: &Solution, seconds: f64) -> Option<Soluti
             }
             exit(Stop::Unbounded, false, 0)
         }
+        Verdict::Optimal { .. } if p.rows.len() > 250 => return None,
         Verdict::Optimal { point, duals } => {
             let to_float = |v: Vec<BigRational>| {
                 v.iter()
@@ -316,7 +317,7 @@ fn settle(p: &Problem, s: &Solve, out: &Solution, seconds: f64) -> Option<Soluti
             if !feasible(p, &result.primal, 1e-5, false)? {
                 return None;
             }
-            crate::proof::verify(p, &result, s.maximize, s.line).ok()?;
+            crate::proof::verify_export(p, &result, s.maximize, s.line).ok()?;
             result
         }
     };
@@ -339,7 +340,7 @@ pub(super) fn verified(p: &Problem, s: &Solve) -> Result<Solution> {
                 .and_then(|z| Certificate::new(p, s.maximize, z))
                 .and_then(|cert| cert.lp(p, &mut out))
                 .is_some()
-                && crate::proof::verify(p, &out, s.maximize, s.line).is_ok()
+                && crate::proof::verify_export(p, &out, s.maximize, s.line).is_ok()
         }
         3 => false,
         4 => Certificate::new(p, s.maximize, 0.).is_some_and(|cert| cert.infeasible()),
@@ -367,6 +368,31 @@ pub(super) fn verified(p: &Problem, s: &Solve) -> Result<Solution> {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn exact_dual_bound_survives_rounding_a_large_multiplier() {
+        let source = "positive variables x,y; variable z; equations f,c; f..z=e=y;c..x+1e-11*y=l=1;model m/all/;option lp=simplex;solve m using lp max z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        let record = &out["solves"][0];
+        assert_eq!(record["model_status"], 1, "{out}");
+        assert_eq!(record["objective"], 1e11);
+    }
+
+    #[test]
+    fn decimal_slopes_can_disprove_a_float_optimum() {
+        let source = "positive variables x,y; x.lo=1e14;y.lo=1e14;x.up=1e14+1000;y.up=1e14+1000;variable z; equations o,e; o..z=e=1000*x-1000.0000000001*y; e..x=e=y;model m/all/;m.optca=1e-9;m.optcr=0;option lp=simplex;solve m using lp min z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        let record = &out["solves"][0];
+        assert_eq!(record["model_status"], 1, "{out}");
+        assert_eq!(record["objective"], -10000.0000001);
+        assert_eq!(record["primal"][1], 100000000001000.);
+    }
+
     #[test]
     fn exact_intersection_far_along_two_nearly_parallel_rows() {
         let source = "positive variables x,y; variable z; equations o,e,f; o..z=e=0; e..x=e=y; f..1000*x-1000.0000000001*y=e=-1; model m/all/; option lp=simplex; solve m using lp min z;";

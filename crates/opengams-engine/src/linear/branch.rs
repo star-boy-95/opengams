@@ -458,7 +458,7 @@ pub(super) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
         result.solve_status = 4;
     }
     if matches!(result.model_status, 1 | 8) {
-        crate::proof::verify(p, &result, s.maximize, s.line)?;
+        crate::proof::verify_export(p, &result, s.maximize, s.line)?;
     }
     Ok(result)
 }
