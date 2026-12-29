@@ -80,6 +80,8 @@ pub struct Runtime<'a> {
     notices: std::collections::HashSet<String>,
     pub(crate) env: BTreeMap<String, Option<String>>,
     pub(crate) system: System,
+    pub(crate) grid: std::cell::RefCell<crate::grid::Grid>,
+    pub(crate) loads: usize,
     pub(crate) errorlevel: i32,
     pub solves: Vec<Value>,
     pub before: Option<Value>,
@@ -120,6 +122,8 @@ impl<'a> Runtime<'a> {
             env: source.env.clone(),
             system: Default::default(),
             errorlevel: 0,
+            grid: Default::default(),
+            loads: 0,
             solves: Vec::new(),
             before: None,
             initial_params: Value::Null,
@@ -294,6 +298,8 @@ impl<'a> Runtime<'a> {
                 None => {}
             }
         }
+        self.flush_grid()?;
+        self.finish_grid()?;
         self.close_outputs()?;
         self.finish_system()
     }
@@ -305,6 +311,7 @@ impl<'a> Runtime<'a> {
     }
 
     fn execute(&mut self, stmt: &Statement, env: &mut Env) -> Result<()> {
+        self.flush_grid()?;
         self.flush_expansions(stmt.line())?;
         match stmt {
             Statement::Files(_, _) | Statement::Acronyms(_, _) => {}
@@ -318,7 +325,11 @@ impl<'a> Runtime<'a> {
             Statement::Put(p) => self.put_statement(p, env)?,
             Statement::Exchange(e) => {
                 if self.test(e.condition, env)? {
-                    self.exchange(e)?;
+                    if e.action == "loadhandle" {
+                        self.load_handle(e)?;
+                    } else {
+                        self.exchange(e)?;
+                    }
                 }
             }
             Statement::Control(line, c) => self.control(*line, c, env)?,
@@ -351,6 +362,7 @@ impl<'a> Runtime<'a> {
                 }
             }
         }
+        self.flush_grid()?;
         self.flush_expansions(stmt.line())
     }
     fn assign(
@@ -380,7 +392,9 @@ impl<'a> Runtime<'a> {
         }
         if self.models.list.contains_key(name) {
             if self.test(cond, env)? {
-                self.set_model_attr(target, self.eval(value, env)?)?;
+                let v = self.eval(value, env)?;
+                self.flush_grid()?;
+                self.set_model_attr(target, v)?;
             }
             return Ok(());
         }
@@ -533,6 +547,9 @@ impl<'a> Runtime<'a> {
         }
     }
     fn function(&self, name: &str, args: &[Id], env: &Env, line: usize) -> Result<f64> {
+        if crate::grid::function(name) {
+            return self.grid_call(name, args, line, env);
+        }
         match (name, args) {
             ("$undf", _) => return Err(Diagnostic::eval(line, "UNDF needs $onUndf")),
             ("ifthen", [c, t, f]) => {

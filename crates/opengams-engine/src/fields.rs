@@ -121,6 +121,9 @@ impl Fields {
     pub fn derived(&self, attr: &str, k: &[Label], line: usize) -> Result<f64> {
         let (lo, up) = self.bounds(k);
         let level = self.get(LEVEL, k);
+        Self::derived_values(attr, lo, up, level, line)
+    }
+    fn derived_values(attr: &str, lo: f64, up: f64, level: f64, line: usize) -> Result<f64> {
         let excess = |a, b| -> Result<f64> {
             let v = arithmetic::binary(Op::Sub, a, b, line)?;
             Ok(if v > 0.0 || v.is_nan() { v } else { 0.0 })
@@ -195,6 +198,22 @@ impl Runtime<'_> {
             return Ok(if which == Some(SCALE) { 1.0 } else { 0.0 });
         };
         self.validate_key(name, &f.domain, &k, line, f.declared_domain)?;
+        if let Some(fields) = self.pending_fields(name, f, &k) {
+            if let Some(n) = which
+                && let Some(&v) = fields.get(n)
+            {
+                return Ok(v);
+            }
+            if matches!(attr, "range" | "slacklo" | "slackup" | "slack" | "infeas") {
+                return Fields::derived_values(
+                    attr,
+                    fields[LOWER],
+                    fields[UPPER],
+                    fields[LEVEL],
+                    line,
+                );
+            }
+        }
         match which {
             Some(LOWER) => Ok(f.bounds(&k).0),
             Some(UPPER) => Ok(f.bounds(&k).1),
@@ -262,6 +281,7 @@ impl Runtime<'_> {
             staged.push((k, v));
             Ok(())
         })?;
+        self.flush_grid()?;
         let out = self
             .vars
             .get_mut(name)

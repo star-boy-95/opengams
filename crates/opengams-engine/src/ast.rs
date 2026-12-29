@@ -211,7 +211,7 @@ pub struct ModelEntry {
     /// matched to this equation in source order.
     pub variables: Vec<String>,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Solve {
     pub line: usize,
     pub name: String,

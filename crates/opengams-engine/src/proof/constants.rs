@@ -6,7 +6,7 @@ use crate::error::{Diagnostic, Result};
 use crate::generate::{Column, Problem};
 use crate::results::Solution;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Decisions {
     pub infeasible: bool,
     uncertain: bool,

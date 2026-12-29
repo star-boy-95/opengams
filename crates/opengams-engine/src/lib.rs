@@ -12,6 +12,7 @@ pub mod error;
 mod fields;
 pub mod gdx;
 mod generate;
+mod grid;
 pub mod host;
 mod index;
 pub mod lexer;
@@ -194,12 +195,12 @@ mod tests {
         assert_eq!(out["displays"].as_array().unwrap().len(), 1);
     }
     #[test]
-    fn refuses_unhandled_code() {
+    fn refuses_invalid_collect() {
         let job = Job {
             source: "* comment\n\nexecute_loadhandle 'a.gdx';".into(),
             ..Job::default()
         };
-        assert_eq!(run(&job)["unsupported"]["line"], 3);
+        assert_eq!(run(&job)["error"]["line"], 3);
         assert!(run(&Job::default())["state"].is_object());
     }
 }

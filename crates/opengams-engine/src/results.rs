@@ -208,8 +208,62 @@ impl Solution {
             "equation_levels":values(&self.levels),"duals":values(&self.duals)})
     }
 }
+impl Solution {
+    pub(crate) fn attributes(
+        &self,
+        s: &Solve,
+        p: &Problem,
+        model: &crate::model::Model,
+        [generated, solved]: [f64; 2],
+    ) -> BTreeMap<String, f64> {
+        // An older handle may be collected after another solve has
+        // already advanced the model number or replaced its handle.
+        let number = model.results.get("number").copied().unwrap_or_default();
+        let handle = model.results.get("handle").copied().unwrap_or_default();
+        let mut attrs = self.attrs(s, p, number);
+        for (attr, v) in [
+            ("handle", handle),
+            ("resgen", generated),
+            ("resusd", solved),
+            ("etsolver", solved),
+            ("etsolve", generated + solved),
+            ("etalg", solved),
+        ] {
+            attrs.insert(attr.into(), v);
+        }
+        attrs
+    }
+}
+
 impl Runtime<'_> {
-    pub fn accept(&mut self, s: &Solve, p: &Problem, result: Solution, elapsed: f64) -> Result<()> {
+    pub(crate) fn solve_times(
+        &self,
+        index: usize,
+        observed: [f64; 2],
+        line: usize,
+    ) -> Result<[f64; 2]> {
+        if let Some(times) = &self.options.solve_times {
+            times
+                .get(index)
+                .copied()
+                .filter(|pair| pair.iter().all(|x| x.is_finite() && *x >= 0.))
+                .ok_or_else(|| Diagnostic::gap(line, "missing or invalid solve clock reading"))
+        } else if self.options.check_only {
+            Ok([observed[0], 0.])
+        } else {
+            Ok(observed)
+        }
+    }
+    pub fn accept(
+        &mut self,
+        s: &Solve,
+        p: &Problem,
+        result: &Solution,
+        observed: [f64; 2],
+        record: bool,
+    ) -> Result<()> {
+        let times = self.solve_times(self.loads, observed, s.line)?;
+        self.loads += 1;
         if !self.options.check_only {
             for (j, col) in p.cols.iter().enumerate() {
                 let v = self
@@ -247,8 +301,11 @@ impl Runtime<'_> {
             .list
             .get_mut(&s.name)
             .ok_or_else(|| Diagnostic::gap(s.line, "unknown result model"))?;
-        let n = m.results.get("number").copied().unwrap_or(0.0) + 1.0;
-        m.results = result.attrs(s, p, n);
+        m.results = result.attributes(s, p, m, times);
+        if !record {
+            return Ok(());
+        }
+        let elapsed = times[1];
         use crate::Output;
         let record = match self.options.output {
             Output::Full => result.record(s, p, &self.labels),

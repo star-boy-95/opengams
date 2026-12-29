@@ -5,6 +5,7 @@ use crate::arithmetic::number;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
 use crate::runtime::Runtime;
+pub(crate) use selection::Solver;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -336,6 +337,9 @@ impl Runtime<'_> {
             ));
         }
         if result_attr(attr) {
+            if let Some(v) = self.pending_model(r, model)? {
+                return Ok(v);
+            }
             return Ok(model.results.get(attr).copied().unwrap_or(0.));
         }
         if model_limits(attr).is_some() {
@@ -407,45 +411,51 @@ impl Runtime<'_> {
         let start = self.system.elapsed();
         let (mut p, constants) = crate::generate::generate(self, stmt)?;
         let ready = self.system.elapsed();
+        if crate::grid::ignore_fixed(&p) {
+            self.notice(format!(
+                "{}.holdFixed is ignored by asynchronous solves (see option holdFixedAsync)",
+                stmt.name
+            ));
+        }
         self.solve_notices(&stmt.name, &p);
+        let link = p.options.get("solvelink").copied().unwrap_or(2.) as u8;
+        let solver = self.select_solver(stmt);
+        let generated = ready - start;
+        if !self.options.check_only && crate::grid::asynchronous(link) {
+            let task = crate::grid::Task {
+                s: stmt.clone(),
+                p,
+                constants,
+                solver,
+                generated,
+            };
+            return self.submit(task, link);
+        }
         let result = if self.options.check_only {
             crate::results::Solution::checked_model()
         } else {
             constants.solve(&mut p, |model, infeasible| {
-                self.candidate(stmt, model, infeasible)
+                solver.candidate(stmt, model, infeasible)
             })?
         };
-        let observed = [ready - start, self.system.elapsed() - ready];
-        let [generated, solved] = if let Some(times) = &self.options.solve_times {
-            *times
-                .get(self.solves.len())
-                .filter(|pair| pair.iter().all(|x| x.is_finite() && *x >= 0.))
-                .ok_or_else(|| {
-                    Diagnostic::gap(stmt.line, "missing or invalid solve clock reading")
-                })?
-        } else if self.options.check_only {
-            [observed[0], 0.]
-        } else {
-            observed
-        };
-        self.accept(stmt, &p, result, solved)?;
+        let observed = [generated, self.system.elapsed() - ready];
+        self.submitted(stmt, 0.)?;
+        self.accept(stmt, &p, &result, observed, true)
+    }
+
+    pub(crate) fn submitted(&mut self, stmt: &Solve, handle: f64) -> Result<()> {
         let model = self
             .models
             .list
             .get_mut(&stmt.name)
             .ok_or_else(|| Diagnostic::gap(stmt.line, "unknown result model"))?;
-        for (attr, v) in [
-            ("resgen", generated),
-            ("resusd", solved),
-            ("etsolver", solved),
-            ("etsolve", generated + solved),
-            ("etalg", solved),
-        ] {
-            model.results.insert(attr.into(), v);
-        }
+        *model.results.entry("number".into()).or_default() += 1.;
+        model.results.insert("handle".into(), handle);
         Ok(())
     }
+}
 
+impl Solver {
     fn backend(
         &self,
         stmt: &Solve,
@@ -453,7 +463,7 @@ impl Runtime<'_> {
         requested: &str,
     ) -> Result<crate::results::Solution> {
         #[cfg(not(feature = "native"))]
-        let _ = p;
+        let _ = (p, self.targets);
         #[cfg(feature = "native")]
         if stmt.kind == "cns"
             && (requested == "mcp"
@@ -473,9 +483,7 @@ impl Runtime<'_> {
             "nlp" | "dnlp" | "qcp" | "cns" | "rminlp" | "rmiqcp"
         ) && matches!(requested, "ipopt" | "auto")
         {
-            let settings = &self.options.ipopt_tolerances;
-            let targets = settings.get(&stmt.name).or_else(|| settings.get("*"));
-            return crate::nonlinear::solve(p, stmt, requested == "auto", targets.copied());
+            return crate::nonlinear::solve(p, stmt, requested == "auto", self.targets);
         }
         if !matches!(requested, "highs" | "scipy" | "simplex" | "bnb" | "auto") {
             return Err(Diagnostic::gap(
