@@ -321,7 +321,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_parent_is_checked_even_when_a_later_guard_is_false() {
+    fn a_controlled_subset_filter_uses_its_own_records_after_parent_removal() {
         let job = Job {
             source: "set i /n1*n10/, parent(i) /n1*n10/, s(parent) /n1*n10/,
                 a(parent) /n1*n4/, t(i) /n1*n6/; alias(i,j);
@@ -338,10 +338,16 @@ mod tests {
         let mut domain = Domain::build(&rt, &eq.head.args, &Env::new(), false).unwrap();
         domain.filters.extend(eq.condition);
         assert!(blocks(&rt, eq, &domain).is_none());
-        let err = walk(&rt, eq, &domain, &mut |_| panic!("unexpected row")).unwrap_err();
-        assert_eq!(
-            err.message,
-            "Domain violation for 'a': 'n5' is not a member of set 'parent'"
-        );
+        walk(&rt, eq, &domain, &mut |_| panic!("unexpected row")).unwrap();
+        // The condition rejected all rows. Without it the four members
+        // of a intersect the ten members of s, crossed with six in t.
+        let open = Domain::build(&rt, &eq.head.args, &Env::new(), false).unwrap();
+        let mut count = 0;
+        walk(&rt, eq, &open, &mut |_| {
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, 24);
     }
 }

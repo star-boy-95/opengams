@@ -474,6 +474,9 @@ impl<'a> Runtime<'a> {
         }
         let mut staged = Vec::new();
         let mut reduction = None;
+        let relation = (!is_set && !plan.axes.is_empty())
+            .then(|| self.tuple_factor(value))
+            .flatten();
         plan.walk_assignment(self, env, is_set, &mut |scope| {
             let Some(key) = self.key(&target.args, scope)? else {
                 return Ok(());
@@ -491,6 +494,12 @@ impl<'a> Runtime<'a> {
             }
             if staged.len() >= MAX_ASSIGNMENT_RECORDS {
                 return Err(Diagnostic::gap(line, "assignment record limit"));
+            }
+            if let Some(filter) = relation
+                && !self.domain_guard(filter, scope)?
+            {
+                staged.push((key, 0.));
+                return Ok(());
             }
             let sum = reduction.get_or_insert_with(|| plan.prepare_sum(self, target, value, scope));
             let x = match sum {

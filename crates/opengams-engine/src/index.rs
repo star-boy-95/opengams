@@ -1,5 +1,6 @@
 //! Indexed operations share a domain walk. An evaluation frame belongs to the
 //! inner scope and may be reused across tuples. Writes are staged separately.
+mod membership;
 mod sum;
 
 use crate::arithmetic::{self, Op, flag, truth};
@@ -531,6 +532,9 @@ impl Runtime<'_> {
         Ok(())
     }
     pub fn set_value(&self, r: &Reference, env: &Env) -> Result<f64> {
+        self.set_lookup(r, env, false)
+    }
+    fn set_lookup(&self, r: &Reference, env: &Env, filter: bool) -> Result<f64> {
         let line = r.line;
         let name = &r.name;
         let attr = r.attr.as_str();
@@ -547,7 +551,9 @@ impl Runtime<'_> {
             })?
         } else {
             tmp = self.key(&r.args, env)?;
-            if let Some(k) = &tmp {
+            if let Some(k) = &tmp
+                && !self.controlled_membership(s, r, k, env, filter)
+            {
                 self.set_key(r, k)?;
             }
             tmp.as_ref()
@@ -611,6 +617,11 @@ impl Runtime<'_> {
     /// still evaluate both operands, including any errors on the right.
     pub(crate) fn domain_guard(&self, id: Id, env: &Env) -> Result<bool> {
         match self.program.exprs[id].expr {
+            Expr::Ref(ref r)
+                if r.attr.is_empty() && !r.args.is_empty() && self.set(&r.name).is_some() =>
+            {
+                self.set_lookup(r, env, true).map(truth)
+            }
             Expr::Chain(ref chain) if chain.links.first().is_some_and(|s| s.op == Op::And) => {
                 for part in chain.operands() {
                     if !self.domain_guard(part, env)? {
@@ -640,7 +651,11 @@ impl Runtime<'_> {
             if let Some(value) = plan.parameter_sum(self, body, env, line) {
                 return value;
             }
-            plan.filter_sum(self, body, env, false);
+            if let Some(filter) = self.tuple_factor(body) {
+                plan.filters.push(filter);
+            } else {
+                plan.filter_sum(self, body, env, false);
+            }
         }
         let mut acc = match name {
             "sum" => 0.0,
