@@ -22,6 +22,7 @@ from collections import Counter
 from pathlib import Path
 
 import steel
+from claims import audit
 from controlled import scratch
 from random_models import program
 from reference import ROOT, observe
@@ -588,6 +589,7 @@ def main():
                     "reference_error": ref.get("error", {}).get("kind"),
                     "oracle_failure": ref.get("failure"),
                     "before_difference": before_solve(ref, out),
+                    "claims": audit(ref, out),
                 }
                 if published:
                     entry["published"] = published
@@ -604,11 +606,17 @@ def main():
                             "reference",
                             "engine",
                             "before_difference",
+                            "claims",
                         )
                     }
                     if entry["before_difference"]:
                         entry["before_difference"] = "different"
                     why = ""
+                claims = entry["claims"]
+                if private and claims is not None:
+                    entry["claims"] = {k: len(v) for k, v in claims.items()}
+                if claims and any(claims.values()):
+                    print(name, "check claims", entry["claims"], flush=True)
                 print(json.dumps(entry), file=log, flush=True)
                 if args.verbose and (status != "equal" or args.verbose > 1):
                     print(name, status, why, flush=True)
