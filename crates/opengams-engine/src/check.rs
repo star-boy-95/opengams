@@ -664,14 +664,6 @@ impl<'a> Checker<'a> {
         let Some(model) = self.models.list.get(name) else {
             return Ok(());
         };
-        // The row matcher accepts a single column name per equation.
-        // Never allow an alternatives list to be read as an unmatched row.
-        if s.kind == "mcp" && model.pairs.values().any(|text| text.contains(':')) {
-            return Err(Diagnostic::gap(
-                s.line,
-                "MCP matches with alternative variables",
-            ));
-        }
         self.given.insert(s.objective.clone());
         for eq in &model.equations {
             if !self

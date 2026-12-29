@@ -109,8 +109,13 @@ mod tests {
             json!({"e":"-e.x","f":"-f.x","g":"g:(y|x)"}),
             "{v}"
         );
-        let v = evaluate("model m /e:(x|y)/; solve m using mcp;");
-        assert!(v.get("unsupported").is_some(), "{v}");
+        // An alternative absent from the model adds no new column.
+        #[cfg(feature = "native")]
+        {
+            let v = evaluate("model m /e:(x|y)/; solve m using mcp;");
+            assert_eq!(v["solves"][0]["columns"], json!([["x", []]]), "{v}");
+            assert_eq!(v["solves"][0]["model_status"], 1, "{v}");
+        }
     }
 
     #[test]

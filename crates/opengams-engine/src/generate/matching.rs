@@ -19,7 +19,7 @@ impl Problem {
         &mut self,
         rt: &Runtime<'_>,
         s: &Solve,
-        pairs: &BTreeMap<String, String>,
+        pairs: &BTreeMap<String, crate::model::Pair>,
     ) -> Result<()> {
         let labels = &rt.labels;
         let lookup: HashMap<_, _> = self
@@ -31,17 +31,45 @@ impl Problem {
         let mut missing = Vec::new();
         for row in std::mem::take(&mut self.rows) {
             let mut row = row;
-            if let Some(text) = pairs.get(&row.name)
-                && let Some((_, var)) = text.split_once('.')
-            {
-                row.pair = lookup.get(&(var, &row.key)).copied();
+            if let Some(pair) = pairs.get(&row.name) {
+                let found = || {
+                    pair.variables
+                        .iter()
+                        .filter_map(|v| lookup.get(&(v.as_str(), &row.key)).copied())
+                };
+                let unfixed = || found().filter(|&j| self.cols[j].lo != self.cols[j].up);
+                let mut candidates = unfixed();
+                row.pair = candidates.next().or_else(|| found().next());
+                if candidates.next().is_some() {
+                    let names = unfixed()
+                        .map(|j| full(labels, &self.cols[j].name, &row.key))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(model_error(
+                        s,
+                        format!(
+                            "MCP model '{}': equation {} is matched with more than one unfixed variable: {names}",
+                            s.name,
+                            full(labels, &row.name, &row.key)
+                        ),
+                    ));
+                }
                 if row.pair.is_none() {
-                    if let Some(v) = rt.vars.get(var)
-                        && v.bounds(&row.key).0 == v.bounds(&row.key).1
-                    {
+                    // With holdFixed a missing column may be fixed. The
+                    // corresponding complementarity condition is then vacuous.
+                    if pair.variables.iter().any(|name| {
+                        rt.vars.get(name).is_some_and(|v| {
+                            let (lo, up) = v.bounds(&row.key);
+                            lo == up
+                        })
+                    }) {
                         continue;
                     }
-                    missing.push(format!("{} with {var}", full(labels, &row.name, &row.key)));
+                    missing.push(format!(
+                        "{} with {}",
+                        full(labels, &row.name, &row.key),
+                        pair.variables.join(" | ")
+                    ));
                 }
             }
             self.rows.push(row);
@@ -169,6 +197,34 @@ mod tests {
                 ..Default::default()
             },
         })
+    }
+    #[test]
+    fn one_alternative_per_row_can_move() {
+        let source = "set i /a,b/;variables x(i),y(i); equations e(i);e(i)..x(i)+y(i)=e=3;
+            x.fx('a')=1; y.fx('b')=2; model m/e:(x|y)/;solve m using mcp;";
+        for hold in [false, true] {
+            let out = run(&Job {
+                source: if hold {
+                    source.replace("solve m", "m.holdfixed=1;solve m")
+                } else {
+                    source.into()
+                },
+                options: Options {
+                    check_only: true,
+                    ..Default::default()
+                },
+            });
+            assert_eq!(out["solves"][0]["model_status"], 14, "{out}");
+            assert_eq!(out["state"]["models"]["m"]["pairs"]["e"], "e:(x|y)");
+        }
+        let out = check("e..x+y=e=1;model m/e:(y|x)/;");
+        assert_eq!(
+            out["error"]["message"],
+            "MCP model 'm': equation e is matched with more than one unfixed variable: y, x"
+        );
+        let out = check("e..x+y=e=1;x.fx=1;y.fx=1;model m/e:(x|y)/;m.holdfixed=1;");
+        assert_eq!(out["solves"][0]["model_status"], 14, "{out}");
+        assert_eq!(out["solves"][0]["rows"], serde_json::json!([]));
     }
     #[test]
     fn signs_owners_and_free_remainders() {
