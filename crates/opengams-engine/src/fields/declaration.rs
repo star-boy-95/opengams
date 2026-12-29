@@ -23,11 +23,46 @@ impl Fields {
         }
         Ok(())
     }
+    /// Replacing a compile-time load drops the old file records, but
+    /// leaves the equation's own declarations behind the new records.
+    fn declaration_load(&mut self, symbol: &crate::gdx::Symbol, replace: bool, clear: bool) {
+        if clear {
+            self.equation_data.clear();
+        }
+        if replace {
+            self.loaded.clear();
+            self.explicit_bounds.clear();
+        }
+        self.loaded
+            .extend(symbol.records.iter().map(|(key, _)| key.clone()));
+        if replace {
+            for (key, row) in &self.equation_data {
+                if self.loaded.contains(key) {
+                    continue;
+                }
+                for (i, &v) in row.iter().enumerate() {
+                    if let Some(x) = v {
+                        if x.to_bits() != self.base[i].to_bits() {
+                            self.values[i].insert(key.clone(), x);
+                        } else if matches!(i, LOWER | UPPER) {
+                            self.explicit_bounds.insert((i, key.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
     fn store(&mut self, name: &str, r: &Record) -> Result<()> {
         if r.text == "scale" {
             self.check_scale(name, &r.key, r.value, r.line)?;
         }
         if let Some(i) = self.which(name, &r.text, r.line)? {
+            if self.equation {
+                self.equation_data.entry(r.key.clone()).or_default()[i] = Some(r.value);
+                if self.loaded.contains(&r.key) {
+                    return Ok(());
+                }
+            }
             if self.equation && matches!(i, LOWER | UPPER) {
                 let mark = (i, r.key.clone());
                 if self.base[i].to_bits() == r.value.to_bits() {
@@ -49,6 +84,18 @@ impl Fields {
 }
 
 impl Runtime<'_> {
+    pub(crate) fn import_declaration(
+        &mut self,
+        name: &str,
+        symbol: &crate::gdx::Symbol,
+        replace: bool,
+        clear: bool,
+    ) {
+        self.import(name, symbol, replace, false);
+        if let Some(eq) = self.eqs.get_mut(name) {
+            eq.declaration_load(symbol, replace, clear);
+        }
+    }
     fn supplied_domain(&self, item: &Declaration, data: &[Record]) -> Result<Vec<String>> {
         let name = &item.name;
         let new = &item.domain;
@@ -159,8 +206,13 @@ impl Runtime<'_> {
         }
         if item.data.is_some() && replace {
             f.explicit_bounds.clear();
+            f.equation_data.clear();
             for index in 0..NAMES.len() {
-                f.clear(index);
+                if f.equation {
+                    f.values[index].retain(|k, _| f.loaded.contains(k));
+                } else {
+                    f.clear(index);
+                }
             }
         }
         for r in data {
@@ -209,6 +261,42 @@ mod tests {
         for attr in ["lower", "upper"] {
             assert_eq!(a["state"]["eqs"]["e"][attr], json!([[[], 0.]]), "{a}");
         }
+    }
+    #[test]
+    fn loaded_equation_records_shadow_later_defaults() {
+        let folder = std::env::temp_dir().join(format!("og-eq-defaults-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("input.gdx");
+        let run_file = |source: &str| {
+            run(&Job {
+                source: source.replace("FILE", &file.to_string_lossy()),
+                options: crate::Options {
+                    io_root: Some(folder.canonicalize().unwrap()),
+                    ..Default::default()
+                },
+            })
+        };
+        let a = run_file("set i /a,b/; equation e(i); e.l('a')=8; execute_unload 'FILE',e;");
+        assert!(a.get("error").is_none(), "{a}");
+        let mut observed = vec![];
+        for first in [false, true] {
+            let load = "$gdxin FILE\n$loadR e\n$gdxin\n";
+            let data = "equation e(i) /a.l 3,b.l 5/;\n";
+            let text = if first {
+                format!("{load}{data}")
+            } else {
+                format!("{data}{load}")
+            };
+            let b = run_file(&format!("set i /a,b/; equation e(i);\n$onMulti\n{text}"));
+            assert_eq!(
+                b["state"]["eqs"]["e"]["level"],
+                json!([[["a"], 8.], [["b"], 5.]]),
+                "{b}"
+            );
+            observed.push(b["state"]["eqs"].clone());
+        }
+        assert_eq!(observed[0], observed[1]);
+        std::fs::remove_dir_all(folder).unwrap();
     }
     #[test]
     fn priorities_and_replacement() {

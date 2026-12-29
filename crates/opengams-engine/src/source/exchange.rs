@@ -27,6 +27,7 @@ pub(crate) struct Batch {
     pub line: usize,
     pub base: usize,
     pub protect_dependents: bool,
+    pub clear: bool,
     pub labels: Vec<String>,
     pub entries: Vec<Entry>,
 }
@@ -210,6 +211,7 @@ impl DataFiles {
         let mut batch = Batch {
             line: source.locations.len() + 1,
             base: p.labels.spelling.len(),
+            clear: name == "clear",
             protect_dependents: ctx.name.ends_with('r') && !ctx.modes.enabled("multir"),
             labels: Vec::new(),
             entries: Vec::new(),
@@ -270,6 +272,7 @@ pub(super) fn embedded(ctx: &Directive<'_>, source: &mut Source, block: &Block) 
     let mut batch = Batch {
         line: block.line,
         base: labels.spelling.len(),
+        clear: false,
         protect_dependents: false,
         labels: Vec::new(),
         entries: Vec::new(),
@@ -622,7 +625,7 @@ impl Load<'_, '_> {
         Ok(())
     }
     fn store(&mut self, rt: &mut Runtime<'_>, name: String, symbol: Symbol, replace: bool) {
-        rt.import(&name, &symbol, replace, false);
+        rt.import_declaration(&name, &symbol, replace, false);
         self.entries.push(Entry {
             name,
             symbol,

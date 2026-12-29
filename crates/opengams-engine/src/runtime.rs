@@ -176,7 +176,7 @@ impl<'a> Runtime<'a> {
                             batch.line.saturating_sub(1),
                         )?;
                     }
-                    self.import(&entry.name, &entry.symbol, entry.replace, false);
+                    self.import_declaration(&entry.name, &entry.symbol, entry.replace, batch.clear);
                 }
             }
             if let Statement::Define(e) = stmt {

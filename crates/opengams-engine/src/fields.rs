@@ -31,6 +31,8 @@ pub struct Fields {
     pub declared_domain: bool,
     pub loaded_type: bool,
     explicit_bounds: BTreeSet<(usize, Key)>,
+    equation_data: BTreeMap<Key, [Option<f64>; 5]>,
+    loaded: BTreeSet<Key>,
 }
 impl Fields {
     pub fn new(item: &Declaration, domain: Vec<String>) -> Self {
@@ -46,6 +48,8 @@ impl Fields {
             declared_domain: !item.domain.is_empty(),
             loaded_type: false,
             explicit_bounds: Default::default(),
+            equation_data: Default::default(),
+            loaded: Default::default(),
         };
         f.set_type(&item.subtype);
         f
