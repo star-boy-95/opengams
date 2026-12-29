@@ -16,11 +16,11 @@ including 1,464 matching refusals. The group has 287 differences. The
 latest test replay reached 6,216 matching pre-solve states in 6,216
 comparable programs. The 6,878 matching test successes took 62.00 s
 Python and 58.99 s Rust with the built-in MCP solver.
-63 public programs ran through successfully, another 114 refusals matched,
+94 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
-can support a speed claim. The 63 matching public successes took 31.49 s
-in Python and 19.04 s in Rust. Replaying all public jobs took 1,962 s
-including timed out jobs. This sweep used eff721c and matched 125 of
+can support a speed claim. The 94 matching public successes took 57.62 s
+in Python and 25.38 s in Rust. Replaying all public jobs took 2,013 s
+including timed out jobs. This sweep used 02d3bf9 and matched 125 of
 130 available pre-solve snapshots.
 
 The portable record and derivative scheduling kernels are from 3605439.
@@ -238,9 +238,12 @@ the recording, along with identical scratch and ZIP clock settings.
 The runner checks source and host options and compares every full
 observation, including file hashes. Without that flag it uses live clocks
 and compact solve reports. The first live Rust run took 370.01 s and
-the first Python run took 498.50 s with other work on the host. A paired
-timing run on one CPU is in progress. These numbers include the application
-and use real clocks. They are separate from the comparison above.
+the first Python run took 498.50 s with other work on the host. A second
+pair of serial runs pinned to the same CPU took 533.59 s in Python and
+328.93 s in Rust. Each completed all 114 solves. These numbers include
+the application, use real clocks and depend on host load. They are
+separate from the comparison above. The Rust run includes the sparse
+assignment and prefix restrictions through 89a930f.
 
 The adapter runs serially, requires the native libraries and uses a shorter
 failure explanation. It uses the original application checks. Progress
