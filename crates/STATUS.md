@@ -9,13 +9,13 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 9,881 currently match, of which 7,354 completed without a refusal.
+jobs. 10,218 currently match, of which 7,603 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 4,858 match through termination,
 including 1,464 matching refusals. The group has 89 differences and 53 gaps. The
-latest test replay reached 6,216 matching pre-solve states in 6,216
-comparable programs. The 7,354 matching test successes took 69.04 s
-Python and 55.60 s Rust after adding branch and bound.
+latest test replay reached 6,376 matching pre-solve states in 6,421
+comparable programs. The 7,603 matching test successes took 70.00 s
+Python and 73.51 s Rust with competing builds on the machine.
 94 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim. The 94 matching public successes took 57.62 s
@@ -275,4 +275,7 @@ fractional variables. An improving relaxation ray still requires a
 separate integer feasibility solve and an exact base point. All 110
 generated programs that needed branch and bound now match through the
 end of execution. Remaining differences include solver status, iteration
-counts and nonlinear verification. Next cover field declarations and OGDX.
+counts and nonlinear verification. Field declaration data include attribute groups, deferred set references
+and inferred domains. The first sweep exposed 45 pre-solve differences
+where equation declaration defaults interact with file loads. Next keep
+loaded records ahead of defaults and replay the new OGDX reader and writer.
