@@ -7,24 +7,7 @@ use std::collections::BTreeMap;
 
 pub(super) type Row = Vec<(usize, f64)>;
 
-/// Compensated sum for dot products, including cancellation in a pivot row.
-pub(super) fn sum(values: impl Iterator<Item = f64>) -> f64 {
-    let (mut high, mut low) = (0f64, 0f64);
-    for value in values {
-        let next = high + value;
-        low += if high.abs() >= value.abs() {
-            (high - next) + value
-        } else {
-            (value - next) + high
-        };
-        high = next;
-    }
-    if low != 0. && low.is_finite() {
-        high + low
-    } else {
-        high
-    }
-}
+pub(super) use crate::arithmetic::compensated as sum;
 
 fn choose(
     rows: &[Row],

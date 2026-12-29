@@ -10,6 +10,26 @@ pub const UNDF: f64 = f64::from_bits(0x7ff8_0000_0000_0000);
 pub const EPS: f64 = -0.0;
 pub const INF: f64 = f64::INFINITY;
 
+#[cfg(feature = "native")]
+/// Compensated sum for dot products, including cancellation in a pivot row.
+pub(crate) fn compensated(values: impl Iterator<Item = f64>) -> f64 {
+    let (mut high, mut low) = (0f64, 0f64);
+    for value in values {
+        let next = high + value;
+        low += if high.abs() >= value.abs() {
+            (high - next) + value
+        } else {
+            (value - next) + high
+        };
+        high = next;
+    }
+    if low != 0. && low.is_finite() {
+        high + low
+    } else {
+        high
+    }
+}
+
 pub fn eps(x: f64) -> bool {
     x.to_bits() == EPS.to_bits()
 }

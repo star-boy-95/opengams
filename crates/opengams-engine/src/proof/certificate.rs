@@ -306,6 +306,12 @@ impl Certificate {
         Some(())
     }
 
+    /// Failure of exact bound propagation proves that the feasible
+    /// region is empty. A pass limit without contradiction proves nothing.
+    pub fn infeasible(&self) -> bool {
+        self.bounds.iter().any(Range::empty) || self.tighten(&mut self.bounds.clone(), 16).is_none()
+    }
+
     fn feasible(&self, point: &[Q]) -> bool {
         self.bounds.len() == point.len()
             && self.bounds.iter().zip(point).all(|(r, x)| r.contains(x))

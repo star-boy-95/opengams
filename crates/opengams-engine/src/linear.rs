@@ -1,5 +1,6 @@
 //! Convert a generated model to the solver's units and independently check
 //! the result in original units before exposing the solution to statements.
+mod simplex;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::Problem;
@@ -13,8 +14,30 @@ fn clean(x: f64, tol: f64) -> f64 {
     if x.abs() < tol { 0.0 } else { x }
 }
 
-pub fn solve(p: &Problem, s: &Solve, auto: bool) -> Result<Solution> {
-    let mut out = raw(p, s, auto)?;
+pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
+    let builtin = requested == "simplex"
+        || requested == "auto" && (scaling::needs_builtin(p) || !opengams_native::HAS_HIGHS);
+    let mut out = if builtin {
+        if p.cols.iter().any(|v| v.integer) {
+            return Err(Diagnostic::gap(s.line, "built-in branch and bound"));
+        }
+        let mut candidate = simplex::search(p, s)?;
+        if candidate.model_status == 3 {
+            return Err(Diagnostic::gap(s.line, "unverified simplex ray"));
+        }
+        if candidate.model_status == 4
+            && !Certificate::new(p, s.maximize, 0.).is_some_and(|c| c.infeasible())
+        {
+            return Err(Diagnostic::gap(s.line, "unverified simplex infeasibility"));
+        }
+        if matches!(candidate.model_status, 1 | 4) && crate::proof::changed(p, &candidate.primal)? {
+            candidate.model_status = 7;
+            candidate.solve_status = 4;
+        }
+        candidate
+    } else {
+        raw(p, s)?
+    };
     if out.model_status != 1 {
         return Ok(out);
     }
@@ -36,7 +59,7 @@ pub fn solve(p: &Problem, s: &Solve, auto: bool) -> Result<Solution> {
                     }
                     v.integer = false;
                 }
-                let mut candidate = raw(&lp, s, false).ok()?;
+                let mut candidate = raw(&lp, s).ok()?;
                 if candidate.model_status != 1 {
                     return None;
                 }
@@ -58,18 +81,11 @@ pub fn solve(p: &Problem, s: &Solve, auto: bool) -> Result<Solution> {
     Ok(out)
 }
 
-fn raw(p: &Problem, s: &Solve, auto: bool) -> Result<Solution> {
+fn raw(p: &Problem, s: &Solve) -> Result<Solution> {
     let gap = |why: &str| Diagnostic::gap(s.line, why);
     let integer = p.cols.iter().any(|v| v.integer);
     if p.cols.is_empty() {
         return Err(gap("no objective column"));
-    }
-    if auto && scaling::needs_builtin(p) {
-        return Err(gap(if integer {
-            "built-in branch and bound"
-        } else {
-            "built-in simplex"
-        }));
     }
     let mut bounds = Vec::with_capacity(p.cols.len());
     for v in &p.cols {

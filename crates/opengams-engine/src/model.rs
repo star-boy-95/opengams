@@ -374,13 +374,15 @@ impl Runtime<'_> {
                     .map(String::as_str)
             })
             .unwrap_or("auto");
-        if matches!(requested, "highs" | "ipopt" | "auto") && crate::proof::infeasible_constant(p)?
+        if matches!(requested, "simplex" | "highs" | "ipopt" | "auto")
+            && crate::proof::infeasible_constant(p)?
         {
             return Ok(crate::results::Solution {
                 model_status: 4,
                 solve_status: 1,
                 solver: match requested {
                     "highs" => "highs",
+                    "simplex" => "simplex",
                     "ipopt" => "ipopt",
                     _ => "auto",
                 },
@@ -410,7 +412,7 @@ impl Runtime<'_> {
             let targets = settings.get(&stmt.name).or_else(|| settings.get("*"));
             return crate::nonlinear::solve(p, stmt, requested == "auto", targets.copied());
         }
-        if !matches!(requested, "highs" | "auto") {
+        if !matches!(requested, "highs" | "simplex" | "auto") {
             return Err(Diagnostic::gap(
                 stmt.line,
                 format!("requested solver '{requested}'"),
@@ -418,7 +420,7 @@ impl Runtime<'_> {
         }
         #[cfg(feature = "native")]
         if matches!(stmt.kind.as_str(), "lp" | "mip" | "rmip") {
-            return crate::linear::solve(p, stmt, requested == "auto");
+            return crate::linear::solve(p, stmt, requested);
         }
         Err(Diagnostic::gap(stmt.line, format!("{} solver", stmt.kind)))
     }

@@ -1,0 +1,337 @@
+//! Two-phase simplex. The floating-point search produces a candidate.
+//! As with HiGHS, the caller must independently verify every claim.
+mod form;
+mod tableau;
+use crate::arithmetic::compensated;
+use crate::ast::Solve;
+use crate::error::{Diagnostic, Result};
+use crate::generate::Problem;
+use crate::results::Solution;
+use form::Form;
+use num_rational::BigRational;
+use num_traits::ToPrimitive;
+use std::time::Instant;
+use tableau::{Budget, Stop, Tableau};
+
+pub(super) fn levels(p: &Problem, x: &[f64]) -> Option<Vec<f64>> {
+    p.rows
+        .iter()
+        .map(|row| {
+            let level = compensated(row.affine.as_ref()?.ordered().map(|(j, a)| a * x[j]));
+            level.is_finite().then_some(super::clean(level, 1e-15))
+        })
+        .collect()
+}
+
+fn extract(p: &Problem, form: &Form, t: &Tableau) -> Option<Solution> {
+    let mut structure = vec![0.; form.scales.len()];
+    for (row, &j) in t.rows.iter().zip(&t.basis) {
+        if let Some(value) = structure.get_mut(j) {
+            *value = super::clean(row[t.width], 1e-15) / form.scales[j];
+        }
+    }
+    let mut x = vec![];
+    for v in &form.variables {
+        let mut value = v.shift;
+        let mut size = v.shift.abs();
+        for &(j, m) in &v.terms {
+            let change = m * structure[j];
+            value += change;
+            size = size.max(change.abs());
+        }
+        x.push(super::clean(value, 1e-14 * size));
+    }
+    let mut duals = vec![0.; p.rows.len()];
+    if let Some((i, coefficient)) = form.definition {
+        let r = &p.rows[i];
+        // Sum the binary products exactly before a single rounding, as
+        // in math.fsum. The objective offset can dwarf the other terms.
+        let mut total = BigRational::from_float(r.rhs)?;
+        for (j, a) in r.affine.as_ref()?.ordered() {
+            if j != 0 {
+                total -= BigRational::from_float(a * x[j])?;
+            }
+        }
+        x[0] = total.to_f64()? / coefficient + 0.;
+        duals[i] = 1. / coefficient;
+    }
+    let norm = form.norm();
+    if !t.rows.is_empty() && norm > 0. {
+        for (r, &v) in form.rows.iter().zip(&t.costs[t.width + 1..]) {
+            if v.abs() >= 1e-13
+                && let Some(i) = r.source
+            {
+                duals[i] = form.sign * (-norm * v) / r.divisor;
+            }
+        }
+    }
+    let (mut reduced, mut size) = (vec![0.; x.len()], vec![0f64; x.len()]);
+    reduced[0] = 1.;
+    size[0] = 1.;
+    for (r, &d) in p.rows.iter().zip(&duals) {
+        for (j, a) in r.affine.as_ref()?.ordered() {
+            let term = d * a;
+            reduced[j] -= term;
+            size[j] = size[j].max(term.abs());
+        }
+    }
+    for (v, c) in reduced.iter_mut().zip(size) {
+        *v = super::clean(*v, 1e-12 * c);
+    }
+    if !x
+        .iter()
+        .chain(&duals)
+        .chain(&reduced)
+        .all(|v| v.is_finite())
+    {
+        return None;
+    }
+    Some(Solution {
+        solver: "simplex",
+        model_status: 1,
+        solve_status: 1,
+        objective: Some(x[0]),
+        levels: levels(p, &x)?,
+        primal: x,
+        duals,
+        reduced,
+        ..Default::default()
+    })
+}
+
+/// The solver's feasibility test allows relative error only on
+/// variables which can still move in the required direction.
+pub(super) fn feasible(p: &Problem, x: &[f64], tolerance: f64, integer: bool) -> Option<bool> {
+    if x.len() != p.cols.len() {
+        return Some(false);
+    }
+    let mut clipped = x.to_vec();
+    for (a, v) in clipped.iter_mut().zip(&p.cols) {
+        if !a.is_finite() || integer && v.integer && (*a - a.round()).abs() > 1e-6 {
+            return Some(false);
+        }
+        if (v.lo - *a).max(*a - v.up) > tolerance {
+            let at = a.max(v.lo).min(v.up);
+            if (*a - at).abs() > 1e-9 * a.abs().max(at.abs()) {
+                return Some(false);
+            }
+            *a = at;
+        }
+    }
+    let x = &clipped;
+    for r in &p.rows {
+        if r.sense == "n" {
+            continue;
+        }
+        let a = r.affine.as_ref()?;
+        let mut residual = a.value(x)?;
+        let mut peak = r.rhs.abs();
+        let mut norm = 0f64;
+        let mut largest = 1f64;
+        for (j, g) in a.ordered() {
+            peak = peak.max((g * x[j]).abs());
+            largest = largest.max(x[j].abs());
+            norm = norm.max(g.abs());
+        }
+        if 1e-13 * peak > tolerance {
+            let [lo, hi] = r.interval(x)?;
+            residual = if r.sense == "g" || r.sense == "e" && -lo > hi {
+                lo
+            } else {
+                hi
+            };
+        }
+        if !residual.is_finite() {
+            return Some(false);
+        }
+        let violation = match r.sense {
+            "g" => -residual,
+            "l" => residual,
+            _ => residual.abs(),
+        };
+        if violation <= 0. {
+            continue;
+        }
+        let mut room = 0.;
+        for (j, g) in a.ordered() {
+            let v = &p.cols[j];
+            if !(integer && v.integer) {
+                let distance = if (g > 0.) == (residual > 0.) {
+                    x[j] - v.lo
+                } else {
+                    v.up - x[j]
+                };
+                room += g.abs() * distance.max(0.).min(1e-9 * x[j].abs());
+            }
+        }
+        if violation > tolerance.max(room.min(1e-9 * peak))
+            || norm > 0.
+                && norm < 1.
+                && violation / norm > tolerance.max((room / norm).min(1e-9 * largest))
+        {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+fn dual_feasible(p: &Problem, f: &Form, out: &Solution, strict: bool) -> bool {
+    let largest = out.duals.iter().map(|d| d.abs()).fold(1., f64::max);
+    let mut scales = vec![0f64; p.cols.len()];
+    for ((r, &d), &level) in p.rows.iter().zip(&out.duals).zip(&out.levels) {
+        let Some(a) = &r.affine else {
+            return false;
+        };
+        let mut norm = r.rhs.abs().max(1.);
+        for (j, v) in a.ordered() {
+            scales[j] = scales[j].max((v * d).abs());
+            norm = norm.max(v.abs());
+        }
+        let sign = match r.sense {
+            "l" => 1.,
+            "g" => -1.,
+            _ => continue,
+        };
+        if sign * f.sign * d > 1e-9 * largest
+            || sign * (r.rhs - level) > 1e-6 * norm && d.abs() > 1e-7 * largest
+        {
+            return false;
+        }
+    }
+    for (j, v) in p.cols.iter().enumerate() {
+        if v.lo == v.up || j == 0 && f.definition.is_some() {
+            continue;
+        }
+        let x = out.primal[j];
+        let at_lo = v.lo.is_finite() && x <= v.lo + 1e-7 * v.lo.abs().max(1.);
+        let at_up = v.up.is_finite() && x >= v.up - 1e-7 * v.up.abs().max(1.);
+        let margin = out.reduced[j] * f.sign;
+        let tight = 1e-15f64.max(1e-12 * scales[j]);
+        if at_lo != at_up {
+            let improvement = if at_lo { -margin } else { margin };
+            let span = if v.lo.is_finite() && v.up.is_finite() {
+                v.up - v.lo
+            } else {
+                1.
+            };
+            if improvement > 1e-12f64.max(1e-10 * scales[j]) || improvement * span > tight {
+                return false;
+            }
+        } else if !at_lo
+            && margin.abs()
+                > if strict {
+                    tight
+                } else {
+                    1e-11f64.max(1e-8 * scales[j])
+                }
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn exit(stop: Stop, phase_one: bool, iterations: i32) -> Solution {
+    let interrupted = if phase_one { 6 } else { 7 };
+    let (model_status, solve_status) = match stop {
+        Stop::Iterations => (interrupted, 2),
+        Stop::Time => (interrupted, 3),
+        Stop::Infeasible => (4, 1),
+        Stop::Unbounded if !phase_one => (3, 1),
+        _ => (7, 4),
+    };
+    Solution {
+        solver: "simplex",
+        iterations,
+        model_status,
+        solve_status,
+        ..Default::default()
+    }
+}
+
+pub(super) fn search(p: &Problem, s: &Solve) -> Result<Solution> {
+    let mut budget = Budget {
+        started: Instant::now(),
+        seconds: p.options.get("reslim").copied().unwrap_or(60.),
+        limit: p.options.get("iterlim").copied().unwrap_or(100000.) as i32,
+        used: 0,
+    };
+    let Some(form) = Form::build(p, s)? else {
+        return Ok(exit(Stop::Infeasible, true, 0));
+    };
+    let mut t = Tableau::start(&form)
+        .ok_or_else(|| Diagnostic::gap(s.line, "simplex tableau exceeds cell limit"))?;
+    if form.rows.is_empty() {
+        let norm = form.norm();
+        if norm > 0. && form.cost.iter().any(|a| a / norm < -1e-9) {
+            return Ok(exit(Stop::Unbounded, false, 0));
+        }
+    } else {
+        if let Err(stop) = t.phase_one(&form, &mut budget) {
+            return Ok(exit(stop, true, budget.used));
+        }
+        if let Err(stop) = t.minimize(&mut budget, 1e-9) {
+            return Ok(exit(stop, false, budget.used));
+        }
+    }
+    let candidate = |t: &Tableau| {
+        extract(p, &form, t).ok_or_else(|| Diagnostic::gap(s.line, "invalid simplex candidate"))
+    };
+    let mut out = candidate(&t)?;
+    if !form.rows.is_empty()
+        && budget.used < budget.limit
+        && t.costs[..t.width].iter().any(|&v| v < -1e-16)
+        && !dual_feasible(p, &form, &out, true)
+    {
+        if let Err(stop) = t.minimize(&mut budget, 1e-16) {
+            return Ok(exit(stop, false, budget.used));
+        }
+        out = candidate(&t)?;
+    }
+    out.iterations = budget.used;
+    if !feasible(p, &out.primal, 1e-5, false)
+        .ok_or_else(|| Diagnostic::gap(s.line, "uncertain simplex row activity"))?
+    {
+        out.model_status = 6;
+        out.solve_status = 4;
+        if !form.rows.is_empty() {
+            out.duals.clear();
+            out.reduced.clear();
+        }
+    } else if !dual_feasible(p, &form, &out, false) {
+        out.model_status = 7;
+        out.solve_status = 4;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Job, run};
+    use serde_json::json;
+    #[test]
+    fn signs_bounds_and_free_columns() {
+        let source = "variables x, y, z; x.lo=-2;x.up=2;y.up=7; equations a,b,c; a..x+y=l=4;b..y=g=1;c..z=e=3*x+2*y; model m/all/; option lp=simplex; solve m using lp max z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        let r = &out["solves"][0];
+        assert_eq!(r["solver"], "simplex", "{out}");
+        assert_eq!(r["model_status"], 1, "{out}");
+        assert_eq!(r["primal"], json!([10., 2., 2.]));
+        assert_eq!(r["duals"], json!([2., 0., 1.]));
+    }
+    #[test]
+    fn rejected_scaled_point_carries_no_optimality_claim() {
+        let source = "variables x,z; x.lo=-2;x.up=2; equations a,b; a..1e100*x=e=1;b..z=e=x; model m/all/; option lp=simplex; solve m using lp min z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 6, "{out}");
+        assert_eq!(r["solve_status"], 4);
+        assert!(r["duals"].as_array().unwrap().is_empty());
+    }
+}
