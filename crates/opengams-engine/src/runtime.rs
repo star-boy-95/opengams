@@ -89,7 +89,7 @@ impl<'a> Runtime<'a> {
             .iter()
             .map(|(n, m)| (n, m.snapshot()))
             .collect();
-        json!({"title":self.source.title,"labels":p.labels.spelling,"names":p.names,"aliases":self.aliases,"acronyms":[],
+        json!({"title":self.source.title,"labels":p.labels.spelling,"names":p.names,"aliases":self.aliases,"acronyms":p.acronyms,
             "sets":sets,"params":params,"vars":fields(&self.vars),"eqs":fields(&self.eqs),"models":models,"displays":self.displays,"log":self.log})
     }
 
@@ -178,7 +178,7 @@ impl<'a> Runtime<'a> {
 
     fn execute(&mut self, stmt: &Statement, env: &mut Env) -> Result<()> {
         match stmt {
-            Statement::Files(_, _) => {}
+            Statement::Files(_, _) | Statement::Acronyms(_, _) => {}
             Statement::Put(p) => self.put_statement(p, env)?,
             Statement::Exchange(e) => {
                 if self.test(e.condition, env)? {
@@ -337,6 +337,16 @@ impl<'a> Runtime<'a> {
     }
 
     fn read(&self, r: &Reference, env: &Env) -> Result<f64> {
+        if r.attr.is_empty()
+            && r.args.is_empty()
+            && let Some(i) = self
+                .program
+                .acronyms
+                .iter()
+                .position(|name| name == &r.name)
+        {
+            return Ok((i + 1) as f64 * 1e301);
+        }
         if self.put.is_file(&r.name) && !r.attr.is_empty() {
             return self.put.get(&r.name, r.line)?.get(&r.attr, r.line);
         }

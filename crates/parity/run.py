@@ -311,7 +311,7 @@ def reference(job, name, args, folder):
 def private_reference(folder, out):
     """Skip materializing huge snapshots only when no comparison is possible."""
     cache = folder.parent / "expected.gz"
-    if "unsupported" in out or "failure" in out:
+    if "before" not in out and ("unsupported" in out or "failure" in out):
         timing = folder.parent / "seconds"
         if timing.is_file():
             return {}, float(timing.read_text())
@@ -324,34 +324,50 @@ def private_reference(folder, out):
         return json.load(stream)
 
 
+def summary_row(group, observations):
+    results = Counter()
+    compared = matches = 0
+    for entry in observations:
+        results[entry["status"]] += 1
+        snapshot = entry.get("before_difference")
+        if snapshot is not None:
+            compared += 1
+            matches += snapshot == ""
+    return [
+        group,
+        sum(results.values()),
+        results["equal"],
+        results["different"],
+        results["unsupported"],
+        f"{matches}/{compared}" if compared else "—",
+    ]
+
+
 def report(work):
     rows = []
     for group in GROUPS:
         path = work / (group + ".jsonl")
         if path.exists():
-            summary = Counter(
-                json.loads(line)["status"] for line in path.read_text().splitlines()
-            )
-            row = [
-                group,
-                sum(summary.values()),
-                summary["equal"],
-                summary["different"],
-                summary["unsupported"],
-            ]
+            with path.open() as stream:
+                row = summary_row(group, map(json.loads, stream))
         else:
-            row = [group, "—", "—", "—", "—"]
+            row = [group, "—", "—", "—", "—", "—"]
         rows.append("| " + " | ".join(map(str, row)) + " |")
     (ROOT / "crates/PARITY.md").write_text(
         """# Engine parity against OpenGAMS 0.6.3
 
-| Source | Programs | Equal | Different | Unsupported or unmeasured |
-| --- | ---: | ---: | ---: | ---: |
+| Source | Programs | Equal | Different | Unsupported or unmeasured | Exact before solve |
+| --- | ---: | ---: | ---: | ---: | ---: |
 """
         + "\n".join(rows)
         + """
 
-A dash means no completed sweep. An equal refusal matches the diagnostic,
+The last column counts identical states immediately before the first
+solve, over jobs where both runs supplied that snapshot. It includes
+partial runs. Only complete observations can count as equal. A dash means
+there is no comparison in that cell.
+
+An equal refusal matches the diagnostic,
 including its class, message, original position and include chain. A Rust
 feature gap never counts as a matching refusal. Crashes are differences.
 An unavailable reference, timeout or job requiring external execution stays
@@ -440,8 +456,17 @@ def main():
                 }
                 if private:
                     entry = {
-                        k: entry[k] for k in ("name", "status", "reference", "engine")
+                        k: entry[k]
+                        for k in (
+                            "name",
+                            "status",
+                            "reference",
+                            "engine",
+                            "before_difference",
+                        )
                     }
+                    if entry["before_difference"]:
+                        entry["before_difference"] = "different"
                     why = ""
                 print(json.dumps(entry), file=log, flush=True)
                 if args.verbose and (status != "equal" or args.verbose > 1):

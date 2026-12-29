@@ -5,10 +5,26 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from reference import observe
-from run import before_solve, classify, diff, private_reference, reference_worker
+from run import (
+    before_solve,
+    classify,
+    diff,
+    private_reference,
+    reference_worker,
+    summary_row,
+)
 
 
 class CompareTests(unittest.TestCase):
+    def test_snapshot_coverage_does_not_inflate_results(self):
+        rows = [
+            {"status": "equal", "before_difference": ""},
+            {"status": "unsupported", "before_difference": ""},
+            {"status": "different", "before_difference": ".state"},
+            {"status": "unsupported"},
+        ]
+        self.assertEqual(summary_row("sample", rows), ["sample", 4, 1, 1, 2, "2/3"])
+
     def test_strict_before_solve(self):
         ref = {"before": {"x": 1.0}, "solves": [{"objective": 1.0}]}
         self.assertEqual(

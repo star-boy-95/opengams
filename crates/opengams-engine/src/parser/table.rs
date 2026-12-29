@@ -106,6 +106,7 @@ impl Parser<'_> {
         let mut reader = Data {
             source: self.source,
             labels: &mut self.program.labels,
+            acronyms: &self.program.acronyms,
             line,
             rest: raw,
         };
@@ -318,6 +319,7 @@ impl Parser<'_> {
                 let value = Data {
                     source: self.source,
                     labels: &mut self.program.labels,
+                    acronyms: &self.program.acronyms,
                     line,
                     rest: "",
                 }

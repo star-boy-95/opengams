@@ -130,6 +130,16 @@ pub enum SymbolKind {
     Eq,
 }
 
+impl SymbolKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Set => "set",
+            Self::Param => "parameter",
+            Self::Var => "variable",
+            Self::Eq => "equation",
+        }
+    }
+}
 #[derive(Debug)]
 pub struct Record {
     pub line: usize,
@@ -291,6 +301,7 @@ impl PutItem {
 pub enum Statement {
     Put(Put),
     Files(usize, Vec<FileSpec>),
+    Acronyms(usize, Vec<String>),
     Exchange(Exchange),
     Compile(usize, usize),
     Control(usize, Control),
@@ -316,7 +327,8 @@ impl Statement {
     pub fn line(&self) -> usize {
         match self {
             Self::Put(s) => s.line,
-            Self::Files(line, _)
+            Self::Acronyms(line, _)
+            | Self::Files(line, _)
             | Self::Control(line, _)
             | Self::Compile(line, _)
             | Self::Options(line, _)
@@ -335,6 +347,7 @@ impl Statement {
 #[derive(Debug, Default)]
 pub struct Program {
     pub labels: Labels,
+    pub acronyms: Vec<String>,
     pub names: BTreeMap<String, String>,
     pub files: std::collections::BTreeSet<String>,
     pub exprs: Expressions,

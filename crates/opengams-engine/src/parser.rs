@@ -164,6 +164,26 @@ impl Parser<'_> {
             }
             "put" | "puttl" | "puttitle" | "puthd" | "putheader" | "putclose" | "putpage"
             | "putclear" | "putfmcl" | "put_utility" | "put_utilities" => self.put(),
+            "acronym" | "acronyms" => {
+                let kw = self.next();
+                let mut names = Vec::new();
+                while !self.at(";") && !self.end() && (names.is_empty() || !self.keyword()) {
+                    if self.take(",") {
+                        continue;
+                    }
+                    let name = self.declare_name()?;
+                    if !self.program.acronyms.contains(&name) {
+                        self.program.acronyms.push(name.clone());
+                    }
+                    names.push(name);
+                    self.description()?;
+                }
+                self.take(";");
+                if names.is_empty() {
+                    return Err(kw.error(format!("Expected a name after {}", kw.text)));
+                }
+                Ok(Statement::Acronyms(kw.line, names))
+            }
             "model" | "models" => self.model(),
             "solve" => self.solve(),
             "option" | "options" => self.options(),
@@ -390,6 +410,7 @@ impl Parser<'_> {
                 let entries = crate::data::Data {
                     source: self.source,
                     labels: &mut self.program.labels,
+                    acronyms: &self.program.acronyms,
                     rest: raw,
                     line: start.line,
                 }

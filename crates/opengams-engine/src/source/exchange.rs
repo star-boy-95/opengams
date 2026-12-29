@@ -89,6 +89,7 @@ impl DataFiles {
         if let Some((filename, mut dataset)) = self.output.take() {
             let program = parser::parse(source)?;
             dataset.labels = program.labels.spelling;
+            dataset.acronyms = program.acronyms;
             let compress = source
                 .compress
                 .unwrap_or_else(|| std::env::var("GDXCOMPRESS").is_ok_and(|s| s == "1"));
@@ -317,7 +318,10 @@ impl Load<'_, '_> {
                 ))
             })?;
             let dim = dimensions(rt, &name, domain);
-            let mut symbol = input.file.select(item, kind, dim, &[]).map_err(error)?;
+            let mut symbol = input
+                .file
+                .select(item, kind, dim, &rt.program.acronyms)
+                .map_err(error)?;
             if !merge && has_records(rt, &name) {
                 return Err(ctx.fail(format!("${action}: '{name}' already has data (use $onMulti to merge or $onMultiR to replace)")));
             }

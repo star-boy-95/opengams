@@ -9,11 +9,11 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 7,119 currently match, of which 5,479 completed without a refusal.
+jobs. 7,387 currently match, of which 5,517 completed without a refusal.
 1,431 need external code and five timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 2,859 match through termination,
 including 1,475 matching refusals, with no differences in that group.
-53 public programs ran through successfully, another 98 refusals matched,
+53 public programs ran through successfully, another 99 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim.
 
@@ -111,8 +111,10 @@ Compile-time GDX files, selection, explicit domains, merge, clear and
 load order are wired through preprocessing. Replacement removes dependent
 records transitively under $onMultiR. File declarations and put support
 cursor movement, pages, numeric fields, headers, log destinations and
-selected utilities. Remaining work includes name collisions, embedded
-host calls, table defaults, OGDX and nonlinear generation. The private
+selected utilities. The compile checker enforces the common symbol namespace. Acronyms
+work in data, expressions, put, mapval and binary exchange. Remaining
+work includes embedded host calls, table defaults, OGDX and nonlinear
+generation. The private
 Python Ghana 2015–2050 baseline with scenario none completed in 241.67 s.
 Use the private project copy and keep fixtures and observations outside git.
 

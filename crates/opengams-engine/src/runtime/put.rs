@@ -168,10 +168,22 @@ impl Runtime<'_> {
     }
 
     fn put_value<'i>(&'i self, id: Id, env: &Env, file: &Output) -> Result<(OutputValue, &'i str)> {
+        let number = || -> Result<(OutputValue, &'static str)> {
+            let value = self.eval(id, env)?;
+            if (1e301..f64::INFINITY).contains(&value)
+                && let Some(name) = self
+                    .program
+                    .acronyms
+                    .get(((value / 1e301).round_ties_even() as usize).saturating_sub(1))
+            {
+                return Ok((OutputValue::Text(name.clone()), "set"));
+            }
+            Ok((OutputValue::Number(value), ""))
+        };
         let reference = match &self.program.exprs[id].expr {
             Expr::Text(s) => return Ok((OutputValue::Text(s.clone()), "")),
             Expr::Ref(r) => r,
-            _ => return Ok((OutputValue::Number(self.eval(id, env)?), "")),
+            _ => return number(),
         };
         let Reference {
             name,
@@ -287,7 +299,7 @@ impl Runtime<'_> {
                 };
                 return Ok((OutputValue::Text(s.into()), "set"));
             }
-            _ => return Ok((OutputValue::Number(self.eval(id, env)?), "")),
+            _ => return number(),
         };
         Ok((OutputValue::Text(text), attr))
     }

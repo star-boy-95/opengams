@@ -81,6 +81,7 @@ fn range(left: &str, right: &str, line: usize) -> Result<Vec<String>> {
 pub struct Data<'a> {
     pub source: &'a Source,
     pub labels: &'a mut Labels,
+    pub acronyms: &'a [String],
     pub rest: &'a str,
     pub line: usize,
 }
@@ -293,6 +294,12 @@ impl<'a> Data<'a> {
         let s = raw.trim();
         let x = if s.starts_with(['[', '{']) {
             crate::parser::constant(s, self.line, self.source)?
+        } else if let Some(pos) = self
+            .acronyms
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(s))
+        {
+            (pos + 1) as f64 * 1e301
         } else {
             arithmetic::literal(raw, self.line, modes, true)?
         };
@@ -432,6 +439,7 @@ mod tests {
         let mut reader = Data {
             source: &src,
             labels: &mut labels,
+            acronyms: &[],
             line: 1,
             rest: "(a,b).(c,d), (a,b):(e,f)",
         };

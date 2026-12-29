@@ -22,6 +22,7 @@ pub fn check<'a>(program: &'a Program, source: &'a Source) -> Result<Models<'a>>
         controls: Vec::new(),
         aliases: HashMap::new(),
         files: HashSet::new(),
+        acronyms: HashSet::new(),
         given: source
             .batches
             .iter()
@@ -41,6 +42,7 @@ struct Checker<'a> {
     populated: HashSet<String>,
     aliases: HashMap<String, String>,
     files: HashSet<String>,
+    acronyms: HashSet<String>,
     controls: Vec<Vec<String>>,
     given: HashSet<String>,
     models: Models<'a>,
@@ -51,7 +53,16 @@ impl<'a> Checker<'a> {
         for stmt in statements {
             match stmt {
                 Statement::Files(_, specs) => {
-                    self.files.extend(specs.iter().map(|f| f.name.clone()))
+                    for spec in specs {
+                        self.free(&spec.name, "file", spec.line)?;
+                        self.files.insert(spec.name.clone());
+                    }
+                }
+                Statement::Acronyms(line, names) => {
+                    for name in names {
+                        self.free(name, "acronym", *line)?;
+                        self.acronyms.insert(name.clone());
+                    }
                 }
                 Statement::Put(stmt) => {
                     for &expr in &stmt.conditions {
@@ -163,6 +174,7 @@ impl<'a> Checker<'a> {
                 Statement::Control(line, control) => self.control(*line, control)?,
                 Statement::Models(items) => {
                     for item in items {
+                        self.free(&item.name, "model", item.line)?;
                         self.models
                             .declare(item, self.source.modes(item.line).enabled("multir"))?;
                     }
@@ -171,6 +183,7 @@ impl<'a> Checker<'a> {
                 Statement::Define(def) => {
                     let name = &def.head.name;
                     let line = def.head.line;
+                    self.free(name, "equation", line)?;
                     if !self.symbols.contains_key(name) {
                         return Err(Diagnostic::eval(
                             line,
@@ -192,13 +205,22 @@ impl<'a> Checker<'a> {
                             ),
                         ));
                     }
-                    for r in self.references(def) {
+                    for r in self.references(def)? {
                         self.visible(&r.name, r.line)?;
                     }
                 }
                 Statement::Solve(s) => self.solve(s)?,
-                Statement::Alias(_, groups) => {
+                Statement::Alias(line, groups) => {
                     for names in groups {
+                        for name in names {
+                            if !self
+                                .symbols
+                                .get(name)
+                                .is_some_and(|s| s.kind == SymbolKind::Set)
+                            {
+                                self.free(name, "alias", *line)?;
+                            }
+                        }
                         if let Some(base) = names
                             .iter()
                             .find(|k| self.symbols.contains_key(*k) || *k == "*")
@@ -225,6 +247,7 @@ impl<'a> Checker<'a> {
                 }
                 Statement::Declare(items) => {
                     for (n, item) in items.iter().enumerate() {
+                        self.free(&item.name, item.kind.name(), item.line)?;
                         self.declared.push(item);
                         for &k in &item.implicit {
                             let name = &item.domain[k];
@@ -365,6 +388,7 @@ impl<'a> Checker<'a> {
                         step,
                         ..
                     } => {
+                        self.free(name, "parameter", line)?;
                         if !self.symbols.contains_key(name) {
                             return Err(Diagnostic::eval(
                                 line,
@@ -401,7 +425,7 @@ impl<'a> Checker<'a> {
             }
         }
     }
-    fn references(&self, d: &Equation) -> Vec<&'a Reference> {
+    fn references(&self, d: &Equation) -> Result<Vec<&'a Reference>> {
         let mut todo = vec![d.right, d.left];
         todo.extend(d.condition);
         todo.extend(d.head.args.iter().rev());
@@ -412,11 +436,24 @@ impl<'a> Checker<'a> {
                     out.push(r);
                     todo.extend(r.args.iter().rev());
                 }
-                Expr::Binary(_, a, b) => {
+                Expr::Binary(op, a, b) => {
+                    if !self.acronyms.is_empty()
+                        && matches!(
+                            op.text(),
+                            "+" | "-" | "*" | "/" | "**" | "<" | "<=" | ">" | ">="
+                        )
+                    {
+                        self.numeric(*a, op.text(), self.program.exprs[id].line)?;
+                        self.numeric(*b, op.text(), self.program.exprs[id].line)?;
+                    }
                     todo.push(*b);
                     todo.push(*a);
                 }
-                Expr::Neg(x) | Expr::Not(x) => todo.push(*x),
+                Expr::Neg(x) => {
+                    self.numeric(*x, "-", self.program.exprs[id].line)?;
+                    todo.push(*x);
+                }
+                Expr::Not(x) => todo.push(*x),
                 Expr::Tuple(ids) => todo.extend(ids.iter().rev()),
                 Expr::Call(name, args) => {
                     for &arg in args.iter().rev() {
@@ -431,7 +468,7 @@ impl<'a> Checker<'a> {
                 _ => {}
             }
         }
-        out
+        Ok(out)
     }
     fn solve(&mut self, s: &Solve) -> Result<()> {
         let name = &s.name;
@@ -458,7 +495,7 @@ impl<'a> Checker<'a> {
                 ));
             };
             self.given.insert(eq.clone());
-            for r in self.references(def) {
+            for r in self.references(def)? {
                 let used = &r.name;
                 let Some(symbol) = self.symbols.get(used) else {
                     continue;
@@ -487,9 +524,49 @@ impl<'a> Checker<'a> {
         }
         Ok(())
     }
+    fn free(&self, name: &str, kind: &str, line: usize) -> Result<()> {
+        let existing = if self.aliases.contains_key(name) {
+            "alias"
+        } else if let Some(s) = self.symbols.get(name) {
+            s.kind.name()
+        } else if self.models.list.contains_key(name) {
+            "model"
+        } else if self.acronyms.contains(name) {
+            "acronym"
+        } else if self.files.contains(name) {
+            "file"
+        } else {
+            return Ok(());
+        };
+        if existing != kind {
+            return Err(Diagnostic::eval(
+                line,
+                format!(
+                    "'{name}' is already declared as {existing}, so it cannot be declared as {kind}"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn numeric(&self, id: Id, operator: &str, line: usize) -> Result<()> {
+        if let Expr::Ref(r) = &self.program.exprs[id].expr
+            && self.acronyms.contains(&r.name)
+        {
+            return Err(Diagnostic::eval(
+                line,
+                format!(
+                    "Acronym '{}' has no numerical value: only = and <> can be used with it, not '{operator}'",
+                    r.name
+                ),
+            ));
+        }
+        Ok(())
+    }
     fn visible(&self, name: &str, line: usize) -> Result<()> {
         if self.program.names.contains_key(name)
             && !self.files.contains(name)
+            && !self.acronyms.contains(name)
             && !self.symbols.contains_key(name)
             && !self.models.list.contains_key(name)
         {
@@ -569,11 +646,24 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                Expr::Binary(_, a, b) => {
+                Expr::Binary(op, a, b) => {
+                    if !self.acronyms.is_empty()
+                        && matches!(
+                            op.text(),
+                            "+" | "-" | "*" | "/" | "**" | "<" | "<=" | ">" | ">="
+                        )
+                    {
+                        self.numeric(*a, op.text(), self.program.exprs[id].line)?;
+                        self.numeric(*b, op.text(), self.program.exprs[id].line)?;
+                    }
                     todo.push(*b);
                     todo.push(*a);
                 }
-                Expr::Neg(x) | Expr::Not(x) => todo.push(*x),
+                Expr::Neg(x) => {
+                    self.numeric(*x, "-", self.program.exprs[id].line)?;
+                    todo.push(*x);
+                }
+                Expr::Not(x) => todo.push(*x),
                 Expr::Tuple(ids) => todo.extend(ids.iter().rev()),
                 Expr::Call(name, args) => {
                     for &id in args.iter().rev() {
@@ -599,6 +689,29 @@ impl<'a> Checker<'a> {
 #[cfg(test)]
 mod tests {
     use crate::{Job, run};
+    #[test]
+    fn common_namespace_and_acronym_arithmetic() {
+        let result = |s: &str| {
+            crate::run(&crate::Job {
+                source: s.into(),
+                ..Default::default()
+            })
+        };
+        let v = result("File f; Equation f;");
+        assert_eq!(
+            v["error"]["message"],
+            "'f' is already declared as file, so it cannot be declared as equation"
+        );
+        let v = result("Acronyms Mon,tue; Scalar s /tue/, y; y = mapval(s);");
+        assert_eq!(v["state"]["params"]["y"]["records"][0][1], 10.0, "{v}");
+        let v = result("Acronyms Mon,tue; Scalar s; s=mon+1;");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("Acronym 'mon'")),
+            "{v}"
+        );
+    }
     #[test]
     fn rejects_late_declarations_and_data() {
         for (src, code) in [

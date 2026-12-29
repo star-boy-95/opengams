@@ -721,6 +721,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     };
                     tail = datafiles.directive(ctx, rest, result)?;
                 }
+                "log" => result.log.push(unquote(rest).into()),
                 "macro" => {
                     let mut definition = rest.trim().to_owned();
                     let mut count = 1;

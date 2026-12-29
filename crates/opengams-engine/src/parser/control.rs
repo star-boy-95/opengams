@@ -20,7 +20,8 @@ impl Parser<'_> {
             let stmt = self.statement()?;
             if matches!(
                 stmt,
-                Statement::Files(_, _)
+                Statement::Acronyms(_, _)
+                    | Statement::Files(_, _)
                     | Statement::Declare(_)
                     | Statement::Alias(..)
                     | Statement::Models(_)

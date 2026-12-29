@@ -138,7 +138,10 @@ impl Runtime<'_> {
         groups.into_iter().flatten().collect()
     }
     pub(crate) fn export(&self, items: &[LoadItem], eps_to_zero: bool) -> gdx::FileResult<Dataset> {
-        let mut dataset = Dataset::default();
+        let mut dataset = Dataset {
+            acronyms: self.program.acronyms.clone(),
+            ..Dataset::default()
+        };
         let all = items.is_empty();
         let names;
         let items = if all {
@@ -354,7 +357,9 @@ impl Runtime<'_> {
             } else {
                 Some(domain.iter().map(|d| size(d)).sum())
             };
-            let mut symbol = file.select(item, kind, dim, &[]).map_err(err)?;
+            let mut symbol = file
+                .select(item, kind, dim, &self.program.acronyms)
+                .map_err(err)?;
             let arity = symbol.domain.len();
             let mut checks = Vec::new();
             if !uni && !domain.is_empty() {
