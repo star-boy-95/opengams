@@ -850,7 +850,8 @@ impl Parser<'_> {
 
     fn index_arguments(&mut self, depth: usize) -> Result<Vec<Id>> {
         let mut args = Vec::new();
-        if self.peek().line == self.prev().line && self.take("(") && !self.take(")") {
+        // Unlike a function call, a parenthesized index list cannot be empty.
+        if self.peek().line == self.prev().line && self.take("(") {
             loop {
                 let t = self.peek();
                 if matches!(t.kind, Kind::Text | Kind::Number) {
