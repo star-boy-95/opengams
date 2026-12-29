@@ -3,10 +3,10 @@
 | Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | tests | 14870 | 13035 | 1244 | 591 | 13593 | 1 | 1/14870 | 6513/6513 |
-| library | 7 | 5 | 2 | 0 | 5 | 0 | 0/7 | 7/7 |
-| tutorials | 7 | 5 | 2 | 0 | 6 | 0 | 0/7 | 7/7 |
+| library | 7 | 7 | 0 | 0 | 7 | 0 | 0/7 | 7/7 |
+| tutorials | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
 | public | 304 | 218 | 50 | 36 | 224 | 0 | 0/286 | 141/141 |
-| random | 5000 | 4538 | 460 | 2 | 4603 | 0 | 0/5000 | 5000/5000 |
+| random | 5000 | 4931 | 67 | 2 | 4996 | 0 | 0/5000 | 5000/5000 |
 | steel | 1 | 1 | 0 | 0 | 1 | 0 | 0/1 | 1/1 |
 | manage | 4 | 2 | 2 | 0 | 2 | 0 | 0/4 | 2/4 |
 
