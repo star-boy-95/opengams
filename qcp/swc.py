@@ -24,12 +24,14 @@ def work(file,out):
     except Exception as e: r["stage"]="CRASH";r["error"]=f"{type(e).__name__}: {e}"
     pickle.dump(r,open(out,"wb"))
 def one(folder,prog,v,limit):
+    assert int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0])>2*1024*1024
+    low=os.getloadavg()[0]<4
     t=tempfile.mkdtemp(dir=TMP); d=Path(t,"w"); shutil.copytree(folder,d); o=Path(t,"r.pkl"); a=time.time()
     env={**os.environ,"OGROOT":V[v],"HOME":t,"PYTHONDONTWRITEBYTECODE":"1","OMP_NUM_THREADS":"1","OPENBLAS_NUM_THREADS":"1"}
     try: subprocess.run([sys.executable,"-I",__file__,"work",str(d/prog),str(o)],cwd=(d/prog).parent,env=env,timeout=limit,stdout=None,stderr=subprocess.DEVNULL)
     except subprocess.TimeoutExpired: r={"stage":"time"}
     else: r=pickle.load(open(o,"rb")) if o.exists() else {"stage":"CRASH","error":"no result"}
-    r["sec"]=round(time.time()-a,4)
+    r["sec"]=round(time.time()-a,4) if low and os.getloadavg()[0]<4 else None
     if "error" in r: r["error"]=r["error"].replace(str(d),"")
     shutil.rmtree(t); return r
 def same(a,b):
@@ -66,6 +68,7 @@ if __name__=="__main__":
         return re.findall(r"\b(?:qcp|nlp|dnlp)\b",(t[1]/t[2]).read_text(errors="ignore").lower())
     print("types",[(str(t[2]),sorted(set(types(t)))) for t in tasks if types(t)],flush=True)
     if os.environ.get("SCAN"):sys.exit()
+    tasks.sort(key=lambda t:bool(types(t)))
     def go(t):
         print(str(t[2]),os.getloadavg(),flush=True)
         a,b=(one(t[1],t[2],v,limit) for v in V); return t,a,b,diff(a,b)
@@ -73,7 +76,7 @@ if __name__=="__main__":
     st={v:Counter() for v in V}; bad=0; js=[]
     with ThreadPoolExecutor(jobs) as p:
         for t,a,b,d in p.map(go,tasks):
-            st["061"][a["stage"]]+=1; st["062"][b["stage"]]+=1; js.append({"f":f"{t[0]}/{t[2]}","a":a["stage"],"b":b["stage"],"ea":a.get("error"),"eb":b.get("error"),"sa":a["sec"],"sb":b["sec"],"solves":len(b.get("solves",[])),"d":d})
+            st["061"][a["stage"]]+=1; st["062"][b["stage"]]+=1; js.append({"types":types(t),"f":f"{t[0]}/{t[2]}","a":a["stage"],"b":b["stage"],"ea":a.get("error"),"eb":b.get("error"),"sa":a["sec"],"sb":b["sec"],"solves":len(b.get("solves",[])),"d":d})
             if d: bad+=1; print(f"DIFF {t[0]}/{t[2]} [{a['sec']}s {b['sec']}s]\n    "+"\n    ".join(x[:700] for x in d[:8])+(f"\n    ... {len(d)} in all" if len(d)>8 else ""),flush=True)
     json.dump(js,open(outd/"r.json","w"),indent=1); print("STAGES",{k:dict(v) for k,v in st.items()}); print("DIFFERENT",bad,"DONE")
     shutil.rmtree(TMP)
