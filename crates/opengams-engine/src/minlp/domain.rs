@@ -2,8 +2,8 @@
 //! Missing endpoints are infinities. In particular a tiny positive
 //! coefficient whose enclosure touches zero cannot be divided out.
 use super::INF;
-use super::form::{Atom, Curve, Form};
 use crate::generate::Column;
+use crate::proof::form::{Atom, Curve, Form};
 use crate::tape::enclosure::Range;
 use num_rational::BigRational as Q;
 use num_traits::{Signed, ToPrimitive};
@@ -179,7 +179,7 @@ impl Span {
 }
 
 impl Curve {
-    pub fn domain(self, mut u: Span) -> Possible<Span> {
+    pub(super) fn domain(self, mut u: Span) -> Possible<Span> {
         use Curve::*;
         let positive = matches!(self, Log | Log2 | Log10);
         let nonnegative =
@@ -198,7 +198,7 @@ impl Curve {
 
     /// Enclose one finite point. Transcendentals use the engine's MPFR
     /// path, including the final directed conversion to binary64.
-    pub fn value(self, x: f64) -> Option<Span> {
+    pub(super) fn value(self, x: f64) -> Option<Span> {
         use Curve::*;
         let a = Range::number(x)?;
         let [lo, hi] = match self {
@@ -219,7 +219,7 @@ impl Curve {
         Some(Span { lo, hi })
     }
 
-    pub fn range(self, u: Span) -> Possible<Span> {
+    pub(super) fn range(self, u: Span) -> Possible<Span> {
         use Curve::*;
         let u = self.domain(u)?;
         if matches!(self, Sin | Cos) {
@@ -409,7 +409,7 @@ impl Curve {
 }
 
 impl Atom {
-    pub fn range(&self, bounds: &[Span]) -> Possible<Span> {
+    pub(super) fn range(&self, bounds: &[Span]) -> Possible<Span> {
         match self {
             Self::Unary(op, a) => op.range(a.range(bounds)?),
             Self::Product(a, b) => Ok(a.range(bounds)?.times(b.range(bounds)?)),
@@ -460,7 +460,7 @@ enum Part<'a> {
 }
 
 impl Form {
-    pub fn range(&self, bounds: &[Span]) -> Possible<Span> {
+    pub(super) fn range(&self, bounds: &[Span]) -> Possible<Span> {
         let mut sum = Span::number(&self.line.b);
         for (&j, c) in &self.line.a {
             sum = sum.plus(bounds[j].times(Span::number(c)));
@@ -476,7 +476,12 @@ impl Form {
 
     /// Prefix and suffix sums enclose every sum of all but one term in
     /// linear time, even with infinite bounds or large cancellations.
-    pub fn require(&self, target: Span, cols: &[Column], bounds: &mut [Span]) -> Possible<bool> {
+    pub(super) fn require(
+        &self,
+        target: Span,
+        cols: &[Column],
+        bounds: &mut [Span],
+    ) -> Possible<bool> {
         if target == ANY {
             return Ok(false);
         }

@@ -312,6 +312,24 @@ fn a_nearby_bound_is_not_active_when_descent_leads_away() {
 }
 
 #[test]
+fn a_decimal_zero_eigenvalue_is_distinct_from_a_negative_direction() {
+    if !opengams_native::precise::available() {
+        return;
+    }
+    // At 1/10 the all-ones vector is in the null space. A larger
+    // coupling makes this direction negative even though all axes pass.
+    for (weight, expected) in [("0.1", true), ("0.10000000000000002", false)] {
+        let out = solve_source(&format!(
+            "set i/i1*i11/; alias(i,j); variables x(i),z; equation f;
+            f.. z=e=0.5*sum(i,sqr(x(i)))-{weight}*sum((i,j)$(ord(i)<ord(j)),x(i)*x(j));
+            model m/all/; solve m using qcp minimizing z;"
+        ));
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"] == 2, expected, "{s}");
+    }
+}
+
+#[test]
 fn a_mixed_saddle_above_the_pair_search_limit_is_not_a_minimum() {
     if !opengams_native::precise::available() {
         return;

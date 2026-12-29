@@ -258,9 +258,15 @@ impl Model<'_> {
                 entries.push(([j, k], num_rational::BigRational::from_float(value)?));
             }
         }
-        Some(crate::proof::curvature::nonnegative(entries, || {
-            clock.expired()
-        }))
+        Some(crate::proof::curvature::box_nonnegative(
+            self.p,
+            row,
+            self.obj.coefficient,
+            weight,
+            &free,
+            entries,
+            || clock.expired(),
+        ))
     }
 
     pub(super) fn curvature(&self, x: &[f64], clock: &Clock, line: usize) -> Option<bool> {
