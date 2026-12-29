@@ -10,7 +10,7 @@ pub(crate) struct System {
     #[cfg(feature = "native")]
     cpu: Option<f64>,
     next: Cell<usize>,
-    errors: i64,
+    errors: Cell<i64>,
     pub(super) seed: i64,
     pub(super) random: std::cell::RefCell<crate::random::Generator>,
 }
@@ -23,7 +23,7 @@ impl Default for System {
             #[cfg(feature = "native")]
             cpu: opengams_native::clock::cpu_seconds(),
             next: Cell::new(0),
-            errors: 0,
+            errors: Cell::new(0),
             seed: 3141,
             random: std::cell::RefCell::new(crate::random::Generator::new(3141)),
         }
@@ -73,7 +73,7 @@ impl System {
             ));
         }
         if name == "execerror" {
-            self.errors = value as i64;
+            self.errors.set(value as i64);
         } else {
             self.seed = value as i64;
             *self.random.get_mut() = crate::random::Generator::new(self.seed.unsigned_abs());
@@ -81,13 +81,16 @@ impl System {
         Ok(())
     }
     pub(super) fn errors(&self) -> f64 {
-        self.errors as f64
+        self.errors.get() as f64
+    }
+    pub(crate) fn count_error(&self) {
+        self.errors.set(self.errors.get().saturating_add(1));
     }
     pub(crate) fn check(&self, line: usize) -> Result<()> {
-        if self.errors > 0 {
+        if self.errors.get() > 0 {
             Err(Diagnostic::eval(
                 line,
-                format!("{} execution error(s) (see the log)", self.errors),
+                format!("{} execution error(s) (see the log)", self.errors.get()),
             ))
         } else {
             Ok(())
@@ -128,7 +131,7 @@ impl Runtime<'_> {
                 .options
                 .solve_times
                 .as_ref()
-                .is_some_and(|s| self.solves.len() != s.len())
+                .is_some_and(|s| self.loads != s.len())
         {
             return Err(Diagnostic::gap(
                 self.program

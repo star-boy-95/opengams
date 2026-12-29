@@ -98,13 +98,16 @@ fn error(msg: String) -> Diagnostic {
     Diagnostic::new("SolverError", 0, 0, msg)
 }
 
+/// Capture solver preferences at submission, before further statements
+/// can replace model options or select a different solver.
+#[derive(Clone)]
+pub(crate) struct Solver {
+    name: String,
+    pub(super) targets: Option<crate::IpoptTolerances>,
+}
+
 impl Runtime<'_> {
-    pub(super) fn candidate(
-        &self,
-        stmt: &Solve,
-        p: &Problem,
-        infeasible: bool,
-    ) -> Result<Solution> {
+    pub(super) fn select_solver(&self, stmt: &Solve) -> Solver {
         let kind = &stmt.kind;
         let name = self
             .options
@@ -119,6 +122,26 @@ impl Runtime<'_> {
                     .filter(|n| applies(n, kind))
             })
             .unwrap_or("auto");
+        let settings = &self.options.ipopt_tolerances;
+        Solver {
+            name: name.into(),
+            targets: settings
+                .get(&stmt.name)
+                .or_else(|| settings.get("*"))
+                .copied(),
+        }
+    }
+}
+
+impl Solver {
+    pub(crate) fn candidate(
+        &self,
+        stmt: &Solve,
+        p: &Problem,
+        infeasible: bool,
+    ) -> Result<Solution> {
+        let kind = &stmt.kind;
+        let name = self.name.as_str();
         if infeasible {
             return Ok(Solution {
                 model_status: 4,

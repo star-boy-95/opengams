@@ -3,7 +3,7 @@ use serde::Serialize;
 
 pub type Result<T> = std::result::Result<T, Diagnostic>;
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Diagnostic {
     pub kind: &'static str,
     pub message: String,

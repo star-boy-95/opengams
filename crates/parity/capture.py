@@ -1,8 +1,9 @@
-"""Record source jobs during unittest discovery. Run in a disposable copy of 0.6.3.
+"""Record source jobs during unittest discovery in a disposable git archive.
 
 Only inputs are recorded. We run a fresh, unpatched interpreter for the oracle,
 so a test's stubs, artificial solver callbacks and assertions cannot serve as
-reference results. No sources or fixtures belong in the repository.
+reference results. Use the same pin as the selected reference, but a separate
+copy as the working directory. No sources or fixtures belong in the repository.
 """
 
 from __future__ import annotations
@@ -17,9 +18,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path.cwd()))
-import opengams
-from opengams import GAMSRuntime
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from reference_pin import identify, selected
 
 
 def inputs(runtime, source):
@@ -66,8 +68,10 @@ def inputs(runtime, source):
 
 
 def main():
-    if opengams.__version__ != "0.6.3":
-        raise RuntimeError("expected OpenGAMS 0.6.3")
+    reference = selected()
+    if Path.cwd() == reference.root:
+        raise ValueError("Run discovery in a separate disposable git archive")
+    GAMSRuntime = identify(Path.cwd(), reference.commit).load().GAMSRuntime
     out = Path(sys.argv[1]).absolute()
     out.mkdir(parents=True, exist_ok=True)
     original = GAMSRuntime.run_source
