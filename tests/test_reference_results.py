@@ -150,3 +150,24 @@ class FailedSolves(unittest.TestCase):
         """, solver="ipopt")
         self.assertTrue(is_na(c.models["p"].results["objval"]))
         self.assertFalse(c.solves[0].result.primal)
+
+
+class SquareRestart(unittest.TestCase):
+    def test_bad_stationary_start(self):
+        from opengams.solvers.ipopt import IPOPTSolver
+        if not IPOPTSolver().is_available():
+            self.skipTest("requires IPOPT")
+        for kind, extra in (("cns", ""), ("nlp minimizing z", "variable z; equation cost; cost.. z =g= 0;")):
+            with self.subTest(kind=kind):
+                c = run_gams(f"""
+                    variable x; x.l=-1; equation f;
+                    f.. x*sqr(x)-3*x =e= 4;
+                    {extra} model p /all/; p.iterlim=500; solve p using {kind};
+                """, solver="ipopt")
+                result = c.solves[0].result
+                self.assertTrue(result.is_optimal, result.message)
+                self.assertGreater(c.vars["x"].level[()], 2)
+                self.assertLessEqual(result.iterations, 500)
+                if extra:
+                    self.assertEqual(result.objective_value, 0)
+                    self.assertEqual(c.eqs["cost"].marginal[()], 1)

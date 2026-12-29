@@ -29,6 +29,8 @@ from opengams.ir import (
     accurate_residual,
     complementarity_failures,
     constant_objective,
+    exact_row,
+    residual_interval,
     solves_mcp,
     verify_primal_feasibility,
     without_large_offsets,
@@ -226,6 +228,7 @@ class _Attempt:
     """A result, and why another formulation of the model may or may not be tried after it."""
 
     result: SolveResult
+    restoration_failed: bool = False
     tiny_steps: bool = False  # the main run itself stopped on them, so no point was judged
 
 
@@ -1158,11 +1161,73 @@ class IPOPTSolver(SolverBackend):
         first.message += f"; the objective is too small for the solver tolerances, and it was not solved scaled by {factor:.0e}: {why}"
         return first
 
+    def _retry_square(self, problem: OptimizationProblem, first: SolveResult, timer: SolveTimer) -> SolveResult:
+        """Retry a failed system from projected starts with limited-memory IPOPT.
+
+        A single inequality bounding only the objective can be tried at equality. A solution
+        attaining that bound is optimal. Failure of this stronger system proves nothing.
+        """
+        if problem.problem_type not in (ProblemType.CNS, ProblemType.NLP) or "ipopt_options" in problem.options:
+            return first
+        rows = list(problem.equations)
+        bound = None
+        col = problem.objective_col
+        if problem.problem_type == ProblemType.NLP:
+            inequalities = [eq for eq in rows if eq.sense != EqSense.EQ]
+            if len(inequalities) != 1:
+                return first
+            bound = inequalities[0]
+            a = bound.linear_coeffs.get(col, 0.0)
+            lower = problem.sense == ObjSense.MIN
+            if (not a or len(bound.linear_coeffs) != 1 or bound.nl_node is not None or bound.nl_eval is not None
+                    or bound.sense != (EqSense.GE if lower == (a > 0) else EqSense.LE)
+                    or exact_row(bound, {}) != ((-bound.rhs, -bound.rhs), {col: (a, a)})):
+                return first
+            rows[bound.row] = replace(bound, sense=EqSense.EQ)
+        if sum(eq.sense == EqSense.EQ for eq in rows) != sum(v.lower != v.upper for v in problem.variables):
+            return first
+        system = replace(problem, problem_type=ProblemType.CNS, objective_col=-1, objective_var="", equations=rows)
+        for size in (1.0, 4.0, 16.0):
+            variables = [replace(v, initial=min(v.upper, max(v.lower, -size if v.upper <= 0 else size)))
+                         for v in problem.variables]
+            left = timer.remaining(replace(system, variables=variables), first.iterations)
+            if left is None:
+                break
+            options = {**left.options, "iterlim": min(250, int(left.options["iterlim"])),  # type: ignore[call-overload]
+                       "ipopt_options": {"hessian_approximation": "limited-memory"}}
+            trial = self._solve(replace(left, options=options)).result
+            first.iterations += trial.iterations
+            if not trial.is_optimal:
+                continue
+            if bound is not None:
+                x = trial.primal
+                x[col] = bound.rhs / a
+                if not math.isfinite(1.0 / a) or not math.isfinite(x[col]) or residual_interval(bound, x) != (0.0, 0.0):
+                    continue
+                if not verify_primal_feasibility(system, x, feas_tol=1e-6)[0] or not verify_primal_feasibility(
+                        problem, x, feas_tol=1e-6)[0]:
+                    continue
+                trial.objective_value = x[col]
+                trial.model_status = ModelStatus.LOCALLY_OPTIMAL
+                trial.equation_levels = [_equation_level(eq, x) for eq in rows]
+                trial.duals = [0.0] * len(rows)
+                trial.duals[bound.row] = 1.0 / a
+                trial.reduced_costs = [0.0] * len(variables)
+            trial.message += f"; limited-memory IPOPT restart of square system at magnitude {size:g}"
+            trial.iterations = first.iterations
+            trial.solve_time = time.perf_counter() - timer.started
+            return trial
+        first.solve_time = time.perf_counter() - timer.started
+        return first
+
     def _solve_in_units(self, problem: OptimizationProblem) -> _Attempt:
         """After IPOPT's steps became too small, as with values in units of 1e6, solve once more counted by their size."""
         timer = SolveTimer()
         attempt = self._solve(problem)
         first = attempt.result
+        if attempt.restoration_failed or first.model_status == ModelStatus.LOCALLY_INFEASIBLE or (
+                first.model_status == ModelStatus.INTERMEDIATE_NONOPTIMAL and not first.rejected and not attempt.tiny_steps):
+            return _Attempt(self._retry_square(problem, first, timer))
         sizes = _variable_sizes(problem, first.primal) if attempt.tiny_steps and first.primal else {}
         left = timer.remaining(_in_units(problem, first.primal, sizes), first.iterations) if sizes else None
         if left is None:
@@ -1275,7 +1340,7 @@ class IPOPTSolver(SolverBackend):
         if tiny_steps:
             result.message += "; the values differ by many orders of magnitude: state the model in other units"
         result.rejected = session.found_descent and not certified
-        return _Attempt(result, tiny_steps)
+        return _Attempt(result, restoration_failed=run.status == -2, tiny_steps=tiny_steps)
 
     def _solve_mcp(self, problem: OptimizationProblem, t0: float) -> SolveResult:
         """Minimize the complementarity gap, then solve the equations that remain with the variables at a bound fixed.

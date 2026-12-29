@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- IPOPT retries failed square systems from new starting points within the remaining limits.
 - Substitute NLP solvers use automatic retries, missing objectives give NA, and a rejected infeasible discrete point has model status 6.
 - Unmatched MCP equations report marginals in variable declaration and label order.
 - Equation levels and bounds account for additive constants multiplied or divided by a constant.
