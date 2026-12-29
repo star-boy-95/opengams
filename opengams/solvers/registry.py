@@ -1547,9 +1547,9 @@ class SolverRegistry:
                     f"Requested solver {solver_name!r} is a commercial solver that OpenGAMS does not provide, and its "
                     "substitute IPOPT is not installed. Run: pip install 'opengams[ipopt]' (or 'opengams[manage]')"
                 )
-            notice = f"Requested solver {solver_name!r} is not available; using 'ipopt' instead"
+            notice = f"Requested solver {solver_name!r} is not available; starting with 'ipopt' under automatic selection"
             logger.warning("%s", notice)
-            result = self._solve_model(problem, "ipopt")
+            result = self._solve_model(problem)
             result.message = f"{notice}; {result.message}"
             return result
         if (
@@ -1658,7 +1658,8 @@ class SolverRegistry:
                     if fb and fb.supports(problem.problem_type):
                         return self._solve_model(problem, solver_name=fallback_name)
                 result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
-                result.model_status = ModelStatus.ERROR_UNKNOWN
+                result.model_status = (ModelStatus.INTERMEDIATE_INFEASIBLE if result.primal and problem.problem_type in DISCRETE_TYPES
+                                       else ModelStatus.ERROR_UNKNOWN)
                 prefix = f"{result.message}; " if result.message else ""
                 result.message = (
                     f"{prefix}Post-solve feasibility gate failed "

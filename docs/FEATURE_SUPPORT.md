@@ -86,7 +86,7 @@ A feature that is not listed stops the model with an error, too.
 - Undefined operations (`x/0`, `x/EPS`, `0*INF`, a negative base in `**`) and an overflow of finite numbers stop the run with an `EvaluationError`; GAMS would continue with `UNDF` and count an execution error. In equations, `x**n` with a constant integer `n` still accepts a negative `x`.
 - With `holdfixed`, fixed variables become constants and rows left without variables are checked and dropped. Variables whose coefficients all vanish are not part of a model.
 - A solve that fails does not stop the program: `solvestat`, `modelstat` and `numinfes` tell it what happened, as MANAGE-WB's retry loop and `m_ghgInv` need (`tests/test_m5_baseline.py`).
-- After a solve, `.l` and `.m` hold the solver's last point even if it is infeasible. `numinfes` and `suminfes` are `NA` when the solver returns no point.
+- After a solve, `.l` and `.m` hold the solver's last point even if it is infeasible. `numinfes` and `suminfes` are `NA` when the solver returns no point. If IPOPT fails the initial evaluation, there is no point. Without a point, levels and marginals reset and an optimization model has `objVal = NA`. Requests for unavailable NLP solvers that IPOPT replaces use the same retries as automatic selection.
 - `uniform` and `normal` are reproducible (`option seed`), but do not give the numbers GAMS gives.
 - Without `--allow-exec`, put files must lie below the working or the scratch directory. Check runs and Studio write none. A put line longer than `.pw` is an error.
 - A put line loses the blanks at its end, unless `.pc` is 7.
@@ -243,6 +243,8 @@ Solvers work with tolerances. `1000*x - 1000.0000000001*y` with `x =e= y` falls 
 | 3 Unbounded | A point that satisfies all rows and bounds exactly, and a direction from it that improves the objective and violates none of them | The same |
 | 4 Infeasible, 10 Integer Infeasible | Multipliers of the rows, or the bounds, prove it | The same for the LP relaxation, or proven by `bnb` (small models). If all variables stay within 1e4, trusted unless `bnb` finds a solution within 1 second |
 | 7 Intermediate Nonoptimal, with solver status 4 | The claim is not confirmed. Bounds on the variables help | The same, or `bnb` contradicts it |
+
+A returned discrete point that fails the final feasibility check has model status 6 (Intermediate Infeasible) and solver status 4.
 
 A solution satisfies rows and bounds within the usual tolerances. If `optCa` or `optCr` is below its default, optimality is judged at the exact point next to it, which is then returned. Small models have up to 250 rows and columns, or 1000 rows and 50 columns.
 

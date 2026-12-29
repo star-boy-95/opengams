@@ -95,3 +95,58 @@ class ComplementarityPrices(unittest.TestCase):
         self.assertAlmostEqual(c.eqs["balance"].marginal[("east",)], 3)
         self.assertAlmostEqual(c.eqs["price"].marginal[()], 1)
         self.assertAlmostEqual(c.eqs["capacity"].marginal[()], 7)
+
+
+class FailedSolves(unittest.TestCase):
+    def test_substitute_has_same_second_chance(self):
+        from unittest.mock import patch
+
+        from opengams.ir import ModelStatus, SolveResult, SolveStatus
+        from opengams.solvers.registry import DEFAULT_REGISTRY
+
+        ipopt = DEFAULT_REGISTRY._solvers["ipopt"]
+        failed = SolveResult("ipopt", SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.ERROR_UNKNOWN)
+        with (patch.object(ipopt, "is_available", return_value=True), patch.object(ipopt, "solve", return_value=failed),
+              patch("opengams.solvers.registry.recheck_minimum", return_value=(None, False))):
+            c = run_gams("""
+                variables x,z; equation f; f.. z =e= sqr(x-4);
+                model p /all/; option nlp=conopt; solve p using nlp minimizing z;
+            """)
+        self.assertAlmostEqual(c.vars["x"].level[()], 4)
+        self.assertIn("conopt", c.solves[0].result.message)
+
+    def test_no_objective_value_without_point(self):
+        c = run_gams("""
+            variables x,z; equations cost, bound;
+            cost.. z =e= 2*x; bound.. x =g= 4;
+            model p /all/; solve p using lp minimizing z;
+            x.fx=1; solve p using lp minimizing z;
+        """)
+        self.assertTrue(is_na(c.models["p"].results["objval"]))
+        self.assertEqual(c.vars["z"].level[()], 0)
+        self.assertEqual(c.eqs["bound"].marginal[()], 0)
+
+    def test_infeasible_returned_mip_point(self):
+        from unittest.mock import patch
+
+        from opengams.ir import ModelStatus, SolveResult, SolveStatus
+        from opengams.solvers.registry import DEFAULT_REGISTRY
+
+        highs = DEFAULT_REGISTRY._solvers["highs"]
+        bad = SolveResult("highs", SolveStatus.NORMAL_COMPLETION, ModelStatus.OPTIMAL, 0, [0, 0, 0])
+        with patch.object(highs, "is_available", return_value=True), patch.object(highs, "solve", return_value=bad):
+            c = run_gams(DiscreteMarginals.model + "solve p using mip minimizing z;", solver="highs")
+        self.assertEqual(c.solves[0].result.model_status, ModelStatus.INTERMEDIATE_INFEASIBLE)
+        self.assertEqual(c.solves[0].result.solve_status, SolveStatus.TERMINATED_BY_SOLVER)
+
+    def test_initial_domain_error_does_not_return_start(self):
+        from opengams.solvers.ipopt import IPOPTSolver
+        if not IPOPTSolver().is_available():
+            self.skipTest("requires IPOPT")
+        c = run_gams("""
+            variables x,z; equation f;
+            x.l=-1; z.l=17; f.. z =e= log(x);
+            model p /all/; solve p using nlp minimizing z;
+        """, solver="ipopt")
+        self.assertTrue(is_na(c.models["p"].results["objval"]))
+        self.assertFalse(c.solves[0].result.primal)

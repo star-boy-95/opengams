@@ -3177,7 +3177,9 @@ class GAMSRuntime:
             violations = row_violations(problem, result.primal) if result.primal else None
             if violations is not None:
                 count, total, worst = float(len(violations)), sum(violations), max(violations, default=0.0)
-        objective = result.objective_value if result.objective_value is not None else 0.0
+        objective = result.objective_value
+        if objective is None:
+            objective = 0.0 if problem.problem_type in NO_OBJECTIVE_TYPES else NA
         bound = result.best_bound
         if bound is None and problem.problem_type in DISCRETE_TYPES and result.model_status == ModelStatus.OPTIMAL:
             bound = objective
