@@ -4,9 +4,26 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(has_highs)");
+    println!("cargo:rustc-check-cfg=cfg(has_svml)");
+    println!("cargo:rerun-if-env-changed=OPENGAMS_SVML_DIR");
     println!("cargo:rerun-if-env-changed=OPENGAMS_HIGHS_DIR");
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
         return;
+    }
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
+        && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && let Some(dir) = env::var_os("OPENGAMS_SVML_DIR")
+    {
+        let path = PathBuf::from(dir);
+        let archive = path.join("libopengams_power.a");
+        assert!(
+            path.is_absolute() && archive.is_file(),
+            "OPENGAMS_SVML_DIR must be an absolute path containing libopengams_power.a"
+        );
+        println!("cargo:rerun-if-changed={}", archive.display());
+        println!("cargo:rustc-link-search=native={}", path.display());
+        println!("cargo:rustc-link-lib=static=opengams_power");
+        println!("cargo:rustc-cfg=has_svml");
     }
     if let Some(dir) = env::var_os("OPENGAMS_HIGHS_DIR") {
         let path = PathBuf::from(dir);

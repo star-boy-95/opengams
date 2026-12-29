@@ -8,6 +8,7 @@ mod highs;
 #[cfg(unix)]
 mod ipopt;
 pub mod nonlinear;
+pub mod power;
 pub mod precise;
 pub mod zlib;
 

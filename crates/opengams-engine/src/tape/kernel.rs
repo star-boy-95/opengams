@@ -4,6 +4,13 @@
 use super::Degree;
 use std::f64::consts::{LN_2, LN_10};
 
+#[cfg(feature = "native")]
+use opengams_native::power::powers;
+#[cfg(not(feature = "native"))]
+fn powers(x: f64, p: f64) -> [f64; 3] {
+    [x.powf(p), x.powf(p - 1.), x.powf(p - 2.)]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Kernel {
     Mul,
@@ -104,25 +111,21 @@ impl Kernel {
                 }
             }
             Pow => {
-                let v = x.powf(y);
+                let [v, p, second] = powers(x, y);
                 let log = x.ln();
-                let p = x.powf(y - 1.);
                 Local {
                     value: v,
                     first: [y * p, v * log],
-                    second: [
-                        y * (y - 1.) * x.powf(y - 2.),
-                        p * (1. + y * log),
-                        v * log * log,
-                    ],
+                    second: [y * (y - 1.) * second, p * (1. + y * log), v * log * log],
                 }
             }
             FixedPow(p) => {
                 let q = p * (p - 1.);
+                let [v, first, second] = powers(x, p);
                 unary(
-                    x.powf(p),
-                    if p == 0. { 0. } else { p * x.powf(p - 1.) },
-                    if q == 0. { 0. } else { q * x.powf(p - 2.) },
+                    v,
+                    if p == 0. { 0. } else { p * first },
+                    if q == 0. { 0. } else { q * second },
                 )
             }
             Min | Max => {
