@@ -13,6 +13,7 @@ pub(super) struct Modes {
     pub positive: Vec<Mode>,
     pub flat: Vec<Vec<f64>>,
     pub endpoint: Option<Vec<f64>>,
+    pub negative: bool,
 }
 
 pub(super) fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -264,6 +265,20 @@ impl System {
                 add_to(&mut delta, &vector, dot(&vector, &gradient) / value);
             }
             directions.push(Mode { value, vector });
+        }
+        // A pessimistic Gershgorin bound is not sufficient to reject
+        // a point. Require independent active rows and check the actual
+        // curvature along a direction tangent to all tight faces.
+        if directions[0].value < -floor
+            && rank == face.active.iter().filter(|&&v| v).count()
+            && face.near == face.active
+            && !x.iter().enumerate().any(|(i, &a)| {
+                !face.pinned[i]
+                    && (a - self.problem.lower[i]).min(self.problem.upper[i] - a) <= 1e-7
+            })
+        {
+            let h = self.hessian(x, &c.multipliers)?;
+            modes.negative = self.curvature(&h, &directions[0].vector) < -floor;
         }
         // Positive curvature at a single point can hide a nearby
         // inflection. Test four Newton lengths along the residual.

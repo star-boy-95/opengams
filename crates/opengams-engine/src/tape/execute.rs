@@ -210,6 +210,23 @@ impl Program {
         }
         true
     }
+    /// Two returning restarts may differ in coordinates that enter only
+    /// linearly. Check every nonlinear operand before treating them alike.
+    #[cfg(feature = "native")]
+    pub(crate) fn same_nonlinear_inputs(&mut self, x: &[f64], y: &[f64]) -> bool {
+        if !self.prepare(x) {
+            return false;
+        }
+        let old = self.values.clone();
+        if !self.prepare(y) {
+            return false;
+        }
+        let same = |j: usize| (self.values[j] - old[j]).abs() <= 1e-10;
+        self.actions.iter().all(|op| match *op {
+            Action::Apply(_, a, b) => same(a) && b.is_none_or(same),
+            _ => true,
+        })
+    }
     pub fn jacobian(&mut self, x: &[f64], out: &mut [f64]) -> bool {
         if out.len() != self.jac.len() || !self.forward(x) {
             return false;

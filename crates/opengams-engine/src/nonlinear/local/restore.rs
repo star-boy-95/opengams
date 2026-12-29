@@ -1,0 +1,189 @@
+//! Trace a feasible path through a trial point. Work in scaled
+//! coordinates, correcting equalities and binding constraints before
+//! solving an explicit objective row for its free objective variable.
+use super::{Candidate, Diagnostic, Face, Primal, Result, System, geometry::add_to};
+use opengams_native::dense;
+
+pub(super) struct Path<'a> {
+    pub active: &'a [bool],
+    pub pinned: &'a [bool],
+}
+
+impl System {
+    pub(super) fn explicit_objective(&self, at: &Primal) -> Option<(usize, usize, f64)> {
+        let p = &self.problem;
+        let (j, _) = p.objective?;
+        if p.lower[j].is_finite()
+            || p.upper[j].is_finite()
+            || p.hessian.iter().any(|pair| pair.contains(&(j as i32)))
+        {
+            return None;
+        }
+        let mut slots = p
+            .jacobian
+            .iter()
+            .zip(&at.jac)
+            .filter(|(pos, _)| pos[1] as usize == j);
+        let (&[i, _], &k) = slots.next()?;
+        let i = i as usize;
+        (slots.next().is_none() && p.row_lower[i] == p.row_upper[i] && k != 0.).then_some((i, j, k))
+    }
+
+    pub(super) fn restore(
+        &mut self,
+        mut x: Vec<f64>,
+        face: &Face,
+        path: &Path<'_>,
+        objective: Option<(usize, usize, f64)>,
+        c: &Candidate,
+    ) -> Result<Option<Vec<f64>>> {
+        self.clip(&mut x);
+        let n = x.len();
+        for _ in 0..8 {
+            self.time_left()?;
+            let Ok(values) = self.residuals(&x) else {
+                return Ok(None);
+            };
+            let mut rows = Vec::new();
+            let mut slots = vec![None; values.len()];
+            for (i, &v) in values.iter().enumerate() {
+                if objective.is_some_and(|(r, _, _)| i == r) {
+                    continue;
+                }
+                if path.active[i] || v < self.problem.row_lower[i] || v > self.problem.row_upper[i]
+                {
+                    slots[i] = Some(rows.len());
+                    rows.push(i);
+                }
+            }
+            let finish = |mut point: Vec<f64>| {
+                if let Some((i, j, k)) = objective {
+                    point[j] -= values[i] / k;
+                }
+                Ok(point.iter().all(|v| v.is_finite()).then_some(point))
+            };
+            if rows.iter().all(|&i| values[i] == 0.) {
+                return finish(x);
+            }
+            let mut matrix = vec![0.; n * rows.len()];
+            let mut jac = vec![0.; self.problem.jacobian.len()];
+            if !self.graph.jacobian(&x, &mut jac) {
+                return Ok(None);
+            }
+            for (&[i, j], &d) in self.problem.jacobian.iter().zip(&jac) {
+                let j = j as usize;
+                if let Some(r) = slots[i as usize]
+                    && !path.pinned[j]
+                {
+                    let v = d * face.scale[j];
+                    if !v.is_finite() {
+                        return Ok(None);
+                    }
+                    matrix[r * n + j] = v;
+                }
+            }
+            let mut norm = vec![1.; rows.len()];
+            let mut worst = None;
+            let mut largest = 0.;
+            for (k, (&i, row)) in rows.iter().zip(matrix.chunks(n)).enumerate() {
+                let magnitude = row.iter().map(|x| x.abs()).fold(0., f64::max);
+                if magnitude == 0. && values[i] != 0. {
+                    return Ok(None);
+                }
+                if magnitude != 0. {
+                    norm[k] = magnitude;
+                }
+                let distance = (values[i] / norm[k]).abs();
+                if !path.active[i] && distance > largest {
+                    worst = Some(i);
+                    largest = distance;
+                }
+            }
+            // Projecting all loose inequalities simultaneously can undo
+            // an entire step. Correct only the largest violation first.
+            let mut error = Vec::with_capacity(rows.len());
+            let mut priced = 0.;
+            for k in 0..rows.len() {
+                let i = rows[k];
+                if path.active[i] || Some(i) == worst {
+                    let dest = error.len();
+                    for j in 0..n {
+                        matrix[dest * n + j] = matrix[k * n + j] / norm[k];
+                    }
+                    rows[dest] = i;
+                    norm[dest] = norm[k];
+                    error.push(values[i] / norm[k]);
+                    priced += (c.multipliers[i] * values[i]).abs();
+                }
+            }
+            let distance = error.iter().map(|x| x.abs()).fold(0., f64::max);
+            if distance <= 8. * f64::EPSILON || distance < 1e-12 && priced < 1e-10 {
+                return finish(x);
+            }
+            rows.truncate(error.len());
+            matrix.truncate(n * error.len());
+            let old = error.iter().map(|v| v * v).sum::<f64>();
+            let mut delta = dense::least_squares(matrix, error, n)
+                .map_err(|why| Diagnostic::gap(self.line, why))?;
+            for (d, s) in delta.iter_mut().zip(&face.scale) {
+                *d *= s;
+            }
+            let mut accepted = false;
+            for step in [1., 0.5, 0.25] {
+                let mut y = x.clone();
+                add_to(&mut y, &delta, -step);
+                self.clip(&mut y);
+                if let Ok(trial) = self.residuals(&y) {
+                    let next = rows
+                        .iter()
+                        .zip(&norm)
+                        .map(|(&i, &s)| (trial[i] / s).powi(2))
+                        .sum::<f64>();
+                    if next < old {
+                        x = y;
+                        accepted = true;
+                        break;
+                    }
+                }
+            }
+            if !accepted {
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Job, run};
+
+    #[test]
+    fn constrained_maximum_and_curved_valley_are_escaped() {
+        if !opengams_native::precise::available()
+            || opengams_native::dense::symmetric(vec![1.], 1).is_err()
+        {
+            return;
+        }
+        for (body, minimum) in [
+            (
+                "equations e,c; e.. z=e=sqr(x)+2*sqr(y); c..sqr(x)+sqr(y)=e=1; y.l=1;",
+                1.,
+            ),
+            (
+                "equation e; e..z=e=(y-sqr(x))*(y-2*sqr(x)); x.lo=-1; x.up=1;",
+                -0.25,
+            ),
+        ] {
+            let result = run(&Job {
+                source: format!(
+                    "variables z,x,y; {body} option nlp=ipopt; model m/all/; solve m using nlp minimizing z;"
+                ),
+                options: Default::default(),
+            });
+            let solve = &result["solves"][0];
+            assert_eq!(solve["model_status"], 2, "{result}");
+            assert!((solve["objective"].as_f64().unwrap() - minimum).abs() < 1e-6);
+        }
+    }
+}

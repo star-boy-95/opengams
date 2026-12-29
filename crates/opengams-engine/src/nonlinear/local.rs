@@ -2,6 +2,8 @@
 //! Curvature tests and nearby starts can disprove a minimum, but do
 //! not establish a global bound for a nonconvex objective.
 mod geometry;
+mod restore;
+mod search;
 
 use super::{Candidate, Diagnostic, Primal, Problem, Result, System, TOL};
 use std::f64::consts::SQRT_2;
@@ -13,6 +15,30 @@ struct Face {
     scale: Vec<f64>,
     active: Vec<bool>,
     pinned: Vec<bool>,
+    near: Vec<bool>,
+    equal: Vec<bool>,
+    fixed: Vec<bool>,
+}
+impl Face {
+    fn paths(&self) -> Vec<restore::Path<'_>> {
+        let mut paths = vec![restore::Path {
+            active: &self.active,
+            pinned: &self.pinned,
+        }];
+        if self.near != self.active {
+            paths.push(restore::Path {
+                active: &self.near,
+                pinned: &self.pinned,
+            });
+        }
+        if self.active != self.equal || self.pinned != self.fixed {
+            paths.push(restore::Path {
+                active: &self.equal,
+                pinned: &self.fixed,
+            });
+        }
+        paths
+    }
 }
 
 fn ulp(x: f64) -> f64 {
@@ -46,23 +72,37 @@ impl System {
                     || up - x <= 1e-7 && c.upper_dual[j] > 1e-4,
             );
         }
-        let active = at
-            .values
+        let equal = p
+            .row_lower
             .iter()
-            .enumerate()
-            .map(|(i, &r)| {
-                let m = c.multipliers[i];
-                let side = if p.row_lower[i].is_finite() { 1. } else { -1. };
-                p.row_lower[i] == p.row_upper[i]
-                    || (m * side < 0.
-                        && r * side <= 1e-7 * at.norms[i]
-                        && m.abs() * at.norms[i] > 1e-4)
-            })
-            .collect();
+            .zip(&p.row_upper)
+            .map(|(a, b)| a == b)
+            .collect::<Vec<_>>();
+        let fixed = p
+            .lower
+            .iter()
+            .zip(&p.upper)
+            .map(|(a, b)| a == b)
+            .collect::<Vec<_>>();
+        let mut active = Vec::with_capacity(at.values.len());
+        let mut near = Vec::with_capacity(at.values.len());
+        for (i, &r) in at.values.iter().enumerate() {
+            let m = c.multipliers[i];
+            let side = if p.row_lower[i].is_finite() { 1. } else { -1. };
+            let binding = |slack: f64, price: f64| {
+                m * side < 0. && r * side <= slack * at.norms[i] && m.abs() * at.norms[i] > price
+            };
+            let hard = equal[i] || binding(1e-7, 1e-4);
+            active.push(hard);
+            near.push(hard || binding(1e-2, TOL));
+        }
         Face {
             scale,
             active,
             pinned,
+            near,
+            equal,
+            fixed,
         }
     }
 
@@ -136,7 +176,7 @@ impl System {
         let face = self.face(c, at);
         let modes = self.modes(p, c, at, &face)?;
         self.time_left()?;
-        if !modes.flat.is_empty()
+        if modes.flat.iter().flatten().any(|v| !v.is_finite())
             || modes
                 .positive
                 .iter()
@@ -144,25 +184,41 @@ impl System {
         {
             return Err(Diagnostic::gap(
                 self.line,
-                "weak curvature needs projected descent checks",
+                "non-finite reduced Hessian direction",
             ));
         }
+        let probe = self.probe(p, c, at, &face, &modes)?;
+        self.time_left()?;
         let inertia = c.iterations > 0 && c.regularization == 0.;
-        if x.len() > SMALL && inertia {
+        let weak = !modes.flat.is_empty();
+        if x.len() > SMALL && inertia && !weak && !modes.negative {
             return Ok(None);
         }
         let mut starts = self.nearby(x);
         if let (Some(last), Some(endpoint)) = (starts.last_mut(), modes.endpoint) {
             *last = endpoint;
         }
+        let descent = probe.descent.is_some();
+        if let Some(y) = probe.descent {
+            starts.insert(0, y);
+        }
+        let mut returned = starts.len() == 2;
         let mut solved = false;
         let mut unresolved = false;
         for start in starts {
             if self.remaining() == 0. || self.iterations >= self.limit.iterations {
+                returned = false;
                 break;
             }
             let trial = self.candidate(p, &start, true)?;
             solved |= trial.status == 0;
+            returned &= trial.status == 0;
+            let moved = self.moved(x, &trial.primal);
+            if probe.incomplete && moved {
+                returned &= (target - sign * trial.primal[j]).abs() <= TOL
+                    && self.graph.same_nonlinear_inputs(x, &trial.primal)
+                    && self.primal(p, &trial.primal).is_ok();
+            }
             let leak = if trial.status == 0 {
                 self.leak(&trial)?
             } else {
@@ -179,11 +235,17 @@ impl System {
                     }
                     return Ok(Some(trial));
                 }
-            } else if drop + 64. * ulp(target) > TOL && self.moved(x, &trial.primal) {
+            } else if drop + 64. * ulp(target) > TOL && moved {
                 unresolved = true;
             }
         }
-        if unresolved || (!solved && !inertia) {
+        if descent || modes.negative {
+            return Err(Diagnostic::gap(
+                self.line,
+                "nonlinear stationary point has a feasible descent or negative curvature",
+            ));
+        }
+        if unresolved || !solved && (weak || !inertia) || probe.incomplete && !returned {
             return Err(Diagnostic::gap(
                 self.line,
                 "inconclusive restarts near nonlinear point",
@@ -216,11 +278,9 @@ mod tests {
         assert_eq!(at_min["solves"][0]["primal"][1], 1.);
         assert_eq!(at_min["state"]["models"]["m"]["results"]["iterusd"], 13.);
         let at_max = run("0");
-        if at_max["solves"][0]["model_status"] == 2 {
-            assert!(at_max["solves"][0]["objective"].as_f64().unwrap().abs() <= TOL);
-        } else {
-            assert!(at_max.get("unsupported").is_some());
-        }
+        assert_eq!(at_max["solves"][0]["model_status"], 2, "{at_max}");
+        assert_eq!(at_max["state"]["models"]["m"]["results"]["iterusd"], 8.);
+        assert!(at_max["solves"][0]["objective"].as_f64().unwrap().abs() <= TOL);
     }
     #[test]
     fn deterministic_opposite_perturbations() {
