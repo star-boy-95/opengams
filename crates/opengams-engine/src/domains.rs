@@ -1,6 +1,7 @@
 //! Domain sets, alias resolution and the declarations pass.
 mod equation;
 mod implicit;
+mod keys;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::runtime::Runtime;
@@ -151,120 +152,6 @@ impl Runtime<'_> {
         Ok(())
     }
 
-    /// Resolve a target domain once for all rows of an assignment or
-    /// equation. Its sets cannot change before the staged writes commit.
-    /// Resolve errors only on a visited key, in the ordinary check order.
-    pub(crate) fn key_check<'a>(
-        &'a self,
-        name: &'a str,
-        domain: &'a [String],
-        line: usize,
-        declared: bool,
-    ) -> impl Fn(&[Label]) -> Result<()> + 'a {
-        let mut width = 0;
-        let mut checks = Vec::new();
-        let uni = self.source.modes(line).has(Mode::Uni);
-        let resolved = domain.iter().all(|d| {
-            let root = self.root(d);
-            if root == "*" {
-                width += 1;
-                return true;
-            }
-            let Some(set) = self.sets.get(root) else {
-                return false;
-            };
-            let end = width + set.dim.max(1);
-            if !uni {
-                checks.push((width..end, set));
-            }
-            width = end;
-            true
-        });
-        move |key| {
-            if resolved
-                && key.len() == width
-                && checks
-                    .iter()
-                    .all(|(range, set)| set.contains(&key[range.clone()]))
-            {
-                Ok(())
-            } else {
-                self.validate_key(name, domain, key, line, declared)
-            }
-        }
-    }
-
-    pub fn validate_key(
-        &self,
-        name: &str,
-        domain: &[String],
-        key: &[Label],
-        line: usize,
-        declared: bool,
-    ) -> Result<()> {
-        let expected = self.dimension(domain);
-        if key.len() != expected {
-            let found = key.len();
-            let message = if declared {
-                let hint = if expected == 0 {
-                    ", since it is a scalar".into()
-                } else {
-                    format!(". It is declared as {name}({})", domain.join(","))
-                };
-                format!(
-                    "Index arity mismatch for '{name}': expected {expected}, got {found} (GAMS error 148){hint}"
-                )
-            } else if domain.is_empty() {
-                format!("Index arity mismatch for scalar '{name}': expected 0, got {found}")
-            } else {
-                format!("Index arity mismatch for '{name}': expected {expected}, got {found}")
-            };
-            return Err(Diagnostic::eval(line, message));
-        }
-        if let Some((d, part)) = self.domain_miss(name, domain, key, line)? {
-            let label = quoted(&self.labels.key(part).join("."));
-            // Only a literal checked during compilation gets error 170.
-            // This one depends on the records present at execution.
-            return Err(Diagnostic::eval(
-                line,
-                format!("Domain violation for '{name}': {label} is not a member of set '{d}'"),
-            ));
-        }
-        Ok(())
-    }
-
-    /// A projection drops a key outside its domain. An assignment or
-    /// index match reports the same missing member as an error.
-    pub(crate) fn domain_miss<'a>(
-        &self,
-        name: &str,
-        domain: &'a [String],
-        key: &'a [Label],
-        line: usize,
-    ) -> Result<Option<(&'a str, &'a [Label])>> {
-        if self.source.modes(line).has(Mode::Uni) {
-            return Ok(None);
-        }
-        let mut start = 0;
-        for d in domain {
-            if self.root(d) == "*" {
-                start += 1;
-                continue;
-            }
-            let set = self.set(d).ok_or_else(|| {
-                Diagnostic::eval(line, format!("Unknown domain set '{d}' for '{name}'"))
-            })?;
-            let end = start + set.dim.max(1);
-            let part = key.get(start..end).ok_or_else(|| {
-                Diagnostic::gap(line, format!("inconsistent dimension of '{name}'"))
-            })?;
-            if !set.contains(part) {
-                return Ok(Some((d, part)));
-            }
-            start = end;
-        }
-        Ok(None)
-    }
     pub fn declare(&mut self, item: &Declaration) -> Result<()> {
         let line = item.line;
         let name = &item.name;
@@ -554,46 +441,6 @@ mod tests {
             "{b}"
         );
     }
-    #[test]
-    fn prepared_membership_preserves_tuple_width_aliases_and_first_errors() {
-        let job = Job {
-            source: "set i /a,b/,j /c,d/, arc(i,j) /a.c/;\nalias(i,k);\n$onUni\nscalar n;".into(),
-            ..Default::default()
-        };
-        let source = crate::source::preprocess(&job).unwrap();
-        let program = crate::parser::parse(&source).unwrap();
-        let mut rt = crate::runtime::Runtime::new(&program, &source, &job.options);
-        rt.install_declarations().unwrap();
-        let last = source.text.lines().count();
-        assert!(source.modes(last).has(crate::source::Mode::Uni));
-        for line in [1, last] {
-            for names in [
-                vec!["arc", "*", "k"],
-                vec!["k", "j", "*", "k"],
-                vec!["i", "unknown"],
-            ] {
-                let domain: Vec<String> = names.into_iter().map(String::from).collect();
-                let check = rt.key_check("p", &domain, line, true);
-                for key in [
-                    vec![],
-                    vec![0, 2],
-                    vec![3, 0],
-                    vec![0, 2, 1, 1],
-                    vec![1, 2, 3, 0],
-                    vec![0, 2, 1, 3],
-                    vec![0, 2, 1, 3, 2],
-                ] {
-                    let original = rt.validate_key("p", &domain, &key, line, true);
-                    assert_eq!(
-                        check(&key).map_err(|e| e.message),
-                        original.map_err(|e| e.message),
-                        "{domain:?} {line} {key:?}"
-                    );
-                }
-            }
-        }
-    }
-
     #[test]
     fn new_scalar_data_replace_explanatory_text() {
         for (switch, kind, expected) in [
