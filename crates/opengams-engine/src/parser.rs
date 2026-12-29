@@ -1,6 +1,7 @@
 //! Recursive descent for statements and precedence climbing for expressions.
 //! A token stream always ends in a sentinel and every loop consumes input.
 mod control;
+mod exchange;
 mod optimization;
 mod table;
 use crate::arithmetic::{self, Op};
@@ -199,6 +200,9 @@ impl Parser<'_> {
             }
             "scalar" | "scalars" => self.declarations(SymbolKind::Param, "scalar"),
             "parameter" | "parameters" => self.declarations(SymbolKind::Param, ""),
+            "execute_load" | "execute_unload" | "execute_loaddc" | "execute_loadpoint" => {
+                self.exchange()
+            }
             "display" => {
                 self.next();
                 let condition = self.condition()?;

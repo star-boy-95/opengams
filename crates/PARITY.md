@@ -2,10 +2,10 @@
 
 | Source | Programs | Equal | Different | Unsupported or unmeasured |
 | --- | ---: | ---: | ---: | ---: |
-| tests | 14772 | 6488 | 711 | 7573 |
+| tests | 14773 | 6956 | 718 | 7099 |
 | library | 7 | 5 | 0 | 2 |
-| tutorials | 7 | 1 | 0 | 6 |
-| public | 304 | 131 | 17 | 156 |
+| tutorials | 7 | 2 | 0 | 5 |
+| public | 304 | 132 | 23 | 149 |
 | random | 5000 | 2859 | 0 | 2141 |
 | steel | 1 | 0 | 0 | 1 |
 | manage | 4 | 0 | 0 | 4 |

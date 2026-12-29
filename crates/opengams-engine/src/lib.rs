@@ -108,7 +108,7 @@ mod tests {
     #[test]
     fn refuses_unhandled_code() {
         let job = Job {
-            source: "* comment\n\nexecute_loadpoint 'a.gdx';".into(),
+            source: "* comment\n\nexecute_loadhandle 'a.gdx';".into(),
             ..Job::default()
         };
         assert_eq!(run(&job)["unsupported"]["line"], 3);

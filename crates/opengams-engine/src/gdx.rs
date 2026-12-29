@@ -1,6 +1,7 @@
 //! GDX v7 record streams, derived from GAMS-dev/gdx (see THIRD_PARTY_LICENSES).
 //! The reader loads metadata followed by individual bounded sections.
 //! Public record keys index the label table starting at zero.
+pub(crate) mod exchange;
 mod reader;
 mod writer;
 use crate::ast::Key;

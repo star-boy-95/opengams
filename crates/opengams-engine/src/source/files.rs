@@ -133,6 +133,58 @@ pub(super) fn read(path: &Path, line: usize, remaining: &mut usize) -> Result<St
     Ok(decode(bytes))
 }
 
+/// Only follow existing input paths under the requested run root.
+pub(crate) fn input(filename: &str, opts: &Options) -> Option<PathBuf> {
+    let path = by_case(Path::new(&filename.replace('\\', "/")))?;
+    (path.is_file() && permitted(&path, opts)).then_some(path)
+}
+
+/// Materialize under an existing, canonical ancestor. Reject parent paths
+/// that could escape the run root before creating any directories.
+pub(crate) fn output(filename: &str, opts: &Options) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    let denied = || Error::from(ErrorKind::PermissionDenied);
+    if !opts.allow_file_io {
+        return Err(denied());
+    }
+    let path = std::env::current_dir()?.join(filename.replace('\\', "/"));
+    let parent = path.parent().ok_or_else(denied)?;
+    if let Some(root) = &opts.io_root {
+        let first = parent.ancestors().find(|p| p.exists()).ok_or_else(denied)?;
+        if !first.canonicalize()?.starts_with(root)
+            || parent
+                .strip_prefix(first)
+                .map_err(|_| denied())?
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            return Err(denied());
+        }
+    }
+    std::fs::create_dir_all(parent)?;
+    if !permitted(parent, opts) {
+        return Err(denied());
+    }
+    Ok(path)
+}
+
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".opengams-{}-{id}.tmp", std::process::id()));
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result = file.write_all(bytes).and_then(|_| {
+        drop(file);
+        std::fs::rename(&tmp, path)
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

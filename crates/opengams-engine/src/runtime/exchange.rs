@@ -1,0 +1,564 @@
+//! Translate between the program's interned keys and each file's own
+//! label order. Select and validate a whole statement before committing.
+use super::Runtime;
+use crate::ast::{Exchange, LoadItem, Statement};
+use crate::error::{Diagnostic, Result, quoted};
+use crate::gdx::{
+    self, Dataset, Kind, Reader, Symbol, Value,
+    exchange::{extension, naming},
+};
+use crate::source::files;
+use std::collections::{BTreeSet, HashSet};
+use std::fs::File;
+
+impl Runtime<'_> {
+    pub(super) fn exchange(&mut self, e: &Exchange) -> Result<()> {
+        let action = &e.action;
+        if !self.options.allow_file_io {
+            return Err(Diagnostic::eval(
+                e.line,
+                format!("execute_{action} is disabled in restricted/Studio mode"),
+            ));
+        }
+        let unload = action == "unload";
+        if self.options.check_only && (unload || e.filename.is_empty()) {
+            return Ok(());
+        }
+        if e.filename.is_empty() {
+            let directive = if unload { "gdxout" } else { "gdxin" };
+            return Err(Diagnostic::eval(
+                e.line,
+                format!(
+                    "execute_{action} without a file name needs put_utility '{directive}' first"
+                ),
+            ));
+        }
+        let file = extension(&e.filename);
+        let err = |why| Diagnostic::eval(e.line, naming(why, &e.filename));
+        if unload {
+            if file.to_ascii_lowercase().ends_with(".json") {
+                return Err(Diagnostic::gap(e.line, "OGDX JSON output"));
+            }
+            let eps_to_zero = self.source.modes(e.line).enabled("epstozero");
+            let dataset = self.export(&e.items, eps_to_zero).map_err(err)?;
+            let compress = self
+                .source
+                .compress
+                .unwrap_or_else(|| std::env::var("GDXCOMPRESS").is_ok_and(|s| s == "1"));
+            let bytes = gdx::encode(&dataset, compress).map_err(err)?;
+            files::output(&file, self.options)
+                .and_then(|path| files::atomic_write(&path, &bytes))
+                .map_err(|why| err(format!("cannot write GDX file {file}: {why}")))
+        } else {
+            let path = files::input(&file, self.options)
+                .ok_or_else(|| err(format!("File not found: {}", e.filename)))?;
+            let mut input =
+                File::open(&path).map_err(|why| err(format!("Cannot read {file}: {why}")))?;
+            use std::io::{Read, Seek};
+            let mut probe = [0u8; 64];
+            let n = input.read(&mut probe).map_err(|why| err(why.to_string()))?;
+            if !probe[..n].starts_with(&[2]) {
+                if String::from_utf8_lossy(&probe[..n])
+                    .trim_start_matches('\u{feff}')
+                    .trim_start()
+                    .starts_with('{')
+                {
+                    return Err(Diagnostic::gap(e.line, "OGDX JSON input"));
+                }
+                return Err(err(format!(
+                    "{} is neither a GDX nor an OGDX JSON file",
+                    path.canonicalize().unwrap_or(path).display()
+                )));
+            }
+            input.rewind().map_err(|why| err(why.to_string()))?;
+            let mut reader = Reader::new(input).map_err(err)?;
+            self.load(&mut reader, e)
+        }
+    }
+
+    fn spelling(&self, name: &str) -> String {
+        self.program
+            .names
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| name.into())
+    }
+    fn symbols_in_order(&self) -> Vec<LoadItem> {
+        let mut groups: [Vec<LoadItem>; 5] = Default::default();
+        let mut seen = HashSet::<&str>::new();
+        let mut add = |name: &str| {
+            let (n, key) = if let Some((k, _)) = self.sets.get_key_value(name) {
+                (0, k)
+            } else if let Some((k, _)) = self.aliases.get_key_value(name) {
+                (1, k)
+            } else if let Some((k, _)) = self.params.get_key_value(name) {
+                (2, k)
+            } else if let Some((k, _)) = self.vars.get_key_value(name) {
+                (3, k)
+            } else if let Some((k, _)) = self.eqs.get_key_value(name) {
+                (4, k)
+            } else {
+                return;
+            };
+            if seen.insert(key) {
+                groups[n].push(LoadItem::same(key));
+            }
+        };
+        for s in &self.program.statements {
+            match s {
+                Statement::Declare(items) => {
+                    for d in items {
+                        for &n in &d.implicit {
+                            add(&d.domain[n]);
+                        }
+                        add(&d.name);
+                    }
+                }
+                Statement::Alias(_, sets) => {
+                    for name in sets.iter().flatten() {
+                        add(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for name in self.program.names.keys() {
+            add(name);
+        }
+        groups.into_iter().flatten().collect()
+    }
+    pub(crate) fn export(&self, items: &[LoadItem], eps_to_zero: bool) -> gdx::FileResult<Dataset> {
+        let mut dataset = Dataset::default();
+        let all = items.is_empty();
+        let names;
+        let items = if all {
+            names = self.symbols_in_order();
+            names.as_slice()
+        } else {
+            items
+        };
+        let convert = |x: f64| if eps_to_zero && x == 0. { 0. } else { x };
+        let mut used = BTreeSet::new();
+        for item in items {
+            let key = item.target.to_ascii_lowercase();
+            let root = self.root(&key);
+            let name = if item.source.eq_ignore_ascii_case(&key) {
+                self.spelling(&key)
+            } else {
+                item.source.clone()
+            };
+            let mut s;
+            if self.aliases.contains_key(&key) && (all || root == "*") {
+                s = Symbol::new(name, Kind::Alias, vec![]);
+                s.alias_of = Some(self.spelling(root));
+                if root == "*" {
+                    used.extend(0..self.program.labels.spelling.len() as u32);
+                }
+            } else if let Some(set) = self.sets.get(root) {
+                let dim = set.dim.max(1);
+                s = Symbol::new(name, Kind::Set, self.file_domain(&set.domain, dim));
+                s.description = set.description.clone();
+                if set.singleton {
+                    s.subtype = "singleton".into();
+                }
+                s.records = set
+                    .elements
+                    .iter()
+                    .map(|(k, text)| (k.clone(), Value::Text(text.clone())))
+                    .collect();
+            } else if let Some(p) = self.params.get(root) {
+                let dim = p
+                    .values
+                    .keys()
+                    .next()
+                    .map_or_else(|| self.dimension(&p.domain), Vec::len);
+                s = Symbol::new(name, Kind::Parameter, self.file_domain(&p.domain, dim));
+                s.description = p.description.clone();
+                s.records = p
+                    .values
+                    .iter()
+                    .map(|(k, &x)| (k.clone(), Value::Number(convert(x))))
+                    .collect();
+            } else if let Some(f) = self.field(root) {
+                s = Symbol::new(
+                    name,
+                    if f.equation {
+                        Kind::Equation
+                    } else {
+                        Kind::Variable
+                    },
+                    self.file_domain(&f.domain, self.dimension(&f.domain)),
+                );
+                s.description = f.description.clone();
+                s.subtype = f.kind.clone();
+                s.records = f
+                    .keys()
+                    .into_iter()
+                    .map(|k| {
+                        (
+                            k.clone(),
+                            Value::Fields(std::array::from_fn(|i| convert(f.get(i, k)))),
+                        )
+                    })
+                    .collect();
+            } else {
+                return Err(format!(
+                    "Cannot unload undeclared symbol {}",
+                    quoted(&item.target)
+                ));
+            }
+            for (key, _) in &s.records {
+                used.extend(key);
+            }
+            dataset.symbols.push(s);
+        }
+        let mut numbers = vec![0; self.program.labels.spelling.len()];
+        for k in used {
+            numbers[k as usize] = dataset.labels.len() as u32;
+            dataset
+                .labels
+                .push(self.program.labels.spelling[k as usize].clone());
+        }
+        for s in &mut dataset.symbols {
+            for (k, _) in &mut s.records {
+                for label in k {
+                    *label = numbers[*label as usize];
+                }
+            }
+        }
+        Ok(dataset)
+    }
+    fn file_domain(&self, domain: &[String], dim: usize) -> Vec<String> {
+        if domain.len() == dim {
+            domain.iter().map(|n| self.spelling(n)).collect()
+        } else {
+            vec!["*".into(); dim]
+        }
+    }
+    fn meta(&self, name: &str) -> Option<(Kind, &[String])> {
+        if let Some(s) = self.sets.get(name) {
+            Some((Kind::Set, &s.domain))
+        } else if let Some(s) = self.params.get(name) {
+            Some((Kind::Parameter, &s.domain))
+        } else {
+            self.field(name).map(|s| {
+                (
+                    if s.equation {
+                        Kind::Equation
+                    } else {
+                        Kind::Variable
+                    },
+                    s.domain.as_slice(),
+                )
+            })
+        }
+    }
+    fn ordered_items<'i>(&self, items: &'i [LoadItem]) -> Vec<&'i LoadItem> {
+        let mut waiting = std::collections::HashMap::<String, Vec<&LoadItem>>::new();
+        let mut todo = Vec::new();
+        for item in items {
+            let key = self.root(&item.target.to_ascii_lowercase()).to_owned();
+            let list = waiting.entry(key.clone()).or_default();
+            if list.is_empty() {
+                todo.push((key, false));
+            }
+            list.push(item);
+        }
+        let mut seen = HashSet::new();
+        let mut result = Vec::new();
+        todo.reverse();
+        while let Some((name, finish)) = todo.pop() {
+            if finish {
+                if let Some(list) = waiting.remove(&name) {
+                    result.extend(list);
+                }
+            } else if seen.insert(name.clone()) {
+                let domain = self.meta(&name).map_or(&[][..], |(_, d)| d);
+                todo.push((name, true));
+                todo.extend(
+                    domain
+                        .iter()
+                        .rev()
+                        .map(|d| (self.root(d).to_owned(), false)),
+                );
+            }
+        }
+        result
+    }
+    fn load(&mut self, file: &mut Reader<File>, e: &Exchange) -> Result<()> {
+        use crate::ast::Key;
+        let err = |why| Diagnostic::eval(e.line, naming(why, &e.filename));
+        let point = e.action == "loadpoint";
+        let strict = e.action == "loaddc";
+        let uni = self.source.modes(e.line).enabled("uni");
+        let defaults;
+        let items = if e.items.is_empty() && point {
+            defaults = file
+                .symbols
+                .iter()
+                .filter(|s| {
+                    matches!(s.kind, Kind::Variable | Kind::Equation)
+                        && self
+                            .meta(&s.name.to_ascii_lowercase())
+                            .is_some_and(|(k, _)| k == s.kind)
+                })
+                .map(|s| LoadItem::same(&s.name))
+                .collect::<Vec<_>>();
+            defaults.as_slice()
+        } else if e.items.is_empty() {
+            self.log.push(format!(
+                "execute_{}: nothing loaded. List the symbols to load.",
+                e.action
+            ));
+            return Ok(());
+        } else {
+            e.items.as_slice()
+        };
+        let map: Vec<_> = file
+            .labels
+            .iter()
+            .map(|s| self.program.labels.find(s))
+            .collect();
+        let mut sets = std::collections::HashMap::<String, (usize, HashSet<Key>)>::new();
+        let mut staged = Vec::new();
+        let mut messages = Vec::new();
+        for item in self.ordered_items(items) {
+            let name = self.root(&item.target.to_ascii_lowercase()).to_owned();
+            let Some((kind, domain)) = self.meta(&name) else {
+                return Err(err(format!(
+                    "{} is not a declared set, parameter, variable or equation",
+                    quoted(&item.target)
+                )));
+            };
+            let size = |n: &str| {
+                sets.get(self.root(n))
+                    .map_or_else(|| self.set(n).map_or(1, |s| s.dim.max(1)), |s| s.0)
+            };
+            let dim = if domain.is_empty() && kind == Kind::Set {
+                self.sets[&name].elements.keys().next().map(Vec::len)
+            } else {
+                Some(domain.iter().map(|d| size(d)).sum())
+            };
+            let mut symbol = file.select(item, kind, dim, &[]).map_err(err)?;
+            let arity = symbol.domain.len();
+            let mut checks = Vec::new();
+            if !uni && !domain.is_empty() {
+                for d in domain {
+                    let root = self.root(d);
+                    checks.push((size(d), root));
+                }
+            } else {
+                checks.resize(arity, (1, "*"));
+            }
+            let mut dropped = 0;
+            let mut kept = Vec::new();
+            for (key, value) in symbol.records {
+                let mut k = Vec::with_capacity(key.len());
+                let mut start = 0;
+                for &(width, root) in &checks {
+                    let end = start + width;
+                    let part = key
+                        .get(start..end)
+                        .ok_or_else(|| err(format!("Invalid key for {name}")))?;
+                    k.extend(
+                        part.iter()
+                            .filter_map(|&i| map.get(i as usize).copied().flatten()),
+                    );
+                    if k.len() != end
+                        || root != "*"
+                            && !sets.get(root).map_or_else(
+                                || {
+                                    self.sets
+                                        .get(root)
+                                        .is_none_or(|s| s.elements.contains_key(&k[start..end]))
+                                },
+                                |s| s.1.contains(&k[start..end]),
+                            )
+                    {
+                        if strict {
+                            let spell = |k: &[u32]| {
+                                quoted(
+                                    &k.iter()
+                                        .map(|&i| file.labels[i as usize].as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("."),
+                                )
+                            };
+                            return Err(err(format!(
+                                "Domain violation loading '{name}': {} (element {} in position {} is not in the domain)",
+                                spell(&key),
+                                spell(part),
+                                start + 1
+                            )));
+                        }
+                        dropped += 1;
+                        break;
+                    }
+                    start = end;
+                }
+                if start == arity {
+                    kept.push((k, value));
+                }
+            }
+            if dropped > 0 {
+                let hint = if domain.is_empty() || domain.iter().any(|d| d == "*") {
+                    " (execute_load adds no labels to the program)"
+                } else {
+                    ""
+                };
+                messages.push(format!(
+                    "execute_{} {}: {dropped} record(s) outside the domain left out{hint}",
+                    e.action, item.target
+                ));
+            }
+            let mut replace = !point;
+            if kind == Kind::Set {
+                let original = &self.sets[&name];
+                let mut members = if replace {
+                    HashSet::new()
+                } else {
+                    sets.get(&name).map_or_else(
+                        || original.elements.keys().cloned().collect(),
+                        |s| s.1.clone(),
+                    )
+                };
+                members.extend(kept.iter().map(|(k, _)| k.clone()));
+                if original.singleton && members.len() > 1 {
+                    if self.settings.get("strictsingleton").copied() != Some(0.) {
+                        return Err(err(format!(
+                            "singleton set '{name}' cannot take more than one element (see option strictSingleton)"
+                        )));
+                    }
+                    if let Some(first) = members.iter().min().cloned() {
+                        kept.retain(|(k, _)| k == &first);
+                        members.retain(|k| k == &first);
+                        replace |= !kept.is_empty();
+                    }
+                }
+                sets.insert(name.clone(), (arity, members));
+            }
+            symbol.records = kept;
+            staged.push((name, symbol, replace));
+        }
+        for (name, symbol, replace) in staged {
+            self.import(&name, &symbol, replace, point);
+        }
+        self.log.extend(messages);
+        Ok(())
+    }
+
+    /// The caller has validated the target kind and remapped all keys.
+    pub(crate) fn import(&mut self, name: &str, symbol: &Symbol, replace: bool, point: bool) {
+        let dim = symbol.domain.len();
+        if let Some(s) = self.sets.get_mut(name) {
+            if replace {
+                s.elements.clear();
+            }
+            if s.domain.is_empty() && dim > 1 {
+                s.domain = vec!["*".into(); dim];
+            }
+            s.dim = dim;
+            s.invalidate();
+            for (key, v) in &symbol.records {
+                if let Value::Text(t) = v {
+                    s.elements.insert(key.clone(), t.clone());
+                }
+            }
+        } else if let Some(p) = self.params.get_mut(name) {
+            if replace {
+                p.values.clear();
+            }
+            if p.domain.is_empty() && dim != 0 {
+                p.domain = vec!["*".into(); dim];
+            }
+            p.scalar = p.domain.is_empty();
+            p.given = true;
+            for (key, v) in &symbol.records {
+                if let Value::Number(x) = v {
+                    p.set(key.clone(), *x);
+                }
+            }
+        } else if let Some(f) = self.vars.get_mut(name).or_else(|| self.eqs.get_mut(name)) {
+            if replace {
+                for field in &mut f.values {
+                    field.clear();
+                }
+            }
+            if f.domain.is_empty() && dim != 0 {
+                f.domain = vec!["*".into(); dim];
+            }
+            if f.equation && !self.models.definitions.contains_key(name) {
+                // The equation type is loaded separately from the declared field defaults.
+                f.kind.clone_from(&symbol.subtype);
+            }
+            for (key, v) in &symbol.records {
+                if let Value::Fields(data) = v {
+                    for (n, &x) in data.iter().take(if point { 2 } else { 5 }).enumerate() {
+                        if point || f.equation && matches!(n, 2 | 3) {
+                            f.values[n].insert(key.clone(), x);
+                        } else {
+                            f.write(n, key.clone(), x);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Job, Options, run};
+    use serde_json::json;
+    #[test]
+    fn subsets_and_point_preserve_program_labels_and_bounds() {
+        let folder = std::env::temp_dir().join(format!("og-io-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("sub/temp");
+        let execute = |src: &str| {
+            run(&Job {
+                source: src.replace("FILE", &file.to_string_lossy()),
+                options: Options {
+                    io_root: Some(folder.canonicalize().unwrap()),
+                    ..Default::default()
+                },
+            })
+        };
+        let out = execute(
+            "set I /A,B,C/; parameter p(i) /a 2,b 3,c 5/; positive variable X(i); X.l(i)=p(i); execute_unload 'FILE',i,p,x;",
+        );
+        assert!(out.get("state").is_some(), "{out}");
+        let out = execute(
+            "set i /b,a/; parameter q(i); positive variable x(i); x.up(i)=6; execute_load 'FILE', q=p; execute_loadpoint 'FILE';",
+        );
+        assert_eq!(out["state"]["labels"], json!(["b", "a"]), "{out}");
+        assert_eq!(
+            out["state"]["params"]["q"]["records"],
+            json!([[["b"], 3.], [["a"], 2.]])
+        );
+        assert_eq!(out["state"]["vars"]["x"]["upper"][0][1], 6.);
+        assert_eq!(out["state"]["vars"]["x"]["level"][0][1], 3.);
+        let out = execute("set i /a/; parameter q(i); execute_loaddc 'FILE',q=p;");
+        assert!(
+            out["error"]["message"]
+                .as_str()
+                .is_some_and(|x| x.contains("Domain violation")),
+            "{out}"
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+    #[test]
+    fn no_file_access_in_restricted_mode() {
+        let out = run(&Job {
+            source: "execute_unload 'never';".into(),
+            options: Options {
+                allow_file_io: false,
+                ..Default::default()
+            },
+        });
+        assert_eq!(
+            out["error"]["message"],
+            "execute_unload is disabled in restricted/Studio mode"
+        );
+    }
+}

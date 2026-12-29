@@ -55,6 +55,7 @@ struct Input {
 #[derive(Default, Debug)]
 pub struct Source {
     pub title: String,
+    pub compress: Option<bool>,
     pub text: String,
     pub log: Vec<String>,
     modes: Vec<Modes>,
@@ -872,6 +873,9 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         } else {
                             "Directive needs a variable name"
                         }));
+                    }
+                    if key.eq_ignore_ascii_case("gdxcompress") {
+                        result.compress = Some(name == "setenv" && unquote(value) == "1");
                     }
                     if name == "setenv" {
                         vars.env.insert(key.to_lowercase(), unquote(value).into());

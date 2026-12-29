@@ -214,8 +214,40 @@ pub enum Control {
     },
 }
 
+#[derive(Debug, Clone)]
+pub struct LoadItem {
+    pub target: String,
+    pub source: String,
+    pub op: String,
+    pub suffix: String,
+    pub domain: Vec<String>,
+    pub implicit: Vec<usize>,
+}
+impl LoadItem {
+    pub fn same(name: &str) -> Self {
+        Self {
+            target: name.into(),
+            source: name.into(),
+            op: "=".into(),
+            suffix: String::new(),
+            domain: Vec::new(),
+            implicit: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Exchange {
+    pub line: usize,
+    pub action: String,
+    pub filename: String,
+    pub condition: Option<Id>,
+    pub items: Vec<LoadItem>,
+}
+
 #[derive(Debug)]
 pub enum Statement {
+    Exchange(Exchange),
     Control(usize, Control),
     Define(Equation),
     Models(Vec<ModelSpec>),
@@ -247,6 +279,7 @@ impl Statement {
             Self::Declare(v) => v.first().map_or(0, |d| d.line),
             Self::Assign { target, .. } => target.line,
             Self::Solve(s) => s.line,
+            Self::Exchange(s) => s.line,
         }
     }
 }

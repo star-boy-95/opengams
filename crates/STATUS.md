@@ -8,12 +8,12 @@ HiGHS runs through a small native boundary. The harness compares all
 symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
-The reference capture ran 2,136 tests with 58 skips and yielded 14,772 unique
-jobs. 6,488 currently match, of which 4,963 completed without a refusal.
-1,430 need external code and nine timed out. The 5,000 generated programs
+The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
+jobs. 6,956 currently match, of which 5,353 completed without a refusal.
+1,431 need external code and five timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 2,859 match through termination,
 including 1,475 matching refusals, with no differences in that group.
-52 public programs ran through successfully, another 79 refusals matched,
+53 public programs ran through successfully, another 79 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim.
 
@@ -103,10 +103,12 @@ Conditional directives, scoped and positional include arguments and nested
 file origins are in place. The first Ghana program reaches GDX input, the
 other three reach the embedded host boundary. Steel now gets through macro expansion and its scenario loop to file
 declarations. The engine executes if, while, repeat, for, loop, break,
-continue and abort. A second capture includes host-wide loop budgets.
-Use that copy for the Studio tests once the discovery run is complete.
-Next bind GDX to the compile-time and execution statements, compare
-changed files in the harness, then add put files and nonlinear generation. The private
+continue and abort. The second capture now includes host-wide loop budgets.
+Execution-time GDX load, loadpoint, loaddc and unload support aliases,
+projections, renames, field selection, domain filtering and atomic writes.
+Changed files are hashed by both replays. Compressed byte identity is
+open because the portable deflater can choose different encodings.
+Next add compile-time GDX directives, OGDX, put files and nonlinear generation. The private
 Python Ghana 2015–2050 baseline with scenario none completed in 241.67 s.
 Use the private project copy and keep fixtures and observations outside git.
 

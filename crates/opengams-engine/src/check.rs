@@ -17,6 +17,8 @@ pub fn check<'a>(program: &'a Program, source: &'a Source) -> Result<Models<'a>>
         program,
         source,
         symbols: HashMap::new(),
+        declared: Vec::new(),
+        populated: HashSet::new(),
         controls: Vec::new(),
         aliases: HashMap::new(),
         given: HashSet::new(),
@@ -30,6 +32,8 @@ struct Checker<'a> {
     program: &'a Program,
     source: &'a Source,
     symbols: HashMap<String, Symbol>,
+    declared: Vec<&'a Declaration>,
+    populated: HashSet<String>,
     aliases: HashMap<String, String>,
     controls: Vec<Vec<String>>,
     given: HashSet<String>,
@@ -40,6 +44,85 @@ impl<'a> Checker<'a> {
     fn body(&mut self, statements: &'a [Statement]) -> Result<()> {
         for stmt in statements {
             match stmt {
+                Statement::Exchange(e) => {
+                    if let Some(id) = e.condition {
+                        self.expression(id)?;
+                    }
+                    for item in &e.items {
+                        self.visible(&item.target.to_ascii_lowercase(), e.line)?;
+                    }
+                    if e.action == "unload" {
+                        continue;
+                    }
+                    if e.action == "loadpoint" && e.items.is_empty() {
+                        self.given.extend(
+                            self.symbols
+                                .iter()
+                                .filter(|(_, s)| matches!(s.kind, SymbolKind::Eq | SymbolKind::Var))
+                                .map(|(n, _)| n.clone()),
+                        );
+                    }
+                    for item in &e.items {
+                        let name = item.target.to_ascii_lowercase();
+                        if e.action != "loadpoint" && self.aliases.contains_key(&name) {
+                            return Err(Diagnostic::eval(
+                                e.line,
+                                format!(
+                                    "Cannot load alias '{name}'. Load the set '{}' instead",
+                                    self.root(&name)
+                                ),
+                            ));
+                        }
+                        if e.action != "loadpoint" {
+                            if self.source.modes(e.line).enabled("idcprotect")
+                                && self.declared.iter().any(|d| {
+                                    d.name == name
+                                        && self.source.modes(d.line).enabled("externalinput")
+                                })
+                            {
+                                return Err(Diagnostic::eval(
+                                    e.line,
+                                    format!(
+                                        "Cannot load protected external input '{name}' at execution time (see $offIDCProtect)"
+                                    ),
+                                ));
+                            }
+                            if self
+                                .symbols
+                                .get(&name)
+                                .is_some_and(|s| s.kind == SymbolKind::Set)
+                                && let Some(other) = self.declared.iter().find(|d| {
+                                    d.name != name
+                                        && self.populated.contains(&d.name)
+                                        && d.domain.iter().any(|n| self.root(n) == name)
+                                })
+                            {
+                                return Err(Diagnostic::eval(
+                                    e.line,
+                                    format!(
+                                        "Cannot load set '{name}' at execution time. It is the domain of '{}', which already has data. Use $load at compile time",
+                                        other.name
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    for item in &e.items {
+                        let name = item.target.to_ascii_lowercase();
+                        self.populated.insert(self.root(&name).to_owned());
+                        if let Some(domain) =
+                            item.implicit.first().and_then(|&n| item.domain.get(n))
+                        {
+                            return Err(Diagnostic::eval(
+                                e.line,
+                                format!(
+                                    "Cannot define implicit set '{domain}' from '{name}' at execution time. Use $load at compile time or load the set explicitly"
+                                ),
+                            ));
+                        }
+                        self.given.insert(name);
+                    }
+                }
                 Statement::Control(line, control) => self.control(*line, control)?,
                 Statement::Models(items) => {
                     for item in items {
@@ -105,6 +188,7 @@ impl<'a> Checker<'a> {
                 }
                 Statement::Declare(items) => {
                     for (n, item) in items.iter().enumerate() {
+                        self.declared.push(item);
                         for &k in &item.implicit {
                             let name = &item.domain[k];
                             self.symbols.entry(name.clone()).or_insert(Symbol {
@@ -146,6 +230,7 @@ impl<'a> Checker<'a> {
                                         ),
                                     ));
                                 }
+                                self.populated.insert(name.clone());
                                 symbol.has_records = true;
                             }
                             self.given.insert(name.clone());
@@ -179,6 +264,7 @@ impl<'a> Checker<'a> {
                         self.expression(*id)?;
                     }
                     self.expression(*value)?;
+                    self.populated.insert(self.root(&target.name).to_owned());
                     self.given.insert(target.name.clone());
                 }
                 Statement::Display {

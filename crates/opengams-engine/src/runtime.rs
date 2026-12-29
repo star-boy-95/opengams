@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
 mod control;
+mod exchange;
 use control::Transfer;
 
 pub type Env = HashMap<String, Key>;
@@ -151,6 +152,11 @@ impl<'a> Runtime<'a> {
 
     fn execute(&mut self, stmt: &Statement, env: &mut Env) -> Result<()> {
         match stmt {
+            Statement::Exchange(e) => {
+                if self.test(e.condition, env)? {
+                    self.exchange(e)?;
+                }
+            }
             Statement::Control(line, c) => self.control(*line, c, env)?,
             Statement::Declare(_)
             | Statement::Alias(_, _)
