@@ -87,7 +87,7 @@ class Selection(unittest.TestCase):
                 self.assertIn(f"using Python ({reason}", line)
 
     def test_version_gate(self):
-        for abi, version in ((1, opengams.__version__), (2, "wrong")):
+        for abi, version in ((1, opengams.__version__), (3, "wrong")):
             fake = SimpleNamespace(ABI_VERSION=abi, __version__=version)
             with patch.dict(sys.modules, opengams_fast=fake), backend("auto"):
                 self.assertEqual(_backend.select(), ("auto", None))
@@ -269,6 +269,74 @@ class Native(unittest.TestCase):
                 self.assertEqual(ctx.params["t"].get(()), 300)
                 self.assertEqual(ctx.params["p"].get(("a.1", "x")), 100)
                 self.assertEqual(ctx.params["p"].get(("b", "y")), 200)
+
+    def test_expanded_absolute_paths_use_the_staged_tree(self):
+        for mode in ("python", "rust", "auto"):
+            with self.subTest(mode=mode), backend(mode), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                (root / "input.inc").write_text("scalar n /5/;\n")
+                src = (
+                    f"$include '{root / 'input.inc'}'\n"
+                    f"$set outdir {root}\n"
+                    "$echo n=n+1; > '%outdir%/next.inc'\n"
+                    "$include '%system.fp%next.inc'\n"
+                    f"execute_unload '{root / 'result.gdx'}',n; n=0; "
+                    "execute_load '%outdir%/result.gdx',n; "
+                    f"file f /'{root / 'result.txt'}'/; put f 'done'; putclose;"
+                )
+                with patch.object(_backend, "fallback", side_effect=AssertionError):
+                    ctx = opengams.run_gams(src, base_dir=root, filename=str(root / "main.gms"))
+                self.assertEqual(ctx.params["n"].get(()), 6)
+                self.assertEqual((root / "result.txt").read_text().strip(), "done")
+                self.assertTrue((root / "result.gdx").is_file())
+                self.assertEqual((root / "next.inc").read_text().strip(), "n=n+1;")
+
+    def test_staged_paths_cannot_escape(self):
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder).resolve()
+            root = parent / "work"
+            root.mkdir()
+            outside = parent / "work-other"
+            outside.mkdir()
+            target = outside / "note.txt"
+            target.write_text("unchanged")
+            for path in (target, root / ".." / outside.name / target.name):
+                for mode in ("rust", "auto"):
+                    with self.subTest(path=path, mode=mode), backend(mode), patch.object(
+                        _backend, "fallback", side_effect=AssertionError
+                    ), self.assertRaises(OpenGAMSError):
+                        opengams.run_gams(f"$echo no > '{path}'", base_dir=root)
+                    self.assertEqual(target.read_text(), "unchanged")
+            if os.name != "nt":
+                (root / "link").symlink_to(outside, target_is_directory=True)
+                with self.assertRaisesRegex(NotSupportedError, "cannot stage"):
+                    opengams.run_gams(f"$echo no > '{root / 'link' / target.name}'", base_dir=root)
+                self.assertEqual(target.read_text(), "unchanged")
+
+    def test_absolute_writes_are_discarded_on_unsupported(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            target = root / "note.txt"
+            target.write_text("before\n")
+            src = f"$echo once >> '{target}'\nexecseed=1e21;"
+            with self.assertRaises(NotSupportedError):
+                opengams.run_gams(src, base_dir=root)
+            self.assertEqual(target.read_text(), "before\n")
+            with backend("auto"), patch("sys.stderr", new_callable=io.StringIO) as log:
+                opengams.run_gams(src, base_dir=root)
+                self.assertEqual(len(log.getvalue().splitlines()), 1)
+            self.assertEqual(target.read_text().splitlines(), ["before", "once"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows drive and verbatim paths")
+    def test_windows_staged_path_spellings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            for parent in (root.as_posix(), str(root).swapcase(), "\\\\?\\" + str(root)):
+                with self.subTest(parent=parent):
+                    out = root / "note.txt"
+                    opengams.run_gams(f"$echo once > '{parent}\\note.txt'", base_dir=root)
+                    self.assertEqual(out.read_text().strip(), "once")
+                    out.unlink()
 
     def test_auto_staged_reads_loops_and_solves(self):
         with tempfile.TemporaryDirectory() as folder, backend("auto"), patch(

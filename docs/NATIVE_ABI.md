@@ -20,8 +20,9 @@ A speculative worker has no command host. Indirect commands introduced
 by includes or substitutions cannot escape through a missed keyword.
 For file programs it gets a private copy of the model directory as its
 working directory and I/O root. Echo, put and GDX writes are immediately
-visible to later reads there. Use relative paths inside a regular model
-tree. Links, special files, more than 10,000 entries or more than 512 MiB
+visible to later reads there. Absolute paths under the model directory map to the copy
+after expansion, including paths built with `$set` and `%system.fp%`.
+The engine checks each resolved destination against the physical root. Links, special files, more than 10,000 entries or more than 512 MiB
 select Python before execution in auto. Studio retains its I/O restrictions.
 
 Success or a real program error publishes completed file changes. We
@@ -59,7 +60,10 @@ and propagates the failure. No request is resent. A changed environment,
 package path or current directory invalidates the cached child. A forked
 process never uses or terminates its parent's worker.
 
-## ABI 2
+## ABI 3
+
+Staged jobs pass the original directory as `original_root` and the
+private copy as `io_root`. Older wheels reject this additional field.
 
 The PyO3 module exposes its package version, ABI_VERSION and capability
 flags. Its run function accepts a JSON Job and an optional synchronous

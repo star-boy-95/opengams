@@ -118,7 +118,7 @@ fn _configure(path: std::path::PathBuf) -> bool {
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("ABI_VERSION", 2)?;
+    m.add("ABI_VERSION", 3)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(_configure, m)?)?;
     m.add("HAS_HIGHS", opengams_native::HAS_HIGHS)?;

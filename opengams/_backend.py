@@ -26,7 +26,7 @@ def select():
         import opengams_fast as engine
 
         if (
-            getattr(engine, "ABI_VERSION", None) != 2
+            getattr(engine, "ABI_VERSION", None) != 3
             or getattr(engine, "__version__", None) != __version__
         ):
             raise ImportError("incompatible opengams-fast version or ABI")
@@ -190,6 +190,7 @@ def run(rt, source, *, manage_targets=None, on_report=None):
                 raise NotSupportedError(
                     f"Rust engine cannot stage model files: {exc}"
                 ) from exc
+            opts["original_root"] = str(root)
             opts["io_root"] = str(stage)
             payload = json.dumps({"source": source, "options": opts}, allow_nan=False)
             out = invoke(engine, payload, stage)

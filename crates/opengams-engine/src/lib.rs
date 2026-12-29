@@ -85,6 +85,8 @@ pub struct Options {
     pub max_passes: Option<usize>,
     pub allow_file_io: bool,
     pub io_root: Option<std::path::PathBuf>,
+    /// Model directory represented by a private copy in io_root.
+    pub original_root: Option<std::path::PathBuf>,
     pub allow_exec: bool,
     #[serde(skip)]
     pub host: Option<std::rc::Rc<dyn host::Host>>,
@@ -108,6 +110,7 @@ impl Default for Options {
             max_passes: None,
             allow_file_io: true,
             io_root: None,
+            original_root: None,
             allow_exec: false,
             host: None,
             gams_args: None,
