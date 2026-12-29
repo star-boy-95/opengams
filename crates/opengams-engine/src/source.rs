@@ -133,7 +133,7 @@ struct Variables {
     local: Vars,
     scoped: Vars,
     global: Vars,
-    env: Vars,
+    env: HashMap<String, Option<String>>,
     macros: HashMap<String, macros::Macro>,
     parents: Vec<Vars>,
     args: Option<Vec<String>>,
@@ -151,6 +151,28 @@ impl Variables {
             .or_else(|| self.global.get(name))
             .map(String::as_str)
     }
+    fn env_key(&self, name: &str) -> String {
+        if self.io {
+            name.to_lowercase()
+        } else {
+            name.to_owned()
+        }
+    }
+
+    /// An exact local definition or removal is authoritative. Restricted
+    /// jobs must reject a lookup that would require the process environment.
+    fn environment(&self, name: &str, line: usize) -> Result<Option<&str>> {
+        match self.env.get(&self.env_key(name)) {
+            Some(value) => Ok(value.as_deref()),
+            None if self.io => Ok(None),
+            None => Err(Diagnostic::lex(
+                line,
+                1,
+                format!("%sysenv.{name}% is disabled in restricted/Studio mode"),
+            )),
+        }
+    }
+
     fn expand(&self, text: &str, line: usize, flat: usize) -> Result<String> {
         let mut out = String::new();
         let mut tail = text;
@@ -196,7 +218,7 @@ impl Variables {
                     }
                     out.push_str(value);
                 } else if let Some((family, k)) = key.split_once('.') {
-                    let require = || {
+                    let require = |key: &str| {
                         if !self.io {
                             Err(Diagnostic::lex(
                                 line,
@@ -215,7 +237,7 @@ impl Variables {
                         ("system", "nullfile") => "/dev/null".to_owned(),
                         ("system", "gamsrelease") => "55.2".to_owned(),
                         ("system", "fn" | "fp" | "fe" | "ifile" | "incname") => {
-                            require()?;
+                            require(&key)?;
                             match k {
                                 "fn" => self
                                     .primary
@@ -241,17 +263,17 @@ impl Variables {
                                 format!("Unsupported system variable %{key}%"),
                             ));
                         }
-                        ("sysenv", k) => self
-                            .env
-                            .get(k)
-                            .cloned()
-                            .unwrap_or_else(|| format!("%{name}%")),
+                        ("sysenv", k) => {
+                            let original = name.split_once('.').map_or(k, |(_, key)| key);
+                            self.environment(original, line)?
+                                .map_or_else(|| format!("%{name}%"), String::from)
+                        }
                         ("gams", "wdir" | "workdir" | "scrdir" | "optdir") => {
                             let k = if k == "workdir" { "wdir" } else { k };
                             let dir = if let Some(dir) = self.gams.get(k) {
                                 std::env::current_dir().unwrap_or_default().join(dir)
                             } else {
-                                require()?;
+                                require(&format!("gams.{k}"))?;
                                 if k == "scrdir" {
                                     self.scratch.directory(self.io_root.as_deref(), line)?
                                 } else {
@@ -975,11 +997,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     };
                     exchange::embedded(&ctx, result, &block)?;
                     for (key, value) in &result.env {
-                        if let Some(value) = value {
-                            vars.env.insert(key.to_lowercase(), value.clone());
-                        } else {
-                            vars.env.remove(&key.to_lowercase());
-                        }
+                        vars.env.insert(vars.env_key(key), value.clone());
                     }
                     continue 'input;
                 }
@@ -1236,14 +1254,10 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     if key.eq_ignore_ascii_case("gdxcompress") {
                         result.compress = Some(name == "setenv" && unquote(value) == "1");
                     }
-                    result.env.insert(
-                        key.into(),
-                        (name == "setenv").then(|| unquote(value).into()),
-                    );
-                    if name == "setenv" {
-                        vars.env.insert(key.to_lowercase(), unquote(value).into());
-                    } else {
-                        vars.env.remove(&key.to_lowercase());
+                    let local = (name == "setenv").then(|| unquote(value).to_owned());
+                    result.env.insert(key.into(), local.clone());
+                    vars.env.insert(vars.env_key(key), local);
+                    if name == "dropenv" {
                         tail = value;
                     }
                 }
@@ -1553,5 +1567,37 @@ mod tests {
             ..Job::default()
         });
         assert_eq!(v["state"]["params"]["x"]["records"][0][1], 2., "{v}");
+    }
+
+    #[test]
+    fn restricted_substitutions_and_predicates_share_the_same_environment() {
+        let restricted = |source: &str| {
+            preprocess(&Job {
+                source: source.into(),
+                options: crate::Options {
+                    allow_file_io: false,
+                    ..Default::default()
+                },
+            })
+        };
+        for text in [
+            "$abort %sysenv.JobVar%",
+            "$set s %SYSENV.JobVar%\n$abort %s%",
+            "$if setenv JobVar $abort",
+        ] {
+            let e = restricted(text).unwrap_err();
+            assert_eq!(e.line, 1);
+            assert_eq!(
+                e.message,
+                "%sysenv.JobVar% is disabled in restricted/Studio mode"
+            );
+        }
+        let e = restricted("$abort %gams.workdir%").unwrap_err();
+        assert_eq!(
+            e.message,
+            "%gams.wdir% is disabled in restricted/Studio mode"
+        );
+        let p=restricted("$setenv JobVar local\n$if setenv JobVar $log %sysenv.JobVar%\n$dropenv JobVar\n$if not setenv JobVar $log gone").unwrap();
+        assert_eq!(p.log, ["local", "gone"]);
     }
 }
