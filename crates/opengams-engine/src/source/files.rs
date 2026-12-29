@@ -16,7 +16,7 @@ impl Scratch {
         self.0.get().map(PathBuf::as_path)
     }
 
-    pub(super) fn directory(&self, root: Option<&Path>, line: usize) -> Result<PathBuf> {
+    pub(crate) fn directory(&self, root: Option<&Path>, line: usize) -> Result<PathBuf> {
         use std::fs::DirBuilder;
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);

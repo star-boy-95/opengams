@@ -248,6 +248,18 @@ impl<'a> Runtime<'a> {
         if let Some(values) = overrides {
             self.apply_overrides(values)?;
         }
+        let execution = self.execute_statements();
+        // Keep output explaining a runtime error, without replacing the
+        // original error if a deferred write itself fails. An engine gap
+        // is not a completed run of the program.
+        if matches!(&execution, Err(e) if e.kind == "Unsupported") {
+            return execution;
+        }
+        execution.and(self.close_outputs())?;
+        self.finish_system()
+    }
+
+    fn execute_statements(&mut self) -> Result<()> {
         let mut env = Env::new();
         for stmt in &self.program.statements {
             match stmt {
@@ -283,8 +295,7 @@ impl<'a> Runtime<'a> {
                 None => {}
             }
         }
-        self.close_outputs()?;
-        self.finish_system()
+        Ok(())
     }
 
     pub(crate) fn notice(&mut self, message: String) {
