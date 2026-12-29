@@ -2,6 +2,7 @@
 //! the result in original units before exposing the solution to statements.
 mod branch;
 mod interface;
+mod recheck;
 mod simplex;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
@@ -18,6 +19,15 @@ fn clean(x: f64, tol: f64) -> f64 {
 }
 
 pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
+    let start = std::time::Instant::now();
+    let out = choose(p, s, requested)?;
+    if out.model_status == 1 && requested != "bnb" && p.cols.iter().any(|v| v.integer) {
+        return recheck::check(p, s, out, start);
+    }
+    Ok(out)
+}
+
+fn choose(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let integer = s.kind == "mip";
     if requested == "simplex" && integer || requested == "bnb" && !integer {
         return Err(Diagnostic::gap(

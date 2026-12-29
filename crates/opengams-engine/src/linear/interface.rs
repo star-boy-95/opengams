@@ -62,7 +62,7 @@ impl Interface {
                 .map(|&v| v as i32),
             relative_gap: Some(option("optcr", 1e-6)),
             absolute_gap: (!scipy_mip).then(|| option("optca", 1e-9)),
-            disable_presolve: scipy_mip,
+            disable_presolve: scipy_mip || p.options.contains_key("_without_presolve"),
             default_feasibility: scipy_mip,
             default_small_matrix: self == Self::Scipy,
         }

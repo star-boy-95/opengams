@@ -316,6 +316,41 @@ impl Certificate {
         self.bounds.iter().any(Range::empty) || self.tighten(&mut self.bounds.clone(), 16).is_none()
     }
 
+    pub fn exact_point(&self, x: &[f64]) -> Option<Vec<f64>> {
+        self.snap(x, &[])?.iter().map(ToPrimitive::to_f64).collect()
+    }
+
+    /// Build a challenger in the original units. Retain the objective's
+    /// free bounds and include a margin on continuous endpoints. A trial
+    /// can only suggest another point, never prove the original optimum.
+    pub fn narrowed(&self, p: &Problem) -> Option<Problem> {
+        let mut bounds = self.bounds.clone();
+        self.tighten(&mut bounds, 5)?;
+        let mut trial = p.clone();
+        for (v, b) in trial.cols.iter_mut().zip(bounds).skip(1) {
+            if let Some(lo) = b.lower {
+                let x = lo.to_f64()?;
+                v.lo = v.lo.max(if v.integer {
+                    x
+                } else {
+                    x - (1e-12 * x.abs() + 1e-300)
+                });
+            }
+            if let Some(hi) = b.upper {
+                let x = hi.to_f64()?;
+                v.up = v.up.min(if v.integer {
+                    x
+                } else {
+                    x + (1e-12 * x.abs() + 1e-300)
+                });
+            }
+            if v.lo > v.up {
+                return None;
+            }
+        }
+        Some(trial)
+    }
+
     pub fn has_exact_point(&self, primal: &[f64]) -> bool {
         self.snap(primal, &[]).is_some()
     }
