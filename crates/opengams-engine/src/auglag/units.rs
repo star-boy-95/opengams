@@ -195,6 +195,13 @@ impl<'a> Point<'a> {
     }
 }
 
+pub(super) enum Scale {
+    Original,
+    Start,
+    /// Assess the initial and returned points in the same units.
+    AfterSolve,
+}
+
 /// A retry has its own search coordinates. Discard its prices and fit
 /// fresh ones after restoring the original variables.
 pub(super) struct Retry {
@@ -230,21 +237,22 @@ pub(super) fn large_units(p: &Problem, x: &[f64]) -> Sizes {
         .collect()
 }
 
-fn objective_factor(p: &Problem, row: usize, coef: f64) -> f64 {
+fn objective_factor(p: &Problem, row: usize, coef: f64, trial: Option<&[f64]>) -> f64 {
     let r = &p.rows[row];
-    let x = p.cols.iter().map(|v| v.initial).collect::<Vec<_>>();
+    let initial = p.cols.iter().map(|v| v.initial).collect::<Vec<_>>();
+    let x = trial.unwrap_or(&initial);
     let near = p
         .cols
         .iter()
-        .zip(&x)
+        .zip(x)
         .map(|(v, &a)| (a + 0.01 * a.abs().max(1.)).max(v.lo).min(v.up))
         .collect::<Vec<_>>();
     let mut size = 0_f64;
-    for (i, point) in [&x, &near].into_iter().enumerate() {
+    for (i, point) in [initial.as_slice(), x, &near].into_iter().enumerate() {
         let grad = match all_slopes(r, point) {
             Some(g) => g,
-            None if i == 1 && size > 0. && size < 1e-2 => {
-                std::borrow::Cow::Owned(nearby_slopes(p, r, &x, 0.01))
+            None if i == 2 && size > 0. && size < 1e-2 => {
+                std::borrow::Cow::Owned(nearby_slopes(p, r, x, 0.01))
             }
             None => continue,
         };
@@ -267,7 +275,7 @@ impl Retry {
         model: &Model<'_>,
         start: &[f64],
         units: Sizes,
-        scale_objective: bool,
+        scale: Scale,
     ) -> Option<Self> {
         let mut p = model.p.clone();
         let row = model.obj.row?;
@@ -295,10 +303,22 @@ impl Retry {
                 }
             }
         }
-        let factor = if scale_objective {
-            objective_factor(&p, row, coef)
-        } else {
-            1.
+        let factor = match scale {
+            Scale::Original => 1.,
+            Scale::Start => objective_factor(&p, row, coef, None),
+            Scale::AfterSolve if units.is_empty() => {
+                // A power of two at least as large as the desired scale
+                // keeps binary coefficients exact when the independent
+                // solver collects an outer product into an inner sum.
+                let k = objective_factor(model.p, row, coef, Some(start));
+                if p.rows[row].affine.is_some() {
+                    k
+                } else {
+                    let lower = f64::from_bits(k.to_bits() & (0x7ff_u64 << 52));
+                    if lower < k { lower * 2. } else { lower }
+                }
+            }
+            Scale::AfterSolve => return None,
         };
         let r = &mut p.rows[row];
         if factor != 1. {
@@ -376,6 +396,10 @@ impl Retry {
             });
         }
         Some(m)
+    }
+
+    pub(super) fn scaled(&self) -> bool {
+        self.factor != 1.
     }
 
     pub(super) fn restore(&self, mut x: Vec<f64>) -> Option<Vec<f64>> {

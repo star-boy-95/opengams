@@ -1038,4 +1038,23 @@ mod tests {
         assert_eq!(units::solver_shift(r), Some(0.));
         assert_eq!(r.level_shift, -6.);
     }
+
+    #[test]
+    fn a_tiny_objective_needs_room_for_independent_scaled_confirmation() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        for (limit, status) in [(20, 7), (40, 2)] {
+            let out = solve_source(&format!(
+                "positive variable x; variable z; equations o,b; o..z=e=1e-4*log(x); b..x=l=10; x.l=10; option iterlim={limit}; model m/all/; solve m using nlp max z;"
+            ));
+            assert_eq!(out["solves"][0]["model_status"], status, "{out}");
+            assert!(
+                out["state"]["models"]["m"]["results"]["iterusd"]
+                    .as_f64()
+                    .unwrap()
+                    <= f64::from(limit)
+            );
+        }
+    }
 }

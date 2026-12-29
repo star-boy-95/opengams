@@ -1,6 +1,6 @@
 //! Correct small allocations and price errors in the original units. The
 //! penalty solver's prediction of an improvement is never a certificate.
-use super::units::{Retry, Sizes, large_units};
+use super::units::{Retry, Scale, Sizes, large_units};
 use super::{Clock, Model, Solution, TOL, empty, stationarity::all_slopes, sum, verify};
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
@@ -182,7 +182,7 @@ impl Refinement<'_> {
         if !linear && sizes.is_empty() {
             sizes = large_units(m.p, start);
         }
-        let mut retry = Retry::new(m, start, sizes, true)?;
+        let mut retry = Retry::new(m, start, sizes, Scale::Start)?;
         let solution = if linear {
             retry.p.options.insert("iterlim".into(), f64::from(left));
             retry.p.options.insert(

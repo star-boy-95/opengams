@@ -2,14 +2,54 @@
 //! at the auglag point and positive curvature. The corroborating backend
 //! never supplies a replacement solution or prices to the caller.
 use super::{
-    Bounds, Clock, Model, Solution, TOL, curvature,
-    units::{Retry, Sizes, large_units},
+    Bounds, Clock, Model, Problem, Solution, TOL, curvature,
+    units::{Retry, Scale, Sizes, large_units},
     verify,
 };
 use crate::algebra::Step;
 use crate::arithmetic::Op;
 use crate::ast::Solve;
 use crate::generate::residual::ulp;
+
+fn verdict(result: Solution, n: usize, left: i32, clock: &Clock) -> Option<(Vec<f64>, i32)> {
+    (matches!(result.model_status, 1 | 2)
+        && result.solve_status == 1
+        && (0..=left).contains(&result.iterations)
+        && !clock.expired()
+        && result.primal.len() == n
+        && result.primal.iter().all(|v| v.is_finite()))
+    .then_some((result.primal, result.iterations))
+}
+
+/// An absolute stopping tolerance cannot corroborate a tiny objective.
+/// Require a second checked solve in smaller objective units, charging
+/// both attempts to the same iteration and wall-clock budgets.
+fn independent(
+    p: &mut Problem,
+    s: &Solve,
+    clock: &Clock,
+    limit: i32,
+    near_bound: bool,
+) -> Option<(Vec<f64>, i32)> {
+    let run = |p: &mut Problem, left: i32| {
+        let seconds = clock.seconds - clock.started.elapsed().as_secs_f64();
+        if left <= 0 || seconds <= 0. {
+            return None;
+        }
+        p.options.insert("iterlim".into(), f64::from(left));
+        p.options.insert("reslim".into(), seconds);
+        let result = crate::nonlinear::solve_from(p, s, false, None, near_bound).ok()?;
+        verdict(result, p.cols.len(), left, clock)
+    };
+    let (x, used) = run(p, limit)?;
+    let model = Model::new(p, s.maximize);
+    let mut scaled = Retry::new(&model, &x, Sizes::new(), Scale::AfterSolve)?;
+    if !scaled.scaled() {
+        return Some((x, used));
+    }
+    let (y, extra) = run(&mut scaled.p, limit - used)?;
+    Some((scaled.restore(y)?, used + extra))
+}
 
 impl Model<'_> {
     pub(super) fn smooth(&self) -> bool {
@@ -57,7 +97,7 @@ impl Model<'_> {
                 sizes.entry(j).or_insert(x[j].abs());
             }
         }
-        let scaled = Retry::new(self, x, sizes.clone(), false)?;
+        let scaled = Retry::new(self, x, sizes.clone(), Scale::Original)?;
         let b = Bounds::new(&scaled.p.cols, true);
         let point = scaled.p.cols.iter().map(|v| v.initial).collect::<Vec<_>>();
         let mut moved = b.nudge(&point, 0.5, false);
@@ -95,8 +135,8 @@ impl Model<'_> {
     ) -> Option<Solution> {
         let x = &candidate.primal;
         let mut sizes = large_units(self.p, x);
-        let independent = opengams_native::nonlinear::available();
-        let starts = if independent {
+        let independent_available = opengams_native::nonlinear::available();
+        let starts = if independent_available {
             vec![x.clone()]
         } else {
             self.distinct_starts(&candidate, &mut sizes)?
@@ -106,8 +146,13 @@ impl Model<'_> {
             if left <= 0 || clock.expired() {
                 return None;
             }
-            let mut check = Retry::new(self, &start, sizes.clone(), !independent)?;
-            let other = if independent {
+            let scale = if independent_available {
+                Scale::Original
+            } else {
+                Scale::Start
+            };
+            let mut check = Retry::new(self, &start, sizes.clone(), scale)?;
+            let (other, used) = if independent_available {
                 // Match the registry's independent confirmation step.
                 // No automatic solver selection, recursion or fallback.
                 let near_bound = check
@@ -120,31 +165,14 @@ impl Model<'_> {
                             && (cost != 0. || v.lo < v.initial && v.initial < v.up)
                             && (v.initial - v.lo).min(v.up - v.initial) < 0.01
                     });
-                let seconds = clock.seconds - clock.started.elapsed().as_secs_f64();
-                if seconds <= 0. {
-                    return None;
-                }
-                check
-                    .p
-                    .options
-                    .insert("iterlim".into(), f64::from(left.min(3000)));
-                check.p.options.insert("reslim".into(), seconds);
-                crate::nonlinear::solve_from(&check.p, s, false, None, near_bound).ok()?
+                independent(&mut check.p, s, clock, left.min(3000), near_bound)?
             } else {
                 let mut m = check.solver(self)?;
                 let out = m.run(clock, left)?;
-                m.finish(out, clock, s.line).ok()?
+                verdict(m.finish(out, clock, s.line).ok()?, x.len(), left, clock)?
             };
-            candidate.iterations = candidate.iterations.saturating_add(other.iterations);
-            if !matches!(other.model_status, 1 | 2)
-                || other.solve_status != 1
-                || other.iterations > left
-                || clock.expired()
-                || other.primal.len() != x.len()
-            {
-                return None;
-            }
-            let y = check.restore(other.primal)?;
+            candidate.iterations += used;
+            let y = check.restore(other)?;
             if !verify::supports(self.p, &y)
                 || !verify::unchanged(self.p, &y, true, s.line).ok()?
                 || self.improves(&y, x, TOL)?
