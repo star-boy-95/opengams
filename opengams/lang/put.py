@@ -332,11 +332,11 @@ class PutFiles:
         attrs = f.attrs
         width = None if item.width is None else self._whole(item.width, env, 0, "field width")
         decimals = None if item.decimals is None else self._whole(item.decimals, env, 0, "number of decimals")
-        if decimals is not None and decimals > 20:
-            raise EvaluationError(f"Invalid put number of decimals {decimals}", self._line)
         delimited = attrs["pc"] in _DELIMITERS
         text = self.text(expr, env)
         if text is None:
+            if decimals is not None and decimals > 20:
+                raise EvaluationError(f"Invalid put number of decimals {decimals}", self._line)
             if width is None:
                 width = attrs["nw"]
             out = format_number(

@@ -122,7 +122,7 @@ Topeka          2.1                     2.4
 The layout is that of the GAMS User's Guide:
 
 - `8` is the line of the `display` statement.
-- Labels are in the order in which they first occur in the program (`t1`, `t2`, `t10`) and are spelled as there.
+- Labels are in the order in which they first occur in the program (`t1`, `t2`, `t10`) and are spelled as there. Sets follow this same order: if a set's labels appeared in another order earlier in the program, `ord`, `.ord` and lags (such as `t-1`) stop with an error unless you declare the set first or write `$offOrder`. The set attribute `.uel` gives a label's place in this list.
 - An empty place is a zero. If all values are zero, you see `( ALL       0.000 )`.
 - A number that is too small or too large for the table has an exponent: `1.300000E-4` is 0.00013. Only an exact zero is shown as `0.000`.
 - `option decimals` and `option price:2` apply to the `display` statements after them.
@@ -134,13 +134,13 @@ In the versions up to 0.4.2, labels were in alphabetical order and small numbers
 
 ### Change data for one run
 
-`--param` replaces the value of a scalar, or of one element of a one-dimensional parameter. It can be repeated:
+`--param` replaces the value of a scalar, or of one element of a parameter (join labels with dots, as in `a.seattle=400` or `d.seattle.chicago=5`). It can be repeated:
 
 ```bash
 opengams run trnsport.gms --param f=120 --param a.seattle=400
 ```
 
-`--gams-arg` passes an option of the GAMS command line. For `gams model.gms --scenario=base`, where the model uses `%scenario%`, write:
+`--gams-arg` passes an option of the GAMS command line. For `gams model.gms --scenario=base`, where the model uses `%scenario%`, write (keeping the `=` before `--` so the option is not misread):
 
 ```bash
 opengams run trnsport.gms --gams-arg=--scenario=base
@@ -304,12 +304,13 @@ For safety, only your own computer can reach Studio, and models in it cannot rea
 
 ## 6. GDX, Excel and GAMS Connect
 
-- **GDX:** `$gdxin`, `$load`, `execute_load`, `execute_unload` and their variants read and write GDX files of version 7. You need no GAMS library. See [Tutorial 3](tutorials/03_gdx_ogdx_connect.md).
+- **GDX:** `$gdxin`, `$load`, `execute_load`, `execute_unload` and their variants read and write GDX files of version 7. You need no GAMS library. Like GAMS, `execute_load` adds no labels that the program does not already mention (records with unknown labels are left out, and `execute_loaddc` stops); use `$gdxin` and `$load` when loading new labels from a file. See [Tutorial 3](tutorials/03_gdx_ogdx_connect.md).
 - **OGDX:** a file name that ends in `.json` gives OGDX, a text format of OpenGAMS with the same content. Files from version 0.4.2 and older can still be read, but [hold less](FEATURE_SUPPORT.md#gdx-and-ogdx-files).
 - **Special values** such as `NA` and `EPS` are kept in GDX, OGDX and `gdxxrw`. With CSV files, GAMS Connect and Python, see the [table](FEATURE_SUPPORT.md#gdx-and-ogdx-files).
 - **A damaged data file** stops the program with an error that names the file.
 - **Excel:** `$call gdxxrw ...` and `execute 'gdxxrw ...'` work without the GAMS program, for `.xlsx` files. They need `opengams[excel]` and `--allow-exec`. If a workbook was saved without the results of its formulas, OpenGAMS computes common formulas itself. For others it prints a warning and reads the cell as empty or as an Excel error.
 - **GAMS Connect:** `embeddedCode Connect:` works with `--allow-exec`.
+- **Embedded Python:** `$onEmbeddedCode Python:` and `embeddedCode Python:` work with `--allow-exec`. Functions, classes and variables defined in one section stay available in later sections of the same run.
 
 The exact limits are in the [feature list](FEATURE_SUPPORT.md#6-data-exchange-excel-embedded-python--interfaces).
 
@@ -365,4 +366,4 @@ Existing models often contain a line such as `option nlp = conopt4;`. OpenGAMS t
 
 ## 8. Next steps
 
-The [tutorials](tutorials/README.md) develop four complete examples: scenarios in GAMS, models in Python, data exchange, and equilibrium models.
+The [tutorials](tutorials/README.md) develop five complete examples: scenarios in GAMS, models in Python, data exchange, equilibrium models, and a small open-economy CGE model.

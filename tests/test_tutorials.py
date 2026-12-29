@@ -30,6 +30,7 @@ EXPECTED_TUTORIAL_FILES = [
     "02_opengamspy.md",
     "03_gdx_ogdx_connect.md",
     "04_mcp_equilibrium.md",
+    "05_small_cge.md",
 ]
 
 _FENCE_RE = re.compile(
@@ -296,6 +297,123 @@ class TutorialExecutionTests(unittest.TestCase):
             self.assertGreater(len(ns["bad"]), 0)
             self.assertIn("Caught expected sense/bound mismatch:", out)
             self.assertIn("Caught expected non-square MCP error:", out)
+
+    def test_tutorial_05_small_cge_numeric_results(self) -> None:
+        blocks = extract_code_blocks(TUTORIALS_DIR / "05_small_cge.md")
+        self.assertEqual([b.lang for b in blocks], ["gams"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = run_gams(blocks[0].code, base_dir=tmp)
+            self.assertEqual(len(ctx.solves), 4)
+            for solve in ctx.solves:
+                self.assertEqual(solve.result.model_status, ModelStatus.SOLVED)
+
+            self.assertLess(ctx.params["base_err"].get(()), 1e-7)
+            self.assertLess(ctx.params["walras_base"].get(()), 1e-7)
+            self.assertLess(ctx.params["hom_price_err"].get(()), 1e-6)
+            self.assertLess(ctx.params["hom_qty_err"].get(()), 1e-6)
+
+            macro = ctx.params["macro_res"]
+            self.assertAlmostEqual(macro.get(("real_gdp", "tar_tax")), 0.460865, places=5)
+            self.assertAlmostEqual(macro.get(("real_gdp", "tar_sav")), 0.362431, places=5)
+            self.assertAlmostEqual(macro.get(("welfare_ev", "tar_tax")), -0.393426, places=5)
+            self.assertAlmostEqual(macro.get(("welfare_ev", "tar_sav")), 4.924468, places=5)
+            self.assertAlmostEqual(macro.get(("gov_rev", "tar_sav")), -21.345508, places=5)
+
+            sec = ctx.params["sec_res"]
+            self.assertAlmostEqual(sec.get(("agr", "output", "tar_tax")), 5.741774, places=5)
+            self.assertAlmostEqual(sec.get(("mfg", "imports", "tar_tax")), 20.493431, places=5)
+            self.assertAlmostEqual(sec.get(("srv", "exports", "tar_sav")), 8.148716, places=5)
+
+            fac = ctx.params["fac_res"]
+            self.assertAlmostEqual(fac.get(("lab", "tar_tax")), 5.478580, places=5)
+            self.assertAlmostEqual(fac.get(("cap", "tar_tax")), 4.087167, places=5)
+
+            pq = ctx.params["pq_res"]
+            self.assertAlmostEqual(pq.get(("mfg", "tar_tax")), 0.966815, places=5)
+            self.assertAlmostEqual(pq.get(("mfg", "tar_sav")), 0.965696, places=5)
+            self.assertAlmostEqual(pq.get(("srv", "tar_tax")), 1.035484, places=5)
+
+            fiscal = ctx.params["fiscal"]
+            self.assertAlmostEqual(fiscal.get(("tar_tax", "gov_sav")), 20.0, places=5)
+            self.assertAlmostEqual(fiscal.get(("tar_tax", "ty_pct")), 19.313793, places=5)
+            self.assertAlmostEqual(fiscal.get(("tar_sav", "gov_sav")), -11.695759, places=5)
+
+            csv_path = Path(tmp) / "cge_results.csv"
+            self.assertTrue(csv_path.is_file())
+            with csv_path.open(encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertEqual(len(rows), 19)
+            by_key = {(r["group"].strip(), r["name"].strip(), r["indicator"].strip()): r for r in rows}
+            self.assertAlmostEqual(float(by_key[("macro", "", "real_gdp")]["tar_tax"]), 0.460865, places=5)
+            self.assertAlmostEqual(float(by_key[("macro", "", "welfare_ev")]["tar_sav"]), 4.924468, places=5)
+            self.assertAlmostEqual(float(by_key[("sector", "mfg", "imports")]["tar_tax"]), 20.493431, places=5)
+            self.assertAlmostEqual(float(by_key[("price_level", "mfg", "pq")]["tar_tax"]), 0.966815, places=5)
+
+    def test_tutorial_05_small_cge_zero_sam_cells(self) -> None:
+        """Tutorial 5 handles zero imports, zero exports, single-factor sectors, and zero final demand."""
+        blocks = extract_code_blocks(TUTORIALS_DIR / "05_small_cge.md")
+        zero_sam = """Table SAM(ac,acp) 'Social Accounting Matrix (row receives, column pays)'
+          agr   mfg   srv   lab   cap    tm    ty    hh   gov   inv   row
+   agr     10    30    10                            30                40
+   mfg     20    60   140                                  20   100    80
+   srv     10    30    50                           314    60    20
+   lab     80    70   150
+   cap          110    90
+   tm            20     4
+   ty                                                76
+   hh                       300   200
+   gov                                   24    76
+   inv                                               80    20          20
+   row          100    40 ;"""
+        modified = re.sub(r"Table SAM\(ac,acp\).*?;", zero_sam, blocks[0].code, count=1, flags=re.DOTALL)
+        self.assertNotEqual(modified, blocks[0].code)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = run_gams(modified, base_dir=tmp)
+            self.assertEqual(len(ctx.solves), 4)
+            for solve in ctx.solves:
+                self.assertEqual(solve.result.model_status, ModelStatus.SOLVED)
+
+            self.assertLess(ctx.params["base_err"].get(()), 1e-7)
+            self.assertLess(ctx.params["walras_base"].get(()), 1e-7)
+            self.assertLess(ctx.params["hom_price_err"].get(()), 1e-6)
+            self.assertLess(ctx.params["hom_qty_err"].get(()), 1e-6)
+            for scen in ("tar_tax", "tar_sav"):
+                self.assertLess(ctx.params["walras_chk"].get((scen,)), 1e-7)
+
+            sec = ctx.params["sec_res"]
+            self.assertNotIn(("agr", "imports", "tar_tax"), sec.values)
+            self.assertNotIn(("srv", "exports", "tar_tax"), sec.values)
+            self.assertGreater(sec.get(("mfg", "imports", "tar_tax")), 0.0)
+            self.assertAlmostEqual(ctx.params["macro_res"].get(("real_gdp", "tar_tax")), 0.371403, places=5)
+
+    def test_tutorial_05_skipped_excerpts_match_full_program(self) -> None:
+        """Every non-empty line in skipped GAMS excerpts of tutorial 05 appears in the full program."""
+        text = (TUTORIALS_DIR / "05_small_cge.md").read_text(encoding="utf-8")
+        skipped: list[str] = []
+        runnable: list[str] = []
+        for match in _FENCE_RE.finditer(text):
+            if match.group("lang").lower() not in ("gams", "gms"):
+                continue
+            meta = (match.group("meta") or "").lower()
+            if "skip" in meta:
+                skipped.append(match.group("body"))
+            else:
+                runnable.append(match.group("body"))
+
+        self.assertEqual(len(runnable), 1)
+        self.assertGreaterEqual(len(skipped), 10)
+        full_lines = {"".join(line.split()) for line in runnable[0].splitlines() if line.strip()}
+        for idx, snippet in enumerate(skipped, start=1):
+            for line in snippet.splitlines():
+                norm = "".join(line.split())
+                if norm:
+                    self.assertIn(
+                        norm,
+                        full_lines,
+                        f"Skipped excerpt {idx} line not in full program: {line!r}",
+                    )
 
 
 if __name__ == "__main__":

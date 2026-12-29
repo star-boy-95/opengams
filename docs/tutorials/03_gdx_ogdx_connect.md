@@ -130,6 +130,8 @@ with tempfile.TemporaryDirectory() as tmp:
 
 `execute_unload` writes a GDX file and `execute_load` reads one. `x_saved = x.l` loads the levels of `x` into a parameter. `active_plants < c.dim1` loads all labels in the first position of `c` into a set.
 
+`execute_load` only loads records whose labels already appear in the program (records with unknown labels are left out with a message, and `execute_loaddc` stops). Here `i` and `j` already list all plants and markets; to load new labels from a GDX file into a fresh program, use `$gdxin` and `$load` as shown next.
+
 ```gams
 $title Binary GDX Unload, Field Extraction, and Domain Projection
 
@@ -179,7 +181,7 @@ Display z_saved, active_plants, active_markets, x_saved ;
 
 ### One model prepares the data, another one solves
 
-`$gdxin` and `$load` read data before the model is built. Here, a first program writes `inputs.gdx` and a second one uses it. Python runs both:
+`$gdxin` and `$load` read data before the model is built. Unlike `execute_load`, `$load` adds the labels from the GDX file to the program, so the second model can declare `Sets i(*), j(*)` without listing their elements first. Here, a first program writes `inputs.gdx` and a second one uses it. Python runs both:
 
 ```python
 import tempfile

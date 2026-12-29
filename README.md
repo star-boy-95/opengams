@@ -148,7 +148,7 @@ A GAMS model can start programs on your computer (`$call`, `execute`, embedded P
 
 - [Getting Started](https://github.com/star-boy-95/opengams/blob/main/docs/GETTING_STARTED.md): installation, commands, data files, choice of solver
 - [MANAGE guide](https://github.com/star-boy-95/opengams/blob/main/docs/MANAGE_GUIDE.md): run MANAGE-WB, step by step
-- [Tutorials](https://github.com/star-boy-95/opengams/blob/main/docs/tutorials/README.md): four complete examples
+- [Tutorials](https://github.com/star-boy-95/opengams/blob/main/docs/tutorials/README.md): five complete examples
 - [Feature list](https://github.com/star-boy-95/opengams/blob/main/docs/FEATURE_SUPPORT.md): what is supported, and how it differs from GAMS
 - [Roadmap](https://github.com/star-boy-95/opengams/blob/main/docs/ROADMAP.md) and [changelog](https://github.com/star-boy-95/opengams/blob/main/CHANGELOG.md)
 - For developers: [contributing](https://github.com/star-boy-95/opengams/blob/main/CONTRIBUTING.md), [architecture](https://github.com/star-boy-95/opengams/blob/main/docs/ARCHITECTURE.md), [profiling](https://github.com/star-boy-95/opengams/blob/main/docs/PROFILING.md), [code of conduct](https://github.com/star-boy-95/opengams/blob/main/CODE_OF_CONDUCT.md)
