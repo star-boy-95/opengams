@@ -164,6 +164,23 @@ class CompareTests(unittest.TestCase):
 
 
 class TrustedReplayTests(unittest.TestCase):
+    def test_large_observation_can_release_the_worker_before_decoding(self):
+        from types import SimpleNamespace
+
+        from reference import ROOT
+        from run import Runner
+
+        worker = Runner(release_on_reply=True)
+        with TemporaryDirectory() as work:
+            args = SimpleNamespace(
+                work=Path(work), timeout=15, bin=ROOT / "target/debug/ogrun"
+            )
+            data = {"source": "scalar x /2/;", "options": {"io_root": work}}
+            for _ in range(2):
+                out, _ = worker.run(args, data)
+                self.assertIn("state", out)
+                self.assertIsNone(worker.proc)
+
     def test_explicit_opt_in(self):
         from types import SimpleNamespace
 

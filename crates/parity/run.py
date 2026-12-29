@@ -212,7 +212,9 @@ def time_limit(signum, frame):
 class Runner:
     """One Rust process, with isolated state and a watchdog for every job."""
 
-    proc = None
+    def __init__(self, *, release_on_reply=False):
+        self.proc = None
+        self.release_on_reply = release_on_reply
 
     def close(self):
         if self.proc is not None:
@@ -232,6 +234,11 @@ class Runner:
         # snapshot can contain millions of records. Host messages are
         # objects and must keep the actual paths until execution ends.
         if line.startswith(b"["):
+            # Once the final reply has arrived, a large recording need
+            # not keep the worker's heap while decoding both snapshots.
+            # Host requests are objects and must keep the worker alive.
+            if self.release_on_reply:
+                self.close()
             line = line.replace(self.root, b"<work>")
         return json.loads(line)
 

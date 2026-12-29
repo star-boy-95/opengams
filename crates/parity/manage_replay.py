@@ -136,7 +136,7 @@ def workflow(args):
         REFERENCE.check_recording(recording)
     if recording and not (recording / "job-001" / "expected.gz").is_file():
         raise ValueError("Supply the capture directory WORK/private/manage")
-    engine = Runner()
+    engine = Runner(release_on_reply=bool(recording))
     observations = []
     step_args = {}
     execute = runner._execute_step
