@@ -390,7 +390,7 @@ impl Runtime<'_> {
         #[cfg(feature = "native")]
         if stmt.kind == "mcp" && (requested == "mcp" || requested == "auto" && p.rows.len() <= 500)
         {
-            return crate::mcp::solve(p, stmt);
+            return crate::mcp::solve(p, stmt, requested == "auto");
         }
         #[cfg(feature = "native")]
         if matches!(

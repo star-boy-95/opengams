@@ -1,10 +1,51 @@
 //! Mixed complementarity problems. Solver candidates and the exact
 //! complementarity certificate use separate representations of each row.
 pub(crate) mod certificate;
+mod newton;
+mod sparse;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::Problem;
 use crate::results::Solution;
+
+#[derive(Debug)]
+enum Stop {
+    Iterations = 2,
+    Time = 3,
+    Precision = 4,
+}
+
+struct Budget {
+    started: std::time::Instant,
+    seconds: f64,
+    limit: i32,
+    iterations: i32,
+}
+impl Budget {
+    fn new(seconds: f64, limit: i32) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            seconds,
+            limit,
+            iterations: 0,
+        }
+    }
+    fn time(&self) -> std::result::Result<(), Stop> {
+        if self.started.elapsed().as_secs_f64() > self.seconds {
+            Err(Stop::Time)
+        } else {
+            Ok(())
+        }
+    }
+    fn count(&mut self) -> std::result::Result<(), Stop> {
+        if self.iterations >= self.limit {
+            return Err(Stop::Iterations);
+        }
+        self.time()?;
+        self.iterations += 1;
+        Ok(())
+    }
+}
 
 /// Explicit matches own their column. The remaining free columns take
 /// the unmatched rows in model order. Unmatched fixed columns have no row.
@@ -63,7 +104,10 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
     })
 }
 
-pub fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
+pub fn solve(p: &Problem, s: &Solve, automatic: bool) -> Result<Solution> {
+    let seconds = p.options.get("reslim").copied().unwrap_or(60.);
+    let limit = p.options.get("iterlim").copied().unwrap_or(100000.) as i32;
+    let budget = Budget::new(if automatic { 0.5 * seconds } else { seconds }, limit);
     if p.cols.iter().any(|v| v.lo > v.up) {
         return Ok(Solution {
             solver: "mcp",
@@ -80,16 +124,52 @@ pub fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
     if certificate::solved(p, &x) {
         return finish(p, s, x, 1, 0);
     }
-    Err(Diagnostic::gap(
-        s.line,
-        "MCP search from a non-solution start",
-    ))
+    if p.rows.len() > 2000 {
+        return Err(Diagnostic::gap(s.line, "built-in MCP search size limit"));
+    }
+    let (point, stop, iterations) = newton::candidate(p, x, budget)
+        .ok_or_else(|| Diagnostic::gap(s.line, "incomplete MCP system"))?;
+    let result = finish(p, s, point, stop, iterations)?;
+    if automatic
+        && result.model_status != 1
+        && result.solve_status != 2
+        && iterations < limit
+        && opengams_native::nonlinear::available()
+    {
+        return Err(Diagnostic::gap(s.line, "MCP fallback through IPOPT"));
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn coupled_rows_refined_to_exact_bounds() {
+        let text = "positive variables x,y; equations e,f; e..x+y=g=3; f..2*x+y=g=4; model m/e.x,f.y/; option mcp=mcp; solve m using mcp;";
+        let out = run(&Job {
+            source: text.into(),
+            ..Default::default()
+        });
+        assert_eq!(out["solves"][0]["model_status"], 1, "{out}");
+        let v = &out["solves"][0]["primal"];
+        let (x, y) = (v[0].as_f64().unwrap(), v[1].as_f64().unwrap());
+        assert!(x >= 0. && y >= 0. && x + y >= 3. - 1e-9 && 2. * x + y >= 4. - 1e-9);
+        assert!(x == 0. || (x + y - 3.).abs() < 1e-9);
+        assert!(y == 0. || (2. * x + y - 4.).abs() < 1e-9);
+    }
+    #[test]
+    fn search_limit_does_not_certify_an_unsolved_equation() {
+        let src =
+            "variable x; equation e; e..x=e=7; model m/e.x/; option iterlim=0; solve m using mcp;";
+        let out = run(&Job {
+            source: src.into(),
+            ..Default::default()
+        });
+        assert_eq!(out["solves"][0]["solve_status"], 2, "{out}");
+        assert_eq!(out["solves"][0]["model_status"], 6);
+    }
     #[test]
     fn active_bound_redefines_a_row_and_reports_the_partner_level() {
         let out = run(&Job {

@@ -355,6 +355,17 @@ pub fn remove_additive_cancellations(steps: &mut [Step]) {
     }
 }
 
+/// Restore the slopes of an affine equation before coefficient collection.
+#[cfg(feature = "native")]
+pub fn slopes(steps: &[Step]) -> Option<Vec<(usize, f64)>> {
+    Exact::rebuild(steps)?
+        .coefficients
+        .into_iter()
+        .filter(|(_, v)| !v.is_zero())
+        .map(|(j, g)| Some((j, g.to_f64()?)))
+        .collect()
+}
+
 /// A rounded zero must not erase a column from the original equation.
 pub fn exactly_zero(ops: &[Step]) -> bool {
     if let [Step::Number(x)] = ops {
