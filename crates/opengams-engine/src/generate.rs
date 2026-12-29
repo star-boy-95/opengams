@@ -1,5 +1,6 @@
 //! Expand equation domains into ordered rows and assign columns at first
 //! use. The objective, when present, is column zero.
+mod matching;
 mod order;
 use crate::algebra::{self, Affine, Step};
 use crate::arithmetic::{Op, truth};
@@ -659,6 +660,9 @@ impl Problem {
         let name = &s.name;
         let kind = s.kind.to_ascii_uppercase();
         let labels = &rt.labels;
+        if s.kind == "mcp" {
+            self.validate_matching(labels, s)?;
+        }
         if s.kind == "cns" {
             let eq = self.rows.iter().filter(|r| r.sense == "e").count();
             let free = self.cols.iter().filter(|v| v.lo != v.up).count();
@@ -724,52 +728,6 @@ impl Problem {
             {
                 return Err(Diagnostic::gap(s.line, "invalid bounds or initial level"));
             }
-        }
-        Ok(())
-    }
-
-    fn match_pairs(
-        &mut self,
-        rt: &Runtime<'_>,
-        s: &Solve,
-        pairs: &BTreeMap<String, String>,
-    ) -> Result<()> {
-        let labels = &rt.labels;
-        let lookup: HashMap<_, _> = self
-            .cols
-            .iter()
-            .enumerate()
-            .map(|(i, c)| ((c.name.as_str(), &c.key), i))
-            .collect();
-        let mut missing = Vec::new();
-        for row in std::mem::take(&mut self.rows) {
-            let mut row = row;
-            if let Some(text) = pairs.get(&row.name)
-                && let Some((_, var)) = text.split_once('.')
-            {
-                row.pair = lookup.get(&(var, &row.key)).copied();
-                if row.pair.is_none() {
-                    if let Some(v) = rt.vars.get(var)
-                        && v.bounds(&row.key).0 == v.bounds(&row.key).1
-                    {
-                        continue;
-                    }
-                    missing.push(format!("{} with {var}", full(labels, &row.name, &row.key)));
-                }
-            }
-            self.rows.push(row);
-        }
-        if !missing.is_empty() {
-            let tail = if missing.len() > 5 { ", ..." } else { "" };
-            return Err(model_error(
-                s,
-                format!(
-                    "MCP model '{}' matches {} equation(s) with variables that do not exist or do not appear in the model: {}{tail}",
-                    s.name,
-                    missing.len(),
-                    missing[..5.min(missing.len())].join(", ")
-                ),
-            ));
         }
         Ok(())
     }
