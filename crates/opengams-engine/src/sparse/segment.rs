@@ -66,11 +66,10 @@ pub(super) fn compatible(rt: &Runtime<'_>, arg: &str, domain: &str, env: &Env) -
         return false;
     }
     if let Some(key) = env.get(arg) {
-        return parent.elements.contains_key(key);
+        return parent.contains(key);
     }
     rt.set(arg).is_some_and(|s| {
-        s.elements.len() <= parent.elements.len()
-            && s.elements.keys().all(|k| parent.elements.contains_key(k))
+        s.elements.len() <= parent.elements.len() && s.elements.keys().all(|k| parent.contains(k))
     })
 }
 
@@ -124,7 +123,7 @@ impl Domain {
                     s.dim == 1
                         && (self.axes.contains(&r.name)
                             || env.controls(&r.name)
-                                && env.get(&r.name).is_some_and(|k| s.elements.contains_key(k)))
+                                && env.get(&r.name).is_some_and(|k| s.contains(k)))
                 })
         };
         self.filters
@@ -307,10 +306,7 @@ impl Domain {
         frame: &mut Env,
     ) -> bool {
         for (axis, &x) in self.axes[pos..].iter().zip(tuple) {
-            if !rt
-                .set(axis)
-                .is_some_and(|s| s.elements.contains_key(&[x][..]))
-            {
+            if !rt.set(axis).is_some_and(|s| s.contains(&[x])) {
                 return false;
             }
             let Some(slot) = frame.get_mut(axis) else {

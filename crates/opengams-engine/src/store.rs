@@ -1,5 +1,6 @@
 //! Sparse records use numeric label ids. Their lexicographic order is the
 //! entry order, independent of the order in which the records were written.
+mod membership;
 use crate::arithmetic::{number, truth};
 use crate::ast::{Key, Labels};
 use serde_json::{Value, json};
@@ -175,6 +176,7 @@ pub struct Set {
     pub stated_dim: Option<usize>,
     pub positions: OnceCell<HashMap<Key, usize>>,
     pub ordered: OnceCell<Vec<Key>>,
+    pub(crate) membership: OnceCell<Option<membership::Members>>,
 }
 
 impl Set {
@@ -199,6 +201,7 @@ impl Set {
         self.reverse.invalidate();
         self.positions.take();
         self.ordered.take();
+        self.membership.take();
     }
     pub fn position(&self, key: &[u32]) -> Option<usize> {
         self.positions

@@ -59,7 +59,7 @@ impl Runtime<'_> {
                 matches!(&self.program.exprs[a].expr,Expr::Ref(index) if env.contains_key(&index.name)
                     && (filter && parent.dim>1 || parent.dim==1 && self.declared_subset(&index.name,domain)))
             });
-            if !controlled && !parent.elements.contains_key(&key[start..end]) {
+            if !controlled && !parent.contains(&key[start..end]) {
                 return false;
             }
             start = end;

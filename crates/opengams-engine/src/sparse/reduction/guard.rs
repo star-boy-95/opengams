@@ -108,7 +108,7 @@ impl Guard<'_> {
                 Test::Absent(input, control) => {
                     input.bind(key);
                     if let Some(mut labels) = input.candidates() {
-                        if labels.any(|x| control.elements.contains_key(&[x][..])) {
+                        if labels.any(|x| control.contains(&[x])) {
                             return Ok(false);
                         }
                     } else {

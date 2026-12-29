@@ -133,6 +133,7 @@ impl crate::store::Set {
                     ),
                 ));
             }
+            self.invalidate();
             while self.elements.len() > 1 {
                 self.elements.pop_last();
             }

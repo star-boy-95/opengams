@@ -255,10 +255,7 @@ impl Domain {
                 let mut present = true;
                 for (name, &label) in self.axes.iter().zip(key) {
                     let value = [label];
-                    if !rt
-                        .set(name)
-                        .is_some_and(|s| s.elements.contains_key(value.as_slice()))
-                    {
+                    if !rt.set(name).is_some_and(|s| s.contains(value.as_slice())) {
                         present = false;
                         break;
                     }
@@ -367,7 +364,7 @@ impl Domain {
             && let Some(scan) = self.axis_scan(rt, pos, env)
         {
             for label in scan {
-                if !set.elements.contains_key(&[label][..]) {
+                if !set.contains(&[label]) {
                     continue;
                 }
                 if let Some(slot) = env.get_mut(name) {
@@ -588,7 +585,7 @@ impl Runtime<'_> {
             return Ok(0.0);
         };
         if attr.is_empty() {
-            return Ok(flag(s.elements.contains_key(k)));
+            return Ok(flag(s.contains(k)));
         }
         let &[id] = k.as_slice() else {
             return Err(Diagnostic::eval(

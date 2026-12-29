@@ -58,10 +58,7 @@ fn binding<'a>(
             if parent.dim != 1
                 || !std::ptr::eq(parent, *active)
                     && (active.elements.len() > parent.elements.len()
-                        || !active
-                            .elements
-                            .keys()
-                            .all(|key| parent.elements.contains_key(key)))
+                        || !active.elements.keys().all(|key| parent.contains(key)))
             {
                 return None;
             }
@@ -162,7 +159,7 @@ fn expand(
         }
         for part in &group.members {
             let slice = &key[part.positions.clone()];
-            if !part.set.elements.contains_key(slice) {
+            if !part.set.contains(slice) {
                 continue 'tuple;
             }
             if let Some(slot) = frame.get_mut(part.name) {

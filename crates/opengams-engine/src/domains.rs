@@ -215,7 +215,7 @@ impl Runtime<'_> {
             let part = key.get(start..end).ok_or_else(|| {
                 Diagnostic::gap(line, format!("inconsistent dimension of '{name}'"))
             })?;
-            if !set.elements.contains_key(part) {
+            if !set.contains(part) {
                 return Ok(Some((d, part)));
             }
             start = end;
