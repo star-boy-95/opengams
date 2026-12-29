@@ -437,6 +437,19 @@ def summary_row(group, observations):
 
 def report(work):
     rows = []
+    flow = work / "manage.jsonl"
+    integrated = False
+    if flow.exists():
+        records = list(map(json.loads, flow.read_text().splitlines()))
+        integrated = bool(records) and all(r.get("integrated") for r in records)
+    manage_note = (
+        "MANAGE counts the source invocations of a complete workflow. Later steps\n"
+        "consume Rust-generated files. The comparison supplies the same external\n"
+        "clock and memory readings, scratch name and workbook clock to each side.\n"
+        if integrated
+        else "MANAGE counts source invocations replayed with captured inputs. These are\n"
+        "intermediate checks. An end-to-end run must produce its own inputs for later steps.\n"
+    )
     for group in GROUPS:
         path = work / (group + ".jsonl")
         if path.exists():
@@ -468,9 +481,8 @@ unmeasured. See [STATUS.md](STATUS.md) for reproduction and coverage limits.
 Tests are distinct source jobs recorded during discovery. Tutorials count
 runnable GAMS blocks. The steel row repeats one program from the public
 corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
-MANAGE counts source invocations replayed with captured inputs. These are
-intermediate checks. An end-to-end run must produce its own inputs for later steps.
 """
+        + manage_note
     )
 
 

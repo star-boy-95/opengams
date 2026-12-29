@@ -1,9 +1,12 @@
 """The application must still evaluate failed and superseded attempts."""
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 
-from manage_replay import changed, summary, targets
+from manage_replay import changed, summary, targets, update_report
 
 from opengams.manage.runner import _failed_solve
 
@@ -48,6 +51,30 @@ class NativeReports(unittest.TestCase):
         baseline = targets("baseline", project)
         self.assertNotIn("*", baseline)
         self.assertEqual(baseline["sam"]["constr_viol_tol"], 1e-9)
+
+    def test_report_contains_only_aggregate_results(self):
+        item = {
+            "invocation": 1,
+            "status": "equal",
+            "engine": 0.1,
+            "reference": 0.5,
+            "before": True,
+            "files": True,
+            "unexpected": "private marker",
+        }
+        with TemporaryDirectory() as work, patch("manage_replay.report") as report:
+            root = Path(work)
+            update_report(root, [item])
+            report.assert_called_once_with(root)
+            path = root / "manage.jsonl"
+            text = path.read_text()
+            self.assertNotIn("private marker", text)
+            self.assertIn('"integrated": true', text)
+            with self.assertRaises(ValueError):
+                update_report(root, [item, item])
+            with self.assertRaises(ValueError):
+                update_report(root, [dict(item, files=False)])
+            self.assertEqual(text, path.read_text())
 
     def test_output_hashes_include_unlinks(self):
         self.assertEqual(

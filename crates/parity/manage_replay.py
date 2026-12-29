@@ -14,11 +14,12 @@ import json
 import os
 import time
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from controlled import SCRATCH, scratch
-from run import ROOT, Runner, before_solve, classify, hashes, private_reference
+from run import ROOT, Runner, before_solve, classify, hashes, private_reference, report
 
 from opengams.ir import ModelStatus, SolveStatus
 from opengams.manage import runner
@@ -60,6 +61,39 @@ def changed(before, after):
     }
 
 
+def update_report(work, observations):
+    """Only publish aggregate comparisons from a completed workflow."""
+    if not observations:
+        raise ValueError("No observations")
+    rows = []
+    for i, o in enumerate(observations, 1):
+        if o["invocation"] != i or o.get("status") not in {
+            "equal",
+            "different",
+            "unsupported",
+        }:
+            raise ValueError("Missing or out-of-order integrated observation")
+        if o["status"] == "equal" and (o["before"] is False or not o["files"]):
+            raise ValueError("Inconsistent observation")
+        rows.append(
+            {
+                "name": f"step-{i:03}",
+                "status": o["status"],
+                "reference": o["reference"],
+                "engine": o["engine"],
+                "integrated": True,
+                "before_difference": (
+                    None if o["before"] is None else "" if o["before"] else "different"
+                ),
+            }
+        )
+    with NamedTemporaryFile("w", dir=work, prefix="flow-", delete=False) as stream:
+        for row in rows:
+            stream.write(json.dumps(row) + "\n")
+    Path(stream.name).replace(work / "manage.jsonl")
+    report(work)
+
+
 def workflow(args):
     """Apply the adapter only within this serial, isolated CLI invocation."""
     args.work = args.work.resolve()
@@ -72,6 +106,13 @@ def workflow(args):
     if private.is_symlink() or private.stat().st_mode & 0o077:
         raise ValueError("The private run directory must have mode 0700")
     recording = args.compare.resolve() if args.compare else None
+    if args.report and (
+        not recording
+        or ROOT in recording.parents
+        or recording.name != "manage"
+        or recording.parent.name != "private"
+    ):
+        raise ValueError("--report requires --compare WORK/private/manage")
     if recording and not (recording / "job-001" / "expected.gz").is_file():
         raise ValueError("Supply the capture directory WORK/private/manage")
     engine = Runner()
@@ -163,11 +204,11 @@ def workflow(args):
             else:
                 reports = out["solves"]
                 logs = out["log"]
-            for report in reports:
+            for item in reports:
                 # The original collector calls summarize_solve_record and
                 # _evaluate_record on each item, then applies its normal
                 # supersession policy at the end of the step.
-                self.record_solve(SimpleNamespace(problem=None, result=report))
+                self.record_solve(SimpleNamespace(problem=None, result=item))
             observation = {
                 "invocation": index,
                 "engine": seconds,
@@ -183,7 +224,7 @@ def workflow(args):
                 observation.update(
                     reference=ref_seconds,
                     status=status,
-                    before=strict == "",
+                    before=None if strict is None else strict == "",
                     files=expected.get("files", {}) == files,
                 )
             observations.append(observation)
@@ -221,6 +262,8 @@ def workflow(args):
     ):
         raise RuntimeError("The reference made a different number of invocations")
     print(f"Workflow completed in {wall:.3f}s", flush=True)
+    if recording and args.report:
+        update_report(recording.parent.parent, observations)
     if recording and any(o["status"] != "equal" for o in observations):
         raise SystemExit("One or more integrated observations differ")
     return observations
@@ -243,5 +286,10 @@ if __name__ == "__main__":
         "--compare",
         type=Path,
         help="Directory from manage_capture.py, for full parity mode",
+    )
+    parser.add_argument(
+        "--report",
+        action="store_true",
+        help="Update the MANAGE row after a full controlled comparison",
     )
     workflow(parser.parse_args())

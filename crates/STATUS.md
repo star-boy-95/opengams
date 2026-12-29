@@ -2,7 +2,7 @@
 
 The default interpreter and all Python packages are still OpenGAMS 0.6.3.
 This branch is experimental. The first complete source-to-results path
-matches all five LP and MIP library programs. The engine owns its parser,
+matches all seven library programs, including both nonlinear examples. The engine owns its parser,
 interned labels, sparse records, indexed statements and generated rows.
 HiGHS runs through a small native boundary. The harness compares all
 symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
@@ -11,8 +11,8 @@ for full counts, including gaps and unsuccessful comparisons.
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
 jobs. 9,077 currently match, of which 6,564 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
-have identical pre-solve snapshots. 3,847 match through termination,
-including 1,464 matching refusals. The group has 167 differences. The
+have identical pre-solve snapshots. 3,935 match through termination,
+including 1,464 matching refusals. The group has 176 differences. The
 latest test replay reached 6,210 matching pre-solve states in 6,210
 comparable programs. The 6,564 matching test successes took 54.43 s
 Python and 50.94 s Rust with local nonlinear optimality checks enabled.
@@ -204,23 +204,23 @@ member timestamps, XML, compression and all other file bytes are compared.
 The runner also records the application’s tighter IPOPT settings. These
 inputs do not affect the independent verifier's tolerances.
 
-The current reference includes observed solve clock readings. The four
-independent replays now match the complete state before the first solve.
-All 113 solves in invocations 2–4 now run. The first and third invocations match in full.
+The complete controlled workflow at e7512ae matches all four invocations
+and 114 solves under the harness rules, including all four exact pre-solve
+snapshots and every changed file hash. Timings exclude comparison overhead.
 
-| Invocation | Python s | Rust s | Outstanding comparisons |
-| --- | ---: | ---: | --- |
-| 1 | 8.67 | 16.73 | All solve vectors, all symbols, the log and all 16 files match, including two workbooks. |
-| 2 | 150.45 | 162.00 | All 39 solves finish. The three NLP iteration counts match, including two restarts in the third. The first four solve records match. A sigmoid differs on the next solve. One GDX differs. |
-| 3 | 127.85 | 91.36 | Bitwise equal, including the 37 complete solve records, all symbols, displays, log and hashes of both compressed GDX files. |
-| 4 | 135.17 | 91.25 | All 37 solves run. The first 17 solve records match. A sigmoid differs on the next solve. |
+| Invocation | Solves | Python s | Rust s |
+| --- | ---: | ---: | ---: |
+| 1 | 1 | 8.67 | 15.62 |
+| 2 | 39 | 150.45 | 154.04 |
+| 3 | 37 | 127.85 | 83.36 |
+| 4 | 37 | 135.17 | 87.17 |
+| Total | 114 | 422.15 | 340.19 |
 
-These are separate replays of captured inputs. Invocation 1 still takes
-longer than Python. With native vector power, root-first factors and
-grouped Jacobian sums, the first divergent solves in steps 2 and 4 had
-just one different residual and two different derivatives at the initial
-point. Using the reference's float64 exponential operation removed these
-differences in every sampled IPOPT trial for both solves.
+The first two steps still cost more in Rust. Matching the annual solves
+required reproducing the array operations in the Python derivative tape.
+One difference in a sigmoid changed thousands of later entries. The
+optional vector math library is needed for these results on this host.
+The raw output files are compared by SHA256, even for near-zero values.
 
 ## Integrated workflow
 
@@ -230,17 +230,20 @@ for native program execution, the application's existing checks and actual
 GDX files from preceding invocations. It needs the complete trusted project.
 
 ```sh
-python crates/parity/manage_replay.py --work "$FLOW" --trust-model --compare "$WORK/private/manage"
+python crates/parity/manage_replay.py --work "$FLOW" --trust-model --compare "$WORK/private/manage" --report
 ```
 
 With `--compare`, only system and solve clock readings are replayed from
 the recording, along with identical scratch and ZIP clock settings.
 The runner checks source and host options and compares every full
 observation, including file hashes. Without that flag it uses live clocks
-and compact solve reports. The first live run (prior to the vector
-exponential change) completed all four steps and 114 solves in 370.01 s.
-It is a throughput observation only. A complete controlled comparison is
-in progress. The adapter runs serially, requires the native libraries and
-uses a shorter failure explanation. Application progress callbacks, custom
-solve wrappers and general project support have yet to be tested.
-Built-in solvers, especially the steel MCP, are next.
+and compact solve reports. The first live Rust run took 370.01 s and
+the first Python run took 498.50 s with other work on the host. A paired
+timing run on one CPU is in progress. These numbers include the application
+and use real clocks. They are separate from the comparison above.
+
+The adapter runs serially, requires the native libraries and uses a shorter
+failure explanation. It uses the original application checks. Progress
+callbacks, custom solve wrappers and general project support need more
+work. The MCP path checks matching and can certify a starting point.
+Next implement semismooth Newton search, the fallback and the steel MCP.
