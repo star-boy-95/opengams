@@ -490,10 +490,19 @@ impl Solver {
             return crate::nonlinear::solve(p, stmt, requested == "auto", self.targets);
         }
         #[cfg(feature = "native")]
-        if matches!(stmt.kind.as_str(), "minlp" | "miqcp")
-            && matches!(requested, "minlp" | "auto")
-            && p.rows.iter().any(|r| r.affine.is_none())
+        if matches!(stmt.kind.as_str(), "minlp" | "miqcp") && matches!(requested, "minlp" | "auto")
         {
+            // An explicit choice of the built-in MINLP solver carries
+            // over to the built-in MIP search for an affine instance.
+            if p.rows.iter().all(|r| r.affine.is_some()) {
+                let mip = Solve {
+                    kind: "mip".into(),
+                    ..stmt.clone()
+                };
+                let mut out = crate::linear::solve(p, &mip, "bnb")?;
+                out.message = format!("The model is linear, solved as MIP: {}", out.message);
+                return Ok(out);
+            }
             return crate::minlp::solve(p, stmt);
         }
         if !matches!(requested, "highs" | "scipy" | "simplex" | "bnb" | "auto") {
