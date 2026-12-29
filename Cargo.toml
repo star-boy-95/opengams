@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/opengams-engine", "crates/opengams-native", "crates/opengams-web"]
+members = ["crates/opengams-engine", "crates/opengams-native", "crates/opengams-web", "crates/opengams-precise"]
 
 [profile.release]
 debug = "line-tables-only"

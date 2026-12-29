@@ -1,0 +1,14 @@
+[package]
+name = "opengams-precise"
+version = "0.0.0"
+license = "MIT"
+edition = "2024"
+publish = false
+
+[dependencies]
+astro-float-num = { version = "=0.3.7", default-features = false, features = ["std"] }
+num-bigint = "0.4"
+num-integer = "0.1"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+opengams-native = { path = "../opengams-native" }
