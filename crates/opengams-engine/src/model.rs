@@ -8,12 +8,30 @@ use crate::runtime::Runtime;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// Keep the declared order: if every remaining column is fixed, the
+/// first one still receives the equation's marginal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Pair {
+    pub flipped: bool,
+    pub variables: Vec<String>,
+}
+impl Pair {
+    fn text(&self, eq: &str) -> String {
+        let sign = if self.flipped { "-" } else { "" };
+        if let [v] = self.variables.as_slice() {
+            format!("{sign}{eq}.{v}")
+        } else {
+            format!("{sign}{eq}:({})", self.variables.join("|"))
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct Model {
     pub description: String,
     pub equations: Vec<String>,
     pub excluded: Vec<String>,
-    pub pairs: BTreeMap<String, String>,
+    pub pairs: BTreeMap<String, Pair>,
     pub options: BTreeMap<String, f64>,
     pub results: BTreeMap<String, f64>,
     pub defined: bool,
@@ -31,23 +49,30 @@ impl Model {
             })
             .map(|(k, &v)| (k, number(v)))
             .collect();
+        let pairs = self
+            .pairs
+            .iter()
+            .map(|(eq, pair)| (eq, pair.text(eq)))
+            .collect::<BTreeMap<_, _>>();
         json!({"description":self.description,"equations":self.equations,"excluded":self.excluded,
-            "pairs":self.pairs,"options":self.options,"results":results})
+            "pairs":pairs,"options":self.options,"results":results})
     }
-    fn add_match(&mut self, spec: &ModelSpec, eq: &str, text: String, phase: Phase) -> Result<()> {
+    fn add_match(&mut self, spec: &ModelSpec, eq: &str, pair: Pair, phase: Phase) -> Result<()> {
         if let Some(old) = self.pairs.get(eq)
-            && old != &text
+            && old != &pair
             && phase != Phase::Check
         {
             return Err(Diagnostic::eval(
                 spec.line,
                 format!(
-                    "Model '{}' has both '{old}' and '{text}'. Use '-{eq}' first to change the match",
-                    spec.name
+                    "Model '{}' has both '{}' and '{}'. Use '-{eq}' first to change the match",
+                    spec.name,
+                    old.text(eq),
+                    pair.text(eq)
                 ),
             ));
         }
-        self.pairs.insert(eq.to_owned(), text);
+        self.pairs.insert(eq.to_owned(), pair);
         Ok(())
     }
 
@@ -109,13 +134,12 @@ impl Models<'_> {
                     }
                     model.excluded.clear();
                 } else if !entry.variables.is_empty() {
-                    let sign = if entry.negative { "-" } else { "" };
-                    let text = if let [v] = entry.variables.as_slice() {
-                        format!("{sign}{eq}.{v}")
-                    } else {
-                        format!("{sign}{eq}:({})", entry.variables.join("|"))
+                    let pair = Pair {
+                        flipped: entry.negative,
+                        variables: entry.variables.clone(),
                     };
                     if phase != Phase::Check && entry.negative && model.equations.contains(eq) {
+                        let text = pair.text(eq);
                         return Err(Diagnostic::eval(
                             line,
                             format!(
@@ -124,14 +148,14 @@ impl Models<'_> {
                         ));
                     }
                     model.include(eq, false);
-                    model.add_match(spec, eq, text, phase)?;
+                    model.add_match(spec, eq, pair, phase)?;
                 } else if let Some(other) = self.list.get(eq) {
                     for n in &other.equations {
                         model.include(n, entry.negative);
                     }
                     if !entry.negative {
-                        for (eq, text) in &other.pairs {
-                            model.add_match(spec, eq, text.clone(), phase)?;
+                        for (eq, pair) in &other.pairs {
+                            model.add_match(spec, eq, pair.clone(), phase)?;
                         }
                     }
                 } else {

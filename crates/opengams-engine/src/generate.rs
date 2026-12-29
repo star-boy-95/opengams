@@ -779,12 +779,7 @@ pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<(Problem, crate::proof::D
             ));
         };
         let pair = m.pairs.get(eq).filter(|_| s.kind == "mcp");
-        b.equation(
-            rt,
-            def,
-            pair.is_some_and(|p| p.starts_with('-')),
-            pair.is_some(),
-        )?;
+        b.equation(rt, def, pair.is_some_and(|p| p.flipped), pair.is_some())?;
     }
     b.restore_columns(s.line)?;
     let objective = !s.objective.is_empty();
