@@ -487,9 +487,13 @@ impl Runtime<'_> {
             if f.domain.is_empty() && dim != 0 {
                 f.domain = vec!["*".into(); dim];
             }
-            if f.equation && !self.models.definitions.contains_key(name) {
+            if f.equation
+                && (replace || !f.loaded_type)
+                && !self.models.definitions.contains_key(name)
+            {
                 // The equation type is loaded separately from the declared field defaults.
                 f.kind.clone_from(&symbol.subtype);
+                f.loaded_type = true;
             }
             for (key, v) in &symbol.records {
                 if let Value::Fields(data) = v {

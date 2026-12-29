@@ -25,6 +25,7 @@ pub(crate) struct Entry {
 pub(crate) struct Batch {
     pub line: usize,
     pub base: usize,
+    pub protect_dependents: bool,
     pub labels: Vec<String>,
     pub entries: Vec<Entry>,
 }
@@ -187,6 +188,13 @@ impl DataFiles {
         runtime.install_declarations()?;
         if name == "unload" {
             if let Some((filename, output)) = &mut self.output {
+                for stmt in &p.statements {
+                    if let Statement::Define(e) = stmt
+                        && let Some(f) = runtime.eqs.get_mut(&e.head.name)
+                    {
+                        f.set_type(e.relation);
+                    }
+                }
                 let mut data = runtime
                     .export(&items, ctx.modes.enabled("epstozero"))
                     .map_err(|why| ctx.fail(naming(why, filename)))?;
@@ -216,6 +224,7 @@ impl DataFiles {
         let mut batch = Batch {
             line: source.locations.len() + 1,
             base: p.labels.spelling.len(),
+            protect_dependents: ctx.name.ends_with('r') && !ctx.modes.enabled("multir"),
             labels: Vec::new(),
             entries: Vec::new(),
         };
@@ -435,16 +444,52 @@ impl Load<'_, '_> {
                 for (k, _) in &symbol.records {
                     for &n in &positions {
                         if seen.insert(k[n]) {
-                            set.records.push((
-                                vec![self.labels.intern(&input.file.labels[k[n] as usize])],
-                                Value::Text(String::new()),
-                            ));
+                            set.records.push((vec![k[n]], Value::Text(String::new())));
                         }
                     }
                 }
-                let clear = replace && inserted.insert(target.clone());
-                self.store(rt, target, set, clear);
+                let mut clear = replace && inserted.insert(target.clone());
+                self.singleton(rt, &target, &mut set, &input.file.labels, &mut clear)
+                    .map_err(error)?;
+                for (k, _) in &mut set.records {
+                    k[0] = self.labels.intern(&input.file.labels[k[0] as usize]);
+                }
+                self.store(rt, target.clone(), set, clear);
+                if rt.sets.get(&target).is_some_and(|s| s.singleton) && !ctx.modes.enabled("uni") {
+                    let set = &rt.sets[&target];
+                    let mut kept = Vec::new();
+                    'record: for (k, v) in symbol.records {
+                        for &at in &positions {
+                            let label = &input.file.labels[k[at] as usize];
+                            if self
+                                .labels
+                                .find(label)
+                                .is_none_or(|id| !set.elements.contains_key(&[id][..]))
+                            {
+                                if strict {
+                                    let key = k
+                                        .iter()
+                                        .map(|&i| input.file.labels[i as usize].as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(".");
+                                    return Err(error(format!(
+                                        "Domain violation loading '{name}': {} (element {} in position {} is not in the domain)",
+                                        quoted(&key),
+                                        quoted(label),
+                                        at + 1
+                                    )));
+                                }
+                                continue 'record;
+                            }
+                        }
+                        kept.push((k, v));
+                    }
+                    symbol.records = kept;
+                }
             }
+            let mut clear = replace;
+            self.singleton(rt, &name, &mut symbol, &input.file.labels, &mut clear)
+                .map_err(error)?;
             let eps = ctx.modes.enabled("eps") && !symbol.domain.is_empty();
             for (key, value) in &mut symbol.records {
                 for k in key {
@@ -462,28 +507,51 @@ impl Load<'_, '_> {
                     }
                 }
             }
-            let mut clear = replace;
-            if let Some(set) = rt.sets.get(&name)
-                && set.singleton
-            {
-                let mut keys: BTreeSet<_> = symbol.records.iter().map(|(k, _)| k).collect();
-                if !replace {
-                    keys.extend(set.elements.keys());
-                }
-                if keys.len() > 1 {
-                    if ctx.modes.enabled("strictsingleton") {
-                        return Err(error(format!(
-                            "singleton set '{name}' cannot take more than one element (see $onStrictSingleton)"
-                        )));
-                    }
-                    if let Some(first) = keys.first().copied().cloned() {
-                        symbol.records.retain(|(k, _)| k == &first);
-                        clear |= !symbol.records.is_empty();
-                    }
-                }
-            }
             inserted.insert(name.clone());
             self.store(rt, name, symbol, clear);
+        }
+        Ok(())
+    }
+    // Decide the winner in a temporary label order. Discarded elements
+    // must not enter the program's universal set.
+    fn singleton(
+        &self,
+        rt: &Runtime<'_>,
+        name: &str,
+        symbol: &mut Symbol,
+        file: &[String],
+        replace: &mut bool,
+    ) -> gdx::FileResult<()> {
+        let Some(set) = rt.sets.get(name).filter(|s| s.singleton) else {
+            return Ok(());
+        };
+        let mut order = self.labels.clone();
+        let rank: Vec<Key> = symbol
+            .records
+            .iter()
+            .map(|(key, _)| {
+                key.iter()
+                    .map(|&id| order.intern(&file[id as usize]))
+                    .collect()
+            })
+            .collect();
+        let mut keys: BTreeSet<_> = rank.iter().collect();
+        if !*replace {
+            keys.extend(set.elements.keys());
+        }
+        if keys.len() < 2 {
+            return Ok(());
+        }
+        if self.ctx.modes.enabled("strictsingleton") {
+            return Err(format!(
+                "singleton set '{name}' cannot take more than one element (see $onStrictSingleton)"
+            ));
+        }
+        if let Some(first) = keys.first() {
+            let first = rank.iter().position(|k| k == *first);
+            let record = first.map(|i| symbol.records.swap_remove(i));
+            symbol.records = record.into_iter().collect();
+            *replace |= !symbol.records.is_empty();
         }
         Ok(())
     }

@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 
 mod control;
 mod exchange;
+mod replacement;
 use control::Transfer;
 
 pub type Env = HashMap<String, Key>;
@@ -92,7 +93,19 @@ impl<'a> Runtime<'a> {
     pub(crate) fn install_declarations(&mut self) -> Result<()> {
         for stmt in &self.program.statements {
             if let Statement::Compile(_, id) = stmt {
-                for entry in &self.source.batches[*id].entries {
+                let batch = &self.source.batches[*id];
+                for entry in &batch.entries {
+                    if entry.replace && entry.symbol.kind == crate::gdx::Kind::Set {
+                        let keep = batch
+                            .protect_dependents
+                            .then(|| batch.entries.iter().map(|e| e.name.as_str()).collect());
+                        self.replace_domain(
+                            &entry.name,
+                            &entry.symbol,
+                            keep,
+                            batch.line.saturating_sub(1),
+                        )?;
+                    }
                     self.import(&entry.name, &entry.symbol, entry.replace, false);
                 }
             }

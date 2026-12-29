@@ -26,6 +26,7 @@ pub struct Fields {
     pub equation: bool,
     pub scalar: bool,
     pub declared_domain: bool,
+    pub loaded_type: bool,
 }
 impl Fields {
     pub fn new(item: &Declaration, domain: Vec<String>) -> Self {
@@ -38,6 +39,7 @@ impl Fields {
             equation: item.kind == SymbolKind::Eq,
             scalar: false,
             declared_domain: !item.domain.is_empty(),
+            loaded_type: false,
         };
         f.set_type(&item.subtype);
         f

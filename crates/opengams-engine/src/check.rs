@@ -21,7 +21,11 @@ pub fn check<'a>(program: &'a Program, source: &'a Source) -> Result<Models<'a>>
         populated: HashSet::new(),
         controls: Vec::new(),
         aliases: HashMap::new(),
-        given: HashSet::new(),
+        given: source
+            .batches
+            .iter()
+            .flat_map(|b| b.entries.iter().map(|e| e.name.clone()))
+            .collect(),
         models: Default::default(),
     };
     c.body(&program.statements)?;
