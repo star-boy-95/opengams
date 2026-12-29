@@ -18,7 +18,7 @@ pub enum Step {
 }
 
 impl Step {
-    fn arity(self) -> usize {
+    pub(crate) fn arity(self) -> usize {
         match self {
             Self::Number(_) | Self::Column(_) | Self::Absent(_) => 0,
             Self::Neg | Self::Function(_) => 1,

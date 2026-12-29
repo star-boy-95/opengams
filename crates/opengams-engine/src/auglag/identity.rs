@@ -65,14 +65,13 @@ impl Symbols {
     fn parse(&mut self, ops: &[Step]) -> Option<Argument> {
         let mut stack: Vec<Argument> = Vec::new();
         for &op in ops {
-            let n = match op {
-                Step::Number(x) if x.is_finite() => 0,
-                Step::Column(j) if j < self.cols => 0,
-                Step::Number(_) | Step::Absent(_) | Step::Column(_) => return None,
-                Step::Function(_) | Step::Neg => 1,
-                Step::Binary(_) | Step::Extremum(_) => 2,
-                Step::SmoothMin(_) => 3,
-            };
+            if matches!(op, Step::Absent(_))
+                || matches!(op,Step::Number(x) if !x.is_finite())
+                || matches!(op,Step::Column(j) if j>=self.cols)
+            {
+                return None;
+            }
+            let n = op.arity();
             if n == 0 {
                 stack.push(Argument::one(op));
                 continue;

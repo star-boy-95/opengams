@@ -941,4 +941,66 @@ mod tests {
         assert!((r["reduced_costs"][1].as_f64().unwrap() + 111.46256923675537).abs() < 1e-4);
         assert!((r["reduced_costs"][2].as_f64().unwrap() - 111.46271657943726).abs() < 1e-4);
     }
+
+    #[test]
+    fn cancellation_cannot_hide_a_small_nonlinear_term_at_the_probe() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for expr in [
+            "sqr(1e-5*x)+1e16-1e16",
+            "cos(sqr(1e-5*x)+1e16-1e16)",
+            "sqr(sqr(1e-5*x)+1e16-1e16)",
+        ] {
+            let out = solve_source(&format!(
+                "variables x,z; equation f; f..z=e={expr}; model m/all/; solve m using nlp min z;"
+            ));
+            assert_eq!(out["solves"][0]["model_status"], 7, "{out}");
+            assert_eq!(out["solves"][0]["solve_status"], 4);
+        }
+        let out = solve_source(
+            "variables x,z; equation f; f..z=e=sqr(x)+(1e16-1e16); model m/all/; solve m using nlp min z;",
+        );
+        assert_eq!(out["solves"][0]["model_status"], 2, "{out}");
+    }
+
+    #[test]
+    fn lost_smooth_coefficient_at_a_zero_multiplier_refutes_either_claim() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for sine in [true, false] {
+            let mut p = problem(vec![
+                Column(0),
+                Column(1),
+                Number(1.),
+                Binary(Op::Sub),
+                Number(-0.5),
+                Number(1e16),
+                Number(0.5),
+                Binary(Op::Add),
+                Number(1e16),
+                Binary(Op::Sub),
+                Binary(Op::Add),
+                Number(1.),
+                Number(if sine { 0.2 } else { 0. }),
+                SmoothMin(sine),
+                Binary(Op::Mul),
+                Column(1),
+                Number(1.),
+                Binary(Op::Sub),
+                Function("sqr"),
+                Binary(Op::Add),
+                Binary(Op::Sub),
+            ]);
+            p.cols[1].lo = 1.;
+            p.cols[1].up = 2.;
+            p.cols[1].initial = 1.;
+            let x = [0., 1., 0.];
+            assert!(verify::supports(&p, &x));
+            for local in [true, false] {
+                assert!(!verify::unchanged(&p, &x, local, 1).unwrap());
+            }
+        }
+    }
 }

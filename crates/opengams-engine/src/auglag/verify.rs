@@ -148,9 +148,9 @@ fn row_slack(r: &Row, at: &Evaluation<'_>, x: &[f64]) -> f64 {
     }
 }
 
-/// A negative verdict depends on the entire domain. A single witness
-/// to coefficient drift is enough to reject it, but never to certify it.
-fn far_disagreement(p: &Problem, r: &Row, tolerance: f64) -> bool {
+/// One witness to coefficient drift suffices to reject a verdict,
+/// never to certify it. Local claims only need the surrounding box.
+fn disagreement(p: &Problem, r: &Row, x: &[f64], tolerance: f64, local: bool) -> bool {
     use crate::{algebra::Step, arithmetic::Op};
     if r.expression.len() + r.folded.len() > 4096 || p.cols.len() > 4096 {
         return false;
@@ -158,11 +158,20 @@ fn far_disagreement(p: &Problem, r: &Row, tolerance: f64) -> bool {
     let mut diff = r.expression.clone();
     diff.extend_from_slice(&r.folded);
     diff.push(Step::Binary(Op::Sub));
-    for size in [f64::EPSILON.recip(), -f64::EPSILON.recip()] {
+    for sign in [1., -1.] {
         let at = p
             .cols
             .iter()
-            .map(|v| size.max(v.lo).min(v.up))
+            .zip(x)
+            .map(|(v, &a)| {
+                let radius = if a == 0. { 1e-3 } else { 0.5 * a.abs() };
+                let point = if local {
+                    a + sign * radius
+                } else {
+                    sign / f64::EPSILON
+                };
+                point.max(v.lo).min(v.up)
+            })
             .collect::<Vec<_>>();
         if enclosure::original(&diff, &at).is_some_and(|[lo, hi]| lo > tolerance || hi < -tolerance)
         {
@@ -220,13 +229,16 @@ pub(super) fn unchanged(p: &Problem, x: &[f64], local: bool, line: usize) -> Res
                 tol = tol.min(allowed);
             }
         }
+        if !super::rounding::retained(&r.folded, tol).unwrap_or(false) {
+            return Ok(false);
+        }
         if r.expression != r.folded
             && !super::identity::identical(p.cols.len(), &r.expression, &r.folded)
         {
             if super::rounding::bounded(p, r, x, tol, local) {
                 continue;
             }
-            if !local && far_disagreement(p, r, tol) {
+            if disagreement(p, r, x, tol, local) {
                 return Ok(false);
             }
             subset.rows.push(r.clone());

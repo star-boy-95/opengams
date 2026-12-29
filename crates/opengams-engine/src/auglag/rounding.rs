@@ -41,12 +41,7 @@ fn times(error: f64, span: &Option<Range>) -> Option<f64> {
 fn half(ops: &[Step]) -> Option<(&[Step], &[Step])> {
     let mut need = 1_usize;
     for (i, s) in ops.iter().enumerate().rev() {
-        match s {
-            Step::Number(_) | Step::Column(_) | Step::Absent(_) => need -= 1,
-            Step::Neg | Step::Function(_) => (),
-            Step::Binary(_) | Step::Extremum(_) => need += 1,
-            Step::SmoothMin(_) => need += 2,
-        }
+        need = need - 1 + s.arity();
         if need == 0 {
             return Some(ops.split_at(i));
         }
@@ -234,6 +229,94 @@ pub(super) fn bounded(p: &Problem, r: &Row, x: &[f64], tolerance: f64, local: bo
     check
         .pair(&r.expression, &r.folded, 0)
         .is_some_and(|p| p.error.is_finite() && p.error <= tolerance)
+}
+
+/// Evaluation order matters even when both trees are identical. In
+/// (sqr(x) + 1e16) - 1e16 the constants agree exactly, but the floating
+/// sum can lose the entire quadratic. Track the largest *additive* term
+/// up to each nonlinear call and through constant multipliers.
+#[derive(Clone, Copy, Default)]
+struct Sum {
+    offset: f64,
+    peak: f64,
+    variable: bool,
+    nonlinear: bool,
+}
+
+impl Sum {
+    fn scaled(self, k: f64) -> Self {
+        Self {
+            offset: self.offset * k,
+            peak: self.peak * k.abs(),
+            ..self
+        }
+    }
+
+    fn intact(self, tolerance: f64) -> bool {
+        self.offset.is_finite()
+            && self.peak.is_finite()
+            && (!self.nonlinear
+                || self.offset.abs() >= 1e-6 * self.peak
+                || self.peak * f64::EPSILON <= tolerance.min(1e-9))
+    }
+}
+
+pub(super) fn retained(ops: &[Step], tolerance: f64) -> Option<bool> {
+    let mut stack = Vec::<Sum>::new();
+    for &op in ops {
+        let term = match op {
+            Step::Number(offset) => Sum {
+                offset,
+                ..Sum::default()
+            },
+            Step::Column(_) => Sum {
+                variable: true,
+                ..Sum::default()
+            },
+            Step::Absent(_) => return None,
+            Step::Neg => stack.pop()?.scaled(-1.),
+            Step::Binary(Op::Add | Op::Sub) => {
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                Sum {
+                    offset: if op == Step::Binary(Op::Add) {
+                        a.offset + b.offset
+                    } else {
+                        a.offset - b.offset
+                    },
+                    peak: a.peak.max(b.peak).max(a.offset.abs()).max(b.offset.abs()),
+                    variable: a.variable || b.variable,
+                    nonlinear: a.nonlinear || b.nonlinear,
+                }
+            }
+            _ => {
+                let start = stack.len().checked_sub(op.arity())?;
+                let args = &stack[start..];
+                let value = match (op, args) {
+                    (Step::Binary(Op::Mul), [a, b]) if !a.variable => b.scaled(a.offset),
+                    (Step::Binary(Op::Mul), [a, b]) if !b.variable => a.scaled(b.offset),
+                    (Step::Binary(Op::Div), [a, b]) if !b.variable => a.scaled(1. / b.offset),
+                    _ => {
+                        if !args.iter().all(|a| a.intact(tolerance)) {
+                            return Some(false);
+                        }
+                        Sum {
+                            variable: true,
+                            nonlinear: true,
+                            ..Sum::default()
+                        }
+                    }
+                };
+                stack.truncate(start);
+                value
+            }
+        };
+        stack.push(term);
+    }
+    let [result] = stack.as_slice() else {
+        return None;
+    };
+    Some(result.intact(tolerance))
 }
 
 #[cfg(test)]
