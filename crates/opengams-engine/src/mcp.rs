@@ -168,6 +168,15 @@ mod tests {
     use crate::{Job, run};
     use serde_json::json;
     #[test]
+    fn cancelled_fixed_column_retains_its_reported_precision() {
+        let source = "variables x,y; y.fx=-1; x.lo=-2;x.up=2;x.l=0.1; equation e; e..x+y-y=e=eps; model m/e.x/; solve m using mcp;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        assert_eq!(out["solves"][0]["reduced_costs"], json!(["EPS"]), "{out}");
+    }
+    #[test]
     fn coupled_rows_refined_to_exact_bounds() {
         let text = "positive variables x,y; equations e,f; e..x+y=g=3; f..2*x+y=g=4; model m/e.x,f.y/; option mcp=mcp; solve m using mcp;";
         let out = run(&Job {

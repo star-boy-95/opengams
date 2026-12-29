@@ -110,17 +110,30 @@ impl Problem {
             return;
         }
         let mut place = vec![None; used.len()];
+        let mut original = Vec::with_capacity(used.len());
         for (i, col) in std::mem::take(&mut self.cols).into_iter().enumerate() {
             if used[i] {
                 place[i] = Some(self.cols.len());
+                original.push(Step::Column(self.cols.len()));
                 self.cols.push(col);
+            } else if col.lo == col.up {
+                // In the equation as written a fixed symbol remains a
+                // constant, even after its collected slope cancels.
+                original.push(Step::Number(col.lo));
+            } else {
+                original.push(Step::Absent(i));
             }
         }
         for r in &mut self.rows {
             if let Some(a) = &mut r.affine {
                 a.remap(&place);
             }
-            for step in r.expression.iter_mut().chain(&mut r.folded) {
+            for step in &mut r.expression {
+                if let Step::Column(j) = step {
+                    *step = original[*j];
+                }
+            }
+            for step in &mut r.folded {
                 if let Step::Column(j) = step {
                     *step = place[*j].map_or(Step::Absent(*j), Step::Column);
                 }
