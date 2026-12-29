@@ -401,11 +401,8 @@ impl Runtime<'_> {
                     !point,
                 ),
                 Input::Host(reply) => {
-                    let dim = if domain.is_empty()
-                        && self
-                            .params
-                            .get(&name)
-                            .is_some_and(|p| !p.data && !p.scalar && p.values.is_empty())
+                    let dim = if (action == "embeddedCode" || kind == Kind::Parameter)
+                        && self.open_dimension(&name)
                     {
                         None
                     } else {

@@ -170,6 +170,9 @@ pub struct Set {
     pub singleton: bool,
     pub unordered: bool,
     pub dim: usize,
+    /// An embedded write can still use the most recently stated width
+    /// after a clear removes every record of a domainless set.
+    pub stated_dim: Option<usize>,
     pub positions: OnceCell<HashMap<Key, usize>>,
     pub ordered: OnceCell<Vec<Key>>,
 }
@@ -177,6 +180,7 @@ pub struct Set {
 impl Set {
     pub fn infer_dimension(&mut self, dim: usize) {
         self.dim = dim;
+        self.stated_dim = Some(dim);
         if self.domain.is_empty() && dim > 1 {
             self.domain = vec!["*".into(); dim];
         }

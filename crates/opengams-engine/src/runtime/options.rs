@@ -182,6 +182,7 @@ impl Runtime<'_> {
         if let Some(dim) = inferred_dim {
             set.infer_dimension(dim);
         }
+        set.stated_dim = Some(set.dim.max(1));
         set.replace(members);
         Ok(())
     }

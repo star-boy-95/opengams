@@ -1,12 +1,15 @@
 //! Optional host boundary for embedded sections. Both the permission to
 //! execute and an explicit, per-job host are required. The interpreter
 //! never starts a subprocess or dynamically loads code for a source job.
+mod dimensions;
 use crate::arithmetic::{EPS, NA, UNDF, number};
 use crate::ast::{Labels, LoadItem};
 use crate::error::{Diagnostic, Result};
 use crate::gdx::{self, Kind, Symbol, Value as Record};
 use crate::runtime::Runtime;
+use dimensions::Dimensions;
 use serde_json::{Value, json};
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 pub trait Host: std::fmt::Debug {
@@ -215,7 +218,13 @@ impl Runtime<'_> {
         Ok(())
     }
 
-    fn host_symbol(&self, name: &str, records: bool, compile: bool) -> Value {
+    fn host_symbol(
+        &self,
+        name: &str,
+        records: bool,
+        compile: bool,
+        hints: Option<&OnceCell<Dimensions>>,
+    ) -> Value {
         let name = name.to_ascii_lowercase();
         let root = self.root(&name);
         let spelled = |n: &str| {
@@ -241,27 +250,24 @@ impl Runtime<'_> {
         let Some((kind, domain)) = self.meta(&name) else {
             return Value::Null;
         };
-        let (dim, open, subtype) = if let Some(s) = self.sets.get(&name) {
-            (
-                s.dim.max(1),
-                domain.is_empty() && s.elements.is_empty(),
-                if s.singleton { "singleton" } else { "" },
-            )
-        } else if let Some(p) = self.params.get(&name) {
-            (
-                self.dimension(domain),
-                domain.is_empty() && !p.data && !p.scalar && p.values.is_empty(),
-                "",
-            )
-        } else if let Some(f) = self.field(&name) {
-            (
-                self.dimension(domain),
-                domain.is_empty() && !f.scalar && f.values.iter().all(|v| v.is_empty()),
-                f.kind.as_str(),
-            )
+        let (mut dim, subtype) = if let Some(s) = self.sets.get(&name) {
+            (s.dim.max(1), if s.singleton { "singleton" } else { "" })
         } else {
-            return Value::Null;
+            (
+                self.dimension(domain),
+                self.field(&name).map_or("", |f| f.kind.as_str()),
+            )
         };
+        let mut open = self.open_dimension(&name);
+        if open
+            && let Some(hints) = hints
+            && let Some(stated) = hints
+                .get_or_init(|| Dimensions::inspect(self))
+                .for_host(&name)
+        {
+            dim = stated;
+            open = false;
+        }
         let ty = match kind {
             Kind::Parameter => "par",
             Kind::Variable => "var",
@@ -344,11 +350,16 @@ impl Runtime<'_> {
             "default_merge":if !compile{"merge"}else if modes.enabled("multir"){"replace"}else if modes.enabled("multi"){"merge"}else{""},
             "labels":(!compile).then_some(&self.labels.folded)
         });
+        let hints = OnceCell::new();
+        let python = !block.language.eq_ignore_ascii_case("connect");
         let value = host
             .invoke(&request, &|name, records| {
-                self.host_symbol(name, records, compile)
+                self.host_symbol(name, records, compile, python.then_some(&hints))
             })
             .map_err(|why| Diagnostic::gap(line, why))?;
+        if hints.get().is_some_and(Dimensions::too_wide) {
+            return Err(Diagnostic::gap(line, "expanded dimension exceeds 20"));
+        }
         if let Some(message) = value.get("unsupported").and_then(Value::as_str) {
             return Err(Diagnostic::gap(line, message));
         }
@@ -363,7 +374,19 @@ impl Runtime<'_> {
                 .saturating_add(value.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize);
             return Err(err);
         }
-        decode(value).ok_or_else(|| Diagnostic::gap(line, "invalid host response"))
+        let reply = decode(value).ok_or_else(|| Diagnostic::gap(line, "invalid host response"))?;
+        if python
+            && reply
+                .writes
+                .iter()
+                .any(|write| self.open_dimension(self.root(&write.name.to_ascii_lowercase())))
+        {
+            hints
+                .get_or_init(|| Dimensions::inspect(self))
+                .validate(self, &reply, compile)
+                .map_err(fail)?;
+        }
+        Ok(reply)
     }
 }
 
@@ -443,8 +466,8 @@ mod tests {
         };
         assert_eq!(names(true), ["i", "q", "k", "j"]);
         assert_eq!(names(false), ["i", "j", "k", "u", "q"]);
-        assert!(rt.host_symbol("u", false, true).is_null());
-        assert_eq!(rt.host_symbol("u", false, false)["alias_of"], "*");
+        assert!(rt.host_symbol("u", false, true, None).is_null());
+        assert_eq!(rt.host_symbol("u", false, false, None)["alias_of"], "*");
     }
 
     #[test]

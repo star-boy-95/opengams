@@ -377,6 +377,9 @@ impl Runtime<'_> {
                 } else {
                     data.first().map_or(s.dim.max(1), |r| r.key.len())
                 };
+                if item.data.is_some() {
+                    s.stated_dim = Some(s.dim);
+                }
                 // A table's final keys determine set order. An element
                 // deleted later in this table must not affect that check.
                 let table = item.subtype == "table";
