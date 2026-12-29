@@ -143,12 +143,11 @@ mod tests {
 
     #[test]
     fn subset_counts_and_membership_are_checked_against_the_current_sets() {
-        let job = job(
-            "set i /n1*n20/, sub(i) /n1*n8/, t /a,b/; alias(i,j);
+        let job = job("set i /n1*n20/, sub(i) /n1*n8/, t /a,b/; alias(i,j);
              set active(j,t) /n2.a,n3.a,n2.b/, picked(i,j,t),
                  arc(i,j,t) /n1.n2.a,n9.n3.a,n3.n8.b,n2.n9.a/;
-             picked(i,j,t)$((active(j,t)$not sum(sub,arc(sub,j,t)))$not sum(sub,arc(i,sub,t)))=yes;",
-        );
+             picked(i,j,t)$((active(j,t)$(not sum(sub,arc(sub,j,t))))
+                            $(not sum(sub,arc(i,sub,t))))=yes;");
         let source = crate::source::preprocess(&job).unwrap();
         let program = crate::parser::parse(&source).unwrap();
         let mut rt = Runtime::new(&program, &source, &job.options);
