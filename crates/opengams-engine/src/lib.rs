@@ -6,6 +6,7 @@ mod check;
 mod data;
 mod domains;
 pub mod error;
+mod fields;
 pub mod gdx;
 mod index;
 pub mod lexer;

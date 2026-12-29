@@ -139,7 +139,30 @@ impl Checker<'_> {
         let Some(sym) = self.symbols.get(name) else {
             return Ok(());
         };
-        if self.given.contains(name) || !r.attr.is_empty() {
+        if self.given.contains(name) {
+            return Ok(());
+        }
+        if matches!(sym.kind, SymbolKind::Var | SymbolKind::Eq)
+            && matches!(
+                r.attr.as_str(),
+                "l" | "m" | "infeas" | "slack" | "slacklo" | "slackup"
+            )
+            && !self.source.modes(r.line).enabled("implicitassign")
+        {
+            let kind = if sym.kind == SymbolKind::Var {
+                "variable"
+            } else {
+                "equation"
+            };
+            return Err(Diagnostic::eval(
+                r.line,
+                format!(
+                    "{name}.{} is used, but {kind} '{name}' has no values yet (GAMS error 141): no assignment and no solve of a model with it stands before this line",
+                    r.attr
+                ),
+            ));
+        }
+        if !r.attr.is_empty() {
             return Ok(());
         }
         if self.source.modes(r.line).enabled("implicitassign") {

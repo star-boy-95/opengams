@@ -267,7 +267,29 @@ impl Runtime<'_> {
                     }
                 }
             }
-            _ => return Err(Diagnostic::gap(line, "variable or equation declaration")),
+            SymbolKind::Var | SymbolKind::Eq => {
+                let target = if item.kind == SymbolKind::Var {
+                    &mut self.vars
+                } else {
+                    if !self.eqs.contains_key(name) {
+                        self.eq_order.push(name.clone());
+                    }
+                    &mut self.eqs
+                };
+                if let Some(f) = target.get_mut(name) {
+                    if !domain.is_empty() && domain != f.domain {
+                        return Err(Diagnostic::gap(line, "field domain change"));
+                    }
+                    if f.description.is_empty() {
+                        f.description.clone_from(&item.description);
+                    }
+                    if !f.equation && item.subtype != "free" {
+                        f.set_type(&item.subtype);
+                    }
+                } else {
+                    target.insert(name.clone(), crate::fields::Fields::new(item, domain));
+                }
+            }
         }
         Ok(())
     }

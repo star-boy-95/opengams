@@ -160,6 +160,21 @@ impl Parser<'_> {
                 self.take(";");
                 Ok(Statement::Alias(line, groups))
             }
+            "variable" | "variables" => self.declarations(SymbolKind::Var, "free"),
+            "equation" | "equations" => self.declarations(SymbolKind::Eq, "e"),
+            kind @ ("positive" | "negative" | "binary" | "integer" | "free" | "nonnegative"
+            | "nonpositive") => {
+                let subtype = match kind {
+                    "nonnegative" => "positive",
+                    "nonpositive" => "negative",
+                    x => x,
+                };
+                self.next();
+                if !self.at("variable") && !self.at("variables") {
+                    return Err(Diagnostic::gap(line, "typed declaration without Variables"));
+                }
+                self.declarations(SymbolKind::Var, subtype)
+            }
             "scalar" | "scalars" => self.declarations(SymbolKind::Param, "scalar"),
             "parameter" | "parameters" => self.declarations(SymbolKind::Param, ""),
             "display" => {
@@ -292,6 +307,9 @@ impl Parser<'_> {
             }
             let description = self.description()?;
             let data = if self.take("/") {
+                if matches!(kind, SymbolKind::Var | SymbolKind::Eq) {
+                    return Err(Diagnostic::gap(line, "field declaration data"));
+                }
                 let start = self.prev().clone();
                 let mut depth = 0usize;
                 while !self.end() {

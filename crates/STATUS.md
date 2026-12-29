@@ -5,7 +5,7 @@ This branch is experimental. Programs now reach sets, aliases, range and tuple e
 lazy dollar conditions, assignments and display records. The expression
 parser keeps nodes in one arena. The reference capture ran all 2,136 tests
 (58 skipped) and produced 14,772 unique jobs including inputs and options.
-The checker tracks visibility and data in source order. The sparse sweep matches 2,132 jobs including refusals. It has 90
+The checker tracks visibility and data in source order. The field sweep matches 3,150 jobs including refusals. It has 101
 differences. Aggregates, filters, subscript shifts and simultaneous writes
 now share a domain walk. Ordered prefix scans reduced the two slowest
 walks to 0.021 s in one run. Full replacements have a separate proof
@@ -63,7 +63,8 @@ Do not interpret the elapsed time of refusals as a speedup.
 
 ## Next
 
-Next add variables, equations, models and a small checked LP. The first solver milestone will use a
+Variable and equation declarations now have five sparse fields and
+attribute assignment. Next add definitions, models and a small checked LP. The first solver milestone will use a
 separate C boundary. Keep exact verification independent of folded rows.
 The PyO3 sparse prototype is only a design reference. The engine needs
 resident labels and records with no conversion at a statement boundary.

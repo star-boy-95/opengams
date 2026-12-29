@@ -3,6 +3,7 @@ use crate::Options;
 use crate::arithmetic::{self, Op, flag, number, truth};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
+use crate::fields::Fields;
 use crate::index::Domain;
 use crate::source::Source;
 use crate::store::{Parameter, Set, records};
@@ -16,6 +17,9 @@ pub struct Runtime<'a> {
     pub source: &'a Source,
     pub options: &'a Options,
     pub universe: std::cell::OnceCell<Set>,
+    pub vars: BTreeMap<String, Fields>,
+    pub eqs: BTreeMap<String, Fields>,
+    pub eq_order: Vec<String>,
     pub sets: BTreeMap<String, Set>,
     pub aliases: BTreeMap<String, String>,
     pub params: BTreeMap<String, Parameter>,
@@ -32,6 +36,9 @@ impl<'a> Runtime<'a> {
             source,
             options,
             universe: std::cell::OnceCell::new(),
+            vars: BTreeMap::new(),
+            eqs: BTreeMap::new(),
+            eq_order: Vec::new(),
             sets: BTreeMap::new(),
             aliases: BTreeMap::new(),
             params: BTreeMap::new(),
@@ -54,8 +61,14 @@ impl<'a> Runtime<'a> {
             .iter()
             .map(|(name, s)| (name, s.snapshot(&p.labels)))
             .collect();
+        let fields = |items: &BTreeMap<String, Fields>| -> BTreeMap<String, Value> {
+            items
+                .iter()
+                .map(|(n, f)| (n.clone(), f.snapshot(&p.labels)))
+                .collect()
+        };
         json!({"title":self.source.title,"labels":p.labels.spelling,"names":p.names,"aliases":self.aliases,"acronyms":[],
-            "sets":sets,"params":params,"vars":{},"eqs":{},"models":{},"displays":self.displays,"log":self.log})
+            "sets":sets,"params":params,"vars":fields(&self.vars),"eqs":fields(&self.eqs),"models":{},"displays":self.displays,"log":self.log})
     }
 
     pub fn run(&mut self) -> Result<()> {
@@ -121,6 +134,9 @@ impl<'a> Runtime<'a> {
     ) -> Result<()> {
         let name = &target.name;
         let line = target.line;
+        if self.field(name).is_some() {
+            return self.assign_field(target, cond, value, env);
+        }
         let is_set = self.set(name).is_some();
         if !is_set && !self.params.contains_key(name) {
             return Err(Diagnostic::eval(
@@ -221,6 +237,9 @@ impl<'a> Runtime<'a> {
     }
 
     fn read(&self, r: &Reference, env: &Env) -> Result<f64> {
+        if let Some(f) = self.field(&r.name) {
+            return self.field_value(r, f, env);
+        }
         if self.set(&r.name).is_some() {
             return self.set_value(r, env);
         }
@@ -294,10 +313,34 @@ impl<'a> Runtime<'a> {
         let mut label = "expr".to_owned();
         let mut text = "";
         let mut dim = 0;
+        let mut default = number(0.0);
         let data = match &self.program.exprs[id].expr {
             Expr::Text(s) => {
                 label.clear();
                 json!(s)
+            }
+            Expr::Ref(r) if r.args.is_empty() && self.field(&r.name).is_some() => {
+                let f = self
+                    .field(&r.name)
+                    .ok_or_else(|| Diagnostic::gap(line, "field display"))?;
+                let attr = if r.attr.is_empty() {
+                    "l"
+                } else {
+                    r.attr.as_str()
+                };
+                let n = f
+                    .which(&r.name, attr, line)?
+                    .ok_or_else(|| Diagnostic::gap(line, "display of derived field"))?;
+                kind = if f.equation { "EQUATION" } else { "VARIABLE" };
+                text = &f.description;
+                label = format!("{}.{attr}", r.name);
+                dim = self.dimension(&f.domain);
+                if dim == 0 {
+                    number(f.get(n, &[]))
+                } else {
+                    default = number(f.defaults[n]);
+                    json!(records(&self.program.labels, &f.values[n]))
+                }
             }
             Expr::Ref(r) if r.args.is_empty() && self.set(&r.name).is_some() => {
                 let s = self
@@ -334,7 +377,7 @@ impl<'a> Runtime<'a> {
         };
         Ok(
             json!({"line":line,"label":label,"kind":kind,"dim":dim,"text":text,"data":data,
-            "default":0.0,"decimals":3,"layout":[],"width":10,"follows":follows}),
+            "default":default,"decimals":3,"layout":[],"width":10,"follows":follows}),
         )
     }
 }
