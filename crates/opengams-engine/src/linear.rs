@@ -359,6 +359,38 @@ mod tests {
     use crate::{Job, run};
     use serde_json::json;
     #[test]
+    fn a_cancelled_coefficient_cannot_certify_the_wrong_endpoint() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The exact coefficient is negative, so x=1, y=0 is feasible.
+        // The rounded product is slightly greater than two and excludes
+        // that endpoint even though the row error is less than 1e-15.
+        for (domain, kind, solver) in [
+            ("positive", "lp", "simplex"),
+            ("binary", "mip", "bnb"),
+            ("positive", "lp", "highs"),
+            ("binary", "mip", "highs"),
+        ] {
+            if solver == "highs" && !opengams_native::HAS_HIGHS {
+                continue;
+            }
+            let out = run(&Job {
+                source: format!(
+                    "{domain} variable x; positive variable y; variable z;
+                    equations f,g; f..z=e=x; g..(sqrt(2)*sqrt(2)-2-1e-16)*x+y=l=0;
+                    x.up=1; model m/all/; option {kind}={solver};
+                    solve m using {kind} maximizing z;"
+                ),
+                ..Job::default()
+            });
+            let s = &out["solves"][0];
+            assert_eq!(s["solve_status"], 4, "{out}");
+            assert!(!matches!(s["model_status"].as_u64(), Some(1 | 8)), "{out}");
+        }
+    }
+
+    #[test]
     fn a_numerical_stop_does_not_certify_the_rounded_incumbent() {
         if !opengams_native::HAS_HIGHS || !opengams_native::precise::available() {
             return;

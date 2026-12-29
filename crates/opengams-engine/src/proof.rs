@@ -607,6 +607,11 @@ mod linear {
                     continue;
                 }
                 let have = a.terms.get(&j).copied().unwrap_or(0.0);
+                // A sign change can remove every improving direction
+                // even when its activity is smaller than the row slack.
+                if wanted.is_positive() != (have > 0.) || wanted.is_negative() != (have < 0.) {
+                    return Ok(true);
+                }
                 let error = (wanted - rational(have).ok_or_else(uncertain)?)
                     .abs()
                     .to_f64()
@@ -617,10 +622,7 @@ mod linear {
             }
             for (&j, coef) in &a.terms {
                 let col = &p.cols[j];
-                if col.lo != col.up
-                    && !original.coefficients.contains_key(&j)
-                    && coef.abs() * col.lo.abs().max(col.up.abs()) > slack
-                {
+                if col.lo != col.up && !original.coefficients.contains_key(&j) && *coef != 0. {
                     return Ok(true);
                 }
             }

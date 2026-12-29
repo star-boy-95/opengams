@@ -498,6 +498,16 @@ pub(crate) fn affine_agreement(
             continue;
         }
         let have = affine.terms.get(&j).copied().unwrap_or(0.);
+        // Even a tiny coefficient can decide which side of a binding
+        // inequality is feasible. A bounded column and a small activity
+        // error do not justify reversing or losing its sign.
+        let [lower, upper] = c.ends()?;
+        if have > 0. && lower <= 0.
+            || have < 0. && upper >= 0.
+            || have == 0. && (lower > 0. || upper < 0.)
+        {
+            return Some(false);
+        }
         let [lo, hi] = c.binary(B::Sub, &Range::number(have)?)?.ends()?;
         let error = lo.abs().max(hi.abs());
         if error == 0.
