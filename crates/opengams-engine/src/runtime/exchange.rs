@@ -82,16 +82,17 @@ impl Runtime<'_> {
         let file = extension(filename);
         let err = |why| Diagnostic::eval(e.line, naming(why, filename));
         if unload {
-            if file.to_ascii_lowercase().ends_with(".json") {
-                return Err(Diagnostic::gap(e.line, "OGDX JSON output"));
-            }
             let eps_to_zero = self.source.modes(e.line).enabled("epstozero");
-            let dataset = self.export(&e.items, eps_to_zero, false).map_err(err)?;
-            let compress = self
-                .source
-                .compress
-                .unwrap_or_else(|| std::env::var("GDXCOMPRESS").is_ok_and(|s| s == "1"));
-            let bytes = gdx::encode(&dataset, compress).map_err(err)?;
+            let bytes = if file.to_ascii_lowercase().ends_with(".json") {
+                self.ogdx(&e.items, eps_to_zero).map_err(err)?
+            } else {
+                let dataset = self.export(&e.items, eps_to_zero, false).map_err(err)?;
+                let compress = self
+                    .source
+                    .compress
+                    .unwrap_or_else(|| std::env::var("GDXCOMPRESS").is_ok_and(|s| s == "1"));
+                gdx::encode(&dataset, compress).map_err(err)?
+            };
             files::output(&file, self.options)
                 .and_then(|path| files::atomic_write(&path, &bytes))
                 .map_err(|why| err(format!("cannot write GDX file {file}: {why}")))
@@ -105,7 +106,7 @@ impl Runtime<'_> {
         }
     }
 
-    fn spelling(&self, name: &str) -> String {
+    pub(crate) fn spelling(&self, name: &str) -> String {
         self.program
             .names
             .get(name)
@@ -276,7 +277,7 @@ impl Runtime<'_> {
         }
         Ok(dataset)
     }
-    fn file_domain(&self, domain: &[String], dim: usize) -> Vec<String> {
+    pub(crate) fn file_domain(&self, domain: &[String], dim: usize) -> Vec<String> {
         if domain.len() == dim {
             domain.iter().map(|n| self.spelling(n)).collect()
         } else {

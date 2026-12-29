@@ -2,6 +2,7 @@
 //! binary GDX. Acronyms are resolved only when a symbol is selected.
 mod json;
 mod read;
+mod write;
 
 use super::{ACRONYM, FileResult, Symbol, Value};
 use crate::arithmetic::{EPS, INF, NA, UNDF, repr};
