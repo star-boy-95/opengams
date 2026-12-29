@@ -146,7 +146,7 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     if direct {
         return attempt(0);
     }
-    if p.rows.len() > 2000 {
+    if p.rows.len() > 2000 && !(cfg!(target_os = "wasi") && s.kind == "cns") {
         return Err(Diagnostic::gap(s.line, "built-in MCP search size limit"));
     }
     let (point, stop, iterations) = newton::candidate(p, x.clone(), budget)
