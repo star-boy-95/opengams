@@ -8,6 +8,9 @@ mod highs;
 #[cfg(unix)]
 mod ipopt;
 pub mod nonlinear;
+#[cfg(target_os = "wasi")]
+pub use opengams_precise as precise;
+#[cfg(not(target_os = "wasi"))]
 pub mod precise;
 pub mod vector_math;
 pub mod zlib;

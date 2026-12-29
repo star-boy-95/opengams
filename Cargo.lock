@@ -130,6 +130,7 @@ name = "opengams-native"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "opengams-precise",
 ]
 
 [[package]]
