@@ -621,8 +621,23 @@ impl Certificate {
             &self.sign * (&value + &self.tolerance),
         );
         let near = Q::from_integer(10_000.into());
+        let impossible = !recovered && self.tighten(&mut bounds, 5).is_none();
+        if impossible
+            && !self.strict
+            && let Some(x) = self.attained_bound(&out.primal)
+        {
+            let pair = super::outward_pair(x.first()?)?;
+            let endpoint = pair[usize::from(self.sign.is_negative())];
+            if !endpoint.is_finite() {
+                return None;
+            }
+            self.apply(p, out, &x, false, None)?;
+            out.bound = Some(endpoint);
+            out.gap = Some(0.);
+            return Some(());
+        }
         let settled = !recovered
-            && (self.tighten(&mut bounds, 5).is_none()
+            && (impossible
                 || !self.strict
                     && bounds.iter().all(|r| {
                         r.lower.as_ref().is_some_and(|v| v >= &-&near)
