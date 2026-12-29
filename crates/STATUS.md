@@ -12,13 +12,13 @@ HiGHS runs through a small native boundary. The harness compares all
 symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
-The integrated MANAGE replay at d7ad92a matched all four programs,
+The integrated MANAGE replay at 17638fc matched all four programs,
 114 solves, pre-solve states and generated files on 0.6.4. The 39-solve
-baseline took 69.13 s in Rust and 159.45 s in Python. All four engine
-calls took 154.02 s and 420.49 s respectively. The Rust workflow including
-the application, recording and comparisons took 265.87 s. The runs
+baseline took 66.70 s in Rust and 159.45 s in Python. All four engine
+calls took 151.99 s and 420.49 s respectively. The Rust workflow including
+the application, recording and comparisons took 261.68 s. The runs
 used the same clock and memory inputs. Earlier baseline times were
-67.54 s at 7582193, 68.58 s at 7543788 and 72.63 s at c56b1c0. These
+69.13 s at d7ad92a, 67.54 s at 7582193 and 68.58 s at 7543788. These
 measurements support a budget near 70 s for this workload on this host.
 The 25–30 s target still needs a further speedup of about 2.3 times.
 Repeat on a quiet host before using these figures to predict deployment times.
@@ -91,6 +91,18 @@ integer models made both engines use one HiGHS thread. All three then
 agreed on primal values and prices, independently of coefficient order.
 The official replay still uses the original Python solver settings.
 
+Separate two-core repeats left the recorded observations intact. In
+`9dc98e1b` (126 solves) and `f7d329e1` (60 s limit), a second Python
+run differed from its recorded result but matched Rust for users.
+In `f784e3ca`, the repeated Python primal also changed. For `c1209703`
+the Python absolute gap changed from two to four units in the last
+place. Rust reported zero. The difference exceeds the absolute tolerance.
+For `fbfbf34d`, both Python runs chose IPOPT on the fourth solve after
+the built-in MCP search used its budget. Rust completed the search in
+time. Both engines finished all 82 solves and refused external execution.
+These are diagnostics only. Solver identity, time limits and the original
+gap comparison remain in force in the public table.
+
 For comparison, 0.6.3 had 12,892 matches on 14,773 jobs, including
 9,720 successful runs at cf37c7e. Those successes took 97.98 s for
 Python and 72.71 s for Rust. On the old public run at 2ad317c, 98
@@ -149,7 +161,9 @@ for float64 arrays. On this host set `OPENGAMS_SVML_DIR=$WORK/vector`
 before building to enable it. The 0.6.4 replays on this host use the optional vector library.
 The verification paths now evaluate both source instructions and the
 collected graph with 448-bit directed rounding. A discarded variable must
-first cancel exactly, and an undefined interval cannot certify a point.
+cancel exactly or pass a bound over its full declared domain. This
+includes a power whose exponent rounds to zero. An undefined interval
+cannot certify a point.
 The portable engine builds with `--no-default-features`.
 To start elsewhere, make a private
 work directory, run the library, tutorial and random groups without a
@@ -242,6 +256,9 @@ the original equations, which remain necessary for correctness.
 - `parser.rs` keeps a separate spelling map when an alias or file
   declaration omits its semicolon. This preserves extra names seen by
   the reference's line scanner without letting them shadow built-ins.
+  The scanner also reads a leading parameter called `table` as a
+  table keyword. The parser keeps its runtime declaration separate
+  from the spelling and label effects of that scan.
   Its diagnostic for extreme grouping follows the main interpreter's
   recursion budget. Replace that estimate with a documented language
   limit once the two engines no longer have to agree.
