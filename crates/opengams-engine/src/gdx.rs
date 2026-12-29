@@ -1,6 +1,88 @@
 //! GDX v7 record streams, derived from GAMS-dev/gdx (see THIRD_PARTY_LICENSES).
-//! The caller owns the bounded, decompressed section. Decline anything that
-//! needs the file-level acronym table or detailed corruption diagnostics.
+//! The reader loads metadata followed by individual bounded sections.
+//! Public record keys index the label table starting at zero.
+mod reader;
+mod writer;
+use crate::ast::Key;
+pub use reader::Reader;
+pub use writer::encode;
+
+pub type FileResult<T> = std::result::Result<T, String>;
+const BLOCK: usize = 32 * 1024;
+const MAX_RECORDS: usize = 1 << 26;
+const MAX_LABELS: usize = 1 << 24;
+const MAX_SYMBOLS: usize = 1 << 20;
+const INDEX: i32 = 19_510_624;
+const MAGIC: &[u8] = b"\x7b\x07GAMSGDX";
+const ACRONYM: f64 = 1e301;
+const VAR_TYPES: [&str; 10] = [
+    "unknown", "binary", "integer", "positive", "negative", "free", "sos1", "sos2", "semicont",
+    "semiint",
+];
+const EQ_TYPES: [&str; 7] = ["e", "g", "l", "n", "x", "c", "b"];
+fn byte_order() -> Vec<u8> {
+    let mut b = vec![2, 0x34, 0x12, 4, 0x78, 0x56, 0x34, 0x12, 8];
+    b.extend(std::f64::consts::PI.to_le_bytes());
+    b
+}
+fn identifier(name: &str) -> bool {
+    name.len() <= 63
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Kind {
+    Set = 0,
+    Parameter,
+    Variable,
+    Equation,
+    Alias,
+}
+impl Kind {
+    fn width(self) -> usize {
+        match self {
+            Self::Set | Self::Parameter => 1,
+            Self::Variable | Self::Equation => 5,
+            Self::Alias => 0,
+        }
+    }
+}
+#[derive(Debug, Clone)]
+pub enum Value {
+    Text(String),
+    Number(f64),
+    Fields([f64; 5]),
+}
+#[derive(Debug, Clone)]
+pub struct Symbol {
+    pub name: String,
+    pub kind: Kind,
+    pub description: String,
+    pub subtype: String,
+    pub domain: Vec<String>,
+    pub alias_of: Option<String>,
+    pub records: Vec<(Key, Value)>,
+}
+impl Symbol {
+    pub fn new(name: impl Into<String>, kind: Kind, domain: Vec<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind,
+            domain,
+            description: String::new(),
+            subtype: String::new(),
+            alias_of: None,
+            records: Vec::new(),
+        }
+    }
+}
+#[derive(Debug, Default)]
+pub struct Dataset {
+    pub labels: Vec<String>,
+    pub symbols: Vec<Symbol>,
+    pub acronyms: Vec<String>,
+}
 
 const SPECIAL: [f64; 10] = [
     f64::from_bits(0x7ff8_0000_0000_0000),
@@ -26,8 +108,7 @@ fn read_value(input: &mut &[u8]) -> Option<f64> {
     if tag != 10 {
         return SPECIAL.get(tag as usize).copied();
     }
-    let value = f64::from_le_bytes(take(input)?);
-    (!(1e301..f64::INFINITY).contains(&value)).then_some(value)
+    Some(f64::from_le_bytes(take(input)?))
 }
 
 fn write_value(out: &mut Vec<u8>, value: f64) -> Option<()> {
@@ -47,8 +128,6 @@ fn write_value(out: &mut Vec<u8>, value: f64) -> Option<()> {
         2
     } else if value == f64::NEG_INFINITY {
         3
-    } else if value >= 1e301 {
-        return None;
     } else {
         out.push(10);
         out.extend_from_slice(&value.to_le_bytes());

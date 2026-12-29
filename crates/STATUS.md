@@ -13,12 +13,14 @@ jobs. 6,488 currently match, of which 4,963 completed without a refusal.
 1,430 need external code and nine timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 2,859 match through termination,
 including 1,475 matching refusals, with no differences in that group.
-50 public programs ran through successfully, another 79 refusals matched,
+52 public programs ran through successfully, another 79 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim.
 
 The portable record and derivative scheduling kernels are from 3605439.
-They have unit tests but are not yet wired to statements or solvers.
+The portable GDX v7 reader and writer now wrap the record kernel.
+Both compression modes read the Python fixture, and uncompressed bytes
+match the reference. The tape scheduler still needs solver integration.
 
 ## Build and test
 
@@ -103,7 +105,8 @@ other three reach the embedded host boundary. Steel now gets through macro expan
 declarations. The engine executes if, while, repeat, for, loop, break,
 continue and abort. A second capture includes host-wide loop budgets.
 Use that copy for the Studio tests once the discovery run is complete.
-Next add GDX, put files and nonlinear generation. The private
+Next bind GDX to the compile-time and execution statements, compare
+changed files in the harness, then add put files and nonlinear generation. The private
 Python Ghana 2015–2050 baseline with scenario none completed in 241.67 s.
 Use the private project copy and keep fixtures and observations outside git.
 
