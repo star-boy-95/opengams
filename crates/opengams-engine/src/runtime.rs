@@ -197,7 +197,17 @@ impl<'a> Runtime<'a> {
         {
             return Err(Diagnostic::gap(1, "parameter overrides"));
         }
-        self.models = crate::check::check(self.program, self.source)?;
+        crate::check::check(self.program, self.source)?;
+        // First definitions take effect at compile time. Replacements
+        // and model lists must wait for their own position in the run.
+        for stmt in &self.program.statements {
+            if let Statement::Define(e) = stmt {
+                self.models
+                    .definitions
+                    .entry(e.head.name.clone())
+                    .or_insert(e);
+            }
+        }
         let mut env = Env::new();
         self.install_declarations()?;
         for (name, def) in &self.models.definitions {
@@ -218,7 +228,30 @@ impl<'a> Runtime<'a> {
             }
         }
         for stmt in &self.program.statements {
-            self.execute(stmt, &mut env)?;
+            match stmt {
+                Statement::Declare(items) => {
+                    for item in items {
+                        if item.kind == SymbolKind::Eq && !self.models.order.contains(&item.name) {
+                            self.models.order.push(item.name.clone());
+                        }
+                    }
+                }
+                Statement::Models(items) => {
+                    for item in items {
+                        self.models
+                            .declare(item, self.source.modes(item.line).enabled("multir"))?;
+                    }
+                }
+                Statement::Define(e) => {
+                    if let Some(old) = self.models.definitions.insert(e.head.name.clone(), e)
+                        && !std::ptr::eq(old, e)
+                        && let Some(eq) = self.eqs.get_mut(&e.head.name)
+                    {
+                        eq.set_type(e.relation);
+                    }
+                }
+                _ => self.execute(stmt, &mut env)?,
+            }
             match self.transfer {
                 Some(Transfer::Stop) => break,
                 Some(Transfer::Jump(_, line)) => {

@@ -60,8 +60,11 @@ impl Models<'_> {
             description: spec.description.clone(),
             ..Model::default()
         };
-        if let Some(old) = self.list.get(name) {
+        if let Some(old) = self.list.get_mut(name) {
             if spec.data.is_none() {
+                if old.description.is_empty() {
+                    old.description.clone_from(&spec.description);
+                }
                 return Ok(());
             }
             if old.defined && !replace {
@@ -107,6 +110,10 @@ impl Models<'_> {
             }
         } else {
             model.equations.push("all".into());
+        }
+        if let Some(old) = self.list.get_mut(name) {
+            model.options = std::mem::take(&mut old.options);
+            model.results = std::mem::take(&mut old.results);
         }
         self.list.insert(name.clone(), model);
         Ok(())
@@ -306,6 +313,26 @@ impl Runtime<'_> {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn model_lists_and_equation_replacements_take_effect_between_solves() {
+        let src = "variable z; equation e; e.. z=e=1; model m/all/; m.limrow=2; solve m using lp min z;\n$onmultir\nequation b; b..z=l=3; e..z=g=0; model m /b/, later /all/; solve m using lp min z;";
+        let out = run(&Job {
+            source: src.into(),
+            options: crate::Options {
+                check_only: true,
+                ..Default::default()
+            },
+        });
+        assert_eq!(out["solves"][0]["rows"], json!([["e", []]]), "{out}");
+        assert_eq!(out["solves"][1]["rows"], json!([["b", []]]));
+        assert_eq!(out["before"]["eqs"]["e"]["type"], "e");
+        assert_eq!(out["state"]["eqs"]["e"]["type"], "g");
+        assert!(out["before"]["models"].get("later").is_none());
+        let models = &out["state"]["models"];
+        assert_eq!(models["later"]["equations"], json!(["e", "b"]));
+        assert_eq!(models["m"]["options"]["limrow"], 2.);
+        assert_eq!(models["m"]["results"]["number"], 2.);
+    }
     #[test]
     fn option_fallback_and_writable_results() {
         let src = "model m /all/;scalar a,b,c; option limrow=7; m.limrow=3; m.limrow=na; a=m.limrow;b=m.tolinfrep;m.modelstat=5; c=m.modelstat+m.iterusd;";

@@ -12,7 +12,7 @@ struct Symbol {
     has_records: bool,
 }
 
-pub fn check<'a>(program: &'a Program, source: &'a Source) -> Result<Models<'a>> {
+pub fn check(program: &Program, source: &Source) -> Result<()> {
     let mut c = Checker {
         program,
         source,
@@ -31,8 +31,7 @@ pub fn check<'a>(program: &'a Program, source: &'a Source) -> Result<Models<'a>>
         models: Default::default(),
         implicit_off: false,
     };
-    c.body(&program.statements)?;
-    Ok(c.models)
+    c.body(&program.statements)
 }
 
 struct Checker<'a> {
