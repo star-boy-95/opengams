@@ -136,37 +136,77 @@ pub fn original(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
     stack.pop()?.ends()
 }
 
+// The compiler appends one complete row at a time. Only input columns
+// are shared between rows. Materialize those on demand, and release a
+// row's MPFR temporaries as soon as its root has been rounded outwards.
+struct RowValues<'a> {
+    point: &'a [f64],
+    start: usize,
+    saved: Vec<Range>,
+}
+
+impl RowValues<'_> {
+    fn with<T>(&self, j: usize, f: impl FnOnce(&Range) -> Option<T>) -> Option<T> {
+        if let Some(&v) = self.point.get(j) {
+            f(&Range::number(v)?)
+        } else {
+            // A cross-row reference other than an input must not
+            // accidentally read a slot in the current row.
+            f(self.saved.get(j.checked_sub(self.start)?)?)
+        }
+    }
+
+    fn evaluate(&self, action: Action, terms: &[(usize, f64)]) -> Option<Range> {
+        match action {
+            Action::Input => None,
+            Action::Constant(c) => Range::number(c),
+            Action::Sum {
+                constant,
+                start,
+                end,
+            } => {
+                let mut sum = Range::number(constant)?;
+                for &(j, c) in terms.get(start..end)? {
+                    let term = self.with(j, |v| v.scale(c))?;
+                    sum = sum.binary(B::Add, &term)?;
+                }
+                Some(sum)
+            }
+            Action::Apply(k, a, b) => self.with(a, |x| match b {
+                Some(j) => self.with(j, |y| apply(k, x, Some(y))),
+                None => apply(k, x, None),
+            }),
+        }
+    }
+}
+
 impl Program {
     pub fn enclosures(&self, x: &[f64]) -> Option<Vec<[f64; 2]>> {
-        let mut v: Vec<Range> = Vec::with_capacity(self.actions.len());
-        let mut inputs = 0;
-        for &action in &self.actions {
-            let next = match action {
-                Action::Input => {
-                    let value = *x.get(inputs)?;
-                    inputs += 1;
-                    Range::number(value)?
-                }
-                Action::Constant(c) => Range::number(c)?,
-                Action::Sum {
-                    constant,
-                    start,
-                    end,
-                } => {
-                    let mut sum = Range::number(constant)?;
-                    for &(j, c) in &self.terms[start..end] {
-                        sum = sum.binary(B::Add, &v[j].scale(c)?)?;
-                    }
-                    sum
-                }
-                Action::Apply(k, a, b) => apply(k, &v[a], b.map(|j| &v[j]))?,
-            };
-            v.push(next);
-        }
-        if inputs != x.len() {
+        let inputs = self
+            .actions
+            .iter()
+            .take_while(|op| matches!(op, Action::Input))
+            .count();
+        if inputs != x.len() || x.iter().any(|v| !v.is_finite()) {
             return None;
         }
-        self.roots.iter().map(|&i| v[i].ends()).collect()
+        let mut row = RowValues {
+            point: x,
+            start: inputs,
+            saved: Vec::new(),
+        };
+        let mut result = Vec::with_capacity(self.roots.len());
+        for &root in &self.roots {
+            if root >= inputs {
+                for &op in self.actions.get(row.start..=root)? {
+                    row.saved.push(row.evaluate(op, &self.terms)?);
+                }
+            }
+            result.push(row.with(root, Range::ends)?);
+            row.start += row.saved.len();
+            row.saved.clear();
+        }
+        (row.start == self.actions.len()).then_some(result)
     }
 }
 
@@ -175,6 +215,44 @@ mod tests {
     use super::super::Builder;
     use super::*;
     use Step::*;
+    #[test]
+    fn row_temporaries_are_independent_even_with_repeated_input_roots() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let mut b = Builder::new(3).unwrap();
+        let mut expected = Vec::new();
+        let x = [2., 3., 5.];
+        for i in 0..128 {
+            for ops in [
+                vec![Column(1)],
+                vec![Column(0), Function("sqr"), Column(2), Binary(Op::Add)],
+                vec![Column(1)],
+                vec![
+                    Column(1),
+                    Number(i as f64),
+                    Binary(Op::Add),
+                    Function("log"),
+                ],
+                vec![
+                    Column(0),
+                    Function("sqr"),
+                    Column(2),
+                    Function("sqrt"),
+                    Binary(Op::Mul),
+                ],
+            ] {
+                b.expression(&ops).unwrap();
+                expected.push(original(&ops, &x).unwrap());
+            }
+        }
+        let graph = b.finish().unwrap();
+        assert_eq!(graph.enclosures(&x).unwrap(), expected);
+        assert!(graph.enclosures(&x[..2]).is_none());
+        assert!(graph.enclosures(&[2., 3., 5., 7.]).is_none());
+        assert!(graph.enclosures(&[2., 3., -1.]).is_none());
+    }
+
     #[test]
     fn smoothing_retains_the_original_width() {
         if !opengams_native::precise::available() {
