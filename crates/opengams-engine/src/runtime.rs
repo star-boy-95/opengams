@@ -3,6 +3,7 @@ use crate::Options;
 use crate::arithmetic::{self, Op, flag, number, truth};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
+use crate::index::Domain;
 use crate::source::Source;
 use crate::store::{Parameter, Set, records};
 use serde_json::{Value, json};
@@ -14,6 +15,7 @@ pub struct Runtime<'a> {
     pub program: &'a Program,
     pub source: &'a Source,
     pub options: &'a Options,
+    pub universe: std::cell::OnceCell<Set>,
     pub sets: BTreeMap<String, Set>,
     pub aliases: BTreeMap<String, String>,
     pub params: BTreeMap<String, Parameter>,
@@ -29,6 +31,7 @@ impl<'a> Runtime<'a> {
             program,
             source,
             options,
+            universe: std::cell::OnceCell::new(),
             sets: BTreeMap::new(),
             aliases: BTreeMap::new(),
             params: BTreeMap::new(),
@@ -117,29 +120,86 @@ impl<'a> Runtime<'a> {
         env: &mut Env,
     ) -> Result<()> {
         let name = &target.name;
-        if self.set(name).is_some() {
-            return Err(Diagnostic::gap(target.line, "set assignment"));
-        }
-        if !self.params.contains_key(name) {
+        let line = target.line;
+        let is_set = self.set(name).is_some();
+        if !is_set && !self.params.contains_key(name) {
             return Err(Diagnostic::eval(
-                target.line,
+                line,
                 format!("Cannot assign to undeclared symbol {}", quoted(name)),
             ));
         }
-        if !target.attr.is_empty() || !target.args.is_empty() {
-            return Err(Diagnostic::gap(
-                target.line,
-                "indexed assignment or attribute",
+        if !target.attr.is_empty() {
+            let kind = if is_set { "Set" } else { "Parameter" };
+            return Err(Diagnostic::eval(
+                line,
+                format!(
+                    "{kind} '{name}' does not support attribute '.{}'",
+                    target.attr
+                ),
             ));
         }
-        let rhs = if self.test(cond, env)? {
-            Some(self.eval(value, env)?)
-        } else {
-            None
-        };
-        if let Some(p) = self.params.get_mut(name) {
-            if let Some(x) = rhs {
-                p.set(Vec::new(), x);
+        let plan = Domain::build(self, &target.args, env, false)?;
+        let mut staged = Vec::new();
+        let mut inferred = None;
+        plan.walk(self, env, &mut |scope| {
+            if !self.test(cond, scope)? {
+                return Ok(());
+            }
+            let Some(key) = self.key(&target.args, scope)? else {
+                return Ok(());
+            };
+            if is_set {
+                self.set_key(target, &key)?;
+            } else {
+                let p = self.parameter(target)?;
+                if !key.is_empty()
+                    && p.domain.is_empty()
+                    && !p.scalar
+                    && !p.data
+                    && p.values.is_empty()
+                {
+                    inferred = Some(vec!["*".to_owned(); key.len()]);
+                } else {
+                    self.validate_key(name, &p.domain, &key, line, true)?;
+                }
+            }
+            if staged.len() >= 5_000_000 {
+                return Err(Diagnostic::gap(line, "assignment record limit"));
+            }
+            staged.push((key, self.eval(value, scope)?));
+            Ok(())
+        })?;
+        if is_set {
+            let root = self.root(name).to_owned();
+            let set = self
+                .sets
+                .get_mut(&root)
+                .ok_or_else(|| Diagnostic::gap(line, "assignment to universe"))?;
+            set.invalidate();
+            if set.singleton {
+                set.elements.clear();
+                if staged.iter().filter(|(_, x)| truth(*x)).take(2).count() > 1 {
+                    return Err(Diagnostic::eval(
+                        line,
+                        format!(
+                            "Multiple assignment to singleton set '{root}' not allowed (see option strictSingleton)"
+                        ),
+                    ));
+                }
+            }
+            for (key, x) in staged {
+                if truth(x) {
+                    set.elements.entry(key).or_default();
+                } else {
+                    set.elements.remove(&key);
+                }
+            }
+        } else if let Some(p) = self.params.get_mut(name) {
+            if let Some(domain) = inferred {
+                p.domain = domain;
+            }
+            for (key, x) in staged {
+                p.set(key, x);
             }
             p.given = true;
         }
@@ -157,14 +217,22 @@ impl<'a> Runtime<'a> {
         Ok(p)
     }
 
-    fn read(&self, r: &Reference, _env: &Env) -> Result<f64> {
-        if !r.attr.is_empty() || !r.args.is_empty() {
-            return Err(Diagnostic::gap(r.line, "attribute or indexed read"));
+    fn read(&self, r: &Reference, env: &Env) -> Result<f64> {
+        if self.set(&r.name).is_some() {
+            return self.set_value(r, env);
         }
-        Ok(self.parameter(r)?.get(&[]))
+        if !r.attr.is_empty() {
+            return Err(Diagnostic::gap(r.line, "symbol attribute"));
+        }
+        let p = self.parameter(r)?;
+        let Some(k) = self.key(&r.args, env)? else {
+            return Ok(0.0);
+        };
+        self.validate_key(&r.name, &p.domain, &k, r.line, true)?;
+        Ok(p.get(&k))
     }
     fn test(&self, id: Option<Id>, env: &Env) -> Result<bool> {
-        id.map_or(Ok(true), |x| self.eval(x, env).map(truth))
+        id.map_or(Ok(true), |x| self.condition(x, env))
     }
     pub fn eval(&self, id: Id, env: &Env) -> Result<f64> {
         let node = &self.program.exprs[id];
@@ -200,7 +268,14 @@ impl<'a> Runtime<'a> {
             ("execseed", []) => return Ok(3141.0),
             ("gamsrelease", []) => return Ok(55.2),
             ("gamsversion", []) => return Ok(552.0),
-            ("sum" | "prod" | "smin" | "smax" | "ord" | "card" | "sameas" | "diag", _) => {
+            ("sum" | "prod" | "smin" | "smax", [d, body]) => {
+                return self.aggregate(name, *d, *body, env, line);
+            }
+            ("ord" | "card", _) => return self.order_or_card(name, args, env, line),
+            ("sameas" | "diag", [a, b]) => {
+                return Ok(flag(self.label_text(*a, env)? == self.label_text(*b, env)?));
+            }
+            ("sum" | "prod" | "smin" | "smax" | "sameas" | "diag", _) => {
                 return Err(Diagnostic::gap(line, format!("{name}()")));
             }
             _ => {}

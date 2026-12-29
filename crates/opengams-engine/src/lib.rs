@@ -7,6 +7,7 @@ mod data;
 mod domains;
 pub mod error;
 pub mod gdx;
+mod index;
 pub mod lexer;
 pub mod parser;
 mod runtime;

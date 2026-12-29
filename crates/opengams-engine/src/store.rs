@@ -3,7 +3,8 @@
 use crate::arithmetic::{number, truth};
 use crate::ast::{Key, Labels};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Default)]
 pub struct Parameter {
@@ -60,9 +61,32 @@ pub struct Set {
     pub singleton: bool,
     pub unordered: bool,
     pub dim: usize,
+    pub positions: OnceCell<HashMap<Key, usize>>,
+    pub ordered: OnceCell<Vec<Key>>,
 }
 
 impl Set {
+    pub fn invalidate(&mut self) {
+        self.positions.take();
+        self.ordered.take();
+    }
+    pub fn position(&self, key: &[u32]) -> Option<usize> {
+        self.positions
+            .get_or_init(|| {
+                self.elements
+                    .keys()
+                    .enumerate()
+                    .map(|(n, k)| (k.clone(), n))
+                    .collect()
+            })
+            .get(key)
+            .copied()
+    }
+    pub fn at(&self, index: usize) -> Option<&Key> {
+        self.ordered
+            .get_or_init(|| self.elements.keys().cloned().collect())
+            .get(index)
+    }
     pub fn snapshot(&self, labels: &Labels) -> Value {
         let records: Vec<_> = self
             .elements

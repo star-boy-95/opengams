@@ -1,0 +1,489 @@
+//! Indexed operations share a domain walk. An evaluation frame belongs to the
+//! inner scope and may be reused across tuples. Writes are staged separately.
+use crate::arithmetic::{self, Op, flag, truth};
+use crate::ast::*;
+use crate::error::{Diagnostic, Result};
+use crate::runtime::{Env, Runtime};
+
+const UNORDERED: &str = "is not ordered: its labels appear in another order earlier in the program. Declare the set before that place, or write $offOrder to use the order of the labels";
+const MAX_VISITS: usize = 50_000_000;
+
+#[derive(Default, Debug)]
+pub struct Domain {
+    pub axes: Vec<String>,
+    pub filters: Vec<Id>,
+}
+
+impl Domain {
+    fn collect(
+        &mut self,
+        rt: &Runtime<'_>,
+        id: Id,
+        env: &Env,
+        strict: bool,
+        top: bool,
+    ) -> Result<()> {
+        let node = &rt.program.exprs[id];
+        let line = node.line;
+        match &node.expr {
+            Expr::Text(_) => {}
+            Expr::Tuple(ids) => {
+                for &item in ids {
+                    self.collect(rt, item, env, strict, top)?;
+                }
+            }
+            Expr::Binary(Op::When, base, cond) => {
+                self.filters.push(*cond);
+                self.collect(rt, *base, env, strict, top)?;
+            }
+            Expr::Binary(Op::Add | Op::Sub | Op::Lag | Op::Lead, base, _) if !strict => {
+                self.collect(rt, *base, env, strict, top)?;
+            }
+            Expr::Ref(r) if r.args.is_empty() && r.attr.is_empty() => {
+                let name = &r.name;
+                let known = self.axes.contains(name);
+                if env.contains_key(name) || known {
+                    if strict && top {
+                        let why = if known {
+                            ""
+                        } else {
+                            " (already controlled in outer scope)"
+                        };
+                        return Err(Diagnostic::eval(
+                            line,
+                            format!("Duplicate controlling index '{name}'{why}"),
+                        ));
+                    }
+                    return Ok(());
+                }
+                if rt.set(name).is_none() {
+                    let msg = if strict {
+                        format!("Unknown set '{name}' in domain")
+                    } else {
+                        format!(
+                            "Uncontrolled or undeclared set/index '{name}' (quote literal labels like '{name}')"
+                        )
+                    };
+                    return Err(Diagnostic::eval(line, msg));
+                }
+                if self.axes.len() >= 32 {
+                    return Err(Diagnostic::gap(line, "too many controlling indices"));
+                }
+                self.axes.push(name.clone());
+            }
+            Expr::Ref(Reference { args, .. }) | Expr::Call(_, args) => {
+                for &arg in args {
+                    self.collect(rt, arg, env, strict, false)?;
+                }
+                self.filters.push(id);
+            }
+            _ => return Err(Diagnostic::gap(line, "index domain expression")),
+        }
+        Ok(())
+    }
+    pub fn build(rt: &Runtime<'_>, items: &[Id], env: &Env, strict: bool) -> Result<Self> {
+        let mut d = Self::default();
+        for &id in items {
+            d.collect(rt, id, env, strict, true)?;
+        }
+        Ok(d)
+    }
+    pub fn accepts(&self, rt: &Runtime<'_>, env: &Env) -> Result<bool> {
+        for &cond in &self.filters {
+            if !rt.condition(cond, env)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    pub fn walk(
+        &self,
+        rt: &Runtime<'_>,
+        env: &Env,
+        visit: &mut dyn FnMut(&Env) -> Result<()>,
+    ) -> Result<()> {
+        let mut frame = env.clone();
+        let mut size = 1_usize;
+        for name in &self.axes {
+            let set = rt
+                .set(name)
+                .ok_or_else(|| Diagnostic::gap(1, "missing domain"))?;
+            size = size.saturating_mul(set.elements.len());
+            frame.insert(name.clone(), Vec::with_capacity(set.dim));
+        }
+        if size > MAX_VISITS {
+            return Err(Diagnostic::gap(1, "dense domain exceeds the visit limit"));
+        }
+        self.step(rt, 0, &mut frame, visit)
+    }
+    fn step(
+        &self,
+        rt: &Runtime<'_>,
+        pos: usize,
+        env: &mut Env,
+        visit: &mut dyn FnMut(&Env) -> Result<()>,
+    ) -> Result<()> {
+        let Some(name) = self.axes.get(pos) else {
+            if self.accepts(rt, env)? {
+                visit(env)?;
+            }
+            return Ok(());
+        };
+        let set = rt
+            .set(name)
+            .ok_or_else(|| Diagnostic::gap(1, "missing domain"))?;
+        for key in set.elements.keys() {
+            if let Some(slot) = env.get_mut(name) {
+                slot.clone_from(key);
+            }
+            self.step(rt, pos + 1, env, visit)?;
+        }
+        Ok(())
+    }
+}
+
+impl Runtime<'_> {
+    pub fn bound<'a>(&'a self, r: &Reference, env: &'a Env) -> Result<Option<&'a Key>> {
+        if let Some(k) = env.get(&r.name) {
+            return Ok(Some(k));
+        }
+        if let Some(set) = self.set(&r.name)
+            && set.singleton
+        {
+            return Ok(set.elements.keys().next());
+        }
+        Err(Diagnostic::eval(
+            r.line,
+            format!(
+                "Uncontrolled set/index '{}' (quote literal labels like '{}')",
+                r.name, r.name
+            ),
+        ))
+    }
+    pub fn key(&self, args: &[Id], env: &Env) -> Result<Option<Key>> {
+        let mut key = Key::with_capacity(args.len());
+        for &arg in args {
+            let node = &self.program.exprs[arg];
+            let line = node.line;
+            match &node.expr {
+                Expr::Text(s) => {
+                    let id = self
+                        .program
+                        .labels
+                        .find(s)
+                        .ok_or_else(|| Diagnostic::gap(line, "unknown index label"))?;
+                    key.push(id);
+                }
+                Expr::Ref(r) if r.args.is_empty() => {
+                    let Some(k) = self.bound(r, env)? else {
+                        return Ok(None);
+                    };
+                    key.extend_from_slice(k);
+                }
+                Expr::Ref(r) => {
+                    let Some(k) = self.key(&r.args, env)? else {
+                        return Ok(None);
+                    };
+                    key.extend(k);
+                }
+                Expr::Binary(op @ (Op::Add | Op::Sub | Op::Lead | Op::Lag), a, b) => {
+                    let Expr::Ref(r) = &self.program.exprs[*a].expr else {
+                        return Err(Diagnostic::gap(line, "lagged expression"));
+                    };
+                    let name = &r.name;
+                    let Some(bound) = self.bound(r, env)? else {
+                        return Ok(None);
+                    };
+                    let set = self.set(name).ok_or_else(|| {
+                        Diagnostic::eval(line, format!("Unknown set for lag/lead on '{name}'"))
+                    })?;
+                    if set.dim != 1 {
+                        return Err(Diagnostic::eval(
+                            line,
+                            format!("Lag/lead not supported on multi-dimensional set '{name}'"),
+                        ));
+                    }
+                    if set.unordered && self.source.modes(line).enabled("order") {
+                        return Err(Diagnostic::eval(
+                            line,
+                            format!(
+                                "Lag/lead on '{name}': set '{}' {UNORDERED}",
+                                self.root(name)
+                            ),
+                        ));
+                    }
+                    let shift = self.eval(*b, env)?
+                        * if matches!(op, Op::Sub | Op::Lag) {
+                            -1.0
+                        } else {
+                            1.0
+                        };
+                    if !shift.is_finite() || (shift - shift.round()).abs() > 1e-9 {
+                        return Err(Diagnostic::eval(
+                            line,
+                            format!("Lag/lead offset on '{name}' must be an integer, got {shift}"),
+                        ));
+                    }
+                    let Some(pos) = set.position(bound) else {
+                        return Ok(None);
+                    };
+                    let mut at = (pos as i128).saturating_add(shift.round() as i128);
+                    if matches!(op, Op::Lead | Op::Lag) {
+                        at = at.rem_euclid(set.elements.len() as i128);
+                    }
+                    let Some(v) = usize::try_from(at).ok().and_then(|i| set.at(i)) else {
+                        return Ok(None);
+                    };
+                    key.extend_from_slice(v);
+                }
+                _ => return Err(Diagnostic::gap(line, "computed subscript")),
+            }
+        }
+        Ok(Some(key))
+    }
+    pub fn set_key(&self, r: &Reference, key: &Key) -> Result<()> {
+        let name = &r.name;
+        let s = self
+            .set(name)
+            .ok_or_else(|| Diagnostic::gap(r.line, "undeclared set"))?;
+        if !s.domain.is_empty() {
+            return self.validate_key(name, &s.domain, key, r.line, true);
+        }
+        if key.len() != s.dim {
+            return Err(Diagnostic::eval(
+                r.line,
+                format!(
+                    "Index arity mismatch for set '{name}': expected {}, got {}",
+                    s.dim,
+                    key.len()
+                ),
+            ));
+        }
+        Ok(())
+    }
+    pub fn set_value(&self, r: &Reference, env: &Env) -> Result<f64> {
+        let line = r.line;
+        let name = &r.name;
+        let attr = r.attr.as_str();
+        let s = self
+            .set(name)
+            .ok_or_else(|| Diagnostic::gap(line, "unknown set"))?;
+        let tmp;
+        let key = if r.args.is_empty() && !attr.is_empty() {
+            self.bound(r, env).map_err(|_| {
+                Diagnostic::eval(
+                    line,
+                    format!("{name}.{attr}: index '{name}' is not currently controlled"),
+                )
+            })?
+        } else {
+            tmp = self.key(&r.args, env)?;
+            if let Some(k) = &tmp {
+                self.set_key(r, k)?;
+            }
+            tmp.as_ref()
+        };
+        let Some(k) = key else {
+            return Ok(0.0);
+        };
+        if attr.is_empty() {
+            return Ok(flag(s.elements.contains_key(k)));
+        }
+        let &[id] = k.as_slice() else {
+            return Err(Diagnostic::eval(
+                line,
+                format!("{name}.{attr} requires a 1-dimensional set index"),
+            ));
+        };
+        let label = &self.program.labels.folded[id as usize];
+        if attr == "ord" && s.unordered && self.source.modes(line).enabled("order") {
+            return Err(Diagnostic::eval(
+                line,
+                format!(
+                    "{name}.ord: set '{}' {UNORDERED}, or take .pos",
+                    self.root(name)
+                ),
+            ));
+        }
+        match attr {
+            "val" => {
+                return label.parse().map_err(|_| {
+                    Diagnostic::eval(
+                        line,
+                        format!("Cannot convert set label {label:?} to number in {name}.val")
+                            .replace('"', "'"),
+                    )
+                });
+            }
+            "len" => return Ok(label.chars().count() as f64),
+            "uel" => return Ok(f64::from(id) + 1.0),
+            _ => {}
+        }
+        let Some(pos) = s.position(k) else {
+            return Ok(0.0);
+        };
+        let last = s.elements.len() - 1;
+        Ok(match attr {
+            "pos" | "ord" => (pos + 1) as f64,
+            "off" => pos as f64,
+            "rev" => (last - pos) as f64,
+            "first" => flag(pos == 0),
+            "last" => flag(pos == last),
+            _ => return Err(Diagnostic::gap(line, format!("set attribute .{attr}"))),
+        })
+    }
+
+    pub fn condition(&self, id: Id, env: &Env) -> Result<bool> {
+        if let Expr::Binary(Op::And, a, b) = &self.program.exprs[id].expr {
+            return Ok(self.condition(*a, env)? && self.condition(*b, env)?);
+        }
+        self.eval(id, env).map(truth)
+    }
+
+    pub fn aggregate(
+        &self,
+        name: &str,
+        domain: Id,
+        body: Id,
+        env: &Env,
+        line: usize,
+    ) -> Result<f64> {
+        let plan = Domain::build(self, &[domain], env, true)?;
+        let mut acc = match name {
+            "sum" => 0.0,
+            "prod" => 1.0,
+            "smin" => f64::INFINITY,
+            _ => f64::NEG_INFINITY,
+        };
+        plan.walk(self, env, &mut |scope| {
+            let x = self.eval(body, scope)?;
+            acc = match name {
+                "sum" => arithmetic::binary(Op::Add, acc, x, line)?,
+                "prod" => arithmetic::binary(Op::Mul, acc, x, line)?,
+                _ => arithmetic::call(&name[1..], &[acc, x], line)?,
+            };
+            Ok(())
+        })?;
+        Ok(acc)
+    }
+    pub fn label_text(&self, arg: Id, env: &Env) -> Result<String> {
+        match &self.program.exprs[arg].expr {
+            Expr::Text(text) => Ok(text.trim_end().to_ascii_lowercase()),
+            Expr::Ref(r) if r.args.is_empty() && matches!(r.attr.as_str(), "" | "tl") => {
+                let Some(k) = self.bound(r, env)? else {
+                    return Ok(String::new());
+                };
+                Ok(self.program.labels.key(k).join("."))
+            }
+            _ => Ok(format!("{:?}", self.eval(arg, env)?)),
+        }
+    }
+    pub fn order_or_card(&self, name: &str, args: &[Id], env: &Env, line: usize) -> Result<f64> {
+        let first = args.first().map(|&i| &self.program.exprs[i].expr);
+        if matches!(first, Some(Expr::Text(_)))
+            || matches!(first,Some(Expr::Ref(r)) if r.attr=="tl")
+        {
+            let text = self.label_text(args[0], env)?;
+            if name == "card" {
+                return Ok(text.chars().count() as f64);
+            }
+            let pos = if args.len() == 2 {
+                self.eval(args[1], env)? as usize
+            } else {
+                1
+            };
+            return Ok(pos
+                .checked_sub(1)
+                .and_then(|n| text.chars().nth(n))
+                .map_or(0.0, |c| f64::from(c as u32)));
+        }
+        if let Some(Expr::Ref(r)) = first
+            && args.len() == 1
+            && r.args.is_empty()
+            && r.attr.is_empty()
+        {
+            let index = &r.name;
+            if name == "card" {
+                if let Some(p) = self.params.get(index) {
+                    return Ok(p.values.len() as f64);
+                }
+                if let Some(s) = self.set(index) {
+                    return Ok(s.elements.len() as f64);
+                }
+                return Err(Diagnostic::eval(
+                    line,
+                    format!("card(): unknown set '{index}'"),
+                ));
+            }
+            let missing = || {
+                Diagnostic::eval(
+                    line,
+                    format!("ord({index}): index is not currently controlled"),
+                )
+            };
+            let Some(k) = self.bound(r, env).map_err(|_| missing())? else {
+                return Ok(0.0);
+            };
+            let s = self.set(index).ok_or_else(missing)?;
+            if k.len() != 1 {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!("ord({index}): only 1-dimensional sets are supported"),
+                ));
+            }
+            if s.unordered && self.source.modes(line).enabled("order") {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!("ord({index}): set '{}' {UNORDERED}", self.root(index)),
+                ));
+            }
+            return Ok(s.position(k).map_or(0.0, |pos| (pos + 1) as f64));
+        }
+        let what = if name == "ord" {
+            "a single set index identifier"
+        } else {
+            "a single set or parameter name"
+        };
+        Err(Diagnostic::eval(line, format!("{name}() expects {what}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Job, run};
+    use serde_json::{Value, json};
+    fn sample(source: &str) -> Value {
+        run(&Job {
+            source: source.into(),
+            ..Job::default()
+        })
+    }
+    #[test]
+    fn shift_and_stage() {
+        let v =
+            sample("set i /a,b,c/;parameter p(i) /a 4,b 2/;p(i)=p(i-1);display p;p(i)=p(i++1);");
+        assert_eq!(
+            v["state"]["displays"][0]["data"],
+            json!([[["b"], 4.0], [["c"], 2.0]]),
+            "{v}"
+        );
+        assert_eq!(
+            v["state"]["params"]["p"]["records"],
+            json!([[["a"], 4.0], [["b"], 2.0]])
+        );
+    }
+    #[test]
+    fn filtered_product_and_index_attributes() {
+        let v = sample(
+            "set i /i1*i3/;alias(i,j);scalar x; x=sum((i,j)$(ord(i)<ord(j)),i.pos+j.pos);display x;",
+        );
+        assert_eq!(v["state"]["displays"][0]["data"], 12.0, "{v}");
+    }
+    #[test]
+    fn singleton_and_membership() {
+        let v = sample(
+            "set i/a,b/;singleton set s(i);s(i)=sameas(i,'B');parameter p(i);p(i)=ord(i);scalar r;r=p(s);display r;",
+        );
+        assert_eq!(v["state"]["displays"][0]["data"], 2.0, "{v}");
+    }
+}

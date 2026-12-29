@@ -9,7 +9,19 @@ impl Runtime<'_> {
         self.aliases.get(name).map_or(name, String::as_str)
     }
     pub fn set(&self, name: &str) -> Option<&Set> {
-        self.sets.get(self.root(name))
+        let root = self.root(name);
+        if root == "*" {
+            return Some(self.universe.get_or_init(|| {
+                Set {
+                    dim: 1,
+                    elements: (0..self.program.labels.spelling.len() as u32)
+                        .map(|id| (vec![id], String::new()))
+                        .collect(),
+                    ..Set::default()
+                }
+            }));
+        }
+        self.sets.get(root)
     }
     pub fn dimension(&self, domain: &[String]) -> usize {
         domain
