@@ -9,13 +9,13 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 10,786 currently match, of which 8,012 completed without a refusal.
+jobs. 10,919 currently match, of which 8,133 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 4,858 match through termination,
 including 1,464 matching refusals. The group has 89 differences and 53 gaps. The
 latest test replay reached 6,426 matching pre-solve states in 6,426
-comparable programs. The 8,012 matching test successes took 71.79 s
-Python and 58.82 s Rust using a pinned copy of the 85073c4 binary.
+comparable programs. The 8,133 matching test successes took 73.44 s
+Python and 58.80 s Rust using a pinned copy of the 45ed647 binary.
 98 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim. The 98 matching public successes took 106.86 s
@@ -284,6 +284,8 @@ preserves the distinction between absent fields and explicit defaults.
 All nine recorded scenario override jobs now match. Keep a separate
 copy of the release binary for each ongoing replay. Variable and equation tables share attribute validation with slash
 data. Implicit set declarations now retain the columns that fill them
-across later data and work with tuple domains. Check the subsequent
-load-order changes and the model-specific solver substitutions. Next
-establish or decline the remaining linear solver verdicts.
+across later data and work with tuple domains. The replay includes dependency order for implicit domain loads and
+model-specific solver substitutions. Work in progress covers linear
+solver verdicts, nonlinear proofs, diagnostics and calibration speed.
+Keep the reference at 0.6.3 through this phase. Re-record the oracle
+against current main in a distinct cache after closing these gaps.
