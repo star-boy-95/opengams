@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-29
+
+This version corrects wrong results of equilibrium models (`MCP`). MANAGE is not affected: it solves its yearly model as a `CNS`, where the results are the same as in 0.6.2. The solver library `opengams-ipopt` is the same as in 0.6.1.
+
 ### Fixed
 
 - **Please rerun equilibrium models (`MCP`) that returned an almost zero price with status Optimal.** Both solvers could accept that price even when a price index or logarithm diverged at zero. When a solution depends on a nearby bound, OpenGAMS now checks the equations there and keeps searching if the check fails. Very small residuals can still hide a wrong price. See the [MCP rules](docs/FEATURE_SUPPORT.md#mcp-rules) for scaling advice.
