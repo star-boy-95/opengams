@@ -3,6 +3,7 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from reference import observe
 from run import (
@@ -11,13 +12,73 @@ from run import (
     diff,
     metrics,
     private_reference,
+    public,
+    public_baseline,
     reference,
     reference_worker,
+    report,
     summary_row,
 )
 
 
 class CompareTests(unittest.TestCase):
+    def test_public_recheck_is_paired_by_job_and_never_duplicated(self):
+        a = {"key": "a", "status": "equal"}
+        b = {"key": "b", "status": "different"}
+        c = {"key": "c", "status": "unsupported"}
+        self.assertEqual(public_baseline([a, b, c], [c, a]), [c, a])
+        self.assertEqual(public_baseline([], [a]), [])
+        for full, sample in [([a], []), ([a], [b]), ([b, b], [b]), ([c], [c, c])]:
+            with self.assertRaises(ValueError):
+                public_baseline(full, sample)
+
+    def test_public_selection_precedes_unpacking_and_reading(self):
+        repos = [("a/one", "111", ""), ("b/two", "222", "")]
+        with TemporaryDirectory() as tmp, patch("run.corpus.CORPUS", repos):
+            root = Path(tmp)
+            path = root / "public" / "selected"
+            path.mkdir(parents=True)
+            file = path / "in.gms"
+            file.write_text("scalar n /1/;")
+            with (
+                patch("run.corpus.slug", return_value="selected") as slug,
+                patch("run.corpus.main_files", return_value=([file], [])),
+                patch("run.corpus.unpack") as unpack,
+            ):
+                entries = list(public(root, root, {"b/two"}))
+                self.assertEqual([e[0] for e in entries], ["b/two/in.gms"])
+                for names in [set(), {"a/unlisted"}]:
+                    with self.assertRaises(ValueError):
+                        list(public(root, root, names))
+                slug.assert_called_once_with("b/two", "222")
+                unpack.assert_not_called()
+
+    def test_public_recheck_keeps_both_rows_and_counts_fallback_once(self):
+        gap = {
+            "key": "a",
+            "name": "a/one",
+            "user": "unsupported",
+            "status": "unsupported",
+        }
+        old = {"key": "b", "name": "b/two", "user": "different", "status": "different"}
+        new = dict(old, user="equal", status="equal")
+        with TemporaryDirectory() as tmp, patch("run.ROOT", Path(tmp)):
+            root = Path(tmp)
+            (root / "crates").mkdir()
+            for name, entries in [
+                ("public", [gap, old]),
+                ("public-recheck", [new, gap]),
+            ]:
+                (root / (name + ".jsonl")).write_text(
+                    "\n".join(map(json.dumps, entries))
+                )
+            report(root)
+            text = (root / "crates/PARITY.md").read_text()
+            self.assertIn("| public | 2 | 0 | 1 | 1 | 0 |", text)
+            self.assertIn("| public recheck | 2 | 1 | 0 | 1 | 1 |", text)
+            self.assertIn("1 (public 1)", text)
+            self.assertIn("same 2 inputs", text)
+
     def test_pending_capture_is_unmeasured_without_a_cached_failure(self):
         from types import SimpleNamespace
         from unittest.mock import patch

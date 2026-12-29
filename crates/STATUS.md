@@ -12,11 +12,11 @@ HiGHS runs through a small native boundary. The harness compares all
 symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
-The integrated MANAGE replay at 5f066fb matched all four programs,
+The integrated MANAGE replay at c56b1c0 matched all four programs,
 114 solves, pre-solve states and generated files on 0.6.4. The 39-solve
-baseline took 73.83 s in Rust and 159.45 s in Python. All four engine
-calls took 172.60 s and 420.49 s respectively. The Rust workflow including
-the application, recording and comparisons took 281.62 s. This single
+baseline took 72.63 s in Rust and 159.45 s in Python. All four engine
+calls took 168.74 s and 420.49 s respectively. The Rust workflow including
+the application, recording and comparisons took 276.29 s. This single
 shared-host run used the same clock and memory inputs. The previous
 measured Rust baseline was 100.85 s at d87906c. Verify performance on a
 quiet host before using these figures to predict deployment times.
@@ -48,6 +48,14 @@ runs timed out, three Rust jobs hit the 220 s limit, one stopped on
 different host clock reads, and 21 had other differences. Four reference
 timeouts were still pending when this sweep started. A missing reference
 stays unmeasured with `--skip-uncaptured`.
+
+The separate public recheck covers 272 jobs from 45 repositories. Use
+`--public-recheck crates/parity/public-recheck.txt` with the public group.
+The harness applies that selection before unpacking or reading any sources,
+checks each job against the original input key when a full run exists,
+and writes `public-recheck.jsonl` without replacing `public.jsonl`. Those
+same inputs had 236 original and 249 user matches in the complete run.
+The other 32 programs have only the earlier measurement.
 
 The 289 audited jobs took 950.27 s in Rust and 1,416.44 s in Python.
 Among the 143 successful user matches, the times were 326.63 s and
