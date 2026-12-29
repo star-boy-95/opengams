@@ -106,3 +106,30 @@ class VerificationIntervalTests(unittest.TestCase):
         self.assertIn("too uncertain", compare()[0][1])
         row.nl_node = original
         self.assertIn("undefined", compare()[0][1])
+
+
+class OriginalFactorTests(unittest.TestCase):
+    def test_literal_divided_by_finite_expression_keeps_the_graph(self):
+        from opengams.lang.evaluator import _zero_factor
+
+        for value in (0.0, -2.0, 1e308, 5e-324):
+            divisor = NLBinOp("max", NLConst(0), NLBinOp("*", NLUnaryOp("abs", NLConst(value)), NLConst(3)))
+            for numerator in (1.0, -1.0, 5e-324):
+                division = NLBinOp("/", NLConst(numerator), divisor)
+                self.assertNotEqual(precise_interval(division, ()), (0.0, 0.0))
+                with patch("opengams.lang.evaluator.precise_interval", side_effect=AssertionError):
+                    self.assertFalse(_zero_factor(division))
+
+    def test_other_divisions_still_use_decimal(self):
+        from opengams.lang.ad import NLFunction
+        from opengams.lang.evaluator import _zero_factor
+        from opengams.lang.precise import loses_constants
+
+        zero, one, huge = NLConst(0), NLConst(1), NLConst(1e16)
+        cancelled = NLBinOp("-", NLBinOp("+", huge, one), huge)
+        for a, b in ((zero, one), (cancelled, one), (one, NLFunction("infinite", (), math.inf)),
+                     (one, NLBinOp("**", huge, huge)), (zero, zero)):
+            node = NLBinOp("/", a, b)
+            expected = precise_interval(node, ()) == (0.0, 0.0) and not loses_constants(
+                node, lambda _: (0.0, 0.0), 0.0, 0.0)
+            self.assertEqual(_zero_factor(node), expected)
