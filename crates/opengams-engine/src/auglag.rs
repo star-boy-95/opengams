@@ -2,18 +2,21 @@
 //! models. The inner solver works only with box constraints.
 mod box_search;
 mod descent;
-mod stationarity;
-mod units;
-mod verify;
-use crate::ast::Solve;
-use crate::error::{Diagnostic, Result};
-use crate::results::Solution;
 mod escape;
 mod objective;
 mod offsets;
+mod prices;
+mod refine;
+mod stationarity;
+mod units;
+mod verify;
+
 use crate::arithmetic::compensated as sum;
+use crate::ast::Solve;
+use crate::error::{Diagnostic, Result};
 use crate::generate::Column;
 use crate::generate::{Problem, Row};
+use crate::results::Solution;
 use box_search::Stop;
 use objective::Objective;
 use std::time::Instant;
@@ -432,25 +435,6 @@ impl Model<'_> {
         {
             (model_status, solve_status) = (7, 4);
         }
-        if model_status == 2 && x.len() <= 16 && self.p.rows.len() <= 500 {
-            let cost = self
-                .balance_error(x, &duals)
-                .ok_or_else(|| Diagnostic::gap(line, "cannot check auglag balance errors"))?;
-            if cost > 0.
-                || self.nearby(x, clock).is_some()
-                || self
-                    .balance_units(x, &duals)
-                    .is_none_or(|units| !units.is_empty())
-            {
-                return Err(Diagnostic::gap(
-                    line,
-                    "auglag point requires refinement in original units",
-                ));
-            }
-            if clock.expired() {
-                (model_status, solve_status) = stopped(3);
-            }
-        }
         for r in &mut reduced {
             if r.abs() < 1e-8 {
                 *r = 0.;
@@ -499,7 +483,8 @@ pub(crate) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
     let Some(out) = model.run(&clock, limit) else {
         return Ok(empty(13, 5, 0));
     };
-    let mut solution = model.finish(out, &clock, s.line)?;
+    let first = model.finish(out, &clock, s.line)?;
+    let mut solution = model.refine(first, &clock, limit, s.line)?;
     if let Some(shift) = shifted {
         shift.restore(p, &mut solution)?;
         if matches!(solution.model_status, 2 | 5)
@@ -714,5 +699,33 @@ mod tests {
         assert_eq!(r["objective"], 1.);
         assert_eq!(r["equation_levels"][0], 1e16);
         assert!((r["duals"][0].as_f64().unwrap() + 1.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn correct_an_expensive_balance_before_pricing_it() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let out = solve_source(
+            "variables x,y,z; equations o,b,c; o..z=e=100*(10001*x+y+sqr(x)); b..x+y=e=1; c..x=g=0; y.l=1; y.lo=0; model m/all/; solve m using nlp min z;",
+        );
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 2, "{out}");
+        assert_eq!(r["objective"], 100.);
+        assert!((r["duals"][2].as_f64().unwrap() - 1e6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn small_demand_is_not_a_free_relaxation() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let out = solve_source(
+            "positive variables x,y,d; variable z; equations o,b; o..z=e=1e9*(x+y+(sqr(x)+2*sqr(y))/1e-6); b..d=l=x+y; d.fx=1e-6; x.lo=1e-10; y.lo=1e-10; x.l=4e-7; y.l=6e-7; option iterlim=250; model m/all/; solve m using nlp min z;",
+        );
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 2, "{out}");
+        assert!((r["objective"].as_f64().unwrap() - 5000. / 3.).abs() < 1e-8);
+        assert_eq!(out["state"]["models"]["m"]["results"]["iterusd"], 71.);
     }
 }

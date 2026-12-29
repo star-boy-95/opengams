@@ -416,6 +416,27 @@ impl At<'_> {
 }
 
 impl Model<'_> {
+    pub(super) fn centered_value(&self, x: &[f64]) -> Option<f64> {
+        let Some(i) = self.obj.row else {
+            return Some(x[0]);
+        };
+        let row = &self.p.rows[i];
+        let value = if let Some(a) = &row.affine {
+            sum(a.ordered().filter(|&(j, _)| j != 0).map(|(j, c)| c * x[j]))
+        } else {
+            activity::gradient(&centered(&self.obj.rest)?, x, row.line)
+                .ok()?
+                .0
+        };
+        let f = -value / self.obj.coefficient;
+        f.is_finite().then_some(f)
+    }
+
+    pub(super) fn improves(&self, x: &[f64], y: &[f64], tol: f64) -> Option<bool> {
+        let base = self.centered_value(x)?;
+        Some(self.sign * (base - self.centered_value(y)?) > tol * base.abs().max(1.))
+    }
+
     pub(super) fn nearby(&self, x: &[f64], clock: &Clock) -> Option<Vec<f64>> {
         let land = Landscape::new(self, clock)?;
         let (base, gradient) = land.eval(x)?;
