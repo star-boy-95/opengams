@@ -257,7 +257,7 @@ impl Context<'_, '_> {
             And | Or | Imp | Eqv | Xor => {
                 arithmetic::binary(op, flag(a != 0.), flag(b != 0.), self.line)
             }
-            Lag | Lead | SignPow | Atan2 | Binomial | Remainder | RoundDigits | Smooth(_) => {
+            Lag | Lead | SignPow | Atan2 | Binomial | Data(_) | Smooth(_) => {
                 Err(self.fail(format!("unexpected '{}'", op.text())))
             }
         }

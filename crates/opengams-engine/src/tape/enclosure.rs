@@ -4,7 +4,7 @@
 mod range;
 
 use super::{Program, Step, compile::Action, kernel::Kernel};
-use crate::arithmetic::Op;
+use crate::arithmetic::{DataFunction, Op};
 use opengams_native::precise::{Binary as B, Unary as U};
 pub(crate) use range::Range;
 
@@ -102,13 +102,13 @@ pub(crate) fn function(name: &str, a: &Range) -> Option<Range> {
 
 /// The quotient inside a remainder is truncated before rounding to
 /// binary64. Only the complete data operation has an observed result.
-pub(crate) fn binary_step(op: Op, a: &Range, b: &Range) -> Option<Range> {
+pub(crate) fn data_function(op: DataFunction, a: &Range, b: &Range) -> Option<Range> {
     match op {
-        Op::Remainder => {
+        DataFunction::Remainder => {
             let quotient = a.binary(B::Div, b)?.increasing(U::Trunc)?;
             a.binary(B::Sub, &b.binary(B::Mul, &quotient)?)
         }
-        Op::RoundDigits if b.point() && b.ends()?.iter().all(|n| n.abs() <= 400.) => {
+        DataFunction::RoundDigits if b.point() && b.ends()?.iter().all(|n| n.abs() <= 400.) => {
             let digits = b.increasing(U::Trunc)?;
             let scale = Range::number(10.)?.binary(B::Pow, &digits.abs()?)?;
             let (shift, restore) = if digits.ends()?[1] < 0. {
@@ -120,7 +120,15 @@ pub(crate) fn binary_step(op: Op, a: &Range, b: &Range) -> Option<Range> {
                 .increasing(U::Round)?
                 .binary(restore, &scale)
         }
-        _ => None,
+        DataFunction::RoundDigits => None,
+        DataFunction::Div0 if b.ends()? == [0., 0.] => Range::number(1e299),
+        DataFunction::Div0 => a.binary(B::Div, b),
+        DataFunction::CvPower if a.ends()? == [0., 0.] => Range::number(0.),
+        DataFunction::CvPower if a.ends()?[0] > 0. || b.ends()?[0] > 0. => a.binary(B::Pow, b),
+        DataFunction::CvPower => None,
+        DataFunction::LinearExp | DataFunction::QuadraticExp => {
+            a.continued_exp(b, op == DataFunction::QuadraticExp)
+        }
     }
 }
 
@@ -172,9 +180,9 @@ fn evaluate(
             Step::Column(j) => Range::number(*x.get(j)?)?,
             Step::Absent(_) => return crate::proof::affine_enclosure(ops, x),
             Step::Neg => stack.pop()?.neg()?,
-            Step::Binary(op @ (Op::Remainder | Op::RoundDigits)) => {
+            Step::Binary(Op::Data(f)) => {
                 let b = stack.pop()?;
-                binary_step(op, &stack.pop()?, &b)?
+                data_function(f, &stack.pop()?, &b)?
             }
             Step::Binary(Op::Binomial) => {
                 let k = stack.pop()?;

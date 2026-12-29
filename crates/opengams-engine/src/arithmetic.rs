@@ -130,6 +130,47 @@ pub fn literal(text: &str, line: usize, modes: Modes, data: bool) -> Result<f64>
 mod smoothing;
 pub use smoothing::Smoothing;
 
+/// Binary data functions which must survive until the written-row
+/// check, even though no variable enters either argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataFunction {
+    Remainder,
+    RoundDigits,
+    Div0,
+    CvPower,
+    LinearExp,
+    QuadraticExp,
+}
+
+impl DataFunction {
+    pub fn from_call(name: &str, count: usize) -> Option<Self> {
+        Some(match (name, count) {
+            ("mod", 2) => Self::Remainder,
+            ("round", 2) => Self::RoundDigits,
+            ("div0", 2) => Self::Div0,
+            ("cvpower", 2) => Self::CvPower,
+            ("slexp", 1 | 2) => Self::LinearExp,
+            ("sqexp", 1 | 2) => Self::QuadraticExp,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Remainder => "mod",
+            Self::RoundDigits => "round",
+            Self::Div0 => "div0",
+            Self::CvPower => "cvpower",
+            Self::LinearExp => "slexp",
+            Self::QuadraticExp => "sqexp",
+        }
+    }
+
+    pub fn discontinuous(self) -> bool {
+        matches!(self, Self::Remainder | Self::RoundDigits | Self::Div0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     Add,
@@ -140,8 +181,7 @@ pub enum Op {
     SignPow,
     Atan2,
     Binomial,
-    Remainder,
-    RoundDigits,
+    Data(DataFunction),
     Smooth(Smoothing),
     Eq,
     Ne,
@@ -196,8 +236,7 @@ impl Op {
             SignPow => "signpower",
             Atan2 => "arctan2",
             Binomial => "binomial",
-            Remainder => "mod",
-            RoundDigits => "round",
+            Data(f) => f.name(),
             Smooth(f) => f.name(),
             Eq => "=",
             Ne => "<>",
@@ -293,7 +332,7 @@ pub fn binary(op: Op, a: f64, b: f64, line: usize) -> Result<f64> {
         SignPow => return call("signpower", &[a, b], line),
         Atan2 => return call("arctan2", &[a, b], line),
         Binomial => return call("binomial", &[a, b], line),
-        Remainder | RoundDigits => return call(op.text(), &[a, b], line),
+        Data(f) => return call(f.name(), &[a, b], line),
         Smooth(f) => return call(f.name(), &[a, b], line),
         Eq | Ne => {
             let equal = a == b || a.is_nan() && b.is_nan() && is_na(a) == is_na(b);

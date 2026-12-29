@@ -333,7 +333,7 @@ impl<'a> Builder<'a> {
                     return Diagnostic::eval(
                         r.line,
                         format!(
-                            "Decision variable '{}' cannot appear in an endogenous condition or unsupported function inside an equation",
+                            "Decision variable '{}' cannot appear in an endogenous condition or unsupported function inside an equation. To switch between two formulas, as with ifthen, use min, max or abs where possible",
                             r.name
                         ),
                     );
@@ -601,6 +601,12 @@ impl<'a> Builder<'a> {
                 if !args.is_empty()
                     && !matches!(name.as_str(), "ord" | "card" | "sameas" | "diag") =>
             {
+                if let Some(&arg) = args.iter().find(|&&arg| self.varying[arg]) {
+                    return Err(self.endogenous(rt, arg));
+                }
+                if name == "poly" {
+                    return rt.eval(id, env).map(|n| ops.push(Step::Number(n)));
+                }
                 return Err(Diagnostic::gap(
                     line,
                     format!("unfolded equation function {name}"),
@@ -1121,7 +1127,7 @@ e..{expr};model m/e.x/;solve m using mcp;"
             } else {
                 assert_eq!(
                     out["error"]["message"],
-                    "Decision variable 'z' cannot appear in an endogenous condition or unsupported function inside an equation",
+                    "Decision variable 'z' cannot appear in an endogenous condition or unsupported function inside an equation. To switch between two formulas, as with ifthen, use min, max or abs where possible",
                     "{out}"
                 );
             }

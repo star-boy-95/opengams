@@ -346,13 +346,11 @@ impl Poly {
                         Op::Mul => atoms.take(Kernel::Mul, a, Some(b))?,
                         Op::Div if b.is_constant() => a.divide(&b.constant()?)?,
                         Op::Div => atoms.take(Kernel::Div, a, Some(b))?,
-                        Op::Remainder | Op::RoundDigits => {
-                            Self::scalar(crate::tape::enclosure::binary_step(
-                                op,
-                                &a.constant()?,
-                                &b.constant()?,
-                            )?)?
-                        }
+                        Op::Data(f) => Self::scalar(crate::tape::enclosure::data_function(
+                            f,
+                            &a.constant()?,
+                            &b.constant()?,
+                        )?)?,
                         Op::Binomial if a.is_constant() && b.is_constant() => {
                             Self::scalar(a.constant()?.binomial(&b.constant()?)?)?
                         }

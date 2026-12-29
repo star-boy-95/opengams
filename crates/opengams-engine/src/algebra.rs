@@ -24,8 +24,7 @@ impl Step {
         matches!(
             self,
             Self::Function("sign" | "trunc" | "frac" | "floor" | "ceil" | "round")
-                | Self::Binary(Op::Remainder | Op::RoundDigits)
-        )
+        ) || matches!(self,Self::Binary(Op::Data(f)) if f.discontinuous())
     }
 
     pub(crate) fn arity(self) -> usize {
