@@ -9,7 +9,7 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 8,655 currently match, of which 6,169 completed without a refusal.
+jobs. 8,661 currently match, of which 6,175 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 2,859 match through termination,
 including 1,475 matching refusals, with no differences in that group.
@@ -116,13 +116,18 @@ and append new labels at runtime. Of 1,431 opt-in fixtures, 971 now match,
 in replay times and should be excluded from a core-only benchmark. Synchronous commands and return codes use the opt-in host.
 Asynchronous commands and nested model execution remain unavailable.
 Options now support symbol and field clearing, checked numeric values,
-per-symbol display layouts and default solver resets. The first private
-step reaches a field assignment above the staging limit. A release
-profile attributes most time to indexed operations. The preprocessor now indexes jump targets per include and can inspect
-prior declarations while an execution block is still open. A focused
-private rerun moves two later steps on to a GDX dimension mismatch.
-Another reaches a large indexed assignment and times out. The table
-records the last full sweep. Repeat it after optimizing these walks.
+per-symbol display layouts and default solver resets. A reverse index for binary sets and parameters now constrains column
+walks and conjunctions without reordering reductions. Large constant
+field writes use a default plus exceptions at the reference threshold
+of 100,000 tuples. Output and card restore the explicit records.
+The preprocessor indexes jump targets per include and can inspect
+prior declarations while an execution block is still open. In a separate
+private replay the first Ghana invocation matched the whole pre-solve
+snapshot bit for bit in the release build and then stopped at its
+solver request. Two later steps reach an arity error reading GDX.
+The remaining invocation needs faster indexed operations. The table
+uses full group sweeps. Rerun the private group once domains inferred
+from equation definitions are available before execution-time loads.
 Steel reaches MCP and its pre-solve snapshot matches bit for bit. The engine executes if, while, repeat, for, loop, break,
 continue and abort. The second capture now includes host-wide loop budgets.
 Execution-time GDX load, loadpoint, loaddc and unload support aliases,

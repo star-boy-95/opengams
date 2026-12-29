@@ -447,7 +447,7 @@ impl Runtime<'_> {
             let index = &r.name;
             if name == "card" {
                 if let Some(f) = self.field(index) {
-                    return Ok(f.keys().len() as f64);
+                    return self.field_count(index, f, line);
                 }
                 if let Some(p) = self.params.get(index) {
                     return Ok(p.values.len() as f64);

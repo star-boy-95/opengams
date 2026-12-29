@@ -44,12 +44,14 @@ impl Domain {
         env: &Env,
     ) -> Option<Box<dyn Iterator<Item = Label> + 'a>> {
         let axis = &self.axes[pos];
-        for &id in &self.filters {
-            let mut first = id;
-            while let Expr::Binary(Op::And, a, _) = rt.program.exprs[first].expr {
-                first = a;
+        let mut filters = self.filters.iter().copied();
+        let mut later = Vec::new();
+        while let Some(mut id) = later.pop().or_else(|| filters.next()) {
+            while let Expr::Binary(Op::And, a, b) = rt.program.exprs[id].expr {
+                later.push(b);
+                id = a;
             }
-            let Expr::Ref(r) = &rt.program.exprs[first].expr else {
+            let Expr::Ref(r) = &rt.program.exprs[id].expr else {
                 return None;
             };
             if !plain(rt, r) {
@@ -63,10 +65,12 @@ impl Domain {
                     _ => None,
                 })
                 .collect::<Option<Vec<_>>>()?;
+            // Only reorder checks that are pure membership or value
+            // lookups with every argument bound to the declared domain.
+            if !names.iter().all(|&name| env.contains_key(name)) {
+                return None;
+            }
             if !names.contains(&axis.as_str()) {
-                if first != id {
-                    return None;
-                }
                 continue;
             }
             let mut fixed = Vec::new();
@@ -252,6 +256,24 @@ mod tests {
             json!([[["a"], 9.], [["b"], 40.]]),
             "{result}"
         );
+    }
+    #[test]
+    fn conjuncts_can_constrain_independent_axes_without_masking_errors() {
+        let src = "set i /i1*i100/, j /j1*j100/, k /k1*k10/, a(i,k) /i2.k3,i9.k3/, b(j,k) /j4.k3/; parameter y(k); y(k)=sum((i,j)$(a(i,k) and b(j,k)),ord(i)+ord(j));";
+        let result = run(&Job {
+            source: src.into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            result["state"]["params"]["y"]["records"],
+            json!([[["k3"], 19.]]),
+            "{result}"
+        );
+        let result = run(&Job {
+            source: src.replace("a(i,k) and b(j,k)", "a(i,k) and (1/0) and b(j,k)"),
+            ..Default::default()
+        });
+        assert_eq!(result["error"]["kind"], "EvaluationError", "{result}");
     }
     #[test]
     fn large_sparse_walk_and_replacement() {

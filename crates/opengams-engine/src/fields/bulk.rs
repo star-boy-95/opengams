@@ -141,6 +141,69 @@ impl Fields {
 }
 
 impl Runtime<'_> {
+    /// Numeric expressions see an immutable runtime during a staged
+    /// assignment. Count the same records as expand_fields, then materialize
+    /// them at the statement boundary, before any subsequent observation.
+    pub(crate) fn field_count(&self, name: &str, f: &Fields, line: usize) -> Result<f64> {
+        if let Some(&size) = self.card_expansions.borrow().get(name) {
+            return Ok(size as f64);
+        }
+        let covered: Vec<_> = (0..5).filter(|&n| f.covered(n)).collect();
+        if covered.is_empty() {
+            return Ok(f.keys().len() as f64);
+        }
+        let axes = f
+            .domain
+            .iter()
+            .map(|d| {
+                self.set(d)
+                    .ok_or_else(|| Diagnostic::gap(line, "cannot expand field domain"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut size = axes
+            .iter()
+            .fold(1_usize, |n, axis| n.saturating_mul(axis.elements.len()));
+        if size.saturating_mul(covered.len()) > 5_000_000 {
+            return Err(Diagnostic::gap(line, "field expansion record limit"));
+        }
+        // Every key of the product has a record unless all its defaults
+        // were explicitly undone. Keys outside the product can also exist.
+        for key in f.keys() {
+            let inside = key.len() == axes.len()
+                && axes
+                    .iter()
+                    .zip(key)
+                    .all(|(s, &x)| s.elements.contains_key(&[x][..]));
+            let kept = f.values.iter().enumerate().any(|(n, values)| {
+                if f.covered(n) {
+                    values
+                        .get(key)
+                        .map_or(inside, |v| v.to_bits() != f.base[n].to_bits())
+                } else {
+                    values.contains_key(key)
+                }
+            });
+            match (inside, kept) {
+                (true, false) => size = size.saturating_sub(1),
+                (false, true) => size += 1,
+                _ => (),
+            }
+        }
+        self.card_expansions
+            .borrow_mut()
+            .insert(name.to_string(), size);
+        Ok(size as f64)
+    }
+    pub(crate) fn flush_expansions(&mut self, line: usize) -> Result<()> {
+        if self.card_expansions.get_mut().is_empty() {
+            return Ok(());
+        }
+        for name in std::mem::take(self.card_expansions.get_mut()).into_keys() {
+            self.expand_fields(&name, line)?;
+        }
+        Ok(())
+    }
+
     /// Output and card expose explicit records and restore type defaults.
     pub(crate) fn expand_fields(&mut self, name: &str, line: usize) -> Result<()> {
         let Some(f) = self.field(name) else {
@@ -166,6 +229,9 @@ impl Runtime<'_> {
         }
         if size.saturating_mul(covered.len()) > 5_000_000 {
             return Err(Diagnostic::gap(line, "field expansion record limit"));
+        }
+        if axes.iter().any(Vec::is_empty) {
+            size = 0;
         }
         let Some(out) = self.vars.get_mut(name).or_else(|| self.eqs.get_mut(name)) else {
             return Ok(());
@@ -215,6 +281,15 @@ mod tests {
         assert_eq!(x["lower"], json!([]));
         assert_eq!(x["defaults"], json!([0., 0., 0., 0., 1.]));
     }
+    #[test]
+    fn card_restores_the_explicit_records() {
+        let out = run("x.l(i,j)=0; scalar s;s=card(x);");
+        let s = &out["state"];
+        assert_eq!(s["params"]["s"]["records"][0][1], 99998.);
+        assert_eq!(s["vars"]["x"]["defaults"][3], "INF");
+        assert_eq!(s["vars"]["x"]["upper"].as_array().unwrap().len(), 99998);
+    }
+
     #[test]
     fn clear_and_recover_types() {
         let out = run("option clear=x.up; x.l(i,j)=eps; x.l('i1','j2')=0;");

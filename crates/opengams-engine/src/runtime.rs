@@ -40,6 +40,7 @@ pub struct Runtime<'a> {
     pub(crate) errorlevel: i32,
     pub solves: Vec<Value>,
     pub before: Option<Value>,
+    pub(crate) card_expansions: std::cell::RefCell<BTreeMap<String, usize>>,
     pub(crate) put: crate::put::Books,
     passes: usize,
     transfer: Option<Transfer>,
@@ -68,6 +69,7 @@ impl<'a> Runtime<'a> {
             errorlevel: 0,
             solves: Vec::new(),
             before: None,
+            card_expansions: Default::default(),
             put: Default::default(),
             passes: 0,
             transfer: None,
@@ -188,6 +190,7 @@ impl<'a> Runtime<'a> {
     }
 
     fn execute(&mut self, stmt: &Statement, env: &mut Env) -> Result<()> {
+        self.flush_expansions(stmt.line())?;
         match stmt {
             Statement::Files(_, _) | Statement::Acronyms(_, _) => {}
             Statement::Command {
@@ -233,7 +236,7 @@ impl<'a> Runtime<'a> {
                 }
             }
         }
-        Ok(())
+        self.flush_expansions(stmt.line())
     }
     fn assign(
         &mut self,
