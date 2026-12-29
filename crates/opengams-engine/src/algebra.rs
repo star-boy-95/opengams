@@ -1,5 +1,6 @@
 //! A generated row has two representations. The solver gets collected
 //! coefficients, while verification keeps the operations in source order.
+pub mod activity;
 use crate::arithmetic::{self, Op};
 use crate::error::{Diagnostic, Result};
 use std::collections::BTreeMap;
@@ -97,43 +98,123 @@ impl Affine {
         }
         self
     }
-    fn combine(self, op: Op, other: Self, line: usize) -> Result<Option<Self>> {
-        let a = self.constant;
-        let b = other.constant;
-        let fixed = self.terms.is_empty();
-        let scalar = other.terms.is_empty();
-        Ok(Some(match op {
-            Op::Add | Op::Sub => self.add(other, op == Op::Sub),
-            Op::Mul if fixed => other.scaled(a),
-            Op::Mul if scalar => self.scaled(b),
-            Op::Div if scalar => {
-                if b.abs() <= 1e-300 {
+    fn append(&self, out: &mut Vec<Step>) {
+        let mut have = self.constant != 0. || self.terms.is_empty();
+        if have {
+            out.push(Step::Number(self.constant));
+        }
+        for (j, c) in self.ordered() {
+            if c != 1. {
+                out.push(Step::Number(c));
+            }
+            out.push(Step::Column(j));
+            if c != 1. {
+                out.push(Step::Binary(Op::Mul));
+            }
+            if have {
+                out.push(Step::Binary(Op::Add));
+            }
+            have = true;
+        }
+    }
+}
+
+/// Switch representations at the first non-affine operation. This keeps
+/// the collected affine children in their original order when making the
+/// nonlinear tree. Postfix storage handles sums of arbitrary length.
+enum Form {
+    Linear(Affine),
+    Other(Vec<Step>),
+}
+use Form::{Linear, Other};
+impl Form {
+    fn number(x: f64) -> Self {
+        Linear(Affine::number(x + 0.))
+    }
+    fn constant(&self) -> Option<f64> {
+        match self {
+            Linear(a) if a.terms.is_empty() => Some(a.constant),
+            _ => None,
+        }
+    }
+    fn append(self, ops: &mut Vec<Step>) {
+        match self {
+            Linear(a) => a.append(ops),
+            Other(v) => ops.extend(v),
+        }
+    }
+    fn ops(self) -> Vec<Step> {
+        match self {
+            Linear(a) => {
+                let mut v = Vec::new();
+                a.append(&mut v);
+                v
+            }
+            Other(ops) => ops,
+        }
+    }
+    fn combine(self, op: Op, other: Self, line: usize) -> Result<Self> {
+        let step = Step::Binary(op);
+        Ok(match (self, other) {
+            (Linear(a), Linear(b)) if matches!(op, Op::Add | Op::Sub) => {
+                Linear(a.add(b, op == Op::Sub))
+            }
+            (Linear(a), Linear(b)) if op == Op::Mul && a.terms.is_empty() => {
+                Linear(b.scaled(a.constant))
+            }
+            (Linear(a), Linear(b)) if op == Op::Mul && b.terms.is_empty() => {
+                Linear(a.scaled(b.constant))
+            }
+            (Linear(a), Linear(b)) if op == Op::Div && b.terms.is_empty() => {
+                if b.constant.abs() <= 1e-300 {
                     return Err(Diagnostic::eval(
                         line,
                         "Division by zero in equation expression",
                     ));
                 }
-                self.scaled(1.0 / b)
+                Linear(a.scaled(1.0 / b.constant))
             }
-            Op::Pow if scalar && b == 0.0 => Self::number(1.0),
-            Op::Pow if scalar && b == 1.0 => self,
-            _ if fixed && scalar => Self::number(arithmetic::binary(op, a, b, line)?),
-            _ => return Ok(None),
-        }))
+            (Linear(a), Linear(b)) if a.terms.is_empty() && b.terms.is_empty() => {
+                Self::number(arithmetic::binary(op, a.constant, b.constant, line)?)
+            }
+            (Linear(a), Linear(b))
+                if op == Op::Pow && b.terms.is_empty() && matches!(b.constant, 0.0 | 1.0) =>
+            {
+                if b.constant == 0. {
+                    Self::number(1.)
+                } else {
+                    Linear(a)
+                }
+            }
+            (a, b) => {
+                if op == Op::Div && b.constant().is_some_and(|v| v.abs() <= 1e-300) {
+                    return Err(Diagnostic::eval(
+                        line,
+                        "Division by zero in equation expression",
+                    ));
+                }
+                let mut ops = a.ops();
+                b.append(&mut ops);
+                ops.push(step);
+                Other(ops)
+            }
+        })
     }
 }
 
-/// A stack machine keeps long sums from overflowing the call stack. A
-/// nonlinear operator yields None, but we still check subsequent constants.
 pub fn collect(ops: &[Step], line: usize) -> Result<Option<Affine>> {
+    fold(ops, line).map(|(affine, _)| affine)
+}
+
+pub fn fold(ops: &[Step], line: usize) -> Result<(Option<Affine>, Vec<Step>)> {
     let bad = || Diagnostic::gap(line, "invalid equation instruction sequence");
-    let mut stack: Vec<Option<Affine>> = Vec::new();
+    let mut stack: Vec<Form> = Vec::new();
     for &op in ops {
         let top = match op {
             Step::Number(x) if !x.is_finite() => {
                 let what = if x.is_nan() {
                     "nan"
-                } else if x > 0.0 {
+                } else if x > 0. {
                     "inf"
                 } else {
                     "-inf"
@@ -143,75 +224,75 @@ pub fn collect(ops: &[Step], line: usize) -> Result<Option<Affine>> {
                     format!("Non-finite numeric value ({what}) in equation expression"),
                 ));
             }
-            Step::Number(x) => Some(Affine::number(x)),
-            Step::SmoothMin(sine) => {
-                let name = if sine { "ncpvusin" } else { "ncpvupow" };
-                let Some(mu) = stack.pop().ok_or_else(bad)?.filter(|m| m.terms.is_empty()) else {
-                    return Err(Diagnostic::eval(
-                        line,
-                        format!("{name}() smoothing parameter must be constant inside an equation"),
-                    ));
-                };
-                let mu = mu.constant;
-                if mu < 0. {
-                    return Err(Diagnostic::eval(
-                        line,
-                        format!("{name}() requires a smoothing parameter mu >= 0, got {mu:?}"),
-                    ));
-                }
-                let b = stack.pop().ok_or_else(bad)?;
-                let a = stack.pop().ok_or_else(bad)?;
-                match (a, b) {
-                    (Some(a), Some(b)) if a.terms.is_empty() && b.terms.is_empty() => Some(
-                        Affine::number(arithmetic::smooth_min(sine, a.constant, b.constant, mu).0),
-                    ),
-                    _ => None,
-                }
-            }
-            Step::Extremum(minimum) => {
-                let b = stack.pop().ok_or_else(bad)?;
-                let a = stack.pop().ok_or_else(bad)?;
-                match (a, b) {
-                    (Some(a), Some(b)) if a.terms.is_empty() && b.terms.is_empty() => {
-                        Some(Affine::number(if minimum {
-                            a.constant.min(b.constant)
-                        } else {
-                            a.constant.max(b.constant)
-                        }))
-                    }
-                    _ => None,
-                }
-            }
-            Step::Column(j) => Some(Affine::column(j)),
+            Step::Number(x) => Form::number(x),
+            Step::Column(j) => Linear(Affine::column(j)),
             Step::Absent(_) => return Err(bad()),
-            Step::Neg => stack.pop().ok_or_else(bad)?.map(|x| x.scaled(-1.0)),
-            Step::Function(name) => match stack.pop().ok_or_else(bad)? {
-                Some(expr) if expr.terms.is_empty() => {
-                    let x = expr.constant + 0.0;
-                    if name == "log" && x <= 0.0 {
+            Step::Neg => match stack.pop().ok_or_else(bad)? {
+                Linear(a) => Linear(a.scaled(-1.)),
+                Other(mut v) => {
+                    v.push(op);
+                    Other(v)
+                }
+            },
+            Step::Binary(operator) => {
+                let b = stack.pop().ok_or_else(bad)?;
+                stack.pop().ok_or_else(bad)?.combine(operator, b, line)?
+            }
+            Step::Function(name) => {
+                let a = stack.pop().ok_or_else(bad)?;
+                if let Some(x) = a.constant() {
+                    if name == "log" && x <= 0. {
                         return Err(Diagnostic::eval(
                             line,
                             format!("Domain error in log({x:?}): argument must be > 0"),
                         ));
                     }
-                    Some(Affine::number(arithmetic::call(name, &[x], line)?))
+                    Form::number(arithmetic::call(name, &[x], line)?)
+                } else {
+                    let mut v = a.ops();
+                    v.push(op);
+                    Other(v)
                 }
-                _ => None,
-            },
-            Step::Binary(op) => {
-                let b = stack.pop().ok_or_else(bad)?;
-                let a = stack.pop().ok_or_else(bad)?;
-                match (a, b) {
-                    (Some(a), Some(b)) => a.combine(op, b, line)?,
-                    (None, Some(b))
-                        if op == Op::Div && b.terms.is_empty() && b.constant.abs() <= 1e-300 =>
-                    {
+            }
+            Step::SmoothMin(_) | Step::Extremum(_) => {
+                let mu = if let Step::SmoothMin(sine) = op {
+                    let name = if sine { "ncpvusin" } else { "ncpvupow" };
+                    let Some(mu) = stack.pop().ok_or_else(bad)?.constant() else {
                         return Err(Diagnostic::eval(
                             line,
-                            "Division by zero in equation expression",
+                            format!(
+                                "{name}() smoothing parameter must be constant inside an equation"
+                            ),
+                        ));
+                    };
+                    if mu < 0. {
+                        return Err(Diagnostic::eval(
+                            line,
+                            format!("{name}() requires a smoothing parameter mu >= 0, got {mu:?}"),
                         ));
                     }
-                    _ => None,
+                    Some(mu)
+                } else {
+                    None
+                };
+                let b = stack.pop().ok_or_else(bad)?;
+                let a = stack.pop().ok_or_else(bad)?;
+                if let (Some(x), Some(y)) = (a.constant(), b.constant()) {
+                    Form::number(match op {
+                        Step::SmoothMin(sine) => {
+                            arithmetic::smooth_min(sine, x, y, mu.ok_or_else(bad)?).0
+                        }
+                        Step::Extremum(true) => x.min(y),
+                        _ => x.max(y),
+                    })
+                } else {
+                    let mut v = a.ops();
+                    b.append(&mut v);
+                    if let Some(mu) = mu {
+                        v.push(Step::Number(mu));
+                    }
+                    v.push(op);
+                    Other(v)
                 }
             }
         };
@@ -220,7 +301,10 @@ pub fn collect(ops: &[Step], line: usize) -> Result<Option<Affine>> {
     if stack.len() != 1 {
         return Err(bad());
     }
-    stack.pop().ok_or_else(bad)
+    Ok(match stack.pop().ok_or_else(bad)? {
+        Linear(a) => (Some(a), Vec::new()),
+        Other(v) => (None, v),
+    })
 }
 
 #[cfg(test)]

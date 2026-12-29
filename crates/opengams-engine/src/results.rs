@@ -167,14 +167,15 @@ impl Runtime<'_> {
                     .ok_or_else(|| Diagnostic::gap(row.line, "unknown result row"))?;
                 for (field, values) in [(LEVEL, &result.levels), (MARGINAL, &result.duals)] {
                     if let Some(&x) = values.get(i) {
-                        e.values[field].insert(row.key.clone(), x + 0.0);
+                        let shift = if field == LEVEL { row.level_shift } else { 0. };
+                        e.values[field].insert(row.key.clone(), x - shift + 0.0);
                     } else {
                         e.reset(field, &row.key);
                     }
                 }
                 let (lo, up) = row.bounds();
-                e.values[LOWER].insert(row.key.clone(), lo);
-                e.values[UPPER].insert(row.key.clone(), up);
+                e.values[LOWER].insert(row.key.clone(), lo - row.level_shift);
+                e.values[UPPER].insert(row.key.clone(), up - row.level_shift);
             }
         }
         let m = self

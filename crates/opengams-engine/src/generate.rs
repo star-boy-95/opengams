@@ -25,6 +25,8 @@ pub struct Row {
     pub key: Key,
     pub sense: &'static str,
     pub expression: Vec<Step>,
+    pub folded: Vec<Step>,
+    pub level_shift: f64,
     pub affine: Option<Affine>,
     pub rhs: f64,
     pub line: usize,
@@ -107,7 +109,7 @@ impl Problem {
             if let Some(a) = &mut r.affine {
                 a.remap(&place);
             }
-            for step in &mut r.expression {
+            for step in r.expression.iter_mut().chain(&mut r.folded) {
                 if let Step::Column(j) = step {
                     *step = place[*j].map_or(Step::Absent(*j), Step::Column);
                 }
@@ -439,12 +441,10 @@ impl Builder {
             let split = expression.len();
             self.expr(rt, eq.right, env, &mut expression)?;
             let mut sense = eq.relation;
-            let rhs = if split + 1 == expression.len()
-                && let Step::Number(n) = expression[split]
-            {
-                n
-            } else {
-                0.0
+            let rhs = match &expression[split..] {
+                [Step::Number(n)] => *n,
+                ops if !self.varying[eq.right] => algebra::activity::value(ops, &[], line)?,
+                _ => 0.,
             };
             let mut vacuous = false;
             if matches!(sense, "l" | "g") {
@@ -454,7 +454,8 @@ impl Builder {
                     f64::NEG_INFINITY
                 };
                 if rhs == inf {
-                    expression[split] = Step::Number(0.0);
+                    expression.truncate(split);
+                    expression.push(Step::Number(0.0));
                     vacuous = true;
                 }
                 if split == 1 && matches!(expression[0],Step::Number(x) if x==-inf) {
@@ -472,7 +473,7 @@ impl Builder {
                 expression.push(Step::Neg);
             }
             expression.push(Step::Binary(Op::Sub));
-            let affine = algebra::collect(&expression, line)?;
+            let (affine, folded) = algebra::fold(&expression, line)?;
             let rhs = if let Some(a) = &affine {
                 if !a.constant.is_finite() || a.terms.values().any(|x| !x.is_finite()) {
                     return Err(Diagnostic::eval(
@@ -497,6 +498,11 @@ impl Builder {
             } else {
                 rhs
             };
+            let level_shift = if affine.is_some() {
+                0.
+            } else {
+                algebra::activity::shift(&folded, rhs, line)?
+            };
             if self.p.rows.len() >= 2_000_000 {
                 return Err(Diagnostic::gap(line, "row count limit"));
             }
@@ -505,6 +511,8 @@ impl Builder {
                 key,
                 sense,
                 expression,
+                folded,
+                level_shift,
                 affine,
                 rhs,
                 line,

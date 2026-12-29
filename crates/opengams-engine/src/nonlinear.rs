@@ -21,7 +21,7 @@ pub(crate) fn compile<'a>(
         if let Some(a) = &r.affine {
             b.affine(a.constant, a.ordered())
         } else {
-            b.expression(&r.expression)
+            b.expression(&r.folded)
         }
         .ok_or_else(|| Diagnostic::gap(r.line, "cannot compile nonlinear residual"))?;
     }
@@ -231,6 +231,12 @@ impl System {
             let original = enclosure::original(&r.expression, x).ok_or_else(|| {
                 Diagnostic::gap(r.line, "cannot enclose original nonlinear residual")
             })?;
+            let residual = if let Some(a) = &r.affine {
+                a.value(x)
+                    .ok_or_else(|| Diagnostic::gap(r.line, "missing activity column"))?
+            } else {
+                crate::algebra::activity::value(&r.folded, x, r.line)?
+            };
             if r.sense == "n" {
                 let mut free = compile(x.len(), [r], r.line)?;
                 let mut v = [0.];
@@ -238,7 +244,7 @@ impl System {
                 {
                     return Err(Diagnostic::gap(r.line, "undefined free row"));
                 }
-                levels.push(v[0] + r.rhs);
+                levels.push(residual + r.rhs);
                 continue;
             }
             let mut tol = TOL;
@@ -260,18 +266,16 @@ impl System {
                     "original equation does not certify the nonlinear point",
                 ));
             }
-            if !holds(folded[i]) || !holds([values[i]; 2]) {
+            if !holds(folded[i])
+                || !holds([values[i]; 2])
+                || !holds([residual; 2])
+                || (r.affine.is_none() && !enclosure::original(&r.folded, x).is_some_and(holds))
+            {
                 return Err(Diagnostic::gap(
                     r.line,
                     "collected equation does not certify the nonlinear point",
                 ));
             }
-            let residual = if let Some(a) = &r.affine {
-                a.value(x)
-                    .ok_or_else(|| Diagnostic::gap(r.line, "missing activity column"))?
-            } else {
-                values[i]
-            };
             levels.push(residual + r.rhs);
             i += 1;
         }
@@ -376,6 +380,19 @@ pub fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
 mod tests {
     use super::*;
     use crate::{Job, run};
+    #[test]
+    fn solve_activity_and_equation_fields_have_distinct_constant_offsets() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out=run(&Job{source:"variable x; x.l=1.5; equation e; e.. sqr(x)+3=e=2*5+2; model m/all/; solve m using cns;".into(),..Default::default()});
+        let row = &out["state"]["eqs"]["e"];
+        let level = out["solves"][0]["equation_levels"][0].as_f64().unwrap();
+        assert!((level - 12.).abs() < 1e-8, "{out}");
+        assert_eq!(row["level"][0][1], level - 3.);
+        assert_eq!(row["lower"][0][1], 9.);
+        assert_eq!(row["upper"][0][1], 9.);
+    }
     #[test]
     fn quadratic_optima_require_convexity_and_unchanged_coefficients() {
         if !ipopt::available() || !opengams_native::precise::available() {
