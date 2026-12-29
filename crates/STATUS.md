@@ -552,3 +552,23 @@ user criterion and four have differences in levels or reduced costs.
 None matches the stricter column and none has a wrong claim. A focused
 994-test replay recorded 726 exact matches and 785 user matches, with zero
 wrong claims. The full public row awaits a complete replay.
+
+## Integer costs and nonlinear refusals
+
+The integer cost change in 1e56da4 retries a strict MIP only after an
+infeasible returned point. Equality chains can recover a rounded integer
+cost but still require an independent bound. Integrated checks passed 1,052
+of 1,127 for users with one separate alternate optimum and no wrong claims.
+The 13 affected public jobs matched four for users with zero wrong claims.
+
+Nonlinear rejection now retains the iterate, accounts for a separate
+symbolic unboundedness proof and lets the automatic solver try a second
+search within the original limits. The final coefficient verdict cannot
+be reversed by a retry. The alternate point passes the original and
+collected equations plus a separate audit of the compiled coefficients.
+This caught four instances of a rounded factor inside a square in the
+development build. A tiny objective still needs a scaled check before
+any alternate optimality claim. The 215-job targeted replay gained
+94 user matches without a loss and recorded zero wrong claims. Workspace
+checks include 500 engine, 12 native and 40 harness tests. Rerun the
+complete corpus after the objective scaling pass.

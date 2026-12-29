@@ -100,6 +100,7 @@ pub(crate) struct System {
     limit: Options,
     pub(crate) iterations: i32,
     rescale: bool,
+    disputed: bool,
     weak: bool,
     descent: bool,
     line: usize,
@@ -140,6 +141,7 @@ impl System {
             limit,
             iterations: 0,
             rescale: false,
+            disputed: false,
             weak: false,
             descent: false,
             line: s.line,
@@ -405,72 +407,69 @@ impl System {
         Ok(if same { (5, 1) } else { (7, 4) })
     }
 
-    // IPOPT can disprove a minimum without obtaining a new stationary
-    // point. Preserve its last checked iterate, but never claim success.
-    // Small automatic models still need a second solver. So do small
-    // models where an unbounded objective could be proved symbolically.
+    /// A diverging iterate or a failed descent check is evidence against
+    /// optimality only. The built-in solver can establish an unbounded
+    /// ray independently, using what remains of this attempt's budget.
+    fn proven_unbounded(&mut self, p: &Problem, s: &Solve) -> Result<bool> {
+        let steps = self.limit.iterations.saturating_sub(self.iterations);
+        let seconds = self.remaining().min(5.);
+        if p.cols.len() > local::SMALL || steps <= 0 || seconds <= 0. {
+            return Ok(false);
+        }
+        let mut next = p.clone();
+        next.options.insert("iterlim".into(), f64::from(steps));
+        next.options.insert("reslim".into(), seconds);
+        let other = crate::auglag::probe(&next, s)?;
+        self.iterations = self.iterations.saturating_add(other.iterations);
+        Ok(other.model_status == 3)
+    }
+
     fn rejected(
-        &self,
+        &mut self,
         p: &Problem,
-        second: bool,
+        solver: Option<&Solve>,
         levels: Vec<f64>,
         why: &str,
     ) -> Result<(u8, u8, Vec<f64>)> {
-        let (j, sign) = self
-            .problem
-            .objective
-            .ok_or_else(|| Diagnostic::gap(self.line, "missing nonlinear objective"))?;
-        let bound = if sign < 0. {
-            p.cols[j].up
-        } else {
-            p.cols[j].lo
-        };
-        let status = if self.iterations >= self.limit.iterations {
-            if p.options
-                .get("iterlim")
-                .is_none_or(|&n| n > f64::from(self.iterations))
-            {
-                return Err(Diagnostic::gap(
-                    self.line,
-                    "IPOPT attempt exhausted before the model iteration limit",
-                ));
-            }
-            2
+        // A branch candidate is only being tested for a local minimum.
+        // An auxiliary proof must never be attributed to the whole tree.
+        let s = solver.ok_or_else(|| Diagnostic::gap(self.line, why))?;
+        let (ms, ss) = if self.proven_unbounded(p, s)? {
+            (3, 1)
+        } else if self.iterations >= self.limit.iterations {
+            (7, 2)
         } else if self.remaining() == 0. {
-            3
-        } else if second || p.cols.len() <= local::SMALL && !bound.is_finite() {
-            return Err(Diagnostic::gap(
-                self.line,
-                format!("{why}: requires auglag"),
-            ));
+            (7, 3)
         } else {
-            4
+            (7, 4)
         };
-        Ok((7, status, levels))
+        Ok((ms, ss, levels))
     }
 
     /// A feasible point can seed branching without certifying a local
     /// optimum. In particular the unscaled search cannot decide this for
     /// a tiny objective, even when the solver returns a success code.
     pub(crate) fn certifies_minimum(&mut self, p: &Problem, c: &mut Candidate) -> bool {
-        matches!(self.verify(p, c, false), Ok((2, 1, _))) && !self.rescale
+        matches!(self.verify(p, c, None), Ok((2, 1, _))) && !self.rescale
     }
 
     fn verify(
         &mut self,
         p: &Problem,
         c: &mut Candidate,
-        second: bool,
+        solver: Option<&Solve>,
     ) -> Result<(u8, u8, Vec<f64>)> {
         // A better point reached from a nearby start must pass every
         // feasibility and coefficient check again in the original units.
         for _ in 0..5 {
             let (at, written) = self.inspect(p, &c.primal)?;
             if self.leak(c)? > self.allowed_leak(c) {
-                return Err(Diagnostic::gap(
-                    self.line,
+                return self.rejected(
+                    p,
+                    solver,
+                    at.levels,
                     "nonlinear feasibility tolerance changes the objective",
-                ));
+                );
             }
             let unchanged = quadratic::unchanged(
                 p,
@@ -489,7 +488,7 @@ impl System {
             if c.status != 0 {
                 return self.rejected(
                     p,
-                    second,
+                    solver,
                     at.levels,
                     "nearby iterate disproves local minimum",
                 );
@@ -502,7 +501,7 @@ impl System {
                 match self.local_minimum(p, c, &at)? {
                     local::Minimum::Confirmed => {}
                     local::Minimum::Rejected(why) => {
-                        return self.rejected(p, second, at.levels, why);
+                        return self.rejected(p, solver, at.levels, why);
                     }
                     local::Minimum::Better(better) => {
                         *c = better;
@@ -513,6 +512,7 @@ impl System {
             if unchanged {
                 self.rescale = self.objective_needs_rescaling(p, &c.primal, &at)?;
             }
+            self.disputed = !unchanged;
             // Keep the last iterate for a changed model, but withhold
             // both optimality and normal completion, as for an LP.
             return Ok(if unchanged {
@@ -548,6 +548,7 @@ pub fn solve(
 ) -> Result<Solution> {
     let started = Instant::now();
     let (mut result, flat) = match solve_from(p, s, automatic, targets, false)? {
+        Attempt::Disputed(result) => return Ok(result),
         Attempt::Final(result) => (result, false),
         Attempt::Flat(result) => (result, true),
         Attempt::Rescale { .. } => {
@@ -558,7 +559,8 @@ pub fn solve(
         }
     };
     if automatic
-        && result.model_status == 2
+        && s.kind != "cns"
+        && result.solver == "ipopt"
         && p.cols.len() <= local::SMALL
         && p.rows.len() <= local::SMALL
     {
@@ -568,7 +570,11 @@ pub fn solve(
             started,
             targets,
         };
-        result = search.check_flat(result, flat)?;
+        if result.model_status == 2 {
+            result = search.check_flat(result, flat)?;
+        } else if matches!(result.model_status, 5 | 6 | 7 | 12 | 14) && result.solve_status != 3 {
+            result = search.retry(result)?;
+        }
     }
     if result.model_status == 2
         && p.cols.len() <= 16
@@ -590,8 +596,14 @@ pub fn solve(
 /// not a solution until that separately scaled attempt also succeeds.
 pub(crate) enum Attempt {
     Final(Solution),
+    /// A solver reached a conclusion on different coefficients. This
+    /// verdict belongs after solver selection and cannot trigger a retry.
+    Disputed(Solution),
     Flat(Solution),
-    Rescale { point: Vec<f64>, iterations: i32 },
+    Rescale {
+        point: Vec<f64>,
+        iterations: i32,
+    },
 }
 
 /// An independent confirmation must start at the actual candidate, even
@@ -640,10 +652,13 @@ pub(crate) fn solve_from(
     }
     if let Some((row, price)) = crate::proof::constant_objective(p) {
         return system
-            .equations(p, s, &start, row, price, second)
+            .equations(p, s, &start, row, price)
             .map(Attempt::Final);
     }
-    let result = optimize(&mut system, p, s, &start, second)?;
+    let result = optimize(&mut system, p, s, &start)?;
+    if system.disputed {
+        return Ok(Attempt::Disputed(result));
+    }
     if system.rescale && result.model_status == 2 {
         return Ok(Attempt::Rescale {
             point: result.primal,
@@ -657,13 +672,7 @@ pub(crate) fn solve_from(
     })
 }
 
-fn optimize(
-    system: &mut System,
-    p: &Problem,
-    s: &Solve,
-    start: &[f64],
-    second: bool,
-) -> Result<Solution> {
+fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Result<Solution> {
     let mut c = system.candidate(p, start, false)?;
     if matches!(c.status, 1 | 6)
         && system.iterations < system.limit.iterations
@@ -676,7 +685,7 @@ fn optimize(
     }
     let undefined = c.status == 0 && undefined_free_row(p, &c.primal);
     let (model_status, solve_status, levels) = if c.status == 0 && !undefined {
-        system.verify(p, &mut c, second)?
+        system.verify(p, &mut c, Some(s))?
     } else {
         // Iteration, resource and evaluation failures still carry the
         // final iterate. It can seed another solve but is never optimal.
@@ -687,6 +696,8 @@ fn optimize(
             -10 => (14, 6),
             -13 => (12, 5),
             1 => (7, 4),
+            4 if system.proven_unbounded(p, s)? => (3, 1),
+            -2 | 4 | 6 => (12, 4),
             2 => system.infeasibility(p, &c.primal)?,
             status => {
                 return Err(Diagnostic::gap(
@@ -986,7 +997,10 @@ mod tests {
                 assert!((r["primal"][1].as_f64().unwrap() - 2.).abs() < 1e-8);
                 assert!((r["duals"][0].as_f64().unwrap() - 1.).abs() < 1e-8);
             } else if expr == "-sqr(x)" {
-                assert!(out["unsupported"].is_object(), "{out}");
+                let r = &out["solves"][0];
+                assert_eq!(r["model_status"], 3, "{out}");
+                assert_eq!(r["solve_status"], 1);
+                assert_eq!(r["solver"], "ipopt");
             } else {
                 let r = &out["solves"][0];
                 assert_eq!(r["model_status"], 7, "{out}");

@@ -5,6 +5,12 @@ use crate::auglag;
 use crate::error::Diagnostic;
 use std::time::Instant;
 
+enum Recheck {
+    Clear,
+    Unconfirmed,
+    Disputed,
+}
+
 pub(super) struct Search<'a> {
     pub p: &'a Problem,
     pub s: &'a Solve,
@@ -85,7 +91,7 @@ impl Search<'_> {
             c.initial = v;
         }
         let mut third = match super::solve_from(&next, self.s, false, self.targets, false)? {
-            Attempt::Final(result) | Attempt::Flat(result) => result,
+            Attempt::Final(result) | Attempt::Flat(result) | Attempt::Disputed(result) => result,
             Attempt::Rescale { .. } => {
                 return Err(Diagnostic::gap(
                     self.s.line,
@@ -100,10 +106,9 @@ impl Search<'_> {
 
     /// The built-in solver checks stationarity. Probe a claimed minimum
     /// again from its own primal and multipliers to catch a saddle.
-    fn descent_from(&self, first: &mut Solution, other: &Solution) -> Result<bool> {
-        let Some(left) = self.remaining(first.iterations, f64::INFINITY) else {
-            return Ok(false);
-        };
+    fn recheck(&self, first: &mut Solution, other: &Solution) -> Result<Recheck> {
+        let budget = self.remaining(first.iterations, f64::INFINITY);
+        let left = budget.as_ref().unwrap_or(self.p);
         if other.primal.len() != left.cols.len()
             || other.duals.len() != left.rows.len()
             || other.reduced.len() != left.cols.len()
@@ -129,17 +134,39 @@ impl Search<'_> {
             iterations: 0,
             regularization: 0.,
         };
-        let mut session = System::new(&left, self.s)?;
-        let at = session.primal(&left, &c.primal)?;
-        if session
-            .dual_bound(&c, &at.values, &at.jac)
-            .is_some_and(|gap| gap <= TOL)
-        {
-            return Ok(false);
+        let mut session = System::new(left, self.s)?;
+        let at = session.primal(left, &c.primal)?;
+        // The second solver uses a different evaluation tree. Audit the
+        // coefficients as seen by this graph as well, even for a point
+        // with a satisfactory dual bound.
+        let same = crate::proof::quadratic::unchanged(
+            left,
+            &mut session.graph,
+            &c.primal,
+            crate::proof::quadratic::Claim::Minimum(&at.tolerances),
+        )
+        .ok_or_else(|| Diagnostic::gap(self.s.line, "cannot confirm secondary coefficients"))?;
+        if !same {
+            return Ok(Recheck::Disputed);
         }
-        let minimum = session.local_minimum(&left, &c, &at)?;
+        // A downhill direction can disappear in the original units.
+        // Never promote the alternate result without a scaled check.
+        if session.objective_needs_rescaling(left, &c.primal, &at)? {
+            return Ok(Recheck::Unconfirmed);
+        }
+        // The built-in solver already checked stationarity. At the
+        // iteration boundary still require the independent feasibility
+        // and coefficient audit above, but do not launch more solves.
+        if budget.is_none()
+            || session
+                .dual_bound(&c, &at.values, &at.jac)
+                .is_some_and(|gap| gap <= TOL)
+        {
+            return Ok(Recheck::Clear);
+        }
+        let minimum = session.local_minimum(left, &c, &at)?;
         first.iterations = first.iterations.saturating_add(session.iterations);
-        Ok(match minimum {
+        let rejected = match minimum {
             local::Minimum::Better(trial) => trial
                 .primal
                 .iter()
@@ -147,7 +174,55 @@ impl Search<'_> {
                 .any(|(new, old)| (new - old).abs() > 1e-4 * old.abs().max(1.)),
             local::Minimum::Rejected(_) => session.descent,
             local::Minimum::Confirmed => false,
+        };
+        Ok(if rejected {
+            Recheck::Unconfirmed
+        } else {
+            Recheck::Clear
         })
+    }
+
+    /// A small model that IPOPT did not settle can benefit from a
+    /// different search. All attempts start from the original point.
+    /// Keep a feasible intermediate point in preference to no solution.
+    pub(super) fn retry(&self, mut first: Solution) -> Result<Solution> {
+        let stopped = self.limit() > 3000 && first.iterations >= 3000 && first.model_status != 5;
+        let Some(left) = self.remaining(first.iterations, f64::INFINITY) else {
+            return Ok(first);
+        };
+        let mut second = auglag::probe(&left, self.s)?;
+        first.iterations = first.iterations.saturating_add(second.iterations);
+        if second.model_status == 2 {
+            match self.recheck(&mut first, &second)? {
+                Recheck::Clear => {}
+                Recheck::Unconfirmed => return Ok(first),
+                Recheck::Disputed => {
+                    second.model_status = 7;
+                    second.solve_status = 4;
+                }
+            }
+            second.iterations = first.iterations;
+            return Ok(second);
+        }
+        if second.model_status == 3 {
+            second.iterations = first.iterations;
+            return Ok(second);
+        }
+
+        // IPOPT's first attempt is capped to leave room for the second
+        // solver. A real user limit still bounds the final attempt.
+        if stopped
+            && let Some(third) = self.try_ipopt(&mut first, &[])?
+            && (matches!(third.model_status, 1 | 2 | 3 | 4 | 5 | 8 | 10 | 16)
+                || first.solve_status == 2)
+        {
+            first = third;
+        }
+        if second.model_status == 7 && matches!(first.model_status, 5 | 6 | 12 | 14) {
+            second.iterations = first.iterations;
+            return Ok(second);
+        }
+        Ok(first)
     }
 
     pub(super) fn check_flat(&self, mut first: Solution, flat: bool) -> Result<Solution> {
@@ -188,7 +263,8 @@ impl Search<'_> {
                 return Ok(first);
             }
         }
-        if second.model_status == 2 && self.descent_from(&mut first, &second)? {
+        if second.model_status == 2 && !matches!(self.recheck(&mut first, &second)?, Recheck::Clear)
+        {
             second.model_status = 7;
             second.solve_status = 4;
         }
@@ -200,6 +276,44 @@ impl Search<'_> {
 #[cfg(test)]
 mod tests {
     use crate::{Job, run};
+    #[test]
+    fn a_second_solver_cannot_override_a_lost_coefficient() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let source = "positive variables x,y; x.up=4; y.up=1e9; equation e;
+            e.. sqr(x)=g=2-(sqr((1+1e-16)*y)-y*y);
+            model m/all/; solve m using nlp min x;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let result = &out["solves"][0];
+        assert_eq!(result["solver"], "auglag", "{out}");
+        assert_eq!(result["model_status"], 7);
+        assert_eq!(result["solve_status"], 4);
+        assert!(result["primal"][0].is_number());
+    }
+
+    #[test]
+    fn a_tiny_concave_objective_cannot_be_accepted_at_its_maximum() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let source = "positive variables a,b; variable z; equations f,g;
+            f.. z=e=1e-9*(log(a)+log(b)); g.. a+b=e=2e6;
+            a.lo=1e3; b.lo=1e3; a.l=1e6; b.l=1e6;
+            model m/all/; solve m using nlp min z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let result = &out["solves"][0];
+        assert_eq!(result["solver"], "ipopt", "{out}");
+        assert_eq!(result["model_status"], 7);
+        assert_eq!(result["solve_status"], 4);
+    }
+
     #[test]
     fn a_better_unfinished_point_refutes_a_flat_minimum() {
         if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
