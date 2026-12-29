@@ -25,6 +25,7 @@ pub struct Fields {
     pub values: [BTreeMap<Key, f64>; 5],
     pub equation: bool,
     pub scalar: bool,
+    pub declared_domain: bool,
 }
 impl Fields {
     pub fn new(item: &Declaration, domain: Vec<String>) -> Self {
@@ -36,6 +37,7 @@ impl Fields {
             values: Default::default(),
             equation: item.kind == SymbolKind::Eq,
             scalar: false,
+            declared_domain: !item.domain.is_empty(),
         };
         f.set_type(&item.subtype);
         f
@@ -172,7 +174,7 @@ impl Runtime<'_> {
         let Some(k) = self.key(&r.args, env)? else {
             return Ok(if which == Some(SCALE) { 1.0 } else { 0.0 });
         };
-        self.validate_key(name, &f.domain, &k, line, true)?;
+        self.validate_key(name, &f.domain, &k, line, f.declared_domain)?;
         match which {
             Some(LOWER) => Ok(f.bounds(&k).0),
             Some(UPPER) => Ok(f.bounds(&k).1),
@@ -225,7 +227,7 @@ impl Runtime<'_> {
             if !k.is_empty()&&f.domain.is_empty()&&!f.scalar&&f.values.iter().all(BTreeMap::is_empty){
                 inferred=Some(vec!["*".into();k.len()]);
             }else{
-                self.validate_key(name,&f.domain,&k,line,true)?;
+                self.validate_key(name, &f.domain, &k, line, f.declared_domain)?;
             }
             let v=self.eval(value,scope)?;
             if attr=="scale"&&f.discrete()&&(v==f64::INFINITY||f.get(SCALE,&k)==f64::INFINITY){
@@ -263,6 +265,29 @@ impl Runtime<'_> {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn inferred_arity_survives_writing_defaults() {
+        for (src, want) in [
+            (
+                "variable w; w.l=0; w.m('u')=7;",
+                "Index arity mismatch for scalar 'w': expected 0, got 1",
+            ),
+            (
+                "equation e; e.scale('u')=1; e.l=0;",
+                "Index arity mismatch for 'e': expected 1, got 0",
+            ),
+            (
+                "set i /u/; variable w(i); w.up=2;",
+                "Index arity mismatch for 'w': expected 1, got 0 (GAMS error 148). It is declared as w(i)",
+            ),
+        ] {
+            let v = run(&Job {
+                source: src.into(),
+                ..Job::default()
+            });
+            assert_eq!(v["error"]["message"], want, "{v}");
+        }
+    }
     #[test]
     fn fix_and_remove_default() {
         let v=run(&Job{source:"set i /a,b/; positive variable x(i); x.l(i)=3; x.fx('a')=0; x.lo('b')=2; display x.l,x.up;".into(),..Job::default()});

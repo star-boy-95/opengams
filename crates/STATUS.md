@@ -9,11 +9,11 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,772 unique
-jobs. 5,926 currently match, of which 4,700 completed without a refusal.
+jobs. 6,155 currently match, of which 4,700 completed without a refusal.
 1,430 need external code and nine timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 2,859 match through termination,
 including 1,475 matching refusals, with no differences in that group.
-48 public programs ran through successfully, another 79 refusals matched,
+50 public programs ran through successfully, another 79 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim.
 
