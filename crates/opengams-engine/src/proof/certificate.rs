@@ -215,6 +215,11 @@ impl Cut {
     }
 }
 
+/// Same cutoff as the reference for an independent built-in search.
+pub(crate) fn small_problem(p: &Problem) -> bool {
+    p.cols.len() <= 250 && (p.rows.len() <= 250 || p.cols.len() <= 50 && p.rows.len() <= 1000)
+}
+
 pub struct Certificate {
     rows: Vec<Cut>,
     bounds: Vec<Range>,
@@ -280,8 +285,7 @@ impl Certificate {
             sign: if maximize { -Q::one() } else { Q::one() },
             strict: abs < 1e-9 || rel < 1e-6,
             tolerance: rational(tol)?,
-            small_problem: p.cols.len() <= 250
-                && (p.rows.len() <= 250 || p.cols.len() <= 50 && p.rows.len() <= 1000),
+            small_problem: small_problem(p),
         })
     }
 
@@ -606,7 +610,18 @@ impl Certificate {
         out: &mut Solution,
         mut relaxation: impl FnMut(Option<&[Q]>) -> Option<Q>,
     ) -> Option<()> {
-        let value = &self.sign * rational(out.objective?)?;
+        // With a strict gap, even a contradictory objective cutoff is
+        // meaningful only at a value attained by an exact integer point.
+        let mut point = None;
+        let value = if self.strict {
+            let x = self.snap(&out.primal, &[])?;
+            self.apply(p, out, &x)?;
+            let value = &self.sign * x.first()?;
+            point = Some(x);
+            value
+        } else {
+            &self.sign * rational(out.objective?)?
+        };
         let mut bounds = self.bounds.clone();
         bounds.first_mut()?.restrict(
             self.sign.is_positive(),
@@ -624,13 +639,11 @@ impl Certificate {
         {
             return Some(());
         }
-        let point = self.snap(&out.primal, &[]);
-        if self.strict && point.is_none() {
-            return None;
-        }
-        let x = match point {
+        let x = match point.or_else(|| self.snap(&out.primal, &[])) {
             Some(x) => {
-                self.apply(p, out, &x)?;
+                if !self.strict {
+                    self.apply(p, out, &x)?;
+                }
                 x
             }
             None => out

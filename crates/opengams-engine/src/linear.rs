@@ -5,7 +5,7 @@ mod simplex;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::Problem;
-use crate::proof::certificate::Certificate;
+use crate::proof::certificate::{Certificate, small_problem};
 use crate::results::Solution;
 use crate::scaling;
 use num_traits::ToPrimitive;
@@ -35,8 +35,7 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let out = external(p, s)?;
     if requested == "auto"
         && (out.model_status == 13 || out.model_status == 7 && out.solve_status == 4)
-        && p.cols.len() <= 250
-        && p.rows.len() <= 250
+        && small_problem(p)
     {
         let second = if integer {
             branch::solve(p, s)?
@@ -50,8 +49,63 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     Ok(out)
 }
 
+fn unproven(out: &mut Solution) {
+    out.model_status = 7;
+    out.solve_status = 4;
+    out.bound = None;
+    out.gap = None;
+}
+
+/// Check a solver's negative verdict independently. Exact elimination
+/// operates on the continuous relaxation. Its infeasibility rules out
+/// integer points too. A rational ray can take integral steps after
+/// multiplying by a common denominator, provided its base is integral.
+fn confirm_negative(p: &Problem, s: &Solve, claim: u8) -> bool {
+    use crate::proof::exact_lp::{self, Verdict};
+    let Some(certificate) = Certificate::new(p, s.maximize, 0.) else {
+        return false;
+    };
+    if claim != 3 && certificate.infeasible() {
+        return true;
+    }
+    if !small_problem(p) {
+        return false;
+    }
+    let started = std::time::Instant::now();
+    let seconds = p.options.get("reslim").copied().unwrap_or(60.).min(20.);
+    if let Some(result) = exact_lp::solve(p, s.maximize, seconds) {
+        match result.verdict {
+            Verdict::Infeasible => return claim != 3,
+            Verdict::Unbounded { base } => {
+                if base.len() == p.cols.len()
+                    && p.cols
+                        .iter()
+                        .zip(base)
+                        .all(|(v, x)| !v.integer || x.is_integer())
+                {
+                    return claim == 3;
+                }
+            }
+            Verdict::Optimal { .. } if claim == 3 => return false,
+            _ => (),
+        }
+    }
+    let left = seconds - started.elapsed().as_secs_f64();
+    if left <= 0. || !p.cols.iter().any(|v| v.integer) {
+        return false;
+    }
+    let mut check = p.clone();
+    check.options.insert("reslim".into(), left);
+    branch::solve(&check, s).is_ok_and(|out| out.model_status == claim)
+}
+
 fn external(p: &Problem, s: &Solve) -> Result<Solution> {
     let mut out = raw(p, s)?;
+    if matches!(out.model_status, 3 | 4 | 10)
+        && (crate::proof::changed(p, &[])? || !confirm_negative(p, s, out.model_status))
+    {
+        unproven(&mut out);
+    }
     if out.model_status != 1 {
         return Ok(out);
     }
@@ -84,13 +138,12 @@ fn external(p: &Problem, s: &Solve) -> Result<Solution> {
         proof.lp(p, &mut out).is_some()
     };
     if !confirmed {
-        out.model_status = 7;
+        unproven(&mut out);
+    } else if crate::proof::verify(p, &out, s.maximize, s.line).is_err() {
+        // A certified bound does not certify the exported binary point.
+        // Leave the primal available for diagnostics and an automatic retry.
+        out.model_status = 13;
         out.solve_status = 4;
-        out.bound = None;
-        out.gap = None;
-    } else {
-        // Recheck the exported binary values after snapping to the exact face.
-        crate::proof::verify(p, &out, s.maximize, s.line)?;
     }
     Ok(out)
 }
@@ -192,10 +245,6 @@ fn raw(p: &Problem, s: &Solve) -> Result<Solution> {
         ..Default::default()
     };
     if model_status != 1 {
-        if matches!(model_status, 3 | 4 | 10) && crate::proof::changed(p, &[])? {
-            out.model_status = 7;
-            out.solve_status = 4;
-        }
         return Ok(out);
     }
     if c.primal.len() != p.cols.len() {
@@ -251,10 +300,7 @@ fn raw(p: &Problem, s: &Solve) -> Result<Solution> {
         out.levels.push(clean(sum, 1e-14 * largest) + 0.0);
     }
     if crate::proof::changed(p, &out.primal)? {
-        out.model_status = 7;
-        out.solve_status = 4;
-    } else {
-        crate::proof::verify(p, &out, s.maximize, s.line)?;
+        unproven(&mut out);
     }
     Ok(out)
 }
@@ -263,6 +309,45 @@ fn raw(p: &Problem, s: &Solve) -> Result<Solution> {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn external_claims_need_exact_proofs() {
+        if !opengams_native::HAS_HIGHS {
+            return;
+        }
+        for (restriction, expected) in [
+            ("e..x=e=y; f..1000*x-1000.0000000001*y=e=-1;", (7, 4)),
+            ("e..x=e=y; f..x=g=y+1;", (4, 1)),
+            ("e..x=e=y; f..x=g=1;", (3, 1)),
+        ] {
+            let source = format!(
+                "positive variables x,y; variable z; equations o,e,f; o..z=e=x; {restriction} model m/all/; option lp=highs; solve m using lp max z;"
+            );
+            let out = run(&Job {
+                source,
+                ..Default::default()
+            });
+            let record = &out["solves"][0];
+            assert_eq!(record["model_status"], expected.0, "{out}");
+            assert_eq!(record["solve_status"], expected.1, "{out}");
+        }
+    }
+
+    #[test]
+    fn strict_integer_point_precedes_objective_cutoff() {
+        if !opengams_native::HAS_HIGHS {
+            return;
+        }
+        let source = "binary variable b; variable z; equations o,e; o..z=e=-b; e..b=l=0.9999999999999; model m/all/; m.optca=0; m.optcr=0; option mip=highs; solve m using mip min z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        let record = &out["solves"][0];
+        assert_eq!(record["model_status"], 7, "{out}");
+        assert_eq!(record["solve_status"], 4, "{out}");
+        assert_eq!(record["best_bound"], json!(null));
+    }
+
     #[test]
     fn source_to_verified_results_or_explicitly_missing_backend() {
         let v=run(&Job{source:"Variable z; positive variable x; equations obj,lim; obj.. z =e= x; lim.. x=g=4; model m/all/; solve m using lp min z; display x.l;".into(),..Job::default()});
