@@ -454,6 +454,15 @@ impl Model<'_> {
 /// Explicit solver selection only. Solver selection and any budget
 /// sharing between backends belong to the caller.
 pub(crate) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
+    if !matches!(
+        s.kind.as_str(),
+        "nlp" | "qcp" | "dnlp" | "rminlp" | "rmiqcp"
+    ) {
+        return Err(Diagnostic::gap(
+            s.line,
+            "unsupported problem type for auglag",
+        ));
+    }
     if p.cols.is_empty() || s.objective.is_empty() {
         return Err(Diagnostic::gap(
             s.line,
@@ -484,7 +493,7 @@ pub(crate) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
         return Ok(empty(13, 5, 0));
     };
     let first = model.finish(out, &clock, s.line)?;
-    let mut solution = model.refine(first, &clock, limit, s.line)?;
+    let mut solution = model.refine(first, &clock, limit, s)?;
     if let Some(shift) = shifted {
         shift.restore(p, &mut solution)?;
         if matches!(solution.model_status, 2 | 5)
@@ -727,5 +736,19 @@ mod tests {
         assert_eq!(r["model_status"], 2, "{out}");
         assert!((r["objective"].as_f64().unwrap() - 5000. / 3.).abs() < 1e-8);
         assert_eq!(out["state"]["models"]["m"]["results"]["iterusd"], 71.);
+    }
+
+    #[test]
+    fn rescale_nonlinear_balances_then_recheck_in_original_units() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let out = solve_source(
+            "positive variables x,y,d; variable z; equations o,b,p; o..z=e=1e9*(x+y+(sqr(x)+2*sqr(y))/1e-6); b..x+sqr(x)+y-d=g=0; p..d=e=1e-6; x.l=4e-7; y.l=6e-7; option iterlim=250; model m/all/; solve m using nlp min z;",
+        );
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 2, "{out}");
+        assert!((r["objective"].as_f64().unwrap() - 1666.665611409696).abs() < 1e-6);
+        assert_eq!(out["state"]["models"]["m"]["results"]["iterusd"], 74.);
     }
 }

@@ -1,6 +1,8 @@
 //! Correct small allocations and price errors in the original units. The
 //! penalty solver's prediction of an improvement is never a certificate.
+use super::units::{Retry, Sizes, large_units};
 use super::{Clock, Model, Solution, TOL, empty, stationarity::all_slopes, sum, verify};
+use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::residual::ulp;
 
@@ -9,7 +11,7 @@ struct Refinement<'a> {
     clock: &'a Clock,
     limit: i32,
     used: i32,
-    line: usize,
+    solve: &'a Solve,
 }
 
 impl Refinement<'_> {
@@ -168,6 +170,42 @@ impl Refinement<'_> {
         Some(())
     }
 
+    /// Use a second solver call solely to propose a point. Every test in
+    /// candidate() is repeated in the original coordinates and units.
+    fn retry(&mut self, start: &[f64], mut sizes: Sizes) -> Option<Vec<f64>> {
+        let left = self.remaining();
+        if left == 0 {
+            return None;
+        }
+        let m = self.model;
+        let linear = m.p.rows.iter().all(|r| r.affine.is_some());
+        if !linear && sizes.is_empty() {
+            sizes = large_units(m.p, start);
+        }
+        let mut retry = Retry::new(m, start, sizes)?;
+        let solution = if linear {
+            retry.p.options.insert("iterlim".into(), f64::from(left));
+            retry.p.options.insert(
+                "reslim".into(),
+                self.clock.seconds - self.clock.started.elapsed().as_secs_f64(),
+            );
+            crate::linear::solve(&retry.p, self.solve, "simplex").ok()?
+        } else {
+            let mut scaled = Model::new(&retry.p, m.sign < 0.);
+            let out = scaled.run(self.clock, left)?;
+            scaled.finish(out, self.clock, self.solve.line).ok()?
+        };
+        self.used = self.used.saturating_add(solution.iterations);
+        if solution.primal.is_empty()
+            || !matches!(solution.model_status, 1 | 2 | 7)
+            || !matches!(solution.solve_status, 1 | 4)
+            || self.remaining() == 0
+        {
+            return None;
+        }
+        retry.restore(solution.primal)
+    }
+
     fn candidate(
         &mut self,
         first: &Solution,
@@ -202,7 +240,7 @@ impl Refinement<'_> {
             return None;
         }
         let prices = m.fit_prices(&x, self.clock)?;
-        if !verify::unchanged(m.p, &x, true, self.line).ok()?
+        if !verify::unchanged(m.p, &x, true, self.solve.line).ok()?
             || m.balance_error(&x, &prices.duals)? > 0.
             || m.nearby(&x, self.clock).is_some()
             || self.clock.expired()
@@ -240,7 +278,7 @@ impl Model<'_> {
         mut first: Solution,
         clock: &Clock,
         limit: i32,
-        line: usize,
+        solve: &Solve,
     ) -> Result<Solution> {
         if first.model_status != 2
             || self.obj.row.is_none()
@@ -254,10 +292,10 @@ impl Model<'_> {
             clock,
             limit,
             used: first.iterations,
-            line,
+            solve,
         };
         let x = &first.primal;
-        let unknown = || Diagnostic::gap(line, "cannot check auglag balance errors");
+        let unknown = || Diagnostic::gap(solve.line, "cannot check auglag balance errors");
         let cost = self.balance_error(x, &first.duals).ok_or_else(unknown)?;
         let restart = if cost == 0. {
             self.nearby(x, clock)
@@ -277,7 +315,35 @@ impl Model<'_> {
         if let Some(done) = search.candidate(&first, point, cost == 0.) {
             return Ok(done);
         }
-        if material || !sizes.is_empty() || restart.is_some() {
+        let origin = self.p.cols.iter().map(|v| v.initial).collect::<Vec<_>>();
+        if let (Some(row), Some(y)) = (self.obj.row, &restart) {
+            // A flat start can yield a reflected descent with different
+            // signs at a corner. Price both before attempting a retry.
+            let mut opposite = origin
+                .iter()
+                .zip(y)
+                .map(|(a, b)| 2. * a - b)
+                .collect::<Vec<_>>();
+            if all_slopes(&self.p.rows[row], &origin)
+                .is_some_and(|g| g.iter().all(|(&j, &a)| j == 0 || a == 0.))
+                && self.admissible(x, &mut opposite) == Some(true)
+                && self.improves(x, &opposite, 1e-9) == Some(true)
+                && let Some(done) = search.candidate(&first, &opposite, true)
+            {
+                return Ok(done);
+            }
+        }
+        let start = restart
+            .as_deref()
+            .unwrap_or(if sizes.is_empty() { x } else { &origin });
+        if let Some(y) = search.retry(start, sizes)
+            && let Some(done) = search.candidate(&first, &y, cost == 0.)
+        {
+            return Ok(done);
+        }
+        // A failed correction is not grounds to discard a verified
+        // incumbent unless there was a material priced error or gain.
+        if material {
             first.model_status = 7;
             first.solve_status = if clock.expired() { 3 } else { 4 };
         }
