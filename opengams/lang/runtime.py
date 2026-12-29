@@ -2919,7 +2919,7 @@ class GAMSRuntime:
                     row.is_linear, row.nl_node, row.nl_eval = False, diff, diff.eval_and_grad
                     # Preserve pure constant RHS for accurate GAMS listing & activity levels
                     row.rhs = rhs or 0.0 if isinstance(rhs, float) else 0.0
-                    row.level_shift = additive_constant(diff, row.rhs)
+                    row.level_shift = additive_constant(diff, row.rhs, scaled=True)
                     row.expr_text = "<nonlinear expression>"
                 rows.append(row)
             if constant and sense != EqSense.FREE:

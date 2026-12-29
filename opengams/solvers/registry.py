@@ -115,7 +115,7 @@ def _has_kinks(problem: OptimizationProblem) -> bool:
 
 
 def _row_scale(eq: EquationIR, x: list[float], grad: dict[int, float]) -> float:
-    return max(abs(eq.rhs - eq.level_shift), max((abs(a * x[j]) for j, a in grad.items()), default=0.0))
+    return max(abs(eq.rhs - eq.solver_shift), max((abs(a * x[j]) for j, a in grad.items()), default=0.0))
 
 
 def _active_rows(problem: OptimizationProblem, x: list[float]) -> set[int]:
@@ -330,7 +330,7 @@ def _passes_curvature(problem: OptimizationProblem, result: SolveResult, deadlin
 
 def _demand(eq: EquationIR, fixed: dict[int, float]) -> float:
     """Move fixed quantities to the right of a balance, including a fixed demand variable."""
-    terms = [eq.rhs - eq.level_shift]
+    terms = [eq.rhs - eq.solver_shift]
     if eq.is_linear:
         terms.extend(-a * fixed[j] for j, a in eq.linear_coeffs.items() if j in fixed)
     elif fixed and eq.nl_node is not None:

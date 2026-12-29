@@ -936,7 +936,7 @@ def sym_var(col: int) -> AffineExpr:
     return AffineExpr(const=0.0, coeffs={col: 1.0})
 
 
-def additive_constant(node: NLNode, rhs: float) -> float:
+def additive_constant(node: NLNode, rhs: float, *, scaled: bool = False) -> float:
     """``rhs`` plus the constant terms of a sum, which GAMS moves to the right hand side of an equation."""
     terms, weights = [rhs], {id(node): 1.0}
     for n in reversed(node._post_order()):  # each node once: a graph may share its sums
@@ -950,10 +950,22 @@ def additive_constant(node: NLNode, rhs: float) -> float:
                 weights[id(child)] = weights.get(id(child), 0.0) + sign
         elif type(n) is NLUnaryOp and n.op == "-":
             weights[id(n.arg)] = weights.get(id(n.arg), 0.0) - w
+        elif scaled and type(n) is NLBinOp and n.op in ("*", "/"):
+            if isinstance(n.right, NLConst) and (n.op == "*" or n.right.value):
+                child = n.left
+                weight = w * n.right.value if n.op == "*" else w / n.right.value
+            elif n.op == "*" and isinstance(n.left, NLConst):
+                child, weight = n.right, w * n.left.value
+            else:
+                continue
+            if not math.isfinite(weight):
+                return additive_constant(node, rhs)
+            weights[id(child)] = weights.get(id(child), 0.0) + weight
     try:
-        return math.fsum(terms)
+        value = math.fsum(terms)
     except (OverflowError, ValueError):  # infinite terms
-        return sum(terms)
+        value = sum(terms)
+    return additive_constant(node, rhs) if scaled and not math.isfinite(value) else value
 
 
 def _to_nl(e: SymExpr) -> NLNode:

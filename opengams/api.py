@@ -930,7 +930,7 @@ class Model:
                         indices=key,
                         sense=spec.sense,
                         rhs=rhs_const,
-                        level_shift=additive_constant(remapped_node, rhs_const),
+                        level_shift=additive_constant(remapped_node, rhs_const, scaled=True),
                         is_linear=False,
                         nl_node=remapped_node,
                         nl_eval=remapped_node.eval_and_grad,

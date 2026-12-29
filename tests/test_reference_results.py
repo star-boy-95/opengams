@@ -63,3 +63,18 @@ class DiscreteMarginals(unittest.TestCase):
             result = registry.solve(job.problem)
         self.assertTrue(is_na(result.reduced_costs[1]))
         self.assertEqual(result.primal[1], 0.9999999)
+
+
+class NonlinearConstants(unittest.TestCase):
+    def test_scaled_additive_constants(self):
+        for expr, value in (("3*(sqr(x)+2)", 6), ("(sqr(x)+2)*3", 6), ("(sqr(x)+2)/4", .5),
+                            ("sqr(x+2)", 0), ("2/(sqr(x)+1)", 0), ("x*(sqr(x)+2)", 0)):
+            with self.subTest(expr=expr):
+                c = run_gams(f"""
+                    variable x,z; equation f;
+                    x.fx=2; f.. z =e= {expr};
+                    model p /all/; solve p using nlp minimizing z;
+                """)
+                e = c.eqs["f"]
+                self.assertEqual((e.lower[()], e.upper[()]), (value, value))
+                self.assertAlmostEqual(e.level[()], value)
