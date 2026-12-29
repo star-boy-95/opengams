@@ -1,5 +1,6 @@
 //! Slash data has its own grammar. In particular a minus sign or spaces can
 //! be part of a label and separators inside quotes or groups do not end a row.
+pub(crate) mod delimited;
 mod embedded;
 pub(crate) mod fields;
 use crate::arithmetic::{self, EPS};
@@ -8,6 +9,14 @@ use crate::error::{Diagnostic, Result, quoted};
 use crate::source::Source;
 use embedded::{Choices, Inner};
 use std::collections::BTreeSet;
+
+pub(crate) fn scalar_data(raw: &str) -> bool {
+    let text = raw.trim();
+    text.starts_with(['[', '{']) && text.ends_with([']', '}'])
+        || (text.split_whitespace().count() == 1
+            || matches!(text.split_whitespace().next(), Some("+") | Some("-")))
+            && !text.contains(['\'', '"', '=', ','])
+}
 
 const MAX_PRODUCT: usize = 10_000_000;
 const MAX_RANGE: u64 = 1_000_000;
@@ -484,11 +493,7 @@ impl<'a> Data<'a> {
         if matches!(kind, SymbolKind::Eq | SymbolKind::Var) {
             return self.fields(kind, dim);
         }
-        let looks_scalar = text.starts_with(['[', '{']) && text.ends_with([']', '}'])
-            || (text.split_whitespace().count() == 1
-                || matches!(text.split_whitespace().next(), Some("+") | Some("-")))
-                && !text.contains(['\'', '"', '=', ',']);
-        if scalar || (kind == SymbolKind::Param && dim == 0 && looks_scalar) {
+        if scalar {
             let raw = self.rest;
             self.skip(char::is_whitespace);
             let value = self.numeric(raw, true)?;
@@ -507,9 +512,6 @@ impl<'a> Data<'a> {
             }
             let line = self.line;
             let modes = self.source.modes(line);
-            if modes.enabled("delim") {
-                return Err(Diagnostic::gap(line, "delimited data lists"));
-            }
             let inner = if kind == SymbolKind::Param {
                 Inner::Number
             } else if modes.enabled("embedded") {

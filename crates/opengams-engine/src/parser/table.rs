@@ -1,5 +1,7 @@
-//! Column-aligned tables. Physical character positions, including expanded
-//! tabs, determine the destination of cells in incomplete rows.
+//! In aligned tables, physical character positions (including expanded
+//! tabs) determine the destination of cells in incomplete rows. Delimited
+//! tables have different label rules, but store the same records.
+mod delimited;
 use super::{DECLARATIONS, Parser, listed, reserved};
 use crate::ast::*;
 use crate::data::Data;
@@ -14,7 +16,7 @@ struct Cell {
     end: usize,
 }
 
-fn cells(text: &str, csv: bool) -> Vec<Cell> {
+fn cells(text: &str) -> Vec<Cell> {
     let mut result = Vec::new();
     let mut word = String::new();
     let mut start = 0;
@@ -27,21 +29,13 @@ fn cells(text: &str, csv: bool) -> Vec<Cell> {
         } else {
             pos + 1
         };
-        if c == '\n'
-            || quote.is_none() && depth == 0 && if csv { c == ',' } else { c.is_whitespace() }
-        {
-            if csv || !word.is_empty() {
-                let text = if csv {
-                    word.trim().to_owned()
-                } else {
-                    std::mem::take(&mut word)
-                };
+        if c == '\n' || quote.is_none() && depth == 0 && c.is_whitespace() {
+            if !word.is_empty() {
                 result.push(Cell {
-                    text,
+                    text: std::mem::take(&mut word),
                     start,
                     end: pos,
                 });
-                word.clear();
             }
             start = next;
         } else {
@@ -96,6 +90,43 @@ impl Header {
         self.start
             .saturating_sub(c.end)
             .max(c.start.saturating_sub(self.end))
+    }
+}
+
+#[derive(Default)]
+struct TableData {
+    records: Vec<Record>,
+    stored: BTreeMap<Key, usize>,
+}
+impl TableData {
+    fn store(&mut self, reader: &Data<'_>, key: Key, value: f64) -> Result<()> {
+        let line = reader.line;
+        if let Some(&i) = self.stored.get(&key) {
+            if !reader.source.modes(line).enabled("multi") {
+                return Err(Diagnostic::parse(
+                    line,
+                    0,
+                    format!(
+                        "The table has two values for {}",
+                        quoted(&reader.labels.key(&key).join("."))
+                    ),
+                ));
+            }
+            self.records[i].value = value;
+        } else {
+            if self.records.len() >= 5_000_000 {
+                return Err(Diagnostic::gap(line, "table record limit"));
+            }
+            self.stored.insert(key.clone(), self.records.len());
+            self.records.push(Record {
+                expansion: None,
+                line,
+                key,
+                value,
+                text: String::new(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -296,37 +327,43 @@ impl Parser<'_> {
         dim: usize,
         mut original: Option<&mut Labels>,
     ) -> Result<Vec<Record>> {
+        let mut csv = None;
+        for (n, _) in body
+            .lines()
+            .enumerate()
+            .filter(|(_, text)| !text.trim().is_empty())
+        {
+            let delimited = self.source.modes(first + n).enabled("delim");
+            if *csv.get_or_insert(delimited) != delimited {
+                return Err(Diagnostic::parse(
+                    first - 1,
+                    0,
+                    "A table must be comma delimited ($onDelim) as a whole",
+                ));
+            }
+        }
+        if csv == Some(true) {
+            return self.delimited_table(body, first, dim, original);
+        }
         let mut columns: Vec<Header> = Vec::new();
         let mut seen_cols = BTreeSet::new();
         let mut seen_rows = BTreeSet::new();
-        let mut data = Vec::<Record>::new();
-        let mut stored = BTreeMap::new();
+        let mut table = TableData::default();
         let mut prefix = String::new();
-        let mut csv = None;
-        let mut skip = 0;
         for (number, raw) in body.lines().enumerate() {
             let line = first + number;
             if raw.trim().is_empty() {
                 continue;
             }
             let fail = |msg: String| Diagnostic::parse(line, 0, msg);
-            let delimited = self.source.modes(line).enabled("delim");
-            if *csv.get_or_insert(delimited) != delimited {
-                return Err(fail(
-                    "A table must be comma delimited ($onDelim) as a whole".into(),
-                ));
-            }
-            let continued = !delimited && !columns.is_empty() && raw.trim_start().starts_with('+');
+            let continued = !columns.is_empty() && raw.trim_start().starts_with('+');
             let text = if continued {
                 raw.replacen('+', " ", 1)
             } else {
                 raw.to_owned()
             };
-            let mut pieces = cells(&text, delimited);
+            let pieces = cells(&text);
             if columns.is_empty() || continued {
-                if !delimited {
-                    pieces = joined(pieces);
-                }
                 if !prefix.is_empty() {
                     return Err(fail(
                         "Incomplete table row label before continuation header".into(),
@@ -334,72 +371,45 @@ impl Parser<'_> {
                 }
                 columns.clear();
                 seen_rows.clear();
-                if delimited {
-                    skip = pieces
-                        .iter()
-                        .position(|c| !c.text.is_empty())
-                        .unwrap_or(0)
-                        .max(1);
-                }
-                for cell in pieces.into_iter().skip(skip) {
-                    let keys = if cell.text.is_empty() {
-                        Vec::new()
-                    } else {
-                        self.table_keys(
-                            &cell.text,
-                            line,
-                            "column",
-                            &mut seen_cols,
-                            original.as_deref_mut(),
-                        )?
-                    };
+                for cell in joined(pieces) {
+                    let keys = self.table_keys(
+                        &cell.text,
+                        line,
+                        "column",
+                        &mut seen_cols,
+                        original.as_deref_mut(),
+                    )?;
                     columns.push(Header {
                         keys,
                         start: cell.start,
                         end: cell.end,
                     });
                 }
-                if columns.is_empty() {
-                    return Err(Diagnostic::gap(line, "empty table header"));
-                }
                 continue;
             }
-            let mut count = skip.max(1);
-            if pieces.len() < count {
-                return Err(Diagnostic::gap(line, "incomplete delimited table row"));
-            }
+            let mut count = 1;
             let mut label = std::mem::take(&mut prefix);
-            if delimited {
-                label.push_str(
-                    &pieces[..count]
-                        .iter()
-                        .map(|p| p.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("."),
-                );
-            } else {
-                label.push_str(&pieces[0].text);
-                let width = dim.saturating_sub(columns[0].keys.first().map_or(0, Vec::len));
-                while let Some(next) = pieces.get(count) {
-                    if !joins(&label, &next.text)
-                        && !(width > 0
-                            && next.text.starts_with('.')
-                            && self.row_width(&label, line)? < width)
-                    {
-                        break;
-                    }
-                    if count + 1 == pieces.len()
-                        && width > 0
-                        && label.ends_with('.')
-                        && self.row_width(&label, line)? >= width
-                    {
-                        return Err(fail("Incomplete table row label before a value".into()));
-                    }
-                    label.push_str(&next.text);
-                    count += 1;
+            label.push_str(&pieces[0].text);
+            let width = dim.saturating_sub(columns[0].keys.first().map_or(0, Vec::len));
+            while let Some(next) = pieces.get(count) {
+                if !joins(&label, &next.text)
+                    && !(width > 0
+                        && next.text.starts_with('.')
+                        && self.row_width(&label, line)? < width)
+                {
+                    break;
                 }
+                if count + 1 == pieces.len()
+                    && width > 0
+                    && label.ends_with('.')
+                    && self.row_width(&label, line)? >= width
+                {
+                    return Err(fail("Incomplete table row label before a value".into()));
+                }
+                label.push_str(&next.text);
+                count += 1;
             }
-            if !delimited && pieces.len() == count {
+            if pieces.len() == count {
                 if label.ends_with('.') {
                     prefix = label;
                 } else {
@@ -423,9 +433,7 @@ impl Parser<'_> {
                     continue;
                 }
                 let raw = &cell.text;
-                let col = if delimited {
-                    pos
-                } else {
+                let col = {
                     let mut matches = columns.iter().enumerate().filter(|(_, h)| h.overlaps(cell));
                     let found = matches.next();
                     if matches.next().is_some() {
@@ -463,14 +471,14 @@ impl Parser<'_> {
                 let head = columns
                     .get(col)
                     .ok_or_else(|| Diagnostic::gap(line, "value after last table column"))?;
-                let value = Data {
+                let reader = Data {
                     source: self.source,
                     labels: &mut self.program.labels,
                     acronyms: &self.program.acronyms,
                     line,
                     rest: "",
-                }
-                .numeric(raw, false)?;
+                };
+                let value = reader.numeric(raw, false)?;
                 for row in &rows {
                     for suffix in &head.keys {
                         let mut key = row.clone();
@@ -478,32 +486,11 @@ impl Parser<'_> {
                         if key.len() < dim {
                             return Err(fail(format!(
                                 "Table entry {} has dimension {}, expected {dim}",
-                                quoted(&self.program.labels.key(&key).join(".")),
+                                quoted(&reader.labels.key(&key).join(".")),
                                 key.len()
                             )));
                         }
-                        let rec = Record {
-                            expansion: None,
-                            line,
-                            key: key.clone(),
-                            value,
-                            text: String::new(),
-                        };
-                        if let Some(&i) = stored.get(&key) {
-                            if !self.source.modes(line).enabled("multi") {
-                                return Err(fail(format!(
-                                    "The table has two values for {}",
-                                    quoted(&self.program.labels.key(&key).join("."))
-                                )));
-                            }
-                            data[i] = rec;
-                        } else {
-                            if data.len() >= 5_000_000 {
-                                return Err(Diagnostic::gap(line, "table record limit"));
-                            }
-                            stored.insert(key, data.len());
-                            data.push(rec);
-                        }
+                        table.store(&reader, key, value)?;
                     }
                 }
             }
@@ -515,7 +502,7 @@ impl Parser<'_> {
                 format!("Incomplete table row label {}", quoted(&prefix)),
             ));
         }
-        Ok(data)
+        Ok(table.records)
     }
 }
 

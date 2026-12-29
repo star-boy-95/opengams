@@ -450,6 +450,27 @@ impl Parser<'_> {
         }
         Ok((domain, implicit))
     }
+    fn prior_dim(&self, name: &str, pending: &[Declaration]) -> usize {
+        pending
+            .iter()
+            .rev()
+            .chain(self.program.statements.iter().rev().flat_map(|s| {
+                if let Statement::Declare(items) = s {
+                    items.as_slice()
+                } else {
+                    &[]
+                }
+            }))
+            .filter(|d| d.name == name)
+            .find_map(|d| {
+                if d.domain.is_empty() {
+                    d.data.as_ref()?.first().map(|r| r.key.len())
+                } else {
+                    Some(d.domain.len())
+                }
+            })
+            .unwrap_or(0)
+    }
     fn declarations(&mut self, kind: SymbolKind, subtype: &str) -> Result<Statement> {
         let start = self.pos;
         let keyword = self.next();
@@ -477,18 +498,6 @@ impl Parser<'_> {
             let description = self.description()?;
             let data = if self.take("/") {
                 let start = self.prev().clone();
-                if matches!(kind, SymbolKind::Var | SymbolKind::Eq)
-                    && self.source.modes(start.line).enabled("delim")
-                {
-                    return Err(Diagnostic::parse(
-                        line,
-                        0,
-                        format!(
-                            "Comma delimited data ($onDelim) are not supported for {}s",
-                            kind.name()
-                        ),
-                    ));
-                }
                 let mut depth = 0usize;
                 while !self.end() {
                     let tok = self.peek();
@@ -508,6 +517,40 @@ impl Parser<'_> {
                     return Err(start.error("Unterminated '/' data block"));
                 }
                 let raw = &self.source.text[start.end..self.peek().start];
+                let scalar = subtype == "scalar"
+                    || kind == SymbolKind::Param
+                        && domain.is_empty()
+                        && crate::data::scalar_data(raw);
+                let normalized;
+                let mut dim = domain.len();
+                let delimited = !scalar
+                    && (start.line..=self.peek().line)
+                        .any(|n| self.source.modes(n).enabled("delim"));
+                let raw = if delimited {
+                    if matches!(kind, SymbolKind::Var | SymbolKind::Eq) {
+                        return Err(Diagnostic::parse(
+                            line,
+                            0,
+                            format!(
+                                "Comma delimited data ($onDelim) are not supported for {}s",
+                                kind.name()
+                            ),
+                        ));
+                    }
+                    if dim == 0 {
+                        dim = self.prior_dim(&name, &items);
+                    }
+                    normalized = crate::data::delimited::list(
+                        self.source,
+                        raw,
+                        start.line,
+                        dim,
+                        kind == SymbolKind::Set,
+                    )?;
+                    &normalized
+                } else {
+                    raw
+                };
                 let entries = crate::data::Data {
                     source: self.source,
                     labels: &mut self.program.labels,
@@ -515,7 +558,7 @@ impl Parser<'_> {
                     rest: raw,
                     line: start.line,
                 }
-                .parse(kind, domain.len(), subtype == "scalar")?;
+                .parse(kind, dim, scalar)?;
                 self.expect("/")?;
                 Some(entries)
             } else {
