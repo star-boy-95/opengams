@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import opengams
-from opengams import _backend
+from opengams import _backend, _native_client
 from opengams.doctor import _check_engine
 from opengams.errors import EvaluationError, NotSupportedError, OpenGAMSError
 from opengams.studio.server import handle_run_request
@@ -96,6 +96,21 @@ class Selection(unittest.TestCase):
         ):
             _backend.invoke(SimpleNamespace(__file__=__file__), "{}", None)
 
+    @unittest.skipUnless(os.name == "posix", "uses a POSIX interval timer")
+    def test_interrupt_during_blocked_read(self):
+        import signal
+
+        command = [sys.executable, "-I", "-c", "import time; time.sleep(3)"]
+        previous = signal.signal(signal.SIGALRM, signal.default_int_handler)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0.2)
+            with self.assertRaises(KeyboardInterrupt):
+                _native_client.request(command, b"{}", _backend._decode)
+            self.assertIsNone(_native_client._idle)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
     def test_linked_inputs_are_not_staged(self):
         from opengams._native_files import snapshot
 
@@ -143,6 +158,61 @@ class Native(unittest.TestCase):
         mode = backend("rust")
         mode.start()
         self.addCleanup(mode.stop)
+        self.addCleanup(_native_client.close)
+
+    def test_reuse_resets_job_and_random_state(self):
+        src = "scalar x; x=uniform(0,1); display x;"
+        first = opengams.run_gams(src)
+        worker = _native_client._idle
+        self.assertIsNotNone(worker)
+        with self.assertRaises(EvaluationError):
+            opengams.run_gams("scalar other /1/; execseed=9; abort 'stop';")
+        second = opengams.run_gams(src)
+        self.assertIs(worker, _native_client._idle)
+        self.assertEqual(first.params["x"].get(()), second.params["x"].get(()))
+        self.assertNotIn("other", second.params)
+        self.assertEqual(first.displays, second.displays)
+        with patch.dict(os.environ, OPENGAMS_WORKER_TEST="changed"):
+            opengams.run_gams(src)
+            self.assertIsNot(worker, _native_client._idle)
+            self.assertIsNotNone(worker.proc.poll())
+        opengams.run_gams(LP)
+        self.assertIsNone(_native_client._idle)
+
+    def test_interrupted_or_crashed_worker_is_discarded(self):
+        with backend("auto"), patch.object(_backend, "fallback", side_effect=AssertionError):
+            for interrupt in (True, False):
+                opengams.run_gams("scalar first;")
+                worker = _native_client._idle
+
+                def fail(data, interrupt=interrupt, worker=worker):
+                    if interrupt:
+                        worker.proc.stdin.write(data + b"\n")
+                        worker.proc.stdin.flush()
+                        raise KeyboardInterrupt
+                    worker.proc.kill()
+                    worker.proc.wait()
+                    return worker.proc.stdout.readline()
+
+                with patch.object(worker, "exchange", fail), self.assertRaises(
+                    KeyboardInterrupt if interrupt else OpenGAMSError
+                ):
+                    opengams.run_gams("scalar stale;")
+                self.assertIsNone(_native_client._idle)
+                self.assertIsNotNone(worker.proc.poll())
+                ctx = opengams.run_gams("scalar fresh;")
+                self.assertIn("fresh", ctx.params)
+                self.assertNotIn("stale", ctx.params)
+
+    def test_peak_memory_and_background_calls_use_fresh_processes(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        opengams.run_gams("* heapsize\nscalar n;")
+        self.assertIsNone(_native_client._idle)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            ctx = pool.submit(opengams.run_gams, "scalar n /7/;").result()
+        self.assertEqual(ctx.params["n"].get(()), 7)
+        self.assertIsNone(_native_client._idle)
 
     def test_auto_staged_reads_loops_and_solves(self):
         with tempfile.TemporaryDirectory() as folder, backend("auto"), patch(

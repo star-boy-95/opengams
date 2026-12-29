@@ -41,6 +41,24 @@ Pass and solver limits apply separately to each attempt. A late refusal
 can cost the elapsed time of the native attempt plus the Python run.
 Use an explicit backend when a single attempt is required.
 
+## Worker lifetime
+
+The isolated Python interpreter loads the extension directly. Only a
+trusted host exchange needs to import the Python interpreter for GAMS.
+Main-thread calls can reuse one child when both file and command access
+are off. Solves, preprocessor and substitution markers, and reads of peak
+process memory always get a fresh child. These conservative checks can
+also match comments. The reusable child rejects I/O permissions, has no
+host, and never preloads IPOPT. Each request creates a new engine job,
+runtime, clock and random generator.
+
+The parent takes the child out of circulation until it receives and
+decodes one complete newline-delimited JSON response. An interrupt,
+broken pipe, incomplete response or decode failure discards the child
+and propagates the failure. No request is resent. A changed environment,
+package path or current directory invalidates the cached child. A forked
+process never uses or terminates its parent's worker.
+
 ## ABI 2
 
 The PyO3 module exposes its package version, ABI_VERSION and capability

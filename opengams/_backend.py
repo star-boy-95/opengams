@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 from opengams._version import __version__
@@ -63,17 +64,32 @@ def verification_limit(engine):
     return "Bundled MPFR/GMP unavailable. Reinstall opengams-fast or use OPENGAMS_BACKEND=python."
 
 
-def invoke(engine, payload, directory):
-    # -I avoids importing code from the model directory. Use the same packages
-    # as the caller, including when running from a source checkout.
+def _decode(raw):
+    reply = json.loads(raw)
+    if not isinstance(reply, dict) or not any(
+        k in reply for k in ("error", "unsupported", "state", "log")
+    ):
+        raise OpenGAMSError("Invalid Rust worker reply")
+    return reply
+
+
+def invoke(engine, payload, directory, *, reusable=False):
+    from opengams import _native_client
+
     roots = [str(Path(p).resolve().parents[1]) for p in (__file__, engine.__file__)]
-    command = (
-        "import sys; sys.path[:0] = sys.argv[1:]; "
-        "from opengams._native_worker import main; main()"
-    )
+    command = [
+        sys.executable,
+        "-I",
+        str(Path(__file__).resolve().with_name("_native_worker.py")),
+        *roots,
+    ]
     try:
+        if threading.current_thread() is threading.main_thread():
+            if reusable:
+                return _native_client.request(command, payload.encode(), _decode)
+            _native_client.close()
         proc = subprocess.run(
-            [sys.executable, "-I", "-c", command, *roots],
+            command,
             cwd=directory,
             input=payload.encode(),
             capture_output=True,
@@ -83,12 +99,7 @@ def invoke(engine, payload, directory):
             raise OpenGAMSError(
                 f"Rust worker failed ({proc.returncode}): {proc.stderr.decode(errors='replace')}"
             )
-        reply = json.loads(proc.stdout)
-        if not isinstance(reply, dict) or not any(
-            k in reply for k in ("error", "unsupported", "state", "log")
-        ):
-            raise OpenGAMSError("Invalid Rust worker reply")
-        return reply
+        return _decode(proc.stdout)
     except (OSError, ValueError) as exc:
         raise OpenGAMSError(f"Rust worker failed: {exc}") from exc
 
@@ -147,6 +158,12 @@ def run(rt, source, *, manage_targets=None, on_report=None):
             for k, v in rt.param_overrides.items()
         },
     }
+    reusable = (
+        not io
+        and not direct
+        and not re.search(r"heapsize|solve|[$%]", source, re.IGNORECASE)
+        and threading.current_thread() is threading.main_thread()
+    )
     try:
         payload = json.dumps({"source": source, "options": opts}, allow_nan=False)
     except (ValueError, TypeError) as exc:
@@ -179,7 +196,12 @@ def run(rt, source, *, manage_targets=None, on_report=None):
                 except OSError as exc:
                     raise OpenGAMSError(f"Cannot publish Rust outputs: {exc}") from exc
     else:
-        out = invoke(engine, payload, rt.base_dir if io else None)
+        out = invoke(
+            engine,
+            payload,
+            rt.base_dir if io else None,
+            reusable=reusable,
+        )
     if "unsupported" in out and "error" not in out:
         gap = out["unsupported"]
         if mode == "auto":
