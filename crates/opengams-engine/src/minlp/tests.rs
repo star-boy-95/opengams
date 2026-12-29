@@ -332,3 +332,27 @@ fn centered_fixed_columns_are_restored_and_checked_in_original_units() {
         "{impossible}"
     );
 }
+
+#[test]
+fn tiny_objectives_and_large_offsets_do_not_hide_the_binary_choice() {
+    if !available() {
+        return;
+    }
+    for (capacity, profit, optimum, tolerance) in [
+        ("1.4-b", "1e-9*(x+sqr(x)+0.1*b)", 2e-9, 1e-12),
+        ("0.4+0.6*b", "1e10+sqr(x)-0.9*b", 1e10 + 0.16, 1e-4),
+    ] {
+        let out = run_model(&format!(
+            "binary variable b;positive variable x;x.up=1;variable z;
+             equations c,o;c..x=l={capacity};o..z=e={profit};
+             model m/all/;m.optca=0;m.optcr=0;solve m using minlp max z;"
+        ));
+        let sol = &out["solves"][0];
+        assert!(matches!(sol["model_status"].as_i64(), Some(1 | 8)), "{sol}");
+        assert!(
+            (sol["objective"].as_f64().unwrap() - optimum).abs() < tolerance,
+            "{sol}"
+        );
+        assert_eq!(sol["primal"][2], 0.);
+    }
+}

@@ -512,4 +512,47 @@ mod tests {
         assert!(tight.lo > -0.1);
         assert_eq!(Curve::Cos.range(ANY).unwrap(), Span { lo: -1., hi: 1. });
     }
+
+    #[test]
+    fn a_tiny_square_must_not_erase_a_feasible_negative_input() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        use crate::algebra::Step::{Binary as B, Column as X, Function as F, Number as N};
+        use crate::arithmetic::Op;
+        let cols = [Column {
+            name: String::new(),
+            key: vec![],
+            lo: -INF,
+            up: 0.,
+            initial: 0.,
+            integer: false,
+        }];
+        let ops = [
+            N(1e200),
+            N(3.4e-162),
+            N(-1e200),
+            X(0),
+            B(Op::Mul),
+            B(Op::Div),
+            F("sqrt"),
+            B(Op::Mul),
+            N(3.4f64.sqrt() * 1e18),
+            B(Op::Sub),
+        ];
+        let f = Form::parse(&ops, &cols, &mut 100).unwrap();
+        let mut bounds = [Span { lo: -INF, hi: 0. }];
+        for _ in 0..3 {
+            f.require(
+                Span {
+                    lo: -1e-6,
+                    hi: 1e-6,
+                },
+                &cols,
+                &mut bounds,
+            )
+            .unwrap();
+            assert!(bounds[0].lo <= -100. && bounds[0].hi >= -100., "{bounds:?}");
+        }
+    }
 }

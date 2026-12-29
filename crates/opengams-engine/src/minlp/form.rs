@@ -111,7 +111,11 @@ impl Form {
         })
     }
 
-    fn add(mut self, other: Self, subtract: bool) -> Option<Self> {
+    fn size(&self) -> usize {
+        1 + self.line.a.len() + self.quad.len() + self.atoms.len()
+    }
+    fn add(mut self, other: Self, subtract: bool, budget: &mut usize) -> Option<Self> {
+        *budget = budget.checked_sub(other.size())?;
         let sign = if subtract { -Q::one() } else { Q::one() };
         self.line.add(&other.line, &sign)?;
         for (pair, c) in other.quad {
@@ -123,11 +127,12 @@ impl Form {
         Some(self)
     }
 
-    fn scale(mut self, factor: &Q) -> Option<Self> {
+    fn scale(mut self, factor: &Q, budget: &mut usize) -> Option<Self> {
         if factor.is_zero() {
             return Some(Self::default());
         }
         if !factor.is_one() {
+            *budget = budget.checked_sub(self.size())?;
             for c in std::iter::once(&mut self.line.b)
                 .chain(self.line.a.values_mut())
                 .chain(self.quad.values_mut())
@@ -157,10 +162,10 @@ impl Form {
 
     fn product(self, b: Self, budget: &mut usize) -> Option<Self> {
         if let Some(c) = self.constant() {
-            return b.scale(c);
+            return b.scale(c, budget);
         }
         if let Some(c) = b.constant() {
-            return self.scale(c);
+            return self.scale(c, budget);
         }
         if self.affine() && b.affine() {
             return Self::expanded(&self.line, &b.line, budget);
@@ -186,6 +191,16 @@ impl Form {
     /// The caller sets one budget for the complete problem.
     pub fn parse(ops: &[Step], cols: &[Column], budget: &mut usize) -> Option<Self> {
         *budget = budget.checked_sub(ops.len())?;
+        // A discarded column might cancel before the next operation.
+        // Never assume a zero value for an uncancelled occurrence.
+        let mut cleaned;
+        let ops = if ops.iter().any(|op| matches!(op, Step::Absent(_))) {
+            cleaned = ops.to_vec();
+            crate::proof::remove_additive_cancellations(&mut cleaned);
+            &cleaned[..]
+        } else {
+            ops
+        };
         let mut stack: Vec<Self> = Vec::new();
         for &step in ops {
             let item = match step {
@@ -200,7 +215,7 @@ impl Form {
                         v
                     }
                 }
-                Step::Neg => stack.pop()?.scale(&-Q::one())?,
+                Step::Neg => stack.pop()?.scale(&-Q::one(), budget)?,
                 Step::Function("sqr") => stack.pop()?.power(2., budget)?,
                 Step::Function(name) => {
                     let op = match name {
@@ -226,14 +241,14 @@ impl Form {
                     let b = stack.pop()?;
                     let a = stack.pop()?;
                     match op {
-                        Op::Add | Op::Sub => a.add(b, op == Op::Sub)?,
+                        Op::Add | Op::Sub => a.add(b, op == Op::Sub, budget)?,
                         Op::Mul => a.product(b, budget)?,
                         Op::Div => {
                             if let Some(divisor) = b.constant() {
                                 if divisor.is_zero() {
                                     return None;
                                 }
-                                a.scale(&divisor.recip())?
+                                a.scale(&divisor.recip(), budget)?
                             } else {
                                 a.product(b.power(-1., budget)?, budget)?
                             }
@@ -293,5 +308,30 @@ mod tests {
         ops.extend([Function("exp"); 25]);
         assert!(Form::parse(&ops, &[], &mut 100).is_none());
         assert!(Form::parse(&[Number(0.), Number(0.), Binary(Op::Div)], &[], &mut 100).is_none());
+    }
+
+    #[test]
+    fn only_exactly_cancelled_discarded_columns_can_be_removed() {
+        let ops = [
+            Absent(3),
+            Absent(3),
+            Binary(Op::Sub),
+            Number(2.),
+            Binary(Op::Add),
+            Function("sqr"),
+        ];
+        let f = Form::parse(&ops, &[], &mut 100).unwrap();
+        assert_eq!(f.constant(), Q::from_float(4.).as_ref());
+        let lost = [
+            Number(1e-200),
+            Number(1e-200),
+            Absent(1),
+            Binary(Op::Mul),
+            Binary(Op::Mul),
+            Function("exp"),
+        ];
+        assert!(Form::parse(&lost, &[], &mut 100).is_none());
+        let mut budget = ops.len();
+        assert!(Form::parse(&ops, &[], &mut budget).is_none());
     }
 }

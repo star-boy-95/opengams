@@ -5,7 +5,7 @@ use super::domain::Span;
 use super::form::{Curve, small};
 use crate::tape::enclosure::Range;
 use num_rational::BigRational as Q;
-use num_traits::{One, Zero};
+use num_traits::{One, ToPrimitive, Zero};
 use opengams_native::precise::{Binary as B, Unary as U};
 
 fn signed(v: Span, positive: bool) -> Span {
@@ -50,14 +50,47 @@ impl Curve {
         Some(Span { lo, hi })
     }
 
+    /// Also cover the numerical callback's rounding allowance, in
+    /// particular for nearly flat functions and arguments near zero.
+    /// This can only lower the independently certified plane.
+    fn numerical(self, x: f64, positive: bool) -> Option<(f64, f64)> {
+        use Curve::*;
+        let value = match self {
+            Power(p) => x.powf(p),
+            Abs => x.abs(),
+            Sqrt => x.sqrt(),
+            Exp => x.exp(),
+            Log => x.ln(),
+            Log2 => x.log2(),
+            Log10 => x.log10(),
+            Cosh => x.cosh(),
+            Entropy if x == 0. => 0.,
+            Entropy => -x * x.ln(),
+            Sin | Cos => return None,
+        };
+        let margin = match self {
+            Exp | Cosh => 4e-15 * (1. + x.abs()) * value.abs(),
+            Power(_) if x != 0. => 4e-15 * (1. + x.abs().ln().abs()) * value.abs(),
+            Entropy => 4e-15 * (value.abs() + x.abs()),
+            _ => 4e-15 * value.abs(),
+        } + 1e-300;
+        if !value.is_finite() || !margin.is_finite() {
+            return None;
+        }
+        Some((if positive { value } else { -value }, margin))
+    }
+
+    fn endpoint(self, x: f64, positive: bool) -> Option<Q> {
+        let lower = signed(self.value(x)?, positive).lo;
+        let (value, allowance) = self.numerical(x, positive)?;
+        Q::from_float(lower.min(value - allowance))
+    }
+
     fn secant(self, u: Span, positive: bool) -> Option<(Q, Q)> {
         let l = Q::from_float(u.lo)?;
         let h = Q::from_float(u.hi)?;
-        if self == Self::Power(2.) {
-            return Some((&l * &h, -l - h));
-        }
-        let left = Q::from_float(signed(self.value(u.lo)?, positive).lo)?;
-        let right = Q::from_float(signed(self.value(u.hi)?, positive).lo)?;
+        let left = self.endpoint(u.lo, positive)?;
+        let right = self.endpoint(u.hi, positive)?;
         if l == h {
             return Some((left, Q::zero()));
         }
@@ -65,7 +98,7 @@ impl Curve {
         Some((left - &slope * l, slope))
     }
 
-    fn tangent(self, u: Span, mut at: f64, positive: bool) -> Option<(Q, Q)> {
+    fn tangent(self, u: Span, at: f64, positive: bool) -> Option<(Q, Q)> {
         use Curve::*;
         if self == Abs {
             let slope = if at == 0. {
@@ -87,14 +120,6 @@ impl Curve {
                 m = -m;
             }
             return (small(&b) && small(&m)).then_some((b, m));
-        }
-        if matches!(self, Log | Log2 | Log10 | Sqrt | Entropy) || matches!(self, Power(p) if p < 1.)
-        {
-            at = u.clamp(if u.lo >= 0. {
-                at.max(1e-9)
-            } else {
-                at.min(-1e-9)
-            });
         }
         // A rounded positive multiplier m gives an exact global
         // underestimate exp(t) >= m*t + m*(1 - log(m)) on the real line.
@@ -126,11 +151,30 @@ impl Curve {
     /// Intercept and slope of a lower bound for either sign of the curve.
     pub(super) fn plane(self, u: Span, at: f64, positive: bool) -> Option<(Q, Q)> {
         let u = self.domain(u).ok()?;
-        if self.convex(u)? == positive {
-            self.tangent(u, u.clamp(at), positive)
-        } else {
-            self.secant(u, positive)
+        if self.convex(u)? != positive {
+            return self.secant(u, positive);
         }
+        let mut x = u.clamp(at);
+        if matches!(
+            self,
+            Self::Log | Self::Log2 | Self::Log10 | Self::Sqrt | Self::Entropy
+        ) || matches!(self, Self::Power(p) if p < 1.)
+        {
+            x = u.clamp(if u.lo >= 0. {
+                x.max(1e-9)
+            } else {
+                x.min(-1e-9)
+            });
+        }
+        let (certified, m) = self.tangent(u, x, positive)?;
+        if self == Self::Power(2.) {
+            return Some((certified, m));
+        }
+        let (value, error) = self.numerical(x, positive)?;
+        let reach = (u.hi - x).max(x - u.lo).min(1e6 * (1. + x.abs()));
+        let margin = error + 4e-15 * m.to_f64()?.abs() * (reach + x.abs());
+        let padded = Q::from_float(value)? - &m * Q::from_float(x)? - Q::from_float(margin)?;
+        Some((certified.min(padded), m))
     }
 }
 
