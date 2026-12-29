@@ -140,6 +140,8 @@ pub enum Op {
     SignPow,
     Atan2,
     Binomial,
+    Remainder,
+    RoundDigits,
     Smooth(Smoothing),
     Eq,
     Ne,
@@ -194,6 +196,8 @@ impl Op {
             SignPow => "signpower",
             Atan2 => "arctan2",
             Binomial => "binomial",
+            Remainder => "mod",
+            RoundDigits => "round",
             Smooth(f) => f.name(),
             Eq => "=",
             Ne => "<>",
@@ -289,6 +293,7 @@ pub fn binary(op: Op, a: f64, b: f64, line: usize) -> Result<f64> {
         SignPow => return call("signpower", &[a, b], line),
         Atan2 => return call("arctan2", &[a, b], line),
         Binomial => return call("binomial", &[a, b], line),
+        Remainder | RoundDigits => return call(op.text(), &[a, b], line),
         Smooth(f) => return call(f.name(), &[a, b], line),
         Eq | Ne => {
             let equal = a == b || a.is_nan() && b.is_nan() && is_na(a) == is_na(b);

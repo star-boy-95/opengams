@@ -24,6 +24,7 @@ impl Step {
         matches!(
             self,
             Self::Function("sign" | "trunc" | "frac" | "floor" | "ceil" | "round")
+                | Self::Binary(Op::Remainder | Op::RoundDigits)
         )
     }
 

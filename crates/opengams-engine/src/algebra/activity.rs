@@ -64,6 +64,7 @@ pub(crate) fn forward(
                     Op::Pow => a.powf(b),
                     Op::SignPow => a.abs().powf(b).copysign(a),
                     Op::Binomial => crate::special::binomial(a, b),
+                    Op::RoundDigits | Op::Remainder => arithmetic::binary(op, a, b, line)?,
                     Op::Smooth(f) => f.at(a, b)[0],
                     Op::Atan2 if a != 0. || b != 0. => (a + 0.).atan2(b + 0.),
                     _ => return Err(bad()),

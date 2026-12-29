@@ -346,6 +346,13 @@ impl Poly {
                         Op::Mul => atoms.take(Kernel::Mul, a, Some(b))?,
                         Op::Div if b.is_constant() => a.divide(&b.constant()?)?,
                         Op::Div => atoms.take(Kernel::Div, a, Some(b))?,
+                        Op::Remainder | Op::RoundDigits => {
+                            Self::scalar(crate::tape::enclosure::binary_step(
+                                op,
+                                &a.constant()?,
+                                &b.constant()?,
+                            )?)?
+                        }
                         Op::Binomial if a.is_constant() && b.is_constant() => {
                             Self::scalar(a.constant()?.binomial(&b.constant()?)?)?
                         }
@@ -413,12 +420,7 @@ impl Poly {
                 Step::Function(name) => {
                     let a = stack.pop()?;
                     if a.is_constant() {
-                        let value = crate::tape::enclosure::function(name, &a.constant()?)?;
-                        Self::scalar(if op.discontinuous() {
-                            crate::tape::enclosure::include_observed(value, &ops[..=i], budget)?
-                        } else {
-                            value
-                        })?
+                        Self::scalar(crate::tape::enclosure::function(name, &a.constant()?)?)?
                     } else {
                         atoms.take(Kernel::unary(name)?, a, None)?
                     }
@@ -442,6 +444,15 @@ impl Poly {
                         atoms.take(Kernel::SmoothMin(sine, mu), a, Some(b))?
                     }
                 }
+            };
+            let value = if op.discontinuous() {
+                Self::scalar(crate::tape::enclosure::include_observed(
+                    value.constant()?,
+                    &ops[..=i],
+                    budget,
+                )?)?
+            } else {
+                value
             };
             stack.push(value);
         }

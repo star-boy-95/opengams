@@ -100,6 +100,30 @@ pub(crate) fn function(name: &str, a: &Range) -> Option<Range> {
     })
 }
 
+/// The quotient inside a remainder is truncated before rounding to
+/// binary64. Only the complete data operation has an observed result.
+pub(crate) fn binary_step(op: Op, a: &Range, b: &Range) -> Option<Range> {
+    match op {
+        Op::Remainder => {
+            let quotient = a.binary(B::Div, b)?.increasing(U::Trunc)?;
+            a.binary(B::Sub, &b.binary(B::Mul, &quotient)?)
+        }
+        Op::RoundDigits if b.point() && b.ends()?.iter().all(|n| n.abs() <= 400.) => {
+            let digits = b.increasing(U::Trunc)?;
+            let scale = Range::number(10.)?.binary(B::Pow, &digits.abs()?)?;
+            let (shift, restore) = if digits.ends()?[1] < 0. {
+                (B::Div, B::Mul)
+            } else {
+                (B::Mul, B::Div)
+            };
+            a.binary(shift, &scale)?
+                .increasing(U::Round)?
+                .binary(restore, &scale)
+        }
+        _ => None,
+    }
+}
+
 pub fn original(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
     original_with(ops, x, |_, _| Some(None))
 }
@@ -148,6 +172,10 @@ fn evaluate(
             Step::Column(j) => Range::number(*x.get(j)?)?,
             Step::Absent(_) => return crate::proof::affine_enclosure(ops, x),
             Step::Neg => stack.pop()?.neg()?,
+            Step::Binary(op @ (Op::Remainder | Op::RoundDigits)) => {
+                let b = stack.pop()?;
+                binary_step(op, &stack.pop()?, &b)?
+            }
             Step::Binary(Op::Binomial) => {
                 let k = stack.pop()?;
                 stack.pop()?.binomial(&k)?
