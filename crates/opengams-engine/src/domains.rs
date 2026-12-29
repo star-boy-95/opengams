@@ -271,7 +271,15 @@ impl Runtime<'_> {
                 {
                     return Err(Diagnostic::gap(line, "domain change on redeclaration"));
                 }
-                if p.description.is_empty() || replace {
+                // A fresh data declaration creates a fresh symbol. Scalar
+                // values are replacements even under $onMulti. A bare
+                // redeclaration keeps the existing explanatory text.
+                let fresh = item.data.is_some()
+                    && (replace
+                        || !self.source.modes(line).enabled("multi")
+                        || item.subtype == "scalar" && !data.is_empty())
+                    || !domain.is_empty() && p.domain.is_empty();
+                if fresh || p.description.is_empty() {
                     p.description.clone_from(&item.description);
                 }
                 if !domain.is_empty() {
@@ -369,6 +377,24 @@ impl Runtime<'_> {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn new_scalar_data_replace_explanatory_text() {
+        for (switch, kind, expected) in [
+            ("", "scalar", ""),
+            ("", "parameter", ""),
+            ("$onmulti", "scalar", ""),
+            ("$onmulti", "parameter", "first"),
+        ] {
+            let out = run(&Job {
+                source: format!("parameter a 'first';\n{switch}\n{kind} a /2/;"),
+                ..Default::default()
+            });
+            assert_eq!(
+                out["state"]["params"]["a"]["description"], expected,
+                "{out}"
+            );
+        }
+    }
     #[test]
     fn equation_uses_supply_domains_before_execution() {
         let src = "set i /a,b/,j /c,d/, arc(i,j) /a.c/; variable x,y; equation e(i,j); e(arc(i,j))..x(arc(i,j))=e=y(i);";
