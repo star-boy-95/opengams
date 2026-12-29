@@ -509,6 +509,93 @@ class SolutionTests(unittest.TestCase):
 class RefusalTests(unittest.TestCase):
     """A point that is not a solution is never reported as one."""
 
+    def test_bound_at_which_the_equation_is_undefined(self):
+        """A price index p**(-0.5) is +inf at p = 0, which must not count as a price held at its lower bound."""
+        def failures(body, x, bounds=""):
+            problem = generate(f"Positive Variable p; Equation e; {bounds} e.. {body}; Model m / e.p /; Solve m using MCP;")
+            return complementarity_failures(problem, [x])
+
+        self.assertEqual(failures("p**(-0.5) =e= 0.8", 1.5625), [])
+        for body in (
+            "p**(-0.5) =e= 0.8", "p**(-0.0001) =e= p", "-log(p) =g= 2", "10000 - log(p) =e= 10000*p", "log(-log(p)) =g= 1",
+            "0.001*p**(-0.02) + p**0.02 =e= 1.001*p", "(1 - exp(-p))/p**1.5 =e= 1", "(p + p**2)**(-0.5) =g= 1",
+            "exp(-sqrt(-log(p)))/sqrt(p) =e= 2", "(p**(1/3))**3/p**1.001 =g= 1", "abs(log(p)) =g= 1",
+            "p**(1 - 1.00000000000001) =e= p", "(1 + 1e-50)*p**(-0.5) - p**(-0.5) =e= p - 1",
+            "(arctan2(p,-1) - arctan2(-p,-1))/p**0.25 =e= 1",
+            "(p**(-1e-16) - 1)/p =e= 0", "1 + sqrt(2)*(1 + 1e-50)*p**(-0.5) =g= 2**0.5*p**(-0.5)",
+            "((4 + p)**1.5 - 8.000000001)/p + 1e7 =g= 0",
+            "log(1 + p + exp(-150))/p =e= log(2 + exp(-150))", "log(1 + p + 1e-70)/p =e= 0.5",
+            "(p + 1 - 1/3 - 1/3 - 1/3)**(-0.5) =e= 1", "(p + 1 - (1/3 + 1/3 + 1/3))**(-0.5) =e= 1",
+            "(p + 0.1 + 0.2 - 0.2 - 0.1)**(-0.5) =e= 1", "(p + sqrt(2)*sqrt(2) - 2)**(-0.5) =e= 1",
+            "(1e16 + 1 - 1e16)/sqrt(p) =e= p", "(exp(40) + 1 - exp(40))/sqrt(p) =e= p", "(1 + 1e-50 - 1)*p**(-0.5) + 1 =e= p",
+        ):
+            with self.subTest(body):
+                self.assertIn("undefined there", failures(body, 1e-15)[0][1])
+        self.assertIn("undefined there", failures("log(1 - p) =e= 0.5 - p", 1 - 1e-15, "p.up = 1;")[0][1])
+        # A value or a finite limit at the bound can hold the price there
+        for body in (
+            "p + 1 =g= 0", "p*log(p) + 1 =g= 0", "(p - p**1.1)/p =e= 0", "1 + 1/log(p) =g= 0", "exp(-1/p) + 1 =g= 0",
+            "1 + 1/(1 + 0.001*p**(-0.05)) =e= 0", "(exp(p) - 1 - p)/p**2 =g= 0", "(p**(-0.5) + 1)/(p**(-0.5) + 2) =g= 0",
+            "((p**0.3)**1.5)*log(p) + 1 =g= 0", "max(p, p**2)/p =g= 0", "p**p =g= 0", "log(p + p**2) - log(p) + 1 =g= 0",
+            "1 + (0.5*p**(-1/3) + 0.5)**(-3)/p =e= 0", "1 + (0.5*p**(-0.3) + 0.5)**(-1/0.3)/p =e= 0",
+            "1 + (0.5*p**(-1.6270587) + 0.5)**(-1/1.6270587)/p =e= 0", "sqrt(2*p)*p**(-0.5) =g= 1",
+            "((4 + p)**1.5 - 8)/p =e= 2", "(log(2 + p) - log(2))/p =e= 0", "(sqrt(2 + p) - sqrt(2))/p =e= 0",
+            "(exp(1 + p) - exp(1))/p =e= 0", "p**0.7*p**0.3/p =e= 0",
+            "(log(1 + p + exp(-150)) - log(1 + exp(-150)))/p =e= 0",
+            "(p + 1.01 - 1/3 - 1/3 - 1/3)**(-0.5) =e= 1",
+            "1 + max(0, exp(-1/p)) =e= 0", "1 + abs(exp(-1/p)) =e= 0",
+        ):
+            with self.subTest(body):
+                self.assertEqual(failures(body, 1e-15), [])
+        self.assertEqual(failures("-1 - (1 - p)*log(1 - p) =e= 0", 1 - 1e-15, "p.up = 1;"), [])
+        # An elasticity and its reciprocal, which floats have rounded
+        calibrated = "Scalars rho / 0.424050331465 /, inverse; inverse = -1/rho;"
+        self.assertEqual(failures("1 + (0.5*p**(-rho) + 0.5)**inverse/p =e= 0", 1e-15, calibrated), [])
+
+    def test_solutions_close_to_a_bound_at_which_an_equation_is_undefined(self):
+        def failures(body, x):
+            problem = generate(f"Positive Variable p; Equation e; e.. {body}; Model m / e.p /; Solve m using MCP;")
+            return complementarity_failures(problem, [x])
+
+        for body, x in (("p**(-0.5) =e= 1e4", 1e-8), ("1e-3*p**(-0.5) =e= 1e3", 1e-12)):
+            for factor in (1.0, 1 - 1e-12, 1 + 1e-12):
+                with self.subTest(body, factor=factor):
+                    self.assertEqual(failures(body, x * factor), [])
+        # Exactly 0 as written, while floats divide by 0
+        self.assertEqual(failures("1/(p - 1 + (1e16 + 1 - 1e16)) =e= 1", 1.0), [])
+
+    def test_small_flow_is_an_interior_solution(self):
+        # At x = 1e-7 the correction to y is too small to represent. Projecting x to zero would invalidate h.
+        source = """Positive Variables x, y; Equations e, h; x.l = 1e-7; y.l = 1;
+        e.. 1e-10*x + y =e= 1; h.. y + 1e-7/x =e= 2;
+        Model m / e.x, h.y /; Solve m using MCP;"""
+        for solver in (*SOLVERS, None):
+            with self.subTest(solver=solver):
+                result = outcome(run(source, solver))
+                self.assertTrue(result.is_optimal, result.message)
+                self.assertAlmostEqual(result.primal[0], 1e-7, delta=1e-19)
+                self.assertAlmostEqual(result.primal[1], 1.0, delta=1e-12)
+
+    def test_equation_of_a_fixed_variable_needs_no_slope(self):
+        for solver in SOLVERS:
+            result = outcome(run("Positive Variables p, q; Equations e, h; p.fx = 0; e.. sqrt(p) =e= 0; h.. q =e= 1;"
+                                 "Model m / e.p, h.q /; m.holdfixed = 0; Solve m using MCP;", solver))
+            self.assertTrue(result.is_optimal, result.message)
+
+    def test_several_variables_at_bounds_where_an_equation_is_undefined(self):
+        source = """Positive Variables x, y; Equations e, h; e.. {}; h.. {}; Model m / e.x, h.y /; Solve m using MCP;"""
+        for first, second, count in (
+            ("(x + y)**(-0.5) =e= 1", "(x + y)**(-0.5) =e= 1", 2),
+            ("x + 1 =g= 0", "y =e= x**(-0.5)", 1),  # y belongs to x = 1e-15, but not to x = 0
+            ("x + 1 =g= 0", "y + 1 =g= x*log(x)", 0),
+            ("x + 1 =g= 0", "y + 1 =e= 1/(1 + 0.001*x**(-0.05))", 0),  # a share, with both activities idle
+            ("x/(x + y) + 1 =g= 0", "y/(x + y) + 1 =g= 0", 0),
+        ):
+            with self.subTest(first):
+                y = 1e-15 if count != 1 else 1e-15**-0.5
+                found = complementarity_failures(generate(source.format(first, second)), [1e-15, y])
+                self.assertEqual(len(found), count, found)
+
     def assertUnsolved(self, source, *statuses):
         for solver in SOLVERS:
             with self.subTest(solver=solver, source=source):
@@ -865,11 +952,13 @@ class RoutingTests(unittest.TestCase):
 
             def __init__(self, name, status):
                 self.name, self.status, self.calls = name, status, 0
+                self.solve_status = SolveStatus.NORMAL_COMPLETION
 
             def solve(self, problem):
                 self.calls += 1
+                self.reslim = problem.options.get("reslim")
                 x = [2.0 if self.status == ModelStatus.OPTIMAL else 0.0] * problem.num_vars
-                return SolveResult(self.name, SolveStatus.NORMAL_COMPLETION, self.status, primal=x)
+                return SolveResult(self.name, self.solve_status, self.status, primal=x)
 
         def problem(n):
             return OptimizationProblem(
@@ -887,6 +976,18 @@ class RoutingTests(unittest.TestCase):
             registry.register(second)
             result = registry.solve(problem(n))
             self.assertEqual(((first.calls, second.calls), result.solver_name, result.is_optimal), (calls, chosen, True))
+
+        # A solver that gets lost leaves half of the time to the next one
+        registry = SolverRegistry()
+        first, second = Fake("mcp", ModelStatus.INTERMEDIATE_INFEASIBLE), Fake("ipopt", ModelStatus.OPTIMAL)
+        first.solve_status = SolveStatus.RESOURCE_INTERRUPT
+        registry.register(first)
+        registry.register(second)
+        limited = problem(2)
+        limited.options["reslim"] = 10.0
+        self.assertEqual(registry.solve(limited).solver_name, "ipopt")
+        self.assertEqual(first.reslim, 5.0)
+        self.assertGreater(second.reslim, 5.0)
 
     @unittest.skipUnless(HAS_IPOPT, "IPOPT not installed")
     def test_large_model_uses_ipopt(self):

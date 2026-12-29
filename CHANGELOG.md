@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Please rerun equilibrium models (`MCP`) that returned an almost zero price with status Optimal.** Both solvers could accept that price even when a price index or logarithm diverged at zero. When a solution depends on a nearby bound, OpenGAMS now checks the equations there and keeps searching if the check fails. Very small residuals can still hide a wrong price. See the [MCP rules](docs/FEATURE_SUPPORT.md#mcp-rules) for scaling advice.
+- With automatic MCP solver selection, the built-in solver used to be able to spend the entire time limit. When both solvers are available for the model, it now gets half the time and IPOPT can use the remaining time if needed.
 - `put j.tl:0:30` stopped with "Invalid put number of decimals". The limit of 20 decimals now counts only for numbers; for labels and texts the decimals have no effect.
 
 ## [0.6.2] - 2026-12-29

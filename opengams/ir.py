@@ -12,6 +12,7 @@ from typing import Any, Callable, Container, Iterable, Iterator, Mapping, Option
 
 from opengams.errors import ModelError, OpenGAMSError
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, remap_columns
+from opengams.lang.limits import has_limit
 from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_interval
 
 
@@ -1065,18 +1066,24 @@ def _failures(
         outside = max(v.lower - x[v.col], x[v.col] - v.upper)
         if outside > 0.0:
             yield outside, f"{v.full_name} = {x[v.col]} is outside its bounds [{v.lower}, {v.upper}]"
+    held: dict[int, tuple[float, float]] = {}  # bound and F of the variables that only a bound nearby holds in place
+    rows: list[tuple[EquationIR, Mapping[int, float]]] = []
     for eq in problem.equations:
-        grad = eq.eval_residual(x)[1]  # type: ignore[arg-type]
+        var = problem.variables[eq.pair_col] if eq.pair_col >= 0 else None
+        if var is not None and var.lower == var.upper:
+            continue
         low, high = residual_interval(eq, x)
+        if low == high == 0.0:  # floats may have no value or slope there
+            rows.append((eq, {}))
+            continue
+        grad = eq.eval_residual(x)[1]  # type: ignore[arg-type]
+        rows.append((eq, grad))
         allowed = zero_tolerance(eq, grad, x, problem.variables, tol)
         if last_digit:
             allowed += sum(abs(g) * math.ulp(x[col]) for col, g in grad.items()
                            if problem.variables[col].lower < problem.variables[col].upper)
         accepted = -allowed, allowed
-        var = problem.variables[eq.pair_col] if eq.pair_col >= 0 else None
         if var is not None:
-            if var.lower == var.upper:
-                continue
             # At a bound F may have the sign that holds the variable there, as long as F times the distance is small
             near = min(tol, 1e-3 * (var.upper - var.lower))
             below, above = x[var.col] - var.lower, var.upper - x[var.col]
@@ -1085,6 +1092,10 @@ def _failures(
                 max(allowed, tol / below if below > 0.0 else INF) if below <= near else allowed)
         verdict = _settle((low, high), accepted)
         if verdict:
+            if var is not None and (high > allowed or low < -allowed):
+                bound = var.lower if high > allowed else var.upper
+                if x[var.col] != bound:
+                    held[var.col] = bound, max(low, -high)
             continue
         if verdict is None:
             yield 0.0, f"{eq.full_name} is between {low:.3e} and {high:.3e}, too uncertain to check it"
@@ -1095,6 +1106,23 @@ def _failures(
                 min(max(low, -high), below if low > 0.0 else above),
                 f"{eq.full_name} = {low if low > 0.0 else high:.3e} is not complementary to {var.full_name} = "
                 f"{x[var.col]:.6g} in [{var.lower:g}, {var.upper:g}]")
+    if not held:
+        return
+    # The solution has them at the bound itself. There p**(-0.5) is no large number that holds p at 0, but undefined
+    point = list(x)
+    for col, (bound, _) in held.items():
+        point[col] = bound
+    bounds = {col: bound for col, (bound, _) in held.items()}
+    for eq, grad in rows:  # also linear ones: (1e16 + 1 - 1e16)/sqrt(p) is 0 in floats
+        if all(map(math.isfinite, residual_interval(eq, point))):  # not is_defined: floats may leave a rest of 1 - 1/3 - 2/3
+            continue
+        node = eq.exact() if eq.exact is not None else eq.nl_node
+        if node is None or not has_limit(node, x, bounds):
+            col = next((col for col in grad if col in held), next(iter(held)))
+            bound, amount = held[col]
+            yield amount, (
+                f"{problem.variables[col].full_name} = {x[col]:.6g} is close to its bound {bound:g}, "
+                f"but {eq.full_name} is undefined there")
 
 
 def row_violations(problem: OptimizationProblem, x: list[float], tol: float = 1e-6) -> Optional[list[float]]:
