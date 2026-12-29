@@ -191,7 +191,7 @@ impl Context<'_> {
             } else {
                 body.split_once('$').map_or(body, |(v, _)| v)
             };
-            let (v, pos) = crate::parser::compile_value(expr, self.line, self.source)?;
+            let (v, pos) = crate::parser::compile_value(expr, self.line, self.source, true)?;
             if v.is_nan() {
                 return Err(Diagnostic::lex(
                     self.line,

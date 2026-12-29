@@ -58,6 +58,9 @@ struct Input {
 #[derive(Default, Debug)]
 pub struct Source {
     pub(crate) scratch: std::rc::Rc<files::Scratch>,
+    // All directives and includes of a job share a stream. Runtime draws
+    // use an independent generator with the same initial seed.
+    random: std::cell::OnceCell<std::cell::RefCell<crate::random::Generator>>,
     pub title: String,
     pub values_read: BTreeMap<String, Vec<String>>,
     pub(crate) blocks: BTreeMap<usize, crate::host::Block>,
@@ -75,6 +78,13 @@ pub struct Source {
 }
 
 impl Source {
+    pub(crate) fn uniform(&self, a: f64, b: f64) -> f64 {
+        let rng = self
+            .random
+            .get_or_init(|| std::cell::RefCell::new(crate::random::Generator::new(3141)));
+        a + (b - a) * rng.borrow_mut().unit()
+    }
+
     fn location(&self, mut err: Diagnostic, mut id: usize) -> Diagnostic {
         if let Some(file) = self.inputs.get(id) {
             err.file.clone_from(&file.name);
@@ -294,7 +304,7 @@ impl Variables {
         Ok(out)
     }
 }
-fn format_number(value: f64) -> String {
+pub(crate) fn format_number(value: f64) -> String {
     if value.is_nan() {
         return "UNDF".to_owned();
     }
@@ -1122,7 +1132,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     } else {
                         (argument.trim(), "")
                     };
-                    let (v, pos) = crate::parser::compile_value(expr, line, result)?;
+                    let (v, pos) = crate::parser::compile_value(expr, line, result, false)?;
                     if quoted_expr && !expr[pos..].trim().is_empty() {
                         return Err(fail(&format!(
                             "Invalid compile-time expression {}",

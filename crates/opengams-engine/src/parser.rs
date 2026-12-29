@@ -1,5 +1,6 @@
 //! Recursive descent for statements and precedence climbing for expressions.
 //! A token stream always ends in a sentinel and every loop consumes input.
+mod constant;
 mod control;
 mod exchange;
 pub(crate) use exchange::load_items;
@@ -39,6 +40,7 @@ pub(crate) fn prefix(source: &Source) -> Result<Program> {
 }
 fn parse_program(source: &Source, partial: bool) -> Result<Program> {
     let mut p = Parser {
+        compile_time: false,
         source,
         tokens: lex(&source.text)?,
         pos: 0,
@@ -105,6 +107,7 @@ fn parse_program(source: &Source, partial: bool) -> Result<Program> {
 }
 
 struct Parser<'s> {
+    compile_time: bool,
     source: &'s Source,
     tokens: Vec<Token>,
     pos: usize,
@@ -595,7 +598,7 @@ impl Parser<'_> {
             let Some((op, prec)) = Op::parse(&tok.text.to_ascii_lowercase()) else {
                 break;
             };
-            if prec < min {
+            if prec < min || self.compile_time && op == Op::When && tok.start != self.prev().end {
                 break;
             }
             let line = tok.line;
@@ -636,7 +639,10 @@ impl Parser<'_> {
                 let name = token.text.to_ascii_lowercase();
                 let declared = self.program.names.contains_key(&name);
                 if reserved(&name) {
-                    if name == "undf" && !self.source.modes(line).enabled("undf") {
+                    if name == "undf"
+                        && !self.compile_time
+                        && !self.source.modes(line).enabled("undf")
+                    {
                         return self
                             .program
                             .exprs
@@ -651,7 +657,8 @@ impl Parser<'_> {
                 } else if !declared && name == "pi" {
                     Expr::Number(std::f64::consts::PI)
                 } else if !declared
-                    && (listed(NULLARY, &name) || self.at("(") && listed(FUNCTIONS, &name))
+                    && (listed(NULLARY, &name)
+                        || self.at("(") && (self.compile_time || listed(FUNCTIONS, &name)))
                 {
                     let args = if self.take("(") {
                         self.args(depth)?
@@ -744,11 +751,13 @@ impl Parser<'_> {
 
 /// Parse an expression at a directive. The prefix supplies declaration data
 /// only. Executable assignments and solver calls must never run here.
-pub(super) fn compile_value(text: &str, line: usize, source: &Source) -> Result<(f64, usize)> {
-    let mut tokens = lex(text)?;
-    for tok in &mut tokens {
-        tok.line = line;
-    }
+pub(super) fn compile_value(
+    text: &str,
+    line: usize,
+    source: &Source,
+    condition: bool,
+) -> Result<(f64, usize)> {
+    let tokens = constant::tokens(text, line)?;
     let needs_symbols = tokens.iter().any(|tok| {
         tok.kind == Kind::Name
             && !listed(FUNCTIONS, &tok.text)
@@ -762,6 +771,7 @@ pub(super) fn compile_value(text: &str, line: usize, source: &Source) -> Result<
         prefix(source)?
     };
     let mut parser = Parser {
+        compile_time: true,
         source,
         tokens,
         pos: 0,
@@ -777,7 +787,7 @@ pub(super) fn compile_value(text: &str, line: usize, source: &Source) -> Result<
     let options = crate::Options::default();
     let mut rt = crate::runtime::Runtime::new(&parser.program, source, &options);
     rt.install_declarations()?;
-    let value = rt.eval(id, &crate::runtime::Env::new())?;
+    let value = constant::evaluate(&parser, id, text, line, Some(&rt), condition)?;
     Ok((value, end))
 }
 
@@ -804,11 +814,9 @@ pub fn constant(text: &str, line: usize, source: &Source) -> Result<f64> {
     if matches!(inner.trim(), "eps" | "na" | "undf") {
         return arithmetic::literal(inner.trim(), line, source.modes(line), true);
     }
-    let mut tokens = lex(&inner)?;
-    for tok in &mut tokens {
-        tok.line = line;
-    }
+    let tokens = constant::tokens(&inner, line)?;
     let mut parser = Parser {
+        compile_time: true,
         source,
         tokens,
         pos: 0,
@@ -828,13 +836,7 @@ pub fn constant(text: &str, line: usize, source: &Source) -> Result<f64> {
             quoted(&inner[parser.peek().start..])
         )));
     }
-    let opts = crate::Options::default();
-    let rt = crate::runtime::Runtime::new(&parser.program, source, &opts);
-    match rt.eval(id, &Default::default()) {
-        Ok(value) => Ok(value),
-        Err(e) if e.kind == "Unsupported" => Err(e),
-        Err(e) => Err(fail(&e.message)),
-    }
+    constant::evaluate(&parser, id, &s, line, None, false)
 }
 
 #[cfg(test)]
