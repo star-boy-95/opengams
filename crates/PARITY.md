@@ -8,7 +8,7 @@
 | public | 304 | 218 | 50 | 36 | 224 | 0 | 0/286 | 141/141 |
 | random | 5000 | 4538 | 460 | 2 | 4603 | 0 | 0/5000 | 5000/5000 |
 | steel | 1 | 1 | 0 | 0 | 1 | 0 | 0/1 | 1/1 |
-| manage | — | — | — | — | — | — | — | — |
+| manage | 4 | 2 | 2 | 0 | 2 | 0 | 0/4 | 2/4 |
 
 The first three outcome columns preserve the original comparison. This
 requires exact pre-solve values and diagnostics, with the original 1e-6
@@ -40,8 +40,9 @@ Of 175 published steel percentages, 58 are within half a unit of the last
 printed digit and 0 are missing. The largest absolute deviation is
 2.509196 percentage points. Both engines produced identical results CSV files.
 This comparison is independent of the Python parity score.
-MANAGE counts source invocations replayed with captured inputs. These are
-intermediate checks. An end-to-end run must produce its own inputs for later steps.
+MANAGE counts the source invocations of a complete workflow. Later steps
+consume Rust-generated files. The comparison supplies the same external
+clock and memory readings, scratch name and workbook clock to each side.
 
 ## Solve claims
 

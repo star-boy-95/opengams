@@ -1,9 +1,9 @@
 //! Convert a generated model to the solver's units and independently check
 //! the result in original units before exposing the solution to statements.
 mod branch;
-mod interface;
+pub(crate) mod interface;
 mod recheck;
-mod simplex;
+pub(crate) mod simplex;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::Problem;
@@ -184,7 +184,7 @@ fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
     Ok(out)
 }
 
-fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
+pub(crate) fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
     let gap = |why: &str| Diagnostic::gap(s.line, why);
     let integer = p.cols.iter().any(|v| v.integer);
     if p.cols.is_empty() {

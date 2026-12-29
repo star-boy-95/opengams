@@ -93,19 +93,19 @@ struct Primal {
     norms: Vec<f64>,
 }
 
-struct System {
+pub(crate) struct System {
     graph: Program,
     problem: ipopt::Problem,
     started: Instant,
     limit: Options,
-    iterations: i32,
+    pub(crate) iterations: i32,
     rescale: bool,
     weak: bool,
     descent: bool,
     line: usize,
 }
 impl System {
-    fn new(p: &Problem, s: &Solve) -> Result<Self> {
+    pub(crate) fn new(p: &Problem, s: &Solve) -> Result<Self> {
         let rows = p.rows.iter().filter(|r| r.sense != "n");
         let graph = compile(p.cols.len(), rows.clone(), s.line)?;
         let mut problem = ipopt::Problem {
@@ -148,7 +148,12 @@ impl System {
     fn remaining(&self) -> f64 {
         (self.limit.seconds - self.started.elapsed().as_secs_f64()).max(0.)
     }
-    fn candidate(&mut self, p: &Problem, initial: &[f64], local: bool) -> Result<Candidate> {
+    pub(crate) fn candidate(
+        &mut self,
+        p: &Problem,
+        initial: &[f64],
+        local: bool,
+    ) -> Result<Candidate> {
         let mut options = self.limit;
         options.local = local;
         loop {
@@ -442,6 +447,13 @@ impl System {
             4
         };
         Ok((7, status, levels))
+    }
+
+    /// A feasible point can seed branching without certifying a local
+    /// optimum. In particular the unscaled search cannot decide this for
+    /// a tiny objective, even when the solver returns a success code.
+    pub(crate) fn certifies_minimum(&mut self, p: &Problem, c: &mut Candidate) -> bool {
+        matches!(self.verify(p, c, false), Ok((2, 1, _))) && !self.rescale
     }
 
     fn verify(

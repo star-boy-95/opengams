@@ -450,3 +450,19 @@ recovered the 393 random price differences. The first combined 889-job
 MIP and linear proof check had 790 original matches, 94 differences and
 five gaps with no flagged solve claims. See the interface note above
 for missing prices and the next full report for the integrated counts.
+
+## Mixed-integer nonlinear solver
+
+Native MINLP and MIQCP support includes propagation, relaxations,
+branching and independent incumbent checks. A numerical local candidate
+can guide the search without certifying a minimum or a bound. The current
+combined targeted run had 372 exact matches in 497 jobs, 92 differences
+and 33 feature gaps. No flagged claims occurred in that slice.
+The workspace check passed 441 engine tests, 12 native tests and 40
+harness tests including pricing of a binary incumbent with a free row.
+
+The first complete Ghana comparison against 0.6.4 used d84e88d with
+the 0cf3990 subset update now in 9bbff83. Two of four invocations
+matched fully. Both scenarios diverged before their first solves and
+in their file hashes. All 114 solves finished with zero flagged claims.
+Investigate this separately from pricing and the new solver.
