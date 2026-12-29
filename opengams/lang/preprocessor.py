@@ -528,7 +528,13 @@ class Preprocessor:
             self._emit("")
             self._branch(match[4].lower(), match[5][1:].lower(), text, match.end(), raw=True)
         else:
-            self._statement(self._substitute(self._strip_comments(text)))
+            open_before = self.inline_open is not None
+            text = self._substitute(self._strip_comments(text))
+            if not open_before and self._is_comment(text):  # "%off%$include x.gms", where off is "*"
+                self.inline_open = None
+                self._emit("")
+            else:
+                self._statement(text)
 
     def _statement(self, text: str, governed: bool = False) -> None:
         """Run the directive in ``text`` or emit it as GAMS code.
