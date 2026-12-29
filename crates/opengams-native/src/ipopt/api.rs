@@ -52,6 +52,7 @@ type NumOption = unsafe extern "C" fn(Ptr, *const c_char, f64) -> bool;
 type Intermediate = unsafe extern "C" fn(Ptr, Progress) -> bool;
 
 pub(super) struct Api {
+    pub lapack: Option<crate::dense::Lapack>,
     pub create: Create,
     pub solve: Solve,
     pub free: Free,
@@ -102,5 +103,7 @@ fn load() -> Result<Api> {
         integer: function!(c"AddIpoptIntOption", IntOption),
         number: function!(c"AddIpoptNumOption", NumOption),
         intermediate: function!(c"SetIntermediateCallback", Intermediate),
+        // SAFETY: all required symbols resolved. The loader retains this handle.
+        lapack: unsafe { crate::dense::Lapack::load(handle) },
     })
 }

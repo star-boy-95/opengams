@@ -10,6 +10,9 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 static BUSY: Mutex<()> = Mutex::new(());
+pub(super) fn lapack() -> Result<Option<&'static crate::dense::Lapack>> {
+    Ok(api()?.lapack.as_ref())
+}
 pub(super) fn available() -> bool {
     api().is_ok()
 }

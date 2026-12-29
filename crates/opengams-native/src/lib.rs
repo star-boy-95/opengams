@@ -2,6 +2,7 @@
 //! may dereference a raw pointer or invoke a foreign function.
 #![deny(unsafe_op_in_unsafe_fn)]
 pub mod clock;
+pub mod dense;
 #[cfg(has_highs)]
 mod highs;
 #[cfg(unix)]

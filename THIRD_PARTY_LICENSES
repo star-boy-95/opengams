@@ -264,3 +264,14 @@ The Linux native adapter can open libz.so.1 from the system. The library
 is not included in this repository. It is distributed under the zlib
 license. Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler.
 https://zlib.net/zlib_license.html
+
+IPOPT and LAPACKE (optional native nonlinear solver and dense linear algebra)
+
+The Rust native adapter uses the C interfaces exposed by a host-supplied
+IPOPT library and its dependencies. None of these libraries are included
+in the repository. The opengams-ipopt package ships its own license files.
+IPOPT is distributed under the Eclipse Public License 2.0. OpenBLAS and
+its LAPACK implementation are distributed under BSD-style licenses.
+https://github.com/coin-or/Ipopt
+https://github.com/OpenMathLib/OpenBLAS
+https://github.com/Reference-LAPACK/lapack
