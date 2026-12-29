@@ -59,7 +59,7 @@ fn choose(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         } else {
             simplex::verified(p, s)?
         };
-        if out.model_status == 12 || matches!(second.model_status, 1 | 3 | 4 | 10) {
+        if out.model_status == 12 || matches!(second.model_status, 1 | 3 | 4 | 8 | 10) {
             return Ok(second);
         }
     }
@@ -256,7 +256,7 @@ fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
         lp.starts
             .push(i32::try_from(lp.indices.len()).map_err(|_| gap("too many LP coefficients"))?);
     }
-    let c = lp.solve(&interface.limits(p, integer)).map_err(gap)?;
+    let c = interface.run(p, integer, &lp).map_err(gap)?;
     let (model_status, solve_status) =
         interface.status(c.status, integer, !c.primal.is_empty(), c.gap);
     let shift = scales.shift.map_or(0.0, |(_, x)| x);
@@ -455,6 +455,41 @@ mod tests {
             assert_eq!(record["model_status"], expected.0, "{out}");
             assert_eq!(record["solve_status"], expected.1, "{out}");
         }
+    }
+
+    #[test]
+    fn large_fixed_lp_can_recover_prices_after_presolve() {
+        if !opengams_native::HAS_HIGHS {
+            return;
+        }
+        let source = "set i /1*260/; positive variables n,w(i); variables x,y,z;
+            n.fx=15; equations o,a,b,e; o..z=e=4*n+24+sum(i,w(i));
+            a..3*x=e=300000001; b..x-y=e=1e8; e..n+3*y=g=16;
+            model m/all/; solve m using lp minimizing z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 1, "{r}");
+        assert_eq!(r["objective"], 84.);
+        assert_eq!(r["duals"], json!([1., 0., 0., 0.]));
+    }
+
+    #[test]
+    fn automatic_retry_keeps_a_verified_integer_incumbent() {
+        let source = "binary variable b; variable z; equations o,e; o..z=e=b;
+            e..b=g=1e-13; model m/all/; m.optca=0; m.optcr=0; solve m using mip min z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let r = &out["solves"][0];
+        assert_eq!(r["solver"], "bnb", "{r}");
+        assert_eq!(r["model_status"], 8);
+        assert_eq!(r["solve_status"], 4);
+        assert_eq!(r["objective"], 1.);
+        assert_eq!(r["best_bound"], 1e-13);
     }
 
     #[test]

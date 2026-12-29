@@ -453,9 +453,8 @@ impl<'a> Search<'a> {
 
 pub(super) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
     let mut result = Search::new(p, s).run(false)?;
-    if matches!(result.model_status, 1 | 3 | 10) && crate::proof::changed(p, &result.primal)? {
-        result.model_status = 7;
-        result.solve_status = 4;
+    if matches!(result.model_status, 1 | 3 | 8 | 10) && crate::proof::changed(p, &result.primal)? {
+        super::unproven(&mut result);
     }
     if matches!(result.model_status, 1 | 8) {
         crate::proof::verify_export(p, &result, s.maximize, s.line)?;
