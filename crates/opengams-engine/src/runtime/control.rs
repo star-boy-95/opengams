@@ -1,0 +1,351 @@
+//! Statement control flow. Each nested block has a local index environment,
+//! while symbol writes take effect immediately for the next iteration.
+use super::{Env, Runtime};
+use crate::ast::{Control, Expr, Id, Key, Loop, Statement};
+use crate::error::{Diagnostic, Result};
+use crate::index::Domain;
+use crate::proof::decimal;
+use num_rational::BigRational as Q;
+use num_traits::ToPrimitive;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Transfer {
+    Stop,
+    // Zero is continue. Positive levels unwind that many nested loops.
+    Jump(usize, usize),
+}
+
+impl Runtime<'_> {
+    pub(super) fn control(&mut self, line: usize, c: &Control, env: &mut Env) -> Result<()> {
+        match c {
+            Control::If {
+                branches,
+                otherwise,
+            } => {
+                for (test, body) in branches {
+                    if self.condition(*test, env)? {
+                        return self.block(body, env);
+                    }
+                }
+                self.block(otherwise, env)
+            }
+            Control::Iterate(kind, body) => self.iterate(line, kind, body, env),
+            Control::Jump { levels, conditions } => {
+                if self.all(conditions, env)? {
+                    self.transfer = Some(Transfer::Jump(*levels, line));
+                }
+                Ok(())
+            }
+            Control::Abort {
+                normal,
+                conditions,
+                message,
+                items,
+            } => {
+                if self.options.check_only && !self.solves.is_empty()
+                    || !self.all(conditions, env)?
+                {
+                    return Ok(());
+                }
+                let mut words = Vec::new();
+                let mut names = Vec::new();
+                if let Some(id) = message {
+                    if let Expr::Text(s) = &self.program.exprs[*id].expr {
+                        words.push(s.as_str());
+                    }
+                    if *normal {
+                        self.displays.push(self.display(line, *id, env, false)?);
+                    }
+                }
+                for (n, &id) in items.iter().enumerate() {
+                    self.displays.push(self.display(line, id, env, n > 0)?);
+                    match &self.program.exprs[id].expr {
+                        Expr::Text(s) => words.push(s.as_str()),
+                        Expr::Ref(r) => names.push(r.name.as_str()),
+                        _ => {}
+                    }
+                }
+                let message = words.join(" ");
+                let message = message.trim();
+                if *normal {
+                    if !message.is_empty() {
+                        self.log.push(format!("abort.noError: {message}"));
+                    }
+                    self.transfer = Some(Transfer::Stop);
+                    return Ok(());
+                }
+                let msg = if message.is_empty() {
+                    "condition triggered"
+                } else {
+                    message
+                };
+                let suffix = if names.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", names.join(", "))
+                };
+                Err(Diagnostic::eval(line, format!("Aborted: {msg}{suffix}")))
+            }
+        }
+    }
+
+    fn all(&self, conditions: &[Id], env: &Env) -> Result<bool> {
+        for &id in conditions {
+            if !self.condition(id, env)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    fn block(&mut self, body: &[Statement], env: &mut Env) -> Result<()> {
+        for stmt in body {
+            self.execute(stmt, env)?;
+            if self.transfer.is_some() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn pass(&mut self, line: usize, body: &[Statement], env: &mut Env) -> Result<bool> {
+        self.passes += 1;
+        if let Some(max) = self.options.max_passes
+            && self.passes > max
+        {
+            let mut shown = max.to_string();
+            let digits = shown.len();
+            for offset in (3..digits).step_by(3) {
+                shown.insert(digits - offset, ',');
+            }
+            return Err(Diagnostic::eval(
+                body.first().map_or(0, Statement::line),
+                format!("the loops of the program exceed the limit of {shown} passes"),
+            ));
+        }
+        if self.passes > 50_000_000 {
+            return Err(Diagnostic::gap(line, "loop pass limit"));
+        }
+        self.block(body, env)?;
+        match self.transfer.take() {
+            None | Some(Transfer::Jump(0, _)) => Ok(true),
+            Some(Transfer::Jump(1, _)) => Ok(false),
+            Some(Transfer::Jump(n, origin)) => {
+                self.transfer = Some(Transfer::Jump(n - 1, origin));
+                Ok(false)
+            }
+            Some(Transfer::Stop) => {
+                self.transfer = Some(Transfer::Stop);
+                Ok(false)
+            }
+        }
+    }
+
+    fn iterate(
+        &mut self,
+        line: usize,
+        kind: &Loop,
+        body: &[Statement],
+        env: &mut Env,
+    ) -> Result<()> {
+        let limit = self
+            .settings
+            .get("forlim")
+            .copied()
+            .unwrap_or(f64::INFINITY);
+        let check = |word: &str, n: usize| {
+            if n as f64 >= limit {
+                Err(Diagnostic::eval(
+                    line,
+                    format!(
+                        "{word} loop exceeded maximum iteration limit ({limit}), see option forLim"
+                    ),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let mut n = 0usize;
+        match kind {
+            Loop::Domain(id) => {
+                let domain = Domain::build(self, &[*id], env, true)?;
+                let mut scope = env.clone();
+                let mut size = 1usize;
+                let mut values = Vec::new();
+                for axis in &domain.axes {
+                    let set = self
+                        .set(axis)
+                        .ok_or_else(|| Diagnostic::gap(line, "loop set"))?;
+                    size = size.saturating_mul(set.elements.len());
+                    values.push(set.elements.keys().cloned().collect::<Vec<Key>>());
+                }
+                if size > 50_000_000 {
+                    return Err(Diagnostic::gap(line, "loop domain exceeds visit limit"));
+                }
+                let mut positions = vec![0; domain.axes.len()];
+                for _ in 0..size {
+                    for (n, axis) in domain.axes.iter().enumerate() {
+                        scope
+                            .entry(axis.clone())
+                            .or_default()
+                            .clone_from(&values[n][positions[n]]);
+                    }
+                    if domain.accepts(self, &scope)? && !self.pass(line, body, &mut scope)? {
+                        break;
+                    }
+                    for (n, k) in positions.iter_mut().enumerate().rev() {
+                        *k += 1;
+                        if *k < values[n].len() {
+                            break;
+                        }
+                        *k = 0;
+                    }
+                }
+            }
+            Loop::While(cond) => {
+                while self.condition(*cond, env)? {
+                    check("while", n)?;
+                    n += 1;
+                    if !self.pass(line, body, env)? {
+                        break;
+                    }
+                }
+            }
+            Loop::Repeat(cond) => loop {
+                check("repeat", n)?;
+                n += 1;
+                if !self.pass(line, body, env)? || self.condition(*cond, env)? {
+                    break;
+                }
+            },
+            Loop::For {
+                name,
+                start,
+                end,
+                step,
+                down,
+            } => {
+                if !self.params.get(name).is_some_and(|p| p.domain.is_empty()) {
+                    return Err(Diagnostic::eval(
+                        line,
+                        format!("for-loop control variable '{name}' must be a scalar parameter"),
+                    ));
+                }
+                let start = self.eval(*start, env)?;
+                let end = self.eval(*end, env)?;
+                let by = match step {
+                    Some(id) => self.eval(*id, env)?,
+                    None => 1.,
+                };
+                if !start.is_finite() || !end.is_finite() || !by.is_finite() {
+                    return Err(Diagnostic::eval(
+                        line,
+                        "Non-finite bound or step in for(...) statement",
+                    ));
+                }
+                if by <= 0. {
+                    return Err(Diagnostic::eval(
+                        line,
+                        format!("for(...) 'by' step must be positive, got {by:?}"),
+                    ));
+                }
+                let [mut x, end, step] = progression([start, end, if *down { -by } else { by }])
+                    .ok_or_else(|| Diagnostic::gap(line, "for loop precision"))?;
+                while if *down { x >= end } else { x <= end } {
+                    check("for", n)?;
+                    n += 1;
+                    let current = x
+                        .to_f64()
+                        .ok_or_else(|| Diagnostic::gap(line, "for loop conversion"))?;
+                    self.params
+                        .get_mut(name)
+                        .ok_or_else(|| Diagnostic::gap(line, "for variable"))?
+                        .set(vec![], current);
+                    if !self.pass(line, body, env)? {
+                        break;
+                    }
+                    x += &step;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Decimal steps reach an inclusive endpoint even when repeated floating
+/// additions would miss it. Preserve a precisely divisible binary grid too.
+fn progression(input: [f64; 3]) -> Option<[Q; 3]> {
+    let [a, b, c] = input.map(Q::from_float);
+    let stored = [a?, b?, c?];
+    let mut numbers = stored.clone();
+    let mut short = true;
+    for (j, &v) in input.iter().enumerate() {
+        if format!("{v:.15e}").parse::<f64>().ok() == Some(v) {
+            numbers[j] = decimal(v)?;
+        }
+        short &= format!("{v:.14e}").parse::<f64>().ok() == Some(v);
+    }
+    let divides = |[a, b, c]: &[Q; 3]| ((b - a) / c).is_integer();
+    if !short && !divides(&numbers) && divides(&stored) {
+        return Some(stored);
+    }
+    Some(numbers)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Job, run};
+    use serde_json::{Value, json};
+    fn check(text: &str) -> Value {
+        run(&Job {
+            source: text.into(),
+            ..Job::default()
+        })
+    }
+    #[test]
+    fn loop_rechecks_conditions_and_understands_continue() {
+        let v = check(
+            "set i /a,b,c,d/; scalar n /0/; loop(i$(n<2),continue$(ord(i)=2);n=n+1;);display n;",
+        );
+        assert_eq!(v["state"]["displays"][0]["data"], 2., "{v}");
+    }
+    #[test]
+    fn exact_decimal_range_and_nested_exit() {
+        let v = check(
+            "scalars k,n /0/;for(k=0 to 1 by 0.1,n=n+1;);repeat(n=n+1;while(1,break 2;);until 0); display n,k;",
+        );
+        assert_eq!(v["state"]["displays"][0]["data"], 12., "{v}");
+        assert_eq!(v["state"]["displays"][1]["data"], 1.);
+    }
+    #[test]
+    fn end_keyword_and_abort() {
+        let v = check(
+            "$onend\nscalar q /1/; while q<4 do q=q+1; endwhile; if q=4 then abort.noerror 'ok',q; else abort 'failed'; endif;q=42;",
+        );
+        assert_eq!(v["state"]["log"], json!(["abort.noError: ok"]), "{v}");
+        assert_eq!(v["state"]["params"]["q"]["records"], json!([[[], 4.]]));
+    }
+    #[test]
+    fn limited_repetition() {
+        let v = check("option forlim=2; repeat until 0;");
+        assert_eq!(
+            v["error"]["message"],
+            "repeat loop exceeded maximum iteration limit (2), see option forLim",
+            "{v}"
+        );
+    }
+    #[test]
+    fn host_pass_budget_is_shared_by_nested_loops() {
+        let mut job = Job {
+            source: "scalar n /0/; option forlim=1000000; while(1,repeat(\n n=n+1;until 1););"
+                .into(),
+            ..Job::default()
+        };
+        job.options.max_passes = Some(1001);
+        let v = run(&job);
+        assert_eq!(v["error"]["line"], 2, "{v}");
+        assert_eq!(
+            v["error"]["message"],
+            "the loops of the program exceed the limit of 1,001 passes"
+        );
+    }
+}

@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import sys
 import tempfile
@@ -31,6 +32,8 @@ def inputs(runtime, source):
         "param_overrides": runtime.param_overrides,
         "filename": runtime.filename,
     }
+    if math.isfinite(runtime.max_passes):
+        opts["max_passes"] = int(runtime.max_passes)
     files = {}
     base = Path(runtime.base_dir).resolve()
     tmp = Path(tempfile.gettempdir()).resolve()

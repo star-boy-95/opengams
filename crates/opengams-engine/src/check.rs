@@ -17,6 +17,8 @@ pub fn check<'a>(program: &'a Program, source: &'a Source) -> Result<Models<'a>>
         program,
         source,
         symbols: HashMap::new(),
+        controls: Vec::new(),
+        aliases: HashMap::new(),
         given: HashSet::new(),
         models: Default::default(),
     };
@@ -28,6 +30,8 @@ struct Checker<'a> {
     program: &'a Program,
     source: &'a Source,
     symbols: HashMap<String, Symbol>,
+    aliases: HashMap<String, String>,
+    controls: Vec<Vec<String>>,
     given: HashSet<String>,
     models: Models<'a>,
 }
@@ -36,6 +40,7 @@ impl<'a> Checker<'a> {
     fn body(&mut self, statements: &'a [Statement]) -> Result<()> {
         for stmt in statements {
             match stmt {
+                Statement::Control(line, control) => self.control(*line, control)?,
                 Statement::Models(items) => {
                     for item in items {
                         self.models
@@ -74,6 +79,15 @@ impl<'a> Checker<'a> {
                 Statement::Solve(s) => self.solve(s)?,
                 Statement::Alias(_, groups) => {
                     for names in groups {
+                        if let Some(base) = names
+                            .iter()
+                            .find(|k| self.symbols.contains_key(*k) || *k == "*")
+                        {
+                            let root = self.root(base).to_string();
+                            for name in names.iter().filter(|n| *n != base) {
+                                self.aliases.insert(name.clone(), root.clone());
+                            }
+                        }
                         for name in names {
                             if !self.symbols.contains_key(name) {
                                 self.symbols.insert(
@@ -144,6 +158,20 @@ impl<'a> Checker<'a> {
                     value,
                 } => {
                     self.visible(&target.name, target.line)?;
+                    let root = self.root(&target.name);
+                    if self
+                        .controls
+                        .iter()
+                        .any(|names| names.iter().any(|n| n == root))
+                    {
+                        return Err(Diagnostic::eval(
+                            target.line,
+                            format!(
+                                "Set '{}' controls the loop around this statement and cannot change inside it. Loop over a copy of the set, or collect the changes in another set",
+                                target.name
+                            ),
+                        ));
+                    }
                     for &arg in &target.args {
                         self.expression(arg)?;
                     }
@@ -166,6 +194,89 @@ impl<'a> Checker<'a> {
             }
         }
         Ok(())
+    }
+    fn root<'n>(&'n self, name: &'n str) -> &'n str {
+        self.aliases.get(name).map_or(name, String::as_str)
+    }
+    fn control(&mut self, line: usize, c: &'a Control) -> Result<()> {
+        match c {
+            Control::If {
+                branches,
+                otherwise,
+            } => {
+                for (id, body) in branches {
+                    self.expression(*id)?;
+                    self.body(body)?;
+                }
+                self.body(otherwise)
+            }
+            Control::Iterate(kind, body) => {
+                match kind {
+                    Loop::Domain(id) => {
+                        let mut todo = vec![*id];
+                        let mut names = Vec::new();
+                        while let Some(idx) = todo.pop() {
+                            match &self.program.exprs[idx].expr {
+                                Expr::Ref(r) => {
+                                    self.visible(&r.name, r.line)?;
+                                    names.push(self.root(&r.name).to_string());
+                                    todo.extend(r.args.iter().copied());
+                                }
+                                Expr::Tuple(ids) => todo.extend(ids.iter().copied()),
+                                Expr::Binary(crate::arithmetic::Op::When, a, c) => {
+                                    todo.push(*a);
+                                    self.expression(*c)?;
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.controls.push(names);
+                        self.body(body)?;
+                        self.controls.pop();
+                        return Ok(());
+                    }
+                    Loop::For {
+                        name,
+                        start,
+                        end,
+                        step,
+                        ..
+                    } => {
+                        if !self.symbols.contains_key(name) {
+                            return Err(Diagnostic::eval(
+                                line,
+                                format!(
+                                    "'{name}' counts this for loop, but was never declared (GAMS error 140). Write 'Scalar {name};' before the loop"
+                                ),
+                            ));
+                        }
+                        self.expression(*start)?;
+                        self.expression(*end)?;
+                        if let Some(id) = step {
+                            self.expression(*id)?;
+                        }
+                        self.given.insert(name.clone());
+                    }
+                    Loop::While(id) => self.expression(*id)?,
+                    Loop::Repeat(id) => {
+                        self.body(body)?;
+                        return self.expression(*id);
+                    }
+                }
+                self.body(body)
+            }
+            Control::Jump { conditions, .. } | Control::Abort { conditions, .. } => {
+                for &id in conditions {
+                    self.expression(id)?;
+                }
+                if let Control::Abort { items, .. } = c {
+                    for &id in items {
+                        self.expression(id)?;
+                    }
+                }
+                Ok(())
+            }
+        }
     }
     fn references(&self, d: &Equation) -> Vec<&'a Reference> {
         let mut todo = vec![d.right, d.left];

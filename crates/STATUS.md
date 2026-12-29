@@ -9,7 +9,7 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,772 unique
-jobs. 6,155 currently match, of which 4,700 completed without a refusal.
+jobs. 6,488 currently match, of which 4,963 completed without a refusal.
 1,430 need external code and nine timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 2,859 match through termination,
 including 1,475 matching refusals, with no differences in that group.
@@ -99,8 +99,11 @@ Check the new sweep for remaining status and column-order differences.
 Compile-time evaluation now reads declarations without running assignments.
 Conditional directives, scoped and positional include arguments and nested
 file origins are in place. The first Ghana program reaches GDX input, the
-other three reach the embedded host boundary. Steel gets through macro expansion to its scenario loop. Next
-add control flow, GDX and nonlinear generation. The private
+other three reach the embedded host boundary. Steel now gets through macro expansion and its scenario loop to file
+declarations. The engine executes if, while, repeat, for, loop, break,
+continue and abort. A second capture includes host-wide loop budgets.
+Use that copy for the Studio tests once the discovery run is complete.
+Next add GDX, put files and nonlinear generation. The private
 Python Ghana 2015–2050 baseline with scenario none completed in 241.67 s.
 Use the private project copy and keep fixtures and observations outside git.
 

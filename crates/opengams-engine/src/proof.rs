@@ -16,6 +16,21 @@ const MAX_BITS: u64 = 32_768;
 fn rational(x: f64) -> Option<Q> {
     Q::from_float(x)
 }
+pub(crate) fn decimal(value: f64) -> Option<Q> {
+    if !value.is_finite() {
+        return None;
+    }
+    if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_992.0 {
+        return rational(value);
+    }
+    let text = serde_json::to_string(&value).ok()?;
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((&text, "0"));
+    let digits = mantissa.split_once('.').map_or(0, |(_, s)| s.len() as i32);
+    let power = exponent.parse::<i32>().ok()? - digits;
+    let n: i64 = mantissa.replace('.', "").parse().ok()?;
+    Some(Q::from_integer(n.into()) * Q::from_integer(10.into()).pow(power))
+}
+
 fn small(x: &Q) -> bool {
     x.numer().bits().max(x.denom().bits()) <= MAX_BITS
 }

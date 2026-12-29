@@ -111,8 +111,8 @@ impl Runtime<'_> {
                 | "miqcp" | "rminlp" | "rmiqcp" | "solver" => {
                     self.solver_names.insert(k.clone(), v.clone());
                 }
-                "limrow" | "limcol" | "optcr" | "optca" | "reslim" | "iterlim" | "nodlim"
-                | "threads" | "decimals" | "strictsingleton" | "sysout" | "solprint"
+                "forlim" | "limrow" | "limcol" | "optcr" | "optca" | "reslim" | "iterlim"
+                | "nodlim" | "threads" | "decimals" | "strictsingleton" | "sysout" | "solprint"
                 | "solvelink" | "holdfixed" | "profile" | "domlim" | "bratio" => {
                     let value = match v.as_str() {
                         "on" => 1.0,

@@ -10,6 +10,9 @@ use crate::store::{Parameter, Set, records};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
+mod control;
+use control::Transfer;
+
 pub type Env = HashMap<String, Key>;
 
 pub struct Runtime<'a> {
@@ -29,6 +32,8 @@ pub struct Runtime<'a> {
     pub log: Vec<String>,
     pub solves: Vec<Value>,
     pub before: Option<Value>,
+    passes: usize,
+    transfer: Option<Transfer>,
 }
 
 impl<'a> Runtime<'a> {
@@ -50,6 +55,8 @@ impl<'a> Runtime<'a> {
             log: Vec::new(),
             solves: Vec::new(),
             before: None,
+            passes: 0,
+            transfer: None,
         }
     }
 
@@ -128,12 +135,23 @@ impl<'a> Runtime<'a> {
         }
         for stmt in &self.program.statements {
             self.execute(stmt, &mut env)?;
+            match self.transfer {
+                Some(Transfer::Stop) => break,
+                Some(Transfer::Jump(_, line)) => {
+                    return Err(Diagnostic::eval(
+                        line,
+                        "break or continue outside a loop, or break out of more loops than there are",
+                    ));
+                }
+                None => {}
+            }
         }
         Ok(())
     }
 
     fn execute(&mut self, stmt: &Statement, env: &mut Env) -> Result<()> {
         match stmt {
+            Statement::Control(line, c) => self.control(*line, c, env)?,
             Statement::Declare(_)
             | Statement::Alias(_, _)
             | Statement::Models(_)

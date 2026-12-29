@@ -2,6 +2,7 @@
 //! check in the parent module uses the actual binary inputs. The separate
 //! optimality check interprets each input as its shortest round-trip decimal,
 //! as in the reference linear backends. Solver floats only suggest a basis.
+use super::decimal;
 use super::{Exact, Q, rational, small, violates};
 use crate::generate::Problem;
 use crate::results::Solution;
@@ -10,21 +11,6 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 type Line = BTreeMap<usize, Q>;
-
-fn decimal(value: f64) -> Option<Q> {
-    if !value.is_finite() {
-        return None;
-    }
-    if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_992.0 {
-        return rational(value);
-    }
-    let text = serde_json::to_string(&value).ok()?;
-    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((&text, "0"));
-    let digits = mantissa.split_once('.').map_or(0, |(_, s)| s.len() as i32);
-    let power = exponent.parse::<i32>().ok()? - digits;
-    let n: i64 = mantissa.replace('.', "").parse().ok()?;
-    Some(Q::from_integer(n.into()) * Q::from_integer(10.into()).pow(power))
-}
 
 /// Find one exact solution using sparse elimination. Missing unknowns are
 /// zero. A fill or precision budget stops proof attempts on pathological

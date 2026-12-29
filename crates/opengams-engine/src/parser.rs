@@ -1,5 +1,6 @@
 //! Recursive descent for statements and precedence climbing for expressions.
 //! A token stream always ends in a sentinel and every loop consumes input.
+mod control;
 mod optimization;
 mod table;
 use crate::arithmetic::{self, Op};
@@ -25,6 +26,7 @@ pub fn parse(source: &Source) -> Result<Program> {
         source,
         tokens: lex(&source.text)?,
         pos: 0,
+        nesting: 0,
         program: Program::default(),
     };
     while !p.end() {
@@ -41,6 +43,7 @@ struct Parser<'s> {
     source: &'s Source,
     tokens: Vec<Token>,
     pos: usize,
+    nesting: usize,
     program: Program,
 }
 
@@ -127,6 +130,9 @@ impl Parser<'_> {
                     "Unexpected {} without matching 'if' block",
                     token.describe()
                 )))
+            }
+            "loop" | "if" | "while" | "repeat" | "for" | "abort" | "break" | "continue" => {
+                self.control()
             }
             "model" | "models" => self.model(),
             "solve" => self.solve(),
@@ -565,6 +571,7 @@ pub(super) fn compile_value(text: &str, line: usize, source: &Source) -> Result<
         source,
         tokens,
         pos: 0,
+        nesting: 0,
         program,
     };
     let id = parser.expr(0, 0)?;
@@ -611,6 +618,7 @@ pub fn constant(text: &str, line: usize, source: &Source) -> Result<f64> {
         source,
         tokens,
         pos: 0,
+        nesting: 0,
         program: Program::default(),
     };
     let id = parser.expr(0, 0).map_err(|e| {

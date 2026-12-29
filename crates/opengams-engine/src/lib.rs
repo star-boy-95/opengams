@@ -43,6 +43,7 @@ pub struct Job {
 pub struct Options {
     pub filename: Option<String>,
     pub check_only: bool,
+    pub max_passes: Option<usize>,
     pub allow_file_io: bool,
     pub io_root: Option<std::path::PathBuf>,
     pub allow_exec: bool,
@@ -56,6 +57,7 @@ impl Default for Options {
         Self {
             filename: None,
             check_only: false,
+            max_passes: None,
             allow_file_io: true,
             io_root: None,
             allow_exec: false,

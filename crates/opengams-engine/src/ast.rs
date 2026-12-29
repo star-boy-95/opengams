@@ -182,7 +182,41 @@ pub struct Solve {
 }
 
 #[derive(Debug)]
+pub enum Loop {
+    Domain(Id),
+    While(Id),
+    Repeat(Id),
+    For {
+        name: String,
+        start: Id,
+        end: Id,
+        step: Option<Id>,
+        down: bool,
+    },
+}
+
+#[derive(Debug)]
+pub enum Control {
+    If {
+        branches: Vec<(Id, Vec<Statement>)>,
+        otherwise: Vec<Statement>,
+    },
+    Iterate(Loop, Vec<Statement>),
+    Jump {
+        conditions: Vec<Id>,
+        levels: usize,
+    },
+    Abort {
+        conditions: Vec<Id>,
+        message: Option<Id>,
+        items: Vec<Id>,
+        normal: bool,
+    },
+}
+
+#[derive(Debug)]
 pub enum Statement {
+    Control(usize, Control),
     Define(Equation),
     Models(Vec<ModelSpec>),
     Options(usize, Vec<(String, String)>),
@@ -199,6 +233,22 @@ pub enum Statement {
         condition: Option<Id>,
         items: Vec<Id>,
     },
+}
+
+impl Statement {
+    pub fn line(&self) -> usize {
+        match self {
+            Self::Control(line, _)
+            | Self::Options(line, _)
+            | Self::Alias(line, _)
+            | Self::Display { line, .. } => *line,
+            Self::Define(e) => e.head.line,
+            Self::Models(v) => v.first().map_or(0, |m| m.line),
+            Self::Declare(v) => v.first().map_or(0, |d| d.line),
+            Self::Assign { target, .. } => target.line,
+            Self::Solve(s) => s.line,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
