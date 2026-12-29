@@ -180,6 +180,25 @@ impl Cut {
         self.form.value(|j| point.get(j).cloned())
     }
 
+    /// A price or a small residual relative to a term suggests a tight
+    /// row. This is only a basis choice. Every row must hold exactly
+    /// after elimination, including those without a price.
+    fn binding(&self, x: &[Q], residual: &Q, price: Option<&f64>, guess: bool) -> bool {
+        if let Some(d) = price {
+            return *d != 0.;
+        }
+        if !guess {
+            return false;
+        }
+        let scaled = residual.abs() * Q::from_integer(100_000_000.into());
+        scaled <= self.form.offset.abs()
+            || self
+                .form
+                .coefficients
+                .iter()
+                .any(|(&j, a)| x.get(j).is_some_and(|v| scaled <= (v * a).abs()))
+    }
+
     /// The range of the other terms bounds a single column. Compute the
     /// common sum once, retaining at most one missing (infinite) endpoint.
     fn propagate(&self, limits: &mut [Range], ge: bool) -> Option<bool> {
@@ -223,6 +242,11 @@ impl Cut {
         }
         Some(changed)
     }
+}
+
+pub(crate) fn strict_gap(p: &Problem) -> bool {
+    p.options.get("optca").is_some_and(|&a| a < 1e-9)
+        || p.options.get("optcr").is_some_and(|&r| r < 1e-6)
 }
 
 /// Same cutoff as the reference for an independent built-in search.
@@ -305,7 +329,7 @@ impl Certificate {
             rows,
             bounds,
             sign: if maximize { -Q::one() } else { Q::one() },
-            strict: abs < 1e-9 || rel < 1e-6,
+            strict: strict_gap(p),
             tolerance: rational(tol)?,
             small_problem: small_problem(p),
         })
@@ -408,6 +432,22 @@ impl Certificate {
             point.push(x);
         }
         if self.feasible(&point) {
+            // A rounded point may be feasible just inside the optimal
+            // face. With a strict gap, recover binding rows before
+            // comparing with the exact dual bound. An inconsistent hint
+            // cannot displace an already feasible point.
+            if self.strict
+                && self.rows.iter().enumerate().any(|(i, row)| {
+                    matches!(row.sense, "l" | "g")
+                        && row.value(&point).is_some_and(|v| {
+                            !v.is_zero() && row.binding(&point, &v, duals.get(i), true)
+                        })
+                })
+                && let Some(x) = self.face(&point, duals, true, true)
+                && &self.sign * (x.first()? - point.first()?) <= Q::zero()
+            {
+                return Some(x);
+            }
             return Some(point);
         }
         // A correction to an equality can move a previously inactive
@@ -432,7 +472,6 @@ impl Certificate {
             }
         }
         let max_change = rational(1e-6)?;
-        let threshold = rational(1e-9)?;
         for _ in 0..6 {
             for (j, (r, x)) in self.bounds.iter().zip(&trial).enumerate() {
                 if !r.contains(x) {
@@ -446,8 +485,7 @@ impl Certificate {
                 }
                 let residual = row.value(&trial)?;
                 if row.sense == "e"
-                    || tight && duals.is_empty() && residual.abs() <= threshold
-                    || active && duals.get(i).is_some_and(|&y| y != 0.)
+                    || active && row.binding(&trial, &residual, duals.get(i), tight)
                     || violates(row.sense, &residual, &Q::zero())
                 {
                     rows.insert(i);
@@ -775,6 +813,44 @@ mod tests {
             assert_eq!(out.objective, Some(out.primal[0]));
             assert!(cert.sign * (rational(out.primal[0]).unwrap() - &cost) <= q(0));
         }
+    }
+
+    #[test]
+    fn strict_slack_near_a_face_requires_exact_reconstruction() {
+        let mut cert = Certificate {
+            rows: vec![
+                Cut {
+                    sense: "e",
+                    form: Exact {
+                        offset: q(0),
+                        coefficients: Line::from([(0, q(1)), (1, q(-1_000_000_000))]),
+                    },
+                },
+                Cut {
+                    sense: "l",
+                    form: Exact {
+                        offset: -decimal(0.4).unwrap(),
+                        coefficients: Line::from([(1, q(1_000_000_000))]),
+                    },
+                },
+            ],
+            bounds: vec![Range::default(); 2],
+            sign: -Q::one(),
+            strict: true,
+            tolerance: Q::zero(),
+            small_problem: true,
+        };
+        let v = [0.3999999999999999, 3.999999999999999e-10];
+        for prices in [&[][..], &[1., 1.]] {
+            let x = cert.snap(&v, prices).unwrap();
+            assert_eq!(x[0], decimal(0.4).unwrap());
+            assert_eq!(x[1], decimal(4e-10).unwrap());
+        }
+        // A nonbinding inequality or a worse cost cannot replace an
+        // already feasible solution.
+        assert_eq!(cert.snap(&v, &[1., 0.]).unwrap()[0], decimal(v[0]).unwrap());
+        cert.sign = Q::one();
+        assert_eq!(cert.snap(&v, &[]).unwrap()[0], decimal(v[0]).unwrap());
     }
 
     #[test]

@@ -190,6 +190,18 @@ fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
     Ok(out)
 }
 
+fn restore_primal(values: &[f64], scales: &scaling::Scales) -> Vec<f64> {
+    let mut x: Vec<_> = values
+        .iter()
+        .zip(&scales.cols)
+        .map(|(&x, &scale)| clean(x, 1e-12) / scale)
+        .collect();
+    if let Some(z) = x.first_mut() {
+        *z += scales.shift.map_or(0.0, |(_, shift)| shift);
+    }
+    x
+}
+
 fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
     let gap = |why: &str| Diagnostic::gap(s.line, why);
     let integer = p.cols.iter().any(|v| v.integer);
@@ -262,7 +274,7 @@ fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
         lp.starts
             .push(i32::try_from(lp.indices.len()).map_err(|_| gap("too many LP coefficients"))?);
     }
-    let c = interface.run(p, integer, &lp).map_err(gap)?;
+    let c = interface.run(p, integer, &lp, &scales).map_err(gap)?;
     let (model_status, solve_status) =
         interface.status(c.status, integer, !c.primal.is_empty(), c.gap);
     let shift = scales.shift.map_or(0.0, |(_, x)| x);
@@ -291,13 +303,7 @@ fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
     if c.primal.len() != p.cols.len() {
         return Err(gap("HiGHS returned no primal solution"));
     }
-    out.primal = c
-        .primal
-        .iter()
-        .zip(&scales.cols)
-        .map(|(&x, &scale)| clean(x, 1e-12) / scale)
-        .collect();
-    out.primal[0] += shift;
+    out.primal = restore_primal(&c.primal, &scales);
     let z = out.primal[0];
     out.objective = Some(z);
     if !integer && model_status == 1 {
@@ -551,6 +557,25 @@ mod tests {
             assert_eq!(r["best_bound"], bound);
             assert_eq!(r["mip_gap"], (objective - bound).abs());
         }
+    }
+
+    #[test]
+    fn strict_scipy_mip_keeps_the_switch_after_column_scaling() {
+        if !opengams_native::HAS_HIGHS {
+            return;
+        }
+        let source = "binary variable x; positive variable y; variable z;
+            equations o,c,d; o..z=e=1080*x+4390*y;
+            c..-9490*x+0.00722*y=l=9.5; d..0.009*y=l=0.00939;
+            model m/all/; m.optca=0; m.optcr=0; option mip=scipy; solve m using mip max z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 1, "{r}");
+        assert_eq!(r["primal"][1], 1.);
+        assert!((r["primal"][2].as_f64().unwrap() - 0.00939 / 0.009).abs() < 1e-14);
     }
 
     #[test]

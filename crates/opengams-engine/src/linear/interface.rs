@@ -50,35 +50,62 @@ impl Interface {
         map
     }
 
-    /// Postsolve can recover an optimal basis but miss primal feasibility
-    /// after rescaling a large equality. The C interface then has no
-    /// candidate to check. Retry the same LP once without presolve, within
-    /// the remaining limits. Both paths still need a full certificate.
+    /// Postsolve may lose an LP point entirely. In a scaled MIP the
+    /// default feasibility tolerance may also allow a switch that violates
+    /// the original row. Retry once within the remaining budgets, leaving
+    /// a feasible but unproven point to the ordinary proof process.
     pub fn run(
         self,
         p: &Problem,
         integer: bool,
         lp: &Linear,
+        scales: &Scales,
     ) -> opengams_native::Result<Candidate> {
         let start = Instant::now();
         let mut limits = self.limits(p, integer);
         let first = lp.solve(&limits)?;
-        if integer || limits.disable_presolve || first.status != 7 || !first.primal.is_empty() {
+        if first.status != 7 {
+            return Ok(first);
+        }
+        let feasible = |c: &Candidate| {
+            let x = super::restore_primal(&c.primal, scales);
+            super::simplex::feasible(p, &x, 1e-7, true)
+        };
+        if !integer && !limits.disable_presolve && first.primal.is_empty() {
+            limits.disable_presolve = true;
+        } else if integer
+            && limits.default_feasibility
+            && crate::proof::certificate::strict_gap(p)
+            && !first.primal.is_empty()
+            && first.gap.is_none_or(|g| g <= 1e-9)
+            && feasible(&first) == Some(false)
+        {
+            limits.default_feasibility = false;
+        } else {
             return Ok(first);
         }
         limits.time = limits.time.map(|s| s - start.elapsed().as_secs_f64());
         limits.iterations = limits
             .iterations
             .map(|n| n.saturating_sub(first.iterations.max(0)));
-        if limits.time.is_some_and(|s| s <= 0.) || limits.iterations.is_some_and(|n| n <= 0) {
+        limits.nodes = limits
+            .nodes
+            .map(|n| n.saturating_sub(i32::try_from(first.nodes.max(0)).unwrap_or(i32::MAX)));
+        if limits.time.is_some_and(|s| s <= 0.)
+            || limits.iterations.is_some_and(|n| n <= 0)
+            || limits.nodes.is_some_and(|n| n <= 0)
+        {
             return Ok(first);
         }
-        limits.disable_presolve = true;
-        let mut retry = lp.solve(&limits)?;
-        if retry.status != 7 || retry.primal.is_empty() {
+        let Ok(mut retry) = lp.solve(&limits) else {
+            return Ok(first);
+        };
+        if retry.status != 7 || retry.primal.is_empty() || integer && feasible(&retry) != Some(true)
+        {
             return Ok(first);
         }
         retry.iterations = retry.iterations.saturating_add(first.iterations);
+        retry.nodes = retry.nodes.saturating_add(first.nodes.max(0));
         Ok(retry)
     }
 
