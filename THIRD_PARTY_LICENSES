@@ -276,10 +276,10 @@ https://github.com/coin-or/Ipopt
 https://github.com/OpenMathLib/OpenBLAS
 https://github.com/Reference-LAPACK/lapack
 
-Short Vector Math Library (optional standalone float64 vector power)
+Short Vector Math Library (optional standalone float64 vector functions)
 
 A native Linux x86-64 build can link the separately supplied high-accuracy
-power function from the NumPy SVML distribution. The assembly and binary
+power, exponential and log kernels from NumPy SVML. The assembly and binary
 are not in this repository. Intel Corporation holds copyright in its vector
 kernels. The SVML distribution provides the following license.
 https://github.com/numpy/SVML

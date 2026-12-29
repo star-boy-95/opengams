@@ -15,14 +15,14 @@ fn main() {
         && let Some(dir) = env::var_os("OPENGAMS_SVML_DIR")
     {
         let path = PathBuf::from(dir);
-        let archive = path.join("libopengams_power.a");
+        let archive = path.join("libopengams_svml.a");
         assert!(
             path.is_absolute() && archive.is_file(),
-            "OPENGAMS_SVML_DIR must be an absolute path containing libopengams_power.a"
+            "OPENGAMS_SVML_DIR must be an absolute path containing libopengams_svml.a"
         );
         println!("cargo:rerun-if-changed={}", archive.display());
         println!("cargo:rustc-link-search=native={}", path.display());
-        println!("cargo:rustc-link-lib=static=opengams_power");
+        println!("cargo:rustc-link-lib=static=opengams_svml");
         println!("cargo:rustc-cfg=has_svml");
     }
     if let Some(dir) = env::var_os("OPENGAMS_HIGHS_DIR") {

@@ -5,7 +5,15 @@ use super::Degree;
 use std::f64::consts::{LN_2, LN_10};
 
 #[cfg(feature = "native")]
-use opengams_native::power::powers;
+use opengams_native::vector_math::{exp, ln, powers};
+#[cfg(not(feature = "native"))]
+fn exp(x: f64) -> f64 {
+    x.exp()
+}
+#[cfg(not(feature = "native"))]
+fn ln(x: f64) -> f64 {
+    x.ln()
+}
 #[cfg(not(feature = "native"))]
 fn powers(x: f64, p: f64) -> [f64; 3] {
     [x.powf(p), x.powf(p - 1.), x.powf(p - 2.)]
@@ -112,7 +120,7 @@ impl Kernel {
             }
             Pow => {
                 let [v, p, second] = powers(x, y);
-                let log = x.ln();
+                let log = ln(x);
                 Local {
                     value: v,
                     first: [y * p, v * log],
@@ -149,10 +157,10 @@ impl Kernel {
                 unary(v, 0.5 / v, -0.25 / v / x)
             }
             Exp => {
-                let v = x.exp();
+                let v = exp(x);
                 unary(v, v, v)
             }
-            Log => unary(x.ln(), 1. / x, -1. / x / x),
+            Log => unary(ln(x), 1. / x, -1. / x / x),
             Log10 => unary(x.log10(), 1. / LN_10 / x, -1. / LN_10 / x / x),
             Log2 => unary(x.log2(), 1. / LN_2 / x, -1. / LN_2 / x / x),
             Abs => unary(x.abs(), if x >= 0. { 1. } else { -1. }, 0.),
@@ -200,12 +208,12 @@ impl Kernel {
             }
             Tanh => {
                 let v = x.tanh();
-                let e = (-2. * x.abs()).exp();
+                let e = exp(-2. * x.abs());
                 let d = 4. * (e / (1. + e).powi(2));
                 unary(v, d, -2. * v * d)
             }
             Sigmoid => {
-                let e = (-x.abs()).exp();
+                let e = exp(-x.abs());
                 let d = e / (1. + e).powi(2);
                 unary(
                     if x >= 0. { 1. } else { e } / (1. + e),
@@ -213,11 +221,7 @@ impl Kernel {
                     -d * (0.5 * x).tanh(),
                 )
             }
-            Entropy => unary(
-                if x == 0. { 0. } else { -x * x.ln() },
-                -1. - x.ln(),
-                -1. / x,
-            ),
+            Entropy => unary(if x == 0. { 0. } else { -x * ln(x) }, -1. - ln(x), -1. / x),
         }
     }
 }

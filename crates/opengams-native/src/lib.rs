@@ -8,8 +8,8 @@ mod highs;
 #[cfg(unix)]
 mod ipopt;
 pub mod nonlinear;
-pub mod power;
 pub mod precise;
+pub mod vector_math;
 pub mod zlib;
 
 pub const HAS_HIGHS: bool = cfg!(has_highs);

@@ -12,3 +12,14 @@ void opengams_power(double x, double p, double out[3]) {
     const __m512d values = __svml_pow8_ha(bases, powers);
     _mm512_mask_storeu_pd(out, 7, values);
 }
+
+extern __m512d __svml_exp8_ha(__m512d);
+extern __m512d __svml_log8_ha(__m512d);
+
+double opengams_exp(double x) {
+    return _mm_cvtsd_f64(_mm512_castpd512_pd128(__svml_exp8_ha(_mm512_set1_pd(x))));
+}
+
+double opengams_log(double x) {
+    return _mm_cvtsd_f64(_mm512_castpd512_pd128(__svml_log8_ha(_mm512_set1_pd(x))));
+}
