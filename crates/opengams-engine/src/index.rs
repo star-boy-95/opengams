@@ -689,17 +689,25 @@ impl Runtime<'_> {
     pub fn order_or_card(&self, name: &str, args: &[Id], env: &Env, line: usize) -> Result<f64> {
         let first = args.first().map(|&i| &self.program.exprs[i].expr);
         if matches!(first, Some(Expr::Text(_)))
-            || matches!(first,Some(Expr::Ref(r)) if r.attr=="tl")
+            || matches!(first,Some(Expr::Ref(r)) if matches!(r.attr.as_str(),"tl"|"ts"|"te") || r.name=="system" && !r.attr.is_empty())
         {
-            let text = self.label_text(args[0], env)?;
-            if name == "card" {
-                return Ok(text.chars().count() as f64);
-            }
-            let pos = if args.len() == 2 {
+            // Text functions count characters in the original spelling.
+            // Label matching has separate case and whitespace rules.
+            let pos = if name == "ord" && args.len() == 2 {
                 self.eval(args[1], env)? as usize
             } else {
                 1
             };
+            let text = match first {
+                Some(Expr::Text(text)) => text.clone(),
+                Some(Expr::Ref(r)) => self
+                    .text_value(r, env, 0)?
+                    .ok_or_else(|| Diagnostic::gap(line, "expected text attribute"))?,
+                _ => return Err(Diagnostic::gap(line, "expected text operand")),
+            };
+            if name == "card" {
+                return Ok(text.chars().count() as f64);
+            }
             return Ok(pos
                 .checked_sub(1)
                 .and_then(|n| text.chars().nth(n))
@@ -900,6 +908,42 @@ mod tests {
             v["state"]["params"]["p"]["records"],
             json!([[["i3"], 2.], [["i5"], 2.]]),
             "{v}"
+        );
+    }
+
+    #[test]
+    fn text_ord_and_card_use_characters_and_the_original_spelling() {
+        let out = sample(
+            "set i 'My Set' /'Hello' 'First item','World'/;
+            scalars a,b,c,d,e,g,h,t; parameter p(i), q(i),r(i),n(i);
+            a=card('abc  '); b=ord('Abc',1); c=card(i.ts); d=ord(i.ts);
+            e=ord('Téλ',3); g=ord('ab  ',4); h=ord('A',0); t=ord(system.tab);
+            p(i)=ord(i.tl,1); q(i)=card(i.te);r(i)=ord(i.te,1);n(i)=card(i.te('Hello'));",
+        );
+        let p = &out["state"]["params"];
+        for (name, value) in [
+            ("a", 5.),
+            ("b", 65.),
+            ("c", 6.),
+            ("d", 77.),
+            ("e", 955.),
+            ("g", 32.),
+            ("t", 9.),
+        ] {
+            assert_eq!(p[name]["records"], json!([[[], value]]), "{out}");
+        }
+        assert_eq!(p["h"]["records"], json!([]), "{out}");
+        assert_eq!(
+            p["p"]["records"],
+            json!([[["hello"], 72.], [["world"], 87.]]),
+            "{out}"
+        );
+        assert_eq!(p["q"]["records"], json!([[["hello"], 10.]]), "{out}");
+        assert_eq!(p["r"]["records"], json!([[["hello"], 70.]]), "{out}");
+        assert_eq!(
+            p["n"]["records"],
+            json!([[["hello"], 10.], [["world"], 10.]]),
+            "{out}"
         );
     }
 
