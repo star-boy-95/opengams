@@ -1,7 +1,7 @@
 //! Evaluate a preprocessor condition without walking an unselected branch.
 use super::{Source, Variables, directive, listed, word};
 use crate::Options;
-use crate::ast::{Statement, SymbolKind};
+use crate::ast::{Control, Setting, Statement, SymbolKind};
 use crate::error::{Diagnostic, Result, quoted};
 use std::path::Path;
 
@@ -62,6 +62,26 @@ fn compare(text: &str, line: usize, fold: bool) -> Result<(bool, &str)> {
     Ok((a.is_empty(), t))
 }
 
+/// The scanner marks a syntactic write even if the statement never
+/// runs. Execute_load and option lists have this effect only as top-level
+/// statements. Entering a loop does not change the outer keyword.
+fn writes(stmt: &Statement, name: &str, top: bool) -> bool {
+    let nested = |body: &[Statement]| body.iter().any(|s| writes(s, name, false));
+    match stmt {
+        Statement::Assign{target,..}=>target.name==name,
+        Statement::Control(_,Control::If{branches,otherwise})=>{
+            branches.iter().any(|(_,b)|nested(b)) || nested(otherwise)
+        }
+        Statement::Control(_,Control::Iterate(_,body))=>nested(body),
+        Statement::Exchange(e) if top && matches!(e.action.as_str(),"load"|"loaddc")=>
+            e.items.iter().any(|item|item.target.eq_ignore_ascii_case(name)||item.source.eq_ignore_ascii_case(name)),
+        Statement::Options(_,items) if top=>items.iter().any(|(key,value)| {
+            key==name || matches!(value,Setting::Text(s) if s.split('.').next().is_some_and(|s|s.eq_ignore_ascii_case(name)))
+        }),
+        _=>false,
+    }
+}
+
 /// Resolve symbol predicates from the same declaration parser as ordinary
 /// statements. Executable assignments count as definitions, never as data.
 fn symbol(source: &Source, key: &str, name: &str) -> Result<Option<usize>> {
@@ -87,6 +107,7 @@ fn symbol(source: &Source, key: &str, name: &str) -> Result<Option<usize>> {
             }
         }
     }
+    let mut declared = None;
     for stmt in &p.statements {
         match stmt {
             Statement::Compile(_, id) if key == "defined" => {
@@ -100,6 +121,7 @@ fn symbol(source: &Source, key: &str, name: &str) -> Result<Option<usize>> {
             }
             Statement::Declare(items) => {
                 for item in items.iter().filter(|d| d.name == resolved) {
+                    declared = Some(item.domain.len());
                     let found = match key {
                         "declared" | "dimension" => true,
                         "defined" => item.data.is_some(),
@@ -116,15 +138,17 @@ fn symbol(source: &Source, key: &str, name: &str) -> Result<Option<usize>> {
             }
             Statement::Models(items)
                 if matches!(key, "declared" | "modtype" | "defined")
-                    && items.iter().any(|m| m.name == resolved) =>
+                    && items
+                        .iter()
+                        .any(|m| m.name == resolved && (key != "defined" || m.data.is_some())) =>
             {
                 return Ok(Some(0));
             }
             Statement::Define(e) if key == "defined" && e.head.name == resolved => {
                 return Ok(Some(e.head.args.len()));
             }
-            Statement::Assign { target, .. } if key == "defined" && target.name == resolved => {
-                return Ok(Some(target.args.len()));
+            _ if key == "defined" && declared.is_some() && writes(stmt, resolved, true) => {
+                return Ok(declared);
             }
             _ => {}
         }
@@ -263,6 +287,28 @@ impl Context<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn definitions_track_unexecuted_writes_and_load_targets() {
+        for (stmt, defined) in [
+            ("execute_load$0 'missing', p;", true),
+            ("execute_loaddc$0 'missing', p;", true),
+            ("execute_loadpoint$0 'missing', p;", false),
+            ("if(0,p=4);", true),
+            ("if(0,execute_load 'missing',p;);", false),
+            ("option kill=p;", true),
+        ] {
+            let v = crate::run(&crate::Job {
+                source: format!("scalar p;\n{stmt}\n$if defined p scalar y/1/;"),
+                ..Default::default()
+            });
+            assert!(v["state"].is_object(), "{v}");
+            assert_eq!(
+                v["state"]["params"].get("y").is_some(),
+                defined,
+                "{stmt}: {v}"
+            );
+        }
+    }
     #[test]
     fn compares_quoted_and_empty_strings() {
         assert_eq!(
