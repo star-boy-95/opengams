@@ -552,6 +552,14 @@ impl<'a> Runtime<'a> {
         }
         match (name, args) {
             ("$undf", _) => return Err(Diagnostic::eval(line, "UNDF needs $onUndf")),
+            ("bool_not", [a]) => return Ok(flag(!truth(self.eval(*a, env)?))),
+            (s, [a, b])
+                if (s.starts_with("bool_") || s.starts_with("rel_"))
+                    && let Some((op, _)) =
+                        s.split_once('_').and_then(|(_, name)| Op::parse(name)) =>
+            {
+                return arithmetic::binary(op, self.eval(*a, env)?, self.eval(*b, env)?, line);
+            }
             ("ifthen", [c, t, f]) => {
                 return self.eval(if truth(self.eval(*c, env)?) { *t } else { *f }, env);
             }

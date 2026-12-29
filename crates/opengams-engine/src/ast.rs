@@ -63,7 +63,7 @@ impl Labels {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Reference {
     pub line: usize,
     pub name: String,

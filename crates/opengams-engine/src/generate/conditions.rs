@@ -1,0 +1,176 @@
+//! Numeric conditions control the shape of the generated graph. Check
+//! their signs before discarding the unselected branches. Once folded,
+//! the chosen branch alone cannot tell whether that choice was valid.
+use super::{Builder, Domain, Env, Expr, Id, Op, Result, Runtime, Step};
+use crate::arithmetic::{binary, flag, truth};
+
+enum Predicate {
+    Not(Id),
+    Compare(Op, Id, Id),
+    Logical(Op, Id, Id),
+}
+
+fn predicate(expr: &Expr) -> Option<Predicate> {
+    let (op, a, b) = match expr {
+        Expr::Not(x) => return Some(Predicate::Not(*x)),
+        Expr::Binary(op, a, b) => (*op, *a, *b),
+        Expr::Call(name, args) => match (name.as_str(), args.as_slice()) {
+            ("bool_not", [x]) => return Some(Predicate::Not(*x)),
+            (s, [a, b]) if s.starts_with("rel_") || s.starts_with("bool_") => {
+                (Op::parse(s.split_once('_')?.1)?.0, *a, *b)
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match op {
+        Op::Eq | Op::Ne | Op::Gt | Op::Ge | Op::Lt | Op::Le => Some(Predicate::Compare(op, a, b)),
+        Op::And | Op::Or | Op::Xor | Op::Imp | Op::Eqv => Some(Predicate::Logical(op, a, b)),
+        _ => None,
+    }
+}
+
+pub(super) fn boolean(expr: &Expr) -> bool {
+    predicate(expr).is_some()
+}
+
+fn count(rt: &Runtime<'_>, id: Id) -> bool {
+    match &rt.program.exprs[id].expr {
+        Expr::Number(n) => n.fract() == 0. && n.abs() < 1e9,
+        Expr::Call(name, _) => matches!(name.as_str(), "ord" | "card"),
+        Expr::Binary(Op::Add | Op::Sub, a, b) => count(rt, *a) && count(rt, *b),
+        _ => false,
+    }
+}
+
+fn computes(rt: &Runtime<'_>, id: Id) -> bool {
+    let node = &rt.program.exprs[id].expr;
+    match node {
+        Expr::Ref(r) => matches!(
+            r.attr.as_str(),
+            "range" | "slack" | "slacklo" | "slackup" | "infeas"
+        ),
+        Expr::Binary(Op::Add | Op::Sub, _, _) => !count(rt, id),
+        Expr::Binary(Op::Mul | Op::Div | Op::Pow, _, _) => true,
+        Expr::Neg(a) | Expr::Not(a) => computes(rt, *a),
+        Expr::Binary(_, a, b) => computes(rt, *a) || computes(rt, *b),
+        Expr::Call(_, args) if boolean(node) => args.iter().any(|&a| computes(rt, a)),
+        Expr::Call(name, _) => !matches!(name.as_str(), "ord" | "card" | "sameas" | "diag"),
+        _ => false,
+    }
+}
+
+/// Check arithmetic predicates even when they exclude the entire sum.
+/// Preserve subsequent tests in order. A later false must never mask
+/// an earlier domain error such as a zero denominator.
+pub(super) fn deferred(rt: &Runtime<'_>, domain: &mut Domain) -> Vec<Id> {
+    if !domain.filters.iter().any(|&id| computes(rt, id)) {
+        return Vec::new();
+    }
+    fn split(rt: &Runtime<'_>, id: Id, keep: &mut Vec<Id>, check: &mut Vec<Id>) {
+        if let Expr::Binary(Op::And, a, b) = rt.program.exprs[id].expr {
+            split(rt, a, keep, check);
+            split(rt, b, keep, check);
+        } else if !check.is_empty() || computes(rt, id) {
+            check.push(id);
+        } else {
+            keep.push(id);
+        }
+    }
+    let mut check = Vec::new();
+    for id in std::mem::take(&mut domain.filters) {
+        split(rt, id, &mut domain.filters, &mut check);
+    }
+    check
+}
+
+impl Builder {
+    pub(super) fn decision(
+        &mut self,
+        rt: &Runtime<'_>,
+        id: Id,
+        env: &Env,
+        ops: &mut Vec<Step>,
+    ) -> Result<bool> {
+        let node = &rt.program.exprs[id];
+        let (op, a, b) = match predicate(&node.expr) {
+            Some(Predicate::Not(a)) => return Ok(!self.decision(rt, a, env, ops)?),
+            Some(Predicate::Logical(op, a, b)) => {
+                let x = self.decision(rt, a, env, ops)?;
+                let y = self.decision(rt, b, env, ops)?;
+                return binary(op, flag(x), flag(y), node.line).map(truth);
+            }
+            Some(Predicate::Compare(op, a, b)) => (op, a, Some(b)),
+            None => (Op::Ne, id, None),
+        };
+        let found = if let Some(b) = b {
+            truth(binary(op, rt.eval(a, env)?, rt.eval(b, env)?, node.line)?)
+        } else {
+            truth(rt.eval(a, env)?)
+        };
+        if !computes(rt, a) && b.is_none_or(|b| !computes(rt, b)) {
+            return Ok(found);
+        }
+        let start = ops.len();
+        self.expr(rt, a, env, ops)?;
+        if let Some(b) = b {
+            self.expr(rt, b, env, ops)?;
+        } else {
+            ops.push(Step::Number(0.));
+        }
+        ops.push(Step::Binary(Op::Sub));
+        self.constants.check_condition(&ops[start..], op, found);
+        self.truncate(ops, start);
+        Ok(found)
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod tests {
+    use crate::{Job, run};
+    use serde_json::Value;
+
+    fn solve(rhs: &str) -> Value {
+        run(&Job {
+            source: format!(
+                "set i/a,b/; positive variable x; equation e; e.. -x=n={rhs}; model m/e.x/; option mcp=mcp; solve m using mcp;"
+            ),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn discarded_terms_and_comparisons_can_invalidate_a_solution() {
+        for expr in [
+            "not (1e16+1=1e16)",
+            "ifthen(1e16+1-1e16,1,0)",
+            "1$(1e16+1-1e16)",
+            "sum(i$(1e16+1-1e16), 1)",
+            "sum(i,1$(1e16+1-1e16))",
+            "rel_gt(1e16+1,1e16)",
+            "bool_not(bool_not(1e16+1-1e16))",
+        ] {
+            let v = solve(expr);
+            assert_eq!(v["solves"][0]["model_status"], 7, "{expr}: {v}");
+            assert_eq!(v["solves"][0]["solve_status"], 4);
+        }
+    }
+
+    #[test]
+    fn later_predicate_does_not_hide_division_by_zero() {
+        let v = solve("sum(i,(1$(ord(i)=1))$(1/(2-ord(i))))");
+        assert_eq!(v["error"]["message"], "Division by zero", "{v}");
+    }
+
+    #[test]
+    fn exact_false_does_not_invalidate_a_solution() {
+        for expr in [
+            "ifthen(0.5+0.5=1,0,1)",
+            "sum(i$(ord(i)+1<1),1)",
+            "1$(1.25-1.25)",
+        ] {
+            let v = solve(expr);
+            assert_eq!(v["solves"][0]["model_status"], 1, "{expr}: {v}");
+        }
+    }
+}
