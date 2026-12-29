@@ -322,6 +322,10 @@ fn dimensions(runtime: &Runtime<'_>, name: &str, domain: &[String]) -> Option<us
         set.elements.keys().next().map(Vec::len)
     } else if let Some(p) = runtime.params.get(name) {
         (p.scalar || p.data || !p.values.is_empty()).then_some(0)
+    } else if runtime.vars.get(name).is_some_and(|f| f.scalar) {
+        // Only declaration attributes fix this width. The compile checker
+        // diagnoses a conflict with them at the position of the load.
+        None
     } else {
         runtime
             .field(name)
@@ -680,6 +684,19 @@ mod tests {
         let v = execute("set i /a/;parameter p(i);\n$gdxin FILE\n$loaddc p");
         assert_eq!(v["error"]["line"], 3, "{v}");
         assert_eq!(v["error"]["kind"], "LexError");
+        let v = execute("set i /a/; variable w(i) /a.l 1/;\n$gdxout FILE\n$unload w\n$gdxout");
+        assert!(v.get("state").is_some(), "{v}");
+        for mode in ["$onMulti", "$onMultiR"] {
+            let v = execute(&format!(
+                "variable w /m 5/;\n{mode}\n$gdxin FILE\n$load w\n$gdxin"
+            ));
+            assert_eq!(v["error"]["line"], 3, "{v}");
+            assert_eq!(v["error"]["kind"], "EvaluationError");
+            assert_eq!(
+                v["error"]["message"],
+                "'w' is a scalar, but the loaded symbol has 1 dimension(s)"
+            );
+        }
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

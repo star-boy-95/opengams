@@ -251,6 +251,30 @@ mod tests {
         })
     }
     #[test]
+    fn later_initializers_supply_data_before_execution() {
+        for kind in ["variable", "equation"] {
+            let v = read(&format!(
+                "set i/a/; {kind} x; scalar r; r=x.l('a'); {kind} x(i) /a.l 3/;"
+            ));
+            assert_eq!(
+                v["state"]["params"]["r"]["records"],
+                json!([[[], 3.]]),
+                "{v}"
+            );
+            let v = read(&format!(
+                "set i/a/; scalar r; r=x.l('a'); {kind} x(i) /a.l 3/;"
+            ));
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Undeclared symbol 'x'"),
+                "{v}"
+            );
+        }
+    }
+
+    #[test]
     fn attribute_suffixes_never_intern_as_indices() {
         let a = read("variable x(*) / (b,l).up 3, a.l 1, UP.fx -7 /; equation e(*) / m.m 2 /;");
         let state = &a["state"];

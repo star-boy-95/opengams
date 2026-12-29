@@ -20,7 +20,7 @@ struct Symbol {
 pub fn check(
     program: &Program,
     source: &Source,
-    provided: impl Iterator<Item = String> + Clone,
+    provided: impl Iterator<Item = String>,
 ) -> Result<LabelChecks> {
     let mut c = Checker {
         labels: Default::default(),
@@ -45,8 +45,22 @@ pub fn check(
         models: Default::default(),
         implicit_off: false,
     };
-    c.given.extend(provided.clone());
-    c.populated.extend(provided);
+    // Attribute data, including later initializers, are installed before
+    // execution. Visibility of the names still follows declaration order.
+    for stmt in &program.statements {
+        if let Statement::Declare(items) = stmt {
+            c.given.extend(
+                items
+                    .iter()
+                    .filter(|item| {
+                        matches!(item.kind, SymbolKind::Var | SymbolKind::Eq) && item.data.is_some()
+                    })
+                    .map(|item| item.name.clone()),
+            );
+        }
+    }
+    c.given.extend(provided);
+    c.populated.clone_from(&c.given);
     c.body(&program.statements)?;
     Ok(c.labels)
 }
@@ -433,6 +447,14 @@ impl<'a> Checker<'a> {
                                 symbol.has_records = true;
                             }
                             self.given.insert(name.clone());
+                            if item.kind == SymbolKind::Var
+                                && item.domain.is_empty()
+                                && data
+                                    .first()
+                                    .is_some_and(|r| r.expansion.is_none() && r.key.is_empty())
+                            {
+                                self.check_scalar_load(name, item.line)?;
+                            }
                         }
                     }
                 }
@@ -741,6 +763,28 @@ impl<'a> Checker<'a> {
         }
         Ok(())
     }
+    fn check_scalar_load(&self, name: &str, declaration: usize) -> Result<()> {
+        for batch in &self.source.batches {
+            // A compile load is associated with the previous source line.
+            let line = batch.line.saturating_sub(1);
+            if line < declaration {
+                continue;
+            }
+            if let Some(entry) = batch
+                .entries
+                .iter()
+                .find(|e| e.name == name && !e.symbol.domain.is_empty())
+            {
+                let dim = entry.symbol.domain.len();
+                return Err(Diagnostic::eval(
+                    line,
+                    format!("'{name}' is a scalar, but the loaded symbol has {dim} dimension(s)"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn need(&mut self, r: &Reference) -> Result<()> {
         let name = &r.name;
         self.visible(name, r.line)?;
