@@ -1,7 +1,7 @@
 //! Expand independent relation controls in equation heads in label order.
 //! Bind a tuple, its nested subsets and its indices together, then evaluate
 //! the original row condition in the completed frame.
-use super::{Diagnostic, Domain, Env, Equation, Expr, HashSet, Id, Result, Runtime};
+use super::{Diagnostic, Domain, Env, Equation, Expr, HashSet, Id, Op, Result, Runtime};
 use crate::sparse::Segment;
 use crate::store::Set;
 use std::ops::Range;
@@ -80,6 +80,31 @@ fn binding<'a>(
     })
 }
 
+// A simple guard may let Domain::axis_scan drive a plain control
+// from a parameter or relation once all its other indices are bound.
+// Preserve that opportunity even when no segment was chosen for it.
+fn can_restrict(rt: &Runtime<'_>, id: Id, axis: &str, later: &[String]) -> bool {
+    match &rt.program.exprs[id].expr {
+        Expr::Binary(Op::And | Op::When, a, b) => {
+            can_restrict(rt, *a, axis, later) || can_restrict(rt, *b, axis, later)
+        }
+        Expr::Ref(r) if r.attr.is_empty() => {
+            let mut found = false;
+            for &arg in &r.args {
+                let Expr::Ref(index) = &rt.program.exprs[arg].expr else {
+                    return false;
+                };
+                if later.contains(&index.name) {
+                    return false;
+                }
+                found |= index.name == axis;
+            }
+            found
+        }
+        _ => false,
+    }
+}
+
 fn blocks<'a>(rt: &'a Runtime<'_>, eq: &Equation, plan: &Domain) -> Option<Vec<Block<'a>>> {
     if eq.head.args.len() < 2 || plan.filters.len() <= usize::from(eq.condition.is_some()) {
         return None;
@@ -95,7 +120,13 @@ fn blocks<'a>(rt: &'a Runtime<'_>, eq: &Equation, plan: &Domain) -> Option<Vec<B
         // Use the same drivers as the general walk. Leave joins, fixed
         // prefixes, and tighter plans from the row guard alone.
         match (driver.implied, segments.get(start)?.as_ref()) {
-            (false, None) => {}
+            (false, None) => {
+                if let Some(id) = eq.condition
+                    && can_restrict(rt, id, driver.name, &plan.axes[start + 1..])
+                {
+                    return None;
+                }
+            }
             (
                 true,
                 Some(Segment::Rows {
@@ -228,6 +259,32 @@ mod tests {
             assert!(!expected.is_empty());
             assert_eq!(tuples(true), expected);
         }
+    }
+
+    #[test]
+    fn a_plain_index_can_still_take_its_labels_from_a_guard() {
+        let job = Job {
+            source: "set i /n1*n100/, t(i) /n1,n4/; alias(i,j);
+                parameter p(i) /n3 1, n5 1/; variables x(i,i); equations e(i,i);
+                e(i,t(j))$(p(i) and ord(j)>1).. x(i,j)=e=1; model m/all/;"
+                .into(),
+            ..Default::default()
+        };
+        let src = source::preprocess(&job).unwrap();
+        let program = parser::parse(&src).unwrap();
+        let mut rt = Runtime::new(&program, &src, &job.options);
+        rt.run().unwrap();
+        let eq = rt.models.definitions["e"];
+        let mut domain = Domain::build(&rt, &eq.head.args, &Env::new(), false).unwrap();
+        domain.filters.extend(eq.condition);
+        assert!(blocks(&rt, eq, &domain).is_none());
+        let mut n = 0;
+        walk(&rt, eq, &domain, &mut |_| {
+            n += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(n, 2);
     }
 
     #[test]
