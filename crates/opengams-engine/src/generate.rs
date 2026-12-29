@@ -440,7 +440,8 @@ impl<'a> Builder<'a> {
                 }
                 let mut empty = true;
                 let mut first_add = true;
-                domain.walk(rt, env, &mut |scope| {
+                let selected = reads::select(&self.reads, rt, env, args[0], &domain);
+                let mut visit = |scope: &Env| {
                     for &cond in &checks {
                         if !self.decision(rt, cond, scope, ops)? {
                             return Ok(());
@@ -463,7 +464,12 @@ impl<'a> Builder<'a> {
                     }
                     empty = false;
                     Ok(())
-                })?;
+                };
+                if let Some(selection) = selected {
+                    selection.walk(env, &mut visit)?;
+                } else {
+                    domain.walk(rt, env, &mut visit)?;
+                }
                 if empty {
                     if neutral.is_infinite() && self.varying[id] {
                         return Err(Diagnostic::eval(

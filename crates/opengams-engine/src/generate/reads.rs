@@ -1,7 +1,7 @@
 //! Resolve parameter references against this generation's immutable store.
 //! Unsupported keys and failed membership checks go back through eval so the
 //! original diagnostic, source mode and singleton handling stay in force.
-use super::{Env, Expr, Label, Reference, Runtime};
+use super::{Domain, Env, Expr, HashMap, Id, Label, Op, Reference, Result, Runtime};
 use crate::store::{Parameter, Set};
 
 pub(super) struct Read<'a> {
@@ -58,20 +58,149 @@ impl<'a> Read<'a> {
     pub(super) fn value(&self, env: &Env) -> Option<f64> {
         let mut key = [0; 20];
         for (slot, part) in key.iter_mut().zip(&self.parts) {
-            *slot = match *part {
-                Part::Literal(label) => label,
-                Part::Index(name, domain) => {
-                    let &[label] = env.get(name)?.as_slice() else {
-                        return None;
-                    };
-                    if domain.is_some_and(|s| !s.elements.contains_key(&[label][..])) {
-                        return None;
-                    }
-                    label
-                }
-            };
+            *slot = part.bound(env)?;
         }
         Some(self.source.get(&key[..self.parts.len()]))
+    }
+}
+
+/// For a single free index, resolve the other coordinates once. Only a
+/// plain control can bypass the domain walker: a relation in the domain
+/// also binds its own name, even if its condition looks identical.
+pub(super) fn select<'a>(
+    reads: &HashMap<Id, Read<'_>>,
+    rt: &Runtime<'_>,
+    env: &Env,
+    control: Id,
+    domain: &'a Domain,
+) -> Option<Selection<'a>> {
+    let [axis] = domain.axes.as_slice() else {
+        return None;
+    };
+    let [guard] = domain.filters.as_slice() else {
+        return None;
+    };
+    let read = reads.get(guard)?;
+    let control = match rt.program.exprs[control].expr {
+        Expr::Binary(Op::When, base, _) => base,
+        _ => control,
+    };
+    let Expr::Ref(r) = &rt.program.exprs[control].expr else {
+        return None;
+    };
+    if r.name != *axis || !r.args.is_empty() || !r.attr.is_empty() {
+        return None;
+    }
+    let members = rt.set(axis)?;
+    // Bound the selection buffer and stay below the dense visit limit.
+    if members.dim != 1 || !(4..=100_000).contains(&members.elements.len()) {
+        return None;
+    }
+    let mut fixed = Vec::with_capacity(read.parts.len());
+    let mut slot = None;
+    for part in &read.parts {
+        if let Part::Index(name, parent) = *part
+            && name == axis
+        {
+            if slot.replace(fixed.len()).is_some() {
+                return None;
+            }
+            // Every rejected label must also be a valid lookup. A dynamic
+            // subset need not still be contained in the declared parent.
+            if let Some(set) = parent
+                && !std::ptr::eq(set, members)
+                && !members
+                    .elements
+                    .keys()
+                    .all(|k| set.elements.contains_key(k))
+            {
+                return None;
+            }
+        } else {
+            fixed.push(part.bound(env)?);
+        }
+    }
+    let slot = slot?;
+    let source = read.source;
+    // A literal in an otherwise fixed key may prevent the standard
+    // walker from indexing this table. Avoid building a large secondary
+    // index just to select a few labels.
+    if slot < fixed.len() && fixed.len() <= 2 && source.values.len() > 100_000 {
+        return None;
+    }
+    let mut labels = Vec::new();
+    if slot == fixed.len() {
+        for (key, &value) in source.values.range(fixed.clone()..) {
+            let Some(tail) = key.strip_prefix(fixed.as_slice()) else {
+                break;
+            };
+            let &[label] = tail else { return None };
+            if crate::arithmetic::truth(value) && members.elements.contains_key(tail) {
+                labels.push(label);
+            }
+        }
+    } else if let Some(scan) = source.reverse.remaining(&source.values, slot, &fixed) {
+        fixed.insert(slot, 0);
+        for label in scan {
+            fixed[slot] = label;
+            if members.elements.contains_key(&[label][..])
+                && crate::arithmetic::truth(source.get(&fixed))
+            {
+                labels.push(label);
+            }
+        }
+    } else {
+        fixed.insert(slot, 0);
+        for key in members.elements.keys() {
+            let &[label] = key.as_slice() else {
+                return None;
+            };
+            fixed[slot] = label;
+            if crate::arithmetic::truth(source.get(&fixed)) {
+                labels.push(label);
+            }
+        }
+    }
+    Some(Selection { axis, labels })
+}
+
+pub(super) struct Selection<'a> {
+    axis: &'a str,
+    labels: Vec<Label>,
+}
+
+impl Selection<'_> {
+    pub(super) fn walk(self, env: &Env, visit: &mut dyn FnMut(&Env) -> Result<()>) -> Result<()> {
+        if self.labels.is_empty() {
+            return Ok(());
+        }
+        let mut scope = env.clone();
+        scope.bind(self.axis, Vec::with_capacity(1), false);
+        for label in self.labels {
+            if let Some(slot) = scope.get_mut(self.axis) {
+                slot.clear();
+                slot.push(label);
+            }
+            visit(&scope)?;
+        }
+        Ok(())
+    }
+}
+
+impl Part<'_> {
+    fn bound(&self, env: &Env) -> Option<Label> {
+        match *self {
+            Part::Literal(label) => Some(label),
+            Part::Index(name, domain) => {
+                let &[label] = env.get(name)?.as_slice() else {
+                    return None;
+                };
+                if domain.is_some_and(|s| !s.elements.contains_key(&[label][..])) {
+                    return None;
+                }
+                Some(label)
+            }
+        }
     }
 }
 
@@ -137,5 +266,100 @@ mod tests {
             out["error"]["message"],
             "Domain violation for 'p': 'a' is not a member of set 's'"
         );
+    }
+
+    #[test]
+    fn one_free_slot_keeps_control_order_eps_and_updated_membership() {
+        let v = run(&Job {
+            source: "set i /n1*n9/, s(i) /n1*n6/;
+                parameter a(*,i) /q.n6 -2, q.n2 eps, q.n4 1, q.n7 8/,
+                  b(i,*) /n4.q 1, n6.q -2, n7.q 8, n2.q eps/,
+                  c(*,i,*,*) /q.n7.r.u 8, q.n6.r.u -2, q.n4.r.u 1, q.n2.r.u eps/;
+                variables z,x(i),y(i),w(i); equations e;
+                e.. z=e=sum(s$a('q',s),sqr(x(s))) + sum(s$b(s,'q'),sqr(y(s)))
+                       + sum(s$c('q',s,'r','u'),sqr(w(s)));
+                model m/all/; solve m using nlp min z;
+                s('n2')=no; s('n7')=yes; b('n4','q')=0; solve m using nlp min z;"
+                .into(),
+            options: Options {
+                check_only: true,
+                ..Default::default()
+            },
+        });
+        let keys = |k: usize| {
+            v["solves"][k]["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .skip(1)
+                .map(|pair| {
+                    format!(
+                        "{}:{}",
+                        pair[0].as_str().unwrap(),
+                        pair[1][0].as_str().unwrap()
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys(0),
+            [
+                "x:n2", "x:n4", "x:n6", "y:n2", "y:n4", "y:n6", "w:n2", "w:n4", "w:n6"
+            ]
+        );
+        assert_eq!(
+            keys(1),
+            [
+                "x:n4", "x:n6", "x:n7", "y:n6", "y:n7", "w:n4", "w:n6", "w:n7"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_guard_record_does_not_hide_an_invalid_index() {
+        let v = run(&Job {
+            source: "set i /n1*n10/, s(i) /n1*n10/, t(s) /n1*n10/; parameter p(s) /n8 1/;
+                variables z,x(i); equation e; e.. z=e=sum(t$p(t),x(t));
+                model m/all/; solve m using lp min z; s('n2')=no; solve m using lp min z;"
+                .into(),
+            options: Options {
+                check_only: true,
+                ..Default::default()
+            },
+        });
+        assert_eq!(v["solves"].as_array().map(Vec::len), Some(1), "{v}");
+        assert_eq!(
+            v["error"]["message"], "Domain violation for 'p': 'n2' is not a member of set 's'",
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn an_earlier_error_or_a_deferred_predicate_still_runs() {
+        for (guard, expected) in [
+            ("p(i) and 1/(ord(i)-2)", None),
+            ("1/(ord(i)-2) and p(i)", Some("Division by zero")),
+            ("p(i) and 1/(ord(i)-3)", Some("Division by zero")),
+        ] {
+            let v = run(&Job {
+                source: format!(
+                    "set i /n1*n10/; parameter p(i) /n3 1,n6 2/;
+                    variables x(i),z; equation e; e.. z=e=sum(i$({guard}),x(i));
+                    model m/all/; solve m using lp min z;"
+                ),
+                options: Options {
+                    check_only: true,
+                    ..Default::default()
+                },
+            });
+            assert_eq!(v["error"]["message"].as_str(), expected, "{v}");
+            if expected.is_none() {
+                assert_eq!(
+                    v["solves"][0]["columns"].as_array().map(Vec::len),
+                    Some(3),
+                    "{v}"
+                );
+            }
+        }
     }
 }
