@@ -23,26 +23,7 @@ pub(super) fn valid(n: f64) -> bool {
     n > 0. && n.is_finite() && n.fract() == 0.
 }
 
-pub(super) fn g(x: f64) -> String {
-    if !x.is_finite() {
-        return x.to_string().to_ascii_lowercase();
-    }
-    let sci = format!("{x:.5e}");
-    let Some((mantissa, e)) = sci.split_once('e') else {
-        return sci;
-    };
-    let e = e.parse::<i32>().unwrap_or_default();
-    if !(-4..6).contains(&e) {
-        let v = mantissa.trim_end_matches('0').trim_end_matches('.');
-        return format!("{v}e{e:+03}");
-    }
-    let raw = format!("{x:.*}", (5 - e) as usize);
-    if raw.contains('.') {
-        raw.trim_end_matches('0').trim_end_matches('.').into()
-    } else {
-        raw
-    }
-}
+pub(super) use crate::arithmetic::general as g;
 
 fn signature(name: &str, arity: usize, line: usize) -> Diagnostic {
     if name == "readycollect" {

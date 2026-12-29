@@ -20,6 +20,7 @@ mod index;
 pub mod lexer;
 #[cfg(feature = "native")]
 mod linear;
+mod listing;
 #[cfg(feature = "native")]
 mod mcp;
 #[cfg(feature = "native")]
@@ -80,6 +81,8 @@ pub enum Output {
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
     pub output: Output,
+    /// Render a text listing as well as the requested structured output.
+    pub listing: bool,
     pub filename: Option<String>,
     pub check_only: bool,
     pub max_passes: Option<usize>,
@@ -103,6 +106,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             output: Output::Full,
+            listing: false,
             filename: None,
             check_only: false,
             max_passes: None,
@@ -135,6 +139,9 @@ pub fn run(job: &Job) -> Value {
     let mut out = match rt.run() {
         Ok(()) => {
             let mut out = json!({});
+            if job.options.listing {
+                out["listing"] = Value::String(rt.listing_text());
+            }
             if job.options.output == Output::Summary {
                 out["log"] = json!(rt.log);
             } else {
@@ -167,6 +174,9 @@ fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&mut runtime::Runti
     } else {
         json!({"error":err})
     };
+    if job.options.listing && err.kind != "Unsupported" {
+        out["listing"] = Value::String(format!("**** {}\n", listing::diagnostic(&err)));
+    }
     // Keep completed solves and displays when a later statement is
     // unsupported. The harness still classifies the entire job as a gap.
     let (displays, solves) = rt

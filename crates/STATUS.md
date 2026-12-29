@@ -219,6 +219,10 @@ fixtures, observations or MANAGE data.
   job or `{"code": exit_code}` after exit. The latter sets `errorlevel`.
   Close the session after the job. A recorded `jobpid` is a model-visible
   process number only, never a request to operate on an external process.
+- Set `listing: true` to request an additional UTF-8 `listing` string.
+  Write it unchanged for a .lst file. This includes the diagnostic on
+  a language error. Engine gaps stay explicit and have no listing.
+  The default is off, so other callers avoid the formatting cost.
 - The default `full` output contains `state` and `solves`, plus `before`
   when the program reached a solve. `replay` adds per-solve reports
   and `values_read`. `detailed` also includes preprocessed `source`,

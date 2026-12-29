@@ -10,11 +10,21 @@ use crate::runtime::Runtime;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+#[derive(Debug)]
+pub struct LocalCheck {
+    pub violation: f64,
+    pub kkt: f64,
+    pub complementarity: f64,
+}
+
 #[derive(Default, Debug)]
 pub struct Solution {
     pub solver: String,
     /// Additional diagnostics for host-facing solve reports.
     pub message: String,
+    /// Diagnostics at the final stationarity check, before small prices
+    /// are rounded to zero for the modeling language.
+    pub local_check: Option<LocalCheck>,
     pub model_status: u8,
     pub solve_status: u8,
     pub objective: Option<f64>,
@@ -338,6 +348,9 @@ impl Runtime<'_> {
             return Ok(());
         }
         let elapsed = times[1];
+        if self.options.listing {
+            self.list_solve(s, p, result, elapsed);
+        }
         use crate::Output;
         let record = match self.options.output {
             Output::Full => result.record(s, p, &self.labels),

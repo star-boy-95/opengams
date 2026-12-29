@@ -3,7 +3,7 @@
 //! never starts a subprocess or dynamically loads code for a source job.
 mod dimensions;
 mod jobs;
-use crate::arithmetic::{EPS, NA, UNDF, number};
+use crate::arithmetic::{number, read_number};
 use crate::ast::{Labels, LoadItem};
 use crate::error::{Diagnostic, Result};
 use crate::gdx::{self, Kind, Symbol, Value as Record};
@@ -60,16 +60,6 @@ pub(crate) struct Write {
     pub strict: Option<bool>,
 }
 
-fn read_number(value: &Value) -> Option<f64> {
-    match value.as_str() {
-        Some("NA") => Some(NA),
-        Some("UNDF") => Some(UNDF),
-        Some("EPS") => Some(EPS),
-        Some("INF") => Some(f64::INFINITY),
-        Some("-INF") => Some(f64::NEG_INFINITY),
-        _ => value.as_f64(),
-    }
-}
 fn decode(value: Value) -> Option<Reply> {
     let log = serde_json::from_value(value.get("log")?.clone()).ok()?;
     let env = serde_json::from_value(value.get("env")?.clone()).ok()?;

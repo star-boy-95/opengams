@@ -45,6 +45,16 @@ pub fn flag(b: bool) -> f64 {
 pub fn neg(x: f64) -> f64 {
     if x == 0.0 || x.is_nan() { x } else { -x }
 }
+pub(crate) fn read_number(value: &Value) -> Option<f64> {
+    match value.as_str() {
+        Some("NA") => Some(NA),
+        Some("UNDF") => Some(UNDF),
+        Some("EPS") => Some(EPS),
+        Some("INF") => Some(f64::INFINITY),
+        Some("-INF") => Some(f64::NEG_INFINITY),
+        _ => value.as_f64(),
+    }
+}
 pub fn number(x: f64) -> Value {
     if eps(x) {
         json!("EPS")
@@ -261,6 +271,28 @@ fn nan(a: f64, b: f64) -> f64 {
         UNDF
     } else {
         NA
+    }
+}
+
+/// Six significant figures, shared by diagnostic arguments and affine listings.
+pub(crate) fn general(x: f64) -> String {
+    if !x.is_finite() {
+        return x.to_string().to_ascii_lowercase();
+    }
+    let sci = format!("{x:.5e}");
+    let Some((mantissa, e)) = sci.split_once('e') else {
+        return sci;
+    };
+    let e = e.parse::<i32>().unwrap_or_default();
+    if !(-4..6).contains(&e) {
+        let v = mantissa.trim_end_matches('0').trim_end_matches('.');
+        return format!("{v}e{e:+03}");
+    }
+    let raw = format!("{x:.*}", (5 - e) as usize);
+    if raw.contains('.') {
+        raw.trim_end_matches('0').trim_end_matches('.').into()
+    } else {
+        raw
     }
 }
 
