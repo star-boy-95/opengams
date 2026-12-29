@@ -1,14 +1,70 @@
-//! Numeric sums with independent set filters, for example
-//! sum((i,j)$(a(u,i) and b(v,j)), x(i,j,t)). Each filter supplies
-//! one ordered row. Resolve the parameter and its subscripts once,
-//! then fill only the changing positions of a single lookup key.
+//! Numeric sums with a single parameter as their body. Resolve the parameter
+//! and its subscripts once. Walk its existing index or, for independent
+//! membership tests, fill one lookup key from the selected rows.
 use super::{Domain, MAX_VISITS};
 use crate::arithmetic::{self, Op};
 use crate::ast::{Expr, Id, Key, Label, Reference};
-use crate::error::Result;
+use crate::error::{Diagnostic, Result};
 use crate::runtime::{Env, Runtime};
 use crate::store::{Parameter, Set};
 
+/// An unfiltered sum can consume the stored values directly when the
+/// free axes form the ordered suffix of the key. A missing record adds
+/// positive zero, including when the accumulated value is EPS.
+fn indexed_sum(
+    source: &Parameter,
+    controls: &[&Set],
+    mut key: Key,
+    free: &[(usize, usize)],
+    line: usize,
+) -> Option<Result<f64>> {
+    let start = key.len().checked_sub(controls.len())?;
+    if free
+        .iter()
+        .enumerate()
+        .all(|(i, &slot)| slot == (i, start + i))
+    {
+        key.truncate(start);
+        let mut records = source
+            .values
+            .range(key.clone()..)
+            .take_while(|(k, _)| k.starts_with(&key));
+        return Some(records.try_fold(0., |total, (k, &value)| {
+            let tail = &k[start..];
+            if tail.len() != controls.len() {
+                return Err(Diagnostic::gap(1, "sparse index arity"));
+            }
+            if controls
+                .iter()
+                .zip(tail)
+                .all(|(set, &label)| set.elements.contains_key(&[label][..]))
+            {
+                arithmetic::binary(Op::Add, total, value, line)
+            } else {
+                Ok(total)
+            }
+        }));
+    }
+
+    // A single non-final axis can use the same secondary index as
+    // filtered column walks. Its labels are in control-set order.
+    let ([set], &[(0, slot)]) = (controls, free) else {
+        return None;
+    };
+    let mut fixed = key.clone();
+    fixed.remove(slot);
+    let mut labels = source.reverse.remaining(&source.values, slot, &fixed)?;
+    Some(labels.try_fold(0., |total, label| {
+        if !set.elements.contains_key(&[label][..]) {
+            return Ok(total);
+        }
+        key[slot] = label;
+        arithmetic::binary(Op::Add, total, source.get(&key), line)
+    }))
+}
+
+/// For example, each filter in sum((i,j)$(a(u,i) and b(v,j)), x(i,j,t))
+/// supplies an ordered list of labels for one slot of the parameter key.
 struct Axis {
     slot: usize,
     labels: Vec<Label>,
@@ -110,14 +166,14 @@ impl Domain {
         rows.into_iter().collect()
     }
 
-    pub(super) fn mapped_sum(
+    pub(super) fn parameter_sum(
         &self,
         rt: &Runtime<'_>,
         body: Id,
         env: &Env,
         line: usize,
     ) -> Option<Result<f64>> {
-        if self.filters.is_empty() || !self.implied.is_empty() || self.axes.is_empty() {
+        if !self.implied.is_empty() || self.axes.is_empty() {
             return None;
         }
         let Expr::Ref(r) = &rt.program.exprs[body].expr else {
@@ -125,12 +181,14 @@ impl Domain {
         };
         let source = rt.params.get(&r.name)?;
         let mut size = 1_usize;
+        let mut controls = Vec::with_capacity(self.axes.len());
         for axis in &self.axes {
             let set = rt.set(axis)?;
             if set.dim != 1 {
                 return None;
             }
             size = size.saturating_mul(set.elements.len());
+            controls.push(set);
         }
         if !(17..=MAX_VISITS).contains(&size) {
             return None;
@@ -138,6 +196,9 @@ impl Domain {
         let (mut key, free) = self.projected_key(rt, env, r, &source.domain)?;
         if free.len() != self.axes.len() {
             return None;
+        }
+        if self.filters.is_empty() {
+            return indexed_sum(source, &controls, key, &free, line);
         }
         let mut slots = vec![None; self.axes.len()];
         for (axis, slot) in free {
@@ -148,8 +209,7 @@ impl Domain {
         // Keep domain order regardless of predicate or subscript order.
         let rows = self.mapped_rows(rt, env)?;
         let mut axes = Vec::with_capacity(rows.len());
-        for ((name, slot), (relation, prefix)) in self.axes.iter().zip(slots).zip(rows) {
-            let set = rt.set(name)?;
+        for ((set, slot), (relation, prefix)) in controls.into_iter().zip(slots).zip(rows) {
             let mut labels = Vec::new();
             for (key, _) in relation.elements.range(prefix.clone()..) {
                 let Some(tail) = key.strip_prefix(prefix.as_slice()) else {
@@ -186,6 +246,64 @@ mod tests {
             source: source.into(),
             ..Job::default()
         })
+    }
+
+    #[test]
+    fn ordered_ranges_exclude_other_keys_and_do_not_reorder_transposes() {
+        let v = sample(
+            "set i /i1*i24/, g /a,b/; alias(i,j);
+             parameter x(g,i,*) /a.i1.i1 1e16, a.i1.i2 1, a.i2.i1 -1e16,
+                  a.i3.other 99, b.i4.i1 eps/, forward(g), swapped(g);
+             forward(g)=sum((i,j),x(g,i,j));
+             swapped(g)=sum((j,i),x(g,i,j));",
+        );
+        let p = &v["state"]["params"];
+        assert_eq!(p["forward"]["records"], json!([[["b"], "EPS"]]), "{v}");
+        assert_eq!(
+            p["swapped"]["records"],
+            json!([[["a"], 1.], [["b"], "EPS"]]),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn column_sums_see_point_updates_and_clears() {
+        let v = sample(
+            "set i /i1*i24/,g /a,b/; alias(i,j);
+             parameter x(g,i,j) /a.i1.i1 1, a.i3.i1 2, b.i8.i5 eps/,
+                  first(g,j), second(g,j), last(g,j);
+             first(g,j)=sum(i,x(g,i,j));
+             x('b','i8','i5')=0; x('a','i4','i2')=4;
+             second(g,j)=sum(i,x(g,i,j));
+             option clear=x; last(g,j)=sum(i,x(g,i,j));",
+        );
+        let p = &v["state"]["params"];
+        assert_eq!(
+            p["first"]["records"],
+            json!([[["a", "i1"], 3.], [["b", "i5"], "EPS"]]),
+            "{v}"
+        );
+        assert_eq!(
+            p["second"]["records"],
+            json!([[["a", "i1"], 3.], [["a", "i2"], 4.]]),
+            "{v}"
+        );
+        assert_eq!(p["last"]["records"], json!([]), "{v}");
+    }
+
+    #[test]
+    fn fixed_coordinate_outside_its_domain_cannot_be_skipped() {
+        let v = sample(
+            "set i /i1*i24/, g /a,b/, sub(g) /a/; parameter x(sub,i) /a.i1 2/, y(g);
+             y(g)=sum(i,x(g,i));",
+        );
+        assert_eq!(v["error"]["line"], 2, "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("is not a member of set 'sub'")),
+            "{v}"
+        );
     }
 
     #[test]
