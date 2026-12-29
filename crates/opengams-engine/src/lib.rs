@@ -84,7 +84,12 @@ pub fn run(job: &Job) -> Value {
     };
     let mut rt = runtime::Runtime::new(&program, &source, &job.options);
     let mut out = match rt.run() {
-        Ok(()) => json!({"state":rt.snapshot(),"solves":rt.solves}),
+        Ok(()) => {
+            let mut out = json!({});
+            out["state"] = rt.snapshot();
+            out["solves"] = Value::Array(std::mem::take(&mut rt.solves));
+            out
+        }
         Err(e) => failure(job, source.locate(e), Some(&rt)),
     };
     if let Some(before) = rt.before {

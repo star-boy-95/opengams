@@ -48,6 +48,18 @@ impl Runtime<'_> {
         if self.options.check_only && (unload || e.filename.is_empty()) {
             return Ok(());
         }
+        if unload {
+            if e.items.is_empty() {
+                let names: Vec<_> = self.vars.keys().chain(self.eqs.keys()).cloned().collect();
+                for name in names {
+                    self.expand_fields(&name, e.line)?;
+                }
+            } else {
+                for item in &e.items {
+                    self.expand_fields(&item.target.to_ascii_lowercase(), e.line)?;
+                }
+            }
+        }
         let fallback = if unload {
             &self.put.gdxout
         } else {
@@ -585,8 +597,8 @@ impl Runtime<'_> {
             }
         } else if let Some(f) = self.vars.get_mut(name).or_else(|| self.eqs.get_mut(name)) {
             if replace {
-                for field in &mut f.values {
-                    field.clear();
+                for n in 0..5 {
+                    f.clear(n);
                 }
             }
             if f.domain.is_empty() && dim != 0 {

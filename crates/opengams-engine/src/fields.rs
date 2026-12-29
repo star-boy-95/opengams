@@ -1,6 +1,7 @@
 //! Variables and equations share five sparse fields. Ordinary writes keep
 //! exceptions to the default. Solver records preserve explicit zeroes.
 use crate::arithmetic::{self, Op, number};
+mod bulk;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
 use crate::index::Domain;
@@ -21,6 +22,7 @@ pub struct Fields {
     pub domain: Vec<String>,
     pub description: String,
     pub kind: String,
+    pub base: [f64; 5],
     pub defaults: [f64; 5],
     pub values: [BTreeMap<Key, f64>; 5],
     pub equation: bool,
@@ -34,6 +36,7 @@ impl Fields {
             domain,
             description: item.description.clone(),
             kind: String::new(),
+            base: [0.0, 0.0, 0.0, 0.0, 1.0],
             defaults: [0.0, 0.0, 0.0, 0.0, 1.0],
             values: Default::default(),
             equation: item.kind == SymbolKind::Eq,
@@ -53,8 +56,12 @@ impl Fields {
             _ => (f64::NEG_INFINITY, f64::INFINITY),
         };
         self.kind = kind.into();
-        self.defaults[LOWER] = lo;
-        self.defaults[UPPER] = up;
+        for (n, x) in [(LOWER, lo), (UPPER, up)] {
+            if !self.covered(n) {
+                self.defaults[n] = x;
+            }
+            self.base[n] = x;
+        }
     }
     pub fn discrete(&self) -> bool {
         matches!(self.kind.as_str(), "binary" | "integer")
@@ -136,7 +143,7 @@ impl Fields {
     pub fn snapshot(&self, labels: &Labels) -> Value {
         let mut obj = json!({"domain":self.domain,"description":self.description,"type":self.kind,"defaults":self.defaults.map(number)});
         for (i, name) in NAMES.iter().enumerate() {
-            obj[*name] = json!(records(labels, &self.values[i]));
+            obj[*name] = Value::Array(records(labels, &self.values[i]));
         }
         obj
     }
@@ -222,6 +229,12 @@ impl Runtime<'_> {
         }
         let mut plan = Domain::build(self, &r.args, env, false)?;
         plan.filters.extend(cond);
+        if let Some(bulk) = bulk::prepare(self, &plan, r, which, value) {
+            if let Some(out) = self.vars.get_mut(name).or_else(|| self.eqs.get_mut(name)) {
+                bulk.apply(out);
+            }
+            return Ok(());
+        }
         let mut staged = Vec::new();
         let mut inferred = None;
         plan.walk(self,env,&mut |scope|{

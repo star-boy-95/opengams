@@ -1,0 +1,226 @@
+//! Sparse defaults for constant assignments over whole domains. Their
+//! representation is observable, including explicit base values kept as
+//! exceptions. See Field.cover and _blanket in the 0.6.3 interpreter.
+use super::{Fields, LEVEL, LOWER, SCALE, UPPER};
+use crate::arithmetic::neg;
+use crate::ast::{Expr, Id, Key, Reference};
+use crate::error::{Diagnostic, Result};
+use crate::index::Domain;
+use crate::runtime::Runtime;
+
+const BLANKET_SIZE: usize = 100_000;
+
+pub(super) struct Update {
+    exceptions: Vec<Key>,
+    fields: Vec<usize>,
+    value: f64,
+}
+
+fn literal(rt: &Runtime<'_>, id: Id) -> Option<f64> {
+    match rt.program.exprs[id].expr {
+        Expr::Number(x) if x.is_finite() => Some(x),
+        Expr::Neg(arg) => Some(neg(literal(rt, arg)?)),
+        _ => None,
+    }
+}
+
+fn index<'a>(rt: &'a Runtime<'_>, id: Id) -> Option<&'a str> {
+    match &rt.program.exprs[id].expr {
+        Expr::Ref(r) if r.args.is_empty() && r.attr.is_empty() => Some(&r.name),
+        _ => None,
+    }
+}
+
+pub(super) fn prepare(
+    rt: &Runtime<'_>,
+    plan: &Domain,
+    target: &Reference,
+    which: Option<usize>,
+    value: Id,
+) -> Option<Update> {
+    let value = literal(rt, value)?;
+    let f = rt.field(&target.name)?;
+    if plan.axes.is_empty()
+        || target.args.len() != f.domain.len()
+        || plan.axes.len() != target.args.len()
+        || (which == Some(SCALE) && f.discrete() && target.attr == "scale")
+    {
+        return None;
+    }
+    let mut size = 1_usize;
+    let mut axes = Vec::new();
+    for ((&id, axis), name) in target.args.iter().zip(&plan.axes).zip(&f.domain) {
+        let set = rt.set(axis)?;
+        if set.dim != 1 || index(rt, id)? != axis || rt.root(name) != rt.root(axis) {
+            return None;
+        }
+        size = size.saturating_mul(set.elements.len());
+        axes.push(set);
+    }
+    if size < BLANKET_SIZE {
+        return None;
+    }
+    let exceptions = match plan.filters.as_slice() {
+        [] => Vec::new(),
+        [cond] => {
+            let Expr::Not(id) = rt.program.exprs[*cond].expr else {
+                return None;
+            };
+            let Expr::Ref(r) = &rt.program.exprs[id].expr else {
+                return None;
+            };
+            if !r.attr.is_empty() || r.args.len() != axes.len() {
+                return None;
+            }
+            let order = plan
+                .axes
+                .iter()
+                .map(|name| r.args.iter().position(|&a| index(rt, a) == Some(name)))
+                .collect::<Option<Vec<_>>>()?;
+            let records: Box<dyn Iterator<Item = &Key>> = if let Some(p) = rt.params.get(&r.name) {
+                Box::new(p.values.keys())
+            } else {
+                Box::new(rt.set(&r.name)?.elements.keys())
+            };
+            let mut keys = Vec::new();
+            for row in records {
+                if row.len() != axes.len() {
+                    return None;
+                }
+                if order
+                    .iter()
+                    .zip(&axes)
+                    .all(|(&j, axis)| axis.elements.contains_key(&row[j..=j]))
+                {
+                    keys.push(order.iter().map(|&j| row[j]).collect());
+                }
+            }
+            keys
+        }
+        _ => return None,
+    };
+    Some(Update {
+        exceptions,
+        fields: which.map_or_else(|| vec![LOWER, UPPER, LEVEL], |i| vec![i]),
+        value,
+    })
+}
+
+impl Update {
+    pub fn apply(self, out: &mut Fields) {
+        for n in self.fields {
+            let keep_base = self.value.to_bits() != out.base[n].to_bits();
+            out.values[n] = self
+                .exceptions
+                .iter()
+                .filter_map(|k| {
+                    let x = out.get(n, k);
+                    (keep_base || x.to_bits() != out.base[n].to_bits()).then(|| (k.clone(), x))
+                })
+                .collect();
+            out.defaults[n] = self.value;
+        }
+    }
+}
+
+impl Fields {
+    pub fn covered(&self, n: usize) -> bool {
+        self.base[n].to_bits() != self.defaults[n].to_bits()
+    }
+    pub fn clear(&mut self, n: usize) {
+        self.defaults[n] = self.base[n];
+        self.values[n].clear();
+    }
+    pub fn reset(&mut self, n: usize, key: &Key) {
+        if self.covered(n) {
+            self.values[n].insert(key.clone(), self.base[n]);
+        } else {
+            self.values[n].remove(key);
+        }
+    }
+}
+
+impl Runtime<'_> {
+    /// Output and card expose explicit records and restore type defaults.
+    pub(crate) fn expand_fields(&mut self, name: &str, line: usize) -> Result<()> {
+        let Some(f) = self.field(name) else {
+            return Ok(());
+        };
+        let covered: Vec<_> = (0..5).filter(|&i| f.covered(i)).collect();
+        if covered.is_empty() {
+            return Ok(());
+        }
+        let mut size = 1_usize;
+        let mut axes = Vec::new();
+        for domain in &f.domain {
+            let set = self
+                .set(domain)
+                .ok_or_else(|| Diagnostic::gap(line, "cannot expand field domain"))?;
+            size = size.saturating_mul(set.elements.len());
+            axes.push(
+                set.elements
+                    .keys()
+                    .filter_map(|k| k.first().copied())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        if size.saturating_mul(covered.len()) > 5_000_000 {
+            return Err(Diagnostic::gap(line, "field expansion record limit"));
+        }
+        let Some(out) = self.vars.get_mut(name).or_else(|| self.eqs.get_mut(name)) else {
+            return Ok(());
+        };
+        let mut key = vec![0; axes.len()];
+        for i in 0..size {
+            let mut k = i;
+            for (slot, axis) in key.iter_mut().zip(&axes).rev() {
+                *slot = axis[k % axis.len()];
+                k /= axis.len();
+            }
+            for &n in &covered {
+                out.values[n].entry(key.clone()).or_insert(out.defaults[n]);
+            }
+        }
+        for n in covered {
+            out.defaults[n] = out.base[n];
+            out.values[n].retain(|_, x| x.to_bits() != out.base[n].to_bits());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    fn run(tail: &str) -> serde_json::Value {
+        let source = format!(
+            "set i /i1*i400/, j /j1*j250/; parameter p(j,i) /j2.i1 1,j4.i3 eps/; positive variable x(i,j); x.l(i,j)=-2; x.fx(i,j)$(not p(j,i))=0; {tail}"
+        );
+        crate::run(&crate::Job {
+            source,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn complement_preserves_exceptions_and_positive_defaults() {
+        let out = run("scalar s;s=x.l('i1','j2')+x.l('i3','j4')+x.l('i4','j1');");
+        let state = &out["state"];
+        assert_eq!(state["params"]["s"]["records"][0][1], -4., "{out}");
+        let x = &state["vars"]["x"];
+        assert_eq!(
+            x["upper"],
+            json!([[["i1", "j2"], "INF"], [["i3", "j4"], "INF"]])
+        );
+        assert_eq!(x["lower"], json!([]));
+        assert_eq!(x["defaults"], json!([0., 0., 0., 0., 1.]));
+    }
+    #[test]
+    fn clear_and_recover_types() {
+        let out = run("option clear=x.up; x.l(i,j)=eps; x.l('i1','j2')=0;");
+        let x = &out["state"]["vars"]["x"];
+        assert_eq!(x["upper"], json!([]), "{out}");
+        assert_eq!(x["defaults"], json!(["EPS", 0., 0., "INF", 1.]));
+        assert_eq!(x["level"], json!([[["i1", "j2"], 0.]]));
+    }
+}

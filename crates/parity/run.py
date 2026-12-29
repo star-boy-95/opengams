@@ -211,6 +211,11 @@ class Runner:
         line = self.proc.stdout.readline()
         if not line:
             raise RuntimeError(f"runner exited with {self.proc.poll()}")
+        # Normalize the final observation before decoding it. A private
+        # snapshot can contain millions of records. Host messages are
+        # objects and must keep the actual paths until execution ends.
+        if line.startswith(b"["):
+            line = line.replace(self.root, b"<work>")
         return json.loads(line)
 
     def hosted(self, result):
@@ -253,6 +258,9 @@ class Runner:
                     host.kill()
 
     def run(self, args, data, trusted=False):
+        self.root = json.dumps(data["options"]["io_root"], ensure_ascii=False).encode()[
+            1:-1
+        ]
         key = (args.bin, args.work, trusted)
         if self.proc is not None and key != self.key:
             self.close()
@@ -343,6 +351,8 @@ def replay(job, run, args, folder=None):
         }
         if outputs:
             obs["files"] = outputs
+        if run == "rust":
+            return obs, seconds
         # The two isolated directory names are the only path substitutions.
         encoded = json.dumps(obs, ensure_ascii=False, allow_nan=False)
         return json.loads(encoded.replace(str(root), "<work>")), seconds

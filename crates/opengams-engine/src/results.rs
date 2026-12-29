@@ -156,7 +156,7 @@ impl Runtime<'_> {
                     if let Some(&x) = values.get(j) {
                         v.values[field].insert(col.key.clone(), x + 0.0);
                     } else {
-                        v.values[field].remove(&col.key);
+                        v.reset(field, &col.key);
                     }
                 }
             }
@@ -169,7 +169,7 @@ impl Runtime<'_> {
                     if let Some(&x) = values.get(i) {
                         e.values[field].insert(row.key.clone(), x + 0.0);
                     } else {
-                        e.values[field].remove(&row.key);
+                        e.reset(field, &row.key);
                     }
                 }
                 let (lo, up) = row.bounds();

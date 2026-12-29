@@ -70,13 +70,22 @@ impl Parameter {
         }
     }
     pub fn snapshot(&self, labels: &Labels) -> Value {
-        json!({"description":self.description,"domain":self.domain,"records":records(labels,&self.values)})
+        let mut out = json!({"description":self.description,"domain":self.domain});
+        out["records"] = Value::Array(records(labels, &self.values));
+        out
     }
+}
+fn key_value(labels: &Labels, key: &Key) -> Value {
+    Value::Array(
+        key.iter()
+            .map(|&id| Value::String(labels.folded[id as usize].clone()))
+            .collect(),
+    )
 }
 pub fn records(labels: &Labels, values: &BTreeMap<Key, f64>) -> Vec<Value> {
     values
         .iter()
-        .map(|(key, &x)| json!([labels.key(key), number(x)]))
+        .map(|(key, &x)| Value::Array(vec![key_value(labels, key), number(x)]))
         .collect()
 }
 
@@ -135,8 +144,12 @@ impl Set {
         let records: Vec<_> = self
             .elements
             .iter()
-            .map(|(key, text)| json!([labels.key(key), text]))
+            .map(|(key, text)| {
+                Value::Array(vec![key_value(labels, key), Value::String(text.clone())])
+            })
             .collect();
-        json!({"description":self.description,"domain":self.domain,"singleton":self.singleton,"unordered":self.unordered,"records":records})
+        let mut out = json!({"description":self.description,"domain":self.domain,"singleton":self.singleton,"unordered":self.unordered});
+        out["records"] = Value::Array(records);
+        out
     }
 }

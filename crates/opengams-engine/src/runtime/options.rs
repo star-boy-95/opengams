@@ -165,8 +165,8 @@ impl Runtime<'_> {
             ));
         };
         if attr.is_empty() {
-            for field in &mut f.values {
-                field.clear();
+            for n in 0..5 {
+                f.clear(n);
             }
         } else if let Some(n) = f.which(name, attr, line)? {
             if attr == "scale" && f.discrete() && f.values[n].values().any(|v| *v == f64::INFINITY)
@@ -178,7 +178,7 @@ impl Runtime<'_> {
                     ),
                 ));
             }
-            f.values[n].clear();
+            f.clear(n);
         } else {
             return Err(Diagnostic::eval(
                 line,

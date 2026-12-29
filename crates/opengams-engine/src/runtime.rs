@@ -76,30 +76,32 @@ impl<'a> Runtime<'a> {
 
     pub fn snapshot(&self) -> Value {
         let p = self.program;
-        let params: BTreeMap<_, _> = self
+        // Move each table into the result. Serializing an already assembled
+        // Value through json! would duplicate every record and label.
+        let mut out = json!({"title":self.source.title,"labels":self.labels.spelling,"names":p.names,"aliases":self.aliases,"acronyms":p.acronyms,"displays":self.displays,"log":self.log});
+        out["params"] = self
             .params
             .iter()
-            .map(|(name, s)| (name, s.snapshot(&self.labels)))
+            .map(|(n, v)| (n.clone(), v.snapshot(&self.labels)))
             .collect();
-        let sets: BTreeMap<_, _> = self
+        out["sets"] = self
             .sets
             .iter()
-            .map(|(name, s)| (name, s.snapshot(&self.labels)))
+            .map(|(n, v)| (n.clone(), v.snapshot(&self.labels)))
             .collect();
-        let fields = |items: &BTreeMap<String, Fields>| -> BTreeMap<String, Value> {
-            items
+        for (key, fields) in [("vars", &self.vars), ("eqs", &self.eqs)] {
+            out[key] = fields
                 .iter()
-                .map(|(n, f)| (n.clone(), f.snapshot(&self.labels)))
-                .collect()
-        };
-        let models: BTreeMap<_, _> = self
+                .map(|(n, v)| (n.clone(), v.snapshot(&self.labels)))
+                .collect();
+        }
+        out["models"] = self
             .models
             .list
             .iter()
-            .map(|(n, m)| (n, m.snapshot()))
+            .map(|(n, m)| (n.clone(), m.snapshot()))
             .collect();
-        json!({"title":self.source.title,"labels":self.labels.spelling,"names":p.names,"aliases":self.aliases,"acronyms":p.acronyms,
-            "sets":sets,"params":params,"vars":fields(&self.vars),"eqs":fields(&self.eqs),"models":models,"displays":self.displays,"log":self.log})
+        out
     }
 
     pub(crate) fn install_declarations(&mut self) -> Result<()> {
@@ -221,6 +223,11 @@ impl<'a> Runtime<'a> {
             } => {
                 if self.test(*condition, env)? {
                     for (n, &id) in items.iter().enumerate() {
+                        if let Expr::Ref(r) = &self.program.exprs[id].expr
+                            && r.args.is_empty()
+                        {
+                            self.expand_fields(&r.name, *line)?;
+                        }
                         self.displays.push(self.display(*line, id, env, n > 0)?);
                     }
                 }
@@ -477,7 +484,7 @@ impl<'a> Runtime<'a> {
                     number(f.get(n, &[]))
                 } else {
                     default = number(f.defaults[n]);
-                    json!(records(&self.labels, &f.values[n]))
+                    Value::Array(records(&self.labels, &f.values[n]))
                 }
             }
             Expr::Ref(r) if r.args.is_empty() && self.set(&r.name).is_some() => {
@@ -508,7 +515,7 @@ impl<'a> Runtime<'a> {
                 if dim == 0 {
                     number(p.get(&[]))
                 } else {
-                    json!(records(&self.labels, &p.values))
+                    Value::Array(records(&self.labels, &p.values))
                 }
             }
             _ => number(self.eval(id, env)?),
