@@ -421,6 +421,8 @@ def reference(job, name, args, folder):
         / (cache_key(job, name) + (".trusted.gz" if trusted else ".gz"))
     )
     if args.refresh or not cache.exists():
+        if getattr(args, "skip_uncaptured", False):
+            return {"failure": "observation not yet recorded"}, 0
         obs, secs = attempt(job, "python", args, folder)
         tmp = cache.with_suffix(".new")
         with gzip.open(tmp, "wt", compresslevel=2) as f:
@@ -622,7 +624,13 @@ def main():
         action="store_true",
         help="allow external code in local test and tutorial fixtures only",
     )
-    parser.add_argument("--refresh", action="store_true")
+    evidence = parser.add_mutually_exclusive_group()
+    evidence.add_argument("--refresh", action="store_true")
+    evidence.add_argument(
+        "--skip-uncaptured",
+        action="store_true",
+        help="count missing reference observations as unmeasured while another capture runs",
+    )
     parser.add_argument("--oracle-only", action="store_true")
     parser.add_argument(
         "--only", help="regex on the case name or source, no report update"
@@ -674,7 +682,9 @@ def main():
                     stats["failures" if "failure" in ref else "reference"] += 1
                     continue
                 published = {} if group == "steel" else None
-                if not private:
+                if not private and args.skip_uncaptured and "failure" in ref:
+                    out, et = {}, 0
+                elif not private:
                     for inputs in ("system_inputs", "solve_times"):
                         if inputs in ref:
                             job = dict(job, **{inputs: ref.pop(inputs)})

@@ -1,14 +1,14 @@
-# Engine parity against OpenGAMS 0.6.3
+# Engine parity against OpenGAMS 0.6.4
 
 | Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| tests | 14773 | 12892 | 844 | 1037 | — | — | — | 6445/6445 |
-| library | 7 | 7 | 0 | 0 | 7 | 0 | 0/7 | 7/7 |
-| tutorials | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
-| public | 304 | 212 | 40 | 52 | — | — | — | 125/130 |
-| random | 5000 | 4932 | 66 | 2 | 4997 | 0 | 0/5000 | 5000/5000 |
-| steel | 1 | 1 | 0 | 0 | — | — | — | 1/1 |
-| manage | 4 | 4 | 0 | 0 | — | — | — | 4/4 |
+| tests | 14870 | 12658 | 1258 | 954 | 13228 | 1 | 6/14870 | 6513/6513 |
+| library | 7 | 5 | 2 | 0 | 5 | 0 | 0/7 | 7/7 |
+| tutorials | 7 | 5 | 2 | 0 | 6 | 0 | 0/7 | 7/7 |
+| public | — | — | — | — | — | — | — | — |
+| random | 5000 | 4538 | 460 | 2 | 4603 | 0 | 0/5000 | 5000/5000 |
+| steel | 1 | 1 | 0 | 0 | 1 | 0 | 0/1 | 1/1 |
+| manage | — | — | — | — | — | — | — | — |
 
 The first three outcome columns preserve the original comparison. This
 requires exact pre-solve values and diagnostics, with the original 1e-6
@@ -40,9 +40,8 @@ Of 175 published steel percentages, 58 are within half a unit of the last
 printed digit and 0 are missing. The largest absolute deviation is
 2.509196 percentage points. Both engines produced identical results CSV files.
 This comparison is independent of the Python parity score.
-MANAGE counts the source invocations of a complete workflow. Later steps
-consume Rust-generated files. The comparison supplies the same external
-clock and memory readings, scratch name and workbook clock to each side.
+MANAGE counts source invocations replayed with captured inputs. These are
+intermediate checks. An end-to-end run must produce its own inputs for later steps.
 
 ## Solve claims
 
@@ -51,4 +50,9 @@ programs claiming an optimum or solved system without corresponding reference
 confirmation, over jobs with observations on both sides. A timeout can hide
 earlier results. The list also flags stronger claims and new incumbents.
 
-No flags in the audited observations.
+- tests `08a0c5ac45b1` unconfirmed optimal or solved at solve 1
+- tests `4455748fd2d8` unconfirmed optimal or solved at solve 1
+- tests `7113f8810209` unconfirmed optimal or solved at solve 1
+- tests `93bddb6b4c08` unconfirmed optimal or solved at solve 1
+- tests `a66d7f9e6a8c` unconfirmed optimal or solved at solve 1
+- tests `b00f175e56ac` unconfirmed optimal or solved at solve 1
