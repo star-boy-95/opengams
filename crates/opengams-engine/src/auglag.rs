@@ -897,4 +897,16 @@ mod tests {
             assert_ne!(out["solves"][0]["model_status"], 3, "{expr} {out}");
         }
     }
+
+    #[test]
+    fn a_near_bound_retry_cannot_override_a_refusal_on_default_settings() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        let out = solve_source(
+            "positive variables x,y; variable z; equations o,b; o..z=e=1e9*(x+y+(sqr(x)+2*sqr(y))/1e-6); b..sqr(0.4*sqrt(x)+0.6*sqrt(y))-1e-6=g=0; x.l=4e-7; y.l=6e-7; option iterlim=250; model m/all/; solve m using nlp min z;",
+        );
+        assert_eq!(out["solves"][0]["model_status"], 7, "{out}");
+        assert_eq!(out["state"]["models"]["m"]["results"]["iterusd"], 1.);
+    }
 }
