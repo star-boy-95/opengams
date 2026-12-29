@@ -343,15 +343,22 @@ impl Runtime<'_> {
             })
             .collect::<Vec<_>>();
         let modes = self.source.modes(line);
+        let python = !block.language.eq_ignore_ascii_case("connect");
+        // A Connect writer chooses its own targets. The compiler checks
+        // the list on $offEmbeddedCode against the returned writes.
+        let outputs = if compile && !python {
+            &[][..]
+        } else {
+            &block.outputs
+        };
         let request = json!({
             "language":block.language,"arguments":block.arguments,"body":block.body,"compile":compile,"pause":block.pause,
-            "outputs":block.outputs,"env":env,"names":names,
+            "outputs":outputs,"env":env,"names":names,
             "implicit":if compile{modes.enabled("ecimplicitload")}else{self.settings.get("ecimplicitload").copied()!=Some(0.)},
             "default_merge":if !compile{"merge"}else if modes.enabled("multir"){"replace"}else if modes.enabled("multi"){"merge"}else{""},
             "labels":(!compile).then_some(&self.labels.folded)
         });
         let hints = OnceCell::new();
-        let python = !block.language.eq_ignore_ascii_case("connect");
         let value = host
             .invoke(&request, &|name, records| {
                 self.host_symbol(name, records, compile, python.then_some(&hints))
@@ -468,6 +475,44 @@ mod tests {
         assert_eq!(names(false), ["i", "j", "k", "u", "q"]);
         assert!(rt.host_symbol("u", false, true, None).is_null());
         assert_eq!(rt.host_symbol("u", false, false, None)["alias_of"], "*");
+    }
+
+    #[test]
+    fn compile_outputs_report_the_closing_directive_separately_from_data_errors() {
+        #[derive(Debug)]
+        struct TestHost(Value);
+        impl Host for TestHost {
+            fn invoke(
+                &self,
+                _: &Value,
+                _: &dyn Fn(&str, bool) -> Value,
+            ) -> std::result::Result<Value, String> {
+                Ok(json!({"writes":self.0, "log":[], "env":{}}))
+            }
+        }
+        let check = |writes| {
+            let result = crate::run(&crate::Job {
+                source: "parameter q /1/;\n$onEmbeddedCode Connect:\n\n$offEmbeddedCode q".into(),
+                options: crate::Options {
+                    allow_exec: true,
+                    host: Some(std::rc::Rc::new(TestHost(writes))),
+                    ..Default::default()
+                },
+            });
+            result["error"].clone()
+        };
+        let missing = check(json!([]));
+        assert_eq!(missing["line"], 4, "{missing}");
+        assert_eq!(
+            missing["message"],
+            "'q' is listed after the Connect code, but no GAMSWriter wrote it"
+        );
+        let duplicate =
+            check(json!([{"target":"q","kind":"par","dim":0,"subtype":"","records":[[[], 2]]}]));
+        assert_eq!(duplicate["line"], 4, "{duplicate}");
+        let wrong_kind =
+            check(json!([{"target":"q","kind":"set","dim":1,"subtype":"","records":[]}]));
+        assert_eq!(wrong_kind["line"], 2, "{wrong_kind}");
     }
 
     #[test]
