@@ -11,12 +11,16 @@ pub(super) struct Path<'a> {
 
 impl System {
     pub(super) fn explicit_objective(&self, at: &Primal) -> Option<(usize, usize, f64)> {
+        let row @ (_, j, _) = self.objective_equation(at)?;
+        (!self.problem.lower[j].is_finite() && !self.problem.upper[j].is_finite()).then_some(row)
+    }
+
+    // Scaling can also use an equation defining a bounded objective.
+    // Restoration can solve that row directly only for a free column.
+    pub(super) fn objective_equation(&self, at: &Primal) -> Option<(usize, usize, f64)> {
         let p = &self.problem;
         let (j, _) = p.objective?;
-        if p.lower[j].is_finite()
-            || p.upper[j].is_finite()
-            || p.hessian.iter().any(|pair| pair.contains(&(j as i32)))
-        {
+        if p.hessian.iter().any(|pair| pair.contains(&(j as i32))) {
             return None;
         }
         let mut slots = p

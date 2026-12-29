@@ -9,14 +9,14 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 11,986 currently match, of which 9,107 completed without a refusal.
-1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
-have identical pre-solve snapshots. 4,869 match through termination,
-including 1,464 matching refusals. The group has 79 differences and 52 gaps. The
-latest test replay reached 6,426 matching pre-solve states in 6,426
-comparable programs. The 9,107 matching test successes took 84.59 s
-Python and 67.73 s Rust with a pinned copy of 68ddd48. These times
-overlap other work and are indicative only.
+jobs. 12,432 currently match, of which 9,258 completed without a refusal.
+1,431 opt-in fixtures have reference observations. 5 reference jobs timed out.
+The generated suite has 5,000 exact pre-solve states in 5,000 comparisons.
+4,901 match through termination, including 1,475 matching refusals.
+The group has 47 differences and 52 gaps. The latest test replay
+reached 6,440 matching pre-solve states in 6,440 comparable programs.
+The 9,258 matching test successes took 85.00 s Python and 67.19 s Rust with a
+pinned copy of c5ae3ba. These times overlap other work and are indicative only.
 98 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim. The 98 matching public successes took 106.86 s
@@ -305,7 +305,21 @@ fixed rows are checked before their bounds are discarded. Constant
 objectives use an equation solve and recover the original marginals,
 sharing iteration limits with a possible retry. Infinite bounds,
 indexed extrema and undefined free-row levels have dedicated tests.
-Next improve MCP precision, smooth functions, nonlinear certificates
-and the built-in augmented Lagrangian solver.
+At c5ae3ba the recorded jobs gained 446 matches without losing any.
+The front end now checks declared domains and literal membership in
+source order, equation definitions, model lists and embedded tuple data.
+It accepts delimited tables and uses separate compile-time arithmetic.
+Decimal retries and outward slope midpoints resolved the remaining
+generated MCP differences. All 1,014 generated MCPs match. Smooth
+logarithms and reciprocals have derivative and interval implementations.
+A zero multiplier is removable only when both the exact and collected
+forms vanish. The subsequent nonlinear merge compares the
+original and collected operations to the compiled graph. It checks losses
+over the full bounds, limits ordinary rounding to the neighborhood only
+for a local solution, and tracks separate copies of the same term.
+A focused replay gained 457 matches out of 2,364 cases without losses.
+The generated suite gained 31 matches to 4,932/5,000. The table still
+uses the previous full sweep. Next resolve alternative MCP matches,
+check iteration differences and rerun steel and the integrated workflow.
 Keep the reference at 0.6.3 through this phase. Re-record the oracle
 against current main in a distinct cache after closing these gaps.

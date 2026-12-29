@@ -28,15 +28,24 @@ fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
     }
     let mut verdict = Verdict::Solved;
     for r in &p.rows {
-        let Some(at) = r.evaluate(x) else {
-            if r.sense == "n" && r.interval(x).is_some() {
-                continue;
-            }
-            return Ok(Verdict::Undefined);
-        };
         if r.sense == "n" {
+            // A free inequality still has a domain. A singular derivative
+            // alone (for example sqrt(0)) does not make its value undefined.
+            if r.interval(x).is_none()
+                || (r.affine.is_none() && crate::tape::enclosure::original(&r.folded, x).is_none())
+            {
+                if r.affine.is_none()
+                    && crate::algebra::activity::value(&r.folded, x, r.line).is_err()
+                {
+                    return Ok(Verdict::Undefined);
+                }
+                return Err(Diagnostic::gap(r.line, "cannot enclose free CNS equation"));
+            }
             continue;
         }
+        let Some(at) = r.evaluate(x) else {
+            return Ok(Verdict::Undefined);
+        };
         // The folded gradient sets the scale. Only the interval of the
         // equation as written judges a root. A large cancelled offset
         // can leave the solver's reported activity far from zero.
@@ -121,7 +130,7 @@ pub(crate) fn builtin(p: &Problem, s: &Solve, remaining: Option<(i32, f64)>) -> 
 pub(super) fn finish(
     p: &Problem,
     s: &Solve,
-    session: &System,
+    session: &mut System,
     c: Candidate,
     automatic: bool,
 ) -> Result<Solution> {
@@ -164,31 +173,7 @@ pub(super) fn finish(
         result.primal = c.primal;
     }
     if result.model_status == 5 {
-        let unchanged = if p.rows.iter().all(|r| r.affine.is_some()) {
-            !crate::proof::changed(p, &result.primal)?
-        } else if p
-            .rows
-            .iter()
-            .all(|r| r.sense == "n" || r.expression == r.folded)
-        {
-            true
-        } else {
-            crate::proof::quadratic::unchanged(
-                p,
-                &session.graph,
-                &result.primal,
-                &vec![TOL; session.graph.rows()],
-            )
-            .ok_or_else(|| {
-                Diagnostic::gap(
-                    s.line,
-                    "cannot confirm local infeasibility of original CNS equations",
-                )
-            })?
-        };
-        if !unchanged {
-            (result.model_status, result.solve_status) = (7, 4);
-        }
+        (result.model_status, result.solve_status) = session.infeasibility(p, &result.primal)?;
     }
     Ok(result)
 }

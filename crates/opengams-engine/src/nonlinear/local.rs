@@ -9,7 +9,15 @@ use super::{Candidate, Diagnostic, Primal, Problem, Result, System, TOL};
 use std::f64::consts::SQRT_2;
 
 const DENSE: usize = 2000;
-const SMALL: usize = 500;
+pub(super) const SMALL: usize = 500;
+
+// A negative result of a completed descent check is distinct from a
+// missing derivative or an unsupported numerical operation.
+pub(super) enum Minimum {
+    Confirmed,
+    Better(Candidate),
+    Rejected(&'static str),
+}
 
 struct Face {
     scale: Vec<f64>,
@@ -51,6 +59,69 @@ fn signs(n: usize) -> impl Iterator<Item = f64> {
 }
 
 impl System {
+    // IPOPT's objective tolerance can swallow a whole valley. The
+    // reference estimates the objective scale from the raw slopes at
+    // the start, the proposed point, and a nearby point. Such models
+    // need a solve in different units before keeping an optimum. Even
+    // smaller nonzero slopes can signal descent off a rounded plateau.
+    pub(super) fn check_objective_scale(&self, p: &Problem, x: &[f64], at: &Primal) -> Result<()> {
+        const TINY_OBJECTIVE: f64 = 1e-2;
+        let Some((i, objective, coefficient)) = self.objective_equation(at) else {
+            return Ok(());
+        };
+        let row = p
+            .rows
+            .iter()
+            .filter(|r| r.sense != "n")
+            .nth(i)
+            .ok_or_else(|| Diagnostic::gap(self.line, "missing nonlinear objective row"))?;
+        if row.affine.is_some() {
+            return Ok(());
+        }
+        let size_at = |point: &[f64]| {
+            let Ok((_, slopes)) = crate::algebra::activity::gradient(&row.folded, point, row.line)
+            else {
+                return 0.;
+            };
+            let mut size = 0f64;
+            for (j, g) in slopes {
+                if j != objective && p.cols[j].lo < p.cols[j].up {
+                    size = size.max((g / coefficient).abs() * point[j].abs().max(1.));
+                }
+            }
+            size
+        };
+        let size = size_at(x);
+        if size >= TINY_OBJECTIVE {
+            return Ok(());
+        }
+        let mut sample: Vec<_> = p.cols.iter().map(|v| v.initial).collect();
+        let size = size.max(size_at(&sample));
+        if size >= TINY_OBJECTIVE {
+            return Ok(());
+        }
+        for ((y, &a), v) in sample.iter_mut().zip(x).zip(&p.cols) {
+            *y = (a + 0.01 * a.abs().max(1.)).max(v.lo).min(v.up);
+        }
+        let size = size.max(size_at(&sample));
+        if size >= TINY_OBJECTIVE {
+            return Ok(());
+        }
+        if size > 1e-100 {
+            return Err(Diagnostic::gap(
+                row.line,
+                "tiny nonlinear objective requires a scaled solve",
+            ));
+        }
+        if size > 0. && p.cols.len() <= 16 && p.rows.len() <= SMALL {
+            return Err(Diagnostic::gap(
+                row.line,
+                "rounded objective plateau requires a descent check in original units",
+            ));
+        }
+        Ok(())
+    }
+
     fn face(&self, c: &Candidate, at: &Primal) -> Face {
         let p = &self.problem;
         let mut scale = Vec::with_capacity(c.primal.len());
@@ -157,11 +228,10 @@ impl System {
         p: &Problem,
         c: &Candidate,
         at: &Primal,
-    ) -> Result<Option<Candidate>> {
+    ) -> Result<Minimum> {
         self.time_left()?;
         if self.iterations >= self.limit.iterations {
-            return Err(Diagnostic::gap(
-                self.line,
+            return Ok(Minimum::Rejected(
                 "iteration limit before local descent check",
             ));
         }
@@ -190,7 +260,7 @@ impl System {
         let inertia = c.iterations > 0 && c.regularization == 0.;
         let weak = !modes.flat.is_empty();
         if x.len() > SMALL && inertia && !weak && !modes.negative {
-            return Ok(None);
+            return Ok(Minimum::Confirmed);
         }
         let mut starts = self.nearby(x);
         if let (Some(last), Some(endpoint)) = (starts.last_mut(), modes.endpoint) {
@@ -225,31 +295,23 @@ impl System {
             let drop = target - (sign * trial.primal[j] + leak);
             if drop > TOL {
                 if self.primal(p, &trial.primal).is_ok() {
-                    if trial.status != 0 {
-                        return Err(Diagnostic::gap(
-                            self.line,
-                            "nearby iterate disproves local minimum",
-                        ));
-                    }
-                    return Ok(Some(trial));
+                    return Ok(Minimum::Better(trial));
                 }
             } else if drop + 64. * ulp(target) > TOL && moved {
                 unresolved = true;
             }
         }
         if descent || modes.negative {
-            return Err(Diagnostic::gap(
-                self.line,
+            return Ok(Minimum::Rejected(
                 "nonlinear stationary point has a feasible descent or negative curvature",
             ));
         }
         if unresolved || !solved && (weak || !inertia) || probe.incomplete && !returned {
-            return Err(Diagnostic::gap(
-                self.line,
+            return Ok(Minimum::Rejected(
                 "inconclusive restarts near nonlinear point",
             ));
         }
-        Ok(None)
+        Ok(Minimum::Confirmed)
     }
 }
 

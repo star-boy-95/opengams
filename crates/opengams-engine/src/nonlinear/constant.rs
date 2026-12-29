@@ -51,6 +51,7 @@ impl System {
         start: &[f64],
         row: usize,
         price: f64,
+        second: bool,
     ) -> Result<Solution> {
         let limit = self.limit;
         let objective = self.problem.objective.take();
@@ -78,9 +79,9 @@ impl System {
                 let verified = nearby(p, &answer.primal) == Some(true)
                     || crate::proof::quadratic::unchanged(
                         p,
-                        &self.graph,
+                        &mut self.graph,
                         &answer.primal,
-                        &at.tolerances,
+                        super::Claim::Minimum(&at.tolerances),
                     ) == Some(true);
                 answer.levels = at.levels;
                 answer.duals = vec![0.; p.rows.len()];
@@ -110,7 +111,7 @@ impl System {
         };
         self.limit = limit;
         self.problem.objective = objective;
-        let result = super::optimize(self, p, s, start)?;
+        let result = super::optimize(self, p, s, start, second)?;
         if first.model_status == 5 && result.model_status != 2 {
             first.iterations = self.iterations;
             Ok(first)
