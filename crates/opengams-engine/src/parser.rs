@@ -336,9 +336,8 @@ impl Parser<'_> {
                     wait,
                 })
             }
-            "execute_load" | "execute_unload" | "execute_loaddc" | "execute_loadpoint" => {
-                self.exchange()
-            }
+            "execute_load" | "execute_unload" | "execute_loaddc" | "execute_loadpoint"
+            | "execute_loadhandle" => self.exchange(),
             "display" => {
                 self.next();
                 let condition = self.conjunction()?;

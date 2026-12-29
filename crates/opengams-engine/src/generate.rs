@@ -345,6 +345,9 @@ impl Builder {
             return Err(Diagnostic::gap(line, "equation operation limit"));
         }
         let step = match &node.expr {
+            Expr::Call(name, args) if crate::grid::function(name) => {
+                return Err(crate::grid::in_equation(name, args.len(), line));
+            }
             Expr::Call(name, _) if crate::random::distribution(name) => {
                 return Err(Diagnostic::eval(
                     line,
@@ -728,7 +731,8 @@ pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<(Problem, crate::proof::D
     if b.p.options.get("nodlim") == Some(&0.) {
         b.p.options.remove("nodlim");
     }
-    b.hold = b.p.options.get("holdfixed").is_some_and(|&v| v != 0.0);
+    b.hold =
+        b.p.options.get("holdfixed").is_some_and(|&v| v != 0.0) && !crate::grid::ignore_fixed(&b.p);
     if !s.objective.is_empty() {
         let obj = &s.objective;
         let Some(v) = rt.vars.get(obj) else {
