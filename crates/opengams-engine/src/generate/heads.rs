@@ -195,14 +195,11 @@ pub(super) fn walk(
     }
     let mut guard = eq
         .condition
-        .and_then(|id| match &rt.program.exprs[id].expr {
-            Expr::Ref(r) => super::reads::Read::resolve(rt, r),
-            _ => None,
-        });
+        .and_then(|id| super::reads::Guard::resolve(rt, id));
     expand(&groups, &mut frame, &mut |env| {
         if let Some(id) = eq.condition {
-            let take = match guard.as_mut().and_then(|r| r.value(rt, env)) {
-                Some(x) => crate::arithmetic::truth(x),
+            let take = match guard.as_mut() {
+                Some(g) => g.test(rt, env)?,
                 None => rt.condition(id, env)?,
             };
             if !take {
@@ -259,6 +256,42 @@ mod tests {
             assert!(!expected.is_empty());
             assert_eq!(tuples(true), expected);
         }
+    }
+
+    #[test]
+    fn guarded_sums_preserve_eps_addition_order_and_numeric_gate_errors() {
+        let job = Job {
+            source: "set i /n1*n10/, a(i) /n1*n4/, t(i) /n1*n4/; alias(i,j,k);
+                parameter p(i,i,i,*) /n1.n1.n1.q eps,
+                    n2.n1.n2.q 1, n2.n7.n2.q -1,
+                    n3.n1.n3.q 1e16, n3.n3.n3.q 1, n3.n4.n3.q -1e16,
+                    n4.n1.n4.q 1e16, n4.n2.n4.q -1e16, n4.n3.n4.q 1/;
+                variables x(i,i); equations e(i,i), f(i,i);
+                e(a(i),t(j))$(sum(k,p(i,k,j,'q'))$(ord(i)=ord(j))).. x(i,j)=e=1;
+                f(a(i),t(j))$(sum(k,p(i,k,j,'q'))$(0 and 1/0)).. x(i,j)=e=1;
+                model m/all/;"
+                .into(),
+            ..Default::default()
+        };
+        let src = source::preprocess(&job).unwrap();
+        let program = parser::parse(&src).unwrap();
+        let mut rt = Runtime::new(&program, &src, &job.options);
+        rt.run().unwrap();
+        let rows = |name: &str| {
+            let eq = rt.models.definitions[name];
+            let mut domain = Domain::build(&rt, &eq.head.args, &Env::new(), false)?;
+            domain.filters.extend(eq.condition);
+            assert!(blocks(&rt, eq, &domain).is_some());
+            assert!(super::super::reads::Guard::resolve(&rt, eq.condition.unwrap()).is_some());
+            let mut result = Vec::new();
+            walk(&rt, eq, &domain, &mut |env| {
+                result.push(rt.labels.key(env.get("i").unwrap()).join("."));
+                Ok(())
+            })?;
+            Ok::<_, Diagnostic>(result)
+        };
+        assert_eq!(rows("e").unwrap(), ["n1", "n4"]);
+        assert_eq!(rows("f").unwrap_err().message, "Division by zero");
     }
 
     #[test]

@@ -117,9 +117,6 @@ pub(super) fn select<'a>(
         return None;
     };
     let read = reads.get(guard)?;
-    let Source::Parameter(source) = read.source else {
-        return None;
-    };
     let control = match rt.program.exprs[control].expr {
         Expr::Binary(Op::When, base, _) => base,
         _ => control,
@@ -130,6 +127,21 @@ pub(super) fn select<'a>(
     if r.name != *axis || !r.args.is_empty() || !r.attr.is_empty() {
         return None;
     }
+    let mut labels = Vec::new();
+    records(read, rt, env, axis, |label, _| labels.push(label))?;
+    Some(Selection { axis, labels })
+}
+
+fn records(
+    read: &Read<'_>,
+    rt: &Runtime<'_>,
+    env: &Env,
+    axis: &str,
+    mut take: impl FnMut(Label, f64),
+) -> Option<()> {
+    let Source::Parameter(source) = read.source else {
+        return None;
+    };
     let members = rt.set(axis)?;
     // Bound the selection buffer and stay below the dense visit limit.
     if members.dim != 1 || !(4..=100_000).contains(&members.elements.len()) {
@@ -166,7 +178,6 @@ pub(super) fn select<'a>(
     if slot < fixed.len() && fixed.len() <= 2 && source.values.len() > 100_000 {
         return None;
     }
-    let mut labels = Vec::new();
     if slot == fixed.len() {
         for (key, &value) in source.values.range(fixed.clone()..) {
             let Some(tail) = key.strip_prefix(fixed.as_slice()) else {
@@ -174,17 +185,18 @@ pub(super) fn select<'a>(
             };
             let &[label] = tail else { return None };
             if crate::arithmetic::truth(value) && members.elements.contains_key(tail) {
-                labels.push(label);
+                take(label, value);
             }
         }
     } else if let Some(scan) = source.reverse.remaining(&source.values, slot, &fixed) {
         fixed.insert(slot, 0);
         for label in scan {
             fixed[slot] = label;
-            if members.elements.contains_key(&[label][..])
-                && crate::arithmetic::truth(source.get(&fixed))
-            {
-                labels.push(label);
+            if members.elements.contains_key(&[label][..]) {
+                let value = source.get(&fixed);
+                if crate::arithmetic::truth(value) {
+                    take(label, value);
+                }
             }
         }
     } else {
@@ -194,12 +206,84 @@ pub(super) fn select<'a>(
                 return None;
             };
             fixed[slot] = label;
-            if crate::arithmetic::truth(source.get(&fixed)) {
-                labels.push(label);
+            let value = source.get(&fixed);
+            if crate::arithmetic::truth(value) {
+                take(label, value);
             }
         }
     }
-    Some(Selection { axis, labels })
+    Some(())
+}
+
+/// A row guard can test a data reference or a single-parameter sum,
+/// optionally behind a dollar condition. Test the condition numerically
+/// on each row, before binding any key in the guarded expression.
+pub(super) struct Guard<'a> {
+    gate: Option<Id>,
+    value: Id,
+    read: Read<'a>,
+    axis: Option<&'a str>,
+}
+
+impl<'a> Guard<'a> {
+    pub(super) fn resolve(rt: &'a Runtime<'_>, id: Id) -> Option<Self> {
+        let expr = |i: Id| &rt.program.exprs[i].expr;
+        let (value, gate) = match *expr(id) {
+            Expr::Binary(Op::When, value, gate) => (value, Some(gate)),
+            _ => (id, None),
+        };
+        let (r, axis) = match expr(value) {
+            Expr::Ref(r) => (r, None),
+            Expr::Call(name, args) if name == "sum" => {
+                let &[domain, body] = args.as_slice() else {
+                    return None;
+                };
+                let (Expr::Ref(index), Expr::Ref(r)) = (expr(domain), expr(body)) else {
+                    return None;
+                };
+                if !index.args.is_empty() || !index.attr.is_empty() || !r.attr.is_empty() {
+                    return None;
+                }
+                (r, Some(index.name.as_str()))
+            }
+            _ => return None,
+        };
+        Some(Self {
+            gate,
+            value,
+            read: Read::resolve(rt, r)?,
+            axis,
+        })
+    }
+
+    pub(super) fn test(&mut self, rt: &Runtime<'_>, env: &Env) -> Result<bool> {
+        use crate::arithmetic::{binary, truth};
+        if let Some(id) = self.gate
+            && !truth(rt.eval(id, env)?)
+        {
+            return Ok(false);
+        }
+        if let Some(axis) = self.axis {
+            // Missing records add positive zero. The same ordered additions
+            // as Runtime::aggregate preserve EPS, cancellation and overflow.
+            let line = rt.program.exprs[self.value].line;
+            let mut sum = Ok(0.);
+            if !env.controls(axis)
+                && records(&self.read, rt, env, axis, |_, v| {
+                    if let Ok(total) = sum {
+                        sum = binary(Op::Add, total, v, line);
+                    }
+                })
+                .is_some()
+            {
+                return sum.map(truth);
+            }
+        } else if let Some(x) = self.read.value(rt, env) {
+            return Ok(truth(x));
+        }
+        // Only retry the value. The gate may have observable effects.
+        rt.eval(self.value, env).map(truth)
+    }
 }
 
 pub(super) struct Selection<'a> {
