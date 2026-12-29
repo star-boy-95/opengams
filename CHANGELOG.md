@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `$declareAndLoad` declares GDX symbols and loads their records at compile time.
 - MCP `objVal` reports the maximum absolute projected residual, or NA when it is unavailable.
 - Clarified which `ifthen` conditions OpenGAMS accepts in equations.
 - Checking solutions takes less time for equations with scaled terms.

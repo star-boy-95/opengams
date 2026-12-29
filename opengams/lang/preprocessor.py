@@ -1531,26 +1531,85 @@ class Preprocessor:
     def _do_gdxload(self, name: str, tag: str, text: str, end: int) -> None:
         """One $load with a temporary input file, preserving a surrounding $gdxIn."""
         self._no_tag(name, tag)
-        self._require_file_io("$gdxLoad")
+        name = "declareAndLoad" if name == "declareandload" else "gdxLoad"
+        self._require_file_io(f"${name}")
         file, items = _take_word(text[end:])
         if not file:
-            self._fail("$gdxLoad needs a file name")
+            self._fail(f"${name} needs a file name")
         items, more, tail = items.partition("$")
+        if name == "declareAndLoad" and items.strip(" ;"):
+            self._fail("$declareAndLoad takes only a file name")
         previous, opened = self.gdx_in, self.gdx_open["gdxin"]
         self.gdx_in, self.gdx_open["gdxin"] = None, True
         try:
             if not self.dry_run:
                 path = self._find_file(file, extension=".gdx")
                 if path is None:
-                    self._fail(f"$gdxLoad file not found: {file}")
+                    self._fail(f"${name} file not found: {file}")
                 with self._errors():
                     self.gdx_in = open_data(path)
+                    if name == "declareAndLoad":
+                        items = self._declare_file(self.gdx_in)
             self._load("load", "", items, 0)
         finally:
             self._close_gdx("gdxin")
             self.gdx_in, self.gdx_open["gdxin"] = previous, opened
         if more:
             self._govern(text, len(text) - len(tail) - 1)
+
+    _do_declareandload = _do_gdxload
+
+    def _declare_file(self, file: DataFile) -> str:
+        """Declare the file's symbols before loading their records, with domains before dependents."""
+        from opengams.gdx.context import check_declarable
+
+        table = self.symbols
+        items = [LoadItem(s.name, s.name) for s in file.symbols.values()]
+        domains = {}
+        for key, symbol in file.symbols.items():
+            check_declarable(symbol)
+            domain = symbol.domain or ["*"] * symbol.dim
+            if symbol.kind == "alias":
+                domain = [symbol.alias_of]
+            # Only identifiers may enter generated declarations. Descriptions are quoted separately.
+            if not all(re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,62}", n) for n in [symbol.name, *(d for d in domain if d != "*")]):
+                self._fail(f"$declareAndLoad: invalid name or domain of {symbol.name!r}")
+            domains[key] = domain
+
+        targets = []
+        for item, _ in domains_first(items, str.lower, lambda n: domains.get(n, []), lambda _: []):
+            key = item.target.lower()
+            s = file.symbols[key]
+            domain = domains[key]
+            for d in domain:
+                if d != "*" and table.kinds.get(d.lower()) != "set":
+                    self._fail(f"$declareAndLoad: unknown or circular domain {d!r} of {s.name!r}")
+            old = table.kinds.get(key)
+            if s.kind == "alias":
+                if old and table.resolve(key) != table.resolve(s.alias_of):
+                    self._fail(f"$declareAndLoad: incompatible alias {s.name!r}")
+                if not old:
+                    self._emit(f"Alias ({s.alias_of},{s.name});")
+                    table = self.symbols
+                continue
+            if old:
+                previous = table.domains.get(key)
+                subtype = table.types.get(key) or table.loaded_types.get(key)
+                if (old != s.kind or table.resolve(key) != key or table.dimension(key) not in (None, s.dim)
+                        or previous and list(map(table.resolve, previous)) != list(map(table.resolve, domain))
+                        or s.kind == "var" and subtype not in (None, "free", s.subtype)
+                        or s.kind == "equ" and subtype not in (None, s.subtype)
+                        or s.kind == "set" and (key in table.singletons) != (s.subtype == "singleton")):
+                    self._fail(f"$declareAndLoad: incompatible declaration of {s.name!r}")
+            kind = {"set": "Set", "par": "Parameter" if domain else "Scalar", "var": "Variable", "equ": "Equation"}[s.kind]
+            if s.kind == "var" or s.kind == "set" and s.subtype == "singleton":
+                kind = f"{s.subtype} {kind}"
+            indices = f"({','.join(domain)})" if domain else ""
+            description = " ".join(s.text.splitlines()).replace('"', '""')
+            self._emit(f'{kind} {s.name}{indices} "{description}";')
+            table = self.symbols
+            targets.append(s.name)
+        return " ".join(targets)
 
     def _gdx(self, name: str, tag: str, text: str, end: int) -> None:
         self._no_tag(name, tag)
