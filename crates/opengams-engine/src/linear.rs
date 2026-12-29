@@ -20,11 +20,88 @@ fn clean(x: f64, tol: f64) -> f64 {
 
 pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let start = std::time::Instant::now();
-    let out = choose(p, s, requested)?;
-    if out.model_status == 1 && requested != "bnb" && p.cols.iter().any(|v| v.integer) {
-        return recheck::check(p, s, out, start);
+    let mut out = choose(p, s, requested)?;
+    if s.kind == "mip" && p.cols.iter().any(|v| v.integer) {
+        if out.model_status == 1 && requested != "bnb" {
+            out = recheck::check(p, s, out, start)?;
+        }
+        if matches!(out.model_status, 1 | 2 | 8 | 16) && !out.primal.is_empty() {
+            (out.duals, out.reduced) = fixed_prices(p, s, &out, start).unwrap_or_else(|| {
+                use crate::arithmetic::NA;
+                (vec![NA; p.rows.len()], vec![NA; p.cols.len()])
+            });
+        }
     }
     Ok(out)
+}
+
+// Like the reference registry, price the incumbent with an independently
+// verified continuous solve. Only the two price vectors may leave this step.
+fn fixed_prices(
+    p: &Problem,
+    s: &Solve,
+    incumbent: &Solution,
+    start: std::time::Instant,
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    if p.options.get("requestmarginals") == Some(&0.)
+        || p.options.get("iterlim").is_some_and(|&n| n <= 0.)
+        || incumbent.primal.len() != p.cols.len()
+    {
+        return None;
+    }
+    let mut lp = p.clone();
+    for (col, &value) in lp.cols.iter_mut().zip(&incumbent.primal) {
+        col.initial = value;
+        if col.integer {
+            let fixed = value.round_ties_even();
+            if !(col.lo..=col.up).contains(&fixed) {
+                return None;
+            }
+            col.initial = fixed;
+            col.lo = fixed;
+            col.up = fixed;
+            col.integer = false;
+        }
+    }
+    let seconds = p.options.get("reslim").copied().unwrap_or(60.) - start.elapsed().as_secs_f64();
+    if seconds <= 0. {
+        return None;
+    }
+    lp.options.insert("reslim".into(), seconds);
+    let stmt = Solve {
+        kind: "lp".into(),
+        ..s.clone()
+    };
+    let prices = choose(&lp, &stmt, "auto").ok()?;
+    if prices.model_status != 1
+        || prices.duals.len() != p.rows.len()
+        || prices.reduced.len() != p.cols.len()
+    {
+        return None;
+    }
+    // A solver may eliminate fixed columns. Recover their reduced costs
+    // from the original objective (column zero) and unscaled row prices.
+    let mut reduced = prices.reduced;
+    for (j, col) in p.cols.iter().enumerate() {
+        if col.integer {
+            reduced[j] = f64::from(j == 0);
+        }
+    }
+    for (row, &price) in p.rows.iter().zip(&prices.duals) {
+        if price != 0. {
+            for (&j, &slope) in &row.affine.as_ref()?.terms {
+                if p.cols[j].integer {
+                    reduced[j] -= price * slope;
+                }
+            }
+        }
+    }
+    prices
+        .duals
+        .iter()
+        .chain(&reduced)
+        .all(|x| x.is_finite())
+        .then_some((prices.duals, reduced))
 }
 
 fn choose(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
@@ -419,6 +496,23 @@ mod tests {
         assert_eq!(record["model_status"], 1, "{out}");
         assert_eq!(record["best_bound"], 6.);
         assert_eq!(record["primal"], json!([6., 2.]));
+    }
+
+    #[test]
+    fn fixed_prices_leave_incumbent_intact_and_reach_statements() {
+        let out = run(&Job {
+            source: "integer variable x; variable z; equations o,e; o..z=e=3*x; e..2*x=l=5; model m/all/; option mip=bnb; solve m using mip max z; scalar a; a=x.m; m.requestmarginals=0; solve m using mip max z;".into(),
+            ..Default::default()
+        });
+        let first = &out["solves"][0];
+        assert_eq!(first["primal"], json!([6., 2.]), "{out}");
+        assert_eq!(first["best_bound"], 6.);
+        assert_eq!(first["duals"], json!([1., 0.]));
+        assert_eq!(out["state"]["params"]["a"]["records"], json!([[[], 3.]]));
+        assert_eq!(out["solves"][1]["primal"], first["primal"]);
+        assert_eq!(out["solves"][1]["reduced_costs"], json!(["NA", "NA"]));
+        assert_eq!(out["solves"][1]["duals"], json!(["NA", "NA"]));
+        assert_eq!(out["state"]["models"]["m"]["results"]["marginals"], 0.);
     }
 
     #[test]
