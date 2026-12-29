@@ -83,6 +83,9 @@ pub struct Options {
     /// Optional host limit on output materialization, never on evaluation.
     #[serde(skip)]
     pub display_limit: Option<usize>,
+    /// Host default in seconds. Program and model options take precedence.
+    #[serde(skip)]
+    pub default_reslim: Option<u32>,
     pub filename: Option<String>,
     pub check_only: bool,
     pub max_passes: Option<usize>,
@@ -107,6 +110,7 @@ impl Default for Options {
         Self {
             output: Output::Full,
             display_limit: None,
+            default_reslim: None,
             filename: None,
             check_only: false,
             max_passes: None,

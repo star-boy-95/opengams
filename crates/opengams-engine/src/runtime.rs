@@ -113,7 +113,10 @@ impl<'a> Runtime<'a> {
                 ("optcr".into(), 1e-6),
                 ("optca".into(), 1e-9),
                 ("iterlim".into(), 100_000.),
-                ("reslim".into(), 60.),
+                (
+                    "reslim".into(),
+                    f64::from(options.default_reslim.unwrap_or(60)),
+                ),
             ]),
             formats: BTreeMap::new(),
             solver_names: BTreeMap::new(),
