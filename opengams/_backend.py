@@ -23,24 +23,38 @@ def select():
         raise OpenGAMSError("OPENGAMS_BACKEND must be python, rust or auto")
     try:
         import opengams_fast as engine
-        if getattr(engine, "ABI_VERSION", None) != 2 or getattr(engine, "__version__", None) != __version__:
+
+        if (
+            getattr(engine, "ABI_VERSION", None) != 2
+            or getattr(engine, "__version__", None) != __version__
+        ):
             raise ImportError("incompatible opengams-fast version or ABI")
     except (ImportError, OSError) as exc:
         if mode == "rust":
-            raise OpenGAMSError(f"Rust engine unavailable. Install opengams-fast=={__version__} ({exc})") from exc
+            raise OpenGAMSError(
+                f"Rust engine unavailable. Install opengams-fast=={__version__} ({exc})"
+            ) from exc
         return mode, None
     return mode, engine
 
 
 # These checks avoid unnecessary work. The speculative worker never gets a
 # command host, even for an effect introduced by an include or substitution.
-_EXTERNAL = re.compile(r"\b(?:execute(?:_async|tool)?|put_utilit(?:y|ies)|(?:on)?embeddedcode|shell|stdin)\b|\$call", re.I)
-_FILES = re.compile(r"[$%]|\b(?:files?|put\w*|execute_\w+|embeddedcode|execute)\b", re.I)
+_EXTERNAL = re.compile(
+    r"\b(?:execute(?:_async|tool)?|put_utilit(?:y|ies)|(?:on)?embeddedcode|shell|stdin)\b|\$call",
+    re.IGNORECASE,
+)
+_FILES = re.compile(
+    r"[$%]|\b(?:files?|put\w*|execute_\w+|embeddedcode|execute)\b", re.IGNORECASE
+)
 
 
 def fallback(reason, line=0, filename=None):
     where = f"{filename or '<input>'}:{line or '?'}"
-    print(" ".join(f"OpenGAMS auto {where} using Python ({reason})".split()), file=sys.stderr)
+    print(
+        " ".join(f"OpenGAMS auto {where} using Python ({reason})".split()),
+        file=sys.stderr,
+    )
 
 
 def verification_limit(engine):
@@ -53,16 +67,28 @@ def invoke(engine, payload, directory):
     # -I avoids importing code from the model directory. Use the same packages
     # as the caller, including when running from a source checkout.
     roots = [str(Path(p).resolve().parents[1]) for p in (__file__, engine.__file__)]
-    command = ("import sys; sys.path[:0] = sys.argv[1:]; "
-               "from opengams._native_worker import main; main()")
+    command = (
+        "import sys; sys.path[:0] = sys.argv[1:]; "
+        "from opengams._native_worker import main; main()"
+    )
     try:
         proc = subprocess.run(
-            [sys.executable, "-I", "-c", command, *roots], cwd=directory,
-            input=payload.encode(), capture_output=True, check=False,
+            [sys.executable, "-I", "-c", command, *roots],
+            cwd=directory,
+            input=payload.encode(),
+            capture_output=True,
+            check=False,
         )
         if proc.returncode:
-            raise OpenGAMSError(f"Rust worker failed ({proc.returncode}): {proc.stderr.decode(errors='replace')}")
-        return json.loads(proc.stdout)
+            raise OpenGAMSError(
+                f"Rust worker failed ({proc.returncode}): {proc.stderr.decode(errors='replace')}"
+            )
+        reply = json.loads(proc.stdout)
+        if not isinstance(reply, dict) or not any(
+            k in reply for k in ("error", "unsupported", "state", "log")
+        ):
+            raise OpenGAMSError("Invalid Rust worker reply")
+        return reply
     except (OSError, ValueError) as exc:
         raise OpenGAMSError(f"Rust worker failed: {exc}") from exc
 
@@ -72,31 +98,57 @@ def run(rt, source, *, manage_targets=None, on_report=None):
     if engine is None:
         return None
     if ((rt.solve_callback or rt.record_solve) and manage_targets is None) or any(
-        (rt.ctx.names, rt.ctx.sets, rt.ctx.params, rt.ctx.vars, rt.ctx.eqs, rt.ctx.models, rt.ctx.source)
+        (
+            rt.ctx.names,
+            rt.ctx.sets,
+            rt.ctx.params,
+            rt.ctx.vars,
+            rt.ctx.eqs,
+            rt.ctx.models,
+            rt.ctx.source,
+        )
     ):
         if mode == "auto":
             return None
-        raise NotSupportedError("Rust engine unsupported: custom callbacks or a continuing runtime")
+        raise NotSupportedError(
+            "Rust engine unsupported: custom callbacks or a continuing runtime"
+        )
     external = _EXTERNAL.search(source)
     if mode == "auto" and external:
-        fallback("external effect", source.count("\n", 0, external.start()) + 1, rt.filename)
+        fallback(
+            "external effect", source.count("\n", 0, external.start()) + 1, rt.filename
+        )
         return None
-    direct = mode == "rust" and rt.allow_exec and bool(external or re.search(r"[%]|\$\w*include", source, re.I))
+    direct = (
+        mode == "rust"
+        and rt.allow_exec
+        and bool(external or re.search(r"[%]|\$\w*include", source, re.IGNORECASE))
+    )
     io = rt.allow_file_io and bool(direct or _FILES.search(source))
-    opts = dict(
-        filename=os.fspath(rt.filename) if rt.filename else None, check_only=rt.check_only,
-        allow_file_io=io, allow_exec=io and rt.allow_exec, attach_host=direct, solver=rt.forced_solver,
-        io_root=str(Path(rt.base_dir).resolve()) if io else None,
-        max_passes=None if math.isinf(rt.max_passes) else int(rt.max_passes),
-        gams_args=dict(rt.gams_args or {}), output="summary" if on_report else "detailed", ipopt_tolerances=manage_targets or {},
-        param_overrides={
-            k: [[list(key) if isinstance(key, tuple) else key, x] for key, x in v.items()]
-            if isinstance(v, dict) and any(isinstance(key, tuple) for key in v) else v
+    opts = {
+        "filename": os.fspath(rt.filename) if rt.filename else None,
+        "check_only": rt.check_only,
+        "allow_file_io": io,
+        "allow_exec": io and rt.allow_exec,
+        "attach_host": direct,
+        "solver": rt.forced_solver,
+        "io_root": str(Path(rt.base_dir).resolve()) if io else None,
+        "max_passes": None if math.isinf(rt.max_passes) else int(rt.max_passes),
+        "gams_args": dict(rt.gams_args or {}),
+        "output": "summary" if on_report else "detailed",
+        "ipopt_tolerances": manage_targets or {},
+        "param_overrides": {
+            k: [
+                [list(key) if isinstance(key, tuple) else key, x]
+                for key, x in v.items()
+            ]
+            if isinstance(v, dict) and any(isinstance(key, tuple) for key in v)
+            else v
             for k, v in rt.param_overrides.items()
         },
-    )
+    }
     try:
-        payload = json.dumps(dict(source=source, options=opts), allow_nan=False)
+        payload = json.dumps({"source": source, "options": opts}, allow_nan=False)
     except (ValueError, TypeError) as exc:
         if mode == "auto":
             return None
@@ -115,9 +167,11 @@ def run(rt, source, *, manage_targets=None, on_report=None):
                 if mode == "auto":
                     fallback(exc, filename=rt.filename)
                     return None
-                raise NotSupportedError(f"Rust engine cannot stage model files: {exc}") from exc
+                raise NotSupportedError(
+                    f"Rust engine cannot stage model files: {exc}"
+                ) from exc
             opts["io_root"] = str(stage)
-            payload = json.dumps(dict(source=source, options=opts), allow_nan=False)
+            payload = json.dumps({"source": source, "options": opts}, allow_nan=False)
             out = invoke(engine, payload, stage)
             if "error" in out or "unsupported" not in out:
                 try:
@@ -131,7 +185,9 @@ def run(rt, source, *, manage_targets=None, on_report=None):
         if mode == "auto":
             fallback(gap["message"], gap.get("line"), gap.get("file") or rt.filename)
             return None
-        if gap["message"].startswith(("IPOPT unavailable", "nonlinear verification needs system MPFR")):
+        if gap["message"].startswith(
+            ("IPOPT unavailable", "nonlinear verification needs system MPFR")
+        ):
             gap["message"] = verification_limit(engine) or gap["message"]
         raise diagnostic(gap, unsupported=True)
     if on_report:

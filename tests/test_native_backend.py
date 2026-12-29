@@ -20,7 +20,7 @@ from opengams.errors import EvaluationError, NotSupportedError, OpenGAMSError
 from opengams.studio.server import handle_run_request
 
 WHEEL = importlib.util.find_spec("opengams_fast") is not None
-DIAGNOSTIC = dict(kind="EvaluationError", message="original", line=3, col=0, file="inner.inc", chain=[["main.gms", 2]])
+DIAGNOSTIC = {"kind": "EvaluationError", "message": "original", "line": 3, "col": 0, "file": "inner.inc", "chain": [["main.gms", 2]]}
 LP = "variable z; equation e; e.. z=g=3; model m/all/; solve m using lp min z;"
 
 
@@ -88,6 +88,23 @@ class Selection(unittest.TestCase):
         ), patch.object(_backend, "invoke", side_effect=AssertionError("speculative execution")):
             opengams.run_gams("execute 'echo once >> note.txt';", base_dir=folder, allow_exec=True)
             self.assertEqual(Path(folder, "note.txt").read_text().strip(), "once")
+
+    def test_malformed_worker_reply(self):
+        with (
+            patch("subprocess.run", return_value=SimpleNamespace(returncode=0, stdout=b"{}")),
+            self.assertRaisesRegex(OpenGAMSError, "Invalid Rust worker reply"),
+        ):
+            _backend.invoke(SimpleNamespace(__file__=__file__), "{}", None)
+
+    def test_linked_inputs_are_not_staged(self):
+        from opengams._native_files import snapshot
+
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as work:
+            root, stage = Path(folder), Path(work)
+            (root / "file").touch()
+            os.link(root / "file", root / "alias")
+            with self.assertRaisesRegex(OSError, "link or special file"):
+                snapshot(root, stage)
 
     def test_publish_rolls_back(self):
         from opengams._native_files import publish, snapshot

@@ -26,7 +26,10 @@ def entries(root):
     while pending:
         for path in pending.pop().iterdir():
             info = path.lstat()
-            if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            if (
+                getattr(info, "st_file_attributes", 0)
+                & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
                 raise OSError(f"cannot stage reparse point {path.name}")
             if stat.S_ISDIR(info.st_mode):
                 pending.append(path)
@@ -39,12 +42,10 @@ def snapshot(root, stage):
     """Copy inputs, never hard-link them. Decline unbounded or special trees."""
     before = {}
     total = 0
-    count = 0
     if stage.is_relative_to(root):
         raise OSError("temporary directory inside model tree")
-    for path, info in entries(root):
+    for count, (path, info) in enumerate(entries(root), 1):
         rel = path.relative_to(root)
-        count += 1
         total += info.st_size
         if count > 10000 or total > 512 * 1024**2:
             raise OSError("model directory too large to stage")
@@ -56,6 +57,15 @@ def snapshot(root, stage):
     return before
 
 
+def sibling(source, parent, cleanup):
+    fd, name = tempfile.mkstemp(dir=parent)
+    os.close(fd)
+    tmp = Path(name)
+    cleanup.callback(tmp.unlink, missing_ok=True)
+    shutil.copy2(source, tmp)
+    return tmp
+
+
 def publish(root, stage, before):
     """Prepare complete siblings first, then replace, rolling back on failure."""
     with ExitStack() as dirs, ExitStack() as cleanup, ExitStack() as rollback:
@@ -65,22 +75,18 @@ def publish(root, stage, before):
             if stat.S_ISDIR(info.st_mode) or digest(path) == before.get(rel):
                 continue
             dest = root / rel
-            if dest.resolve() != dest or (digest(dest) if dest.exists() else None) != before.get(rel):
+            if dest.resolve() != dest or (
+                digest(dest) if dest.exists() else None
+            ) != before.get(rel):
                 raise OSError(f"output changed during execution: {rel}")
             for parent in reversed(dest.parents):
                 if not parent.exists():
                     parent.mkdir()
                     dirs.callback(parent.rmdir)
 
-            def sibling(source):
-                fd, name = tempfile.mkstemp(dir=dest.parent)
-                os.close(fd)
-                tmp = Path(name)
-                cleanup.callback(tmp.unlink, missing_ok=True)
-                shutil.copy2(source, tmp)
-                return tmp
-
-            replacements.append((dest, sibling(path), sibling(dest) if dest.exists() else None))
+            new = sibling(path, dest.parent, cleanup)
+            old = sibling(dest, dest.parent, cleanup) if dest.exists() else None
+            replacements.append((dest, new, old))
         for dest, new, old in replacements:
             os.replace(new, dest)
             if old is None:
