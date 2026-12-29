@@ -32,7 +32,7 @@ fn indexed_sum(
         return Some(records.try_fold(0., |total, (k, &value)| {
             let tail = &k[start..];
             if tail.len() != controls.len() {
-                return Err(Diagnostic::gap(1, "sparse index arity"));
+                return Err(Diagnostic::gap(line, "sparse index arity"));
             }
             if controls
                 .iter()

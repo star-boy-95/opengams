@@ -251,7 +251,7 @@ impl Runtime<'_> {
                 format!("Unknown {kind} attribute '.{attr}' on '{name}'"),
             ));
         }
-        let mut plan = Domain::build(self, &r.args, env, false)?;
+        let mut plan = Domain::build(self, &r.args, env, false, r.line)?;
         plan.filters.extend(cond);
         if let Some(bulk) = bulk::prepare(self, &plan, r, which, value) {
             if let Some(out) = self.vars.get_mut(name).or_else(|| self.eqs.get_mut(name)) {

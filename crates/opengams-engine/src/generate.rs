@@ -533,7 +533,8 @@ impl<'a> Builder<'a> {
             Expr::Call(name, args)
                 if matches!(name.as_str(), "sum" | "prod" | "smin" | "smax") && args.len() == 2 =>
             {
-                let mut domain = Domain::build(rt, &[args[0]], env, true)?;
+                let mut domain =
+                    Domain::build(rt, &[args[0]], env, true, rt.program.exprs[id].line)?;
                 let sum = name == "sum";
                 let (op, neutral) = match name.as_str() {
                     "smin" => (Step::Extremum(true), f64::INFINITY),
@@ -730,7 +731,7 @@ impl<'a> Builder<'a> {
     /// The reference compiles both sides before visiting a single row.
     /// A refused literal is a compilation error even under a false guard.
     fn prepare(&mut self, rt: &'a Runtime<'_>, eq: &Equation) -> Result<Domain> {
-        let mut head = Domain::build(rt, &eq.head.args, &Env::new(), false)?;
+        let mut head = Domain::build(rt, &eq.head.args, &Env::new(), false, eq.head.line)?;
         head.filters.extend(eq.condition);
         self.reads.clear();
         // Only explicit controls prevent a nested relation from binding
@@ -760,7 +761,13 @@ impl<'a> Builder<'a> {
                     if self.varying[id]
                         && args.len() == 2
                         && matches!(name.as_str(), "sum" | "prod" | "smin" | "smax")
-                        && let Ok(domain) = Domain::build(rt, &[args[0]], &scopes[frame], true) =>
+                        && let Ok(domain) = Domain::build(
+                            rt,
+                            &[args[0]],
+                            &scopes[frame],
+                            true,
+                            rt.program.exprs[id].line,
+                        ) =>
                 {
                     let child = scopes.len();
                     scopes.push(scope(&scopes[frame], &domain));

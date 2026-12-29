@@ -232,7 +232,8 @@ mod tests {
         rt.run().unwrap();
         for name in ["e", "f"] {
             let eq = rt.models.definitions[name];
-            let mut domain = Domain::build(&rt, &eq.head.args, &Env::new(), false).unwrap();
+            let mut domain =
+                Domain::build(&rt, &eq.head.args, &Env::new(), false, eq.head.line).unwrap();
             domain.filters.extend(eq.condition);
             assert!(blocks(&rt, eq, &domain).is_some());
             let tuples = |fast| {
@@ -279,7 +280,7 @@ mod tests {
         rt.run().unwrap();
         let rows = |name: &str| {
             let eq = rt.models.definitions[name];
-            let mut domain = Domain::build(&rt, &eq.head.args, &Env::new(), false)?;
+            let mut domain = Domain::build(&rt, &eq.head.args, &Env::new(), false, eq.head.line)?;
             domain.filters.extend(eq.condition);
             assert!(blocks(&rt, eq, &domain).is_some());
             assert!(super::super::reads::Guard::resolve(&rt, eq.condition.unwrap()).is_some());
@@ -308,7 +309,8 @@ mod tests {
         let mut rt = Runtime::new(&program, &src, &job.options);
         rt.run().unwrap();
         let eq = rt.models.definitions["e"];
-        let mut domain = Domain::build(&rt, &eq.head.args, &Env::new(), false).unwrap();
+        let mut domain =
+            Domain::build(&rt, &eq.head.args, &Env::new(), false, eq.head.line).unwrap();
         domain.filters.extend(eq.condition);
         assert!(blocks(&rt, eq, &domain).is_none());
         let mut n = 0;
@@ -335,13 +337,14 @@ mod tests {
         let mut rt = Runtime::new(&program, &src, &job.options);
         rt.run().unwrap();
         let eq = rt.models.definitions["e"];
-        let mut domain = Domain::build(&rt, &eq.head.args, &Env::new(), false).unwrap();
+        let mut domain =
+            Domain::build(&rt, &eq.head.args, &Env::new(), false, eq.head.line).unwrap();
         domain.filters.extend(eq.condition);
         assert!(blocks(&rt, eq, &domain).is_none());
         walk(&rt, eq, &domain, &mut |_| panic!("unexpected row")).unwrap();
         // The condition rejected all rows. Without it the four members
         // of a intersect the ten members of s, crossed with six in t.
-        let open = Domain::build(&rt, &eq.head.args, &Env::new(), false).unwrap();
+        let open = Domain::build(&rt, &eq.head.args, &Env::new(), false, eq.head.line).unwrap();
         let mut count = 0;
         walk(&rt, eq, &open, &mut |_| {
             count += 1;

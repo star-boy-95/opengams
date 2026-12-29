@@ -155,7 +155,7 @@ mod tests {
             panic!("expected an assignment")
         };
         let env = Env::new();
-        let plan = Domain::build(&rt, &target.args, &env, false).unwrap();
+        let plan = Domain::build(&rt, &target.args, &env, false, target.line).unwrap();
         let id = |s| rt.labels.find(s).unwrap();
         let zero = vec![id("n1"), id("n2")];
         let normal = vec![id("n2"), id("n1")];
@@ -257,7 +257,8 @@ mod tests {
             let Some(Statement::Assign { target, value, .. }) = program.statements.last() else {
                 panic!("expected an assignment")
             };
-            let plan = Domain::build(&rt, &target.args, &Env::default(), false).unwrap();
+            let plan =
+                Domain::build(&rt, &target.args, &Env::default(), false, target.line).unwrap();
             assert!(plan.scaled_levels(&rt, target, *value).is_none());
         }
     }

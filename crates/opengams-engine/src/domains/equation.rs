@@ -218,7 +218,7 @@ impl<'a> Runtime<'a> {
             return Ok(());
         }
         let env = Env::new();
-        let plan = Domain::build(self, &head.args, &env, false)?;
+        let plan = Domain::build(self, &head.args, &env, false, head.line)?;
         let parts = self.head_parts(head)?;
         let expected = self.dimension(domain);
         if parts.len() != expected {

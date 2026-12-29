@@ -15,6 +15,8 @@ pub(crate) const MAX_VISITS: usize = 50_000_000;
 
 #[derive(Default, Debug)]
 pub struct Domain {
+    /// Origin of the statement or aggregate that owns the walk.
+    line: usize,
     pub axes: Vec<String>,
     pub filters: Vec<Id>,
     implied: Vec<Id>,
@@ -95,8 +97,17 @@ impl Domain {
         }
         Ok(())
     }
-    pub fn build(rt: &Runtime<'_>, items: &[Id], env: &Env, strict: bool) -> Result<Self> {
-        let mut d = Self::default();
+    pub fn build(
+        rt: &Runtime<'_>,
+        items: &[Id],
+        env: &Env,
+        strict: bool,
+        line: usize,
+    ) -> Result<Self> {
+        let mut d = Self {
+            line,
+            ..Self::default()
+        };
         for &id in items {
             d.collect(rt, id, env, strict, true)?;
         }
@@ -160,6 +171,7 @@ impl Domain {
     ) -> Result<()> {
         if !is_set && let Some(order) = self.assignment_order(rt) {
             let scan = Self {
+                line: self.line,
                 axes: order.into_iter().map(|j| self.axes[j].clone()).collect(),
                 ..Self::default()
             };
@@ -179,7 +191,7 @@ impl Domain {
         for name in &self.axes {
             let set = rt
                 .set(name)
-                .ok_or_else(|| Diagnostic::gap(1, "missing domain"))?;
+                .ok_or_else(|| Diagnostic::gap(self.line, "missing domain"))?;
             size = size.saturating_mul(set.elements.len());
             frame.bind(name, Vec::with_capacity(set.dim), false);
         }
@@ -205,6 +217,7 @@ impl Domain {
             // failing predicate cannot mask an earlier failure in visit.
             let mut selected = std::collections::HashMap::new();
             let outer = Self {
+                line: self.line,
                 axes: self.axes.clone(),
                 ..Self::default()
             };
@@ -237,7 +250,7 @@ impl Domain {
             }
             for key in scan.tuples() {
                 if key.len() != self.axes.len() {
-                    return Err(Diagnostic::gap(1, "sparse index arity"));
+                    return Err(Diagnostic::gap(self.line, "sparse index arity"));
                 }
                 let mut present = true;
                 for (name, &label) in self.axes.iter().zip(key) {
@@ -266,7 +279,10 @@ impl Domain {
             Vec::new()
         };
         if size > MAX_VISITS && self.visits(rt, &plan) > MAX_VISITS {
-            return Err(Diagnostic::gap(1, "dense domain exceeds the visit limit"));
+            return Err(Diagnostic::gap(
+                self.line,
+                "dense domain exceeds the visit limit",
+            ));
         }
         self.step(rt, 0, &mut frame, visit, &plan)
     }
@@ -308,7 +324,7 @@ impl Domain {
                         .iter()
                         .map(|n| env.get(n).and_then(|k| k.first()).copied())
                         .collect::<Option<Key>>()
-                        .ok_or_else(|| Diagnostic::gap(1, "missing relation prefix"))?;
+                        .ok_or_else(|| Diagnostic::gap(self.line, "missing relation prefix"))?;
                     let fixed = key.len();
                     let mut scan = |start: &Key| -> Result<()> {
                         for (tuple, _) in set.elements.range(start.clone()..) {
@@ -317,7 +333,10 @@ impl Domain {
                             }
                             let tail = &tuple[fixed..];
                             if tail.len() != *width {
-                                return Err(Diagnostic::gap(1, "inconsistent relation arity"));
+                                return Err(Diagnostic::gap(
+                                    self.line,
+                                    "inconsistent relation arity",
+                                ));
                             }
                             if self.bind_tuple(rt, pos, tail, env) {
                                 self.step(rt, pos + width, env, visit, plan)?;
@@ -343,7 +362,7 @@ impl Domain {
         }
         let set = rt
             .set(name)
-            .ok_or_else(|| Diagnostic::gap(1, "missing domain"))?;
+            .ok_or_else(|| Diagnostic::gap(self.line, "missing domain"))?;
         if set.elements.len() >= 8
             && let Some(scan) = self.axis_scan(rt, pos, env)
         {
@@ -652,7 +671,7 @@ impl Runtime<'_> {
         env: &Env,
         line: usize,
     ) -> Result<f64> {
-        let mut plan = Domain::build(self, &[domain], env, true)?;
+        let mut plan = Domain::build(self, &[domain], env, true, line)?;
         if name == "sum" {
             body = plan.sum_body(self, body);
             if let Some(value) = plan.parameter_sum(self, body, env, line) {
@@ -1052,7 +1071,8 @@ mod tests {
         };
         let mut scope = Env::new();
         scope.bind("t", vec![rt.labels.find("a").unwrap()], false);
-        let domain = Domain::build(&rt, &args[..1], &scope, true).unwrap();
+        let domain =
+            Domain::build(&rt, &args[..1], &scope, true, program.exprs[*value].line).unwrap();
         let plan = domain.segments(&rt, &scope);
         assert!(
             matches!(plan.as_slice(), [None, Some(Segment::Literal(label)), Some(Segment::Same("k"))]

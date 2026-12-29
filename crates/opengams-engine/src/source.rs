@@ -1505,6 +1505,55 @@ mod tests {
         assert_eq!(err.line, 2);
     }
     #[test]
+    fn domain_limits_and_embedded_data_errors_keep_the_include_chain() {
+        use crate::{Job, Options, run};
+        use serde_json::json;
+        let root = std::env::temp_dir().join(format!("og-domain-origin-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let child = root.join("child.inc");
+        let job = Job {
+            source: format!(
+                "set i/i1*i400/;alias(i,j,k);\n* 2\n$include '{}'",
+                child.display()
+            ),
+            options: Options {
+                filename: Some("main.gms".to_owned()),
+                ..Default::default()
+            },
+        };
+        for (src, kind, line, message) in [
+            (
+                "* 1\n* 2\n* 3\n* 4\nscalar t; t=sum((i,j,k),1);",
+                "unsupported",
+                5,
+                "dense domain exceeds the visit limit",
+            ),
+            (
+                "* 1\n* 2\nparameter p(i,j,k);\np(i,j,k)=1;",
+                "unsupported",
+                4,
+                "dense domain exceeds the visit limit",
+            ),
+            (
+                "* 1\n* 2\n* 3\nparameter p(*) / (a 2,b 3) = /;",
+                "error",
+                4,
+                "Missing number after '=' in data entry",
+            ),
+        ] {
+            std::fs::write(&child, src).unwrap();
+            let result = run(&job);
+            let diagnostic = &result[kind];
+            assert_eq!(diagnostic["message"], message, "{result}");
+            assert_eq!(diagnostic["line"], line, "{result}");
+            assert_eq!(diagnostic["file"], json!(child), "{result}");
+            assert_eq!(diagnostic["chain"], json!([["main.gms", 3]]), "{result}");
+        }
+        std::fs::remove_file(child).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn includes_keep_origins_and_argument_scopes() {
         let root = std::env::temp_dir().join(format!("og-source-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();

@@ -161,7 +161,7 @@ mod tests {
             panic!("expected an assignment")
         };
         let env = Env::new();
-        let plan = Domain::build(&rt, &target.args, &env, false).unwrap();
+        let plan = Domain::build(&rt, &target.args, &env, false, target.line).unwrap();
         let mut guard = plan.prepare_guard(&rt, target, *id, &env).unwrap();
         let mut accepted = 0;
         plan.walk(&rt, &env, &mut |scope| {

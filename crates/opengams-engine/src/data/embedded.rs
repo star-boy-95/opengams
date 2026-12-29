@@ -129,7 +129,7 @@ impl<'a> Choices<'a> {
                 Keys::Literal(_) => rows.push(row),
                 _ if pair || row.keys.has_match() => {
                     return Err(Diagnostic::parse(
-                        0,
+                        line,
                         0,
                         "Embedded values with dynamic matching are not supported",
                     ));
@@ -276,7 +276,7 @@ impl<'a> Data<'a> {
             self.skip(char::is_whitespace);
             if self.rest.is_empty() || self.rest.starts_with(',') {
                 return Err(Diagnostic::parse(
-                    0,
+                    line,
                     0,
                     "Missing number after '=' in data entry",
                 ));

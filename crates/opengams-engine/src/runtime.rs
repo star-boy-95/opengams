@@ -459,7 +459,7 @@ impl<'a> Runtime<'a> {
                 }
             }
         }
-        let mut plan = Domain::build(self, &target.args, env, false)?;
+        let mut plan = Domain::build(self, &target.args, env, false, target.line)?;
         let mut guard = if is_set {
             cond.and_then(|id| plan.prepare_guard(self, target, id, env))
         } else {

@@ -206,7 +206,7 @@ impl Runtime<'_> {
         let mut n = 0usize;
         match kind {
             Loop::Domain(id) => {
-                let domain = Domain::build(self, &[*id], env, true)?;
+                let domain = Domain::build(self, &[*id], env, true, line)?;
                 let mut scope = env.clone();
                 let mut size = 1usize;
                 let mut values = Vec::new();
