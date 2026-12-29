@@ -241,9 +241,18 @@ impl<'a> Builder<'a> {
         let line = rt.program.exprs[id].line;
         let mut factors = Vec::new();
         let mut first = id;
-        while let Expr::Binary(op @ (Op::Mul | Op::Div), a, b) = rt.program.exprs[first].expr {
-            factors.push((op, b));
-            first = a;
+        loop {
+            match &rt.program.exprs[first].expr {
+                Expr::Binary(op @ (Op::Mul | Op::Div), a, b) => {
+                    factors.push((*op, *b));
+                    first = *a;
+                }
+                Expr::Chain(chain) if chain.product() => {
+                    factors.extend(chain.links.iter().rev().map(|link| (link.op, link.right)));
+                    first = chain.first;
+                }
+                _ => break,
+            }
         }
         factors.push((Op::Mul, first));
         let start = ops.len();
@@ -363,7 +372,10 @@ impl<'a> Builder<'a> {
     fn expr(&mut self, rt: &Runtime<'_>, id: Id, env: &Env, ops: &mut Vec<Step>) -> Result<()> {
         let node = &rt.program.exprs[id];
         let line = node.line;
-        self.instructions += 1;
+        self.instructions += match &node.expr {
+            Expr::Chain(chain) => chain.links.len(),
+            _ => 1,
+        };
         if self.instructions > 20_000_000 {
             return Err(Diagnostic::gap(line, "equation operation limit"));
         }
@@ -413,6 +425,20 @@ impl<'a> Builder<'a> {
                     return self.expr(rt, *a, env, ops);
                 }
                 Step::Number(0.0)
+            }
+            Expr::Chain(chain) if chain.product() && self.varying[id] => {
+                return self.product(rt, id, env, ops);
+            }
+            Expr::Chain(chain) if !chain.logical() => {
+                self.expr(rt, chain.first, env, ops)?;
+                for link in &chain.links {
+                    self.expr(rt, link.right, env, ops)?;
+                    if link.op == Op::Div {
+                        self.reductions.push((ops.len(), Reduction::Quotient));
+                    }
+                    ops.push(Step::Binary(link.op));
+                }
+                return Ok(());
             }
             Expr::Binary(Op::Mul | Op::Div, _, _) if self.varying[id] => {
                 return self.product(rt, id, env, ops);
@@ -668,6 +694,7 @@ impl<'a> Builder<'a> {
                 }
                 Expr::Neg(a) | Expr::Not(a) => todo.push((*a, frame)),
                 Expr::Binary(_, a, b) => todo.extend([(*b, frame), (*a, frame)]),
+                Expr::Chain(chain) => todo.extend(chain.operands().rev().map(|a| (a, frame))),
                 _ => (),
             }
         }

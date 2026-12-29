@@ -348,6 +348,15 @@ impl<'a> Runtime<'a> {
             Expr::Number(x) => Some(*x),
             Expr::Neg(x) => Some(arithmetic::neg(self.fixed_value(*x)?)),
             Expr::Not(x) => Some(flag(!truth(self.fixed_value(*x)?))),
+            Expr::Chain(chain) => {
+                chain
+                    .links
+                    .iter()
+                    .try_fold(self.fixed_value(chain.first)?, |a, link| {
+                        arithmetic::binary(link.op, a, self.fixed_value(link.right)?, link.line)
+                            .ok()
+                    })
+            }
             Expr::Binary(op, a, b) => {
                 arithmetic::binary(*op, self.fixed_value(*a)?, self.fixed_value(*b)?, node.line)
                     .ok()

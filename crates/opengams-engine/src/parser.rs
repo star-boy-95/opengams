@@ -727,10 +727,7 @@ impl Parser<'_> {
         };
         loop {
             let tok = self.peek();
-            if !matches!(tok.kind, Kind::Name | Kind::Op) {
-                break;
-            }
-            let Some((op, prec)) = Op::parse(&tok.text.to_ascii_lowercase()) else {
+            let Some((op, prec)) = self.infix() else {
                 break;
             };
             if prec < min
@@ -741,13 +738,53 @@ impl Parser<'_> {
             let line = tok.line;
             self.pos += 1;
             let right = self.expr(prec + 1, depth + 1)?;
-            left = self
-                .program
-                .exprs
-                .add(line, Expr::Binary(op, left, right))?;
+            let link = Link { op, right, line };
+            left = self.infix_run(left, link, prec, depth)?;
         }
         Ok(left)
     }
+
+    /// Keep short expressions in the binary form used by sparse pattern
+    /// matching. A long run is one node whose links execute left to right.
+    fn infix_run(&mut self, left: Id, first: Link, prec: u8, depth: usize) -> Result<Id> {
+        let Link { op, right, line } = first;
+        if !matches!(prec, 1 | 2 | 5 | 6 | 8) || matches!(op, Op::Lag | Op::Lead) {
+            return self.program.exprs.add(line, Expr::Binary(op, left, right));
+        }
+        let mut links = Vec::new();
+        while let Some((op, level)) = self.infix() {
+            if level != prec || matches!(op, Op::Lag | Op::Lead) {
+                break;
+            }
+            let line = self.peek().line;
+            self.pos += 1;
+            let right = self.expr(prec + 1, depth + 1)?;
+            links.push(Link { op, right, line });
+        }
+        if links.len() < 32 {
+            return std::iter::once(first)
+                .chain(links)
+                .try_fold(left, |base, next| {
+                    self.program
+                        .exprs
+                        .add(next.line, Expr::Binary(next.op, base, next.right))
+                });
+        }
+        let end = links.last().map_or(line, |link| link.line);
+        links.insert(0, first);
+        self.program
+            .exprs
+            .add(end, Expr::Chain(Chain { first: left, links }))
+    }
+
+    fn infix(&self) -> Option<(Op, u8)> {
+        let tok = self.peek();
+        if !matches!(tok.kind, Kind::Name | Kind::Op) {
+            return None;
+        }
+        Op::parse(&tok.text.to_ascii_lowercase())
+    }
+
     fn args(&mut self, depth: usize) -> Result<Vec<Id>> {
         let mut args = Vec::new();
         if !self.take(")") {
@@ -1007,6 +1044,67 @@ pub fn constant(text: &str, line: usize, source: &Source) -> Result<f64> {
 mod tests {
     use super::*;
     use crate::{Job, source::preprocess};
+
+    #[test]
+    fn long_runs_keep_left_associativity_and_precedence() {
+        let out = crate::run(&Job {
+            source: format!(
+                "scalar r,p,q; r=10{}; p=8{}; q=1$(0{} or 1);",
+                " - 3 + 2 * 1".repeat(3000),
+                " / 4 * 4".repeat(3000),
+                " and 1".repeat(3000),
+            ),
+            ..Default::default()
+        });
+        let scalars = &out["state"]["params"];
+        assert_eq!(scalars["r"]["records"][0][1], -2990., "{out}");
+        assert_eq!(scalars["p"]["records"][0][1], 8.);
+        assert_eq!(scalars["q"]["records"][0][1], 1.);
+    }
+
+    #[test]
+    fn a_late_error_uses_the_operator_line_and_domain_guards_still_short_circuit() {
+        let conditions = " and 1".repeat(2048);
+        let out = crate::run(&Job {
+            source: format!(
+                "scalar p; p$(0{conditions} and 1/0)=1;\np=2{}\n / 0\n * 1;",
+                " * 1".repeat(2048)
+            ),
+            ..Default::default()
+        });
+        assert_eq!(out["error"]["line"], 3, "{out}");
+        assert_eq!(out["error"]["kind"], "EvaluationError");
+        let eager = crate::run(&Job {
+            source: format!("scalar p; p=0{conditions} and 1/0;"),
+            ..Default::default()
+        });
+        assert_eq!(eager["error"]["line"], 1, "{eager}");
+    }
+
+    #[test]
+    fn long_symbolic_sums_keep_the_first_column_and_sign_of_each_term() {
+        let out = crate::run(&Job {
+            source: format!(
+                "variable x,y,z; equations cost,fx,fy; cost..z=e=1{};
+                fx..x=e=3; fy..y=e=5; model m/all/; option lp=simplex;
+                solve m using lp min z;",
+                " + 2*y - x".repeat(2000)
+            ),
+            ..Default::default()
+        });
+        let solve = &out["solves"][0];
+        assert_eq!(
+            solve["columns"],
+            serde_json::json!([["z", []], ["y", []], ["x", []]]),
+            "{out}"
+        );
+        assert_eq!(
+            solve["primal"],
+            serde_json::json!([14001., 5., 3.]),
+            "{out}"
+        );
+    }
+
     #[test]
     fn missing_terminator_preserves_scanner_spellings_only() {
         let src = preprocess(&Job {

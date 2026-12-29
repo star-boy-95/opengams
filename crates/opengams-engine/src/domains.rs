@@ -89,6 +89,7 @@ impl Runtime<'_> {
                 }
                 Expr::Call(_, args) | Expr::Tuple(args) => todo.extend_from_slice(args),
                 Expr::Binary(_, a, b) => todo.extend([a, b]),
+                Expr::Chain(chain) => todo.extend(chain.operands()),
                 Expr::Neg(a) | Expr::Not(a) => todo.push(*a),
                 _ => (),
             }

@@ -71,6 +71,39 @@ pub struct Reference {
     pub args: Vec<Id>,
 }
 
+/// One left-associative run of operators of the same precedence.
+/// Each operand still belongs to the ordinary expression arena. Retain
+/// the line of every operator so a late arithmetic error can locate it.
+#[derive(Debug)]
+pub struct Chain {
+    pub first: Id,
+    pub links: Vec<Link>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Link {
+    pub op: Op,
+    pub right: Id,
+    pub line: usize,
+}
+
+impl Chain {
+    pub fn operands(&self) -> impl DoubleEndedIterator<Item = Id> + '_ {
+        std::iter::once(self.first).chain(self.links.iter().map(|link| link.right))
+    }
+
+    pub fn logical(&self) -> bool {
+        matches!(
+            self.links.first().map(|s| s.op),
+            Some(Op::And | Op::Or | Op::Xor | Op::Imp | Op::Eqv)
+        )
+    }
+
+    pub fn product(&self) -> bool {
+        matches!(self.links.first().map(|s| s.op), Some(Op::Mul | Op::Div))
+    }
+}
+
 #[derive(Debug)]
 pub enum Expr {
     Number(f64),
@@ -81,6 +114,7 @@ pub enum Expr {
     Neg(Id),
     Not(Id),
     Binary(Op, Id, Id),
+    Chain(Chain),
 }
 #[derive(Debug)]
 pub struct Node {
@@ -113,6 +147,7 @@ impl Expressions {
                 Expr::Ref(r) => r.attr.is_empty() && variable(&r.name),
                 Expr::Neg(a) | Expr::Not(a) | Expr::Binary(Op::When, a, _) => flags[*a],
                 Expr::Binary(_, a, b) => flags[*a] || flags[*b],
+                Expr::Chain(chain) => chain.operands().any(|id| flags[id]),
                 Expr::Call(name, args)
                     if matches!(name.as_str(), "sum" | "prod" | "smin" | "smax")
                         && args.len() == 2 =>
@@ -131,6 +166,7 @@ impl Expressions {
         let height = 1 + match &expr {
             Expr::Neg(x) | Expr::Not(x) => self[*x].height,
             Expr::Binary(_, a, b) => self[*a].height.max(self[*b].height),
+            Expr::Chain(chain) => chain.operands().map(|a| self[a].height).max().unwrap_or(0),
             Expr::Ref(Reference { args, .. }) | Expr::Call(_, args) | Expr::Tuple(args) => {
                 args.iter().map(|&x| self[x].height).max().unwrap_or(0)
             }

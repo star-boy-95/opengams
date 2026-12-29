@@ -607,6 +607,14 @@ impl Runtime<'_> {
     /// still evaluate both operands, including any errors on the right.
     pub(crate) fn domain_guard(&self, id: Id, env: &Env) -> Result<bool> {
         match self.program.exprs[id].expr {
+            Expr::Chain(ref chain) if chain.links.first().is_some_and(|s| s.op == Op::And) => {
+                for part in chain.operands() {
+                    if !self.domain_guard(part, env)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
             Expr::Binary(Op::And, first, second) | Expr::Binary(Op::When, second, first) => {
                 Ok(self.domain_guard(first, env)? && self.domain_guard(second, env)?)
             }

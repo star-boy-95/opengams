@@ -628,6 +628,10 @@ impl<'a> Checker<'a> {
                     out.push(r);
                     todo.extend(r.args.iter().rev());
                 }
+                Expr::Chain(chain) => {
+                    self.check_chain(chain)?;
+                    todo.extend(chain.operands().rev());
+                }
                 Expr::Binary(op, a, b) => {
                     if !self.acronyms.is_empty()
                         && matches!(
@@ -737,6 +741,21 @@ impl<'a> Checker<'a> {
                     "'{name}' is already declared as {existing}, so it cannot be declared as {kind}"
                 ),
             ));
+        }
+        Ok(())
+    }
+
+    fn check_chain(&self, chain: &Chain) -> Result<()> {
+        if self.acronyms.is_empty() || chain.logical() {
+            return Ok(());
+        }
+        // Check the outer operators first, as for a nested binary tree.
+        if let Some((first, rest)) = chain.links.split_first() {
+            for link in rest.iter().rev() {
+                self.numeric(link.right, link.op.text(), link.line)?;
+            }
+            self.numeric(chain.first, first.op.text(), first.line)?;
+            self.numeric(first.right, first.op.text(), first.line)?;
         }
         Ok(())
     }
@@ -881,6 +900,10 @@ impl<'a> Checker<'a> {
                             _ => todo.push(arg),
                         }
                     }
+                }
+                Expr::Chain(chain) => {
+                    self.check_chain(chain)?;
+                    todo.extend(chain.operands().rev());
                 }
                 Expr::Binary(op, a, b) => {
                     if !self.acronyms.is_empty()

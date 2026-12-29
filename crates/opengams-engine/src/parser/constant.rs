@@ -186,6 +186,12 @@ impl Context<'_, '_> {
                 Ok(if x.is_nan() { x } else { flag(x == 0.) })
             }
             Expr::Binary(op, a, b) => self.binary(*op, self.eval(*a)?, self.eval(*b)?),
+            Expr::Chain(chain) => chain
+                .links
+                .iter()
+                .try_fold(self.eval(chain.first)?, |a, link| {
+                    self.binary(link.op, a, self.eval(link.right)?)
+                }),
             Expr::Ref(r) => {
                 if let Some(rt) = self.runtime
                     && rt.params.contains_key(&r.name)

@@ -596,6 +596,12 @@ impl<'a> Runtime<'a> {
             Expr::Binary(op, a, b) => {
                 arithmetic::binary(*op, self.eval(*a, env)?, self.eval(*b, env)?, line)
             }
+            Expr::Chain(chain) => chain
+                .links
+                .iter()
+                .try_fold(self.eval(chain.first, env)?, |a, link| {
+                    arithmetic::binary(link.op, a, self.eval(link.right, env)?, link.line)
+                }),
             Expr::Call(name, args) => self.function(name, args, env, line),
             Expr::Ref(r) => self.read(r, env),
             Expr::Tuple(_) | Expr::Text(_) => Err(Diagnostic::gap(line, "non-numeric expression")),
