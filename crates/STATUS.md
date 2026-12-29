@@ -9,13 +9,13 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 9,004 currently match, of which 6,491 completed without a refusal.
+jobs. 9,077 currently match, of which 6,564 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
-have identical pre-solve snapshots. 3,765 match through termination,
-including 1,464 matching refusals. The group has 159 differences. The
+have identical pre-solve snapshots. 3,847 match through termination,
+including 1,464 matching refusals. The group has 167 differences. The
 latest test replay reached 6,210 matching pre-solve states in 6,210
-comparable programs. The 6,491 matching test successes took 50.51 s
-Python and 47.73 s Rust after planning symbolic sums in join order.
+comparable programs. The 6,564 matching test successes took 54.43 s
+Python and 50.94 s Rust with local nonlinear optimality checks enabled.
 63 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim. The 63 matching public successes took 31.49 s
@@ -65,8 +65,11 @@ limit checks. The C boundary returns unverified candidates. Square systems
 now run through IPOPT. Bounds, source and collected residuals, row norms
 and finite values are checked before returning solved status. Convex quadratic
 minima require a dual bound on objective improvement and a separate
-directed comparison of source and folded polynomials. Work remains on
-scaled starts, failure statuses and local descent checks.
+directed comparison of source and folded polynomials. Local checks use bounded feasible directions, weak curvature probes
+and two nearby starts. Scaled starts and failure statuses need more work.
+The native adapter can use an optional [vector power kernel](opengams-native/README.md)
+for float64 arrays. On this host set `OPENGAMS_SVML_DIR=$WORK/vector`
+before building to enable it. The sweeps in this table used scalar power.
 The verification paths now evaluate both source instructions and the
 collected graph with 448-bit directed rounding. A discarded variable must
 first cancel exactly, and an undefined interval cannot certify a point.
@@ -203,20 +206,21 @@ inputs do not affect the independent verifier's tolerances.
 
 The current reference includes observed solve clock readings. The four
 independent replays now match the complete state before the first solve.
-The third and fourth cover 37 solves apiece. The first and third match in full.
+All 113 solves in invocations 2–4 now run. The first and third invocations match in full.
 
 | Invocation | Python s | Rust s | Outstanding comparisons |
 | --- | ---: | ---: | --- |
 | 1 | 8.67 | 16.73 | All solve vectors, all symbols, the log and all 16 files match, including two workbooks. |
-| 2 | 152.73 | 176.60 partial | Rust records the first failed NLP and the next optimum, then cannot enclose an original residual in the third attempt. |
-| 3 | 133.02 | 77.41 | Bitwise equal, including the 37 complete solve records, all symbols, displays, log and hashes of both compressed GDX files. |
-| 4 | 138.81 | 79.68 | All 37 solves run. 107 primal entries differ at relative tolerance, all by less than 1e-10 in absolute terms. Some final symbols differ. |
+| 2 | 150.45 | 164.30 | All 39 solves finish. The three NLP iteration counts match, including two restarts in the third. The annual solves have 105 primal differences outside relative tolerance, all below 1e-10 absolute. One GDX differs. |
+| 3 | 127.85 | 91.36 | Bitwise equal, including the 37 complete solve records, all symbols, displays, log and hashes of both compressed GDX files. |
+| 4 | 135.17 | 95.37 | All 37 solves run. Some near-zero entries and final symbols differ. |
 
 These are separate replays of captured inputs, with clock readings treated
 as external inputs. They do not measure an integrated Rust workflow.
-Invocation 1 uses the controlled scratch and archive inputs, pairwise reductions and the tighter MANAGE solver tolerances. It still runs slower than Python. Invocations 3 and 4 include
-single-use solver notices, zlib, per-job scratch and scanner ordering in
-the embedded host. Invocation 2 reached a third NLP candidate after the
-recorded replay. All three sets of solver residuals and derivatives match at the initial and final Python points. Local optimality checks are still needed on weak curvature directions and two nearby starts. Refresh the private replays with the
-controlled file inputs, compare the symbolic join order and continue built-in solver
-dispatch and the steel MCP.
+Invocation 1 still takes longer than Python. The last three replays
+now also use the controlled file inputs. In a separate derivative
+comparison the vector power kernel removed all differences in constraint
+values at both sampled points in invocation 4. Some Jacobian entries still
+differed. Next compare the grouped sums of derivatives and rerun the
+affected steps before testing fresh output handoff. Built-in solvers,
+including the steel MCP, are still outstanding.
