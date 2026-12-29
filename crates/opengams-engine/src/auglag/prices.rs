@@ -113,7 +113,7 @@ pub(super) struct Prices {
 }
 
 impl Model<'_> {
-    pub(super) fn fit_prices(&self, x: &[f64], clock: &Clock) -> Option<Prices> {
+    pub(super) fn fit_prices(&self, x: &[f64], clock: &Clock, strict: bool) -> Option<Prices> {
         let row = self.obj.row?;
         let coef = self.obj.coefficient;
         let free = &self.bounds.free;
@@ -167,7 +167,8 @@ impl Model<'_> {
             }
             if let Some(&v) = near.get(&j) {
                 let change = (v - obj.get(&j).copied().unwrap_or(0.)).abs() / coef.abs();
-                scales[j] = scales[j].max(change * TOL / (step * 1e-4));
+                let size = if strict { x[j].abs().min(1.) } else { 1. };
+                scales[j] = scales[j].max(change * size * TOL / (step * 1e-4));
             }
         }
         // Variables absent from the objective inherit the price scale of
@@ -210,17 +211,41 @@ impl Model<'_> {
                 .collect();
             fit.push(terms, self.p.rows[i].sense == "e");
         }
+        let mut bounds = Vec::new();
         for &j in free {
             let col = &self.p.cols[j];
             if x[j] <= col.lo {
                 fit.push(vec![(j, -1.)], false);
+                bounds.push(j);
             } else if x[j] >= col.up {
                 fit.push(vec![(j, 1.)], false);
+                bounds.push(j);
             }
         }
         let (residual, factors) = fit.solve(&gradient, clock)?;
         if !residual.iter().all(|r| r.abs() <= 1e-4) {
             return None;
+        }
+        if strict && !active.is_empty() && free.len() > 1 {
+            let mut direction = free
+                .iter()
+                .map(|&j| (j, -weights[j] * residual[j]))
+                .collect::<Sparse>();
+            for (&j, &price) in bounds.iter().zip(&factors[active.len()..]) {
+                if price != 0. {
+                    direction.retain(|&(k, _)| j != k);
+                }
+            }
+            let binding = active
+                .iter()
+                .zip(&factors)
+                .filter_map(|(&(i, sign), &price)| {
+                    (price != 0. || self.p.rows[i].sense == "e").then_some((i, sign))
+                })
+                .collect::<Vec<_>>();
+            if !self.joint(x, &binding, direction, clock)? {
+                return None;
+            }
         }
         let mut duals = vec![0.; grads.len()];
         duals[row] = 1. / coef;

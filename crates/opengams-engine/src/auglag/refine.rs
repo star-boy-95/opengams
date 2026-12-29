@@ -239,7 +239,7 @@ impl Refinement<'_> {
         if !m.admissible(&first.primal, &mut x)? || !verify::supports(m.p, &x) {
             return None;
         }
-        let prices = m.fit_prices(&x, self.clock)?;
+        let prices = m.fit_prices(&x, self.clock, first.model_status != 2)?;
         if !verify::unchanged(m.p, &x, true, self.solve.line).ok()?
             || m.balance_error(&x, &prices.duals)? > 0.
             || m.nearby(&x, self.clock).is_some()

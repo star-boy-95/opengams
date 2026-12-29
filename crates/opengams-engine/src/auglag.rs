@@ -4,6 +4,7 @@ mod box_search;
 mod descent;
 mod escape;
 mod identity;
+mod joint;
 mod objective;
 mod offsets;
 mod prices;
@@ -752,5 +753,42 @@ mod tests {
         assert_eq!(r["model_status"], 2, "{out}");
         assert!((r["objective"].as_f64().unwrap() - 1666.665611409696).abs() < 1e-6);
         assert_eq!(out["state"]["models"]["m"]["results"]["iterusd"], 74.);
+    }
+
+    #[test]
+    fn joint_moves_restore_a_linked_balance() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let mut p = problem(vec![
+            Column(0),
+            Column(1),
+            Function("sqr"),
+            Column(2),
+            Function("sqr"),
+            Binary(Op::Add),
+            Binary(Op::Sub),
+        ]);
+        let expression = vec![
+            Column(1),
+            Column(2),
+            Binary(Op::Add),
+            Number(1.),
+            Binary(Op::Sub),
+        ];
+        let (affine, folded) = fold(&expression, 1).unwrap();
+        p.rows.push(Row {
+            name: "balance".into(),
+            rhs: 1.,
+            expression,
+            affine,
+            folded,
+            ..p.rows[0].clone()
+        });
+        let m = Model::new(&p, false);
+        for (x, expected) in [([1., 0., 1.], false), ([0.5, 0.5, 0.5], true)] {
+            let d = vec![(1, 1.), (2, -1.)];
+            assert_eq!(m.joint(&x, &[(1, 1.)], d, &clock()), Some(expected));
+        }
     }
 }
