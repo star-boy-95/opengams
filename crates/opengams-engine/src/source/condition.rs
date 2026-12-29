@@ -83,6 +83,15 @@ fn symbol(source: &Source, key: &str, name: &str) -> Result<Option<usize>> {
     }
     for stmt in &p.statements {
         match stmt {
+            Statement::Compile(_, id) if key == "defined" => {
+                if let Some(entry) = source.batches[*id]
+                    .entries
+                    .iter()
+                    .find(|e| e.name == resolved)
+                {
+                    return Ok(Some(entry.symbol.domain.len()));
+                }
+            }
             Statement::Declare(items) => {
                 for item in items.iter().filter(|d| d.name == resolved) {
                     let found = match key {

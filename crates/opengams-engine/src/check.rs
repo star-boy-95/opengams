@@ -44,6 +44,18 @@ impl<'a> Checker<'a> {
     fn body(&mut self, statements: &'a [Statement]) -> Result<()> {
         for stmt in statements {
             match stmt {
+                Statement::Compile(_, id) => {
+                    for entry in &self.source.batches[*id].entries {
+                        let key = &entry.name;
+                        self.given.insert(key.clone());
+                        if entry.replace {
+                            self.populated.remove(key);
+                        }
+                        if !entry.symbol.records.is_empty() {
+                            self.populated.insert(key.clone());
+                        }
+                    }
+                }
                 Statement::Exchange(e) => {
                     if let Some(id) = e.condition {
                         self.expression(id)?;

@@ -91,6 +91,11 @@ impl<'a> Runtime<'a> {
 
     pub(crate) fn install_declarations(&mut self) -> Result<()> {
         for stmt in &self.program.statements {
+            if let Statement::Compile(_, id) = stmt {
+                for entry in &self.source.batches[*id].entries {
+                    self.import(&entry.name, &entry.symbol, entry.replace, false);
+                }
+            }
             if let Statement::Alias(line, groups) = stmt {
                 for names in groups {
                     self.alias(*line, names)?;
@@ -158,7 +163,8 @@ impl<'a> Runtime<'a> {
                 }
             }
             Statement::Control(line, c) => self.control(*line, c, env)?,
-            Statement::Declare(_)
+            Statement::Compile(_, _)
+            | Statement::Declare(_)
             | Statement::Alias(_, _)
             | Statement::Models(_)
             | Statement::Define(_) => {}

@@ -46,6 +46,42 @@ impl Parser<'_> {
     }
 }
 
+pub(crate) fn load_items(
+    source: &Source,
+    text: &str,
+    name: &str,
+    line: usize,
+) -> Result<Vec<LoadItem>> {
+    let code = text.trim().trim_end_matches([';', ' ', '\t']);
+    let mut p = Parser {
+        source,
+        tokens: lex(code)?,
+        pos: 0,
+        nesting: 0,
+        program: Program::default(),
+    };
+    let mut items = Vec::new();
+    while !p.end() {
+        let pos = p.peek().start;
+        let error = || {
+            Diagnostic::lex(
+                line,
+                1,
+                format!("Invalid symbol list for ${name}: {}", quoted(&code[pos..])),
+            )
+        };
+        let mut item = p.load_item().map_err(|_| error())?;
+        if p.take(".") {
+            if !item.suffix.is_empty() {
+                return Err(error());
+            }
+            item.suffix = p.name().map_err(|_| error())?.text.to_ascii_lowercase();
+        }
+        items.push(item);
+        while p.take(",") {}
+    }
+    Ok(items)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

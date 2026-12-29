@@ -8,7 +8,7 @@ pub type Id = usize;
 pub type Label = u32;
 pub type Key = Vec<Label>;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Labels {
     pub spelling: Vec<String>,
     pub folded: Vec<String>,
@@ -248,6 +248,7 @@ pub struct Exchange {
 #[derive(Debug)]
 pub enum Statement {
     Exchange(Exchange),
+    Compile(usize, usize),
     Control(usize, Control),
     Define(Equation),
     Models(Vec<ModelSpec>),
@@ -271,6 +272,7 @@ impl Statement {
     pub fn line(&self) -> usize {
         match self {
             Self::Control(line, _)
+            | Self::Compile(line, _)
             | Self::Options(line, _)
             | Self::Alias(line, _)
             | Self::Display { line, .. } => *line,

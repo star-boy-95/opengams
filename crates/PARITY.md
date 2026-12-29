@@ -2,7 +2,7 @@
 
 | Source | Programs | Equal | Different | Unsupported or unmeasured |
 | --- | ---: | ---: | ---: | ---: |
-| tests | 14773 | 6956 | 718 | 7099 |
+| tests | 14773 | 7047 | 755 | 6971 |
 | library | 7 | 5 | 0 | 2 |
 | tutorials | 7 | 2 | 0 | 5 |
 | public | 304 | 132 | 23 | 149 |

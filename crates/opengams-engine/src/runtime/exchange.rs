@@ -235,7 +235,7 @@ impl Runtime<'_> {
             vec!["*".into(); dim]
         }
     }
-    fn meta(&self, name: &str) -> Option<(Kind, &[String])> {
+    pub(crate) fn meta(&self, name: &str) -> Option<(Kind, &[String])> {
         if let Some(s) = self.sets.get(name) {
             Some((Kind::Set, &s.domain))
         } else if let Some(s) = self.params.get(name) {
@@ -253,7 +253,7 @@ impl Runtime<'_> {
             })
         }
     }
-    fn ordered_items<'i>(&self, items: &'i [LoadItem]) -> Vec<&'i LoadItem> {
+    pub(crate) fn ordered_items<'i>(&self, items: &'i [LoadItem]) -> Vec<&'i LoadItem> {
         let mut waiting = std::collections::HashMap::<String, Vec<&LoadItem>>::new();
         let mut todo = Vec::new();
         for item in items {

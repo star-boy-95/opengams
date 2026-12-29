@@ -2,6 +2,7 @@
 //! A token stream always ends in a sentinel and every loop consumes input.
 mod control;
 mod exchange;
+pub(crate) use exchange::load_items;
 mod optimization;
 mod table;
 use crate::arithmetic::{self, Op};
@@ -30,7 +31,29 @@ pub fn parse(source: &Source) -> Result<Program> {
         nesting: 0,
         program: Program::default(),
     };
-    while !p.end() {
+    let mut batches = source.batches.iter().enumerate().peekable();
+    loop {
+        while let Some(&(id, batch)) = batches.peek() {
+            if !p.end() && batch.line >= p.peek().line {
+                break;
+            }
+            if batch.base != p.program.labels.spelling.len() {
+                return Err(Diagnostic::gap(
+                    batch.line,
+                    "data directive in an unfinished declaration",
+                ));
+            }
+            for label in &batch.labels {
+                p.program.labels.intern(label);
+            }
+            p.program
+                .statements
+                .push(Statement::Compile(batch.line, id));
+            batches.next();
+        }
+        if p.end() {
+            break;
+        }
         if p.take(";") {
             continue;
         }

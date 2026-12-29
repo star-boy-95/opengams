@@ -50,6 +50,17 @@ pub(super) fn find(
     opts: &Options,
     directory: bool,
 ) -> Option<PathBuf> {
+    find_with_extension(name, parent, library, opts, directory, ".gms")
+}
+
+pub(super) fn find_with_extension(
+    name: &str,
+    parent: &Path,
+    library: Option<&str>,
+    opts: &Options,
+    directory: bool,
+    extension: &str,
+) -> Option<PathBuf> {
     if name.is_empty() || !opts.allow_file_io {
         return None;
     }
@@ -70,7 +81,7 @@ pub(super) fn find(
     for root in roots {
         for piece in &names {
             candidates.push(root.join(piece));
-            candidates.push(root.join(format!("{piece}.gms")));
+            candidates.push(root.join(format!("{piece}{extension}")));
         }
     }
     for folded in [false, true] {

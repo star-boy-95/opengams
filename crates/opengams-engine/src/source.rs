@@ -5,6 +5,7 @@ use condition::{BRANCHES, Branch, Context};
 use std::collections::HashMap;
 use std::path::PathBuf;
 mod condition;
+mod exchange;
 pub(crate) mod files;
 mod macros;
 
@@ -55,6 +56,7 @@ struct Input {
 #[derive(Default, Debug)]
 pub struct Source {
     pub title: String,
+    pub(crate) batches: Vec<exchange::Batch>,
     pub compress: Option<bool>,
     pub text: String,
     pub log: Vec<String>,
@@ -518,6 +520,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
             }
         }
     }
+    let mut datafiles = exchange::DataFiles::default();
     let mut frames = vec![Frame::new(0, path, &job.source)?];
     let mut remaining = 128 * 1024 * 1024;
     'input: while let Some(frame) = frames.last_mut() {
@@ -707,6 +710,17 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
             }
             let mut tail = "";
             match name.as_str() {
+                "gdxin" | "gdxout" | "gdxload" | "load" | "loaddc" | "loadm" | "loadr"
+                | "loaddcm" | "loaddcr" | "unload" | "clear" => {
+                    let ctx = exchange::Directive {
+                        line,
+                        name: &name,
+                        modes,
+                        opts: &job.options,
+                        parent: &frame.path,
+                    };
+                    tail = datafiles.directive(ctx, rest, result)?;
+                }
                 "macro" => {
                     let mut definition = rest.trim().to_owned();
                     let mut count = 1;
@@ -1035,7 +1049,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
             }
         }
     }
-    Ok(())
+    datafiles.finish(result, &job.options, result.current.1)
 }
 
 #[cfg(test)]
