@@ -1,6 +1,8 @@
 //! Check the coefficients away from the candidate as well. A lost
 //! quadratic term can leave both the value and the gradient at zero
-//! unchanged while turning a maximum into a minimum.
+//! unchanged while turning a maximum into a minimum. A non-polynomial
+//! operation can be treated as an independent variable only when both
+//! forms apply exactly the same function to exactly the same operands.
 use crate::algebra::Step;
 use crate::arithmetic::Op;
 use crate::generate::Problem;
@@ -14,6 +16,37 @@ use std::collections::BTreeMap;
 const ONE: usize = usize::MAX;
 const CONSTANT: [usize; 2] = [ONE, ONE];
 const LIMIT: usize = 2_000_000;
+
+struct Atom {
+    result: usize,
+    kernel: Kernel,
+    left: usize,
+    right: Option<usize>,
+}
+
+/// Original expressions and compiled actions visit children before their
+/// parents. Require the same order. No derivative estimate can safely
+/// carry a rounding allowance through a possible pole or singular power.
+#[derive(Clone, Default)]
+struct Atoms<'a> {
+    inputs: &'a [Poly],
+    pending: &'a [Atom],
+}
+impl Atoms<'_> {
+    fn take(&mut self, k: Kernel, a: &Poly, b: Option<&Poly>) -> Option<Poly> {
+        let (op, rest) = self.pending.split_first()?;
+        if op.kernel != k || !a.identical(self.inputs.get(op.left)?) {
+            return None;
+        }
+        match (b, op.right) {
+            (None, None) => {}
+            (Some(b), Some(j)) if b.identical(self.inputs.get(j)?) => {}
+            _ => return None,
+        }
+        self.pending = rest;
+        Poly::column(op.result)
+    }
+}
 // A long sum of independently normalized squares may have a common
 // denominator hundreds of thousands of bits long. Round each operation
 // outwards instead of imposing a limit on that denominator. Any uncertainty
@@ -21,6 +54,23 @@ const LIMIT: usize = 2_000_000;
 #[derive(Default)]
 struct Poly(BTreeMap<[usize; 2], Range>);
 impl Poly {
+    fn identical(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .zip(&other.0)
+                .all(|((j, x), (k, y))| j == k && x.same_point(y))
+    }
+    fn is_constant(&self) -> bool {
+        self.0.keys().all(|&key| key == CONSTANT)
+    }
+    fn linear(&self) -> bool {
+        self.0.keys().all(|key| key[1] == ONE)
+    }
+    fn fits(&self, b: &Self) -> bool {
+        self.is_constant() || b.is_constant() || self.linear() && b.linear()
+    }
     fn number(x: f64) -> Option<Self> {
         if x == 0. {
             return Some(Self::default());
@@ -105,7 +155,7 @@ impl Poly {
         }
         Some(out)
     }
-    fn original(ops: &[Step], budget: &mut usize) -> Option<Self> {
+    fn original(ops: &[Step], budget: &mut usize, atoms: &mut Atoms<'_>) -> Option<Self> {
         let mut stack: Vec<Self> = Vec::new();
         for &op in ops {
             let value = match op {
@@ -123,14 +173,20 @@ impl Poly {
                             }
                             a
                         }
-                        Op::Mul => a.times(&b, budget)?,
-                        Op::Div => a.divide(&b.constant()?)?,
+                        Op::Mul if a.fits(&b) => a.times(&b, budget)?,
+                        Op::Mul => atoms.take(Kernel::Mul, &a, Some(&b))?,
+                        Op::Div if b.is_constant() => a.divide(&b.constant()?)?,
+                        Op::Div => atoms.take(Kernel::Div, &a, Some(&b))?,
+                        Op::Pow if !b.is_constant() => atoms.take(Kernel::Pow, &a, Some(&b))?,
                         Op::Pow => {
                             let c = b.constant()?;
                             match c.ends()? {
                                 [0., 0.] => Self::number(1.)?,
                                 [1., 1.] => a,
-                                [2., 2.] => a.times(&a, budget)?,
+                                [2., 2.] if a.linear() => a.times(&a, budget)?,
+                                [l, h] if l == h && !a.is_constant() => {
+                                    atoms.take(Kernel::FixedPow(l), &a, None)?
+                                }
                                 _ => Self::scalar(a.constant()?.binary(B::Pow, &c)?)?,
                             }
                         }
@@ -139,7 +195,11 @@ impl Poly {
                 }
                 Step::Function("sqr") => {
                     let a = stack.pop()?;
-                    a.times(&a, budget)?
+                    if a.linear() {
+                        a.times(&a, budget)?
+                    } else {
+                        atoms.take(Kernel::Square, &a, None)?
+                    }
                 }
                 Step::Extremum(minimum) => {
                     let b = stack.pop()?.constant()?;
@@ -151,10 +211,23 @@ impl Poly {
                     )?
                 }
                 Step::Function(name) => {
-                    let a = stack.pop()?.constant()?;
-                    Self::scalar(apply(Kernel::unary(name)?, &a, None)?)?
+                    let a = stack.pop()?;
+                    let k = Kernel::unary(name)?;
+                    if a.is_constant() {
+                        Self::scalar(apply(k, &a.constant()?, None)?)?
+                    } else {
+                        atoms.take(k, &a, None)?
+                    }
                 }
-                _ => return None,
+                Step::SmoothMin(sine) => {
+                    let [mu, upper] = stack.pop()?.constant()?.ends()?;
+                    if mu != upper {
+                        return None;
+                    }
+                    let b = stack.pop()?;
+                    let a = stack.pop()?;
+                    atoms.take(Kernel::SmoothMin(sine, mu), &a, Some(&b))?
+                }
             };
             stack.push(value);
         }
@@ -175,7 +248,11 @@ impl Poly {
         for (key, delta) in self.0 {
             let [l, h] = delta.ends()?;
             let error = l.abs().max(h.abs());
-            if l <= 0. && h >= 0. && error <= 1e-60 {
+            if l <= 0.
+                && h >= 0.
+                && error <= 1e-60
+                && key.iter().all(|&k| k == ONE || k < p.cols.len())
+            {
                 continue;
             }
             let coefficient = if let Some(c) = rounded.0.get(&key) {
@@ -213,11 +290,12 @@ impl Poly {
 /// Expand the folded actions independently, with checked work limits on
 /// outer products. An inconclusive comparison leaves the verdict open.
 pub fn unchanged(p: &Problem, t: &Program, x: &[f64], tolerances: &[f64]) -> Option<bool> {
-    if !t.quadratic() || tolerances.len() != t.rows() {
+    if tolerances.len() != t.rows() {
         return None;
     }
     let mut budget = LIMIT;
     let mut polys: Vec<Poly> = Vec::with_capacity(t.actions.len());
+    let mut pending = Vec::new();
     for (i, &action) in t.actions.iter().enumerate() {
         let value = match action {
             Action::Input => Poly::column(i)?,
@@ -233,14 +311,28 @@ pub fn unchanged(p: &Problem, t: &Program, x: &[f64], tolerances: &[f64]) -> Opt
                 }
                 out
             }
-            Action::Apply(Kernel::Mul, a, Some(b)) => polys[a].times(&polys[b], &mut budget)?,
-            Action::Apply(Kernel::Square | Kernel::FixedPow(2.), a, None) => {
+            Action::Apply(Kernel::Mul, a, Some(b)) if polys[a].fits(&polys[b]) => {
+                polys[a].times(&polys[b], &mut budget)?
+            }
+            Action::Apply(Kernel::Square | Kernel::FixedPow(2.), a, None) if polys[a].linear() => {
                 polys[a].times(&polys[a], &mut budget)?
             }
-            _ => return None,
+            Action::Apply(kernel, left, right) => {
+                pending.push(Atom {
+                    result: i,
+                    kernel,
+                    left,
+                    right,
+                });
+                Poly::column(i)?
+            }
         };
         polys.push(value);
     }
+    let mut atoms = Atoms {
+        inputs: &polys,
+        pending: &pending,
+    };
     for ((r, &root), &tol) in p
         .rows
         .iter()
@@ -248,18 +340,78 @@ pub fn unchanged(p: &Problem, t: &Program, x: &[f64], tolerances: &[f64]) -> Opt
         .zip(&t.roots)
         .zip(tolerances)
     {
-        let original = Poly::original(&r.expression, &mut budget)?;
+        let mut folded = atoms.clone();
+        let original = Poly::original(&r.expression, &mut budget, &mut atoms)?;
         if !original.agrees(&polys[root], p, x, tol)? {
             return Some(false);
         }
+        if !r.folded.is_empty() && r.expression != r.folded {
+            let collected = Poly::original(&r.folded, &mut budget, &mut folded)?;
+            if folded.pending.len() != atoms.pending.len()
+                || !collected.agrees(&polys[root], p, x, tol)?
+            {
+                return Some(false);
+            }
+        }
     }
-    Some(true)
+    Some(atoms.pending.is_empty())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::generate::Column as Variable;
+    #[test]
+    fn nonlinear_operands_require_exact_agreement_even_at_a_flat_point() {
+        use Step::*;
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let expression = vec![
+            Column(0),
+            Function("sqr"),
+            Column(1),
+            Number(1.),
+            Binary(Op::Add),
+            Binary(Op::Div),
+            Function("exp"),
+        ];
+        let mut builder = crate::tape::Builder::new(2).unwrap();
+        builder.expression(&expression).unwrap();
+        let graph = builder.finish().unwrap();
+        let mut p = Problem::default();
+        for name in ["x", "y"] {
+            p.cols.push(Variable {
+                name: name.into(),
+                key: vec![],
+                lo: 0.,
+                up: 2.,
+                initial: 0.,
+                integer: false,
+            });
+        }
+        p.rows.push(crate::generate::Row {
+            name: "e".into(),
+            key: vec![],
+            sense: "e",
+            expression: expression.clone(),
+            folded: expression,
+            affine: None,
+            rhs: 0.,
+            level_shift: 0.,
+            line: 1,
+            pair: None,
+        });
+        let check = |p: &Problem| unchanged(p, &graph, &[0., 1.], &[1e-6]);
+        assert_eq!(check(&p), Some(true));
+        // All three expressions have the same residual and gradient here.
+        // Even a single ulp in the denominator cannot be propagated safely.
+        p.rows[0].expression[3] = Number(1f64.next_up());
+        assert_ne!(check(&p), Some(true));
+        p.rows[0].expression[3] = Number(1.);
+        p.rows[0].folded[3] = Number(0.);
+        assert_ne!(check(&p), Some(true));
+    }
     #[test]
     fn sums_with_many_unrelated_denominators_stay_bounded() {
         if !opengams_native::precise::available() {
@@ -276,7 +428,7 @@ mod tests {
                 Binary(Op::Add),
             ]);
         }
-        let a = Poly::original(&ops, &mut 5000).unwrap();
+        let a = Poly::original(&ops, &mut 5000, &mut Atoms::default()).unwrap();
         let [lo, hi] = a.0[&[0, 0]].ends().unwrap();
         assert!(lo > 798. && hi < 801. && hi - lo < 1e-10);
     }
@@ -297,7 +449,7 @@ mod tests {
             Binary(Op::Mul),
         ];
         let mut budget = 10;
-        let q = Poly::original(&ops, &mut budget).unwrap();
+        let q = Poly::original(&ops, &mut budget, &mut Atoms::default()).unwrap();
         assert_eq!(q.0[&[0, 0]].ends(), Some([1., 1.]));
         let p = Problem {
             cols: vec![Variable {
@@ -311,13 +463,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            Poly::original(&ops, &mut 10)
+            Poly::original(&ops, &mut 10, &mut Atoms::default())
                 .unwrap()
                 .agrees(&Poly::default(), &p, &[0.], 1e-6),
             Some(false)
         );
         assert_eq!(
-            Poly::original(&ops, &mut 10)
+            Poly::original(&ops, &mut 10, &mut Atoms::default())
                 .unwrap()
                 .agrees(&q, &p, &[0.], 1e-6),
             Some(true)

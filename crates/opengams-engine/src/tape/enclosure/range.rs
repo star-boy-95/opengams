@@ -29,6 +29,9 @@ impl Range {
     pub fn point(&self) -> bool {
         self.lo.compare(&self.hi) == Ordering::Equal
     }
+    pub(crate) fn same_point(&self, rhs: &Self) -> bool {
+        self.point() && rhs.point() && self.lo.compare(&rhs.lo) == Ordering::Equal
+    }
     fn crosses_zero(&self) -> bool {
         // Including a value that would underflow in binary64 here only
         // widens the enclosure, or declines to certify a quotient.
