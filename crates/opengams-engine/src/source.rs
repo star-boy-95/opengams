@@ -1,7 +1,11 @@
 //! Line-oriented preprocessing, preserving an origin and lexical switches per line.
 use crate::error::{Diagnostic, Result, quoted};
 use crate::{Job, lexer};
+use condition::{BRANCHES, Branch, Context};
 use std::collections::HashMap;
+use std::path::PathBuf;
+mod condition;
+pub(crate) mod files;
 
 const SWITCHES: &str = "checkerrorlevel delim digit dollar dotl dotscale ecimplicitload embedded empty end eolcom eps epstozero externalinput externaloutput filtered global idcprotect implicitassign include inline listing local log macro margin multi multir order recurse strictsingleton suffixalgebravars suffixdlvars symlist symxref troll uellist uelxref undf uni upper verbatim warning";
 const ENABLED: &str = "ecimplicitload empty filtered idcprotect include listing local log macro order strictsingleton suffixalgebravars symlist";
@@ -41,15 +45,42 @@ impl Default for Modes {
     }
 }
 
+#[derive(Debug)]
+struct Input {
+    name: Option<String>,
+    parent: Option<(usize, usize)>,
+}
+
 #[derive(Default, Debug)]
 pub struct Source {
     pub title: String,
     pub text: String,
     pub log: Vec<String>,
     modes: Vec<Modes>,
+    inputs: Vec<Input>,
+    locations: Vec<(usize, usize)>,
+    current: (usize, usize),
 }
 
 impl Source {
+    fn location(&self, mut err: Diagnostic, mut id: usize) -> Diagnostic {
+        if let Some(file) = self.inputs.get(id) {
+            err.file.clone_from(&file.name);
+            while let Some((parent, line)) = self.inputs[id].parent {
+                err.chain.push((self.inputs[parent].name.clone(), line));
+                id = parent;
+            }
+            err.chain.reverse();
+        }
+        err
+    }
+    pub fn locate(&self, mut err: Diagnostic) -> Diagnostic {
+        if let Some(&(id, n)) = self.locations.get(err.line.saturating_sub(1)) {
+            err.line = n;
+            return self.location(err, id);
+        }
+        err
+    }
     pub fn modes(&self, line: usize) -> Modes {
         self.modes
             .get(line.saturating_sub(1))
@@ -61,6 +92,7 @@ impl Source {
             self.text.push('\n');
         }
         self.modes.push(modes);
+        self.locations.push(self.current);
         self.text.push_str(text);
     }
 }
@@ -71,21 +103,50 @@ struct Variables {
     local: Vars,
     scoped: Vars,
     global: Vars,
+    env: Vars,
+    parents: Vec<Vars>,
+    args: Option<Vec<String>>,
+    path: PathBuf,
+    primary: PathBuf,
+    gams: Vars,
+    io: bool,
 }
 impl Variables {
     fn get(&self, name: &str) -> Option<&str> {
         self.local
             .get(name)
             .or_else(|| self.scoped.get(name))
+            .or_else(|| self.parents.iter().rev().find_map(|scope| scope.get(name)))
             .or_else(|| self.global.get(name))
             .map(String::as_str)
     }
-    fn expand(&self, text: &str, line: usize) -> Result<String> {
+    fn expand(&self, text: &str, line: usize, flat: usize) -> Result<String> {
         let mut out = String::new();
         let mut tail = text;
         while let Some((head, rest)) = tail.split_once('%') {
             out.push_str(head);
-            if let Some((name, end)) = rest.split_once('%')
+            if let Some(args) = &self.args
+                && rest.starts_with(|c: char| c.is_ascii_digit() || c == '*')
+            {
+                if let Some(rem) = rest.strip_prefix('*') {
+                    out.push_str(&args.join(" "));
+                    tail = rem;
+                } else {
+                    let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+                    if &rest[..n] == "0" {
+                        out.push_str(&self.path.to_string_lossy());
+                    } else if n < 6
+                        && let Some(v) = rest[..n]
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|i| i.checked_sub(1))
+                            .and_then(|i| args.get(i))
+                    {
+                        out.push_str(v);
+                    }
+                    tail = &rest[n..];
+                }
+            } else if let Some((name, end)) = rest.split_once('%')
                 && !name.is_empty()
                 && name
                     .chars()
@@ -94,13 +155,75 @@ impl Variables {
                 let key = name.to_lowercase();
                 if let Some(value) = self.get(&key) {
                     out.push_str(value);
-                } else if key == "system.line" || key == "system.incline" {
-                    out.push_str(&line.to_string());
-                } else if key.contains('.') {
-                    return Err(Diagnostic::gap(
-                        line,
-                        format!("compile-time variable %{name}%"),
-                    ));
+                } else if let Some((family, k)) = key.split_once('.') {
+                    let require = || {
+                        if !self.io {
+                            Err(Diagnostic::lex(
+                                line,
+                                1,
+                                format!("%{key}% is disabled in restricted/Studio mode"),
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    };
+                    let value = match (family, k) {
+                        ("system", "line") => flat.to_string(),
+                        ("system", "incline") => line.to_string(),
+                        ("system", "dirsep") => "/".to_owned(),
+                        ("system", "filesys") => "UNIX".to_owned(),
+                        ("system", "nullfile") => "/dev/null".to_owned(),
+                        ("system", "gamsrelease") => "55.2".to_owned(),
+                        ("system", "fn" | "fp" | "fe" | "ifile" | "incname") => {
+                            require()?;
+                            match k {
+                                "fn" => self
+                                    .primary
+                                    .file_stem()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned(),
+                                "fp" => self
+                                    .primary
+                                    .parent()
+                                    .map_or_else(String::new, |p| format!("{}/", p.display())),
+                                "fe" => self.primary.extension().map_or_else(String::new, |e| {
+                                    format!(".{}", e.to_string_lossy())
+                                }),
+                                "incname" => self.path.to_string_lossy().into_owned(),
+                                _ => self.primary.to_string_lossy().into_owned(),
+                            }
+                        }
+                        ("system", _) => {
+                            return Err(Diagnostic::lex(
+                                line,
+                                1,
+                                format!("Unsupported system variable %{key}%"),
+                            ));
+                        }
+                        ("sysenv", k) => self
+                            .env
+                            .get(k)
+                            .cloned()
+                            .unwrap_or_else(|| format!("%{name}%")),
+                        ("gams", "wdir" | "workdir" | "scrdir" | "optdir") => {
+                            require()?;
+                            let mut cwd = std::env::current_dir().unwrap_or_default();
+                            if let Some(dir) = self.gams.get(k) {
+                                cwd.push(dir);
+                            }
+                            format!("{}/", cwd.display())
+                        }
+                        ("gams", k) if self.gams.contains_key(k) => self.gams[k].clone(),
+                        ("gams", _) => {
+                            return Err(Diagnostic::gap(
+                                line,
+                                format!("compile-time variable %{name}%"),
+                            ));
+                        }
+                        _ => format!("%{name}%"),
+                    };
+                    out.push_str(&value);
                 } else {
                     out.push('%');
                     out.push_str(name);
@@ -181,6 +304,7 @@ fn word(s: &str) -> (&str, &str) {
     (unquote(&s[..n]), s[n..].trim_start())
 }
 
+#[derive(Clone)]
 struct Comments {
     marker: char,
     eol: String,
@@ -280,20 +404,109 @@ fn directive(text: &str) -> Option<(String, &str, usize)> {
     Some((name, tail[n..].trim_start(), col))
 }
 
-pub fn preprocess(job: &Job) -> Result<Source> {
-    if job.source.contains('\0') {
-        return Err(Diagnostic::lex(
-            1,
-            1,
-            "Source contains NUL characters: a file in UTF-16, perhaps? Save it as UTF-8",
-        ));
+struct Frame {
+    id: usize,
+    path: PathBuf,
+    lines: Vec<String>,
+    pos: usize,
+    block: Option<usize>,
+    skip: bool,
+    branches: Vec<Branch>,
+    saved: Option<(Modes, Comments, Vars, Option<Vec<String>>)>,
+    pending: Option<String>,
+}
+impl Frame {
+    fn new(id: usize, path: PathBuf, source: &str) -> Result<Self> {
+        if source.contains('\0') {
+            return Err(Diagnostic::lex(
+                1,
+                1,
+                "Source contains NUL characters: a file in UTF-16, perhaps? Save it as UTF-8",
+            ));
+        }
+        let lines = source
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .split('\n')
+            .map(str::to_owned)
+            .collect();
+        Ok(Self {
+            id,
+            path,
+            lines,
+            pos: 0,
+            block: None,
+            skip: false,
+            branches: Vec::new(),
+            saved: None,
+            pending: None,
+        })
     }
+    fn active(&self) -> bool {
+        self.branches.last().is_none_or(|b| b.active)
+    }
+    fn finish(&self, line: Option<usize>, open: &str) -> Result<()> {
+        if let Some(line) = self.block {
+            return Err(Diagnostic::lex(
+                line,
+                1,
+                "$ontext without matching $offtext",
+            ));
+        }
+        if let Some(line) = line {
+            return Err(Diagnostic::lex(
+                line,
+                1,
+                format!("Unclosed inline comment {}", quoted(open)),
+            ));
+        }
+        if let Some(b) = self.branches.last() {
+            let tag = if b.tag.is_empty() {
+                String::new()
+            } else {
+                format!(".{}", b.tag)
+            };
+            return Err(Diagnostic::lex(
+                b.line,
+                1,
+                format!("$ifthen{tag} without matching $endif{tag}"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub fn preprocess(job: &Job) -> Result<Source> {
     let mut result = Source::default();
+    result.inputs.push(Input {
+        name: job.options.filename.clone(),
+        parent: None,
+    });
+    process(job, &mut result).map_err(|e| result.location(e, result.current.0))?;
+    Ok(result)
+}
+
+fn process(job: &Job, result: &mut Source) -> Result<()> {
     let mut comments = Comments::default();
     let mut modes = Modes::default();
-    let mut vars = Variables::default();
+    let path = job
+        .options
+        .filename
+        .as_ref()
+        .map_or_else(PathBuf::new, |name| {
+            let p = PathBuf::from(name);
+            p.canonicalize()
+                .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(p))
+        });
+    let mut vars = Variables {
+        path: path.clone(),
+        primary: path.clone(),
+        io: job.options.allow_file_io,
+        ..Variables::default()
+    };
     if let Some(args) = &job.options.gams_args {
         for (k, v) in args {
+            vars.gams.insert(k.to_lowercase(), v.clone());
             if k.eq_ignore_ascii_case("digit") {
                 modes.switch("digit", v.eq_ignore_ascii_case("on"));
             }
@@ -302,13 +515,46 @@ pub fn preprocess(job: &Job) -> Result<Source> {
             }
         }
     }
-    let mut block = None;
-    let source = job.source.replace("\r\n", "\n").replace('\r', "\n");
-    for (n, raw) in source.split('\n').enumerate() {
-        let line = n + 1;
-        if block.is_some() {
+    let mut frames = vec![Frame::new(0, path, &job.source)?];
+    let mut remaining = 128 * 1024 * 1024;
+    'input: while let Some(frame) = frames.last_mut() {
+        if frame.pos >= frame.lines.len() && frame.pending.is_none() {
+            result.current = (frame.id, frame.pos);
+            frame.finish(comments.inside, &comments.open)?;
+            if let Some((old, outer, local, args)) = frame.saved.take() {
+                if !modes.enabled("global") {
+                    modes = old;
+                    comments = outer;
+                }
+                vars.local = local;
+                vars.scoped = vars.parents.pop().unwrap_or_default();
+                vars.args = args;
+            }
+            frames.pop();
+            if let Some(parent) = frames.last() {
+                vars.path.clone_from(&parent.path);
+            }
+            continue;
+        }
+        let pending = frame.pending.take();
+        if pending.is_none() {
+            frame.pos += 1;
+        }
+        let line = frame.pos;
+        result.current = (frame.id, line);
+        if result.locations.len() >= 4_000_000 || result.text.len() > 128 * 1024 * 1024 {
+            return Err(Diagnostic::gap(line, "expanded program limit"));
+        }
+        let raw = pending.as_deref().unwrap_or(&frame.lines[line - 1]);
+        let fail = |s: &str| Diagnostic::lex(line, 1, s);
+        if frame.skip {
+            frame.skip = false;
+            result.emit("", modes);
+            continue;
+        }
+        if frame.block.is_some() {
             if directive(raw).is_some_and(|(k, _, _)| k == "offtext") {
-                block = None;
+                frame.block = None;
             }
             result.emit("", modes);
             continue;
@@ -322,198 +568,428 @@ pub fn preprocess(job: &Job) -> Result<Source> {
             result.emit("", modes);
             continue;
         }
-        let text = comments.strip(raw, line, modes);
-        let text = if text.contains('%') {
-            vars.expand(&text, line)?
-        } else {
-            text
-        };
-        let Some((name, rest, col)) = directive(&text) else {
-            result.emit(&text, modes);
+        let branch = comments.inside.is_none()
+            && directive(raw)
+                .is_some_and(|(k, _, _)| listed(BRANCHES, k.split('.').next().unwrap_or_default()));
+        if !frame.active() && !branch {
+            if directive(raw).is_some_and(|(k, _, _)| k == "ontext") {
+                frame.block = Some(line);
+            }
+            result.emit("", modes);
             continue;
+        }
+        let mut text = if branch {
+            raw.to_owned()
+        } else {
+            let stripped = comments.strip(raw, line, modes);
+            if stripped.contains('%') {
+                vars.expand(&stripped, line, result.locations.len() + 1)?
+            } else {
+                stripped
+            }
         };
-        let fail = |s: &str| Diagnostic::lex(line, 1, s);
-        let mut tail = "";
-        match name.as_str() {
-            "title" => {
-                if result.title.is_empty() {
-                    result.title = rest.trim_end().into();
-                }
+        let mut depth = 0;
+        loop {
+            depth += 1;
+            if depth > 256 {
+                return Err(Diagnostic::gap(line, "nested directive limit"));
             }
-            "stitle" | "hidden" | "double" | "single" | "eject" | "lines" | "stars" | "remark"
-            | "show" | "showfiles" | "showmacros" | "showvariables" | "use999" | "maxgoto" => {}
-            "ontext" => block = Some(line),
-            "offtext" => return Err(fail("$offtext without matching $ontext")),
-            "comment" => {
-                let (marker, end) = word(rest);
-                if marker.chars().count() != 1 {
-                    return Err(fail("$comment needs one character"));
+            let Some((name, rest, col)) = directive(&text) else {
+                result.emit(&text, modes);
+                continue 'input;
+            };
+            let (kind, tag) = name.split_once('.').unwrap_or((&name, ""));
+            let context = Context {
+                vars: &vars,
+                source: result,
+                opts: &job.options,
+                path: &frame.path,
+                line,
+            };
+            if matches!(kind, "if" | "ifi" | "ife") {
+                if !tag.is_empty() {
+                    return Err(fail(&format!("Unsupported GAMS directive '${name}'")));
                 }
-                comments.marker = marker.chars().next().unwrap_or('*');
-                tail = end;
+                let (yes, tail) = context.test(rest, &kind[2..])?;
+                if tail.trim().is_empty() {
+                    frame.skip = !yes;
+                }
+                if !yes || tail.trim().is_empty() {
+                    result.emit("", modes);
+                    continue 'input;
+                }
+                text = format!("{}{}", " ".repeat(text.len() - tail.len()), tail);
+                continue;
             }
-            "eolcom" => {
-                let (marker, end) = word(rest);
-                if marker.is_empty() {
-                    return Err(fail("$eolcom needs a comment marker"));
-                }
-                comments.eol = marker.into();
-                modes.switch("eolcom", true);
-                tail = end;
-            }
-            "inlinecom" => {
-                let (open, rest) = word(rest);
-                let (close, end) = word(rest);
-                if open.is_empty() || close.is_empty() {
-                    return Err(fail("$inlinecom needs an opening and a closing marker"));
-                }
-                comments.open = open.into();
-                comments.close = close.into();
-                modes.switch("inline", true);
-                tail = end;
-            }
-            "eval" | "evallocal" | "evalglobal" => {
-                let (key, argument) = word(rest);
-                if argument.is_empty()
-                    || !key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                    || key.contains(|c: char| !c.is_alphanumeric() && c != '_')
-                {
-                    return Err(fail(&format!(
-                        "${name} needs a variable name and an expression"
-                    )));
-                }
-                let quoted_expr = argument.starts_with(['\'', '"']);
-                let (expr, after) = if quoted_expr {
-                    word(argument)
-                } else {
-                    (argument.trim(), "")
-                };
-                let (v, pos) = crate::parser::compile_value(expr, line, &result)?;
-                if quoted_expr && !expr[pos..].trim().is_empty() {
-                    return Err(fail(&format!(
-                        "Invalid compile-time expression {}",
-                        quoted(expr)
-                    )));
-                }
-                tail = if after.is_empty() {
-                    &expr[pos..]
-                } else {
-                    after
-                };
-                let map = match name.as_str() {
-                    "evallocal" => &mut vars.local,
-                    "evalglobal" => &mut vars.global,
-                    _ => &mut vars.scoped,
-                };
-                map.insert(key.to_lowercase(), format_number(v));
-            }
-            "set" | "setlocal" | "setglobal" | "drop" | "droplocal" | "dropglobal" => {
-                let (key, value) = word(rest);
-                if key.is_empty()
-                    || !key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                    || key.contains(|c: char| !c.is_alphanumeric() && c != '_')
-                {
-                    return Err(fail("Directive needs a variable name"));
-                }
-                let map = if name.ends_with("local") {
-                    &mut vars.local
-                } else if name.ends_with("global") {
-                    &mut vars.global
-                } else {
-                    &mut vars.scoped
-                };
-                if name.starts_with("drop") {
-                    map.remove(&key.to_lowercase());
-                    tail = value;
-                } else {
-                    map.insert(key.to_lowercase(), unquote(value).into());
-                }
-            }
-            "error" | "abort" => {
-                let mut msg = unquote(rest);
-                if msg.is_empty() {
-                    msg = if name == "error" {
-                        "compilation error"
-                    } else {
-                        "compilation aborted"
+            if listed(BRANCHES, kind) {
+                let start = kind.starts_with("ifthen");
+                let parent = frame.active();
+                let mut tail = String::new();
+                if start {
+                    let mut b = Branch {
+                        line,
+                        tag: tag.to_owned(),
+                        active: false,
+                        taken: !parent,
                     };
+                    if parent {
+                        let stripped = comments.strip(rest, line, modes);
+                        let expanded = vars.expand(&stripped, line, result.locations.len() + 1)?;
+                        let (yes, after) = context.test(&expanded, &kind[6..])?;
+                        b.active = yes;
+                        b.taken = yes;
+                        if yes {
+                            tail = after.into();
+                        }
+                    }
+                    frame.branches.push(b);
+                } else {
+                    let Some(b) = frame.branches.last_mut() else {
+                        return Err(fail(&format!("${name} without matching $ifthen")));
+                    };
+                    if b.tag != tag {
+                        let suffix = if b.tag.is_empty() {
+                            String::new()
+                        } else {
+                            format!(".{}", b.tag)
+                        };
+                        return Err(fail(&format!(
+                            "${name} does not match $ifthen{suffix} opened in line {}",
+                            b.line
+                        )));
+                    }
+                    if kind == "endif" {
+                        frame.branches.pop();
+                        if frame.active() {
+                            tail = vars.expand(
+                                &comments.strip(rest, line, modes),
+                                line,
+                                result.locations.len() + 1,
+                            )?;
+                        }
+                    } else {
+                        b.active = false;
+                        if !b.taken {
+                            let expanded = vars.expand(
+                                &comments.strip(rest, line, modes),
+                                line,
+                                result.locations.len() + 1,
+                            )?;
+                            let (yes, after) = if kind == "else" {
+                                (true, expanded.as_str())
+                            } else {
+                                context.test(&expanded, &kind[6..])?
+                            };
+                            b.active = yes;
+                            b.taken = yes;
+                            if yes {
+                                tail = after.into();
+                            }
+                        }
+                    }
                 }
-                return Err(fail(&format!("${name}: {msg}")));
-            }
-            "exit" | "stop" => {
                 result.emit("", modes);
-                break;
+                if tail.trim().is_empty() {
+                    continue 'input;
+                }
+                text = format!(
+                    "{}{}",
+                    " ".repeat(text.len().saturating_sub(tail.len())),
+                    tail
+                );
+                continue;
             }
-            "onwarning" => {
-                return Err(Diagnostic::parse(
-                    line,
-                    1,
-                    "$onwarning is not supported: domain and compile errors are not downgraded to warnings",
-                ));
+            let mut tail = "";
+            match name.as_str() {
+                "title" => {
+                    if result.title.is_empty() {
+                        result.title = rest.trim_end().into();
+                    }
+                }
+                "stitle" | "hidden" | "double" | "single" | "eject" | "lines" | "stars"
+                | "remark" | "show" | "showfiles" | "showmacros" | "showvariables" | "use999"
+                | "maxgoto" => {}
+                "ontext" => frame.block = Some(line),
+                "offtext" => return Err(fail("$offtext without matching $ontext")),
+                "comment" => {
+                    let (marker, end) = word(rest);
+                    if marker.chars().count() != 1 {
+                        return Err(fail("$comment needs one character"));
+                    }
+                    comments.marker = marker.chars().next().unwrap_or('*');
+                    tail = end;
+                }
+                "eolcom" => {
+                    let (marker, end) = word(rest);
+                    if marker.is_empty() {
+                        return Err(fail("$eolcom needs a comment marker"));
+                    }
+                    comments.eol = marker.into();
+                    modes.switch("eolcom", true);
+                    tail = end;
+                }
+                "inlinecom" => {
+                    let (open, rest) = word(rest);
+                    let (close, end) = word(rest);
+                    if open.is_empty() || close.is_empty() {
+                        return Err(fail("$inlinecom needs an opening and a closing marker"));
+                    }
+                    comments.open = open.into();
+                    comments.close = close.into();
+                    modes.switch("inline", true);
+                    tail = end;
+                }
+                "eval" | "evallocal" | "evalglobal" => {
+                    let (key, argument) = word(rest);
+                    if argument.is_empty()
+                        || !key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                        || key.contains(|c: char| !c.is_alphanumeric() && c != '_')
+                    {
+                        return Err(fail(&format!(
+                            "${name} needs a variable name and an expression"
+                        )));
+                    }
+                    let quoted_expr = argument.starts_with(['\'', '"']);
+                    let (expr, after) = if quoted_expr {
+                        word(argument)
+                    } else {
+                        (argument.trim(), "")
+                    };
+                    let (v, pos) = crate::parser::compile_value(expr, line, result)?;
+                    if quoted_expr && !expr[pos..].trim().is_empty() {
+                        return Err(fail(&format!(
+                            "Invalid compile-time expression {}",
+                            quoted(expr)
+                        )));
+                    }
+                    tail = if after.is_empty() {
+                        &expr[pos..]
+                    } else {
+                        after
+                    };
+                    let map = match name.as_str() {
+                        "evallocal" => &mut vars.local,
+                        "evalglobal" => &mut vars.global,
+                        _ => &mut vars.scoped,
+                    };
+                    map.insert(key.to_lowercase(), format_number(v));
+                }
+                "set" | "setlocal" | "setglobal" | "drop" | "droplocal" | "dropglobal" => {
+                    let (key, value) = word(rest);
+                    if key.is_empty()
+                        || !key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                        || key.contains(|c: char| !c.is_alphanumeric() && c != '_')
+                    {
+                        return Err(fail("Directive needs a variable name"));
+                    }
+                    let map = if name.ends_with("local") {
+                        &mut vars.local
+                    } else if name.ends_with("global") {
+                        &mut vars.global
+                    } else {
+                        &mut vars.scoped
+                    };
+                    if name.starts_with("drop") {
+                        if map.remove(&key.to_lowercase()).is_none() && name == "drop" {
+                            for outer in vars.parents.iter_mut().rev() {
+                                if outer.remove(&key.to_lowercase()).is_some() {
+                                    break;
+                                }
+                            }
+                        }
+                        tail = value;
+                    } else {
+                        map.insert(key.to_lowercase(), unquote(value).into());
+                    }
+                }
+                "error" | "abort" => {
+                    let mut msg = unquote(rest);
+                    if msg.is_empty() {
+                        msg = if name == "error" {
+                            "compilation error"
+                        } else {
+                            "compilation aborted"
+                        };
+                    }
+                    return Err(fail(&format!("${name}: {msg}")));
+                }
+                "exit" | "stop" => {
+                    result.emit("", modes);
+                    if name == "stop" {
+                        return Ok(());
+                    }
+                    frame.pos = frame.lines.len();
+                    frame.branches.clear();
+                    continue 'input;
+                }
+                "setenv" | "dropenv" => {
+                    let (key, value) = word(rest);
+                    if key.is_empty() {
+                        return Err(fail(if name == "setenv" {
+                            "$setenv needs a variable name"
+                        } else {
+                            "Directive needs a variable name"
+                        }));
+                    }
+                    if name == "setenv" {
+                        vars.env.insert(key.to_lowercase(), unquote(value).into());
+                    } else {
+                        vars.env.remove(&key.to_lowercase());
+                        tail = value;
+                    }
+                }
+                "setargs" | "shift" => {
+                    let args = vars.args.as_mut().ok_or_else(|| {
+                        fail(&format!(
+                            "${name} is only possible in a file included with arguments"
+                        ))
+                    })?;
+                    if name == "shift" {
+                        if !args.is_empty() {
+                            args.remove(0);
+                        }
+                        tail = rest;
+                    } else {
+                        for (n, key) in rest.split_whitespace().enumerate() {
+                            if !key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                                || key.contains(|c: char| !c.is_alphanumeric() && c != '_')
+                            {
+                                return Err(fail(&format!(
+                                    "$setArgs: {} is not a name",
+                                    quoted(key)
+                                )));
+                            }
+                            vars.scoped.insert(
+                                key.to_lowercase(),
+                                args.get(n).cloned().unwrap_or_default(),
+                            );
+                        }
+                    }
+                }
+                "include" | "batinclude" | "libinclude" if job.options.allow_file_io => {
+                    let (mut arg, mut after) = word(rest);
+                    if arg.ends_with(';')
+                        && name == "include"
+                        && files::find(arg, &frame.path, None, &job.options, false).is_none()
+                    {
+                        arg = &arg[..arg.len() - 1];
+                    }
+                    if arg.is_empty() {
+                        return Err(fail(&format!("${name} directive missing filename")));
+                    }
+                    let lib = (name == "libinclude")
+                        .then(|| vars.gams.get("libincdir").map_or("inclib", String::as_str));
+                    let Some(path) = files::find(arg, &frame.path, lib, &job.options, false) else {
+                        return Err(fail(&format!("${name} file not found: {arg}")));
+                    };
+                    let mut args = Vec::new();
+                    if name == "include" {
+                        if !matches!(after.trim(), "" | ";") {
+                            frame.pending = Some(after.to_owned());
+                        }
+                    } else {
+                        while !after.trim().is_empty() {
+                            let (arg, t) = word(after);
+                            args.push(arg.to_owned());
+                            after = t;
+                        }
+                    }
+                    if !modes.enabled("recurse") && frames.iter().any(|f| f.path == path) {
+                        return Err(fail(&format!("Circular ${name} detected: {arg}")));
+                    }
+                    if frames.len() >= 40 {
+                        return Err(fail(&format!("${name} nested deeper than 40 files")));
+                    }
+                    let source = files::read(&path, line, &mut remaining)?;
+                    let shown = std::env::current_dir()
+                        .ok()
+                        .and_then(|p| path.strip_prefix(p).ok())
+                        .unwrap_or(&path);
+                    let id = result.inputs.len();
+                    result.inputs.push(Input {
+                        name: Some(shown.to_string_lossy().into_owned()),
+                        parent: Some(result.current),
+                    });
+                    result.current = (id, 1);
+                    vars.path.clone_from(&path);
+                    let mut child = Frame::new(id, path, &source)?;
+                    child.saved = Some((
+                        modes,
+                        comments.clone(),
+                        std::mem::take(&mut vars.local),
+                        vars.args.replace(args),
+                    ));
+                    vars.parents.push(std::mem::take(&mut vars.scoped));
+                    frames.push(child);
+                    continue 'input;
+                }
+                "onwarning" => {
+                    return Err(Diagnostic::parse(
+                        line,
+                        1,
+                        "$onwarning is not supported: domain and compile errors are not downgraded to warnings",
+                    ));
+                }
+                "call" | "call.checkerrorlevel" if !job.options.allow_exec => {
+                    return Err(fail(
+                        "$call runs external code and is disabled by default: pass --allow-exec (allow_exec=True) to permit it. It is never available in Studio",
+                    ));
+                }
+                "include" | "batinclude" | "libinclude" if !job.options.allow_file_io => {
+                    return Err(fail(&format!(
+                        "${name} is disabled in restricted/Studio mode"
+                    )));
+                }
+                _ => {
+                    if let Some((mode, on)) = switch(&name) {
+                        if mode == "dotl" && on {
+                            modes.switch("dotscale", false);
+                        }
+                        if mode == "dotscale" && on {
+                            modes.switch("dotl", false);
+                        }
+                        if mode == "multir" {
+                            modes.switch("multi", on);
+                        }
+                        if mode == "multi" {
+                            modes.switch("multir", false);
+                        }
+                        modes.switch(mode, on);
+                        tail = rest;
+                    } else if listed(DIRECTIVES, name.split('.').next().unwrap_or_default()) {
+                        return Err(Diagnostic::gap(
+                            line,
+                            format!("preprocessor directive ${name}"),
+                        ));
+                    } else {
+                        return Err(Diagnostic::lex(
+                            line,
+                            col,
+                            format!("Unsupported GAMS directive '${name}'"),
+                        ));
+                    }
+                }
             }
-            "call" | "call.checkerrorlevel" if !job.options.allow_exec => {
-                return Err(fail(
-                    "$call runs external code and is disabled by default: pass --allow-exec (allow_exec=True) to permit it. It is never available in Studio",
-                ));
+            let tail = tail.trim();
+            if matches!(tail, "" | ";") {
+                result.emit("", modes);
+                continue 'input;
             }
-            "include" | "batinclude" | "libinclude" if !job.options.allow_file_io => {
+            if tail.starts_with('$') {
+                text = format!("{}{}", " ".repeat(text.len() - tail.len()), tail);
+            } else if directive(&format!("${tail}"))
+                .is_some_and(|(key, _, _)| listed(DIRECTIVES, &key) || switch(&key).is_some())
+            {
+                text = format!("${tail}");
+            } else {
                 return Err(fail(&format!(
-                    "${name} is disabled in restricted/Studio mode"
+                    "Unexpected text after directive: {}",
+                    quoted(tail)
                 )));
             }
-            _ => {
-                if let Some((mode, on)) = switch(&name) {
-                    if mode == "dotl" && on {
-                        modes.switch("dotscale", false);
-                    }
-                    if mode == "dotscale" && on {
-                        modes.switch("dotl", false);
-                    }
-                    if mode == "multir" {
-                        modes.switch("multi", on);
-                    }
-                    if mode == "multi" {
-                        modes.switch("multir", false);
-                    }
-                    modes.switch(mode, on);
-                    tail = rest;
-                } else if listed(DIRECTIVES, name.split('.').next().unwrap_or_default()) {
-                    return Err(Diagnostic::gap(
-                        line,
-                        format!("preprocessor directive ${name}"),
-                    ));
-                } else {
-                    return Err(Diagnostic::lex(
-                        line,
-                        col,
-                        format!("Unsupported GAMS directive '${name}'"),
-                    ));
-                }
-            }
         }
-        if !matches!(tail.trim(), "" | ";") {
-            return Err(Diagnostic::gap(
-                line,
-                format!("additional text after ${name}"),
-            ));
-        }
-        result.emit("", modes);
     }
-    if let Some(line) = block {
-        return Err(Diagnostic::lex(
-            line,
-            1,
-            "$ontext without matching $offtext",
-        ));
-    }
-    if let Some(line) = comments.inside {
-        return Err(Diagnostic::lex(
-            line,
-            1,
-            format!("Unclosed inline comment {}", quoted(&comments.open)),
-        ));
-    }
-    Ok(result)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -548,5 +1024,44 @@ mod tests {
         assert!(!p.modes(1).enabled("undf"));
         assert!(p.modes(4).enabled("undf"));
         assert!(directive("  $ flag(i)").is_none());
+    }
+    #[test]
+    fn skipping_suppresses_substitution_and_delimits_nested_branches() {
+        let src=pp("$set a one\n$if not set a $abort missing\n$ifthen.x 1==0\n%system.unknown%\n$ifthen 1==1\n$abort\n$endif\n$elseifi.x ONE==%a%\nscalar yesno /1/;\n$else.x\n$abort\n$endif.x").unwrap();
+        assert_eq!(src.text.trim(), "scalar yesno /1/;");
+        let err = pp("$ifthen.bad 1==0\n$endif.different").unwrap_err();
+        assert_eq!(
+            err.message,
+            "$endif.different does not match $ifthen.bad opened in line 1"
+        );
+        assert_eq!(err.line, 2);
+    }
+    #[test]
+    fn includes_keep_origins_and_argument_scopes() {
+        let root = std::env::temp_dir().join(format!("og-source-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("Child.gms");
+        std::fs::write(
+            &file,
+            "$setargs a b\n$setglobal total %a%+%b%\n$set a shadow\nscalar q;\nq=1/0;",
+        )
+        .unwrap();
+        let path = root.join("child");
+        let s = pp(&format!(
+            "$set a parent\n$batinclude '{}' 2 3\n%total% %a%",
+            path.display()
+        ))
+        .unwrap();
+        assert!(s.text.ends_with("2+3 parent"));
+        let err = s.locate(Diagnostic::eval(6, "x"));
+        assert!(err.file.as_ref().unwrap().ends_with("Child.gms"));
+        assert_eq!(err.line, 5);
+        assert_eq!(err.chain, vec![(None, 2)]);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+    #[test]
+    fn code_after_ife_stays_in_its_original_column() {
+        assert_eq!(pp("$ife 2+3=5 x=1;").unwrap().text, "           x=1;");
     }
 }

@@ -44,6 +44,7 @@ pub struct Options {
     pub filename: Option<String>,
     pub check_only: bool,
     pub allow_file_io: bool,
+    pub io_root: Option<std::path::PathBuf>,
     pub allow_exec: bool,
     pub gams_args: Option<std::collections::BTreeMap<String, String>>,
     pub solver: Option<String>,
@@ -56,6 +57,7 @@ impl Default for Options {
             filename: None,
             check_only: false,
             allow_file_io: true,
+            io_root: None,
             allow_exec: false,
             gams_args: None,
             solver: None,
@@ -71,12 +73,12 @@ pub fn run(job: &Job) -> Value {
     };
     let program = match parser::parse(&source) {
         Ok(x) => x,
-        Err(e) => return failure(job, e, None),
+        Err(e) => return failure(job, source.locate(e), None),
     };
     let mut rt = runtime::Runtime::new(&program, &source, &job.options);
     let mut out = match rt.run() {
         Ok(()) => json!({"state":rt.snapshot(),"solves":rt.solves}),
-        Err(e) => failure(job, e, Some(&rt)),
+        Err(e) => failure(job, source.locate(e), Some(&rt)),
     };
     if let Some(before) = rt.before {
         out["before"] = before;
@@ -85,7 +87,9 @@ pub fn run(job: &Job) -> Value {
 }
 
 fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&runtime::Runtime<'_>>) -> Value {
-    err.file = job.options.filename.clone();
+    if err.file.is_none() {
+        err.file = job.options.filename.clone();
+    }
     if err.kind == "Unsupported" {
         json!({"unsupported":err})
     } else if let Some(r) = rt {

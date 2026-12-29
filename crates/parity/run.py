@@ -268,6 +268,7 @@ def replay(job, run, args, folder=None):
                 finally:
                     signal.setitimer(signal.ITIMER_REAL, 0)
         else:
+            data["options"] = dict(data["options"], io_root=str(root))
             obs, seconds = runner.run(args, data)
         after = hashes(root)
         outputs = {
