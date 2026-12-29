@@ -337,7 +337,9 @@ class GAMSParser:
             return self.parse_function_decl()
         if kw in ("execute_unload", "execute_load", "execute_loaddc", "execute_loadpoint", "execute_loadhandle"):
             return self.parse_gdx_stmt()
-        if kw == "execute":
+        if kw == "execute" or kw == "executetool" and (  # not a reserved word, so it can also be a symbol
+                self.peek(1).kind == "STRING"
+                or self.peek(1).value == "." and self.peek(2).value.lower() in ("checkerrorlevel", "async")):
             return self.parse_execute_stmt()
 
         # Otherwise: either an Equation Definition (`name(i).. lhs =e= rhs;`)
@@ -749,8 +751,13 @@ class GAMSParser:
         self._refuse_empty(kw, items)
         return ast.ScalarDecl(line=kw.line, items=items)
 
-    def parse_param_decl(self) -> ast.ParamDecl:
+    def parse_param_decl(self) -> ast.ParamDecl | ast.TableDecl:
         kw = self.advance()
+        after = [t for t in self.tokens[self.pos:self.pos + 6] if t.kind != "NEWLINE"][:3]  # no two NEWLINEs in a row
+        if (len(after) == 3 and after[0].value.lower() == "table" and after[1].kind == "IDENT"
+                and after[2].value in ("(", "[", "{")):
+            self.skip_newlines()  # "Parameter Table p(i,j)"
+            return self.parse_table_decl()
         items: list[ast.ParamDeclItem] = []
 
         while True:
@@ -815,7 +822,9 @@ class GAMSParser:
         kw = self.advance()
         name_tok = self._expect_name()
         domain, implicit_domains = self._parse_optional_domain()
+        text_pos = self.pos
         desc = self._read_description_until_delim(stop_on_slash=False)
+        text = [t for t in self.tokens[text_pos:self.pos] if t.kind != "NEWLINE"]
 
         # Capture raw lines from the line AFTER the header line up to ';'
         header_line_idx = name_tok.line  # 1-indexed; lines[header_line_idx] is next line
@@ -849,6 +858,8 @@ class GAMSParser:
         raw_table = self.pre.text[start_off:end_off]
         first_line = self.tokens[raw_start_pos].line
         has_data = bool(raw_table.strip())  # else ";" ended the first line, and the table is only declared
+        if not has_data and text and text[-1].value == "/" and sum(t.kind == "OP" and t.value == "/" for t in text) > 1:
+            raise ParseError("A table takes its data in rows and columns, not between slashes", text[-1].line, text[-1].col)
 
         dim = self._dimension(name_tok.value, domain, kind)
         data, eps_keys, lines = _parse_table_body(
@@ -1667,11 +1678,11 @@ class GAMSParser:
             tok = self.expect("IDENT", skip_nl=False)
             check = tok.value.lower() == "checkerrorlevel"
             wait = tok.value.lower() != "async"
-            if not check and wait:
-                raise ParseError(f"Unsupported statement execute.{tok.value}", tok.line, tok.col)
+            if not check and (wait or kw.value.lower() == "executetool"):
+                raise ParseError(f"Unsupported statement {kw.value}.{tok.value}", tok.line, tok.col)
         command = self.expect("STRING").value
         self.consume_optional_semicolon()
-        return ast.ExecuteStmt(line=kw.line, command=command, check=check, wait=wait)
+        return ast.ExecuteStmt(line=kw.line, command=command, check=check, wait=wait, tool=kw.value.lower() == "executetool")
 
     def parse_function_decl(self) -> ast.FunctionDecl:
         """``Function pdf / stolib.pdfNormal /;`` names functions of the libraries that $funcLibIn opened."""

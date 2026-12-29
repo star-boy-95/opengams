@@ -31,9 +31,10 @@ from opengams.errors import EvaluationError, ModelError, OpenGAMSError
 from opengams.gdx.binary import GdxFile
 from opengams.gdx.model import fold_label
 from opengams.gdx.ogdx import context_to_ogdx_dict, export_symbol_csv, load_ogdx
-from opengams.ir import export_names
+from opengams.ir import ModelStatus, export_names
 from opengams.lang.put import format_number
 from opengams.lang.runtime import ExecutionContext
+from opengams.reporting.listing import MODEL_STATUS_LABELS
 from opengams.solvers.external import export_cplex_lp, export_mps
 from opengams.studio.server import handle_export_request, handle_run_request
 
@@ -1175,6 +1176,66 @@ loop(i, put i.tl:0; if(ord(i) = 5, out.tlcc = 1; puttl 'Side'; out.tlcc = 11; pu
 puttl #1 @1 'Nothing but this title';  put 'end';""").split("\n")
         self.assertEqual([text[n] for n in (0, 8, 10, 18, 20)],
                          ["Page1 of 10", "Page5 of 10", "Side6 of 1!", "Side10 of !0", "Nothing but this title"])
+
+
+class TestPublishedListings(unittest.TestCase):
+    """Forms that listings of GAMS published with public models show, but the documentation does not mention."""
+
+    def test_put_prints_the_name_of_a_variable(self) -> None:
+        """Pyomo writes ``put x x.l x.m /;``."""
+        self.assertEqual(put("""Variable FR_A; FR_A.l = 3.5; Equation e; e.. FR_A =e= 1; File out / out.txt /; out.nd = 15; out.nw = 21;
+put out; put fr_a FR_A.l / e /;"""), "FR_A    3.500000000000000\ne\n")
+        with self.assertRaises(EvaluationError):  # with indices the value to print stays open
+            put("Set i / a /; Variable x(i); File out / out.txt /; put out; loop(i, put x(i));")
+
+    def test_parameter_table(self) -> None:
+        for head in ("Parameter Table p(i,j) text", "Parameter Table\np(i,j)", "Parameters Table p(*,*)"):
+            with self.subTest(head):
+                program = "$onMulti\nSet i / a, b /, j / x, y /;\nParameter p(i,j) / a.x 9 /;\n" + head + "\n    x   y\na   1   2\nb   3   4;\n"
+                self.assertEqual(run_gams(program).params["p"].values, {
+                    ("a", "x"): 1, ("a", "y"): 2, ("b", "x"): 3, ("b", "y"): 4})
+
+    def test_table_with_a_data_list(self) -> None:
+        """The data were read as text, and the table was empty."""
+        for head in ("Table p(i)", "Parameter Table p(i)"):
+            with self.subTest(head), self.assertRaisesRegex(OpenGAMSError, "between slashes"):
+                run_gams(f"Set i / a /; {head} / a 5 /;")
+        run_gams("Set i / a /; Table p(i,i) cost in $/t of a/b;  Table q(i,i) 'x / y /';")
+
+    def test_windows_tools_are_left_out(self) -> None:
+        source = "Scalar a; a = 1; executeTool 'win32.ShellExecute \"plot.html\"'; a = errorLevel;"
+        with self.assertLogs("opengams", "WARNING") as log:
+            self.assertEqual(run_gams(source).params["a"].get(()), 1)
+        self.assertIn("win32.ShellExecute", log.output[0])
+        for tool in ("executeTool.checkErrorLevel 'win32.ShellExecute x'", "executeTool 'csvread a.csv'", "executeTool 'win32.ExcelMerge a b'", "executeTool.async 'win32.ShellExecute x'"):
+            with self.subTest(tool), self.assertRaises(OpenGAMSError):
+                run_gams(tool + ";")
+
+    def test_symbols_named_like_the_new_forms(self) -> None:
+        """Programs with such names ran before."""
+        for source, name, key, value in (
+                ("Parameter table price /5/;", "table", (), 5), ("Set i / a /; Parameter table(i) / a 5 /;", "table", ("a",), 5),
+                ("Parameters\n  table\n  p\n  q / 5 /;", "q", (), 5), ("Parameter table", "table", (), 0),
+                ("Scalar executeTool / 2 /; executeTool = 3;", "executetool", (), 3),
+                ("Scalar executeTool, async / 3 /; executeTool = async;", "executetool", (), 3),
+                ("Parameter executeTool(*); executeTool('async') = 5;", "executetool", ("async",), 5),
+                ("Parameters a / 1 /, executeTool 'win32.ShellExecute'; Scalar r; r = errorLevel;", "r", (), 0)):
+            with self.subTest(source):
+                self.assertEqual(run_gams(source).params[name].get(key), value)
+
+    def test_path_for_cns(self) -> None:
+        """S_MAIN: PATH solves MCP and CNS."""
+        with self.assertLogs("opengams.solvers.registry", "WARNING"):
+            ctx = run_gams("Variable x; x.l = 1; Equation e; e.. sqr(x) =e= 4; Model m / e /; option cns = path; Solve m using cns;")
+        self.assertAlmostEqual(ctx.solves[0].result.primal[0], 2.0)
+        self.assertIn("'path'", ctx.solves[0].result.message)
+        with self.assertRaises(OpenGAMSError):
+            run_gams("Variable z; Equation e; e.. z =e= 4; Model m / e /; option nlp = path; Solve m using nlp minimizing z;")
+
+    def test_number_of_error_unknown(self) -> None:
+        """UG_GAMSOutput: 12 Error Unknown, 13 Error No Solution."""
+        self.assertEqual((ModelStatus(12).name, MODEL_STATUS_LABELS[ModelStatus.ERROR_UNKNOWN]), ("ERROR_UNKNOWN", "12 Error Unknown"))
+
 
 
 if __name__ == "__main__":

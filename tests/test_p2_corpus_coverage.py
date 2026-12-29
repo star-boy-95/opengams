@@ -349,10 +349,9 @@ class PreprocessorTests(Case):
     def test_constants(self):
         self.assertEqual(self.scalar("r = 100*%modelStat.locallyOptimal% + 10*%SOLVESTAT.NormalCompletion% + %solPrint.quiet%;"), 212)
         self.rejects("Unknown constant", "Scalar r; r = %modelStat.fine%;", LexError)
-        for family, statuses, names in (
-            ("modelStat", ModelStatus, {"error_unknown": "errorNoSolution"}), ("solveStat", SolveStatus, {})):
+        for family, statuses in (("modelStat", ModelStatus), ("solveStat", SolveStatus)):
             for status in statuses:
-                name = names.get(status.name.lower(), status.name.replace("_", ""))
+                name = status.name.replace("_", "")
                 with self.subTest(family, name=name):
                     try:
                         value = preprocess_gams(f"%{family}.{name}%").text
