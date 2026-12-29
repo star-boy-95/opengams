@@ -23,6 +23,12 @@ measurements support a budget near 70 s for this workload on this host.
 The 25–30 s target still needs a further speedup of about 2.3 times.
 Repeat on a quiet host before using these figures to predict deployment times.
 
+Single-core diagnostic runs before and after 9c9f4c7 took 68.00 s and
+61.96 s for the baseline with live clocks. Resolving directive names
+once cut assignment time from 39.24 to 33.78 s and generation from 10.26
+to 9.30 s. These instrumented timings are separate from parity. The
+next large cost in the samples is repeated domain validation.
+
 The generation change at d7ad92a matched 4,425 of 4,530 focused jobs
 for users, with three gains, no losses and no wrong claims. A release
 build also matched 184 generated sequences of repeated solves. Two
@@ -219,6 +225,35 @@ fixtures, observations or MANAGE data.
   Secondary confirmation of a disputed minimum can require both.
   Without MPFR the solver returns `unsupported`. The no-default-features
   WebAssembly build does not yet include this solver.
+
+## Intentional verification differences
+
+The independent review found three classes of false confirmations shared
+with Python 0.6.4. They are separate from the recorded parity inputs.
+All three now stop with model/solve status 7/4. The retained point is
+unconfirmed. The parity comparison itself still requires identical statuses.
+
+- **LP and MIP coefficient cancellation** (36b27fc). With nonnegative
+  `x,y`, `x.up=1` and `(sqrt(2)*sqrt(2)-2-1e-16)*x+y=l=0`, maximizing
+  `x` gives 1 mathematically. Python confirms 0, including for binary
+  `x`. Multiplying the coefficient by 1e9 and setting `x.lo=0.8` also
+  produces a false infeasibility claim. Rust checks the sign separately
+  from the activity tolerance.
+- **Unbounded direction** (cd62c08). The inequalities
+  `2.0000000000000004*x <= y <= sqrt(2)*sqrt(2)*x` force nonnegative
+  `x` to zero. Python reports an unbounded maximum. The Rust check
+  requires both the base and slope to satisfy outward source intervals.
+- **Mixed curvature** (4b7857f). Minimize `sum(i,sqr(x(i)))-3*x('i1')*x('i2')`
+  on 17 coordinates in [-1,1] with auglag. Python accepts the origin,
+  but setting the first two coordinates to the same small value `t`
+  gives `-t²`. A sparse rational check of the computed box Hessian
+  now covers simultaneous changes, including without IPOPT or LAPACK.
+  This is a necessary test for a local minimum. It cannot certify
+  arbitrary higher-order terms or constrained directions on its own.
+
+The linear checks retained all previous user matches across 2,023
+focused jobs. The curvature check gained one match across 709 jobs
+without losing any. Neither comparison flagged a wrong solve claim.
 
 ## Path to a single engine
 
