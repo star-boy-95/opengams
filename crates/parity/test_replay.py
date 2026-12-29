@@ -55,6 +55,17 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(classify(ref, {"failure": "panic"})[0], "different")
         self.assertEqual(classify(ref, ref)[0], "equal")
 
+    def test_measured_inputs_are_actual_reads_in_evaluation_order(self):
+        out, _ = observe(
+            {"source": "scalar a,b,c; a=timeElapsed; b=timeExec; c$0=timeElapsed;"}
+        )
+        self.assertEqual(
+            [x[0] for x in out["system_inputs"]], ["timeelapsed", "timeexec"]
+        )
+        self.assertEqual(
+            out["system_inputs"][0][1], out["state"]["params"]["a"]["records"][0][1]
+        )
+
     def test_reference_worker(self):
         data = {"source": "scalar x /2/; x=3;"}
         self.assertEqual(reference_worker(data, 10)[0], observe(data)[0])

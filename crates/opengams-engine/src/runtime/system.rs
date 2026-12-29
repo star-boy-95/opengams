@@ -1,0 +1,169 @@
+//! Nondeterministic host observations can be supplied in recorded order by
+//! a replay. Live jobs sample their own clocks and physical process usage.
+use super::Runtime;
+use crate::error::{Diagnostic, Result};
+use std::cell::Cell;
+
+pub(crate) struct System {
+    #[cfg(not(target_family = "wasm"))]
+    start: std::time::Instant,
+    #[cfg(feature = "native")]
+    cpu: Option<f64>,
+    next: Cell<usize>,
+    errors: i64,
+    pub(super) seed: i64,
+}
+
+impl Default for System {
+    fn default() -> Self {
+        Self {
+            #[cfg(not(target_family = "wasm"))]
+            start: std::time::Instant::now(),
+            #[cfg(feature = "native")]
+            cpu: opengams_native::clock::cpu_seconds(),
+            next: Cell::new(0),
+            errors: 0,
+            seed: 3141,
+        }
+    }
+}
+
+impl System {
+    fn sample(&self, name: &str) -> Option<f64> {
+        #[cfg(feature = "native")]
+        use opengams_native::clock;
+        match name {
+            #[cfg(not(target_family = "wasm"))]
+            "timeelapsed" => Some(self.start.elapsed().as_secs_f64()),
+            #[cfg(feature = "native")]
+            "timeexec" => Some(clock::cpu_seconds()? - self.cpu?),
+            #[cfg(feature = "native")]
+            "heapsize" => clock::peak_megabytes(),
+            #[cfg(feature = "native")]
+            "jnow" => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?;
+                Some(
+                    now.as_secs_f64() / 86400.
+                        + 25568.
+                        + clock::utc_offset(now.as_secs())? / 86400.,
+                )
+            }
+            _ => None,
+        }
+    }
+    pub(super) fn set(&mut self, name: &str, value: f64, line: usize) -> Result<()> {
+        if !value.is_finite() || value.abs() >= i64::MAX as f64 {
+            return Err(Diagnostic::gap(
+                line,
+                format!("{name} outside supported integer range"),
+            ));
+        }
+        if name == "execerror" {
+            self.errors = value as i64;
+        } else {
+            self.seed = value as i64;
+        }
+        Ok(())
+    }
+    pub(super) fn errors(&self) -> f64 {
+        self.errors as f64
+    }
+    pub(crate) fn check(&self, line: usize) -> Result<()> {
+        if self.errors > 0 {
+            Err(Diagnostic::eval(
+                line,
+                format!("{} execution error(s) (see the log)", self.errors),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+impl Runtime<'_> {
+    pub(super) fn system_read(&self, name: &str, line: usize) -> Result<f64> {
+        if let Some(inputs) = &self.options.system_inputs {
+            let i = self.system.next.get();
+            let Some((expected, value)) = inputs.get(i) else {
+                return Err(Diagnostic::gap(
+                    line,
+                    format!("unexpected read of {name} during replay"),
+                ));
+            };
+            if name != expected {
+                return Err(Diagnostic::gap(
+                    line,
+                    format!("expected a read of {expected} before {name} during replay"),
+                ));
+            }
+            self.system.next.set(i + 1);
+            return Ok(*value);
+        }
+        self.system
+            .sample(name)
+            .ok_or_else(|| Diagnostic::gap(line, format!("{name} unavailable on this host")))
+    }
+    pub(super) fn finish_system(&self) -> Result<()> {
+        self.system.check(0)?;
+        if let Some(inputs) = &self.options.system_inputs
+            && self.system.next.get() != inputs.len()
+        {
+            return Err(Diagnostic::gap(
+                self.program
+                    .statements
+                    .last()
+                    .map_or(1, crate::ast::Statement::line),
+                "unconsumed host readings in replay",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Job, Options, run};
+    use serde_json::json;
+    #[test]
+    fn replay_checks_each_external_read() {
+        let mut job = Job {
+            source: "scalar a,b; a=timeElapsed; b=timeExec;".into(),
+            options: Options {
+                system_inputs: Some(vec![("timeelapsed".into(), 2.0), ("timeexec".into(), 1.5)]),
+                ..Default::default()
+            },
+        };
+        let res = run(&job);
+        assert_eq!(
+            res["state"]["params"]["a"]["records"],
+            json!([[[], 2.0]]),
+            "{res}"
+        );
+        job.source = "scalar a; a=timeExec;".into();
+        assert_eq!(run(&job)["unsupported"]["line"], 1);
+        job.source = "scalar a; a=timeElapsed;".into();
+        assert_eq!(run(&job)["unsupported"]["line"], 1);
+    }
+    #[test]
+    fn execution_error_and_seed_are_job_local() {
+        let result = run(&Job {
+            source: "scalar a,b;execError=3;a=execError; execError=0;execseed=12;b=execseed;"
+                .into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            result["state"]["params"]["a"]["records"][0][1], 3.,
+            "{result}"
+        );
+        assert_eq!(result["state"]["params"]["b"]["records"][0][1], 12.);
+        let result = run(&Job {
+            source: "execError=3;".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            result["error"]["message"],
+            "3 execution error(s) (see the log)"
+        );
+    }
+}

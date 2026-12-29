@@ -62,11 +62,12 @@ def capture(work, scenarios):
             folder = out / f"job-{count:03}"
             folder.mkdir()
             shutil.copytree(base, folder / "inputs")
-            (folder / "job.json").write_text(json.dumps(job))
             before = hashes(base)
             start = time.perf_counter()
             ctx = super().run_source(source)
             duration = time.perf_counter() - start - self.observation - self.record_time
+            job["system_inputs"] = self.system_inputs
+            (folder / "job.json").write_text(json.dumps(job))
             output = {"solves": self.history, "state": state(ctx)}
             if self.before is not None:
                 output["before"] = self.before

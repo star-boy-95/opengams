@@ -124,8 +124,13 @@ The preprocessor indexes jump targets per include and can inspect
 prior declarations while an execution block is still open. The first two Ghana invocations now reach a solve. The first
 pre-solve snapshot matches bit for bit. The second still differs and
 needs a detailed comparison. Equation uses now establish variable
-domains before GDX reads. This clears both later arity errors. The next
-gap there is timeElapsed. The latest full private replay took 285.10 s
+domains before GDX reads. This clears both later arity errors. The current private capture is being repeated with recorded wall,
+CPU, memory and date readings. These are replayed in order as external
+inputs. An unexpected function or missing reading is a gap and a
+successful run must consume the entire sequence. Clock-dependent
+outputs are still compared with the same exact criteria. The live
+implementation reads its own process clocks and memory on Linux and
+macOS and uses the host's local UTC offset for jnow. The latest full private replay took 285.10 s
 and stopped before any solver ran. The full Python replay took 510.01 s,
 including solves. Neither is an end-to-end comparison of engine speed.
 All ten focused sparse speed cases now match, including the 16 million

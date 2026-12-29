@@ -4,3 +4,6 @@ version = "0.0.0"
 license = "MIT"
 edition = "2024"
 publish = false
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

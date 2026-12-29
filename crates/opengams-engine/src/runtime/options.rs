@@ -131,6 +131,9 @@ impl Runtime<'_> {
                 }
                 _ => {
                     let x = numeric(key, value, line)?;
+                    if key == "seed" || key == "execseed" {
+                        self.system.set("execseed", x, line)?;
+                    }
                     if key == "profile" && x != 0. {
                         self.log
                             .push("option profile: execution profiles are not written".into());

@@ -337,6 +337,8 @@ def replay(job, run, args, folder=None):
                     signal.setitimer(signal.ITIMER_REAL, 0)
         else:
             data["options"] = dict(data["options"], io_root=str(root))
+            if "system_inputs" in job:
+                data["options"]["system_inputs"] = job["system_inputs"]
             trusted = bool(
                 folder
                 and args.work / "private" in folder.parents
@@ -515,6 +517,7 @@ def main():
                 search = name if private else name + "\n" + job["source"]
                 if args.only and not re.search(args.only, search):
                     continue
+                key = cache_key(job, name)
                 if private:
                     if args.refresh:
                         parser.error("Use manage_capture.py to refresh private inputs")
@@ -531,13 +534,15 @@ def main():
                     stats["failures" if "failure" in ref else "reference"] += 1
                     continue
                 if not private:
+                    if "system_inputs" in ref:
+                        job = dict(job, system_inputs=ref.pop("system_inputs"))
                     out, et = attempt(job, "rust", args, folder)
                 seconds[1] += et
                 status, why = classify(ref, out)
                 stats[status] += 1
                 entry = {
                     "name": name,
-                    "key": cache_key(job, name),
+                    "key": key,
                     "status": status,
                     "reason": why,
                     "reference": rt,

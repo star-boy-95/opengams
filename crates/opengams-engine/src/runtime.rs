@@ -15,7 +15,9 @@ mod exchange;
 mod options;
 mod put;
 mod replacement;
+mod system;
 use control::Transfer;
+pub(crate) use system::System;
 
 pub type Env = HashMap<String, Key>;
 
@@ -37,6 +39,7 @@ pub struct Runtime<'a> {
     pub displays: Vec<Value>,
     pub log: Vec<String>,
     pub(crate) env: BTreeMap<String, Option<String>>,
+    pub(crate) system: System,
     pub(crate) errorlevel: i32,
     pub solves: Vec<Value>,
     pub before: Option<Value>,
@@ -66,6 +69,7 @@ impl<'a> Runtime<'a> {
             displays: Vec::new(),
             log: Vec::new(),
             env: source.env.clone(),
+            system: Default::default(),
             errorlevel: 0,
             solves: Vec::new(),
             before: None,
@@ -189,7 +193,8 @@ impl<'a> Runtime<'a> {
                 None => {}
             }
         }
-        self.close_outputs()
+        self.close_outputs()?;
+        self.finish_system()
     }
 
     fn execute(&mut self, stmt: &Statement, env: &mut Env) -> Result<()> {
@@ -250,6 +255,15 @@ impl<'a> Runtime<'a> {
     ) -> Result<()> {
         let name = &target.name;
         let line = target.line;
+        if matches!(name.as_str(), "execerror" | "execseed")
+            && target.args.is_empty()
+            && !self.params.contains_key(name)
+        {
+            if self.test(cond, env)? {
+                self.system.set(name, self.eval(value, env)?, line)?;
+            }
+            return Ok(());
+        }
         if self.put.is_file(name) && !target.attr.is_empty() {
             if self.test(cond, env)? {
                 self.put
@@ -417,11 +431,15 @@ impl<'a> Runtime<'a> {
             ("ifthen", [c, t, f]) => {
                 return self.eval(if truth(self.eval(*c, env)?) { *t } else { *f }, env);
             }
-            ("timecomp" | "timestart" | "timeclose" | "execerror" | "jobhandle", []) => {
+            ("timecomp" | "timestart" | "timeclose" | "jobhandle", []) => {
                 return Ok(0.0);
             }
             ("errorlevel", []) => return Ok(self.errorlevel as f64),
-            ("execseed", []) => return Ok(3141.0),
+            ("execseed", []) => return Ok(self.system.seed as f64),
+            ("execerror", []) => return Ok(self.system.errors()),
+            ("timeelapsed" | "timeexec" | "heapsize" | "jnow", []) => {
+                return self.system_read(name, line);
+            }
             ("gamsrelease", []) => return Ok(55.2),
             ("gamsversion", []) => return Ok(552.0),
             ("sum" | "prod" | "smin" | "smax", [d, body]) => {

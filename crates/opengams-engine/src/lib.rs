@@ -54,6 +54,8 @@ pub struct Options {
     pub gams_args: Option<std::collections::BTreeMap<String, String>>,
     pub solver: Option<String>,
     pub param_overrides: Option<Value>,
+    /// Optional ordered measurements of time and process memory for deterministic replay.
+    pub system_inputs: Option<Vec<(String, f64)>>,
 }
 
 impl Default for Options {
@@ -69,11 +71,13 @@ impl Default for Options {
             gams_args: None,
             solver: None,
             param_overrides: None,
+            system_inputs: None,
         }
     }
 }
 
 pub fn run(job: &Job) -> Value {
+    let system = runtime::System::default();
     let source = match source::preprocess(job) {
         Ok(x) => x,
         Err(e) => return failure(job, e, None),
@@ -83,6 +87,7 @@ pub fn run(job: &Job) -> Value {
         Err(e) => return failure(job, source.locate(e), None),
     };
     let mut rt = runtime::Runtime::new(&program, &source, &job.options);
+    rt.system = system;
     let mut out = match rt.run() {
         Ok(()) => {
             let mut out = json!({});

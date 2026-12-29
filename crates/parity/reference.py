@@ -110,6 +110,27 @@ class Oracle(opengams.GAMSRuntime):
     before = None
     observation = 0.0
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        reads = self.system_inputs = []
+        lookup = self.system.function
+
+        def measured(name):
+            entry = lookup(name)
+            if name not in ("timeelapsed", "timeexec", "heapsize", "jnow") or not entry:
+                return entry
+            sample, arity = entry
+
+            def read():
+                value = sample()
+                reads.append([name, value])
+                return value
+
+            return read, arity
+
+        # Only record external readings, never symbol or expression results.
+        self.system.function = measured
+
     def _exec_solve(self, stmt):
         if self.before is None:
             start = time.perf_counter()
@@ -158,6 +179,8 @@ def observe(job, *, trusted=False):
         out["displays"] = state(rt.ctx)["displays"]
     else:
         out["state"] = state(rt.ctx)
+    if rt.system_inputs:
+        out["system_inputs"] = rt.system_inputs
     return out, elapsed
 
 

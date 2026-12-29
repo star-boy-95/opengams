@@ -175,6 +175,7 @@ impl Runtime<'_> {
         if self.before.is_none() {
             self.before = Some(self.snapshot());
         }
+        self.system.check(stmt.line)?;
         let p = crate::generate::generate(self, stmt)?;
         if self.options.check_only {
             return self.accept(stmt, &p, crate::results::Solution::checked_model());
