@@ -63,7 +63,7 @@ def mcp_result(
     """Certify x, or report ``failure``; with levels and marginals as GAMS defines them for an MCP.
 
     The marginal of a variable is F of its row, and that of an equation the level of its variable. Unmatched
-    rows and free variables belong together in any order, so they are taken in the order of the model.
+    rows and free variables belong together in any order, so report them in declaration and label order.
     """
     failures = complementarity_failures(problem, x)
     result = SolveResult(
@@ -82,7 +82,8 @@ def mcp_result(
                     "; whether this is a solution cannot be shown to 1e-6, because terms are too large or cancel, or a "
                     "function jumps: scale the model")
     matched = {eq.pair_col for eq in problem.equations}
-    rest = iter([v.col for v in problem.variables if v.col not in matched and v.lower != v.upper])
+    columns = problem.mcp_columns or range(problem.num_vars)
+    rest = (j for j in columns if j not in matched and problem.variables[j].lower != problem.variables[j].upper)
     result.reduced_costs = [0.0] * problem.num_vars
     for eq in problem.equations:
         try:

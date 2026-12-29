@@ -62,7 +62,7 @@ from opengams.lang.external import ignore_case, run_command, start_command
 from opengams.lang.grid import ASYNC_LINKS, GRID_TEST, THREADS_TEST, SolveGrid, SolveJob
 from opengams.lang.precise import precise_interval
 from opengams.lang.preprocessor import CompileLoad, ModeLog, scratch_dir
-from opengams.lang.put import PAGE_NUMBER, PutFiles
+from opengams.lang.put import PAGE_NUMBER, PutFiles, SymbolName
 from opengams.lang.symbols import removed_records
 from opengams.lang.storage import FIELD_NAMES, EqSymbol, ParamSymbol, SetSymbol, VarSymbol, restore, snapshot
 
@@ -645,7 +645,7 @@ class GAMSRuntime:
             if stmt.cond is None or self._eval_cond(stmt.cond, env):
                 self._exec_gdx(stmt)
         elif isinstance(stmt, ast.ExecuteStmt):
-            self._exec_execute(stmt)
+            (self._exec_tool if stmt.tool else self._exec_execute)(stmt)
         elif isinstance(stmt, ast.EmbeddedCodeStmt):
             self._exec_embedded(stmt)
         elif isinstance(stmt, ast.PutStmt):
@@ -2328,6 +2328,8 @@ class GAMSRuntime:
             root = self.ctx.resolve_set_name(expr.name)
             if root in self.ctx.sets and expr.indices:  # a set reference prints YES or NO
                 return "YES" if self._eval_cond(expr, env) else "NO"
+            if not expr.indices and (expr.name in self.ctx.vars or expr.name in self.ctx.eqs):
+                return SymbolName(self.ctx.names.get(expr.name, expr.name))  # "put x x.l;", as Pyomo writes it, prints the name
         if isinstance(expr, ast.SymbolRef) and expr.attr == "tn":
             return self._name_with_labels(expr, env)
         if isinstance(expr, ast.SymbolRef) and expr.attr in ("tmodstat", "tsolstat") and expr.name in self.ctx.models:
@@ -2431,6 +2433,20 @@ class GAMSRuntime:
                 "pass --allow-exec (allow_exec=True) to permit it. It is never available in Studio",
                 line,
             )
+
+    def _exec_tool(self, stmt: ast.ExecuteStmt) -> None:
+        """Tools of GAMS are not available. The program can only go on without the one that opens a file for the user."""
+        name = stmt.command.split(maxsplit=1)[0] if stmt.command.strip() else ""
+        if name.lower() != "win32.shellexecute":
+            raise NotSupportedError(f"executeTool: the GAMS tool {name!r} is not available in OpenGAMS", stmt.line)
+        if self.check_only:
+            return
+        self.system.errorlevel = 1
+        if stmt.check:
+            raise EvaluationError(f"executeTool failed: the GAMS tool {name!r} is not available in OpenGAMS", stmt.line)
+        message = f"executeTool: the GAMS tool {name!r} is not available in OpenGAMS and was left out"
+        logger.warning("%s", message)
+        self.ctx.log.append(message)
 
     def _exec_execute(self, stmt: ast.ExecuteStmt, what: str = "execute") -> None:
         self._require_exec(what, stmt.line)
@@ -2861,6 +2877,8 @@ class GAMSRuntime:
             options=merged_options,
             undecided=originals.undecided,
         )
+        if ptype == ProblemType.MCP:
+            problem.order_mcp_columns(self.ctx.vars, self._labels)
         validate_problem(problem)
         return problem
 
@@ -2908,7 +2926,7 @@ class GAMSRuntime:
                     row.is_linear, row.nl_node, row.nl_eval = False, diff, diff.eval_and_grad
                     # Preserve pure constant RHS for accurate GAMS listing & activity levels
                     row.rhs = rhs or 0.0 if isinstance(rhs, float) else 0.0
-                    row.level_shift = additive_constant(diff, row.rhs)
+                    row.level_shift = additive_constant(diff, row.rhs, scaled=True)
                     row.expr_text = "<nonlinear expression>"
                 rows.append(row)
             if constant and sense != EqSense.FREE:
@@ -3164,7 +3182,16 @@ class GAMSRuntime:
             violations = row_violations(problem, result.primal) if result.primal else None
             if violations is not None:
                 count, total, worst = float(len(violations)), sum(violations), max(violations, default=0.0)
-        objective = result.objective_value if result.objective_value is not None else 0.0
+        objective = result.objective_value
+        if objective is None:
+            objective = 0.0 if problem.problem_type == ProblemType.CNS else NA
+        # PATH's generalized minimum map x - project(x - F). Clamp F instead
+        # to avoid losing small residuals at large x.
+        if (problem.problem_type == ProblemType.MCP and len(result.primal) == len(result.reduced_costs) == problem.num_vars
+                and all(map(math.isfinite, result.primal)) and all(map(math.isfinite, result.reduced_costs))):
+            residual = max((abs(max(x - v.upper, min(f, x - v.lower)))
+                            for v, x, f in zip(problem.variables, result.primal, result.reduced_costs)), default=0.0)
+            objective = residual if residual or result.is_optimal else NA
         bound = result.best_bound
         if bound is None and problem.problem_type in DISCRETE_TYPES and result.model_status == ModelStatus.OPTIMAL:
             bound = objective
@@ -3182,7 +3209,7 @@ class GAMSRuntime:
             "numdvar": float(problem.num_discrete_vars), "numnz": float(problem.num_nonzeros),
             "numinfes": count, "suminfes": total, "maxinfes": worst, "meaninfes": total / count if count else 0.0,
             "numnopt": 0.0 if result.is_optimal else NA, "numredef": float(redefined),
-            "marginals": float(bool(result.duals or result.reduced_costs)), "line": float(job.line),
+            "marginals": float(any(not is_na(x) for x in (result.duals or result.reduced_costs))), "line": float(job.line),
             "procused": float(MODEL_TYPE_NUMBERS[problem.problem_type.value]), "linkused": float(job.link),
             "number": float(job.number), "handle": job.handle,
             # no domain violations are counted, no bounds projected and no dependencies looked for

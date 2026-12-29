@@ -930,7 +930,7 @@ class Model:
                         indices=key,
                         sense=spec.sense,
                         rhs=rhs_const,
-                        level_shift=additive_constant(remapped_node, rhs_const),
+                        level_shift=additive_constant(remapped_node, rhs_const, scaled=True),
                         is_linear=False,
                         nl_node=remapped_node,
                         nl_eval=remapped_node.eval_and_grad,
@@ -967,6 +967,9 @@ class Model:
             equations=eq_irs,
             options=merged_options,
         )
+        if self.problem_type == ProblemType.MCP:
+            labels = (i for s in self.container.sets.values() for key in s for i in _norm_key(key))
+            prob.order_mcp_columns(self.container.variables, labels)
         validate_problem(prob)
         return prob
 

@@ -1259,7 +1259,8 @@ class IPOPTSolver(SolverBackend):
             message=message,
             degenerate=certified and session.weak,
         )
-        if all(map(math.isfinite, x)):
+        # On an initial evaluation error IPOPT echoes the input buffers, including any previous objective.
+        if all(map(math.isfinite, x)) and not (solve_status == SolveStatus.EVALUATION_ERROR and not session.iterations):
             result.primal = x
             result.equation_levels = [_equation_level(eq, x) for eq in problem.equations]
             if not is_cns:

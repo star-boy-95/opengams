@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import math
+import sys
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from decimal import DefaultContext, DivisionByZero, InvalidOperation, Overflow, getcontext
 from enum import Enum
 from fractions import Fraction
+from functools import cached_property
 from typing import Any, Callable, Container, Iterable, Iterator, Mapping, Optional, Sequence, TypeVar, Union
 
 from opengams.errors import ModelError, OpenGAMSError
-from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, remap_columns
+from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, additive_constant, remap_columns
 from opengams.lang.limits import has_limit
 from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_interval
 
@@ -103,7 +105,8 @@ class ModelStatus(int, Enum):
     INTEGER_SOLUTION = 8
     INTERMEDIATE_NON_INTEGER = 9
     INTEGER_INFEASIBLE = 10
-    ERROR_UNKNOWN = 13
+    ERROR_UNKNOWN = 12
+    ERROR_NO_SOLUTION = 13
     NO_SOLUTION = 14
     SOLVED = 16  # CNS only: feasible square system (GAMS "Solved")
 
@@ -161,8 +164,15 @@ class EquationIR:
     pair_col: int = -1  # MCP: column of the variable this row is matched with; -1 if unmatched
     # Returns lhs - rhs as written, an NLNode in which no constants are folded, or None if that is unknown
     exact: Optional[Callable[[], Any]] = field(default=None, repr=False, compare=False)
-    # GAMS states a nonlinear row with all constant terms on the right: its .l, .lo and .up are less by this
+    # GAMS collects additive constants on the right, including terms scaled by constants.
     level_shift: float = 0.0
+
+    @cached_property
+    def solver_shift(self) -> float:
+        """Scaling and objective centering only remove unscaled additive constants."""
+        if self.nl_node is None:
+            return self.level_shift
+        return additive_constant(self.nl_node, self.rhs)
 
     @property
     def full_name(self) -> str:
@@ -258,6 +268,15 @@ class OptimizationProblem:
     options: dict[str, object] = field(default_factory=dict)
     # Equations left out because all their variables are fixed, although it is not clear whether they hold
     undecided: list[str] = field(default_factory=list)
+    # Reporting order only. Solvers can pair the remaining free columns in any order.
+    mcp_columns: list[int] = field(default_factory=list)
+
+    def order_mcp_columns(self, symbols: Iterable[str], labels: Iterable[str]) -> None:
+        names = {name: n for n, name in enumerate(symbols)}
+        ranks = {label: n for n, label in enumerate(dict.fromkeys(labels))}
+        ordered = sorted(self.variables, key=lambda v: (
+            names[v.symbol], tuple(ranks.get(i, len(ranks)) for i in v.indices)))
+        self.mcp_columns = [v.col for v in ordered]
 
     @property
     def num_vars(self) -> int:
@@ -797,11 +816,54 @@ def _slack_unless_different(eq: EquationIR, point: Sequence[float]) -> Optional[
 
 def exact_row(eq: EquationIR, fixed: Mapping[int, float]) -> Optional[tuple[Interval, dict[int, Interval]]]:
     """Constant and coefficients of lhs - rhs of a linear row as written, or None if they cannot be determined."""
-    node = eq.exact() if eq.exact is not None else None
+    return _row_intervals(eq, fixed, eq.exact() if eq.exact is not None else None)
+
+
+def _row_intervals(
+    eq: EquationIR, fixed: Mapping[int, float], node: NLNode | None,
+) -> tuple[Interval, dict[int, Interval]] | None:
     if node is None:
         constant = -eq.rhs + math.fsum(c * fixed[col] for col, c in eq.linear_coeffs.items() if col in fixed)
         return (constant,) * 2, {col: (c, c) for col, c in eq.linear_coeffs.items() if col not in fixed}
     return affine_intervals(node, fixed)
+
+
+def _literal_row(node: NLNode, eq: EquationIR) -> bool:
+    """Match sums of distinct literal multiples of variables and at most one constant.
+
+    Only signs change, so no addition or multiplication can round a coefficient.
+    Leave subnormal coefficients and very large offsets to the interval check.
+    """
+    pending = [(node, 1.0)]
+    seen: set[int] = set()
+    constant = None
+    while pending:
+        term, sign = pending.pop()
+        if type(term) is NLBinOp and term.op in ("+", "-"):
+            pending.append((term.right, sign if term.op == "+" else -sign))
+            pending.append((term.left, sign))
+            continue
+        if type(term) is NLBinOp and term.op == "*":
+            factor = term.left
+            if type(factor) is NLConst:
+                value = factor.value
+            elif (type(factor) is NLBinOp and factor.op == "*" and type(factor.left) is NLConst
+                  and type(factor.right) is NLConst and 1 in (abs(factor.left.value), abs(factor.right.value))):
+                value = factor.left.value * factor.right.value
+            else:
+                return False
+            if abs(value) != 1 and type(term.right) is not NLVar:
+                return False
+            pending.append((term.right, sign * value))
+            continue
+        if type(term) is NLConst and constant is None and abs(term.value) <= 1e6:
+            constant = sign * term.value
+        elif (type(term) is NLVar and term.col not in seen and abs(sign) >= sys.float_info.min
+              and eq.linear_coeffs.get(term.col) == sign):
+            seen.add(term.col)
+        else:
+            return False
+    return len(seen) == len(eq.linear_coeffs) and (constant or 0.0) == -eq.rhs
 
 
 def _linear_row_differs(
@@ -810,7 +872,10 @@ def _linear_row_differs(
     """Whether a linear row is, or may be, another one than the equation as written."""
     if eq.exact is None:
         return False
-    exact = exact_row(eq, fixed)
+    node = eq.exact()
+    if node is not None and not fixed and _literal_row(node, eq):
+        return False
+    exact = _row_intervals(eq, fixed, node)
     if exact is None:  # not linear as written, such as x**(1 - sum of shares), where the exponent is 0 in floats
         return _nonlinear_row_differs(eq, variables, [x])
     constant = float(sum((Fraction(c) * Fraction(fixed[col]) for col, c in eq.linear_coeffs.items() if col in fixed),
