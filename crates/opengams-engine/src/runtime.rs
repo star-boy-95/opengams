@@ -561,7 +561,13 @@ impl<'a> Runtime<'a> {
             }
             ("ord" | "card", _) => return self.order_or_card(name, args, env, line),
             ("sameas" | "diag", [a, b]) => {
-                return Ok(flag(self.label_text(*a, env)? == self.label_text(*b, env)?));
+                // Quoted arguments here are raw text. Only fold ASCII case,
+                // keeping trailing blanks distinct from a stored label.
+                let text = |id| match &self.program.exprs[id].expr {
+                    Expr::Text(s) => Ok(s.to_ascii_lowercase()),
+                    _ => self.label_text(id, env),
+                };
+                return Ok(flag(text(*a)? == text(*b)?));
             }
             ("sum" | "prod" | "smin" | "smax" | "sameas" | "diag", _) => {
                 return Err(Diagnostic::gap(line, format!("{name}()")));
@@ -683,6 +689,34 @@ mod tests {
         assert_eq!(v["state"]["displays"][1]["data"], -1.0);
         assert_eq!(v["state"]["names"]["x"], "X");
     }
+    #[test]
+    fn sameas_and_diag_keep_trailing_blanks_in_text() {
+        let out = sample(
+            "scalar same, different;
+             same=sameas('A  ','a  ')+diag('A','a')+sameas('New ','NEW ');
+             different=diag('A ','a')+sameas('a','A ')+diag('New ','new  ');",
+        );
+        let p = &out["state"]["params"];
+        assert_eq!(p["same"]["records"], json!([[[], 3.]]), "{out}");
+        assert_eq!(p["different"]["records"], json!([]), "{out}");
+        assert_eq!(out["state"]["labels"], json!([]), "{out}");
+    }
+
+    #[test]
+    fn comparison_guards_distinguish_raw_text_from_an_alias_label() {
+        let out = sample(
+            "set i /n1*n20/; alias(i,j);
+             parameter known(i) /n2 7/, matched(i), padded(i); scalar copies;
+             matched(j)$sameas('N2',j)=known('N2   ');
+             padded(j)$diag(j,'n2 ')=1/0;
+             copies=sum(i$sameas(i,'N2 '),1)+sum(j$diag('N2',j),1);",
+        );
+        let p = &out["state"]["params"];
+        assert_eq!(p["matched"]["records"], json!([[["n2"], 7.]]), "{out}");
+        assert_eq!(p["padded"]["records"], json!([]), "{out}");
+        assert_eq!(p["copies"]["records"], json!([[[], 1.]]), "{out}");
+    }
+
     #[test]
     fn lazy_dollar_and_ifthen() {
         let v = sample("scalar a; a=ifthen(0,1/0,3)+(1/0)$0; display a;");
