@@ -9,13 +9,13 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 9,601 currently match, of which 7,074 completed without a refusal.
+jobs. 9,729 currently match, of which 7,202 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
-have identical pre-solve snapshots. 4,483 match through termination,
-including 1,464 matching refusals. The group has 207 differences. The
+have identical pre-solve snapshots. 4,636 match through termination,
+including 1,464 matching refusals. The group has 89 differences. The
 latest test replay reached 6,216 matching pre-solve states in 6,216
-comparable programs. The 7,074 matching test successes took 66.68 s
-Python and 54.03 s Rust with the built-in MCP solver.
+comparable programs. The 7,202 matching test successes took 68.00 s
+Python and 62.96 s Rust with the CNS fallback.
 94 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim. The 94 matching public successes took 57.62 s
@@ -265,4 +265,7 @@ The original-row certificate is independent of the reported midpoint.
 The steel replay separately matches results.csv against the 175 published
 percentages supplied with the pinned project. Both engines have the same
 deviations from those targets. See the note under [PARITY.md](PARITY.md).
-Next extend CNS fallback, built-in linear solvers and language coverage.
+CNS can now solve the equality rows in free variables and check the
+original equations, inequalities and bounds. Automatic selection spends
+the remaining iteration and time budgets on this fallback after IPOPT.
+Next extend the built-in linear solvers and language coverage.
