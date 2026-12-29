@@ -5,9 +5,9 @@
 | tests | 14772 | 3404 | 471 | 10897 |
 | library | 7 | 0 | 0 | 7 |
 | tutorials | 7 | 0 | 0 | 7 |
-| public | — | — | — | — |
+| public | 304 | 35 | 0 | 269 |
 | random | 5000 | 0 | 0 | 5000 |
-| steel | — | — | — | — |
+| steel | 1 | 0 | 0 | 1 |
 | manage | — | — | — | — |
 
 A dash means no completed sweep. An equal refusal matches the diagnostic,

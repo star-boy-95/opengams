@@ -159,3 +159,15 @@ def observe(job):
     else:
         out["state"] = state(rt.ctx)
     return out, elapsed
+
+
+if __name__ == "__main__":
+    # Native solvers can keep a Python signal handler from running. The
+    # parent enforces the deadline and owns the temporary run directory.
+    import json
+    import os
+
+    with os.fdopen(os.dup(1), "w") as protocol:
+        os.dup2(2, 1)
+        result = observe(json.load(sys.stdin))
+        json.dump(result, protocol, allow_nan=False)

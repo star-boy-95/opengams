@@ -13,7 +13,9 @@ pre-solve snapshots match. All those solves are still unsupported. Aggregates, f
 now share a domain walk. Ordered prefix scans reduced the two slowest
 walks to 0.021 s in one run. Full replacements have a separate proof
 that skipped entries are zero. Nonfinite factors still visit every tuple. Reference execution for 1,430 jobs needs external code and
-nine timed out. The complete public sweep is still running.
+nine timed out. Of 304 public programs, 3 succeeded identically, 32 had
+matching refusals and 269 are unsupported or unmeasured, including 22
+reference timeouts. Steel needs includes.
 The portable record and derivative scheduling kernels are from 3605439.
 They have unit tests but are not yet wired to statements or solvers.
 
@@ -77,8 +79,7 @@ Do not interpret the elapsed time of refusals as a speedup.
 Fields, equation definitions, model lists and solve clauses reach the point
 of generation. Next expand rows and verify a small LP. The private Python
 Ghana baseline and none scenario completed in 241.67 seconds (one run).
-The native solver in one public job exceeded Python's alarm. The harness
-needs an external deadline there. The C bridge in opengams-native has LP and
+Public references now run in a worker with a hard timeout. The C bridge in opengams-native has LP and
 MIP tests. It returns an unverified candidate. Keep exact verification independent of folded rows.
 The PyO3 sparse prototype is only a design reference. The engine needs
 resident labels and records with no conversion at a statement boundary.

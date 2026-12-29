@@ -1,7 +1,7 @@
 import unittest
 
 from reference import observe
-from run import before_solve, classify, diff
+from run import before_solve, classify, diff, reference_worker
 
 
 class CompareTests(unittest.TestCase):
@@ -34,6 +34,11 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(classify(ref, {"unsupported": ref["error"]})[0], "unsupported")
         self.assertEqual(classify(ref, {"failure": "panic"})[0], "different")
         self.assertEqual(classify(ref, ref)[0], "equal")
+
+    def test_reference_worker(self):
+        data = {"source": "scalar x /2/; x=3;"}
+        self.assertEqual(reference_worker(data, 10)[0], observe(data)[0])
+        self.assertIn("failure", reference_worker(data, 0.0001)[0])
 
     def test_snapshot_is_not_mutated(self):
         out, _ = observe(

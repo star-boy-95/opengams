@@ -221,6 +221,23 @@ runner = Runner()
 atexit.register(runner.close)
 
 
+def reference_worker(data, timeout):
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", ROOT / "crates/parity/reference.py"],
+            input=json.dumps(data).encode(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {"failure": "TimeoutError reference time limit"}, 0
+    if proc.returncode:
+        return {"failure": f"reference worker exited {proc.returncode}"}, 0
+    return json.loads(proc.stdout)
+
+
 def replay(job, run, args, folder=None):
     if "unavailable" in job:
         return {"failure": "fixture missing"}, 0
@@ -229,12 +246,15 @@ def replay(job, run, args, folder=None):
         if run == "python":
             if data["options"].get("allow_exec"):
                 return {"failure": "external code disabled"}, 0
-            signal.signal(signal.SIGALRM, time_limit)
-            signal.setitimer(signal.ITIMER_REAL, args.timeout)
-            try:
-                obs, seconds = observe(data)
-            finally:
-                signal.setitimer(signal.ITIMER_REAL, 0)
+            if folder:
+                obs, seconds = reference_worker(data, args.timeout)
+            else:
+                signal.signal(signal.SIGALRM, time_limit)
+                signal.setitimer(signal.ITIMER_REAL, args.timeout)
+                try:
+                    obs, seconds = observe(data)
+                finally:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
         else:
             obs, seconds = runner.run(args, data)
         after = hashes(root)
