@@ -2,6 +2,7 @@
 //! check in the parent module uses the actual binary inputs. The separate
 //! optimality check interprets each input as its shortest round-trip decimal,
 //! as in the reference linear backends. Solver floats only suggest a basis.
+mod cost;
 mod dual;
 
 use super::decimal;
@@ -179,6 +180,25 @@ impl Cut {
         self.form.value(|j| point.get(j).cloned())
     }
 
+    /// A price or a small residual relative to a term suggests a tight
+    /// row. This is only a basis choice. Every row must hold exactly
+    /// after elimination, including those without a price.
+    fn binding(&self, x: &[Q], residual: &Q, price: Option<&f64>, guess: bool) -> bool {
+        if let Some(d) = price {
+            return *d != 0.;
+        }
+        if !guess {
+            return false;
+        }
+        let scaled = residual.abs() * Q::from_integer(100_000_000.into());
+        scaled <= self.form.offset.abs()
+            || self
+                .form
+                .coefficients
+                .iter()
+                .any(|(&j, a)| x.get(j).is_some_and(|v| scaled <= (v * a).abs()))
+    }
+
     /// The range of the other terms bounds a single column. Compute the
     /// common sum once, retaining at most one missing (infinite) endpoint.
     fn propagate(&self, limits: &mut [Range], ge: bool) -> Option<bool> {
@@ -224,9 +244,19 @@ impl Cut {
     }
 }
 
+pub(crate) fn strict_gap(p: &Problem) -> bool {
+    p.options.get("optca").is_some_and(|&a| a < 1e-9)
+        || p.options.get("optcr").is_some_and(|&r| r < 1e-6)
+}
+
 /// Same cutoff as the reference for an independent built-in search.
 pub(crate) fn small_problem(p: &Problem) -> bool {
     p.cols.len() <= 250 && (p.rows.len() <= 250 || p.cols.len() <= 50 && p.rows.len() <= 1000)
+}
+
+enum IntegerVerdict {
+    Optimal,
+    Open(Option<Q>),
 }
 
 pub struct Certificate {
@@ -299,7 +329,7 @@ impl Certificate {
             rows,
             bounds,
             sign: if maximize { -Q::one() } else { Q::one() },
-            strict: abs < 1e-9 || rel < 1e-6,
+            strict: strict_gap(p),
             tolerance: rational(tol)?,
             small_problem: small_problem(p),
         })
@@ -402,6 +432,22 @@ impl Certificate {
             point.push(x);
         }
         if self.feasible(&point) {
+            // A rounded point may be feasible just inside the optimal
+            // face. With a strict gap, recover binding rows before
+            // comparing with the exact dual bound. An inconsistent hint
+            // cannot displace an already feasible point.
+            if self.strict
+                && self.rows.iter().enumerate().any(|(i, row)| {
+                    matches!(row.sense, "l" | "g")
+                        && row.value(&point).is_some_and(|v| {
+                            !v.is_zero() && row.binding(&point, &v, duals.get(i), true)
+                        })
+                })
+                && let Some(x) = self.face(&point, duals, true, true)
+                && &self.sign * (x.first()? - point.first()?) <= Q::zero()
+            {
+                return Some(x);
+            }
             return Some(point);
         }
         // A correction to an equality can move a previously inactive
@@ -426,7 +472,6 @@ impl Certificate {
             }
         }
         let max_change = rational(1e-6)?;
-        let threshold = rational(1e-9)?;
         for _ in 0..6 {
             for (j, (r, x)) in self.bounds.iter().zip(&trial).enumerate() {
                 if !r.contains(x) {
@@ -440,8 +485,7 @@ impl Certificate {
                 }
                 let residual = row.value(&trial)?;
                 if row.sense == "e"
-                    || tight && duals.is_empty() && residual.abs() <= threshold
-                    || active && duals.get(i).is_some_and(|&y| y != 0.)
+                    || active && row.binding(&trial, &residual, duals.get(i), tight)
                     || violates(row.sense, &residual, &Q::zero())
                 {
                     rows.insert(i);
@@ -470,18 +514,47 @@ impl Certificate {
         None
     }
 
-    fn apply(&self, p: &Problem, out: &mut Solution, x: &[Q]) -> Option<()> {
-        let z = x.first()?.to_f64()?;
-        if out.bound == out.objective {
-            out.bound = Some(z);
+    fn apply(
+        &self,
+        p: &Problem,
+        out: &mut Solution,
+        x: &[Q],
+        closed: bool,
+        affected: Option<&[bool]>,
+    ) -> Option<()> {
+        let mut primal: Vec<_> = x
+            .iter()
+            .map(|q| q.to_f64().filter(|v| v.is_finite()))
+            .collect::<Option<_>>()?;
+        let mut bound = out.bound;
+        if closed && out.bound == out.objective {
+            // A closed integer cost has one exported value. At large
+            // magnitudes, even one ulp between independently rounded
+            // copies can look like an open gap. Round the pair outward.
+            let pair = super::outward_pair(x.first()?)?;
+            let z = pair[usize::from(self.sign.is_negative())];
+            if !z.is_finite() {
+                return None;
+            }
+            *primal.first_mut()? = z;
+            bound = Some(z);
         }
-        out.objective = Some(z);
-        out.primal = x.iter().map(|q| q.to_f64()).collect::<Option<_>>()?;
-        for ((r, row), level) in p.rows.iter().zip(&self.rows).zip(&mut out.levels) {
-            if r.sense != "n" {
-                *level = (row.value(x)? + decimal(r.rhs)?).to_f64()?;
+        let mut levels = out.levels.clone();
+        for (i, ((r, row), level)) in p.rows.iter().zip(&self.rows).zip(&mut levels).enumerate() {
+            if r.sense != "n" && affected.is_none_or(|rows| rows[i]) {
+                *level = (row.value(x)? + decimal(r.rhs)?)
+                    .to_f64()
+                    .filter(|v| v.is_finite())?;
             }
         }
+        let z = *primal.first()?;
+        if super::changed(p, &primal).ok()? {
+            return None;
+        }
+        out.bound = bound;
+        out.objective = Some(z);
+        out.primal = primal;
+        out.levels = levels;
         Some(())
     }
 
@@ -502,7 +575,7 @@ impl Certificate {
         if &self.sign * x.first()? - &bound > self.tolerance {
             return None;
         }
-        self.apply(p, out, &x)?;
+        self.apply(p, out, &x, false, None)?;
         Some(bound)
     }
 
@@ -521,74 +594,67 @@ impl Certificate {
         &self,
         p: &Problem,
         out: &mut Solution,
-        mut relaxation: impl FnMut(Option<&[Q]>) -> Option<Q>,
-        search: impl FnOnce() -> Option<Solution>,
+        relaxation: impl FnMut(Option<&[Q]>) -> Option<Q>,
+        search: impl FnOnce(bool) -> Option<Solution>,
     ) -> Option<()> {
         // With a strict gap, even a contradictory objective cutoff is
         // meaningful only at a value attained by an exact integer point.
-        let mut point = None;
-        let value = if self.strict {
-            let x = self.snap(&out.primal, &[])?;
-            self.apply(p, out, &x)?;
-            let value = &self.sign * x.first()?;
-            point = Some(x);
-            value
+        let (mut point, affected) = if self.strict {
+            (Some(self.snap(&out.primal, &[])?), None)
+        } else if let Some((x, rows)) = self.defined_cost(&out.primal) {
+            (Some(x), Some(rows))
         } else {
-            &self.sign * rational(out.objective?)?
+            (None, None)
+        };
+        let recovered = affected.is_some();
+        let value = match &point {
+            Some(x) => &self.sign * x.first()?,
+            None => &self.sign * rational(out.objective?)?,
         };
         let mut bounds = self.bounds.clone();
         bounds.first_mut()?.restrict(
             self.sign.is_positive(),
             &self.sign * (&value + &self.tolerance),
         );
-        if self.tighten(&mut bounds, 5).is_none() {
-            return Some(());
-        }
         let near = Q::from_integer(10_000.into());
-        if !self.strict
-            && bounds.iter().all(|r| {
-                r.lower.as_ref().is_some_and(|v| v >= &-&near)
-                    && r.upper.as_ref().is_some_and(|v| v <= &near)
-            })
-        {
-            return Some(());
-        }
-        let x = match point.or_else(|| self.snap(&out.primal, &[])) {
-            Some(x) => {
-                if !self.strict {
-                    self.apply(p, out, &x)?;
-                }
+        let settled = !recovered
+            && (self.tighten(&mut bounds, 5).is_none()
+                || !self.strict
+                    && bounds.iter().all(|r| {
+                        r.lower.as_ref().is_some_and(|v| v >= &-&near)
+                            && r.upper.as_ref().is_some_and(|v| v <= &near)
+                    }));
+        let verdict = if settled {
+            IntegerVerdict::Optimal
+        } else {
+            if point.is_none() {
+                point = self.snap(&out.primal, &[]);
+            }
+            let raw;
+            let x = if let Some(x) = &point {
                 x
-            }
-            None => out
-                .primal
-                .iter()
-                .map(|&v| rational(v))
-                .collect::<Option<Vec<_>>>()?,
+            } else {
+                raw = out
+                    .primal
+                    .iter()
+                    .map(|&v| rational(v))
+                    .collect::<Option<Vec<_>>>()?;
+                &raw
+            };
+            self.integer_verdict(x, &bounds, recovered, relaxation, search)?
         };
-        let value = &self.sign * x.first()?;
-        let bound = relaxation(None);
-        let target = &value - &self.tolerance;
-        if bound.as_ref().is_some_and(|b| b >= &target) {
-            return Some(());
+        // Keep a rejected solver's actual point available for diagnostics.
+        // Never publish changes made while testing a disproved claim.
+        if let Some(x) = point {
+            self.apply(
+                p,
+                out,
+                &x,
+                matches!(verdict, IntegerVerdict::Optimal),
+                affected.as_deref(),
+            )?;
         }
-        if self.small_problem
-            && let Some(other) = search()
-        {
-            if other.model_status == 3 {
-                return None;
-            }
-            if matches!(other.model_status, 1 | 8) {
-                let found = self.signed_value(&other.primal)?;
-                if found < target {
-                    return None;
-                }
-                if other.model_status == 1 && found <= value + &self.tolerance {
-                    return Some(());
-                }
-            }
-        }
-        if self.strict {
+        if let IntegerVerdict::Open(bound) = verdict {
             out.model_status = 8;
             // The bound applies to sign*z. Round down before undoing the
             // sign, so maximization gets an upper enclosure.
@@ -604,7 +670,50 @@ impl Certificate {
                 .bound
                 .zip(out.objective)
                 .map(|(b, x)| (b - x).abs() / x.abs().max(1.));
-            return Some(());
+        }
+        Some(())
+    }
+
+    fn integer_verdict(
+        &self,
+        x: &[Q],
+        bounds: &[Range],
+        recovered: bool,
+        mut relaxation: impl FnMut(Option<&[Q]>) -> Option<Q>,
+        search: impl FnOnce(bool) -> Option<Solution>,
+    ) -> Option<IntegerVerdict> {
+        let value = &self.sign * x.first()?;
+        let bound = relaxation(None);
+        // An equality recovers a cost but cannot prove it optimal. A
+        // recovered cost needs independent closure at that exact value.
+        let target = if recovered {
+            value.clone()
+        } else {
+            &value - &self.tolerance
+        };
+        if bound.as_ref().is_some_and(|b| b >= &target) {
+            return Some(IntegerVerdict::Optimal);
+        }
+        if self.small_problem
+            && let Some(other) = search(recovered)
+        {
+            if other.model_status == 3 {
+                return None;
+            }
+            if matches!(other.model_status, 1 | 8) {
+                let found = self.signed_value(&other.primal)?;
+                if found < target {
+                    return None;
+                }
+                if other.model_status == 1
+                    && (found == value || !recovered && found <= value + &self.tolerance)
+                {
+                    return Some(IntegerVerdict::Optimal);
+                }
+            }
+        }
+        if self.strict || recovered {
+            return Some(IntegerVerdict::Open(bound));
         }
         if bound.is_none()
             && !bounds
@@ -613,8 +722,8 @@ impl Certificate {
         {
             return None;
         }
-        let fixed = relaxation(Some(&x))?;
-        (fixed >= target - &self.tolerance).then_some(())
+        let fixed = relaxation(Some(x))?;
+        (fixed >= target - &self.tolerance).then_some(IntegerVerdict::Optimal)
     }
 }
 
@@ -675,6 +784,75 @@ mod tests {
         bounds[0].lower = Some(q(2));
         assert_eq!(row.propagate(&mut bounds, false), None);
     }
+    #[test]
+    fn a_closed_integer_cost_rounds_outward_without_opening_a_gap() {
+        let cost = q(10_000_000_000) + q(1) / q(7);
+        for sign in [q(1), q(-1)] {
+            let cert = Certificate {
+                rows: Vec::new(),
+                bounds: vec![Range::default()],
+                sign,
+                strict: true,
+                tolerance: Q::zero(),
+                small_problem: true,
+            };
+            let mut out = Solution {
+                objective: Some(1e10),
+                bound: Some(1e10),
+                ..Solution::default()
+            };
+            cert.apply(
+                &Problem::default(),
+                &mut out,
+                std::slice::from_ref(&cost),
+                true,
+                None,
+            )
+            .unwrap();
+            assert_eq!(out.objective, out.bound);
+            assert_eq!(out.objective, Some(out.primal[0]));
+            assert!(cert.sign * (rational(out.primal[0]).unwrap() - &cost) <= q(0));
+        }
+    }
+
+    #[test]
+    fn strict_slack_near_a_face_requires_exact_reconstruction() {
+        let mut cert = Certificate {
+            rows: vec![
+                Cut {
+                    sense: "e",
+                    form: Exact {
+                        offset: q(0),
+                        coefficients: Line::from([(0, q(1)), (1, q(-1_000_000_000))]),
+                    },
+                },
+                Cut {
+                    sense: "l",
+                    form: Exact {
+                        offset: -decimal(0.4).unwrap(),
+                        coefficients: Line::from([(1, q(1_000_000_000))]),
+                    },
+                },
+            ],
+            bounds: vec![Range::default(); 2],
+            sign: -Q::one(),
+            strict: true,
+            tolerance: Q::zero(),
+            small_problem: true,
+        };
+        let v = [0.3999999999999999, 3.999999999999999e-10];
+        for prices in [&[][..], &[1., 1.]] {
+            let x = cert.snap(&v, prices).unwrap();
+            assert_eq!(x[0], decimal(0.4).unwrap());
+            assert_eq!(x[1], decimal(4e-10).unwrap());
+        }
+        // A nonbinding inequality or a worse cost cannot replace an
+        // already feasible solution.
+        assert_eq!(cert.snap(&v, &[1., 0.]).unwrap()[0], decimal(v[0]).unwrap());
+        cert.sign = Q::one();
+        assert_eq!(cert.snap(&v, &[]).unwrap()[0], decimal(v[0]).unwrap());
+    }
+
     #[test]
     fn snapping_an_equality_can_make_another_row_active() {
         let cert = Certificate {
