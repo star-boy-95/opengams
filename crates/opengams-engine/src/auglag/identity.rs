@@ -6,6 +6,7 @@
 use crate::algebra::Step;
 use crate::arithmetic::Op;
 use crate::{proof, tape::enclosure};
+use std::collections::BTreeMap;
 
 struct Argument {
     ops: Vec<Step>,
@@ -82,16 +83,29 @@ impl Argument {
         diff.push(Step::Binary(Op::Sub));
         Some(proof::exactly_zero(&diff))
     }
+
+    /// Equal affine arguments must have the same first surviving
+    /// column. A syntactic first column would miss cancellations and
+    /// reordered sums, e.g. (x - x) + y and y.
+    fn first_column(&self) -> Option<Option<usize>> {
+        match self.ops.as_slice() {
+            [Step::Column(j)] => Some(Some(*j)),
+            _ if self.scalar => Some(None),
+            ops => Some(proof::slopes(ops)?.first().map(|&(j, _)| j)),
+        }
+    }
 }
 
 struct Call {
+    column: usize,
     op: Step,
     args: Vec<Argument>,
 }
 
 struct Symbols {
     cols: usize,
-    calls: Vec<Call>,
+    calls: BTreeMap<Vec<Option<usize>>, Vec<Call>>,
+    next: usize,
     budget: usize,
     collect_products: bool,
 }
@@ -100,7 +114,8 @@ impl Symbols {
     fn new(cols: usize, collect_products: bool) -> Self {
         Self {
             cols,
-            calls: Vec::new(),
+            calls: BTreeMap::new(),
+            next: cols,
             budget: 100_000,
             collect_products,
         }
@@ -138,7 +153,19 @@ impl Symbols {
     }
 
     fn call(&mut self, op: Step, args: Vec<Argument>) -> Option<Argument> {
-        for (i, call) in self.calls.iter().enumerate() {
+        // Avoid pairwise comparisons across independent summands in
+        // indexed sums. A matching key only selects candidates, never
+        // establishes equality.
+        let mut key = args
+            .iter()
+            .map(Argument::first_column)
+            .collect::<Option<Vec<_>>>()?;
+        let commutative = self.collect_products && op == Step::Binary(Op::Mul);
+        if commutative {
+            key.sort_unstable();
+        }
+        let calls = self.calls.entry(key).or_default();
+        for call in &*calls {
             self.budget = self.budget.checked_sub(1)?;
             if call.op != op || call.args.len() != args.len() {
                 continue;
@@ -151,17 +178,17 @@ impl Symbols {
                 }
             }
             if same
-                || self.collect_products
-                    && op == Step::Binary(Op::Mul)
+                || commutative
                     && call.args[0].same(&args[1], &mut self.budget)?
                     && call.args[1].same(&args[0], &mut self.budget)?
             {
-                return Some(Argument::one(Step::Column(self.cols + i)));
+                return Some(Argument::one(Step::Column(call.column)));
             }
         }
-        let j = self.cols.checked_add(self.calls.len())?;
-        self.calls.push(Call { op, args });
-        Some(Argument::one(Step::Column(j)))
+        let column = self.next;
+        self.next = column.checked_add(1)?;
+        calls.push(Call { column, op, args });
+        Some(Argument::one(Step::Column(column)))
     }
 
     fn parse(
@@ -312,5 +339,45 @@ mod tests {
         assert!(identical(1, &source, &folded));
         folded[1] = Number(3.);
         assert!(!identical(1, &source, &folded));
+    }
+
+    #[test]
+    fn index_by_surviving_columns_before_comparing_arguments() {
+        let mut ops = Vec::new();
+        for j in 0..310 {
+            ops.extend([Column(j), Number(1.), Binary(Op::Sub), Function("sqr")]);
+            if j != 0 {
+                ops.push(Binary(Op::Add));
+            }
+        }
+        assert_eq!(retained(310, &ops), Some(true));
+        let source = [
+            Column(0),
+            Column(0),
+            Binary(Op::Sub),
+            Column(2),
+            Binary(Op::Add),
+            Function("sin"),
+        ];
+        assert!(identical(3, &source, &[Column(2), Function("sin")]));
+        assert!(!identical(3, &source, &[Column(1), Function("sin")]));
+        let product = [
+            Number(1e16),
+            Column(0),
+            Column(1),
+            Binary(Op::Mul),
+            Binary(Op::Mul),
+            Column(1),
+            Column(0),
+            Binary(Op::Mul),
+            Binary(Op::Add),
+            Number(1e16),
+            Column(0),
+            Column(1),
+            Binary(Op::Mul),
+            Binary(Op::Mul),
+            Binary(Op::Sub),
+        ];
+        assert_eq!(retained(2, &product), Some(false));
     }
 }
