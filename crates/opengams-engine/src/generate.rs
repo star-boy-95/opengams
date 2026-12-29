@@ -358,10 +358,16 @@ impl Builder {
                 Step::Binary(*op)
             }
             Expr::Call(name, args)
-                if matches!(name.as_str(), "sum" | "prod") && args.len() == 2 =>
+                if matches!(name.as_str(), "sum" | "prod" | "smin" | "smax") && args.len() == 2 =>
             {
                 let mut domain = Domain::build(rt, &[args[0]], env, true)?;
                 let sum = name == "sum";
+                let (op, neutral) = match name.as_str() {
+                    "smin" => (Step::Extremum(true), f64::INFINITY),
+                    "smax" => (Step::Extremum(false), f64::NEG_INFINITY),
+                    "prod" => (Step::Binary(Op::Mul), 1.),
+                    _ => (Step::Binary(Op::Add), 0.),
+                };
                 let mut body = args[1];
                 if sum {
                     while let Expr::Binary(Op::When, term, guard) = rt.program.exprs[body].expr {
@@ -377,30 +383,55 @@ impl Builder {
                 let mut empty = true;
                 let mut first_add = true;
                 domain.walk(rt, env, &mut |scope| {
+                    let offset = ops.len();
                     self.expr(rt, body, scope, ops)?;
+                    if neutral.is_infinite()
+                        && matches!(&ops[offset..],[Step::Number(x)] if *x==neutral)
+                    {
+                        self.truncate(ops, offset);
+                        return Ok(());
+                    }
                     if !empty {
                         if sum && self.varying[id] {
                             self.sums.push((ops.len(), first_add));
                             first_add = false;
                         }
-                        ops.push(Step::Binary(if sum { Op::Add } else { Op::Mul }));
+                        ops.push(op);
                     }
                     empty = false;
                     Ok(())
                 })?;
                 if empty {
-                    ops.push(Step::Number(if sum { 0.0 } else { 1.0 }));
+                    if neutral.is_infinite() && self.varying[id] {
+                        return Err(Diagnostic::eval(
+                            line,
+                            format!("{name}() over an empty domain in an equation"),
+                        ));
+                    }
+                    ops.push(Step::Number(neutral));
                 }
                 return Ok(());
             }
             Expr::Call(name, args)
                 if matches!(name.as_str(), "min" | "max") && !args.is_empty() =>
             {
-                for (n, &arg) in args.iter().enumerate() {
+                let start = ops.len();
+                let neutral = if name == "min" {
+                    f64::INFINITY
+                } else {
+                    f64::NEG_INFINITY
+                };
+                for &arg in args {
+                    let offset = ops.len();
                     self.expr(rt, arg, env, ops)?;
-                    if n != 0 {
+                    if matches!(&ops[offset..],[Step::Number(x)] if *x==neutral) {
+                        self.truncate(ops, offset);
+                    } else if offset != start {
                         ops.push(Step::Extremum(name == "min"));
                     }
+                }
+                if ops.len() == start {
+                    ops.push(Step::Number(neutral));
                 }
                 return Ok(());
             }
@@ -503,32 +534,34 @@ impl Builder {
             }
             let mut expression = Vec::new();
             self.sums.clear();
-            self.expr(rt, eq.left, env, &mut expression)?;
-            let split = expression.len();
-            self.expr(rt, eq.right, env, &mut expression)?;
             let mut sense = eq.relation;
-            let rhs = match &expression[split..] {
-                [Step::Number(n)] => *n,
-                ops if !self.varying[eq.right] => algebra::activity::value(ops, &[], line)?,
-                _ => 0.,
-            };
-            let mut vacuous = false;
-            if matches!(sense, "l" | "g") {
-                let inf = if sense == "l" {
-                    f64::INFINITY
-                } else {
-                    f64::NEG_INFINITY
-                };
-                if rhs == inf {
-                    self.truncate(&mut expression, split);
-                    expression.push(Step::Number(0.0));
-                    vacuous = true;
-                }
-                if split == 1 && matches!(expression[0],Step::Number(x) if x==-inf) {
-                    expression[0] = Step::Number(0.0);
-                    vacuous = true;
-                }
+            // An infinite bound removes only a constraint. The opposite
+            // side must still be generated, evaluated and reported. Use
+            // numeric evaluation to distinguish infinity from overflow.
+            let mut vacuous=false;
+            let limit=match sense {"l"=>Some(f64::INFINITY),"g"=>Some(f64::NEG_INFINITY),_=>None};
+            if let Some(inf)=limit && !self.varying[eq.left] && self.varying[eq.right] && rt.eval(eq.left,env)? == -inf {
+                expression.push(Step::Number(0.));
+                vacuous=true;
+            }else{
+                self.expr(rt,eq.left,env,&mut expression)?;
             }
+            let split=expression.len();
+            if let Some(inf)=limit && self.varying[eq.left] && !self.varying[eq.right] && rt.eval(eq.right,env)? == inf {
+                expression.push(Step::Number(0.));
+                vacuous=true;
+            }else{
+                self.expr(rt,eq.right,env,&mut expression)?;
+            }
+            if vacuous {
+                if matched {return Err(Diagnostic::eval(line,"An infinite side is not possible in an equation that is matched with a variable"));}
+                sense="n";
+            }
+            let rhs=match &expression[split..] {
+                [Step::Number(n)]=>*n,
+                ops if !self.varying[eq.right]=>algebra::activity::value(ops,&[],line)?,
+                _=>0.,
+            };
             if flip {
                 sense = match sense {
                     "l" => "g",
@@ -781,6 +814,41 @@ impl Problem {
 mod tests {
     use crate::{Job, Options, run};
     use serde_json::json;
+    #[test]
+    fn extrema_in_rows_and_vacuous_infinite_bounds() {
+        let run_checked = |body: &str| {
+            run(&Job {
+                source: format!(
+                    "set i/1*3/; variables z,x(i); equations def,lim; def..z=e=1; lim..{body};model m/all/;solve m using dnlp min z;"
+                ),
+                options: Options {
+                    check_only: true,
+                    ..Default::default()
+                },
+            })
+        };
+        let empty = run_checked("z=g=smin(i$(ord(i)>3),x(i))");
+        assert_eq!(
+            empty["error"]["message"],
+            "smin() over an empty domain in an equation"
+        );
+        let binary = run_checked("z=g=smax(i,x(i))");
+        assert_eq!(binary["solves"][0]["columns"].as_array().unwrap().len(), 4);
+        for body in [
+            "z=l=smin(i$(ord(i)>3),1)",
+            "smax(i$(ord(i)>3),1)=l=z",
+            "z=l=2*inf",
+            "min(inf,4)=g=z",
+        ] {
+            let out = run_checked(body);
+            assert_eq!(
+                out["solves"][0]["rows"].as_array().map(Vec::len),
+                Some(2),
+                "{body} {out}"
+            );
+        }
+    }
+
     #[test]
     fn zero_variable_products_disappear_inside_nonlinear_rows() {
         for expr in ["x*y$t", "x*w", "x*(y-y)", "(x+y)*y$t", "x*y$t+v+x"] {
