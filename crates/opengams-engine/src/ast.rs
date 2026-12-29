@@ -299,6 +299,15 @@ impl PutItem {
 }
 
 #[derive(Debug)]
+pub enum Setting {
+    Number(String),
+    Text(String),
+    Flag,
+    Format(Vec<u32>),
+    Project { op: String, source: String },
+    Match(Vec<Vec<String>>),
+}
+#[derive(Debug)]
 pub enum Statement {
     Embedded(usize),
     Command {
@@ -315,7 +324,7 @@ pub enum Statement {
     Control(usize, Control),
     Define(Equation),
     Models(Vec<ModelSpec>),
-    Options(usize, Vec<(String, String)>),
+    Options(usize, Vec<(String, Setting)>),
     Solve(Solve),
     Declare(Vec<Declaration>),
     Alias(usize, Vec<Vec<String>>),

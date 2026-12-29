@@ -1,0 +1,252 @@
+//! Run options affect following statements, in the order written.
+use super::Runtime;
+use crate::ast::Setting;
+use crate::error::{Diagnostic, Result, quoted};
+
+fn limits(key: &str) -> Option<(bool, f64, f64)> {
+    let inf = f64::INFINITY;
+    Some(match key {
+        "bratio" | "fddelta" | "optca" | "optcr" | "reslim" | "workfactor" | "workspace"
+        | "profiletol" => (false, 0., inf),
+        "domlim" | "fdopt" | "iterlim" | "limcol" | "limrow" | "nodlim" | "execseed" | "forlim"
+        | "maxgenericfiles" | "profile" | "seed" | "work" => (true, 0., inf),
+        "holdfixed" | "mcprholdfx" | "sysout" | "asyncsollst" | "checkerrorlevel" | "dualcheck"
+        | "ecimplicitload" | "holdfixedasync" | "solslack" | "sparserun" | "strictsingleton" => {
+            (true, 0., 1.)
+        }
+        "threads" | "threadsasync" | "reform" | "sys11" | "sys15" | "sys16" | "sys17" | "sys19"
+        | "integer1" | "integer2" | "integer3" | "integer4" | "integer5" => (true, -inf, inf),
+        "real1" | "real2" | "real3" | "real4" | "real5" => (false, -inf, inf),
+        "requestmarginals" => (true, -1., 2.),
+        "savepoint" => (true, 0., 4.),
+        "solprint" => (true, 0., 2.),
+        "solvelink" => (true, 0., 7.),
+        "decimals" => (true, 0., 8.),
+        "dispwidth" => (true, 10., 31.),
+        _ => return None,
+    })
+}
+fn numeric(key: &str, v: &Setting, line: usize) -> Result<f64> {
+    let Some((whole, lo, hi)) = limits(key) else {
+        return Err(Diagnostic::eval(
+            line,
+            format!("Unknown or unsupported option '{key}'"),
+        ));
+    };
+    let (value, shown) = match v {
+        Setting::Number(s) => (s.parse::<f64>().ok(), s.clone()),
+        Setting::Text(s) => {
+            let value = match (key, s.to_ascii_lowercase().as_str()) {
+                ("solprint" | "sysout" | "ecimplicitload", "on") => Some(1.),
+                ("solprint" | "sysout" | "ecimplicitload", "off") => Some(0.),
+                ("solprint", "silent") => Some(2.),
+                _ => None,
+            };
+            (value, quoted(s))
+        }
+        _ => (None, "True".into()),
+    };
+    let Some(x) = value.filter(|x| x.is_finite() && (!whole || x.fract() == 0.)) else {
+        let kind = if whole { "integer" } else { "numeric" };
+        return Err(Diagnostic::eval(
+            line,
+            format!("Option '{key}' requires a finite {kind} value, got {shown}"),
+        ));
+    };
+    if x < lo || x > hi {
+        let range = if hi.is_infinite() {
+            "non-negative".into()
+        } else {
+            format!("between {lo} and {hi}")
+        };
+        return Err(Diagnostic::eval(
+            line,
+            format!("Option '{key}' must be {range}, got {shown}"),
+        ));
+    }
+    Ok(x)
+}
+
+impl Runtime<'_> {
+    pub(super) fn settings(&mut self, line: usize, items: &[(String, Setting)]) -> Result<()> {
+        for (key, value) in items {
+            match value {
+                Setting::Format(parts) => {
+                    self.display_format(key, parts, line)?;
+                    continue;
+                }
+                Setting::Project { .. } => return Err(Diagnostic::gap(line, "option projection")),
+                Setting::Match(_) => return Err(Diagnostic::gap(line, "option matching")),
+                _ => (),
+            }
+            match key.as_str() {
+                "dmpopt" | "dmpsym" | "dmpusersym" | "eject" | "measure" | "memorystat"
+                | "subsystems" => {}
+                "clear" | "kill" => {
+                    let Setting::Text(target) = value else {
+                        return Err(Diagnostic::eval(
+                            line,
+                            format!(
+                                "Option '{key}' requires a symbol target (e.g. option {key} = sym)"
+                            ),
+                        ));
+                    };
+                    self.clear_symbol(&target.to_ascii_lowercase(), key, line)?;
+                }
+                "lp" | "mip" | "rmip" | "nlp" | "dnlp" | "minlp" | "qcp" | "cns" | "mcp"
+                | "miqcp" | "rminlp" | "rmiqcp" | "mpec" | "rmpec" | "emp" | "solver" => {
+                    if let Setting::Text(solver) = value {
+                        if solver.eq_ignore_ascii_case("default") {
+                            self.solver_names.remove(key);
+                        } else {
+                            self.solver_names
+                                .insert(key.clone(), solver.to_ascii_lowercase());
+                        }
+                    } else {
+                        let shown = if let Setting::Number(s) = value {
+                            s
+                        } else {
+                            "True"
+                        };
+                        return Err(Diagnostic::eval(
+                            line,
+                            format!("Option '{key}' requires the name of a solver, got {shown}"),
+                        ));
+                    }
+                }
+                "solveopt" | "intvarup" => {
+                    let expected = if key == "solveopt" { "merge" } else { "0" };
+                    let shown = match value {
+                        Setting::Number(s) | Setting::Text(s) => s.as_str(),
+                        _ => "True",
+                    };
+                    if shown != expected && !(key == "solveopt" && shown == "1") {
+                        return Err(Diagnostic::eval(
+                            line,
+                            format!("Option {key} = {shown} is not supported, only {expected}"),
+                        ));
+                    }
+                    self.settings
+                        .insert(key.clone(), f64::from(key == "solveopt"));
+                }
+                _ => {
+                    let x = numeric(key, value, line)?;
+                    if key == "profile" && x != 0. {
+                        self.log
+                            .push("option profile: execution profiles are not written".into());
+                    }
+                    self.settings.insert(key.clone(), x);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn clear_symbol(&mut self, target: &str, op: &str, line: usize) -> Result<()> {
+        let (name, attr) = target.split_once('.').unwrap_or((target, ""));
+        if attr.is_empty() {
+            if let Some(p) = self.params.get_mut(name) {
+                p.values.clear();
+                p.given = true;
+                return Ok(());
+            }
+            let root = self.root(name).to_owned();
+            if let Some(set) = self.sets.get_mut(&root) {
+                set.elements.clear();
+                set.invalidate();
+                set.unordered = false;
+                return Ok(());
+            }
+        }
+        let Some(f) = self.vars.get_mut(name).or_else(|| self.eqs.get_mut(name)) else {
+            return Err(Diagnostic::eval(
+                line,
+                format!("Cannot {op} undeclared symbol '{name}'"),
+            ));
+        };
+        if attr.is_empty() {
+            for field in &mut f.values {
+                field.clear();
+            }
+        } else if let Some(n) = f.which(name, attr, line)? {
+            if attr == "scale" && f.discrete() && f.values[n].values().any(|v| *v == f64::INFINITY)
+            {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!(
+                        "{name}.scale: a binary or integer variable has no scale factor, and .prior = inf, which shares its place, relaxes it. Use .prior"
+                    ),
+                ));
+            }
+            f.values[n].clear();
+        } else {
+            return Err(Diagnostic::eval(
+                line,
+                format!("Cannot {op} attribute '.{attr}' of '{name}'"),
+            ));
+        }
+        Ok(())
+    }
+    fn display_format(&mut self, key: &str, parts: &[u32], line: usize) -> Result<()> {
+        let name = self.root(key);
+        let Some((_, domain)) = self.meta(name) else {
+            return Err(Diagnostic::eval(
+                line,
+                format!("Unknown or unsupported option '{key}'"),
+            ));
+        };
+        if !matches!(parts.len(), 1 | 3) {
+            return Err(Diagnostic::eval(
+                line,
+                format!("option {name}: a display format is {name}:d or {name}:d:r:c"),
+            ));
+        }
+        if parts[0] > 8 {
+            return Err(Diagnostic::eval(
+                line,
+                format!(
+                    "Option {name}: the number of decimals must be between 0 and 8, got {}",
+                    parts[0]
+                ),
+            ));
+        }
+        if let [dec, rows, cols] = parts {
+            let dim = self
+                .set(name)
+                .map_or_else(|| self.dimension(domain), |s| s.dim.max(1));
+            let total = u64::from(*rows) + u64::from(*cols);
+            if *rows > 0 && total > dim as u64 {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!(
+                        "option {name}:{dec}:{rows}:{cols} asks for {total} index positions, but '{name}' has {dim}"
+                    ),
+                ));
+            }
+        }
+        let format = self.formats.entry(name.to_owned()).or_default();
+        if parts.len() == 1 && !format.is_empty() {
+            format[0] = parts[0];
+        } else {
+            *format = parts.to_owned();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn clear_and_format() {
+        let src = "set i /a,b/; variable x(i); x.lo(i)=2; x.l(i)=3; option kill=x.lo x:4:1:0, dispwidth=16; display x.lo,x.l;";
+        let out = crate::run(&crate::Job {
+            source: src.into(),
+            ..Default::default()
+        });
+        let d = &out["state"]["displays"];
+        assert_eq!(d[0]["data"], serde_json::json!([]), "{out}");
+        assert_eq!(d[1]["decimals"], 4);
+        assert_eq!(d[1]["layout"], serde_json::json!([1, 0]));
+        assert_eq!(d[0]["width"], 16);
+    }
+}

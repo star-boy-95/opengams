@@ -226,10 +226,21 @@ impl Variables {
                             format!("{}/", cwd.display())
                         }
                         ("gams", k) if self.gams.contains_key(k) => self.gams[k].clone(),
-                        ("gams", _) => {
-                            return Err(Diagnostic::gap(
+                        ("gams", k)
+                            if listed(
+                                "docfile gdx restart save user1 user2 user3 user4 user5 lp mip rmip nlp dnlp cns mcp qcp miqcp rmiqcp minlp rminlp mpec rmpec emp",
+                                k,
+                            ) =>
+                        {
+                            String::new()
+                        }
+                        ("gams", k) => {
+                            return Err(Diagnostic::lex(
                                 line,
-                                format!("compile-time variable %{name}%"),
+                                1,
+                                format!(
+                                    "GAMS option %gams.{k}% is not set (pass it with --gams-arg {k}=value)"
+                                ),
                             ));
                         }
                         _ => format!("%{name}%"),

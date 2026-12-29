@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 
 mod control;
 mod exchange;
+mod options;
 mod put;
 mod replacement;
 use control::Transfer;
@@ -28,6 +29,7 @@ pub struct Runtime<'a> {
     pub eqs: BTreeMap<String, Fields>,
     pub models: crate::model::Models<'a>,
     pub settings: BTreeMap<String, f64>,
+    formats: BTreeMap<String, Vec<u32>>,
     pub solver_names: BTreeMap<String, String>,
     pub sets: BTreeMap<String, Set>,
     pub aliases: BTreeMap<String, String>,
@@ -55,6 +57,7 @@ impl<'a> Runtime<'a> {
             eqs: BTreeMap::new(),
             models: Default::default(),
             settings: BTreeMap::new(),
+            formats: BTreeMap::new(),
             solver_names: BTreeMap::new(),
             sets: BTreeMap::new(),
             aliases: BTreeMap::new(),
@@ -510,9 +513,19 @@ impl<'a> Runtime<'a> {
             }
             _ => number(self.eval(id, env)?),
         };
+        let format = self
+            .formats
+            .get(self.root(label.split('.').next().unwrap_or_default()))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let decimals = format
+            .first()
+            .copied()
+            .unwrap_or_else(|| self.settings.get("decimals").copied().unwrap_or(3.) as u32);
+        let width = self.settings.get("dispwidth").copied().unwrap_or(10.) as u32;
         Ok(
             json!({"line":line,"label":label,"kind":kind,"dim":dim,"text":text,"data":data,
-            "default":default,"decimals":self.settings.get("decimals").copied().unwrap_or(3.0) as i32,"layout":[],"width":10,"follows":follows}),
+            "default":default,"decimals":decimals,"layout":format.get(1..).unwrap_or_default(),"width":width,"follows":follows}),
         )
     }
 }

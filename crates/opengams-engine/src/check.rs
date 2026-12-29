@@ -182,11 +182,45 @@ impl<'a> Checker<'a> {
                             .declare(item, self.source.modes(item.line).enabled("multir"))?;
                     }
                 }
-                Statement::Options(_, items) => {
+                Statement::Options(line, items) => {
                     for (key, value) in items {
-                        if key == "ecimplicitload" {
-                            self.implicit_off = matches!(value.as_str(), "off" | "0");
-                        }
+                        let target = match value {
+                            Setting::Text(s) | Setting::Number(s) if key == "ecimplicitload" => {
+                                self.implicit_off =
+                                    std::ptr::eq(statements, self.program.statements.as_slice())
+                                        && matches!(s.as_str(), "off" | "0");
+                                continue;
+                            }
+                            Setting::Text(s) if matches!(key.as_str(), "clear" | "kill") => {
+                                let name =
+                                    s.split('.').next().unwrap_or_default().to_ascii_lowercase();
+                                if !s.contains('.') {
+                                    self.populated
+                                        .remove(self.aliases.get(&name).unwrap_or(&name));
+                                }
+                                name
+                            }
+                            Setting::Format(_) => {
+                                self.visible(key, *line)?;
+                                continue;
+                            }
+                            Setting::Project { op, source } => {
+                                self.visible(key, *line)?;
+                                self.visible(source, *line)?;
+                                if op == ">=" { source } else { key }.clone()
+                            }
+                            Setting::Match(groups) => {
+                                for name in groups.iter().flatten() {
+                                    if name != "*" {
+                                        self.visible(name, *line)?;
+                                    }
+                                }
+                                key.clone()
+                            }
+                            _ => continue,
+                        };
+                        self.visible(&target, *line)?;
+                        self.given.insert(self.root(&target).to_owned());
                     }
                 }
                 Statement::Embedded(line) => {

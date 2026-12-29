@@ -104,37 +104,6 @@ impl Models<'_> {
 }
 
 impl Runtime<'_> {
-    pub fn settings(&mut self, line: usize, items: &[(String, String)]) -> Result<()> {
-        for (k, v) in items {
-            match k.as_str() {
-                "lp" | "mip" | "rmip" | "nlp" | "dnlp" | "minlp" | "qcp" | "cns" | "mcp"
-                | "miqcp" | "rminlp" | "rmiqcp" | "solver" => {
-                    self.solver_names.insert(k.clone(), v.clone());
-                }
-                "forlim" | "limrow" | "limcol" | "optcr" | "optca" | "reslim" | "iterlim"
-                | "nodlim" | "threads" | "decimals" | "strictsingleton" | "sysout" | "solprint"
-                | "solvelink" | "holdfixed" | "profile" | "domlim" | "bratio"
-                | "checkerrorlevel" | "ecimplicitload" => {
-                    let value = match v.as_str() {
-                        "on" => 1.0,
-                        "off" => 0.0,
-                        _ => v.parse::<f64>().map_err(|_| {
-                            Diagnostic::gap(line, format!("non-numeric option {k}"))
-                        })?,
-                    };
-                    if !value.is_finite() || value < 0.0 {
-                        return Err(Diagnostic::gap(
-                            line,
-                            format!("option {k} outside supported range"),
-                        ));
-                    }
-                    self.settings.insert(k.clone(), value);
-                }
-                _ => return Err(Diagnostic::gap(line, format!("option {k}"))),
-            }
-        }
-        Ok(())
-    }
     pub fn set_model_attr(&mut self, r: &Reference, value: f64) -> Result<()> {
         let line = r.line;
         let model = self

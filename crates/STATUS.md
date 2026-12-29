@@ -9,7 +9,7 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 8,394 currently match, of which 5,978 completed without a refusal.
+jobs. 8,655 currently match, of which 6,169 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 2,859 match through termination,
 including 1,475 matching refusals, with no differences in that group.
@@ -111,13 +111,15 @@ pairwise matches, until the declarations have been installed in order.
 Compile-time echo writes feed includes. Runtime put blocks preserve raw
 lines. Runtime embedded sections, pause and continue share the job's
 compile-time Python namespace. Host writes stage a read-only domain view
-and append new labels at runtime. Of 1,431 opt-in fixtures, 936 now match,
-129 differ and 366 remain unavailable. Dedicated host startup is visible
+and append new labels at runtime. Of 1,431 opt-in fixtures, 971 now match,
+124 differ and 336 remain unavailable. Dedicated host startup is visible
 in replay times and should be excluded from a core-only benchmark. Synchronous commands and return codes use the opt-in host.
 Asynchronous commands and nested model execution remain unavailable.
-The first private step reaches a further unsupported operation in 16.47 s,
-already exceeding its 7.81 s reference runtime. Inspect pass costs and
-profile indexing before making performance claims.
+Options now support symbol and field clearing, checked numeric values,
+per-symbol display layouts and default solver resets. The first private
+step reaches a field assignment above the staging limit. A release
+profile attributes most time to indexed operations. The later private
+runs hit an unsupported label or an early parse of an unfinished block.
 Steel reaches MCP and its pre-solve snapshot matches bit for bit. The engine executes if, while, repeat, for, loop, break,
 continue and abort. The second capture now includes host-wide loop budgets.
 Execution-time GDX load, loadpoint, loaddc and unload support aliases,
@@ -144,7 +146,7 @@ uses the unchanged reference, recording the inputs to each invocation,
 its first pre-solve snapshot, all solve records, final symbols and hashes
 of changed files. Reuse these observations with
 `python crates/parity/run.py --work "$WORK" manage --trust-model --report`. The private
-group currently contains four unsupported source runs (510.01 s reference
+group currently contains two unsupported runs and two differences (510.01 s reference
 execution in all). The runner redacts diagnostics in verbose mode and keeps only aggregate counts
 in git. Its Python times exclude writing the snapshots. This step measures
 replay with reference inputs. A full Rust integration still has to build

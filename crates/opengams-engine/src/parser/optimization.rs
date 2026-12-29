@@ -150,29 +150,81 @@ impl Parser<'_> {
     pub(super) fn options(&mut self) -> Result<Statement> {
         let line = self.next().line;
         let mut items = Vec::new();
-        loop {
+        while !self.at(";") && !self.at(")") && !self.end() && (items.is_empty() || !self.keyword())
+        {
+            if self.take(",") {
+                continue;
+            }
             let key = self.name()?.text.to_ascii_lowercase();
-            if !self.take("=") {
-                return Err(Diagnostic::gap(line, format!("option {key}")));
-            }
-            let neg = self.take("-");
-            self.take("+");
-            let token = self.next();
-            if !matches!(token.kind, Kind::Name | Kind::Number | Kind::Text) {
-                return Err(Diagnostic::gap(line, format!("option {key} value")));
-            }
-            let mut value = token.text.to_ascii_lowercase();
-            if neg {
-                value.insert(0, '-');
-            }
-            items.push((key, value));
-            if self.take(";") || self.end() {
-                break;
-            }
-            if !self.take(",") {
-                return Err(Diagnostic::gap(line, "extended option syntax"));
-            }
+            let setting = if self.take("=") {
+                let negative = self.take("-");
+                let token = self.next();
+                if token.kind == Kind::Number {
+                    Setting::Number(if negative {
+                        format!("-{}", token.text)
+                    } else {
+                        token.text
+                    })
+                } else if !negative && token.kind == Kind::Name {
+                    let mut value = token.text.to_ascii_lowercase();
+                    if self.peek().line == token.line && self.take(".") {
+                        value.push('.');
+                        value.push_str(&self.name()?.text.to_ascii_lowercase());
+                    }
+                    Setting::Text(value)
+                } else if !negative && token.kind == Kind::Text {
+                    Setting::Text(token.text)
+                } else {
+                    return Err(token.error(format!("Invalid option value: {}", token.describe())));
+                }
+            } else if self.at(":") {
+                let mut format = Vec::new();
+                while self.take(":") {
+                    let value = self.next();
+                    if value.kind != Kind::Number {
+                        return Err(value.expected("a number"));
+                    }
+                    format.push(
+                        value
+                            .text
+                            .parse::<f64>()
+                            .map_err(|_| value.expected("a number"))?
+                            as u32,
+                    );
+                }
+                Setting::Format(format)
+            } else if self.at("<") || self.at(">") || self.at("<=") || self.at(">=") {
+                Setting::Project {
+                    op: self.next().text,
+                    source: self.name()?.text.to_ascii_lowercase(),
+                }
+            } else if self.take("(") {
+                let mut groups = Vec::new();
+                loop {
+                    let mut names = Vec::new();
+                    loop {
+                        names.push(if self.take("*") {
+                            "*".into()
+                        } else {
+                            self.name()?.text.to_ascii_lowercase()
+                        });
+                        if !self.take(":") {
+                            break;
+                        }
+                    }
+                    groups.push(names);
+                    if !self.take(",") {
+                        break;
+                    }
+                }
+                self.expect(")")?;
+                Setting::Match(groups)
+            } else {
+                Setting::Flag
+            };
+            items.push((key, setting));
         }
+        self.take(";");
         Ok(Statement::Options(line, items))
     }
 }
