@@ -2,8 +2,11 @@
 
 import json
 import os
+import statistics
+import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from collections import Counter
 from pathlib import Path
@@ -39,6 +42,53 @@ with zipfile.ZipFile(wheel) as archive:
         for p in archive.namelist()
     )
 print(wheel.name, wheel.stat().st_size, "bytes", flush=True)
+
+def previous_invoke(engine, payload, directory, **kwargs):
+    # Reproduce 4638776's isolated package import and eager solver setup
+    # using the same installed wheels, interpreter and machine.
+    roots = [str(Path(p).resolve().parents[1]) for p in (_backend.__file__, engine.__file__)]
+    command = (
+        "import sys; sys.path[:0] = sys.argv[1:]; "
+        "from opengams._native_worker import main; main()"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", command, *roots],
+        cwd=directory, input=payload.encode(), capture_output=True, check=True,
+    )
+    return _backend._decode(proc.stdout)
+
+
+def measure_startup():
+    from opengams import _native_client
+
+    for label, mode, invoke in (
+        ("python", "python", _backend.invoke),
+        ("before", "auto", previous_invoke),
+        ("cold", "auto", _backend.invoke),
+        ("warm", "auto", _backend.invoke),
+    ):
+        samples = []
+        with patch.dict(os.environ, OPENGAMS_BACKEND=mode), patch.object(
+            _backend, "invoke", invoke
+        ), patch.object(_backend, "fallback", side_effect=AssertionError):
+            for _ in range(41):
+                if label == "cold":
+                    _native_client.close()
+                start = time.perf_counter_ns()
+                ctx = opengams.run_gams("scalar x /2/; x=x+3; display x;")
+                samples.append((time.perf_counter_ns() - start) / 1e6)
+                assert ctx.params["x"].get(()) == 5
+            if label in ("cold", "warm"):
+                assert _native_client._idle is not None
+            _native_client.close()
+        samples = sorted(samples[1:])
+        print(
+            f"tiny {label} median {statistics.median(samples):.3f} ms "
+            f"p95 {samples[37]:.3f} ms", flush=True,
+        )
+
+
+measure_startup()
 
 # Load the generator and comparator only after both installed modules.
 sys.path.insert(0, str(ROOT / "crates/parity"))
