@@ -3,6 +3,7 @@
 import email
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -53,6 +54,26 @@ with zipfile.ZipFile(wheel) as archive:
     for crate in (b"cfg-if", b"portable-atomic", b"windows-link"):
         assert crate in texts["THIRD_PARTY_LICENSES"]
 print(wheel.name, wheel.stat().st_size, "bytes", flush=True)
+
+# An unusable bundle must never silently use the host MPFR. Use a fresh
+# interpreter so neither the extension nor its resolved symbols are cached.
+with tempfile.TemporaryDirectory() as folder:
+    shutil.copytree(
+        libs.parent, Path(folder, "opengams_fast"),
+        ignore=shutil.ignore_patterns("libmpfr*"),
+    )
+    probe = subprocess.run(
+        [
+            sys.executable, "-I", "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); import opengams; "
+            "assert opengams.run_gams('scalar x /9/;').params['x'].get(()) == 9",
+            folder,
+        ],
+        env={**os.environ, "OPENGAMS_BACKEND": "auto"},
+        capture_output=True, check=True, text=True,
+    )
+    assert "using Python" in probe.stderr and "MPFR" in probe.stderr, probe.stderr
+
 
 def previous_invoke(engine, payload, directory, **kwargs):
     # Reproduce 4638776's isolated package import and eager solver setup
