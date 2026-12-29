@@ -290,6 +290,19 @@ pub fn remove_additive_cancellations(steps: &mut [Step]) {
     if !steps.iter().any(|op| matches!(op, Step::Absent(_))) {
         return;
     }
+    // A literal zero times an omitted variable is identically zero.
+    // Both operands must be leaves. In particular this does not remove
+    // a domain check such as log(absent) or a rounded zero coefficient.
+    for i in 2..steps.len() {
+        if steps[i] != Step::Binary(Op::Mul) {
+            continue;
+        }
+        match (steps[i - 2], steps[i - 1]) {
+            (Step::Number(0.), Step::Absent(_)) => steps[i - 1] = Step::Number(0.),
+            (Step::Absent(_), Step::Number(0.)) => steps[i - 2] = Step::Number(0.),
+            _ => (),
+        }
+    }
     let mut stack: Vec<BTreeMap<usize, i64>> = Vec::new();
     for &step in steps.iter() {
         let value = match step {
@@ -626,6 +639,33 @@ mod tests {
     use super::*;
     use Step::*;
     #[cfg(feature = "native")]
+    #[test]
+    fn zero_annihilates_only_a_direct_absent_factor() {
+        let mut row = [
+            Column(0),
+            Function("sqr"),
+            Number(0.),
+            Absent(8),
+            Binary(Op::Mul),
+            Binary(Op::Add),
+        ];
+        remove_additive_cancellations(&mut row);
+        assert_eq!(row[3], Number(0.));
+        let mut unsafe_domain = [Absent(8), Function("log"), Number(0.), Binary(Op::Mul)];
+        remove_additive_cancellations(&mut unsafe_domain);
+        assert_eq!(unsafe_domain[0], Absent(8));
+        let mut rounded = [
+            Number(1e20),
+            Number(1.),
+            Binary(Op::Add),
+            Number(1e20),
+            Binary(Op::Sub),
+            Absent(1),
+            Binary(Op::Mul),
+        ];
+        remove_additive_cancellations(&mut rounded);
+        assert_eq!(rounded[5], Absent(1));
+    }
     #[test]
     fn box_extrema_keep_repeated_terms_and_infinite_endpoints() {
         use Step::*;
