@@ -9,11 +9,11 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,772 unique
-jobs. 4,986 currently match, of which 4,077 completed without a refusal.
+jobs. 5,785 currently match, of which 4,583 completed without a refusal.
 1,430 need external code and nine timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 2,859 match through termination,
 including 1,475 matching refusals, with no differences in that group.
-26 public programs ran through successfully, another 34 refusals matched,
+27 public programs ran through successfully, another 34 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim.
 
@@ -96,7 +96,8 @@ The first run with stricter certificates removed the seven overconfident
 public MIP verdicts. Some were too conservative. The follow-up handles
 additional constraints that become active during exact reconstruction.
 Check the new sweep for remaining status and column-order differences.
-Next broaden preprocessing, control flow, GDX and nonlinear generation. The private
+Compile-time evaluation now reads declarations without running assignments.
+Next broaden conditional directives, includes, control flow, GDX and nonlinear generation. The private
 Python Ghana 2015–2050 baseline with scenario none completed in 241.67 s.
 Use the private project copy and keep fixtures and observations outside git.
 

@@ -122,6 +122,34 @@ impl Variables {
         Ok(out)
     }
 }
+fn format_number(value: f64) -> String {
+    if value.is_nan() {
+        return "UNDF".to_owned();
+    }
+    if value.is_infinite() {
+        return if value > 0. { "+INF" } else { "-INF" }.to_owned();
+    }
+    if value.fract() == 0. && value.abs() < 1e15 {
+        return (value as i64).to_string();
+    }
+    let sci = format!("{value:.14e}");
+    let Some((mantissa, exponent)) = sci.split_once('e') else {
+        return sci;
+    };
+    let exp = exponent.parse::<i32>().unwrap_or_default();
+    if !(-4..15).contains(&exp) {
+        let m = mantissa.trim_end_matches('0').trim_end_matches('.');
+        format!("{m}e{exp:+03}")
+    } else {
+        let text = format!("{:.*}", (14 - exp) as usize, value);
+        if text.contains('.') {
+            text.trim_end_matches('0').trim_end_matches('.').into()
+        } else {
+            text
+        }
+    }
+}
+
 fn too_long(line: usize) -> Diagnostic {
     Diagnostic::lex(
         line,
@@ -344,6 +372,41 @@ pub fn preprocess(job: &Job) -> Result<Source> {
                 modes.switch("inline", true);
                 tail = end;
             }
+            "eval" | "evallocal" | "evalglobal" => {
+                let (key, argument) = word(rest);
+                if argument.is_empty()
+                    || !key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                    || key.contains(|c: char| !c.is_alphanumeric() && c != '_')
+                {
+                    return Err(fail(&format!(
+                        "${name} needs a variable name and an expression"
+                    )));
+                }
+                let quoted_expr = argument.starts_with(['\'', '"']);
+                let (expr, after) = if quoted_expr {
+                    word(argument)
+                } else {
+                    (argument.trim(), "")
+                };
+                let (v, pos) = crate::parser::compile_value(expr, line, &result)?;
+                if quoted_expr && !expr[pos..].trim().is_empty() {
+                    return Err(fail(&format!(
+                        "Invalid compile-time expression {}",
+                        quoted(expr)
+                    )));
+                }
+                tail = if after.is_empty() {
+                    &expr[pos..]
+                } else {
+                    after
+                };
+                let map = match name.as_str() {
+                    "evallocal" => &mut vars.local,
+                    "evalglobal" => &mut vars.global,
+                    _ => &mut vars.scoped,
+                };
+                map.insert(key.to_lowercase(), format_number(v));
+            }
             "set" | "setlocal" | "setglobal" | "drop" | "droplocal" | "dropglobal" => {
                 let (key, value) = word(rest);
                 if key.is_empty()
@@ -461,6 +524,15 @@ mod tests {
             source: text.into(),
             ..Job::default()
         })
+    }
+    #[test]
+    fn compile_value_uses_only_declaration_data() {
+        let s =
+            pp("scalar a /2/; a=5; set i /a,b/;\n$eval n 10*a+card(i)\nscalar b /%n%/;").unwrap();
+        assert!(s.text.ends_with("scalar b /22/;"));
+        assert_eq!(format_number(1. / 3.), "0.333333333333333");
+        assert_eq!(format_number(1e-5), "1e-05");
+        assert_eq!(format_number(1e15), "1e+15");
     }
     #[test]
     fn positions_and_comments() {

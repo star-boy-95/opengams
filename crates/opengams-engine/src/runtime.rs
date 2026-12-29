@@ -81,17 +81,7 @@ impl<'a> Runtime<'a> {
             "sets":sets,"params":params,"vars":fields(&self.vars),"eqs":fields(&self.eqs),"models":models,"displays":self.displays,"log":self.log})
     }
 
-    pub fn run(&mut self) -> Result<()> {
-        if self
-            .options
-            .param_overrides
-            .as_ref()
-            .is_some_and(|v| v.as_object().is_none_or(|m| !m.is_empty()))
-        {
-            return Err(Diagnostic::gap(1, "parameter overrides"));
-        }
-        self.models = crate::check::check(self.program, self.source)?;
-        let mut env = Env::new();
+    pub(crate) fn install_declarations(&mut self) -> Result<()> {
         for stmt in &self.program.statements {
             if let Statement::Alias(line, groups) = stmt {
                 for names in groups {
@@ -104,6 +94,21 @@ impl<'a> Runtime<'a> {
                 }
             }
         }
+        Ok(())
+    }
+
+    pub fn run(&mut self) -> Result<()> {
+        if self
+            .options
+            .param_overrides
+            .as_ref()
+            .is_some_and(|v| v.as_object().is_none_or(|m| !m.is_empty()))
+        {
+            return Err(Diagnostic::gap(1, "parameter overrides"));
+        }
+        self.models = crate::check::check(self.program, self.source)?;
+        let mut env = Env::new();
+        self.install_declarations()?;
         for (name, def) in &self.models.definitions {
             if let Some(eq) = self.eqs.get_mut(name) {
                 eq.set_type(def.relation);

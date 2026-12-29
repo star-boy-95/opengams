@@ -542,6 +542,44 @@ impl Parser<'_> {
     }
 }
 
+/// Parse an expression at a directive. The prefix supplies declaration data
+/// only. Executable assignments and solver calls must never run here.
+pub(super) fn compile_value(text: &str, line: usize, source: &Source) -> Result<(f64, usize)> {
+    let mut tokens = lex(text)?;
+    for tok in &mut tokens {
+        tok.line = line;
+    }
+    let needs_symbols = tokens.iter().any(|tok| {
+        tok.kind == Kind::Name
+            && !listed(FUNCTIONS, &tok.text)
+            && !listed(NULLARY, &tok.text)
+            && !reserved(&tok.text.to_lowercase())
+            && Op::parse(&tok.text.to_lowercase()).is_none()
+    });
+    let program = if !needs_symbols {
+        Program::default()
+    } else {
+        parse(source)?
+    };
+    let mut parser = Parser {
+        source,
+        tokens,
+        pos: 0,
+        program,
+    };
+    let id = parser.expr(0, 0)?;
+    let end = if parser.end() {
+        text.len()
+    } else {
+        parser.peek().start
+    };
+    let options = crate::Options::default();
+    let mut rt = crate::runtime::Runtime::new(&parser.program, source, &options);
+    rt.install_declarations()?;
+    let value = rt.eval(id, &crate::runtime::Env::new())?;
+    Ok((value, end))
+}
+
 // Constant expressions in slash data cannot reference runtime symbols.
 pub fn constant(text: &str, line: usize, source: &Source) -> Result<f64> {
     let s = text.trim().to_ascii_lowercase();
