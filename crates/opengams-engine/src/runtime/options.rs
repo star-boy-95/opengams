@@ -1,5 +1,6 @@
 //! Run options affect following statements, in the order written.
 mod matching;
+mod projection;
 
 use super::Runtime;
 use crate::ast::{Key, Setting};
@@ -78,7 +79,10 @@ impl Runtime<'_> {
                     self.display_format(key, parts, line)?;
                     continue;
                 }
-                Setting::Project { .. } => return Err(Diagnostic::gap(line, "option projection")),
+                Setting::Project { op, source } => {
+                    self.project(key, op, source, line)?;
+                    continue;
+                }
                 Setting::Match(groups) => {
                     self.match_indices(key, groups, line)?;
                     continue;
@@ -176,14 +180,9 @@ impl Runtime<'_> {
             members = members.pop_first().into_iter().collect();
         }
         if let Some(dim) = inferred_dim {
-            set.dim = dim;
-            if set.domain.is_empty() && dim > 1 {
-                set.domain = vec!["*".into(); dim];
-            }
+            set.infer_dimension(dim);
         }
-        set.invalidate();
-        set.elements = members;
-        set.unordered = false;
+        set.replace(members);
         Ok(())
     }
 
@@ -197,9 +196,7 @@ impl Runtime<'_> {
             }
             let root = self.root(name).to_owned();
             if let Some(set) = self.sets.get_mut(&root) {
-                set.elements.clear();
-                set.invalidate();
-                set.unordered = false;
+                set.replace(BTreeMap::new());
                 return Ok(());
             }
         }

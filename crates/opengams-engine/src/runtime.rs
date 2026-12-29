@@ -392,6 +392,22 @@ impl<'a> Runtime<'a> {
                 ),
             ));
         }
+        if self
+            .sets
+            .get(self.root(name))
+            .is_some_and(|s| s.domain.is_empty() && s.elements.is_empty())
+        {
+            let dim = self.arity(&target.args);
+            if dim > 20 {
+                return Err(Diagnostic::gap(line, "expanded dimension exceeds 20"));
+            }
+            if dim > 1 {
+                let root = self.aliases.get(name).unwrap_or(name);
+                if let Some(s) = self.sets.get_mut(root) {
+                    s.infer_dimension(dim);
+                }
+            }
+        }
         let mut plan = Domain::build(self, &target.args, env, false)?;
         plan.filters.extend(cond);
         let full = plan.replacement(self, target, value, env);

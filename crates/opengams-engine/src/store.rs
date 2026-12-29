@@ -107,6 +107,13 @@ impl Parameter {
         self.values.clear();
         self.special = false;
     }
+    pub fn replace(&mut self, mut values: BTreeMap<Key, f64>) {
+        self.reverse.invalidate();
+        values.retain(|_, v| truth(*v));
+        self.special = values.values().any(|x| !x.is_finite());
+        self.values = values;
+        self.given = true;
+    }
     pub fn set(&mut self, key: Key, value: f64) {
         self.reverse.update(&key, truth(value));
         self.special |= !value.is_finite();
@@ -165,6 +172,22 @@ pub struct Set {
 }
 
 impl Set {
+    pub fn infer_dimension(&mut self, dim: usize) {
+        self.dim = dim;
+        if self.domain.is_empty() && dim > 1 {
+            self.domain = vec!["*".into(); dim];
+        }
+    }
+    pub fn replace(&mut self, elements: BTreeMap<Key, String>) {
+        self.invalidate();
+        // A tuple list alone does not declare a domain. Once cleared,
+        // its width is open again until the next indexed assignment.
+        if self.domain.is_empty() {
+            self.dim = elements.keys().next().map_or(1, Vec::len);
+        }
+        self.elements = elements;
+        self.unordered = false;
+    }
     pub fn invalidate(&mut self) {
         self.reverse.invalidate();
         self.positions.take();
