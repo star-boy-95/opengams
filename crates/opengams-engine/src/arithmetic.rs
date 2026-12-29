@@ -386,6 +386,8 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
         "min" | "max" | "edist" => (1, 99),
         "ncpvupow" | "ncpvusin" | "centropy" => (2, 3),
         "poly" => (4, 22),
+        "binomial" => (2, 2),
+        "gamma" | "loggamma" | "errorf" => (1, 1),
         "round" | "slexp" | "sqexp" => (1, 2),
         "mod" | "power" | "div" | "div0" | "signpower" | "vcpower" | "rpower" | "cvpower"
         | "arctan2" => (2, 2),
@@ -468,6 +470,19 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
         });
     }
     let y = match name {
+        "gamma" => crate::special::gamma(a),
+        "loggamma" if a <= 0. => {
+            return Err(error(&format!(
+                "loggamma needs an argument above 0, got {a:?}"
+            )));
+        }
+        "loggamma" => crate::special::log_gamma(a),
+        "binomial" if !(a > -1. && b > -1. && b < a + 1.) => {
+            return Err(error("binomial(n,k) needs n > -1 and -1 < k < n + 1"));
+        }
+        "binomial" => crate::special::binomial(a, b),
+        "errorf" => crate::special::normal_cdf(a)
+            .ok_or_else(|| Diagnostic::gap(line, "normal CDF is unavailable in this build"))?,
         "poly" => args[1..].iter().rev().fold(0., |acc, c| acc * a + c),
         "edist" => {
             use num_rational::BigRational;

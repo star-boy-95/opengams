@@ -12,6 +12,25 @@ pub mod precise;
 pub mod vector_math;
 pub mod zlib;
 
+/// Use the host math library for the scalar Gaussian CDF, just as
+/// the reference does. Directed verification has a separate MPFR path.
+#[cfg(unix)]
+pub fn erfc(x: f64) -> Option<f64> {
+    #[link(name = "m")]
+    unsafe extern "C" {
+        #[link_name = "erfc"]
+        fn c_erfc(x: f64) -> f64;
+    }
+    // SAFETY: C99 erfc takes one double by value and returns a double.
+    // It neither receives pointers nor retains any Rust-owned state.
+    Some(unsafe { c_erfc(x) })
+}
+
+#[cfg(not(unix))]
+pub fn erfc(_x: f64) -> Option<f64> {
+    None
+}
+
 pub const HAS_HIGHS: bool = cfg!(has_highs);
 
 #[derive(Default, Debug)]

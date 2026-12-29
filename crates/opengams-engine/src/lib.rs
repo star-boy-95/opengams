@@ -32,6 +32,7 @@ mod runtime;
 mod scaling;
 pub mod source;
 mod sparse;
+mod special;
 pub mod store;
 pub mod tape;
 
