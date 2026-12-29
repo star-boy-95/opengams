@@ -264,13 +264,81 @@ impl Form {
     }
 }
 
+/// The '+' between iterations of sum() collects even affine terms
+/// that occur after nonlinear ones. Ordinary written additions keep
+/// their order. A nested sum finishes before entering its parent's total.
+enum Item {
+    Term(Form),
+    Sum(Affine, Vec<Step>),
+}
+impl Item {
+    fn accumulate(self, term: Form) -> Self {
+        let (mut linear, mut nonlinear) = match self {
+            Self::Term(Linear(a)) => (a, Vec::new()),
+            Self::Term(Other(v)) => (Affine::default(), v),
+            Self::Sum(a, v) => (a, v),
+        };
+        match term {
+            Linear(b) => {
+                linear.constant += b.constant;
+                for (j, c) in b.ordered() {
+                    *linear.terms.entry(j).or_insert_with(|| {
+                        linear.order.push(j);
+                        0.
+                    }) += c;
+                }
+            }
+            Other(v) if nonlinear.is_empty() => nonlinear = v,
+            Other(v) => {
+                nonlinear.extend(v);
+                nonlinear.push(Step::Binary(Op::Add));
+            }
+        }
+        Self::Sum(linear, nonlinear)
+    }
+
+    fn finish(self) -> Form {
+        let (mut a, mut v) = match self {
+            Self::Term(f) => return f,
+            Self::Sum(a, v) => (a, v),
+        };
+        a.terms.retain(|_, c| *c != 0.);
+        a.order.retain(|j| a.terms.contains_key(j));
+        if v.is_empty() {
+            return Linear(a);
+        }
+        if a.terms.is_empty() {
+            if a.constant != 0. {
+                v.extend([Step::Number(a.constant), Step::Binary(Op::Add)]);
+            }
+            return Other(v);
+        }
+        let mut out = Linear(a).ops();
+        out.extend(v);
+        out.push(Step::Binary(Op::Add));
+        Other(out)
+    }
+}
+
 pub fn collect(ops: &[Step], line: usize) -> Result<Option<Affine>> {
     fold(ops, line).map(|(affine, _)| affine)
 }
 
 pub fn fold(ops: &[Step], line: usize) -> Result<(Option<Affine>, Vec<Step>)> {
+    fold_sums(ops, line, &[])
+}
+
+/// Each marker identifies an addition between iterations. A true flag
+/// begins a new total. Markers are consumed only while generating the
+/// solver form. The source tape is kept intact for exact verification.
+pub(super) fn fold_sums(
+    ops: &[Step],
+    line: usize,
+    sums: &[(usize, bool)],
+) -> Result<(Option<Affine>, Vec<Step>)> {
     let bad = || Diagnostic::gap(line, "invalid equation instruction sequence");
-    let mut stack: Vec<Form> = Vec::new();
+    let mut stack: Vec<Item> = Vec::new();
+    let mut markers = sums.iter().copied().peekable();
     for (i, &op) in ops.iter().enumerate() {
         let top = match op {
             Step::Number(x) if !x.is_finite() => {
@@ -289,7 +357,7 @@ pub fn fold(ops: &[Step], line: usize) -> Result<(Option<Affine>, Vec<Step>)> {
             Step::Number(x) => Form::number(x),
             Step::Column(j) => Linear(Affine::column(j)),
             Step::Absent(_) => return Err(bad()),
-            Step::Neg => match stack.pop().ok_or_else(bad)? {
+            Step::Neg => match stack.pop().ok_or_else(bad)?.finish() {
                 Linear(a) => Linear(a.scaled(-1.)),
                 Other(mut v) => {
                     v.push(op);
@@ -297,8 +365,21 @@ pub fn fold(ops: &[Step], line: usize) -> Result<(Option<Affine>, Vec<Step>)> {
                 }
             },
             Step::Binary(operator) => {
-                let b = stack.pop().ok_or_else(bad)?;
-                let a = stack.pop().ok_or_else(bad)?;
+                let b = stack.pop().ok_or_else(bad)?.finish();
+                let left = stack.pop().ok_or_else(bad)?;
+                if let Some((_, first)) = markers.next_if(|&(at, _)| at == i) {
+                    if operator != Op::Add {
+                        return Err(bad());
+                    }
+                    let total = if first {
+                        Item::Term(left.finish())
+                    } else {
+                        left
+                    };
+                    stack.push(total.accumulate(b));
+                    continue;
+                }
+                let a = left.finish();
                 // The final subtraction constructs lhs - rhs. It is not
                 // part of either side's additive expression.
                 if operator == Op::Add || (operator == Op::Sub && i + 1 < ops.len()) {
@@ -308,7 +389,7 @@ pub fn fold(ops: &[Step], line: usize) -> Result<(Option<Affine>, Vec<Step>)> {
                 }
             }
             Step::Function(name) => {
-                let a = stack.pop().ok_or_else(bad)?;
+                let a = stack.pop().ok_or_else(bad)?.finish();
                 if let Some(x) = a.constant() {
                     if name == "log" && x <= 0. {
                         return Err(Diagnostic::eval(
@@ -326,7 +407,7 @@ pub fn fold(ops: &[Step], line: usize) -> Result<(Option<Affine>, Vec<Step>)> {
             Step::SmoothMin(_) | Step::Extremum(_) => {
                 let mu = if let Step::SmoothMin(sine) = op {
                     let name = if sine { "ncpvusin" } else { "ncpvupow" };
-                    let Some(mu) = stack.pop().ok_or_else(bad)?.constant() else {
+                    let Some(mu) = stack.pop().ok_or_else(bad)?.finish().constant() else {
                         return Err(Diagnostic::eval(
                             line,
                             format!(
@@ -344,8 +425,8 @@ pub fn fold(ops: &[Step], line: usize) -> Result<(Option<Affine>, Vec<Step>)> {
                 } else {
                     None
                 };
-                let b = stack.pop().ok_or_else(bad)?;
-                let a = stack.pop().ok_or_else(bad)?;
+                let b = stack.pop().ok_or_else(bad)?.finish();
+                let a = stack.pop().ok_or_else(bad)?.finish();
                 if let (Some(x), Some(y)) = (a.constant(), b.constant()) {
                     Form::number(match op {
                         Step::SmoothMin(sine) => {
@@ -365,12 +446,12 @@ pub fn fold(ops: &[Step], line: usize) -> Result<(Option<Affine>, Vec<Step>)> {
                 }
             }
         };
-        stack.push(top);
+        stack.push(Item::Term(top));
     }
-    if stack.len() != 1 {
+    if stack.len() != 1 || markers.next().is_some() {
         return Err(bad());
     }
-    Ok(match stack.pop().ok_or_else(bad)? {
+    Ok(match stack.pop().ok_or_else(bad)?.finish() {
         Linear(a) => (Some(a), Vec::new()),
         Other(v) => (None, v),
     })
@@ -378,6 +459,59 @@ pub fn fold(ops: &[Step], line: usize) -> Result<(Option<Affine>, Vec<Step>)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn aggregate_collects_its_affine_part_across_nonlinear_terms() {
+        use super::{Step::*, fold, fold_sums};
+        use crate::arithmetic::Op;
+        let add = Binary(Op::Add);
+        let q = Function("sqr");
+        let source = [
+            Column(0),
+            q,
+            Column(1),
+            add,
+            Column(2),
+            q,
+            add,
+            Number(1.),
+            add,
+        ];
+        let (linear, solver) = fold_sums(&source, 1, &[(3, true), (6, false), (8, false)]).unwrap();
+        assert!(linear.is_none());
+        assert_eq!(
+            solver,
+            [
+                Number(1.),
+                Column(1),
+                add,
+                Column(0),
+                q,
+                Column(2),
+                q,
+                add,
+                add
+            ]
+        );
+        assert_eq!(fold(&source, 1).unwrap().1, source);
+        let nested = fold_sums(&source, 1, &[(3, true), (6, true), (8, false)])
+            .unwrap()
+            .1;
+        assert_eq!(
+            nested,
+            [
+                Column(1),
+                Column(0),
+                q,
+                add,
+                Column(2),
+                q,
+                add,
+                Number(1.),
+                add
+            ]
+        );
+    }
+
     use super::*;
     use Step::*;
     #[test]

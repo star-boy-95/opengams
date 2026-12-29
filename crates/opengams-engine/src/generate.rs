@@ -149,8 +149,14 @@ struct Builder {
     instructions: usize,
     varying: Vec<bool>,
     planner: order::Planner,
+    sums: Vec<(usize, bool)>,
 }
 impl Builder {
+    fn truncate(&mut self, ops: &mut Vec<Step>, n: usize) {
+        ops.truncate(n);
+        self.sums
+            .truncate(self.sums.partition_point(|&(i, _)| i < n));
+    }
     fn column(
         &mut self,
         rt: &Runtime<'_>,
@@ -217,7 +223,7 @@ impl Builder {
                         let pos = ops.len();
                         self.expr(rt, term, env, ops)?;
                         algebra::collect(&ops[pos..], line)?;
-                        ops.truncate(pos);
+                        self.truncate(ops, pos);
                     }
                 }
                 for v in self.p.cols.drain(cols..) {
@@ -225,7 +231,7 @@ impl Builder {
                         keys.remove(&v.key);
                     }
                 }
-                ops.truncate(start);
+                self.truncate(ops, start);
                 ops.push(Step::Number(0.));
                 return Ok(());
             }
@@ -256,7 +262,7 @@ impl Builder {
                             .is_some_and(|a| a.constant == 0. && a.terms.is_empty())
                         && crate::proof::exactly_zero(&ops[start..])
                     {
-                        ops.truncate(start);
+                        self.truncate(ops, start);
                         ops.push(Step::Number(0.));
                     }
                 }
@@ -346,9 +352,14 @@ impl Builder {
                         .arrange(rt, id, &mut domain, sum.then_some(body));
                 }
                 let mut empty = true;
+                let mut first_add = true;
                 domain.walk(rt, env, &mut |scope| {
                     self.expr(rt, body, scope, ops)?;
                     if !empty {
+                        if sum && self.varying[id] {
+                            self.sums.push((ops.len(), first_add));
+                            first_add = false;
+                        }
                         ops.push(Step::Binary(if sum { Op::Add } else { Op::Mul }));
                     }
                     empty = false;
@@ -459,6 +470,7 @@ impl Builder {
                 ));
             }
             let mut expression = Vec::new();
+            self.sums.clear();
             self.expr(rt, eq.left, env, &mut expression)?;
             let split = expression.len();
             self.expr(rt, eq.right, env, &mut expression)?;
@@ -476,7 +488,7 @@ impl Builder {
                     f64::NEG_INFINITY
                 };
                 if rhs == inf {
-                    expression.truncate(split);
+                    self.truncate(&mut expression, split);
                     expression.push(Step::Number(0.0));
                     vacuous = true;
                 }
@@ -492,10 +504,15 @@ impl Builder {
                     s => s,
                 };
                 expression.insert(split, Step::Neg);
+                for (pos, _) in &mut self.sums {
+                    if *pos >= split {
+                        *pos += 1;
+                    }
+                }
                 expression.push(Step::Neg);
             }
             expression.push(Step::Binary(Op::Sub));
-            let (affine, folded) = algebra::fold(&expression, line)?;
+            let (affine, folded) = algebra::fold_sums(&expression, line, &self.sums)?;
             let rhs = if let Some(a) = &affine {
                 if !a.constant.is_finite() || a.terms.values().any(|x| !x.is_finite()) {
                     return Err(Diagnostic::eval(
