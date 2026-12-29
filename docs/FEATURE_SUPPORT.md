@@ -203,6 +203,8 @@ Written from [The Grid and Multi-Threading Solve Facility](https://www.gams.com/
 | `MINLP`, `MIQCP` via built-in branch and bound `minlp` (relaxations by `ipopt` if installed, else `auglag`); linear ones as `MIP`; see [MINLP results](#minlp-results) | Supported | `tests/test_minlp.py` (small/medium problems) | [#21](https://github.com/star-boy-95/opengams/issues/21) |
 | `MINLP`, `MIQCP` via an optional `bonmin` executable | Partly Supported | `tests/test_minlp.py`, with a stand-in for the executable: not run against Bonmin itself, for which Debian and Ubuntu have no package | [#21](https://github.com/star-boy-95/opengams/issues/21) |
 
+When checking linear rows against the equations as written, OpenGAMS compares distinct variable coefficients directly when they are literals, including a literal multiplied by 1 or -1. Other products still go through interval arithmetic.
+
 ### IPOPT local minima
 
 In short: `2 Locally Optimal` means that OpenGAMS looked for a better point close to the solution and found none. This is a numerical test, not a proof, and can fail in rare cases. The rest of this section describes the test for readers who know solvers.

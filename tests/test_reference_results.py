@@ -338,3 +338,12 @@ class LinearVerification(unittest.TestCase):
         row.exact = lambda: NLBinOp("-", total, lost)
         row.rhs = 0
         self.assertTrue(_linear_row_differs(row, [], {}, [0, 0]))
+
+    def test_literal_products_only_change_sign(self):
+        from opengams.ir import EqSense, EquationIR, _literal_row
+        from opengams.lang.ad import NLBinOp, NLConst, NLVar
+
+        row = EquationIR(0, "e", (), EqSense.EQ, {0: .45})
+        for a, b, literal in ((-1, -.45, True), (.45, 1, True), (.9, .5, False), (-1, .45, False)):
+            term = NLBinOp("*", NLBinOp("*", NLConst(a), NLConst(b)), NLVar(0))
+            self.assertEqual(_literal_row(term, row), literal)

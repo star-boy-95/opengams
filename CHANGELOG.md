@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Checking linear constraints in large quadratic models is faster when coefficients include a factor of 1 or -1.
+
 ## [0.6.4] - 2026-12-29
 
 This version corrects differences found by comparing OpenGAMS with published results of real GAMS for 70 public models. **Please rerun programs that use the shadow prices or reduced costs (`.m`) of models with integer or binary variables**: they were 0 in most cases, without a message. In a MANAGE run for Ghana to 2050, all results are the same as in 0.6.2; only the reported level of one emission equation has its constant on the other side. The solver library `opengams-ipopt` is the same as in 0.6.1.
