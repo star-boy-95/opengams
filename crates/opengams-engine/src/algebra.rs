@@ -17,6 +17,17 @@ pub enum Step {
     Function(&'static str),
 }
 
+impl Step {
+    fn arity(self) -> usize {
+        match self {
+            Self::Number(_) | Self::Column(_) | Self::Absent(_) => 0,
+            Self::Neg | Self::Function(_) => 1,
+            Self::Binary(_) | Self::Extremum(_) => 2,
+            Self::SmoothMin(_) => 3,
+        }
+    }
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct Affine {
     pub constant: f64,
@@ -126,6 +137,36 @@ enum Form {
     Other(Vec<Step>),
 }
 use Form::{Linear, Other};
+/// Remove only a direct constant child of the outer addition or
+/// subtraction. A literal at the start of the postfix stream may also
+/// belong to a deeper subtree, so check the right operand's extent.
+fn cancel_offset(ops: &mut Vec<Step>, c: f64) -> bool {
+    use Step::*;
+    let Some(&Binary(op @ (Op::Add | Op::Sub))) = ops.last() else {
+        return false;
+    };
+    if matches!(ops.as_slice(),[..,Number(n),_] if *n==if op==Op::Add {-c}else{c}) {
+        ops.truncate(ops.len() - 2);
+        return true;
+    }
+    if op != Op::Add || !matches!(ops.first(),Some(Number(n)) if *n == -c) {
+        return false;
+    }
+    let mut need = 1_usize;
+    for (i, step) in ops[..ops.len() - 1].iter().enumerate().rev() {
+        need = need - 1 + step.arity();
+        if need == 0 {
+            if i != 1 {
+                return false;
+            }
+            ops.pop();
+            ops.remove(0);
+            return true;
+        }
+    }
+    false
+}
+
 impl Form {
     fn number(x: f64) -> Self {
         Linear(Affine::number(x + 0.))
@@ -151,6 +192,28 @@ impl Form {
             }
             Other(ops) => ops,
         }
+    }
+    /// The left-to-right sum starts with a scalar and removes its
+    /// opposite from a parenthesized first nonlinear term. In particular
+    /// 1 + (u - 1) preserves a tiny u. Never regroup (u + 1) - 1.
+    fn ordered_sum(self, op: Op, mut term: Self, line: usize) -> Result<Self> {
+        if matches!(&self, Other(_)) && term.constant() == Some(0.) {
+            return Ok(self);
+        }
+        if let Some(c) = self.constant()
+            && let Other(v) = &mut term
+        {
+            if c == 0. {
+                if op == Op::Sub {
+                    v.push(Step::Neg);
+                }
+                return Ok(term);
+            }
+            if op == Op::Add && cancel_offset(v, c) {
+                return Ok(term);
+            }
+        }
+        self.combine(op, term, line)
     }
     fn combine(self, op: Op, other: Self, line: usize) -> Result<Self> {
         let step = Step::Binary(op);
@@ -208,7 +271,7 @@ pub fn collect(ops: &[Step], line: usize) -> Result<Option<Affine>> {
 pub fn fold(ops: &[Step], line: usize) -> Result<(Option<Affine>, Vec<Step>)> {
     let bad = || Diagnostic::gap(line, "invalid equation instruction sequence");
     let mut stack: Vec<Form> = Vec::new();
-    for &op in ops {
+    for (i, &op) in ops.iter().enumerate() {
         let top = match op {
             Step::Number(x) if !x.is_finite() => {
                 let what = if x.is_nan() {
@@ -235,7 +298,14 @@ pub fn fold(ops: &[Step], line: usize) -> Result<(Option<Affine>, Vec<Step>)> {
             },
             Step::Binary(operator) => {
                 let b = stack.pop().ok_or_else(bad)?;
-                stack.pop().ok_or_else(bad)?.combine(operator, b, line)?
+                let a = stack.pop().ok_or_else(bad)?;
+                // The final subtraction constructs lhs - rhs. It is not
+                // part of either side's additive expression.
+                if operator == Op::Add || (operator == Op::Sub && i + 1 < ops.len()) {
+                    a.ordered_sum(operator, b, line)?
+                } else {
+                    a.combine(operator, b, line)?
+                }
             }
             Step::Function(name) => {
                 let a = stack.pop().ok_or_else(bad)?;
@@ -310,6 +380,27 @@ pub fn fold(ops: &[Step], line: usize) -> Result<(Option<Affine>, Vec<Step>)> {
 mod tests {
     use super::*;
     use Step::*;
+    #[test]
+    fn only_a_leading_scalar_cancels_the_matching_offset() {
+        use Step::*;
+        let u = [Column(0), Function("sqr")];
+        let add = Binary(Op::Add);
+        let sub = Binary(Op::Sub);
+        let one = Number(1.);
+        for steps in [
+            [one, u[0], u[1], one, sub, add],
+            [one, Number(-1.), u[0], u[1], add, add],
+            [one, u[0], u[1], Number(-1.), add, add],
+        ] {
+            assert_eq!(fold(&steps, 1).unwrap().1, u);
+        }
+        let keep = [u[0], u[1], one, add, one, sub];
+        assert_eq!(fold(&keep, 1).unwrap().1, keep);
+        let nested = [one, Number(-1.), u[0], u[1], Binary(Op::Mul), one, add, add];
+        assert_eq!(fold(&nested, 1).unwrap().1, nested);
+        let row = [u[0], u[1], Number(0.), add, Number(0.), sub];
+        assert_eq!(fold(&row, 1).unwrap().1, [u[0], u[1], Number(0.), sub]);
+    }
     #[test]
     fn cancellation_and_reinsertion_change_the_evaluation_order() {
         let terms = [
