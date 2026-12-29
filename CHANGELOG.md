@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `put j.tl:0:30` stopped with "Invalid put number of decimals". The limit of 20 decimals now counts only for numbers; for labels and texts the decimals have no effect.
+
 ## [0.6.2] - 2026-12-29
 
 This version closes most of the remaining known differences from GAMS. **Some programs that ran before can now stop with an error or give another result**, where GAMS does the same; see "Changed". The solver library `opengams-ipopt` is the same as in 0.6.1.

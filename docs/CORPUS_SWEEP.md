@@ -38,14 +38,17 @@ A full 47-repository sweep takes one to two minutes (the first run also download
 - **Before (`c1f88d1`):** baseline prior to P2 (Python 3.15, zero optional packages).
 - **After P2 (`c9bd303`):** P2 checkpoint prior to P3 `MINLP`/`MIQCP` and rational verification (Python 3.15, zero optional packages).
 - **`v0.4.0` (`3dd9917`):** pre-release checkpoint with `MINLP`/`MIQCP`, rational duality verification, smooth/special AD, and `#44`–`#55` (Python 3.14.10, zero optional packages, 5 s per-program timeout).
+- **`v0.6.2` (`d4549ca`):** the release (Python 3.13.5 on Linux, zero optional packages, 5 s per-program timeout).
 
-| Outcome | Before (`c1f88d1`) | After P2 (`c9bd303`) | `v0.4.0` (`3dd9917`) |
-|---|---:|---:|---:|
-| runs to the end | 77 | 98 | 95 |
-| is accepted; a solve or a later statement needs more time | 23 | 60 | 60 |
-| stops in run | 76 | 54 | 58 |
-| stops in parse | 39 | 13 | 12 |
-| stops in preprocess | 89 | 79 | 79 |
+| Outcome | Before (`c1f88d1`) | After P2 (`c9bd303`) | `v0.4.0` (`3dd9917`) | `v0.6.2` (`d4549ca`) |
+|---|---:|---:|---:|---:|
+| runs to the end | 77 | 98 | 95 | 99 |
+| is accepted; a solve or a later statement needs more time | 23 | 60 | 60 | 64 |
+| stops in run | 76 | 54 | 58 | 50 |
+| stops in parse | 39 | 13 | 12 | 12 |
+| stops in preprocess | 89 | 79 | 79 | 79 |
+
+In a second run with IPOPT, HiGHS, SciPy and 60 seconds per program, 152 programs run to the end. All values of their sets, parameters, variables and equations agree between 0.6.1 and 0.6.2, 128 programs stop with the same message in both, and 24 need more time. In one integer model HiGHS proves the optimum in some runs only, with both versions.
 
 OpenGAMS accepted the whole program in 100 cases before P2, 158 at P2, and 155 in the `v0.4.0` zero-dependency 5-second run (where `model type minlp` and `model type miqcp` errors dropped from 5 to **0**, `stops in parse` dropped from 13 to **12**, distinct error categories dropped from 22 to **20**, and 9 additional programs reached the 5-second time limit before acceptance—raising total timeouts from 76 to 85 as newly runnable `MINLP`/`MIQCP` models and exact rational/interval checks ran within the 5 s cutoff).
 

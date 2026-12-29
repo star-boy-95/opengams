@@ -392,6 +392,9 @@ class PutTests(unittest.TestCase):
         self.assertEqual(self.written("put a:<8:2 '|' a:0:0 '|' a:<>8:1 '|' 'xy':>5 '|' 'abcdef':3 i.tl:4;", env),
                          "17.67   |18|  17.7  |   xy|abcabcd\n")
         self.assertEqual(self.written("put 12345678:3 '|' 12345678:4;"), "***|1E+7\n")
+        self.assertEqual(self.written("put i.tl:0:30 '|' 'xy':4:30 '|';", env), "abcdefgh|xy  |\n")
+        with self.assertRaisesRegex(EvaluationError, "number of decimals 30"):
+            self.written("put a:0:30;", env)
 
     def test_special_values(self):
         env = {"n": NA, "u": UNDF}
