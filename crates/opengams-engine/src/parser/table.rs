@@ -336,6 +336,7 @@ impl Parser<'_> {
                             )));
                         }
                         let rec = Record {
+                            expansion: None,
                             line,
                             key: key.clone(),
                             value,

@@ -78,6 +78,145 @@ fn range(left: &str, right: &str, line: usize) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Keep dynamic entry keys until the declaration pass. A set may have
+/// been populated by an earlier item in this same statement or a load.
+#[derive(Debug)]
+pub(crate) enum Keys {
+    Literal(Vec<Key>),
+    Set(String),
+    Group(Vec<Keys>),
+    Join {
+        left: Box<Keys>,
+        right: Box<Keys>,
+        pair: bool,
+    },
+}
+
+fn combine(left: Vec<Key>, right: Vec<Key>, pair: bool, line: usize) -> Result<Vec<Key>> {
+    let count = if pair {
+        left.len().min(right.len())
+    } else {
+        left.len().saturating_mul(right.len())
+    };
+    if count > MAX_PRODUCT {
+        return Err(Diagnostic::parse(
+            line,
+            0,
+            format!(
+                "{} times {} elements in one data entry, exceeding maximum of {MAX_PRODUCT}",
+                left.len(),
+                right.len()
+            ),
+        ));
+    }
+    let mut result = Vec::with_capacity(count);
+    let mut push = |a: &Key, b: &Key| -> Result<()> {
+        if a.len() + b.len() > 20 {
+            return Err(Diagnostic::gap(line, "more than 20 labels in a data tuple"));
+        }
+        result.push(a.iter().chain(b).copied().collect());
+        Ok(())
+    };
+    if pair {
+        for (a, b) in left.iter().zip(&right) {
+            push(a, b)?;
+        }
+    } else if !right.is_empty() {
+        for a in &left {
+            for b in &right {
+                push(a, b)?;
+            }
+        }
+    }
+    Ok(result)
+}
+
+impl Keys {
+    fn grouped(mut parts: Vec<Keys>, line: usize) -> Result<Self> {
+        if parts.len() == 1 {
+            return Ok(parts.remove(0));
+        }
+        if parts.iter().all(|p| matches!(p, Self::Literal(_))) {
+            let mut out = Vec::new();
+            for p in parts {
+                if let Self::Literal(v) = p {
+                    if v.len() + out.len() > MAX_PRODUCT {
+                        return Err(Diagnostic::gap(line, "too many labels in tuple group"));
+                    }
+                    out.extend(v);
+                }
+            }
+            return Ok(Self::Literal(out));
+        }
+        Ok(Self::Group(parts))
+    }
+    fn join(self, other: Self, pair: bool, line: usize) -> Result<Self> {
+        Ok(match (self, other) {
+            (Self::Literal(left), Self::Literal(right)) => {
+                Self::Literal(combine(left, right, pair, line)?)
+            }
+            (left, right) => Self::Join {
+                left: Box::new(left),
+                right: Box::new(right),
+                pair,
+            },
+        })
+    }
+    fn expand(&self, rt: &crate::runtime::Runtime<'_>, line: usize) -> Result<Vec<Key>> {
+        match self {
+            Self::Set(name) => {
+                let set = rt.set(name).ok_or_else(|| {
+                    Diagnostic::eval(line, format!("Unknown set '{name}' in data"))
+                })?;
+                Ok(set.elements.keys().cloned().collect())
+            }
+            Self::Group(group) => {
+                let mut out = Vec::new();
+                for part in group {
+                    let more = part.expand(rt, line)?;
+                    if more.len() + out.len() > MAX_PRODUCT {
+                        return Err(Diagnostic::gap(line, "too many labels in tuple group"));
+                    }
+                    out.extend(more);
+                }
+                Ok(out)
+            }
+            Self::Join { left, right, pair } => {
+                combine(left.expand(rt, line)?, right.expand(rt, line)?, *pair, line)
+            }
+            Self::Literal(v) => Ok(v.clone()),
+        }
+    }
+}
+
+pub(crate) fn expand(
+    rt: &crate::runtime::Runtime<'_>,
+    records: &[Record],
+) -> Result<Option<Vec<Record>>> {
+    if records.iter().all(|r| r.expansion.is_none()) {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    for r in records {
+        let keys = if let Some(part) = &r.expansion {
+            part.expand(rt, r.line)?
+        } else {
+            vec![r.key.clone()]
+        };
+        if keys.len() + out.len() > MAX_PRODUCT {
+            return Err(Diagnostic::gap(r.line, "too many data records"));
+        }
+        out.extend(keys.into_iter().map(|key| Record {
+            line: r.line,
+            key,
+            text: r.text.clone(),
+            value: r.value,
+            expansion: None,
+        }));
+    }
+    Ok(Some(out))
+}
+
 pub struct Data<'a> {
     pub source: &'a Source,
     pub labels: &'a mut Labels,
@@ -126,9 +265,6 @@ impl<'a> Data<'a> {
             }
             s.trim_end().to_owned()
         } else {
-            if ch == '#' {
-                return Err(Diagnostic::gap(self.line, "set reference in data"));
-            }
             let n = self
                 .rest
                 .find(|c: char| c.is_whitespace() || ".:,()='\"*".contains(c))
@@ -140,9 +276,6 @@ impl<'a> Data<'a> {
                 )));
             }
             let atom = self.advance(n);
-            if atom.eq_ignore_ascii_case("set") && self.rest.trim_start().starts_with('.') {
-                return Err(Diagnostic::gap(self.line, "set reference in data"));
-            }
             if !ch.is_alphanumeric()
                 || atom
                     .chars()
@@ -161,7 +294,7 @@ impl<'a> Data<'a> {
         }
         Ok(label)
     }
-    fn factor(&mut self, depth: usize) -> Result<Vec<Key>> {
+    fn factor(&mut self, depth: usize) -> Result<Keys> {
         if depth > 40 {
             return Err(too_deep(self.line));
         }
@@ -175,11 +308,8 @@ impl<'a> Data<'a> {
                 if self.rest.is_empty() {
                     return Err(self.fail("Unterminated '(' in tuple group"));
                 }
-                let inner = self.keys(0, depth + 1)?;
-                if inner.len() + out.len() > MAX_PRODUCT {
-                    return Err(Diagnostic::gap(self.line, "too many labels in tuple group"));
-                }
-                out.extend(inner);
+                let inner = self.expression(0, depth + 1)?;
+                out.push(inner);
                 self.skip(char::is_whitespace);
                 if self.take(')') {
                     break;
@@ -194,7 +324,24 @@ impl<'a> Data<'a> {
             if out.is_empty() {
                 return Err(self.fail("Empty tuple group '()' in data block"));
             }
-            return Ok(out);
+            return Keys::grouped(out, self.line);
+        }
+        let rest = self.rest;
+        let name = rest.strip_prefix('#').or_else(|| {
+            if !rest.get(..3)?.eq_ignore_ascii_case("set") {
+                return None;
+            }
+            rest[3..].trim_start().strip_prefix('.')
+        });
+        if let Some(tail) = name {
+            let tail = tail.trim_start();
+            if tail.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                let n = tail
+                    .find(|c: char| !c.is_alphanumeric() && c != '_')
+                    .unwrap_or(tail.len());
+                self.advance(rest.len() - tail.len() + n);
+                return Ok(Keys::Set(tail[..n].to_ascii_lowercase()));
+            }
         }
         let left = self.label()?;
         let tail = self.rest.trim_start_matches([' ', '\t']);
@@ -207,15 +354,24 @@ impl<'a> Data<'a> {
                 )));
             }
             let right = self.label()?;
-            return Ok(range(&left, &right, self.line)?
-                .iter()
-                .map(|s| vec![self.labels.intern(s)])
-                .collect());
+            return Ok(Keys::Literal(
+                range(&left, &right, self.line)?
+                    .iter()
+                    .map(|s| vec![self.labels.intern(s)])
+                    .collect(),
+            ));
         }
-        Ok(vec![vec![self.labels.intern(&left)]])
+        Ok(Keys::Literal(vec![vec![self.labels.intern(&left)]]))
     }
     pub fn keys(&mut self, dim: usize, depth: usize) -> Result<Vec<Key>> {
+        match self.expression(dim, depth)? {
+            Keys::Literal(keys) => Ok(keys),
+            _ => Err(self.fail("Set references (set.x, #x) are not supported in table data")),
+        }
+    }
+    fn expression(&mut self, dim: usize, depth: usize) -> Result<Keys> {
         let mut keys = self.factor(depth)?;
+        let mut joins = 0;
         loop {
             let tail = self.rest.trim_start_matches([' ', '\t']);
             let pair = tail.starts_with(':');
@@ -225,41 +381,21 @@ impl<'a> Data<'a> {
             if !pair
                 && tail.len() != self.rest.len()
                 && tail.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
-                && keys.first().is_none_or(|k| k.len() >= dim)
+                && match &keys {
+                    Keys::Literal(values) => values.first().is_none_or(|k| k.len() >= dim),
+                    _ => true,
+                }
             {
                 break;
             }
             self.rest = &tail[1..];
             self.skip(char::is_whitespace);
             let right = self.factor(depth)?;
-            if pair {
-                keys = keys
-                    .into_iter()
-                    .zip(right)
-                    .map(|(mut a, b)| {
-                        a.extend(b);
-                        a
-                    })
-                    .collect();
-            } else {
-                let count = keys.len().saturating_mul(right.len());
-                if count > MAX_PRODUCT {
-                    return Err(self.fail(format!("{} times {} elements in one data entry, exceeding maximum of {MAX_PRODUCT}",keys.len(),right.len())));
-                }
-                let mut product = Vec::with_capacity(count);
-                for a in &keys {
-                    for b in &right {
-                        if a.len() + b.len() > 20 {
-                            return Err(Diagnostic::gap(
-                                self.line,
-                                "more than 20 labels in a data tuple",
-                            ));
-                        }
-                        product.push(a.iter().chain(b).copied().collect());
-                    }
-                }
-                keys = product;
+            joins += 1;
+            if joins > 20 {
+                return Err(too_deep(self.line));
             }
+            keys = keys.join(right, pair, self.line)?;
         }
         Ok(keys)
     }
@@ -369,6 +505,7 @@ impl<'a> Data<'a> {
             self.skip(char::is_whitespace);
             let value = self.numeric(raw, true)?;
             return Ok(vec![Record {
+                expansion: None,
                 line: self.line,
                 key: vec![],
                 value,
@@ -385,11 +522,25 @@ impl<'a> Data<'a> {
             if modes.enabled("delim") {
                 return Err(Diagnostic::gap(line, "delimited data lists"));
             }
-            let keys = self.keys(dim, 0)?;
+            let entry = self.expression(dim, 0)?;
+            let keys = match &entry {
+                Keys::Literal(values) => values.as_slice(),
+                _ => &[],
+            };
             let (value, text, what) = if kind == SymbolKind::Set {
                 (1.0, self.text()?, "Element")
             } else {
-                (self.value(&keys)?, String::new(), "Label")
+                (self.value(keys)?, String::new(), "Label")
+            };
+            let Keys::Literal(keys) = entry else {
+                records.push(Record {
+                    line,
+                    key: vec![],
+                    value,
+                    text,
+                    expansion: Some(Box::new(entry)),
+                });
+                continue;
             };
             for key in keys {
                 if kind == SymbolKind::Param && key.len() < dim {
@@ -413,6 +564,7 @@ impl<'a> Data<'a> {
                     return Err(Diagnostic::gap(line, "too many data records"));
                 }
                 records.push(Record {
+                    expansion: None,
                     line,
                     key,
                     value,
@@ -426,6 +578,22 @@ impl<'a> Data<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deferred_sets_and_matching() {
+        let src = "Set i /a,b/, j /x,y,z/, k(i,j) / #i:set.j /; parameter p(i,j) / #i.#j 2 /; scalar s; s=sum(k,p(k));";
+        let result = crate::run(&crate::Job {
+            source: src.into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            result["state"]["params"]["s"]["records"][0][1], 4.,
+            "{result}"
+        );
+        assert_eq!(
+            result["state"]["labels"],
+            serde_json::json!(["a", "b", "x", "y", "z"])
+        );
+    }
     #[test]
     fn padded_ranges_and_limits() {
         assert_eq!(range("y03", "y01", 1).unwrap(), ["y03", "y02", "y01"]);

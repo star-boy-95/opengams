@@ -9,7 +9,7 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 7,401 currently match, of which 5,517 completed without a refusal.
+jobs. 7,410 currently match, of which 5,526 completed without a refusal.
 1,431 need external code and five timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 2,859 match through termination,
 including 1,475 matching refusals, with no differences in that group.
@@ -106,7 +106,9 @@ Conditional directives, scoped and positional include arguments and nested
 file origins are in place. All four Ghana runs pass the first compile-time embedded block.
 Trusted callbacks read only the symbols they request. The host returns
 writes for Rust to validate and install at the source position. The
-private jobs next encounter dynamic entry keys and external commands.
+entry grammar now defers set references in data, including products and
+pairwise matches, until the declarations have been installed in order.
+The private jobs next encounter echo blocks and external commands.
 Steel reaches MCP and its pre-solve snapshot matches bit for bit. The engine executes if, while, repeat, for, loop, break,
 continue and abort. The second capture now includes host-wide loop budgets.
 Execution-time GDX load, loadpoint, loaddc and unload support aliases,

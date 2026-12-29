@@ -137,7 +137,9 @@ impl Runtime<'_> {
         let name = &item.name;
         let replace = self.source.modes(line).enabled("multir");
         let mut domain = item.domain.clone();
-        let data = item.data.as_deref().unwrap_or_default();
+        let raw = item.data.as_deref().unwrap_or_default();
+        let resolved = crate::data::expand(self, raw)?;
+        let data = resolved.as_deref().unwrap_or(raw);
         if self.aliases.contains_key(name) {
             return Err(Diagnostic::gap(line, "redeclaration of an alias"));
         }

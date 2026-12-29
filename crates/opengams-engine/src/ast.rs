@@ -142,6 +142,7 @@ impl SymbolKind {
 }
 #[derive(Debug)]
 pub struct Record {
+    pub(crate) expansion: Option<Box<crate::data::Keys>>,
     pub line: usize,
     pub key: Key,
     pub text: String,
