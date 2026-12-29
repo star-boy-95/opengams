@@ -527,7 +527,7 @@ impl Builder {
                 };
                 return self.expr(rt, branch, env, ops);
             }
-            Expr::Call(name, args) if self.expand(rt, env, name, args, ops)? => return Ok(()),
+            Expr::Call(name, args) if self.expand(rt, env, name, args, line, ops)? => return Ok(()),
             Expr::Call(name, args)
                 if matches!(
                     name.as_str(),

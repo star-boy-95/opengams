@@ -235,6 +235,27 @@ fn evaluate(ops: &[Step], x: &[f64], c: Context) -> Option<Range> {
     stack.pop()
 }
 
+/// Folding mod into a coefficient requires a single exact value. Follow
+/// the reference's directed x - y * trunc(x / y) at both precisions.
+pub(crate) fn confirms_remainder(x: f64, y: f64, value: f64) -> bool {
+    let (Some(a), Some(b), Some(expected)) =
+        (Range::number(x), Range::number(y), D::from_double(value))
+    else {
+        return false;
+    };
+    let remainder = |c| {
+        let ratio = a.product(&b, true, c)?;
+        let quotient = Range {
+            lo: ratio.lo.trunc(),
+            hi: ratio.hi.trunc(),
+        };
+        a.add(&b.product(&quotient, false, c)?.neg(), c)
+    };
+    [Context(40), Context(128)]
+        .into_iter()
+        .any(|c| remainder(c).is_some_and(|r| r.single() && r.lo.cmp(&expected).is_eq()))
+}
+
 pub fn interval(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
     // Loss of precision can put an intermediate value outside a
     // function's domain. Retry that case as well as a wide result.
@@ -266,6 +287,26 @@ pub fn middle(ops: &[Step], x: &[f64]) -> Option<f64> {
 mod tests {
     use super::*;
     use Step::*;
+    #[test]
+    fn directed_remainder_must_be_a_singleton_equal_to_the_binary_result() {
+        for (x, y) in [
+            (7., 3.),
+            (-7., 3.),
+            (7., -3.),
+            (-7., -3.),
+            (1., 0.1),
+            (-0.5, 1.),
+        ] {
+            assert!(confirms_remainder(x, y, x % y));
+            assert!(!confirms_remainder(x, y, 0.));
+        }
+        assert!(confirms_remainder(1e50, 1., 0.));
+        // Even when the binary result lies in the interval, the quotient
+        // or the product may have lost digits at both precisions.
+        assert!(!confirms_remainder(1e200, 1., 0.));
+        assert!(!confirms_remainder(1e200, 1e200, 0.));
+        assert!(!confirms_remainder(1., 0., 0.));
+    }
     #[test]
     fn retry_after_low_precision_leaves_the_log_domain() {
         if !opengams_native::precise::available() {
