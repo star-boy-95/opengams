@@ -149,6 +149,12 @@ fixtures, observations or MANAGE data.
   `OPENGAMS_IPOPT_LIB` path at runtime. Directed verification uses system
   MPFR. The optional `OPENGAMS_SVML_DIR` archive is a build-time input.
   The portable engine checks with `--no-default-features`.
+- HiGHS 1.16 and later use the calling thread’s scheduler. A native MIP
+  requests automatic workers by default, an LP requests one, and an
+  explicit GAMS `threads` value selects a count or reserves cores when
+  negative. Use process affinity to limit a shared host. The SciPy
+  compatibility route keeps one worker. On earlier 1.x libraries the
+  bridge uses one worker and refuses explicit parallel requests.
 - Explicit `solver="auglag"` is in the native build since a2b182b.
   Direct box searches and primal checks run without IPOPT or LAPACK.
   Secondary confirmation of a disputed minimum can require both.
@@ -723,3 +729,14 @@ frames. Sums preserve operand order. A field lookup sees pending grid
 updates. Mixed sparse restrictions and unproven bindings retain the
 general walk, including its diagnostics. All 911 selected equation and
 domain cases matched both measures, with no wrong claims.
+
+## Native solver workers
+
+With the same HiGHS library, forcing a single worker on the Python
+side reproduced three different MIP solutions returned by the original
+bridge. Allowing two cores on the Rust side reproduced the recorded
+Python values on all three. One other public search still took another
+path at solve 117. The controlled two-core replay matched all 5,000
+random programs on both measures. All 893 previous user matches on
+the 922 integer and proof cases remained, with zero wrong claims.
+The 304-program row above still describes ad13407.

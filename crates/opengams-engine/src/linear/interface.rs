@@ -12,6 +12,16 @@ pub(crate) enum Interface {
     Scipy,
 }
 
+/// Positive counts request workers. Negative counts leave that many
+/// processors unused. Only a MIP defaults to the native scheduler.
+fn worker_count(request: i32, integer: bool, available: i32) -> i32 {
+    match request {
+        0 => i32::from(!integer),
+        n if n > 0 => n.min(available),
+        n => (available + n).max(1),
+    }
+}
+
 impl Interface {
     pub fn name(self) -> &'static str {
         match self {
@@ -112,7 +122,20 @@ impl Interface {
     fn limits(self, p: &Problem, integer: bool) -> Limits {
         let scipy_mip = self == Self::Scipy && integer;
         let option = |key: &str, fallback: f64| p.options.get(key).copied().unwrap_or(fallback);
+        let threads = (self == Self::Highs).then(|| {
+            let request = option("threads", 0.) as i32;
+            let available = if request == 0 {
+                1
+            } else {
+                std::thread::available_parallelism()
+                    .ok()
+                    .and_then(|n| i32::try_from(n.get()).ok())
+                    .unwrap_or(1)
+            };
+            worker_count(request, integer, available)
+        });
         Limits {
+            threads,
             iterations: (!scipy_mip).then(|| option("iterlim", 100000.) as i32),
             time: Some(option("reslim", 60.)),
             nodes: p
@@ -231,6 +254,18 @@ fn extreme(p: &Problem, bounds: &[(f64, f64)]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::Interface::*;
+    #[test]
+    fn only_a_native_mip_requests_automatic_workers() {
+        use super::{Problem, worker_count};
+        let p = Problem::default();
+        assert_eq!(Highs.limits(&p, true).threads, Some(0));
+        assert_eq!(Highs.limits(&p, false).threads, Some(1));
+        assert_eq!(Scipy.limits(&p, true).threads, None);
+        for (request, expected) in [(12, 8), (3, 3), (-2, 6), (-10, 1), (i32::MIN, 1)] {
+            assert_eq!(worker_count(request, true, 8), expected);
+        }
+    }
+
     #[test]
     fn gap_and_interrupt_preserve_only_an_available_incumbent() {
         assert_eq!(Scipy.status(7, true, true, Some(1e-6)), (8, 1));

@@ -30,6 +30,8 @@ unsafe extern "C" {
         integer: *const i32,
     ) -> i32;
     fn Highs_run(h: Ptr) -> i32;
+    #[cfg(has_highs_thread_scheduler)]
+    fn Highs_resetThreadScheduler(blocking: i32);
     fn Highs_getModelStatus(h: Ptr) -> i32;
     fn Highs_getObjectiveValue(h: Ptr) -> f64;
     fn Highs_getSolution(h: Ptr, x: *mut f64, rc: *mut f64, level: *mut f64, dual: *mut f64)
@@ -62,11 +64,25 @@ pub(super) fn run(p: &Linear, limits: &Limits) -> Result<Candidate> {
     let n = p.cost.len();
     let m = p.row_lower.len();
     let mip = p.integer.contains(&1);
+    let requested = limits.threads.unwrap_or(1);
+    let threads = if cfg!(has_highs_thread_scheduler) {
+        requested
+    } else if requested == 0 || requested == 1 {
+        1
+    } else {
+        return Err("selecting HiGHS worker counts requires a per-thread scheduler");
+    };
+    if threads < 0
+        || (threads > 1
+            && threads as usize > std::thread::available_parallelism().map_or(1, |n| n.get()))
+    {
+        return Err("invalid HiGHS worker count");
+    }
     // SAFETY: the owner lives until the end of this call. Keys and string
     // values are static nul-terminated C strings. No callbacks are registered.
     unsafe {
         ok(Highs_setBoolOptionValue(ptr, c"output_flag".as_ptr(), 0))?;
-        ok(Highs_setIntOptionValue(ptr, c"threads".as_ptr(), 1))?;
+        ok(Highs_setIntOptionValue(ptr, c"threads".as_ptr(), threads))?;
         let real = |key: &CStr, v| ok(Highs_setDoubleOptionValue(ptr, key.as_ptr(), v));
         if !limits.default_feasibility {
             real(c"primal_feasibility_tolerance", 1e-9)?;
@@ -124,7 +140,15 @@ pub(super) fn run(p: &Linear, limits: &Limits) -> Result<Candidate> {
             p.values.as_ptr(),
             p.integer.as_ptr(),
         ))?;
-        ok(Highs_run(ptr))?;
+        let status = Highs_run(ptr);
+        // SAFETY: Highs_run is synchronous. We are still on its calling
+        // thread, outside any run, presolve or worker callback. The
+        // scheduler belongs to this thread, not to the solver instance.
+        // Release it even after a failed run so the next problem can
+        // request another size and no worker survives its owning job.
+        #[cfg(has_highs_thread_scheduler)]
+        Highs_resetThreadScheduler(1);
+        ok(status)?;
     }
     let mut primal = vec![0.0; n];
     let mut reduced = vec![0.0; n];
