@@ -13,14 +13,21 @@ jobs. 8,662 currently match, of which 6,178 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 2,859 match through termination,
 including 1,475 matching refusals, with no differences in that group.
-53 public programs ran through successfully, another 99 refusals matched,
+56 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
-can support a speed claim.
+can support a speed claim. The 56 matching public successes took 25.56 s
+in Python and 13.88 s in Rust. Replaying all public jobs took 1,413 s
+including timed out jobs.
 
 The portable record and derivative scheduling kernels are from 3605439.
 The portable GDX v7 reader and writer now wrap the record kernel.
 Both compression modes read the Python fixture, and uncompressed bytes
-match the reference. The tape scheduler still needs solver integration.
+match the reference. Generated equation schedules now evaluate values,
+Jacobians and weighted sparse Hessians. Finite differences check smooth
+operators and tests cover repeated variables, mixed partials and long sums.
+The native verification layer can load the system libmpfr.so.6 on LP64
+Linux for finite, directed arithmetic. It checks the binary endpoint
+rounding, cancellation, undefined functions and subnormal input.
 
 ## Build and test
 
@@ -128,21 +135,22 @@ walks and conjunctions without reordering reductions. Large constant
 field writes use a default plus exceptions at the reference threshold
 of 100,000 tuples. Output and card restore the explicit records.
 The preprocessor indexes jump targets per include and can inspect
-prior declarations while an execution block is still open. The first two Ghana invocations now reach a solve. The first
-pre-solve snapshot matches bit for bit. The second still differs and
-needs a detailed comparison. Equation uses now establish variable
-domains before GDX reads. This clears both later arity errors. The current private capture is being repeated with recorded wall,
-CPU, memory and date readings. These are replayed in order as external
-inputs. An unexpected function or missing reading is a gap and a
+prior declarations while an execution block is still open. Three Ghana
+invocations have reached their first solve. The first pre-solve snapshot
+matches bit for bit. The second has three premature model declarations
+and one parameter description difference. The third differs on a
+description and a scalar record. Equation uses now establish variable
+domains before GDX reads. The latest capture recorded wall time, CPU,
+memory and date readings. These are replayed in order as external inputs. An unexpected function or missing reading is a gap and a
 successful run must consume the entire sequence. Clock-dependent
 outputs are still compared with the same exact criteria. The live
 implementation reads its own process clocks and memory on Linux and
-macOS and uses the host's local UTC offset for jnow. The latest full private replay took 285.10 s
-and stopped before any solver ran. The full Python replay took 510.01 s,
-including solves. Neither is an end-to-end comparison of engine speed.
+macOS and uses the host's local UTC offset for jnow. The second step alone
+takes 245 s in Rust before solving versus 161 s for the full Python step.
+Additional sparse domain optimizations are needed.
 All ten focused sparse speed cases now match, including the 16 million
 tuple model. Three-dimensional indexes and ordered relation composition
-are in the next replay.
+are included.
 Steel reaches MCP and its pre-solve snapshot matches bit for bit. The engine executes if, while, repeat, for, loop, break,
 continue and abort. The second capture now includes host-wide loop budgets.
 Execution-time GDX load, loadpoint, loaddc and unload support aliases,
@@ -169,8 +177,7 @@ uses the unchanged reference, recording the inputs to each invocation,
 its first pre-solve snapshot, all solve records, final symbols and hashes
 of changed files. Reuse these observations with
 `python crates/parity/run.py --work "$WORK" manage --trust-model --report`. The private
-group currently contains two unsupported runs and two differences (510.01 s reference
-execution in all). The runner redacts diagnostics in verbose mode and keeps only aggregate counts
+group currently contains four unsupported runs. The runner redacts diagnostics in verbose mode and keeps only aggregate counts
 in git. Its Python times exclude writing the snapshots. This step measures
 replay with reference inputs. A full Rust integration still has to build
 the next step's inputs and compare the final artifacts.

@@ -7,6 +7,7 @@ mod highs;
 #[cfg(unix)]
 mod ipopt;
 pub mod nonlinear;
+pub mod precise;
 
 pub const HAS_HIGHS: bool = cfg!(has_highs);
 

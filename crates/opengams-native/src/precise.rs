@@ -1,0 +1,245 @@
+//! Finite numbers with explicit directed rounding. No global precision,
+//! exponent limits or rounding mode are changed. System MPFR is optional.
+//!
+//! The C ABI below is the standard LP64 build of libmpfr.so.6 on Linux,
+//! with both mpfr_prec_t and mpfr_exp_t configured as signed long.
+use std::cmp::Ordering;
+use std::ffi::{c_int, c_long, c_ulong};
+use std::mem::MaybeUninit;
+use std::sync::OnceLock;
+
+#[repr(C)]
+struct Raw {
+    precision: c_long,
+    sign: c_int,
+    exponent: c_long,
+    limbs: *mut c_ulong,
+}
+
+#[derive(Clone, Copy)]
+#[repr(i32)]
+pub enum Direction {
+    Up = 2,
+    Down = 3,
+}
+
+type UnaryFn = unsafe extern "C" fn(*mut Raw, *const Raw, c_int) -> c_int;
+type BinaryFn = unsafe extern "C" fn(*mut Raw, *const Raw, *const Raw, c_int) -> c_int;
+type Pred = unsafe extern "C" fn(*const Raw) -> c_int;
+
+struct Api {
+    init: unsafe extern "C" fn(*mut Raw, c_long),
+    clear: unsafe extern "C" fn(*mut Raw),
+    get: unsafe extern "C" fn(*const Raw, c_int) -> f64,
+    set: unsafe extern "C" fn(*mut Raw, f64, c_int) -> c_int,
+    number: Pred,
+    integer: Pred,
+    cmp: unsafe extern "C" fn(*const Raw, *const Raw) -> c_int,
+    unary: [UnaryFn; Unary::COUNT],
+    binary: [BinaryFn; Binary::COUNT],
+}
+
+macro_rules! operators {
+    ($name:ident, $($op:ident => $symbol:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub enum $name { $($op),+ }
+        impl $name {
+            const COUNT: usize = [$(Self::$op),+].len();
+            #[cfg(all(target_os="linux",target_pointer_width="64"))]
+            const NAMES: [&'static std::ffi::CStr; Self::COUNT] = [$($symbol),+];
+        }
+    };
+}
+operators!(Unary,
+    Neg => c"mpfr_neg", Abs => c"mpfr_abs", Sqrt => c"mpfr_sqrt",
+    Exp => c"mpfr_exp", Log => c"mpfr_log", Log10 => c"mpfr_log10", Log2 => c"mpfr_log2",
+    Sin => c"mpfr_sin", Cos => c"mpfr_cos", Tan => c"mpfr_tan",
+    Asin => c"mpfr_asin", Acos => c"mpfr_acos", Atan => c"mpfr_atan",
+    Sinh => c"mpfr_sinh", Cosh => c"mpfr_cosh", Tanh => c"mpfr_tanh",
+    Floor => c"mpfr_rint_floor", Ceil => c"mpfr_rint_ceil",
+    Round => c"mpfr_rint_round", Trunc => c"mpfr_rint_trunc",
+    Erf => c"mpfr_erf",
+);
+operators!(Binary,
+    Add => c"mpfr_add", Sub => c"mpfr_sub", Mul => c"mpfr_mul", Div => c"mpfr_div",
+    Pow => c"mpfr_pow", Min => c"mpfr_min", Max => c"mpfr_max",
+);
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+fn load() -> Option<Api> {
+    None
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn load() -> Option<Api> {
+    use std::ffi::c_void;
+    // SAFETY: use the system dynamic linker and a fixed, versioned SONAME.
+    // Keep a single handle alive as long as any function pointer can be used.
+    let handle =
+        unsafe { libc::dlopen(c"libmpfr.so.6".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if handle.is_null() {
+        return None;
+    }
+    macro_rules! function {
+        ($name:expr, $ty:ty) => {{
+            // SAFETY: load only the fixed MPFR C signatures specified above.
+            // No function pointer escapes if any symbol is missing.
+            unsafe {
+                let ptr = libc::dlsym(handle, $name.as_ptr());
+                if ptr.is_null() {
+                    libc::dlclose(handle);
+                    return None;
+                }
+                std::mem::transmute::<*mut c_void, $ty>(ptr)
+            }
+        }};
+    }
+    let mut unary = [function!(Unary::NAMES[0], UnaryFn); Unary::COUNT];
+    let mut binary = [function!(Binary::NAMES[0], BinaryFn); Binary::COUNT];
+    for (f, name) in unary.iter_mut().zip(Unary::NAMES) {
+        *f = function!(name, UnaryFn);
+    }
+    for (f, name) in binary.iter_mut().zip(Binary::NAMES) {
+        *f = function!(name, BinaryFn);
+    }
+    Some(Api {
+        init: function!(c"mpfr_init2", unsafe extern "C" fn(*mut Raw, c_long)),
+        clear: function!(c"mpfr_clear", unsafe extern "C" fn(*mut Raw)),
+        set: function!(
+            c"mpfr_set_d",
+            unsafe extern "C" fn(*mut Raw, f64, c_int) -> c_int
+        ),
+        get: function!(
+            c"mpfr_get_d",
+            unsafe extern "C" fn(*const Raw, c_int) -> f64
+        ),
+        number: function!(c"mpfr_number_p", Pred),
+        integer: function!(c"mpfr_integer_p", Pred),
+        cmp: function!(
+            c"mpfr_cmp",
+            unsafe extern "C" fn(*const Raw, *const Raw) -> c_int
+        ),
+        unary,
+        binary,
+    })
+}
+
+static LIBRARY: OnceLock<Option<Api>> = OnceLock::new();
+pub fn available() -> bool {
+    LIBRARY.get_or_init(load).is_some()
+}
+
+pub struct Real {
+    value: Raw,
+    api: &'static Api,
+}
+
+impl Drop for Real {
+    fn drop(&mut self) {
+        // SAFETY: only init constructs Real. It uniquely owns the limbs.
+        unsafe { (self.api.clear)(&mut self.value) }
+    }
+}
+
+impl Real {
+    fn init(api: &'static Api, precision: c_long) -> Self {
+        let mut raw = MaybeUninit::uninit();
+        // SAFETY: raw has the correct size and alignment. The precision
+        // was checked in new. init2 initializes the object, including its
+        // limb allocation, and the destructor calls clear exactly once.
+        unsafe {
+            (api.init)(raw.as_mut_ptr(), precision);
+            Self {
+                value: raw.assume_init(),
+                api,
+            }
+        }
+    }
+    /// Input doubles are exact, including subnormal values.
+    pub fn new(input: f64, bits: u16) -> Option<Self> {
+        if !(53..=4096).contains(&bits) || !input.is_finite() {
+            return None;
+        }
+        let mut out = Self::init(LIBRARY.get_or_init(load).as_ref()?, bits.into());
+        // SAFETY: out is initialized and exclusively borrowed for the write.
+        let inexact = unsafe { (out.api.set)(&mut out.value, input, 0) };
+        (inexact == 0).then_some(out)
+    }
+    fn finite(self) -> Option<Self> {
+        // SAFETY: the initialized value stays alive for the call.
+        let finite = unsafe { (self.api.number)(&self.value) };
+        (finite != 0).then_some(self)
+    }
+    pub fn is_integer(&self) -> bool {
+        // SAFETY: the input is initialized and read-only.
+        unsafe { (self.api.integer)(&self.value) != 0 }
+    }
+    pub fn compare(&self, rhs: &Self) -> Ordering {
+        // SAFETY: both inputs are initialized, finite and read-only.
+        unsafe { (self.api.cmp)(&self.value, &rhs.value).cmp(&0) }
+    }
+    pub fn double(&self, direction: Direction) -> f64 {
+        // SAFETY: self is live. Both enum values denote MPFR rounding modes.
+        unsafe { (self.api.get)(&self.value, direction as c_int) }
+    }
+    pub fn unary(&self, op: Unary, direction: Direction) -> Option<Self> {
+        let mut out = Self::init(self.api, self.value.precision);
+        // SAFETY: operands are initialized, with a distinct exclusive output.
+        unsafe {
+            (self.api.unary[op as usize])(&mut out.value, &self.value, direction as c_int);
+        }
+        out.finite()
+    }
+    pub fn binary(&self, op: Binary, rhs: &Self, direction: Direction) -> Option<Self> {
+        let mut out = Self::init(self.api, self.value.precision);
+        // SAFETY: initialized input references are read-only and can alias one
+        // another. Only the newly allocated result is writable.
+        unsafe {
+            (self.api.binary[op as usize])(
+                &mut out.value,
+                &self.value,
+                &rhs.value,
+                direction as c_int,
+            );
+        }
+        out.finite()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Direction::*;
+    #[test]
+    fn exact_inputs_and_outward_endpoints() {
+        assert!(Real::new(1.0, 52).is_none());
+        assert!(Real::new(f64::NAN, 160).is_none());
+        if !available() {
+            return;
+        }
+        let n = |x| Real::new(x, 160).unwrap();
+        let tiny = n(f64::from_bits(1));
+        assert_eq!(tiny.double(Down).to_bits(), 1);
+        let one = n(1.);
+        let three = n(3.);
+        let lo = one.binary(Binary::Div, &three, Down).unwrap();
+        let hi = one.binary(Binary::Div, &three, Up).unwrap();
+        assert_eq!(lo.compare(&hi), Ordering::Less);
+        assert_eq!(lo.double(Down), 1. / 3.);
+        assert_eq!(hi.double(Up), (1f64 / 3.).next_up());
+        assert!(one.binary(Binary::Div, &n(0.), Up).is_none());
+        assert!(n(-1.).unary(Unary::Log, Down).is_none());
+        let lost = n(1e30)
+            .binary(Binary::Add, &one, Down)
+            .unwrap()
+            .binary(Binary::Sub, &n(1e30), Down)
+            .unwrap();
+        assert!(lost.is_integer());
+        assert_eq!(lost.double(Down), 1.);
+        assert_eq!(
+            n(2.).unary(Unary::Sqrt, Up).unwrap().double(Up),
+            2f64.sqrt()
+        );
+        assert_eq!(n(-1.5).unary(Unary::Round, Up).unwrap().double(Up), -2.);
+    }
+}
