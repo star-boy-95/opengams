@@ -17,6 +17,9 @@ It requires identical pre-solve bits, model and solve status and verification
 verdict. After a solve each value must agree within 1e-8 relative or 1e-10
 absolute, including displays and generated data. Measured resource use,
 iterations, the sign of a post-solve zero and GDX compression are ignored.
+Sparse GDX parameter values after a solve use the implicit zero for an
+omitted finite nonzero entry. Shared key order, explicit zero records,
+special values, UELs, symbol metadata and acronyms remain checked.
 Only reviewed equivalent diagnostics can differ in wording. Missing file
 evidence cannot turn a difference into a match. A distinct optimum needs
 independent verification on the Python problem at the same objective.
