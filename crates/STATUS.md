@@ -706,3 +706,11 @@ requires both the original and the generated problem.
 A separate set of 922 repository cases gained seven user matches over
 f6665e3 with none lost. It had 847 exact, 893 user matches, one other
 optimum and no wrong claims. The full tests row still uses f6665e3.
+
+## Typed sparse assignments
+
+Independent indexed sums bind their key slots once per statement and
+preserve the ordered sparse walk. A singleton binding is read again for
+each execution. The ordinary evaluator handles rebinding, unproven domains
+and unsupported expressions. Of 2,826 selected repository cases, 2,809
+matched both measures, none lost a user match and none had a wrong claim.
