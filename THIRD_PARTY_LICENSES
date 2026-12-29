@@ -257,3 +257,10 @@ library is not included in this repository. GNU MPFR is distributed under
 the GNU Lesser General Public License, version 3 or later.
 https://www.mpfr.org/
 https://www.gnu.org/licenses/lgpl-3.0.html
+
+zlib (optional system library for byte-compatible GDX compression)
+
+The Linux native adapter can open libz.so.1 from the system. The library
+is not included in this repository. It is distributed under the zlib
+license. Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler.
+https://zlib.net/zlib_license.html

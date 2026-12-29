@@ -8,6 +8,7 @@ mod highs;
 mod ipopt;
 pub mod nonlinear;
 pub mod precise;
+pub mod zlib;
 
 pub const HAS_HIGHS: bool = cfg!(has_highs);
 

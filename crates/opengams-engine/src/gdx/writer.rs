@@ -25,7 +25,11 @@ fn pack(out: &mut Vec<u8>, section: &[u8], compress: bool) {
         return;
     }
     for raw in section.chunks(BLOCK) {
-        let packed = miniz_oxide::deflate::compress_to_vec_zlib(raw, 6);
+        #[cfg(feature = "native")]
+        let encoded = opengams_native::zlib::block(raw);
+        #[cfg(not(feature = "native"))]
+        let encoded: Option<Vec<u8>> = None;
+        let packed = encoded.unwrap_or_else(|| miniz_oxide::deflate::compress_to_vec_zlib(raw, 6));
         let smaller = packed.len() < raw.len();
         let data = if smaller { &packed[..] } else { raw };
         out.push(u8::from(smaller));
@@ -445,8 +449,12 @@ mod tests {
         for (i, (a, b)) in rust.iter().zip(&uncompressed).enumerate() {
             assert_eq!(a, b, "byte {i}");
         }
-        let mut reader =
-            Reader::new(Cursor::new(bytes(include_str!("reference-packed.hex")))).unwrap();
+        let packed = bytes(include_str!("reference-packed.hex"));
+        #[cfg(feature = "native")]
+        if opengams_native::zlib::block(b"abc").is_some() {
+            assert_eq!(encode(&sample(), true).unwrap(), packed);
+        }
+        let mut reader = Reader::new(Cursor::new(packed)).unwrap();
         for s in sample().symbols {
             let sym = reader.load(&s.name, &[]).unwrap();
             assert_eq!(sym.records.len(), s.records.len());
