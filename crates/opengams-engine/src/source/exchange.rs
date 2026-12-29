@@ -198,7 +198,7 @@ impl DataFiles {
                     }
                 }
                 let mut data = runtime
-                    .export(&items, ctx.modes.enabled("epstozero"))
+                    .export(&items, ctx.modes.enabled("epstozero"), true)
                     .map_err(|why| ctx.fail(naming(why, filename)))?;
                 let mapping = data
                     .labels

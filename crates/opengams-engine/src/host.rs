@@ -233,6 +233,9 @@ impl Runtime<'_> {
             }
         };
         if self.aliases.contains_key(&name) {
+            if compile && root == "*" {
+                return Value::Null;
+            }
             return json!({"name":shown(&name),"kind":"alias","dim":1,"alias_of":shown(root),"domain":[],"records":[]});
         }
         let Some((kind, domain)) = self.meta(&name) else {
@@ -272,7 +275,7 @@ impl Runtime<'_> {
         };
         let mut data = Vec::new();
         if records {
-            let Ok(out) = self.export(&[LoadItem::same(&name)], false) else {
+            let Ok(out) = self.export(&[LoadItem::same(&name)], false, compile) else {
                 return Value::Null;
             };
             if let Some(symbol) = out.symbols.first() {
@@ -319,7 +322,7 @@ impl Runtime<'_> {
             .as_ref()
             .ok_or_else(|| Diagnostic::gap(line, "embedded section requires a trusted host"))?;
         let names = self
-            .symbols_in_order()
+            .symbols_in_order(compile)
             .into_iter()
             .map(|item| {
                 if compile {
@@ -422,6 +425,28 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scanner_and_runtime_have_distinct_symbol_orders() {
+        let job = crate::Job {
+            source: "set i/a/;scalar q;alias(i,k);set j/a/;alias(*,u);".into(),
+            ..Default::default()
+        };
+        let src = crate::source::preprocess(&job).unwrap();
+        let program = crate::parser::parse(&src).unwrap();
+        let mut rt = Runtime::new(&program, &src, &job.options);
+        rt.install_declarations().unwrap();
+        let names = |compile| {
+            rt.symbols_in_order(compile)
+                .into_iter()
+                .map(|s| s.target)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(true), ["i", "q", "k", "j"]);
+        assert_eq!(names(false), ["i", "j", "k", "u", "q"]);
+        assert!(rt.host_symbol("u", false, true).is_null());
+        assert_eq!(rt.host_symbol("u", false, false)["alias_of"], "*");
+    }
+
     #[test]
     fn permission_is_separate_from_host_registration() {
         let mut job = crate::Job {

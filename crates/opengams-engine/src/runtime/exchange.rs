@@ -86,7 +86,7 @@ impl Runtime<'_> {
                 return Err(Diagnostic::gap(e.line, "OGDX JSON output"));
             }
             let eps_to_zero = self.source.modes(e.line).enabled("epstozero");
-            let dataset = self.export(&e.items, eps_to_zero).map_err(err)?;
+            let dataset = self.export(&e.items, eps_to_zero, false).map_err(err)?;
             let compress = self
                 .source
                 .compress
@@ -129,13 +129,19 @@ impl Runtime<'_> {
             .cloned()
             .unwrap_or_else(|| name.into())
     }
-    pub(crate) fn symbols_in_order(&self) -> Vec<LoadItem> {
+    /// The compile-time symbol scanner has one declaration order. It
+    /// does not register a wildcard as a declared set for an alias.
+    /// The execution context enumerates its five stores in turn.
+    pub(crate) fn symbols_in_order(&self, compile: bool) -> Vec<LoadItem> {
         let mut groups: [Vec<LoadItem>; 5] = Default::default();
         let mut seen = HashSet::<&str>::new();
         let mut add = |name: &str| {
             let (n, key) = if let Some((k, _)) = self.sets.get_key_value(name) {
                 (0, k)
-            } else if let Some((k, _)) = self.aliases.get_key_value(name) {
+            } else if let Some((k, root)) = self.aliases.get_key_value(name) {
+                if compile && root == "*" {
+                    return;
+                }
                 (1, k)
             } else if let Some((k, _)) = self.params.get_key_value(name) {
                 (2, k)
@@ -147,17 +153,22 @@ impl Runtime<'_> {
                 return;
             };
             if seen.insert(key) {
-                groups[n].push(LoadItem::same(key));
+                groups[if compile { 0 } else { n }].push(LoadItem::same(key));
             }
         };
         for s in &self.program.statements {
             match s {
                 Statement::Declare(items) => {
                     for d in items {
+                        if compile {
+                            add(&d.name);
+                        }
                         for &n in &d.implicit {
                             add(&d.domain[n]);
                         }
-                        add(&d.name);
+                        if !compile {
+                            add(&d.name);
+                        }
                     }
                 }
                 Statement::Alias(_, sets) => {
@@ -173,7 +184,12 @@ impl Runtime<'_> {
         }
         groups.into_iter().flatten().collect()
     }
-    pub(crate) fn export(&self, items: &[LoadItem], eps_to_zero: bool) -> gdx::FileResult<Dataset> {
+    pub(crate) fn export(
+        &self,
+        items: &[LoadItem],
+        eps_to_zero: bool,
+        compile: bool,
+    ) -> gdx::FileResult<Dataset> {
         let mut dataset = Dataset {
             acronyms: self.program.acronyms.clone(),
             ..Dataset::default()
@@ -181,7 +197,7 @@ impl Runtime<'_> {
         let all = items.is_empty();
         let names;
         let items = if all {
-            names = self.symbols_in_order();
+            names = self.symbols_in_order(compile);
             names.as_slice()
         } else {
             items
