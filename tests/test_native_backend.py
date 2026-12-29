@@ -226,6 +226,14 @@ class Native(unittest.TestCase):
         self.assertEqual(data["solves"][0]["objective_value"], 3)
         self.assertEqual(handle_run_request({"source": "$include missing.inc"})[0], 400)
 
+    def test_infeasible_after_optimal_uses_reference_objective(self):
+        src = LP + " z.fx=1; solve m using lp min z;"
+        with backend("python"):
+            expected = opengams.run_gams(src)
+        actual = opengams.run_gams(src)
+        self.assertIsNone(actual.solves[-1].result.objective_value)
+        self.assertEqual(str(actual.models["m"].results["objval"]), str(expected.models["m"].results["objval"]))
+
     def test_multiple_solves_and_overrides(self):
         src = ("scalar a /2/; variable z; equation e; e..z=g=a; model m/all/; solve m using lp min z;"
                "a=4; solve m using lp min z; display z.l;")
