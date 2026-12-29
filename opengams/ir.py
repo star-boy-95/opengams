@@ -12,16 +12,8 @@ from typing import Any, Callable, Container, Iterable, Iterator, Mapping, Option
 
 from opengams.errors import ModelError, OpenGAMSError
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, remap_columns
-from opengams.lang.precise import (
-    Interval,
-    absent_bounds,
-    affine_intervals,
-    approaching,
-    has_limit,
-    loses_constants,
-    middle,
-    precise_interval,
-)
+from opengams.lang.limits import has_limit
+from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_interval
 
 
 INF = float("inf")
@@ -1115,14 +1107,14 @@ def _failures(
     point = list(x)
     for col, (bound, _) in held.items():
         point[col] = bound
-    points = approaching(x, {col: bound for col, (bound, _) in held.items()})
+    bounds = {col: bound for col, (bound, _) in held.items()}
     for eq in problem.equations:
         if eq.pair_col >= 0 and problem.variables[eq.pair_col].lower == problem.variables[eq.pair_col].upper:
             continue
         if is_defined(eq, point):
             continue
         node = eq.exact() if eq.exact is not None else eq.nl_node
-        if node is None or not has_limit(node, points):
+        if node is None or not has_limit(node, x, bounds):
             col = next((col for col in eq.eval_residual(x)[1] if col in held), eq.pair_col)  # type: ignore[arg-type]
             bound, amount = held.get(col, (0.0, 1.0))
             yield amount, (

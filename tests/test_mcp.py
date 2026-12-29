@@ -516,12 +516,19 @@ class RefusalTests(unittest.TestCase):
             return complementarity_failures(problem, [x])
 
         self.assertEqual(failures("p**(-0.5) =e= 0.8", 1.5625), [])
-        for body in ("p**(-0.5) =e= 0.8", "p**(-0.0001) =e= p", "-log(p) =g= 2", "10000 - log(p) =e= 10000*p", "log(-log(p)) =g= 1"):
+        for body in (
+            "p**(-0.5) =e= 0.8", "p**(-0.0001) =e= p", "-log(p) =g= 2", "10000 - log(p) =e= 10000*p", "log(-log(p)) =g= 1",
+            "0.001*p**(-0.02) + p**0.02 =e= 1.001*p", "(1 - exp(-p))/p**1.5 =e= 1", "(p + p**2)**(-0.5) =g= 1",
+        ):
             with self.subTest(body):
                 self.assertIn("undefined there", failures(body, 1e-15)[0][1])
         self.assertIn("undefined there", failures("log(1 - p) =e= 0.5 - p", 1 - 1e-15, "p.up = 1;")[0][1])
         # A value or a finite limit at the bound can hold the price there
-        for body in ("p + 1 =g= 0", "p*log(p) + 1 =g= 0", "(p - p**1.1)/p =e= 0", "1 + 1/log(p) =g= 0", "exp(-1/p) + 1 =g= 0"):
+        for body in (
+            "p + 1 =g= 0", "p*log(p) + 1 =g= 0", "(p - p**1.1)/p =e= 0", "1 + 1/log(p) =g= 0", "exp(-1/p) + 1 =g= 0",
+            "1 + 1/(1 + 0.001*p**(-0.05)) =e= 0", "(exp(p) - 1 - p)/p**2 =g= 0", "(p**(-0.5) + 1)/(p**(-0.5) + 2) =g= 0",
+            "((p**0.3)**1.5)*log(p) + 1 =g= 0", "max(p, p**2)/p =g= 0", "p**p =g= 0", "log(p + p**2) - log(p) + 1 =g= 0",
+        ):
             with self.subTest(body):
                 self.assertEqual(failures(body, 1e-15), [])
         self.assertEqual(failures("-1 - (1 - p)*log(1 - p) =e= 0", 1 - 1e-15, "p.up = 1;"), [])
@@ -532,6 +539,8 @@ class RefusalTests(unittest.TestCase):
             ("(x + y)**(-0.5) =e= 1", "(x + y)**(-0.5) =e= 1", 2),
             ("x + 1 =g= 0", "y =e= x**(-0.5)", 1),  # y belongs to x = 1e-15, but not to x = 0
             ("x + 1 =g= 0", "y + 1 =g= x*log(x)", 0),
+            ("x + 1 =g= 0", "y + 1 =e= 1/(1 + 0.001*x**(-0.05))", 0),  # a share, with both activities idle
+            ("x/(x + y) + 1 =g= 0", "y/(x + y) + 1 =g= 0", 0),
         ):
             with self.subTest(first):
                 y = 1e-15 if count != 1 else 1e-15**-0.5

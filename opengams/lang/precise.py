@@ -77,36 +77,6 @@ def precise_value(root: NLNode, x: Sequence[Union[float, Interval]]) -> Optional
     return middle(precise_interval(root, x))
 
 
-def approaching(x: Sequence[float], bounds: Mapping[int, float]) -> list[list]:
-    """Points for ``has_limit``: the variables in ``bounds`` go there together, to distances of 1e-25, 1e-50 and 1e-100."""
-    exact = Context(prec=1200)
-    points = []
-    for exponent in (-25, -50, -100):
-        point: list = list(x)
-        for col, bound in bounds.items():
-            step = _ONE.scaleb(exponent).copy_sign(Decimal(x[col]) - Decimal(bound))
-            point[col] = exact.add(Decimal(bound), step)
-        points.append(point)
-    return points
-
-
-def has_limit(root: NLNode, points: Sequence[Sequence]) -> bool:
-    """Whether the graph tends to a finite value along the points of ``approaching``.
-
-    On the way to a limit the value changes less and less. If it grows as a logarithm or a power does, however slowly,
-    it changes at least as much each time.
-    """
-    order = _post_order(root)
-    try:
-        found = [_Rules(150).run(order, point) for point in points]
-    except (_Undecided, ArithmeticError, ValueError):
-        return False
-    if not all(end.is_finite() for ends in found for end in ends):
-        return False
-    first, second = (max(abs(a[1] - b[0]), abs(b[1] - a[0])) for a, b in zip(found, found[1:]))
-    return second <= Decimal("0.99") * first or second <= Decimal("1e-12") * max(_ONE, abs(found[2][0]))
-
-
 def affine_intervals(root: NLNode, fixed: Mapping[int, float]) -> Optional[tuple[Interval, dict[int, Interval]]]:
     """Constant and coefficients of a graph that is affine in its variables; None if that cannot be shown.
 
