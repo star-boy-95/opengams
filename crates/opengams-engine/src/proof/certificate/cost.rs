@@ -183,7 +183,14 @@ mod tests {
         let c = model();
         let initial = vec![67.999992, 8., 67.999992, 1. / 3., 1.];
         let (x, _) = c.defined_cost(&initial).unwrap();
-        let verdict = c.integer_verdict(&x, &c.bounds, true, |_| Some(q(67)), |_| None);
+        let verdict = c.integer_verdict(
+            &Problem::default(),
+            &x,
+            &c.bounds,
+            true,
+            |_| Some(q(67)),
+            |_, _| None,
+        );
         assert!(matches!(verdict, Some(IntegerVerdict::Open(Some(v))) if v == q(67)));
         let mut out = Solution {
             objective: Some(initial[0]),
@@ -201,7 +208,7 @@ mod tests {
                 &Problem::default(),
                 &mut out,
                 |_| Some(q(62)),
-                |_| Some(better)
+                |_, _| Some(better)
             )
             .is_none()
         );

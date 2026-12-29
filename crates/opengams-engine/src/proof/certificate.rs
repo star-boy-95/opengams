@@ -4,6 +4,7 @@
 //! as in the reference linear backends. Solver floats only suggest a basis.
 mod cost;
 mod dual;
+mod projection;
 
 use super::decimal;
 use super::{Exact, Q, rational, small, violates};
@@ -598,7 +599,7 @@ impl Certificate {
         p: &Problem,
         out: &mut Solution,
         relaxation: impl FnMut(Option<&[Q]>) -> Option<Q>,
-        search: impl FnOnce(bool) -> Option<Solution>,
+        search: impl FnOnce(bool, f64) -> Option<Solution>,
     ) -> Option<()> {
         // With a strict gap, even a contradictory objective cutoff is
         // meaningful only at a value attained by an exact integer point.
@@ -644,7 +645,7 @@ impl Certificate {
                     .collect::<Option<Vec<_>>>()?;
                 &raw
             };
-            self.integer_verdict(x, &bounds, recovered, relaxation, search)?
+            self.integer_verdict(p, x, &bounds, recovered, relaxation, search)?
         };
         // Keep a rejected solver's actual point available for diagnostics.
         // Never publish changes made while testing a disproved claim.
@@ -679,11 +680,12 @@ impl Certificate {
 
     fn integer_verdict(
         &self,
+        p: &Problem,
         x: &[Q],
         bounds: &[Range],
         recovered: bool,
         mut relaxation: impl FnMut(Option<&[Q]>) -> Option<Q>,
-        search: impl FnOnce(bool) -> Option<Solution>,
+        search: impl FnOnce(bool, f64) -> Option<Solution>,
     ) -> Option<IntegerVerdict> {
         let value = &self.sign * x.first()?;
         let bound = relaxation(None);
@@ -697,8 +699,24 @@ impl Certificate {
         if bound.as_ref().is_some_and(|b| b >= &target) {
             return Some(IntegerVerdict::Optimal);
         }
+        let start = std::time::Instant::now();
+        let budget = p.options.get("reslim").copied().unwrap_or(60.).min(1.);
         if self.small_problem
-            && let Some(other) = search(recovered)
+            && self.strict
+            && !p.options.contains_key("nodlim")
+            && budget > 0.
+            && self
+                .excludes_improvement(
+                    x,
+                    bounds,
+                    start + std::time::Duration::from_secs_f64(budget.min(0.25)),
+                )
+                .is_some()
+        {
+            return Some(IntegerVerdict::Optimal);
+        }
+        if self.small_problem
+            && let Some(other) = search(recovered, budget - start.elapsed().as_secs_f64())
         {
             if other.model_status == 3 {
                 return None;

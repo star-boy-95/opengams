@@ -166,13 +166,12 @@ fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
                     }
                     Certificate::new(&lp, s.maximize, candidate.objective?)?.lp(&lp, &mut candidate)
                 },
-                |exact| {
+                |exact, seconds| {
                     let mut check = p.clone();
                     if exact {
                         check.options.insert("optca".into(), 0.);
                         check.options.insert("optcr".into(), 0.);
                     }
-                    let seconds = p.options.get("reslim").copied().unwrap_or(60.).min(1.);
                     if seconds <= 0. {
                         return None;
                     }
