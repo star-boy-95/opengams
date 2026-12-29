@@ -38,7 +38,7 @@ impl Vanished {
     }
 }
 
-impl Builder {
+impl Builder<'_> {
     pub(super) fn omit_product(
         &mut self,
         ops: &mut Vec<Step>,

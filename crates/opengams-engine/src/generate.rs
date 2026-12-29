@@ -1,8 +1,10 @@
 //! Expand equation domains into ordered rows and assign columns at first
 //! use. The objective, when present, is column zero.
 mod conditions;
+mod heads;
 mod matching;
 mod order;
+mod reads;
 pub(crate) mod residual;
 mod rewrites;
 mod vanished;
@@ -163,7 +165,8 @@ fn model_error(s: &Solve, message: impl Into<String>) -> Diagnostic {
 }
 
 #[derive(Default)]
-struct Builder {
+struct Builder<'a> {
+    reads: HashMap<Id, reads::Read<'a>>,
     p: Problem,
     constants: crate::proof::Decisions,
     lookup: HashMap<String, HashMap<Key, usize>>,
@@ -174,7 +177,7 @@ struct Builder {
     sums: Vec<(usize, bool)>,
     vanished: vanished::Vanished,
 }
-impl Builder {
+impl<'a> Builder<'a> {
     fn truncate(&mut self, ops: &mut Vec<Step>, n: usize) {
         ops.truncate(n);
         self.vanished.truncate(n);
@@ -189,14 +192,13 @@ impl Builder {
         objective: bool,
         line: usize,
     ) -> Result<Step> {
+        if let Some(&j) = self.lookup.get(name).and_then(|keys| keys.get(&key)) {
+            return Ok(Step::Column(j));
+        }
         let vs = rt
             .vars
             .get(name)
             .ok_or_else(|| Diagnostic::gap(line, "undeclared column"))?;
-        let keys = self.lookup.entry(name.into()).or_default();
-        if let Some(&j) = keys.get(&key) {
-            return Ok(Step::Column(j));
-        }
         rt.validate_key(name, &vs.domain, &key, line, true)?;
         let (lo, up) = vs.bounds(&key);
         if self.hold && !objective && lo == up {
@@ -214,7 +216,10 @@ impl Builder {
         if j >= 2_000_000 {
             return Err(Diagnostic::gap(line, "column count limit"));
         }
-        keys.insert(key.clone(), j);
+        self.lookup
+            .entry(name.into())
+            .or_default()
+            .insert(key.clone(), j);
         self.p.cols.push(Column {
             name: name.into(),
             key,
@@ -341,6 +346,13 @@ impl Builder {
         }
     }
 
+    fn numeric(&mut self, rt: &Runtime<'_>, id: Id, env: &Env) -> Result<f64> {
+        match self.reads.get_mut(&id).and_then(|read| read.value(rt, env)) {
+            Some(x) => Ok(x),
+            None => rt.eval(id, env),
+        }
+    }
+
     fn expr(&mut self, rt: &Runtime<'_>, id: Id, env: &Env, ops: &mut Vec<Step>) -> Result<()> {
         let node = &rt.program.exprs[id];
         let line = node.line;
@@ -358,7 +370,8 @@ impl Builder {
                     format!("{name}() cannot be used in an equation"),
                 ));
             }
-            Expr::Ref(r) if rt.vars.contains_key(&r.name) && r.attr.is_empty() => {
+            Expr::Number(n) => Step::Number(*n),
+            Expr::Ref(r) if self.varying[id] => {
                 if let Some(key) = rt.key(&r.args, env)? {
                     self.column(rt, &r.name, key, false, line)?
                 } else {
@@ -377,6 +390,7 @@ impl Builder {
                 ops.extend([Step::Number(up), Step::Number(lo)]);
                 Step::Binary(Op::Sub)
             }
+            Expr::Ref(_) => Step::Number(self.numeric(rt, id, env)?),
             expression if conditions::boolean(expression) => {
                 Step::Number(crate::arithmetic::flag(self.decision(rt, id, env, ops)?))
             }
@@ -429,7 +443,22 @@ impl Builder {
                 }
                 let mut empty = true;
                 let mut first_add = true;
-                domain.walk(rt, env, &mut |scope| {
+                // A sole field predicate has no sparse parameter or set
+                // driver. Keep the entire walk and test the prepared key
+                // at the same point, after all implied bindings.
+                let field = match domain.filters.as_slice() {
+                    [id] if self.reads.get(id).is_some_and(reads::Read::field) => {
+                        domain.filters.pop()
+                    }
+                    _ => None,
+                };
+                let selected = reads::select(&self.reads, rt, env, args[0], &domain);
+                let mut visit = |scope: &Env| {
+                    if let Some(id) = field
+                        && !crate::arithmetic::truth(self.numeric(rt, id, scope)?)
+                    {
+                        return Ok(());
+                    }
                     for &cond in &checks {
                         if !self.decision(rt, cond, scope, ops)? {
                             return Ok(());
@@ -452,7 +481,12 @@ impl Builder {
                     }
                     empty = false;
                     Ok(())
-                })?;
+                };
+                if let Some(selection) = selected {
+                    selection.walk(env, &mut visit)?;
+                } else {
+                    domain.walk(rt, env, &mut visit)?;
+                }
                 if empty {
                     if neutral.is_infinite() && self.varying[id] {
                         return Err(Diagnostic::eval(
@@ -571,7 +605,8 @@ impl Builder {
     }
     /// The reference compiles both sides before visiting a single row.
     /// A refused literal is a compilation error even under a false guard.
-    fn check_literals(rt: &Runtime<'_>, eq: &Equation) -> Result<()> {
+    fn prepare(&mut self, rt: &'a Runtime<'_>, eq: &Equation) -> Result<()> {
+        self.reads.clear();
         let mut todo = vec![eq.right, eq.left];
         while let Some(id) = todo.pop() {
             let node = &rt.program.exprs[id];
@@ -579,9 +614,13 @@ impl Builder {
                 Expr::Call(name, _) if name == "$undf" => {
                     return Err(Diagnostic::eval(node.line, "UNDF needs $onUndf"));
                 }
-                Expr::Ref(Reference { args, .. }) | Expr::Tuple(args) | Expr::Call(_, args) => {
-                    todo.extend(args.iter().rev())
+                Expr::Ref(r) => {
+                    if let Some(read) = reads::Read::resolve(rt, r) {
+                        self.reads.insert(id, read);
+                    }
+                    todo.extend(r.args.iter().rev())
                 }
+                Expr::Tuple(args) | Expr::Call(_, args) => todo.extend(args.iter().rev()),
                 Expr::Neg(a) | Expr::Not(a) => todo.push(*a),
                 Expr::Binary(_, a, b) => todo.extend([*b, *a]),
                 _ => (),
@@ -592,7 +631,7 @@ impl Builder {
 
     fn equation(
         &mut self,
-        rt: &Runtime<'_>,
+        rt: &'a Runtime<'_>,
         eq: &Equation,
         flip: bool,
         matched: bool,
@@ -607,9 +646,9 @@ impl Builder {
         let outer = Env::new();
         let mut plan = Domain::build(rt, &head.args, &outer, false)?;
         plan.filters.extend(eq.condition);
-        Self::check_literals(rt, eq)?;
+        self.prepare(rt, eq)?;
         let mut seen = HashSet::new();
-        plan.walk(rt, &outer, &mut |env| {
+        heads::walk(rt, eq, &plan, &mut |env| {
             let Some(key) = rt.key(&head.args, env)? else {
                 return Ok(());
             };
@@ -634,12 +673,15 @@ impl Builder {
                 _ => None,
             };
             let mut side = |id: Id, other: Id, limit: Option<f64>, ops: &mut Vec<Step>| {
-                if let Some(inf) = limit && !self.varying[id] && self.varying[other]
+                if let Some(inf) = limit
+                    && !self.varying[id]
+                    && self.varying[other]
                     && rt.eval(id, env)? == inf
                 {
                     if matched {
                         return Err(Diagnostic::eval(
-                            line, "An infinite side is not possible in an equation that is matched with a variable"
+                            line,
+                            "An infinite side is not possible in an equation that is matched with a variable",
                         ));
                     }
                     ops.push(Step::Number(0.));
@@ -652,13 +694,15 @@ impl Builder {
             side(eq.left, eq.right, limit.map(|x| -x), &mut expression)?;
             let split = expression.len();
             side(eq.right, eq.left, limit, &mut expression)?;
-            let rhs=match &expression[split..] {
-                [Step::Number(n)]=>*n,
-                ops if !self.varying[eq.right] || self.vanished.from(split)
-                    && !ops.iter().any(|op| matches!(op, Step::Column(_))) => {
-                    algebra::activity::value(ops,&[],line)?
+            let rhs = match &expression[split..] {
+                [Step::Number(n)] => *n,
+                ops if !self.varying[eq.right]
+                    || self.vanished.from(split)
+                        && !ops.iter().any(|op| matches!(op, Step::Column(_))) =>
+                {
+                    algebra::activity::value(ops, &[], line)?
                 }
-                _=>0.,
+                _ => 0.,
             };
             if flip {
                 sense = match sense {
@@ -693,12 +737,7 @@ impl Builder {
                     if sense == "n" {
                         return Ok(());
                     }
-                    return self.eliminated(
-                        expression,
-                        sense,
-                        line,
-                        &full(&rt.labels, name, &key),
-                    );
+                    return self.eliminated(expression, sense, line, &full(&rt.labels, name, &key));
                 }
                 if a.constant == 0.0 { 0.0 } else { -a.constant }
             } else if flip {
@@ -709,7 +748,7 @@ impl Builder {
             let level_shift = if affine.is_some() {
                 0.
             } else {
-                algebra::activity::level_shift(&folded,rhs,line)?
+                algebra::activity::level_shift(&folded, rhs, line)?
             };
             if self.p.rows.len() >= 2_000_000 {
                 return Err(Diagnostic::gap(line, "row count limit"));

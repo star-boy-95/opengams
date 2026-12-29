@@ -714,3 +714,12 @@ preserve the ordered sparse walk. A singleton binding is read again for
 each execution. The ordinary evaluator handles rebinding, unproven domains
 and unsupported expressions. Of 2,826 selected repository cases, 2,809
 matched both measures, none lost a user match and none had a wrong claim.
+
+## Equation generation
+
+Generation now resolves ordinary parameter and field keys once per
+generation and streams independent relations through ordered, bound
+frames. Sums preserve operand order. A field lookup sees pending grid
+updates. Mixed sparse restrictions and unproven bindings retain the
+general walk, including its diagnostics. All 911 selected equation and
+domain cases matched both measures, with no wrong claims.

@@ -3,7 +3,7 @@
 //! for example, the additions inside a polynomial argument.
 use super::{Builder, Diagnostic, Env, Id, Op, Result, Runtime, Step};
 
-impl Builder {
+impl Builder<'_> {
     /// A rounded-away term can put mod on the other side of a jump.
     /// Only substitute an operand when its value as written agrees.
     fn mod_operand(
