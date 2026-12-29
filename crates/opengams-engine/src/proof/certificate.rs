@@ -205,11 +205,19 @@ impl Cut {
 
     /// The range of the other terms bounds a single column. Compute the
     /// common sum once, retaining at most one missing (infinite) endpoint.
-    fn propagate(&self, limits: &mut [Range], ge: bool) -> Option<bool> {
+    fn propagate(
+        &self,
+        limits: &mut [Range],
+        ge: bool,
+        mut notify: impl FnMut(usize),
+    ) -> Option<bool> {
         let mut sum = self.form.offset.clone();
         let mut missing = None;
         for (&j, a) in &self.form.coefficients {
             if let Some(v) = limits.get(j)?.end(a.is_positive() == ge) {
+                if v.is_zero() {
+                    continue;
+                }
                 sum += v * a;
                 if !small(&sum) {
                     return Some(false);
@@ -233,13 +241,21 @@ impl Cut {
                 continue;
             }
             let col = limits.get_mut(j)?;
+            // A finite common extremum already satisfies this side.
+            // A fixed term cannot improve it or be tightened by it.
+            if col.fixed() {
+                continue;
+            }
             let upper = a.is_positive() != ge;
-            let rest = if let Some(end) = col.end(!upper) {
+            let rest = if let Some(end) = col.end(!upper).filter(|v| !v.is_zero()) {
                 a * end - &sum
             } else {
                 -&sum
             };
-            changed |= col.restrict(upper, rest / a);
+            if col.restrict(upper, rest / a) {
+                notify(j);
+                changed = true;
+            }
             if col.empty() {
                 return None;
             }
@@ -343,14 +359,28 @@ impl Certificate {
         if bounds.iter().any(Range::empty) {
             return None;
         }
-        for _ in 0..passes {
+        // An unchanged row produces exactly the same rational endpoints.
+        // Stamp the columns that actually tighten. Retain the written row
+        // order and both sides of each equality on every active pass.
+        let mut revised = vec![0; bounds.len()];
+        for pass in 0..passes {
             let mut changed = false;
             for row in &self.rows {
+                if pass > 0
+                    && row
+                        .form
+                        .coefficients
+                        .keys()
+                        .all(|&j| revised.get(j).is_some_and(|&last| last < pass))
+                {
+                    continue;
+                }
+                let mut mark = |j: usize| revised[j] = pass + 1;
                 if matches!(row.sense, "l" | "e") {
-                    changed |= row.propagate(bounds, false)?;
+                    changed |= row.propagate(bounds, false, &mut mark)?;
                 }
                 if matches!(row.sense, "g" | "e") {
-                    changed |= row.propagate(bounds, true)?;
+                    changed |= row.propagate(bounds, true, mark)?;
                 }
             }
             if !changed {
@@ -819,11 +849,59 @@ mod tests {
                 coefficients: Line::from([(0, q(2)), (1, q(1))]),
             },
         };
-        assert_eq!(row.propagate(&mut bounds, false), Some(true));
+        assert_eq!(row.propagate(&mut bounds, false, |_| {}), Some(true));
         assert_eq!(bounds[0].upper, Some(q(1)));
         bounds[0].lower = Some(q(2));
-        assert_eq!(row.propagate(&mut bounds, false), None);
+        assert_eq!(row.propagate(&mut bounds, false, |_| {}), None);
     }
+    #[test]
+    fn active_rows_match_full_passes_in_both_directions() {
+        let link = |j: usize, sense, sign: i64| Cut {
+            sense,
+            form: Exact {
+                offset: q(-sign),
+                coefficients: Line::from([(j, q(sign)), (j + 1, q(-sign))]),
+            },
+        };
+        // The middle four rows are inactive in several passes before
+        // the two fronts reach them from opposite ends of the chain.
+        let mut rows: Vec<_> = (0..12).step_by(2).map(|j| link(j, "e", 1)).collect();
+        for j in (1..12).step_by(2) {
+            rows.extend([link(j, "l", -1), link(j, "l", 1)]);
+        }
+        let mut bounds = vec![Range::default(); 13];
+        bounds[0].lower = Some(q(12));
+        bounds[12].upper = Some(q(0));
+        bounds[3].integer = true;
+        let cert = Certificate {
+            rows,
+            bounds,
+            sign: q(1),
+            strict: true,
+            tolerance: q(0),
+            small_problem: true,
+        };
+        let mut dense = cert.bounds.clone();
+        for passes in 1..=9 {
+            for row in &cert.rows {
+                row.propagate(&mut dense, false, |_| {}).unwrap();
+                if row.sense == "e" {
+                    row.propagate(&mut dense, true, |_| {}).unwrap();
+                }
+            }
+            let mut active = cert.bounds.clone();
+            cert.tighten(&mut active, passes).unwrap();
+            for (a, b) in active.iter().zip(&dense) {
+                assert_eq!(a.lower, b.lower);
+                assert_eq!(a.upper, b.upper);
+            }
+        }
+        assert!(dense.iter().all(Range::fixed));
+        let mut impossible = cert.bounds.clone();
+        impossible[12].upper = Some(q(-1));
+        assert!(cert.tighten(&mut impossible, 9).is_none());
+    }
+
     #[test]
     fn a_closed_integer_cost_rounds_outward_without_opening_a_gap() {
         let cost = q(10_000_000_000) + q(1) / q(7);
