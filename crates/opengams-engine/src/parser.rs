@@ -112,6 +112,20 @@ impl Parser<'_> {
             )));
         }
         match token.text.to_ascii_lowercase().as_str() {
+            "endif" | "endloop" | "endwhile" | "endfor"
+                if self.source.modes(line).enabled("end") =>
+            {
+                Err(token.error(format!(
+                    "Unexpected {} without matching opening block",
+                    token.describe()
+                )))
+            }
+            "else" | "elseif" if self.source.modes(line).enabled("end") => {
+                Err(token.error(format!(
+                    "Unexpected {} without matching 'if' block",
+                    token.describe()
+                )))
+            }
             "scalar" | "scalars" => self.declarations(SymbolKind::Param, "scalar"),
             "parameter" | "parameters" => self.declarations(SymbolKind::Param, ""),
             "display" => {

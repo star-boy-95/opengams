@@ -5,9 +5,8 @@ This branch is experimental. Scalar programs now reach sparse parameter storage,
 lazy dollar conditions, assignments and display records. The expression
 parser keeps nodes in one arena. The reference capture ran all 2,136 tests
 (58 skipped) and produced 14,772 unique jobs including inputs and options.
-The first scalar sweep matched 781 successful runs and 200 refusals. Its
-14 differences include late declarations, number diagnostics and data
-expressions. Reference execution for 1,430 jobs needs external code and
+The source-order checker reduced the first 14 differences to one malformed
+bracketed data expression. 996 jobs now match including refusals. Reference execution for 1,430 jobs needs external code and
 nine timed out. The complete public sweep is still running.
 The portable record and derivative scheduling kernels are from 3605439.
 They have unit tests but are not yet wired to statements or solvers.
@@ -61,7 +60,7 @@ Do not interpret the elapsed time of refusals as a speedup.
 
 ## Next
 
-Next add declaration order checks, sets, indexed assignments and
+Next add data lists, sets, indexed assignments and
 aggregates, followed by a small checked LP. The first solver milestone will use a
 separate C boundary. Keep exact verification independent of folded rows.
 The PyO3 sparse prototype is only a design reference. The engine needs

@@ -58,6 +58,7 @@ impl<'a> Runtime<'a> {
         {
             return Err(Diagnostic::gap(1, "parameter overrides"));
         }
+        crate::check::check(self.program, self.source)?;
         let mut env = Env::new();
         for stmt in &self.program.statements {
             if let Statement::Declare(items) = stmt {
@@ -81,9 +82,6 @@ impl<'a> Runtime<'a> {
         }
         let p = self.params.entry(item.name.clone()).or_default();
         let modes = self.source.modes(item.line);
-        if p.data && item.data.is_some() && !modes.enabled("multi") {
-            return Err(repeated_data(&item.name, item.line));
-        }
         if p.description.is_empty() {
             p.description.clone_from(&item.description);
         }
@@ -164,15 +162,6 @@ impl<'a> Runtime<'a> {
                 format!("Undeclared symbol {}", quoted(name)),
             ));
         };
-        if !p.given && !self.source.modes(r.line).enabled("implicitassign") {
-            return Err(Diagnostic::eval(
-                r.line,
-                format!(
-                    "Parameter '{}' is declared, but has no values at this point (GAMS error 141). Give it a value in its declaration, or assign or load it before this line",
-                    name
-                ),
-            ));
-        }
         Ok(p)
     }
 
@@ -263,15 +252,6 @@ impl<'a> Runtime<'a> {
             "default":0.0,"decimals":3,"layout":[],"width":10,"follows":follows}),
         )
     }
-}
-
-fn repeated_data(name: &str, line: usize) -> Diagnostic {
-    Diagnostic::eval(
-        line,
-        format!(
-            "'{name}' already got its data in an earlier statement, and a second one would replace them. Remove one of them, or write $onMulti before this line to merge both ($onMultiR to replace the first)"
-        ),
-    )
 }
 
 #[cfg(test)]

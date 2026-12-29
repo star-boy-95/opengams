@@ -266,6 +266,9 @@ pub fn preprocess(job: &Job) -> Result<Source> {
     let mut vars = Variables::default();
     if let Some(args) = &job.options.gams_args {
         for (k, v) in args {
+            if k.eq_ignore_ascii_case("digit") {
+                modes.switch("digit", v.eq_ignore_ascii_case("on"));
+            }
             if let Some(name) = k.strip_prefix("--") {
                 vars.scoped.insert(name.to_ascii_lowercase(), v.clone());
             }

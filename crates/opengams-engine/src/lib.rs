@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod arithmetic;
 pub mod ast;
+mod check;
 pub mod error;
 pub mod gdx;
 pub mod lexer;

@@ -190,6 +190,17 @@ fn nan(a: f64, b: f64) -> f64 {
     }
 }
 
+fn repr(x: f64) -> String {
+    let s = format!("{x:?}");
+    if let Some((head, exp)) = s.split_once('e')
+        && let Ok(n) = exp.parse::<i32>()
+    {
+        format!("{head}e{n:+03}")
+    } else {
+        s
+    }
+}
+
 fn pow(a: f64, b: f64, integer: bool, line: usize) -> Result<f64> {
     let fail = |msg: String| Err(Diagnostic::eval(line, msg));
     if a.is_nan() || b.is_nan() {
@@ -277,7 +288,7 @@ pub fn binary(op: Op, a: f64, b: f64, line: usize) -> Result<f64> {
         if a.is_finite() && b.is_finite() {
             return Err(Diagnostic::eval(
                 line,
-                format!("Overflow in {a:?} {} {b:?}", op.text()),
+                format!("Overflow in {} {} {}", repr(a), op.text(), repr(b)),
             ));
         }
         return Ok(y);
