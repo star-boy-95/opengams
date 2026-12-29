@@ -9,14 +9,14 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 12,432 currently match, of which 9,258 completed without a refusal.
+jobs. 12,892 currently match, of which 9,720 completed without a refusal.
 1,431 opt-in fixtures have reference observations. 5 reference jobs timed out.
 The generated suite has 5,000 exact pre-solve states in 5,000 comparisons.
-4,901 match through termination, including 1,475 matching refusals.
-The group has 47 differences and 52 gaps. The latest test replay
-reached 6,440 matching pre-solve states in 6,440 comparable programs.
-The 9,258 matching test successes took 85.00 s Python and 67.19 s Rust with a
-pinned copy of c5ae3ba. These times overlap other work and are indicative only.
+4,932 match through termination, including 1,475 matching refusals.
+The group has 66 differences and 2 gaps. The latest test replay
+reached 6,445 matching pre-solve states in 6,445 comparable programs.
+The 9,720 matching test successes took 97.98 s Python and 72.71 s Rust with a
+pinned copy of cf37c7e. These times overlap other work and are indicative only.
 98 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim. The 98 matching public successes took 106.86 s
@@ -84,6 +84,31 @@ the checkout and run `python "$ENGINE/crates/parity/capture.py" "$WORK/cases"`
 from there with a dedicated empty temporary directory. Replays use the
 unmodified Python package in the engine checkout. Do not commit any jobs,
 fixtures, observations or MANAGE data.
+
+## Interfaces
+
+- Call `opengams_engine::run(&Job { source, options })` once per program.
+  The return type is `serde_json::Value`. `ogrun --json` accepts the same
+  job on stdin. Stage input files in a per-job working directory, set
+  `filename` for diagnostics, and specify a confined `io_root`. Set
+  `allow_file_io=false` for restricted jobs. External code is off by
+  default. Enabling it requires an explicitly supplied `host::Host`.
+- `Options` supports `gams_args`, `param_overrides`, `solver`,
+  `ipopt_tolerances`, `check_only` and a shared loop budget `max_passes`.
+  Enforce a separate wall timeout in the host. `system_inputs` and
+  `solve_times` are ordered measurements for deterministic replay.
+- The default `full` output contains `state` and `solves`, plus `before`
+  when the program reached a solve. `detailed` adds per-solve reports
+  and `values_read`. `summary` omits symbol tables and returns reports,
+  `log` and `values_read`. Files remain in the job directory.
+- `error` is a language or solver diagnostic. `unsupported` denotes a
+  gap. Each diagnostic carries `kind`, `message`, `line`, `col`, `file`
+  and an include `chain`. Completed solves and displays can precede
+  a failure. A retry needs fresh input files to avoid repeating writes.
+- Native builds use `OPENGAMS_HIGHS_DIR` at build time and the absolute
+  `OPENGAMS_IPOPT_LIB` path at runtime. Directed verification uses system
+  MPFR. The optional `OPENGAMS_SVML_DIR` archive is a build-time input.
+  The portable engine checks with `--no-default-features`.
 
 ## Observations
 
@@ -318,8 +343,14 @@ original and collected operations to the compiled graph. It checks losses
 over the full bounds, limits ordinary rounding to the neighborhood only
 for a local solution, and tracks separate copies of the same term.
 A focused replay gained 457 matches out of 2,364 cases without losses.
-The generated suite gained 31 matches to 4,932/5,000. The table still
-uses the previous full sweep. Next resolve alternative MCP matches,
-check iteration differences and rerun steel and the integrated workflow.
-Keep the reference at 0.6.3 through this phase. Re-record the oracle
-against current main in a distinct cache after closing these gaps.
+The complete replay at cf37c7e gained 489 matches and lost 29. All
+losses involve eliminated constant rows under holdFixed. Preserve the
+bounds of columns which occur only in a rounded-away coefficient.
+The 156 focused MCP matching jobs pass, including alternative variables.
+The new steel replay still matches every scenario and both files.
+
+First audit claims of success that Python refuses, and resolve the
+holdFixed regressions. The reference capture for main at e1f53d87 is
+now in progress in a separate directory. Keep both sets of comparisons.
+The public refresh and a second measure for user-visible results are
+in progress. Reserve timing claims until the host is quiet.
