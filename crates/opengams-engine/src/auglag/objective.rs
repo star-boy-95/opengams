@@ -19,13 +19,13 @@ enum Term {
 /// Prove linearity structurally, even when the start happens to have
 /// derivative zero. The expression with column zero removed can then be
 /// evaluated independently of its initial or reported level.
-fn coefficient(steps: &[Step]) -> Option<f64> {
+pub(super) fn linear_term(steps: &[Step], target: usize) -> Option<f64> {
     use Term::*;
     let mut stack = Vec::new();
     for &step in steps {
         let term = match step {
             Step::Number(x) => Number(x),
-            Step::Column(0) => Linear(1.),
+            Step::Column(j) if j == target => Linear(1.),
             Step::Column(_) => Independent,
             Step::Absent(_) => return None,
             Step::Neg | Step::Function(_) => match stack.pop()? {
@@ -90,7 +90,7 @@ impl Objective {
         let (coefficient, rest) = match &r.affine {
             Some(a) => (*a.terms.get(&0)?, Vec::new()),
             None => (
-                coefficient(&r.folded)?,
+                linear_term(&r.folded, 0)?,
                 r.folded
                     .iter()
                     .map(|&s| {
@@ -165,6 +165,7 @@ mod tests {
 
     #[test]
     fn elimination_is_structural() {
+        let coefficient = |ops: &[Step]| linear_term(ops, 0);
         assert_eq!(
             coefficient(&[
                 Number(3.),

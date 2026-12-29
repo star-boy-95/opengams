@@ -3,7 +3,7 @@
 mod algebra;
 pub mod arithmetic;
 pub mod ast;
-#[cfg(all(feature = "native", test))]
+#[cfg(feature = "native")]
 mod auglag;
 mod check;
 mod data;

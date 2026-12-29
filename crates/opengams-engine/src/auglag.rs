@@ -1,6 +1,13 @@
 //! Built-in Powell–Hestenes–Rockafellar solver for continuous nonlinear
 //! models. The inner solver works only with box constraints.
 mod box_search;
+mod descent;
+mod stationarity;
+mod units;
+mod verify;
+use crate::ast::Solve;
+use crate::error::{Diagnostic, Result};
+use crate::results::Solution;
 mod escape;
 mod objective;
 use crate::arithmetic::compensated as sum;
@@ -344,6 +351,154 @@ impl<'a> Model<'a> {
     }
 }
 
+fn empty(model_status: u8, solve_status: u8, iterations: i32) -> Solution {
+    Solution {
+        solver: "auglag".into(),
+        model_status,
+        solve_status,
+        iterations,
+        ..Default::default()
+    }
+}
+
+impl Model<'_> {
+    fn finish(&self, out: Outcome, clock: &Clock, line: usize) -> Result<Solution> {
+        let failed = || empty(13, 5, out.iterations);
+        if out.interrupt == Some(Stop::Undefined) {
+            return Ok(failed());
+        }
+        let x = &out.x;
+        let Some(rows) = self
+            .p
+            .rows
+            .iter()
+            .map(|r| r.evaluate(x))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(failed());
+        };
+        let levels: Vec<_> = self
+            .p
+            .rows
+            .iter()
+            .zip(&rows)
+            .map(|(r, a)| a.value + r.rhs)
+            .collect();
+        let duals = self.duals();
+        let mut reduced = vec![0.; x.len()];
+        reduced[0] = 1.;
+        for (row, &d) in rows.iter().zip(&duals) {
+            for (&j, &g) in row.gradient.iter() {
+                reduced[j] -= d * g;
+            }
+        }
+        if !duals
+            .iter()
+            .chain(&reduced)
+            .chain(&levels)
+            .all(|a| a.is_finite())
+        {
+            return Ok(failed());
+        }
+        let evidence = verify::primal(self.p, x, &rows)?;
+        let stopped = |ss| (if evidence.feasible { 7 } else { 6 }, ss);
+        let (mut model_status, mut solve_status) = if out.interrupt == Some(Stop::Time)
+            || clock.expired()
+        {
+            stopped(3)
+        } else if out.interrupt == Some(Stop::Limit) {
+            stopped(2)
+        } else if out.inner == Stop::Diverging {
+            return Err(Diagnostic::gap(
+                line,
+                "auglag ray requires a divergence certificate",
+            ));
+        } else if !evidence.feasible {
+            (5, 1)
+        } else if out.inner != Stop::Converged && !(out.inner == Stop::Stalled && out.norm <= 1e-5)
+        {
+            (7, 1)
+        } else {
+            match self.stationary(x, &rows, &duals, &reduced, clock) {
+                Some(true) => (2, 1),
+                Some(false) => (7, 1),
+                None if clock.expired() => stopped(3),
+                None => return Err(Diagnostic::gap(line, "cannot evaluate auglag stationarity")),
+            }
+        };
+        if matches!(model_status, 2 | 5)
+            && (!evidence.agrees || !verify::unchanged(self.p, x, model_status == 2, line)?)
+        {
+            (model_status, solve_status) = (7, 4);
+        }
+        if model_status == 2 && x.len() <= 16 && self.p.rows.len() <= 500 {
+            let cost = self
+                .balance_error(x, &duals)
+                .ok_or_else(|| Diagnostic::gap(line, "cannot check auglag balance errors"))?;
+            if cost > 0.
+                || self.nearby(x, clock).is_some()
+                || self
+                    .balance_units(x, &duals)
+                    .is_none_or(|units| !units.is_empty())
+            {
+                return Err(Diagnostic::gap(
+                    line,
+                    "auglag point requires refinement in original units",
+                ));
+            }
+            if clock.expired() {
+                (model_status, solve_status) = stopped(3);
+            }
+        }
+        for r in &mut reduced {
+            if r.abs() < 1e-8 {
+                *r = 0.;
+            }
+        }
+        Ok(Solution {
+            objective: Some(x[0]),
+            primal: out.x,
+            levels,
+            duals,
+            reduced,
+            ..empty(model_status, solve_status, out.iterations)
+        })
+    }
+}
+
+/// Explicit solver selection only. Solver selection and any budget
+/// sharing between backends belong to the caller.
+pub(crate) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
+    if p.cols.is_empty() || s.objective.is_empty() {
+        return Err(Diagnostic::gap(
+            s.line,
+            "auglag requires an objective variable",
+        ));
+    }
+    if !opengams_native::precise::available() {
+        return Err(Diagnostic::gap(
+            s.line,
+            "auglag verification needs system MPFR",
+        ));
+    }
+    if p.cols.iter().any(|v| v.lo > v.up + 1e-9) {
+        return Ok(empty(5, 1, 0));
+    }
+    if p.cols.iter().any(|v| v.lo > v.up) {
+        return Err(Diagnostic::gap(s.line, "auglag nearly conflicting bounds"));
+    }
+    let clock = Clock {
+        started: Instant::now(),
+        seconds: p.options.get("reslim").copied().unwrap_or(60.),
+    };
+    let limit = p.options.get("iterlim").copied().unwrap_or(100000.) as i32;
+    let mut model = Model::new(p, s.maximize);
+    let Some(out) = model.run(&clock, limit) else {
+        return Ok(empty(13, 5, 0));
+    };
+    model.finish(out, &clock, s.line)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,5 +604,85 @@ mod tests {
         assert_eq!(point.interrupt, Some(Stop::Limit));
         assert_eq!(point.iterations, 0);
         assert_eq!(point.x[1], 1.);
+    }
+
+    fn solve_source(source: &str) -> serde_json::Value {
+        let out = crate::run(&crate::Job {
+            source: source.into(),
+            options: crate::Options {
+                solver: Some("auglag".into()),
+                ..Default::default()
+            },
+        });
+        assert!(out["solves"][0].is_object(), "{out}");
+        assert_eq!(out["solves"][0]["solver"], "auglag", "{out}");
+        out
+    }
+
+    #[test]
+    fn explicit_request_checks_levels_marginals_and_bounds() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for (kind, sense, sign) in [("nlp", "min", 1.), ("qcp", "max", -1.), ("dnlp", "min", 1.)] {
+            let out = solve_source(&format!(
+                "variables x,z; x.up=2; equation f; f.. 2*z=e={sign}*sqr(x-3); model m/all/; solve m using {kind} {sense} z;"
+            ));
+            let r = &out["solves"][0];
+            assert_eq!(r["model_status"], 2, "{out}");
+            assert_eq!(r["solve_status"], 1);
+            assert_eq!(r["primal"][1], 2.);
+            assert_eq!(r["objective"], 0.5 * sign);
+            assert_eq!(r["duals"][0], 0.5);
+            assert_eq!(r["reduced_costs"][1], -sign);
+            assert_eq!(r["equation_levels"][0], 0.);
+        }
+    }
+
+    #[test]
+    fn interrupted_search_returns_its_iterate_and_no_optimum() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for (option, status) in [("iterlim", 2), ("reslim", 3)] {
+            let out = solve_source(&format!(
+                "variables x,z; x.l=1; equation f; f.. z=e=sqr(x-3); model m/all/; m.{option}=0; solve m using nlp min z;"
+            ));
+            let r = &out["solves"][0];
+            assert_eq!(r["model_status"], 7, "{out}");
+            assert_eq!(r["solve_status"], status);
+            assert_eq!(r["primal"][1], 1.);
+            assert_eq!(r["objective"], 4.);
+            assert_eq!(out["state"]["models"]["m"]["results"]["iterusd"], 0.);
+        }
+    }
+
+    #[test]
+    fn a_lost_linear_coefficient_blocks_both_verdicts() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for rhs in ["((1e16+1)-1e16)*(1-x)", "3+3*((1e16+1)-1e16)*(1-x)"] {
+            let out = solve_source(&format!(
+                "variable x; x.up=1; equation e; e..x=g={rhs}; model m/all/; solve m using nlp min x;"
+            ));
+            let r = &out["solves"][0];
+            assert_eq!(r["model_status"], 7, "{out}");
+            assert_eq!(r["solve_status"], 4);
+        }
+    }
+
+    #[test]
+    fn undefined_free_rows_are_evaluation_failures() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let out = solve_source(
+            "Variable x; x.l=-1; Equations e,f; e..x=e=1; f..log(-x)=n=0; Model m/all/; Solve m using nlp min x;",
+        );
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 13, "{out}");
+        assert_eq!(r["solve_status"], 5);
+        assert!(r["primal"].as_array().unwrap().is_empty());
     }
 }
