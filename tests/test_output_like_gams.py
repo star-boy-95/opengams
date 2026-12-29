@@ -1215,7 +1215,10 @@ put out; put fr_a FR_A.l / e /;"""), "FR_A    3.500000000000000\ne\n")
         """Programs with such names ran before."""
         for source, name, key, value in (
                 ("Parameter table price /5/;", "table", (), 5), ("Set i / a /; Parameter table(i) / a 5 /;", "table", ("a",), 5),
+                ("Parameters\n  table\n  p\n  q / 5 /;", "q", (), 5), ("Parameter table", "table", (), 0),
                 ("Scalar executeTool / 2 /; executeTool = 3;", "executetool", (), 3),
+                ("Scalar executeTool, async / 3 /; executeTool = async;", "executetool", (), 3),
+                ("Parameter executeTool(*); executeTool('async') = 5;", "executetool", ("async",), 5),
                 ("Parameters a / 1 /, executeTool 'win32.ShellExecute'; Scalar r; r = errorLevel;", "r", (), 0)):
             with self.subTest(source):
                 self.assertEqual(run_gams(source).params[name].get(key), value)

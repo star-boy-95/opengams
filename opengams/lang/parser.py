@@ -338,7 +338,8 @@ class GAMSParser:
         if kw in ("execute_unload", "execute_load", "execute_loaddc", "execute_loadpoint", "execute_loadhandle"):
             return self.parse_gdx_stmt()
         if kw == "execute" or kw == "executetool" and (  # not a reserved word, so it can also be a symbol
-                self.peek(1).kind == "STRING" or self.peek(2).value.lower() in ("checkerrorlevel", "async")):
+                self.peek(1).kind == "STRING"
+                or self.peek(1).value == "." and self.peek(2).value.lower() in ("checkerrorlevel", "async")):
             return self.parse_execute_stmt()
 
         # Otherwise: either an Equation Definition (`name(i).. lhs =e= rhs;`)
@@ -752,8 +753,9 @@ class GAMSParser:
 
     def parse_param_decl(self) -> ast.ParamDecl | ast.TableDecl:
         kw = self.advance()
-        after = [t for t in self.tokens[self.pos:self.pos + 5] if t.kind != "NEWLINE"][:3]
-        if after[0].value.lower() == "table" and after[1].kind == "IDENT" and after[2].value in ("(", "[", "{"):
+        after = [t for t in self.tokens[self.pos:self.pos + 6] if t.kind != "NEWLINE"][:3]  # no two NEWLINEs in a row
+        if (len(after) == 3 and after[0].value.lower() == "table" and after[1].kind == "IDENT"
+                and after[2].value in ("(", "[", "{")):
             self.skip_newlines()  # "Parameter Table p(i,j)"
             return self.parse_table_decl()
         items: list[ast.ParamDeclItem] = []
