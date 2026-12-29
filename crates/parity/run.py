@@ -21,6 +21,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from controlled import scratch
 from random_models import program
 from reference import ROOT, observe
 
@@ -218,7 +219,7 @@ class Runner:
             line = line.replace(self.root, b"<work>")
         return json.loads(line)
 
-    def hosted(self, result):
+    def hosted(self, result, managed_io=False):
         # A fixture may change process globals, install exit handlers, or
         # deliberately exit. No host state may affect a subsequent replay.
         with subprocess.Popen(
@@ -228,6 +229,7 @@ class Runner:
                 "-B",
                 ROOT / "crates/parity/trusted.py",
                 "--trusted",
+                *(["--managed-io"] if managed_io else []),
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -257,7 +259,7 @@ class Runner:
                 if host.poll() is None:
                     host.kill()
 
-    def run(self, args, data, trusted=False):
+    def run(self, args, data, trusted=False, managed_io=False):
         self.root = json.dumps(data["options"]["io_root"], ensure_ascii=False).encode()[
             1:-1
         ]
@@ -277,7 +279,7 @@ class Runner:
         try:
             result = self.send([str(Path.cwd()), data])
             if trusted and isinstance(result, dict):
-                return self.hosted(result)
+                return self.hosted(result, managed_io)
             return result
         except BaseException:
             self.close()
@@ -345,7 +347,9 @@ def replay(job, run, args, folder=None):
                 and args.work / "private" in folder.parents
                 and getattr(args, "trust_model", False)
             )
-            obs, seconds = runner.run(args, data, trusted or fixture)
+            managed = trusted and job.get("managed_io", False)
+            with scratch(root) if managed else contextlib.nullcontext():
+                obs, seconds = runner.run(args, data, trusted or fixture, managed)
         after = hashes(root)
         outputs = {
             k: after.get(k)

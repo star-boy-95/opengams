@@ -1,5 +1,6 @@
 """One host per trusted replay, including fixtures that deliberately exit."""
 
+import contextlib
 import json
 import os
 import sys
@@ -8,6 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from crates.host import Session
+from crates.parity.controlled import host_io
 
 
 def receive():
@@ -28,9 +30,13 @@ def ask(message):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] != ["--trusted"]:
+    if sys.argv[1:] not in (["--trusted"], ["--trusted", "--managed-io"]):
         raise SystemExit("An explicit opt-in is required for embedded code")
-    with os.fdopen(os.dup(1), "wb") as protocol:
+    controlled = "--managed-io" in sys.argv
+    with (
+        os.fdopen(os.dup(1), "wb") as protocol,
+        host_io(Path.cwd()) if controlled else contextlib.nullcontext(),
+    ):
         os.dup2(2, 1)
         session = Session(ask)
         while True:

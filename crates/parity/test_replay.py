@@ -16,6 +16,35 @@ from run import (
 
 
 class CompareTests(unittest.TestCase):
+    def test_external_archive_clock_and_scratch_are_scoped(self):
+        import zipfile
+
+        from controlled import SCRATCH, host_io, scratch
+
+        from opengams.lang.preprocessor import scratch_dir
+
+        original = zipfile.time
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with scratch(root), host_io(root):
+                self.assertEqual(Path(scratch_dir()), root / SCRATCH)
+                with zipfile.ZipFile(root / "test.xlsx", "w") as archive:
+                    archive.writestr("a", b"constant")
+                    archive.writestr(
+                        zipfile.ZipInfo("b", (2010, 1, 1, 0, 0, 0)), b"explicit"
+                    )
+                with zipfile.ZipFile(root / "test.xlsx") as archive:
+                    self.assertEqual(
+                        archive.getinfo("a").date_time, (2000, 1, 1, 0, 0, 0)
+                    )
+                    self.assertEqual(
+                        archive.getinfo("b").date_time, (2010, 1, 1, 0, 0, 0)
+                    )
+                with self.assertRaises(FileExistsError), scratch(root):
+                    self.fail("overwriting a fixture directory")
+            self.assertFalse((root / SCRATCH).exists())
+            self.assertIs(zipfile.time, original)
+
     def test_snapshot_coverage_does_not_inflate_results(self):
         rows = [
             {"status": "equal", "before_difference": ""},

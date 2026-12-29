@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
+from controlled import SCRATCH, host_io, scratch
 from reference import ROOT, Oracle, solve, state
 from run import hashes
 
@@ -49,10 +50,15 @@ def capture(work, scenarios):
                 raise ValueError("MANAGE workspace is outside the private project")
             self.history = []
             self.record_time = 0.0
+            arguments = dict(self.gams_args or {})
+            if any(k.lstrip("-").lower() == "scrdir" for k in arguments):
+                raise ValueError("This capture requires an implicit scratch directory")
+            arguments["scrdir"] = SCRATCH
             job = {
                 "source": source,
+                "managed_io": True,
                 "options": {
-                    "gams_args": dict(self.gams_args or {}),
+                    "gams_args": arguments,
                     "filename": self.filename,
                     "solver": self.forced_solver,
                     "allow_exec": self.allow_exec,
@@ -77,10 +83,17 @@ def capture(work, scenarios):
                 }
                 return result
 
-            with patch.object(runner, "_with_tight_sam_options", tightened):
+            with (
+                scratch(base),
+                host_io(base),
+                patch.object(self, "gams_args", arguments),
+                patch.object(runner, "_with_tight_sam_options", tightened),
+            ):
                 start = time.perf_counter()
                 ctx = super().run_source(source)
-            duration = time.perf_counter() - start - self.observation - self.record_time
+                duration = (
+                    time.perf_counter() - start - self.observation - self.record_time
+                )
             if targets:
                 job["options"]["ipopt_tolerances"] = targets
             job["system_inputs"] = self.system_inputs
