@@ -1,5 +1,6 @@
 //! Generate a solver problem and check its candidate in the model's own
 //! units. The solver sees a flat constraint graph, never the source tape.
+mod local;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::{Problem, Row};
@@ -79,6 +80,14 @@ fn unreachable(p: &Problem) -> bool {
     false
 }
 
+struct Primal {
+    levels: Vec<f64>,
+    tolerances: Vec<f64>,
+    values: Vec<f64>,
+    jac: Vec<f64>,
+    norms: Vec<f64>,
+}
+
 struct System {
     graph: Program,
     problem: ipopt::Problem,
@@ -128,7 +137,7 @@ impl System {
     fn remaining(&self) -> f64 {
         (self.limit.seconds - self.started.elapsed().as_secs_f64()).max(0.)
     }
-    fn candidate(&mut self, initial: &[f64], local: bool) -> Result<Candidate> {
+    fn candidate(&mut self, p: &Problem, initial: &[f64], local: bool) -> Result<Candidate> {
         let mut options = self.limit;
         options.local = local;
         loop {
@@ -149,7 +158,13 @@ impl System {
             {
                 return Ok(c);
             }
-            if self.leak(&c)? <= self.allowed_leak(&c) {
+            let leak = self.leak(&c)?;
+            if leak <= self.allowed_leak(&c)
+                && (!local
+                    || leak == 0.
+                    || self.problem.row_lower == self.problem.row_upper
+                    || self.primal(p, &c.primal).is_ok())
+            {
                 return Ok(c);
             }
             options.bound_relax = 0.;
@@ -246,8 +261,7 @@ impl System {
         gap.is_finite().then_some(gap)
     }
 
-    fn verify(&mut self, p: &Problem, c: &Candidate) -> Result<Vec<f64>> {
-        let x = &c.primal;
+    fn primal(&mut self, p: &Problem, x: &[f64]) -> Result<Primal> {
         if x.len() != p.cols.len()
             || p.cols
                 .iter()
@@ -330,30 +344,53 @@ impl System {
         if levels.iter().any(|v| !v.is_finite()) {
             return Err(Diagnostic::gap(self.line, "non-finite equation level"));
         }
-        if self.problem.objective.is_some() {
+        Ok(Primal {
+            levels,
+            tolerances,
+            values,
+            jac,
+            norms,
+        })
+    }
+
+    fn verify(&mut self, p: &Problem, c: &mut Candidate) -> Result<Vec<f64>> {
+        // A better point reached from a nearby start must pass every
+        // feasibility and coefficient check again in the original units.
+        for _ in 0..5 {
+            let at = self.primal(p, &c.primal)?;
+            if self.problem.objective.is_none() {
+                return Ok(at.levels);
+            }
             if self.leak(c)? > self.allowed_leak(c) {
                 return Err(Diagnostic::gap(
                     self.line,
                     "nonlinear feasibility tolerance changes the objective",
                 ));
             }
-            if !self
-                .dual_bound(c, &values, &jac)
-                .is_some_and(|gap| gap <= TOL)
+            if crate::proof::quadratic::unchanged(p, &self.graph, &c.primal, &at.tolerances)
+                != Some(true)
             {
                 return Err(Diagnostic::gap(
                     self.line,
-                    "nonlinear minimum needs a local descent check",
+                    "cannot confirm original nonlinear coefficients",
                 ));
             }
-            if crate::proof::quadratic::unchanged(p, &self.graph, x, &tolerances) != Some(true) {
-                return Err(Diagnostic::gap(
-                    self.line,
-                    "cannot confirm original quadratic coefficients",
-                ));
+            if self
+                .dual_bound(c, &at.values, &at.jac)
+                .is_some_and(|gap| gap <= TOL)
+            {
+                return Ok(at.levels);
+            }
+            if let Some(better) = self.local_minimum(p, c, &at)? {
+                *c = better;
+            } else {
+                return Ok(at.levels);
             }
         }
-        Ok(levels)
+        Err(Diagnostic::gap(
+            self.line,
+            "continued descent near successive stationary points",
+        ))
     }
 }
 
@@ -387,21 +424,21 @@ pub fn solve(
         system.limit.iterations = 3000;
     }
     let start = p.cols.iter().map(|v| v.initial).collect::<Vec<_>>();
-    let mut c = system.candidate(&start, false)?;
+    let mut c = system.candidate(p, &start, false)?;
     let square = s.kind == "cns";
     if !square
         && matches!(c.status, 1 | 6)
         && system.iterations < system.limit.iterations
         && system.remaining() > 0.
     {
-        let polished = system.candidate(&c.primal, true)?;
+        let polished = system.candidate(p, &c.primal, true)?;
         if polished.status == 0 {
             c = polished;
         }
     }
     let (model_status, solve_status, levels) =
         if c.status == 0 || square && matches!(c.status, 1 | 6) {
-            (if square { 16 } else { 2 }, 1, system.verify(p, &c)?)
+            (if square { 16 } else { 2 }, 1, system.verify(p, &mut c)?)
         } else {
             // Iteration, resource and evaluation failures still carry the
             // final iterate. It can seed another solve but is never optimal.

@@ -1,0 +1,302 @@
+//! Numerical null space of the active Jacobian and curvature of the
+//! Lagrangian along the corresponding tangent directions.
+use super::{Candidate, DENSE, Diagnostic, Face, Primal, Problem, Result, System, TOL};
+use opengams_native::dense;
+
+pub(super) struct Mode {
+    pub value: f64,
+    pub vector: Vec<f64>,
+}
+
+#[derive(Default)]
+pub(super) struct Modes {
+    pub positive: Vec<Mode>,
+    pub flat: Vec<Vec<f64>>,
+    pub endpoint: Option<Vec<f64>>,
+}
+
+pub(super) fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+pub(super) fn add_to(dest: &mut [f64], v: &[f64], scale: f64) {
+    for (x, y) in dest.iter_mut().zip(v) {
+        *x += scale * y;
+    }
+}
+
+/// Return B H B^T for the k by n row basis B and the symmetric matrix H.
+fn project(h: &[f64], n: usize, basis: &[f64]) -> Vec<f64> {
+    let k = basis.len() / n;
+    let mut out = vec![0.; k * k];
+    let mut tmp = vec![0.; n];
+    for (i, u) in basis.chunks(n).enumerate() {
+        for (x, row) in tmp.iter_mut().zip(h.chunks(n)) {
+            *x = dot(row, u);
+        }
+        for (j, v) in basis.chunks(n).take(i + 1).enumerate() {
+            let item = dot(&tmp, v);
+            out[i * k + j] = item;
+            out[j * k + i] = item;
+        }
+    }
+    out
+}
+
+fn finite(v: &[f64]) -> bool {
+    v.iter().all(|x| x.is_finite())
+}
+
+impl System {
+    pub(super) fn hessian(&mut self, x: &[f64], weights: &[f64]) -> Result<Vec<f64>> {
+        let mut h = vec![0.; self.problem.hessian.len()];
+        if !self.graph.hessian(x, weights, &mut h) || !finite(&h) {
+            return Err(Diagnostic::gap(
+                self.line,
+                "undefined Hessian during tangent check",
+            ));
+        }
+        Ok(h)
+    }
+
+    fn curvature(&self, h: &[f64], d: &[f64]) -> f64 {
+        self.problem
+            .hessian
+            .iter()
+            .zip(h)
+            .map(|(&[i, j], &v)| v * d[i as usize] * d[j as usize] * if i == j { 1. } else { 2. })
+            .sum()
+    }
+
+    /// Keep active multipliers. Bound each other row with a diagonal
+    /// Gershgorin lower bound throughout the interval from zero to its
+    /// current multiplier. This avoids assigning reliable curvature to
+    /// an inequality that might stop binding.
+    fn lower_hessian(
+        &mut self,
+        p: &Problem,
+        c: &Candidate,
+        face: &Face,
+        free: &[usize],
+    ) -> Result<Vec<f64>> {
+        let n = free.len();
+        let mut columns = vec![None; c.primal.len()];
+        for (i, &j) in free.iter().enumerate() {
+            columns[j] = Some(i);
+        }
+        let mut h = vec![0.; n * n];
+        let mut weights = c
+            .multipliers
+            .iter()
+            .zip(&face.active)
+            .map(|(&v, &use_row)| if use_row { v } else { 0. })
+            .collect::<Vec<_>>();
+        let mut insert = |pattern: &[[i32; 2]], values: &[f64], active: bool| {
+            for (&[i, j], &y) in pattern.iter().zip(values) {
+                if let (Some(a), Some(b)) = (columns[i as usize], columns[j as usize]) {
+                    if active {
+                        h[a * n + b] = y;
+                        h[b * n + a] = y;
+                    } else if a == b {
+                        h[a * n + a] += y.min(0.);
+                    } else {
+                        h[a * n + a] -= y.abs();
+                        h[b * n + b] -= y.abs();
+                    }
+                }
+            }
+        };
+        let active = self.hessian(&c.primal, &weights)?;
+        insert(&self.problem.hessian, &active, true);
+        weights.fill(0.);
+        for (i, r) in p.rows.iter().filter(|r| r.sense != "n").enumerate() {
+            if face.active[i] || r.affine.is_some() || c.multipliers[i] == 0. {
+                continue;
+            }
+            self.time_left()?;
+            weights[i] = c.multipliers[i];
+            let one = self.hessian(&c.primal, &weights)?;
+            insert(&self.problem.hessian, &one, false);
+            weights[i] = 0.;
+        }
+        for (i, row) in h.chunks_mut(n).enumerate() {
+            for (j, v) in row.iter_mut().enumerate() {
+                *v *= face.scale[free[i]] * face.scale[free[j]];
+            }
+        }
+        if !finite(&h) {
+            return Err(Diagnostic::gap(self.line, "non-finite scaled Hessian"));
+        }
+        Ok(h)
+    }
+
+    fn tangent(
+        &self,
+        at: &Primal,
+        face: &Face,
+        free: &[usize],
+        eps: f64,
+    ) -> Result<(usize, Vec<f64>)> {
+        let n = free.len();
+        let mut columns = vec![None; face.scale.len()];
+        for (k, &j) in free.iter().enumerate() {
+            columns[j] = Some(k);
+        }
+        let mut rows = vec![None; face.active.len()];
+        let mut m = 0;
+        for (i, &active) in face.active.iter().enumerate() {
+            if active {
+                rows[i] = Some(m);
+                m += 1;
+            }
+        }
+        if m == 0 {
+            let mut identity = vec![0.; n * n];
+            for i in 0..n {
+                identity[i * n + i] = 1.;
+            }
+            return Ok((0, identity));
+        }
+        let mut a = vec![0.; m * n];
+        for (&[i, j], &v) in self.problem.jacobian.iter().zip(&at.jac) {
+            if let (Some(r), Some(k)) = (rows[i as usize], columns[j as usize]) {
+                a[r * n + k] = v * face.scale[j as usize];
+            }
+        }
+        for row in a.chunks_mut(n) {
+            let norm = row.iter().map(|x| x.abs()).fold(1e-300, f64::max);
+            for v in row {
+                *v /= norm;
+            }
+        }
+        let basis =
+            dense::right_singular(a, m, n).map_err(|why| Diagnostic::gap(self.line, why))?;
+        let cutoff = eps.sqrt() * basis.values[0];
+        let rank = basis.values.iter().filter(|&&s| s > cutoff).count();
+        Ok((rank, basis.vectors[rank * n..].to_vec()))
+    }
+
+    pub(super) fn modes(
+        &mut self,
+        p: &Problem,
+        c: &Candidate,
+        at: &Primal,
+        face: &Face,
+    ) -> Result<Modes> {
+        let x = &c.primal;
+        let size = x.len().max(at.values.len());
+        if size > DENSE {
+            return Err(Diagnostic::gap(
+                self.line,
+                "active system exceeds dense tangent check limit",
+            ));
+        }
+        let free = (0..x.len())
+            .filter(|&j| !face.pinned[j])
+            .collect::<Vec<_>>();
+        let n = free.len();
+        let mut modes = Modes::default();
+        if n == 0 {
+            return Ok(modes);
+        }
+        let eps = f64::EPSILON * size as f64;
+        let (rank, tangent) = self.tangent(at, face, &free, eps)?;
+        if tangent.is_empty() {
+            if rank < face.active.iter().filter(|&&v| v).count()
+                && n < x.len()
+                && !self
+                    .problem
+                    .hessian
+                    .iter()
+                    .any(|&[r, j]| !face.pinned[r as usize] && !face.pinned[j as usize])
+            {
+                for upper in [false, true] {
+                    let mut y = x.clone();
+                    for &j in &free {
+                        let bound = if upper {
+                            self.problem.upper[j]
+                        } else {
+                            self.problem.lower[j]
+                        };
+                        if bound.is_finite() && !self.problem.objective.is_some_and(|(k, _)| j == k)
+                        {
+                            y[j] = bound;
+                        }
+                    }
+                    if &y != x && self.primal(p, &y).is_ok() {
+                        modes.endpoint = Some(y);
+                        break;
+                    }
+                }
+            }
+            return Ok(modes);
+        }
+        self.time_left()?;
+        let h = self.lower_hessian(p, c, face, &free)?;
+        let norm = h
+            .chunks(n)
+            .map(|row| row.iter().map(|v| v.abs()).sum::<f64>())
+            .fold(0., f64::max);
+        let floor = (2. * TOL).max(eps * norm);
+        let dim = tangent.len() / n;
+        let reduced = project(&h, n, &tangent);
+        self.time_left()?;
+        let eig = dense::symmetric(reduced, dim).map_err(|why| Diagnostic::gap(self.line, why))?;
+        let mut gradient = vec![0.; x.len()];
+        if let Some((j, s)) = self.problem.objective {
+            gradient[j] = s;
+        }
+        for (&[i, j], &g) in self.problem.jacobian.iter().zip(&at.jac) {
+            gradient[j as usize] += c.multipliers[i as usize] * g;
+        }
+        let mut delta = vec![0.; x.len()];
+        let mut directions = Vec::with_capacity(dim);
+        for (&value, weights) in eig.values.iter().zip(eig.vectors.chunks(dim)) {
+            let mut v = vec![0.; n];
+            for (&w, row) in weights.iter().zip(tangent.chunks(n)) {
+                add_to(&mut v, row, w);
+            }
+            let mut vector = vec![0.; x.len()];
+            for (&j, &a) in free.iter().zip(&v) {
+                vector[j] = a * face.scale[j];
+            }
+            if value > floor {
+                add_to(&mut delta, &vector, dot(&vector, &gradient) / value);
+            }
+            directions.push(Mode { value, vector });
+        }
+        // Positive curvature at a single point can hide a nearby
+        // inflection. Test four Newton lengths along the residual.
+        let farther = if delta.iter().any(|v| *v != 0.) {
+            let mut y = x.clone();
+            add_to(&mut y, &delta, -4.);
+            self.clip(&mut y);
+            Some(self.hessian(&y, &c.multipliers)?)
+        } else {
+            None
+        };
+        for mode in directions {
+            if mode.value <= floor
+                || dot(&mode.vector, &gradient).powi(2) / (2. * mode.value) > TOL
+                || farther
+                    .as_ref()
+                    .is_some_and(|h| self.curvature(h, &mode.vector) <= 0.)
+            {
+                modes.flat.push(mode.vector);
+            } else {
+                modes.positive.push(mode);
+            }
+        }
+        Ok(modes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn projection_keeps_cross_terms_and_negative_curvature() {
+        let h = [2., 0., 1., 0., -3., 0., 1., 0., 1.];
+        assert_eq!(project(&h, 3, &[1., 0., 1., 0., 1., 1.]), [5., 2., 2., -2.]);
+    }
+}
