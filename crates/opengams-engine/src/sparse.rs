@@ -368,15 +368,28 @@ impl Domain {
                 let Expr::Ref(r) = &rt.program.exprs[b].expr else {
                     return None;
                 };
-                if !plain(rt, r) || rt.params.get(&r.name)?.special {
+                // The second operand is evaluated even at implicit zeroes.
+                // Prove it is finite and every lookup is in-domain before
+                // allowing a sparse walk to skip any such evaluation.
+                let factor = rt.params.get(&r.name)?;
+                if factor.special || !r.attr.is_empty() || r.args.len() != factor.domain.len() {
                     return None;
                 }
-                for &arg in &r.args {
-                    let Expr::Ref(x) = &rt.program.exprs[arg].expr else {
-                        return None;
-                    };
-                    if !self.axes.contains(&x.name) {
-                        return None;
+                for (&arg, d) in r.args.iter().zip(&factor.domain) {
+                    match &rt.program.exprs[arg].expr {
+                        Expr::Ref(x)
+                            if x.args.is_empty()
+                                && x.attr.is_empty()
+                                && self.axes.contains(&x.name)
+                                && rt.set(&x.name)?.dim == 1
+                                && segment::compatible(rt, &x.name, d, env) => {}
+                        Expr::Text(t) => {
+                            let k = rt.labels.find(t)?;
+                            if rt.root(d) != "*" && !rt.set(d)?.elements.contains_key(&[k][..]) {
+                                return None;
+                            }
+                        }
+                        _ => return None,
                     }
                 }
                 a
@@ -505,6 +518,22 @@ mod tests {
             "{v}"
         );
         assert_eq!(v["state"]["params"]["t"]["records"], json!([[[], 1.0]]));
+    }
+    #[test]
+    fn sparse_product_with_fixed_coordinates_checks_omitted_lookups() {
+        let v=run(&Job{source:"set i /i1*i1000/; alias(i,j,k); parameter p(i,j,k)/i5.i6.i7 4,i1.i2.i3 8/,q(i,i)/i5.i9 3/; p(i,j,k)=p(i,j,k)*q(i,'i9');".into(),..Default::default()});
+        assert_eq!(
+            v["state"]["params"]["p"]["records"],
+            json!([[["i5", "i6", "i7"], 12.0]]),
+            "{v}"
+        );
+        let v=run(&Job{source:"set i /i1*i100/, j /a,b/; parameter p(i) /i5 4/, q(i,j)/i5.a 1/; p(i)=p(i)*q(i,'absent');".into(),..Default::default()});
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("Domain violation")),
+            "{v}"
+        );
     }
     #[test]
     fn reflexive_join_updates_are_staged_and_ordered() {
