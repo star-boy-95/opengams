@@ -93,6 +93,7 @@ pub struct Parameter {
     pub data: bool,
     pub given: bool,
     pub scalar: bool,
+    pub inferred: bool,
     // Conservative after overwrites. A full reset makes it exact again.
     pub special: bool,
 }

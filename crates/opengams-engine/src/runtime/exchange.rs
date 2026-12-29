@@ -587,6 +587,7 @@ impl Runtime<'_> {
             }
             if p.domain.is_empty() && dim != 0 {
                 p.domain = vec!["*".into(); dim];
+                p.inferred = true;
             }
             p.scalar = p.domain.is_empty();
             p.given = true;

@@ -86,6 +86,11 @@ impl<'a> Checker<'a> {
                     for entry in &self.source.batches[*id].entries {
                         let key = &entry.name;
                         self.given.insert(key.clone());
+                        if self.source.batches[*id].clear
+                            && let Some(symbol) = self.symbols.get_mut(key)
+                        {
+                            symbol.has_records = false;
+                        }
                         if entry.replace {
                             self.populated.remove(key);
                         }

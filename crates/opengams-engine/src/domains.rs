@@ -57,6 +57,7 @@ impl Runtime<'_> {
         let domain = vec!["*".into(); arity];
         if let Some(p) = self.params.get_mut(&r.name) {
             p.domain = domain;
+            p.inferred = true;
         } else if let Some(v) = self
             .vars
             .get_mut(&r.name)
@@ -253,8 +254,40 @@ impl Runtime<'_> {
                 return Err(Diagnostic::eval(line, format!("Unknown domain set '{d}'")));
             }
         }
+        if item.kind == SymbolKind::Param
+            && let Some(old) = self.params.get(name)
+        {
+            if (!domain.is_empty() || item.data.is_some() || item.subtype == "scalar")
+                && (!old.domain.is_empty() || !old.values.is_empty() || old.data || old.scalar)
+                && self.dimension(&old.domain) != self.dimension(&domain)
+            {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!("Redeclaration of '{name}' changes its dimension"),
+                ));
+            }
+            if !domain.is_empty() && old.inferred {
+                for key in old.values.keys() {
+                    self.validate_key(name, &domain, key, line, false)?;
+                }
+            }
+        }
         if item.kind == SymbolKind::Set && !domain.is_empty() || item.kind == SymbolKind::Param {
+            let expanded = resolved.is_some() && item.kind == SymbolKind::Param;
+            let mut seen = std::collections::BTreeSet::new();
             for rec in data {
+                if expanded
+                    && !seen.insert(&rec.key)
+                    && !self.source.modes(rec.line).enabled("multi")
+                {
+                    return Err(Diagnostic::eval(
+                        rec.line,
+                        format!(
+                            "Label {} appears more than once in the data of '{name}'",
+                            quoted(&self.labels.key(&rec.key).join("."))
+                        ),
+                    ));
+                }
                 self.validate_key(name, &domain, &rec.key, rec.line, false)?;
             }
         }
@@ -265,12 +298,6 @@ impl Runtime<'_> {
         match item.kind {
             SymbolKind::Param => {
                 let p = self.params.entry(name.clone()).or_default();
-                if !p.domain.is_empty()
-                    && (!domain.is_empty() || item.subtype == "scalar")
-                    && p.domain != domain
-                {
-                    return Err(Diagnostic::gap(line, "domain change on redeclaration"));
-                }
                 // A fresh data declaration creates a fresh symbol. Scalar
                 // values are replacements even under $onMulti. A bare
                 // redeclaration keeps the existing explanatory text.
@@ -282,14 +309,15 @@ impl Runtime<'_> {
                 if fresh || p.description.is_empty() {
                     p.description.clone_from(&item.description);
                 }
-                if !domain.is_empty() {
+                if !domain.is_empty() && (fresh || p.inferred || p.domain.is_empty()) {
                     p.domain = domain;
+                    p.inferred = false;
                 }
-                p.scalar |= item.subtype == "scalar";
+                p.scalar = item.subtype == "scalar" || !fresh && p.scalar;
                 if item.data.is_some() {
                     p.data = true;
                     p.given = true;
-                    if replace {
+                    if fresh {
                         p.clear();
                     }
                     for rec in data {
@@ -358,6 +386,44 @@ impl Runtime<'_> {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn empty_blocks_reset_only_without_merge() {
+        for kind in ["parameter", "scalar"] {
+            for (mode, expected) in [("$offMulti", 0), ("$onMulti", 1), ("$onMultiR", 0)] {
+                let source =
+                    format!("{kind} a /1/;\n{mode}\n{kind} a / /;\n$eval n a\nscalar b /%n%/;");
+                let out = run(&Job {
+                    source,
+                    ..Default::default()
+                });
+                for key in ["a", "b"] {
+                    assert_eq!(
+                        out["state"]["params"][key]["records"]
+                            .as_array()
+                            .map(Vec::len),
+                        Some(expected),
+                        "{out}"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn explicit_domains_must_agree_in_width() {
+        let a = run(&Job {
+            source: "set i /a/,j /b/;parameter p(i);parameter p(j);".into(),
+            ..Default::default()
+        });
+        assert_eq!(a["state"]["params"]["p"]["domain"], json!(["i"]), "{a}");
+        let b = run(&Job {
+            source: "set i /a/;scalar p;parameter p(i);".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            b["error"]["message"], "Redeclaration of 'p' changes its dimension",
+            "{b}"
+        );
+    }
     #[test]
     fn new_scalar_data_replace_explanatory_text() {
         for (switch, kind, expected) in [
