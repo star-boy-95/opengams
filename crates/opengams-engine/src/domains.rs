@@ -271,9 +271,6 @@ impl Runtime<'_> {
                 let target = if item.kind == SymbolKind::Var {
                     &mut self.vars
                 } else {
-                    if !self.eqs.contains_key(name) {
-                        self.eq_order.push(name.clone());
-                    }
                     &mut self.eqs
                 };
                 if let Some(f) = target.get_mut(name) {

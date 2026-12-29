@@ -5,8 +5,11 @@ This branch is experimental. Programs now reach sets, aliases, range and tuple e
 lazy dollar conditions, assignments and display records. The expression
 parser keeps nodes in one arena. The reference capture ran all 2,136 tests
 (58 skipped) and produced 14,772 unique jobs including inputs and options.
-The checker tracks visibility and data in source order. The field sweep matches 3,150 jobs including refusals. It has 101
-differences. Aggregates, filters, subscript shifts and simultaneous writes
+The checker tracks visibility and data in source order. The first model sweep matches 3,404 jobs including refusals, with 471
+differences. Equation definition and mixed-domain checks dominate them.
+The harness separately records the first pre-solve difference. Of 5,846
+paired snapshots from tests, 5,837 matched bit for bit. All 5,000 random
+pre-solve snapshots match. All those solves are still unsupported. Aggregates, filters, subscript shifts and simultaneous writes
 now share a domain walk. Ordered prefix scans reduced the two slowest
 walks to 0.021 s in one run. Full replacements have a separate proof
 that skipped entries are zero. Nonfinite factors still visit every tuple. Reference execution for 1,430 jobs needs external code and
@@ -63,8 +66,11 @@ Do not interpret the elapsed time of refusals as a speedup.
 
 ## Next
 
-Variable and equation declarations now have five sparse fields and
-attribute assignment. Next add definitions, models and a small checked LP. The first solver milestone will use a
+Fields, equation definitions, model lists and solve clauses reach the point
+of generation. Next expand rows and verify a small LP. The private Python
+Ghana baseline and none scenario completed in 241.67 seconds (one run).
+The native solver in one public job exceeded Python's alarm. The harness
+needs an external deadline there. The first solver milestone will use a
 separate C boundary. Keep exact verification independent of folded rows.
 The PyO3 sparse prototype is only a design reference. The engine needs
 resident labels and records with no conversion at a statement boundary.

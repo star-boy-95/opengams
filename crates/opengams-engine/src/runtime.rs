@@ -19,7 +19,9 @@ pub struct Runtime<'a> {
     pub universe: std::cell::OnceCell<Set>,
     pub vars: BTreeMap<String, Fields>,
     pub eqs: BTreeMap<String, Fields>,
-    pub eq_order: Vec<String>,
+    pub models: crate::model::Models<'a>,
+    pub settings: BTreeMap<String, f64>,
+    pub solver_names: BTreeMap<String, String>,
     pub sets: BTreeMap<String, Set>,
     pub aliases: BTreeMap<String, String>,
     pub params: BTreeMap<String, Parameter>,
@@ -38,7 +40,9 @@ impl<'a> Runtime<'a> {
             universe: std::cell::OnceCell::new(),
             vars: BTreeMap::new(),
             eqs: BTreeMap::new(),
-            eq_order: Vec::new(),
+            models: Default::default(),
+            settings: BTreeMap::new(),
+            solver_names: BTreeMap::new(),
             sets: BTreeMap::new(),
             aliases: BTreeMap::new(),
             params: BTreeMap::new(),
@@ -67,8 +71,14 @@ impl<'a> Runtime<'a> {
                 .map(|(n, f)| (n.clone(), f.snapshot(&p.labels)))
                 .collect()
         };
+        let models: BTreeMap<_, _> = self
+            .models
+            .list
+            .iter()
+            .map(|(n, m)| (n, m.snapshot()))
+            .collect();
         json!({"title":self.source.title,"labels":p.labels.spelling,"names":p.names,"aliases":self.aliases,"acronyms":[],
-            "sets":sets,"params":params,"vars":fields(&self.vars),"eqs":fields(&self.eqs),"models":{},"displays":self.displays,"log":self.log})
+            "sets":sets,"params":params,"vars":fields(&self.vars),"eqs":fields(&self.eqs),"models":models,"displays":self.displays,"log":self.log})
     }
 
     pub fn run(&mut self) -> Result<()> {
@@ -83,7 +93,7 @@ impl<'a> Runtime<'a> {
         {
             return Err(Diagnostic::gap(1, "parameter overrides"));
         }
-        crate::check::check(self.program, self.source)?;
+        self.models = crate::check::check(self.program, self.source)?;
         let mut env = Env::new();
         for stmt in &self.program.statements {
             if let Statement::Alias(line, groups) = stmt {
@@ -97,6 +107,15 @@ impl<'a> Runtime<'a> {
                 }
             }
         }
+        for (name, def) in &self.models.definitions {
+            if let Some(eq) = self.eqs.get_mut(name) {
+                eq.set_type(def.relation);
+                if eq.domain.is_empty() && !def.head.args.is_empty() && !eq.scalar {
+                    eq.domain = vec!["*".into(); def.head.args.len()];
+                }
+                eq.scalar = eq.domain.is_empty();
+            }
+        }
         for stmt in &self.program.statements {
             self.execute(stmt, &mut env)?;
         }
@@ -105,7 +124,12 @@ impl<'a> Runtime<'a> {
 
     fn execute(&mut self, stmt: &Statement, env: &mut Env) -> Result<()> {
         match stmt {
-            Statement::Declare(_) | Statement::Alias(_, _) => {}
+            Statement::Declare(_)
+            | Statement::Alias(_, _)
+            | Statement::Models(_)
+            | Statement::Define(_) => {}
+            Statement::Options(line, items) => self.settings(*line, items)?,
+            Statement::Solve(s) => self.solve(s)?,
             Statement::Assign {
                 target,
                 condition,
@@ -134,6 +158,12 @@ impl<'a> Runtime<'a> {
     ) -> Result<()> {
         let name = &target.name;
         let line = target.line;
+        if self.models.list.contains_key(name) {
+            if self.test(cond, env)? {
+                self.set_model_attr(target, self.eval(value, env)?)?;
+            }
+            return Ok(());
+        }
         if self.field(name).is_some() {
             return self.assign_field(target, cond, value, env);
         }
@@ -237,6 +267,9 @@ impl<'a> Runtime<'a> {
     }
 
     fn read(&self, r: &Reference, env: &Env) -> Result<f64> {
+        if self.models.list.contains_key(&r.name) {
+            return self.model_value(r);
+        }
         if let Some(f) = self.field(&r.name) {
             return self.field_value(r, f, env);
         }
@@ -280,6 +313,7 @@ impl<'a> Runtime<'a> {
     }
     fn function(&self, name: &str, args: &[Id], env: &Env, line: usize) -> Result<f64> {
         match (name, args) {
+            ("$undf", _) => return Err(Diagnostic::eval(line, "UNDF needs $onUndf")),
             ("ifthen", [c, t, f]) => {
                 return self.eval(if truth(self.eval(*c, env)?) { *t } else { *f }, env);
             }
@@ -318,6 +352,11 @@ impl<'a> Runtime<'a> {
             Expr::Text(s) => {
                 label.clear();
                 json!(s)
+            }
+            Expr::Ref(r) if self.models.list.contains_key(&r.name) => {
+                kind = "MODEL";
+                label = format!("{}.{}", r.name, r.attr);
+                number(self.model_value(r)?)
             }
             Expr::Ref(r) if r.args.is_empty() && self.field(&r.name).is_some() => {
                 let f = self
@@ -377,7 +416,7 @@ impl<'a> Runtime<'a> {
         };
         Ok(
             json!({"line":line,"label":label,"kind":kind,"dim":dim,"text":text,"data":data,
-            "default":default,"decimals":3,"layout":[],"width":10,"follows":follows}),
+            "default":default,"decimals":self.settings.get("decimals").copied().unwrap_or(3.0) as i32,"layout":[],"width":10,"follows":follows}),
         )
     }
 }

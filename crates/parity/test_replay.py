@@ -1,7 +1,7 @@
 import unittest
 
 from reference import observe
-from run import classify, diff
+from run import before_solve, classify, diff
 
 
 class CompareTests(unittest.TestCase):
@@ -16,6 +16,15 @@ class CompareTests(unittest.TestCase):
         self.assertTrue(diff(0.0, -0.0))
         self.assertTrue(diff("EPS", 0.0))
         self.assertTrue(diff(["a", "b"], ["b", "a"]))
+
+    def test_partial_run_keeps_full_gap(self):
+        ref = {"before": {"x": 2.0}, "solves": [{}]}
+        out = {"before": {"x": 2.0}, "unsupported": {"line": 2, "message": "solver"}}
+        self.assertEqual(before_solve(ref, out), "")
+        self.assertEqual(classify(ref, out)[0], "unsupported")
+        self.assertIsNone(before_solve(ref, {}))
+        out["before"]["x"] = 2.000000000000001
+        self.assertIn(".before.x", before_solve(ref, out))
 
     def test_error_kinds_and_lines(self):
         ref = {"error": {"kind": "LexError", "line": 2, "message": "a"}}

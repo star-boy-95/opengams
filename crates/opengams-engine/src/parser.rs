@@ -1,5 +1,6 @@
 //! Recursive descent for statements and precedence climbing for expressions.
 //! A token stream always ends in a sentinel and every loop consumes input.
+mod optimization;
 use crate::arithmetic::{self, Op};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
@@ -126,6 +127,9 @@ impl Parser<'_> {
                     token.describe()
                 )))
             }
+            "model" | "models" => self.model(),
+            "solve" => self.solve(),
+            "option" | "options" => self.options(),
             "set" | "sets" => self.declarations(SymbolKind::Set, ""),
             "singleton" => {
                 self.next();
@@ -199,8 +203,8 @@ impl Parser<'_> {
                 let name = self.name()?;
                 let target = self.reference(name, 0)?;
                 let condition = self.condition()?;
-                if self.at("..") {
-                    return Err(Diagnostic::gap(line, "equation definition"));
+                if self.take("..") {
+                    return self.definition(target, condition);
                 }
                 self.expect("=")?;
                 let value = self.expr(0, 0)?;
@@ -441,7 +445,10 @@ impl Parser<'_> {
                 let declared = self.program.names.contains_key(&name);
                 if reserved(&name) {
                     if name == "undf" && !self.source.modes(line).enabled("undf") {
-                        return Err(Diagnostic::eval(line, "UNDF needs $onUndf"));
+                        return self
+                            .program
+                            .exprs
+                            .add(line, Expr::Call("$undf".into(), Vec::new()));
                     }
                     Expr::Number(arithmetic::literal(
                         &name,

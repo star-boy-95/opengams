@@ -1,0 +1,196 @@
+//! Equation definitions, model lists, solve clauses and run options.
+use super::{Kind, Parser, listed};
+use crate::ast::*;
+use crate::error::{Diagnostic, Result, quoted};
+
+impl Parser<'_> {
+    pub(super) fn definition(
+        &mut self,
+        head: Reference,
+        condition: Option<Id>,
+    ) -> Result<Statement> {
+        let left = self.expr(0, 0)?;
+        let token = self.next();
+        let relation = match token.text.to_ascii_lowercase().as_str() {
+            "=e=" => "e",
+            "=l=" => "l",
+            "=g=" => "g",
+            "=n=" => "n",
+            _ => {
+                return Err(token.error(format!(
+                    "Expected equation relation (=e=, =l=, =g=, =n=), got {}",
+                    quoted(&token.text)
+                )));
+            }
+        };
+        let right = self.expr(0, 0)?;
+        self.take(";");
+        Ok(Statement::Define(Equation {
+            head,
+            condition,
+            left,
+            right,
+            relation,
+        }))
+    }
+    pub(super) fn model(&mut self) -> Result<Statement> {
+        self.next();
+        let mut items = Vec::new();
+        loop {
+            let line = self.peek().line;
+            let name = self.declare_name()?;
+            let description = self.description()?;
+            let data = if self.take("/") {
+                let mut entries = Vec::new();
+                while !self.take("/") {
+                    if self.take(",") || self.take("+") {
+                        continue;
+                    }
+                    let negative = self.take("-");
+                    let symbol = self.name()?.text.to_ascii_lowercase();
+                    let pair = if self.take(".") {
+                        if self.at("(") {
+                            return Err(Diagnostic::gap(line, "grouped model pairing"));
+                        }
+                        Some(self.name()?.text.to_ascii_lowercase())
+                    } else {
+                        None
+                    };
+                    entries.push(ModelEntry {
+                        symbol,
+                        negative,
+                        pair,
+                    });
+                }
+                Some(entries)
+            } else {
+                None
+            };
+            items.push(ModelSpec {
+                line,
+                name,
+                description,
+                data,
+            });
+            if self.take(";") || self.end() || (!self.take(",") && self.keyword()) {
+                break;
+            }
+        }
+        Ok(Statement::Models(items))
+    }
+    pub(super) fn solve(&mut self) -> Result<Statement> {
+        let token = self.next();
+        let name = self.name()?.text;
+        let mut kind = String::new();
+        let mut objective = String::new();
+        let mut maximize = false;
+        while self.peek().kind == Kind::Name {
+            let word = self.peek().text.to_ascii_lowercase();
+            let using = matches!(word.as_str(), "using" | "use" | "us");
+            if !using && !word.starts_with("min") && !word.starts_with("max") {
+                break;
+            }
+            let key = self.next();
+            if if using {
+                !kind.is_empty()
+            } else {
+                !objective.is_empty()
+            } {
+                return Err(key.error(format!("Solve statement repeats {}", quoted(&key.text))));
+            }
+            let value = self.name()?.text.to_ascii_lowercase();
+            if using {
+                if listed("mpec rmpec emp", &value) {
+                    return Err(Diagnostic::new(
+                        "NotSupportedError",
+                        key.line,
+                        0,
+                        format!(
+                            "Models of type {} are not supported",
+                            value.to_ascii_uppercase()
+                        ),
+                    ));
+                }
+                if !listed(
+                    "lp mip rmip nlp qcp dnlp minlp miqcp mcp cns rminlp rmiqcp",
+                    &value,
+                ) {
+                    return Err(key.error(format!("Unknown problem type '{value}'")));
+                }
+                kind = value;
+            } else {
+                maximize = word.starts_with("max");
+                objective = value;
+            }
+        }
+        self.take(";");
+        if kind.is_empty() {
+            return Err(token.error(format!("Solve statement without model type: write 'solve {name} using lp ...' (or nlp, mip, ...)")));
+        }
+        if matches!(kind.as_str(), "mcp" | "cns") {
+            if !objective.is_empty() {
+                return Err(token.error(format!(
+                    "Solve ... using {} takes no objective variable or direction",
+                    kind.to_ascii_uppercase()
+                )));
+            }
+        } else if objective.is_empty() {
+            return Err(token.error(
+                "Solve statement missing objective variable (minimizing/maximizing <var>)",
+            ));
+        }
+        Ok(Statement::Solve(Solve {
+            line: token.line,
+            name: name.to_ascii_lowercase(),
+            kind,
+            objective,
+            maximize,
+        }))
+    }
+    pub(super) fn options(&mut self) -> Result<Statement> {
+        let line = self.next().line;
+        let mut items = Vec::new();
+        loop {
+            let key = self.name()?.text.to_ascii_lowercase();
+            if !self.take("=") {
+                return Err(Diagnostic::gap(line, format!("option {key}")));
+            }
+            let neg = self.take("-");
+            self.take("+");
+            let token = self.next();
+            if !matches!(token.kind, Kind::Name | Kind::Number | Kind::Text) {
+                return Err(Diagnostic::gap(line, format!("option {key} value")));
+            }
+            let mut value = token.text.to_ascii_lowercase();
+            if neg {
+                value.insert(0, '-');
+            }
+            items.push((key, value));
+            if self.take(";") || self.end() {
+                break;
+            }
+            if !self.take(",") {
+                return Err(Diagnostic::gap(line, "extended option syntax"));
+            }
+        }
+        Ok(Statement::Options(line, items))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Job, parser, source};
+    #[test]
+    fn solve_in_either_order() {
+        let src = source::preprocess(&Job {
+            source: "solve m max z using lp; solve m use mip maximizing z;".into(),
+            ..Job::default()
+        })
+        .unwrap();
+        let p = parser::parse(&src).unwrap();
+        for stmt in &p.statements {
+            assert!(matches!(stmt,Statement::Solve(s) if s.maximize&&s.objective=="z"));
+        }
+    }
+}

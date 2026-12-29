@@ -127,6 +127,13 @@ def diff(a, b, relaxed=False, path=""):
     return f"{path}: {str(a)[:180]!r} != {str(b)[:180]!r}"
 
 
+def before_solve(ref, out):
+    """Compare partial progress separately. Never promote a partial run to equal."""
+    if "before" not in ref or "before" not in out:
+        return None
+    return diff(ref["before"], out["before"], False, ".before") or ""
+
+
 def classify(ref, out):
     if "failure" in out:
         return "different", "engine " + out["failure"]
@@ -365,6 +372,7 @@ def main():
                     "engine": et,
                     "reference_error": ref.get("error", {}).get("kind"),
                     "oracle_failure": ref.get("failure"),
+                    "before_difference": before_solve(ref, out),
                 }
                 print(json.dumps(entry), file=log, flush=True)
                 if args.verbose and (status != "equal" or args.verbose > 1):

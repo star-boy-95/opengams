@@ -2,6 +2,7 @@
 //! installed before execution, so runtime lookups alone cannot enforce this.
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
+use crate::model::Models;
 use crate::source::Source;
 use std::collections::{HashMap, HashSet};
 
@@ -11,14 +12,16 @@ struct Symbol {
     has_records: bool,
 }
 
-pub fn check(program: &Program, source: &Source) -> Result<()> {
+pub fn check<'a>(program: &'a Program, source: &'a Source) -> Result<Models<'a>> {
     let mut c = Checker {
         program,
         source,
         symbols: HashMap::new(),
         given: HashSet::new(),
+        models: Default::default(),
     };
-    c.body(&program.statements)
+    c.body(&program.statements)?;
+    Ok(c.models)
 }
 
 struct Checker<'a> {
@@ -26,12 +29,49 @@ struct Checker<'a> {
     source: &'a Source,
     symbols: HashMap<String, Symbol>,
     given: HashSet<String>,
+    models: Models<'a>,
 }
 
-impl Checker<'_> {
-    fn body(&mut self, statements: &[Statement]) -> Result<()> {
+impl<'a> Checker<'a> {
+    fn body(&mut self, statements: &'a [Statement]) -> Result<()> {
         for stmt in statements {
             match stmt {
+                Statement::Models(items) => {
+                    for item in items {
+                        self.models
+                            .declare(item, self.source.modes(item.line).enabled("multir"))?;
+                    }
+                }
+                Statement::Options(_, _) => {}
+                Statement::Define(def) => {
+                    let name = &def.head.name;
+                    let line = def.head.line;
+                    if !self.symbols.contains_key(name) {
+                        return Err(Diagnostic::eval(
+                            line,
+                            format!(
+                                "Equation '{name}' is defined, but was never declared (GAMS error 140). Add it to an Equation statement, or correct the name"
+                            ),
+                        ));
+                    }
+                    if self.symbols[name].kind != SymbolKind::Eq {
+                        return Err(Diagnostic::gap(line, "equation name conflict"));
+                    }
+                    if self.models.definitions.insert(name.clone(), def).is_some()
+                        && !self.source.modes(line).enabled("multir")
+                    {
+                        return Err(Diagnostic::eval(
+                            line,
+                            format!(
+                                "Equation '{name}' is already defined (use $onMultiR to replace it)"
+                            ),
+                        ));
+                    }
+                    for r in self.references(def) {
+                        self.visible(&r.name, r.line)?;
+                    }
+                }
+                Statement::Solve(s) => self.solve(s)?,
                 Statement::Alias(_, groups) => {
                     for names in groups {
                         for name in names {
@@ -63,6 +103,9 @@ impl Checker<'_> {
                             }
                         }
                         let name = &item.name;
+                        if item.kind == SymbolKind::Eq && !self.models.order.contains(name) {
+                            self.models.order.push(name.clone());
+                        }
                         let comma = !item.description.is_empty()
                             && item.data.is_none()
                             && items.get(n + 1).is_some_and(|x| x.data.is_some());
@@ -124,8 +167,97 @@ impl Checker<'_> {
         }
         Ok(())
     }
+    fn references(&self, d: &Equation) -> Vec<&'a Reference> {
+        let mut todo = vec![d.right, d.left];
+        todo.extend(d.condition);
+        todo.extend(d.head.args.iter().rev());
+        let mut out = Vec::new();
+        while let Some(id) = todo.pop() {
+            match &self.program.exprs[id].expr {
+                Expr::Ref(r) => {
+                    out.push(r);
+                    todo.extend(r.args.iter().rev());
+                }
+                Expr::Binary(_, a, b) => {
+                    todo.push(*b);
+                    todo.push(*a);
+                }
+                Expr::Neg(x) | Expr::Not(x) => todo.push(*x),
+                Expr::Tuple(ids) => todo.extend(ids.iter().rev()),
+                Expr::Call(name, args) => {
+                    for &arg in args.iter().rev() {
+                        if matches!(name.as_str(), "ord" | "card" | "sameas" | "diag")
+                            && matches!(&self.program.exprs[arg].expr,Expr::Ref(r) if r.args.is_empty())
+                        {
+                            continue;
+                        }
+                        todo.push(arg);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+    fn solve(&mut self, s: &Solve) -> Result<()> {
+        let name = &s.name;
+        self.visible(name, s.line)?;
+        self.visible(&s.objective, s.line)?;
+        let Some(model) = self.models.list.get(name) else {
+            return Ok(());
+        };
+        self.given.insert(s.objective.clone());
+        for eq in &model.equations {
+            if !self
+                .symbols
+                .get(eq)
+                .is_some_and(|x| x.kind == SymbolKind::Eq)
+            {
+                continue;
+            }
+            let Some(def) = self.models.definitions.get(eq) else {
+                return Err(Diagnostic::eval(
+                    s.line,
+                    format!(
+                        "Equation '{eq}' of model '{name}' is declared, but never defined with '..' (GAMS error 71). Define it before the solve, or take it out of the model: Model {name} / all - {eq} /"
+                    ),
+                ));
+            };
+            self.given.insert(eq.clone());
+            for r in self.references(def) {
+                let used = &r.name;
+                let Some(symbol) = self.symbols.get(used) else {
+                    continue;
+                };
+                if symbol.kind == SymbolKind::Var {
+                    self.given.insert(used.clone());
+                } else if matches!(symbol.kind, SymbolKind::Param | SymbolKind::Set)
+                    && r.attr.is_empty()
+                    && !self.given.contains(used)
+                    && !self.source.modes(s.line).enabled("implicitassign")
+                    && !self.source.modes(r.line).enabled("implicitassign")
+                {
+                    let (kind, what, give) = if symbol.kind == SymbolKind::Set {
+                        ("set", "elements", "elements")
+                    } else {
+                        ("parameter", "values", "a value")
+                    };
+                    return Err(Diagnostic::eval(
+                        s.line,
+                        format!(
+                            "Equation '{eq}' uses {kind} '{used}', which has no {what} when model '{name}' is solved (GAMS error 66). Give it {give} in its declaration, or assign or load it before this line"
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
     fn visible(&self, name: &str, line: usize) -> Result<()> {
-        if self.program.names.contains_key(name) && !self.symbols.contains_key(name) {
+        if self.program.names.contains_key(name)
+            && !self.symbols.contains_key(name)
+            && !self.models.list.contains_key(name)
+        {
             return Err(Diagnostic::eval(
                 line,
                 format!("Undeclared symbol '{name}' (GAMS error 140). Declare it before this line"),

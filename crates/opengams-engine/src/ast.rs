@@ -128,7 +128,42 @@ pub struct Declaration {
 }
 
 #[derive(Debug)]
+pub struct Equation {
+    pub head: Reference,
+    pub condition: Option<Id>,
+    pub left: Id,
+    pub right: Id,
+    pub relation: &'static str,
+}
+
+#[derive(Debug)]
+pub struct ModelSpec {
+    pub line: usize,
+    pub name: String,
+    pub description: String,
+    pub data: Option<Vec<ModelEntry>>,
+}
+#[derive(Debug)]
+pub struct ModelEntry {
+    pub symbol: String,
+    pub negative: bool,
+    pub pair: Option<String>,
+}
+#[derive(Debug)]
+pub struct Solve {
+    pub line: usize,
+    pub name: String,
+    pub kind: String,
+    pub objective: String,
+    pub maximize: bool,
+}
+
+#[derive(Debug)]
 pub enum Statement {
+    Define(Equation),
+    Models(Vec<ModelSpec>),
+    Options(usize, Vec<(String, String)>),
+    Solve(Solve),
     Declare(Vec<Declaration>),
     Alias(usize, Vec<Vec<String>>),
     Assign {

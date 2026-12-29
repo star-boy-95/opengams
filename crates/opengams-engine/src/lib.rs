@@ -10,6 +10,7 @@ mod fields;
 pub mod gdx;
 mod index;
 pub mod lexer;
+mod model;
 pub mod parser;
 mod runtime;
 pub mod source;
