@@ -5,8 +5,8 @@ package in this worktree remains at 0.6.3 and is unchanged. Set
 `OPENGAMS_REFERENCE_ROOT` to an unmodified git archive of e1f53d87 and
 `OPENGAMS_REFERENCE_COMMIT` to the full revision before running parity.
 The harness checks the pin and refuses to reuse a mismatched cache.
-This branch is experimental. Five of seven library programs match
-both criteria on the new pin. The engine owns its parser,
+This branch is experimental. All seven library and seven tutorial
+programs match the user criterion on the current pin. The engine owns its parser,
 interned labels, sparse records, indexed statements and generated rows.
 HiGHS runs through a small native boundary. The harness compares all
 symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
@@ -126,6 +126,11 @@ fixtures, observations or MANAGE data.
   `OPENGAMS_IPOPT_LIB` path at runtime. Directed verification uses system
   MPFR. The optional `OPENGAMS_SVML_DIR` archive is a build-time input.
   The portable engine checks with `--no-default-features`.
+- Explicit `solver="auglag"` is in the native build since a2b182b.
+  Direct box searches and primal checks run without IPOPT or LAPACK.
+  Secondary confirmation of a disputed minimum can require both.
+  Without MPFR the solver returns `unsupported`. The no-default-features
+  WebAssembly build does not yet include this solver.
 
 ## Observations
 
@@ -480,3 +485,22 @@ through the existing host and I/O restrictions. After merging this work,
 1,273 of 1,278 targeted inputs matched exactly, four differed in Connect
 diagnostics and one reached the parser depth limit. The broader workspace
 check passed 477 engine tests, 12 native tests and 40 harness tests.
+
+
+## Independent saddle check
+
+The augmented Lagrangian search samples 32 axes plus diagonals. In
+a separate 40-variable example minimizing the sum of squares less
+twice the last square, the diagonals curve up but the last axis
+curves down. Python 0.6.4 and the earlier Rust build both accepted
+zero. Rust now withholds the minimum after finding two downhill steps
+on an unsampled axis and verifying feasibility. The positive control
+still passes. This deliberate safety difference is outside the corpus.
+
+The additional checks share the time limit. A release replay of
+c76fe038d9ed now returns the same resource interruption and iterate
+as the reference. The full audit is running. The library now matches
+7/7 exactly, the tutorials 6/7 exactly and 7/7 for users, and the
+random stream 4,931/5,000 exactly and 4,996/5,000 for users.
+The workspace check passed 478 engine, 12 native and 40 harness tests.
+The two Ghana scenarios take priority before further rare language cases.

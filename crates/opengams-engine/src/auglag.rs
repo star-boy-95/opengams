@@ -491,10 +491,17 @@ impl Model<'_> {
                 None => return Err(Diagnostic::gap(line, "cannot evaluate auglag stationarity")),
             }
         };
+        if model_status == 2 && self.axis_descent(x, clock) {
+            (model_status, solve_status) = (7, 4);
+        }
         if matches!(model_status, 2 | 3 | 5)
             && (!evidence.agrees || !verify::unchanged(self.p, x, model_status == 2, line)?)
         {
             (model_status, solve_status) = (7, 4);
+        }
+        // The last derivative or interval check can exhaust the clock.
+        if solve_status == 1 && clock.expired() {
+            (model_status, solve_status) = stopped(3);
         }
         for r in &mut reduced {
             if r.abs() < 1e-8 {

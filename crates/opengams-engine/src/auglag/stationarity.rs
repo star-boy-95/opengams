@@ -230,6 +230,58 @@ impl Model<'_> {
         Some(true)
     }
 
+    /// The search samples a prefix of coordinate directions, plus three
+    /// diagonals. Positive curvature in a different coordinate can hide
+    /// a saddle in all three diagonals. For a box with a free objective
+    /// definition, each omitted axis is itself a feasible direction.
+    /// A pair of downhill steps is evidence against a minimum, never a
+    /// certificate of one. Include these evaluations in the solve budget.
+    pub(super) fn axis_descent(&self, x: &[f64], clock: &Clock) -> bool {
+        if self.bounds.free.len() <= super::escape::SEARCH_AXES
+            || !self.constraints.is_empty()
+            || self.obj.row.is_none_or(|i| self.p.rows[i].affine.is_some())
+        {
+            return false;
+        }
+        let Some(base) = self.objective(x) else {
+            return false;
+        };
+        let mut y = x.to_vec();
+        let noise = 32. * ulp(base.f.abs().max(1.));
+        for &j in self.bounds.free.iter().skip(super::escape::SEARCH_AXES) {
+            let v = &self.p.cols[j];
+            for sign in [-1., 1.] {
+                if clock.expired() {
+                    return false;
+                }
+                let room = if sign < 0. { x[j] - v.lo } else { v.up - x[j] };
+                let step = sign * (1e-4 * x[j].abs().max(1.)).min(room / 2.);
+                if step == 0. || !step.is_finite() {
+                    continue;
+                }
+                let mut previous = base.f;
+                let down = [step, 2. * step].into_iter().all(|d| {
+                    y[j] = x[j] + d;
+                    let Some(at) = self.objective(&y) else {
+                        return false;
+                    };
+                    let falling = at.f < previous - noise && d * at.g[j] < -noise;
+                    previous = at.f;
+                    falling
+                });
+                if down
+                    && self.obj.recover(self.p, &mut y).is_some()
+                    && super::verify::supports(self.p, &y)
+                {
+                    return true;
+                }
+                y[0] = x[0];
+                y[j] = x[j];
+            }
+        }
+        false
+    }
+
     pub(super) fn movement(&self, x: &[f64], reduced: &[f64], clock: &Clock) -> Option<Movement> {
         let obj = self.objective(x)?;
         let mut probes = 0;

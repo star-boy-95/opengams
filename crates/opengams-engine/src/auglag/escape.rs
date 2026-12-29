@@ -3,6 +3,8 @@
 use super::{Bounds, Clock, Value};
 use crate::arithmetic::compensated as sum;
 
+pub(super) const SEARCH_AXES: usize = 32;
+
 struct Probe<'a, F> {
     bounds: &'a Bounds<'a>,
     x: &'a [f64],
@@ -145,7 +147,7 @@ impl Bounds<'_> {
             if step == 1. && !small {
                 break;
             }
-            for &j in self.free.iter().take(32) {
+            for &j in self.free.iter().take(SEARCH_AXES) {
                 if clock.expired() {
                     return None;
                 }
