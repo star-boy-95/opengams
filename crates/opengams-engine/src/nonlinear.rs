@@ -231,12 +231,7 @@ impl System {
             let original = enclosure::original(&r.expression, x).ok_or_else(|| {
                 Diagnostic::gap(r.line, "cannot enclose original nonlinear residual")
             })?;
-            let residual = if let Some(a) = &r.affine {
-                a.value(x)
-                    .ok_or_else(|| Diagnostic::gap(r.line, "missing activity column"))?
-            } else {
-                crate::algebra::activity::value(&r.folded, x, r.line)?
-            };
+            let residual = r.residual(x)?;
             if r.sense == "n" {
                 let mut free = compile(x.len(), [r], r.line)?;
                 let mut v = [0.];
@@ -336,17 +331,70 @@ pub fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
             c = polished;
         }
     }
-    if c.status != 0 && !(square && matches!(c.status, 1 | 6)) {
-        return Err(Diagnostic::gap(
-            s.line,
-            format!("unconfirmed IPOPT status {}", c.status),
-        ));
-    }
-    let levels = system.verify(p, &c)?;
+    let (model_status, solve_status, levels) =
+        if c.status == 0 || square && matches!(c.status, 1 | 6) {
+            (if square { 16 } else { 2 }, 1, system.verify(p, &c)?)
+        } else {
+            // Iteration, resource and evaluation failures still carry the
+            // final iterate. It can seed another solve but is never optimal.
+            let (ms, ss) = match c.status {
+                -1 => (13, 2),
+                5 | -4 | -5 => (13, 3),
+                -10 => (14, 6),
+                -13 => (13, 5),
+                1 => (7, 4),
+                2 => {
+                    // Even a local infeasibility verdict needs evidence that
+                    // the solver saw the original equations.
+                    if p.rows.iter().all(|r| r.affine.is_some()) {
+                        if crate::proof::changed(p, &c.primal)? {
+                            (7, 4)
+                        } else {
+                            (5, 1)
+                        }
+                    } else if p
+                        .rows
+                        .iter()
+                        .all(|r| r.sense == "n" || r.expression == r.folded)
+                    {
+                        (5, 1)
+                    } else {
+                        return Err(Diagnostic::gap(
+                            s.line,
+                            "cannot confirm local infeasibility of original rows",
+                        ));
+                    }
+                }
+                status => {
+                    return Err(Diagnostic::gap(
+                        s.line,
+                        format!("unconfirmed IPOPT status {status}"),
+                    ));
+                }
+            };
+            if !c.primal.iter().all(|x| x.is_finite()) {
+                return Ok(Solution {
+                    solver: "ipopt",
+                    model_status: ms,
+                    solve_status: ss,
+                    iterations: system.iterations,
+                    ..Default::default()
+                });
+            }
+            let levels = p
+                .rows
+                .iter()
+                .map(|r| {
+                    r.residual(&c.primal)
+                        .map_or(crate::arithmetic::UNDF, |v| v + r.rhs)
+                })
+                .collect();
+            (ms, ss, levels)
+        };
     let mut solution = Solution {
         solver: "ipopt",
-        model_status: if square { 16 } else { 2 },
-        solve_status: 1,
+        model_status,
+        solve_status,
         levels,
         iterations: system.iterations,
         ..Default::default()
@@ -380,6 +428,25 @@ pub fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
 mod tests {
     use super::*;
     use crate::{Job, run};
+    #[test]
+    fn interrupted_points_feed_reporting_and_the_next_solve() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let source = "variable x; x.l=1; equation e; e..sqr(x)=e=4; model m/all/; m.iterlim=0; solve m using cns; scalar failure,n,v; failure=m.solvestat; n=m.numinfes; v=m.suminfes; m.iterlim=100; solve m using cns;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        let first = &out["solves"][0];
+        assert_eq!(first["model_status"], 13, "{out}");
+        assert_eq!(first["solve_status"], 2);
+        assert_eq!(first["primal"][0], 1.);
+        assert_eq!(first["equation_levels"][0], 1.);
+        assert_eq!(out["state"]["params"]["n"]["records"][0][1], 1.);
+        assert_eq!(out["state"]["params"]["v"]["records"][0][1], 3.);
+        assert_eq!(out["solves"][1]["model_status"], 16);
+    }
     #[test]
     fn solve_activity_and_equation_fields_have_distinct_constant_offsets() {
         if !ipopt::available() || !opengams_native::precise::available() {

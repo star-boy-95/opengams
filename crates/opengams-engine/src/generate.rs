@@ -33,6 +33,14 @@ pub struct Row {
     pub pair: Option<usize>,
 }
 impl Row {
+    pub fn residual(&self, x: &[f64]) -> Result<f64> {
+        if let Some(a) = &self.affine {
+            a.value(x)
+                .ok_or_else(|| Diagnostic::gap(self.line, "missing activity column"))
+        } else {
+            algebra::activity::value(&self.folded, x, self.line)
+        }
+    }
     pub fn bounds(&self) -> (f64, f64) {
         (
             if matches!(self.sense, "e" | "g") {

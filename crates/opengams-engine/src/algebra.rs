@@ -5,7 +5,7 @@ use crate::arithmetic::{self, Op};
 use crate::error::{Diagnostic, Result};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Step {
     Number(f64),
     Column(usize),
@@ -71,7 +71,6 @@ impl Affine {
             .filter_map(|(j, x)| place[j].map(|p| (p, x)))
             .collect();
     }
-    #[cfg(any(test, feature = "native"))]
     pub fn value(&self, x: &[f64]) -> Option<f64> {
         self.ordered()
             .try_fold(self.constant, |v, (j, c)| Some(v + c * x.get(j)?))

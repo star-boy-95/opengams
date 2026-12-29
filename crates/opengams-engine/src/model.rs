@@ -312,6 +312,19 @@ impl Runtime<'_> {
                     .map(String::as_str)
             })
             .unwrap_or("auto");
+        if matches!(requested, "highs" | "ipopt" | "auto") && crate::proof::infeasible_constant(p)?
+        {
+            return Ok(crate::results::Solution {
+                model_status: 4,
+                solve_status: 1,
+                solver: match requested {
+                    "highs" => "highs",
+                    "ipopt" => "ipopt",
+                    _ => "auto",
+                },
+                ..Default::default()
+            });
+        }
         #[cfg(feature = "native")]
         if matches!(
             stmt.kind.as_str(),
@@ -325,19 +338,6 @@ impl Runtime<'_> {
                 stmt.line,
                 format!("requested solver '{requested}'"),
             ));
-        }
-        if crate::proof::infeasible_constant(p)? {
-            let result = crate::results::Solution {
-                model_status: 4,
-                solve_status: 1,
-                solver: if requested == "highs" {
-                    "highs"
-                } else {
-                    "auto"
-                },
-                ..Default::default()
-            };
-            return Ok(result);
         }
         #[cfg(feature = "native")]
         if matches!(stmt.kind.as_str(), "lp" | "mip" | "rmip") {

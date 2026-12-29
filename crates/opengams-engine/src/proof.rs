@@ -266,11 +266,31 @@ pub fn eliminated(ops: &[Step], sense: &str, line: usize, name: &str) -> Result<
 }
 
 pub fn infeasible_constant(p: &Problem) -> Result<bool> {
+    #[cfg(feature = "native")]
+    let fixed = std::cell::OnceCell::new();
     for row in &p.rows {
         if row.sense == "n" || row.pair.is_some() {
             continue;
         }
         let Some(a) = &row.affine else {
+            #[cfg(feature = "native")]
+            if row.expression.iter().all(|op| match op {
+                Step::Column(j) => p.cols[*j].lo == p.cols[*j].up,
+                Step::Absent(_) => false,
+                _ => true,
+            }) {
+                let x = fixed.get_or_init(|| {
+                    p.cols
+                        .iter()
+                        .map(|v| if v.lo == v.up { v.lo } else { 0. })
+                        .collect::<Vec<_>>()
+                });
+                if let Some([low, high]) = crate::tape::enclosure::original(&row.expression, x)
+                    && (row.sense != "g" && low > 1e-6 || row.sense != "l" && high < -1e-6)
+                {
+                    return Ok(true);
+                }
+            }
             continue;
         };
         if a.terms.keys().any(|&j| p.cols[j].lo != p.cols[j].up) {

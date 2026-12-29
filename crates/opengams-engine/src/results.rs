@@ -35,6 +35,43 @@ impl Solution {
         }
     }
 
+    /// Recompute violations at the solver's last point, including on
+    /// interruption. A missing or undefined activity has no statistics.
+    fn violations(&self, p: &Problem) -> Option<(f64, f64, f64)> {
+        if self.primal.is_empty()
+            || self.primal.len() != p.cols.len()
+            || !self.primal.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        if matches!(self.model_status, 1 | 2 | 8 | 16) {
+            return Some((0., 0., 0.));
+        }
+        let (mut count, mut total, mut worst) = (0., 0., 0f64);
+        let mut add = |amount: f64| {
+            if amount > 1e-6 {
+                count += 1.;
+                total += amount;
+                worst = worst.max(amount);
+            }
+        };
+        for (v, &x) in p.cols.iter().zip(&self.primal) {
+            add((v.lo - x).max(x - v.up));
+        }
+        for r in p.rows.iter().filter(|r| r.sense != "n") {
+            let residual = r.residual(&self.primal).ok()?;
+            if !residual.is_finite() {
+                return None;
+            }
+            add(match r.sense {
+                "l" => residual,
+                "g" => -residual,
+                _ => residual.abs(),
+            });
+        }
+        Some((count, total, worst))
+    }
+
     fn attrs(&self, s: &Solve, p: &Problem, iteration: f64) -> BTreeMap<String, f64> {
         let models = "lp mip rmip nlp mcp mpec rmpec cns dnlp rminlp minlp qcp miqcp rmiqcp emp";
         let proc = models
@@ -58,13 +95,13 @@ impl Solution {
             0.0
         };
         let optimal = matches!(self.model_status, 1 | 2 | 16);
-        let valid = if optimal
-            || self.model_status == 8
-            || self.model_status == 7 && !self.primal.is_empty()
-        {
-            0.0
-        } else {
+        let (count, total, worst) = self.violations(p).unwrap_or((NA, NA, NA));
+        let mean = if count.is_nan() {
             NA
+        } else if count == 0. {
+            0.
+        } else {
+            total / count
         };
         let z = self.objective.unwrap_or(0.0);
         let bound = self.bound.unwrap_or({
@@ -102,10 +139,10 @@ impl Solution {
                 p.cols.iter().filter(|v| v.integer).count() as f64,
             ),
             ("numnz", p.nonzeros() as f64),
-            ("numinfes", valid),
-            ("suminfes", valid),
-            ("maxinfes", valid),
-            ("meaninfes", valid),
+            ("numinfes", count),
+            ("suminfes", total),
+            ("maxinfes", worst),
+            ("meaninfes", mean),
             ("numnopt", if optimal { 0.0 } else { NA }),
             (
                 "marginals",
