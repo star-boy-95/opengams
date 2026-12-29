@@ -41,7 +41,10 @@ function report(result, files) {
     });
     if (s.columns.length > 500) show('p','First 500 rows shown. Download for all rows.');
   }
+  if (result.state.symbols_omitted || result.before?.symbols_omitted)
+    show('p','Large symbol tables omitted from the download.');
   for (const d of result.state.displays) {
+    if (d.total_rows) show('p', 'Showing ' + d.data.length + ' of ' + d.total_rows + ' rows. The download has the same limit.');
     show('h2', d.label || 'Display');
     show('pre', JSON.stringify(d.data, null, 2));
   }
@@ -120,7 +123,6 @@ async function prepare() {
 }
 await prepare();
 try {
-  modules = await Promise.all(['engine.wasm','highs.wasm'].map(path =>
-    WebAssembly.compileStreaming(fetch(path))));
+  modules = [await WebAssembly.compileStreaming(fetch('engine.wasm'))];
   finish('Ready');
 } catch { finish('Cannot load engine'); }

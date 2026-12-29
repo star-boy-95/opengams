@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")"
 export CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_STRIP=true CARGO_PROFILE_RELEASE_LTO=true
 # Reuse the native FFI declarations. Resolve the 14 HiGHS functions at instantiation.
-export RUSTFLAGS="--cfg has_highs -C link-arg=--max-memory=100663296"
+export RUSTFLAGS="--cfg has_highs -C link-arg=--max-memory=268435456"
 cargo rustc --locked -j 2 --release --target wasm32-wasip1 --features solvers -p opengams-web -- -C link-arg=--allow-undefined
 mkdir -p dist/wasi
 cp "${CARGO_TARGET_DIR:-../target}/wasm32-wasip1/release/opengams_web.wasm" dist/engine.wasm

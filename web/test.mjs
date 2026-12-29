@@ -80,6 +80,10 @@ try {
   await page.getByText('Stopped').waitFor();
   await page.fill('#source','scalar y /12/; display y;');
   assert.match(await solve(),/12/);
+  await page.fill('#source','set i /i1*i10500/; parameter p(i); p(i)=ord(i); display p,i;');
+  const large = await solve();
+  assert.match(large, /Showing 500 of 10500/);
+  assert.match(large, /Large symbol tables omitted/);
   assert.equal(requests.length,count);
   console.log('Offline run, include, download, output, error, refusal, cancellation and restart passed');
 } finally {

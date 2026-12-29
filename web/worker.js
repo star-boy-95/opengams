@@ -1,7 +1,11 @@
 import {WASI, OpenFile, File, PreopenDirectory} from './wasi/index.js';
-import {bridge} from './highs.js';
+// WASI calls are synchronous. If the engine actually asks for HiGHS,
+// restart in a fresh private filesystem after the asynchronous import.
+// No external writes or messages can escape the first attempt.
+const needsHighs = Symbol();
+function requestHighs() { throw needsHighs; }
 
-async function run({source, files, modules}) {
+async function run({source, files, modules}, solver) {
   const inputs = files.map(([name, data]) => [name, new File(new Uint8Array(data))]);
   const root = new PreopenDirectory('.', inputs);
   const wasi = new WASI([], [], [
@@ -9,7 +13,11 @@ async function run({source, files, modules}) {
     root
   ], {debug:false});
   let instance;
-  const env = await bridge(modules[1], () => instance.exports.memory);
+  const env = solver
+    ? await solver.bridge(solver.module, () => instance.exports.memory)
+    : Object.fromEntries(WebAssembly.Module.imports(modules[0])
+        .filter(i => i.module === 'env' && i.name.startsWith('Highs_'))
+        .map(i => [i.name, requestHighs]));
   instance = new WebAssembly.Instance(modules[0], {env, wasi_snapshot_preview1: wasi.wasiImport});
   wasi.initialize(instance);
   const e = instance.exports;
@@ -35,7 +43,23 @@ async function run({source, files, modules}) {
   return {result, files:outputs};
 }
 
+async function execute(job) {
+  try { return await run(job); }
+  catch (e) {
+    if (e !== needsHighs) throw e;
+    const [{bridge}, module] = await Promise.all([
+      import('./highs.js'), WebAssembly.compileStreaming(fetch('./highs.wasm'))
+    ]);
+    return run(job, {bridge, module});
+  }
+}
+
 self.onmessage = async event => {
-  try { postMessage(await run(event.data)); }
-  catch (error) { postMessage({result:{error:{message:String(error)}},files:[]}); }
+  try { postMessage(await execute(event.data)); }
+  catch (error) {
+    const message = error instanceof WebAssembly.RuntimeError || error instanceof RangeError
+      ? 'The engine stopped unexpectedly. The model may exceed browser memory. No results were accepted.'
+      : 'Could not run this model. ' + error.message;
+    postMessage({result:{error:{message}},files:[]});
+  }
 };

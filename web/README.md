@@ -37,9 +37,12 @@ The page accepts successful LP, MIP, relaxed MIP and MCP solves with both status
 codes equal to 1 and CNS with model status 16 and solve status 1. It declines all other solve records, even if an intermediate
 solve failed and a later one succeeded. No host callbacks, Python, IPOPT or
 MPFR are provided. No support for general nonlinear models is implied.
-The Rust module is limited to 96 MiB. HiGHS, JS and the browser have their
+Displays show up to 500 records. Above 10,000 stored records, the download
+omits the full symbol snapshot. The Rust memory ceiling is 256 MiB. HiGHS, JS and the browser have their
 own allocations. Large jobs can still exhaust memory.
 
+The service worker caches HiGHS for offline use. The worker only loads it
+when the engine calls HiGHS, then restarts the isolated job with the solver.
 The worker uses the same HiGHS C ABI as the engine. A bridge copies CSR
 arrays into a separate Wasm heap and returns primal and dual vectors to
 Rust for checking. Keep the pinned HiGHS version and the declarations in

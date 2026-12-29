@@ -16,6 +16,7 @@ pub extern "C" fn execute() -> *const u8 {
         let mut job: opengams_engine::Job = serde_json::from_slice(b).unwrap();
         job.options.allow_file_io = cfg!(target_os = "wasi");
         job.options.allow_exec = false;
+        job.options.display_limit = Some(500);
         *b = serde_json::to_vec(&opengams_engine::run(&job)).unwrap();
         b.as_ptr()
     })
