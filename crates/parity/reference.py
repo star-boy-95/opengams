@@ -14,6 +14,7 @@ if __name__ == "__main__":
     # Isolated workers (-I) do not have the script directory on sys.path.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import grid_clock
 import reference_pin
 
 ROOT = reference_pin.ROOT
@@ -122,6 +123,7 @@ class Oracle(opengams.GAMSRuntime):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         reads = self.system_inputs = []
+        grid_clock.record(self.grid, reads)
         self.solve_times = []
         lookup = self.system.function
 

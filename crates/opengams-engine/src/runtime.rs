@@ -132,7 +132,7 @@ impl<'a> Runtime<'a> {
             system: Default::default(),
             errorlevel: Default::default(),
             jobs: Default::default(),
-            grid: Default::default(),
+            grid: crate::grid::Grid::new(options).into(),
             loads: 0,
             solves: Vec::new(),
             solve_listings: String::new(),

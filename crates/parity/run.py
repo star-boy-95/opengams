@@ -463,11 +463,13 @@ def reference(job, name, args, folder):
     trusted = (
         not folder and args.trust_fixtures and job.get("options", {}).get("allow_exec")
     )
-    cache = (
-        args.work
-        / "oracle"
-        / (cache_key(job, name) + cache_suffix(job, trusted, args.work))
-    )
+    suffix = cache_suffix(job, trusted, args.work)
+    if not folder and re.search(
+        r"(?i)\b(?:solvelink|readycollect|handle(?:collect|status|submit)|execute_loadhandle)\b",
+        job["source"],
+    ):
+        suffix = ".grid" + suffix
+    cache = args.work / "oracle" / (cache_key(job, name) + suffix)
     if args.refresh or not cache.exists():
         if getattr(args, "skip_uncaptured", False):
             return {"failure": "observation not yet recorded"}, 0
@@ -678,6 +680,12 @@ It never counts toward either equality total.
 The listings group also compares the entire rendered text, including
 spaces, page breaks, equation previews, solve summaries and diagnostics.
 Both listings receive the same solver clock readings.
+
+For parallel solves the harness also records when each worker's completion
+first became visible to the model. Rust still solves every submitted
+problem and checks the result itself. The recorded schedule can delay a
+poll or make it wait, never mark a job successful. Host process numbers
+are recorded separately. Only trusted fixtures can launch processes.
 
 The last column counts identical states immediately before the first
 solve, over jobs where both runs supplied that snapshot. It includes

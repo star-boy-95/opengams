@@ -77,7 +77,7 @@ impl Runtime<'_> {
             [seconds] => self.eval(*seconds, env)?,
             _ => f64::INFINITY,
         };
-        self.grid.borrow_mut().ready(&handles, wait, line)
+        self.grid.borrow_mut().ready(self, &handles, wait, line)
     }
 
     pub(crate) fn grid_call(&self, name: &str, args: &[Id], line: usize, env: &Env) -> Result<f64> {
@@ -108,6 +108,9 @@ impl Runtime<'_> {
         grid.poll()?;
         let errors = grid.messages.len();
         let id = if valid(n) { n as u64 } else { 0 };
+        if name != "handledelete" {
+            grid.observe(self, id, line)?;
+        }
         let result = match name {
             "handlestatus" => grid.jobs.get(&id).map_or(0., |j| j.status().into()),
             "handlecollect" => grid.collect(id)?,

@@ -215,6 +215,13 @@ fixtures, observations or MANAGE data.
   `ipopt_tolerances`, `check_only` and a shared loop budget `max_passes`.
   Enforce a separate wall timeout in the host. `system_inputs` and
   `solve_times` are ordered measurements for deterministic replay.
+  In `system_inputs`, an optional `grid.poll.ID` event (0 or 1) records
+  whether work had finished when first polled. A `grid.wait` event
+  contains the handle that woke a wait, or zero on a timed wait that
+  expired. Once visible a handle stays visible until resubmission.
+  A recording cannot provide the solver result. Rust waits for its own
+  worker or holds an early answer until the event. Without those events,
+  solver jobs become visible immediately on completion.
 - An opt-in host receives `{"start": command, "env": ..., "compile": false}`
   for a background job and returns a positive `pid`. The requests
   `{"job": "jobstatus", "pid": ...}`, `jobkill` and `jobterminate` take
