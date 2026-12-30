@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import heapq
 import math
+import operator
 import time
 from abc import abstractmethod
 from collections import deque
@@ -104,10 +105,10 @@ def _merged(eq: EquationIR, floats: Line, known: Mapping[int, Fraction], vague: 
         value = floats[0] if col < 0 else floats[1].get(col, Fraction(0))
         if not low <= value <= high:
             value = as_written(low / 2 + high / 2)
+        if low <= 0 <= high:  # not even the sign is known
+            vars(eq).setdefault("_unknown", {})[col] = max(-low, high)
         if col < 0:
             const = value
-        elif value and low <= 0 <= high:  # not even the sign is known
-            vars(eq)["_unknown"] = True
         elif value:
             line[col] = value
     return const, line
@@ -153,6 +154,8 @@ def _solve_exactly(
     None if there is none, if it is huge, or if the time is up. It uses the first unknowns it can, or if not ``first`` those
     that keep the equations sparse, which is faster.
     """
+    if (found := _solve_dense(rows, deadline)) is not None:
+        return None if any(is_huge(value) for value in found.values()) else found
     left = [dict(row) for row, _ in rows]
     values = [value for _, value in rows]
     users: dict[int, set[int]] = {}
@@ -199,6 +202,64 @@ def _solve_exactly(
     for pivot, row, value in reversed(solved):
         solution[pivot] = value - sum(a * solution[k] for k, a in row.items() if k in solution)
     return None if any(is_huge(value) for value in solution.values()) else solution
+
+
+def _solve_dense(
+    rows: Sequence[tuple[Mapping[int, Fraction], Fraction]], deadline: float
+) -> Optional[dict[int, Fraction]]:
+    """The solution of a dense system with as many equations as unknowns; None if it is not one, or may be singular.
+
+    Elimination makes all numbers as long as the determinant. Here only one inverse modulo a prime is needed. It gives the
+    solution digit by digit in base ``prime``, until there are enough to tell the only fractions that fit.
+    """
+    size, columns = len(rows), sorted({col for row, _ in rows for col in row})
+    if size < 12 or len(columns) != size or 4 * sum(len(row) for row, _ in rows) < size * size:
+        return None
+    prime, place = 2**127 - 1, {col: k for k, col in enumerate(columns)}
+    matrix, right = [], []
+    limit = 1  # of the determinant and of those with the right side as a column, by Hadamard
+    for row, value in rows:
+        scale = math.lcm(value.denominator, *(a.denominator for a in row.values()))
+        line = [0] * size
+        for col, a in row.items():
+            line[place[col]] = a.numerator * (scale // a.denominator)
+        matrix.append(line)
+        right.append(value.numerator * (scale // value.denominator))
+        limit *= math.isqrt(sum(a * a for a in line) + right[-1] ** 2) + 1
+    work = [[a % prime for a in line] + [int(n == k) for k in range(size)] for n, line in enumerate(matrix)]
+    for k in range(size):
+        pivot = next((n for n in range(k, size) if work[n][k]), None)
+        if pivot is None or time.perf_counter() >= deadline:
+            return None
+        work[k], work[pivot] = work[pivot], work[k]
+        factor = pow(work[k][k], -1, prime)
+        top = work[k] = [a * factor % prime for a in work[k]]
+        for n, line in enumerate(work):
+            if n != k and (factor := line[k]):
+                work[n] = [(a - factor * b) % prime for a, b in zip(line, top)]
+    inverse = [line[size:] for line in work]
+    digits: list[list[int]] = []
+    power = 1
+    while power <= 2 * limit * limit:
+        if time.perf_counter() >= deadline:
+            return None
+        digits.append([sum(map(operator.mul, line, right)) % prime for line in inverse])
+        right = [(value - sum(map(operator.mul, line, digits[-1]))) // prime for value, line in zip(right, matrix)]
+        power *= prime
+    solution, common = {}, 1
+    for col, places in zip(columns, zip(*digits)):
+        value = 0
+        for digit in reversed(places):
+            value = value * prime + digit
+        value = value * common % power
+        last, a, b = power, 0, 1  # Euclid's algorithm: value*b = rest modulo power
+        rest = value if 2 * value < power else value - power
+        while abs(rest) > limit:
+            quotient = last // rest
+            last, rest, a, b = rest, last - quotient * rest, b, a - quotient * b
+        solution[col] = Fraction(rest, b * common)
+        common *= abs(b)
+    return solution
 
 
 def valid_weights(cuts: Sequence[Cut], duals: Sequence[float], sign: float) -> dict[int, Fraction]:
@@ -359,7 +420,8 @@ class _Claim:
     @cached_property
     def cuts(self) -> list[Cut]:
         cuts = [(eq.sense, written_row(eq)) for eq in self.used]
-        if any("_unknown" in vars(eq) for eq in self.used):
+        if any(size * (max(abs(self.low[col]), abs(self.high[col])) if col >= 0 else 1.0) > SAME_ROW
+               for eq in self.used for col, size in vars(eq).get("_unknown", {}).items()):
             raise ArithmeticError("a coefficient whose sign is not known")
         return cuts
 
