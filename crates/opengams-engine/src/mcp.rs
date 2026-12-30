@@ -94,7 +94,9 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
     let verified = certificate::solved(p, &x);
     let (model_status, solve_status) = if verified {
         (1, 1)
-    } else if certificate::unproven(p, &x) || status == 1 && gradient::misled(p, &x) {
+    } else if certificate::unproven(p, &x)
+        || status == 1 && (gradient::misled(p, &x) || certificate::within_tolerance(p, &x))
+    {
         (7, 4)
     } else if status == 1 {
         (5, 1)
@@ -265,6 +267,13 @@ mod tests {
             ("w*r/4-w/2", 2., true),
             ("y*(r*w-w)", 1., true),
             ("sqrt(y+r*w-w)-sqrt(y)", 1., true),
+            // The factor 0 is a product or a power, as in FD*WF*WD.
+            ("sqrt(y)*(r*r*w)", 0., true),
+            ("sqrt(y+r*r*w)-sqrt(y)", 0., true),
+            ("r**1.5*w", 0., true),
+            ("w**r-1", 0., true),
+            ("r**1.5*w-w", 1., true),
+            ("sqrt(3)*y-sqrt(3)*y+r*w", 0., true),
             ("(1e16+1-1e16)*w", 1., false),
         ] {
             for (kind, pairs, done) in [("mcp", "e.y,f.s", 1), ("cns", "e,f", 16)] {
@@ -282,6 +291,56 @@ mod tests {
                     "{term}: {out}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_zero_factor_does_not_hide_an_undefined_one() {
+        // With q = -1 and o = 0 neither factor has a value.
+        for term in ["r*log(q)*w", "(r/o)*w", "(r*(1/o))*w", "w*(r*q**0.5)"] {
+            let out = run(&Job {
+                source: format!(
+                    "variables y,r,w,q,o; r.fx=0; q.fx=-1; o.fx=0; y.l=1; equation e;
+                     e.. sqr(y)=e=2+{term}; model m/e.y/; m.holdfixed=1;
+                     solve m using mcp;"
+                ),
+                ..Default::default()
+            });
+            assert_ne!(out["solves"][0]["model_status"], 1, "{term}: {out}");
+        }
+    }
+
+    #[test]
+    fn a_violation_below_the_tolerance_is_not_infeasible() {
+        // No x solves the row, but its value at 0 is only 1e-8.
+        for (gap, status) in [("1e-8", 7), ("1e-3", 5)] {
+            let out = run(&Job {
+                source: format!(
+                    "variable x; equation e; x.l=0.1; e.. sqr(x)=e=-{gap}; model m/e.x/;
+                     option mcp=mcp; solve m using mcp;"
+                ),
+                ..Default::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], status, "{out}");
+        }
+    }
+
+    #[test]
+    fn a_dropped_column_beside_a_constant_without_exact_value() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The row is linear, but sqrt(2) has no exact value.
+        for (kind, pairs, done) in [("mcp", "e.y,f.s", 1), ("cns", "e,f", 16)] {
+            let out = run(&Job {
+                source: format!(
+                    "variables y,r,w,s; r.fx=0; y.l=1; s.l=1; equations e,f;
+                     e.. sqr(y)=e=2; f.. 2*s+0.1*y=e=sqrt(2)+0.7+r*w;
+                     model m/{pairs}/; m.holdfixed=1; solve m using {kind};"
+                ),
+                ..Default::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], done, "{out}");
         }
     }
 
