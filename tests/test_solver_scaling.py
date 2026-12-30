@@ -111,6 +111,30 @@ class BuiltinStoppingTests(unittest.TestCase):
                     self.assertEqual(r.solver_name, "auglag")
                     self.assertTrue(r.is_optimal if factor == 1 else not r.is_optimal or abs(r.objective_value + 2) < 1e-6, r.message)
 
+    def test_saddle_that_mixes_variables(self):
+        """The objective falls along x1 = x2 only, or x1 = x2 = x3. Also in the last case, but not with less weight."""
+        for n, term, row, is_saddle in (
+            (17, "3*x('i1')*x('i2')", "", True), (40, "3*x('i33')*x('i34')", "", True), (17, "2*x('i1')*x('i2')", "", False),
+            (17, "1.5*(x('i1')*x('i2') + x('i2')*x('i3') + x('i1')*x('i3'))", "", True), (64, "x('i1')*x('i2')", "", False),
+            (20, "3*x('i1')*x('i2')", "g.. sum(i, x(i)) =e= 0;", True), (20, "x('i1')*x('i2')", "g.. sum(i, x(i)) =e= 0;", False),
+        ):
+            with self.subTest(n=n, term=term, row=row):
+                _, r = solve(f"Set i /i1*i{n}/; Variables x(i), z; Equations f{', g' if row else ''}; f.. z =e= sum(i, sqr(x(i))) - {term}; "
+                             f"{row} x.lo(i) = -1; x.up(i) = 1; Model m /all/; Solve m using nlp min z;", "auglag")
+                if is_saddle:
+                    self.assertFalse(r.is_optimal and r.objective_value > -0.1, r.message)
+                else:
+                    self.assertTrue(r.is_optimal and abs(r.objective_value) < 1e-9, r.message)
+
+    def test_saddle_that_is_flat(self):
+        """All second derivatives are 0. Along x1 = x2 the objective still falls, unless the last factor is small."""
+        for factor, is_saddle in ((3, True), (1, False)):
+            _, r = solve("Set i /i1*i17/; Variables x(i), z; Equations f; f.. z =e= sum(i, power(x(i), 4)) - "
+                         f"{factor}*sqr(x('i1'))*sqr(x('i2')); x.lo(i) = -1; x.up(i) = 1; Model m /all/; Solve m using nlp min z;", "auglag")
+            self.assertAlmostEqual(r.objective_value, -1.0 if is_saddle else 0.0, places=6, msg=r.message)
+            self.assertTrue(r.is_optimal, r.message)
+
+
     def test_local_minimum_before_a_barrier(self):
         for sign in (1, -1):
             _, r = solve(f"Variables x,y,z; Equations o,g; o.. z=e={sign}*sqr(x-10000)*(1-2*(x-10000)); "
