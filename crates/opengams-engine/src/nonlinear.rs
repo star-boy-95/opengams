@@ -5,8 +5,11 @@ pub(crate) mod complementarity;
 mod constant;
 mod local;
 mod primal;
+mod restart;
+pub(crate) use restart::solve_with_restarts;
 mod scaling;
 pub(crate) mod square;
+mod units;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::{Problem, Row};
@@ -104,6 +107,9 @@ pub(crate) struct System {
     disputed: bool,
     weak: bool,
     descent: bool,
+    /// The candidate was found in other units. It has no evidence from
+    /// its own search here, so every restart has to return to it.
+    elsewhere: bool,
     line: usize,
 }
 impl System {
@@ -144,6 +150,7 @@ impl System {
             disputed: false,
             weak: false,
             descent: false,
+            elsewhere: false,
             line: s.line,
         })
     }
@@ -187,6 +194,20 @@ impl System {
             }
             options.bound_relax = 0.;
         }
+    }
+    /// An acceptable or merely feasible end can still converge from there.
+    fn polished(&mut self, p: &Problem, start: &[f64]) -> Result<Candidate> {
+        let c = self.candidate(p, start, false)?;
+        if matches!(c.status, 1 | 6)
+            && self.iterations < self.limit.iterations
+            && self.remaining() > 0.
+        {
+            let polished = self.candidate(p, &c.primal, true)?;
+            if polished.status == 0 {
+                return Ok(polished);
+            }
+        }
+        Ok(c)
     }
     fn allowed_leak(&self, c: &Candidate) -> f64 {
         let obj = self
@@ -570,7 +591,7 @@ pub(crate) fn solve_from(
     }
     let start = p.cols.iter().map(|v| v.initial).collect::<Vec<_>>();
     if s.kind == "cns" {
-        let c = system.candidate(p, &start, false)?;
+        let c = system.root(p, s, &start)?;
         return square::finish(p, s, &mut system, c, automatic).map(Attempt::Final);
     }
     if let Some((row, price)) = crate::proof::constant_objective(p) {
@@ -634,18 +655,12 @@ pub(crate) fn solve_from(
 }
 
 fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Result<Solution> {
-    let mut c = system.candidate(p, start, false)?;
-    if matches!(c.status, 1 | 6)
-        && system.iterations < system.limit.iterations
-        && system.remaining() > 0.
-    {
-        let polished = system.candidate(p, &c.primal, true)?;
-        if polished.status == 0 {
-            c = polished;
-        }
-    }
+    let mut c = system.polished(p, start)?;
+    let found = system.minimum_in_units(p, s, &mut c)?;
     let undefined = c.status == 0 && undefined_free_row(p, &c.primal);
-    let (model_status, solve_status, levels) = if c.status == 0 && !undefined {
+    let (model_status, solve_status, levels) = if let Some(levels) = found {
+        (2, 1, levels)
+    } else if c.status == 0 && !undefined {
         system.verify(p, &mut c, Some(s))?
     } else {
         // Iteration, resource and evaluation failures still carry the

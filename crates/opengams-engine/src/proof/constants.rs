@@ -4,7 +4,7 @@
 use super::{Exact, Step, interval_of};
 use crate::arithmetic::Op;
 use crate::error::{Diagnostic, Result};
-use crate::generate::{Column, Problem};
+use crate::generate::{Column, Problem, Row};
 use crate::results::Solution;
 use num_traits::{Signed, ToPrimitive, Zero};
 
@@ -210,6 +210,44 @@ fn holds_as_written(sense: &str, ops: &[Step], cols: &[Column]) -> bool {
     value.is_some_and(|v| !super::violates(sense, &v, &super::Q::zero()))
 }
 
+/// Only fixed columns are left in the collected row.
+fn constant(p: &Problem, row: &Row) -> bool {
+    let fixed = |j: usize| p.cols[j].lo == p.cols[j].up;
+    if let Some(a) = &row.affine {
+        a.terms.keys().all(|&j| fixed(j))
+    } else {
+        row.folded.iter().all(|step| match *step {
+            Step::Column(j) => fixed(j),
+            Step::Absent(_) => false,
+            _ => true,
+        })
+    }
+}
+
+/// IPOPT counts an equation without a free column against the degrees
+/// of freedom. Leave out those that hold as written for every value
+/// within the bounds. The result has no such row and none is lost
+/// silently: a free row still has its level and needs a value.
+#[cfg(feature = "native")]
+pub(crate) fn without_constant_rows(p: &Problem) -> Option<Problem> {
+    let mut rest = p.clone();
+    let mut changed = false;
+    for (row, new) in p.rows.iter().zip(&mut rest.rows) {
+        if row.sense == "e"
+            && row.pair.is_none()
+            && constant(p, row)
+            && matches!(
+                holds(row.sense, bounds(&row.expression, &p.cols)),
+                Verdict::Holds(_)
+            )
+        {
+            new.sense = "n";
+            changed = true;
+        }
+    }
+    changed.then_some(rest)
+}
+
 fn gap_text(gap: f64) -> String {
     let sci = format!("{gap:.5e}");
     let Some((m, e)) = sci.split_once('e') else {
@@ -298,17 +336,7 @@ impl Decisions {
             if row.sense == "n" || row.pair.is_some() {
                 continue;
             }
-            let fixed_column = |j: usize| p.cols[j].lo == p.cols[j].up;
-            let constant = if let Some(a) = &row.affine {
-                a.terms.keys().all(|&j| fixed_column(j))
-            } else {
-                row.folded.iter().all(|step| match *step {
-                    Step::Column(j) => fixed_column(j),
-                    Step::Absent(_) => false,
-                    _ => true,
-                })
-            };
-            if !constant {
+            if !constant(p, row) {
                 continue;
             }
             match holds(row.sense, bounds(&row.expression, &p.cols)) {

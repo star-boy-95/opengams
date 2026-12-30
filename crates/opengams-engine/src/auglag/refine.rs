@@ -182,7 +182,7 @@ impl Refinement<'_> {
         let m = self.model;
         let linear = !self.ipopt && m.p.rows.iter().all(|r| r.affine.is_some());
         if !linear && sizes.is_empty() {
-            sizes = large_units(m.p, start);
+            sizes = large_units(m.p, start, 1);
         }
         let mut retry = Retry::new(m, start, sizes, Scale::Start)?;
         let solution = if linear {

@@ -29,6 +29,8 @@ pub(crate) use feasibility::{RowLimits, RowSlack};
 pub(crate) mod uncertainty;
 
 mod constants;
+#[cfg(feature = "native")]
+pub(crate) use constants::without_constant_rows;
 pub(crate) use constants::{Decisions, sign};
 
 /// Find an affine equality that still fixes the objective after fixing
