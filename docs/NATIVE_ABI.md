@@ -93,10 +93,20 @@ them. While the host serves one, it can ask for the state with
 `{"get":"*"}`. An error of the function ends the program, and Python raises
 the original exception. The first call makes the file changes final.
 
+## Finished models
+
+`opengams.api` and `solve_problem` pass a finished model on as a program:
+column j is the variable `vj`, row i the scalar equation `ri`. Bounds, levels
+and types travel in `context`, so no number is rounded in text. Python then
+puts the reply back in the order of the model and the user's names into the
+messages. `Model.solve` passes the equations as they were written, so the
+engine checks the result on those; `solve_problem` has only the finished ones.
+
 ## ABI 6
 
 ABI 6 adds `export`, `callbacks` and `context` to the options, and `export`
-and `carry` to the reply.
+and `carry` to the reply. With an error, `results_read` lists the models whose
+results the failed statement read. MANAGE needs it to explain an `abort`.
 
 Jobs pass `undo` to have their file changes taken back. The reply to an
 unsupported job has `restart` set if the folder is as before. Older wheels

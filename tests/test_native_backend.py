@@ -15,6 +15,8 @@ import sys
 import tempfile
 import time
 import unittest
+import warnings
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1025,10 +1027,101 @@ endEmbeddedCode b;"""
             self.assertEqual(opengams.run_gams(src, base_dir=folder, allow_exec=True).params["b"].get(()), 43)
 
 
+@unittest.skipUnless(WHEEL, "install opengams-fast for integration tests")
+class PythonModels(unittest.TestCase):
+    """Models of opengams.api and finished problems in both engines."""
+
+    def setUp(self):
+        self.addCleanup(_native_client.close)
+        c = self.c = opengams.Container()
+        self.i = opengams.Set(c, "i", ["a", "b c"])
+        self.x = opengams.Variable(c, "x", domain=[self.i], type="positive")
+        self.z = opengams.Variable(c, "z")
+        self.need, self.goal = opengams.Equation(c, "need", domain=[self.i]), opengams.Equation(c, "goal")
+        self.need.define(lambda i: self.x[i] >= (2 if i == "a" else 3))
+        self.goal.define(self.z == opengams.Sum(self.x[i] for i in self.i))
+
+    def both(self, solve):
+        """The answer of Rust, which must be that of Python; the Python engine may not help."""
+        with backend("python"):
+            expected = solve()
+        with backend("rust"), patch("opengams.solvers.registry.SolverRegistry.solve", side_effect=AssertionError):
+            found = solve()
+        self.assertEqual((found.model_status, found.solve_status), (expected.model_status, expected.solve_status))
+        for name in ("primal", "duals", "reduced_costs", "equation_levels"):
+            a, b = getattr(found, name), getattr(expected, name)
+            self.assertEqual(len(a), len(b), name)
+            for x, y in zip(a, b):
+                self.assertAlmostEqual(x, y, 5, name)
+        if expected.objective_value is not None:
+            self.assertAlmostEqual(found.objective_value, expected.objective_value, 5)
+        return found
+
+    def test_linear_model(self):
+        result = self.both(lambda: opengams.Model(self.c, "m", problem="lp", objective=self.z).solve())
+        self.assertAlmostEqual(result.objective_value, 5)
+        self.assertAlmostEqual(self.x.l["b c"], 3)
+
+    def test_a_variable_that_cancels_out(self):
+        gone = opengams.Variable(self.c, "gone")
+        self.goal.define(self.z == self.x["a"] + self.x["b c"] + 1e3 + gone - gone)
+        self.assertAlmostEqual(
+            self.both(lambda: opengams.Model(self.c, "m", problem="lp", objective=self.z).solve()).objective_value, 1005)
+
+    def test_nonlinear_model_from_its_level(self):
+        self.goal.define(self.z == (self.x["a"] - 4)**2 + opengams.exp(self.x["b c"] - 3) - self.x["b c"] / (1 + self.x["a"]))
+        self.x.l["a"] = 5
+        self.both(lambda: opengams.Model(self.c, "m", problem="nlp", objective=self.z).solve())
+
+    def test_finished_problems(self):
+        for source in (
+            "Positive Variable x; Equation f; f.. x*x + x =g= 6; x.l = 1; Model m /f.x/; Solve m using mcp;",
+            "Variable x, y; Equation a, b; a.. x*y =e= 6; b.. x - y =e= 1; x.l = 2; y.l = 2; Model m /all/; Solve m using cns;",
+            "Integer Variable n; n.up = 9; Variable z; Equation e, f; e.. z =e= 3*n; f.. 2*n =g= 5; Model m /all/; Solve m using mip min z;",
+            "Variable x, z; Equation e, f; e.. z =e= x; f.. x + 1 =l= 0; x.lo = 0; Model m /all/; Solve m using lp min z;",
+        ):
+            with self.subTest(source):
+                with backend("python"):
+                    problem = opengams.run_gams(source).solves[-1].problem
+                self.both(lambda: opengams.solve_problem(problem))
+
+    def test_messages_name_the_users_symbols(self):
+        from opengams._native_solve import renamed
+
+        with backend("python"):
+            problem = opengams.run_gams("Variable z, y(*); Equation e; e.. z =e= y('b c'); Model m /e/; Solve m using lp min z;").solves[0].problem
+        self.assertEqual(renamed("r0 at v1, not v9 or rv0", problem), f"e at {problem.variables[1].full_name}, not v9 or rv0")
+
+    def test_options_of_ipopt(self):
+        with backend("python"):
+            problem = opengams.run_gams("Variable x, z; Equation e; e.. z =e= sqr(x - 1); Model m /e/; Solve m using nlp min z;").solves[0].problem
+
+        def tuned(**options):
+            return replace(problem, options={**problem.options, "ipopt_options": options})
+
+        with backend("rust"):
+            self.assertAlmostEqual(opengams.solve_problem(tuned(tol=1e-10, constr_viol_tol=1e-10)).objective_value, 0)
+            with self.assertRaisesRegex(NotSupportedError, "ipopt_options"):
+                opengams.solve_problem(tuned(mu_init=0.1))
+        with backend("auto"), contextlib.redirect_stderr(io.StringIO()) as log:
+            self.assertTrue(opengams.solve_problem(tuned(mu_init=0.1)).is_optimal)
+        self.assertRegex(log.getvalue(), "^OpenGAMS: using Python .ipopt_options")
+
+
 class StartTests(unittest.TestCase):
+    def test_a_parsed_program_is_outdated(self):
+        from opengams.lang.parser import parse_gams
+
+        with self.assertWarnsRegex(DeprecationWarning, "run_source") as seen:
+            opengams.GAMSRuntime().run_program(parse_gams("Scalar a;"))
+        self.assertEqual(seen.filename, __file__)
+        with warnings.catch_warnings(), backend("python"):
+            warnings.simplefilter("error")
+            opengams.run_gams("Scalar a;")
+
     def test_the_command_line_loads_no_python_engine(self):
         code = (
-            "import sys, opengams.cli, opengams.doctor, opengams.gdx.ogdx, opengams._native_results\n"
+            "import sys, opengams.cli, opengams.doctor, opengams.manage, opengams.gdx.ogdx, opengams._native_results\n"
             "print([n for n in ('evaluator', 'parser', 'preprocessor', 'compile_check', 'runtime') if 'opengams.lang.' + n in sys.modules])"
         )
         out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=Path(__file__).parents[1])

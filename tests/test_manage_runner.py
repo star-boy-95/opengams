@@ -7,6 +7,7 @@ fast with zero third-party dependencies.
 
 from __future__ import annotations
 
+import importlib.util
 import _thread
 import atexit
 import contextlib
@@ -531,6 +532,28 @@ class TestPreflightAndSafety(unittest.TestCase):
         self.assertEqual(len(notices), invoke.call_count)
         self.assertEqual(invoke.call_count, len(result.steps))
         self.assertTrue(all(line.endswith("(a gap)") for line in notices), notices)
+
+    @unittest.skipUnless(importlib.util.find_spec("opengams_fast"), "needs opengams-fast")
+    def test_rust_runs_every_step_and_check_without_the_python_engine(self) -> None:
+        from opengams.lang.session import Runtime
+
+        def run():
+            shutil.rmtree(self.proj / "runs", ignore_errors=True)
+            result = run_project(self.proj, country="SYN", to_year=2016, scenarios=("none",), trust_model=True,
+                                 skip_preflight=True, sam_sensitivity=True, sensitivity_perturbations=1)
+            self.assertEqual(result.status, "completed")
+            return result, [(name, [(s["model_name"], s["model_status"]) for s in step.solves])
+                            for name, step in result.steps.items()] + [result.sam_sensitivity.perturbations[0]["solved"]]
+
+        expected = run()[1]
+        stop = AssertionError("the Python engine")
+        with (
+            mock.patch.dict(os.environ, OPENGAMS_BACKEND="rust"),
+            mock.patch.object(Runtime, "in_python", side_effect=stop),
+            mock.patch("opengams.solvers.registry.SolverRegistry.solve", side_effect=stop),
+        ):
+            result, found = run()
+        self.assertEqual(found, expected)
 
     def test_unsafe_country_or_scenario_rejected_before_creating_run_dir(self) -> None:
         for bad_country in ("../evil", "GHA\n$call rm", "GHA;bad", ".hidden"):

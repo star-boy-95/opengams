@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import time
+import warnings
 from contextlib import contextmanager, suppress
 from dataclasses import replace
 from fractions import Fraction
@@ -296,9 +297,15 @@ class GAMSRuntime(Runtime, Loader):
             allow_exec=self.allow_exec,
             gams_args=self.gams_args,
         )
-        return self.run_program(program)
+        return self._run_program(program)
 
     def run_program(self, program: ast.Program) -> ExecutionContext:
+        """Outdated since 0.8.0: runs a parsed program, always in the Python engine. Use ``run_source``."""
+        warnings.warn("GAMSRuntime.run_program works only with the Python engine and will be removed together with it. "
+                      "Use run_source with the text of the program", DeprecationWarning, stacklevel=2)
+        return self._run_program(program)
+
+    def _run_program(self, program: ast.Program) -> ExecutionContext:
         from opengams._backend import check_continuation
 
         check_continuation(self)

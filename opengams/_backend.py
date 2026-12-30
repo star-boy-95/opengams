@@ -236,7 +236,7 @@ def export(rt, source, form):
         allow_exec=rt.allow_exec, gams_args=rt.gams_args,
     )
     rt.check_only = not _program_needs_full_execution(program)
-    ctx = rt.run_program(program)
+    ctx = rt._run_program(program)
     if not ctx.solves:
         return None, ctx.params.keys()
     write = export_cplex_lp if form == "lp" else export_mps
