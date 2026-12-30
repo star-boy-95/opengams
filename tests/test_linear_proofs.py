@@ -22,7 +22,7 @@ from opengams.gdx.model import NA
 from opengams.ir import (
     EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VariableIR, VarType,
 )
-from opengams.solvers.duality import _Claim, _solve_dense, _solve_exactly, is_unproven
+from opengams.solvers.duality import _Claim, _solve_dense, _solve_exactly, confirm, is_unproven
 from opengams.solvers.external import _highs_gave_up, _interpret_highs_result
 from opengams.solvers.registry import DEFAULT_REGISTRY
 from opengams.solvers.simplex import SimplexLPSolver, _solve_in_rationals
@@ -698,6 +698,27 @@ class ConditionTests(unittest.TestCase):
 
 
 class ProofTests(unittest.TestCase):
+    def test_reconstructed_objective_sets_the_gap(self):
+        for kind, declaration, y in (("lp", "positive", 0.5), ("mip", "binary", 0.0)):
+            p = run_gams(f"""
+                positive variable x; {declaration} variable y; x.up=1; y.up=1;
+                variable z; equation f; f.. z=e=1e16*x+y-1e16;
+                model m/all/; solve m using {kind} max z;
+            """).solves[0].problem
+            self.assertEqual([v.symbol for v in p.variables], ["z", "x", "y"])
+            for rel in (1e-6, 5e-7, 0.0):
+                for level in (y, 1.0):
+                    with self.subTest(kind=kind, optcr=rel, level=level):
+                        z = -1e7 + level
+                        rough = SolveResult("rough", SolveStatus.NORMAL_COMPLETION, OPTIMAL,
+                                            primal=[z, 1 - 1e-9, level], objective_value=z, duals=[1.0])
+                        exact = replace(rough, primal=[1.0, 1.0, 1.0], objective_value=1.0)
+                        problem = replace(p, options={**p.options, "optcr": rel, "optca": 0.0 if not rel else 1e-9})
+                        result = confirm(problem, rough, lambda lp: exact)
+                        self.assertEqual(result.is_optimal, level == 1)
+                        if result.is_optimal:
+                            self.assertEqual(result.objective_value, 1)
+
     def test_a_fixed_variable_is_a_constant(self):
         """The row as written has 3*0.4 for 3*y, which is no difference. A coefficient that almost cancels is one."""
         for factor, is_misread in (("3", False), ("0.1", False), ("sqrt(2)", False), ("1e9*(sqrt(2)*sqrt(2) - 2 - 1e-16)", True)):
