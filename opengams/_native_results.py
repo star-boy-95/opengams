@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
+
 from opengams import errors
-from opengams.gdx.model import EPS, FIELDS, NA, UNDF, fold_label
+from opengams.gdx.model import EPS, FIELDS, NA, UNDF, fold_label, is_eps, is_na
 from opengams.ir import (
     EqSense,
     EquationIR,
@@ -60,6 +62,14 @@ def number(value):
     return _SPECIAL[value] if isinstance(value, str) else value
 
 
+def pack(x):
+    if math.isnan(x):
+        return "NA" if is_na(x) else "UNDF"
+    if math.isinf(x):
+        return "INF" if x > 0 else "-INF"
+    return "EPS" if is_eps(x) else float(x)
+
+
 def records(rows):
     return {tuple(key): number(x) for key, x in rows}
 
@@ -88,11 +98,10 @@ def expression(steps):
     return node
 
 
-def solve(ctx, item):
+def problem(ctx, item):
     data = item["problem"]
-    report = named(item["report"])
     objective = data["objective"]
-    problem = OptimizationProblem(
+    out = OptimizationProblem(
         item["model"], ProblemType(item["type"]), ObjSense.MAX if data["maximize"] else ObjSense.MIN,
         objective, 0 if objective else -1, options=data["options"],
     )
@@ -100,11 +109,11 @@ def solve(ctx, item):
         kind = VarType(col["type"])
         if item["type"] in ("rmip", "rminlp", "rmiqcp") and kind in (VarType.BINARY, VarType.INTEGER):
             kind = VarType.POSITIVE
-        problem.variables.append(VariableIR(
+        out.variables.append(VariableIR(
             j, name, tuple(key), kind, number(col["lower"]), number(col["upper"]),
             number(col["initial"]), col["description"], number(col["scale"]),
         ))
-    names = ctx.full_names(problem.variables)
+    names = ctx.full_names(out.variables)
     for i, ((name, key), row) in enumerate(zip(item["rows"], data["rows"], strict=True)):
         eq = EquationIR(
             i, name, tuple(key), EqSense(f"={row['sense']}="), rhs=number(row["rhs"]),
@@ -119,17 +128,26 @@ def solve(ctx, item):
             eq.nl_node = expression(row["steps"])
             eq.nl_eval = eq.nl_node.eval_and_grad
             eq.expr_text = "<nonlinear expression>"
-        problem.equations.append(eq)
-    result = SolveResult(
+        out.equations.append(eq)
+    return out
+
+
+def result(item):
+    report = named(item["report"])
+    return SolveResult(
         report["solver_name"], SolveStatus(item["solve_status"]), ModelStatus(item["model_status"]),
         objective_value=number(item["objective"]), best_bound=number(item["best_bound"]),
         mip_gap=number(item["mip_gap"]), nodes=item["nodes"], iterations=report["iterations"],
         solve_time=report["solve_time"], message="Model checked (solve skipped)" if item["solver"] == "check-only" else report["message"],
         **{k: list(map(number, item[k])) for k in ("primal", "reduced_costs", "equation_levels", "duals")},
     )
+
+
+def solve(ctx, item):
+    record = SolveRecord(item["line"], item["model"], problem(ctx, item), result(item))
     model = ctx.models[item["model"]]
-    model.last_problem, model.last_result = problem, result
-    return SolveRecord(item["line"], item["model"], problem, result)
+    model.last_problem, model.last_result = record.problem, record.result
+    return record
 
 
 def named(report):

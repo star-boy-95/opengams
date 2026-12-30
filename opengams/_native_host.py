@@ -7,13 +7,13 @@ and supplies a lazy, read-only view of its data for each one.
 
 from __future__ import annotations
 
-import math
 import os
 
+from opengams._native_results import number, pack
 from opengams.errors import NotSupportedError, OpenGAMSError, SourceError
 from opengams.gdx.connect import run_block
 from opengams.gdx.exchange import LoadItem
-from opengams.gdx.model import EPS, NA, UNDF, GdxSymbol, fold_label, is_eps, is_na
+from opengams.gdx.model import GdxSymbol, fold_label
 from opengams.lang.embedded import EmbeddedPython, PythonGlobals
 from opengams.lang.external import (
     ignore_case,
@@ -21,21 +21,6 @@ from opengams.lang.external import (
     start_command,
 )
 from opengams.lang.preprocessor import scratch_dir
-
-SPECIAL = {"NA": NA, "UNDF": UNDF, "EPS": EPS, "INF": math.inf, "-INF": -math.inf}
-
-
-def unpack(x):
-    return SPECIAL[x] if isinstance(x, str) else x
-
-
-def pack(x):
-    if math.isnan(x):
-        return "NA" if is_na(x) else "UNDF"
-    if math.isinf(x):
-        return "INF" if x > 0 else "-INF"
-    return "EPS" if is_eps(x) else float(x)
-
 
 def record(kind, value, convert):
     if kind == "set":
@@ -98,7 +83,7 @@ class Session:
         if info is None:
             return None
         info["records"] = {
-            tuple(key): record(info["kind"], value, unpack)
+            tuple(key): record(info["kind"], value, number)
             for key, value in info["records"]
         }
         return GdxSymbol(**info)

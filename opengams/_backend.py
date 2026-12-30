@@ -137,8 +137,13 @@ def check_continuation(rt):
 
 def run(rt, source, *, manage_targets=None, on_report=None):
     """Run the program in Rust, or return None if Python has to run it."""
+    callbacks = None
+    if (rt.solve_callback or rt.record_solve) and manage_targets is None:
+        from opengams._native_callbacks import Callbacks
+
+        callbacks = Callbacks(rt)
     out = _attempt(
-        rt, source, manage_targets, output="summary" if on_report else "detailed"
+        rt, source, manage_targets, callbacks, output="summary" if on_report else "detailed"
     )
     if out is None:
         return None
@@ -153,6 +158,8 @@ def run(rt, source, *, manage_targets=None, on_report=None):
     elif "error" not in out:
         rt.ctx.log = out["log"]
         rt.ctx.values_read = out["values_read"]
+    if callbacks:
+        callbacks.finish(rt.ctx, out.get("error"))
     if "error" in out:
         raise diagnostic(out["error"])
     return rt.ctx
@@ -187,7 +194,7 @@ def export(rt, source, form):
     return write(ctx.solves[-1].problem, ctx.full_names), ctx.params.keys()
 
 
-def _attempt(rt, source, manage_targets=None, **options):
+def _attempt(rt, source, manage_targets=None, callbacks=None, **options):
     """The engine's reply, or None if Python has to run the program.
 
     The engine works in the model's own folder. It parses the whole program
@@ -201,14 +208,18 @@ def _attempt(rt, source, manage_targets=None, **options):
     if engine is None:
         return None
     host_solvers = _host_solvers()
+    if callbacks and rt.solve_callback:
+        host_solvers = []  # its choice is the caller's
+        options["callbacks"] = {"solve": True, "record": rt.record_solve is not None}
+    elif callbacks:
+        options["callbacks"] = {"record": True}
     if str(rt.forced_solver or "").lower() in host_solvers:
         reason = f"solver {rt.forced_solver} works only with the Python engine"
         if mode == "auto":
             fallback(reason, filename=rt.filename)
             return None
         raise NotSupportedError(f"Not supported by the Rust engine: {reason}")
-    callbacks = (rt.solve_callback or rt.record_solve) and manage_targets is None
-    if callbacks or any(
+    if any(
         (
             rt.ctx.names,
             rt.ctx.sets,
@@ -219,11 +230,7 @@ def _attempt(rt, source, manage_targets=None, **options):
             rt.ctx.source,
         )
     ):
-        reason = (
-            "a Python callback is used during solves"
-            if callbacks
-            else "the program continues an earlier run"
-        )
+        reason = "the program continues an earlier run"
         if mode == "auto":
             fallback(reason, filename=rt.filename)
             return None
@@ -268,6 +275,14 @@ def _attempt(rt, source, manage_targets=None, **options):
         from opengams._native_host import Session
 
         host = Session(request["directory"]).handle
+    if callbacks:
+        services = host
+
+        def host(message, ask):
+            if "solve" in message or "solved" in message:
+                return callbacks.handle(message, ask)
+            return services(message, ask)
+
     out = invoke(engine, payload, host)
     if "unsupported" in out and "error" not in out:
         gap = out["unsupported"]

@@ -84,13 +84,11 @@ class Selection(unittest.TestCase):
             with backend("python"), patch.object(_backend, "select", return_value=("python", None)):
                 rt.run_source("scalar x;")
             rt.run_source("x=2;")
-            for callback in ("record_solve", "solve_callback"):
-                opengams.GAMSRuntime(**{callback: lambda *a: None}).run_source("scalar x;")
             for value in (float("inf"), float("nan")):
                 opengams.run_gams("scalar a /1/;", param_overrides={"a": value})
             lines = log.getvalue().splitlines()
-            self.assertEqual(len(lines), 5)
-            for reason, line in zip(["continues"] + ["callback"] * 2 + ["unsupported input"] * 2, lines):
+            self.assertEqual(len(lines), 3)
+            for reason, line in zip(["continues"] + ["unsupported input"] * 2, lines):
                 self.assertRegex(line, rf"using Python \(.*{reason}")
 
     def test_a_second_program_continues_only_in_python(self):
@@ -893,6 +891,49 @@ execute_unload 'result.gdx', a, b, c, z;
             with backend("python"):
                 ctx = opengams.run_gams("scalar a; execute_load 'data.gdx',a;", base_dir=folder)
             self.assertEqual(ctx.params["a"].get(()), 42)
+
+    def test_the_callers_functions_see_the_same_in_both_engines(self):
+        source = """set i /a, 'B c'/; parameter d(i) /a 1, 'b c' 2/; positive variable x(i); variable z; equation o, c(i);
+o.. z =e= sum(i, d(i)*x(i)); c(i).. x(i) =g= d(i); model m /all/; option lp = simplex;
+loop(i, d(i) = d(i) + 1; solve m using lp minimizing z;); scalar q; q = z.l;"""
+
+        def run(solve, record):
+            seen = []
+
+            def solver(problem, name):
+                seen.append((name, problem.equations[1].expr_text, problem.variables[1].full_name, dict(rt.ctx.params["d"].values)))
+                return opengams.solve_problem(problem, name)
+
+            def sink(rec):
+                seen.append((rec.line, rec.result.primal, rec.problem.num_vars, dict(rt.ctx.vars["x"].level)))
+
+            rt = opengams.GAMSRuntime(solve_callback=solver if solve else None, record_solve=sink if record else None)
+            ctx = rt.run_source(source)
+            last = ctx.models["m"].last_result
+            return seen, len(ctx.solves), ctx.params["q"].values, last.solver_name, last.primal
+
+        for solve, record in ((True, False), (False, True), (True, True)):
+            with self.subTest(solve=solve, record=record):
+                with backend("python"):
+                    expected = run(solve, record)
+                self.assertEqual(run(solve, record), expected)
+
+    def test_an_error_of_the_callers_function_reaches_the_caller(self):
+        class Own(Exception):
+            pass
+
+        def broken(problem, solver):
+            raise Own("mine")
+
+        for callback in (dict(solve_callback=broken), dict(record_solve=lambda rec: broken(rec, None))):
+            rt = opengams.GAMSRuntime(**callback)
+            with self.assertRaisesRegex(Own, "mine"):
+                rt.run_source("scalar a; a = 4; " + LP + " a = 5;")
+            self.assertEqual(rt.ctx.params["a"].get(()), 4)
+        rt = opengams.GAMSRuntime(solve_callback=lambda problem, solver: opengams.SolveResult(
+            "own", opengams.SolveStatus.NORMAL_COMPLETION, opengams.ModelStatus.OPTIMAL, primal=[1.0] * 9))
+        with self.assertRaisesRegex(OpenGAMSError, "returned 9 primal for 1"):
+            rt.run_source(LP)
 
     def test_trusted_host_and_disabled_exec(self):
         with tempfile.TemporaryDirectory() as folder:
