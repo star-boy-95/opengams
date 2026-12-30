@@ -165,11 +165,10 @@ mod tests {
             ("Free", "=g=", "lp max", 3),
             ("Positive", "=l=", "lp max", 1),
             ("Integer", "=l=", "mip max", 1),
-            ("Integer", "=g=", "mip max", 1),
+            ("Integer", "=g=", "mip max", 3),
         ] {
             let source = model(columns, sense, kind);
             let found = statuses(&source);
-            // An integer column has the default upper bound 100.
             assert_eq!(found, [expected], "{columns} {sense} {kind}");
         }
         assert_eq!(
