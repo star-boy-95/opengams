@@ -882,7 +882,9 @@ impl Parser<'_> {
             } else {
                 x
             }
-        } else if self.take("not") {
+        } else if min <= 3 && self.take("not") {
+            // An operand of a comparison or of arithmetic takes "not"
+            // only in parentheses. Without them it is a name there.
             let x = self.expr(3, depth + 1)?;
             self.program.exprs.add(line, Expr::Not(x))?
         } else {
@@ -1360,6 +1362,8 @@ mod tests {
             ("s$0 = (3,1);", "expected ')' but found ','"),
             ("s$0 = s ++ 1;", ""),
             ("s$-s = 1;", "Unexpected '-' in expression"),
+            ("s = 4*not s;", "expected '=' but found ';'"),
+            ("s = 0 < not s;", "expected '=' but found ';'"),
             (
                 "s = x.\nl;",
                 "expected a name but found the end of the line",
