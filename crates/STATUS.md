@@ -45,29 +45,28 @@ recursive visits down the left side. Native call depth is still bounded.
 Near the reference's host-dependent recursion limit the engine reports
 an explicit gap when it cannot decide whether Python would accept a job.
 
-The full 0.6.4 repository replay with the b224c04 binary matched 14,132
-of 14,870 inputs on the original measure and 14,607 for users. There
-were 242 user differences, one independently verified other optimum
-and 20 unsupported jobs. All 6,520 paired pre-solve states matched exactly
-and there were no wrong solve claims. Compared with 98ad054, eight user
-matches were gained and none lost. The recovered optima include seven
-points adjacent to a bound (71557c0) and one quadratic with an exact
-zero eigenvalue (ee06317). An asynchronous job consumed all its host
-readings in this run but had a different objective and remains a mismatch.
+The full 0.6.4 repository replay with the ea8d8ae binary matched 14,152
+of 14,870 inputs on the original measure and 14,627 for users. There
+were 227 user differences, one independently verified other optimum
+and 15 unsupported jobs. All 6,520 paired pre-solve states matched exactly
+and there were no wrong solve claims. Compared with b224c04, 20 user
+matches were gained and none lost. These changes include GDX declarations
+(f5e0241), normal distribution aliases (1214cc7), missing child files
+(61e75d2) and asynchronous process handles (ea8d8ae).
 
-The 11,315 successful user matches took 217.12 s Rust and 376.27 s Python.
-The 10,844 successes matching the original measure took 210.33 s versus
-337.59 s. Across all jobs including different outcomes and refusals,
-the totals were 427.68 s and 432.08 s. The Rust sweep took 478.93 s wall
+The 11,322 successful user matches took 221.04 s Rust and 376.35 s Python.
+The 10,851 successes matching the original measure took 214.18 s versus
+337.68 s. Across all jobs including different outcomes and refusals,
+the totals were 433.15 s and 432.08 s. The Rust sweep took 486.12 s wall
 time. These include startup of isolated Python processes on the enabled
 host paths. The current priorities are public solver inputs, matching
 solver verification decisions and replaying asynchronous job readiness.
 
-The new GDX declaration directive (f5e0241) gained all 12 reference
-cases on a separate replay of 1,596 inputs, with 1,589 matches and no
-losses. It validates metadata, emits declarations in dependency order
-and reuses the ordinary load path while preserving an open input file.
-Include those gains in the table only after a new complete replay.
+The separate listings group at 387f5b2 matched all 256 texts, including
+64 solves and 32 deliberate failures. It checks every character as well
+as all ordinary observations. The tests vary widths, table dimensions,
+page layout, special values, linear previews and stationary points.
+Other solver messages and layouts may still differ.
 
 The complete public replay at ad13407 matched 252/304 on the original
 measure and 267/304 for users. The 14 new user matches preserved all 253
@@ -86,13 +85,17 @@ and writes `public-recheck.jsonl` without replacing `public.jsonl`. Those
 same inputs had 236 original and 249 user matches in the complete run.
 The other 32 programs have only the earlier measurement.
 
-The 272-program recheck at 98ad054 matched 252 on the original
-measure and 262 for users, unchanged from the previous recheck.
-Three reference timeouts stayed unmeasured, seven user comparisons
-differed and 133 paired pre-solve states matched. There were no wrong
-claims in 269 audits. Engine times were 615.44 s Rust and 1,118.39 s
-Python. The 147 successful user matches alone took 214.69 s and 401.07 s.
-Rust wall time was 728.23 s on this shared host. One matching energy
+The 272-program recheck at b224c04 matched 252 on the original
+measure and 261 for users. Three reference timeouts stayed unmeasured,
+eight user comparisons differed and 133 paired pre-solve states matched.
+There were no wrong claims in 269 audits. Engine times were 531.72 s Rust
+and 1,118.39 s Python. The 146 successful user matches alone took 132.02 s
+and 399.86 s. Rust wall time was 553.96 s on this shared host. One user
+match at 98ad054 changed. For 39920a78 the stored result is 7/4 but a
+new two-core Python run produced 8/1, as did Rust, with the same 28,751
+iterations. The stored comparison remains different.
+
+One matching energy
 model (0118bf01) rose from 6.84 to 89.08 s and took 88.63 s on a repeat
 at ee06317. Most time was spent propagating source bounds after every
 round. Revisiting only affected rows (1e0a452) and trying the exact dual
@@ -154,7 +157,7 @@ with the solver extras. The native IPOPT library is unchanged between the two re
 ```sh
 cargo build --locked --release
 sh crates/check.sh
-python crates/parity/run.py --work "$WORK/current" --cache "$CACHE" library tutorials tests random random-review public steel --public-recheck crates/parity/public-recheck.txt --trust-fixtures --timeout 180 --report
+python crates/parity/run.py --work "$WORK/current" --cache "$CACHE" library tutorials tests random random-review listings public steel --public-recheck crates/parity/public-recheck.txt --trust-fixtures --timeout 180 --report
 ```
 
 On the development host use `WORK=/data/workspace/engine`,
@@ -345,6 +348,10 @@ Keep these until their observable effects can be reviewed independently.
 The list excludes solution tolerances, directed rounding and checks of
 the original equations, which remain necessary for correctness.
 
+- In `special/normal.rs` the scalar CDF uses the reference's erf
+  formula and quantiles use AS 241 with the same evaluation order. Keep
+  this distinction from the existing erfc path until a change in tail
+  rounding has been measured across all affected models.
 - The optional vector kernels in `opengams-native/src/vector_math.rs`
   reproduce the last bits of array powers, logarithms and exponentials on
   the reference host. Scalar arithmetic is separate. Reassess the extra

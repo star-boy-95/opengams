@@ -24,6 +24,7 @@ from pathlib import Path
 
 import equivalence
 import gaps
+import listings
 import output_files
 import steel
 from claims import audit
@@ -43,6 +44,7 @@ GROUPS = (
     "public",
     "random",
     "random-review",
+    "listings",
     "steel",
     "manage",
 )
@@ -122,6 +124,8 @@ def cases(group, args):
         for n, folder in enumerate(sorted(root.glob("job-*")), 1):
             job = json.loads((folder / "job.json").read_text())
             yield f"step-{n:03}", job, folder / "inputs"
+    elif group == "listings":
+        yield from listings.cases()
     elif group == "random-review":
         for seed in range(args.start, args.start + args.count):
             name, job = review(seed)
@@ -653,6 +657,10 @@ Only reviewed equivalent diagnostics can differ in wording. Missing file
 evidence cannot turn a difference into a match. A distinct optimum needs
 independent verification on the Python problem at the same objective.
 It never counts toward either equality total.
+
+The listings group also compares the entire rendered text, including
+spaces, page breaks, equation previews, solve summaries and diagnostics.
+Both listings receive the same solver clock readings.
 
 The last column counts identical states immediately before the first
 solve, over jobs where both runs supplied that snapshot. It includes

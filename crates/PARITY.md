@@ -2,13 +2,14 @@
 
 | Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| tests | 14870 | 14132 | 718 | 20 | 14607 | 1 | 0/14870 | 6520/6520 |
+| tests | 14870 | 14152 | 703 | 15 | 14627 | 1 | 0/14870 | 6520/6520 |
 | library | 7 | 7 | 0 | 0 | 7 | 0 | 0/7 | 7/7 |
 | tutorials | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
 | public | 304 | 252 | 39 | 13 | 267 | 0 | 0/289 | 143/143 |
-| public recheck | 272 | 252 | 17 | 3 | 262 | 0 | 0/269 | 133/133 |
+| public recheck | 272 | 252 | 17 | 3 | 261 | 0 | 0/269 | 133/133 |
 | random | 5000 | 5000 | 0 | 0 | 5000 | 0 | 0/5000 | 5000/5000 |
 | random-review | 5000 | 4852 | 148 | 0 | 4852 | 0 | 0/5000 | 1250/1250 |
+| listings | 256 | 256 | 0 | 0 | 256 | 0 | 0/256 | 64/64 |
 | steel | 1 | 1 | 0 | 0 | 1 | 0 | 0/1 | 1/1 |
 | manage | 4 | 4 | 0 | 0 | 4 | 0 | 0/4 | 4/4 |
 
@@ -26,6 +27,10 @@ Only reviewed equivalent diagnostics can differ in wording. Missing file
 evidence cannot turn a difference into a match. A distinct optimum needs
 independent verification on the Python problem at the same objective.
 It never counts toward either equality total.
+
+The listings group also compares the entire rendered text, including
+spaces, page breaks, equation previews, solve summaries and diagnostics.
+Both listings receive the same solver clock readings.
 
 The last column counts identical states immediately before the first
 solve, over jobs where both runs supplied that snapshot. It includes
@@ -72,9 +77,8 @@ A matching refusal is a completed comparison. Ordinary differences and
 engine failures remain separate from this list.
 
 - **Missing Python observation** — 12 (public 12). Measure separately before attributing a Rust gap.
-- **Host input replay** — 9 (public 1, tests 8). Reconcile the order of clock and memory reads.
+- **Host input replay** — 8 (public 1, tests 7). Reconcile the order of clock and memory reads.
 - **Host job management** — 5 (tests 5). Implement only through an explicitly enabled host.
-- **External function directives** — 4 (tests 4). Match declarations and refusals without loading untrusted code.
 - **IPOPT termination** — 1 (tests 1). Return the verified status and retain the last iterate.
 - **Nonlinear feasibility or coefficient evidence** — 1 (tests 1). Keep both checks and report a failed verification when it is conclusive.
 - **Objective units** — 1 (tests 1). Retry in scaled units and verify after restoring the original model.
@@ -88,3 +92,4 @@ earlier results. The list also flags stronger claims and new incumbents.
 
 - tests `519c88670770` unconfirmed incumbent at solve 1
 - public recheck `6958bcef882b` unconfirmed incumbent at solve 2
+- public recheck `39920a787aa5` unconfirmed incumbent at solve 1
