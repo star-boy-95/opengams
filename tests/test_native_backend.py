@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import warnings
@@ -1049,6 +1050,63 @@ loop(i, d(i) = d(i) + 1; solve m using lp minimizing z;); scalar q; q = z.l;"""
                 with backend("python"):
                     expected = run(link)
                 self.assertEqual(run(link), expected)
+
+    def test_solves_of_a_function_run_side_by_side(self):
+        source = """set k / 1*3 /; scalar r, s; variable x, z; equation e; e.. z =g= x; model m / all /; x.lo = 1;
+            option threadsAsync = %d; m.solveLink = 6; loop(k, solve m using lp min z;);
+            s = handleStatus(1); r = readyCollect(m.handle, 0.01); put_utility 'log' / 'open';
+            r = readyCollect(m.handle); r = handleCollect(m.handle);"""
+        for limit in (1, 2):
+            opened, together, begun, running = threading.Event(), threading.Barrier(limit), [], []
+
+            class Gate(logging.Handler):
+                def emit(self, record):
+                    if record.getMessage() == "open":
+                        opened.set()
+
+            def solver(problem, name):
+                begun.append(name)
+                running.append(name)
+                if len(begun) <= limit:
+                    together.wait(20)  # for as many solves as the limit allows
+                self.assertLessEqual(len(running), limit)
+                self.assertTrue(opened.wait(20))  # the program goes on meanwhile
+                running.pop()
+                return opengams.solve_problem(problem, name)
+
+            gate, logger = Gate(), logging.getLogger("opengams._backend")
+            level = logger.level
+            logger.addHandler(gate)
+            logger.setLevel(logging.INFO)
+            try:
+                with self.subTest(limit=limit):
+                    ctx = opengams.GAMSRuntime(solve_callback=solver).run_source(source % limit)
+                    self.assertEqual([ctx.params[name].get(()) for name in "sr"], [1, 1])
+            finally:
+                logger.removeHandler(gate)
+                logger.setLevel(level)
+
+    def test_a_function_that_fails_in_the_background(self):
+        class Own(Exception):
+            pass
+
+        def broken(problem, solver):
+            raise Own("mine")
+
+        def look(problem, solver):
+            return rt.ctx.params
+
+        head = "scalar s; " + LP.replace("solve ", "m.solveLink = %d; solve ", 1)
+        rt = opengams.GAMSRuntime(solve_callback=broken)
+        ctx = rt.run_source(head % 3 + "s = readyCollect(m.handle); s = 10*handleStatus(m.handle) + handleCollect(m.handle); execError = 0;")
+        self.assertEqual((ctx.params["s"].get(()), ctx.solves), (30, []))
+        self.assertIn("failed: mine", "".join(ctx.log))
+        with self.assertRaisesRegex(Own, "mine"):  # here the program waits for the solve
+            opengams.GAMSRuntime(solve_callback=broken).run_source(head % 7)
+        rt = opengams.GAMSRuntime(solve_callback=look)
+        with self.assertRaisesRegex(NotSupportedError, "cannot read rt.ctx"):
+            rt.run_source(head % 7)
+        self.assertIn("s", rt.ctx.params)
 
     def test_an_error_of_the_callers_function_reaches_the_caller(self):
         class Own(Exception):

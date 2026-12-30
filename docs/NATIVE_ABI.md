@@ -88,8 +88,12 @@ Its labels come after theirs, in the order of the text.
 
 With the option `callbacks`, the engine sends each generated model
 (`solve`) and each finished solve (`record`) to the host and waits. Each answer has a
-number, which returns as `asked` in the record of that solve: a solve in the
-background can be collected later, or submitted and asked again. These
+number, which returns as `asked` in the record of that solve. For a solve in
+the background the request has its number (`background`) and the `limit` of
+solves at the same time. The host replies at once and solves in its own
+threads. The engine then asks for what has ended (`{"answers":seconds}`, or
+`null` at the end of the program), or for the same solve once more (`again`),
+or drops one (`forget`). Meanwhile the host cannot ask for the state. These
 requests do not need `allow_exec`: the program cannot name or trigger
 them. While the host serves one, it can ask for the state with
 `{"get":"*"}`. An error of the function ends the program, and Python raises

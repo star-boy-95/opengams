@@ -108,11 +108,6 @@ impl Runtime<'_> {
             std::thread::sleep(std::time::Duration::from_secs_f64(n));
             return Ok(n);
         }
-        let asked = if name == "handlesubmit" && self.options.callbacks.solve {
-            self.ask_again(n)?
-        } else {
-            None
-        };
         let mut grid = self.grid.borrow_mut();
         grid.poll()?;
         let errors = grid.messages.len();
@@ -123,8 +118,8 @@ impl Runtime<'_> {
         let result = match name {
             "handlestatus" => grid.jobs.get(&id).map_or(0., |j| j.status().into()),
             "handlecollect" => grid.collect(id)?,
-            "handledelete" => grid.delete(n),
-            "handlesubmit" => grid.resubmit(n, asked)?,
+            "handledelete" => grid.delete(n)?,
+            "handlesubmit" => grid.resubmit(n)?,
             _ => return Err(Diagnostic::gap(line, "unknown handle operation")),
         };
         if grid.messages.len() != errors {

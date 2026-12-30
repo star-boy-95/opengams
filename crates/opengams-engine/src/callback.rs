@@ -25,7 +25,7 @@ pub(crate) struct Told {
     labels: Cell<usize>,
 }
 
-fn solution(reply: &Value, p: &Problem) -> Option<(Solution, f64)> {
+pub(crate) fn solution(reply: &Value, p: &Problem) -> Option<(Solution, f64)> {
     let list = |name: &str, len: usize| -> Option<Vec<f64>> {
         let values = reply[name].as_array()?;
         (values.is_empty() || values.len() == len)
@@ -93,11 +93,31 @@ impl Runtime<'_> {
         p: &Problem,
         solver: Option<&str>,
     ) -> Result<(Solution, f64)> {
-        let mut item = Solution::default().record(s, p, &self.labels);
-        item["problem"] = report::problem(self, s, p);
+        let item = self.question(s, p);
         let reply = self.call(s.line, &mut json!({"solve":item,"solver":solver}))?;
         solution(&reply, p)
             .ok_or_else(|| Diagnostic::gap(s.line, "invalid solution of the callback"))
+    }
+
+    fn question(&self, s: &Solve, p: &Problem) -> Value {
+        let mut item = Solution::default().record(s, p, &self.labels);
+        item["problem"] = report::problem(self, s, p);
+        item
+    }
+
+    /// Let the caller solve a model while the program goes on. At most
+    /// `limit` of these solves may run at the same time.
+    pub(crate) fn ask_background(
+        &self,
+        s: &Solve,
+        p: &Problem,
+        solver: Option<&str>,
+        id: u64,
+        limit: usize,
+    ) -> Result<()> {
+        let item = self.question(s, p);
+        let mut request = json!({"solve":item,"solver":solver,"background":id,"limit":limit});
+        self.call(s.line, &mut request).map(|_| ())
     }
 
     pub(crate) fn tell_solve(&self, line: usize, record: Value) -> Result<()> {

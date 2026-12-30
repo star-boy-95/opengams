@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import fields
 
 from opengams import _native_results as results
 from opengams.errors import NotSupportedError, OpenGAMSError, SourceError, SourceOrigin
 from opengams.gdx.model import fold_label
 from opengams.lang.context import ExecutionContext, SolveRecord
+from opengams.lang.grid import THREADS, SolveGrid, SolveJob
 
 
 class LiveContext(ExecutionContext):
@@ -23,7 +25,9 @@ class LiveContext(ExecutionContext):
     def __getattribute__(self, name):
         state = object.__getattribute__(self, "__dict__")
         if "_load" in state and name in _FIELDS:
-            state.update(vars(state.pop("_load")()))
+            loaded = vars(state["_load"]())
+            del state["_load"]
+            state.update(loaded)
         return object.__getattribute__(self, name)
 
 
@@ -39,22 +43,47 @@ def _same(ctx, other):
     return results.encode(ctx) == results.encode(other)
 
 
+def _refuse():
+    raise NotSupportedError(
+        "A solve_callback cannot read rt.ctx during a solve in the background with the Rust engine. "
+        "Set OPENGAMS_BACKEND=python")
+
+
 class Callbacks:
+    REQUESTS = {"solve", "solved", "answers", "again", "forget"}
+
     def __init__(self, rt):
         self.rt = rt
+        self.before = rt.ctx  # what earlier programs left
+        self.grid = None  # the solves in the background, as in the Python engine
+        self.jobs = {}  # these solves by the numbers of the engine
+        self.waiting = set()  # those without an answer to the engine yet
         self.known = ExecutionContext()  # names and labels, for the names of variables
         self.solved = {}  # what the callback returned for each request, until it is recorded
         self.asked = 0
         self.latest = {}  # problem and result of each model
         self.error = None
+        self.failed = {}  # errors of solves in the background by their text
 
     def handle(self, message, ask):
+        if "answers" in message:
+            return {"answers": self._answers(message["answers"])}
+        if "again" in message:
+            self.waiting.add(message["again"])
+            self.grid.resubmit(self.jobs[message["again"]].handle)
+            return {}
+        if "forget" in message:
+            self.waiting.discard(message["forget"])
+            self.grid.delete(self.jobs.pop(message["forget"]).handle)
+            return {}
         self.known.names = message.get("names", self.known.names)
         self.known.labels.update((fold_label(label), label) for label in message["labels"])
-        before = self.rt.ctx
+        if "background" in message:
+            return self._submit(message)
+        outside = self.rt.ctx
 
         def load():
-            self.rt.ctx = before  # what earlier programs left
+            self.rt.ctx = self.before
             state = results.context(ask({"get": "*"}), self.rt)
             self.rt.ctx = live
             return state
@@ -71,12 +100,58 @@ class Callbacks:
             self.error = exc
             return {"error": str(exc) or type(exc).__name__}
         finally:
-            self.rt.ctx = before
+            self.rt.ctx = outside
+
+    def _submit(self, message):
+        item, solve = message["solve"], self.rt.solve_callback
+        problem = results.problem(self.known, item)
+        if self.grid is None:
+            self.grid = SolveGrid(lambda job, result: None, lambda text: None)
+            self.rt.ctx = LiveContext(_refuse)
+        self.jobs[message["background"]] = job = SolveJob(
+            item["model"], item["line"], problem, lambda: solve(problem, message["solver"]), THREADS, 0, 0.0)
+        self.waiting.add(message["background"])
+        self.grid.submit(job, message["limit"])
+        return {}
+
+    def _answers(self, seconds):
+        """What has ended since the last time; after ``seconds`` at the latest. None: the program ends."""
+        jobs = {number: self.jobs[number] for number in self.waiting}
+        if seconds is None:
+            self.grid.close()
+        elif seconds:
+            self.grid.ready([job.handle for job in jobs.values()], seconds)
+        answers = []
+        for number, job in sorted(jobs.items()):
+            if job.done and (job.error or job.result):
+                self.waiting.discard(number)
+                answers.append((number, self._answer(job)))
+        return answers
+
+    def _answer(self, job):
+        try:
+            if job.error:
+                raise job.error
+            return self._reply(job.problem, job.result)
+        except Exception as exc:
+            message = str(exc) or type(exc).__name__
+            self.failed[message] = exc
+            return {"error": message}
+
+    def close(self):
+        """The run has ended, perhaps by an interrupt. No solve may go on."""
+        if self.grid is not None:
+            if isinstance(sys.exc_info()[1], KeyboardInterrupt):
+                self.grid.interrupt()
+            self.grid.close()
+        self.rt.ctx = self.before
 
     def _solve(self, message):
         item = message["solve"]
         problem = results.problem(self.known, item)
-        result = self.rt.solve_callback(problem, message["solver"])
+        return self._reply(problem, self.rt.solve_callback(problem, message["solver"]))
+
+    def _reply(self, problem, result):
         self.asked += 1
         self.solved[self.asked] = problem, result
         sizes = {"primal": problem.num_vars, "reduced_costs": problem.num_vars,
@@ -110,6 +185,8 @@ class Callbacks:
                 self.latest[item["model"]] = record.problem, record.result = self.solved[item["asked"]]
         for name, (problem, result) in self.latest.items():
             ctx.models[name].last_problem, ctx.models[name].last_result = problem, result
+        if diagnostic and self.error is None:  # a solve in the background for which the program waited
+            self.error = self.failed.get(diagnostic["message"])
         if self.error is not None:
             if isinstance(self.error, SourceError) and diagnostic:
                 chain = tuple(map(tuple, diagnostic["chain"]))

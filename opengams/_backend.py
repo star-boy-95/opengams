@@ -165,9 +165,13 @@ def run(rt, source, *, manage_targets=None, on_report=None):
         from opengams._native_callbacks import Callbacks
 
         callbacks = Callbacks(rt)
-    out = _attempt(
-        rt, source, manage_targets, callbacks, talk=True, output="summary" if on_report else "detailed", packed=True
-    )
+    try:
+        out = _attempt(
+            rt, source, manage_targets, callbacks, talk=True, output="summary" if on_report else "detailed", packed=True
+        )
+    finally:
+        if callbacks:
+            callbacks.close()
     if out is None:
         return None
     from opengams._native_results import context, diagnostic
@@ -392,7 +396,7 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, talk=False, **opti
         services = host
 
         def host(message, ask):
-            if "solve" in message or "solved" in message:
+            if message.keys() & callbacks.REQUESTS:
                 return callbacks.handle(message, ask)
             return services(message, ask)
 
