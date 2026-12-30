@@ -1,5 +1,7 @@
 //! Differentiate the original graph alongside its directed evaluation.
 //! Keep the endpoint nearest zero, so uncertainty cannot buy tolerance.
+mod certain;
+
 use crate::algebra::Step;
 use crate::arithmetic::Op;
 use crate::generate::{Problem, Row};
@@ -95,6 +97,9 @@ fn enclosed(row: &Row, x: &[f64]) -> Option<BTreeMap<usize, Option<f64>>> {
                 .map(|(j, g)| (j, Some(g)))
                 .collect(),
         );
+    }
+    if let Some(known) = certain::slopes(&row.expression, x) {
+        return Some(known.into_iter().map(|(j, g)| (j, Some(g))).collect());
     }
     let mut stack: Vec<Gradient> = Vec::new();
     enclosure::original_with(&row.expression, x, |step, args| {
