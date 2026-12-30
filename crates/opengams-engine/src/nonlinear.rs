@@ -1058,6 +1058,9 @@ mod tests {
 
     #[test]
     fn conflicting_bounds_have_no_candidate() {
+        if !ipopt::available() {
+            return;
+        }
         let out = run(&Job {
             source: "variables x,z; x.lo=2; x.up=1; equation f; f.. z=e=sqr(x);
                 model m/all/; solve m using nlp min z;"

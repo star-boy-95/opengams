@@ -153,8 +153,8 @@ impl Search<'_> {
         // A subproblem without an answer leaves its box open.
         let (mut point, finished) = decided(self.interior(&p, &initial, iterations))?
             .unwrap_or_else(|| (Trial::at(initial.clone()), false));
-        // IPOPT can fail where an augmented Lagrangian does not, as with
-        // a Hessian beyond the range of doubles. A point where IPOPT did
+        // IPOPT may be absent, or fail where an augmented Lagrangian does
+        // not, as with a Hessian beyond the range of doubles. A point where IPOPT did
         // finish keeps its prices, which are the more accurate ones.
         if !finished && !self.stopped() {
             let left = (self.iterlim - self.iterations).min(1000);

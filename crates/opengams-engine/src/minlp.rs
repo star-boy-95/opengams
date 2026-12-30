@@ -158,12 +158,6 @@ pub(crate) fn solve(p: &Problem, stmt: &Solve) -> Result<Solution> {
             "MINLP verification needs system MPFR",
         ));
     }
-    if !opengams_native::nonlinear::available() {
-        return Err(Diagnostic::missing(
-            stmt.line,
-            "MINLP relaxations need IPOPT",
-        ));
-    }
     let graph = crate::nonlinear::compile(
         p.cols.len(),
         p.rows.iter().filter(|r| r.sense != "n"),

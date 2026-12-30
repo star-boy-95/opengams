@@ -1,6 +1,9 @@
 //! Small dense subproblems for nonlinear optimality checks. Use only
 //! the LP64 LAPACKE symbols of the configured IPOPT library. No search
 //! path, link dependency, or fallback to an incompatible integer ABI.
+//! Without that library, plane rotations solve the smaller ones.
+mod rotations;
+
 use crate::Result;
 use std::ffi::c_char;
 
@@ -99,7 +102,10 @@ pub struct Basis {
 
 pub fn right_singular(mut matrix: Vec<f64>, m: usize, n: usize) -> Result<Basis> {
     validate(&matrix, m, n)?;
-    let (api, _session) = library()?;
+    let (api, _session) = match library() {
+        Ok(found) => found,
+        Err(why) => return rotations::right_singular(&matrix, m, n).ok_or(why),
+    };
     let mut values = vec![0.; m.min(n)];
     let mut u = vec![0.; m * m];
     let mut vectors = vec![0.; n * n];
@@ -134,7 +140,10 @@ pub fn right_singular(mut matrix: Vec<f64>, m: usize, n: usize) -> Result<Basis>
 /// The lower triangular part of the row-major input defines the matrix.
 pub fn symmetric(mut matrix: Vec<f64>, n: usize) -> Result<Basis> {
     validate(&matrix, n, n)?;
-    let (api, _session) = library()?;
+    let (api, _session) = match library() {
+        Ok(found) => found,
+        Err(why) => return rotations::symmetric(matrix, n).ok_or(why),
+    };
     let mut values = vec![0.; n];
     // SAFETY: the checked n by n array is overwritten by the orthonormal
     // columns and the separate n-element output holds the eigenvalues.
@@ -171,11 +180,14 @@ pub fn least_squares(mut matrix: Vec<f64>, mut rhs: Vec<f64>, n: usize) -> Resul
     let m = rhs.len();
     validate(&matrix, m, n)?;
     finite(&rhs)?;
-    let (api, _session) = library()?;
+    let rcond = f64::EPSILON * m.max(n) as f64;
+    let (api, _session) = match library() {
+        Ok(found) => found,
+        Err(why) => return rotations::least_squares(&matrix, &rhs, n, rcond).ok_or(why),
+    };
     let mut values = vec![0.; m.min(n)];
     let mut rank = 0;
     rhs.resize(m.max(n), 0.);
-    let rcond = f64::EPSILON * m.max(n) as f64;
     // SAFETY: one right-hand side in a max(m,n) by 1 buffer, with
     // row stride one. The other disjoint buffers have checked sizes.
     let code = unsafe {
@@ -214,9 +226,6 @@ mod tests {
     }
     #[test]
     fn rectangular_null_space_and_rank_deficient_restoration() {
-        if library().is_err() {
-            return;
-        }
         let a = vec![1., 2., 0., 0., 1., 1.];
         let basis = right_singular(a, 2, 3).unwrap();
         assert_eq!(basis.values.len(), 2);

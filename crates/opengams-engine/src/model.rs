@@ -490,6 +490,14 @@ impl Solver {
         {
             return crate::nonlinear::square::builtin(p, stmt, None);
         }
+        // Without IPOPT the built-in solver takes the models it can.
+        #[cfg(feature = "native")]
+        if requested == "auto"
+            && selection::supports("auglag", &stmt.kind)
+            && !opengams_native::nonlinear::available()
+        {
+            return crate::auglag::solve(p, stmt);
+        }
         #[cfg(feature = "native")]
         if stmt.kind == "mcp" && matches!(requested, "auto" | "ipopt" | "mcp") {
             return crate::mcp::solve(p, stmt, requested);

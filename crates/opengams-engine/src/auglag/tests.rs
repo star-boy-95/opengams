@@ -359,9 +359,7 @@ fn a_mixed_saddle_above_the_pair_search_limit_is_not_a_minimum() {
 
 #[test]
 fn curvature_rules_out_saddles_and_unpriced_flat_axes() {
-    if !opengams_native::precise::available()
-        || opengams_native::dense::symmetric(vec![1.], 1).is_err()
-    {
+    if !opengams_native::precise::available() {
         return;
     }
     for (factor, pass) in [(1., true), (-1., false), (0., false)] {
@@ -661,9 +659,7 @@ fn statuses(source: &str) -> [u64; 2] {
 
 #[test]
 fn constraints_and_flat_hessians_do_not_hide_a_saddle() {
-    if !opengams_native::precise::available()
-        || opengams_native::dense::symmetric(vec![1.], 1).is_err()
-    {
+    if !opengams_native::precise::available() {
         return;
     }
     let model = |objective: &str, row: &str| {
@@ -681,6 +677,24 @@ fn constraints_and_flat_hessians_do_not_hide_a_saddle() {
     let quartic = |c: f64| format!("sum(i,power(x(i),4))-{c}*sqr(x('i1'))*sqr(x('i2'))");
     assert_eq!(model(&quartic(3.), slack), [7, 4]);
     assert_eq!(model(&quartic(1.5), slack), [2, 1]);
+}
+
+#[test]
+fn a_corner_missed_by_a_rounding_error_is_a_minimum() {
+    if !opengams_native::precise::available() {
+        return;
+    }
+    // The search stops at 0.10000000000000003, where the curvature alone
+    // would allow a descent.
+    for row in ["", "g.. sqr(y)=l=4;"] {
+        let equations = if row.is_empty() { "f" } else { "f,g" };
+        let found = statuses(&format!(
+            "variables x,y,z; equations {equations}; x.lo=0.1; x.up=2; x.l=0.4472135954999579;
+             option nlp=auglag; f.. z=e=0.000323*exp(-x)-sqr(y-1); {row}
+             model m/all/; solve m using nlp max z;"
+        ));
+        assert_eq!(found, [2, 1], "{row}");
+    }
 }
 
 #[test]
