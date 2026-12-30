@@ -49,6 +49,8 @@ from opengams.solvers.simplex import SimplexLPSolver
 
 FEAS_TOL = 1e-6
 INT_TOL = 1e-6
+SLOPE_TOL = 1e-7  # slope that auglag leaves at an optimum, so what a tangent there loses per unit of length
+SIZE_TOL = 1e-8  # what the scaling of the solvers adds to that, relative to the size of the objective
 PROOF_TOL = 1e-6  # accuracy of a nonlinear optimum, relative to the size of the objective without its constant
 MAX_DIRECTIONS = 20
 REACH = 1e3
@@ -155,12 +157,11 @@ class _Search:
 
     @property
     def proof_gap(self) -> float:
-        """The largest gap with which a solution counts as optimal: never more than optca and optcr allow, but for rounding."""
+        """The largest gap with which a solution counts as optimal: what optca and optcr allow, or the accuracy of the solvers."""
         if self.best is None:
             return PROOF_TOL * self.scale
-        size = max(1.0, abs(self.best.value))
-        allowed = max(self.optca, self.optcr * size, 1e-3 * PROOF_TOL * self.scale, 4.0 * math.ulp(size))
-        return min(PROOF_TOL * self.scale, allowed)
+        value = abs(self.best.value)
+        return min(PROOF_TOL * self.scale, max(self.optca, self.optcr * value, SLOPE_TOL + SIZE_TOL * value))
 
     # -- search -------------------------------------------------------------------
 
@@ -417,7 +418,7 @@ class _Search:
         bound = ends[0] if self.sign > 0 else -ends[1]
         # Beyond the local optimum of the relaxation there is nothing to gain, and beyond the incumbent no need
         target = min(estimate if estimate > -INF else INF, self.best.value if self.best is not None else INF)
-        target -= PROOF_TOL * self.scale * (1e-3 if self.good_enough(target) else 1.0)
+        target -= 1e-3 * PROOF_TOL * self.scale if self.good_enough(target) else 0.5 * self.proof_gap
         cuts: list[Cut] = []
         primal: Optional[list[float]] = None
         infeasible = estimate == INF
@@ -440,7 +441,9 @@ class _Search:
                     break
                 continue
             if not infeasible:
-                if n > 3 and found - bound < 0.05 * (target - bound):
+                # An LP that only finds the end of the box again tells nothing about the progress of the tangents
+                close = found == bound and target - bound < 10.0 * PROOF_TOL * self.scale
+                if n > 3 and found - bound < 0.05 * (target - bound) and not close:
                     break
                 bound = max(bound, found)
             # Far out, where a tiny slope may lead, tangents are too steep for LP solvers

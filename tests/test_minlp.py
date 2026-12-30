@@ -231,9 +231,20 @@ class NonconvexTests(Case):
         for optcr, statuses in (("0", (INTEGER,)), ("1e-6", (OPTIMAL,))):
             result = solve(source % optcr)
             if result.model_status == OPTIMAL:
-                self.assertLessEqual(abs(result.objective_value - result.best_bound), float(optcr) * 1e9 + 1, result.message)
+                self.assertLessEqual(abs(result.objective_value - result.best_bound), float(optcr) * 1e9 + 11, result.message)
             else:
                 self.assertIn(result.model_status, statuses, result.message)
+
+    def test_ordinary_models_are_proven_without_any_gap(self):
+        """The first bound is what the row o says with its tolerance, 1e-6 too low. More tangents close that gap."""
+        source = """Positive Variables x, y; Binary Variables b, c; Variable z; Equations o, d, u, v; x.up = 5; y.up = 5;
+            o.. z =e= %s + 1.18*sqr(x - 3.46) + 0.9*y*log(y + 1) + 0.65*b + 2.84*c;
+            d.. x + y =g= 1.94; u.. x =l= 5*b; v.. y =l= 5*c;
+            Model m /all/; m.optca = 0; m.optcr = 0; Solve m using minlp min z;"""
+        for constant in (0, 50000):
+            result = solve(source % constant)
+            self.assertEqual(result.model_status, OPTIMAL, result.message)
+            self.assertAlmostEqual(result.objective_value, constant + 0.65, places=5)
 
 
 class ExactnessTests(Case):
