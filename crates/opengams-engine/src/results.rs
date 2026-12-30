@@ -37,6 +37,8 @@ pub struct Solution {
     /// Diagnostics at the final stationarity check, before small prices
     /// are rounded to zero for the modeling language.
     pub local_check: Option<LocalCheck>,
+    /// Why nothing says that a local optimum is not a saddle point.
+    pub unchecked: Option<&'static str>,
     pub model_status: u8,
     pub solve_status: u8,
     pub objective: Option<f64>,
@@ -53,6 +55,14 @@ pub struct Solution {
 impl Solution {
     pub fn optimal(&self) -> bool {
         matches!(self.model_status, 1 | 2 | 16)
+    }
+
+    /// A local optimum of which nobody knows whether it is a saddle point.
+    pub(crate) fn caution(&self) -> String {
+        let why = self.unchecked.filter(|_| self.model_status == 2);
+        why.map_or_else(String::new, |why| {
+            format!(". It may be a saddle point: that check was not finished ({why})")
+        })
     }
 
     pub fn checked_model() -> Self {

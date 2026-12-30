@@ -170,10 +170,11 @@ pub(crate) fn message(r: &Solution) -> String {
         ("highs", 4 | 10, 1) => "HighsModelStatus.kInfeasible".into(),
         ("highs", 3, 1) => "HighsModelStatus.kUnbounded".into(),
         ("auglag", 2, 1) if let Some(check) = &r.local_check => format!(
-            "Locally optimal NLP solution found (max violation={}, kkt={}, comp={})",
+            "Locally optimal NLP solution found (max violation={}, kkt={}, comp={}){}",
             scientific(check.violation, 2),
             scientific(check.kkt, 2),
-            scientific(check.complementarity, 2)
+            scientific(check.complementarity, 2),
+            r.caution()
         ),
         _ => String::new(),
     }

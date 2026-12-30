@@ -14,8 +14,12 @@ use std::f64::consts::SQRT_2;
 pub(super) const DENSE: usize = 2000;
 pub(super) const SMALL: usize = 500;
 const FEW: usize = 50;
-/// Directions along two coupled columns after another solver.
+/// Most directions along two coupled columns after another solver.
 const COUPLED: usize = 2000;
+/// Most columns of an equation that defines one of them.
+const SHORT: usize = 5;
+/// The least part of a column, or of a pair, in the flat directions.
+const PART: f64 = 0.25;
 
 // A negative result of a completed descent check is distinct from a
 // missing derivative or an unsupported numerical operation.
@@ -324,56 +328,150 @@ pub(super) fn reported(p: &Problem, s: &Solve, other: &Solution) -> Candidate {
     }
 }
 
+/// A better point or none, or why the search is not finished.
+type Found = std::result::Result<Option<Vec<f64>>, &'static str>;
+
 /// A better point than the claimed minimum of another solver, along a
-/// direction in which the curvature is negative or zero.
-pub(super) fn descent(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Vec<f64>> {
+/// direction in which the curvature is negative or zero. An error says
+/// why the search is not finished, so that a saddle may be left.
+pub(super) fn descent(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Found {
     let n = p.cols.len();
     if (claim.primal.len(), claim.reduced.len()) != (n, n) || claim.duals.len() != p.rows.len() {
-        return None;
+        return Ok(None);
     }
-    let mut system = System::new(p, s).ok()?;
+    let failed = |_| "derivatives or a decomposition are missing";
+    let mut system = System::new(p, s).map_err(failed)?;
     system.limit.seconds = seconds;
-    let c = reported(p, s, claim);
-    let at = system.primal(p, &c.primal).ok()?;
-    let face = system.face(&c, &at);
-    if n > FEW && system.is_strict(&c, &at, &face) {
-        return None;
+    let found = system.beside(p, &reported(p, s, claim));
+    if system.remaining() <= 0. && !matches!(found, Ok(Ok(Some(_)))) {
+        return Err("time limit");
     }
-    let modes = system.modes(p, &c, &at, &face).ok()?;
-    let probe = system.probe(p, &c, &at, &face, &modes).ok()?;
-    if probe.descent.is_some() || modes.endpoint.is_some() {
-        return probe.descent.or(modes.endpoint);
+    found.map_err(failed)?
+}
+
+impl System {
+    fn beside(&mut self, p: &Problem, c: &Candidate) -> Result<Found> {
+        let n = p.cols.len();
+        let at = self.primal(p, &c.primal)?;
+        let face = self.face(c, &at);
+        if n > FEW && self.is_strict(c, &at, &face) {
+            return Ok(Ok(None));
+        }
+        if n > DENSE {
+            return Ok(Err("more than 2,000 variables"));
+        }
+        let mut modes = self.modes(p, c, &at, &face)?;
+        modes.lenient = true;
+        let probe = self.probe(p, c, &at, &face, &modes)?;
+        if probe.descent.is_some() || modes.endpoint.is_some() {
+            return Ok(Ok(probe.descent.or(modes.endpoint)));
+        }
+        if modes.sampled {
+            return Ok(Err("too many equations"));
+        }
+        if modes.flat.is_empty() {
+            return Ok(Ok(None));
+        }
+        // A search ends a little beside a saddle, where a column on its own
+        // already bends up weakly. To follow that curve would lead away.
+        let bends = |m: &geometry::Mode| m.value > TOL.sqrt();
+        let (positive, weak) = modes.positive.into_iter().partition(bends);
+        let (flat, all) = self.coupled(&face, modes.flat, weak);
+        let modes = geometry::Modes {
+            positive,
+            flat,
+            sampled: true,
+            lenient: true,
+            ..Default::default()
+        };
+        let probe = self.probe(p, c, &at, &face, &modes)?;
+        Ok(match probe.descent {
+            None if !all => Err("too many products of variables"),
+            better => Ok(better),
+        })
     }
-    // Every pair of columns that share a term, where the point is flat.
-    // The modes may mix such a pair with all the others.
-    let flat = &modes.flat;
-    let norms = flat.iter().map(|v| geometry::dot(v, v));
-    let norms = norms.collect::<Vec<_>>();
-    let mut pairs = Vec::new();
-    for &[i, j] in &system.problem.hessian {
-        let (i, j) = (i as usize, j as usize);
-        if i == j || face.pinned[i] || face.pinned[j] {
-            continue;
-        }
-        if pairs.len() >= COUPLED {
-            break;
-        }
-        for side in [1., -1.] {
-            let mut d = vec![0.; n];
-            for (v, norm) in flat.iter().zip(&norms) {
-                geometry::add_to(&mut d, v, (v[i] + side * v[j]) / norm);
+
+    /// Every pair of columns that share a term, where the point is flat,
+    /// and whether these are all. The modes may mix such a pair with all the
+    /// others. For `u*v` with `u =e= sqr(x)`, x belongs to the pair as well.
+    fn coupled(
+        &self,
+        face: &Face,
+        flat: Vec<Vec<f64>>,
+        weak: Vec<geometry::Mode>,
+    ) -> (Vec<Vec<f64>>, bool) {
+        // The modes are orthogonal in units of the scale of each column.
+        let share = |v: &[f64], j: usize| v[j] / face.scale[j].powi(2);
+        let part = |modes: &[Vec<f64>]| {
+            let part = |j| modes.iter().map(|v| share(v, j) * v[j]).sum::<f64>();
+            (0..face.scale.len()).map(part).collect::<Vec<_>>()
+        };
+        // A flat direction of all columns together, such as their common
+        // size, has only a small part in each pair.
+        let flatness = part(&flat);
+        let weak = weak.into_iter().map(|m| m.vector);
+        let flat = flat.into_iter().chain(weak).collect::<Vec<_>>();
+        let movable = part(&flat).iter().map(|&v| v > PART).collect::<Vec<_>>();
+        let near = self.definitions(&movable);
+        let mut tried = std::collections::BTreeSet::new();
+        let mut pairs = Vec::new();
+        for &[a, b] in &self.problem.hessian {
+            let (a, b) = (a as usize, b as usize);
+            if a == b {
+                continue;
             }
-            if geometry::dot(&d, &d) > 0.5 {
-                pairs.push(d);
+            if self.remaining() <= 0. {
+                return (pairs, false);
+            }
+            for (&i, &j) in near[a]
+                .iter()
+                .flat_map(|i| near[b].iter().map(move |j| (i, j)))
+            {
+                if i == j
+                    || flatness[i] + flatness[j] <= PART
+                    || !tried.insert((i.min(j), i.max(j)))
+                {
+                    continue;
+                }
+                for side in [1., -1.] {
+                    let mut d = vec![0.; face.scale.len()];
+                    for v in &flat {
+                        geometry::add_to(&mut d, v, share(v, i) + side * share(v, j));
+                    }
+                    if geometry::dot(&d, &d) > 0.5 {
+                        if pairs.len() >= COUPLED {
+                            return (pairs, false);
+                        }
+                        pairs.push(d);
+                    }
+                }
             }
         }
+        (pairs, true)
     }
-    let modes = geometry::Modes {
-        flat: pairs,
-        sampled: true,
-        ..modes
-    };
-    system.probe(p, &c, &at, &face, &modes).ok()?.descent
+
+    /// The movable columns that each column stands for: itself, and those
+    /// next to it in a short equation.
+    fn definitions(&self, movable: &[bool]) -> Vec<Vec<usize>> {
+        let mut rows = vec![Vec::new(); self.problem.row_lower.len()];
+        for &[i, j] in &self.problem.jacobian {
+            rows[i as usize].push(j as usize);
+        }
+        let mut near = (0..movable.len()).map(|j| vec![j]).collect::<Vec<_>>();
+        let bounds = self.problem.row_lower.iter().zip(&self.problem.row_upper);
+        let short = rows.iter().zip(bounds);
+        for (row, _) in short.filter(|(row, (lo, up))| lo == up && row.len() <= SHORT) {
+            for &a in row {
+                near[a].extend(row);
+            }
+        }
+        for near in &mut near {
+            near.retain(|&j| movable[j]);
+            near.sort_unstable();
+            near.dedup();
+        }
+        near
+    }
 }
 
 #[cfg(test)]
