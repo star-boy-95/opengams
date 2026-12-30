@@ -195,11 +195,11 @@ impl Parser<'_> {
             let item = if self.take("/") {
                 PutItem::Newline
             } else if self.take("@") {
-                PutItem::At(self.expr(10, 0)?)
+                PutItem::At(self.expr(8, 0)?)
             } else if self.take("#") {
-                PutItem::Row(self.expr(10, 0)?)
+                PutItem::Row(self.expr(8, 0)?)
             } else {
-                let expr = self.expr(10, 0)?;
+                let expr = self.expr(8, 0)?;
                 let (mut width, mut decimals, mut justify) = (None, None, String::new());
                 if self.take(":") {
                     if self.at(">") || self.at("<") || self.at("<>") {

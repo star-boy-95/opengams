@@ -836,10 +836,18 @@ impl Parser<'_> {
 
     fn condition(&mut self) -> Result<Option<Id>> {
         if self.take("$") {
-            Ok(Some(self.expr(10, 0)?))
+            self.guard(0).map(Some)
         } else {
             Ok(None)
         }
+    }
+    /// What follows a dollar sign. A sign needs parentheses there.
+    fn guard(&mut self, depth: usize) -> Result<Id> {
+        let next = self.peek();
+        if next.is("-") || next.is("+") {
+            return Err(next.error(format!("Unexpected {} in expression", quoted(&next.text))));
+        }
+        self.expr(10, depth)
     }
     fn conjunction(&mut self) -> Result<Option<Id>> {
         self.condition()?
@@ -894,7 +902,11 @@ impl Parser<'_> {
             }
             let line = tok.line;
             self.pos += 1;
-            let right = self.expr(prec + 1, depth + 1)?;
+            let right = if op == Op::When {
+                self.guard(depth + 1)?
+            } else {
+                self.expr(prec + 1, depth + 1)?
+            };
             let link = Link { op, right, line };
             left = self.infix_run(left, link, prec, depth)?;
         }
@@ -1347,6 +1359,7 @@ mod tests {
             ("p(i)$0 = p(i.local);", "expected ')' but found '.'"),
             ("s$0 = (3,1);", "expected ')' but found ','"),
             ("s$0 = s ++ 1;", ""),
+            ("s$-s = 1;", "Unexpected '-' in expression"),
             (
                 "s = x.\nl;",
                 "expected a name but found the end of the line",

@@ -295,7 +295,11 @@ impl Parser<'_> {
             .cloned();
         let mut start = self.prev().end;
         if !self.at(";") && self.peek().line == self.prev().line {
-            return Err(Diagnostic::gap(kw.line, "table header"));
+            let next = self.peek();
+            return Err(next.error(format!(
+                "Unexpected {} in the heading of table '{name}'",
+                quoted(&next.text)
+            )));
         }
         let first = self.prev().line + 1;
         let mut row = None;
@@ -454,6 +458,10 @@ impl Parser<'_> {
                 continue;
             }
             let mut count = 1;
+            // A parenthesis without an end takes in the rest of the row.
+            if pieces[0].text.starts_with('(') && !pieces[0].text.contains(')') {
+                return Err(fail(EMBEDDED.into()));
+            }
             let mut label = std::mem::take(&mut prefix);
             label.push_str(&pieces[0].text);
             let width = dim.saturating_sub(columns[0].keys.first().map_or(0, Vec::len));

@@ -336,6 +336,7 @@ impl Whole<'_> {
         }
         if rt.set(name).is_some() {
             return match attr.as_str() {
+                "" if args.is_empty() => rt.set_key(r, &Vec::new()),
                 "" => self.key(args, false).map(|_| ()),
                 "val" | "pos" | "ord" | "off" | "len" | "first" | "last" | "rev" | "uel" => {
                     if args.is_empty() {
@@ -640,6 +641,7 @@ mod tests {
                 "s$0 = uniform(1);",
                 "uniform() expects 2 argument(s), got 1",
             ),
+            ("p(i)$0 = i;", "Index arity mismatch for set 'i'"),
             ("s$0 = 'big';", "Text 'big' cannot be used as a number"),
             ("x.up(i)$0 = q;", "Undeclared symbol 'q'"),
             ("if(0*q, s = 1);", "Undeclared symbol 'q'"),

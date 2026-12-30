@@ -860,7 +860,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 if tail.trim().is_empty() {
                     frame.skip = !yes;
                 }
-                if !yes || tail.trim().is_empty() {
+                if !yes || tail.trim().is_empty() || comments.line_comment(tail.trim_start()) {
                     result.emit("", modes);
                     continue 'input;
                 }
