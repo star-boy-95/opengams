@@ -1,5 +1,5 @@
 import {cge} from './cge.mjs';
-import {chromium} from 'playwright-core';
+import {chromium,firefox,webkit} from 'playwright-core';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {readFileSync, existsSync} from 'node:fs';
@@ -22,8 +22,11 @@ const server = createServer((req,res) => {
 await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
 let browser;
 try {
-  browser = await chromium.launch({executablePath:process.env.CHROMIUM || '/usr/bin/chromium',
-    headless:true, args:process.env.SINGLE_PROCESS ? ['--single-process','--no-zygote','--disable-gpu'] : []});
+  const engine = {chromium,firefox,webkit}[process.env.BROWSER || 'chromium'];
+  browser = await engine.launch(engine === chromium ? {
+    executablePath:process.env.CHROMIUM || '/usr/bin/chromium',
+    headless:true, args:process.env.SINGLE_PROCESS ? ['--single-process','--no-zygote','--disable-gpu'] : []} : {headless:true});
+  console.log(engine.name(),browser.version());
   const page = await browser.newPage({acceptDownloads:true});
   await page.addInitScript(() => {
     window.Worker = class extends Worker {
@@ -50,8 +53,9 @@ try {
   await page.reload();
   console.log('Offline ready ms', await ready());
   const count = requests.length;
-  const cdp = await page.context().newCDPSession(page);
+  const cdp = engine === chromium && await page.context().newCDPSession(page);
   async function memory(stage) {
+    if (!cdp) return;
     const {usedSize,embedderHeapUsedSize,backingStorageSize} = await cdp.send('Runtime.getHeapUsage');
     console.log(stage, 'page heap bytes', {usedSize,embedderHeapUsedSize,backingStorageSize});
   }
@@ -131,9 +135,14 @@ try {
   assert.match(await solve(), /\b300\b/);
   await page.fill('#source',limits.replace('seconds=m.reslim','m.reslim=17; seconds=m.reslim'));
   assert.match(await solve(), /\b17\b/);
-  await page.fill('#source','scalar i; while(1, i=i+1;);');
-  await page.evaluate(() => {document.querySelector('#run').click(); document.querySelector('#stop').click();});
+  await page.fill('#source','set i /i1*i10000/; scalar x /0/; while(1, x=sum(i,sin(x+ord(i))););');
+  await page.click('#run');
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.innerText('#status'), 'Running…', await page.innerText('#results'));
+  const stopStart = Date.now();
+  await page.click('#stop');
   await page.getByText('Stopped').waitFor();
+  console.log('Stop ms',Date.now()-stopStart);
   await page.selectOption('#seconds','60');
   await page.fill('#source','scalar y /12/; display y;');
   assert.match(await solve(),/12/);
@@ -141,6 +150,14 @@ try {
   const large = await solve();
   assert.match(large, /Showing 500 of 10500/);
   assert.match(large, /Large symbol tables omitted/);
+  // 50,000 records in a potential 2.5 billion cells.
+  await page.fill('#source','set i /i1*i50000/; parameter sparse(i,i); loop(i,sparse(i,i)=1;); scalar n; n=card(sparse); display n;');
+  page.setDefaultTimeout(60000);
+  const sparseStart = Date.now();
+  const sparse = await solve();
+  assert.match(sparse,/50000/);
+  console.log('Sparse ms',Date.now()-sparseStart,'engine bytes',await page.evaluate(()=>window.engineBytes));
+  page.setDefaultTimeout(10000);
   const fs = await import('node:fs/promises');
   const os = await import('node:os');
   const dir = await fs.mkdtemp(os.tmpdir() + '/og-project-');
