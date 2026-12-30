@@ -91,6 +91,7 @@ jobs:
           PY
           python -I tests/check_native_wheel.py ${{ matrix.tag }}
           python -I -m unittest discover -s tests -p test_native_backend.py
+          python -I -m unittest discover -s tests -p test_manage_runner.py -k rust_runs_every_step
 
           # As users do it: a new installation, and an update from the last release
           # with and without [fast]. Nobody sets OPENGAMS_BACKEND.
