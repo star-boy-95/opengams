@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-30
+
+This version corrects a check of linear and mixed-integer linear programs, and how the Rust engine reads environment variables. We found the first fault with solutions that we made up for tests, not in the run of a model. **You need not run any model again, except programs in the Rust engine that read a variable of the computer with `%sysenv.NAME%` or `$if setenv NAME`:** the engine did not see such variables, so `$if setenv` could take the wrong branch. The solver library `opengams-ipopt` stays at 0.6.5.
+
 ### Fixed
 
 - When either engine corrects a solution to a linear or mixed-integer linear program, it now checks the allowed gap using the corrected objective value. A large starting value could make a worse solution look optimal.
