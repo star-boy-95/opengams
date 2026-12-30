@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Newton's method for equation systems (Rust engine).** Models whose equations determine every variable, such as most CGE models (`CNS`, `MCP`, and `NLP` with a dummy objective), are now first solved with Newton's method. If that fails, the usual solvers go on as before. This solves large models that were left open until now, among them systems with 236,000 equations, and models with more equations than free variables, such as a CGE model that keeps the redundant equation of Walras' law. These ended with `14 No Solution Returned`. The steps can lead to another solution than before if a model has several. To keep the previous search, name the solver: `option nlp = ipopt;`. Every solution still has to pass the same checks.
+- **Newton's method for equation systems (Rust engine).** Where the equations of a model determine every variable, as in most CGE models (`CNS`, `MCP`, and `NLP` with a dummy objective), and the usual solvers find no solution, the Rust engine now uses the one that Newton's method finds. This solves models that were left open until now, among them models with more equations than free variables, such as a CGE model that keeps the redundant equation of Walras' law. These ended with `14 No Solution Returned`. A model that the usual solvers solve keeps exactly that solution, also if it has several. Every solution goes through the same checks as before. To skip this step, name the solver: `option nlp = ipopt;`.
 - **Clarabel in the Rust engine.** `option lp = clarabel;`, `option qcp = clarabel;` and `--solver clarabel` work in the Rust engine without installing another package, for `LP`, `RMIP` and convex `QCP`. GLPK, SCIP and Bonmin stay with the Python engine; with `OPENGAMS_BACKEND=rust`, the message names a solver to choose instead.
 
 ### Changed
@@ -23,7 +23,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - More of the Python API works with the Rust engine: all `ipopt_options`, a `solve_callback` together with solves in the background (`solveLink` 3, 4, 6 and 7), and the fields `degenerate` and `rejected` of a result.
 - **The size limit for nonlinear models follows the free memory (Rust engine).** Models with more than 4 million derivative entries were refused on every computer. They now may use half of the free memory. If that is not enough, the message says how much memory is free.
 - If redundant equations of a model contradict each other, for example because of rounded data, the message now says by how much and in which equation.
-
 - **Clearer messages from the Rust engine.** If numbers in an equation cancel or are rounded away, so that no solution can be confirmed, the message names the equation and says what helps. It also names a linear equation that cannot hold within the bounds of its variables. A search that ends at `nodLim` says so, and no longer speaks of a time limit.
 
 ### Deprecated

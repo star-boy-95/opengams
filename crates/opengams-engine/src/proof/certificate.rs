@@ -886,7 +886,8 @@ impl Certificate {
         let exact = self.strict || recovered;
         // Without a strict gap the word of the solver can be enough, but not
         // if the search runs into a better point or into prices that prove
-        // nothing: then the solver may have lost the same digits.
+        // nothing: then the solver may have lost the same digits, and so may
+        // the second one below.
         let mut doubtful = false;
         if (exact || self.small_problem) && !p.options.contains_key("nodlim") {
             match prove(self, &target) {
@@ -926,6 +927,7 @@ impl Certificate {
                     return None;
                 }
                 if other.model_status == 1
+                    && (exact || !doubtful)
                     && (found == value || !recovered && found <= value + &self.tolerance)
                 {
                     return Some(IntegerVerdict::Optimal);

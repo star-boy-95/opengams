@@ -634,16 +634,21 @@ pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
     let mut next = p.clone();
     // The last pass only checks the point of the last restart.
     for pass in 0..=RESTARTS {
-        if p.cols.len() > local::DENSE || left() <= 0. {
-            break;
-        }
         let beats = |y: &Vec<f64>| crate::auglag::beats(p, s, y, &found.primal);
+        let small = p.cols.len() <= local::DENSE;
         let better = match (found.model_status, found.solve_status) {
             (2, _) => None,
-            (7, 1 | 4) => crate::auglag::beside(p, s, &found, left()),
+            (7, 1 | 4) if small => crate::auglag::beside(p, s, &found, left()),
             _ => break,
         };
-        let better = better.or_else(|| local::descent(p, s, &found, left()).filter(beats));
+        let mut unchecked = None;
+        let better = better.or_else(|| {
+            let found = local::descent(p, s, &found, left());
+            found
+                .map_err(|why| unchecked = Some(why))
+                .ok()?
+                .filter(beats)
+        });
         // Columns that hardly moved only make the next search longer.
         let better = better.map(|y| {
             let moves = y.iter().zip(&found.primal).map(|(a, b)| (a - b).abs());
@@ -653,7 +658,10 @@ pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
             let calm = calm.map(|(kept, (&a, &b))| if kept { b } else { a });
             Some(calm.collect()).filter(beats).unwrap_or(y)
         });
-        let Some(better) = better else { break };
+        let Some(better) = better else {
+            found.unchecked = unchecked;
+            break;
+        };
         (found.model_status, found.solve_status) = (7, 4);
         let rest = steps - f64::from(found.iterations);
         if pass == RESTARTS || rest < 1. || left() <= 0. {

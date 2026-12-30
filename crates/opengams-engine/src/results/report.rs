@@ -171,6 +171,7 @@ impl Solution {
                 message += &format!(" (largest violation = {worst})");
             }
         }
+        message += &self.caution();
         if self.solver == "scipy" {
             // the same library, called with other settings
             report["solver_name"] = json!("highs");

@@ -781,3 +781,78 @@ fn a_saddle_is_left_for_the_minimum_beside_it() {
         assert!(number(&r["objective"]) < -0.999, "{n}: {r}");
     }
 }
+
+#[test]
+fn a_pair_is_found_where_the_search_or_the_ranges_hide_it() {
+    for (n, rest, best) in [
+        // The search ends a little beside the saddle.
+        (
+            33,
+            "x.lo('15')=0; x.l(i)=uniform(-1,1);
+             f..z=e=sum(i,power(x(i),4))-2.1*sqr(x('3'))*sqr(x('15')); model m/f/;",
+            -0.1,
+        ),
+        // Columns with ranges of different width, and only x6 = x7 helps.
+        (
+            33,
+            "set low(i)/1,2,4,6,9,15,18,20,25,28,33/; set high(i)/13,21,29/;
+             x.lo(low)=0; x.up(high)=0; x.l('4')=0.3; x.l('9')=0.01;
+             x.l('24')=0.3; x.l('31')=-0.3;
+             f..z=e=sum(i,power(x(i),4))+0.5*sqr(x('9'))*sqr(x('26'))
+               -0.5*sqr(x('16'))*sqr(x('18'))-2.1*sqr(x('7'))*sqr(x('6'));
+             model m/f/;",
+            -0.1,
+        ),
+        // The product is one of other variables.
+        (
+            45,
+            "g..u=e=sqr(x('2')); h..v=e=sqr(x('1'));
+             f..z=e=sum(i,power(x(i),4))-2.5*u*v; model m/f,g,h/;",
+            -0.5,
+        ),
+    ] {
+        let out = solve_source(&format!(
+            "set i/1*{n}/; variables x(i),u,v,z; equations f,g,h;
+             x.lo(i)=-1; x.up(i)=1; {rest} solve m using nlp min z;"
+        ));
+        let r = &out["solves"][0];
+        assert!(number(&r["objective"]) < best + 1e-3, "{rest}: {r}");
+    }
+}
+
+#[test]
+fn a_right_minimum_within_the_tolerances_is_no_saddle() {
+    // The point misses the equations by 1e-6, which is worth 5e-6 here.
+    let out = solve_source(
+        "set i/1*9/; variables x(i),u,v,z; equations f,g,h; x.lo(i)=-1; x.up(i)=1;
+         g..u=e=sqr(x('2')); h..v=e=sqr(x('1'));
+         f..z=e=sum(i,power(x(i),4))-2.5*u*v; model m/f,g,h/; solve m using nlp min z;",
+    );
+    let r = &out["solves"][0];
+    assert_eq!(r["model_status"], 2, "{r}");
+    assert!((number(&r["objective"]) + 0.5).abs() < 1e-4, "{r}");
+}
+
+#[test]
+fn the_message_names_a_check_for_a_saddle_that_is_not_finished() {
+    let solve = |last: &str| {
+        let out = crate::run(&crate::Job {
+            source: format!(
+                "set i/1*2010/; set q(i)/1*4/; variables x(i),z; equation f;
+                 x.lo(i)=0; x.up(i)=1; f..z=e=sum(i$(not q(i)),x(i))+{last};
+                 model m/f/; solve m using nlp min z;"
+            ),
+            options: crate::Options {
+                solver: Some("auglag".into()),
+                output: crate::Output::Detailed,
+                ..Default::default()
+            },
+        });
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 2, "{last}: {}", r["report"]);
+        r["report"]["message"].as_str().unwrap().contains("saddle")
+    };
+    assert!(solve("sum(q,power(x(q),4))-3*sqr(x('3'))*sqr(x('4'))"));
+    // A strict minimum needs no search.
+    assert!(!solve("sum(q,sqr(x(q)-0.5))"));
+}

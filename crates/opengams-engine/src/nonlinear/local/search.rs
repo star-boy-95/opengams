@@ -172,6 +172,7 @@ impl System {
                 .zip(&face.equal)
                 .filter_map(|((&v, &m), &e)| e.then_some((v * m).abs()))
                 .sum::<f64>();
+        let gain = TOL + if modes.lenient { allowance } else { 0. };
         let noise = 1e-9_f64.max(2. * ulp(start));
         let paths = face.paths();
         for d in sample.iter().chain(flat).chain(&combinations) {
@@ -201,7 +202,7 @@ impl System {
                             }
                             break;
                         }
-                        if value < previous && start - value > TOL && self.primal(p, &y).is_ok() {
+                        if value < previous && start - value > gain && self.primal(p, &y).is_ok() {
                             best = Some(y.clone());
                         }
                         previous = previous.min(value);
@@ -218,7 +219,7 @@ impl System {
                         for i in 1..16 {
                             let step = side * 2f64.powf(power as f64 - i as f64 / 8.);
                             if let Some(y) = attempt(self, step, path)?
-                                && start - sign * y[j] > TOL
+                                && start - sign * y[j] > gain
                                 && self.primal(p, &y).is_ok()
                             {
                                 best = Some(y);
