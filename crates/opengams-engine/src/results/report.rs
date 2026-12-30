@@ -59,19 +59,23 @@ fn equation_gap(problem: &Problem, x: &[f64], labels: &Labels) -> Option<Value> 
     ]))
 }
 
+/// The year that the model belongs to, from the labels of its rows and columns.
+pub(crate) fn year<'a>(p: &Problem, labels: &'a Labels) -> Option<&'a String> {
+    p.rows
+        .iter()
+        .map(|r| &r.key)
+        .chain(p.cols.iter().map(|v| &v.key))
+        .filter_map(|key| labels.spelling.get(*key.last()? as usize))
+        .find(|last| {
+            last.len() == 4
+                && last.bytes().all(|b| b.is_ascii_digit())
+                && ("1900"..="2200").contains(&last.as_str())
+        })
+}
+
 impl Solution {
     pub(super) fn report(&self, s: &Solve, p: &Problem, labels: &Labels, elapsed: f64) -> Value {
-        let year = p
-            .rows
-            .iter()
-            .map(|r| &r.key)
-            .chain(p.cols.iter().map(|v| &v.key))
-            .filter_map(|key| labels.spelling.get(*key.last()? as usize))
-            .find(|last| {
-                last.len() == 4
-                    && last.bytes().all(|b| b.is_ascii_digit())
-                    && ("1900"..="2200").contains(&last.as_str())
-            });
+        let year = year(p, labels);
         let feasible = matches!(self.model_status, 1 | 2 | 8 | 16) && !self.primal.is_empty();
         let stats = {
             #[cfg(feature = "native")]
@@ -87,7 +91,7 @@ impl Solution {
             "model_name":s.name,"problem_type":s.kind.to_ascii_uppercase(),"year":year,
             "num_eqs":p.rows.len(),"num_vars":p.cols.len(),"solver_name":self.solver,
             "solve_status_code":self.solve_status,"model_status_code":self.model_status,
-            "is_optimal":matches!(self.model_status,1|2|16),"has_feasible_solution":feasible,
+            "is_optimal":self.optimal(),"has_feasible_solution":feasible,
             "primal_violations":stats.map_or(usize::from(!feasible),|v|v.0),
             "iterations":self.iterations,"solve_time":elapsed,
             "objective_value":self.objective,"max_residual":stats.map(|v|v.1)
@@ -96,6 +100,9 @@ impl Solution {
             && let Some(gap) = equation_gap(p, &self.primal, labels)
         {
             report["equation_gap"] = gap;
+        }
+        if let Some(retry) = self.retry {
+            report["ipopt_retry"] = json!(retry);
         }
         if !self.message.is_empty() {
             report["message"] = json!(self.message);
@@ -137,6 +144,9 @@ impl Solution {
             // the same library, called with other settings
             report["solver_name"] = json!("highs");
             message += " (with the settings of SciPy)";
+        }
+        if !self.notice.is_empty() {
+            message = format!("{}; {message}", self.notice);
         }
         report["message"] = json!(message);
     }

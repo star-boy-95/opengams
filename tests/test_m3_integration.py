@@ -143,7 +143,7 @@ class CompileTimeLoadTests(DataCase):
                 self.assertEqual(ctx.params["q"].values, ctx.params["p"].values)
                 self.assertEqual(ctx.params["r"].get(()), 11)
                 self.assertEqual(ctx.vars["x"].level, {})
-                self.assertEqual(ctx.eqs["e"].loaded, {("topeka",)})
+                self.assertEqual(ctx.eqs["e"].marginal, {("topeka",): 5})
 
     def test_gdxload_after_reduction_and_reintroduction(self):
         ctx = self.run_gams("Set i /Seattle,Topeka/; Positive Variable x(i); Equation e(i);\n"
@@ -799,7 +799,7 @@ class LoadConsistencyTests(DataCase):
         chain = "Set i / a /, j / b /, s0(i,j)" + "".join(f", s{n}(s{n - 1})" for n in range(1, depth)) + ";\n"
         top = f"s{depth - 1}"
         ctx = self.run_gams(f"{chain}Equation e({top});\ne(i,j).. 0 =e= 0;\n")
-        self.assertIsNotNone(ctx.eqs["e"].definition)
+        self.assertEqual(ctx.eqs["e"].domain, [top])
         with self.assertRaisesRegex(EvaluationError, "Domain violation for 'e'"):
             self.run_gams(f"{chain}Equation e({top});\ne(j,i).. 0 =e= 0;\n")
         fill = "".join(f"s{n}('a','b') = yes;\n" for n in range(depth))

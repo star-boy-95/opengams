@@ -13,6 +13,7 @@ pub(super) struct Branch {
     pub line: usize,
     pub active: bool,
     pub taken: bool,
+    pub has_else: bool,
 }
 
 fn relation(s: &str) -> Option<(&str, &str)> {

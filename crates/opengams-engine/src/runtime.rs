@@ -310,8 +310,13 @@ impl<'a> Runtime<'a> {
                     }
                 }
                 Statement::Models(items) => {
+                    // A caller sees the models after an error: all of them or none.
+                    let before = self.models.list.clone();
                     for item in items {
-                        self.declare_model(item)?;
+                        if let Err(error) = self.declare_model(item) {
+                            self.models.list = before;
+                            return Err(error);
+                        }
                     }
                 }
                 Statement::Define(e) => {

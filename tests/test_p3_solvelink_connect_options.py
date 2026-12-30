@@ -5,6 +5,7 @@ GAMS is not needed. The expected return codes, option ranges and agent options c
 
 import importlib.util
 import json
+import logging
 import math
 import os
 import tempfile
@@ -26,6 +27,8 @@ from opengams.solvers import duality
 from opengams.solvers.registry import DEFAULT_REGISTRY, solve_problem
 from opengams.studio.server import handle_export_request, handle_run_request
 
+RUST = os.environ.get("OPENGAMS_BACKEND") == "rust"
+
 HAS_OPENPYXL = importlib.util.find_spec("openpyxl") is not None
 
 LP = "Positive Variable x; Variable z; Equations o, c; o.. z =e= 2*x; c.. x =l= cap; Model m / all /;\n"
@@ -37,7 +40,13 @@ class Case(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.dir = Path(os.path.realpath(temp.name))
         threads = set(threading.enumerate())
-        self.addCleanup(lambda: self.assertEqual(set(threading.enumerate()) - threads, set(), "leaked threads"))
+
+        def ended():
+            for thread in set(threading.enumerate()) - threads:
+                thread.join(1)  # its last step, after the run has seen the end of its work
+            self.assertEqual(set(threading.enumerate()) - threads, set(), "leaked threads")
+
+        self.addCleanup(ended)
 
     def gams(self, source, **options):
         self.runtime = GAMSRuntime(base_dir=str(self.dir), **{"allow_exec": True, **options})
@@ -74,9 +83,22 @@ class Gate:
 
     def gams(self, case, source):
         """Run a program that opens the gate with ``put_utility 'log' / 'open';``."""
-        opens = mock.patch.object(GAMSRuntime, "_print", lambda runtime, text: self.open.set() if text == "open" else None)
-        with opens:
-            return case.gams(source, solve_callback=self)
+        gate, logger = self, logging.getLogger("opengams")
+
+        class Handler(logging.Handler):
+            def emit(self, record):
+                if record.getMessage() == "open":
+                    gate.open.set()
+
+        handler = Handler()
+        logger.addHandler(handler)
+        try:
+            with mock.patch.object(logger, "level", logging.INFO):
+                logger.manager._clear_cache()
+                return case.gams(source, solve_callback=self)
+        finally:
+            logger.removeHandler(handler)
+            logger.manager._clear_cache()
 
 
 class Handles(Case):
@@ -162,8 +184,8 @@ d1 = handleDelete(h1);  d2 = handleDelete(h1);  s3 = handleStatus(h1);  r3 = rea
                 gate = Gate()
                 gate.gams(self, source.format(limit, 6))
                 self.assertEqual(gate.most, expected)
-        with mock.patch.object(os, "cpu_count", lambda: 3):
-            for limit, expected in ((0, 3), (-1, 2), (-2, 1), (-9, 1)):
+        with mock.patch.object(os, "cpu_count", lambda: 3):  # the Rust engine counts for itself
+            for limit, expected in ((-10**6, 1),) if RUST else ((0, 3), (-1, 2), (-2, 1), (-9, 1)):
                 with self.subTest(limit=limit):
                     gate = Gate()
                     gate.gams(self, source.format(limit, 6))

@@ -21,6 +21,7 @@ from unittest.mock import patch
 from controlled import SCRATCH, scratch
 from output_files import retain
 from reference import REFERENCE
+from observations import without_notes
 from run import ROOT, Runner, classify, hashes, metrics, private_reference, report
 
 from opengams.ir import ModelStatus, SolveStatus
@@ -218,6 +219,7 @@ def workflow(args):
                     raise RuntimeError(
                         f"Invocation {index}, {kind} at line {out[kind].get('line')}"
                     )
+            without_notes(out)
             reads = out.pop("values_read")
             if recording:
                 reports = [s.pop("report") for s in out["solves"]]

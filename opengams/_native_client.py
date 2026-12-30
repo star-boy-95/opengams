@@ -61,7 +61,8 @@ class Worker:
         self.proc.stdin.write(request + b"\n")
         self.proc.stdin.flush()
         while (line := self.proc.stdout.readline()).startswith(b'{"say":') and line.endswith(b"\n"):
-            self.say(json.loads(line)["say"])
+            message = json.loads(line)
+            self.say(message["say"], message["warning"])
         return line
 
     def request(self, payload):
@@ -114,7 +115,7 @@ def _borrow(command):
 
 def request(command, payload, decode, host=None, say=None):
     """Run one job. ``host`` answers the engine's requests for commands and embedded code.
-    ``say`` gets each message of the program at once."""
+    ``say`` gets each message of the program at once, and whether it is a warning."""
     start = time.monotonic()
     with _borrow(command) as worker:
         worker.say = say

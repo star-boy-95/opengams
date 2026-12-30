@@ -7,7 +7,7 @@ use crate::algebra::{Affine, Step};
 use crate::arithmetic::Op;
 use crate::ast::Solve;
 use crate::error::Result;
-use crate::generate::{Column, Problem, Row};
+use crate::generate::{Column, Problem, Row, residual::Evaluation};
 use crate::mcp::certificate;
 
 fn auxiliary(p: &mut Problem, name: &str, lo: f64, initial: f64) -> usize {
@@ -111,6 +111,55 @@ fn gap(p: &Problem, x: &[f64], line: usize) -> (Problem, Option<usize>) {
 
 type Active = Vec<(usize, bool)>;
 
+/// Whether the column of this row belongs at its lower bound (true) or
+/// its upper one near this point.
+fn at_bound(cols: &[Column], r: &Row, x: &[f64], at: &Evaluation) -> Option<(usize, bool)> {
+    let j = r.pair?;
+    let norm = at
+        .gradient
+        .iter()
+        .filter(|&(&k, _)| cols[k].lo != cols[k].up)
+        .map(|(_, g)| g.abs())
+        .fold(0., f64::max);
+    let goal = x[j] - r.accurate(x, at) / if norm == 0. { 1. } else { norm };
+    let v = &cols[j];
+    (goal <= v.lo || goal >= v.up).then_some((j, goal <= v.lo))
+}
+
+/// A quantity below this size may miss its solution by more than one
+/// part in ten thousand and still pass the check, which is absolute.
+const TINY: f64 = 1e-2;
+
+/// The solution next to a point that passes the check, if the check is
+/// too coarse for the units of the model and they differ. The columns
+/// at a bound stay there. The caller checks the point again.
+pub(crate) fn refined(p: &Problem, x: &[f64], line: usize) -> Option<(Vec<f64>, i32)> {
+    let free = |j: usize| p.cols[j].lo != p.cols[j].up;
+    if !(0..x.len()).any(|j| free(j) && x[j] != 0. && x[j].abs() < TINY) {
+        return None;
+    }
+    let mut q = Problem {
+        cols: p.cols.clone(),
+        options: p.options.clone(),
+        ..Problem::default()
+    };
+    let mut start = x.to_vec();
+    let mut rows = Vec::with_capacity(p.rows.len());
+    for r in p.rows.iter().filter(|r| r.pair.is_none_or(free)) {
+        if let Some((j, lower)) = at_bound(&q.cols, r, x, &r.evaluate(x)?) {
+            let v = &mut q.cols[j];
+            start[j] = if lower { v.lo } else { v.up };
+            (v.lo, v.up) = (start[j], start[j]);
+        } else {
+            rows.push(r);
+        }
+    }
+    let (root, steps) = super::newton::root(&q, rows, line, start)?;
+    let root = root?;
+    let moved = |(new, old): (&f64, &f64)| (new - old).abs() > 1e-6 * new.abs().max(old.abs());
+    root.iter().zip(x).any(moved).then_some((root, steps))
+}
+
 fn reduced(p: &Problem, x: &[f64]) -> Option<(Problem, Active)> {
     let mut q = system(p, x);
     let mut active = vec![];
@@ -119,22 +168,13 @@ fn reduced(p: &Problem, x: &[f64]) -> Option<(Problem, Active)> {
             continue;
         }
         let at = r.evaluate(x)?;
-        if let Some(j) = r.pair {
-            let norm = at
-                .gradient
-                .iter()
-                .filter(|&(&k, _)| q.cols[k].lo != q.cols[k].up)
-                .map(|(_, g)| g.abs())
-                .fold(0., f64::max);
-            let goal = x[j] - r.accurate(x, &at) / if norm == 0. { 1. } else { norm };
+        if let Some((j, lower)) = at_bound(&q.cols, r, x, &at) {
             let v = &mut q.cols[j];
-            if goal <= v.lo || goal >= v.up {
-                active.push((j, goal <= v.lo));
-                v.initial = if goal <= v.lo { v.lo } else { v.up };
-                v.lo = v.initial;
-                v.up = v.initial;
-                continue;
-            }
+            active.push((j, lower));
+            v.initial = if lower { v.lo } else { v.up };
+            v.lo = v.initial;
+            v.up = v.initial;
+            continue;
         }
         let mut row = equation(r);
         let allowed = certificate::zero_tolerance(p, r, &at.gradient, x);

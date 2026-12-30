@@ -126,8 +126,13 @@ ABI 6 adds `export`, `callbacks` and `context` to the options, and `export`
 and `carry` to the reply. With an error, `results_read` lists the models whose
 results the failed statement read. MANAGE needs it to explain an `abort`.
 `messages` holds what the program says to the user (`$log`, `put_utility`,
-records left out). A host that passes `say`, a function for one text, gets
-each message while the program runs, and then the reply has no `messages`.
+records left out). A host that passes `say`, a function for one text and
+whether it is a warning, gets each message while the program runs, and then
+the reply has no `messages`. Some warnings are only for `say` and not in the
+program's log, such as the one about a substitute solver, which also starts
+the `message` of the solve. MANAGE sets `annual_retry`: an annual model that
+fails twice in a row gets one more attempt with a stricter IPOPT, and the
+report has its iterations and model status as `ipopt_retry`.
 With the output `summary` and `listing`, the engine writes the listing itself
 and sends no symbols; `params` lists the names of the parameters if the job
 has `param_overrides`. `opengams run` works like this unless JSON or GDX

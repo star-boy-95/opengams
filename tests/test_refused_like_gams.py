@@ -545,7 +545,7 @@ class NameAndNumberTests(Case):
             with self.subTest(decl):
                 self.assertEqual(self.value(decl + " Scalar r; r = mapVal(a);"), 4)
         self.assertEqual(self.value("Scalar a /1e-285/, r; r = mapVal(a);"), 8)
-        with self.assertLogs("opengams.lang.parser", level="WARNING") as log:
+        with self.assertLogs("opengams", level="WARNING") as log:
             self.assertAlmostEqual(self.value("$onDigit\nScalar a /1e-275/, r; r = a * 1e275;"), 1)
         self.assertIn("595", log.output[0])
 
@@ -812,8 +812,8 @@ class AttributeDataTests(Case):
     def test_equation_data_after_a_bulk_assignment(self):
         runtime = GAMSRuntime()
         with unittest.mock.patch("opengams.lang.evaluator.BLANKET_SIZE", 1):
-            runtime.run_source("Set i /a,b/, skip(i) /b/; Equation e(i); e.l(i)$(not skip(i)) = 0; e.m(i) = 4;")
-        e = runtime.run_source("$onMultiR\nEquation e(i) /a.l 2,b.l 3,a.m 5,b.m 6/;").eqs["e"]
+            e = runtime.run_source("Set i /a,b/, skip(i) /b/; Equation e(i); e.l(i)$(not skip(i)) = 0; e.m(i) = 4;\n"
+                                   "$onMultiR\nEquation e(i) /a.l 2,b.l 3,a.m 5,b.m 6/;").eqs["e"]
         self.assertEqual([(e.level[k,], e.marginal[k,]) for k in "ab"], [(0, 4), (3, 4)])
 
     def test_equation_data_fill_only_unloaded_records(self):

@@ -66,7 +66,7 @@ fn same(a: &str, b: &str) -> bool {
         }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Table<T> {
     index: NameMap<usize>,
     entries: Vec<(String, T)>,

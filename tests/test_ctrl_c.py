@@ -25,6 +25,8 @@ from opengams.solvers._ipopt_capi import load_ipopt_library
 from opengams.solvers.registry import DEFAULT_REGISTRY, solve_problem
 
 ROOT = Path(__file__).resolve().parents[1]
+RUST = os.environ.get("OPENGAMS_BACKEND") == "rust"
+inside = unittest.skipIf(RUST, "looks inside the solvers of the Python engine; see ProgramTests")
 HAS_IPOPT = load_ipopt_library(required=False) is not None
 SOLVERS = {solver["name"] for solver in DEFAULT_REGISTRY.list_solvers() if solver["available"]}
 if "scipy" in SOLVERS and not importlib.util.find_spec("scipy.optimize._highspy"):
@@ -113,6 +115,7 @@ class CtrlCTests(unittest.TestCase):
         if stderr is not None:
             self.assertEqual(printed, stderr)
 
+    @inside
     @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
     def test_an_exception_in_any_callback_stops_ipopt(self):
         self.child("""
@@ -138,6 +141,7 @@ class CtrlCTests(unittest.TestCase):
                         assert len(calls) == last, f"{name} was called {len(calls)} times, not {last}"
         """, source=NLP.format(options="option nlp = ipopt;"))
 
+    @inside
     @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
     def test_ipopt_at_many_moments(self):
         self.child("""
@@ -145,6 +149,7 @@ class CtrlCTests(unittest.TestCase):
                 interrupted(source, 0.01 * n, later)
         """, source=NLP.format(options="option nlp = ipopt;"), later=SMALL_NLP.format(options="option nlp = ipopt;"))
 
+    @inside
     def test_compiled_and_built_in_solvers(self):
         for solver in ("highs", "scipy", "scip", "glpk", "bnb"):
             with self.subTest(solver):
@@ -160,6 +165,7 @@ class CtrlCTests(unittest.TestCase):
                 """, solver=solver, source=MIP.format(options=f"option mip = {solver};"),
                     later=SMALL.format(options=f"option mip = {solver};"))
 
+    @inside
     @unittest.skipUnless("clarabel" in SOLVERS, "needs Clarabel")
     def test_clarabel(self):
         self.child("""
@@ -184,6 +190,7 @@ class CtrlCTests(unittest.TestCase):
                 interrupted(slow, seconds, later)
         """, later=LP.format(options="x.lo = 1; option lp = clarabel;"))
 
+    @inside
     def test_asynchronous_solves(self):
         wait = "Scalar ready; ready = readyCollect(m.handle);"  # the end of the program would give up what has not started
         for solver in SOLVERS & {"highs", "bnb"}:
@@ -198,6 +205,7 @@ class CtrlCTests(unittest.TestCase):
                 """, solver=solver, source=MIP.format(options=options + "Solve m using mip minimizing z;") + wait,
                     later=SMALL.format(options=f"option mip = {solver};"))
 
+    @inside
     def test_interrupt_while_the_program_waits_for_its_asynchronous_solves(self):
         # Python 3.10-3.12: an interrupted Thread.join takes the thread for ended
         self.child("""
@@ -233,6 +241,7 @@ class CtrlCTests(unittest.TestCase):
             assert run_gams(later).solves[-1].result.is_optimal
         """, source=MIP.format(options="option mip = bnb; m.solveLink = 6;"), later=SMALL.format(options="option mip = bnb;"))
 
+    @inside
     @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
     def test_ipopt_in_a_callback_of_ipopt(self):
         self.child("""
@@ -257,6 +266,7 @@ class CtrlCTests(unittest.TestCase):
         """, source=NLP.format(options="option nlp = ipopt;"), nested=SMALL_NLP.format(options="option nlp = ipopt;"),
             later=SMALL_NLP.format(options="option nlp = ipopt;"))
 
+    @inside
     @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
     def test_an_interrupt_leaves_no_ipopt_problem(self):
         self.child("""
@@ -291,6 +301,7 @@ class CtrlCTests(unittest.TestCase):
                         raise AssertionError("the interrupt was lost")
         """, source=SMALL_NLP.format(options="option nlp = ipopt;"))
 
+    @inside
     @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
     def test_asynchronous_ipopt(self):
         options = "option nlp = ipopt, threadsAsync = 2; m.solveLink = 6;"
@@ -298,6 +309,7 @@ class CtrlCTests(unittest.TestCase):
         self.child("interrupted(source, 0.1, later)", source=NLP.format(options=options) + wait,
                    later=SMALL_NLP.format(options="option nlp = ipopt;"))
 
+    @inside
     def test_a_program_that_ends_during_a_solve_in_a_thread(self):
         models = {solver: MIP.format(options=f"option mip = {solver};") for solver in ("highs", "scipy", "scip")}
         models["ipopt"] = NLP.format(options="option nlp = ipopt;")
@@ -369,6 +381,80 @@ class CtrlCTests(unittest.TestCase):
         """)
 
 
+@unittest.skipIf(os.name == "nt" or signal.getsignal(signal.SIGINT) is signal.SIG_IGN, "no SIGINT for one process")
+class ProgramTests(unittest.TestCase):
+    """Ctrl-C after a message of the program, in the engine that OPENGAMS_BACKEND selects."""
+
+    START = """
+import logging, os, signal, sys, threading, time
+from opengams import run_gams
+
+signal.signal(signal.SIGINT, signal.default_int_handler)
+
+class Ready(logging.Handler):
+    def emit(self, record):
+        if record.getMessage() == "solving":
+            solving.set()
+            print("solving", flush=True)
+
+solving = threading.Event()
+logging.getLogger("opengams").addHandler(Ready())
+logging.getLogger("opengams").setLevel(logging.INFO)
+"""
+    READY = "File log; put_utility log 'log' / 'solving';"
+
+    def child(self, code, seconds=0.0, **values):
+        header = "".join(f"{name} = {value!r}\n" for name, value in values.items())
+        with tempfile.TemporaryFile("w+") as errors:
+            with subprocess.Popen([sys.executable, "-c", header + self.START + textwrap.dedent(code)], cwd=ROOT,
+                                  stdout=subprocess.PIPE, stderr=errors, text=True) as process:
+                timer = threading.Timer(60, process.kill)
+                timer.start()
+                if process.stdout.readline() == "solving\n" and seconds is not None:
+                    time.sleep(seconds)
+                    process.send_signal(signal.SIGINT)
+                process.wait()
+                timer.cancel()
+            errors.seek(0)
+            self.assertEqual((process.returncode, errors.read()), (0, ""))
+
+    def programs(self):
+        """Each would run for many minutes."""
+        yield "loop", self.READY + " Scalar n / 0 /; while(1, n = n + 1);"
+        for solver in sorted(SOLVERS & {"highs", "scipy", "bnb"}):
+            yield solver, MIP.format(options=f"option mip = {solver}; {self.READY}")
+        yield "asynchronous", MIP.format(options="option mip = bnb; m.solveLink = 6;") + self.READY + "Scalar r; r = readyCollect(m.handle);"
+        if HAS_IPOPT:
+            yield "ipopt", NLP.format(options=f"option nlp = ipopt; {self.READY}")
+
+    def test_interrupt(self):
+        for name, source in self.programs():
+            for seconds in (0, 0.3):
+                with self.subTest(name, seconds=seconds):
+                    self.child("""
+                        try:
+                            run_gams(source)
+                        except KeyboardInterrupt:
+                            pass
+                        else:
+                            raise AssertionError("the interrupt was lost")
+                        try:  # it has ended every process that it had started
+                            raise AssertionError(f"process {os.waitpid(-1, os.WNOHANG)} is left")
+                        except ChildProcessError:
+                            pass
+                        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+                        assert run_gams(later).solves[-1].result.is_optimal
+                    """, seconds, source=source, later=SMALL.format(options="option mip = bnb;"))
+
+    def test_the_end_during_a_solve_in_a_thread(self):
+        for name, source in self.programs():
+            with self.subTest(name):  # Studio solves in such threads
+                self.child("""
+                    threading.Thread(target=run_gams, args=[source], daemon=True).start()
+                    solving.wait()
+                """, None, source=source)
+
+
 class InterruptibleTests(unittest.TestCase):
     def test_every_call_has_a_fresh_thread(self):
         local, calls = threading.local(), []
@@ -381,6 +467,7 @@ class InterruptibleTests(unittest.TestCase):
             base.interruptible(call, bool)
         self.assertEqual(calls, [False] * 3)
 
+    @inside
     @unittest.skipUnless("highs" in SOLVERS, "needs HiGHS")
     def test_highs_uses_the_threads_of_this_solve(self):
         import highspy
@@ -406,6 +493,7 @@ class InterruptibleTests(unittest.TestCase):
             self.assertEqual(base.interruptible(lambda: (variable.get(), variable.set(9))[0], bool), value)
             self.assertEqual(variable.get(), value)
 
+    @inside
     @unittest.skipUnless(importlib.util.find_spec("scipy"), "needs SciPy")
     def test_scipy_has_the_numpy_error_settings_of_the_caller(self):
         import numpy as np
@@ -469,6 +557,7 @@ run_gams(source)
                 done = subprocess.run([sys.executable, "-c", f"source = {source!r}\n{code}"], cwd=ROOT, capture_output=True, text=True)
                 self.assertEqual(done.returncode, 0, done.stderr[-2000:])
 
+    @inside
     def test_an_import_lock_left_by_an_interrupt(self):
         def solve(problem, _):
             _imp.acquire_lock()  # as after an interrupt in the import system
@@ -699,6 +788,7 @@ assert left == [False] * 3000
                 thread.join()
         self.assertEqual((set(seen), size), ({16 << 20}, [256 * 1024]))
 
+    @inside
     def test_no_interrupt_arrives_in_the_start_of_a_worker(self):
         real, starts = threading.Thread.start, []
         start = lambda thread: (starts.append(threading.current_thread() is threading.main_thread()), real(thread))  # noqa: E731
@@ -706,6 +796,7 @@ assert left == [False] * 3000
             GAMSRuntime().run_source(LP.format(options="x.lo = 1; option lp = simplex; m.solveLink = 7;"))
         self.assertEqual(starts, [False])
 
+    @inside
     def test_a_runtime_after_an_interrupt(self):
         def interrupt(problem, *_):
             if threading.current_thread() is threading.main_thread():

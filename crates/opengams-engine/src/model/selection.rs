@@ -5,7 +5,6 @@ use crate::error::{Diagnostic, Result, quoted};
 use crate::generate::Problem;
 use crate::results::Solution;
 use crate::runtime::Runtime;
-use std::io::Write;
 
 const REGISTERED: &[&str] = &[
     "auglag", "bnb", "bonmin", "clarabel", "glpk", "highs", "ipopt", "mcp", "minlp", "scip",
@@ -102,13 +101,13 @@ fn error(msg: String) -> Diagnostic {
 /// can replace model options or select a different solver.
 #[derive(Clone)]
 pub(crate) struct Solver {
-    name: String,
+    pub(super) name: String,
     /// Installed only for the host, which then has to run the program.
     foreign: bool,
     /// The host has an IPOPT that this library cannot load.
     host_ipopt: bool,
     pub(super) targets: Option<crate::IpoptTolerances>,
-    ipopt: crate::IpoptOptions,
+    pub(super) ipopt: crate::IpoptOptions,
 }
 
 impl Runtime<'_> {
@@ -300,20 +299,17 @@ impl Solver {
             } else {
                 format!("using '{}' instead", result.solver)
             };
-            let notice = format!(
+            result.notice = format!(
                 "Requested solver {} is not available; {instead}",
                 quoted(name)
             );
-            // The reference also logs this apart from the model's output.
-            let _ = writeln!(std::io::stderr().lock(), "{notice}");
-            let second =
-                if stand_in && result.solver == "auglag" && matches!(result.model_status, 2 | 3) {
-                    "ipopt did not confirm a solution; using 'auglag' instead; "
-                } else {
-                    ""
-                };
-            // An open end asks the host for the usual words on the outcome.
-            result.message = format!("{notice}; {second}{}", result.message);
+            if stand_in && result.solver == "auglag" && matches!(result.model_status, 2 | 3) {
+                // An open end asks the host for the usual words on the outcome.
+                result.message = format!(
+                    "ipopt did not confirm a solution; using 'auglag' instead; {}",
+                    result.message
+                );
+            }
         }
         Ok(result)
     }

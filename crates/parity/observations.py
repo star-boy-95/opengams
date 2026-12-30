@@ -97,6 +97,14 @@ def solve(s):
     )
 
 
+def without_notes(out):
+    """Drop what tells the Python package how a solution was found. The recordings do not have it."""
+    out.pop("results_read", None)
+    for s in out.get("solves", ()):
+        for name in ("degenerate", "rejected"):
+            s.pop(name, None)
+
+
 def diff(a, b, relaxed=False, path=""):
     """First differing observation. Never compare JSON numbers with Python's == alone."""
     if a is b:

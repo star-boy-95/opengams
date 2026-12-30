@@ -1290,6 +1290,10 @@ def _failed_solve(solves: Sequence[Mapping[str, Any]], read: Optional[set[str]] 
     return None
 
 
+def _retry_note(iterations: int, status: ModelStatus) -> str:
+    return f"Additional IPOPT attempt used {iterations} iterations ({status.name})."
+
+
 def _solver_report(problem: OptimizationProblem, result: SolveResult, sam: Optional[str]) -> str:
     gap = None
     if result.primal and len(result.primal) == problem.num_vars and problem.problem_type != ProblemType.MCP:
@@ -1510,7 +1514,7 @@ def _execute_step(
                 extra = remaining(replace(effective_problem, options=options), started, 0)
                 if extra is not None:
                     other = solve_problem(extra, solver_name="ipopt")
-                    retry_note = f"Additional IPOPT attempt used {other.iterations} iterations ({other.model_status.name})."
+                    retry_note = _retry_note(other.iterations, other.model_status)
                     res = replace(other if other.is_optimal else res, iterations=res.iterations + other.iterations,
                                   solve_time=res.solve_time + other.solve_time)
 
@@ -1567,6 +1571,8 @@ def _execute_step(
             ),
         )
 
+    retry_lines: list[str] = []
+
     def native_report(summary: dict[str, Any]) -> None:
         # Keep the engine's residuals measured against the original rows.
         model, year = summary["model_name"], summary["year"]
@@ -1585,6 +1591,9 @@ def _execute_step(
         if not _evaluate_record(summary)[0]:
             reports[id(summary)] = _solver_advice(
                 solve_status, model_status, summary["message"], summary["has_feasible_solution"], gap, own_sam)
+        if retry := summary.pop("ipopt_retry", None):
+            summary["ipopt_retry"] = note = _retry_note(retry[0], ModelStatus(retry[1]))
+            retry_lines.append(f"[{step_name}] {model} ({year}) {note}")
         collected_solves.append(summary)
         solve_summaries.append(summary)
         _completed(model, summary["model_status"], year)
@@ -1623,7 +1632,7 @@ def _execute_step(
             ctx = run(rt, source, on_report=native_report, manage_targets={
                 name: {"tol": project.sam_tol, "constr_viol_tol": project.sam_constr_viol_tol}
                 for name in targets
-            })
+            }, annual_retry=step_kind != "data")
             if ctx is None:  # the reason has been printed
                 ctx = rt.take_over(source)
         else:
@@ -1639,6 +1648,7 @@ def _execute_step(
         log_lines = [
             f"# step={step_name} entry={entry_gms} gui={gui_path.name} wall={wall:.3f}s status=failed",
             *collected_logs,
+            *retry_lines,
             f"ERROR: {exc}",
         ]
         with suppress(OSError):
@@ -1672,6 +1682,7 @@ def _execute_step(
     log_lines = [
         f"# step={step_name} entry={entry_gms} gui={gui_path.name} wall={wall:.3f}s",
         *ctx.log,
+        *retry_lines,
     ]
     if step_err:
         log_lines.append(f"ERROR: {step_err}")
