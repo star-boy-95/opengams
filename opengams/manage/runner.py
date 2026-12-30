@@ -1287,32 +1287,40 @@ def _failed_solve(solves: Sequence[Mapping[str, Any]], read: Optional[set[str]] 
 
 
 def _solver_report(problem: OptimizationProblem, result: SolveResult, sam: Optional[str]) -> str:
-    status = result.solve_status.name
+    gap = None
+    if result.primal and len(result.primal) == problem.num_vars and problem.problem_type != ProblemType.MCP:
+        gap = largest_equation_gap(problem, result.primal)
+    return _solver_advice(result.solve_status, result.model_status, result.message, result.has_feasible_solution, gap, sam)
+
+
+def _solver_advice(
+    solve_status: SolveStatus, model_status: ModelStatus, message: str, feasible: bool,
+    gap: Optional[Sequence[Any]], sam: Optional[str],
+) -> str:
+    status = solve_status.name
     option = {"RESOURCE_INTERRUPT": ("time", "resLim"), "ITERATION_INTERRUPT": ("iteration", "iterlim")}.get(status)
     steps = []
     if option:
         fact = f"stopped at the {option[0]} limit."
         steps.append(f"You could raise {option[1]} for this solve.")
-    elif status == "CAPABILITY_PROBLEM" and "degrees of freedom" in result.message.lower():
+    elif status == "CAPABILITY_PROBLEM" and "degrees of freedom" in message.lower():
         fact = "reported more equations than free variables."
         steps.append("You could check which variables are fixed.")
-    elif result.model_status.name == "LOCALLY_INFEASIBLE":
+    elif model_status.name == "LOCALLY_INFEASIBLE":
         fact = "found no point that satisfies all equations. This can be due to the data or the starting point."
-    elif result.model_status.name in ("INFEASIBLE", "INTEGER_INFEASIBLE", "NO_SOLUTION"):
+    elif model_status.name in ("INFEASIBLE", "INTEGER_INFEASIBLE", "NO_SOLUTION"):
         fact = "found no solution."
-    elif result.model_status.name == "UNBOUNDED":
+    elif model_status.name == "UNBOUNDED":
         fact = "reported that the objective can improve without limit."
-    elif result.has_feasible_solution:
+    elif feasible:
         fact = "returned values, but the run checks did not pass."
     else:
         fact = "did not confirm a solution."
-    if result.primal and len(result.primal) == problem.num_vars and problem.problem_type != ProblemType.MCP:
-        gap = largest_equation_gap(problem, result.primal)
-        if gap and gap[0] > 1e-6:
-            amount = f"{gap[0]:.5g}" if gap[0] >= 0.0001 else f"{gap[0]:.9f}".rstrip("0")
-            fact += f"\nThe largest gap was in equation {gap[1]} ({amount} in model units)."
-            if not steps:
-                steps.append("You could check the inputs and starting values for this equation.")
+    if gap and gap[0] > 1e-6:
+        amount = f"{gap[0]:.5g}" if gap[0] >= 0.0001 else f"{gap[0]:.9f}".rstrip("0")
+        fact += f"\nThe largest gap was in equation {gap[1]} ({amount} in model units)."
+        if not steps:
+            steps.append("You could check the inputs and starting values for this equation.")
     if sam and sam.lower().endswith(".xlsx"):
         from opengams.cli import _command_line
 
@@ -1556,15 +1564,18 @@ def _execute_step(
         # Keep the engine's residuals measured against the original rows.
         model, year = summary["model_name"], summary["year"]
         _started(model, year)
+        gap = summary.pop("equation_gap", None)
+        model_status, solve_status = ModelStatus(summary["model_status_code"]), SolveStatus(summary["solve_status_code"])
         summary.update(
-            model_status=ModelStatus(summary["model_status_code"]).name,
-            solve_status=SolveStatus(summary["solve_status_code"]).name,
+            model_status=model_status.name,
+            solve_status=solve_status.name,
             num_infes=summary["primal_violations"], step=step_name,
             auxiliary=step_name != "data" and year is None and not model.lower().startswith("cge"),
             message=summary.get("message", ""),
         )
         if not _evaluate_record(summary)[0]:
-            reports[id(summary)] = f"returned {summary['model_status']} ({summary['solve_status']})."
+            reports[id(summary)] = _solver_advice(
+                solve_status, model_status, summary["message"], summary["has_feasible_solution"], gap, own_sam)
         collected_solves.append(summary)
         solve_summaries.append(summary)
         _completed(model, summary["model_status"], year)

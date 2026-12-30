@@ -434,6 +434,35 @@ execute_unload 'result.gdx', a, b, c, z;
             seen.append((rt.ctx.params["a"].get(()), rt.ctx.displays[0].data, len(rt.ctx.solves), rt.ctx.vars["z"].level[()]))
         self.assertEqual(*seen)
 
+    def test_variables_that_the_program_asked_for(self):
+        seen = []
+        for mode in ("python", "rust"):
+            rt = opengams.GAMSRuntime()
+            with backend(mode):
+                rt.run_source(
+                    "$setglobal a 1\n$setlocal a 2\n$if setglobal a $log a\n$setglobal b 1\n$if set b $log b\n"
+                    "$setlocal c 1\n$if set c $log %c%\n$setglobal d 1\nscalar x;"
+                )
+            seen.append(rt.ctx.values_read)
+        self.assertEqual(seen, [{"a": ["1"], "b": ["1"]}] * 2)
+
+    def test_manage_names_the_largest_gap(self):
+        from opengams.manage.runner import _solver_report
+
+        source = (
+            "set i /U, v/; positive variable x(i); variable z; x.up(i) = 1; equations f, e(i); f.. z =e= 0;"
+            "e(i).. sqr(x(i)) =e= 3; model m /all/; solve m using nlp min z;"
+        )
+        with backend("python"):
+            solve, = opengams.run_gams(source).solves
+        expected = _solver_report(solve.problem, solve.result, None)
+        self.assertIn("The largest gap was in equation e(u) (2 in model units).", expected)
+        reports = []
+        with backend("rust"):
+            _backend.run(opengams.GAMSRuntime(), source, manage_targets={}, on_report=reports.append)
+        gap, name = reports[0]["equation_gap"]
+        self.assertEqual((round(gap, 5), name), (2, "e(u)"))
+
     def test_label_spelling_and_special_values(self):
         ctx = opengams.run_gams("set i /'Ä','ä'/; variable x(i); x.l('Ä')=inf; display x.l;")
         self.assertEqual(list(ctx.labels.values()), ["Ä", "ä"])

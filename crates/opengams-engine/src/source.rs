@@ -139,6 +139,16 @@ impl Variables {
             .or_else(|| self.global.get(name))
             .map(String::as_str)
     }
+    /// Record what a program read of a variable that a caller can set.
+    fn note(&self, key: &str, value: &str) {
+        if let Some(reads) = &self.reads {
+            let mut reads = reads.borrow_mut();
+            let history = reads.entry(key.into()).or_default();
+            if history.last().is_none_or(|last| last != value) {
+                history.push(value.into());
+            }
+        }
+    }
     fn env_key(&self, name: &str) -> String {
         if self.io {
             name.to_lowercase()
@@ -195,14 +205,8 @@ impl Variables {
             {
                 let key = name.to_lowercase();
                 if let Some(value) = self.get(&key) {
-                    if let Some(reads) = self.reads.as_ref()
-                        && !self.local.contains_key(&key)
-                    {
-                        let mut reads = reads.borrow_mut();
-                        let history = reads.entry(key).or_default();
-                        if history.last().is_none_or(|last| last != value) {
-                            history.push(value.into());
-                        }
+                    if !self.local.contains_key(&key) {
+                        self.note(&key, value);
                     }
                     out.push_str(value);
                 } else if key == "gamsexe" && self.allow_exec {

@@ -99,6 +99,8 @@ def solve(s):
 
 def diff(a, b, relaxed=False, path=""):
     """First differing observation. Never compare JSON numbers with Python's == alone."""
+    if a is b:
+        return
     if (
         isinstance(a, (int, float))
         and not isinstance(a, bool)
