@@ -23,7 +23,8 @@ impl Runtime<'_> {
         } else {
             files::working_directory().map_err(|why| Diagnostic::eval(line, why.to_string()))?
         };
-        self.check_target(name, &files::absolute(&base, name), line)
+        let path = files::staged(files::absolute(&base, name), self.options);
+        self.check_target(name, &path, line)
     }
 
     fn check_target(&self, name: &str, path: &Path, line: usize) -> Result<PathBuf> {
