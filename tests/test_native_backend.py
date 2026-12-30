@@ -802,20 +802,21 @@ execute_unload 'result.gdx', a, b, c, z;
         self.assertEqual(*seen)
 
     def test_the_process_environment(self):
-        source = """scalar a, b, c, d, present, dropped;
+        source = """scalar a, b, c, d, e, present, dropped;
 $if setenv OgOne present=1;
 a=%sysenv.OgOne%;
 b=%sysenv.ogone%;
 $setenv ogTwo 3
 c=%sysenv.OgTwo%;
 d=%sysenv.ogTWO%;
+e=%sysenv.ogTwo%;
 $dropenv OgOne
 $if not setenv OgOne dropped=1;"""
         for mode in ("python", "rust"):
             with self.subTest(mode=mode), backend(mode), patch.dict(os.environ, OgOne="1", OgTwo="2"):
                 params = opengams.run_gams(source).params
-                self.assertEqual([params[k].get(()) for k in ("a", "b", "c", "d", "present", "dropped")],
-                                 [1, 1, 2, 3, 1, 1])
+                self.assertEqual([params[k].get(()) for k in ("a", "b", "c", "d", "e", "present", "dropped")],
+                                 [1, 1, 2, 2 if os.name == "nt" else 3, 3, 1, 1])
 
     def test_solver_setup_does_not_change_the_program_environment(self):
         source = """scalar visible /0/;

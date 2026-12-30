@@ -194,7 +194,17 @@ impl Variables {
             ));
         }
         let inherited = inherited_environment();
-        if let Some((_, value)) = inherited.iter().find(|(key, _)| key == name) {
+        // Python's os.environ uppercases Windows keys. A process match there
+        // precedes a differently spelled program variable.
+        #[cfg(windows)]
+        let process_name = name.to_uppercase();
+        #[cfg(windows)]
+        let matched = inherited
+            .iter()
+            .find(|(key, _)| key.to_uppercase() == process_name);
+        #[cfg(not(windows))]
+        let matched = inherited.iter().find(|(key, _)| key == name);
+        if let Some((_, value)) = matched {
             return Ok(Some(value.clone()));
         }
         let folded = name.to_lowercase();
@@ -1890,9 +1900,10 @@ $log %sysenv.PAth%\n$dropenv PATH\n$if not setenv PATH $log %sysenv.PATH%";
         })
         .unwrap();
         let (gone, dropped) = ("%sysenv.OgNone%", "%sysenv.PATH%");
+        let mixed = if cfg!(windows) { path.as_str() } else { "mine" };
         assert_eq!(
             p.log,
-            [&path, &path, gone, &path, "mine", "ours", "mine", dropped]
+            [&path, &path, gone, &path, mixed, "ours", "mine", dropped]
         );
     }
 }
