@@ -540,7 +540,7 @@ pub fn solve(
             result = search.retry(result)?;
         }
     }
-    if result.model_status == 2
+    if matches!(result.model_status, 2 | 5..=7)
         && p.cols.len() <= 16
         && p.rows.len() <= local::SMALL
         && p.options.get("iterlim").copied().unwrap_or(100000.) > f64::from(result.iterations)
@@ -820,6 +820,29 @@ mod tests {
                 ..Default::default()
             });
             assert_eq!(out["solves"][0]["model_status"], status, "{out}");
+        }
+    }
+
+    #[test]
+    fn a_refinement_settles_what_the_restarts_left_open() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        for (model, optimum) in [
+            ("x.up=1e12; e.. z=e=log(x);", 1e12f64.ln()),
+            ("x.up=1e12; e.. z=e=1e6+log(x);", 1e6 + 1e12f64.ln()),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "positive variable x; variable z; equation e; {model}
+                     model m/all/; solve m using nlp max z;"
+                ),
+                ..Default::default()
+            });
+            let result = &out["solves"][0];
+            assert_eq!(result["model_status"], 2, "{out}");
+            assert_eq!(result["primal"][1], 1e12);
+            assert!((result["objective"].as_f64().unwrap() - optimum).abs() < 1e-9);
         }
     }
 
