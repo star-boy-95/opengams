@@ -77,6 +77,7 @@ pub struct Runtime<'a> {
     /// Which expressions have been checked as a whole.
     pub(crate) checked: std::cell::RefCell<Vec<bool>>,
     pub(crate) put: crate::put::Books,
+    pub(crate) told: crate::callback::Told,
     passes: usize,
     transfer: Option<Transfer>,
 }
@@ -125,6 +126,7 @@ impl<'a> Runtime<'a> {
             inferred_sets: Default::default(),
             checked: Default::default(),
             put: Default::default(),
+            told: Default::default(),
             passes: 0,
             transfer: None,
         }
