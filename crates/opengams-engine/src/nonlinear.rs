@@ -341,7 +341,7 @@ impl System {
         matches!(self.verify(p, c, None), Ok((2, 1, _)))
             && matches!(
                 crate::auglag::ObjectiveScale::detect(p, &c.primal),
-                Ok(None)
+                crate::auglag::ObjectiveUnits::Ordinary
             )
     }
 
@@ -371,7 +371,7 @@ impl System {
                 );
             }
             let unchanged = if p.rows.iter().all(|r| r.sense == "n" || r.affine.is_some()) {
-                !crate::proof::changed(p, &c.primal)?
+                Some(!crate::proof::changed(p, &c.primal)?)
             } else {
                 quadratic::unchanged(
                     p,
@@ -379,14 +379,11 @@ impl System {
                     &c.primal,
                     Claim::Minimum(&at.tolerances),
                 )
-                .ok_or_else(|| {
-                    Diagnostic::gap(self.line, "cannot confirm original nonlinear coefficients")
-                })?
             };
             // A disagreement on feasibility survives an inconclusive
             // restart. If both representations agree here, an independent
             // search can still try a different point with its own checks.
-            self.disputed = !unchanged && !collected;
+            self.disputed = unchanged != Some(true) && !collected;
             if c.status != 0 {
                 return self.rejected(
                     p,
@@ -411,6 +408,12 @@ impl System {
                     }
                 }
             }
+            // Descent can disprove a local minimum even when the
+            // coefficient comparison was inconclusive. A positive
+            // verdict still needs that proof on the final candidate.
+            let unchanged = unchanged.ok_or_else(|| {
+                Diagnostic::gap(self.line, "cannot confirm original nonlinear coefficients")
+            })?;
             // A point violating the written equations has failed
             // verification. A point satisfying them but obtained on
             // different coefficients carries no optimality claim.
@@ -581,13 +584,46 @@ pub(crate) fn solve_from(
     if !matches!(result.model_status, 3 | 5)
         && (result.model_status == 2 || !system.descent)
         && !result.primal.is_empty()
-        && let Some(scale) = crate::auglag::ObjectiveScale::detect(p, &result.primal)?
     {
-        return Ok(Attempt::Rescale {
-            first: result,
-            scale,
-            limit: system.limit.iterations,
-        });
+        use crate::auglag::ObjectiveUnits;
+        match crate::auglag::ObjectiveScale::detect(p, &result.primal) {
+            ObjectiveUnits::Small(scale) => {
+                return Ok(Attempt::Rescale {
+                    first: result,
+                    scale,
+                    limit: system.limit.iterations,
+                });
+            }
+            ObjectiveUnits::Plateau => {
+                let inconclusive = || {
+                    Diagnostic::gap(
+                        s.line,
+                        "rounded objective plateau requires a descent check in original units",
+                    )
+                };
+                let mut better = crate::auglag::escape_plateau(
+                    p,
+                    s,
+                    &result,
+                    system.remaining(),
+                    system.limit.iterations,
+                )
+                .ok_or_else(inconclusive)?;
+                let at = system.primal(p, &better.primal)?;
+                if quadratic::unchanged(
+                    p,
+                    &mut system.graph,
+                    &better.primal,
+                    Claim::Minimum(&at.tolerances),
+                ) != Some(true)
+                {
+                    return Err(inconclusive());
+                }
+                better.levels = at.levels;
+                return Ok(Attempt::Final(better));
+            }
+            ObjectiveUnits::Ordinary => {}
+        }
     }
     Ok(if system.weak && result.model_status == 2 {
         Attempt::Flat(result)
@@ -621,7 +657,9 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
             -13 => (12, 5),
             1 => (7, 4),
             4 if system.proven_unbounded(p, s)? => (3, 1),
-            -2 | 4 | 6 => (12, 4),
+            // A tiny search step (3) is a numerical stop. Keep the
+            // final iterate without treating it as a stationary point.
+            -2 | 3 | 4 | 6 => (12, 4),
             2 => system.infeasibility(p, &c.primal)?,
             status => {
                 return Err(Diagnostic::gap(
@@ -678,6 +716,45 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
 mod tests {
     use super::*;
     use crate::{Job, run};
+    #[test]
+    fn vanishing_step_in_an_ill_scaled_valley_keeps_the_iterate_without_approval() {
+        if !ipopt::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "set i /1*4/;variables y(i),z; y.lo(i)=-100; y.up(i)=100;
+                y.l(i)=50*power(-1,ord(i)+1);equations f,a,b;
+                f..z=e=1e6*(sqr(y('1')-1)+1e6*sqr(y('2')-2*y('1'))+
+                    1e6*sqr(y('3')-sqr(y('2'))/10)+sqr(y('4')-y('3'))+1e9);
+                a..sum(i,y(i))=g=2;b..y('1')*y('4')=l=50;
+                model m/all/;option nlp=ipopt,iterlim=1000;solve m using nlp min z;"
+                .into(),
+            ..Default::default()
+        });
+        let result = &out["solves"][0];
+        assert_eq!(result["model_status"], 12, "{out}");
+        assert_eq!(result["solve_status"], 4);
+        assert_eq!(result["primal"].as_array().map(Vec::len), Some(5));
+    }
+
+    #[test]
+    fn descent_refutes_an_inconclusive_high_degree_stationary_point() {
+        if !ipopt::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "positive variable x; variable z; equation e;
+                    e.. z=e=power(log(2+x),5)/(1+power(log(2+x)/1000,5));
+                    model m/all/;option nlp=ipopt;solve m using nlp max z;"
+                .into(),
+            ..Default::default()
+        });
+        let result = &out["solves"][0];
+        assert_eq!(result["model_status"], 7, "{out}");
+        assert_eq!(result["solve_status"], 4);
+        assert!(result["objective"].as_f64().is_some_and(|v| v.is_finite()));
+    }
+
     #[test]
     fn conflicting_bounds_have_no_candidate() {
         let out = run(&Job {
