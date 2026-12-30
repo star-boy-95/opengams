@@ -239,6 +239,11 @@ pub fn undecided(p: &Problem, x: &[f64]) -> bool {
 pub fn unproven(p: &Problem, x: &[f64]) -> bool {
     open(p, x, Slack::Unseen) || p.rows.iter().any(|r| depends_on_omitted(r, x))
 }
+/// Whether no equation misses by more than the feasibility tolerance. Such
+/// a point is no evidence that the model has no solution.
+pub fn within_tolerance(p: &Problem, x: &[f64]) -> bool {
+    failures(p, x).is_some_and(|f| f.worst <= TOL)
+}
 /// Whether a column that is not in the model leaves the row without a value.
 fn depends_on_omitted(r: &Row, x: &[f64]) -> bool {
     r.expression.iter().any(|op| matches!(op, Step::Absent(_))) && r.interval(x).is_none()

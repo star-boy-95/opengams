@@ -94,7 +94,9 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
     let verified = certificate::solved(p, &x);
     let (model_status, solve_status) = if verified {
         (1, 1)
-    } else if certificate::unproven(p, &x) || status == 1 && gradient::misled(p, &x) {
+    } else if certificate::unproven(p, &x)
+        || status == 1 && (gradient::misled(p, &x) || certificate::within_tolerance(p, &x))
+    {
         (7, 4)
     } else if status == 1 {
         (5, 1)
@@ -305,6 +307,21 @@ mod tests {
                 ..Default::default()
             });
             assert_ne!(out["solves"][0]["model_status"], 1, "{term}: {out}");
+        }
+    }
+
+    #[test]
+    fn a_violation_below_the_tolerance_is_not_infeasible() {
+        // No x solves the row, but its value at 0 is only 1e-8.
+        for (gap, status) in [("1e-8", 7), ("1e-3", 5)] {
+            let out = run(&Job {
+                source: format!(
+                    "variable x; equation e; x.l=0.1; e.. sqr(x)=e=-{gap}; model m/e.x/;
+                     option mcp=mcp; solve m using mcp;"
+                ),
+                ..Default::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], status, "{out}");
         }
     }
 
