@@ -15,7 +15,7 @@ import numpy as np
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar
 
 if TYPE_CHECKING:
-    from opengams.ir import EquationIR, _Checks
+    from opengams.ir import EquationIR
 
 # Same exponent band as ir._cns_enclosure.
 _MIN, _MAX = 2.0**-400, 2.0**400
@@ -74,6 +74,14 @@ def _power(a: Any, b: Any, c: Any, d: Any) -> tuple[Any, Any]:
 
 
 def _operation(op: str, a: Any, b: Any, c: Any, d: Any) -> tuple[Any, Any]:
+    if op == "log":
+        valid = (a >= 1 / 1024) & (b <= 1024)
+        return np.where(valid, _log(a) - 1e-12, np.nan), np.where(valid, _log(b) + 1e-12, np.nan)
+    if op == "exp":
+        valid = (a >= -10) & (b <= 10)
+        # Same directed Decimal spread allowance as in _power.
+        return (np.where(valid, _exp(a) * (1 - 1e-12), np.nan),
+                np.where(valid, _exp(b) * (1 + 1e-12 + 2 * (b - a)), np.nan))
     if op == "abs":
         return np.maximum(np.maximum(a, -b), 0.0), np.maximum(-a, b)
     if op == "neg":
@@ -117,28 +125,70 @@ class _Batch:
         self.groups: dict[tuple[int, str], tuple[list[int], list[int], list[int]]] = defaultdict(lambda: ([], [], []))
 
     def emit(self, node: NLNode) -> int:
+        return self.row(node)[0]
+
+    def row(self, node: NLNode) -> tuple[int, int]:
+        """One partial suffices. Differentiate every occurrence of the first column,
+        using the same outward operations as for the value. Never use a folded slope.
+        """
+        self.column = -1
+        return self._pair(node)
+
+    def _pair(self, node: NLNode) -> tuple[int, int]:
         self.remaining -= 1
         if self.remaining < 0:
             raise ValueError
+        zero = self.zero
         if type(node) is NLVar and 0 <= node.col < self.columns:
-            return node.col
+            if self.column < 0:
+                self.column = node.col
+            return node.col, self.one if node.col == self.column else zero
         if type(node) is NLConst:
             if node.value == 0.0:
-                return self.zero
+                return zero, zero
             if node.value == 1.0:
-                return self.one
+                return self.one, zero
             self.values.append(node.value)
             self.level.append(0)
-            return len(self.values) - 1
-        if type(node) is NLBinOp and node.op in ("+", "-", "*", "/", "max", "**"):
-            i, j = self.emit(node.left), self.emit(node.right)
-            op = node.op
-        elif type(node) is NLUnaryOp and node.op in ("-", "abs"):
-            i = j = self.emit(node.arg)
-            op = "neg" if node.op == "-" else "abs"
-        else:
+            return len(self.values) - 1, zero
+        if type(node) is NLUnaryOp and node.op in ("-", "abs", "exp", "log", "sqr"):
+            i, di = self._pair(node.arg)
+            op = "neg" if node.op == "-" else node.op
+            if op == "sqr":
+                return self._op("*", i, i), zero if di == zero else self._op("*", self._op("+", i, i), di)
+            value = self._op(op, i, i)
+            if di == zero:
+                return value, zero
+            if op == "log":
+                return value, self._op("/", di, i)
+            if op == "exp":
+                return value, self._op("*", di, value)
+            return value, self._op("neg", di, di) if op == "neg" else self.unknown
+        if type(node) is not NLBinOp or node.op not in ("+", "-", "*", "/", "max", "**"):
             raise ValueError
+        i, di = self._pair(node.left)
+        j, dj = self._pair(node.right)
+        op = node.op
+        value = self._op(op, i, j)
+        if di == dj == zero:
+            return value, zero
+        if op in ("+", "-"):
+            return value, di if dj == zero else self._op(op, di, dj)
+        if op == "*":
+            left = self._op("*", di, j) if di != zero else zero
+            right = self._op("*", dj, i) if dj != zero else zero
+        elif op == "/":
+            left = self._op("/", di, j) if di != zero else zero
+            right = self._op("*", dj, self._op("/", value, j)) if dj != zero else zero
+            return value, left if right == zero else self._op("-", left, right)
+        elif op == "**":
+            left = self._op("*", di, self._op("/", self._op("*", j, value), i)) if di != zero else zero
+            right = self._op("*", dj, self._op("*", value, self._op("log", i, i))) if dj != zero else zero
+        else:
+            return value, self.unknown
+        return value, right if left == zero else left if right == zero else self._op("+", left, right)
 
+    def _op(self, op: str, i: int, j: int) -> int:
         level = 1 + max(self.level[i], self.level[j])
         left, right, out = self.groups[level, op]
         k = len(self.values)
@@ -162,42 +212,44 @@ class _Batch:
         return zip(low[roots].tolist(), high[roots].tolist())
 
 
-def unresolved(checks: _Checks, x: list[float]) -> _Checks:
-    """Pass through in order every row that still needs the ordinary scalar check."""
+def unresolved(equations: Iterator[EquationIR], x: list[float], tol: float) -> Iterator[EquationIR]:
+    """Only skip a row if its residual fits the allowance proved by a single partial."""
+    from opengams.ir import EqSense, is_defined
+
     batch = _Batch(x)
-    # Keep the columns separately to avoid allocating a tracked tuple per row.
     rows: list[EquationIR] = []
-    lower: list[float | None] = []
-    upper: list[float] = []
     roots: list[int] = []
+    slopes: list[int] = []
 
-    def remaining() -> _Checks:
+    def remaining() -> Iterator[EquationIR]:
         with np.errstate(all="ignore"):
-            bounds = batch.evaluate(roots)
-        same = x == batch.values[:len(x)]  # a node of the user's own may have changed the point
-        for eq, left, right, (lo, hi) in zip(rows, lower, upper, bounds, strict=True):
-            if left is None:
-                yield eq, None
-            elif not (same and left <= lo and hi <= right):
-                yield eq, (left, right)
+            bounds = batch.evaluate(roots + slopes)
+        same = x == batch.values[:len(x)]
+        values = [next(bounds) for _ in rows]
+        for eq, (lo, hi), (a, b) in zip(rows, values, bounds, strict=True):
+            # _float_slack is at least tol * min(1, norm). Any one
+            # nonzero partial gives a lower bound on that norm.
+            size = a if a > 0 else -b if b < 0 else 0.0
+            limit = tol * min(1.0, size)
+            if not (same and size and (eq.sense == EqSense.LE or lo >= -limit)
+                    and (eq.sense == EqSense.GE or hi <= limit)):
+                yield eq
 
-    for eq, limits in checks:
-        node = eq.exact() if limits is not None and eq.exact is not None else None
-        batch.remaining = 512  # bound recursion and duplication of shared nodes
+    for eq in equations:
+        batch.remaining = 512
+        node = eq.exact() if eq.exact is not None and is_defined(eq, x) else None
         try:
-            root = batch.emit(node) if node is not None else batch.unknown
+            root, slope = batch.row(node) if node is not None else (batch.unknown, batch.unknown)
         except (ValueError, RecursionError):
-            root = batch.unknown
+            root = slope = batch.unknown
         rows.append(eq)
-        lower.append(limits[0] if limits is not None else None)
-        upper.append(limits[1] if limits is not None else 0.0)
         roots.append(root)
+        slopes.append(slope)
         if len(batch.values) - len(x) >= 170_000 or len(rows) >= 10_000:
             yield from remaining()
             batch = _Batch(x)
             rows.clear()
-            lower.clear()
-            upper.clear()
+            slopes.clear()
             roots.clear()
     if rows:
         yield from remaining()

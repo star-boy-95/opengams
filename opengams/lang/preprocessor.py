@@ -1990,7 +1990,7 @@ class Preprocessor:
 
     def _do_macro(self, name: str, tag: str, text: str, end: int) -> None:
         self._no_tag(name, tag)
-        match = re.compile(r"\s*([A-Za-z_]\w*)(?:\(([^()]*)\))?(?=\s|\Z)").match(text, end)
+        match = re.compile(r"\s*([A-Za-z_]\w*)(?:\(([^()]*)\))?(?=\s|\Z|(?<=\))\\\s*\Z)").match(text, end)
         if not match:
             self._fail(f"Invalid $macro definition: {text[end:].strip()!r}")
         params = None if match[2] is None else [p.strip().lower() for p in match[2].split(",") if p.strip()]

@@ -347,6 +347,56 @@ mod tests {
     }
 
     #[test]
+    fn a_row_without_a_value_is_an_error_unless_only_its_lost_term_has_none() {
+        // 1e-300 is not lost: the row overflows for the solver as well.
+        for (row, status) in [
+            ("x=n=1e-150*1e-150*exp(x*1e6)", 6),
+            ("x=n=2+(1e16+1-1e16)*log(x-1)", 7),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "positive variable x; equation e; x.l=1; x.up=1; e.. {row};
+                     model m/e.x/; option mcp=mcp; solve m using mcp;"
+                ),
+                ..Default::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], status, "{row}: {out}");
+        }
+    }
+
+    #[test]
+    fn a_term_with_the_coefficient_0_is_not_evaluated() {
+        // x('land') is fixed at 0, and its share d is 0 as well.
+        let shares = |term: &str| {
+            run(&Job {
+                source: format!(
+                    "set f/lab,land/; alias(f,g); parameter d(f)/lab 1,land 0/, q(f)/lab 60,land 0/;
+                     positive variables x(f),w(f); equation foc(f); x.fx(f)=q(f); w.fx('land')=0;
+                     w.l('lab')=1; foc(f)$q(f).. w(f)*60=e=sum(g,{term});
+                     model m/foc.w/; m.holdfixed=1; solve m using mcp;"
+                ),
+                ..Default::default()
+            })
+        };
+        for term in [
+            "d(g)*x(g)**(-0.25)",
+            "log(x(g))*d(g)",
+            "d(g)/x(g)",
+            "-d(g)*(2+1/x(g))+5*d(g)",
+            "d(g)*log(q(g)*x(g))",
+            "(1e16+1-1e16)*d(g)*log(q(g)*x(g))+d(g)",
+        ] {
+            let out = shares(term);
+            assert_eq!(out["solves"][0]["model_status"], 1, "{term}: {out}");
+        }
+        // The same functions with a coefficient have no value.
+        for term in ["x(g)**(-0.25)", "(d(g)+1)*log(x(g))", "d(g)+1/x(g)"] {
+            let out = shares(term);
+            assert!(out["error"].is_object(), "{term}: {out}");
+        }
+    }
+
+    #[test]
     fn a_violation_below_the_tolerance_is_not_infeasible() {
         // No x solves the row, but its value at 0 is only 1e-8.
         for (gap, status) in [("1e-8", 7), ("1e-3", 5)] {

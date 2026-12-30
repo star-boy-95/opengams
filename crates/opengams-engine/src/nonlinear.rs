@@ -545,12 +545,24 @@ pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
     Ok(separable::settle(p, s, first, left))
 }
 
+/// Whether the built-in solver may follow IPOPT on a small model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Second {
+    /// IPOPT was requested by name.
+    Never,
+    /// IPOPT stands in for a local solver that is not there.
+    AfterFailure,
+    /// Automatic selection also looks for a better point beside a flat one.
+    Always,
+}
+
 pub fn solve(
     p: &Problem,
     s: &Solve,
-    automatic: bool,
+    second: Second,
     targets: Option<crate::IpoptTolerances>,
 ) -> Result<Solution> {
+    let automatic = second != Second::Never;
     // IPOPT cannot construct a problem with an empty interval. There
     // is no iterate or objective to write back when this happens.
     if let Some(v) = p.cols.iter().find(|v| v.lo > v.up) {
@@ -591,7 +603,9 @@ pub fn solve(
             targets,
         };
         if result.model_status == 2 {
-            result = search.check_flat(result, flat)?;
+            if second == Second::Always {
+                result = search.check_flat(result, flat)?;
+            }
         } else if matches!(result.model_status, 5 | 6 | 7 | 12 | 14) && result.solve_status != 3 {
             result = search.retry(result)?;
         }

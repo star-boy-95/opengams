@@ -11,6 +11,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `GAMSRuntime.run_program`, which runs a program that has already been parsed, works only with the Python engine and will be removed together with it. Use `run_source` with the text of the program.
 
+## [0.7.2] - 2026-12-30
+
+This version corrects faults that we found by running models that other people have published. The most important one: IFPRI's standard CGE model now runs in the Rust engine. **You need not run any model again, except linear programs (`lp`) in the Python engine that ended with model status 6 or solve status 4:** some of them now find their solution. The solver library `opengams-ipopt` stays at 0.6.5.
+
+### Fixed
+
+- Rust engine: a term with the coefficient 0 is left out before it is evaluated, as in Python. With `holdfixed = 1`, a model such as IFPRI's standard CGE model stopped with "Division by zero in 0 ** -0.25".
+- Rust engine: if a model asks for CONOPT, KNITRO or another solver that is not there, a small model that IPOPT cannot solve gets a second attempt with the solver of OpenGAMS, and the message names the replacement, both as in Python.
+- Rust engine: optimal solutions of DICE and similar models are confirmed. They were rejected if a denominator held a constant without an exact binary value, such as `0.0133/9`, or if a power such as `x**1.8` had no second derivative at a bound of 0.
+- When `<`, `<=`, `>` or `>=` encounters `NA` or `UNDF`, the error now explains how to check for missing or undefined data first. Equality and inequality still work as before.
+- A `$macro` definition can continue on the next line with a backslash immediately after the closing parenthesis.
+- `execute_unload` accepts fields such as `z.l` and `e.m` and writes the whole variable or equation, including its other fields. Repeated field selections write the symbol once.
+- If a program aborts or encounters a runtime error, the screen and `--lst` file now show completed solves and displays before the error.
+- When Python automatically selects simplex for a poorly scaled linear program and the solution fails its feasibility check, it now tries HiGHS if available. Both attempts share the time and iteration limits.
+
+## [0.7.1] - 2026-12-30
+
+This version makes the Python engine faster for large square systems (`cns`), such as the baseline of a CGE model. Results do not change. The solver library `opengams-ipopt` stays at 0.6.5.
+
+### Changed
+
+- The Python engine needs about a fifth less time than in 0.7.0 for the baseline of MANAGE for Ghana: 184 seconds instead of 227. That is still about 9 % more than the 169 seconds of 0.6.5, because solutions are checked more exactly since 0.7.0. The gain comes from checking large square systems with NumPy.
+- `opengams-fast` is built with pyo3 0.30.1, the library that connects Rust and Python. GitHub lists two security notices for its older versions. They concern functions that OpenGAMS does not use, so 0.7.0 is not affected.
 ## [0.7.0] - 2026-12-30
 
 This version adds an optional engine written in Rust that runs large models faster. Python stays the default. With `opengams run`, generated large models and a loop of 500 solves were 1.6 to 4 times faster than in Python 0.6.5, with about as much memory. Small models, one long solve and large tables without a solve gain little or take longer. It also corrects two faults in both engines. **Please run models again that balance a social accounting matrix with one balance equation for every account, or that returned an unexpected "infeasible" for such a table, and equilibrium models in which terms cancel almost completely.** In a complete MANAGE test for Ghana, all 114 solves in the Rust engine have the same status and values as in 0.6.5. The solver library `opengams-ipopt` stays at 0.6.5.

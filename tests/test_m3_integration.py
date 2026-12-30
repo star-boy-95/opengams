@@ -435,6 +435,22 @@ class RuntimeLoadTests(DataCase):
             with self.assertRaisesRegex(OpenGAMSError, "error 141"):
                 self.run_gams(f"Scalar s,r; {load} 'data.gdx'; r=s;")
 
+    def test_unload_suffix_writes_all_fields(self):
+        for suffix in ("l", "M", "lo", "up", "scale"):
+            self.run_gams(f"""
+                Variable z; Equation e;
+                z.l=3; z.up=8; e.l=4; e.m=7;
+                execute_unload 'fields.gdx', z.{suffix}, e.{suffix}, Z.{suffix}, z.up;
+            """)
+            with GdxFile(self.path("fields.gdx")) as gdx:
+                self.assertEqual(gdx.load("z").records[()][:4], (3, 0, -math.inf, 8))
+                self.assertEqual(gdx.load("e").records[()][:2], (4, 7))
+        with self.assertRaisesRegex(OpenGAMSError, "branching priority"):
+            self.run_gams("Variable z; execute_unload 'fields.gdx', z.prior;")
+        for bad in ("z.bad", "p.l"):
+            with self.assertRaisesRegex(OpenGAMSError, "not a field"):
+                self.run_gams(f"Variable z; Scalar p /1/; execute_unload 'fields.gdx', {bad};")
+
     def test_na_and_undf(self):
         write_gdx(self.path("n.gdx"), [GdxSymbol("p", "par", 1, records={("a",): NA, ("b",): UNDF, ("c",): 1.0})])
         head = "Parameter p(*); Scalar n / 0 /;\n$gdxin n.gdx\n$load p\n$gdxin\n"

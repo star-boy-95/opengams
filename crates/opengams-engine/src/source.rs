@@ -1119,6 +1119,16 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         let part = comments.strip(next, frame.pos, modes);
                         let part = vars.expand(&part, frame.pos, result.locations.len() + 1)?;
                         definition.pop();
+                        // Separate a continued header from its body. A continuation
+                        // inside the body still concatenates the two fragments.
+                        if count == 2
+                            && definition.split_once('(').is_some_and(|(key, args)| {
+                                !key.contains(char::is_whitespace)
+                                    && args.strip_suffix(')').is_some_and(|a| !a.contains(')'))
+                            })
+                        {
+                            definition.push(' ');
+                        }
                         definition.push_str(part.trim());
                         if definition.len() > 320_000 {
                             return Err(too_long(line));
@@ -1730,6 +1740,66 @@ mod tests {
     #[test]
     fn code_after_ife_stays_in_its_original_column() {
         assert_eq!(pp("$ife 2+3=5 x=1;").unwrap().text, "           x=1;");
+    }
+
+    #[test]
+    fn continuation_immediately_after_macro_arguments() {
+        let v = crate::run(&Job {
+            source: r"scalar a /3/, b;
+$macro Twice(v, out)\
+    out = v + v;
+Twice(a,b)
+abort$(b <> 6) 'wrong expansion';"
+                .into(),
+            ..Job::default()
+        });
+        assert!(v["state"].is_object(), "{v}");
+    }
+
+    #[test]
+    fn stored_specials_and_comparisons() {
+        let v = crate::run(&Job {
+            source: r"$onundf
+scalar a /na/, u /undf/;
+abort$(not a or not u or not eps or not inf or not (-inf)) 'missing record';
+abort$(eps <> 0 or inf <= 5 or -inf >= 5) 'numeric comparison';
+abort$(not (a = na) or not (u = undf) or a = u) 'special equality';"
+                .into(),
+            ..Job::default()
+        });
+        assert!(v["state"].is_object(), "{v}");
+    }
+
+    #[test]
+    fn report_only_available_node_counts() {
+        let v = crate::run(&Job {
+            source: r"Set i /first, second/;
+Parameter nodes(i) /first 17, second NA/, report(i);
+report(i)$(nodes(i) <> NA) = nodes(i);
+abort$(report('first') <> 17 or report('second') <> 0) 'unexpected report';
+abort$(not rel_ne(17,NA) or not rel_eq(NA,NA) or rel_ne(NA,NA)) 'missing value';"
+                .into(),
+            ..Job::default()
+        });
+        assert!(v["state"].is_object(), "{v}");
+    }
+
+    #[test]
+    fn ordering_missing_values() {
+        for op in ["<", "<=", ">", ">="] {
+            for expr in [format!("na {op} 5"), format!("5 {op} undf")] {
+                let v = crate::run(&Job {
+                    source: format!("$onundf\nScalar r; r = 1$({expr});"),
+                    ..Job::default()
+                });
+                let message = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(
+                    message.contains(&format!("Cannot order NA or UNDF with '{op}'"))
+                        && message.contains("mapVal"),
+                    "{v}"
+                );
+            }
+        }
     }
 
     #[test]

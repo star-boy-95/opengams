@@ -207,6 +207,30 @@ class Native(unittest.TestCase):
             opengams.run_gams(LP)
             self.assertIs(worker, _native_client._idle)
 
+    def test_a_solver_that_is_not_there_is_reported_as_in_python(self):
+        def message(src):
+            ours = opengams.run_gams(src).solves[-1].result
+            with backend("python"):
+                python = opengams.run_gams(src).solves[-1].result
+            self.assertEqual(ours.model_status, python.model_status)
+            return ours.message, python.message
+
+        for bound in (3, 5):  # the second has no solution
+            ours, python = message(
+                f"variable z; equation e; e.. z =e= {bound}; z.up = 4; model m /all/; option lp = cplex; "
+                "solve m using lp minimizing z;")
+            self.assertEqual(ours, python)
+        notice = "Requested solver 'conopt' is not available; starting with 'ipopt' under automatic selection; "
+        for value, ending in (
+            (4, "Locally optimal solution found"),
+            (-1, "No feasible point found near the start (largest violation = 1.000e+00)"),
+        ):  # after the notice, Python repeats what IPOPT says
+            ours, python = message(
+                f"variables x, z; equations e, f; e.. z =e= x; f.. sqr(x) =e= {value}; x.l = 1; model m /all/; "
+                "option nlp = conopt; solve m using nlp minimizing z;")
+            self.assertEqual(ours, notice + ending)
+            self.assertTrue(python.startswith(notice + "IPOPT: "), python)
+
     def test_interrupted_or_crashed_worker_is_discarded(self):
         with backend("auto"), patch.object(_backend, "fallback", side_effect=AssertionError):
             for interrupt in (True, False):

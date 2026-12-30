@@ -269,7 +269,12 @@ fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&mut runtime::Runti
         json!({"error":err})
     };
     if job.options.listing && err.kind != "Unsupported" {
-        out["listing"] = Value::String(format!("**** {}\n", listing::diagnostic(&err)));
+        let prefix = rt
+            .as_deref()
+            .filter(|r| !r.solves.is_empty() || !r.displays.is_empty())
+            .map(|r| r.listing_text())
+            .unwrap_or_default();
+        out["listing"] = Value::String(format!("{prefix}**** {}\n", listing::diagnostic(&err)));
     }
     if restart {
         out["restart"] = json!(true);
@@ -296,6 +301,29 @@ fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&mut runtime::Runti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_before_runtime_error() {
+        for stop in ["abort 'stop here';", "scalar a; a=1/0;"] {
+            let out = run(&Job {
+                source: format!(
+                    "variable z; equation e; e.. z=e=3; model m/all/; solve m using lp min z; display z.l; {stop}"
+                ),
+                options: Options {
+                    listing: true,
+                    ..Default::default()
+                },
+            });
+            let text = out["listing"].as_str().unwrap();
+            let (before, _) = text.split_once("**** EvaluationError").expect(text);
+            assert!(
+                before.contains("SOLVER STATUS")
+                    && before.contains("E x e c u t i o n")
+                    && before.contains("3.000"),
+                "{text}"
+            );
+        }
+    }
 
     #[test]
     fn gap_does_not_discard_completed_solves() {

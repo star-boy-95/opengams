@@ -34,16 +34,16 @@ fn bound(p: &Problem, maximize: bool) -> Option<(usize, f64)> {
 pub(crate) fn solve_with_restarts(
     p: &Problem,
     s: &Solve,
-    automatic: bool,
+    second: super::Second,
     targets: Option<IpoptTolerances>,
 ) -> Result<Solution> {
     let started = Instant::now();
-    let first = super::solve(p, s, automatic, targets)?;
+    let first = super::solve(p, s, second, targets)?;
     // More equations than free columns, perhaps only by empty ones.
     if (first.model_status, first.solve_status) == (14, 6)
         && let Some(rest) = crate::proof::without_constant_rows(p)
     {
-        return super::solve(&rest, s, automatic, targets);
+        return super::solve(&rest, s, second, targets);
     }
     square(p, s, first, started, targets)
 }

@@ -1,7 +1,7 @@
 //! Complementarity is a property of the original rows. A small merit
 //! on a scaled or folded system is never a certificate.
 use super::gradient::Slopes;
-use crate::algebra::Step;
+use crate::algebra::{Step, activity};
 use crate::generate::{Column, Problem, Row, residual::ulp};
 use std::collections::BTreeMap;
 
@@ -237,16 +237,20 @@ pub fn undecided(p: &Problem, x: &[f64]) -> bool {
 }
 /// Whether the point where it ended proves nothing.
 pub fn unproven(p: &Problem, x: &[f64]) -> bool {
-    open(p, x, Slack::Unseen) || p.rows.iter().any(|r| depends_on_omitted(r, x))
+    open(p, x, Slack::Unseen) || p.rows.iter().any(|r| undefined(r, x))
 }
 /// Whether no equation misses by more than the feasibility tolerance. Such
 /// a point is no evidence that the model has no solution.
 pub fn within_tolerance(p: &Problem, x: &[f64]) -> bool {
     failures(p, x).is_some_and(|f| f.worst <= TOL)
 }
-/// Whether a column that is not in the model leaves the row without a value.
-fn depends_on_omitted(r: &Row, x: &[f64]) -> bool {
-    r.expression.iter().any(|op| matches!(op, Step::Absent(_))) && r.interval(x).is_none()
+/// Whether only the row as written has no value: because of a column that is
+/// not in the model, or in a term whose coefficient rounded to 0.
+fn undefined(r: &Row, x: &[f64]) -> bool {
+    let absent = r.expression.iter().any(|op| matches!(op, Step::Absent(_)));
+    let valued = |ops| activity::value(ops, x, r.line).is_ok();
+    let lost = || !valued(&r.expression) && (r.affine.is_some() || valued(&r.folded));
+    (absent || lost()) && r.interval(x).is_none()
 }
 
 #[cfg(test)]

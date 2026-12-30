@@ -141,6 +141,31 @@ mod tests {
         assert_eq!(s["primal"], serde_json::json!([0., 2.]));
     }
     #[test]
+    fn an_inexact_constant_in_a_divisor_leaves_the_optimum() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        // In the last two, the lost coefficient decides about the divisor.
+        for (divisor, bound, status) in [
+            ("1+(d/9)*sqr(h)", 5., 2),
+            ("1+sqr(h)*d/9+h/3", 5., 2),
+            ("3-(d/9)*sqr(h)", 5., 2),
+            ("1+(1e16+1-1e16)*h", 5., 7),
+            ("x+(1e16+1-1e16)*h", 1e9, 7),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "scalar d/0.0133/; positive variables x,h; variables y,u; equations e,g;
+                     e.. y=e=2*x**0.25/({divisor}); g.. u=e=log(y)-0.1*x;
+                     x.lo=1; x.up=50; y.lo=0.1; h.up={bound};
+                     model m/all/; solve m using nlp maximizing u;"
+                ),
+                ..Default::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], status, "{divisor}: {out}");
+        }
+    }
+    #[test]
     fn a_missing_slope_requires_the_entire_original_box() {
         if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
             return;

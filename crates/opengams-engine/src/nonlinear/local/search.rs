@@ -55,14 +55,15 @@ impl System {
     fn mixed_modes(
         &mut self,
         c: &Candidate,
+        face: &Face,
         flat: &[Vec<f64>],
         d: &[f64],
         out: &mut Vec<Vec<f64>>,
     ) -> Result<()> {
         let mut y = c.primal.clone();
         add_to(&mut y, d, 0.01);
-        let here = self.hessian(&c.primal, &c.multipliers)?;
-        let there = self.hessian(&y, &c.multipliers)?;
+        let here = self.hessian(&c.primal, &c.multipliers, &face.pinned)?;
+        let there = self.hessian(&y, &c.multipliers, &face.pinned)?;
         let k = flat.len();
         let mut h = vec![0.; k * k];
         let mut tmp = vec![0.; d.len()];
@@ -146,7 +147,7 @@ impl System {
             let dir = mix(flat, (0..flat.len()).map(|i| (i as f64).cos()));
             sample.push(dir.clone());
             if flat.len() <= 32 {
-                self.mixed_modes(c, flat, &dir, &mut sample)?;
+                self.mixed_modes(c, face, flat, &dir, &mut sample)?;
             }
         }
         let mut combinations = Vec::new();

@@ -263,10 +263,12 @@ impl System {
             return Some(false);
         }
 
-        let h = self.hessian(x, &prices).ok()?;
+        // Only a fixed column stays where it is. One that a price holds at
+        // its bound can move here, so its curvature counts.
+        let h = self.hessian(x, &prices, &face.fixed).ok()?;
         // A function like the fourth power has no curvature at zero, but
         // some at any other point.
-        let other = self.hessian(&self.aside(x, face, 1., |_| true), &prices);
+        let other = self.hessian(&self.aside(x, face, 1., |_| true), &prices, &face.fixed);
         let sums = self.absolute_sums(face, &t, &h);
         let others = self.absolute_sums(face, &t, &other.ok()?);
         // The floor of the dense check, for a matrix of this size.
@@ -300,7 +302,7 @@ impl System {
             }
         }
         self.clip(&mut y);
-        let h = self.hessian(&y, &prices).ok()?;
+        let h = self.hessian(&y, &prices, &face.fixed).ok()?;
         if self.definite(at, face, &t, &h, 2. * SOFT).is_none() {
             return Some(false);
         }
@@ -308,7 +310,7 @@ impl System {
         if t.weak.contains(&true) {
             let weak = |j: usize| t.columns[j].is_some_and(|k| t.weak[k]);
             for side in [1., -1.] {
-                let h = self.hessian(&self.aside(x, face, side, weak), &prices);
+                let h = self.hessian(&self.aside(x, face, side, weak), &prices, &face.fixed);
                 self.definite(at, face, &t, &h.ok()?, floor)?;
             }
         }

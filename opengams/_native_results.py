@@ -197,7 +197,7 @@ def named(report):
     """Name the solver that ran, and say how the solve ended if the engine does not."""
     solver, status = report["solver_name"], report["model_status_code"]
     said = report.get("message", "")
-    if not said or said.endswith(": "):
+    if not said or said.endswith((": ", "; ")):
         text = _HIGHS.get(status) if solver in ("highs", "scipy") else _ENDINGS.get(status)
         text = _STOPS.get(report["solve_status_code"], text or "No solution confirmed")
         worst = report["max_residual"]

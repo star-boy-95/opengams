@@ -149,14 +149,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
         param_overrides=overrides,
         **_source_options(args, path),
     )
+    need_stdout_listing = not args.json and not args.quiet
     try:
         ctx = rt.run_source(read_source(str(path)))
         _validate_param_overrides(overrides, ctx.params)
     except OpenGAMSError as exc:
-        if args.lst:  # a background run has no other place for its error
-            Path(args.lst).write_text(f"**** {exc}\n", encoding="utf-8")
+        listing = ""
+        if (args.lst or need_stdout_listing) and (rt.ctx.solves or rt.ctx.displays):
+            listing = generate_listing(rt.ctx)
+        if args.lst:
+            Path(args.lst).write_text(f"{listing}**** {exc}\n", encoding="utf-8")
+        if listing and need_stdout_listing:
+            _print_result(listing, end="")
         raise
-    need_stdout_listing = not args.json and not args.quiet
     if args.lst or need_stdout_listing:
         listing = generate_listing(ctx)
         if args.lst:

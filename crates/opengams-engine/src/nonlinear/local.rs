@@ -313,6 +313,38 @@ mod tests {
         assert!(at_max["solves"][0]["objective"].as_f64().unwrap().abs() <= TOL);
     }
     #[test]
+    fn an_infinite_curvature_at_a_bound_leaves_the_minimum() {
+        if !opengams_native::precise::available()
+            || opengams_native::dense::symmetric(vec![1.], 1).is_err()
+        {
+            return;
+        }
+        // m**1.8 has no second derivative at 0: m is fixed there, or ends
+        // beside it. With the other sign it has to leave.
+        for (bounds, term, at) in [
+            ("m.fx=0;", "-m**1.8", 0.),
+            ("m.up=1.2; m.l=0.4;", "-m**1.8", 0.),
+            ("m.up=1.2; m.l=0;", "+m**1.8", 1.2),
+        ] {
+            let out = crate::run(&crate::Job {
+                source: format!(
+                    "positive variables k,m,c; variable u; equations o,a; k.lo=1; k.up=50;
+                     c.lo=0.01; c.l=1; {bounds} o.. u=e=log(c)-0.1*k; a.. c=e=2*k**0.25{term};
+                     model mm/all/; mm.holdfixed=0; option nlp=ipopt; solve mm using nlp max u;"
+                ),
+                options: Default::default(),
+            });
+            let solve = &out["solves"][0];
+            assert_eq!(solve["model_status"], 2, "{term}: {out}");
+            let names = solve["columns"].as_array().unwrap();
+            let m = names.iter().position(|c| c[0] == "m").unwrap();
+            assert!(
+                (solve["primal"][m].as_f64().unwrap() - at).abs() < 1e-3,
+                "{out}"
+            );
+        }
+    }
+    #[test]
     fn deterministic_opposite_perturbations() {
         let s = signs(5).collect::<Vec<_>>();
         assert_eq!(s[0], SQRT_2 / 2.);
