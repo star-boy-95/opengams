@@ -55,6 +55,8 @@ struct Search<'a> {
     nodes: i64,
     iterations: i32,
     interrupted: Option<u8>,
+    /// A node was dropped that is feasible within the tolerances only.
+    near: bool,
     unresolved: f64,
     best: f64,
     incumbent: Option<Solution>,
@@ -86,6 +88,7 @@ impl<'a> Search<'a> {
             nodes: 0,
             iterations: 0,
             interrupted: None,
+            near: false,
             unresolved: f64::INFINITY,
             best: f64::INFINITY,
             incumbent: None,
@@ -150,6 +153,22 @@ impl<'a> Search<'a> {
         let candidate = simplex::verified(&lp, self.solve)?;
         self.iterations = self.iterations.saturating_add(candidate.iterations);
         Ok(candidate)
+    }
+
+    /// The relaxation can hold within the tolerances of the simplex
+    /// method although no point satisfies the rows as written. Such a
+    /// node contains no integer solution. Other solutions may be used,
+    /// but without any the model is not called infeasible for it.
+    fn excluded(&self, bounds: &Bounds) -> bool {
+        use crate::proof::exact_lp::{self, Verdict};
+        let mut lp = self.problem.clone();
+        for (&j, &(lo, up)) in self.integers.iter().zip(bounds) {
+            lp.cols[j].lo = lo;
+            lp.cols[j].up = up;
+        }
+        Certificate::new(&lp, self.solve.maximize, 0.).is_some_and(|c| c.infeasible())
+            || exact_lp::solve(&lp, self.solve.maximize, self.remaining())
+                .is_some_and(|r| matches!(r.verdict, Verdict::Infeasible))
     }
 
     fn fractional(&self, x: &[f64], bounds: &Bounds, tol: f64) -> Option<(usize, f64)> {
@@ -350,7 +369,14 @@ impl<'a> Search<'a> {
                 continue;
             }
             let Some(z) = result.objective.filter(|_| result.model_status == 1) else {
-                self.interrupt(result.solve_status, node.bound);
+                // A gap of zero keeps such a node open, as in the reference,
+                // unless the search has to replace an invalid point.
+                let settle = !self.strict || self.problem.options.contains_key("_settle_nodes");
+                if settle && result.solve_status == 4 && self.excluded(&node.bounds) {
+                    self.near = true;
+                } else {
+                    self.interrupt(result.solve_status, node.bound);
+                }
                 continue;
             };
             let bound = self.sign * z;
@@ -361,7 +387,7 @@ impl<'a> Search<'a> {
         let Some(mut out) = self.incumbent.take() else {
             return Ok(if limit {
                 self.stop(14, 3)
-            } else if let Some(status) = self.interrupted {
+            } else if let Some(status) = self.interrupted.or(self.near.then_some(4)) {
                 self.stop(14, status)
             } else {
                 self.stop(10, 1)

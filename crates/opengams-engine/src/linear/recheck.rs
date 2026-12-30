@@ -279,8 +279,12 @@ pub(super) fn check(p: &Problem, s: &Solve, mut out: Solution, start: Instant) -
     let Some(test) = Rounding::new(p, &out.primal) else {
         return Ok(out);
     };
+    // A point inside the solver's tolerance can still miss the model by
+    // more than an integer solution may. It cannot be reported as an
+    // optimum, so look for the best point that does satisfy the rows.
+    let invalid = crate::proof::verify_export(p, &out, s.maximize, s.line).is_err();
     let wide = large(p);
-    if !test.suspect && !wide {
+    if !test.suspect && !wide && !invalid {
         return Ok(out);
     }
     let value = out.primal[0];
@@ -296,7 +300,7 @@ pub(super) fn check(p: &Problem, s: &Solve, mut out: Solution, start: Instant) -
         interrupted: None,
     };
     let sign = if s.maximize { -1. } else { 1. };
-    let mut fake = test.suspect;
+    let mut fake = test.suspect || invalid;
     let disputed = fake
         && small
         && p.cols
@@ -316,14 +320,15 @@ pub(super) fn check(p: &Problem, s: &Solve, mut out: Solution, start: Instant) -
         let fixed_proof = Certificate::new(&fixed, s.maximize, value);
         if let Some(other) = budget.attempt(fixed, s, seconds, false) {
             best = point(p, &cert, &other, disputed);
-            fake = if let Some(x) = &best {
-                (x[0] - value).abs() > test.threshold
-            } else {
-                other.model_status != 1 && fixed_proof.is_some_and(|c| c.infeasible())
-            };
+            fake = invalid
+                || if let Some(x) = &best {
+                    (x[0] - value).abs() > test.threshold
+                } else {
+                    other.model_status != 1 && fixed_proof.is_some_and(|c| c.infeasible())
+                };
         }
     }
-    if wide
+    if (wide || invalid)
         && opengams_native::HAS_HIGHS
         && let Some(mut narrowed) = cert.narrowed(p)
     {
@@ -352,6 +357,9 @@ pub(super) fn check(p: &Problem, s: &Solve, mut out: Solution, start: Instant) -
         let mut strict = p.clone();
         strict.options.insert("optca".into(), 0.);
         strict.options.insert("optcr".into(), 0.);
+        if invalid {
+            strict.options.insert("_settle_nodes".into(), 1.);
+        }
         if let Some(other) = budget.attempt(strict, s, 1., true)
             && let Some(x) = point(p, &cert, &other, !fake)
             && (other.model_status == 1 || best.as_ref().is_none_or(|y| sign * (y[0] - x[0]) >= 0.))
@@ -443,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn an_invalid_discrete_point_is_not_an_incumbent() {
+    fn an_invalid_discrete_point_is_replaced_within_the_limits() {
         if !opengams_native::HAS_HIGHS {
             return;
         }
@@ -455,8 +463,41 @@ mod tests {
             ..Job::default()
         });
         let r = &out["solves"][0];
-        assert_eq!(r["model_status"], 6, "{r}");
-        assert_eq!(r["solve_status"], 4);
+        assert_eq!(r["model_status"], 8, "{r}");
+        assert_eq!(r["solve_status"], 3);
+        assert_eq!(r["primal"], json!([59.0005, 1., 0.0005]));
+        assert_eq!(r["best_bound"], json!(null));
+    }
+
+    #[test]
+    fn a_threshold_missed_within_the_tolerance_takes_the_next_integer() {
+        if !opengams_native::HAS_HIGHS {
+            return;
+        }
+        for solver in ["bnb", "highs", "scipy"] {
+            for (text, best) in [
+                ("o..z=e=y; d..y=g=1000.0000005;", 1001.),
+                ("o..z=e=y; d..y-x=g=1000.0000005;", 1001.),
+                // Exactly balanced as written, but not in binary.
+                (
+                    "o..z=e=y; d..10000000000.9*y+20000000000.5*w=e=30000000001.4*w;",
+                    1.,
+                ),
+            ] {
+                let out = run(&Job {
+                    source: format!(
+                        "integer variables y,w; positive variable x; variable z; equations o,d;
+                        y.up=1e7; x.up=1e7; w.lo=1; w.up=1; {text} model m/all/;
+                        option mip={solver}; solve m using mip min z;"
+                    ),
+                    ..Job::default()
+                });
+                let r = &out["solves"][0];
+                assert_eq!(r["model_status"], 1, "{solver} {text} {r}");
+                assert_eq!(r["objective"], best);
+                assert_eq!(r["best_bound"], best);
+            }
+        }
     }
 
     #[test]
