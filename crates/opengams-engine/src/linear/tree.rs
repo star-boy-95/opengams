@@ -155,7 +155,7 @@ mod tests {
             format!(
                 "Set i /i1*i30/; Alias(i,j); {columns} Variables x(i); Variable z; Equations obj, eq(i);
                  obj.. z =e= sum(i, exp(-0.05*ord(i))*x(i));
-                 eq(i).. 10*x(i) + sum(j, 0.1*sqrt(ord(i) + ord(j))*x(j)) {sense} ord(i);
+                 eq(i).. 60*x(i) + sum(j, 0.1*sqrt(ord(i) + ord(j))*x(j)) {sense} ord(i);
                  Model m /all/; Solve m using {kind} z;"
             )
         };

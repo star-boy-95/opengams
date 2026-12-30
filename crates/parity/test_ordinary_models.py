@@ -18,9 +18,11 @@ class OrdinaryModels(unittest.TestCase):
         lost = ordinary_models.lost
         self.assertIsNone(lost([(1, 2.0)], [(1, 2.0 + 1e-9)]))
         self.assertIsNone(lost([(7, 2.0)], [(1, 2.0)]))
+        self.assertIsNone(lost([(8, 2.0)], [(1, 2.0)]))
         self.assertIsNone(lost([(1, "EPS")], [(1, 0.0)]))
         for expected, found in (
             ([(1, 2.0)], [(7, 2.0)]),
+            ([(1, 2.0)], [(8, 2.0)]),
             ([(7, 2.0)], [(7, 2.0)]),
             ([(1, 2.0)], [(1, 3.0)]),
             ([(3, None)], [(4, None)]),

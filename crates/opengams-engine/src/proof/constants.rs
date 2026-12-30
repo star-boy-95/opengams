@@ -269,6 +269,23 @@ fn gap_text(gap: f64) -> String {
 /// was found. An interval containing zero cannot decide a branch unless
 /// it is a singleton.
 pub(crate) fn settles(ops: &[Step], op: Op, found: bool) -> bool {
+    // An omitted record is zero, where the sine and others are exact. Their
+    // enclosure allows for an error of the library even there.
+    let mut exact: Vec<Step> = Vec::with_capacity(ops.len());
+    for &step in ops {
+        if let Step::Function(name) = step
+            && let Some(Step::Number(x)) = exact.last_mut()
+            && let Some(value) = super::rational(*x)
+                .and_then(|q| super::special_value(name, &q))
+                .and_then(|v| Some((v.to_f64()?, v)))
+                .filter(|(f, v)| super::rational(*f).as_ref() == Some(v))
+        {
+            *x = value.0;
+        } else {
+            exact.push(step);
+        }
+    }
+    let ops = &exact[..];
     let agrees = |sign| {
         crate::arithmetic::binary(op, sign, 0., 0)
             .is_ok_and(|v| crate::arithmetic::truth(v) == found)

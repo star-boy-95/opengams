@@ -310,9 +310,11 @@ def lost(expected, found):
         # may not.
         if status not in VERDICTS and other in VERDICTS:
             continue
-        if status != other or other not in VERDICTS:
+        # A proven optimum is better than a found integer point.
+        better = (status, other) == (8, 1)
+        if status != other and not better or other not in VERDICTS:
             return f"reference {status} ({value}), engine {other} ({objective})"
-        if status in (1, 2) and not math.isclose(
+        if other in (1, 2) and not math.isclose(
             number(value), number(objective), rel_tol=1e-6, abs_tol=1e-6
         ):
             return f"objective {value}, engine {objective}"

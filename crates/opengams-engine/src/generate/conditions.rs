@@ -268,6 +268,7 @@ mod tests {
     fn functions_are_exact_at_their_special_points() {
         for condition in [
             "sin(a(i)) > 0",
+            "sqrt(2)*sin(a(i)) > 0",
             "tan(a(i)) > 0",
             "arctan(a(i)) > 0",
             "arcsin(a(i)) > 0",
