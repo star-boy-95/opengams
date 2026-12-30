@@ -635,6 +635,7 @@ def report(work):
                         ("wrong", "unconfirmed optimal or solved"),
                         ("incumbents", "unconfirmed incumbent"),
                         ("stronger", "global vs local"),
+                        ("negative", "unconfirmed infeasible or unbounded"),
                     ]:
                         if claims.get(k):
                             detail = (
@@ -715,7 +716,8 @@ mistakes. Most of its programs with an error were written to be refused.
         + "The audit includes completed solves before a later failure. The table counts\n"
         + "programs claiming an optimum or solved system without corresponding reference\n"
         + "confirmation, over jobs with observations on both sides. A timeout can hide\n"
-        + "earlier results. The list also flags stronger claims and new incumbents.\n\n"
+        + "earlier results. The list also flags stronger claims, new\n"
+        + "incumbents and infeasible or unbounded verdicts that only Rust states.\n\n"
         + ("\n".join(issues) if issues else "No flags in the audited observations.")
         + "\n"
         + heading

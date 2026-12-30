@@ -295,6 +295,7 @@ mod tests {
             sign: Q::one(),
             strict: true,
             tolerance: Q::zero(),
+            excess: Q::zero(),
             small_problem: true,
         }
     }

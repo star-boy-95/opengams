@@ -177,6 +177,7 @@ pub struct Set {
     pub positions: OnceCell<HashMap<Key, usize>>,
     pub ordered: OnceCell<Vec<Key>>,
     pub(crate) membership: OnceCell<Option<membership::Members>>,
+    pub(crate) parents: membership::Parents,
 }
 
 impl Set {
@@ -202,8 +203,12 @@ impl Set {
         self.positions.take();
         self.ordered.take();
         self.membership.take();
+        self.parents = Default::default();
     }
     pub fn position(&self, key: &[u32]) -> Option<usize> {
+        if let Some(place) = self.interval_position(key) {
+            return place;
+        }
         self.positions
             .get_or_init(|| {
                 self.elements

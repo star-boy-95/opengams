@@ -8,6 +8,9 @@ package in this branch is older and unchanged.
 Current counts are in [PARITY.md](PARITY.md), written by complete replays
 only. The remaining differences and their verdicts are listed there under
 Remaining differences. Progress by date stays in the git history.
+The present counts come from the engine at a54d021.
+The test `solution_checks` holds reviewed models with a known answer. A wrong
+verdict on one of them fails the build.
 
 To continue, read Build and test, then Harness, then Design notes for the
 area you touch. Before a push run `sh crates/check.sh` and a focused

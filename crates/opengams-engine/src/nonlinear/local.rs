@@ -248,7 +248,7 @@ impl System {
         }
         if unresolved
             || !solved && (weak || !inertia)
-            || (probe.incomplete || large && !inertia) && !returned
+            || (probe.incomplete || self.elsewhere || large && !inertia) && !returned
         {
             return Ok(Minimum::Rejected(
                 "inconclusive restarts near nonlinear point",
