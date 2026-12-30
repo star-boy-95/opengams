@@ -11,14 +11,14 @@ use crate::runtime::Runtime;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct LocalCheck {
     pub violation: f64,
     pub kkt: f64,
     pub complementarity: f64,
 }
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Solution {
     pub solver: String,
     /// Additional diagnostics for host-facing solve reports.

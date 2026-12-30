@@ -28,7 +28,7 @@ use box_search::Stop;
 pub(crate) use confirm::smooth;
 use objective::Objective;
 pub(crate) use offsets::Offsets;
-pub(crate) use refine::escape_plateau;
+pub(crate) use refine::{escape_plateau, refine};
 use stationarity::Movement;
 use std::time::Instant;
 use units::{Coordinates, Point};
@@ -42,6 +42,14 @@ struct Clock {
 impl Clock {
     fn expired(&self) -> bool {
         self.started.elapsed().as_secs_f64() >= self.seconds
+    }
+
+    /// Give an auxiliary solve what is left, or None after the deadline.
+    fn limit(&self, p: &mut Problem, steps: i32) -> Option<()> {
+        let seconds = self.seconds - self.started.elapsed().as_secs_f64();
+        p.options.insert("iterlim".into(), f64::from(steps));
+        p.options.insert("reslim".into(), seconds);
+        (steps > 0 && seconds > 0.).then_some(())
     }
 }
 
@@ -525,39 +533,6 @@ impl Model<'_> {
             ..empty(model_status, solve_status, out.iterations)
         })
     }
-}
-
-/// A small residual in the optimality equations can hide a real gain
-/// along a nearly flat, unbounded direction. A feasible witness refutes
-/// the proposed optimum even if the second search itself will not finish.
-pub(crate) fn improving_direction(
-    p: &Problem,
-    stmt: &Solve,
-    solution: &Solution,
-    seconds: f64,
-) -> bool {
-    if solution.primal.len() != p.cols.len() || p.cols.is_empty() || seconds <= 0. {
-        return false;
-    }
-    let clock = Clock {
-        started: Instant::now(),
-        seconds,
-    };
-    let m = Model::new(p, stmt.maximize);
-    let x = &solution.primal;
-    if m.obj.row.is_none() {
-        return false;
-    }
-    if let Some(error) = m.balance_error(x, &solution.duals)
-        && error > 0.
-    {
-        return m
-            .centered_value(x)
-            .is_some_and(|value| error > TOL * value.abs().max(1.));
-    }
-    m.nearby(x, &clock).is_some_and(|trial| {
-        m.improves(x, &trial, TOL) == Some(true) && verify::supports(p, &trial)
-    })
 }
 
 pub(crate) fn supported(p: &Problem, x: &[f64]) -> bool {

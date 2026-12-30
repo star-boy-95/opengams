@@ -497,20 +497,25 @@ pub fn solve(
             result = search.retry(result)?;
         }
     }
-    if result.model_status == 2
+    if s.kind != "cns"
         && p.cols.len() <= 16
         && p.rows.len() <= local::SMALL
-        && p.options.get("iterlim").copied().unwrap_or(100000.) > f64::from(result.iterations)
         && crate::proof::constant_objective(p).is_none()
     {
         let seconds =
             p.options.get("reslim").copied().unwrap_or(60.) - started.elapsed().as_secs_f64();
-        if crate::auglag::improving_direction(p, s, &result, seconds) {
-            result.model_status = 7;
-            result.solve_status = 4;
+        // An inconclusive check leaves the verdict of the solver.
+        if let Ok(refined) = crate::auglag::refine(p, s, result.clone(), seconds) {
+            result = refined;
         }
     }
     Ok(result)
+}
+
+/// One run of IPOPT on a model in other units. The caller repeats every
+/// check in the original units.
+pub(crate) fn search(p: &Problem, s: &Solve) -> Result<Solution> {
+    Ok(scaling::decide(p, s, false, None)?.result)
 }
 
 /// A candidate in tiny objective units can seed a second search. It is

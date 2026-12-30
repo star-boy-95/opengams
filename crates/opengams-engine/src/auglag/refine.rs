@@ -6,12 +6,34 @@ use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::residual::ulp;
 
+/// Refine what IPOPT found, with the budget its search has left. A small
+/// model keeps its verdict unless a check in the original units
+/// contradicts it. A refused point needs a second solver to agree.
+pub(crate) fn refine(
+    p: &crate::generate::Problem,
+    solve: &Solve,
+    first: Solution,
+    seconds: f64,
+) -> Result<Solution> {
+    let clock = Clock {
+        started: std::time::Instant::now(),
+        seconds,
+    };
+    let limit = p.options.get("iterlim").copied().unwrap_or(100_000.) as i32;
+    if first.iterations >= limit || clock.expired() {
+        return Ok(first);
+    }
+    Model::new(p, solve.maximize).refine(first, &clock, limit, solve)
+}
+
 struct Refinement<'a> {
     model: &'a Model<'a>,
     clock: &'a Clock,
     limit: i32,
     used: i32,
     solve: &'a Solve,
+    /// The point came from IPOPT, which also solves the scaled model.
+    ipopt: bool,
 }
 
 impl Refinement<'_> {
@@ -178,18 +200,17 @@ impl Refinement<'_> {
             return None;
         }
         let m = self.model;
-        let linear = m.p.rows.iter().all(|r| r.affine.is_some());
+        let linear = !self.ipopt && m.p.rows.iter().all(|r| r.affine.is_some());
         if !linear && sizes.is_empty() {
             sizes = large_units(m.p, start);
         }
         let mut retry = Retry::new(m, start, sizes, Scale::Start)?;
         let solution = if linear {
-            retry.p.options.insert("iterlim".into(), f64::from(left));
-            retry.p.options.insert(
-                "reslim".into(),
-                self.clock.seconds - self.clock.started.elapsed().as_secs_f64(),
-            );
+            self.clock.limit(&mut retry.p, left)?;
             crate::linear::solve(&retry.p, self.solve, "simplex").ok()?
+        } else if self.ipopt {
+            self.clock.limit(&mut retry.p, left.min(3000))?;
+            crate::nonlinear::search(&retry.p, self.solve).ok()?
         } else {
             let mut scaled = retry.solver(m)?;
             let out = scaled.run(self.clock, left)?;
@@ -277,6 +298,7 @@ impl Refinement<'_> {
             duals: prices.duals,
             reduced: prices.reduced,
             levels,
+            solver: first.solver.clone(),
             ..empty(2, 1, self.used)
         })
     }
@@ -307,6 +329,7 @@ pub(crate) fn escape_plateau(
         limit,
         used: first.iterations,
         solve,
+        ipopt: first.solver == "ipopt",
     };
     let mut candidate = search.candidate(first, &first.primal, true)?;
     if !model.improves(&first.primal, &candidate.primal, 1e-9)?
@@ -315,7 +338,6 @@ pub(crate) fn escape_plateau(
     {
         return None;
     }
-    candidate.solver.clone_from(&first.solver);
     candidate.message = "Locally optimal after refinement in original units".into();
     Some(candidate)
 }
@@ -329,7 +351,8 @@ impl Model<'_> {
         solve: &Solve,
     ) -> Result<Solution> {
         let accepted = first.model_status == 2;
-        if !matches!(first.model_status, 2 | 5 | 6 | 7)
+        if !matches!(first.model_status, 2 | 5 | 6 | 7 | 12)
+            || first.duals.len() != self.p.rows.len()
             || !matches!(first.solve_status, 1 | 4)
             || first.primal.is_empty()
             || !accepted && !super::smooth(self.p)
@@ -351,6 +374,7 @@ impl Model<'_> {
             limit,
             used: first.iterations,
             solve,
+            ipopt: first.solver == "ipopt",
         };
         let x = &first.primal;
         let unknown = || Diagnostic::gap(solve.line, "cannot check auglag balance errors");
