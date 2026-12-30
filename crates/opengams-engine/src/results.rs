@@ -166,7 +166,8 @@ impl Solution {
             z = if norm != 0. || optimal { norm } else { NA };
         }
         let bound = self.bound.unwrap_or({
-            if optimal && matches!(s.kind.as_str(), "mip" | "minlp" | "miqcp") {
+            // A local optimum of a discrete model proves no bound.
+            if self.model_status == 1 && matches!(s.kind.as_str(), "mip" | "minlp" | "miqcp") {
                 z
             } else {
                 NA

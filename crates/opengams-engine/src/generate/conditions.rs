@@ -195,6 +195,10 @@ mod tests {
             "ifthen(0.5+0.5=1,0,1)",
             "sum(i$(ord(i)+1<1),1)",
             "1$(1.25-1.25)",
+            "1$(x.up-1 < inf)",
+            "1$(x.up+1 = inf)-1",
+            "1$(x.up-x.lo > 3)-1",
+            "1$(x.up/2 < 3)",
         ] {
             let v = solve(expr);
             assert_eq!(v["solves"][0]["model_status"], 1, "{expr}: {v}");

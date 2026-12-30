@@ -60,13 +60,18 @@ pub struct Candidate {
 }
 
 pub fn available() -> bool {
+    ready().is_ok()
+}
+
+/// Why IPOPT cannot be used, if so.
+pub fn ready() -> Result<()> {
     #[cfg(unix)]
     {
-        crate::ipopt::available()
+        crate::ipopt::ready()
     }
     #[cfg(not(unix))]
     {
-        false
+        Err("IPOPT is not supported on this system")
     }
 }
 
@@ -192,6 +197,42 @@ mod tests {
         p.hessian.clear();
         p.jacobian[1] = [-1, 0];
         assert!(p.validate(&[1., 2.], opts).is_err());
+    }
+    #[test]
+    #[cfg(unix)]
+    fn rows_without_columns_hold_everywhere_or_nowhere() {
+        struct Fixed;
+        impl Evaluate for Fixed {
+            fn constraints(&mut self, _: &[f64], v: &mut [f64]) -> bool {
+                v[0] = 1.;
+                true
+            }
+            fn jacobian(&mut self, _: &[f64], _: &mut [f64]) -> bool {
+                true
+            }
+            fn hessian(&mut self, _: &[f64], _: &[f64], _: &mut [f64]) -> bool {
+                true
+            }
+        }
+        if std::env::var_os("OPENGAMS_IPOPT_LIB").is_none() {
+            return;
+        }
+        for (bound, status) in [(1., 0), (2., 2)] {
+            let p = Problem {
+                lower: vec![0.],
+                upper: vec![1.],
+                row_lower: vec![bound],
+                row_upper: vec![f64::INFINITY],
+                objective: Some((0, 1.)),
+                ..Problem::default()
+            };
+            let out = p.solve(&[0.5], &mut Fixed, Options::default()).unwrap();
+            assert_eq!(out.status, status);
+            assert_eq!(out.multipliers, [0.]);
+            if status == 0 {
+                assert!(out.primal[0].abs() < 1e-6);
+            }
+        }
     }
     #[test]
     #[cfg(unix)]
