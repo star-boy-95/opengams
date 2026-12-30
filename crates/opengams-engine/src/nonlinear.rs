@@ -667,6 +667,7 @@ pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
         }
         found = second;
     }
+    separable::refute(p, s, &mut found, left());
     if found.model_status != 5 {
         return Ok(found);
     }
@@ -744,6 +745,9 @@ pub fn solve(
         && crate::proof::constant_objective(p).is_none()
     {
         result = crate::auglag::refined(p, s, result, left());
+    }
+    if !stops_early(p) {
+        separable::refute(p, s, &mut result, left());
     }
     if matches!(result.model_status, 1 | 2 | 5) && !stops_early(p) {
         result = separable::settle(p, s, result, left());

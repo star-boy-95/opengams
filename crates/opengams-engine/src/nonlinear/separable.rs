@@ -690,6 +690,18 @@ pub(super) fn contradictory(p: &Problem, s: &Solve, seconds: f64) -> bool {
     crate::linear::solve(&linear, &stmt, "highs").is_ok_and(|found| found.model_status == 4)
 }
 
+/// Call a model infeasible whose search ended open at a point off the
+/// linear rows, if these have no solution.
+pub(super) fn refute(p: &Problem, s: &Solve, found: &mut Solution, seconds: f64) {
+    if matches!((found.model_status, found.solve_status), (7, 1 | 4))
+        && found.primal.len() == p.cols.len()
+        && !hold(p, &found.primal)
+        && contradictory(p, s, seconds.min(5.))
+    {
+        (found.model_status, found.solve_status) = (5, 1);
+    }
+}
+
 /// The last word on a claim of another solver, or on infeasibility: the
 /// result, a proven better one, or the result without its claim.
 pub(super) fn settle(p: &Problem, s: &Solve, mut first: Solution, seconds: f64) -> Solution {
@@ -846,10 +858,12 @@ mod tests {
                     "x.lo(i,j)=1e-9*t(i,j); x.up('s0','s1')=9;
                     x.lo('s1',j)=6; x.up('s2','s1')={most};"
                 );
-                let Some((status, _)) = balanced(2, cells, term, &more) else {
-                    return;
-                };
-                assert_eq!(status, expected, "{term} {most}");
+                for solver in ["auto", "ipopt", "auglag"] {
+                    let Some((status, _)) = balanced_by(solver, 2, cells, term, &more) else {
+                        return;
+                    };
+                    assert_eq!(status, expected, "{solver} {term} {most}");
+                }
             }
         }
     }

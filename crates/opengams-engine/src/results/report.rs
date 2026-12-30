@@ -299,7 +299,6 @@ mod tests {
                     output: Output::Detailed,
                     ..Default::default()
                 },
-                ..Default::default()
             });
             let solve = &out["solves"][0];
             assert_eq!(solve["model_status"], status, "{out}");
