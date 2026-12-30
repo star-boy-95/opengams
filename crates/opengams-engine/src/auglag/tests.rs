@@ -330,20 +330,20 @@ fn a_decimal_zero_eigenvalue_is_distinct_from_a_negative_direction() {
 }
 
 #[test]
-fn a_mixed_saddle_above_the_pair_search_limit_is_not_a_minimum() {
+fn a_mixed_saddle_above_the_pair_search_limit_leads_to_a_minimum() {
     if !opengams_native::precise::available() {
         return;
     }
-    for (n, term, accepted) in [
-        (17, "3*x('i1')*x('i2')", false),
-        (34, "3*x('i33')*x('i34')", false),
+    for (n, term, value) in [
+        (17, "3*x('i1')*x('i2')", -1.),
+        (34, "3*x('i33')*x('i34')", -1.),
         (
             17,
             "1.5*(x('i1')*x('i2') + x('i2')*x('i3') + x('i1')*x('i3'))",
-            false,
+            -1.5,
         ),
-        (17, "2*x('i1')*x('i2')", true),
-        (64, "x('i1')*x('i2')", true),
+        (17, "2*x('i1')*x('i2')", 0.),
+        (64, "x('i1')*x('i2')", 0.),
     ] {
         let out = solve_source(&format!(
             "set i/i1*i{n}/; variables z,x(i);
@@ -352,8 +352,9 @@ fn a_mixed_saddle_above_the_pair_search_limit_is_not_a_minimum() {
             solve m using nlp minimizing z;"
         ));
         let s = &out["solves"][0];
-        assert_eq!(s["model_status"] == 2, accepted, "{s}");
-        assert_eq!(s["solve_status"], if accepted { 1 } else { 4 }, "{s}");
+        assert_eq!(s["model_status"], 2, "{s}");
+        assert_eq!(s["solve_status"], 1, "{s}");
+        assert!((number(&s["objective"]) - value).abs() < 1e-9, "{s}");
     }
 }
 
@@ -651,6 +652,14 @@ fn positive_diagonals_do_not_mask_a_late_downhill_axis() {
     }
 }
 
+/// A negative zero is written as EPS.
+fn number(value: &serde_json::Value) -> f64 {
+    value.as_f64().unwrap_or_else(|| {
+        assert_eq!(value, "EPS");
+        0.
+    })
+}
+
 fn statuses(source: &str) -> [u64; 2] {
     let out = solve_source(source);
     let result = &out["solves"][0];
@@ -663,20 +672,24 @@ fn constraints_and_flat_hessians_do_not_hide_a_saddle() {
         return;
     }
     let model = |objective: &str, row: &str| {
-        statuses(&format!(
+        let out = solve_source(&format!(
             "set i/i1*i17/; variables x(i),z; equations f,g; x.lo(i)=-1; x.up(i)=1;
              f.. z=e={objective}; g.. {row}; model m/all/; solve m using nlp min z;"
-        ))
+        ));
+        let r = &out["solves"][0];
+        let value = (number(&r["objective"]) * 1e8).round() / 1e8;
+        (r["model_status"] == 2, value)
     };
     let slack = "x('i1')=l=10";
     let pair = |c: f64| format!("sum(i,sqr(x(i)))-{c}*x('i1')*x('i2')");
-    assert_eq!(model(&pair(3.), slack), [7, 4]);
-    assert_eq!(model(&pair(1.), slack), [2, 1]);
+    assert_eq!(model(&pair(3.), slack), (true, -1.));
+    assert_eq!(model(&pair(1.), slack), (true, 0.));
     // The same saddle is a minimum along an active row.
-    assert_eq!(model(&pair(3.), "x('i1')+x('i2')=e=0"), [2, 1]);
+    assert_eq!(model(&pair(3.), "x('i1')+x('i2')=e=0"), (true, 0.));
     let quartic = |c: f64| format!("sum(i,power(x(i),4))-{c}*sqr(x('i1'))*sqr(x('i2'))");
-    assert_eq!(model(&quartic(3.), slack), [7, 4]);
-    assert_eq!(model(&quartic(1.5), slack), [2, 1]);
+    // The other columns stay too flat for a proof at the better point.
+    assert_eq!(model(&quartic(3.), slack).1, -1.);
+    assert_eq!(model(&quartic(1.5), slack), (true, 0.));
 }
 
 #[test]
@@ -708,5 +721,51 @@ fn an_unbounded_objective_needs_a_point_without_violation() {
              model m/all/; solve m using nlp min z;"
         ));
         assert_eq!(found == [3, 1], unbounded, "{bound}: {found:?}");
+    }
+}
+
+#[test]
+fn a_saddle_is_left_for_the_minimum_beside_it() {
+    use crate::{Job, run};
+    if !opengams_native::precise::available() {
+        return;
+    }
+    // Every start is a stationary point. With the last weight it is also
+    // the minimum, in the fourth case only because no column can fall.
+    for (term, more, value) in [
+        ("sum(i,sqr(x(i)))-3*x('1')*x('2')", "", -1.),
+        ("sum(i,sqr(x(i)))-2*x('1')*x('2')", "", 0.),
+        ("sum(i,power(x(i),4))-3*sqr(x('1'))*sqr(x('2'))", "", -1.),
+        ("sum(i,sqr(x(i)))+3*x('1')*x('2')", "x.lo(i)=0;", 0.),
+        ("sum(i,sqr(x(i)))+3*x('1')*x('2')", "x.up(i)=0;", 0.),
+        ("sum(i,sqr(x(i)))+3*x('1')*x('2')", "x.lo('1')=0;", -1.),
+        (
+            "sum(i,sqr(x(i)))-3*x('1')*x('2')",
+            "equation g; g..sum(i,x(i))=e=0;",
+            -7. / 9.,
+        ),
+    ] {
+        let out = run(&Job {
+            source: format!(
+                "set i/1*20/; variables x(i),z; equation f; x.lo(i)=-1; x.up(i)=1;
+                 f..z=e={term}; {more} model m/all/; option nlp=auglag;
+                 solve m using nlp min z;"
+            ),
+            ..Job::default()
+        });
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 2, "{term} {more}: {r}");
+        let found = number(&r["objective"]);
+        assert!((found - value).abs() < 1e-6, "{term} {more}: {found}");
+    }
+    // Without second derivatives the pair of columns is harder to find.
+    for n in [18, 20, 40] {
+        let out = solve_source(&format!(
+            "set i/1*{n}/; variables x(i),z; equation f; x.lo(i)=-1; x.up(i)=1;
+             f..z=e=sum(i,power(x(i),4))-3*sqr(x('5'))*sqr(x('{n}'));
+             model m/all/; solve m using nlp min z;"
+        ));
+        let r = &out["solves"][0];
+        assert!(number(&r["objective"]) < -0.999, "{n}: {r}");
     }
 }

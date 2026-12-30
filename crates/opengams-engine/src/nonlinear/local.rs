@@ -7,7 +7,7 @@ mod inertia;
 mod restore;
 mod search;
 
-use super::{Candidate, Diagnostic, Primal, Problem, Result, System, TOL};
+use super::{Candidate, Diagnostic, Primal, Problem, Result, Solution, Solve, System, TOL};
 use std::f64::consts::SQRT_2;
 
 const DENSE: usize = 2000;
@@ -297,6 +297,44 @@ impl System {
         }
         Ok(Minimum::Confirmed)
     }
+}
+
+/// The end of another solver as IPOPT would have reported it.
+pub(super) fn reported(p: &Problem, s: &Solve, other: &Solution) -> Candidate {
+    let sign = if s.maximize { -1. } else { 1. };
+    let rows = p.rows.iter().zip(&other.duals);
+    Candidate {
+        status: 0,
+        primal: other.primal.clone(),
+        lower_dual: other.reduced.iter().map(|r| (sign * r).max(0.)).collect(),
+        upper_dual: other.reduced.iter().map(|r| (-sign * r).max(0.)).collect(),
+        multipliers: rows
+            .filter(|(r, _)| r.sense != "n")
+            .map(|(_, price)| -sign * price)
+            .collect(),
+        iterations: 0,
+        regularization: 0.,
+    }
+}
+
+/// A better point than the claimed minimum of another solver, along a
+/// direction in which the curvature is negative or zero.
+pub(super) fn descent(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Vec<f64>> {
+    let n = p.cols.len();
+    if (claim.primal.len(), claim.reduced.len()) != (n, n) || claim.duals.len() != p.rows.len() {
+        return None;
+    }
+    let mut system = System::new(p, s).ok()?;
+    system.limit.seconds = seconds;
+    let c = reported(p, s, claim);
+    let at = system.primal(p, &c.primal).ok()?;
+    let face = system.face(&c, &at);
+    if n > FEW && system.is_strict(&c, &at, &face) {
+        return None;
+    }
+    let modes = system.modes(p, &c, &at, &face).ok()?;
+    let probe = system.probe(p, &c, &at, &face, &modes).ok()?;
+    probe.descent.or(modes.endpoint)
 }
 
 #[cfg(test)]

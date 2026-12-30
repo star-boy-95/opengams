@@ -48,7 +48,7 @@ impl Model<'_> {
         }
         match self.tangent_curvature(out, line) {
             Some(decided) => Some(decided),
-            None => Some(!self.escapes(out, clock)),
+            None => Some(self.escape(out, clock).is_none()),
         }
     }
 
@@ -135,20 +135,16 @@ impl Model<'_> {
         (least(true)? > FLAT).then_some(true)
     }
 
-    /// Whether the search leaves the point for a better one when it
-    /// starts a little beside it. This also finds a descent of higher
+    /// The better point that the search reaches, if any, when it starts a
+    /// little beside this one. This also finds a descent of higher
     /// order, where the second derivatives vanish.
-    fn escapes(&self, out: &Solution, clock: &Clock) -> bool {
+    pub(super) fn escape(&self, out: &Solution, clock: &Clock) -> Option<Vec<f64>> {
         let x = &out.primal;
-        if self.obj.row.is_none() {
-            return false;
-        }
+        self.obj.row?;
         let mut model = Model::new(self.p, self.sign < 0.);
         let mut rows = Vec::new();
         for c in &mut model.constraints {
-            let Some(grad) = all_slopes(c.row, x) else {
-                return false;
-            };
+            let grad = all_slopes(c.row, x)?;
             let norm = maximum(grad.values().copied());
             c.scale = if norm > 0. { norm } else { 1. };
             c.lambda = -self.sign * c.sign * out.duals[c.index] * c.scale;
@@ -166,7 +162,7 @@ impl Model<'_> {
                     .min(v.up);
             }
             if clock.expired() {
-                return false;
+                return None;
             }
             let mut y = self
                 .bounds
@@ -177,7 +173,7 @@ impl Model<'_> {
                 match c.row.middle(&y) {
                     Some(v) if c.equality() || c.sign * v > 0. => rows.push((c.index, c.sign)),
                     Some(_) => {}
-                    None => return false,
+                    None => return None,
                 }
             }
             let direction: Sparse = self
@@ -191,9 +187,9 @@ impl Model<'_> {
                 && self.improves(x, &y, TOL) == Some(true)
                 && self.admissible(x, &mut y) == Some(true)
             {
-                return true;
+                return Some(y);
             }
         }
-        false
+        None
     }
 }

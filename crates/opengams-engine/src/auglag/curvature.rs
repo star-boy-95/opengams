@@ -244,8 +244,10 @@ impl Model<'_> {
         }
         let gradient = self.objective(x)?.g;
         let mut free = vec![false; x.len()];
+        let mut sides = vec![0.; x.len()];
         for &j in &self.bounds.free {
             let v = &self.p.cols[j];
+            sides[j] = f64::from(x[j] == v.lo) - f64::from(x[j] == v.up);
             // A strict first-order cost for leaving an active bound
             // removes that coordinate from the critical directions.
             free[j] = !(x[j] == v.lo && gradient[j] > 0.
@@ -272,7 +274,7 @@ impl Model<'_> {
             row,
             self.obj.coefficient,
             weight,
-            &free,
+            (&free, &sides),
             entries,
             || clock.expired(),
         ))

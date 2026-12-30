@@ -600,6 +600,25 @@ pub(crate) fn supported(p: &Problem, x: &[f64]) -> bool {
     x.len() == p.cols.len() && verify::supports(p, x)
 }
 
+/// A better point than a feasible one that is not confirmed, if a short
+/// search beside it finds one. Such a point is a start and no solution.
+pub(crate) fn beside(p: &Problem, s: &Solve, at: &Solution, seconds: f64) -> Option<Vec<f64>> {
+    let clock = Clock {
+        started: Instant::now(),
+        seconds,
+    };
+    (at.primal.len() == p.cols.len()
+        && at.duals.len() == p.rows.len()
+        && proof::quadratic::supports(p, at))
+    .then(|| Model::new(p, s.maximize).escape(at, &clock))
+    .flatten()
+}
+
+/// Whether a point is feasible and better than another one.
+pub(crate) fn beats(p: &Problem, s: &Solve, new: &[f64], old: &[f64]) -> bool {
+    supported(p, new) && Model::new(p, s.maximize).improves(old, new, TOL) == Some(true)
+}
+
 pub(crate) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
     solve_inner(p, s, true)
 }

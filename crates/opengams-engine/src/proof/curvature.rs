@@ -43,15 +43,22 @@ fn written_hessian(
 /// entry is the nearest binary value to the written coefficient. Only
 /// in that case can the source proof replace the floating Hessian test.
 /// Require both checks if differentiation also changed a coefficient.
+/// A column with a side can only move there: up for 1, down for -1.
 pub(crate) fn box_nonnegative(
     p: &Problem,
     row: &Row,
     coefficient: f64,
     weight: f64,
-    free: &[bool],
+    (free, sides): (&[bool], &[f64]),
     entries: Vec<([usize; 2], Q)>,
     expired: impl Fn() -> bool,
 ) -> bool {
+    // Two columns that can only rise together, or only fall, make their
+    // product positive. Then its positive weight costs in all directions.
+    let matters = |&([i, j], ref value): &([usize; 2], Q)| {
+        let turn = sides[i] * sides[j];
+        i == j || turn == 0. || value.is_negative() == (turn > 0.)
+    };
     if let Some(written) = written_hessian(p, row, coefficient, weight, free) {
         let rounded = entries.len() == written.len()
             && entries.iter().all(|&([i, j], ref value)| {
@@ -59,14 +66,14 @@ pub(crate) fn box_nonnegative(
                     .get(&[i.min(j), i.max(j)])
                     .is_some_and(|q| q.to_f64() == value.to_f64())
             });
-        if !nonnegative(written, &expired) {
+        if !nonnegative(written.into_iter().filter(matters), &expired) {
             return false;
         }
         if rounded {
             return true;
         }
     }
-    nonnegative(entries, expired)
+    nonnegative(entries.into_iter().filter(matters), expired)
 }
 
 /// A zero pivot is admissible only if the rest of that row vanishes.

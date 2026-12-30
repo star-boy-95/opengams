@@ -1,6 +1,6 @@
 //! Small nonlinear models can be checked by a second solver. All of the
 //! attempts draw from the same time and iteration budgets.
-use super::{Candidate, Problem, Result, Solution, Solve, System, TOL, local};
+use super::{Problem, Result, Solution, Solve, System, TOL, local};
 use crate::auglag;
 use crate::error::{Diagnostic, decided};
 use std::time::Instant;
@@ -116,22 +116,7 @@ impl Search<'_> {
                 "incomplete multipliers for descent check",
             ));
         }
-        let sign = if self.s.maximize { -1. } else { 1. };
-        let mut c = Candidate {
-            status: 0,
-            primal: other.primal.clone(),
-            lower_dual: other.reduced.iter().map(|r| (sign * r).max(0.)).collect(),
-            upper_dual: other.reduced.iter().map(|r| (-sign * r).max(0.)).collect(),
-            multipliers: left
-                .rows
-                .iter()
-                .zip(&other.duals)
-                .filter(|(r, _)| r.sense != "n")
-                .map(|(_, price)| -sign * price)
-                .collect(),
-            iterations: 0,
-            regularization: 0.,
-        };
+        let mut c = local::reported(left, self.s, other);
         let mut session = System::new(left, self.s)?;
         let mut at = session.primal(left, &c.primal)?;
         // The second solver uses a different evaluation tree. Audit the

@@ -527,7 +527,7 @@ impl Solver {
             && selection::supports("auglag", &stmt.kind)
             && !opengams_native::nonlinear::available()
         {
-            return crate::auglag::solve(p, stmt);
+            return crate::nonlinear::solve_auglag(p, stmt);
         }
         #[cfg(feature = "native")]
         if stmt.kind == "mcp" && matches!(requested, "auto" | "ipopt" | "mcp") {

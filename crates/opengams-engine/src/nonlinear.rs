@@ -615,17 +615,62 @@ fn undefined_free_row(p: &Problem, x: &[f64]) -> bool {
     })
 }
 
-/// The built-in solver, where a program asks for it by name. Its search
-/// cannot tell a table it did not balance from one without a solution.
+/// How often the built-in solver goes on from a better point than its own.
+const RESTARTS: usize = 2;
+
+/// The built-in solver, where a program asks for it by name or there is no
+/// other. Its search cannot tell a table it did not balance from one without
+/// a solution, and it may end at a saddle of several variables.
 pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
     let started = Instant::now();
     let limit = p.options.get("reslim").copied().unwrap_or(60.);
-    let first = crate::auglag::solve(p, s)?;
-    if first.model_status != 5 {
-        return Ok(first);
+    let steps = p.options.get("iterlim").copied().unwrap_or(100_000.);
+    let left = || limit - started.elapsed().as_secs_f64();
+    let mut found = crate::auglag::solve(p, s)?;
+    let mut next = p.clone();
+    for _ in 0..RESTARTS {
+        if p.cols.len() > local::SMALL || left() <= 0. {
+            break;
+        }
+        let beats = |y: &Vec<f64>| crate::auglag::beats(p, s, y, &found.primal);
+        let better = match (found.model_status, found.solve_status) {
+            (2, _) => None,
+            (7, 1 | 4) => crate::auglag::beside(p, s, &found, left()),
+            _ => break,
+        };
+        let better = better.or_else(|| local::descent(p, s, &found, left()).filter(beats));
+        // Columns that hardly moved only make the next search longer.
+        let better = better.map(|y| {
+            let moves = y.iter().zip(&found.primal).map(|(a, b)| (a - b).abs());
+            let most = moves.clone().fold(0., f64::max);
+            let kept = moves.map(|d| d <= 1e-6 * most);
+            let calm = kept.zip(y.iter().zip(&found.primal));
+            let calm = calm.map(|(kept, (&a, &b))| if kept { b } else { a });
+            Some(calm.collect()).filter(beats).unwrap_or(y)
+        });
+        let Some(better) = better else { break };
+        (found.model_status, found.solve_status) = (7, 4);
+        let rest = steps - f64::from(found.iterations);
+        if rest < 1. || left() <= 0. {
+            break;
+        }
+        for (v, x) in next.cols.iter_mut().zip(better) {
+            v.initial = x;
+        }
+        next.options.insert("iterlim".into(), rest);
+        next.options.insert("reslim".into(), left());
+        let mut second = crate::auglag::solve(&next, s)?;
+        second.iterations += found.iterations;
+        if !matches!(second.model_status, 2 | 7) {
+            found.iterations = second.iterations;
+            break;
+        }
+        found = second;
     }
-    let left = limit - started.elapsed().as_secs_f64();
-    Ok(separable::settle(p, s, first, left))
+    if found.model_status != 5 {
+        return Ok(found);
+    }
+    Ok(separable::settle(p, s, found, left()))
 }
 
 /// Whether the built-in solver may follow IPOPT on a small model.
