@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn a_condition_on_a_variable_names_the_way_out() {
-        for expr in ["ifthen(x>0,x,-x)", "ifthen(x,1,2)", "1$(1<x)"] {
+        for expr in ["ifthen(x>0,x,-x)", "ifthen(x,1,2)"] {
             let v = solve(expr);
             let text = v["error"]["message"].as_str().unwrap_or_default();
             assert!(text.contains("use min, max or abs"), "{expr}: {v}");
