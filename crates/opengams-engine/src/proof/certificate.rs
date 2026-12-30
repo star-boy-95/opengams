@@ -279,6 +279,19 @@ pub(crate) fn small_problem(p: &Problem) -> bool {
     p.cols.len() <= 250 && (p.rows.len() <= 250 || p.cols.len() <= 50 && p.rows.len() <= 1000)
 }
 
+/// The greatest common divisor of two fractions.
+fn divisor(a: &Q, b: &Q) -> Option<Q> {
+    let (mut a, mut b) = (a.abs(), b.abs());
+    while !b.is_zero() {
+        let rest = &a - (&a / &b).floor() * &b;
+        a = std::mem::replace(&mut b, rest);
+        if !small(&a) {
+            return None;
+        }
+    }
+    Some(a)
+}
+
 enum IntegerVerdict {
     Optimal,
     Open(Option<Q>),
@@ -369,6 +382,44 @@ impl Certificate {
     /// The least signed objective that a proven optimum still allows.
     pub(crate) fn allowed(&self, objective: f64) -> Option<Q> {
         Some(&self.sign * rational(objective)? - &self.tolerance)
+    }
+
+    /// The exact lower bound on the signed objective from a solver's prices.
+    pub(crate) fn bound(&self, out: &Solution) -> Option<Q> {
+        let point: Vec<Q> = out
+            .primal
+            .iter()
+            .map(|&v| rational(v))
+            .collect::<Option<_>>()?;
+        self.lower_bound(&point, &out.duals)
+    }
+
+    /// The largest signed objective below a value that the model can have,
+    /// if the objective is a sum over integer columns with rational steps.
+    pub(crate) fn next_below(&self, value: &Q) -> Option<Q> {
+        let mut rows = self
+            .rows
+            .iter()
+            .filter(|r| r.sense == "e" && r.form.coefficients.contains_key(&0));
+        let form = &rows.next()?.form;
+        let factor = -&self.sign / form.coefficients.get(&0)?;
+        let mut base = &factor * &form.offset;
+        let mut step = Q::zero();
+        for (&j, a) in form.coefficients.iter().filter(|(j, _)| **j != 0) {
+            let range = self.bounds.get(j)?;
+            let a = &factor * a;
+            if range.fixed() {
+                base += a * range.lower.as_ref()?;
+            } else if range.integer {
+                step = divisor(&step, &a)?;
+            } else {
+                return None;
+            }
+        }
+        if step.is_zero() {
+            return None;
+        }
+        Some(base.clone() + ((value - &base) / &step).ceil() * &step - &step)
     }
 
     fn tighten(&self, bounds: &mut [Range], passes: usize) -> Option<()> {
@@ -652,12 +703,14 @@ impl Certificate {
     }
 
     /// Confirm the claim or lower it to an open bound. False leaves it as
-    /// it is, but its value is not what its integers cost.
+    /// it is, but its value is not what its integers cost. `prove` tells
+    /// whether no point is below a value, or None if it cannot find out.
     pub fn mip(
         &self,
         p: &Problem,
         out: &mut Solution,
         mut relaxation: impl FnMut(Option<&[Q]>) -> Option<Q>,
+        prove: impl FnOnce(&Q) -> Option<bool>,
         search: impl FnOnce(bool, f64) -> Option<Solution>,
     ) -> Option<bool> {
         // With a strict gap, even a contradictory objective cutoff is
@@ -732,7 +785,7 @@ impl Certificate {
                     .collect::<Option<Vec<_>>>()?;
                 &raw
             };
-            self.integer_verdict(p, x, &bounds, recovered, relaxation, search)?
+            self.integer_verdict(p, (x, &bounds), recovered, relaxation, prove, search)?
         };
         // Keep a rejected solver's actual point available for diagnostics.
         // Never publish changes made while testing a disproved claim.
@@ -768,10 +821,11 @@ impl Certificate {
     fn integer_verdict(
         &self,
         p: &Problem,
-        x: &[Q],
-        bounds: &[Range],
+        // A point, and the limits of every point that is as good.
+        (x, bounds): (&[Q], &[Range]),
         recovered: bool,
         mut relaxation: impl FnMut(Option<&[Q]>) -> Option<Q>,
+        prove: impl FnOnce(&Q) -> Option<bool>,
         search: impl FnOnce(bool, f64) -> Option<Solution>,
     ) -> Option<IntegerVerdict> {
         let value = &self.sign * x.first()?;
@@ -785,6 +839,15 @@ impl Certificate {
         };
         if bound.as_ref().is_some_and(|b| b >= &target) {
             return Some(IntegerVerdict::Optimal);
+        }
+        if (self.strict || recovered) && !p.options.contains_key("nodlim") {
+            match prove(&target) {
+                Some(true) => return Some(IntegerVerdict::Optimal),
+                // The searches below stop after a time, so their success
+                // would depend on the computer.
+                Some(false) => return Some(IntegerVerdict::Open(bound)),
+                None => (),
+            }
         }
         let start = std::time::Instant::now();
         let budget = p.options.get("reslim").copied().unwrap_or(60.).min(1.);

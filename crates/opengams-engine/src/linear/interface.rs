@@ -119,7 +119,7 @@ impl Interface {
         Ok(retry)
     }
 
-    fn limits(self, p: &Problem, integer: bool) -> Limits {
+    pub fn limits(self, p: &Problem, integer: bool) -> Limits {
         let scipy_mip = self == Self::Scipy && integer;
         let option = |key: &str, fallback: f64| p.options.get(key).copied().unwrap_or(fallback);
         let threads = (self == Self::Highs).then(|| {
