@@ -285,27 +285,35 @@ pub(crate) struct ObjectiveScale {
     coef: f64,
 }
 
+pub(crate) enum ObjectiveUnits {
+    Ordinary,
+    Small(ObjectiveScale),
+    // Scaling by the inverse slope here would magnify noise in
+    // constants and can overflow well before it reveals a change.
+    Plateau,
+}
+
 impl ObjectiveScale {
-    pub fn detect(p: &Problem, x: &[f64]) -> crate::error::Result<Option<Self>> {
+    pub fn detect(p: &Problem, x: &[f64]) -> ObjectiveUnits {
         let Some(objective) = super::Objective::eliminate(p, false) else {
-            return Ok(None);
+            return ObjectiveUnits::Ordinary;
         };
         let Some(row) = objective.row else {
-            return Ok(None);
+            return ObjectiveUnits::Ordinary;
         };
         let coef = objective.coefficient;
         let size = objective_size(p, row, coef, Some(x));
         if size > 0. && size <= 1e-100 && p.cols.len() <= 16 && p.rows.len() <= 500 {
-            return Err(crate::error::Diagnostic::gap(
-                p.rows[row].line,
-                "rounded objective plateau requires a descent check in original units",
-            ));
+            ObjectiveUnits::Plateau
+        } else if size > 1e-100 && size < 1e-2 {
+            ObjectiveUnits::Small(Self {
+                row,
+                coef,
+                factor: 1. / size,
+            })
+        } else {
+            ObjectiveUnits::Ordinary
         }
-        Ok((size > 1e-100 && size < 1e-2).then(|| Self {
-            row,
-            coef,
-            factor: 1. / size,
-        }))
     }
 
     pub fn apply(self, p: &mut Problem) {

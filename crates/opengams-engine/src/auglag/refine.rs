@@ -282,6 +282,44 @@ impl Refinement<'_> {
     }
 }
 
+/// A slope can still have a direction when a rounded objective value
+/// has stopped changing. Use only a bounded one-dimensional line search
+/// here. A new point must improve the objective in the original units
+/// and pass the price, curvature and feasibility tests at that point.
+pub(crate) fn escape_plateau(
+    p: &crate::generate::Problem,
+    solve: &Solve,
+    first: &Solution,
+    seconds: f64,
+    limit: i32,
+) -> Option<Solution> {
+    let clock = Clock {
+        started: std::time::Instant::now(),
+        seconds,
+    };
+    let model = Model::new(p, solve.maximize);
+    if first.model_status != 2 || model.bounds.free.len() != 1 || !model.constraints.is_empty() {
+        return None;
+    }
+    let mut search = Refinement {
+        model: &model,
+        clock: &clock,
+        limit,
+        used: first.iterations,
+        solve,
+    };
+    let mut candidate = search.candidate(first, &first.primal, true)?;
+    if !model.improves(&first.primal, &candidate.primal, 1e-9)?
+        || !model.box_curvature(&candidate.primal, &clock, solve.line)?
+        || clock.expired()
+    {
+        return None;
+    }
+    candidate.solver.clone_from(&first.solver);
+    candidate.message = "Locally optimal after refinement in original units".into();
+    Some(candidate)
+}
+
 impl Model<'_> {
     pub(super) fn refine(
         &self,
