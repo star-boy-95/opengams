@@ -423,6 +423,14 @@ impl Runtime<'_> {
         self.solve_notices(&stmt.name, &p);
         let link = p.options.get("solvelink").copied().unwrap_or(2.) as u8;
         let solver = self.select_solver(stmt);
+        let sequence = self
+            .models
+            .list
+            .get(&stmt.name)
+            .and_then(|model| model.results.get("number"))
+            .copied()
+            .unwrap_or_default()
+            + 1.;
         let generated = ready - start;
         if !self.options.check_only && crate::grid::asynchronous(link) {
             let task = crate::grid::Task {
@@ -431,6 +439,7 @@ impl Runtime<'_> {
                 constants,
                 solver,
                 generated,
+                sequence,
             };
             return self.submit(task, link);
         }
@@ -440,17 +449,17 @@ impl Runtime<'_> {
             solver.solve(stmt, &mut p, &constants)?
         };
         let observed = [generated, self.system.elapsed() - ready];
-        self.submitted(stmt, 0.)?;
-        self.accept(stmt, &p, &result, observed, true)
+        self.submitted(stmt, 0., sequence)?;
+        self.accept(stmt, &p, &result, observed, true, sequence)
     }
 
-    pub(crate) fn submitted(&mut self, stmt: &Solve, handle: f64) -> Result<()> {
+    pub(crate) fn submitted(&mut self, stmt: &Solve, handle: f64, sequence: f64) -> Result<()> {
         let model = self
             .models
             .list
             .get_mut(&stmt.name)
             .ok_or_else(|| Diagnostic::gap(stmt.line, "unknown result model"))?;
-        *model.results.entry("number".into()).or_default() += 1.;
+        model.results.insert("number".into(), sequence);
         model.results.insert("handle".into(), handle);
         Ok(())
     }

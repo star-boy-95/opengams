@@ -1,5 +1,6 @@
 //! Model result attributes and output records. Check-only runs leave all
 //! solution fields untouched while recording the generated model.
+mod point;
 mod report;
 use crate::arithmetic::{NA, number};
 use crate::ast::*;
@@ -303,6 +304,7 @@ impl Runtime<'_> {
         result: &Solution,
         observed: [f64; 2],
         record: bool,
+        sequence: f64,
     ) -> Result<()> {
         let times = self.solve_times(self.loads, observed, s.line)?;
         self.loads += 1;
@@ -345,7 +347,7 @@ impl Runtime<'_> {
             .ok_or_else(|| Diagnostic::gap(s.line, "unknown result model"))?;
         m.results = result.attributes(s, p, m, times);
         if !record {
-            return Ok(());
+            return self.save_point(s, p, sequence);
         }
         let elapsed = times[1];
         if self.options.listing {
@@ -366,7 +368,7 @@ impl Runtime<'_> {
             }
         };
         self.solves.push(record);
-        Ok(())
+        self.save_point(s, p, sequence)
     }
 }
 

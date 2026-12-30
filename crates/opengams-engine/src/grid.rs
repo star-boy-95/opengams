@@ -39,6 +39,7 @@ pub(crate) struct Task {
     pub constants: Decisions,
     pub solver: Solver,
     pub generated: f64,
+    pub sequence: f64,
 }
 
 struct Answer {
@@ -300,8 +301,9 @@ impl Runtime<'_> {
         // Do not let a user-provided option allocate an unbounded pool.
         let limit = workers.min(128) as usize;
         let s = task.s.clone();
+        let sequence = task.sequence;
         let id = self.grid.get_mut().start(task, link, limit)?;
-        self.submitted(&s, id as f64)?;
+        self.submitted(&s, id as f64, sequence)?;
         if matches!(link, 4 | 7) {
             let mut grid = self.grid.borrow_mut();
             grid.ready(self, &[id as f64], f64::INFINITY, s.line)?;
@@ -374,7 +376,14 @@ impl Runtime<'_> {
         for load in std::mem::take(&mut grid.pending) {
             let a = load.answer;
             let result = a.result.as_ref().map_err(Clone::clone)?;
-            self.accept(&a.task.s, &a.task.p, result, a.clock(), load.record)?;
+            self.accept(
+                &a.task.s,
+                &a.task.p,
+                result,
+                a.clock(),
+                load.record,
+                a.task.sequence,
+            )?;
         }
         Ok(())
     }

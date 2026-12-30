@@ -90,11 +90,7 @@ impl Runtime<'_> {
                 self.ogdx(&e.items, eps_to_zero).map_err(err)?
             } else {
                 let dataset = self.export(&e.items, eps_to_zero, false).map_err(err)?;
-                let compress = self
-                    .source
-                    .compress
-                    .unwrap_or_else(|| std::env::var("GDXCOMPRESS").is_ok_and(|s| s == "1"));
-                gdx::encode(&dataset, compress).map_err(err)?
+                self.encode_gdx(&dataset).map_err(err)?
             };
             files::output(&file, self.options)
                 .and_then(|path| files::atomic_write(&path, &bytes))
@@ -123,6 +119,13 @@ impl Runtime<'_> {
         }
     }
 
+    pub(crate) fn encode_gdx(&self, dataset: &Dataset) -> gdx::FileResult<Vec<u8>> {
+        let compress = self
+            .source
+            .compress
+            .unwrap_or_else(|| std::env::var("GDXCOMPRESS").is_ok_and(|s| s == "1"));
+        gdx::encode(dataset, compress)
+    }
     pub(crate) fn spelling(&self, name: &str) -> String {
         self.program
             .names
