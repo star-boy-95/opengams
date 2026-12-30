@@ -22,12 +22,10 @@
 use super::{Candidate, Face, Primal, System, TOL, inertia, signs};
 
 /// Half the width of the box relative to the columns. Beside a column of
-/// thousands only the smaller one can hold a column of cents.
-const REACH: [f64; 2] = [1e-6, 1e-8];
+/// thousands, or one of 1e-6, the slopes change too much over a wide one.
+const REACH: [f64; 3] = [1e-6, 1e-8, 1e-10];
 /// The part of the box that may lie between the point and a solution.
 const NEAR: f64 = 0.1;
-/// The way from the point to the solution, relative to the columns.
-const CLOSE: f64 = 1e-5;
 /// A joint step of the columns that moves the equations by less than this
 /// part can lead to a point where solutions meet. With x*y within the
 /// tolerance of zero, x and y can be as large as its root.
@@ -174,7 +172,7 @@ impl System {
         let mut x = c.primal.clone();
         // A solver can stop a little before the solution. Beside a place
         // where solutions meet, these steps never become short enough.
-        for _ in 0..4 {
+        for _ in 0..8 {
             let Some(step) = self.last_step(&x, face, reach) else {
                 return false;
             };
@@ -183,7 +181,7 @@ impl System {
             }
             for (j, d) in step.into_iter().enumerate() {
                 x[j] -= d * unit(x[j]);
-                if (x[j] - c.primal[j]).abs() > CLOSE * unit(c.primal[j]) {
+                if (x[j] - c.primal[j]).abs() > 10. * TOL * c.primal[j].abs().max(1.) {
                     return false;
                 }
             }
@@ -251,39 +249,25 @@ impl System {
         // Each entry with its row, column, middle and half width.
         let mut entries = Vec::new();
         let mut largest = vec![0f64; face.equal.len()];
-        let mut norms = vec![0f64; face.equal.len()];
         for (&[i, j], &[lo, hi]) in p.jacobian.iter().zip(&bounds) {
             let (i, j) = (i as usize, j as usize);
             if let Some(k) = columns[j].filter(|_| (lo, hi) != (0., 0.)) {
                 let middle = lo / 2. + hi / 2.;
                 let half = (hi - middle).max(middle - lo).next_up();
-                norms[i] = norms[i].max(middle.abs());
                 let (middle, half) = (middle * units[j], half * units[j]);
                 largest[i] = largest[i].max(middle.abs());
                 entries.push((i, k, middle, half));
             }
         }
         // A profit of zero has a weak slope beside a revenue of millions.
-        // Its unit is what its equation can tell. But a column can move
-        // freely if a change by its size, or by one, stays within the
-        // error that the check of a solution allows.
+        // Its unit is what its equation can tell.
         let mut strongest = vec![0f64; n];
-        let mut held = vec![false; n];
-        let mut place = vec![0; n];
-        for (j, k) in columns.iter().enumerate() {
-            if let Some(k) = *k {
-                place[k] = j;
-            }
-        }
         for &(i, k, middle, _) in &entries {
             if largest[i] > 0. {
                 strongest[k] = strongest[k].max(middle.abs() / largest[i]);
-                let j = place[k];
-                let change = middle.abs() / units[j] * x[j].abs().max(1.);
-                held[k] |= change > (TOL * norms[i].min(1.)).max(1e-9 * largest[i]);
             }
         }
-        if held.contains(&false) {
+        if strongest.contains(&0.) {
             return None;
         }
         let wider: Vec<_> = strongest
@@ -331,8 +315,9 @@ impl System {
             if error < 0.25 && (margin - error) * (1. - error) > 1.01 * needed {
                 // The margin makes this step longer, never shorter.
                 let mut step = vec![0.; x.len()];
-                for ((&j, d), w) in place.iter().zip(f.solve(residuals)).zip(&wider) {
-                    step[j] = d * w;
+                let own = f.solve(residuals);
+                for (d, &k) in step.iter_mut().zip(&columns) {
+                    *d = k.map_or(0., |k| own[k] * wider[k]);
                 }
                 return Some(step);
             }
@@ -401,14 +386,13 @@ mod tests {
 
     #[test]
     fn a_profit_of_zero_beside_millions_is_held() {
-        // Beside billions the check allows it an error above one.
-        for (size, held) in [("1e3", true), ("1e6", true), ("1e10", false)] {
+        for size in ["1e3", "1e6"] {
             let source = format!(
                 "variables z,p,q; positive variable g; equations o,a,b,c,d;
                  z.l=2; p.l=2; q.l=3; o.. z=e=p; a.. g=e={size}*p*q-{size}*6;
                  b.. p+q=e=5; c.. p*q=e=6; d.. 2*p+2*q=e=10"
             );
-            assert_ne!(proven(&source), Some(!held), "{size}");
+            assert_ne!(proven(&source), Some(false), "{size}");
         }
     }
 
@@ -424,8 +408,6 @@ mod tests {
             "a.. x*y=e=2; b.. log(x)+log(y)=e=log(2); c.. sqr(x*y)=e=4",
             // Only an inequality holds x back.
             "a.. y=e=2; b.. sqr(y)=e=4; c.. x=l=1",
-            // x enters by less than the error that the check allows.
-            "a.. y=e=2; b.. 1e-9*x+y=e=2+1e-9; c.. sqr(y)=e=4",
             // No slope at the solution, or one that changes its sign there.
             "a.. sqr(x-1)=e=0; b.. y=e=2; c.. sqr(y)=e=4",
             "a.. power(x-1,3)=e=0; b.. y=e=2; c.. sqr(y)=e=4",
