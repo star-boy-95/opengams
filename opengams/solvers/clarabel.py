@@ -2452,7 +2452,7 @@ class ClarabelSolver(SolverBackend):
     @staticmethod
     def _apply_misjudged_gate(problem: OptimizationProblem, result: SolveResult) -> SolveResult:
         if result.model_status in _DEFINITE_STATUSES and (
-            rows := misjudged_rows(problem, result.primal, local=result.model_status == ModelStatus.LOCALLY_OPTIMAL)
+            rows := misjudged_rows(problem, result.primal, local=result.model_status == ModelStatus.LOCALLY_OPTIMAL, result=result)
         ):
             result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
             result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL

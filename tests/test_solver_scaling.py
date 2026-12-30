@@ -134,6 +134,21 @@ class BuiltinStoppingTests(unittest.TestCase):
             self.assertAlmostEqual(r.objective_value, -1.0 if is_saddle else 0.0, places=6, msg=r.message)
             self.assertTrue(r.is_optimal, r.message)
 
+    def test_coefficient_that_almost_cancels(self):
+        """1e6*(sqrt(2)*sqrt(2) - 2 + 1e-16) is 1e-10, not 5.4e-10 as in floats. So x = 1 is feasible and best."""
+        for kind, objective in (("qcp", "x + 0.01*sqr(x)"), ("nlp", "x + 0.01*exp(-x)")):
+            for rest, scale, right in (("1e-16", "1e6", "1e-10"), ("1e-16", "1e9", "1e-7"), ("1e-6", "1", "1e-6")):
+                for low in (0, 0.5):
+                    for solver in ("auglag", "ipopt") if HAS_IPOPT else ("auglag",):
+                        with self.subTest(objective=objective, rest=rest, scale=scale, low=low, solver=solver):
+                            context, r = solve(f"Positive Variables x, y; Variable z; x.lo = {low}; x.up = 1; Equations f, g; f.. z =e= {objective}; "
+                                         f"g.. {scale}*(sqrt(2)*sqrt(2) - 2 + {rest})*x + y =l= {right}; Model m /all/; "
+                                         f"Solve m using {kind} max z;", solver)
+                            self.assertTrue(r.is_optimal or rest == "1e-16", r.message)
+                            self.assertNotEqual(r.model_status, ModelStatus.LOCALLY_INFEASIBLE, r.message)
+                            if r.is_optimal:
+                                self.assertAlmostEqual(level(context, r, "x"), 1.0, places=5, msg=r.message)
+
     def test_unbounded_needs_a_feasible_point(self):
         """x**2 <= -5e-7 has no solution, although x = 0 is within the tolerance."""
         for constant, status in (("+ 5e-7", None), ("- 1", ModelStatus.UNBOUNDED), ("- 0", ModelStatus.UNBOUNDED)):

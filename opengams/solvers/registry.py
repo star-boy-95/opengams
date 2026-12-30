@@ -1338,7 +1338,7 @@ class SolverRegistry:
         # The verdict on an MCP or CNS solution already rests on the equations as written
         certified = result.is_optimal and problem.problem_type in NO_OBJECTIVE_TYPES
         if result.model_status in _DEFINITE and not certified and (
-            rows := misjudged_rows(problem, result.primal, local=result.model_status == ModelStatus.LOCALLY_OPTIMAL)
+            rows := misjudged_rows(problem, result.primal, local=result.model_status == ModelStatus.LOCALLY_OPTIMAL, result=result)
         ):
             result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
             result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
@@ -1402,7 +1402,7 @@ class SolverRegistry:
             proven = confirm_result(problem, result, elapsed)
             if (
                 proven is None or not verify_primal_feasibility(problem, proven.primal, feas_tol=1e-6)[0]
-                or misjudged_rows(problem, proven.primal, local=True)
+                or misjudged_rows(problem, proven.primal, local=True, result=proven)
             ):
                 return result
             proven.solve_time = elapsed + (time.perf_counter() - started)
@@ -1471,7 +1471,7 @@ class SolverRegistry:
                 if result.reduced_costs:
                     result.reduced_costs[j] /= size
             if (not verify_primal_feasibility(problem, result.primal, feas_tol=1e-6)[0]
-                    or misjudged_rows(problem, result.primal, local=result.model_status == ModelStatus.LOCALLY_OPTIMAL)):
+                    or misjudged_rows(problem, result.primal, local=result.model_status == ModelStatus.LOCALLY_OPTIMAL, result=result)):
                 return None
             if _improves(problem, result.primal, candidate.primal, STRICT_TOLERANCE):
                 return None  # A restart at a substantially worse objective does not corroborate the candidate.
@@ -1612,7 +1612,7 @@ class SolverRegistry:
                 candidate = replace(attempt, primal=x, objective_value=x[problem.objective_col], iterations=used, rejected=False)
                 if not (verify_primal_feasibility(problem, x, feas_tol=1e-6)[0]
                         and _stationary(problem, candidate, None if first.is_optimal else timer.deadline(problem))
-                        and not misjudged_rows(problem, x, local=True)
+                        and not misjudged_rows(problem, x, local=True, result=candidate)
                         and not _optimality_failure(problem, candidate, timer.deadline(problem))):
                     continue
                 if any(r.rejected and not _improves(problem, r.primal, x) for r in (first, attempt)):
