@@ -55,11 +55,7 @@ fn binding<'a>(
                 continue;
             }
             let parent = rt.set(domain)?;
-            if parent.dim != 1
-                || !std::ptr::eq(parent, *active)
-                    && (active.elements.len() > parent.elements.len()
-                        || !active.elements.keys().all(|key| parent.contains(key)))
-            {
+            if parent.dim != 1 || !active.within(parent) {
                 return None;
             }
         }
