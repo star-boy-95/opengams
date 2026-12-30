@@ -3,8 +3,8 @@
 //! the derivative interval and pay for its error on the finite side.
 use super::domain::Span;
 use crate::proof::form::{Curve, small};
+use crate::rational::Q;
 use crate::tape::enclosure::Range;
-use num_rational::BigRational as Q;
 use num_traits::{One, ToPrimitive, Zero};
 use opengams_native::precise::{Binary as B, Unary as U};
 

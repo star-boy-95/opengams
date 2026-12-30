@@ -580,11 +580,11 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
             .ok_or_else(|| Diagnostic::gap(line, "normal CDF is unavailable in this build"))?,
         "poly" => args[1..].iter().rev().fold(0., |acc, c| acc * a + c),
         "edist" => {
-            use num_rational::BigRational;
+            use crate::rational::Q;
             use num_traits::ToPrimitive;
-            let mut sum = BigRational::default();
+            let mut sum = Q::default();
             for x in args {
-                let Some(term) = BigRational::from_float(x * x) else {
+                let Some(term) = Q::from_float(x * x) else {
                     if args.iter().any(|v| v.is_infinite()) {
                         return Ok(INF);
                     }

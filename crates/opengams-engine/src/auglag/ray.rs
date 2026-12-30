@@ -6,8 +6,8 @@ use super::{
 };
 use crate::algebra::Step;
 use crate::arithmetic::Op;
+use crate::rational::Q;
 use crate::{proof, tape::enclosure::Range};
-use num_rational::BigRational as Q;
 use num_traits::{One, Signed, Zero};
 use opengams_native::precise::{Binary as B, Unary as U};
 
@@ -110,7 +110,7 @@ impl Lead {
             return (p > 0.).then_some(self);
         }
         let exact = Q::from_float(p)?;
-        let (low, high, exponent) = if *exact.denom() <= 16.into() {
+        let (low, high, exponent) = if exact.denom() <= 16.into() {
             (exact.clone(), exact, Range::number(p)?)
         } else {
             // Widen non-dyadic exponents even when the folded literal
@@ -181,7 +181,7 @@ fn leading(steps: &[Step], x: &[f64], direction: &[f64]) -> Option<Lead> {
             _ => return None,
         };
         for d in [&term.low, &term.high] {
-            if d.numer().bits().max(d.denom().bits()) > 8192 {
+            if d.bits() > 8192 {
                 return None;
             }
         }

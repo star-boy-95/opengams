@@ -3,7 +3,7 @@
 //! Floating point scores choose among valid inequalities only.
 use super::domain::Span;
 use crate::proof::form::{Atom, Curve, Form, Line, Quadratic, accumulate, small};
-use num_rational::BigRational as Q;
+use crate::rational::Q;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::BTreeSet;
 

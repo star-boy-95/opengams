@@ -6,9 +6,9 @@ use crate::arithmetic::compensated;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::Problem;
+use crate::rational::Q;
 use crate::results::Solution;
 use form::Form;
-use num_rational::BigRational;
 use num_traits::ToPrimitive;
 use std::time::Instant;
 use tableau::{Budget, Stop, Tableau};
@@ -46,10 +46,10 @@ fn extract(p: &Problem, form: &Form, t: &Tableau) -> Option<Solution> {
         let r = &p.rows[i];
         // Sum the binary products exactly before a single rounding, as
         // in math.fsum. The objective offset can dwarf the other terms.
-        let mut total = BigRational::from_float(r.rhs)?;
+        let mut total = Q::from_float(r.rhs)?;
         for (j, a) in r.affine.as_ref()?.ordered() {
             if j != 0 {
-                total -= BigRational::from_float(a * x[j])?;
+                total -= Q::from_float(a * x[j])?;
             }
         }
         x[0] = total.to_f64()? / coefficient + 0.;
@@ -308,7 +308,7 @@ fn settle(p: &Problem, s: &Solve, out: &Solution, seconds: f64) -> Option<Soluti
         }
         Verdict::Optimal { .. } if p.rows.len() > 250 => return None,
         Verdict::Optimal { point, duals } => {
-            let to_float = |v: Vec<BigRational>| {
+            let to_float = |v: Vec<Q>| {
                 v.iter()
                     .map(ToPrimitive::to_f64)
                     .collect::<Option<Vec<f64>>>()

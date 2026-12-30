@@ -6,8 +6,8 @@ use crate::arithmetic::{Op, UNDF};
 use crate::error::Result;
 use crate::generate::{Problem, Row};
 use crate::nonlinear::System;
+use crate::rational::Q;
 use crate::tape::{Program, enclosure};
-use num_rational::BigRational as Q;
 use num_traits::ToPrimitive;
 use std::collections::{BTreeMap, BTreeSet};
 

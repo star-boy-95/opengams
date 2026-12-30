@@ -5,7 +5,7 @@ use crate::ast::{Control, Expr, Id, Key, Loop, Statement};
 use crate::error::{Diagnostic, Result};
 use crate::index::Domain;
 use crate::proof::decimal;
-use num_rational::BigRational as Q;
+use crate::rational::Q;
 use num_traits::ToPrimitive;
 
 #[derive(Clone, Copy, Debug)]
