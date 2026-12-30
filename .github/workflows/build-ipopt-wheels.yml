@@ -183,7 +183,9 @@ jobs:
             VENV_PY=".venv-smoke/bin/python"
           fi
           "${VENV_PY}" -m pip install --upgrade pip
-          "${VENV_PY}" -m pip install dist-ipopt/*.whl dist-root/*.whl numpy
+          # opengams-fast of this version may not be on PyPI yet
+          python packages/opengams-fast/without_engine.py dist-fast
+          "${VENV_PY}" -m pip install dist-ipopt/*.whl dist-root/*.whl dist-fast/*.whl numpy
           mkdir -p smoke-results
           "${VENV_PY}" - "${PLATFORM_TAG}" "smoke-results/${PLATFORM_TAG}.json" <<'PY'
           import ctypes
