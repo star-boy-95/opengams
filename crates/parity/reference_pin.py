@@ -57,8 +57,8 @@ class Reference:
 
     def load(self):
         sys.path.insert(0, str(self.root))
-        # Since 0.7.0 the package can run the Rust engine as well.
-        os.environ.pop("OPENGAMS_BACKEND", None)
+        # Since 0.8.0 the package runs the Rust engine if it can.
+        os.environ["OPENGAMS_BACKEND"] = "python"
         import opengams
 
         if (
