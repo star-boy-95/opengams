@@ -1783,6 +1783,9 @@ class SolverRegistry:
                 result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
                 result.model_status = (ModelStatus.INTERMEDIATE_INFEASIBLE if result.primal and problem.problem_type in DISCRETE_TYPES
                                        else ModelStatus.ERROR_UNKNOWN)
+                if rows := misjudged_rows(problem, result.primal):  # the solution may be right, which floats cannot tell
+                    result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
+                    result.message += f"; {', '.join(rows[:5])}: constants cancel or are rounded away: scale the model"
                 prefix = f"{result.message}; " if result.message else ""
                 result.message = (
                     f"{prefix}Post-solve feasibility gate failed "

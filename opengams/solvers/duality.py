@@ -40,6 +40,7 @@ from opengams.ir import (
     VarType,
     verify_primal_feasibility,
 )
+from opengams.lang.precise import written_numbers
 from opengams.solvers.base import SolverBackend
 from opengams.solvers.relaxation import Box, Form, Infeasible, Line, Row, form_of, tighten
 
@@ -51,6 +52,12 @@ NEAR = 1e4  # within this distance the tolerances of a solver, at most 1e-9, do 
 PROOF_SECONDS = 20.0  # shortcut: enough for dense cores of 2000 rows; modular elimination would allow larger ones
 
 BRIEF = 1.0  # seconds that they get for it
+
+SAME, SAME_ROW = 1e-12, 1e-9  # a coefficient may be off by so much of its size, or of the row; solvers stop at the latter
+# Rows with sqrt(2) have 60 digits. If two of them cancel, a rest of 1e-60 may be nothing but rounding. It shows as a
+# multiplier or step beyond these bits, or as a violation or slope below NOTHING
+HUGE_BITS = 130
+NOTHING = Fraction(1, 10**30)
 
 Cut = tuple[EqSense, Line]
 
@@ -68,8 +75,8 @@ def as_written(value: float) -> Fraction:
 def written_row(eq: EquationIR) -> Line:
     """Constant and coefficients of lhs - rhs of a linear row, computed without rounding from the numbers in the model.
 
-    0.1*x + 0.2*x - 0.3*x is 0, although floats leave 5.6e-17*x. Where the expression has no rational value, such as
-    sqrt(2)*x, its floats are taken.
+    0.1*x + 0.2*x - 0.3*x is 0, although floats leave 5.6e-17*x. Numbers that are not rational, such as sqrt(2), have 60
+    digits. A float is taken only where less is known, as for sin(1).
     """
     known: Optional[Line] = vars(eq).get("_written")  # no field, so that a changed copy of the row does not inherit it
     if known is not None:
@@ -79,11 +86,54 @@ def written_row(eq: EquationIR) -> Line:
         form = form_of(node, {}, as_written) if node is not None else None
     except (ArithmeticError, ValueError):
         form = None
-    if form is None or not form.is_affine:
-        return -as_written(eq.rhs), {col: as_written(c) for col, c in eq.linear_coeffs.items() if c}
-    line = form.const, form.lin
+    if form is not None and form.is_affine:
+        line = form.const, form.lin
+    else:
+        line = -as_written(eq.rhs), {col: as_written(c) for col, c in eq.linear_coeffs.items() if c}
+        if node is not None and (numbers := written_numbers(node)) is not None:
+            line = _merged(eq, line, *numbers)
     vars(eq)["_written"] = line
     return line
+
+
+def _merged(eq: EquationIR, floats: Line, known: Mapping[int, Fraction], vague: Mapping[int, tuple[float, float]]) -> Line:
+    """The row with the ``known`` numbers, and with floats for the ``vague`` ones that are only known to lie in an interval."""
+    line = {col: value for col, value in known.items() if col >= 0}
+    const = known.get(-1, Fraction(0))
+    for col, (low, high) in vague.items():
+        value = floats[0] if col < 0 else floats[1].get(col, Fraction(0))
+        if not low <= value <= high:
+            value = as_written(low / 2 + high / 2)
+        if col < 0:
+            const = value
+        elif value and low <= 0 <= high:  # not even the sign is known
+            vars(eq)["_unknown"] = True
+        elif value:
+            line[col] = value
+    return const, line
+
+
+def _differs(eq: EquationIR, line: Line, low: Sequence[float], high: Sequence[float]) -> bool:
+    """Whether a solver that is given the floats of a row sees another one than ``line``.
+
+    That is a coefficient with the wrong sign, or one that is off by more than its tolerances. Fixed variables are part of
+    the constant of ``line``.
+    """
+    constant, size = -Fraction(eq.rhs), abs(eq.rhs)
+    for col in eq.linear_coeffs.keys() | line[1].keys():
+        have, wanted = eq.linear_coeffs.get(col, 0.0), line[1].get(col, Fraction(0))
+        if have == float(wanted):
+            continue
+        if low[col] == high[col]:
+            constant += (Fraction(have) - wanted) * Fraction(low[col])
+            size = max(size, abs(have * low[col]))
+            continue
+        error = abs(float(Fraction(have) - wanted))
+        if error > SAME * abs(have) and (
+                have * wanted < 0 or wanted and not have or error * max(abs(low[col]), abs(high[col])) > SAME_ROW):
+            return True
+    error = 0.0 if constant == line[0] else abs(float(constant - line[0]))
+    return error > SAME * max(size, min(map(abs, eq.linear_coeffs.values()), default=0.0))
 
 
 def _has_valid_sign(sense: EqSense, weight: Union[float, Fraction]) -> bool:
@@ -91,13 +141,17 @@ def _has_valid_sign(sense: EqSense, weight: Union[float, Fraction]) -> bool:
     return sense == EqSense.EQ or (weight > 0) == (sense == EqSense.LE)
 
 
+def is_huge(value: Fraction) -> bool:
+    return value.numerator.bit_length() - value.denominator.bit_length() > HUGE_BITS
+
+
 def _solve_exactly(
     rows: Sequence[tuple[Mapping[int, Fraction], Fraction]], deadline: float = INF, first: bool = True
 ) -> Optional[dict[int, Fraction]]:
     """A solution of sparse linear equations, given as coefficients and right side. Unknowns that are left out are 0.
 
-    None if there is none or the time is up. It uses the first unknowns it can, or if not ``first`` those that keep the
-    equations sparse, which is faster.
+    None if there is none, if it is huge, or if the time is up. It uses the first unknowns it can, or if not ``first`` those
+    that keep the equations sparse, which is faster.
     """
     left = [dict(row) for row, _ in rows]
     values = [value for _, value in rows]
@@ -144,7 +198,7 @@ def _solve_exactly(
     solution: dict[int, Fraction] = {}
     for pivot, row, value in reversed(solved):
         solution[pivot] = value - sum(a * solution[k] for k, a in row.items() if k in solution)
-    return solution
+    return None if any(is_huge(value) for value in solution.values()) else solution
 
 
 def valid_weights(cuts: Sequence[Cut], duals: Sequence[float], sign: float) -> dict[int, Fraction]:
@@ -296,7 +350,6 @@ class _Claim:
         self.used = [eq for eq in problem.equations if eq.sense != EqSense.FREE]
         self.optca = float(problem.options.get("optca", 1e-9))  # type: ignore[arg-type]
         self.optcr = float(problem.options.get("optcr", 1e-6))  # type: ignore[arg-type]
-        self.is_strict = self.optca < 1e-9 or self.optcr < 1e-6  # smaller than the defaults
         self.is_small = is_small(problem)
         self.x: list[Fraction] = []  # the point that is judged
         self.is_snapped = False  # whether it is an exact one, and not that of the solver
@@ -305,7 +358,20 @@ class _Claim:
 
     @cached_property
     def cuts(self) -> list[Cut]:
-        return [(eq.sense, written_row(eq)) for eq in self.used]
+        cuts = [(eq.sense, written_row(eq)) for eq in self.used]
+        if any("_unknown" in vars(eq) for eq in self.used):
+            raise ArithmeticError("a coefficient whose sign is not known")
+        return cuts
+
+    @cached_property
+    def is_misread(self) -> bool:
+        """Whether the solver was given another problem than the one that is written, since floats cancel."""
+        return any(_differs(eq, line, self.low, self.high) for eq, (_, line) in zip(self.used, self.cuts))
+
+    @cached_property
+    def is_strict(self) -> bool:
+        """Whether only exact points and proven gaps count: if less than the default gap is asked for, or for ``is_misread``."""
+        return self.optca < 1e-9 or self.optcr < 1e-6 or self.is_misread
 
     def narrowed(self, below: Optional[float] = None) -> Box:
         """What single rows leave of the bounds, for points whose objective is not worse than ``below``."""
@@ -370,7 +436,10 @@ class _Claim:
             if not low[col] <= value <= high[col]:
                 return None
             low[col] = high[col] = value
-        columns, senses, ends = self.transposed(low, high)
+        try:
+            columns, senses, ends = self.transposed(low, high)
+        except ArithmeticError:  # see ``cuts``
+            return None
         one = len(low)
         loose = {n for n, eq in enumerate(self.used) if eq.sense != EqSense.EQ and duals and not duals[eq.row]}
         steps = {one: Fraction(1), **{col: Fraction(value) - ends[col] for col, value in enumerate(point)}}
@@ -818,7 +887,7 @@ class _Claim:
         if len(found) != size or not all(map(math.isfinite, found)):
             return False
         columns, senses, _ = self.transposed(self.low, self.high)
-        return any(self.sign * ray.get(self.goal, Fraction(0)) < 0  # without the constants, only directions are left
+        return any(self.sign * ray.get(self.goal, Fraction(0)) < -NOTHING  # without the constants, only directions are left
                    for ray in self.multipliers(columns[:-1], senses, {col: Fraction(step) for col, step in enumerate(found)}))
 
     def apply(self) -> None:
@@ -835,13 +904,13 @@ class _Claim:
         goal = len(self.low)
         if self.result.duals:  # the simplex method says which rows contradict each other
             duals = [self.result.duals[eq.row] for eq in self.used]
-            if dual_bound(self.cuts, duals, [*self.low, 0.0], [*self.high, 0.0], goal, 1.0, self.deadline) > 0.0:
+            if dual_bound(self.cuts, duals, [*self.low, 0.0], [*self.high, 0.0], goal, 1.0, self.deadline) > NOTHING:
                 return True
         try:
             box = self.narrowed()
         except Infeasible:
             return True
-        if self.integers and self.is_near(box):
+        if self.integers and self.is_near(box) and not self.is_misread:
             # shortcut: the search is trusted there, unless the built-in one finds a solution at once; a proof would take as long
             return not (self.is_small and self.built_in(BRIEF).has_feasible_solution)
         cuts = with_slack(self.cuts, goal)
@@ -850,7 +919,7 @@ class _Claim:
         if lp is not None:
             lp.options = self.problem.options
             result = self.solve(lp)
-            if len(result.duals) == len(cuts) and dual_bound(cuts, result.duals, low, high, goal, 1.0, self.deadline) > 0.0:
+            if len(result.duals) == len(cuts) and dual_bound(cuts, result.duals, low, high, goal, 1.0, self.deadline) > NOTHING:
                 return True
         return bool(self.integers) and self.is_small and (
             self.built_in(max(0.0, self.deadline - time.perf_counter())).model_status == ModelStatus.INTEGER_INFEASIBLE)

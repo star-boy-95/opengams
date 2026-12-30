@@ -22,7 +22,7 @@ from opengams.gdx.model import NA
 from opengams.ir import (
     EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VariableIR, VarType,
 )
-from opengams.solvers.duality import _solve_exactly, is_unproven
+from opengams.solvers.duality import _Claim, _solve_exactly, is_unproven
 from opengams.solvers.external import _highs_gave_up, _interpret_highs_result
 from opengams.solvers.registry import DEFAULT_REGISTRY
 from opengams.solvers.simplex import SimplexLPSolver, _solve_in_rationals
@@ -226,6 +226,42 @@ class LinearCase:
             for result in self.solves([(declare, rows, "minimizing")]):
                 self.assertIn(result.model_status, CLAIMS_INFEASIBLE, result.message)
                 self.assertFalse(any(result.duals))
+
+    def test_sign_of_a_coefficient_that_almost_cancels(self):
+        """In floats, sqrt(2)*sqrt(2) - 2 is 4.4e-16. That turns 1e9*(... - 1e-16) from -1e-7 to 3.4e-7, which forces x = 0."""
+        for rest, scale, expected in (("- 1e-16", "1e9", 1.0), ("+ 1e-16", "1e9", 0.0), ("- 1e-6", "1", 1.0), ("+ 1e-6", "1e6", 0.0)):
+            declare, row = POSITIVE + "x.up = 1; ", f"obj.. z =e= x; e.. {scale}*(sqrt(2)*sqrt(2) - 2 {rest})*x + y =l= 0;"
+            clear = rest.endswith("1e-6")
+            for result in self.solves([(declare, row, "maximizing")]):
+                if clear or self.settles and not any(kind in result.message for kind in ("MINLP", "MIQCP")):
+                    self.assertEqual(result.model_status, OPTIMAL, result.message)
+                self.assertIn(result.model_status, (OPTIMAL, UNDECIDED), result.message)
+                if result.is_optimal:
+                    self.assertAlmostEqual(result.objective_value, expected, msg=result.message)
+            for result in self.solves([(declare + "x.lo = 0.8; ", row, "maximizing")]):
+                if expected:
+                    self.assertNotIn(result.model_status, CLAIMS_INFEASIBLE, result.message)
+                elif clear:
+                    self.assertIn(result.model_status, CLAIMS_INFEASIBLE, result.message)
+
+    def test_unbounded_between_rows_that_are_nearly_parallel(self):
+        """Without sqrt(2)*sqrt(2)*x >= y >= 2.0000000000000004*x, only x = y = 0 is left."""
+        for slope, is_unbounded in (("2.0000000000000004", False), ("2", True), ("1.5", True)):
+            rows = f"obj.. z =e= x; e.. y =l= sqrt(2)*sqrt(2)*x; f.. y =g= {slope}*x;"
+            for result in self.solves([(POSITIVE, rows, "maximizing")]):
+                if self.settles:
+                    self.assertEqual(result.model_status, UNBOUNDED if is_unbounded else OPTIMAL, result.message)
+                else:
+                    self.assertNotEqual(result.model_status, OPTIMAL if is_unbounded else UNBOUNDED, result.message)
+
+    def test_numbers_that_are_not_rational(self):
+        """Ordinary discount factors keep their verdicts, also with a free variable for the cost of each year."""
+        declare = ("Set t / 1*4 /; Positive Variable x(t); Variables z, c(t); Equations obj, cost(t), need(t); ")
+        rows = ("obj.. z =e= sum(t, exp(-0.05*ord(t))*c(t)); cost(t).. c(t) =e= 3*x(t) - 2*x(t-1); need(t).. x(t) =g= ord(t)/3;")
+        solver = {"solver": self.lp or None}
+        for bound, sense, expected in (("", "minimizing", OPTIMAL), ("", "maximizing", UNBOUNDED), ("x.up(t) = 0.1; ", "minimizing", None)):
+            result = run_gams(f"{declare}{rows} {bound}Model m /all/; Solve m using LP {sense} z;", **solver).solves[-1].result
+            self.assertIn(result.model_status, (expected,) if expected else CLAIMS_INFEASIBLE, result.message)
 
     def test_known_optimum(self):
         """Degenerate models that were built around their solution, with numbers that floats represent exactly."""
@@ -628,6 +664,14 @@ def random_lp(seed, size):
 
 
 class ProofTests(unittest.TestCase):
+    def test_a_fixed_variable_is_a_constant(self):
+        """The row as written has 3*0.4 for 3*y, which is no difference. A coefficient that almost cancels is one."""
+        for factor, is_misread in (("3", False), ("0.1", False), ("sqrt(2)", False), ("1e9*(sqrt(2)*sqrt(2) - 2 - 1e-16)", True)):
+            solved = run_gams(f"{POSITIVE} Equations obj, e; x.up = 9; y.fx = 0.4; obj.. z =e= x; e.. x + {factor}*y + {factor}*x =l= 5; "
+                              "Model m /all/; Solve m using lp max z;").solves[-1]
+            claim = _Claim(solved.problem, solved.result, SimplexLPSolver(prove=False).solve)
+            self.assertEqual(claim.is_misread, is_misread, factor)
+
     def test_rational_simplex(self):
         """It is only used for disputed models, so here it solves the others, too."""
         for seed in range(80):

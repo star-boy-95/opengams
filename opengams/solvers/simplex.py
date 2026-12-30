@@ -27,7 +27,7 @@ from opengams.ir import (
     SolveStatus,
     verify_primal_feasibility,
 )
-from opengams.solvers.duality import LinearSolver, as_written, confirm, is_unproven, written_row
+from opengams.solvers.duality import NOTHING, LinearSolver, as_written, confirm, is_huge, is_unproven, written_row
 
 
 TOL = 1e-9
@@ -700,7 +700,8 @@ class SimplexLPSolver(LinearSolver):
 def _solve_in_rationals(problem: OptimizationProblem, deadline: float, claimed_infeasible: bool) -> Optional[SolveResult]:
     """Two-phase simplex method without any rounding, for the few LPs where tolerances do not settle the result.
 
-    None if the time is up, or if only tolerances make the problem feasible, so that rational numbers do not help.
+    None if the time is up, if only tolerances make the problem feasible, so that rational numbers do not help, or if the
+    result rests on the last digits of numbers that are not rational.
     """
     sign = 1 if problem.sense == ObjSense.MIN else -1
     # x = shift + sum(factor*y) with y >= 0
@@ -726,6 +727,8 @@ def _solve_in_rationals(problem: OptimizationProblem, deadline: float, claimed_i
     for eq in problem.equations:
         if eq.sense != EqSense.FREE:
             const, coefficients = written_row(eq)
+            if "_unknown" in vars(eq):
+                return None
             line = {k: factor * c for col, c in coefficients.items() for k, factor in parts[col]}
             rows.append((line, -const - sum(c * shift[col] for col, c in coefficients.items()), eq.sense, eq.row))
 
@@ -796,7 +799,7 @@ def _solve_in_rationals(problem: OptimizationProblem, deadline: float, claimed_i
         if costs.get(-1):
             return SolveResult(
                 SimplexLPSolver.name, SolveStatus.NORMAL_COMPLETION, ModelStatus.INFEASIBLE, iterations=iterations,
-                message="Model is infeasible (proven in rational arithmetic)") if claimed_infeasible else None
+                message="Model is infeasible (proven in rational arithmetic)") if claimed_infeasible and abs(costs[-1]) > NOTHING else None
         for n, col in enumerate(basis):
             if col in artificial and (other := next((k for k in tableau[n] if k >= 0 and k not in artificial), None)) is not None:
                 pivot(n, other, costs)
@@ -810,12 +813,16 @@ def _solve_in_rationals(problem: OptimizationProblem, deadline: float, claimed_i
     if endless >= 0:
         moves = {endless: Fraction(1), **{col: -row.get(endless, Fraction(0)) for col, row in zip(basis, tableau)}}
         fastest = max(abs(sum(factor * moves.get(k, 0) for k, factor in pieces)) for pieces in parts)
+        if -costs[endless] <= NOTHING * fastest:
+            return None
         rate = float(-costs[endless] / fastest)
         return SolveResult(
             SimplexLPSolver.name, SolveStatus.NORMAL_COMPLETION, ModelStatus.UNBOUNDED, iterations=iterations,
             message=f"Model is unbounded: the objective improves by {rate:.3g} for each unit of the variable that moves most, "
                     "without end. If that is only rounding in the coefficients, give the variables bounds")
     values = {col: row.get(-1, Fraction(0)) for col, row in zip(basis, tableau)}
+    if any(is_huge(value) for value in (*values.values(), *costs.values())):
+        return None
     try:
         primal = [float(at + sum(factor * values.get(k, 0) for k, factor in pieces)) for at, pieces in zip(shift, parts)]
         duals = [0.0] * problem.num_eqs

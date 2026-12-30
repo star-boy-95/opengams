@@ -656,6 +656,8 @@ def misjudged_rows(
     start = [min(max(v.initial or 1.0, v.lower), v.upper) for v in problem.variables]
     fixed = {v.col: v.lower for v in problem.variables if v.lower == v.upper}
     found: list[str] = []
+    # What a solver says of a linear problem is proven with the coefficients as written, see duality.py
+    proven = problem.problem_type in (ProblemType.LP, ProblemType.RMIP, ProblemType.MIP)
     if local and solved and constant_objective(problem) is not None and _solves_square(problem, x):
         return []
     rows = Counter(col for eq in problem.equations
@@ -666,7 +668,7 @@ def misjudged_rows(
         if eq.sense == EqSense.FREE:
             continue
         if eq.nl_node is None and eq.nl_eval is None:
-            if _linear_row_differs(eq, problem.variables, fixed, x if solved else start):
+            if _linear_row_differs(eq, problem.variables, fixed, x if solved else start, proven):
                 found.append(eq.full_name)
         elif _nonlinear_row_differs(eq, problem.variables, [start, x] if solved else [start], results, rounding, local and solved):
             found.append(eq.full_name)
@@ -867,9 +869,13 @@ def _literal_row(node: NLNode, eq: EquationIR) -> bool:
 
 
 def _linear_row_differs(
-    eq: EquationIR, variables: Sequence[VariableIR], fixed: Mapping[int, float], x: Sequence[float]
+    eq: EquationIR, variables: Sequence[VariableIR], fixed: Mapping[int, float], x: Sequence[float], proven: bool = False
 ) -> bool:
-    """Whether a linear row is, or may be, another one than the equation as written."""
+    """Whether a linear row is, or may be, another one than the equation as written.
+
+    A coefficient with the wrong sign can turn a verdict around as soon as a solver notices it. ``proven`` says that the
+    verdict does not depend on that.
+    """
     if eq.exact is None:
         return False
     node = eq.exact()
@@ -894,7 +900,8 @@ def _linear_row_differs(
         if col < 0 and absent is None:
             absent = absent_bounds(eq.exact())
         ends = absent[col] if col < 0 and absent is not None else (variables[col].lower, variables[col].upper)
-        if error * max(map(abs, ends)) > slack:  # without a bound, any difference does
+        is_turned = not proven and (have > 0.0 >= wanted[0] or have < 0.0 <= wanted[1] or not (have or wanted[0] <= 0.0 <= wanted[1]))
+        if error * max(map(abs, ends)) > (1e-3 * slack if is_turned else slack):  # without a bound, any difference does
             return True
     return False
 

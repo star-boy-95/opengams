@@ -12,6 +12,7 @@ import math
 from collections import Counter
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow
+from fractions import Fraction
 from typing import Callable, Container, Mapping, Optional, Sequence, Union
 
 from opengams.errors import OpenGAMSError
@@ -42,6 +43,8 @@ _Form = tuple[_Range, dict[int, _Range]]  # constant and coefficients of variabl
 UNKNOWN: Interval = (-math.inf, math.inf)
 PRECISIONS = (40, 128)  # digits; the second only where the first leaves too much open
 _SHARP = Decimal("1e-20")  # an interval this narrow needs no more digits
+_NOTHING = Decimal("1e-60")  # no two numbers made of a few floats differ by so little
+_SIXTY = Context(prec=60)
 _KNOWN = 1e-9  # and one this narrow stands for a number
 
 _ZERO, _HALF, _ONE, _TWO = Decimal(0), Decimal("0.5"), Decimal(1), Decimal(2)
@@ -97,6 +100,33 @@ def affine_intervals(root: NLNode, fixed: Mapping[int, float]) -> Optional[tuple
         return None
     constant, *factors = ((_outward(low, -math.inf), _outward(high, math.inf)) for low, high in (found[0], *found[1].values()))
     return constant, dict(zip(found[1], factors))
+
+
+def written_numbers(root: NLNode) -> Optional[tuple[dict[int, Fraction], dict[int, Interval]]]:
+    """The coefficients of an affine graph, with its constant under column -1, for numbers that are not rational; None if it
+    is not affine.
+
+    Numbers count as the decimals they are written as, and results have 60 digits. No two results made of a few such
+    numbers differ by so little, so what cancels to within that is 0, and sqrt(2)*sqrt(2) is 2. What is known less well,
+    such as a sine, is returned as an interval instead. Variables that are not part of the model are left out.
+    """
+    try:
+        form = _WrittenRules(PRECISIONS[-1]).affine(_post_order(root), {})
+    except (_Undecided, ArithmeticError, ValueError):
+        return None
+    if form is None:
+        return None
+    known: dict[int, Fraction] = {}
+    vague: dict[int, Interval] = {}
+    for col, (low, high) in ((-1, form[0]), *((col, ends) for col, ends in form[1].items() if col >= 0)):
+        gap = high - low
+        if low <= 0 <= high and gap <= _NOTHING:
+            continue
+        if gap <= _NOTHING * min(abs(low), abs(high)):
+            known[col] = Fraction(_SIXTY.plus(low))
+        else:
+            vague[col] = _outward(low, -math.inf), _outward(high, math.inf)
+    return known, vague
 
 
 def absent_bounds(root: NLNode) -> dict[int, Interval]:
@@ -1043,6 +1073,13 @@ class _Rules:
                     factor = self.add(factor, self.mul((_HALF, _HALF), self.sqr(rest)))
                 return self.mul(self.exp(s), factor)
         raise _Undecided(name)
+
+
+class _WrittenRules(_Rules):
+    """With 0.1 as the number that is written, not as the float next to it."""
+
+    def constant(self, node: NLNode, values: dict[int, _Range], fixed: Mapping[int, float]) -> _Range:
+        return (Decimal(repr(node.value)),) * 2 if isinstance(node, NLConst) else super().constant(node, values, fixed)
 
 
 # Functions that jump: the value of the equation with floats and as written may differ by a whole step
