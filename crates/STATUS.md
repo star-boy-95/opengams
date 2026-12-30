@@ -21,7 +21,7 @@ with the solver extras. Run from the repository root.
 ```sh
 cargo build --locked --release
 sh crates/check.sh
-python crates/parity/run.py --work "$WORK/current" --cache "$CACHE" library tutorials tests random random-review listings public steel --public-recheck crates/parity/public-recheck.txt --trust-fixtures --timeout 180 --jobs 4 --report
+python crates/parity/run.py --work "$WORK/current" --cache "$CACHE" library tutorials tests random random-review models listings public steel --public-recheck crates/parity/public-recheck.txt --trust-fixtures --timeout 180 --jobs 4 --report
 ```
 
 `--jobs` replays several inputs at once and keeps the input order. Use
@@ -228,6 +228,19 @@ Things that are easy to break and not obvious from one file:
 - Parser, numeric, logical and symbolic operator runs work without
   recursion down the left side. Near the recursion limit of Python the
   engine reports a gap when it cannot tell whether Python accepts a job.
+
+## Economic models
+
+The `models` group comes from an independent review with the programs of
+an economist: 41 written models (`parity/models/programs`), 32 small ones
+for single faults, 1,922 pairs of statements without the semicolon between
+them, and random programs with fixed seeds in twelve shapes
+(`parity/economic_models.py`). These cover arithmetic with sparse data,
+display layouts, tables, GDX, directives, CGE models, models in large
+units, scenario loops, small integer models and typing mistakes in the
+written models. The observations of Python are cached, so a later replay
+takes about a minute. The group compares the state, the solves and the
+files, but not the listing.
 
 ## Independent language checks
 
