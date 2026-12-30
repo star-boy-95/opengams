@@ -680,6 +680,24 @@ fn constraints_and_flat_hessians_do_not_hide_a_saddle() {
 }
 
 #[test]
+fn a_corner_missed_by_a_rounding_error_is_a_minimum() {
+    if !opengams_native::precise::available() {
+        return;
+    }
+    // The search stops at 0.10000000000000003, where the curvature alone
+    // would allow a descent.
+    for row in ["", "g.. sqr(y)=l=4;"] {
+        let equations = if row.is_empty() { "f" } else { "f,g" };
+        let found = statuses(&format!(
+            "variables x,y,z; equations {equations}; x.lo=0.1; x.up=2; x.l=0.4472135954999579;
+             option nlp=auglag; f.. z=e=0.000323*exp(-x)-sqr(y-1); {row}
+             model m/all/; solve m using nlp max z;"
+        ));
+        assert_eq!(found, [2, 1], "{row}");
+    }
+}
+
+#[test]
 fn an_unbounded_objective_needs_a_point_without_violation() {
     if !opengams_native::precise::available() {
         return;
