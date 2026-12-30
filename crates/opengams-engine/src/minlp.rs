@@ -26,6 +26,8 @@ use std::time::Instant;
 
 const INF: f64 = f64::INFINITY;
 const TOL: f64 = 1e-6;
+/// The accuracy of a nonlinear optimum. A smaller gap is not worth closing.
+const RESOLUTION: f64 = 1e-7;
 
 struct Definition {
     row: usize,
@@ -254,10 +256,13 @@ impl Search<'_> {
     }
 
     /// The gap that the user allows, and no less than the bounds resolve.
+    /// That part shrinks with a tiny objective but does not grow with a
+    /// large one, where a better point may lie within any share of it.
     fn allowance(&self, best: f64) -> f64 {
         self.optca
             .max(self.optcr * best.abs())
-            .max(1e-9 * self.scale())
+            .max(RESOLUTION * self.scale().min(1.))
+            .max(self.rounding(best))
     }
 
     fn enough(&self, bound: f64) -> bool {
@@ -269,8 +274,7 @@ impl Search<'_> {
     /// The largest gap of a proven optimum. A generous optcr ends the
     /// search, but proves nothing. A strict one also binds the proof.
     fn proven(&self, best: f64) -> f64 {
-        let user = self.allowance(best).max(self.rounding(best));
-        user.min(TOL * self.scale())
+        self.allowance(best).min(TOL * self.scale())
     }
 
     fn is_fixed(&self, bounds: &[Span]) -> bool {
@@ -424,10 +428,12 @@ impl Search<'_> {
                 continue;
             }
             if (self.stack.len() + self.queue.len()).saturating_mul(bounds.len()) > 4_000_000 {
-                return Err(Diagnostic::gap(
-                    self.stmt.line,
-                    "MINLP open node storage limit",
-                ));
+                // Too many open boxes to store. End the search as at its
+                // node limit, with the bound of the boxes left out.
+                self.nodlim = self.nodes;
+                self.floor = self.floor.min(bound);
+                self.unresolved = Some(Local::Unknown);
+                return Ok(());
             }
             self.order += 1;
             let mut child = Node {

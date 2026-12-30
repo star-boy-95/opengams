@@ -503,3 +503,22 @@ fn rounding_of_expanded_factors_on_free_columns_keeps_the_proof() {
     let sol = solve("+w*(1+1e16)-w*1e16", "x+y=g=7.3+3*b");
     assert_eq!(sol["model_status"], 7, "{sol}");
 }
+
+#[test]
+fn a_large_constant_part_does_not_hide_an_open_gap() {
+    if !available() {
+        return;
+    }
+    // At u = sqr(x) the variable part is 0.4 x^2 - 0.6 x^3 + 0.2 x^4. It
+    // is 0 at the start and -0.124 at x = 1.64.
+    let out = run_model(
+        "binary variable b; variables x, u, y, w, z; equations c, q, o;
+         y.lo=0; y.up=1; w.lo=0; w.up=1; x.lo=0; x.up=2; u.lo=0; u.up=4;
+         c.. y+w=e=1; q.. u=e=sqr(x);
+         o.. z=e=1e9*y+1e9*w+b+0.4*u-0.6*u*x+0.2*sqr(u);
+         model m/all/; m.optca=0; m.optcr=0; solve m using miqcp min z;",
+    );
+    let sol = &out["solves"][0];
+    let gap = sol["objective"].as_f64().unwrap() - sol["best_bound"].as_f64().unwrap();
+    assert!(gap > 0.1 && sol["model_status"] == 8, "{sol}");
+}
