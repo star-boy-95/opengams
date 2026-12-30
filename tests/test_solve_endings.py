@@ -110,7 +110,7 @@ class SlowDescentTests(unittest.TestCase):
         that a search in ever smaller units would only stop at its limits (77,616 iterations and 60 s for 80 variables)."""
         source = """Set i / i1*i{n} /; Alias (i, j); Variables x(i), z; Equation o;
             o.. z =e= 0.5*sum(i, sqr(x(i))) - {c:.17g}*sum((i, j)$(ord(i) < ord(j)), x(i)*x(j)); Model m / all /; Solve m using qcp min z;"""
-        for n in (20, 41, 80):
+        for n in (20, 41, 80, 120):
             for factor, expected in ((1 + 5e-13, (4, 7)), (0.9, (1, 2))):
                 # With 41 variables the Python engine still searches in smaller units until its time limit.
                 endless = not RUST and n == 41 and factor > 1
@@ -119,6 +119,7 @@ class SlowDescentTests(unittest.TestCase):
                     self.assertEqual(status(result), (3, 7) if endless else expected, result.message)
                     if not endless:
                         self.assertLess(result.iterations, 10000)
+                        self.assertNotIn("as written", result.message)  # rounding of large terms is nobody's mistake
 
 
 if __name__ == "__main__":

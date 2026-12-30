@@ -2,18 +2,20 @@
 //! never change a verdict.
 use super::Solution;
 use crate::generate::{Problem, Row, full};
-use crate::proof::row_changed;
+use crate::proof::{row_changed, uncertainty::peak};
 use crate::runtime::Runtime;
 use std::cell::OnceCell;
 
 /// Whether floats give a nonlinear row another value than its source has,
-/// by more than the tolerance for a violation.
+/// by more than the tolerance for a violation and the rounding of its terms.
 fn differs(row: &Row, x: &[f64]) -> bool {
-    let (Ok(seen), Some([lo, hi])) = (row.residual(x), row.interval(x)) else {
+    let (Ok(seen), Some([lo, hi]), Some(peak)) = (row.residual(x), row.interval(x), peak(row, x))
+    else {
         return false;
     };
     let gap = (lo - seen).max(seen - hi);
-    gap.is_finite() && gap > 1e-6 * seen.abs().max(1.)
+    let rounding = row.folded.len() as f64 * f64::EPSILON * peak;
+    gap.is_finite() && gap > 1e-6 * seen.abs().max(1.) + rounding
 }
 
 /// Rows that floats give other coefficients or another value.
@@ -107,6 +109,40 @@ mod tests {
                 assert!(text.starts_with(wanted), "{kind} {row}: {text}");
             }
         }
+    }
+
+    #[test]
+    fn rounding_of_large_terms_is_no_lost_constant() {
+        use super::differs;
+        use crate::algebra::Step::{Binary, Column, Function, Number};
+        use crate::arithmetic::Op;
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // 0.1*sqr(x) + 0.2*sqr(x) - 0.3*sqr(x), and the same with a lost 1
+        let mut expression = Vec::new();
+        for (i, c) in [0.1, 0.2, -0.3].into_iter().enumerate() {
+            expression.extend([Column(0), Function("sqr"), Number(c), Binary(Op::Mul)]);
+            if i > 0 {
+                expression.push(Binary(Op::Add));
+            }
+        }
+        let mut row = crate::generate::Row {
+            name: "e".into(),
+            key: vec![],
+            sense: "e",
+            folded: expression.clone(),
+            expression,
+            affine: None,
+            rhs: 0.,
+            level_shift: 0.,
+            line: 1,
+            pair: None,
+        };
+        assert!(row.residual(&[12345678.9]).unwrap().abs() > 1e-6);
+        assert!(!differs(&row, &[12345678.9]));
+        row.expression.extend([Number(1.), Binary(Op::Add)]);
+        assert!(differs(&row, &[12345678.9]) && differs(&row, &[1.]));
     }
 
     #[test]
