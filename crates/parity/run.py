@@ -22,6 +22,7 @@ from pathlib import Path
 
 import equivalence
 import gaps
+import listings
 import output_files
 import steel
 from claims import audit
@@ -42,6 +43,7 @@ GROUPS = (
     "public",
     "random",
     "random-review",
+    "listings",
     "steel",
     "manage",
 )
@@ -121,6 +123,8 @@ def cases(group, args):
         for n, folder in enumerate(sorted(root.glob("job-*")), 1):
             job = json.loads((folder / "job.json").read_text())
             yield f"step-{n:03}", job, folder / "inputs"
+    elif group == "listings":
+        yield from listings.cases()
     elif group == "random-review":
         for seed in range(args.start, args.start + args.count):
             name, job = review(seed)
@@ -163,7 +167,8 @@ def hashes(root):
 
 @contextlib.contextmanager
 def isolated(job, folder, work):
-    with tempfile.TemporaryDirectory(dir=work) as temp:
+    # A hyphen keeps the random suffix out of declaration spellings.
+    with tempfile.TemporaryDirectory(prefix="case-", dir=work) as temp:
         dest = Path(temp, "run")
         if folder and work / "private" in folder.parents:
             shutil.copytree(folder, dest)
@@ -233,6 +238,8 @@ class Runner:
                 "-B",
                 ROOT / "crates/parity/trusted.py",
                 "--trusted",
+                "--engine",
+                self.proc.args[0],
                 *(["--managed-io"] if managed_io else []),
             ],
             stdin=subprocess.PIPE,
@@ -398,16 +405,32 @@ def cache_key(job, name):
     return hashlib.sha256(payload).hexdigest()
 
 
+def cache_suffix(job, trusted, work):
+    """Keep distinct host environments separate without changing input IDs."""
+    if not trusted:
+        return ".gz"
+    source = job["source"].lower()
+    if "%gams.scrdir%" in source:
+        # Even individual components can be visible in the spelling map.
+        label = hashlib.sha256(os.fsencode(work.resolve())).hexdigest()[:16]
+        return f".scratch-{label}.trusted.gz"
+    if re.search(r"\bexec(?:ute)?\.async\b", source):
+        return ".pids.trusted.gz"
+    return ".trusted.gz"
+
+
 def reference(job, name, args, folder):
     REFERENCE.check_cache(args.work)
     trusted = (
         not folder and args.trust_fixtures and job.get("options", {}).get("allow_exec")
     )
-    cache = (
-        args.work
-        / "oracle"
-        / (cache_key(job, name) + (".trusted.gz" if trusted else ".gz"))
-    )
+    suffix = cache_suffix(job, trusted, args.work)
+    if not folder and re.search(
+        r"(?i)\b(?:solvelink|readycollect|handle(?:collect|status|submit)|execute_loadhandle)\b",
+        job["source"],
+    ):
+        suffix = ".grid" + suffix
+    cache = args.work / "oracle" / (cache_key(job, name) + suffix)
     if args.refresh or not cache.exists():
         if getattr(args, "skip_uncaptured", False):
             return {"failure": "observation not yet recorded"}, 0
@@ -614,6 +637,16 @@ Only reviewed equivalent diagnostics can differ in wording. Missing file
 evidence cannot turn a difference into a match. A distinct optimum needs
 independent verification on the Python problem at the same objective.
 It never counts toward either equality total.
+
+The listings group also compares the entire rendered text, including
+spaces, page breaks, equation previews, solve summaries and diagnostics.
+Both listings receive the same solver clock readings.
+
+For parallel solves the harness also records when each worker's completion
+first became visible to the model. Rust still solves every submitted
+problem and checks the result itself. The recorded schedule can delay a
+poll or make it wait, never mark a job successful. Host process numbers
+are recorded separately. Only trusted fixtures can launch processes.
 
 The last column counts identical states immediately before the first
 solve, over jobs where both runs supplied that snapshot. It includes

@@ -95,6 +95,7 @@ impl Model<'_> {
         rows: &[Evaluation<'_>],
         duals: &[f64],
         reduced: &[f64],
+        diagnostics: &mut Option<crate::results::LocalCheck>,
         clock: &Clock,
     ) -> Option<bool> {
         let obj = self.objective(x)?;
@@ -117,6 +118,11 @@ impl Model<'_> {
                 .map(|(j, &rc)| violates(j, self.sign * rc)),
         );
         let v = self.violations(x)?;
+        *diagnostics = Some(crate::results::LocalCheck {
+            violation: v.raw,
+            kkt: norm,
+            complementarity: v.complementarity,
+        });
         if norm > 1e-5 * gradient_scale || v.complementarity > 1e-4 * gradient_scale {
             return Some(false);
         }

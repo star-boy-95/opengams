@@ -12,6 +12,9 @@ pub(crate) fn function(name: &str) -> bool {
             | "handlesubmit"
             | "handledelete"
             | "readycollect"
+            | "jobstatus"
+            | "jobkill"
+            | "jobterminate"
             | "sleep"
     )
 }
@@ -20,26 +23,7 @@ pub(super) fn valid(n: f64) -> bool {
     n > 0. && n.is_finite() && n.fract() == 0.
 }
 
-pub(super) fn g(x: f64) -> String {
-    if !x.is_finite() {
-        return x.to_string().to_ascii_lowercase();
-    }
-    let sci = format!("{x:.5e}");
-    let Some((mantissa, e)) = sci.split_once('e') else {
-        return sci;
-    };
-    let e = e.parse::<i32>().unwrap_or_default();
-    if !(-4..6).contains(&e) {
-        let v = mantissa.trim_end_matches('0').trim_end_matches('.');
-        return format!("{v}e{e:+03}");
-    }
-    let raw = format!("{x:.*}", (5 - e) as usize);
-    if raw.contains('.') {
-        raw.trim_end_matches('0').trim_end_matches('.').into()
-    } else {
-        raw
-    }
-}
+pub(super) use crate::arithmetic::general as g;
 
 fn signature(name: &str, arity: usize, line: usize) -> Diagnostic {
     if name == "readycollect" {
@@ -93,7 +77,7 @@ impl Runtime<'_> {
             [seconds] => self.eval(*seconds, env)?,
             _ => f64::INFINITY,
         };
-        self.grid.borrow_mut().ready(&handles, wait, line)
+        self.grid.borrow_mut().ready(self, &handles, wait, line)
     }
 
     pub(crate) fn grid_call(&self, name: &str, args: &[Id], line: usize, env: &Env) -> Result<f64> {
@@ -104,6 +88,9 @@ impl Runtime<'_> {
             return Err(signature(name, args.len(), line));
         };
         let n = self.eval(*arg, env)?;
+        if matches!(name, "jobstatus" | "jobkill" | "jobterminate") {
+            return self.command_job(name, n, line);
+        }
         if name == "sleep" {
             if !(0. ..1e6).contains(&n) {
                 return Err(Diagnostic::eval(
@@ -121,6 +108,9 @@ impl Runtime<'_> {
         grid.poll()?;
         let errors = grid.messages.len();
         let id = if valid(n) { n as u64 } else { 0 };
+        if name != "handledelete" {
+            grid.observe(self, id, line)?;
+        }
         let result = match name {
             "handlestatus" => grid.jobs.get(&id).map_or(0., |j| j.status().into()),
             "handlecollect" => grid.collect(id)?,

@@ -1,0 +1,193 @@
+//! Optional text listings. Layout is independent of the structured records
+//! returned to API clients. A listing never changes numeric or solve state.
+mod display;
+mod expression;
+mod solve;
+use crate::arithmetic::{eps, is_na};
+use crate::runtime::Runtime;
+use std::fmt::Write as _;
+
+const RULE: &str = "==============================================================================";
+
+fn number(value: f64, digits: usize, width: usize, acronyms: &[String]) -> String {
+    if is_na(value) {
+        return "NA".into();
+    }
+    if value.is_nan() {
+        return "UNDF".into();
+    }
+    if value.is_infinite() {
+        return if value > 0. { "+INF" } else { "-INF" }.into();
+    }
+    if eps(value) {
+        return "EPS".into();
+    }
+    if value >= 1e301
+        && let Some(s) =
+            acronyms.get(((value / 1e301).round_ties_even() as usize).saturating_sub(1))
+    {
+        return s.clone();
+    }
+    if value == 0. || (10f64.powi(-(digits as i32))..1e11).contains(&value.abs()) {
+        let text = format!("{value:.digits$}");
+        if text.len() <= width {
+            return text;
+        }
+    }
+    for precision in (0..=width.saturating_sub(5)).rev() {
+        let text = format!("{value:.precision$E}");
+        let Some((mantissa, exponent)) = text.split_once('E') else {
+            return text;
+        };
+        let sign = if exponent.starts_with('-') { "" } else { "+" };
+        let shown = format!("{mantissa}E{sign}{exponent}");
+        if shown.len() <= width || precision == 0 {
+            return shown;
+        }
+    }
+    value.to_string()
+}
+
+impl Runtime<'_> {
+    pub(crate) fn listing_text(&self) -> String {
+        let mut output =
+            format!("{RULE}\nOpenGAMS 0.6.4   Open-Source General Algebraic Modeling System\n");
+        if !self.source.title.is_empty() {
+            let _ = writeln!(output, "Title: {}", self.source.title);
+        }
+        let _ = writeln!(output, "{RULE}");
+        output.push_str(&self.solve_listings);
+        if !self.displays.is_empty() {
+            output.push_str("\nE x e c u t i o n\n\n\n");
+            display::append(self, &mut output);
+        }
+        output
+    }
+}
+
+pub(crate) fn diagnostic(error: &crate::error::Diagnostic) -> String {
+    let mut text = error.kind.to_owned();
+    if error.line != 0 {
+        text.push_str(" (");
+        if let Some(name) = error.file.as_deref().filter(|s| !s.is_empty()) {
+            let _ = write!(text, "{name}, ");
+        }
+        let _ = write!(text, "line {}", error.line);
+        if error.col != 0 && matches!(error.kind, "LexError" | "ParseError") {
+            let _ = write!(text, ", col {}", error.col);
+        }
+        text.push(')');
+    }
+    let _ = write!(text, ": {}", error.message);
+    for (name, line) in error.chain.iter().rev() {
+        let _ = write!(
+            text,
+            "\\n    included from {}, line {line}",
+            name.as_deref().unwrap_or("<source>")
+        );
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn small_numbers_and_special_values_preserve_their_meaning() {
+        for (x, s) in [
+            (0., "0.000"),
+            (-0., "EPS"),
+            (f64::INFINITY, "+INF"),
+            (crate::arithmetic::NA, "NA"),
+            (0.00001, "1.000000E-5"),
+            (-1e-21, "-1.0000E-21"),
+            (1e301, "red"),
+        ] {
+            assert_eq!(number(x, 3, 11, &["red".to_owned()]), s);
+        }
+    }
+}
+
+#[cfg(test)]
+mod rendering {
+    use crate::{Job, Options, run};
+    use serde_json::Value;
+
+    fn listing(source: &str) -> String {
+        let job = Job {
+            source: source.into(),
+            options: Options {
+                listing: true,
+                filename: Some("main.gms".into()),
+                ..Default::default()
+            },
+        };
+        let result = run(&job);
+        result["listing"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{result}"))
+            .into()
+    }
+
+    #[test]
+    fn listing_is_opt_in_and_reports_the_error_location() {
+        assert_eq!(
+            listing("scalar a;\na=1/0;"),
+            "**** EvaluationError (main.gms, line 2): Division by zero\n"
+        );
+        assert!(run(&Job::default()).get("listing").is_none());
+        let shown = listing("$title Annual\nscalar a /1/;display 'Count',a;");
+        assert!(shown.contains("Title: Annual\n"));
+        assert!(
+            shown.ends_with(
+                "----      2 Count\n            PARAMETER a                    =        1.000\n"
+            ),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn special_text_and_scalars_stay_distinct() {
+        let text = listing("scalar a /eps/; display 'EPS',a; set i /b,aa/;display i;");
+        assert!(
+            text.contains("----      1 EPS\n            PARAMETER a"),
+            "{text}"
+        );
+        assert!(text.contains("=          EPS\n"), "{text}");
+        assert!(text.ends_with("b ,    aa\n"), "{text}");
+    }
+
+    #[test]
+    fn pages_and_long_table_headings_preserve_sparse_values() {
+        let shown = listing(
+            "set i /A,B/, j /r1,r2/, k /longheading1,longheading2/; parameter v(i,j,k);v(i,j,k)=ord(i)+ord(j)*ord(k);option v:3:1:1; display v;",
+        );
+        assert!(shown.contains("INDEX 1 = A\n\n"), "{shown}");
+        assert!(shown.contains("longheadi~"), "{shown}");
+        assert!(shown.contains("r2       4.000       6.000"), "{shown}");
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn listed_solve_values_are_captured_before_later_assignments() {
+        let job=Job{
+            source:"variables X,z;equation f; f.. z=e=2*x-5; x.lo=2; model md/all/; option lp=simplex; solve md using lp min z; X.l=99;display x.l;".into(),
+            options:Options{listing:true,solve_times:Some(vec![[0.,0.25]]),..Default::default()}
+        };
+        let mut result = run(&job);
+        let Value::String(listing) = result["listing"].take() else {
+            panic!("{result}");
+        };
+        assert!(listing.contains("  f..  z - 2*X =e= -5 ;"), "{listing}");
+        assert!(
+            listing.contains("**** OBJECTIVE VALUE   -1.0000"),
+            "{listing}"
+        );
+        assert!(listing.contains("     0.2500 s"), "{listing}");
+        assert!(
+            listing.contains("2.000        2.000         +INF"),
+            "{listing}"
+        );
+        assert!(listing.ends_with("99.000\n"), "{listing}");
+    }
+}

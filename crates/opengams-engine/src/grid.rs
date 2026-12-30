@@ -4,6 +4,7 @@
 mod functions;
 mod pool;
 mod projection;
+mod schedule;
 use crate::ast::{Exchange, Solve};
 use crate::error::{Diagnostic, Result};
 use crate::generate::Problem;
@@ -38,6 +39,7 @@ pub(crate) struct Task {
     pub constants: Decisions,
     pub solver: Solver,
     pub generated: f64,
+    pub sequence: f64,
 }
 
 struct Answer {
@@ -57,12 +59,16 @@ struct Entry {
     link: u8,
     deleted: Arc<AtomicBool>,
     answer: Option<Rc<Answer>>,
+    hidden: bool,
     collected: bool,
     reported: bool,
 }
 
 impl Entry {
     fn status(&self) -> u8 {
+        if self.hidden {
+            return 1;
+        }
         match &self.answer {
             None => 1,
             Some(a) if a.result.is_ok() => 2,
@@ -78,6 +84,7 @@ struct Load {
 
 #[derive(Default)]
 pub(crate) struct Grid {
+    controlled: bool,
     pool: Option<Pool>,
     last: u64,
     jobs: BTreeMap<u64, Entry>,
@@ -142,6 +149,7 @@ impl Grid {
                 link,
                 deleted,
                 answer: None,
+                hidden: self.controlled,
                 collected: false,
                 reported: false,
             },
@@ -150,7 +158,13 @@ impl Grid {
         Ok(id)
     }
 
-    fn ready(&mut self, handles: &[f64], seconds: f64, line: usize) -> Result<f64> {
+    fn ready(
+        &mut self,
+        runtime: &Runtime<'_>,
+        handles: &[f64],
+        seconds: f64,
+        line: usize,
+    ) -> Result<f64> {
         if seconds.is_nan() || seconds < 0. {
             return Err(Diagnostic::eval(
                 line,
@@ -174,15 +188,30 @@ impl Grid {
         let Some(first) = ids.first() else {
             return Ok(1.);
         };
+        let completed = if self.controlled {
+            self.wait_scheduled(runtime, &ids, seconds, line)?
+        } else {
+            self.wait_for(&ids, seconds, line)?
+        };
+        Ok(if completed {
+            0.
+        } else if self.jobs[first].link == 6 {
+            4.
+        } else {
+            5.
+        })
+    }
+
+    fn wait_for(&mut self, ids: &[u64], seconds: f64, line: usize) -> Result<bool> {
         let started = Instant::now();
         self.poll()?;
         loop {
             if ids.iter().any(|id| self.jobs[id].answer.is_some()) {
-                return Ok(0.);
+                return Ok(true);
             }
             let left = seconds - started.elapsed().as_secs_f64();
             if left <= 0. {
-                return Ok(if self.jobs[first].link == 6 { 4. } else { 5. });
+                return Ok(false);
             }
             let pool = self
                 .pool
@@ -195,7 +224,7 @@ impl Grid {
     }
 
     fn collect(&mut self, id: u64) -> Result<f64> {
-        let Some(job) = self.jobs.get_mut(&id) else {
+        let Some(job) = self.jobs.get_mut(&id).filter(|job| !job.hidden) else {
             return Ok(0.);
         };
         let Some(answer) = job.answer.as_ref() else {
@@ -239,7 +268,8 @@ impl Grid {
         let (code, why) = if !functions::valid(handle) {
             (1., "not a handle")
         } else if let Some(entry) = self.jobs.get_mut(&id) {
-            if let Some(answer) = &entry.answer
+            if !entry.hidden
+                && let Some(answer) = &entry.answer
                 && let Some(pool) = &mut self.pool
             {
                 pool.submit(Work {
@@ -248,6 +278,7 @@ impl Grid {
                     deleted: entry.deleted.clone(),
                 })?;
                 entry.answer = None;
+                entry.hidden = self.controlled;
                 entry.reported = false;
                 entry.collected = false;
                 return Ok(0.);
@@ -270,11 +301,12 @@ impl Runtime<'_> {
         // Do not let a user-provided option allocate an unbounded pool.
         let limit = workers.min(128) as usize;
         let s = task.s.clone();
+        let sequence = task.sequence;
         let id = self.grid.get_mut().start(task, link, limit)?;
-        self.submitted(&s, id as f64)?;
+        self.submitted(&s, id as f64, sequence)?;
         if matches!(link, 4 | 7) {
-            let grid = self.grid.get_mut();
-            grid.ready(&[id as f64], f64::INFINITY, s.line)?;
+            let mut grid = self.grid.borrow_mut();
+            grid.ready(self, &[id as f64], f64::INFINITY, s.line)?;
             let answer = grid
                 .jobs
                 .get(&id)
@@ -282,6 +314,7 @@ impl Runtime<'_> {
                 .ok_or_else(|| Diagnostic::gap(s.line, "no result for synchronous collection"))?;
             answer.result.as_ref().map_err(Clone::clone)?;
             grid.collect(id)?;
+            drop(grid);
             self.flush_grid()?;
         }
         Ok(())
@@ -302,13 +335,18 @@ impl Runtime<'_> {
             return Ok(());
         }
         let handle = model.results.get("handle").copied().unwrap_or_default();
-        let grid = self.grid.get_mut();
+        let mut grid = self.grid.borrow_mut();
         grid.poll()?;
-        let id = handle as u64;
+        let id = if functions::valid(handle) {
+            handle as u64
+        } else {
+            0
+        };
+        grid.observe(self, id, stmt.line)?;
         let message = match grid.jobs.get(&id).filter(|_| functions::valid(handle)) {
             None => "is unknown".to_owned(),
             Some(job) if job.model != name => format!("belongs to model {}", job.model),
-            Some(job) if job.answer.is_none() => "is not ready yet: wait with readyCollect".into(),
+            Some(job) if job.status() == 1 => "is not ready yet: wait with readyCollect".into(),
             Some(job) => {
                 if let Some(answer) = &job.answer
                     && let Err(error) = &answer.result
@@ -319,6 +357,7 @@ impl Runtime<'_> {
                     ));
                 }
                 grid.collect(id)?;
+                drop(grid);
                 return self.flush_grid();
             }
         };
@@ -337,7 +376,14 @@ impl Runtime<'_> {
         for load in std::mem::take(&mut grid.pending) {
             let a = load.answer;
             let result = a.result.as_ref().map_err(Clone::clone)?;
-            self.accept(&a.task.s, &a.task.p, result, a.clock(), load.record)?;
+            self.accept(
+                &a.task.s,
+                &a.task.p,
+                result,
+                a.clock(),
+                load.record,
+                a.task.sequence,
+            )?;
         }
         Ok(())
     }

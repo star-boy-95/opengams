@@ -1,4 +1,4 @@
-"""Opt-in Python services for an ogrun job.
+"""Opt-in Python services for a job of the installed engine.
 
 Only call this module on trusted input. An embedded section runs arbitrary
 code with the host's permissions. The engine requests sections explicitly
@@ -17,11 +17,9 @@ from opengams.gdx.exchange import LoadItem
 from opengams.gdx.model import EPS, NA, UNDF, GdxSymbol, fold_label, is_eps, is_na
 from opengams.lang.embedded import EmbeddedPython, PythonGlobals
 from opengams.lang.external import (
-    _gams_command,
-    _is_program,
-    _redirect,
     ignore_case,
     run_command,
+    start_command,
 )
 from opengams.lang.preprocessor import scratch_dir
 
@@ -76,6 +74,22 @@ class Session:
         self.shared = PythonGlobals()
         self.runtime = None
         self.paused = None
+        self.jobs = {}
+
+    def _job(self, action, handle):
+        # Never pass a request's number to the operating system. The child
+        # object must have been registered in this particular session.
+        child = self.jobs.get(handle)
+        if child is None or action not in ("jobstatus", "jobkill", "jobterminate"):
+            return {"unsupported": "unknown job or job operation"}
+        code = child.poll()
+        if code is not None:
+            return {"code": code}
+        if action == "jobkill":
+            child.kill()
+        elif action == "jobterminate":
+            child.terminate()
+        return {"running": True}
 
     def names(self):
         return self.request["names"].copy()
@@ -99,17 +113,19 @@ class Session:
         self.log = []
         self.labels = set(request.get("labels") or ())
         try:
+            if "job" in request:
+                return self._job(request["job"], request["pid"])
+            # A nested "gams child.gms" runs the ordinary command line, which
+            # inherits OPENGAMS_BACKEND and selects an engine for the child.
+            cwd = str(Path.cwd())
+            if "start" in request:
+                child = start_command(request["start"], cwd, request["env"], find_file)
+                self.jobs[child.pid] = child
+                return {"pid": child.pid}
             if "command" in request:
-                command = request["command"]
-                cwd = str(Path.cwd())
-                plain, _ = _redirect(command, cwd)
-                if _is_program(plain, "gams", "gams.exe"):
-                    # Parse arguments and resolve the input here so even
-                    # an unavailable nested worker reports a missing file.
-                    # Never execute the Python CLI returned by this parser.
-                    _gams_command(plain, cwd, find_file)
-                    return {"unsupported": "nested model execution needs a Rust job"}
-                code, output = run_command(command, cwd, request["env"], find_file)
+                code, output = run_command(
+                    request["command"], cwd, request["env"], find_file
+                )
                 return {"code": code, "output": output}
             writes, changes = self._run()
             return {

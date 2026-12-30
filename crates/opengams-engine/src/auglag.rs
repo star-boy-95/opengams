@@ -471,6 +471,7 @@ impl Model<'_> {
             Some(Movement::Still)
         };
         let stopped = |ss| (if evidence.feasible { 7 } else { 6 }, ss);
+        let mut local_check = None;
         let (mut model_status, mut solve_status) = if out.interrupt == Some(Stop::Time)
             || clock.expired()
         {
@@ -489,7 +490,7 @@ impl Model<'_> {
         {
             (7, 1)
         } else {
-            match self.stationary(x, &rows, &duals, &reduced, clock) {
+            match self.stationary(x, &rows, &duals, &reduced, &mut local_check, clock) {
                 Some(true) => (2, 1),
                 Some(false) => (7, 1),
                 None if clock.expired() => stopped(3),
@@ -516,6 +517,7 @@ impl Model<'_> {
         Ok(Solution {
             objective: Some(x[0]),
             primal: out.x,
+            local_check,
             levels,
             duals,
             reduced,

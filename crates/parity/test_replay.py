@@ -10,6 +10,7 @@ from capture import inputs
 from reference import observe
 from run import (
     before_solve,
+    cache_suffix,
     classify,
     diff,
     metrics,
@@ -125,6 +126,15 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(row["user"], "unsupported")
             self.assertIsNone(row["claims"])
             self.assertIsNone(row["before_difference"])
+
+    def test_trusted_host_cache_separates_measured_process_and_scratch_inputs(self):
+        a, b = Path("/a"), Path("/b")
+        command = {"source": "execute.async 'example';"}
+        self.assertEqual(cache_suffix(command, True, a), ".pids.trusted.gz")
+        self.assertEqual(cache_suffix(command, False, a), ".gz")
+        job = {"source": "file f / '%GAMS.SCRDIR%name' /;"}
+        self.assertNotEqual(cache_suffix(job, True, a), cache_suffix(job, True, b))
+        self.assertEqual(cache_suffix(job, False, a), ".gz")
 
     def test_external_archive_clock_and_scratch_are_scoped(self):
         import zipfile
