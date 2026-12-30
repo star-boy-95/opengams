@@ -18,6 +18,51 @@ except ImportError:
 
 @unittest.skipIf(np is None, "NumPy is optional")
 class BulkCNSTests(unittest.TestCase):
+    def test_batch_proves_one_partial_or_retries_the_written_row(self):
+        rt = GAMSRuntime()
+        rt.run_source("""
+            Set i /1*1000/; Positive Variable p(i); Equation e(i);
+            e(i).. exp(log(p(i))) + p(i)**0.3 =e= 2;
+            Model m /all/;
+        """)
+        problem = rt.instantiate_model("m", "cns")
+        with patch.object(ir, "written_gradient", wraps=ir.written_gradient) as slow:
+            self.assertEqual(ir.complementarity_failures(problem, [1.0] * 1000), [])
+            slow.assert_not_called()
+
+        for term in ("(1e16+1-1e16-1)*p(i)", "1e16*p(i)+p(i)-1e16*p(i)-p(i)",
+                     "log(p(i))-log(p(i))", "exp(p(i))-exp(p(i))", "p(i)**0.3-p(i)**0.3"):
+            with self.subTest(term=term):
+                rt = GAMSRuntime()
+                rt.run_source(f"""
+                    Set i /1*1000/; Positive Variable p(i); Equation e(i);
+                    e(i).. 1e-8*(p(i)-1)+{term} =e= 0;
+                    Model m /all/;
+                """)
+                problem = rt.instantiate_model("m", "cns")
+                point = [0.5] + [1.0] * 999
+                expected = list(ir._square_failures(problem, point))
+                self.assertEqual(len(expected), 1)
+                self.assertEqual(ir.complementarity_failures(problem, point), expected)
+
+    def test_partial_bounds_include_the_analytic_slope(self):
+        from opengams.lang.enclosure import _Batch
+
+        p = NLVar(0)
+        for v in (0.25, 0.9, 1.0, 1.75, 4.0):
+            batch = _Batch([v])
+            for node, target in (
+                (NLUnaryOp("exp", p), math.exp(v)), (NLUnaryOp("log", p), 1 / v),
+                (NLUnaryOp("sqr", p), 2 * v), (NLBinOp("/", NLConst(2), p), -2 / v**2),
+                (NLBinOp("**", p, p), v**v * (1 + math.log(v))),
+                (NLBinOp("-", NLBinOp("*", p, p), p), 2 * v - 1),
+            ):
+                batch.remaining = 512
+                _, slope = batch.row(node)
+                low, high = next(batch.evaluate([slope]))
+                self.assertLessEqual(low, target)
+                self.assertGreaterEqual(high, target)
+
     def test_node_that_changes_the_point_leaves_all_rows_to_the_scalar_check(self):
         class Change(NLVar):
             def _forward(self, x, values):
@@ -89,7 +134,7 @@ class BulkCNSTests(unittest.TestCase):
         shared = x
         for _ in range(40):
             shared = NLBinOp("+", shared, shared)
-        for node in (NLAbsent(-1, -1, 1), NLUnaryOp("log", x), shared):
+        for node in (NLAbsent(-1, -1, 1), NLUnaryOp("tan", x), shared):
             batch.remaining = 512
             with self.assertRaises(ValueError):
                 batch.emit(node)
