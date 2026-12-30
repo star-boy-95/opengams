@@ -4,10 +4,15 @@
 //! as in the reference linear backends. Solver floats only suggest a basis.
 mod cost;
 mod dual;
+mod enclosed;
 mod projection;
 mod source;
 mod vertex;
-pub(crate) use source::{cancel_copies, confirms as confirms_source};
+pub(crate) use enclosed::{Program, Row as WrittenRow};
+pub(crate) use source::{
+    cancel_copies, confirms as confirms_source, irrational, limits, relaxation, target,
+    written_rows,
+};
 
 use super::decimal;
 use super::{Exact, Q, rational, small, violates};
@@ -359,6 +364,11 @@ impl Certificate {
             excess: rational(excess)?,
             small_problem: small_problem(p),
         })
+    }
+
+    /// The least signed objective that a proven optimum still allows.
+    pub(crate) fn allowed(&self, objective: f64) -> Option<Q> {
+        Some(&self.sign * rational(objective)? - &self.tolerance)
     }
 
     fn tighten(&self, bounds: &mut [Range], passes: usize) -> Option<()> {

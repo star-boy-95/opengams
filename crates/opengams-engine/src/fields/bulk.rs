@@ -129,6 +129,7 @@ impl Fields {
     }
     pub fn clear(&mut self, n: usize) {
         self.defaults[n] = self.base[n];
+        self.nonfinite[n] = false;
         self.values[n].clear();
     }
     pub fn reset(&mut self, n: usize, key: &Key) {

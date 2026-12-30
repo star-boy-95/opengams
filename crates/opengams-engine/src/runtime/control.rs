@@ -4,6 +4,7 @@ use super::{Env, Runtime};
 use crate::ast::{Control, Expr, Id, Key, Loop, Statement};
 use crate::error::{Diagnostic, Result};
 use crate::index::Domain;
+use crate::index::join::{MAX_VISITS, too_dense};
 use crate::proof::decimal;
 use crate::rational::Q;
 use num_traits::ToPrimitive;
@@ -258,28 +259,85 @@ impl Runtime<'_> {
                     }
                     return Ok(());
                 }
-                if size > 50_000_000 {
-                    return Err(Diagnostic::gap(line, "loop domain exceeds visit limit"));
-                }
-                let mut positions = vec![0; domain.axes.len()];
-                for _ in 0..size {
-                    for (n, axis) in domain.axes.iter().enumerate() {
-                        if let Some(slot) = scope.get_mut(axis) {
-                            slot.clone_from(&values[n][positions[n]]);
+                // The sets of the condition choose the tuples in advance.
+                // One that they left out can only be due after a change.
+                let chosen = if size > 16 {
+                    domain.chosen(self, env)?
+                } else {
+                    None
+                };
+                let mut last = None;
+                if let Some(chosen) = chosen {
+                    for tuple in chosen.tuples() {
+                        for (axis, key) in domain.axes.iter().zip(chosen.split(tuple)) {
+                            if let Some(slot) = scope.get_mut(axis) {
+                                slot.clear();
+                                slot.extend_from_slice(key);
+                            }
+                        }
+                        if !std::mem::replace(&mut checked, true) {
+                            self.check_loop_conditions(&domain, env)?;
+                        }
+                        if domain.accepts(self, &mut scope)?
+                            && !self.pass(line, body, &mut scope)?
+                        {
+                            return Ok(());
+                        }
+                        if chosen.changed(self) {
+                            last = Some(tuple.to_vec());
+                            break;
                         }
                     }
-                    if !std::mem::replace(&mut checked, true) {
-                        self.check_loop_conditions(&domain, env)?;
+                    if last.is_none() {
+                        return Ok(());
                     }
-                    if domain.accepts(self, &mut scope)? && !self.pass(line, body, &mut scope)? {
-                        break;
+                }
+                if size > MAX_VISITS {
+                    return Err(too_dense(line, size));
+                }
+                if size == 0 {
+                    return Ok(());
+                }
+                // Go on behind the last tuple, or start with the first one.
+                let mut positions = vec![0; domain.axes.len()];
+                let mut skip = false;
+                if let Some(last) = last {
+                    let mut start = 0;
+                    for (at, keys) in positions.iter_mut().zip(&values) {
+                        let end = start + keys.first().map_or(1, Vec::len);
+                        let place = keys.binary_search_by(|k| k.as_slice().cmp(&last[start..end]));
+                        *at = place.unwrap_or_else(|n| n);
+                        start = end;
                     }
+                    skip = true;
+                }
+                loop {
+                    if !std::mem::take(&mut skip) {
+                        for (n, axis) in domain.axes.iter().enumerate() {
+                            if let Some(slot) = scope.get_mut(axis) {
+                                slot.clone_from(&values[n][positions[n]]);
+                            }
+                        }
+                        if !std::mem::replace(&mut checked, true) {
+                            self.check_loop_conditions(&domain, env)?;
+                        }
+                        if domain.accepts(self, &mut scope)?
+                            && !self.pass(line, body, &mut scope)?
+                        {
+                            break;
+                        }
+                    }
+                    let mut more = false;
                     for (n, k) in positions.iter_mut().enumerate().rev() {
                         *k += 1;
                         if *k < values[n].len() {
+                            more = true;
                             break;
                         }
                         *k = 0;
+                    }
+                    if !more {
+                        break;
                     }
                 }
             }

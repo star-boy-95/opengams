@@ -26,6 +26,8 @@ import economic_models
 import equivalence
 import gaps
 import listings
+import ordinary_linear
+import ordinary_models
 import output_files
 import snapshots
 import steel
@@ -48,6 +50,7 @@ GROUPS = (
     "random",
     "random-review",
     "models",
+    "ordinary",
     "listings",
     "steel",
     "manage",
@@ -132,6 +135,10 @@ def cases(group, args):
         yield from listings.cases()
     elif group == "models":
         yield from economic_models.cases()
+    elif group == "ordinary":
+        yield from ordinary_models.cases()
+        for name, source in ordinary_linear.cases():
+            yield name, {"source": source}, None
     elif group == "random-review":
         for seed in range(args.start, args.start + args.count):
             name, job = review(seed)
@@ -590,6 +597,7 @@ def report(work):
     public_run = []
     public_note = ""
     review_note = ""
+    ordinary_note = ""
     for group in groups:
         path = work / (group.replace(" ", "-") + ".jsonl")
         if path.exists():
@@ -606,6 +614,12 @@ def report(work):
                         f"found {sum(c['python'] == 'wrong' for c in checks)} incorrect Python and "
                         f"{sum(c['rust'] == 'wrong' for c in checks)} incorrect Rust verdicts in {len(checks)} cases.\n"
                         "Withholding a Python verdict still counts as a comparison difference.\n"
+                    )
+                if group == "ordinary":
+                    ordinary_note = (
+                        f"In {sum(r.get('confirmed', False) for r in data)} ordinary programs only Rust states a verdict. Python confirms\n"
+                        "each of them once the conditions of the model are computed beforehand\n"
+                        "as data, or without a gap. These are not flagged as claims.\n"
                     )
                 if group == "public":
                     public_run = data
@@ -706,9 +720,12 @@ corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
 The models group holds programs of an economist, small programs for single
 faults, statements without a semicolon and random variations with typing
 mistakes. Most of its programs with an error were written to be refused.
+The ordinary group holds generated models with computed data, such as shares
+and changes of units. No check may cost one of them its verdict.
 """
         + public_note
         + review_note
+        + ordinary_note
         + comparison
         + manage_note
         + gaps.note(fallback)
@@ -777,6 +794,21 @@ def measure(group, args, item):
             and 1 not in entry["claims"]["wrong"]
         ):
             entry["claims"]["wrong"].append(1)
+    if (
+        group == "ordinary"
+        and entry["claims"]
+        and any(entry["claims"].values())
+        and name.split(".")[0] in ordinary_linear.SHAPES
+    ):
+        # The reference withholds some of these. Ask it about the same model
+        # in another form, so that only claims without a proof are flagged.
+        again, _ = attempt({"source": ordinary_linear.restated(name)}, "python", args)
+        outcome = ordinary_linear.outcome
+        if "solves" in again and ordinary_linear.confirmed(
+            outcome(again), outcome(out)
+        ):
+            entry["claims"] = {kind: [] for kind in entry["claims"]}
+            entry["confirmed"] = True
     if not private and entry["user_reason"] == "output bytes unavailable":
         # Legacy caches store just hashes. Replay without
         # replacing the original observation or timings.

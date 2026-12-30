@@ -265,38 +265,53 @@ fn gap_text(gap: f64) -> String {
     }
 }
 
-impl Decisions {
-    /// Sign of the difference in the original comparison. An interval
-    /// containing zero cannot decide a branch unless it is a singleton.
-    pub(crate) fn check_condition(&mut self, ops: &[Step], op: crate::arithmetic::Op, found: bool) {
-        let difference = if ops
-            .iter()
-            .any(|s| matches!(s, Step::Number(v) if v.is_infinite()))
+/// Whether the difference in the original comparison has the sign that
+/// was found. An interval containing zero cannot decide a branch unless
+/// it is a singleton.
+pub(crate) fn settles(ops: &[Step], op: Op, found: bool) -> bool {
+    // An omitted record is zero, where the sine and others are exact. Their
+    // enclosure allows for an error of the library even there.
+    let mut exact: Vec<Step> = Vec::with_capacity(ops.len());
+    for &step in ops {
+        if let Step::Function(name) = step
+            && let Some(Step::Number(x)) = exact.last_mut()
+            && let Some(value) = super::rational(*x)
+                .and_then(|q| super::special_value(name, &q))
+                .and_then(|v| Some((v.to_f64()?, v)))
+                .filter(|(f, v)| super::rational(*f).as_ref() == Some(v))
         {
-            extended_difference(ops)
+            *x = value.0;
         } else {
-            bounds(ops, &[])
-        };
-        let settled = difference.is_some_and(|[lo, hi]| {
-            if lo <= 0. && hi >= 0. && lo < hi {
-                return false;
-            }
-            crate::arithmetic::binary(op, lo, 0., 0)
-                .is_ok_and(|v| crate::arithmetic::truth(v) == found)
-        });
-        // The program compares decimals. If they agree with the branch
-        // taken, their rounding to binary does not matter.
-        let written = || {
-            Exact::with_numbers(ops, super::decimal).is_some_and(|form| {
-                let sign = form.offset.signum().to_f64();
-                form.constant()
-                    && sign.is_some_and(|v| {
-                        crate::arithmetic::binary(op, v, 0., 0)
-                            .is_ok_and(|v| crate::arithmetic::truth(v) == found)
-                    })
-            })
-        };
-        self.condition |= !settled && !written();
+            exact.push(step);
+        }
+    }
+    let ops = &exact[..];
+    let agrees = |sign| {
+        crate::arithmetic::binary(op, sign, 0., 0)
+            .is_ok_and(|v| crate::arithmetic::truth(v) == found)
+    };
+    let difference = if ops
+        .iter()
+        .any(|s| matches!(s, Step::Number(v) if v.is_infinite()))
+    {
+        extended_difference(ops)
+    } else {
+        bounds(ops, &[])
+    };
+    if difference.is_some_and(|[lo, hi]| (lo > 0. || hi < 0. || lo == hi) && agrees(lo)) {
+        return true;
+    }
+    // The program compares decimals. If they agree with the branch
+    // taken, their rounding to binary does not matter.
+    Exact::with_numbers(ops, super::decimal)
+        .filter(Exact::constant)
+        .and_then(|form| form.offset.signum().to_f64())
+        .is_some_and(agrees)
+}
+
+impl Decisions {
+    pub(crate) fn uncertain_condition(&mut self) {
+        self.condition = true;
     }
 
     pub fn undefined(&mut self) {

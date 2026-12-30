@@ -2,15 +2,17 @@
 //! A small error in a slope or offset need not imply a small objective
 //! error. Eliminate and propagate the relaxed rows in exact arithmetic so
 //! that large multipliers cannot hide the effect of coefficient rounding.
-use super::{Certificate, Cut, Exact, Range, decimal, rational, small};
-use crate::algebra::Step;
+use super::{Certificate, Cut, Exact, Q, Range, decimal, enclosed, rational, small};
+use crate::algebra::{Affine, Step};
 use crate::arithmetic::Op;
-use crate::generate::Problem;
+use crate::generate::{Column, Problem};
 use crate::proof::quadratic::{Coefficient, affine_terms};
 use crate::results::Solution;
-use num_traits::{Signed, Zero};
+use num_traits::{Signed, ToPrimitive, Zero};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
+
+const BUDGET: usize = 2_000_000;
 
 /// If x=y is a written constraint, f(x)-f(y) is exactly zero. Treating
 /// the two copies of a coefficient independently can otherwise lose every
@@ -126,29 +128,149 @@ fn side(terms: &[Coefficient], bounds: &[Range], negate: bool) -> Option<Cut> {
     Some(Cut { sense: "l", form })
 }
 
+impl Certificate {
+    /// What a proof has to reach for the claimed optimum or bound. With
+    /// irrational data the exact value is not a float, so even a gap of
+    /// zero leaves room for its rounding.
+    fn target(&self, claim: &Solution) -> Option<Q> {
+        let value = match claim.model_status {
+            8 => claim.bound?,
+            _ => claim.objective?,
+        };
+        let rounding = rational(1e-12 * value.abs().max(1.))?;
+        let mut least = &self.sign * rational(value)? - rounding;
+        if claim.model_status != 8 {
+            least -= &self.tolerance;
+        }
+        Some(least)
+    }
+}
+
+/// The signed value that a proof has to reach for a claimed optimum or
+/// bound of a model with irrational coefficients.
+pub(crate) fn target(p: &Problem, maximize: bool, claim: &Solution) -> Option<Q> {
+    Certificate::new(p, maximize, claim.objective?)?.target(claim)
+}
+
+/// The rows with operations outside ordinary affine arithmetic, such as a
+/// logarithm or a square root of the data.
+fn irrational_rows(p: &Problem) -> Vec<usize> {
+    let rational = |s: &Step| {
+        matches!(
+            s,
+            Step::Number(_)
+                | Step::Column(_)
+                | Step::Absent(_)
+                | Step::Neg
+                | Step::Binary(Op::Add | Op::Sub | Op::Mul | Op::Div)
+        )
+    };
+    (0..p.rows.len())
+        .filter(|&i| {
+            let r = &p.rows[i];
+            r.sense != "n"
+                && !r.expression.iter().all(rational)
+                && Exact::with_numbers(&r.expression, decimal).is_none()
+        })
+        .collect()
+}
+
+pub(crate) fn irrational(p: &Problem) -> bool {
+    !irrational_rows(p).is_empty()
+}
+
+/// The bounds of the columns as written, rounded outward.
+pub(crate) fn limits(cols: &[Column]) -> Option<Vec<enclosed::Limits>> {
+    let end = |x: f64| x.is_finite().then(|| decimal(x));
+    cols.iter()
+        .map(|v| {
+            enclosed::limits(&Range {
+                lower: end(v.lo).map_or(Some(None), |q| q.map(Some))?,
+                upper: end(v.up).map_or(Some(None), |q| q.map(Some))?,
+                integer: v.integer,
+            })
+        })
+        .collect()
+}
+
+/// Every row as written, with its coefficients enclosed.
+pub(crate) fn written_rows(p: &Problem) -> Option<Vec<enclosed::Row>> {
+    let mut rows = Certificate::new(p, false, 0.)?
+        .rows
+        .iter()
+        .map(enclosed::Row::cut)
+        .collect::<Option<Vec<_>>>()?;
+    let mut budget = BUDGET;
+    for i in irrational_rows(p) {
+        let row = &p.rows[i];
+        rows[i] =
+            enclosed::Row::written(row.sense, &affine_terms(p, &row.expression, &mut budget)?)?;
+    }
+    Some(rows)
+}
+
+/// A model with rational coefficients that contains every point of the
+/// written one. Each irrational row becomes a slightly weaker inequality,
+/// an equality becomes two. None if there is no such row, or if a column
+/// without any limit has a rounded coefficient.
+pub(crate) fn relaxation(p: &Problem) -> Option<Problem> {
+    let changed = irrational_rows(p);
+    if changed.is_empty() {
+        return None;
+    }
+    let cert = Certificate::new(p, false, 0.)?;
+    let mut bounds = cert.bounds.clone();
+    if bounds
+        .iter()
+        .any(|r| r.lower.is_none() && r.upper.is_none())
+    {
+        // The other rows may limit a column that is defined by them.
+        let mut exact = cert;
+        for &i in &changed {
+            exact.rows[i].sense = "n";
+        }
+        exact.tighten(&mut bounds, 3)?;
+    }
+    let mut budget = BUDGET;
+    let mut out = p.clone();
+    let mut added = Vec::new();
+    for i in changed {
+        let row = &p.rows[i];
+        let mut terms = affine_terms(p, &row.expression, &mut budget)?;
+        for c in terms.iter_mut().filter(|c| c.column.is_some()) {
+            // The new rows are read as decimals, like any other model.
+            if c.lo == c.hi {
+                c.lo = decimal(c.lo.to_f64()?)?;
+                c.hi = c.lo.clone();
+            } else {
+                c.lo = decimal(c.lo.to_f64()?.next_down())?;
+                c.hi = decimal(c.hi.to_f64()?.next_up())?;
+            }
+        }
+        out.rows[i].sense = "n";
+        for negate in [false, true] {
+            if row.sense == (if negate { "l" } else { "g" }) {
+                continue;
+            }
+            let cut = side(&terms, &bounds, negate)?;
+            let constant = crate::proof::outward_pair(&cut.form.offset)?[0].next_down();
+            let mut affine = Affine::default();
+            affine.constant = constant;
+            for (&j, a) in &cut.form.coefficients {
+                affine = affine.add(Affine::column(j).scaled(a.to_f64()?), false);
+            }
+            added.push(row.replaced("l", affine));
+        }
+    }
+    out.rows.extend(added);
+    Some(out)
+}
+
 /// Rational expressions are already part of the exact certificate.
 /// Only inspect the fallback for operations outside ordinary affine
 /// arithmetic, such as a logarithm or a square root in the source.
 pub(crate) fn confirms(p: &Problem, maximize: bool, out: &Solution) -> Option<()> {
-    let mut changed = Vec::new();
-    for (i, r) in p.rows.iter().enumerate() {
-        if r.sense == "n"
-            || r.expression.iter().all(|s| {
-                matches!(
-                    s,
-                    Step::Number(_)
-                        | Step::Column(_)
-                        | Step::Absent(_)
-                        | Step::Neg
-                        | Step::Binary(Op::Add | Op::Sub | Op::Mul | Op::Div)
-                )
-            })
-            || Exact::with_numbers(&r.expression, decimal).is_some()
-        {
-            continue;
-        }
-        changed.push(i);
-    }
+    let changed = irrational_rows(p);
     if changed.is_empty() {
         return Some(());
     }
@@ -157,34 +279,55 @@ pub(crate) fn confirms(p: &Problem, maximize: bool, out: &Solution) -> Option<()
     if prices.len() != p.rows.len() {
         prices = vec![0.; p.rows.len()];
     }
+    let infeasible = matches!(out.model_status, 4 | 10);
+    // For a bound claim, any counterexample has to lie on the improving
+    // side of this cutoff. This supplies a finite endpoint even when the
+    // objective itself appears with an uncertain slope and no other bound.
+    let target = if infeasible {
+        None
+    } else {
+        Some(cert.target(out)?)
+    };
+    let mut budget = BUDGET;
+    let written = changed
+        .iter()
+        .map(|&i| affine_terms(p, &p.rows[i].expression, &mut budget))
+        .collect::<Option<Vec<_>>>()?;
+    if let Some(target) = &target {
+        let mut rows = cert
+            .rows
+            .iter()
+            .map(enclosed::Row::cut)
+            .collect::<Option<Vec<_>>>()?;
+        for (&i, terms) in changed.iter().zip(&written) {
+            rows[i] = enclosed::Row::written(p.rows[i].sense, terms)?;
+        }
+        if cert
+            .program(rows)
+            .and_then(|program| program.lower_bound(&prices))
+            .and_then(rational)
+            .is_some_and(|bound| bound >= *target)
+        {
+            return Some(());
+        }
+    }
     for &i in &changed {
         cert.rows[i].sense = "n";
     }
     // Only the exact rows may supply bounds for making the relaxation.
     let mut bounds = cert.bounds.clone();
-    let infeasible = matches!(out.model_status, 4 | 10);
     if cert.tighten(&mut bounds, 8).is_none() {
         return infeasible.then_some(());
     }
-    // For a bound claim, any counterexample has to lie on the improving
-    // side of this cutoff. This supplies a finite endpoint even when the
-    // objective itself appears with an uncertain slope and no other bound.
-    let target = match out.model_status {
-        4 | 10 => None,
-        8 => Some(&cert.sign * rational(out.bound?)?),
-        _ => Some(&cert.sign * rational(out.objective?)? - &cert.tolerance),
-    };
     if let Some(value) = &target {
         bounds.first_mut()?.restrict(!maximize, &cert.sign * value);
         if cert.tighten(&mut bounds, 8).is_none() {
             return Some(());
         }
     }
-    let mut budget = 2_000_000;
     let mut equalities = None;
-    for i in changed {
+    for (i, mut terms) in changed.into_iter().zip(written) {
         let row = &p.rows[i];
-        let mut terms = affine_terms(p, &row.expression, &mut budget)?;
         if terms.iter().any(|c| {
             c.lo != c.hi
                 && c.column

@@ -908,6 +908,57 @@ mod tests {
     }
 
     #[test]
+    fn a_constant_in_the_objective_does_not_excuse_a_lost_coefficient() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        // As written the coefficient is 1e-10 and x = 1 is feasible. In
+        // binary64 it is 5.4e-10, which stops x at 0.18.
+        let lost = "1e6*(sqrt(2)*sqrt(2)-2+1e-16)*x+y=l=1e-10";
+        let solve = |objective: &str, row: &str| {
+            let out = run(&Job {
+                source: format!(
+                    "positive variables x,y; variables z,w; x.up=1; equations f,g,h;
+                     g..{row}; {objective}; model m/all/; solve m using qcp max z;"
+                ),
+                ..Default::default()
+            });
+            assert!(out["solves"][0].is_object(), "{out}");
+            out["solves"][0]["model_status"].clone()
+        };
+        let direct = "f..z=e=1e10+x+0.01*sqr(x); h..w=e=0";
+        let chained = "f..z=e=w; h..w=e=1e10+x+0.01*sqr(x)";
+        for objective in [direct, chained] {
+            assert_eq!(solve(objective, lost), 7, "{objective}");
+            assert_eq!(solve(objective, "0.3*x+y=l=0.1"), 2, "{objective}");
+        }
+    }
+
+    #[test]
+    fn a_time_limit_in_a_check_ends_only_the_solve() {
+        if !ipopt::available() {
+            return;
+        }
+        // Some of these limits run out while the end point is checked.
+        for limit in 1..40 {
+            let out = run(&Job {
+                source: format!(
+                    "set i/1*40/; variables x(i),z; equation f; scalar after;
+                     f..z=e=sum(i,sqr(sqr(x(i))-ord(i)/9))+sum(i,x(i)*x(i++1))/50;
+                     x.l(i)=0.1; model m/all/; m.reslim={limit}/2000;
+                     solve m using nlp min z; after=1;"
+                ),
+                ..Default::default()
+            });
+            assert!(
+                out["error"].is_null() && out["unsupported"].is_null(),
+                "{out}"
+            );
+            assert!(out["solves"][0].is_object(), "{limit}: {out}");
+        }
+    }
+
+    #[test]
     fn conflicting_bounds_have_no_candidate() {
         let out = run(&Job {
             source: "variables x,z; x.lo=2; x.up=1; equation f; f.. z=e=sqr(x);

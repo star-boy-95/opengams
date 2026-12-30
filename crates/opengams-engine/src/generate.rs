@@ -1,7 +1,6 @@
 //! Expand equation domains into ordered rows and assign columns at first
 //! use. The objective, when present, is column zero.
 mod conditions;
-mod heads;
 mod infinite;
 mod matching;
 mod order;
@@ -68,6 +67,22 @@ pub struct Row {
     pub pair: Option<usize>,
 }
 impl Row {
+    /// Another linear row in the place of this one. Its source is the sum
+    /// of its terms.
+    #[cfg(feature = "native")]
+    pub(crate) fn replaced(&self, sense: &'static str, affine: Affine) -> Self {
+        let mut expression = Vec::new();
+        affine.append(&mut expression);
+        Self {
+            sense,
+            folded: expression.clone(),
+            expression,
+            level_shift: 0.,
+            rhs: -affine.constant,
+            affine: Some(affine),
+            ..self.clone()
+        }
+    }
     pub fn residual(&self, x: &[f64]) -> Result<f64> {
         if let Some(a) = &self.affine {
             a.value(x)
@@ -580,7 +595,7 @@ impl<'a> Builder<'a> {
                 };
                 let checks = conditions::deferred(rt, &mut domain);
                 if sum && checks.is_empty() {
-                    domain.filter_sum(rt, body, env, true);
+                    domain.filter_sum(rt, body, env);
                 }
                 let start = ops.len();
                 let mut original = self.planner.arrange(id, &mut domain);
@@ -602,10 +617,8 @@ impl<'a> Builder<'a> {
                     {
                         return Ok(());
                     }
-                    for &cond in &checks {
-                        if !self.decision(rt, cond, scope, ops)? {
-                            return Ok(());
-                        }
+                    if !self.all(rt, &checks, scope, ops)? {
+                        return Ok(());
                     }
                     let offset = ops.len();
                     self.expr(rt, body, scope, ops)?;
@@ -836,14 +849,11 @@ impl<'a> Builder<'a> {
         // A row that a rounded condition adds or removes makes another
         // model, so its sign needs the same proof as one in a sum.
         let checks = conditions::deferred(rt, &mut plan);
-        let condition = eq.condition.filter(|_| checks.is_empty());
         let validate = rt.key_check(name, &f.domain, line, true);
         let mut seen = HashSet::new();
-        heads::walk(rt, eq, condition, &plan, &mut |env| {
-            for &check in &checks {
-                if !self.decision(rt, check, env, &mut Vec::new())? {
-                    return Ok(());
-                }
+        plan.walk(rt, &Env::new(), &mut |env| {
+            if !self.all(rt, &checks, env, &mut Vec::new())? {
+                return Ok(());
             }
             let Some(key) = rt.key(&head.args, env)? else {
                 return Ok(());

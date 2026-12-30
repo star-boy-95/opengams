@@ -114,8 +114,9 @@ impl Planner {
             .special
             .entry((r.name.clone(), slot))
             .or_insert_with(|| {
-                !field.defaults[slot].is_finite()
-                    || field.values[slot].values().any(|v| !v.is_finite())
+                field.special(slot)
+                    && (!field.defaults[slot].is_finite()
+                        || field.values[slot].values().any(|v| !v.is_finite()))
             })
     }
 

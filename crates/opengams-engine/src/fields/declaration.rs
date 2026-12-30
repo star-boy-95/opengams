@@ -51,6 +51,7 @@ impl Fields {
                 for (i, &v) in row.iter().enumerate() {
                     if let Some(x) = v {
                         if x.to_bits() != self.base[i].to_bits() {
+                            self.nonfinite[i] |= !x.is_finite();
                             self.values[i].insert(key.clone(), x);
                         } else if matches!(i, LOWER | UPPER) {
                             self.explicit_bounds.insert((i, key.clone()));

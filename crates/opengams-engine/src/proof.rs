@@ -31,7 +31,7 @@ pub(crate) mod uncertainty;
 mod constants;
 #[cfg(feature = "native")]
 pub(crate) use constants::without_constant_rows;
-pub(crate) use constants::{Decisions, sign};
+pub(crate) use constants::{Decisions, settles, sign};
 
 /// Find an affine equality that still fixes the objective after fixing
 /// columns and reconstructing all coefficients of the original equation.
@@ -88,6 +88,27 @@ struct Exact {
     offset: Q,
     coefficients: BTreeMap<usize, Q>,
 }
+/// The root of a square of a rational number.
+fn square_root(x: &Q) -> Option<Q> {
+    if x.is_negative() {
+        return None;
+    }
+    let root = Q::from_integer(x.numer().sqrt()) / Q::from_integer(x.denom().sqrt());
+    (root.pow(2) == *x).then_some(root)
+}
+
+/// The points at which an elementary function is known without rounding.
+fn special_value(name: &str, x: &Q) -> Option<Q> {
+    match name {
+        "sqrt" => square_root(x),
+        "sin" | "tan" | "arcsin" | "arctan" | "sinh" | "tanh" if x.is_zero() => Some(Q::zero()),
+        "cos" | "cosh" | "exp" if x.is_zero() => Some(Q::one()),
+        "errorf" if x.is_zero() => Q::from_float(0.5),
+        "log" | "log2" | "log10" if x.is_one() => Some(Q::zero()),
+        _ => None,
+    }
+}
+
 impl Exact {
     fn number(x: Q) -> Self {
         Self {
@@ -159,6 +180,13 @@ impl Exact {
             }
             Op::Pow if b.constant() && b.offset.is_one() => Some(self),
             Op::Pow if b.constant() && b.offset.is_zero() => Some(Self::number(Q::one())),
+            Op::Pow
+                if b.constant()
+                    && self.constant()
+                    && Q::from_float(0.5).as_ref() == Some(&b.offset) =>
+            {
+                square_root(&self.offset).map(Self::number)
+            }
             Op::Pow if b.constant() && self.constant() && b.offset.is_integer() => {
                 let power = b.offset.to_integer().to_i32()?;
                 if !(-32..=32).contains(&power) || power < 0 && self.offset.is_zero() {
@@ -262,7 +290,7 @@ impl Exact {
                         "round" => a.offset.round(),
                         "frac" => a.offset.fract(),
                         "sqr" => a.offset.pow(2),
-                        _ => return None,
+                        _ => special_value(name, &a.offset)?,
                     };
                     if !small(&value) {
                         return None;

@@ -3,9 +3,12 @@
 mod membership;
 use crate::arithmetic::{number, truth};
 use crate::ast::{Key, Labels};
+use crate::error::Result;
 use serde_json::{Value, json};
-use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Bound::{Included, Unbounded};
+use std::rc::Rc;
 
 /// Lazy secondary indexes for the common cases where the remaining
 /// free position is not the final one. Existing indexes receive point
@@ -14,6 +17,45 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub struct Reverse {
     binary: OnceCell<BTreeSet<[u32; 2]>>,
     ternary: [OnceCell<BTreeSet<[u32; 3]>>; 2],
+    wide: OnceCell<Box<Index>>,
+    distinct: RefCell<(usize, Rc<[usize]>)>,
+}
+
+/// The keys of any other selection, with the chosen positions first.
+/// Each selection that a program uses adds one index to the chain.
+#[derive(Debug)]
+struct Index {
+    positions: Vec<usize>,
+    keys: BTreeSet<Key>,
+    next: OnceCell<Box<Index>>,
+}
+
+impl Index {
+    fn arrange(positions: &[usize], key: &[u32]) -> Key {
+        let chosen = positions.iter().filter_map(|&n| key.get(n));
+        let rest = key.iter().enumerate();
+        let rest = rest.filter(|(n, _)| !positions.contains(n));
+        chosen
+            .chain(rest.map(|(_, label)| label))
+            .copied()
+            .collect()
+    }
+}
+
+fn starting<'a>(
+    keys: impl Iterator<Item = &'a [u32]>,
+    fixed: &[u32],
+    visit: &mut dyn FnMut(&[u32]) -> Result<bool>,
+) -> Result<()> {
+    for key in keys {
+        let Some(tail) = key.strip_prefix(fixed) else {
+            break;
+        };
+        if !visit(tail)? {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn permute([a, b, c]: [u32; 3], axis: usize) -> [u32; 3] {
@@ -60,7 +102,73 @@ impl Reverse {
             _ => None,
         }
     }
+    /// Visit the keys with the given labels at `positions`, which ascend,
+    /// in label order until `visit` returns false. It gets the labels at
+    /// the other positions.
+    pub(crate) fn matching<V>(
+        &self,
+        rows: &BTreeMap<Key, V>,
+        width: usize,
+        positions: &[usize],
+        fixed: &[u32],
+        visit: &mut dyn FnMut(&[u32]) -> Result<bool>,
+    ) -> Result<()> {
+        if positions.iter().enumerate().all(|(n, &p)| n == p) {
+            let keys = rows.range::<[u32], _>((Included(fixed), Unbounded));
+            return starting(keys.map(|(k, _)| k.as_slice()), fixed, visit);
+        }
+        let axis = match (width, positions) {
+            (2, [1]) | (3, [1, 2]) => Some(0),
+            (3, [0, 2]) => Some(1),
+            _ => None,
+        };
+        if let Some(axis) = axis
+            && let Some(labels) = self.remaining(rows, axis, fixed)
+        {
+            for label in labels {
+                if !visit(&[label])? {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        let mut place = &self.wide;
+        loop {
+            let index = place.get_or_init(|| {
+                Box::new(Index {
+                    positions: positions.to_vec(),
+                    keys: rows.keys().map(|k| Index::arrange(positions, k)).collect(),
+                    next: OnceCell::new(),
+                })
+            });
+            if index.positions == positions {
+                let keys = index.keys.range::<[u32], _>((Included(fixed), Unbounded));
+                return starting(keys.map(Vec::as_slice), fixed, visit);
+            }
+            place = &index.next;
+        }
+    }
+    /// The number of different labels at each position. It steers the join
+    /// order, and is counted again once the size has doubled or halved.
+    pub(crate) fn distinct<V>(&self, rows: &BTreeMap<Key, V>, width: usize) -> Rc<[usize]> {
+        let mut known = self.distinct.borrow_mut();
+        let (size, n) = (known.0, rows.len());
+        if known.1.len() != width || size > 2 * n || 2 * n > 4 * size {
+            let mut last = vec![None; width];
+            let mut seen = vec![HashSet::new(); width];
+            for key in rows.keys() {
+                for ((labels, last), &label) in seen.iter_mut().zip(&mut last).zip(key) {
+                    if last.replace(label) != Some(label) {
+                        labels.insert(label);
+                    }
+                }
+            }
+            *known = (n, seen.iter().map(|labels| labels.len().max(1)).collect());
+        }
+        known.1.clone()
+    }
     pub fn invalidate(&mut self) {
+        self.wide.take();
         self.binary.take();
         for index in &mut self.ternary {
             index.take();
@@ -81,6 +189,15 @@ impl Reverse {
                 }
             }
             _ => (),
+        }
+        let mut place = &mut self.wide;
+        while let Some(index) = place.get_mut() {
+            set_member(
+                &mut index.keys,
+                Index::arrange(&index.positions, key),
+                present,
+            );
+            place = &mut index.next;
         }
     }
 }
@@ -178,6 +295,9 @@ pub struct Set {
     pub ordered: OnceCell<Vec<Key>>,
     pub(crate) membership: OnceCell<Option<membership::Members>>,
     pub(crate) parents: membership::Parents,
+    /// Goes up with every change that can add members, by which a loop
+    /// notices that more tuples may meet its condition.
+    pub(crate) grown: u64,
 }
 
 impl Set {
@@ -200,10 +320,28 @@ impl Set {
     }
     pub fn invalidate(&mut self) {
         self.reverse.invalidate();
+        self.grown += 1;
+        self.renumber();
+    }
+    fn renumber(&mut self) {
         self.positions.take();
         self.ordered.take();
         self.membership.take();
         self.parents = Default::default();
+    }
+    /// Add or remove one member and keep the secondary indexes.
+    pub(crate) fn put(&mut self, key: Key, member: bool) {
+        if self.elements.contains_key(&key) == member {
+            return;
+        }
+        self.renumber();
+        self.reverse.update(&key, member);
+        if member {
+            self.grown += 1;
+            self.elements.insert(key, String::new());
+        } else {
+            self.elements.remove(&key);
+        }
     }
     pub fn position(&self, key: &[u32]) -> Option<usize> {
         if let Some(place) = self.interval_position(key) {

@@ -297,7 +297,11 @@ impl Search<'_> {
         } else {
             estimate.min(incumbent)
         };
-        target -= TOL * self.scale() * if self.enough(target) { 1e-3 } else { 1. };
+        target -= if self.enough(target) {
+            (1e-3 * TOL * self.scale()).min(self.allowance(incumbent))
+        } else {
+            TOL * self.scale()
+        };
         let mut cuts = Vec::new();
         let mut point = start.to_vec();
         let mut other = None;

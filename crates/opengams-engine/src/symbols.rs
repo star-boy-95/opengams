@@ -182,6 +182,16 @@ impl Env {
             });
         }
     }
+    /// Bind a name whose labels follow. Its place holds until another
+    /// name is bound.
+    pub(crate) fn place(&mut self, name: &str, width: usize, implied: bool) -> usize {
+        self.bind(name, Vec::with_capacity(width), implied);
+        let found = self.0.iter().position(|b| same(&b.name, name));
+        found.unwrap_or(self.0.len())
+    }
+    pub(crate) fn key_at(&mut self, place: usize) -> Option<&mut Key> {
+        self.0.get_mut(place).map(|b| &mut b.key)
+    }
     pub fn get(&self, name: &str) -> Option<&Key> {
         self.find(name).map(|b| &b.key)
     }
