@@ -6,7 +6,7 @@ OpenGAMS 0.7.0 adds a new, optional engine written in Rust (`opengams-fast`). It
 
 ## Whom it helps
 
-The Rust engine helps most on **large models with many assignments, loops and solves**, such as multi-year CGE models. On one computer, a multi-year CGE project with 39 solves took 34 seconds in Rust and 194 seconds in Python 0.6.4, so it ran more than five times as fast. With `opengams run`, generated CGE, energy and growth models and a loop of 500 solves were 1.6 to 4 times faster than Python 0.6.5 on a busy server. They needed about as much memory as in Python, because all results are handed over to Python at the end.
+The Rust engine helps most on **large models with many assignments, loops and solves**, such as multi-year CGE models. On one server, a multi-year CGE project with 39 solves took 36 seconds in Rust and 169 seconds in Python 0.6.5, so Rust was more than four times as fast. The Python engine of 0.7.0 took about 225 seconds, because it checks each equation more exactly. With `opengams run`, generated CGE, energy and growth models and a loop of 500 solves were 1.6 to 4 times faster than Python 0.6.5 on a busy server. They needed about as much memory as in Python, because all results are handed over to Python at the end.
 
 Programs that spend their time in one long solve, in proving the optimum of small integer models, or in Excel files and Python code gain little.
 
