@@ -1,7 +1,7 @@
 //! Functions of the calling program that take part in solves. They are not
 //! external code: the GAMS program can neither name nor trigger them, so
 //! they do not depend on `allow_exec`.
-use crate::arithmetic::{number, read_number};
+use crate::arithmetic::read_number;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::Problem;
