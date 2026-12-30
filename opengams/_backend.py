@@ -182,6 +182,35 @@ def run(rt, source, *, manage_targets=None, on_report=None):
     return rt.ctx
 
 
+def solve(problem, solver=None, *, written=False):
+    """Solve a finished problem in Rust, or return None if Python has to do it.
+
+    ``written`` takes the equations as the user wrote them, so that the result is checked on those."""
+    mode, engine = select()
+    if engine is None:
+        return None
+    from opengams._native_results import diagnostic
+    from opengams._native_solve import answer, program, renamed, runtime
+
+    rt = runtime(solver)
+    try:
+        if problem.options.get("ipopt_options"):
+            raise NotSupportedError("ipopt_options work only with the Python engine")
+        source = program(problem, rt, written)
+    except NotSupportedError as exc:
+        if mode == "auto":
+            fallback(exc.message)
+            return None
+        raise NotSupportedError(f"Not supported by the Rust engine: {exc.message}") from exc
+    out = _attempt(rt, source, output="detailed")
+    if out is None:
+        return None
+    if "error" in out:  # its line is one of the generated program
+        error = out["error"] | {"message": renamed(out["error"]["message"], problem)}
+        raise diagnostic(error | {"line": 0, "col": 0, "file": None, "chain": []})
+    return answer(problem, out["solves"][-1])
+
+
 def export(rt, source, form):
     """The last model of the program as LP or MPS text, or None if it has no Solve statement, and the
     names of the program's parameters. Nothing is solved unless a later statement can depend on it."""

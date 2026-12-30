@@ -1039,6 +1039,8 @@ class StartTests(unittest.TestCase):
             "import opengams\n"
             "from opengams import *\n"
             "assert all(hasattr(opengams, n) for n in opengams.__all__) and opengams.solvers.registry\n"
+            "assert opengams.lang.runtime.GAMSRuntime and opengams.gdx.binary and opengams.solvers.ipopt and opengams.reporting.listing\n"
+            "assert not hasattr(opengams.lang, 'nothing')\n"
             "assert not hasattr(opengams, 'nothing') and not hasattr(opengams, '__main__')\n"
             "print(run_gams('Scalar a /2/;').params['a'].get(()))"
         )

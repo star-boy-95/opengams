@@ -1804,4 +1804,7 @@ DEFAULT_REGISTRY = SolverRegistry()
 
 
 def solve_problem(problem: OptimizationProblem, solver_name: Optional[str] = None) -> SolveResult:
-    return DEFAULT_REGISTRY.solve(problem, solver_name=solver_name)
+    from opengams import _backend
+
+    result = _backend.solve(problem, solver_name)
+    return DEFAULT_REGISTRY.solve(problem, solver_name=solver_name) if result is None else result

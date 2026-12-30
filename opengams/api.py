@@ -53,10 +53,8 @@ from opengams.lang.ad import (
     sym_unary_func,
     sym_var,
 )
-from opengams.lang.parser import RESERVED_WORDS
-from opengams.lang.preprocessor import _CODE_BLOCK, _VARIABLE, preprocess_gams
-from opengams.lang.runtime import ExecutionContext, GAMSRuntime
-from opengams.solvers.registry import solve_problem
+from opengams.lang.context import ExecutionContext
+from opengams.lang.session import Runtime
 
 
 def _fmt_gams_float(val: float) -> str:
@@ -259,6 +257,8 @@ _GAMS_RESERVED = re.compile(
 
 def _gams_identifier(name: str) -> str:
     """The name itself where GAMS allows it, else an identifier close to it."""
+    from opengams.lang.parser import RESERVED_WORDS
+
     if not re.fullmatch("[A-Za-z][A-Za-z0-9_]{0,62}", name):
         name = re.sub("[^A-Za-z0-9]+", "_", name).strip("_")[:50]
         name = name if name[:1].isalpha() else f"n{name}"
@@ -293,6 +293,8 @@ def _stays(text: str) -> bool:
     """Whether the preprocessor leaves the text alone: it replaces known %names% and runs embedded code, also between quotes."""
     if "%" not in text and "embeddedcode" not in text.lower():
         return True
+    from opengams.lang.preprocessor import preprocess_gams
+
     line = f"x {text}"
     try:
         return preprocess_gams(line).text == line
@@ -313,6 +315,8 @@ def _gams_text(text: str) -> str:
     text = " ".join(text.split())
     if _stays(text):
         return text
+    from opengams.lang.preprocessor import _CODE_BLOCK, _VARIABLE
+
     text = _VARIABLE.sub(lambda match: match[0].replace("%", "% "), text)
     return _CODE_BLOCK.sub(lambda match: match[0].replace(":", " "), text)
 
@@ -429,7 +433,7 @@ class Container:
         param_overrides: Optional[dict[str, Any]] = None,
     ) -> ExecutionContext:
         """Execute raw GAMS (.gms) source code directly."""
-        rt = GAMSRuntime(forced_solver=solver, param_overrides=param_overrides)
+        rt = Runtime(forced_solver=solver, param_overrides=param_overrides)
         return rt.run_source(source)
 
 
@@ -979,7 +983,13 @@ class Model:
         options: Optional[dict[str, Any]] = None,
     ) -> SolveResult:
         prob = self.build_ir(options=options)
-        res = solve_problem(prob, solver_name=solver)
+        from opengams import _backend
+
+        res = _backend.solve(prob, solver, written=True)
+        if res is None:
+            from opengams.solvers.registry import DEFAULT_REGISTRY
+
+            res = DEFAULT_REGISTRY.solve(prob, solver_name=solver)
         self.last_problem = prob
         self.last_result = res
 
