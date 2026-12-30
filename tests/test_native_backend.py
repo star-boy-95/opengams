@@ -891,7 +891,7 @@ execute_unload 'result.gdx', a, b, c, z;
         self.assertEqual(*seen)
 
     def test_the_process_environment(self):
-        source = """scalar a, b, c, d, e, present, dropped;
+        source = """scalar a, b, c, d, e, f, g, present, dropped;
 $if setenv OgOne present=1;
 a=%sysenv.OgOne%;
 b=%sysenv.ogone%;
@@ -899,13 +899,26 @@ $setenv ogTwo 3
 c=%sysenv.OgTwo%;
 d=%sysenv.ogTWO%;
 e=%sysenv.ogTwo%;
+$setenv OGTWO 4
+f=%sysenv.ogTwo%;
+$dropenv OGTWO
+$if setenv ogTwo g=1;
 $dropenv OgOne
 $if not setenv OgOne dropped=1;"""
         for mode in ("python", "rust"):
             with self.subTest(mode=mode), backend(mode), patch.dict(os.environ, OgOne="1", OgTwo="2"):
                 params = opengams.run_gams(source).params
-                self.assertEqual([params[k].get(()) for k in ("a", "b", "c", "d", "e", "present", "dropped")],
-                                 [1, 1, 2, 2 if os.name == "nt" else 3, 3, 1, 1])
+                found = [params[k].get(()) for k in "abcdef"]
+                # OgTwo, ogTwo and OGTWO are one variable on Windows and three elsewhere.
+                self.assertEqual(found, [1, 1, 3, 3, 3, 4] if os.name == "nt" else [1, 1, 2, 3, 3, 3])
+                self.assertEqual([params[k].get(()) for k in ("present", "dropped")], [1, 1])
+                self.assertEqual(bool(params["g"].get(())), os.name != "nt")
+        # The names of Windows, checked on every system.
+        with backend("python"), patch.dict(os.environ, OGONE="1", OGTWO="2"), \
+                patch("opengams.lang.preprocessor._env_name", str.upper):
+            params = opengams.run_gams(source).params
+            self.assertEqual([params[k].get(()) for k in "abcdef"], [1, 1, 3, 3, 3, 4])
+            self.assertFalse(params["g"].get(()))
 
     def test_solver_setup_does_not_change_the_program_environment(self):
         source = """scalar visible /0/;
@@ -964,17 +977,18 @@ $if setenv OPENGAMS_IPOPT_LIB visible=1;"""
                     if name == "listing":
                         with patch("opengams._native_results.context", side_effect=AssertionError):
                             self.assertEqual(main(["run", str(model), "--lst", f"{folder}/x.lst", "--param", "q=2"]), 0)
-                            with self.assertRaisesRegex(OpenGAMSError, "nosuch"):
-                                with contextlib.redirect_stdout(io.StringIO()) as kept:
-                                    main.__globals__["_cmd_run"](main.__globals__["build_parser"]().parse_args(
-                                        ["run", str(model), "--param", "nosuch=2"]))
-                            self.assertIn("MODEL STATISTICS", kept.getvalue())  # the listing is there all the same
+                            # The listing comes before the error about the name.
+                            wrong = io.StringIO()
+                            with contextlib.redirect_stdout(wrong), self.assertRaisesRegex(OpenGAMSError, "nosuch"):
+                                main.__globals__["_cmd_run"](main.__globals__["build_parser"]().parse_args(
+                                    ["run", str(model), "--param", "nosuch=2"]))
                     else:
                         self.assertEqual(main(["run", str(model), *options, "--param", "q=2"]), 0)
                 shown[name] = out.getvalue()
             expected = json.loads(shown["json"])["listing"]
             clean = lambda text: re.sub(r"LIMIT .*", "", text)
             self.assertEqual(clean(shown["listing"]), clean(expected) + "\n")
+            self.assertIn("MODEL STATISTICS", wrong.getvalue())
             self.assertEqual(Path(folder, "x.lst").read_text() + "\n", shown["listing"])
 
     def test_messages_appear_while_the_program_runs(self):

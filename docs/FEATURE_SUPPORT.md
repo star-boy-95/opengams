@@ -39,7 +39,7 @@ A feature that is not listed stops the model with an error, too.
 - An indented single `$name` is a directive only when `name` is a known directive that is not followed by `(`. Anything else stays code, such as a line starting with `$ flag(i)`.
 - `defined` is true for symbols with a data statement, a `$load` or an assignment.
 - `%system.fn%`, `fp` and `fe` describe the main input file; `%system.incname%` and `incline` the current one. `%system.gamsrelease%` is `55.2`.
-- `%sysenv.NAME%` prefers the exact case. Without an exact match it ignores case, as Windows does; the variable set last wins.
+- `%sysenv.NAME%` prefers the exact case. Without an exact match it ignores case; the variable set last wins. On Windows, names that differ only in case are one variable.
 - On case-sensitive file systems, `$include`, `$if exist`, GDX and Excel file names and existing paths in `$call`/`execute` commands also match when only the case differs. An exact match wins, and several inexact matches count as none.
 - In a command, `gams model.gms …` and `%GAMSEXE%` run OpenGAMS; see [Programs that OpenGAMS replaces](#programs-that-opengams-replaces). `%gamsexe%` is `gams` with `--allow-exec`, unless the model sets it.
 - A macro replaces its parameters in quoted text too, and drops every `&`, as GAMS 55.2 does.
@@ -253,6 +253,8 @@ Solvers work with tolerances. `1000*x - 1000.0000000001*y` with `x =e= y` falls 
 | 7 Intermediate Nonoptimal, with solver status 4 | The claim is not confirmed. Bounds on the variables help | The same, or `bnb` contradicts it |
 
 **Feasibility tolerance.** A solution satisfies rows, bounds and integrality within the usual tolerances, 1e-6 or less, and is still called optimal. The equation `e.. 0 =e= 5e-7;` therefore counts as satisfied, and `x.lo = 5e-10; x.up = 0.5;` still admits 0 for an integer variable `x`. This holds for a row whose variables are all fixed, too. If such differences matter, state the model in other units (here, `e.. 0 =e= 5;` with everything in millionths is infeasible).
+
+**Very large quantities.** An equation may be off by 1e-6 or, if that is more, by about 1e-9 of its largest term. Equations with terms of 1e6 can therefore contradict each other by 0.001 without notice, mostly in `MIP` models that have an integer variable with a bound of 1e9 or more. For linear models with irrational coefficients such as `sqrt(3)`, the Rust engine reports status 7 if a variable is more than 1e8 times larger than the bounds and constants of the model explain.
 
 **Very small quantities.** The tolerances are absolute, so quantities near 1e-4 or smaller can be several percent off although the status is right. An optimum (`2 Locally Optimal`) promises an *objective* within 1e-6, not precise variables: `min sqr(x - 9e-8)` can end at `x = 6e-8`, where the objective differs by 1e-15. For `MCP`, `CNS` and `NLP` with a dummy objective, the Rust engine moves an accepted point to the solution next to it. If it finds none, and an equation is off by more than a thousandth of its own terms, it reports status 7. A large term in the same equation can still hide a small error, as `0.001` hides `1e-8*p` in `y - 0.001 + 1e-8*(p-1) =e= 0`. If a model has another objective, choose units in which the quantities are near 1.
 

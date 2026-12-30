@@ -352,6 +352,61 @@ mod tests {
         assert_eq!(result["solve_status"], 1);
     }
 
+    /// Whether the sparse proof accepts x = y = u = 0, where only x has a
+    /// price, for the minimum of 0.001*x + y*y/2 + sum(u*u) + the term.
+    fn accepts_the_origin(term: &str) -> bool {
+        use super::super::super::{Candidate, System};
+        let job = Job {
+            source: format!(
+                "set i/1*60/; variables u(i),x,y,z; equation o; x.lo=0; x.up=1;
+                 o.. z=e=0.001*x+sqr(y)/2+sum(i,sqr(u(i)))+{term}; model p/all/;"
+            ),
+            ..Default::default()
+        };
+        let input = crate::source::preprocess(&job).unwrap();
+        let program = crate::parser::parse(&input).unwrap();
+        let mut rt = crate::runtime::Runtime::new(&program, &input, &job.options);
+        rt.run().unwrap();
+        let stmt = crate::ast::Solve {
+            name: "p".into(),
+            line: 1,
+            kind: "nlp".into(),
+            objective: "z".into(),
+            maximize: false,
+        };
+        let (p, _) = crate::generate::generate(&rt, &stmt).unwrap();
+        let n = p.cols.len();
+        let mut system = System::new(&p, &stmt).unwrap();
+        system.limit.seconds = 20.;
+        let lower_dual = p.cols.iter().map(|v| if v.lo == 0. { 0.001 } else { 0. });
+        let c = Candidate {
+            status: 0,
+            primal: vec![0.; n],
+            lower_dual: lower_dual.collect(),
+            upper_dual: vec![0.; n],
+            multipliers: vec![-1.],
+            iterations: 1,
+            regularization: 0.,
+        };
+        let at = system.primal(&p, &c.primal).unwrap();
+        let face = system.face(&c, &at);
+        assert!(face.pinned.contains(&true) && !face.fixed.contains(&true));
+        system.is_strict(&c, &at, &face)
+    }
+
+    #[test]
+    fn a_column_that_a_price_holds_keeps_its_curvature() {
+        if !native() {
+            return;
+        }
+        // The price holds x only as long as y is below 0.001/c. With c = 3
+        // the point x = 0.1, y = 0.3 is already better by 0.04.
+        assert!(accepts_the_origin("0"));
+        assert!(accepts_the_origin("0.01*x*y"));
+        assert!(!accepts_the_origin("(-3)*x*y"));
+        assert!(!accepts_the_origin("(-3)*sqr(x)"));
+    }
+
     #[test]
     fn a_long_row_does_not_hide_a_saddle() {
         if !native() {

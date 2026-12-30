@@ -41,6 +41,15 @@ pub(crate) fn inherited_environment() -> &'static [(String, String)] {
     &[]
 }
 
+/// On Windows an environment variable has one name, whatever its case.
+fn environment_name(name: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) {
+        name.to_uppercase().into()
+    } else {
+        name.into()
+    }
+}
+
 fn listed(list: &str, key: &str) -> bool {
     list.split_ascii_whitespace().any(|k| k == key)
 }
@@ -186,9 +195,10 @@ impl Variables {
         }
     }
     fn set_environment(&mut self, name: &str, value: Option<String>) {
-        if self.env.get(name) != Some(&value) {
+        let name = environment_name(name).into_owned();
+        if self.env.get(&name) != Some(&value) {
             self.env_folded.insert(name.to_lowercase(), value.clone());
-            self.env.insert(name.into(), value);
+            self.env.insert(name, value);
         }
     }
 
@@ -196,7 +206,8 @@ impl Variables {
     /// Otherwise case is ignored as on Windows, and the last one set counts.
     /// Restricted jobs must not read the process environment.
     fn environment(&self, name: &str, line: usize) -> Result<Option<String>> {
-        if let Some(value) = self.env.get(name) {
+        let own = environment_name(name);
+        if let Some(value) = self.env.get(own.as_ref()) {
             return Ok(value.clone());
         }
         if !self.io {
@@ -207,16 +218,9 @@ impl Variables {
             ));
         }
         let inherited = inherited_environment();
-        // Python's os.environ uppercases Windows keys. A process match there
-        // precedes a differently spelled program variable.
-        #[cfg(windows)]
-        let process_name = name.to_uppercase();
-        #[cfg(windows)]
         let matched = inherited
             .iter()
-            .find(|(key, _)| key.to_uppercase() == process_name);
-        #[cfg(not(windows))]
-        let matched = inherited.iter().find(|(key, _)| key == name);
+            .find(|(key, _)| environment_name(key) == own);
         if let Some((_, value)) = matched {
             return Ok(Some(value.clone()));
         }
@@ -1379,7 +1383,9 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         result.compress = Some(name == "setenv" && unquote(value) == "1");
                     }
                     let local = (name == "setenv").then(|| unquote(value).to_owned());
-                    result.env.insert(key.into(), local.clone());
+                    result
+                        .env
+                        .insert(environment_name(key).into_owned(), local.clone());
                     vars.set_environment(key, local);
                     if name == "dropenv" {
                         tail = value;
@@ -1945,10 +1951,15 @@ $log %sysenv.PAth%\n$dropenv PATH\n$if not setenv PATH $log %sysenv.PATH%";
         })
         .unwrap();
         let (gone, dropped) = ("%sysenv.OgNone%", "%sysenv.PATH%");
-        let mixed = if cfg!(windows) { path.as_str() } else { "mine" };
+        // On Windows PAth and PATH are one variable.
+        let (exact, own) = if cfg!(windows) {
+            ("mine", "ours")
+        } else {
+            (path.as_str(), "mine")
+        };
         assert_eq!(
             p.log,
-            [&path, &path, gone, &path, mixed, "ours", "mine", dropped]
+            [&path, &path, gone, exact, "mine", "ours", own, dropped]
         );
     }
 }

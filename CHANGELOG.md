@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Linear models with irrational coefficients such as `sqrt(3)` (Rust engine).** Two faults could report a wrong solution as optimal, or a solvable model as infeasible: numbers were rounded in one part of the proof and not in another, which matters if equations almost depend on each other; and with levels near 1e10 or more, the tolerance hid that equations contradict each other. Both were found with models made up for tests.
+- **Names of environment variables on Windows.** If a variable of the computer had the same name in another case, `%sysenv.NAME%` ignored the value from `$setenv` and `$dropenv` had no effect. Now such names are one variable, as Windows has it, in both engines.
 - With the Rust engine, a nonlinear model whose objective falls without end, but hardly, could take a minute and then stop at a limit. It now ends within seconds, without a claim.
 - If the time limit left no time for the marginals of a mixed-integer model, the message of the Rust engine did not mention the time limit.
 - **Equation systems in very small units (Rust engine)**: `MCP`, `CNS` and `NLP` with a dummy objective. The check of a solution allows an absolute error of 1e-6. If quantities are about 1e-8, a start that was 10 % off could pass and was returned unchanged. The Rust engine now moves such a point to the solution next to it. If it finds none and an equation is off by more than a thousandth of its own terms, it gives no verdict. The Python engine still returns the start as solved.
