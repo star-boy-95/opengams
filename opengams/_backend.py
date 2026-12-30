@@ -161,7 +161,7 @@ def run(rt, source, *, manage_targets=None, on_report=None):
 
         callbacks = Callbacks(rt)
     out = _attempt(
-        rt, source, manage_targets, callbacks, output="summary" if on_report else "detailed"
+        rt, source, manage_targets, callbacks, output="summary" if on_report else "detailed", packed=True
     )
     if out is None:
         return None

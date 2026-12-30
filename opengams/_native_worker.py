@@ -79,7 +79,8 @@ def main():
                 prepared = True
             reply = attempt(job, request["directory"], host)
             os.chdir(home)
-            result.write(reply.encode() + b"\n")
+            result.write(reply.encode())
+            result.write(b"\n")
             del line, job, request, reply
             result.flush()
 

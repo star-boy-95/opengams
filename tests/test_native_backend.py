@@ -803,6 +803,20 @@ execute_unload 'result.gdx', a, b, c, z;
         self.assertTrue(ctx.vars["x"].level.special)
         self.assertEqual(ctx.displays[0].data[("Ä",)], float("inf"))
 
+    def test_packed_records(self):
+        source = ("set i /b 'text', a/, ij(i,i) /b.a, a.b 'pair'/, none(i); parameter p(i,i), q(i), s /na/;"
+                  "p('a','b')=1.5; p('b','a')=eps; p('a','a')=-inf; q('b')=na; $onundf\nq('a')=undf;"
+                  "variable x(i); x.lo('b')=0; x.up(i)=eps;")
+        shown = []
+        for mode in ("python", "rust"):
+            with backend(mode):
+                ctx = opengams.run_gams(source)
+            shown.append([(s.elements, s.element_descs) for s in ctx.sets.values()]
+                         + [[(k, repr(v), is_na(v)) for k, v in p.values.items()] for p in ctx.params.values()]
+                         + [(sorted(f.items()), f.special) for f in ctx.vars["x"].fields()])
+        self.assertEqual(*map(repr, shown))
+        self.assertEqual(shown[0][0], ([("b",), ("a",)], {("b",): "text"}))
+
     def test_manage_preserves_completed_reports_on_failure(self):
         reports = []
         rt = opengams.GAMSRuntime(allow_exec=True, record_solve=lambda _: self.fail("unexpected callback"))

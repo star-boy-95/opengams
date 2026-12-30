@@ -111,6 +111,13 @@ results the failed statement read. MANAGE needs it to explain an `abort`.
 records left out); Python logs it after the run. The option `scratch` names
 the caller's folder for `%gams.scrdir%`, which later programs can still read.
 
+With the option `packed` the records of a symbol are not nested lists but `count`, `keys` (the
+label numbers of all keys, u32) and `values` (f64), both little-endian and
+base64. EPS is -0.0, and NA is told from UNDF by its bits. A set has `texts`,
+pairs of record number and text, in place of `values`. The numbers count in
+`labels`, or in `folded` if the program has read labels that `labels` does not
+list. Keys of different length, displays and solves remain nested lists.
+
 Jobs pass `undo` to have their file changes taken back. The reply to an
 unsupported job has `restart` set if the folder is as before. Older wheels
 are refused.

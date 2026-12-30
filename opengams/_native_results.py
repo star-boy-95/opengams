@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import math
+import sys
+from array import array
+from base64 import b64decode
 
 from opengams import errors
 from opengams.gdx.model import EPS, FIELDS, NA, UNDF, fold_label, is_eps, is_na
@@ -72,6 +75,46 @@ def pack(x):
 
 def records(rows):
     return {tuple(key): number(x) for key, x in rows}
+
+
+class Tables:
+    """Reads the packed records of a state: label numbers and values as arrays, which take little memory."""
+
+    def __init__(self, labels):
+        self.labels = labels
+        self.seen = {}  # symbols over the same domains often have the same keys
+
+    @staticmethod
+    def _array(kind, text):
+        out = array(kind, b64decode(text))
+        if sys.byteorder == "big":
+            out.byteswap()
+        return out
+
+    def keys(self, data):
+        text, count = data["keys"], data["count"]
+        if not text:
+            return [()] * count
+        found = self.seen.get(text)
+        if found is None:
+            numbers = self._array("I", text)
+            names = map(self.labels.__getitem__, numbers)
+            found = self.seen[text] = list(zip(*[names] * (len(numbers) // count)))
+        return found
+
+    def read(self, data):
+        """Keys and values in the order of the engine."""
+        if isinstance(data, list):  # keys of different length
+            return [tuple(key) for key, _ in data], [number(x) for _, x in data]
+        return self.keys(data), self._array("d", data["values"]).tolist()
+
+    def elements(self, data):
+        """Keys and explanatory texts of a set."""
+        if isinstance(data, list):
+            keys = [tuple(key) for key, _ in data]
+            return keys, {key: text for key, (_, text) in zip(keys, data) if text}
+        keys = self.keys(data)
+        return keys, {keys[n]: text for n, text in data["texts"]}
 
 
 def expression(steps):
@@ -228,18 +271,21 @@ def context(out, rt):
         """The engine sends its tables sorted by name."""
         return ((name, s[table][name]) for name in s["order"][table])
 
+    folded = list(map(fold_label, s["labels"]))
+    tables = Tables(s["folded"] or folded)
     ctx = ExecutionContext(
         page_width=int(rt._call_option(32767, 72, 32767, "pagewidth", "pw")),
         base_dir=rt.base_dir, source=out["source"], title=s["title"], names=s["names"],
         aliases=dict(declared("aliases")), acronyms=s["acronyms"], log=s["log"], values_read=out["values_read"],
-        labels={fold_label(label): label for label in s["labels"]}, options=s["options"] | s["solvers"],
+        labels=dict(zip(folded, s["labels"])), options=s["options"] | s["solvers"],
         display_formats={k: tuple(v) for k, v in s["formats"].items()},
     )
     for name, data in declared("sets"):
         sym = SetSymbol(name, data["domain"], data["description"],
                         singleton=data["singleton"], unordered=data["unordered"])
-        for key, desc in data["records"]:
-            sym.add(tuple(key), desc)
+        keys, sym.element_descs = tables.elements(data["records"])
+        sym.elements = list(keys)
+        sym.element_set = set(keys)
         ctx.sets[name] = sym
     initial = out["initial_params"] or {}
     for table, target in ((initial, ctx.initial_params), (s["params"], ctx.params)):
@@ -247,7 +293,7 @@ def context(out, rt):
             if name not in table:
                 continue
             data = table[name]
-            target[name] = ParamSymbol(name, data["domain"], data["description"], records(data["records"]),
+            target[name] = ParamSymbol(name, data["domain"], data["description"], dict(zip(*tables.read(data["records"]))),
                                        is_scalar=not data["domain"], has_initial_data=name in initial)
     ctx.applied_overrides = rt.param_overrides.keys() & ctx.params.keys()
     ctx.unknown_param_overrides = sorted(rt.param_overrides.keys() - ctx.applied_overrides)
@@ -259,8 +305,7 @@ def context(out, rt):
                 symbol = EqSymbol(name, data["domain"], data["description"], loaded_type=data["type"])
             for attr, field, default in zip(FIELDS, symbol.fields(), data["defaults"], strict=True):
                 field.cover(number(default), ())
-                for key, value in data[attr]:
-                    field[tuple(key)] = number(value)
+                field.load(*tables.read(data[attr]))
             target[name] = symbol
     for name, data in declared("models"):
         pairs = {}

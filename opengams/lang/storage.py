@@ -295,6 +295,11 @@ class Field(dict[Key, float]):
         if value - value != 0.0:
             self.special = True
 
+    def load(self, keys: Iterable[Key], values: list[float]) -> None:
+        """Store many values at once."""
+        self.update(zip(keys, values))
+        self.special = self.special or not all(map(math.isfinite, values))
+
     def __missing__(self, key: Key) -> float:
         return self.default
 
