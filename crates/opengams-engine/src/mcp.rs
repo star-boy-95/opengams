@@ -382,6 +382,28 @@ mod tests {
     }
 
     #[test]
+    fn a_tiny_column_leaves_a_bound_chosen_too_early() {
+        // The start of b is far off, which first puts a at 0. The only
+        // solution is a = b = u/2.
+        for unit in ["1e-7", "1e-9", "1e-13"] {
+            let out = run(&Job {
+                source: format!(
+                    "scalar u /{unit}/; positive variables a,b; equations e,f; e.. a+b =g= u;
+                     f.. b =g= u/2; a.l=u/2; b.l=3*u; model m/e.a,f.b/; solve m using mcp;"
+                ),
+                ..Default::default()
+            });
+            let s = &out["solves"][0];
+            assert_eq!(s["model_status"], 1, "{out}");
+            let u: f64 = unit.parse().unwrap();
+            for j in 0..2 {
+                let level = s["primal"][j].as_f64().unwrap();
+                assert!((level / u - 0.5).abs() < 1e-6, "{unit}: {out}");
+            }
+        }
+    }
+
+    #[test]
     fn a_dropped_column_that_cancels_leaves_the_solution() {
         if !opengams_native::precise::available() {
             return;

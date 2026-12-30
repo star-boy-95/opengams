@@ -111,6 +111,9 @@ fn gap(p: &Problem, x: &[f64], line: usize) -> (Problem, Option<usize>) {
 
 type Active = Vec<(usize, bool)>;
 
+/// How often the refinement may choose the columns at a bound.
+const CHOICES: usize = 20;
+
 /// Whether the column of this row belongs at its lower bound (true) or
 /// its upper one near this point.
 fn at_bound(cols: &[Column], r: &Row, x: &[f64], at: &Evaluation) -> Option<(usize, bool)> {
@@ -134,23 +137,46 @@ pub(crate) fn refined(p: &Problem, x: &[f64], line: usize) -> Option<(Vec<f64>, 
         return None;
     }
     let free = |j: usize| p.cols[j].lo != p.cols[j].up;
-    let mut q = Problem {
-        cols: p.cols.clone(),
-        options: p.options.clone(),
-        ..Problem::default()
-    };
-    let mut start = x.to_vec();
-    let mut rows = Vec::with_capacity(p.rows.len());
-    for r in p.rows.iter().filter(|r| r.pair.is_none_or(free)) {
-        if let Some((j, lower)) = at_bound(&q.cols, r, x, &r.evaluate(x)?) {
-            let v = &mut q.cols[j];
-            start[j] = if lower { v.lo } else { v.up };
-            (v.lo, v.up) = (start[j], start[j]);
-        } else {
-            rows.push(r);
+    // The columns at a bound are chosen anew at every point, until the
+    // choice agrees with the solution that it leads to.
+    let (mut at, mut steps, mut last) = (x.to_vec(), 0, None);
+    for _ in 0..CHOICES {
+        let mut held = Vec::new();
+        let mut rows = Vec::with_capacity(p.rows.len());
+        for r in p.rows.iter().filter(|r| r.pair.is_none_or(free)) {
+            match at_bound(&p.cols, r, &at, &r.evaluate(&at)?) {
+                Some(bound) => held.push(bound),
+                None => rows.push(r),
+            }
         }
+        if last.as_ref() == Some(&held) {
+            return newton::moved(&at, x).then_some((at, steps));
+        }
+        let mut q = Problem {
+            cols: p.cols.clone(),
+            options: p.options.clone(),
+            ..Problem::default()
+        };
+        for &(j, lower) in &held {
+            let v = &mut q.cols[j];
+            at[j] = if lower { v.lo } else { v.up };
+            (v.lo, v.up) = (at[j], at[j]);
+        }
+        last = Some(held);
+        if rows.is_empty() {
+            continue;
+        }
+        // A column that leaves its range belongs at the bound next time.
+        let mut open = q.clone();
+        for j in rows.iter().filter_map(|r| r.pair) {
+            (open.cols[j].lo, open.cols[j].up) = (f64::NEG_INFINITY, f64::INFINITY);
+        }
+        let root = |q: &Problem| newton::exact_root(q, rows.iter().copied(), line, at.clone());
+        let (root, more) = root(&open).or_else(|| root(&q))?;
+        at = root;
+        steps += more;
     }
-    newton::beside(&q, rows, line, start, x)
+    None
 }
 
 fn reduced(p: &Problem, x: &[f64]) -> Option<(Problem, Active)> {

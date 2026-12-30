@@ -43,6 +43,8 @@ struct Equations<'a> {
     rows: Vec<usize>,
     own: Vec<Option<usize>>,
     budget: Budget,
+    /// No step improves a residual below this one.
+    rounding: f64,
 }
 
 /// Values and slopes at a point.
@@ -146,6 +148,7 @@ impl<'a> Equations<'a> {
             rows,
             own,
             budget,
+            rounding: ROUNDING,
         })
     }
 
@@ -279,7 +282,7 @@ impl<'a> Equations<'a> {
             };
             // Go on below the tolerance as long as the steps still help. A
             // few more digits cost little so close to the root.
-            if residual < RESIDUAL && (residual <= ROUNDING || residual > last / 1.5) {
+            if residual < RESIDUAL && (residual <= self.rounding || residual > last / 1.5) {
                 return Ok(Some(found(at, 0.)));
             }
             if residual < RESIDUAL {
@@ -358,7 +361,24 @@ pub(crate) fn root<'a>(
     line: usize,
     start: Vec<f64>,
 ) -> Option<(Option<Vec<f64>>, i32)> {
-    let root = equations(p, rows, line)?.search(start)?;
+    search_from(equations(p, rows, line)?, start)
+}
+
+/// The same in tiny units, in which a residual of 1e-15 can be an error.
+pub(crate) fn exact_root<'a>(
+    p: &'a Problem,
+    rows: impl IntoIterator<Item = &'a Row>,
+    line: usize,
+    start: Vec<f64>,
+) -> Option<(Vec<f64>, i32)> {
+    let mut equations = equations(p, rows, line)?;
+    equations.rounding = 0.;
+    let (root, steps) = search_from(equations, start)?;
+    Some((root?, steps))
+}
+
+fn search_from(mut equations: Equations<'_>, start: Vec<f64>) -> Option<(Option<Vec<f64>>, i32)> {
+    let root = equations.search(start)?;
     let found = root.residual <= super::TOL;
     Some((found.then_some(root.x), root.steps))
 }
@@ -384,16 +404,16 @@ pub(crate) fn beside<'a>(
 ) -> Option<(Vec<f64>, i32)> {
     let mut rows = rows.into_iter().peekable();
     let (root, steps) = if rows.peek().is_some() {
-        root(p, rows, line, start)?
+        exact_root(p, rows, line, start)?
     } else {
-        (Some(start), 0) // every column is held at a bound
+        (start, 0) // every column is held at a bound
     };
-    let root = root?;
+    moved(&root, accepted).then_some((root, steps))
+}
+
+pub(crate) fn moved(new: &[f64], old: &[f64]) -> bool {
     let moved = |(new, old): (&f64, &f64)| (new - old).abs() > 1e-6 * new.abs().max(old.abs());
-    root.iter()
-        .zip(accepted)
-        .any(moved)
-        .then_some((root, steps))
+    new.iter().zip(old).any(moved)
 }
 
 /// What the report says about a solution from here.
