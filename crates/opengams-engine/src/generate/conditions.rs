@@ -91,6 +91,29 @@ pub(super) fn deferred(rt: &Runtime<'_>, domain: &mut Domain) -> Vec<Id> {
     check
 }
 
+/// The truth value of a condition, and whether rounding could change it.
+#[derive(Clone, Copy)]
+struct Judged {
+    value: bool,
+    certain: bool,
+}
+
+impl Judged {
+    /// An uncertain operand matters only if its other value changes the
+    /// result. A certain `true or` or `false and` settles it alone.
+    fn combine(op: Op, a: Self, b: Self, line: usize) -> Result<Self> {
+        let result = |x, y| binary(op, flag(x), flag(y), line).map(truth);
+        let value = result(a.value, b.value)?;
+        let mut certain = true;
+        for x in [a.value, a.value == a.certain] {
+            for y in [b.value, b.value == b.certain] {
+                certain &= result(x, y)? == value;
+            }
+        }
+        Ok(Self { value, certain })
+    }
+}
+
 impl Builder<'_> {
     pub(super) fn decision(
         &mut self,
@@ -99,23 +122,76 @@ impl Builder<'_> {
         env: &Env,
         ops: &mut Vec<Step>,
     ) -> Result<bool> {
+        self.all(rt, &[id], env, ops)
+    }
+
+    /// Whether every condition holds, tested in order up to the first that
+    /// does not. A certain false settles the result even next to uncertain
+    /// ones.
+    pub(super) fn all(
+        &mut self,
+        rt: &Runtime<'_>,
+        checks: &[Id],
+        env: &Env,
+        ops: &mut Vec<Step>,
+    ) -> Result<bool> {
+        let mut open = false;
+        for (k, &id) in checks.iter().enumerate() {
+            let found = self.judge(rt, id, env, ops)?;
+            if found.value {
+                open |= !found.certain;
+                continue;
+            }
+            let start = ops.len();
+            // The rest is not part of the evaluation. An error in it only
+            // means that it cannot settle the result.
+            let settled = found.certain
+                || checks[k + 1..].iter().any(|&id| {
+                    let other = self.judge(rt, id, env, ops);
+                    self.truncate(ops, start);
+                    other.is_ok_and(|v| v.certain && !v.value)
+                });
+            if !settled {
+                self.constants.uncertain_condition();
+            }
+            return Ok(false);
+        }
+        if open {
+            self.constants.uncertain_condition();
+        }
+        Ok(true)
+    }
+
+    fn judge(
+        &mut self,
+        rt: &Runtime<'_>,
+        id: Id,
+        env: &Env,
+        ops: &mut Vec<Step>,
+    ) -> Result<Judged> {
         let node = &rt.program.exprs[id];
         if let Expr::Chain(chain) = &node.expr
             && chain.logical()
         {
-            let mut yes = self.decision(rt, chain.first, env, ops)?;
+            let mut left = self.judge(rt, chain.first, env, ops)?;
             for link in &chain.links {
-                let right = self.decision(rt, link.right, env, ops)?;
-                yes = truth(binary(link.op, flag(yes), flag(right), link.line)?);
+                let right = self.judge(rt, link.right, env, ops)?;
+                left = Judged::combine(link.op, left, right, link.line)?;
             }
-            return Ok(yes);
+            return Ok(left);
         }
         let (op, a, b) = match predicate(&node.expr) {
-            Some(Predicate::Not(a)) => return Ok(!self.decision(rt, a, env, ops)?),
+            Some(Predicate::Not(a)) => {
+                let x = self.judge(rt, a, env, ops)?;
+                return Ok(Judged {
+                    value: !x.value,
+                    ..x
+                });
+            }
             Some(Predicate::Logical(op, a, b)) => {
-                let x = self.decision(rt, a, env, ops)?;
-                let y = self.decision(rt, b, env, ops)?;
-                return binary(op, flag(x), flag(y), node.line).map(truth);
+                let x = self.judge(rt, a, env, ops)?;
+                let y = self.judge(rt, b, env, ops)?;
+                return Judged::combine(op, x, y, node.line);
             }
             Some(Predicate::Compare(op, a, b)) => (op, a, Some(b)),
             None => (Op::Ne, id, None),
@@ -127,7 +203,7 @@ impl Builder<'_> {
         {
             return Err(self.endogenous(rt, part));
         }
-        let found = if let Some(b) = b {
+        let value = if let Some(b) = b {
             truth(binary(
                 op,
                 self.numeric(rt, a, env)?,
@@ -138,7 +214,10 @@ impl Builder<'_> {
             truth(self.numeric(rt, a, env)?)
         };
         if !computes(rt, a) && b.is_none_or(|b| !computes(rt, b)) {
-            return Ok(found);
+            return Ok(Judged {
+                value,
+                certain: true,
+            });
         }
         // Its sides may be infinite, unlike operands of the equation.
         let start = ops.len();
@@ -153,9 +232,9 @@ impl Builder<'_> {
         self.inside_data = outer;
         built?;
         ops.push(Step::Binary(Op::Sub));
-        self.constants.check_condition(&ops[start..], op, found);
+        let certain = crate::proof::settles(&ops[start..], op, value);
         self.truncate(ops, start);
-        Ok(found)
+        Ok(Judged { value, certain })
     }
 }
 
@@ -171,6 +250,57 @@ mod tests {
             ),
             ..Default::default()
         })
+    }
+
+    fn status(condition: &str) -> Value {
+        let v = run(&Job {
+            source: format!(
+                "Set i /1*3/; Parameter a(i) /2 0.5, 3 1/; Positive Variable x(i); Variable z; x.up(i) = 5;
+                 Equations o, l(i); o.. z =e= sum(i, x(i)); l(i)$({condition}).. x(i) =l= 1;
+                 Model m /all/; Solve m using lp max z;"
+            ),
+            ..Default::default()
+        });
+        v["solves"][0]["model_status"].clone()
+    }
+
+    #[test]
+    fn functions_are_exact_at_their_special_points() {
+        for condition in [
+            "sin(a(i)) > 0",
+            "tan(a(i)) > 0",
+            "arctan(a(i)) > 0",
+            "arcsin(a(i)) > 0",
+            "cos(a(i)) < 1",
+            "errorf(a(i)) > 0.5",
+            "exp(a(i)) > 1",
+            "log(1 + a(i)) > 0",
+            "sqrt(0.09) = 0.3",
+            "0.09**0.5 = 0.3",
+            "(1 + a(i))**0 = 1",
+            "0.01 + 0.02 = 0.03",
+        ] {
+            assert_eq!(status(condition), 1, "{condition}");
+        }
+        assert_eq!(status("exp(log(3)) = 3"), 7);
+    }
+
+    #[test]
+    fn an_uncertain_operand_counts_only_if_it_can_change_the_result() {
+        let open = "1e16 + 1 - 1e16 = 1";
+        for (condition, expected) in [
+            (format!("a(i) >= 0 or {open}"), 1),
+            (format!("{open} or a(i) >= 0"), 1),
+            (format!("a(i) < 0 and {open}"), 1),
+            (format!("({open}) and a(i) < 0"), 1),
+            (format!("not ({open} and a(i) < 0)"), 1),
+            (format!("a(i) < 0 or {open}"), 7),
+            (format!("a(i) >= 0 and {open}"), 7),
+            (format!("({open}) xor a(i) >= 0"), 7),
+            (format!("not ({open})"), 7),
+        ] {
+            assert_eq!(status(&condition), expected, "{condition}");
+        }
     }
 
     #[test]

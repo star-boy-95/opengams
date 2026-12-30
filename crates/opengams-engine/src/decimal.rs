@@ -76,6 +76,9 @@ impl Range {
     // The reference allows 2^-49 absolute libm error, plus the
     // distance from the rounded midpoint (both functions are 1-Lipschitz).
     fn trig(&self, cosine: bool, c: Context) -> Option<Self> {
+        if self.single() && self.lo.zero() {
+            return Self::number(if cosine { 1. } else { 0. });
+        }
         let center = 0.5 * self.lo.nearest()? + 0.5 * self.hi.nearest()?;
         let mid = D::from_double(center)?;
         let d = self.hi.add(&mid.neg(), c, Upper)?;
@@ -96,6 +99,13 @@ impl Range {
         })
     }
     fn rounded(&self, op: Unary, c: Context) -> Option<Self> {
+        if self.single() {
+            match op {
+                Unary::Exp if self.lo.zero() => return Self::number(1.),
+                Unary::Log if self.lo.cmp(&D::integer(1)).is_eq() => return Self::number(0.),
+                _ => (),
+            }
+        }
         let one = |v: &D, side: Side| {
             let input = if op == Unary::Sqrt {
                 v.clone()

@@ -2,8 +2,10 @@
 //! the result in original units before exposing the solution to statements.
 mod branch;
 pub(crate) mod interface;
+mod ray;
 mod recheck;
 pub(crate) mod simplex;
+mod tree;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::Problem;
@@ -19,13 +21,104 @@ fn clean(x: f64, tol: f64) -> f64 {
 }
 
 pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
+    let start = std::time::Instant::now();
     let mut out = candidate(p, s, requested)?;
-    if matches!(out.model_status, 1 | 4 | 8 | 10)
-        && crate::proof::certificate::confirms_source(p, s.maximize, &out).is_none()
+    if matches!(out.model_status, 1 | 4 | 8 | 10) && crate::proof::certificate::irrational(p) {
+        confirm_written(p, s, requested, &mut out, start);
+    }
+    if (out.model_status, out.solve_status) == (7, 4)
+        && out.primal.is_empty()
+        && ray::unbounded(p, s)
     {
-        unproven(&mut out);
+        out.model_status = 3;
+        out.solve_status = 1;
     }
     Ok(out)
+}
+
+/// Repeat the proof of a claim for the irrational coefficients as written.
+/// The solver and its proof have seen them rounded.
+fn confirm_written(
+    p: &Problem,
+    s: &Solve,
+    requested: &str,
+    out: &mut Solution,
+    start: std::time::Instant,
+) {
+    let limit = p.options.get("reslim").copied().unwrap_or(60.).min(60.);
+    let left = || limit - start.elapsed().as_secs_f64();
+    let tree = |claim: &Solution, nodes, seconds: f64| {
+        let time = std::time::Duration::from_secs_f64(left().clamp(0., seconds));
+        tree::confirms(p, s, claim, nodes, std::time::Instant::now() + time).is_some()
+    };
+    let integer = p.cols.iter().any(|v| v.integer);
+    let infeasible = matches!(out.model_status, 4 | 10);
+    let mut confirmed = infeasible && tree::infeasible(p, s).is_some()
+        || crate::proof::certificate::confirms_source(p, s.maximize, out).is_some()
+        // One relaxation settles a claim without an integrality gap. For
+        // the others repeat the whole proof on a weaker model, which has
+        // stronger bounds than a plain search with the intervals.
+        || tree(out, 1, 5.)
+        || confirms_weaker(p, s, requested, out, left()).is_some()
+        || integer && tree(out, 5000, 10.);
+    // Exact arithmetic on long fractions may leave the optimum of a small
+    // model open. Without a limit on the search that is not the answer.
+    if out.model_status == 8
+        && crate::proof::certificate::strict_gap(p)
+        && !p.options.contains_key("nodlim")
+        && left() > 0.
+    {
+        let claim = Solution {
+            model_status: 1,
+            ..out.clone()
+        };
+        if tree(&claim, 5000, 10.) {
+            out.model_status = 1;
+            out.bound = out.objective;
+            out.gap = Some(0.);
+            confirmed = true;
+        }
+    }
+    if !confirmed {
+        let found = integer && !infeasible && !out.primal.is_empty();
+        unproven(out);
+        // The point itself has been checked in the rows as written. Only
+        // the bound is open.
+        if found {
+            out.model_status = 8;
+            out.solve_status = 1;
+        }
+    }
+}
+
+/// Prove a claim for a model that is slightly weaker than the written one,
+/// whatever the exact value of its irrational coefficients.
+fn confirms_weaker(
+    p: &Problem,
+    s: &Solve,
+    requested: &str,
+    claim: &Solution,
+    left: f64,
+) -> Option<()> {
+    let mut weak = crate::proof::certificate::relaxation(p)?;
+    if left <= 0. {
+        return None;
+    }
+    weak.options.insert("reslim".into(), left);
+    let found = candidate(&weak, s, requested).ok()?;
+    if matches!(claim.model_status, 4 | 10) {
+        return matches!(found.model_status, 4 | 10).then_some(());
+    }
+    let lower = match found.model_status {
+        1 => Certificate::new(&weak, s.maximize, found.objective?)?.allowed(found.objective?)?,
+        8 => signed(s, found.bound?)?,
+        _ => return None,
+    };
+    (lower >= crate::proof::certificate::target(p, s.maximize, claim)?).then_some(())
+}
+
+fn signed(s: &Solve, x: f64) -> Option<crate::rational::Q> {
+    crate::rational::Q::from_float(if s.maximize { -x } else { x })
 }
 
 fn candidate(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
@@ -106,10 +199,13 @@ fn unproven(out: &mut Solution) {
 /// multiplying by a common denominator, provided its base is integral.
 fn confirm_negative(p: &Problem, s: &Solve, claim: u8) -> bool {
     use crate::proof::exact_lp::{self, Verdict};
+    if claim == 3 && ray::unbounded(p, s) {
+        return true;
+    }
     let Some(certificate) = Certificate::new(p, s.maximize, 0.) else {
         return false;
     };
-    if claim != 3 && certificate.infeasible() {
+    if claim != 3 && (tree::infeasible(p, s).is_some() || certificate.infeasible()) {
         return true;
     }
     if !small_problem(p) {
