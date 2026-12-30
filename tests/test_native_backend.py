@@ -290,6 +290,72 @@ class Native(unittest.TestCase):
                 self.assertEqual(list(temporary.iterdir()), [])
                 self.assertEqual((work / "old.txt").read_text(), "new\n")
 
+    def test_unusable_folder_or_option(self):
+        for options, reason in (
+            ({"base_dir": "missing"}, "working folder"),
+            ({"gams_args": {"u1": 5}}, "wrong type"),
+            ({"solver": 5}, "wrong type"),
+        ):
+            with self.subTest(options), patch("sys.stderr", new_callable=io.StringIO) as log:
+                with backend("auto"):
+                    ctx = opengams.run_gams("scalar a /3/;", **options)
+                self.assertEqual(ctx.params["a"].get(()), 3)
+                self.assertRegex(log.getvalue(), rf"^OpenGAMS: using Python \(.*{reason}.*\)\n$")
+                worker = _native_client._idle
+                with backend("rust"), self.assertRaisesRegex(NotSupportedError, reason):
+                    opengams.run_gams("scalar a /3/;", **options)
+                self.assertIsNone(worker and worker.proc.poll())
+
+    def test_solves_name_the_solver_that_ran_and_how_they_ended(self):
+        lp = "variable z; positive variable x; equation e, f; e.. z=e=x; f.. x=g={}; x.up=5; model m/all/; solve m using lp min z;"
+        for solver, bound, name, message in (
+            (None, 3, "highs", "HighsModelStatus.kOptimal"),
+            ("simplex", 3, "simplex", "Optimal solution found"),
+            ("scipy", 3, "highs", r"HighsModelStatus.kOptimal \(with the settings of SciPy\)"),
+            ("simplex", 8, "simplex", r"Model is infeasible"),
+            ("highs", 8, "highs", r"HighsModelStatus.kInfeasible"),
+        ):
+            with self.subTest(solver=solver, bound=bound), backend("rust"):
+                ctx = opengams.run_gams(lp.format(bound), solver=solver)
+                result = ctx.solves[-1].result
+                self.assertEqual(result.solver_name, name)
+                self.assertRegex(result.message, "^" + message)
+                listing = opengams.generate_listing(ctx)
+                self.assertIn(result.message, listing)
+                self.assertIn(f"SOLVER  {name.upper()}", listing)
+
+    def test_list_of_solvers_belongs_to_the_active_engine(self):
+        from opengams.cli import main
+
+        with patch.object(_backend, "find_spec", return_value=None), patch.dict(os.environ):
+            os.environ.pop("OPENGAMS_IPOPT_LIB", None)
+            for mode in ("rust", "auto", "python"):
+                with backend(mode), contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(main(["solvers"]), 0)
+                text = out.getvalue()
+                self.assertEqual("Engine: Rust" in text, mode != "python")
+                if mode != "python":
+                    self.assertRegex(text, r"highs +available .*part of opengams-fast")
+                    self.assertRegex(text, r"scipy +available .*same HiGHS")
+                    self.assertRegex(text, r"ipopt +not installed")
+
+    def test_solver_that_only_python_has(self):
+        with patch.object(_backend, "_only_in_python", return_value=True), backend("rust"):
+            with self.assertRaisesRegex(NotSupportedError, "glpk works only with the Python engine"):
+                opengams.run_gams(LP, solver="glpk")
+
+    @unittest.skipUnless(os.name == "posix", "signals")
+    def test_interrupt_of_an_idle_worker_is_silent(self):
+        # A notebook interrupts the whole process group when its kernel ends.
+        code = (
+            "import opengams, os, signal, time; from opengams import _native_client as c\n"
+            "opengams.run_gams('scalar a;'); p = c._idle.proc; os.kill(p.pid, signal.SIGINT); time.sleep(.3)\n"
+            "assert p.poll() is None; opengams.run_gams('scalar a;'); assert c._idle.proc is p"
+        )
+        env = os.environ | {"OPENGAMS_BACKEND": "rust"}
+        done = subprocess.run([sys.executable, "-c", code], check=False, env=env, capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+
     def test_background_calls_use_fresh_processes(self):
         from concurrent.futures import ThreadPoolExecutor
 

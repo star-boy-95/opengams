@@ -1,6 +1,6 @@
 # The Optional Rust Engine
 
-OpenGAMS 0.7.0 adds a new, optional engine written in Rust (`opengams-fast`). It runs `.gms` programs in place of the Python engine while keeping the same commands, listings, GDX files and Python API.
+OpenGAMS 0.7.0 adds a new, optional engine written in Rust (`opengams-fast`). It runs `.gms` programs in place of the Python engine with the same commands, options and Python API.
 
 **Python remains the default in 0.7.0**, even after you install `opengams-fast`. The Rust engine is new, and you turn it on yourself to test it on your models. Later releases plan to make Rust the default once enough models have been tested (see [issue #184](https://github.com/star-boy-95/opengams/issues/184)).
 
@@ -55,7 +55,7 @@ $env:OPENGAMS_BACKEND = "auto"
 opengams run trnsport.gms
 ```
 
-This applies to `opengams run`, `check`, `export --format json`, `studio`, `manage` and `run_gams` in Python. On macOS and Linux you can also set it for one command: `OPENGAMS_BACKEND=auto opengams run trnsport.gms`.
+This applies to `opengams run`, `check`, `export --format json`, `studio`, `manage` and `run_gams` in Python. `export --format lp` and `mps` always use Python. On macOS and Linux you can also set it for one command: `OPENGAMS_BACKEND=auto opengams run trnsport.gms`.
 
 ## 3. See which engine ran
 
@@ -65,7 +65,7 @@ Run `opengams doctor` in the same terminal:
 opengams doctor
 ```
 
-Look at the `engine` line: `Engine: Rust ...` means Rust is active (the `Detail:` line shows `auto` or `rust`); `Engine: Python ...` means Python is active.
+Look at the `engine` line: `Engine: Rust ...` means that programs start in Rust (the `Detail:` line shows `auto` or `rust`); `Engine: Python ...` means that they run in Python. `doctor` shows the engine that is set and installed, not the one that ran an earlier program. `opengams solvers` lists the solvers that this engine offers.
 
 With `OPENGAMS_BACKEND=auto`, OpenGAMS prints nothing extra when Rust runs the whole program. If it switches to Python, it prints one line on stderr:
 
@@ -87,13 +87,16 @@ With `OPENGAMS_BACKEND=rust`, any unsupported feature stops with an error (and u
 
 ## 5. What stays the same and what may differ
 
-**Stays the same:** your `.gms` files, options, listings, GDX files, `--allow-exec` and Studio safety rules, and the solution checks — every solution is checked against the model's equations before OpenGAMS reports it as solved.
+**Stays the same:** your `.gms` files, options, `--allow-exec` and Studio safety rules, the layout of listings, the symbols in GDX files, Python results and JSON with their order of declaration, and the solution checks — every solution is checked against the model's equations before OpenGAMS reports it as solved.
 
 **May differ:**
 
 - **Last digits:** numbers after a solve can differ in the last digits because of rounding order or a different solver path.
 - **One of several equally good solutions:** where a model has several optimal points with the same objective value, Rust and Python can return different points.
 - **Status `7 Intermediate Nonoptimal`:** for a nonlinear model where optimality cannot be proven, one engine may report status `7` where the other reports `2 Locally Optimal` (or stop at another local point from a poor starting value).
+- **Solver messages and iteration counts:** the text below `SOLVER` in the listing and `iterusd` can differ.
+- **Solvers:** HiGHS is part of `opengams-fast`. `--solver scipy` calls the same HiGHS with the settings of SciPy, and results name it `HIGHS`. GLPK, SCIP, Clarabel and Bonmin work only with the Python engine: `auto` switches to Python if you name an installed one with `--solver`. If the program itself names one (`option lp = glpk;`), set `OPENGAMS_BACKEND=python`.
+- **GDX files byte by byte:** the contents are the same, the bytes need not be.
 - **Solve times and process numbers:** these vary between runs.
 
 ## 6. How files are treated

@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import sys
 import threading
+import traceback
 from queue import SimpleQueue
 
 if __name__ == "__main__":
@@ -36,6 +38,19 @@ def receive(lines):
     os._exit(1)
 
 
+def attempt(job, directory, host):
+    """The engine's reply. Nothing has run yet if the folder or an option cannot be used."""
+    try:
+        os.chdir(directory)
+        return opengams_fast.run(json.dumps(job, allow_nan=False), host)
+    except OSError as exc:
+        why = f"the working folder {directory} cannot be used ({exc.strerror})"
+    except ValueError as exc:
+        why = f"an option has the wrong type ({str(exc).partition(' at line ')[0]})"
+    gap = {"kind": "Unsupported", "message": why, "line": 0, "col": 0, "file": None, "chain": []}
+    return json.dumps({"unsupported": gap, "restart": True})
+
+
 def main():
     lines = SimpleQueue()
     threading.Thread(target=receive, args=[lines], daemon=True).start()
@@ -58,15 +73,20 @@ def main():
             if request["solver"] and not prepared:
                 prepare_solver()
                 prepared = True
-            os.chdir(request["directory"])
-            try:
-                reply = opengams_fast.run(json.dumps(job, allow_nan=False), host)
-            finally:
-                os.chdir(home)
+            reply = attempt(job, request["directory"], host)
+            os.chdir(home)
             result.write(reply.encode() + b"\n")
             del line, job, request, reply
             result.flush()
 
 
 if __name__ == "__main__":
-    main()
+    # Ctrl+C also reaches this process. Its caller decides what ends.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        main()
+    except BaseException:
+        traceback.print_exc()
+        sys.stderr.flush()
+    # An ordinary exit would wait for the thread that reads stdin.
+    os._exit(1)

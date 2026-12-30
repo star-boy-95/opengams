@@ -7,6 +7,7 @@ import math
 import os
 import re
 import sys
+from importlib.util import find_spec
 from pathlib import Path
 
 from opengams._version import __version__
@@ -91,6 +92,39 @@ def invoke(engine, payload, host=None):
         raise OpenGAMSError(f"The Rust engine failed: {exc}") from exc
 
 
+def _only_in_python(name):
+    """Whether the user names a solver that is installed here but unknown to the engine."""
+    from opengams.solvers.registry import DEFAULT_REGISTRY
+
+    name = str(name or "").lower()
+    return name in ("bonmin", "clarabel", "glpk", "scip") and any(
+        s["available"] for s in DEFAULT_REGISTRY.list_solvers() if s["name"] == name
+    )
+
+
+def solvers():
+    """The active engine's name, or "" for Python, and the solvers that programs can use."""
+    from opengams.solvers.registry import DEFAULT_REGISTRY
+
+    listed = DEFAULT_REGISTRY.list_solvers()
+    mode, engine = select()
+    if engine is None:
+        return "", listed
+    for s in listed:
+        name = s["name"]
+        s["description"] = s["description"].replace("pure-Python ", "")
+        if name == "highs":
+            s |= {"available": engine.HAS_HIGHS, "builtin": True, "description": "HiGHS LP/MIP solver, part of opengams-fast"}
+        elif name == "scipy":
+            s |= {"available": engine.HAS_HIGHS, "builtin": True, "description": "The same HiGHS, called with the settings of SciPy"}
+        elif name == "ipopt":
+            s["available"] = bool(os.environ.get("OPENGAMS_IPOPT_LIB")) or find_spec("opengams_ipopt") is not None
+        elif not s["builtin"] and s["available"]:
+            s["available"] = mode == "auto"
+            s["description"] += "; only with the Python engine"
+    return f"Rust {engine.__version__} (OPENGAMS_BACKEND={mode})", listed
+
+
 def check_continuation(rt):
     """The context of a run in Rust lacks the equations' definitions, the
     random stream and open files, so a later program could go wrong unnoticed."""
@@ -114,6 +148,12 @@ def run(rt, source, *, manage_targets=None, on_report=None):
     mode, engine = select()
     if engine is None:
         return None
+    if _only_in_python(rt.forced_solver):
+        reason = f"solver {rt.forced_solver} works only with the Python engine"
+        if mode == "auto":
+            fallback(reason, filename=rt.filename)
+            return None
+        raise NotSupportedError(f"Not supported by the Rust engine: {reason}")
     callbacks = (rt.solve_callback or rt.record_solve) and manage_targets is None
     if callbacks or any(
         (
@@ -169,7 +209,7 @@ def run(rt, source, *, manage_targets=None, on_report=None):
             fallback(f"unsupported input: {exc}", filename=rt.filename)
             return None
         raise NotSupportedError(f"Input not supported by the Rust engine: {exc}") from exc
-    from opengams._native_results import context, diagnostic
+    from opengams._native_results import context, diagnostic, named
 
     host = None
     if rt.allow_exec and rt.allow_file_io:
@@ -179,6 +219,8 @@ def run(rt, source, *, manage_targets=None, on_report=None):
     out = invoke(engine, payload, host)
     if "unsupported" in out and "error" not in out:
         gap = out["unsupported"]
+        if gap["message"].startswith("IPOPT unavailable: set") and engine.HAS_MPFR:
+            gap["message"] = 'IPOPT is not installed: pip install "opengams[ipopt]"'
         if mode == "auto" and out.get("restart"):
             fallback(gap["message"], gap.get("line"), gap.get("file") or rt.filename)
             return None
@@ -194,7 +236,7 @@ def run(rt, source, *, manage_targets=None, on_report=None):
         raise diagnostic(gap, unsupported=True)
     if on_report:
         for report in out["solves"]:
-            on_report(report)
+            on_report(named(report))
     rt.ran_in_rust = "state" in out or "error" not in out
     if "state" in out:  # also after an error, as far as the program got
         rt.ctx = context(out, rt)

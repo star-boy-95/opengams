@@ -75,6 +75,49 @@ with tempfile.TemporaryDirectory() as folder:
     assert "using Python" in probe.stderr and "MPFR" in probe.stderr, probe.stderr
 
 
+def minimal_installation():
+    """Only the two packages: no IPOPT, highspy, SciPy or NumPy."""
+    script = """
+import importlib.util, os, sys
+import opengams
+from opengams.models import MODELS_DIR
+for name in ("highspy", "scipy", "numpy", "opengams_ipopt", "cyipopt"):
+    assert importlib.util.find_spec(name) is None, name
+def run(source, mode, **options):
+    os.environ["OPENGAMS_BACKEND"] = mode
+    ctx = opengams.run_gams(source, **options)
+    opengams.generate_listing(ctx)
+    return [(s.result.model_status, s.result.objective_value) for s in ctx.solves], ctx
+for model in sorted(MODELS_DIR.glob("*.gms")):
+    source = model.read_text(encoding="utf-8")
+    (python, _), (auto, _) = (run(source, mode) for mode in ("python", "auto"))
+    for (status, value), (other, found) in zip(python, auto, strict=True):
+        assert status == other and abs(value - found) <= 1e-6 * max(1, abs(value)), (model.stem, python, auto)
+lp = "variable z; equation e; e.. z=g=3; model m/all/; solve m using lp min z;"
+for solver in (None, "highs", "scipy"):
+    result = run(lp, "rust", solver=solver)[1].solves[0].result
+    assert (result.solver_name, result.objective_value) == ("highs", 3) and result.message
+from opengams.cli import main
+assert main(["solvers"]) == 0
+"""
+    with tempfile.TemporaryDirectory() as folder:
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", folder], check=True)
+        python = Path(folder, *(("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")))
+        site = subprocess.run(
+            [python, "-c", "import sysconfig; print(sysconfig.get_path('platlib'))"],
+            capture_output=True, check=True, text=True,
+        ).stdout.strip()
+        for package in (opengams, opengams_fast):
+            source = Path(package.__file__).parent
+            shutil.copytree(source, Path(site, source.name), ignore=shutil.ignore_patterns("__pycache__"))
+        done = subprocess.run([python, "-I", "-c", script], capture_output=True, check=False, text=True)
+        assert done.returncode == 0, done.stdout + done.stderr
+        print(done.stdout, done.stderr, "Minimal installation passed", sep="\n", flush=True)
+
+
+minimal_installation()
+
+
 def measure_startup():
     from opengams import _native_client
 

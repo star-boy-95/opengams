@@ -29,7 +29,6 @@ from opengams.lang.runtime import ExecutionContext, GAMSRuntime
 from opengams.models import get_library_model_source, list_library_models
 from opengams.reporting.listing import context_to_dict, generate_listing
 from opengams.solvers.external import export_cplex_lp, export_mps
-from opengams.solvers.registry import DEFAULT_REGISTRY
 from opengams.studio.server import _program_needs_full_execution
 
 
@@ -246,10 +245,14 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
 
 def _cmd_solvers(args: argparse.Namespace) -> int:
-    solvers = DEFAULT_REGISTRY.list_solvers()
+    from opengams._backend import solvers as offered
+
+    engine, solvers = offered()
     if args.json:
         _print_result(json.dumps(solvers, indent=2))
         return 0
+    if engine:
+        _print_result(f"Engine: {engine}\n")
     _print_result(f"{'SOLVER':<12} {'STATUS':<12} {'TYPES':<20} DESCRIPTION")
     _print_result("-" * 80)
     for s in solvers:
