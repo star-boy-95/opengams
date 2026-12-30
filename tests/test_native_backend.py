@@ -817,6 +817,15 @@ $if not setenv OgOne dropped=1;"""
                 self.assertEqual([params[k].get(()) for k in ("a", "b", "c", "d", "present", "dropped")],
                                  [1, 1, 2, 3, 1, 1])
 
+    def test_solver_setup_does_not_change_the_program_environment(self):
+        source = """scalar visible /0/;
+$if setenv OPENGAMS_IPOPT_LIB visible=1;"""
+        with patch.dict(os.environ):
+            os.environ.pop("OPENGAMS_IPOPT_LIB", None)
+            for mode in ("python", "rust"):
+                with self.subTest(mode=mode), backend(mode):
+                    self.assertEqual(opengams.run_gams(source).params["visible"].get(()), 0)
+
     def test_variables_that_the_program_asked_for(self):
         seen = []
         for mode in ("python", "rust"):
