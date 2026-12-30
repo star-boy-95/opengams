@@ -149,7 +149,9 @@ pub(super) fn feasible(p: &Problem, x: &[f64], tolerance: f64, integer: bool) ->
             "l" => residual,
             _ => residual.abs(),
         };
-        if violation > size.allowed(tolerance, residual > 0.) {
+        if violation > size.allowed(tolerance, residual > 0.)
+            && !crate::proof::holds_as_written(r, x)
+        {
             return Some(false);
         }
     }

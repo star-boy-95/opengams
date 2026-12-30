@@ -296,6 +296,26 @@ impl Domain<'_> {
 }
 
 impl Atoms {
+    /// Bound the effect of the coefficients that are not just rounded,
+    /// near the point for a local claim and else over the whole domain.
+    pub(super) fn lost(
+        &self,
+        original: &Poly,
+        graph: &Poly,
+        p: &Problem,
+        near: Option<&[f64]>,
+        budget: &mut usize,
+    ) -> Option<f64> {
+        let domain = Domain {
+            p,
+            point: near.filter(|_| !self.elided_power),
+            lost_only: true,
+            repeated: self.repeated.as_ref(),
+            values: BTreeMap::new(),
+        };
+        domain.bound(self, original, graph, budget)
+    }
+
     pub(super) fn agrees(
         &self,
         original: &Poly,

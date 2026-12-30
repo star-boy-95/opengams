@@ -1,12 +1,13 @@
 """The strict comparison and user-visible comparison must remain independent."""
 
 import unittest
+import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import equivalence
 import output_files
-from run import before_solve, classify, hashes
+from run import before_solve, classify, hashes, with_files
 
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.model import GdxSymbol
@@ -128,6 +129,40 @@ class FileTests(unittest.TestCase):
         ref.pop("solves")
         packed.pop("solves")
         self.assertEqual(users(ref, packed, self.work), "equal")
+
+    def test_workbooks_ignore_only_the_time_of_writing(self):
+        def book(time, cell="1", order=1, parts=("docProps/core.xml", "xl/sheet.xml")):
+            stamp = f'<dcterms:created xsi:type="W3CDTF">{time}</dcterms:created>'
+            with zipfile.ZipFile(self.root / "x.xlsx", "w") as archive:
+                for name, text in list(zip(parts, (stamp, cell)))[::order]:
+                    archive.writestr(name, text)
+            return self.observation()
+
+        ref = book("2026-12-30T03:00:00Z")
+        later = book("2026-12-30T04:00:01Z")
+        self.assertEqual(classify(ref, later)[0], "different")
+        self.assertEqual(users(ref, later, self.work), "equal")
+        for other in (
+            book("2026-12-30T04:00:01Z", "2"),
+            book("2026-12-30T04:00:01Z", order=-1),
+            book("unknown"),
+        ):
+            self.assertEqual(users(ref, other, self.work), "different")
+        # The same text in a cell is data.
+        a, b = (book("Z", f"<dcterms:created>{t}") for t in (1, 2))
+        self.assertEqual(users(a, b, self.work), "different")
+
+    def test_repeated_reference_supplies_only_unrepeatable_files(self):
+        ref = {"state": 1, "files": {"a.xlsx": "1", "b.txt": "2"}}
+        again = {"state": 1, "files": {"a.xlsx": "3", "b.txt": "2"}}
+        self.assertEqual(with_files(ref, again), again)
+        for other in (
+            {**again, "state": 2},
+            {**again, "files": {"a.xlsx": "3", "b.txt": "4"}},
+            {**again, "files": {"a.xlsx": "3"}},
+            {"failure": "time limit"},
+        ):
+            self.assertEqual(with_files(ref, other), ref)
 
     def test_gdx_sparse_parameters_use_implicit_zero_only_after_solving(self):
         def gdx(records, text=""):

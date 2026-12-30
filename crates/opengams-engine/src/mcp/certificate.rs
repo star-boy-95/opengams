@@ -1,6 +1,7 @@
 //! Complementarity is a property of the original rows. A small merit
 //! on a scaled or folded system is never a certificate.
 use crate::generate::{Column, Problem, Row, residual::ulp};
+use crate::proof::uncertainty;
 use std::collections::BTreeMap;
 
 const TOL: f64 = 1e-6;
@@ -32,7 +33,9 @@ fn step(v: &Column) -> f64 {
 }
 
 /// A tiny slope narrows the allowed absolute residual. A large slope on
-/// a different variable pinned at its bound cannot mask a violation.
+/// a different variable pinned at its bound cannot mask a violation. One
+/// on a different variable between its bounds excuses a residual that is
+/// small against the terms of the equation at this point, not another.
 pub(crate) fn zero_tolerance(p: &Problem, r: &Row, grad: &BTreeMap<usize, f64>, x: &[f64]) -> f64 {
     let own = r.pair;
     if own.is_none()
@@ -44,6 +47,7 @@ pub(crate) fn zero_tolerance(p: &Problem, r: &Row, grad: &BTreeMap<usize, f64>, 
     }
     let limit = own.map_or(TOL, |j| step(&p.cols[j]));
     let (mut inside, mut any) = (0f64, 0f64);
+    let mut change_own = 0f64;
     for (&j, &g) in grad {
         let v = &p.cols[j];
         if v.lo == v.up {
@@ -51,11 +55,23 @@ pub(crate) fn zero_tolerance(p: &Problem, r: &Row, grad: &BTreeMap<usize, f64>, 
         }
         let change = g.abs() * step(v).min(limit);
         any = any.max(change);
+        if own == Some(j) {
+            change_own = change;
+        }
         if own == Some(j) || v.lo < x[j] && x[j] < v.up {
             inside = inside.max(change);
         }
     }
-    TOL.min(if inside == 0. { any } else { inside })
+    let allowed = TOL.min(if inside == 0. { any } else { inside });
+    if own.is_none() || allowed <= change_own {
+        return allowed;
+    }
+    let terms = grad
+        .iter()
+        .map(|(&j, &g)| (g * x[j]).abs())
+        .fold(r.rhs.abs(), f64::max)
+        .max(uncertainty::peak(r, x).unwrap_or(f64::INFINITY));
+    allowed.min(change_own.max(TOL * terms).max(1e-3 * TOL))
 }
 
 fn allowance(dist: f64, near: f64, tol: f64) -> f64 {
@@ -212,5 +228,26 @@ mod tests {
         assert!(solved(&p, &[0.]));
         p.rows[0].expression = vec![Variable(0), Number(-0.5), Binary(Op::Pow)];
         assert!(!solved(&p, &[1e-14]));
+    }
+
+    #[test]
+    fn a_large_slope_on_another_variable_excuses_only_small_residuals() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // With y=0 the second row is negative for every x in [0,1].
+        for (shift, at_zero) in [("5e-7", false), ("0", true)] {
+            let out = crate::run(&crate::Job {
+                source: format!(
+                    "variable y; positive variable x; x.up=1; equations a,b;
+                     a.. y=e=0; b.. 1e6*y+1e-8*x-{shift}=e=0;
+                     model m/a.y,b.x/; solve m using mcp;"
+                ),
+                ..Default::default()
+            });
+            let result = &out["solves"][0];
+            assert_eq!(result["model_status"], 1, "{out}");
+            assert_eq!(result["primal"][1] == 0., at_zero, "{out}");
+        }
     }
 }

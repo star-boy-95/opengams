@@ -15,6 +15,10 @@ enum Verdict {
     Undefined,
 }
 
+pub(super) fn solved(p: &Problem, x: &[f64]) -> Result<bool> {
+    Ok(check(p, x)? == Verdict::Solved)
+}
+
 fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
     if x.len() != p.cols.len() || !x.iter().all(|v| v.is_finite()) {
         return Ok(Verdict::Undefined);

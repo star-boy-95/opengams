@@ -133,13 +133,18 @@ impl Builder<'_> {
         if !computes(rt, a) && b.is_none_or(|b| !computes(rt, b)) {
             return Ok(found);
         }
+        // Its sides may be infinite, unlike operands of the equation.
         let start = ops.len();
-        self.expr(rt, a, env, ops)?;
-        if let Some(b) = b {
-            self.expr(rt, b, env, ops)?;
-        } else {
-            ops.push(Step::Number(0.));
-        }
+        let outer = std::mem::replace(&mut self.inside_data, true);
+        let built = self.expr(rt, a, env, ops).and_then(|()| match b {
+            Some(b) => self.expr(rt, b, env, ops),
+            None => {
+                ops.push(Step::Number(0.));
+                Ok(())
+            }
+        });
+        self.inside_data = outer;
+        built?;
         ops.push(Step::Binary(Op::Sub));
         self.constants.check_condition(&ops[start..], op, found);
         self.truncate(ops, start);
@@ -179,6 +184,50 @@ mod tests {
     }
 
     #[test]
+    fn an_uncertain_condition_leaves_every_verdict_open() {
+        // sqrt(2)*sqrt(2) is 2, but larger once rounded.
+        let status = |condition: &str, sense: &str, kind: &str, hold: i32| {
+            let v = run(&Job {
+                source: format!(
+                    "positive variable x; binary variable b; variable z; equations o,c;
+                    x.up=1; b.fx=1; o..z=e=x+b; c$({condition})..{sense}; model m/all/;
+                    m.holdfixed={hold}; solve m using {kind} max z;"
+                ),
+                ..Default::default()
+            });
+            v["solves"][0]["model_status"]
+                .as_i64()
+                .unwrap_or_else(|| panic!("{v}"))
+        };
+        let near = "sqrt(2)*sqrt(2)-2-1e-16>0";
+        let far = "sqrt(2)*sqrt(2)-2+1e-9>0";
+        let mut kinds = vec!["rmip", "mip"];
+        if opengams_native::nonlinear::available() {
+            kinds.push("rminlp");
+        }
+        for kind in kinds {
+            let body = if kind == "rminlp" {
+                "sqr(x)=g=2"
+            } else {
+                "x=g=2"
+            };
+            assert_eq!(status(near, body, kind, 0), 7, "{kind}");
+            let sure = status(far, body, kind, 0);
+            assert!(matches!(sure, 4 | 5 | 10), "{kind} {sure}");
+        }
+        assert_eq!(status(near, "b=g=2", "mip", 1), 7);
+        // Decimals that agree with the branch taken settle it.
+        assert_eq!(status("0.1*10=1", "x=l=0.5", "mip", 0), 1);
+        let v = run(&Job {
+            source: "positive variable x; variable z; equations o,c; o..z=e=x;
+                c$(sqrt(2)*sqrt(2)-2-1e-16<0)..x=l=1; model m/all/; solve m using lp max z;"
+                .into(),
+            ..Default::default()
+        });
+        assert_eq!(v["solves"][0]["model_status"], 7);
+    }
+
+    #[test]
     fn later_predicate_does_not_hide_division_by_zero() {
         let v = solve("sum(i,(1$(ord(i)=1))$(1/(2-ord(i))))");
         assert_eq!(v["error"]["message"], "Division by zero", "{v}");
@@ -190,6 +239,10 @@ mod tests {
             "ifthen(0.5+0.5=1,0,1)",
             "sum(i$(ord(i)+1<1),1)",
             "1$(1.25-1.25)",
+            "1$(x.up-1 < inf)",
+            "1$(x.up+1 = inf)-1",
+            "1$(x.up-x.lo > 3)-1",
+            "1$(x.up/2 < 3)",
         ] {
             let v = solve(expr);
             assert_eq!(v["solves"][0]["model_status"], 1, "{expr}: {v}");

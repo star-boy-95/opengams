@@ -11,14 +11,14 @@ use crate::runtime::Runtime;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct LocalCheck {
     pub violation: f64,
     pub kkt: f64,
     pub complementarity: f64,
 }
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Solution {
     pub solver: String,
     /// Additional diagnostics for host-facing solve reports.
@@ -166,7 +166,8 @@ impl Solution {
             z = if norm != 0. || optimal { norm } else { NA };
         }
         let bound = self.bound.unwrap_or({
-            if optimal && matches!(s.kind.as_str(), "mip" | "minlp" | "miqcp") {
+            // A local optimum of a discrete model proves no bound.
+            if self.model_status == 1 && matches!(s.kind.as_str(), "mip" | "minlp" | "miqcp") {
                 z
             } else {
                 NA

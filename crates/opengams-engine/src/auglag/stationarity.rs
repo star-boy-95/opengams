@@ -315,7 +315,7 @@ impl Model<'_> {
                 rays += 1;
                 let mut d = vec![0.; x.len()];
                 d[j] = direction;
-                if self.ray(x, &d) == Some(true) {
+                if self.ray(x, &d, clock) == Some(true) {
                     return Some(Movement::Unbounded);
                 }
             }

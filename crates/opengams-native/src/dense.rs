@@ -59,7 +59,12 @@ impl Lapack {
     }
 }
 
-fn library() -> Result<&'static Lapack> {
+#[cfg(unix)]
+type Session = crate::ipopt::Session;
+#[cfg(not(unix))]
+type Session = ();
+
+fn library() -> Result<(&'static Lapack, Session)> {
     #[cfg(unix)]
     if let Some(api) = crate::ipopt::lapack()? {
         return Ok(api);
@@ -90,7 +95,7 @@ pub struct Basis {
 
 pub fn right_singular(mut matrix: Vec<f64>, m: usize, n: usize) -> Result<Basis> {
     validate(&matrix, m, n)?;
-    let api = library()?;
+    let (api, _session) = library()?;
     let mut values = vec![0.; m.min(n)];
     let mut u = vec![0.; m * m];
     let mut vectors = vec![0.; n * n];
@@ -125,7 +130,7 @@ pub fn right_singular(mut matrix: Vec<f64>, m: usize, n: usize) -> Result<Basis>
 /// The lower triangular part of the row-major input defines the matrix.
 pub fn symmetric(mut matrix: Vec<f64>, n: usize) -> Result<Basis> {
     validate(&matrix, n, n)?;
-    let api = library()?;
+    let (api, _session) = library()?;
     let mut values = vec![0.; n];
     // SAFETY: the checked n by n array is overwritten by the orthonormal
     // columns and the separate n-element output holds the eigenvalues.
@@ -162,7 +167,7 @@ pub fn least_squares(mut matrix: Vec<f64>, mut rhs: Vec<f64>, n: usize) -> Resul
     let m = rhs.len();
     validate(&matrix, m, n)?;
     finite(&rhs)?;
-    let api = library()?;
+    let (api, _session) = library()?;
     let mut values = vec![0.; m.min(n)];
     let mut rank = 0;
     rhs.resize(m.max(n), 0.);
