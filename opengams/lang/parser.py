@@ -1649,7 +1649,10 @@ class GAMSParser:
             tok = self.peek()
             if tok.kind != "IDENT" or (not comma and tok.value.lower() in DECL_KEYWORDS):
                 break
-            items.append(self._parse_load_item())
+            item = self._parse_load_item()
+            if kw.value.lower() == "execute_unload" and not item.suffix and self.match("OP", ".", skip_nl=False):
+                item = item._replace(suffix=self.expect("IDENT").value.lower())
+            items.append(item)
         if comma:
             self.expect("IDENT")
         self.consume_optional_semicolon()

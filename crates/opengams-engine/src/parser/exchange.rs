@@ -17,7 +17,11 @@ impl Parser<'_> {
             if !comma && (self.peek().kind != Kind::Name || self.keyword()) {
                 break;
             }
-            items.push(self.load_item()?);
+            let mut item = self.load_item()?;
+            if action == "unload" && item.suffix.is_empty() && self.take(".") {
+                item.suffix = self.name()?.text.to_ascii_lowercase();
+            }
+            items.push(item);
         }
         self.take(";");
         Ok(Statement::Exchange(Exchange {

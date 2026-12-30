@@ -2093,11 +2093,26 @@ class GAMSRuntime:
                 if stmt.action == "unload":
                     from opengams.gdx.context import unload
 
+                    # A field on execute_unload still writes the entire symbol.
+                    items = []
+                    fields = set()
+                    for item in stmt.items:
+                        key = item.target.lower()
+                        if item.suffix:
+                            symbol = self.ctx.vars.get(key) or self.ctx.eqs.get(key)
+                            if symbol is None or symbol.attribute(item.suffix, stmt.line) not in FIELD_NAMES:
+                                raise OpenGAMSError(f"{item.target}.{item.suffix} is not a field of a variable or equation")
+                            selection = (key, item.source.lower())
+                            if selection in fields:
+                                continue
+                            fields.add(selection)
+                        items.append(item)
+
                     unload(
                         self.ctx,
                         self._path(default_extension(filename)),
                         self._labels,
-                        stmt.items,
+                        items,
                         wants_compression(self._env),
                         eps_to_zero=bool(self._mode("epstozero", stmt.line)),
                     )
