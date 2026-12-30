@@ -226,7 +226,13 @@ impl Search {
         let trial = self.violations.as_mut()?;
         let mut all: Bounds = trial.p.cols.iter().map(|v| (v.lo, v.up)).collect();
         all[1..=bounds.len()].copy_from_slice(bounds);
-        trial.positive(&all)
+        if trial.positive(&all).is_some() {
+            return Some(());
+        }
+        // Rounded prices prove nothing beside a column without a bound.
+        let lp = &self.lp;
+        let proven = || Certificate::new(&lp.p, lp.s.maximize, 0.).is_some_and(|c| c.infeasible());
+        (self.exact && proven()).then_some(())
     }
 }
 
@@ -325,6 +331,33 @@ mod tests {
                  model m /all/; m.optcr = {gap}; solve m using mip max z;"
             );
             assert_eq!(statuses(&source), [8], "{solver} {gap}");
+        }
+    }
+
+    #[test]
+    fn two_solvers_that_lose_the_same_digits_prove_nothing() {
+        // The optimum is 1.7e-8 at x1 = 2. Both solvers stay at -1.4e7.
+        let source = "integer variables x0,x1,x2,x3; variable z; equations o,e;
+            x0.up=3; x1.up=2; x2.up=1; x3.up=3;
+            o.. z =e= 14*x0 + 7e6*x1 - 17e-9*x2 + 4*x3 - 13999999.999999983;
+            e.. -3e-6*x0 - 1e-9*x1 + 9e9*x2 - 5e-3*x3 =g= 8999999999.999999898;
+            model m/all/; option mip=highs, optcr=0.1; solve m using mip max z;";
+        assert_ne!(statuses(source), [1]);
+    }
+
+    #[test]
+    fn an_infeasible_node_with_unbounded_columns_is_proven_exactly() {
+        // Lot sizes: stock and production have no upper bound.
+        for (n, seed) in [(8, 638075), (11, 37381), (12, 361284)] {
+            let source = format!(
+                "set i/1*{n}/; alias(i,j); parameter f(i),c(i),d(i); option seed={seed};
+                 f(i)=uniform(50,500)*10000; c(i)=uniform(1,9)*10000; d(i)=uniform(5,30);
+                 binary variable y(i); positive variables q(i),h(i); variable z;
+                 equations o,l(i),e(i); o..z=e=sum(i,f(i)*y(i)+c(i)*q(i)+7000*h(i));
+                 l(i)..q(i)=l=sum(j,d(j))*y(i); e(i)..h(i)=e=h(i-1)+q(i)-d(i);
+                 model m/all/; option optcr=0.01; solve m using mip min z;"
+            );
+            assert_eq!(statuses(&source), [1], "{seed}");
         }
     }
 
