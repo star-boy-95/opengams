@@ -24,7 +24,12 @@ from unittest.mock import patch
 import opengams
 from opengams import _backend, _native_client
 from opengams.doctor import _check_engine
-from opengams.errors import EvaluationError, NotSupportedError, OpenGAMSError, SolverError
+from opengams.errors import (
+    EvaluationError,
+    NotSupportedError,
+    OpenGAMSError,
+    SolverError,
+)
 from opengams.gdx.model import is_na
 from opengams.gdx.ogdx import export_symbol_csv
 from opengams.lang.storage import ParamSymbol
@@ -437,12 +442,14 @@ class Native(unittest.TestCase):
                 opengams.run_gams(qcp.replace("using qcp", "using nlp"), solver="clarabel")
 
     def test_solvers_that_the_engine_leaves_out(self):
-        with backend("rust"), patch.object(_backend, "_host_solvers", return_value=[]):
-            with self.assertRaisesRegex(SolverError, "'glpk' is not part of the Rust engine. Choose 'highs' for this LP"):
-                opengams.run_gams(f"option lp = glpk; {LP}")
-        with backend("rust"), patch.object(_backend, "_host_solvers", return_value=["glpk"]):
-            with self.assertRaisesRegex(NotSupportedError, "choose 'highs' instead"):
-                opengams.run_gams(f"option lp = glpk; {LP}")
+        with backend("rust"), patch.object(_backend, "_host_solvers", return_value=[]), self.assertRaisesRegex(
+            SolverError, "'glpk' is not part of the Rust engine. Choose 'highs' for this LP"
+        ):
+            opengams.run_gams(f"option lp = glpk; {LP}")
+        with backend("rust"), patch.object(_backend, "_host_solvers", return_value=["glpk"]), self.assertRaisesRegex(
+            NotSupportedError, "choose 'highs' instead"
+        ):
+            opengams.run_gams(f"option lp = glpk; {LP}")
 
     @unittest.skipUnless(os.name == "posix", "signals")
     def test_interrupt_of_an_idle_worker_is_silent(self):
