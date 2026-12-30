@@ -7,7 +7,7 @@ mod dual;
 mod projection;
 mod source;
 mod vertex;
-pub(crate) use source::confirms as confirms_source;
+pub(crate) use source::{cancel_copies, confirms as confirms_source};
 
 use super::decimal;
 use super::{Exact, Q, rational, small, violates};
