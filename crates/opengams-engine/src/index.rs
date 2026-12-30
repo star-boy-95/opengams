@@ -1,10 +1,12 @@
 //! Indexed operations share a domain walk. An evaluation frame belongs to the
 //! inner scope and may be reused across tuples. Writes are staged separately.
+mod guard;
 mod membership;
 pub(crate) mod reads;
 mod sum;
 mod value;
 mod whole;
+use guard::Guard;
 pub(crate) use value::Value as AssignmentValue;
 
 use crate::arithmetic::{self, Op, flag, truth};
@@ -17,7 +19,7 @@ use crate::sparse::Segment;
 const UNORDERED: &str = "is not ordered: its labels appear in another order earlier in the program. Declare the set before that place, or write $offOrder to use the order of the labels";
 pub(crate) const MAX_VISITS: usize = 50_000_000;
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Domain {
     /// Origin of the statement or aggregate that owns the walk.
     line: usize,
@@ -132,11 +134,11 @@ impl Domain {
         self.accepts_with(rt, env, &mut [])
     }
 
-    fn accepts_with(
+    fn accepts_with<'a>(
         &self,
-        rt: &Runtime<'_>,
+        rt: &'a Runtime<'_>,
         env: &mut Env,
-        reads: &mut [Option<reads::Read<'_>>],
+        guards: &mut [Guard<'a>],
     ) -> Result<bool> {
         for &id in &self.implied {
             if let Expr::Ref(r) = &rt.program.exprs[id].expr
@@ -149,15 +151,11 @@ impl Domain {
             }
         }
         for (i, &cond) in self.filters.iter().enumerate() {
-            if let Some(value) = reads
-                .get_mut(i)
-                .and_then(Option::as_mut)
-                .and_then(|r| r.value(rt, env))
-            {
-                if !truth(value) {
-                    return Ok(false);
-                }
-            } else if !rt.domain_guard(cond, env)? {
+            let holds = match guards.get_mut(i) {
+                Some(guard) => guard.holds(rt, env)?,
+                None => rt.domain_guard(cond, env)?,
+            };
+            if !holds {
                 return Ok(false);
             }
         }
@@ -171,6 +169,16 @@ impl Domain {
             body = term;
         }
         body
+    }
+
+    /// Let the term of a sum drive the walk where it is known to be zero
+    /// at every record it leaves out.
+    fn filter_term(&mut self, rt: &Runtime<'_>, body: Id, env: &Env) {
+        if let Some(filter) = rt.tuple_factor(body) {
+            self.filters.push(filter);
+        } else {
+            self.filter_sum(rt, body, env, false);
+        }
     }
 
     /// For an unrestricted numeric assignment the smallest index is
@@ -216,6 +224,18 @@ impl Domain {
         &self,
         rt: &Runtime<'_>,
         env: &Env,
+        visit: &mut dyn FnMut(&Env) -> Result<()>,
+    ) -> Result<()> {
+        self.walk_with(rt, env, &mut Vec::new(), visit)
+    }
+
+    /// The caller of a repeated walk can keep the prepared guards. They
+    /// hold for one state of the store and one set of bound names.
+    fn walk_with<'a>(
+        &self,
+        rt: &'a Runtime<'_>,
+        env: &Env,
+        guards: &mut Vec<Guard<'a>>,
         visit: &mut dyn FnMut(&Env) -> Result<()>,
     ) -> Result<()> {
         let mut frame = env.clone();
@@ -278,19 +298,11 @@ impl Domain {
         // Resolve simple guards once, after choosing the driving axes.
         // On failed binding use the full guard, including the rules for
         // stale subsets, tuple controls and omitted singleton labels.
-        let mut reads: Vec<_> = if size > 16 {
-            self.filters
-                .iter()
-                .map(|&id| match &rt.program.exprs[id].expr {
-                    Expr::Ref(r) => reads::Read::resolve(rt, r),
-                    _ => None,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        if size > 16 && guards.is_empty() {
+            guards.extend(self.filters.iter().map(|&id| Guard::prepare(rt, id)));
+        }
         let mut accepted = |scope: &mut Env| {
-            if self.accepts_with(rt, scope, &mut reads)? {
+            if self.accepts_with(rt, scope, guards)? {
                 visit(scope)?;
             }
             Ok(())
@@ -432,6 +444,23 @@ impl Domain {
             self.step(rt, pos + 1, env, visit, plan)?;
         }
         Ok(())
+    }
+}
+
+fn neutral(aggregate: &str) -> f64 {
+    match aggregate {
+        "sum" => 0.0,
+        "prod" => 1.0,
+        "smin" => f64::INFINITY,
+        _ => f64::NEG_INFINITY,
+    }
+}
+
+fn accumulate(aggregate: &str, total: f64, x: f64, line: usize) -> Result<f64> {
+    match aggregate {
+        "sum" => arithmetic::binary(Op::Add, total, x, line),
+        "prod" => arithmetic::binary(Op::Mul, total, x, line),
+        _ => arithmetic::call(&aggregate[1..], &[total, x], line),
     }
 }
 
@@ -733,25 +762,12 @@ impl Runtime<'_> {
             if let Some(value) = plan.parameter_sum(self, body, env, line) {
                 return value;
             }
-            if let Some(filter) = self.tuple_factor(body) {
-                plan.filters.push(filter);
-            } else {
-                plan.filter_sum(self, body, env, false);
-            }
+            plan.filter_term(self, body, env);
         }
-        let mut acc = match name {
-            "sum" => 0.0,
-            "prod" => 1.0,
-            "smin" => f64::INFINITY,
-            _ => f64::NEG_INFINITY,
-        };
+        let mut acc = neutral(name);
         plan.walk(self, env, &mut |scope| {
             let x = self.eval(body, scope)?;
-            acc = match name {
-                "sum" => arithmetic::binary(Op::Add, acc, x, line)?,
-                "prod" => arithmetic::binary(Op::Mul, acc, x, line)?,
-                _ => arithmetic::call(&name[1..], &[acc, x], line)?,
-            };
+            acc = accumulate(name, acc, x, line)?;
             Ok(())
         })?;
         Ok(acc)

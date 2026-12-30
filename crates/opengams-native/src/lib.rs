@@ -99,6 +99,22 @@ pub struct Candidate {
 
 pub type Result<T> = std::result::Result<T, &'static str>;
 
+impl Limits {
+    /// The library accepts a NaN and then runs without that limit.
+    fn validate(&self) -> Result<()> {
+        let reals = [self.time, self.relative_gap, self.absolute_gap];
+        if reals.into_iter().flatten().any(|v| v.is_nan() || v < 0.0)
+            || [self.iterations, self.nodes]
+                .into_iter()
+                .flatten()
+                .any(|v| v < 0)
+        {
+            return Err("invalid LP limit");
+        }
+        Ok(())
+    }
+}
+
 impl Linear {
     fn validate(&self) -> Result<()> {
         let n = self.cost.len();
@@ -108,6 +124,8 @@ impl Linear {
             || n > i32::MAX as usize
             || m > i32::MAX as usize
             || nnz > i32::MAX as usize
+            // The library numbers columns and rows together.
+            || n + m > i32::MAX as usize
             || self.lower.len() != n
             || self.upper.len() != n
             || self.integer.len() != n
@@ -136,6 +154,11 @@ impl Linear {
         {
             return Err("invalid LP coefficient or bound");
         }
+        let mut ranges =
+            (self.lower.iter().zip(&self.upper)).chain(self.row_lower.iter().zip(&self.row_upper));
+        if ranges.any(|(&lo, &up)| lo > up || lo == f64::INFINITY || up == f64::NEG_INFINITY) {
+            return Err("contradictory LP bounds");
+        }
         Ok(())
     }
 
@@ -143,6 +166,7 @@ impl Linear {
     /// suffices on its own to accept a solution in the model's original units.
     pub fn solve(&self, limits: &Limits) -> Result<Candidate> {
         self.validate()?;
+        limits.validate()?;
         #[cfg(has_highs)]
         {
             highs::run(self, limits)
@@ -185,6 +209,48 @@ mod tests {
         let mut p = lp();
         p.lower.clear();
         assert!(p.validate().is_err());
+    }
+    #[test]
+    fn contradictory_bounds_and_limits_stop_before_foreign_calls() {
+        for (lower, upper) in [
+            (1.0, 0.0),
+            (f64::INFINITY, f64::INFINITY),
+            (f64::NEG_INFINITY, f64::NEG_INFINITY),
+        ] {
+            let mut p = lp();
+            (p.lower[0], p.upper[0]) = (lower, upper);
+            assert!(p.validate().is_err());
+            let mut p = lp();
+            (p.row_lower[0], p.row_upper[0]) = (lower, upper);
+            assert!(p.validate().is_err());
+        }
+        for (time, nodes, valid) in [
+            (Some(f64::NAN), None, false),
+            (Some(-1.0), None, false),
+            (None, Some(-1), false),
+            (Some(f64::INFINITY), Some(0), true),
+            (None, None, true),
+        ] {
+            let l = Limits {
+                time,
+                nodes,
+                ..Limits::default()
+            };
+            assert_eq!(l.validate().is_ok(), valid);
+        }
+    }
+    #[cfg(has_highs)]
+    #[test]
+    fn problems_without_rows_pass_no_dangling_pointers() {
+        let mut p = lp();
+        p.row_lower.clear();
+        p.row_upper.clear();
+        p.indices.clear();
+        p.values.clear();
+        p.starts = vec![0];
+        let out = p.solve(&Limits::default()).unwrap();
+        assert_eq!((out.status, out.primal), (7, vec![2.0]));
+        assert!(out.duals.is_empty());
     }
     #[cfg(has_highs_thread_scheduler)]
     #[test]

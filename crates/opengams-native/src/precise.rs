@@ -28,13 +28,18 @@ type BinaryFn = unsafe extern "C" fn(*mut Raw, *const Raw, *const Raw, c_int) ->
 type SetStr = unsafe extern "C" fn(*mut Raw, *const c_char, c_int, c_int) -> c_int;
 type GetStr =
     unsafe extern "C" fn(*mut c_char, *mut c_long, c_int, usize, *const Raw, c_int) -> *mut c_char;
+type Init = unsafe extern "C" fn(*mut Raw, c_long);
+type Clear = unsafe extern "C" fn(*mut Raw);
+type Get = unsafe extern "C" fn(*const Raw, c_int) -> f64;
+type Set = unsafe extern "C" fn(*mut Raw, f64, c_int) -> c_int;
 type Pred = unsafe extern "C" fn(*const Raw) -> c_int;
 
 struct Api {
-    init: unsafe extern "C" fn(*mut Raw, c_long),
-    clear: unsafe extern "C" fn(*mut Raw),
-    get: unsafe extern "C" fn(*const Raw, c_int) -> f64,
-    set: unsafe extern "C" fn(*mut Raw, f64, c_int) -> c_int,
+    init: Init,
+    clear: Clear,
+    get: Get,
+    set: Set,
+    free_cache: unsafe extern "C" fn(),
     read_decimal: SetStr,
     write_decimal: GetStr,
     number: Pred,
@@ -111,6 +116,40 @@ fn load() -> Option<Api> {
             }
         }};
     }
+    let version = function!(c"mpfr_get_version", unsafe extern "C" fn() -> *const c_char);
+    let threads = function!(c"mpfr_buildopt_tls_p", unsafe extern "C" fn() -> c_int);
+    let precision = function!(c"mpfr_get_prec", unsafe extern "C" fn(*const Raw) -> c_long);
+    let init = function!(c"mpfr_init2", Init);
+    let clear = function!(c"mpfr_clear", Clear);
+    let set = function!(c"mpfr_set_d", Set);
+    // SAFETY: the version is a static string. The number is written only
+    // through the library and compared with the layout assumed above. The
+    // spare words keep a larger object within the same allocation.
+    let supported = unsafe {
+        let text = version();
+        let mut raw = [const { MaybeUninit::<Raw>::zeroed() }; 2];
+        let number = raw.as_mut_ptr().cast::<Raw>();
+        init(number, 64);
+        set(number, -6., 0);
+        let layout = (*number).precision == 64
+            && precision(number) == 64
+            && (*number).sign == -1
+            && (*number).exponent == 3
+            && !(*number).limbs.is_null()
+            && *(*number).limbs == 3 << 62;
+        clear(number);
+        // Worker threads evaluate at the same time, each with flags and
+        // caches of its own.
+        layout
+            && !text.is_null()
+            && std::ffi::CStr::from_ptr(text).to_bytes().starts_with(b"4.")
+            && threads() != 0
+    };
+    if !supported {
+        // SAFETY: no function pointer of this library is kept.
+        unsafe { libc::dlclose(handle) };
+        return None;
+    }
     let mut unary = [function!(Unary::NAMES[0], UnaryFn); Unary::COUNT];
     let mut binary = [function!(Binary::NAMES[0], BinaryFn); Binary::COUNT];
     for (f, name) in unary.iter_mut().zip(Unary::NAMES) {
@@ -120,16 +159,11 @@ fn load() -> Option<Api> {
         *f = function!(name, BinaryFn);
     }
     Some(Api {
-        init: function!(c"mpfr_init2", unsafe extern "C" fn(*mut Raw, c_long)),
-        clear: function!(c"mpfr_clear", unsafe extern "C" fn(*mut Raw)),
-        set: function!(
-            c"mpfr_set_d",
-            unsafe extern "C" fn(*mut Raw, f64, c_int) -> c_int
-        ),
-        get: function!(
-            c"mpfr_get_d",
-            unsafe extern "C" fn(*const Raw, c_int) -> f64
-        ),
+        init,
+        clear,
+        set,
+        get: function!(c"mpfr_get_d", Get),
+        free_cache: function!(c"mpfr_free_cache", unsafe extern "C" fn()),
         read_decimal: function!(c"mpfr_set_str", SetStr),
         write_decimal: function!(c"mpfr_get_str", GetStr),
         number: function!(c"mpfr_number_p", Pred),
@@ -150,6 +184,19 @@ pub fn available() -> bool {
     LIBRARY.get_or_init(load).is_some()
 }
 
+/// MPFR keeps constants such as log(2) for each thread until asked to
+/// release them.
+struct Cache(&'static Api);
+impl Drop for Cache {
+    fn drop(&mut self) {
+        // SAFETY: the library stays loaded. Later calls refill the cache.
+        unsafe { (self.0.free_cache)() }
+    }
+}
+thread_local! {
+    static CACHE: std::cell::OnceCell<Cache> = const { std::cell::OnceCell::new() };
+}
+
 pub struct Real {
     value: Raw,
     api: &'static Api,
@@ -164,6 +211,10 @@ impl Drop for Real {
 
 impl Real {
     fn init(api: &'static Api, precision: c_long) -> Self {
+        // During the exit of a thread there is nothing left to register.
+        let _ = CACHE.try_with(|c| {
+            c.get_or_init(|| Cache(api));
+        });
         let mut raw = MaybeUninit::uninit();
         // SAFETY: raw has the correct size and alignment. The precision
         // was checked in new. init2 initializes the object, including its

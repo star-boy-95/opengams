@@ -5,6 +5,7 @@
 //! in its operands must be bounded and carried through every parent.
 mod effect;
 mod points;
+mod priced;
 mod repeated;
 mod witness;
 use crate::algebra::Step;
@@ -15,6 +16,7 @@ use crate::tape::{Program, compile::Action, kernel::Kernel};
 use opengams_native::precise::Binary as B;
 pub(crate) use points::Claim;
 use points::{Activities, Limits};
+pub(crate) use priced::supports;
 pub(crate) use witness::{Coefficient, affine_terms, original_ray};
 
 use std::collections::{BTreeMap, BTreeSet};

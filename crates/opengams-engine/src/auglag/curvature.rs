@@ -21,7 +21,7 @@ pub(super) fn active(r: &Row, x: &[f64]) -> Option<bool> {
     }
 }
 
-fn dot(x: &[f64], y: &[f64]) -> f64 {
+pub(super) fn dot(x: &[f64], y: &[f64]) -> f64 {
     sum(x.iter().zip(y).map(|(a, b)| a * b))
 }
 fn norm(x: &[f64]) -> f64 {
@@ -150,7 +150,7 @@ fn needed(m: &Model<'_>, x: &[f64], clock: &Clock) -> Option<(Problem, Prices)> 
     Some((p, prices))
 }
 
-fn null_space(rows: Vec<f64>, n: usize, eps: f64) -> Option<Vec<f64>> {
+pub(super) fn null_space(rows: Vec<f64>, n: usize, eps: f64) -> Option<Vec<f64>> {
     if rows.is_empty() {
         let mut identity = vec![0.; n * n];
         for i in 0..n {

@@ -7,7 +7,7 @@ use super::{
 use crate::generate::residual::ulp;
 
 impl Model<'_> {
-    fn project(
+    pub(super) fn project(
         &self,
         x: &mut [f64],
         active: &[(usize, f64)],

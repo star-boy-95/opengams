@@ -832,10 +832,19 @@ impl<'a> Builder<'a> {
             .eqs
             .get(name)
             .ok_or_else(|| Diagnostic::gap(line, "missing equation"))?;
-        let plan = self.prepare(rt, eq)?;
+        let mut plan = self.prepare(rt, eq)?;
+        // A row that a rounded condition adds or removes makes another
+        // model, so its sign needs the same proof as one in a sum.
+        let checks = conditions::deferred(rt, &mut plan);
+        let condition = eq.condition.filter(|_| checks.is_empty());
         let validate = rt.key_check(name, &f.domain, line, true);
         let mut seen = HashSet::new();
-        heads::walk(rt, eq, &plan, &mut |env| {
+        heads::walk(rt, eq, condition, &plan, &mut |env| {
+            for &check in &checks {
+                if !self.decision(rt, check, env, &mut Vec::new())? {
+                    return Ok(());
+                }
+            }
             let Some(key) = rt.key(&head.args, env)? else {
                 return Ok(());
             };
