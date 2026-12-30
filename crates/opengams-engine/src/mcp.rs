@@ -3,7 +3,7 @@
 pub(crate) mod certificate;
 pub(crate) mod gradient;
 mod newton;
-mod sparse;
+pub(crate) mod sparse;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result, decided};
 use crate::generate::Problem;
@@ -15,20 +15,20 @@ use crate::results::Solution;
 const SEARCH: usize = 2000;
 
 #[derive(Debug)]
-enum Stop {
+pub(crate) enum Stop {
     Iterations = 2,
     Time = 3,
     Precision = 4,
 }
 
-struct Budget {
+pub(crate) struct Budget {
     started: std::time::Instant,
     seconds: f64,
     limit: i32,
     iterations: i32,
 }
 impl Budget {
-    fn new(seconds: f64, limit: i32) -> Self {
+    pub(crate) fn new(seconds: f64, limit: i32) -> Self {
         Self {
             started: std::time::Instant::now(),
             seconds,
@@ -36,7 +36,7 @@ impl Budget {
             iterations: 0,
         }
     }
-    fn time(&self) -> std::result::Result<(), Stop> {
+    pub(crate) fn time(&self) -> std::result::Result<(), Stop> {
         if self.started.elapsed().as_secs_f64() > self.seconds {
             Err(Stop::Time)
         } else {

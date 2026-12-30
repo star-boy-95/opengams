@@ -5,7 +5,7 @@ mod members;
 use members::Members;
 use std::collections::BTreeMap;
 
-pub(super) type Row = Vec<(usize, f64)>;
+pub(crate) type Row = Vec<(usize, f64)>;
 
 pub(super) use crate::arithmetic::compensated as sum;
 
@@ -39,17 +39,24 @@ fn choose(
     best.map(|(_, i, j)| (i, j))
 }
 
-pub(super) fn solve(
-    mut rows: Vec<Row>,
-    mut rhs: Vec<f64>,
-    budget: &Budget,
-) -> Result<Option<Vec<f64>>, Stop> {
+/// One pivot. Its row leaves the matrix and `below` lists the rows it was
+/// subtracted from, with the factors.
+struct Pivot {
+    row: usize,
+    col: usize,
+    value: f64,
+    entries: Row,
+    below: Row,
+}
+
+/// An elimination that can be repeated for other right-hand sides.
+pub(crate) struct Factors(Vec<Pivot>);
+
+/// Eliminate a square matrix. None means that it is singular.
+pub(crate) fn factor(mut rows: Vec<Row>, budget: &Budget) -> Result<Option<Factors>, Stop> {
     let n = rows.len();
     let mut columns = vec![Members::default(); n];
     let mut lengths = BTreeMap::<usize, Members>::new();
-    if rhs.len() != n {
-        return Ok(None);
-    }
     for (i, row) in rows.iter().enumerate() {
         lengths.entry(row.len()).or_default().insert(i);
         for &(j, v) in row {
@@ -77,6 +84,7 @@ pub(super) fn solve(
             }
         }
         let targets = std::mem::take(&mut columns[col]);
+        let mut below = Vec::with_capacity(targets.len());
         for k in targets.iter() {
             let other = &mut rows[k];
             lengths.entry(other.len()).or_default().remove(k);
@@ -99,23 +107,52 @@ pub(super) fn solve(
                     columns[j].insert(k);
                 }
             }
-            rhs[k] -= factor * rhs[i];
+            below.push((k, factor));
             lengths.entry(other.len()).or_default().insert(k);
             for &(j, _) in other.iter() {
                 position[j] = usize::MAX;
             }
         }
-        done.push((col, rhs[i], pivot, row));
+        done.push(Pivot {
+            row: i,
+            col,
+            value: pivot,
+            entries: row,
+            below,
+        });
     }
-    let mut x = vec![0.; n];
-    for (col, b, pivot, row) in done.into_iter().rev() {
-        let used = sum(row
-            .iter()
-            .filter(|(j, _)| *j != col)
-            .map(|&(j, a)| a * x[j]));
-        x[col] = (b - used) / pivot;
+    Ok(Some(Factors(done)))
+}
+
+impl Factors {
+    pub(crate) fn solve(&self, mut rhs: Vec<f64>) -> Option<Vec<f64>> {
+        if rhs.len() != self.0.len() {
+            return None;
+        }
+        for p in &self.0 {
+            for &(k, factor) in &p.below {
+                rhs[k] -= factor * rhs[p.row];
+            }
+        }
+        let mut x = vec![0.; rhs.len()];
+        for p in self.0.iter().rev() {
+            let others = p.entries.iter().filter(|(j, _)| *j != p.col);
+            let used = sum(others.map(|&(j, a)| a * x[j]));
+            x[p.col] = (rhs[p.row] - used) / p.value;
+        }
+        x.iter().all(|v| v.is_finite()).then_some(x)
     }
-    Ok(x.iter().all(|v| v.is_finite()).then_some(x))
+}
+
+pub(super) fn solve(
+    rows: Vec<Row>,
+    rhs: Vec<f64>,
+    budget: &Budget,
+) -> Result<Option<Vec<f64>>, Stop> {
+    if rhs.len() != rows.len() {
+        return Ok(None);
+    }
+    Ok(factor(rows, budget)?.and_then(|f| f.solve(rhs)))
 }
 
 #[cfg(test)]
@@ -143,6 +180,12 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        // The elimination serves other right-hand sides as well.
+        let rows = vec![vec![(0, 2.), (1, 1.)], vec![(0, 1.), (1, -1.)]];
+        let factors = factor(rows, &budget).unwrap().unwrap();
+        assert_eq!(factors.solve(vec![4., -1.]).unwrap(), [1., 2.]);
+        assert_eq!(factors.solve(vec![3., 0.]).unwrap(), [1., 1.]);
+        assert!(factors.solve(vec![3.]).is_none());
         assert_eq!(sum([1e16, 1., -1e16].into_iter()), 1.);
     }
 }
