@@ -1,9 +1,10 @@
 """Ordinary models with computed data must not lose a verdict of the reference.
 
 The proofs of the engine withhold a verdict that rounding could change.
-Nothing cancels in these programs, and no condition depends on the last bit
-of a number: a comparison is between clearly different values, or between
-values that are equal as written, such as 0.01 + 0.02 = 0.03 or sin(0) = 0.
+Nothing cancels in these programs. A comparison is between clearly different
+values, between values that are equal as written, such as 0.01 + 0.02 = 0.03
+or sin(0) = 0, or between sides of ordinary arithmetic, such as a sum of
+shares and 1. Floats decide the last kind, as in GAMS.
 The engine must therefore state a verdict for each of them, and the same one
 as the reference where that has one.
 
@@ -54,6 +55,31 @@ def factor(rng, i="i", j="j"):
             f"power(1.03, ord({j}))",
         )
     )
+
+
+def arithmetic(rng):
+    """A condition on shares, growth or a balance, often a tie but for rounding."""
+    op = rng.choice(("=", "<>", ">=", "<=", ">", "<"))
+    k = rng.randint(2, 9)
+    left, right = rng.choice(
+        (
+            ("sum(j, s(j))", "1"),
+            ("sum(j, c(j)/total)", "1"),
+            ("1", " + ".join(["1/3"] * 3)),
+            (f"1/{k + 5} + {k}/{k + 5} + 4/{k + 5}", "1"),
+            (f"sum(j, {k}*s(j))", f"{k}"),
+            ("sum(j, s(j)*total)", "total"),
+            ("s(i)*total", "c(i)"),
+            ("v(i)", f"v(i-1)*(1 + {rng.choice(('rate', 0.03))})"),
+            ("v(i)/(1 + rate)", "v(i-1)"),
+            ("v(i)/v('i1')", "prod(j$(ord(j) < ord(i)), 1 + rate)"),
+            ("v(i)", f"100*(1 + rate) + {k}/7"),
+            ("a(i) + b(i)", "flow(i)"),
+            ("a(i)", "flow(i) - b(i)/2 - b(i)/2 + c(i)"),
+            ("sum(j, a(j)) + sum(j, b(j))", "sum(j, flow(j))"),
+        )
+    )
+    return f"{left} {op} {right}"
 
 
 def condition(rng):
@@ -117,7 +143,7 @@ def condition(rng):
     )
 
 
-def conditions(rng, condition=condition):
+def conditions(rng, condition=condition, data=""):
     """Rows and terms selected by a computed condition."""
     n = rng.randint(3, 9)
     first, second = condition(rng), condition(rng)
@@ -133,13 +159,26 @@ def conditions(rng, condition=condition):
     return f"""Set i /i1*i{n}/; Alias(i,j);
 Parameters a(i) {values(rng, n, 0.05, 0.95, 0.4)}, b(i) {values(rng, n, 0.05, 0.95)},
   c(i) {values(rng, n, 0.5, 3)};
-{"Integer" if whole else "Positive"} Variables x(i), y(i); Variable z;
+{data}{"Integer" if whole else "Positive"} Variables x(i), y(i); Variable z;
 x.up(i) = 5; y.up(i) = 4;
 Equations obj, lim(i), cap;
 obj.. z =e= sum(i, c(i)*x(i) + b(i)*y(i)) + sum(i$({second}), 0.5*x(i));
 {limit}
 cap.. sum(i, x(i) + 0.5*y(i)) =l= {rng.randint(n, 4 * n)};
 Model m /all/; Solve m using {"mip" if whole else "lp"} max z;"""
+
+
+def shares(rng, condition=arithmetic):
+    """The same rows and terms for shares, growth rates and balances."""
+    rate = rng.randint(1, 90) / 1000
+    return conditions(
+        rng,
+        condition,
+        f"""Parameters s(i), v(i), flow(i); Scalars total, rate /{rate}/;
+total = sum(i, c(i)); s(i) = c(i)/total; flow(i) = a(i) + b(i);
+v(i) = 100*(1 + rate)**(ord(i) - 1);
+""",
+    )
 
 
 def coupled(rng):
@@ -256,6 +295,7 @@ SHAPES = {
     "regression": regression,
     "choice": choice,
     "impossible": impossible,
+    "shares": shares,
 }
 
 
@@ -282,16 +322,17 @@ def restated(name):
     ask whether rounding decides them. An integer program loses its gap.
     """
     shape, seed = name.split(".")
+    texts = {"conditions": condition, "shares": arithmetic}
     found = []
 
     def evaluated(rng):
-        found.append(condition(rng))
+        found.append(texts[shape](rng))
         return f"flag{len(found)}(i)"
 
-    if shape != "conditions":
+    if shape not in texts:
         return "option optcr = 0;\n" + program(int(seed))[1]
     rng = random.Random(int(seed))
-    source = conditions(rng, evaluated)
+    source = SHAPES[shape](rng, evaluated)
     data = "".join(
         f"Parameter flag{k}(i); flag{k}(i) = 1$({text});\n"
         for k, text in enumerate(found, 1)

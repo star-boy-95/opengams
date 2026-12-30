@@ -4,6 +4,7 @@
 use super::{Attempt, Claim, Diagnostic, Problem, Result, Solution, Solve, System, quadratic};
 use crate::IpoptTolerances;
 use crate::auglag::{ObjectiveScale, Offsets};
+use crate::error::decided;
 use std::time::Instant;
 
 pub(super) struct Decision {
@@ -100,9 +101,7 @@ fn restore(p: &Problem, s: &Solve, unit: ObjectiveScale, out: &mut Solution) -> 
             .collect();
         quadratic::unchanged(p, &mut system.graph, &out.primal, Claim::Infeasible)
     };
-    if !claim
-        .ok_or_else(|| Diagnostic::gap(s.line, "cannot confirm restored objective coefficients"))?
-    {
+    if claim != Some(true) {
         out.model_status = 7;
         out.solve_status = 4;
     }
@@ -116,15 +115,29 @@ pub(super) fn decide(
     targets: Option<IpoptTolerances>,
     near_bound: bool,
 ) -> Result<Decision> {
+    let started = Instant::now();
     if s.kind != "cns"
         && let Some(offsets) = Offsets::new(p)?
         && crate::proof::constant_objective(p).is_none()
     {
         let mut decision = in_coordinates(&offsets.p, s, automatic, targets, near_bound)?;
         let before = decision.result.model_status;
-        offsets.restore(p, &mut decision.result, s.line)?;
-        decision.disputed |= before != decision.result.model_status;
-        return Ok(decision);
+        let steps = decision.result.iterations;
+        if offsets.restore(p, &mut decision.result, s.line).is_ok() {
+            decision.disputed |= before != decision.result.model_status;
+            return Ok(decision);
+        }
+        // What this check cannot decide is no reason to lose the solve.
+        let mut rest = p.clone();
+        let left = |name: &str, used: f64, default: f64| {
+            let limit = p.options.get(name).copied().unwrap_or(default);
+            (limit - used).max(1.)
+        };
+        let steps = left("iterlim", f64::from(steps), 100_000.);
+        let seconds = left("reslim", started.elapsed().as_secs_f64(), 60.);
+        rest.options.insert("iterlim".into(), steps);
+        rest.options.insert("reslim".into(), seconds);
+        return in_coordinates(&rest, s, automatic, targets, near_bound);
     }
     in_coordinates(p, s, automatic, targets, near_bound)
 }
@@ -152,11 +165,15 @@ fn in_coordinates(
         first.solve_status = if steps <= 0 { 2 } else { 3 };
         return Ok(Decision::refuse(first));
     }
-    let mut next = in_units(p, &first.primal, scale)?;
+    let Some(mut next) = decided(in_units(p, &first.primal, scale))? else {
+        return Ok(Decision::refuse(first));
+    };
     next.options.insert("iterlim".into(), f64::from(steps));
     next.options.insert("reslim".into(), seconds);
-    let mut second =
-        Decision::from_attempt(super::solve_from(&next, s, false, targets, near_bound)?);
+    let Some(second) = decided(super::solve_from(&next, s, false, targets, near_bound))? else {
+        return Ok(Decision::refuse(first));
+    };
+    let mut second = Decision::from_attempt(second);
     let out = &mut second.result;
     first.iterations = first.iterations.saturating_add(out.iterations);
     if matches!(out.solve_status, 2 | 3) {
@@ -166,7 +183,9 @@ fn in_coordinates(
         return Ok(Decision::refuse(first));
     }
     out.iterations = first.iterations;
-    restore(p, s, scale, out)?;
+    if decided(restore(p, s, scale, out))?.is_none() {
+        return Ok(Decision::refuse(first));
+    }
     second.disputed = out.model_status == 7;
     Ok(second)
 }
@@ -265,11 +284,8 @@ mod tests {
             "1e-6*(1-exp(-sqr((x-10)/5)-sqr((y-10)/5)))",
             "x.l=100; x.lo=1e-5; x.up=200; y.l=100; y.lo=1e-5; y.up=200;",
         );
-        assert!(
-            out["unsupported"]["message"]
-                .as_str()
-                .is_some_and(|s| s.contains("plateau")),
-            "{out}"
-        );
+        let solve = &out["solves"][0];
+        assert_eq!(solve["model_status"], 7, "{out}");
+        assert_eq!(solve["solve_status"], 4);
     }
 }
