@@ -376,4 +376,16 @@ mod tests {
         assert_eq!(out["equation_levels"], json!([3., 0., 0.]));
         assert_eq!(out["duals"], json!([1., 0., 0.]));
     }
+
+    #[test]
+    fn rounded_constants_leave_no_verdict_on_complementarity() {
+        for (constant, status) in [("1", 5), ("((1e16+1)-1e16)", 7)] {
+            let source = format!(
+                "variable x; equation e; e.. sqr(x)+1+{constant} =e= 0;
+                 model m/e.x/; solve m using mcp;"
+            );
+            let Some(out) = solve(&source) else { return };
+            assert_eq!(out["model_status"], status, "{out}");
+        }
+    }
 }

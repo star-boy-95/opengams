@@ -79,7 +79,11 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
     } else if certificate::undecided(p, &x) {
         (7, 4)
     } else if status == 1 {
-        (5, 1)
+        if complementarity::as_written(p, s, &x) {
+            (5, 1)
+        } else {
+            (7, 4)
+        }
     } else {
         (6, status)
     };
