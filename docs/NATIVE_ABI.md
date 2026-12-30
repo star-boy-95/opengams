@@ -44,12 +44,14 @@ in the same way if no command has run.
 
 ## Worker lifetime
 
-A separate Python process loads the extension. It imports the Python
-interpreter for GAMS only for the first command or embedded code. Calls on the
-main thread reuse one idle process. It ends after a run that used commands or
-took more than a second. Each request creates a new engine job, runtime,
-clock and random generator. The process enters the model's folder for the
-job and leaves it afterwards.
+A separate Python process loads the extension. Calls on the main thread
+reuse one idle process. It ends after a run that took more than a second. Each
+request creates a new engine job, runtime, clock and random generator. The
+process enters the model's folder for the job and leaves it afterwards.
+
+Commands and embedded code run in the calling process, as they do in
+Python mode. The engine asks for them during the job and can answer
+questions about symbols meanwhile.
 
 The parent takes the child out of circulation until it receives and
 decodes one complete newline-delimited JSON response. An interrupt,

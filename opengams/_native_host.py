@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import math
 import os
-from pathlib import Path
 
 from opengams.errors import NotSupportedError, OpenGAMSError, SourceError
 from opengams.gdx.connect import run_block
@@ -61,16 +60,11 @@ def write(target, symbol, mode, check):
     }
 
 
-def find_file(name):
-    path = ignore_case(os.path.abspath(name.replace("\\", os.sep)))
-    return path if path and os.path.isfile(path) else None
-
-
 class Session:
     """One namespace per program. Symbol data remain in the Rust process."""
 
-    def __init__(self, ask):
-        self.ask = ask
+    def __init__(self, directory):
+        self.directory = directory
         self.shared = PythonGlobals()
         self.runtime = None
         self.paused = None
@@ -91,6 +85,11 @@ class Session:
             child.terminate()
         return {"running": True}
 
+    def find_file(self, name):
+        name = os.path.join(self.directory, name.replace("\\", os.sep))
+        path = ignore_case(os.path.abspath(name))
+        return path if path and os.path.isfile(path) else None
+
     def names(self):
         return self.request["names"].copy()
 
@@ -108,7 +107,8 @@ class Session:
         symbol = self.symbol(name, False)
         return (symbol.alias_of if symbol and symbol.kind == "alias" else name).lower()
 
-    def handle(self, request):
+    def handle(self, request, ask):
+        self.ask = ask
         self.request = request
         self.log = []
         self.labels = set(request.get("labels") or ())
@@ -117,14 +117,15 @@ class Session:
                 return self._job(request["job"], request["pid"])
             # A nested "gams child.gms" runs the ordinary command line, which
             # inherits OPENGAMS_BACKEND and selects an engine for the child.
-            cwd = str(Path.cwd())
             if "start" in request:
-                child = start_command(request["start"], cwd, request["env"], find_file)
+                child = start_command(
+                    request["start"], self.directory, request["env"], self.find_file
+                )
                 self.jobs[child.pid] = child
                 return {"pid": child.pid}
             if "command" in request:
                 code, output = run_command(
-                    request["command"], cwd, request["env"], find_file
+                    request["command"], self.directory, request["env"], self.find_file
                 )
                 return {"code": code, "output": output}
             writes, changes = self._run()
@@ -148,10 +149,10 @@ class Session:
         r = self.request
         lang = r["language"].lower()
         outputs = [LoadItem(**item) for item in r["outputs"]]
-        cwd = str(Path.cwd())
+        cwd = self.directory
         if lang == "connect":
             writes = run_block(
-                r["body"], self, cwd, find_file, self.log.append, r["env"]
+                r["body"], self, cwd, self.find_file, self.log.append, r["env"]
             )
             names = {self.root(x[0]) for x in writes}
             for item in outputs:
@@ -178,7 +179,7 @@ class Session:
                 cwd,
                 scratch_dir(),
                 log=self.log.append,
-                find_file=find_file,
+                find_file=self.find_file,
                 default_merge=r["default_merge"] or None,
                 shared=self.shared if r["compile"] else self.runtime,
                 is_label=None

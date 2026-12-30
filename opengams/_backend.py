@@ -75,7 +75,7 @@ def _decode(raw):
     return reply
 
 
-def invoke(engine, payload):
+def invoke(engine, payload, host=None):
     from opengams import _native_client
 
     roots = [str(Path(p).resolve().parents[1]) for p in (__file__, engine.__file__)]
@@ -85,6 +85,7 @@ def invoke(engine, payload):
             [sys.executable, "-I", str(worker), *roots],
             payload.encode(),
             _decode,
+            host,
         )
     except (OSError, ValueError) as exc:
         raise OpenGAMSError(f"Rust worker failed: {exc}") from exc
@@ -159,7 +160,12 @@ def run(rt, source, *, manage_targets=None, on_report=None):
         raise NotSupportedError(f"Rust engine unsupported input: {exc}") from exc
     from opengams._native_results import context, diagnostic
 
-    out = invoke(engine, payload)
+    host = None
+    if rt.allow_exec and rt.allow_file_io:
+        from opengams._native_host import Session
+
+        host = Session(request["directory"]).handle
+    out = invoke(engine, payload, host)
     if "unsupported" in out and "error" not in out:
         gap = out["unsupported"]
         if mode == "auto" and out.get("restart"):

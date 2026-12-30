@@ -1,6 +1,7 @@
 """One idle child process for calls on the interpreter's main thread."""
 
 import atexit
+import json
 import os
 import subprocess
 import threading
@@ -96,17 +97,25 @@ def _borrow(command):
             worker.stop()
 
 
-def request(command, payload, decode):
+def request(command, payload, decode, host=None):
+    """Run one job. ``host`` answers the engine's requests for commands and embedded code."""
     start = time.monotonic()
     with _borrow(command) as worker:
         raw = worker.request(payload)
+
+        def ask(message):
+            line = worker.request(json.dumps(message, allow_nan=False).encode())
+            return json.loads(line)["host"]
+
+        while raw.startswith(b'{"host":'):
+            reply = host(json.loads(raw)["host"], ask)
+            raw = worker.request(json.dumps(reply, allow_nan=False).encode())
         if not raw.endswith(b"\n"):
             raise OpenGAMSError(
                 f"Rust worker stopped without a complete reply (exit code {worker.proc.wait()})"
             )
         reply = decode(raw)
     # A long run may have used much memory, and a new child costs little.
-    # Code that ran in the child may have changed its Python interpreter.
-    if reply.pop("hosted", False) or time.monotonic() - start > 1:
+    if time.monotonic() - start > 1:
         close()
     return reply
