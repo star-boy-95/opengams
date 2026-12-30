@@ -192,7 +192,9 @@ impl Problem {
                     *step = place[*j].map_or(Step::Absent(*j), Step::Column);
                 }
             }
-            if r.affine.is_none() {
+            // An affine row with a constant such as sqrt(2) has no exact form.
+            let dropped = r.expression.iter().any(|op| matches!(op, Step::Absent(_)));
+            if dropped && (r.affine.is_none() || !crate::proof::is_exact_affine(&r.expression)) {
                 crate::proof::remove_additive_cancellations(&mut r.expression);
             }
         }
