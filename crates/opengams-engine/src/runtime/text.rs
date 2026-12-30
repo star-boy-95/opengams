@@ -27,7 +27,7 @@ impl Runtime<'_> {
             .collect()
     }
 
-    pub(super) fn text_value(
+    pub(crate) fn text_value(
         &self,
         reference: &Reference,
         env: &Env,

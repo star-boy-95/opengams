@@ -1,7 +1,7 @@
 //! Numeric sums with a single parameter as their body. Resolve the parameter
 //! and its subscripts once. Walk its existing index or, for independent
 //! membership tests, fill one lookup key from the selected rows.
-use super::{Domain, MAX_VISITS};
+use super::Domain;
 use crate::arithmetic::{self, Op};
 use crate::ast::{Expr, Id, Key, Label, Reference};
 use crate::error::{Diagnostic, Result};
@@ -32,12 +32,12 @@ fn indexed_sum(
         return Some(records.try_fold(0., |total, (k, &value)| {
             let tail = &k[start..];
             if tail.len() != controls.len() {
-                return Err(Diagnostic::gap(1, "sparse index arity"));
+                return Err(Diagnostic::gap(line, "sparse index arity"));
             }
             if controls
                 .iter()
                 .zip(tail)
-                .all(|(set, &label)| set.elements.contains_key(&[label][..]))
+                .all(|(set, &label)| set.contains(&[label]))
             {
                 arithmetic::binary(Op::Add, total, value, line)
             } else {
@@ -55,7 +55,7 @@ fn indexed_sum(
     fixed.remove(slot);
     let mut labels = source.reverse.remaining(&source.values, slot, &fixed)?;
     Some(labels.try_fold(0., |total, label| {
-        if !set.elements.contains_key(&[label][..]) {
+        if !set.contains(&[label]) {
             return Ok(total);
         }
         key[slot] = label;
@@ -123,7 +123,7 @@ impl Domain {
                 };
                 if root != "*" {
                     let set = rt.set(d)?;
-                    if set.dim != 1 || !set.elements.contains_key(&[label][..]) {
+                    if set.dim != 1 || !set.contains(&[label]) {
                         return None;
                     }
                 }
@@ -190,7 +190,7 @@ impl Domain {
             size = size.saturating_mul(set.elements.len());
             controls.push(set);
         }
-        if size <= 16 || size > MAX_VISITS && self.filters.is_empty() {
+        if size <= 16 {
             return None;
         }
         let (mut key, free) = self.projected_key(rt, env, r, &source.domain)?;
@@ -208,9 +208,10 @@ impl Domain {
         }
         // Keep domain order regardless of predicate or subscript order.
         let rows = self.mapped_rows(rt, env)?;
-        // A sparse walk may be much smaller than the Cartesian product.
-        // Keep the general walk's visit limit, including its refusals.
-        if size > MAX_VISITS && self.visits(rt, &self.segments(rt, env)) > MAX_VISITS {
+        // Looking up every combination pays off in a dense table only.
+        let labels = source.reverse.distinct(&source.values, key.len());
+        let full = labels.iter().fold(1_usize, |n, &x| n.saturating_mul(x));
+        if source.values.len().saturating_mul(4) < full {
             return None;
         }
         let mut axes = Vec::with_capacity(rows.len());
@@ -225,7 +226,7 @@ impl Domain {
                 };
                 // A controlling set can shrink after the relation is
                 // installed. Only its current members participate.
-                if set.elements.contains_key(tail) {
+                if set.contains(tail) {
                     labels.push(label);
                 }
             }
@@ -236,31 +237,6 @@ impl Domain {
                 slot: slot?,
                 labels,
             });
-        }
-        // With the free slots in control order, matching records in the
-        // parameter have exactly the order of the nested loops. If there
-        // are fewer records than combinations, visit only stored values.
-        let combinations = axes
-            .iter()
-            .fold(1usize, |n, a| n.saturating_mul(a.labels.len()));
-        if source.values.len() < combinations && axes.is_sorted_by_key(|a| a.slot) {
-            let mut selected = source.values.iter().filter(|(record, _)| {
-                if record.len() != key.len() {
-                    return false;
-                }
-                for axis in &axes {
-                    key[axis.slot] = record[axis.slot];
-                }
-                // Compare the remaining (fixed) positions as well, even
-                // when they are interleaved with the reduction indices.
-                *record == &key
-                    && axes
-                        .iter()
-                        .all(|axis| axis.labels.binary_search(&record[axis.slot]).is_ok())
-            });
-            return Some(selected.try_fold(0., |total, (_, &value)| {
-                arithmetic::binary(Op::Add, total, value, line)
-            }));
         }
         Some(reduce(&axes, &mut key, source, 0., line))
     }
@@ -337,19 +313,14 @@ mod tests {
     }
 
     #[test]
-    fn sparse_rows_preserve_the_general_walk_budget() {
-        let source = "set i /n1*n400/,active(i) /n1*n3/;alias(i,j,k);
+    fn a_sparse_parameter_is_summed_without_the_product_of_its_rows() {
+        let source = "set i /n1*n400/,active(i) /n1*n400/;alias(i,j,k);
                       parameter x(i,i,i) /n1.n1.n1 7,n399.n3.n4 -5/;scalar total;
                       total=sum((i,j,k)$(active(i) and active(j) and active(k)),x(i,j,k));";
         let v = sample(source);
         assert_eq!(
             v["state"]["params"]["total"]["records"],
-            json!([[[], 7.]]),
-            "{v}"
-        );
-        let v = sample(&source.replace("/n1*n3/", "/n1*n400/"));
-        assert_eq!(
-            v["unsupported"]["message"], "dense domain exceeds the visit limit",
+            json!([[[], 2.]]),
             "{v}"
         );
     }

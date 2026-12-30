@@ -55,6 +55,8 @@ struct Search<'a> {
     nodes: i64,
     iterations: i32,
     interrupted: Option<u8>,
+    /// A node was dropped that is feasible within the tolerances only.
+    near: bool,
     unresolved: f64,
     best: f64,
     incumbent: Option<Solution>,
@@ -86,6 +88,7 @@ impl<'a> Search<'a> {
             nodes: 0,
             iterations: 0,
             interrupted: None,
+            near: false,
             unresolved: f64::INFINITY,
             best: f64::INFINITY,
             incumbent: None,
@@ -152,6 +155,22 @@ impl<'a> Search<'a> {
         Ok(candidate)
     }
 
+    /// The relaxation can hold within the tolerances of the simplex
+    /// method although no point satisfies the rows as written. Such a
+    /// node contains no integer solution. Other solutions may be used,
+    /// but without any the model is not called infeasible for it.
+    fn excluded(&self, bounds: &Bounds) -> bool {
+        use crate::proof::exact_lp::{self, Verdict};
+        let mut lp = self.problem.clone();
+        for (&j, &(lo, up)) in self.integers.iter().zip(bounds) {
+            lp.cols[j].lo = lo;
+            lp.cols[j].up = up;
+        }
+        Certificate::new(&lp, self.solve.maximize, 0.).is_some_and(|c| c.infeasible())
+            || exact_lp::solve(&lp, self.solve.maximize, self.remaining())
+                .is_some_and(|r| matches!(r.verdict, Verdict::Infeasible))
+    }
+
     fn fractional(&self, x: &[f64], bounds: &Bounds, tol: f64) -> Option<(usize, f64)> {
         let mut best = None;
         let mut score = -1.;
@@ -175,17 +194,15 @@ impl<'a> Search<'a> {
         }
         best
     }
-    fn split(&mut self, bounds: &Bounds, i: usize, x: f64, priority: f64) -> Result<()> {
+    fn split(&mut self, bounds: &Bounds, i: usize, x: f64, priority: f64) {
+        // Too many open nodes to store count as a limit of the solve.
+        if self.open.len().saturating_mul(bounds.len()) >= 8_000_000 {
+            return self.interrupt(3, priority);
+        }
         let (lo, up) = bounds[i];
-        let mut child = |l: f64, u: f64| -> Result<()> {
+        let mut child = |l: f64, u: f64| {
             if l > u || (l, u) == (lo, up) {
-                return Ok(());
-            }
-            if self.open.len().saturating_mul(bounds.len()) >= 8_000_000 {
-                return Err(Diagnostic::gap(
-                    self.solve.line,
-                    "branch-and-bound queue limit",
-                ));
+                return;
             }
             let mut range = bounds.clone();
             range[i] = (l, u);
@@ -195,17 +212,15 @@ impl<'a> Search<'a> {
                 bounds: range,
             });
             self.next_id += 1;
-            Ok(())
         };
         if x.fract() == 0. {
-            child(lo, x - 1.)?;
-            child(x, x)?;
-            child(x + 1., up)?;
+            child(lo, x - 1.);
+            child(x, x);
+            child(x + 1., up);
         } else {
-            child(lo, up.min(x.floor()))?;
-            child(lo.max(x.ceil()), up)?;
+            child(lo, up.min(x.floor()));
+            child(lo.max(x.ceil()), up);
         }
-        Ok(())
     }
     fn keep(&mut self, out: Solution) {
         if let Some(z) = out.objective {
@@ -219,7 +234,8 @@ impl<'a> Search<'a> {
 
     fn visit(&mut self, bounds: &Bounds, mut lp: Solution, value: f64) -> Result<()> {
         if let Some((i, x)) = self.fractional(&lp.primal, bounds, 1e-6) {
-            return self.split(bounds, i, x, value);
+            self.split(bounds, i, x, value);
+            return Ok(());
         }
         let mut fixed = bounds.clone();
         let mut point = lp.primal.clone();
@@ -267,7 +283,7 @@ impl<'a> Search<'a> {
             Some((i, lp.primal[self.integers[i]].round_ties_even()))
         });
         if let Some((i, x)) = branch {
-            self.split(bounds, i, x, value)?;
+            self.split(bounds, i, x, value);
         } else if !verified {
             self.interrupt(4, value);
         }
@@ -350,7 +366,14 @@ impl<'a> Search<'a> {
                 continue;
             }
             let Some(z) = result.objective.filter(|_| result.model_status == 1) else {
-                self.interrupt(result.solve_status, node.bound);
+                // A gap of zero keeps such a node open, as in the reference,
+                // unless the search has to replace an invalid point.
+                let settle = !self.strict || self.problem.options.contains_key("_settle_nodes");
+                if settle && result.solve_status == 4 && self.excluded(&node.bounds) {
+                    self.near = true;
+                } else {
+                    self.interrupt(result.solve_status, node.bound);
+                }
                 continue;
             };
             let bound = self.sign * z;
@@ -361,7 +384,7 @@ impl<'a> Search<'a> {
         let Some(mut out) = self.incumbent.take() else {
             return Ok(if limit {
                 self.stop(14, 3)
-            } else if let Some(status) = self.interrupted {
+            } else if let Some(status) = self.interrupted.or(self.near.then_some(4)) {
                 self.stop(14, status)
             } else {
                 self.stop(10, 1)
@@ -439,7 +462,7 @@ impl<'a> Search<'a> {
             1 | 8 => {
                 if res.primal.get(1..).is_some_and(|x| {
                     Certificate::new(self.problem, self.solve.maximize, 0.)
-                        .is_some_and(|c| c.has_exact_point(x))
+                        .is_some_and(|c| c.has_ray_base(self.problem, x))
                 }) {
                     self.stop(3, 1)
                 } else {

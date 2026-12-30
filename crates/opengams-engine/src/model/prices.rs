@@ -100,6 +100,7 @@ fn fixed_prices(
     // expressions. Restore them before propagating any pricing failure.
     let mut fixed = Problem {
         cols,
+        omitted: p.omitted.clone(),
         rows: std::mem::take(&mut p.rows),
         options,
         ..Default::default()

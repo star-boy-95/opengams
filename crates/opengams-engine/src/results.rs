@@ -1,5 +1,6 @@
 //! Model result attributes and output records. Check-only runs leave all
 //! solution fields untouched while recording the generated model.
+mod point;
 mod report;
 use crate::arithmetic::{NA, number};
 use crate::ast::*;
@@ -10,11 +11,21 @@ use crate::runtime::Runtime;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-#[derive(Default, Debug)]
+#[derive(Clone, Debug)]
+pub struct LocalCheck {
+    pub violation: f64,
+    pub kkt: f64,
+    pub complementarity: f64,
+}
+
+#[derive(Clone, Default, Debug)]
 pub struct Solution {
     pub solver: String,
     /// Additional diagnostics for host-facing solve reports.
     pub message: String,
+    /// Diagnostics at the final stationarity check, before small prices
+    /// are rounded to zero for the modeling language.
+    pub local_check: Option<LocalCheck>,
     pub model_status: u8,
     pub solve_status: u8,
     pub objective: Option<f64>,
@@ -155,7 +166,8 @@ impl Solution {
             z = if norm != 0. || optimal { norm } else { NA };
         }
         let bound = self.bound.unwrap_or({
-            if optimal && matches!(s.kind.as_str(), "mip" | "minlp" | "miqcp") {
+            // A local optimum of a discrete model proves no bound.
+            if self.model_status == 1 && matches!(s.kind.as_str(), "mip" | "minlp" | "miqcp") {
                 z
             } else {
                 NA
@@ -293,6 +305,7 @@ impl Runtime<'_> {
         result: &Solution,
         observed: [f64; 2],
         record: bool,
+        sequence: f64,
     ) -> Result<()> {
         let times = self.solve_times(self.loads, observed, s.line)?;
         self.loads += 1;
@@ -304,7 +317,7 @@ impl Runtime<'_> {
                     .ok_or_else(|| Diagnostic::gap(s.line, "unknown result column"))?;
                 for (field, values) in [(LEVEL, &result.primal), (MARGINAL, &result.reduced)] {
                     if let Some(&x) = values.get(j) {
-                        v.values[field].insert(col.key.clone(), x + 0.0);
+                        v.keep(field, col.key.clone(), x + 0.0);
                     } else {
                         v.reset(field, &col.key);
                     }
@@ -318,14 +331,14 @@ impl Runtime<'_> {
                 for (field, values) in [(LEVEL, &result.levels), (MARGINAL, &result.duals)] {
                     if let Some(&x) = values.get(i) {
                         let shift = if field == LEVEL { row.level_shift } else { 0. };
-                        e.values[field].insert(row.key.clone(), x - shift + 0.0);
+                        e.keep(field, row.key.clone(), x - shift + 0.0);
                     } else {
                         e.reset(field, &row.key);
                     }
                 }
                 let (lo, up) = row.bounds();
-                e.values[LOWER].insert(row.key.clone(), lo - row.level_shift);
-                e.values[UPPER].insert(row.key.clone(), up - row.level_shift);
+                e.keep(LOWER, row.key.clone(), lo - row.level_shift);
+                e.keep(UPPER, row.key.clone(), up - row.level_shift);
             }
         }
         let m = self
@@ -335,9 +348,12 @@ impl Runtime<'_> {
             .ok_or_else(|| Diagnostic::gap(s.line, "unknown result model"))?;
         m.results = result.attributes(s, p, m, times);
         if !record {
-            return Ok(());
+            return self.save_point(s, p, sequence);
         }
         let elapsed = times[1];
+        if self.options.listing {
+            self.list_solve(s, p, result, elapsed);
+        }
         use crate::Output;
         let record = match self.options.output {
             Output::Full => result.record(s, p, &self.labels),
@@ -353,7 +369,7 @@ impl Runtime<'_> {
             }
         };
         self.solves.push(record);
-        Ok(())
+        self.save_point(s, p, sequence)
     }
 }
 

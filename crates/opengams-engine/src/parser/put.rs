@@ -84,6 +84,55 @@ impl Parser<'_> {
         }
         Ok(Statement::Files(kw.line, files))
     }
+    /// The line scanner sees each slash in an unquoted, expanded path
+    /// as a data delimiter. The parser needs the entire path for I/O.
+    /// Keep these spellings separate so directory names never introduce
+    /// runtime symbols or shadow functions.
+    pub(super) fn file_spellings(
+        &mut self,
+        start: usize,
+        files: &[FileSpec],
+        extra: &mut BTreeMap<String, String>,
+    ) {
+        if !files
+            .iter()
+            .any(|f| f.path.contains('/') && f.path.contains('\\'))
+        {
+            return;
+        }
+        let items = &self.tokens[start + 1..self.pos];
+        let mut data = false;
+        let mut name = true;
+        let mut scanned = BTreeMap::new();
+        for token in items {
+            if token.is("/") {
+                if data || !name {
+                    data = !data;
+                    name = !data;
+                }
+            } else if !data {
+                if token.is(",") {
+                    name = true;
+                } else if name && token.kind == Kind::Name && !listed(DECLARATIONS, &token.text) {
+                    scanned
+                        .entry(token.text.to_ascii_lowercase())
+                        .or_insert(&token.text);
+                    name = false;
+                }
+            }
+        }
+        for file in files {
+            if !scanned.contains_key(&file.name) {
+                self.program.names.remove(&file.name);
+            }
+        }
+        for (key, text) in scanned {
+            if !self.program.names.contains_key(&key) {
+                extra.entry(key).or_insert_with(|| text.clone());
+            }
+        }
+    }
+
     fn at_file(&self) -> bool {
         self.peek().kind == Kind::Name
             && self
@@ -146,11 +195,11 @@ impl Parser<'_> {
             let item = if self.take("/") {
                 PutItem::Newline
             } else if self.take("@") {
-                PutItem::At(self.expr(10, 0)?)
+                PutItem::At(self.expr(8, 0)?)
             } else if self.take("#") {
-                PutItem::Row(self.expr(10, 0)?)
+                PutItem::Row(self.expr(8, 0)?)
             } else {
-                let expr = self.expr(10, 0)?;
+                let expr = self.expr(8, 0)?;
                 let (mut width, mut decimals, mut justify) = (None, None, String::new());
                 if self.take(":") {
                     if self.at(">") || self.at("<") || self.at("<>") {
@@ -191,6 +240,34 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_paths_and_scanner_names_are_independent() {
+        for (path, expected) in [
+            (
+                r"/One/Two/Three/Four/Five/\f.inc",
+                vec!["batch", "five", "one", "scen", "three"],
+            ),
+            (r"a/b/c/\out.txt", vec!["b", "out", "scen"]),
+            (r"'/One/Two/Three/\f.inc'", vec!["batch", "scen"]),
+        ] {
+            let src = crate::source::preprocess(&crate::Job {
+                source: format!("File scen / {path} /, batch;"),
+                ..Default::default()
+            })
+            .unwrap();
+            let p = parse(&src).unwrap();
+            assert_eq!(
+                p.names.keys().map(String::as_str).collect::<Vec<_>>(),
+                expected
+            );
+            let Statement::Files(_, files) = &p.statements[0] else {
+                panic!()
+            };
+            assert_eq!(files[0].path, path.trim_matches('\''));
+            assert_eq!(files[1].name, "batch");
+        }
+    }
+
     #[test]
     fn file_groups_cursor_and_formats() {
         let src = crate::source::preprocess(&crate::Job {

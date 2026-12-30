@@ -2,12 +2,15 @@
 //! execute and an explicit, per-job host are required. The interpreter
 //! never starts a subprocess or dynamically loads code for a source job.
 mod dimensions;
-use crate::arithmetic::{EPS, NA, UNDF, number};
+mod jobs;
+use crate::arithmetic::{number, read_number};
 use crate::ast::{Labels, LoadItem};
 use crate::error::{Diagnostic, Result};
 use crate::gdx::{self, Kind, Symbol, Value as Record};
 use crate::runtime::Runtime;
+use crate::source::Mode;
 use dimensions::Dimensions;
+pub(crate) use jobs::Jobs;
 use serde_json::{Value, json};
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -52,21 +55,13 @@ pub(crate) struct Reply {
 }
 pub(crate) struct Write {
     pub name: String,
+    /// The symbol before a Connect writer gave it a new name.
+    pub source: String,
     pub symbol: Symbol,
     pub replace: Option<bool>,
     pub strict: Option<bool>,
 }
 
-fn read_number(value: &Value) -> Option<f64> {
-    match value.as_str() {
-        Some("NA") => Some(NA),
-        Some("UNDF") => Some(UNDF),
-        Some("EPS") => Some(EPS),
-        Some("INF") => Some(f64::INFINITY),
-        Some("-INF") => Some(f64::NEG_INFINITY),
-        _ => value.as_f64(),
-    }
-}
 fn decode(value: Value) -> Option<Reply> {
     let log = serde_json::from_value(value.get("log")?.clone()).ok()?;
     let env = serde_json::from_value(value.get("env")?.clone()).ok()?;
@@ -114,8 +109,13 @@ fn decode(value: Value) -> Option<Reply> {
         }
         let replace = write.get("replace").and_then(Value::as_bool);
         let strict = write.get("strict").and_then(Value::as_bool);
+        let source = match write.get("source") {
+            Some(source) => source.as_str()?.to_owned(),
+            None => name.clone(),
+        };
         writes.push(Write {
             name,
+            source,
             symbol,
             replace,
             strict,
@@ -133,6 +133,31 @@ pub(crate) fn external_disabled(what: &str) -> String {
     format!(
         "{what} runs external code and is disabled by default: pass --allow-exec (allow_exec=True) to permit it. It is never available in Studio"
     )
+}
+
+fn command_reply(
+    options: &crate::Options,
+    line: usize,
+    request: &Value,
+    fail: &dyn Fn(String) -> Diagnostic,
+) -> Result<Value> {
+    let host = options
+        .host
+        .as_ref()
+        .ok_or_else(|| Diagnostic::gap(line, "external commands require the host"))?;
+    let reply = host
+        .invoke(request, &|_, _| Value::Null)
+        .map_err(|why| Diagnostic::gap(line, why))?;
+    if let Some(reason) = reply["unsupported"].as_str() {
+        return Err(Diagnostic::gap(line, reason));
+    }
+    if let Some(reason) = reply["error"].as_str() {
+        if reply["kind"] == "NotSupportedError" {
+            return Err(Diagnostic::new("NotSupportedError", line, 0, reason));
+        }
+        return Err(fail(reason.into()));
+    }
+    Ok(reply)
 }
 
 pub(crate) fn command(
@@ -157,23 +182,8 @@ pub(crate) fn command(
     if !compile && options.check_only {
         return Ok((0, None));
     }
-    let host = options
-        .host
-        .as_ref()
-        .ok_or_else(|| Diagnostic::gap(line, "external commands require the host"))?;
     let request = json!({"command":text,"compile":compile,"env":env});
-    let reply = host
-        .invoke(&request, &|_, _| Value::Null)
-        .map_err(|why| Diagnostic::gap(line, why))?;
-    if let Some(reason) = reply["unsupported"].as_str() {
-        return Err(Diagnostic::gap(line, reason));
-    }
-    if let Some(reason) = reply["error"].as_str() {
-        if reply["kind"] == "NotSupportedError" {
-            return Err(Diagnostic::new("NotSupportedError", line, 0, reason));
-        }
-        return Err(fail(reason.into()));
-    }
+    let reply = command_reply(options, line, &request, &fail)?;
     let status = reply["code"]
         .as_i64()
         .and_then(|n| i32::try_from(n).ok())
@@ -191,6 +201,37 @@ pub(crate) fn command(
 }
 
 impl Runtime<'_> {
+    /// executeTool names a GAMS utility. It must never dispatch arbitrary
+    /// text to the host. A request to open a local file can be skipped.
+    pub(crate) fn tool(&mut self, line: usize, command: &str, check: bool) -> Result<()> {
+        let name = command.split_whitespace().next().unwrap_or_default();
+        let message = format!(
+            "the GAMS tool {} is not available in OpenGAMS",
+            crate::error::quoted(name)
+        );
+        if !name.eq_ignore_ascii_case("win32.shellexecute") {
+            return Err(Diagnostic::new(
+                "NotSupportedError",
+                line,
+                0,
+                format!("executeTool: {message}"),
+            ));
+        }
+        if self.options.check_only {
+            return Ok(());
+        }
+        self.errorlevel.set(1);
+        if check {
+            return Err(Diagnostic::eval(
+                line,
+                format!("executeTool failed: {message}"),
+            ));
+        }
+        self.log
+            .push(format!("executeTool: {message} and was left out"));
+        Ok(())
+    }
+
     pub(crate) fn execute_command(
         &mut self,
         line: usize,
@@ -204,7 +245,7 @@ impl Runtime<'_> {
             && self.options.allow_file_io
             && !self.options.check_only
         {
-            return Err(Diagnostic::gap(line, "asynchronous external command"));
+            return self.start_command(line, command);
         }
         let check = check
             || self
@@ -213,7 +254,7 @@ impl Runtime<'_> {
                 .is_some_and(|x| *x != 0.);
         let (status, log) =
             crate::host::command(self.options, &self.env, line, what, command, check)?;
-        self.errorlevel = status;
+        self.errorlevel.set(status);
         self.log.extend(log);
         Ok(())
     }
@@ -354,8 +395,8 @@ impl Runtime<'_> {
         let request = json!({
             "language":block.language,"arguments":block.arguments,"body":block.body,"compile":compile,"pause":block.pause,
             "outputs":outputs,"env":env,"names":names,
-            "implicit":if compile{modes.enabled("ecimplicitload")}else{self.settings.get("ecimplicitload").copied()!=Some(0.)},
-            "default_merge":if !compile{"merge"}else if modes.enabled("multir"){"replace"}else if modes.enabled("multi"){"merge"}else{""},
+            "implicit":if compile{modes.has(Mode::EcImplicitLoad)}else{self.settings.get("ecimplicitload").copied()!=Some(0.)},
+            "default_merge":if !compile{"merge"}else if modes.has(Mode::MultiR){"replace"}else if modes.has(Mode::Multi){"merge"}else{""},
             "labels":(!compile).then_some(&self.labels.folded)
         });
         let hints = OnceCell::new();
@@ -428,7 +469,7 @@ impl Reply {
                 "'{}' is a {}, but the loaded '{}' is a {}",
                 item.target,
                 kind.name(),
-                write.name,
+                write.source,
                 write.symbol.kind.name()
             ));
         }
@@ -438,13 +479,14 @@ impl Reply {
             return Err(format!(
                 "'{}' has {dim} dimension(s), but the loaded '{}' has {}",
                 item.target,
-                write.name,
+                write.source,
                 write.symbol.domain.len()
             ));
         }
         let symbol = std::mem::replace(&mut write.symbol, Symbol::new("", kind, vec![]));
         Ok(Write {
             name: write.name.clone(),
+            source: write.source.clone(),
             symbol,
             replace: write.replace,
             strict: write.strict,
@@ -454,6 +496,34 @@ impl Reply {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tool_failures_do_not_require_or_invoke_a_host() {
+        let run = |source: &str| {
+            crate::run(&crate::Job {
+                source: source.into(),
+                ..Default::default()
+            })
+        };
+        let out = run(
+            "scalar executeTool; executeTool=3; executeTool 'win32.ShellExecute doc'; executeTool=executeTool+errorLevel;",
+        );
+        assert!(out["state"].is_object(), "{out}");
+        assert_eq!(
+            out["state"]["log"][0],
+            "executeTool: the GAMS tool 'win32.ShellExecute' is not available in OpenGAMS and was left out"
+        );
+        let error = |s: &str| run(s)["error"]["kind"].clone();
+        assert_eq!(error("executeTool 'csvread file';"), "NotSupportedError");
+        assert_eq!(
+            error("executeTool.checkErrorLevel 'win32.ShellExecute file';"),
+            "EvaluationError"
+        );
+        assert_eq!(
+            error("executeTool.async 'win32.ShellExecute file';"),
+            "ParseError"
+        );
+    }
+
     use super::*;
     #[test]
     fn scanner_and_runtime_have_distinct_symbol_orders() {

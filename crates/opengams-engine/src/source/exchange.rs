@@ -1,6 +1,7 @@
 //! Compile-time data are stored once at the position of each directive.
 //! Parser passes, including those for $eval, replay these loads without
 //! consulting the filesystem or executing any ordinary assignments.
+mod declare;
 mod unload;
 use super::{Modes, Source, files, word};
 use crate::Options;
@@ -13,6 +14,7 @@ use crate::gdx::{
 use crate::host::{Block, Reply};
 use crate::parser;
 use crate::runtime::Runtime;
+use crate::source::Mode;
 use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::path::Path;
@@ -54,12 +56,15 @@ impl Directive<'_> {
     fn fail(&self, msg: impl Into<String>) -> Diagnostic {
         Diagnostic::lex(self.line, 1, msg)
     }
+    fn spelling(&self) -> &str {
+        match self.name {
+            "gdxload" => "gdxLoad",
+            "declareandload" => "declareAndLoad",
+            name => name,
+        }
+    }
     fn open(&self, filename: &str) -> Result<Input> {
-        let name = if self.name == "gdxload" {
-            "gdxLoad"
-        } else {
-            "gdxin"
-        };
+        let name = self.spelling();
         let path =
             files::find_with_extension(filename, self.parent, None, self.opts, false, ".gdx")
                 .ok_or_else(|| self.fail(format!("${name} file not found: {filename}")))?;
@@ -115,7 +120,7 @@ impl DataFiles {
         if name != "clear" && !ctx.opts.allow_file_io {
             return Err(ctx.fail(format!(
                 "${} is disabled in restricted/Studio mode",
-                if name == "gdxload" { "gdxLoad" } else { name }
+                ctx.spelling()
             )));
         }
         if name == "gdxin" || name == "gdxout" {
@@ -135,22 +140,32 @@ impl DataFiles {
             }
             return Ok(tail);
         }
-        let (body, tail) = if matches!(name, "gdxload" | "clear") {
-            rest.split_at(rest.find('$').unwrap_or(rest.len()))
-        } else {
-            (rest, "")
-        };
+        let split_tail = |text: &'a str| text.split_at(text.find('$').unwrap_or(text.len()));
         let mut temporary;
-        let (input, body) = if name == "gdxload" {
-            let (file, items) = word(body);
+        let mut declared = None;
+        let (input, body, tail) = if matches!(name, "gdxload" | "declareandload") {
+            let (file, items) = word(rest);
+            let (items, tail) = split_tail(items);
             if file.is_empty() {
-                return Err(ctx.fail("$gdxLoad needs a file name"));
+                return Err(ctx.fail(format!("${} needs a file name", ctx.spelling())));
+            }
+            let declare = name == "declareandload";
+            if declare && !items.trim_matches([' ', ';']).is_empty() {
+                return Err(ctx.fail("$declareAndLoad takes only a file name"));
             }
             temporary = ctx.open(file)?;
+            if declare {
+                declared = Some(declare::from_file(source, &ctx, &temporary.file.symbols)?);
+            }
             ctx.name = "load";
-            (Some(&mut temporary), items)
+            (Some(&mut temporary), items, tail)
         } else {
-            (self.input.as_mut(), body)
+            let (body, tail) = if name == "clear" {
+                split_tail(rest)
+            } else {
+                (rest, "")
+            };
+            (self.input.as_mut(), body, tail)
         };
         if name == "unload" && self.output.is_none() {
             return Err(ctx.fail("$unload without an open GDX file (use $gdxout first)"));
@@ -160,7 +175,10 @@ impl DataFiles {
                 "${name} without an open GDX file (use $gdxin first)"
             )));
         }
-        let items = parser::load_items(source, body, ctx.name, ctx.line)?;
+        let items = match declared {
+            Some(items) => items,
+            None => parser::load_items(source, body, ctx.name, ctx.line)?,
+        };
         if items.is_empty() && !matches!(name, "unload" | "clear") {
             if let Some(input) = input {
                 let desc = input
@@ -200,7 +218,7 @@ impl DataFiles {
                     }
                 }
                 let mut data = runtime
-                    .export(&items, ctx.modes.enabled("epstozero"), true)
+                    .export(&items, ctx.modes.has(Mode::EpsToZero), true)
                     .map_err(|why| ctx.fail(naming(why, filename)))?;
                 let mapping = data
                     .labels
@@ -229,7 +247,7 @@ impl DataFiles {
             line: source.locations.len() + 1,
             base: p.labels.spelling.len(),
             clear: name == "clear",
-            protect_dependents: ctx.name.ends_with('r') && !ctx.modes.enabled("multir"),
+            protect_dependents: ctx.name.ends_with('r') && !ctx.modes.has(Mode::MultiR),
             labels: Vec::new(),
             entries: Vec::new(),
         };
@@ -463,9 +481,9 @@ impl Load<'_, '_> {
         let ctx = self.ctx;
         let action = ctx.name;
         let replace =
-            action.ends_with('r') || !action.ends_with('m') && ctx.modes.enabled("multir");
-        let merge = replace || action.ends_with('m') || ctx.modes.enabled("multi");
-        let strict = action.starts_with("loaddc") || !ctx.modes.enabled("filtered");
+            action.ends_with('r') || !action.ends_with('m') && ctx.modes.has(Mode::MultiR);
+        let merge = replace || action.ends_with('m') || ctx.modes.has(Mode::Multi);
+        let strict = action.starts_with("loaddc") || !ctx.modes.has(Mode::Filtered);
         let (filename, target_line) = match &input {
             Records::File(f) => (Some(f.filename.clone()), ctx.line),
             Records::Host { closing, .. } => (None, *closing),
@@ -533,7 +551,7 @@ impl Load<'_, '_> {
                 labels,
                 file_labels: self.labels,
                 strict,
-                uni: ctx.modes.enabled("uni"),
+                uni: ctx.modes.has(Mode::Uni),
                 action: &action,
             };
             if let Some(target) = step.fill {
@@ -633,7 +651,7 @@ impl Load<'_, '_> {
             let mut clear = replace;
             self.singleton(rt, &name, &mut symbol, labels, &mut clear)
                 .map_err(error)?;
-            let eps = ctx.modes.enabled("eps") && !symbol.domain.is_empty();
+            let eps = ctx.modes.has(Mode::Eps) && !symbol.domain.is_empty();
             for (key, value) in &mut symbol.records {
                 for k in key {
                     *k = self.labels.intern(&labels[*k as usize]);
@@ -685,7 +703,7 @@ impl Load<'_, '_> {
         if keys.len() < 2 {
             return Ok(());
         }
-        if self.ctx.modes.enabled("strictsingleton") {
+        if self.ctx.modes.has(Mode::StrictSingleton) {
             return Err(format!(
                 "singleton set '{name}' cannot take more than one element (see $onStrictSingleton)"
             ));

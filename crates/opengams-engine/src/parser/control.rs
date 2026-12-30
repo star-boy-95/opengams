@@ -1,5 +1,6 @@
 //! Parse indexed domains, loop bodies and the two forms of conditional blocks.
 use super::*;
+use crate::source::Mode;
 
 impl Parser<'_> {
     /// Only a comma directly inside the parentheses distinguishes a
@@ -140,9 +141,6 @@ impl Parser<'_> {
             if self.take(";") {
                 continue;
             }
-            if self.take(",") {
-                continue;
-            }
             let line = self.peek().line;
             let stmt = self.statement()?;
             if matches!(
@@ -225,7 +223,6 @@ impl Parser<'_> {
                 self.expect("until")?;
                 let condition = self.expr(0, 0)?;
                 if enclosed {
-                    self.take(";");
                     self.expect(")")?;
                 }
                 Control::Iterate(Loop::Repeat(condition), body)
@@ -241,7 +238,7 @@ impl Parser<'_> {
     /// its domain, or two indices in "(i,j) do". Only the latter allows
     /// a guard or "do" after the matching parenthesis.
     fn end_form(&self, open: &Token) -> Result<bool> {
-        if !self.source.modes(open.line).enabled("end") {
+        if !self.source.modes(open.line).has(Mode::End) {
             return Ok(false);
         }
         if !self.at("(") {
@@ -363,7 +360,7 @@ impl Parser<'_> {
     fn abort(&mut self, open: &Token) -> Result<Control> {
         let normal = self.take(".");
         if normal {
-            let suffix = self.name()?;
+            let suffix = self.suffix()?;
             if !suffix.is("noerror") {
                 return Err(suffix.error(format!(
                     "Unsupported abort suffix '.{}' (expected '.noError')",
@@ -389,6 +386,10 @@ impl Parser<'_> {
             let comma = self.take(",");
             if self.end() || self.at(";") || self.at(")") || !comma && self.keyword() {
                 break;
+            }
+            if !comma {
+                // "s = 2" would pass for a comparison.
+                self.refuse_statement(self.pos, false)?;
             }
             items.push(self.expr(0, 0)?);
         }

@@ -21,7 +21,7 @@ pub(super) fn active(r: &Row, x: &[f64]) -> Option<bool> {
     }
 }
 
-fn dot(x: &[f64], y: &[f64]) -> f64 {
+pub(super) fn dot(x: &[f64], y: &[f64]) -> f64 {
     sum(x.iter().zip(y).map(|(a, b)| a * b))
 }
 fn norm(x: &[f64]) -> f64 {
@@ -150,7 +150,7 @@ fn needed(m: &Model<'_>, x: &[f64], clock: &Clock) -> Option<(Problem, Prices)> 
     Some((p, prices))
 }
 
-fn null_space(rows: Vec<f64>, n: usize, eps: f64) -> Option<Vec<f64>> {
+pub(super) fn null_space(rows: Vec<f64>, n: usize, eps: f64) -> Option<Vec<f64>> {
     if rows.is_empty() {
         let mut identity = vec![0.; n * n];
         for i in 0..n {
@@ -183,6 +183,92 @@ fn positive(h: &[f64], n: usize, tangent: &[f64], eps: f64) -> Option<bool> {
 }
 
 impl Model<'_> {
+    /// A step to the edge of a box can round one representable number
+    /// short of the bound. Move the point itself before recovering the
+    /// objective, prices and residuals. A nearby point cannot inherit
+    /// the smaller tangent space of the active face.
+    pub(super) fn finish_box_step(&self, x: &mut [f64]) {
+        if self.obj.row.is_none() || !self.constraints.is_empty() || self.coords.is_some() {
+            return;
+        }
+        let edge = |j: usize| {
+            let v = &self.p.cols[j];
+            if v.lo.is_finite() && x[j].next_down() == v.lo {
+                Some(v.lo)
+            } else if v.up.is_finite() && x[j].next_up() == v.up {
+                Some(v.up)
+            } else {
+                None
+            }
+        };
+        if !self.bounds.free.iter().any(|&j| edge(j).is_some()) {
+            return;
+        }
+        let Some(old) = self.objective(x) else { return };
+        let mut trial = x.to_vec();
+        let mut changed = false;
+        for &j in &self.bounds.free {
+            if let Some(bound) = edge(j)
+                && ((bound < x[j] && old.g[j] > 0.) || (bound > x[j] && old.g[j] < 0.))
+            {
+                trial[j] = bound;
+                changed = true;
+            }
+        }
+        if changed && self.objective(&trial).is_some_and(|new| new.f <= old.f) {
+            x.copy_from_slice(&trial);
+        }
+    }
+
+    /// Once the objective definition is eliminated, a box minimum must
+    /// have nonnegative curvature on its free face. Check joint directions
+    /// even when the search did not have a budget for pairwise probes.
+    /// This path uses the sparse derivative schedule and requires no LAPACK.
+    pub(super) fn box_curvature(&self, x: &[f64], clock: &Clock, line: usize) -> Option<bool> {
+        let Some(i) = self.obj.row else {
+            return Some(true);
+        };
+        let row = &self.p.rows[i];
+        if !self.constraints.is_empty() || row.affine.is_some() {
+            return Some(true);
+        }
+        if x.len() != self.p.cols.len() || clock.expired() {
+            return None;
+        }
+        let gradient = self.objective(x)?.g;
+        let mut free = vec![false; x.len()];
+        for &j in &self.bounds.free {
+            let v = &self.p.cols[j];
+            // A strict first-order cost for leaving an active bound
+            // removes that coordinate from the critical directions.
+            free[j] = !(x[j] == v.lo && gradient[j] > 0. || x[j] == v.up && gradient[j] < 0.);
+        }
+        let mut graph = crate::nonlinear::compile(x.len(), [row], line).ok()?;
+        let mut values = vec![0.; graph.hessian_pattern().len()];
+        // The magnitude of the objective coefficient is a positive
+        // scale. Dividing by it here could underflow a nonzero entry.
+        let weight = -self.sign * self.obj.coefficient.signum();
+        if !graph.hessian(x, &[weight], &mut values) {
+            return None;
+        }
+        let mut entries = Vec::new();
+        for (&[a, b], value) in graph.hessian_pattern().iter().zip(values) {
+            let (j, k) = (a as usize, b as usize);
+            if value != 0. && *free.get(j)? && *free.get(k)? {
+                entries.push(([j, k], crate::rational::Q::from_float(value)?));
+            }
+        }
+        Some(crate::proof::curvature::box_nonnegative(
+            self.p,
+            row,
+            self.obj.coefficient,
+            weight,
+            &free,
+            entries,
+            || clock.expired(),
+        ))
+    }
+
     pub(super) fn curvature(&self, x: &[f64], clock: &Clock, line: usize) -> Option<bool> {
         if self.p.rows.iter().all(|r| r.affine.is_some()) {
             return Some(true);

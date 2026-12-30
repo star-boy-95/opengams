@@ -1,10 +1,12 @@
 //! Domain sets, alias resolution and the declarations pass.
 mod equation;
 mod implicit;
+mod keys;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::runtime::Runtime;
-use crate::store::Set;
+use crate::source::Mode;
+use crate::store::{Parameter, Set};
 
 impl Runtime<'_> {
     pub fn root<'a>(&'a self, name: &'a str) -> &'a str {
@@ -89,6 +91,7 @@ impl Runtime<'_> {
                 }
                 Expr::Call(_, args) | Expr::Tuple(args) => todo.extend_from_slice(args),
                 Expr::Binary(_, a, b) => todo.extend([a, b]),
+                Expr::Chain(chain) => todo.extend(chain.operands()),
                 Expr::Neg(a) | Expr::Not(a) => todo.push(*a),
                 _ => (),
             }
@@ -149,77 +152,6 @@ impl Runtime<'_> {
         Ok(())
     }
 
-    pub fn validate_key(
-        &self,
-        name: &str,
-        domain: &[String],
-        key: &[Label],
-        line: usize,
-        declared: bool,
-    ) -> Result<()> {
-        let expected = self.dimension(domain);
-        if key.len() != expected {
-            let found = key.len();
-            let message = if declared {
-                let hint = if expected == 0 {
-                    ", since it is a scalar".into()
-                } else {
-                    format!(". It is declared as {name}({})", domain.join(","))
-                };
-                format!(
-                    "Index arity mismatch for '{name}': expected {expected}, got {found} (GAMS error 148){hint}"
-                )
-            } else if domain.is_empty() {
-                format!("Index arity mismatch for scalar '{name}': expected 0, got {found}")
-            } else {
-                format!("Index arity mismatch for '{name}': expected {expected}, got {found}")
-            };
-            return Err(Diagnostic::eval(line, message));
-        }
-        if let Some((d, part)) = self.domain_miss(name, domain, key, line)? {
-            let label = quoted(&self.labels.key(part).join("."));
-            // Only a literal checked during compilation gets error 170.
-            // This one depends on the records present at execution.
-            return Err(Diagnostic::eval(
-                line,
-                format!("Domain violation for '{name}': {label} is not a member of set '{d}'"),
-            ));
-        }
-        Ok(())
-    }
-
-    /// A projection drops a key outside its domain. An assignment or
-    /// index match reports the same missing member as an error.
-    pub(crate) fn domain_miss<'a>(
-        &self,
-        name: &str,
-        domain: &'a [String],
-        key: &'a [Label],
-        line: usize,
-    ) -> Result<Option<(&'a str, &'a [Label])>> {
-        if self.source.modes(line).enabled("uni") {
-            return Ok(None);
-        }
-        let mut start = 0;
-        for d in domain {
-            if self.root(d) == "*" {
-                start += 1;
-                continue;
-            }
-            let set = self.set(d).ok_or_else(|| {
-                Diagnostic::eval(line, format!("Unknown domain set '{d}' for '{name}'"))
-            })?;
-            let end = start + set.dim.max(1);
-            let part = key.get(start..end).ok_or_else(|| {
-                Diagnostic::gap(line, format!("inconsistent dimension of '{name}'"))
-            })?;
-            if !set.elements.contains_key(part) {
-                return Ok(Some((d, part)));
-            }
-            start = end;
-        }
-        Ok(None)
-    }
     pub fn declare(&mut self, item: &Declaration) -> Result<()> {
         let line = item.line;
         let name = &item.name;
@@ -232,7 +164,7 @@ impl Runtime<'_> {
                 ),
             ));
         }
-        let replace = self.source.modes(line).enabled("multir");
+        let replace = self.source.modes(line).has(Mode::MultiR);
         let mut domain = item.domain.clone();
         let raw = item.data.as_deref().unwrap_or_default();
         let resolved = crate::data::expand(self, raw)?;
@@ -307,7 +239,7 @@ impl Runtime<'_> {
             for rec in data {
                 if expanded
                     && !seen.insert(&rec.key)
-                    && !self.source.modes(rec.line).enabled("multi")
+                    && !self.source.modes(rec.line).has(Mode::Multi)
                 {
                     return Err(Diagnostic::eval(
                         rec.line,
@@ -326,13 +258,13 @@ impl Runtime<'_> {
         }
         match item.kind {
             SymbolKind::Param => {
-                let p = self.params.entry(name.clone()).or_default();
+                let p = self.params.slot(name, Parameter::default);
                 // A fresh data declaration creates a fresh symbol. Scalar
                 // values are replacements even under $onMulti. A bare
                 // redeclaration keeps the existing explanatory text.
                 let fresh = item.data.is_some()
                     && (replace
-                        || !self.source.modes(line).enabled("multi")
+                        || !self.source.modes(line).has(Mode::Multi)
                         || item.subtype == "scalar" && !data.is_empty())
                     || !domain.is_empty() && p.domain.is_empty();
                 if fresh || p.description.is_empty() {
@@ -363,7 +295,7 @@ impl Runtime<'_> {
                         .collect();
                     self.retain_domain(name, keys, None, line)?;
                 }
-                let s = self.sets.entry(name.clone()).or_default();
+                let s = self.sets.slot(name, Set::default);
                 if !domain.is_empty() {
                     s.domain = domain;
                 }
@@ -399,7 +331,15 @@ impl Runtime<'_> {
                         continue;
                     }
                     if rec.key.len() != s.dim {
-                        return Err(Diagnostic::gap(rec.line, "mixed dimensions in set data"));
+                        return Err(Diagnostic::eval(
+                            rec.line,
+                            format!(
+                                "The elements of set '{}' differ in their number of labels: {} and {}",
+                                item.name,
+                                s.dim,
+                                rec.key.len()
+                            ),
+                        ));
                     }
                     if let Some((last, _)) = s.elements.last_key_value()
                         && &rec.key < last
@@ -414,7 +354,7 @@ impl Runtime<'_> {
                 }
                 s.limit_singleton(
                     name,
-                    self.source.modes(line).enabled("strictsingleton"),
+                    self.source.modes(line).has(Mode::StrictSingleton),
                     line,
                 )?;
             }

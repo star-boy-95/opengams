@@ -21,48 +21,6 @@ fn verdict(result: Solution, n: usize, left: i32, clock: &Clock) -> Option<(Vec<
     .then_some((result.primal, result.iterations))
 }
 
-/// An absolute stopping tolerance cannot corroborate a tiny objective.
-/// Require a second checked solve in smaller objective units, charging
-/// both attempts to the same iteration and wall-clock budgets.
-fn independent(
-    p: &mut Problem,
-    s: &Solve,
-    clock: &Clock,
-    limit: i32,
-    near_bound: bool,
-) -> Option<(Vec<f64>, i32)> {
-    let run = |p: &mut Problem, left: i32| {
-        let seconds = clock.seconds - clock.started.elapsed().as_secs_f64();
-        if left <= 0 || seconds <= 0. {
-            return None;
-        }
-        p.options.insert("iterlim".into(), f64::from(left));
-        p.options.insert("reslim".into(), seconds);
-        use crate::nonlinear::Attempt;
-        match crate::nonlinear::solve_from(p, s, false, None, near_bound).ok()? {
-            Attempt::Final(result) | Attempt::Flat(result) => {
-                let (x, used) = verdict(result, p.cols.len(), left, clock)?;
-                Some((x, used, false))
-            }
-            Attempt::Rescale { first, .. } => {
-                let (x, used) = verdict(first, p.cols.len(), left, clock)?;
-                Some((x, used, true))
-            }
-            _ => None,
-        }
-    };
-    let (x, used, pending) = run(p, limit)?;
-    let model = Model::new(p, s.maximize);
-    let mut scaled = Retry::new(&model, &x, Sizes::new(), Scale::AfterSolve)?;
-    if !scaled.scaled() {
-        return (!pending).then_some((x, used));
-    }
-    let (y, extra, false) = run(&mut scaled.p, limit - used)? else {
-        return None;
-    };
-    Some((scaled.restore(y)?, used + extra))
-}
-
 pub(crate) fn smooth(p: &Problem) -> bool {
     !p.rows.iter().flat_map(|r| &r.folded).any(|s| {
         matches!(
@@ -146,8 +104,11 @@ impl Model<'_> {
         s: &Solve,
     ) -> Option<Solution> {
         let x = &candidate.primal;
-        let mut sizes = large_units(self.p, x);
-        let independent_available = opengams_native::nonlinear::available();
+        let mut sizes = large_units(self.p, x, 1);
+        // The built-in solver is the second opinion on IPOPT and is
+        // always there. The reverse needs the library.
+        let builtin = candidate.solver == "ipopt";
+        let independent_available = builtin || opengams_native::nonlinear::available();
         let starts = if independent_available {
             vec![x.clone()]
         } else {
@@ -164,7 +125,11 @@ impl Model<'_> {
                 Scale::Start
             };
             let mut check = Retry::new(self, &start, sizes.clone(), scale)?;
-            let (other, used) = if independent_available {
+            let (other, used) = if builtin {
+                clock.limit(&mut check.p, left)?;
+                let result = super::probe(&check.p, s).ok()?;
+                verdict(result, x.len(), left, clock)?
+            } else if independent_available {
                 // Match the registry's independent confirmation step.
                 // No automatic solver selection, recursion or fallback.
                 let near_bound = check
@@ -177,7 +142,12 @@ impl Model<'_> {
                             && (cost != 0. || v.lo < v.initial && v.initial < v.up)
                             && (v.initial - v.lo).min(v.up - v.initial) < 0.01
                     });
-                independent(&mut check.p, s, clock, left.min(3000), near_bound)?
+                // A tiny objective counts only after a second run in larger
+                // units, which that verdict already includes.
+                let left = left.min(3000);
+                clock.limit(&mut check.p, left)?;
+                let result = crate::nonlinear::search(&check.p, s, near_bound).ok()?;
+                verdict(result, x.len(), left, clock)?
             } else {
                 let mut m = check.solver(self)?;
                 let out = m.run(clock, left)?;

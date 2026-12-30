@@ -2,17 +2,41 @@
 //! always uses Cartesian order. The order also determines how a sum of
 //! nonlinear terms is rounded. Only choose the axes here. Domain::walk
 //! still performs every membership check and evaluates the body.
+use super::{Step, vanished::Vanished};
 use crate::arithmetic::Op;
 use crate::ast::{Expr, Id, Key};
+use crate::fields::{LEVEL, MARGINAL};
 use crate::index::Domain;
-use crate::runtime::Runtime;
+use crate::runtime::{Env, Runtime};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+
+/// Keep the order chosen when an equation is first compiled, even if
+/// its head is empty then. Keys, numerical values, guards and variable
+/// columns always belong to the current solve.
+#[derive(Default)]
+pub(crate) struct Orders(RefCell<HashMap<Id, Order>>);
+
+impl Orders {
+    pub(crate) fn invalidate(&mut self) {
+        self.0.get_mut().clear();
+    }
+}
+
+#[derive(Clone)]
+struct Order {
+    sparse: Vec<String>,
+    dense: Vec<String>,
+    finite: Vec<Id>,
+}
 
 #[derive(Default)]
 pub(super) struct Planner {
     distinct: HashMap<String, Vec<usize>>,
     // The records and bindings stay fixed during a model generation.
     order: HashMap<Id, Vec<String>>,
+    original: HashMap<Id, Vec<String>>,
+    special: HashMap<(String, usize), bool>,
 }
 
 struct Atom {
@@ -31,36 +55,69 @@ fn distinct<'a>(n: usize, keys: impl Iterator<Item = &'a Key>) -> Vec<usize> {
 }
 
 impl Planner {
-    /// A finite parameter factor can determine the join order even if
-    /// other filters prevent the simple sparse scan in filter_sum.
-    fn factors(&mut self, rt: &Runtime<'_>, axes: &[String], body: Id, atoms: &mut Vec<Atom>) {
-        let start = atoms.len();
-        let mut pending = vec![body];
-        while let Some(id) = pending.pop() {
+    /// Only multiplicative factors can drive a join. An additive
+    /// factor is checked for nonfinite inputs but its summands cannot
+    /// individually exclude a tuple.
+    fn factors(
+        &mut self,
+        rt: &Runtime<'_>,
+        axes: &[String],
+        body: Id,
+        atoms: &mut Vec<Atom>,
+    ) -> Option<Vec<Id>> {
+        let mut finite = Vec::new();
+        let mut pending = vec![(body, true)];
+        while let Some((id, driver)) = pending.pop() {
             match &rt.program.exprs[id].expr {
-                Expr::Binary(Op::Mul, a, b) => pending.extend([*b, *a]),
+                Expr::Binary(Op::Mul, a, b) => pending.extend([(*b, driver), (*a, driver)]),
                 Expr::Binary(Op::Div, a, b) if matches!(rt.program.exprs[*b].expr,Expr::Number(c) if c.abs()>1e-300) => {
-                    pending.push(*a)
+                    pending.push((*a, driver))
                 }
+                Expr::Binary(Op::Add | Op::Sub, a, b) => pending.extend([(*b, false), (*a, false)]),
+                Expr::Neg(a) => pending.push((*a, false)),
                 Expr::Number(x) if x.is_finite() => {}
                 Expr::Ref(r)
                     if rt.vars.contains_key(&r.name)
-                        && matches!(r.attr.as_str(), "" | "l" | "m") => {}
+                        && matches!(r.attr.as_str(), "" | "l" | "m") =>
+                {
+                    finite.push(id)
+                }
                 Expr::Ref(r)
                     if r.attr.is_empty()
-                        && (rt.set(&r.name).is_some()
-                            || rt.params.get(&r.name).is_some_and(|p| !p.special)) =>
+                        && (rt.set(&r.name).is_some() || rt.params.contains_key(&r.name)) =>
                 {
-                    if let Some(atom) = self.atom(rt, axes, id) {
+                    if rt.params.contains_key(&r.name) {
+                        finite.push(id);
+                    }
+                    if driver && let Some(atom) = self.atom(rt, axes, id) {
                         atoms.push(atom);
                     }
                 }
-                _ => {
-                    atoms.truncate(start);
-                    return;
-                }
+                _ => return None,
             }
         }
+        Some(finite)
+    }
+
+    fn has_special(&mut self, rt: &Runtime<'_>, id: Id) -> bool {
+        let Expr::Ref(r) = &rt.program.exprs[id].expr else {
+            return true;
+        };
+        if let Some(p) = rt.params.get(&r.name) {
+            return p.special && p.values.values().any(|v| !v.is_finite());
+        }
+        let Some(field) = rt.vars.get(&r.name) else {
+            return true;
+        };
+        let slot = if r.attr == "m" { MARGINAL } else { LEVEL };
+        *self
+            .special
+            .entry((r.name.clone(), slot))
+            .or_insert_with(|| {
+                field.special(slot)
+                    && (!field.defaults[slot].is_finite()
+                        || field.values[slot].values().any(|v| !v.is_finite()))
+            })
     }
 
     fn atom(&mut self, rt: &Runtime<'_>, axes: &[String], id: Id) -> Option<Atom> {
@@ -116,20 +173,60 @@ impl Planner {
         })
     }
 
-    pub(super) fn arrange(
+    /// Compile the solver walk before visiting the first row. The original
+    /// equation, used by the verifier, chooses its own walk for this solve.
+    /// No bindings or numerical values are cached across solves.
+    pub(super) fn prepare(
         &mut self,
         rt: &Runtime<'_>,
         id: Id,
-        domain: &mut Domain,
-        sum: Option<Id>,
+        name: &str,
+        mut domain: Domain,
+        body: Id,
     ) {
         if domain.axes.len() < 2 {
             return;
         }
-        if let Some(order) = self.order.get(&id) {
-            domain.axes.clone_from(order);
-            return;
+        let sum = (name == "sum").then(|| domain.sum_body(rt, body));
+        let current = self.compile(rt, &domain, sum);
+        let mut saved = rt.symbolic_orders.0.borrow_mut();
+        let initial = saved.entry(id).or_insert_with(|| current.clone());
+        let generated = self.select(rt, initial);
+        let written = if super::conditions::deferred(rt, &mut domain).is_empty() {
+            self.select(rt, &current).to_vec()
+        } else {
+            // Moving arithmetic conditions inside the original term
+            // prevents its factors from driving the outer join.
+            let plan = self.compile(rt, &domain, None);
+            self.select(rt, &plan).to_vec()
+        };
+        if written != generated {
+            self.original.insert(id, written);
         }
+        self.order.insert(id, generated.to_vec());
+    }
+
+    fn select<'a>(&mut self, rt: &Runtime<'_>, order: &'a Order) -> &'a [String] {
+        if !order.dense.is_empty() && order.finite.iter().any(|&v| self.has_special(rt, v)) {
+            &order.dense
+        } else {
+            &order.sparse
+        }
+    }
+
+    pub(super) fn arrange(&self, id: Id, domain: &mut Domain) -> Option<Original> {
+        let order = self.order.get(&id)?;
+        if order.len() != domain.axes.len() || !order.iter().all(|v| domain.axes.contains(v)) {
+            return None;
+        }
+        domain.axes.clone_from(order);
+        self.original.get(&id).map(|axes| Original {
+            axes: axes.clone(),
+            terms: Vec::new(),
+        })
+    }
+
+    fn compile(&mut self, rt: &Runtime<'_>, domain: &Domain, sum: Option<Id>) -> Order {
         let axes = &domain.axes;
         let mut pending = domain.filters.iter().rev().copied().collect::<Vec<_>>();
         let mut atoms = Vec::new();
@@ -151,9 +248,34 @@ impl Planner {
                 atoms.push(atom);
             }
         }
-        if let Some(body) = sum {
-            self.factors(rt, axes, body, &mut atoms);
+        let filters = atoms.len();
+        let finite = sum
+            .and_then(|body| self.factors(rt, axes, body, &mut atoms))
+            .unwrap_or_else(|| {
+                atoms.truncate(filters);
+                Vec::new()
+            });
+        let sparse = Self::choose(rt, axes, &atoms);
+        let dense = if filters == atoms.len() || finite.is_empty() {
+            Vec::new()
+        } else {
+            Self::choose(rt, axes, &atoms[..filters])
+        };
+        if sparse == dense || dense.is_empty() {
+            return Order {
+                sparse,
+                dense: Vec::new(),
+                finite: Vec::new(),
+            };
         }
+        Order {
+            sparse,
+            dense,
+            finite,
+        }
+    }
+
+    fn choose(rt: &Runtime<'_>, axes: &[String], atoms: &[Atom]) -> Vec<String> {
         let sizes = axes
             .iter()
             .map(|k| rt.set(k).map_or(usize::MAX, |s| s.elements.len()))
@@ -170,7 +292,7 @@ impl Planner {
             // Compare subsequent indexes at their full estimated cost.
             let mut cutoff = size as f64 * 0.5;
             let mut chosen = vec![axis];
-            for atom in &atoms {
+            for atom in atoms {
                 let mut cost = atom.records as f64;
                 let mut fresh = Vec::new();
                 for &(part, width) in &atom.parts {
@@ -197,8 +319,42 @@ impl Planner {
                 order.push(axes[i].clone());
             }
         }
-        domain.axes.clone_from(&order);
-        self.order.insert(id, order);
+        order
+    }
+}
+
+/// Record the original form of each selected term and stably permute
+/// the terms, never the columns. This shares the actual domain checks,
+/// value reads, and evaluation of each term with the solver walk.
+pub(super) struct Original {
+    axes: Vec<String>,
+    terms: Vec<(Key, Vec<Step>)>,
+}
+
+impl Original {
+    pub(super) fn term(&mut self, scope: &Env, written: Vec<Step>) {
+        let mut key = Vec::with_capacity(self.axes.len());
+        for axis in &self.axes {
+            if let Some(labels) = scope.get(axis) {
+                key.extend_from_slice(labels);
+            }
+        }
+        self.terms.push((key, written));
+    }
+
+    pub(super) fn finish(mut self, vanished: &mut Vanished, start: usize, end: usize, op: Step) {
+        if self.terms.is_empty() {
+            return;
+        }
+        self.terms.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut written = Vec::with_capacity(end - start);
+        for (i, (_, term)) in self.terms.into_iter().enumerate() {
+            written.extend(term);
+            if i != 0 {
+                written.push(op);
+            }
+        }
+        vanished.replace(start, end, written);
     }
 }
 
@@ -235,6 +391,79 @@ mod tests {
             ])
         );
     }
+    #[test]
+    fn empty_heads_still_choose_the_initial_order_and_read_new_records() {
+        let result = run(&Job {
+            source: "set i /a,b,c/, j /r,s/, k /d/, active(k);
+                parameter p(i,j); variable z,x(i,j); equations cost, cut(k);
+                cost.. z=e=1;
+                cut(k)$active(k).. sum((i,j),p(i,j)*(1-x(i,j)))=g=0;
+                model m/all/;
+                active(k)=no; p(i,j)=0; solve m using lp min z;
+                active(k)=yes; p(i,j)=1; solve m using lp min z;"
+                .into(),
+            options: Options {
+                check_only: true,
+                ..Default::default()
+            },
+        });
+        assert_eq!(
+            result["solves"][0]["columns"],
+            json!([["z", []]]),
+            "{result}"
+        );
+        assert_eq!(
+            result["solves"][1]["columns"],
+            json!([
+                ["z", []],
+                ["x", ["a", "r"]],
+                ["x", ["a", "s"]],
+                ["x", ["b", "r"]],
+                ["x", ["b", "s"]],
+                ["x", ["c", "r"]],
+                ["x", ["c", "s"]]
+            ]),
+            "{result}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "native")]
+    fn a_reused_solver_walk_never_replaces_the_fresh_original_check() {
+        let out = run(&Job {
+            source: "set i /i1*i3/; alias(i,j); parameter p(i,i); variables x(i,i), y;
+                p('i3','i3')=1; x.fx(i,j)=1;
+                x.fx('i1','i1')=1e160; x.fx('i2','i1')=-1e160;
+                equation e; e.. y+sum((i,j)$p(j,i),x(i,j))=e=7;
+                model m/e/; m.holdfixed=1; option cns=ipopt;
+                solve m using cns; p(i,j)=1; solve m using cns;"
+                .into(),
+            ..Job::default()
+        });
+        let s = &out["solves"];
+        assert_eq!(s[0]["model_status"], 16, "{out}");
+        assert_eq!(s[0]["primal"], json!([6.]));
+        // The reused column order gives y = 0. In the new verification
+        // order two units are lost between the large cancelling terms.
+        assert_eq!(s[1]["primal"], json!([0.]), "{out}");
+        assert_eq!(s[1]["model_status"], 12, "{out}");
+        assert_eq!(s[1]["solve_status"], 4, "{out}");
+    }
+
+    #[test]
+    fn a_nested_relation_keeps_the_head_index_bound() {
+        let out = run(&Job {
+            source: "set i/a,b/,j/r,s/,arc(i,j)/a.r,b.s/; variables z,x(i,j);
+                equations cost,fix(i);
+                cost.. z=e=sum(i,sum(arc(i,j),x(i,j)));
+                fix(i)..sum(arc(i,j),x(i,j))=e=ord(i);
+                model m/all/; option lp=simplex; solve m using lp min z;"
+                .into(),
+            ..Job::default()
+        });
+        assert_eq!(out["solves"][0]["primal"], json!([3., 1., 2.]), "{out}");
+    }
+
     #[test]
     fn cheaper_relation_fixes_the_order_of_its_indices() {
         let result = columns(

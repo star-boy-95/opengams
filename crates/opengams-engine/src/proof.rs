@@ -7,16 +7,20 @@ use crate::arithmetic::Op;
 use crate::error::{Diagnostic, Result};
 #[cfg(feature = "native")]
 use crate::generate::Problem;
-use num_rational::BigRational as Q;
+use crate::rational::Q;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::BTreeMap;
 
 #[cfg(feature = "native")]
 pub mod certificate;
 #[cfg(feature = "native")]
+pub(crate) mod curvature;
+#[cfg(feature = "native")]
 pub(crate) mod exact_lp;
 #[cfg(feature = "native")]
 mod feasibility;
+#[cfg(feature = "native")]
+pub(crate) mod form;
 #[cfg(feature = "native")]
 pub mod quadratic;
 #[cfg(feature = "native")]
@@ -25,7 +29,9 @@ pub(crate) use feasibility::{RowLimits, RowSlack};
 pub(crate) mod uncertainty;
 
 mod constants;
-pub(crate) use constants::Decisions;
+#[cfg(feature = "native")]
+pub(crate) use constants::without_constant_rows;
+pub(crate) use constants::{Decisions, settles, sign};
 
 /// Find an affine equality that still fixes the objective after fixing
 /// columns and reconstructing all coefficients of the original equation.
@@ -74,7 +80,7 @@ pub(crate) fn decimal(value: f64) -> Option<Q> {
 }
 
 fn small(x: &Q) -> bool {
-    x.numer().bits().max(x.denom().bits()) <= MAX_BITS
+    x.bits() <= MAX_BITS
 }
 
 #[derive(Default, Debug)]
@@ -82,6 +88,27 @@ struct Exact {
     offset: Q,
     coefficients: BTreeMap<usize, Q>,
 }
+/// The root of a square of a rational number.
+fn square_root(x: &Q) -> Option<Q> {
+    if x.is_negative() {
+        return None;
+    }
+    let root = Q::from_integer(x.numer().sqrt()) / Q::from_integer(x.denom().sqrt());
+    (root.pow(2) == *x).then_some(root)
+}
+
+/// The points at which an elementary function is known without rounding.
+fn special_value(name: &str, x: &Q) -> Option<Q> {
+    match name {
+        "sqrt" => square_root(x),
+        "sin" | "tan" | "arcsin" | "arctan" | "sinh" | "tanh" if x.is_zero() => Some(Q::zero()),
+        "cos" | "cosh" | "exp" if x.is_zero() => Some(Q::one()),
+        "errorf" if x.is_zero() => Q::from_float(0.5),
+        "log" | "log2" | "log10" if x.is_one() => Some(Q::zero()),
+        _ => None,
+    }
+}
+
 impl Exact {
     fn number(x: Q) -> Self {
         Self {
@@ -153,6 +180,13 @@ impl Exact {
             }
             Op::Pow if b.constant() && b.offset.is_one() => Some(self),
             Op::Pow if b.constant() && b.offset.is_zero() => Some(Self::number(Q::one())),
+            Op::Pow
+                if b.constant()
+                    && self.constant()
+                    && Q::from_float(0.5).as_ref() == Some(&b.offset) =>
+            {
+                square_root(&self.offset).map(Self::number)
+            }
             Op::Pow if b.constant() && self.constant() && b.offset.is_integer() => {
                 let power = b.offset.to_integer().to_i32()?;
                 if !(-32..=32).contains(&power) || power < 0 && self.offset.is_zero() {
@@ -173,7 +207,12 @@ impl Exact {
         if let Some(form) = Self::with_numbers(&row.expression, decimal) {
             return Some(form);
         }
-        let a = row.affine.as_ref()?;
+        Self::collected(row.affine.as_ref()?)
+    }
+
+    /// The collected coefficients, each read as its shortest decimal.
+    #[cfg(feature = "native")]
+    fn collected(a: &crate::algebra::Affine) -> Option<Self> {
         Some(Self {
             offset: decimal(a.constant)?,
             coefficients: a
@@ -189,7 +228,8 @@ impl Exact {
     }
     fn with_numbers(ops: &[Step], read: fn(f64) -> Option<Q>) -> Option<Self> {
         let mut stack: Vec<Self> = Vec::new();
-        for &op in ops {
+        let mut budget = ops.len().saturating_mul(8);
+        for (i, &op) in ops.iter().enumerate() {
             let x = match op {
                 Step::Number(x) => Self::number(read(x)?),
                 Step::Column(j) => Self::column(j),
@@ -250,7 +290,7 @@ impl Exact {
                         "round" => a.offset.round(),
                         "frac" => a.offset.fract(),
                         "sqr" => a.offset.pow(2),
-                        _ => return None,
+                        _ => special_value(name, &a.offset)?,
                     };
                     if !small(&value) {
                         return None;
@@ -258,6 +298,14 @@ impl Exact {
                     Self::number(value)
                 }
             };
+            // A rational equality cannot stand in for the whole interval
+            // when binary64 evaluation crossed a discontinuity.
+            if op.discontinuous() {
+                let rounded = crate::algebra::activity::data_value(&ops[..=i], &mut budget)?;
+                if !x.constant() || x.offset != read(rounded)? {
+                    return None;
+                }
+            }
             stack.push(x);
         }
         if stack.len() != 1 {
@@ -265,7 +313,6 @@ impl Exact {
         }
         stack.pop()
     }
-    #[cfg(feature = "native")]
     fn value(&self, mut read: impl FnMut(usize) -> Option<Q>) -> Option<Q> {
         let mut value = self.offset.clone();
         for (&j, coeff) in &self.coefficients {
@@ -337,6 +384,35 @@ fn interval_of(written: &Exact, bounds: impl Fn(usize) -> Option<[f64; 2]>) -> O
 pub fn affine_enclosure(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
     let exact = Exact::rebuild(ops)?.value(|j| rational(*x.get(j)?))?;
     outward_pair(&exact)
+}
+
+/// Check the point over every possible value of an omitted column.
+/// A lost coefficient can move the residual in either direction. Keep
+/// repeated occurrences tied to the same value in the original row.
+#[cfg(feature = "native")]
+pub(crate) fn written_range(
+    p: &Problem,
+    row: &crate::generate::Row,
+    x: &[f64],
+) -> Option<[f64; 2]> {
+    if p.omitted.is_empty()
+        || !row
+            .expression
+            .iter()
+            .any(|op| matches!(op, Step::Absent(_)))
+    {
+        return row.interval(x);
+    }
+    let Some(original) = Exact::rebuild(&row.expression) else {
+        return crate::tape::enclosure::original_in_box(&row.expression, x, &p.omitted);
+    };
+    interval_of(&original, |j| {
+        if j < p.cols.len() {
+            Some([*x.get(j)?; 2])
+        } else {
+            p.omitted.get(&(usize::MAX - j)).copied()
+        }
+    })
 }
 fn outward_pair(exact: &Q) -> Option<[f64; 2]> {
     let v = exact.to_f64()?;
@@ -447,6 +523,15 @@ pub fn defined_affine(ops: &[Step]) -> bool {
     Exact::rebuild(ops).is_some()
 }
 
+/// A remainder is one step, not a division rounded to binary64 followed
+/// by an independent truncation. For example, 1 % 0.1 is just below 0.1.
+pub(crate) fn exact_remainder(x: f64, y: f64, value: f64) -> bool {
+    let (Some(a), Some(b), Some(r)) = (rational(x), rational(y), rational(value)) else {
+        return false;
+    };
+    !b.is_zero() && &a - (&a / &b).trunc() * b == r
+}
+
 /// A rounded zero must not erase a column from the original equation.
 pub fn exactly_zero(ops: &[Step]) -> bool {
     if let [Step::Number(x)] = ops {
@@ -455,7 +540,6 @@ pub fn exactly_zero(ops: &[Step]) -> bool {
     Exact::rebuild(ops).is_some_and(|x| x.constant() && x.offset.is_zero())
 }
 
-#[cfg(feature = "native")]
 fn violates(sense: &str, v: &Q, tol: &Q) -> bool {
     match sense {
         "l" => v > tol,
@@ -560,6 +644,11 @@ mod linear {
                     continue;
                 }
                 let have = a.terms.get(&j).copied().unwrap_or(0.0);
+                // A sign change can remove every improving direction
+                // even when its activity is smaller than the row slack.
+                if wanted.is_positive() != (have > 0.) || wanted.is_negative() != (have < 0.) {
+                    return Ok(true);
+                }
                 let error = (wanted - rational(have).ok_or_else(uncertain)?)
                     .abs()
                     .to_f64()
@@ -570,10 +659,7 @@ mod linear {
             }
             for (&j, coef) in &a.terms {
                 let col = &p.cols[j];
-                if col.lo != col.up
-                    && !original.coefficients.contains_key(&j)
-                    && coef.abs() * col.lo.abs().max(col.up.abs()) > slack
-                {
+                if col.lo != col.up && !original.coefficients.contains_key(&j) && *coef != 0. {
                     return Ok(true);
                 }
             }
@@ -606,6 +692,17 @@ mod linear {
             }
         }
         Ok(false)
+    }
+
+    /// Large decimal coefficients that balance as written can miss by
+    /// several units in the last place once each is rounded to binary.
+    /// The program contains the decimals. A row holds if its source does
+    /// for them exactly, without a tolerance. Collecting terms can round
+    /// again, so the collected row is no better witness.
+    pub(crate) fn holds_as_written(row: &crate::generate::Row, x: &[f64]) -> bool {
+        Exact::with_numbers(&row.expression, decimal)
+            .and_then(|f| f.value(|j| decimal(*x.get(j)?)))
+            .is_some_and(|v| !violates(row.sense, &v, &Q::zero()))
     }
 
     // Test both the original and the generated equation in exact binary
@@ -673,9 +770,9 @@ mod linear {
             let size = RowSlack::new(p, row, &result.primal, integer)
                 .ok_or_else(|| gap("invalid coefficient or point"))?;
             let allowed = |v: &Q| q(size.allowed(1e-7, v.is_positive()));
-            let check = |v: &Q| -> Result<()> {
-                if violates(row.sense, v, &allowed(v)?) {
-                    return Err(gap("original equation"));
+            let check = |v: &Q, equation: &str| -> Result<()> {
+                if violates(row.sense, v, &allowed(v)?) && !holds_as_written(row, &result.primal) {
+                    return Err(gap(equation));
                 }
                 Ok(())
             };
@@ -683,13 +780,13 @@ mod linear {
                 let residual = source
                     .value(|j| x.get(j).cloned())
                     .ok_or_else(|| gap("a dropped column survives in the original equation"))?;
-                check(&residual)?;
+                check(&residual, "original equation")?;
             } else {
                 let bounds = row
                     .interval(&result.primal)
                     .ok_or_else(|| gap("cannot enclose original row"))?;
                 for v in bounds {
-                    check(&q(v)?)?;
+                    check(&q(v)?, "original equation")?;
                 }
             }
             let generated = row.affine.as_ref().ok_or_else(|| gap("nonlinear term"))?;
@@ -697,9 +794,7 @@ mod linear {
             for (&j, &a) in &generated.terms {
                 folded += q(a)? * &x[j];
             }
-            if violates(row.sense, &folded, &allowed(&folded)?) {
-                return Err(gap("generated equation"));
-            }
+            check(&folded, "generated equation")?;
             if integer {
                 continue;
             }
@@ -722,7 +817,7 @@ mod linear {
     }
 }
 #[cfg(feature = "native")]
-pub(crate) use linear::{changed, verify_export};
+pub(crate) use linear::{changed, holds_as_written, verify_export};
 
 #[cfg(test)]
 mod tests {

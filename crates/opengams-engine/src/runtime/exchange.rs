@@ -9,6 +9,7 @@ use crate::gdx::{
     self, Dataset, Kind, Reader, Symbol, Value,
     exchange::{extension, naming},
 };
+use crate::source::Mode;
 use crate::source::files;
 use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
@@ -84,16 +85,12 @@ impl Runtime<'_> {
         let file = extension(filename);
         let err = |why| Diagnostic::eval(e.line, naming(why, filename));
         if unload {
-            let eps_to_zero = self.source.modes(e.line).enabled("epstozero");
+            let eps_to_zero = self.source.modes(e.line).has(Mode::EpsToZero);
             let bytes = if file.to_ascii_lowercase().ends_with(".json") {
                 self.ogdx(&e.items, eps_to_zero).map_err(err)?
             } else {
                 let dataset = self.export(&e.items, eps_to_zero, false).map_err(err)?;
-                let compress = self
-                    .source
-                    .compress
-                    .unwrap_or_else(|| std::env::var("GDXCOMPRESS").is_ok_and(|s| s == "1"));
-                gdx::encode(&dataset, compress).map_err(err)?
+                self.encode_gdx(&dataset).map_err(err)?
             };
             files::output(&file, self.options)
                 .and_then(|path| files::atomic_write(&path, &bytes))
@@ -122,6 +119,13 @@ impl Runtime<'_> {
         }
     }
 
+    pub(crate) fn encode_gdx(&self, dataset: &Dataset) -> gdx::FileResult<Vec<u8>> {
+        let compress = self
+            .source
+            .compress
+            .unwrap_or_else(|| std::env::var("GDXCOMPRESS").is_ok_and(|s| s == "1"));
+        gdx::encode(dataset, compress)
+    }
     pub(crate) fn spelling(&self, name: &str) -> String {
         self.program
             .names
@@ -363,7 +367,7 @@ impl Runtime<'_> {
         let hosted = matches!(input, Input::Host(_));
         let err = |why| Diagnostic::eval(line, if hosted { why } else { naming(why, filename) });
         let point = action == "loadpoint";
-        let uni = self.source.modes(line).enabled("uni");
+        let uni = self.source.modes(line).has(Mode::Uni);
         let labels = match &input {
             Input::File(f) => &f.labels,
             Input::Host(r) => &r.labels,
@@ -662,6 +666,7 @@ mod tests {
         p.records.push((vec![1, 1], Value::Number(2.)));
         let write = |name: &str, symbol| Write {
             name: name.into(),
+            source: name.into(),
             symbol,
             replace: None,
             strict: None,
@@ -679,6 +684,60 @@ mod tests {
         assert_eq!(rt.sets["s"].elements[&vec![0, 0]], "keep");
         assert_eq!(rt.params["p"].get(&[0, 0]), 2.);
         assert_eq!(rt.params["p"].values.len(), 1);
+    }
+
+    #[test]
+    fn parent_output_is_permitted_only_without_a_conflicting_root() {
+        let tmp = crate::source::files::Scratch::default();
+        let base = tmp.directory(None, 1).unwrap();
+        let root = base.join("work");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join(r"..\results\summary.gdx");
+        let write = |io_root| {
+            run(&Job {
+                source: format!("scalar a/1/; execute_unload '{}', a;", file.display()),
+                options: Options {
+                    io_root,
+                    ..Default::default()
+                },
+            })
+        };
+        let denied = write(Some(root.clone()));
+        assert!(denied.get("error").is_some(), "{denied}");
+        assert!(!base.join("results").exists());
+        let ok = write(None);
+        assert!(ok.get("state").is_some(), "{ok}");
+        assert!(base.join("results/summary.gdx").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_unloads_leave_external_links_intact() {
+        let tmp = crate::source::files::Scratch::default();
+        let base = tmp.directory(None, 1).unwrap();
+        let root = base.join("work");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("result.gdx");
+        let target = base.join("external.gdx");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        for existing in [false, true] {
+            if existing {
+                std::fs::write(&target, b"keep").unwrap();
+            }
+            let out = run(&Job {
+                source: format!("scalar a /1/;\nexecute_unload '{}', a;", path.display()),
+                options: Options {
+                    io_root: Some(root.clone()),
+                    ..Default::default()
+                },
+            });
+            assert_eq!(out["error"]["line"], 2, "{out}");
+            assert!(path.is_symlink());
+            assert_eq!(target.exists(), existing);
+            if existing {
+                assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+            }
+        }
     }
 
     #[test]

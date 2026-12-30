@@ -51,6 +51,7 @@ impl Fields {
                 for (i, &v) in row.iter().enumerate() {
                     if let Some(x) = v {
                         if x.to_bits() != self.base[i].to_bits() {
+                            self.nonfinite[i] |= !x.is_finite();
                             self.values[i].insert(key.clone(), x);
                         } else if matches!(i, LOWER | UPPER) {
                             self.explicit_bounds.insert((i, key.clone()));
@@ -195,9 +196,7 @@ impl Runtime<'_> {
         } else {
             &mut self.eqs
         };
-        let f = target
-            .entry(name.clone())
-            .or_insert_with(|| Fields::new(item, domain.clone()));
+        let f = target.slot(name, || Fields::new(item, domain.clone()));
         f.domain = domain;
         f.declared_domain |= !item.domain.is_empty();
         if f.description.is_empty() {

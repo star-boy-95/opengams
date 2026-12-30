@@ -5,8 +5,11 @@ pub(crate) mod complementarity;
 mod constant;
 mod local;
 mod primal;
+mod restart;
+pub(crate) use restart::solve_with_restarts;
 mod scaling;
 pub(crate) mod square;
+mod units;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::{Problem, Row};
@@ -104,6 +107,9 @@ pub(crate) struct System {
     disputed: bool,
     weak: bool,
     descent: bool,
+    /// The candidate was found in other units. It has no evidence from
+    /// its own search here, so every restart has to return to it.
+    elsewhere: bool,
     line: usize,
 }
 impl System {
@@ -144,6 +150,7 @@ impl System {
             disputed: false,
             weak: false,
             descent: false,
+            elsewhere: false,
             line: s.line,
         })
     }
@@ -187,6 +194,20 @@ impl System {
             }
             options.bound_relax = 0.;
         }
+    }
+    /// An acceptable or merely feasible end can still converge from there.
+    fn polished(&mut self, p: &Problem, start: &[f64]) -> Result<Candidate> {
+        let c = self.candidate(p, start, false)?;
+        if matches!(c.status, 1 | 6)
+            && self.iterations < self.limit.iterations
+            && self.remaining() > 0.
+        {
+            let polished = self.candidate(p, &c.primal, true)?;
+            if polished.status == 0 {
+                return Ok(polished);
+            }
+        }
+        Ok(c)
     }
     fn allowed_leak(&self, c: &Candidate) -> f64 {
         let obj = self
@@ -279,6 +300,49 @@ impl System {
         gap.is_finite().then_some(gap)
     }
 
+    /// A row like z =e= f(x) constrains nothing if z occurs in no other
+    /// row and may take the value. Where only such rows are violated,
+    /// return the feasible point beside x.
+    fn repaired(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>> {
+        let values = self.residuals(x)?;
+        let mut jac = vec![0.; self.problem.jacobian.len()];
+        if !self.graph.jacobian(x, &mut jac) {
+            return Ok(None);
+        }
+        let mut linear = vec![true; x.len()];
+        for &[i, j] in &self.problem.hessian {
+            linear[i as usize] = false;
+            linear[j as usize] = false;
+        }
+        let mut rows = vec![0; x.len()];
+        for &[_, j] in &self.problem.jacobian {
+            rows[j as usize] += 1;
+        }
+        let mut wanted = values
+            .iter()
+            .zip(self.problem.row_lower.iter().zip(&self.problem.row_upper))
+            .map(|(&v, (&lo, &up))| {
+                let change = (lo - v).max(0.) + (up - v).min(0.);
+                (change.abs() > TOL).then_some(change)
+            })
+            .collect::<Vec<_>>();
+        let mut point = x.to_vec();
+        for (&[i, j], &g) in self.problem.jacobian.iter().zip(&jac) {
+            let j = j as usize;
+            if let Some(change) = wanted[i as usize]
+                && linear[j]
+                && rows[j] == 1
+            {
+                let to = x[j] + change / g;
+                if to.is_finite() && self.problem.lower[j] <= to && to <= self.problem.upper[j] {
+                    point[j] = to;
+                    wanted[i as usize] = None;
+                }
+            }
+        }
+        Ok((wanted.iter().all(Option::is_none) && point != x).then_some(point))
+    }
+
     /// A local infeasibility verdict makes no claim to a neighborhood
     /// with a verified solution. Check rounding over the full bounds.
     fn infeasibility(&mut self, p: &Problem, x: &[f64]) -> Result<(u8, u8)> {
@@ -341,7 +405,7 @@ impl System {
         matches!(self.verify(p, c, None), Ok((2, 1, _)))
             && matches!(
                 crate::auglag::ObjectiveScale::detect(p, &c.primal),
-                Ok(None)
+                crate::auglag::ObjectiveUnits::Ordinary
             )
     }
 
@@ -371,7 +435,7 @@ impl System {
                 );
             }
             let unchanged = if p.rows.iter().all(|r| r.sense == "n" || r.affine.is_some()) {
-                !crate::proof::changed(p, &c.primal)?
+                Some(!crate::proof::changed(p, &c.primal)?)
             } else {
                 quadratic::unchanged(
                     p,
@@ -379,14 +443,11 @@ impl System {
                     &c.primal,
                     Claim::Minimum(&at.tolerances),
                 )
-                .ok_or_else(|| {
-                    Diagnostic::gap(self.line, "cannot confirm original nonlinear coefficients")
-                })?
             };
             // A disagreement on feasibility survives an inconclusive
             // restart. If both representations agree here, an independent
             // search can still try a different point with its own checks.
-            self.disputed = !unchanged && !collected;
+            self.disputed = unchanged != Some(true) && !collected;
             if c.status != 0 {
                 return self.rejected(
                     p,
@@ -411,6 +472,12 @@ impl System {
                     }
                 }
             }
+            // Descent can disprove a local minimum even when the
+            // coefficient comparison was inconclusive. A positive
+            // verdict still needs that proof on the final candidate.
+            let unchanged = unchanged.ok_or_else(|| {
+                Diagnostic::gap(self.line, "cannot confirm original nonlinear coefficients")
+            })?;
             // A point violating the written equations has failed
             // verification. A point satisfying them but obtained on
             // different coefficients carries no optimality claim.
@@ -451,12 +518,28 @@ pub fn solve(
     automatic: bool,
     targets: Option<crate::IpoptTolerances>,
 ) -> Result<Solution> {
+    // IPOPT cannot construct a problem with an empty interval. There
+    // is no iterate or objective to write back when this happens.
+    if let Some(v) = p.cols.iter().find(|v| v.lo > v.up) {
+        return Ok(Solution {
+            solver: "ipopt".into(),
+            model_status: 5,
+            solve_status: 1,
+            message: format!(
+                "Conflicting variable bounds on {}: [{}, {}]",
+                v.name,
+                crate::arithmetic::repr(v.lo),
+                crate::arithmetic::repr(v.up)
+            ),
+            ..Solution::default()
+        });
+    }
     let started = Instant::now();
     let scaling::Decision {
         mut result,
         flat,
         disputed,
-    } = scaling::decide(p, s, automatic, targets)?;
+    } = scaling::decide(p, s, automatic, targets, false)?;
     if disputed {
         return Ok(result);
     }
@@ -478,20 +561,26 @@ pub fn solve(
             result = search.retry(result)?;
         }
     }
-    if result.model_status == 2
+    if s.kind != "cns"
         && p.cols.len() <= 16
         && p.rows.len() <= local::SMALL
-        && p.options.get("iterlim").copied().unwrap_or(100000.) > f64::from(result.iterations)
         && crate::proof::constant_objective(p).is_none()
     {
         let seconds =
             p.options.get("reslim").copied().unwrap_or(60.) - started.elapsed().as_secs_f64();
-        if crate::auglag::improving_direction(p, s, &result, seconds) {
-            result.model_status = 7;
-            result.solve_status = 4;
-        }
+        result = crate::auglag::refined(p, s, result, seconds);
+    }
+    if s.kind != "cns" && !quadratic::supports(p, &result) {
+        result.model_status = 7;
+        result.solve_status = 4;
     }
     Ok(result)
+}
+
+/// The ordinary verdict of IPOPT on a model in other units, without any
+/// refinement. The caller repeats every check in the original units.
+pub(crate) fn search(p: &Problem, s: &Solve, near_bound: bool) -> Result<Solution> {
+    Ok(scaling::decide(p, s, false, None, near_bound)?.result)
 }
 
 /// A candidate in tiny objective units can seed a second search. It is
@@ -518,12 +607,7 @@ pub(crate) fn solve_from(
     targets: Option<crate::IpoptTolerances>,
     near_bound: bool,
 ) -> Result<Attempt> {
-    if !ipopt::available() {
-        return Err(Diagnostic::gap(
-            s.line,
-            "IPOPT unavailable: set OPENGAMS_IPOPT_LIB",
-        ));
-    }
+    ipopt::ready().map_err(|why| Diagnostic::gap(s.line, why))?;
     if !opengams_native::precise::available() {
         return Err(Diagnostic::gap(
             s.line,
@@ -550,7 +634,7 @@ pub(crate) fn solve_from(
     }
     let start = p.cols.iter().map(|v| v.initial).collect::<Vec<_>>();
     if s.kind == "cns" {
-        let c = system.candidate(p, &start, false)?;
+        let c = system.root(p, s, &start)?;
         return square::finish(p, s, &mut system, c, automatic).map(Attempt::Final);
     }
     if let Some((row, price)) = crate::proof::constant_objective(p) {
@@ -565,13 +649,46 @@ pub(crate) fn solve_from(
     if !matches!(result.model_status, 3 | 5)
         && (result.model_status == 2 || !system.descent)
         && !result.primal.is_empty()
-        && let Some(scale) = crate::auglag::ObjectiveScale::detect(p, &result.primal)?
     {
-        return Ok(Attempt::Rescale {
-            first: result,
-            scale,
-            limit: system.limit.iterations,
-        });
+        use crate::auglag::ObjectiveUnits;
+        match crate::auglag::ObjectiveScale::detect(p, &result.primal) {
+            ObjectiveUnits::Small(scale) => {
+                return Ok(Attempt::Rescale {
+                    first: result,
+                    scale,
+                    limit: system.limit.iterations,
+                });
+            }
+            ObjectiveUnits::Plateau => {
+                let inconclusive = || {
+                    Diagnostic::gap(
+                        s.line,
+                        "rounded objective plateau requires a descent check in original units",
+                    )
+                };
+                let mut better = crate::auglag::escape_plateau(
+                    p,
+                    s,
+                    &result,
+                    system.remaining(),
+                    system.limit.iterations,
+                )
+                .ok_or_else(inconclusive)?;
+                let at = system.primal(p, &better.primal)?;
+                if quadratic::unchanged(
+                    p,
+                    &mut system.graph,
+                    &better.primal,
+                    Claim::Minimum(&at.tolerances),
+                ) != Some(true)
+                {
+                    return Err(inconclusive());
+                }
+                better.levels = at.levels;
+                return Ok(Attempt::Final(better));
+            }
+            ObjectiveUnits::Ordinary => {}
+        }
     }
     Ok(if system.weak && result.model_status == 2 {
         Attempt::Flat(result)
@@ -581,18 +698,21 @@ pub(crate) fn solve_from(
 }
 
 fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Result<Solution> {
-    let mut c = system.candidate(p, start, false)?;
-    if matches!(c.status, 1 | 6)
+    let mut c = system.polished(p, start)?;
+    // IPOPT can stop at an infeasible point only because a large offset
+    // of the objective row was not yet matched.
+    if c.status == 2
+        && let Some(point) = system.repaired(&c.primal)?
         && system.iterations < system.limit.iterations
         && system.remaining() > 0.
     {
-        let polished = system.candidate(p, &c.primal, true)?;
-        if polished.status == 0 {
-            c = polished;
-        }
+        c = system.polished(p, &point)?;
     }
+    let found = system.minimum_in_units(p, s, &mut c)?;
     let undefined = c.status == 0 && undefined_free_row(p, &c.primal);
-    let (model_status, solve_status, levels) = if c.status == 0 && !undefined {
+    let (model_status, solve_status, levels) = if let Some(levels) = found {
+        (2, 1, levels)
+    } else if c.status == 0 && !undefined {
         system.verify(p, &mut c, Some(s))?
     } else {
         // Iteration, resource and evaluation failures still carry the
@@ -605,7 +725,10 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
             -13 => (12, 5),
             1 => (7, 4),
             4 if system.proven_unbounded(p, s)? => (3, 1),
-            -2 | 4 | 6 => (12, 4),
+            // A tiny search step (3) is a numerical stop. Keep the
+            // final iterate without treating it as a stationary point.
+            -2 | 3 | 4 | 6 => (12, 4),
+            2 if system.repaired(&c.primal)?.is_some() => (7, 4),
             2 => system.infeasibility(p, &c.primal)?,
             status => {
                 return Err(Diagnostic::gap(
@@ -662,6 +785,194 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
 mod tests {
     use super::*;
     use crate::{Job, run};
+    #[test]
+    fn vanishing_step_in_an_ill_scaled_valley_keeps_the_iterate_without_approval() {
+        if !ipopt::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "set i /1*4/;variables y(i),z; y.lo(i)=-100; y.up(i)=100;
+                y.l(i)=50*power(-1,ord(i)+1);equations f,a,b;
+                f..z=e=1e6*(sqr(y('1')-1)+1e6*sqr(y('2')-2*y('1'))+
+                    1e6*sqr(y('3')-sqr(y('2'))/10)+sqr(y('4')-y('3'))+1e9);
+                a..sum(i,y(i))=g=2;b..y('1')*y('4')=l=50;
+                model m/all/;option nlp=ipopt,iterlim=1000;solve m using nlp min z;"
+                .into(),
+            ..Default::default()
+        });
+        let result = &out["solves"][0];
+        assert_eq!(result["model_status"], 12, "{out}");
+        assert_eq!(result["solve_status"], 4);
+        assert_eq!(result["primal"].as_array().map(Vec::len), Some(5));
+    }
+
+    #[test]
+    fn descent_refutes_an_inconclusive_high_degree_stationary_point() {
+        if !ipopt::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "positive variable x; variable z; equation e;
+                    e.. z=e=power(log(2+x),5)/(1+power(log(2+x)/1000,5));
+                    model m/all/;option nlp=ipopt;solve m using nlp max z;"
+                .into(),
+            ..Default::default()
+        });
+        let result = &out["solves"][0];
+        assert_eq!(result["model_status"], 7, "{out}");
+        assert_eq!(result["solve_status"], 4);
+        assert!(result["objective"].as_f64().is_some_and(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn a_free_objective_variable_leaves_no_violation() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        // With z bounded the offset does decide.
+        for (bound, status) in [("", 2), ("z.up=1e11;", 5)] {
+            let out = run(&Job {
+                source: format!(
+                    "variables x,z; x.lo=1e-6; x.up=1000; x.l=0.1; {bound}
+                     equation o; o.. z =e= 1000*(x-2*log(x))+1e12;
+                     model m/all/; option nlp=ipopt; solve m using nlp min z;"
+                ),
+                ..Default::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], status, "{out}");
+        }
+    }
+
+    #[test]
+    fn a_refinement_settles_what_the_restarts_left_open() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        for (model, optimum) in [
+            ("x.up=1e12; e.. z=e=log(x);", 1e12f64.ln()),
+            ("x.up=1e12; e.. z=e=1e6+log(x);", 1e6 + 1e12f64.ln()),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "positive variable x; variable z; equation e; {model}
+                     model m/all/; solve m using nlp max z;"
+                ),
+                ..Default::default()
+            });
+            let result = &out["solves"][0];
+            assert_eq!(result["model_status"], 2, "{out}");
+            assert_eq!(result["primal"][1], 1e12);
+            assert!((result["objective"].as_f64().unwrap() - optimum).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn a_rounded_constant_near_a_pole_keeps_the_verdict() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "variables x,y,z; x.l=0.5; equation e;
+                    e.. z=e=sqr(log(1-x)-log(5e-4))+sqr(y);
+                    model m/all/; solve m using nlp min z;"
+                .into(),
+            ..Default::default()
+        });
+        let result = &out["solves"][0];
+        assert_eq!(result["model_status"], 2, "{out}");
+        assert!((result["primal"][1].as_f64().unwrap() - 0.9995).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_cancelled_coefficient_with_a_large_marginal_decides_nothing() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        // The first slope is 1e-10 as written and 5e-10 in binary64.
+        for (slope, lo, status) in [
+            ("1e6*(sqrt(2)*sqrt(2)-2+1e-16)", 0., 7),
+            ("1e9*(sqrt(2)*sqrt(2)-2+1e-16)", 0.5, 7),
+            ("1e-3*sqrt(2)*sqrt(2)", 0., 2),
+        ] {
+            let bound = if lo == 0. { "1e-10" } else { "1e-7" };
+            let out = run(&Job {
+                source: format!(
+                    "positive variables x,y; variable z; x.lo={lo}; x.up=1; equations f,g;
+                     f.. z=e=x+0.01*sqr(x); g.. {slope}*x+y=l={bound};
+                     model m/all/; option qcp=ipopt; solve m using qcp max z;"
+                ),
+                ..Default::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], status, "{slope}: {out}");
+        }
+    }
+
+    #[test]
+    fn a_constant_in_the_objective_does_not_excuse_a_lost_coefficient() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        // As written the coefficient is 1e-10 and x = 1 is feasible. In
+        // binary64 it is 5.4e-10, which stops x at 0.18.
+        let lost = "1e6*(sqrt(2)*sqrt(2)-2+1e-16)*x+y=l=1e-10";
+        let solve = |objective: &str, row: &str| {
+            let out = run(&Job {
+                source: format!(
+                    "positive variables x,y; variables z,w; x.up=1; equations f,g,h;
+                     g..{row}; {objective}; model m/all/; solve m using qcp max z;"
+                ),
+                ..Default::default()
+            });
+            assert!(out["solves"][0].is_object(), "{out}");
+            out["solves"][0]["model_status"].clone()
+        };
+        let direct = "f..z=e=1e10+x+0.01*sqr(x); h..w=e=0";
+        let chained = "f..z=e=w; h..w=e=1e10+x+0.01*sqr(x)";
+        for objective in [direct, chained] {
+            assert_eq!(solve(objective, lost), 7, "{objective}");
+            assert_eq!(solve(objective, "0.3*x+y=l=0.1"), 2, "{objective}");
+        }
+    }
+
+    #[test]
+    fn a_time_limit_in_a_check_ends_only_the_solve() {
+        if !ipopt::available() {
+            return;
+        }
+        // Some of these limits run out while the end point is checked.
+        for limit in 1..40 {
+            let out = run(&Job {
+                source: format!(
+                    "set i/1*40/; variables x(i),z; equation f; scalar after;
+                     f..z=e=sum(i,sqr(sqr(x(i))-ord(i)/9))+sum(i,x(i)*x(i++1))/50;
+                     x.l(i)=0.1; model m/all/; m.reslim={limit}/2000;
+                     solve m using nlp min z; after=1;"
+                ),
+                ..Default::default()
+            });
+            assert!(
+                out["error"].is_null() && out["unsupported"].is_null(),
+                "{out}"
+            );
+            assert!(out["solves"][0].is_object(), "{limit}: {out}");
+        }
+    }
+
+    #[test]
+    fn conflicting_bounds_have_no_candidate() {
+        let out = run(&Job {
+            source: "variables x,z; x.lo=2; x.up=1; equation f; f.. z=e=sqr(x);
+                model m/all/; solve m using nlp min z;"
+                .into(),
+            ..Default::default()
+        });
+        let s = &out["solves"][0];
+        assert_eq!(s["solver"], "ipopt", "{out}");
+        assert_eq!(s["model_status"], 5);
+        assert_eq!(s["solve_status"], 1);
+        assert_eq!(s["primal"], serde_json::json!([]));
+        assert!(s["objective"].is_null());
+    }
     #[test]
     fn tiny_slope_along_a_free_ray_disproves_a_bounded_neighborhood_check() {
         if !ipopt::available() || !opengams_native::precise::available() {

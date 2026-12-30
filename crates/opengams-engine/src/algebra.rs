@@ -18,6 +18,15 @@ pub enum Step {
 }
 
 impl Step {
+    /// At a jump, certification must cover both the rounded data value
+    /// used during generation and the operation on the written expression.
+    pub(crate) fn discontinuous(self) -> bool {
+        matches!(
+            self,
+            Self::Function("sign" | "trunc" | "frac" | "floor" | "ceil" | "round")
+        ) || matches!(self,Self::Binary(Op::Data(f)) if f.discontinuous())
+    }
+
     pub(crate) fn arity(self) -> usize {
         match self {
             Self::Number(_) | Self::Column(_) | Self::Absent(_) => 0,
@@ -26,6 +35,18 @@ impl Step {
             Self::SmoothMin(_) => 3,
         }
     }
+}
+
+/// Last complete expression on a postfix stack, including its root.
+pub(crate) fn suffix(ops: &[Step]) -> Option<&[Step]> {
+    let mut need = 1_usize;
+    for (i, step) in ops.iter().enumerate().rev() {
+        need = need - 1 + step.arity();
+        if need == 0 {
+            return Some(&ops[i..]);
+        }
+    }
+    None
 }
 
 #[derive(Clone, Default, Debug)]
@@ -108,7 +129,7 @@ impl Affine {
         }
         self
     }
-    fn append(&self, out: &mut Vec<Step>) {
+    pub(crate) fn append(&self, out: &mut Vec<Step>) {
         let mut have = self.constant != 0. || self.terms.is_empty();
         if have {
             out.push(Step::Number(self.constant));
@@ -132,7 +153,7 @@ impl Affine {
 /// Switch representations at the first non-affine operation. This keeps
 /// the collected affine children in their original order when making the
 /// nonlinear tree. Postfix storage handles sums of arbitrary length.
-enum Form {
+pub(super) enum Form {
     Linear(Affine),
     Other(Vec<Step>),
 }
@@ -152,17 +173,10 @@ fn cancel_offset(ops: &mut Vec<Step>, c: f64) -> bool {
     if op != Op::Add || !matches!(ops.first(),Some(Number(n)) if *n == -c) {
         return false;
     }
-    let mut need = 1_usize;
-    for (i, step) in ops[..ops.len() - 1].iter().enumerate().rev() {
-        need = need - 1 + step.arity();
-        if need == 0 {
-            if i != 1 {
-                return false;
-            }
-            ops.pop();
-            ops.remove(0);
-            return true;
-        }
+    if suffix(&ops[..ops.len() - 1]).is_some_and(|rhs| rhs.len() == ops.len() - 2) {
+        ops.pop();
+        ops.remove(0);
+        return true;
     }
     false
 }
@@ -235,6 +249,20 @@ impl Form {
                 "signpower() needs a constant exponent above 0 inside an equation",
             ));
         }
+        // Finite factors can overflow before they meet a variable.
+        if op == Op::Mul
+            && self.constant().is_some() != other.constant().is_some()
+            && let Some(x) = self.constant().or(other.constant())
+            && !x.is_finite()
+        {
+            return Err(Diagnostic::eval(
+                line,
+                format!(
+                    "Non-finite numeric value ({}) in expression",
+                    arithmetic::repr(x)
+                ),
+            ));
+        }
         Ok(match (self, other) {
             (Linear(a), Linear(b)) if matches!(op, Op::Add | Op::Sub) => {
                 Linear(a.add(b, op == Op::Sub))
@@ -285,7 +313,7 @@ impl Form {
 /// The '+' between iterations of sum() collects even affine terms
 /// that occur after nonlinear ones. Ordinary written additions keep
 /// their order. A nested sum finishes before entering its parent's total.
-enum Item {
+pub(super) enum Item {
     Term(Form),
     Sum(Affine, Vec<Step>),
 }
@@ -338,10 +366,12 @@ impl Item {
     }
 }
 
+#[cfg(any(feature = "native", test))]
 pub fn collect(ops: &[Step], line: usize) -> Result<Option<Affine>> {
     fold(ops, line).map(|(affine, _)| affine)
 }
 
+#[cfg(any(feature = "native", test))]
 pub fn fold(ops: &[Step], line: usize) -> Result<(Option<Affine>, Vec<Step>)> {
     fold_marked(ops, line, &[], 0)
 }
@@ -364,25 +394,33 @@ pub(super) fn fold_marked(
     reductions: &[(usize, Reduction)],
     start: usize,
 ) -> Result<(Option<Affine>, Vec<Step>)> {
+    let mut stack = reduce(ops, line, reductions, start)?;
+    match (stack.pop(), stack.is_empty()) {
+        (Some(top), true) => Ok(match top.finish() {
+            Linear(a) => (Some(a), Vec::new()),
+            Other(v) => (None, v),
+        }),
+        _ => Err(Diagnostic::gap(
+            line,
+            "invalid equation instruction sequence",
+        )),
+    }
+}
+
+/// The operands that a possibly unfinished sequence leaves.
+pub(super) fn reduce(
+    ops: &[Step],
+    line: usize,
+    reductions: &[(usize, Reduction)],
+    start: usize,
+) -> Result<Vec<Item>> {
     let bad = || Diagnostic::gap(line, "invalid equation instruction sequence");
     let mut stack: Vec<Item> = Vec::new();
     let first = reductions.partition_point(|&(i, _)| i < start);
     let mut markers = reductions[first..].iter().copied().peekable();
     for (i, &op) in ops.iter().enumerate().skip(start) {
         let top = match op {
-            Step::Number(x) if !x.is_finite() => {
-                let what = if x.is_nan() {
-                    "nan"
-                } else if x > 0. {
-                    "inf"
-                } else {
-                    "-inf"
-                };
-                return Err(Diagnostic::eval(
-                    line,
-                    format!("Non-finite numeric value ({what}) in equation expression"),
-                ));
-            }
+            Step::Number(x) if !x.is_finite() => return Err(activity::nonfinite(x, line)),
             Step::Number(x) => Form::number(x),
             Step::Column(j) => Linear(Affine::column(j)),
             Step::Absent(_) => return Err(bad()),
@@ -485,13 +523,10 @@ pub(super) fn fold_marked(
         };
         stack.push(Item::Term(top));
     }
-    if stack.len() != 1 || markers.next().is_some() {
+    if markers.next().is_some() {
         return Err(bad());
     }
-    Ok(match stack.pop().ok_or_else(bad)?.finish() {
-        Linear(a) => (Some(a), Vec::new()),
-        Other(v) => (None, v),
-    })
+    Ok(stack)
 }
 
 #[cfg(test)]

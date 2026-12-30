@@ -20,6 +20,7 @@ mod index;
 pub mod lexer;
 #[cfg(feature = "native")]
 mod linear;
+mod listing;
 #[cfg(feature = "native")]
 mod mcp;
 #[cfg(feature = "native")]
@@ -31,6 +32,7 @@ pub mod parser;
 mod proof;
 mod put;
 mod random;
+mod rational;
 mod results;
 mod runtime;
 #[cfg(feature = "native")]
@@ -39,6 +41,7 @@ pub mod source;
 mod sparse;
 mod special;
 pub mod store;
+mod symbols;
 pub mod tape;
 
 use serde::Deserialize;
@@ -86,16 +89,23 @@ pub struct Options {
     /// Host default in seconds. Program and model options take precedence.
     #[serde(skip)]
     pub default_reslim: Option<u32>,
+    /// Render a text listing as well as the requested structured output.
+    pub listing: bool,
     pub filename: Option<String>,
     pub check_only: bool,
     pub max_passes: Option<usize>,
     pub allow_file_io: bool,
     pub io_root: Option<std::path::PathBuf>,
+    /// Model directory represented by a private copy in io_root.
+    pub original_root: Option<std::path::PathBuf>,
     pub allow_exec: bool,
     #[serde(skip)]
     pub host: Option<std::rc::Rc<dyn host::Host>>,
     pub gams_args: Option<std::collections::BTreeMap<String, String>>,
     pub solver: Option<String>,
+    /// Lower-case names of solvers that only the host has installed. A solve
+    /// that asks for one is unsupported here, so the host can run the program.
+    pub host_solvers: Vec<String>,
     /// Keys are lower-case model names. A star supplies the default.
     pub ipopt_tolerances: std::collections::BTreeMap<String, IpoptTolerances>,
     pub param_overrides: Option<Value>,
@@ -111,15 +121,18 @@ impl Default for Options {
             output: Output::Full,
             display_limit: None,
             default_reslim: None,
+            listing: false,
             filename: None,
             check_only: false,
             max_passes: None,
             allow_file_io: true,
             io_root: None,
+            original_root: None,
             allow_exec: false,
             host: None,
             gams_args: None,
             solver: None,
+            host_solvers: Vec::new(),
             ipopt_tolerances: Default::default(),
             param_overrides: None,
             system_inputs: None,
@@ -143,6 +156,9 @@ pub fn run(job: &Job) -> Value {
     let mut out = match rt.run() {
         Ok(()) => {
             let mut out = json!({});
+            if job.options.listing {
+                out["listing"] = Value::String(rt.listing_text());
+            }
             if job.options.output == Output::Summary {
                 out["log"] = json!(rt.log);
             } else {
@@ -175,6 +191,9 @@ fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&mut runtime::Runti
     } else {
         json!({"error":err})
     };
+    if job.options.listing && err.kind != "Unsupported" {
+        out["listing"] = Value::String(format!("**** {}\n", listing::diagnostic(&err)));
+    }
     // Keep completed solves and displays when a later statement is
     // unsupported. The harness still classifies the entire job as a gap.
     let (displays, solves) = rt

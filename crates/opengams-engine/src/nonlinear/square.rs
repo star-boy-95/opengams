@@ -15,6 +15,10 @@ enum Verdict {
     Undefined,
 }
 
+pub(super) fn solved(p: &Problem, x: &[f64]) -> Result<bool> {
+    Ok(check(p, x)? == Verdict::Solved)
+}
+
 fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
     if x.len() != p.cols.len() || !x.iter().all(|v| v.is_finite()) {
         return Ok(Verdict::Undefined);
@@ -31,7 +35,11 @@ fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
         if r.sense == "n" {
             // A free inequality still has a domain. A singular derivative
             // alone (for example sqrt(0)) does not make its value undefined.
-            if r.interval(x).is_none()
+            // Generation can have certified or deferred a constant row
+            // using bounds of columns that are no longer in the solver.
+            // Only definedness remains to check here. Decisions::solve
+            // restores the sense and vetoes an undecided optimum.
+            if (r.interval(x).is_none() && !crate::proof::defined_affine(&r.expression))
                 || (r.affine.is_none() && crate::tape::enclosure::original(&r.folded, x).is_none())
             {
                 if r.affine.is_none()
@@ -49,8 +57,7 @@ fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
         // The folded gradient sets the scale. Only the interval of the
         // equation as written judges a root. A large cancelled offset
         // can leave the solver's reported activity far from zero.
-        let [lo, hi] = r
-            .interval(x)
+        let [lo, hi] = crate::proof::written_range(p, r, x)
             .ok_or_else(|| Diagnostic::gap(r.line, "cannot enclose original CNS equation"))?;
         let (mut norm, mut unit, mut last) = (0f64, TOL, 0f64);
         for (&j, &g) in at.gradient.iter() {
@@ -87,6 +94,7 @@ fn levels(p: &Problem, x: &[f64]) -> Vec<f64> {
 pub(crate) fn builtin(p: &Problem, s: &Solve, remaining: Option<(i32, f64)>) -> Result<Solution> {
     let mut equations = Problem {
         mcp_columns: Vec::new(),
+        omitted: p.omitted.clone(),
         cols: p.cols.clone(),
         rows: p.rows.iter().filter(|r| r.sense == "e").cloned().collect(),
         options: p.options.clone(),

@@ -1,21 +1,54 @@
 //! Indexed operations share a domain walk. An evaluation frame belongs to the
 //! inner scope and may be reused across tuples. Writes are staged separately.
+mod guard;
+pub(crate) mod join;
+mod membership;
+pub(crate) mod reads;
 mod sum;
+mod value;
+mod whole;
+use guard::Guard;
+pub(crate) use join::MAX_VISITS;
+use join::{Drivers, Join, count_visit, too_dense};
+pub(crate) use value::Value as AssignmentValue;
 
 use crate::arithmetic::{self, Op, flag, truth};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
 use crate::runtime::{Env, Runtime};
-use crate::sparse::Segment;
+use crate::source::Mode;
 
 const UNORDERED: &str = "is not ordered: its labels appear in another order earlier in the program. Declare the set before that place, or write $offOrder to use the order of the labels";
-pub(crate) const MAX_VISITS: usize = 50_000_000;
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Domain {
+    /// Origin of the statement or aggregate that owns the walk.
+    line: usize,
     pub axes: Vec<String>,
     pub filters: Vec<Id>,
     implied: Vec<Id>,
+    /// The set relations among the filters.
+    relations: Vec<Id>,
+    /// The body of a sum, whose zero factors may leave out tuples.
+    pub(crate) term: Option<Id>,
+    /// Visit the smallest set or the fewest records first, and not the
+    /// tuples in the order of the Cartesian product.
+    pub(crate) unordered: bool,
+}
+
+/// What the caller of a repeated walk can keep. It holds for one state of
+/// the store and one set of bound names.
+#[derive(Default)]
+pub(crate) struct Walk<'a> {
+    guards: Vec<Guard<'a>>,
+    join: Option<Option<Join<'a>>>,
+}
+
+impl Walk<'_> {
+    /// Whether factors of the value restricted the walk.
+    pub(crate) fn driven(&self) -> bool {
+        self.join.iter().flatten().any(|join| join.driven)
+    }
 }
 
 impl Domain {
@@ -43,10 +76,13 @@ impl Domain {
             Expr::Binary(Op::Add | Op::Sub | Op::Lag | Op::Lead, base, _) if !strict => {
                 self.collect(rt, *base, env, strict, top)?;
             }
-            Expr::Ref(r) if r.args.is_empty() && r.attr.is_empty() => {
+            Expr::Ref(r) if r.args.is_empty() && matches!(r.attr.as_str(), "" | "local") => {
                 let name = &r.name;
                 let known = self.axes.contains(name);
-                if known || env.controls(name) || !strict && env.contains_key(name) {
+                // .local shadows an outer binding in the new frame. It
+                // cannot bind an axis twice in a single domain.
+                let outer = env.controls(name) || !strict && env.contains_key(name);
+                if known || outer && r.attr != "local" {
                     if strict && top {
                         let why = if known {
                             ""
@@ -76,10 +112,19 @@ impl Domain {
                 self.axes.push(name.clone());
             }
             Expr::Ref(Reference { args, .. }) | Expr::Call(_, args) => {
+                if let Expr::Ref(r) = &node.expr
+                    && rt.set(&r.name).is_none()
+                {
+                    return Err(Diagnostic::eval(
+                        line,
+                        format!("Unknown relation set '{}'", r.name),
+                    ));
+                }
                 for &arg in args {
                     self.collect(rt, arg, env, strict, false)?;
                 }
                 self.filters.push(id);
+                self.relations.push(id);
                 if let Expr::Ref(r) = &node.expr
                     && !env.controls(&r.name)
                 {
@@ -90,14 +135,32 @@ impl Domain {
         }
         Ok(())
     }
-    pub fn build(rt: &Runtime<'_>, items: &[Id], env: &Env, strict: bool) -> Result<Self> {
-        let mut d = Self::default();
+    pub fn build(
+        rt: &Runtime<'_>,
+        items: &[Id],
+        env: &Env,
+        strict: bool,
+        line: usize,
+    ) -> Result<Self> {
+        let mut d = Self {
+            line,
+            ..Self::default()
+        };
         for &id in items {
             d.collect(rt, id, env, strict, true)?;
         }
         Ok(d)
     }
     pub fn accepts(&self, rt: &Runtime<'_>, env: &mut Env) -> Result<bool> {
+        self.accepts_with(rt, env, &mut [])
+    }
+
+    fn accepts_with<'a>(
+        &self,
+        rt: &'a Runtime<'_>,
+        env: &mut Env,
+        guards: &mut [Guard<'a>],
+    ) -> Result<bool> {
         for &id in &self.implied {
             if let Expr::Ref(r) = &rt.program.exprs[id].expr
                 && !self.axes.contains(&r.name)
@@ -108,31 +171,125 @@ impl Domain {
                 env.bind(&r.name, key, true);
             }
         }
-        for &cond in &self.filters {
-            if !rt.condition(cond, env)? {
+        for (i, &cond) in self.filters.iter().enumerate() {
+            let holds = match guards.get_mut(i) {
+                Some(guard) => guard.holds(rt, env)?,
+                None => rt.domain_guard(cond, env)?,
+            };
+            if !holds {
                 return Ok(false);
             }
         }
         Ok(true)
     }
+    /// A sum's outer dollar conditions select tuples before the term
+    /// is evaluated. Other aggregates keep their conditional zero terms.
+    pub(crate) fn sum_body(&mut self, rt: &Runtime<'_>, mut body: Id) -> Id {
+        while let Expr::Binary(Op::When, term, guard) = rt.program.exprs[body].expr {
+            self.filters.push(guard);
+            body = term;
+        }
+        body
+    }
+
+    /// Let the term of a sum drive the walk where it is known to be zero
+    /// at every record it leaves out.
+    fn filter_term(&mut self, rt: &Runtime<'_>, body: Id) {
+        if let Some(filter) = rt.tuple_factor(body) {
+            self.filters.push(filter);
+        } else {
+            self.term = Some(body);
+        }
+    }
+
+    /// For an unrestricted numeric assignment the smallest index is
+    /// outermost. Ties keep their written order. The order is observable
+    /// through random draws and the first diagnostic, even though all
+    /// writes are staged. Conditions on records can change the order.
+    pub(crate) fn assignment_order(&self, rt: &Runtime<'_>) -> Option<Vec<usize>> {
+        if self.axes.len() < 2 {
+            return None;
+        }
+        let sizes = self
+            .axes
+            .iter()
+            .map(|name| Some(rt.set(name)?.elements.len()))
+            .collect::<Option<Vec<_>>>()?;
+        if sizes.is_sorted() {
+            return None;
+        }
+        let mut order: Vec<_> = (0..sizes.len()).collect();
+        order.sort_by_key(|&j| sizes[j]);
+        Some(order)
+    }
+
+    /// Whether no two tuples have the same key.
+    pub(crate) fn one_to_one(&self, rt: &Runtime<'_>, args: &[Id]) -> bool {
+        fn names<'a>(rt: &'a Runtime<'_>, args: &[Id], out: &mut Vec<&'a str>) {
+            for &arg in args {
+                match &rt.program.exprs[arg].expr {
+                    Expr::Ref(r) if r.args.is_empty() => out.push(&r.name),
+                    Expr::Ref(r) => names(rt, &r.args, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut found = Vec::new();
+        names(rt, args, &mut found);
+        self.axes.iter().all(|axis| found.contains(&axis.as_str()))
+    }
+
+    /// The walk of an assignment. A set takes its members in the order of
+    /// the Cartesian product, and numbers in the order of the join.
+    pub(crate) fn walk_assignment<'a>(
+        &self,
+        rt: &'a Runtime<'_>,
+        env: &Env,
+        drivers: Drivers<'a>,
+        walk: &mut Walk<'a>,
+        visit: &mut dyn FnMut(&Env) -> Result<()>,
+    ) -> Result<()> {
+        if !matches!(drivers, Drivers::None) && self.visits(rt) > 16 {
+            walk.join = Some(self.join(rt, env, drivers, !self.unordered));
+        }
+        self.walk_with(rt, env, walk, visit)
+    }
+
     pub fn walk(
         &self,
         rt: &Runtime<'_>,
         env: &Env,
         visit: &mut dyn FnMut(&Env) -> Result<()>,
     ) -> Result<()> {
+        self.walk_with(rt, env, &mut Walk::default(), visit)
+    }
+
+    fn walk_with<'a>(
+        &self,
+        rt: &'a Runtime<'_>,
+        env: &Env,
+        walk: &mut Walk<'a>,
+        visit: &mut dyn FnMut(&Env) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(Some(join)) = &mut walk.join {
+            return join.walk(rt, env, visit);
+        }
         let mut frame = env.clone();
         let mut size = 1_usize;
         for name in &self.axes {
             let set = rt
                 .set(name)
-                .ok_or_else(|| Diagnostic::gap(1, "missing domain"))?;
+                .ok_or_else(|| Diagnostic::gap(self.line, "missing domain"))?;
             size = size.saturating_mul(set.elements.len());
             frame.bind(name, Vec::with_capacity(set.dim), false);
         }
         if size > 128
             && let Some(pairs) = self.joined_pairs(rt, env)
         {
+            let mut pairs: Vec<_> = pairs.into_iter().collect();
+            if self.unordered && self.assignment_order(rt).is_some() {
+                pairs.sort_by_key(|&[_, last]| last);
+            }
             for pair in pairs {
                 for (axis, x) in self.axes.iter().zip(pair) {
                     if let Some(slot) = frame.get_mut(axis) {
@@ -152,7 +309,9 @@ impl Domain {
             // failing predicate cannot mask an earlier failure in visit.
             let mut selected = std::collections::HashMap::new();
             let outer = Self {
+                line: self.line,
                 axes: self.axes.clone(),
+                unordered: self.unordered,
                 ..Self::default()
             };
             return outer.walk(rt, env, &mut |scope| {
@@ -166,7 +325,7 @@ impl Domain {
                 let take = if let Some(&v) = selected.get(&key) {
                     v
                 } else {
-                    let v = rt.condition(predicate, scope)?;
+                    let v = rt.domain_guard(predicate, scope)?;
                     selected.insert(key, v);
                     v
                 };
@@ -176,138 +335,74 @@ impl Domain {
                 Ok(())
             });
         }
-        if size > 16
-            && let Some(scan) = self.scan(rt, env)
-        {
-            if let Some(bound) = self.bound_relation(rt, env) {
-                return self.step(rt, 0, &mut frame, visit, &bound);
+        // Without a choice of order, or anything to restrict it, the walk
+        // needs no plan.
+        let joins = self.unordered && self.axes.len() > 1
+            || size > 16 && (self.term.is_some() || !self.filters.is_empty());
+        if joins && walk.join.is_none() {
+            let drivers = self.term.map_or(Drivers::None, Drivers::Term);
+            walk.join = Some(self.join(rt, env, drivers, !self.unordered));
+            if let Some(Some(join)) = &mut walk.join {
+                return join.walk(rt, env, visit);
             }
-            for key in scan.tuples() {
-                if key.len() != self.axes.len() {
-                    return Err(Diagnostic::gap(1, "sparse index arity"));
-                }
-                let mut present = true;
-                for (name, &label) in self.axes.iter().zip(key) {
-                    let value = [label];
-                    if !rt
-                        .set(name)
-                        .is_some_and(|s| s.elements.contains_key(value.as_slice()))
-                    {
-                        present = false;
-                        break;
-                    }
-                    if let Some(slot) = frame.get_mut(name) {
-                        slot.clear();
-                        slot.push(label);
-                    }
-                }
-                if present && self.accepts(rt, &mut frame)? {
-                    visit(&frame)?;
-                }
-            }
-            return Ok(());
         }
-        let plan = if size > 16 && !self.filters.is_empty() {
-            self.segments(rt, env)
-        } else {
-            Vec::new()
+        if size > MAX_VISITS {
+            return Err(too_dense(self.line, size));
+        }
+        // A walk borrows the store until its staged writes commit.
+        // Resolve simple guards once. On failed binding use the full guard,
+        // including the rules for stale subsets, tuple controls and omitted
+        // singleton labels.
+        let guards = &mut walk.guards;
+        if size > 16 && guards.is_empty() {
+            guards.extend(self.filters.iter().map(|&id| Guard::prepare(rt, id)));
+        }
+        let mut accepted = |scope: &mut Env| {
+            if self.accepts_with(rt, scope, guards)? {
+                visit(scope)?;
+            }
+            Ok(())
         };
-        if size > MAX_VISITS && self.visits(rt, &plan) > MAX_VISITS {
-            return Err(Diagnostic::gap(1, "dense domain exceeds the visit limit"));
-        }
-        self.step(rt, 0, &mut frame, visit, &plan)
+        self.step(rt, 0, &mut frame, &mut accepted)
     }
     fn step(
         &self,
         rt: &Runtime<'_>,
         pos: usize,
         env: &mut Env,
-        visit: &mut dyn FnMut(&Env) -> Result<()>,
-        plan: &[Option<Segment<'_>>],
+        visit: &mut dyn FnMut(&mut Env) -> Result<()>,
     ) -> Result<()> {
         let Some(name) = self.axes.get(pos) else {
-            if self.accepts(rt, env)? {
-                visit(env)?;
-            }
-            return Ok(());
+            return visit(env);
         };
-        if let Some(Some(segment)) = plan.get(pos) {
-            match segment {
-                Segment::Same(other) => {
-                    if let Some(&[x]) = env.get(other).map(Vec::as_slice)
-                        && self.bind_tuple(rt, pos, &[x], env)
-                    {
-                        self.step(rt, pos + 1, env, visit, plan)?;
-                    }
-                }
-                Segment::Rows {
-                    set,
-                    prefix,
-                    width,
-                    restrict,
-                } => {
-                    let key = prefix
-                        .iter()
-                        .map(|n| env.get(n).and_then(|k| k.first()).copied())
-                        .collect::<Option<Key>>()
-                        .ok_or_else(|| Diagnostic::gap(1, "missing relation prefix"))?;
-                    let fixed = key.len();
-                    let mut scan = |start: &Key| -> Result<()> {
-                        for (tuple, _) in set.elements.range(start.clone()..) {
-                            if !tuple.starts_with(start) {
-                                break;
-                            }
-                            let tail = &tuple[fixed..];
-                            if tail.len() != *width {
-                                return Err(Diagnostic::gap(1, "inconsistent relation arity"));
-                            }
-                            if self.bind_tuple(rt, pos, tail, env) {
-                                self.step(rt, pos + width, env, visit, plan)?;
-                            }
-                        }
-                        Ok(())
-                    };
-                    if let Some((filter, label)) = restrict
-                        && let Some(ids) = filter.reverse.remaining(&filter.elements, 0, &[*label])
-                    {
-                        let mut start = key;
-                        for id in ids {
-                            start.push(id);
-                            scan(&start)?;
-                            start.pop();
-                        }
-                    } else {
-                        scan(&key)?;
-                    }
-                }
-            }
-            return Ok(());
-        }
         let set = rt
             .set(name)
-            .ok_or_else(|| Diagnostic::gap(1, "missing domain"))?;
-        if set.elements.len() >= 8
-            && let Some(scan) = self.axis_scan(rt, pos, env)
-        {
-            for label in scan {
-                if !set.elements.contains_key(&[label][..]) {
-                    continue;
-                }
-                if let Some(slot) = env.get_mut(name) {
-                    slot.clear();
-                    slot.push(label);
-                }
-                self.step(rt, pos + 1, env, visit, plan)?;
-            }
-            return Ok(());
-        }
+            .ok_or_else(|| Diagnostic::gap(self.line, "missing domain"))?;
         for key in set.elements.keys() {
+            count_visit();
             if let Some(slot) = env.get_mut(name) {
                 slot.clone_from(key);
             }
-            self.step(rt, pos + 1, env, visit, plan)?;
+            self.step(rt, pos + 1, env, visit)?;
         }
         Ok(())
+    }
+}
+
+fn neutral(aggregate: &str) -> f64 {
+    match aggregate {
+        "sum" => 0.0,
+        "prod" => 1.0,
+        "smin" => f64::INFINITY,
+        _ => f64::NEG_INFINITY,
+    }
+}
+
+fn accumulate(aggregate: &str, total: f64, x: f64, line: usize) -> Result<f64> {
+    match aggregate {
+        "sum" => arithmetic::binary(Op::Add, total, x, line),
+        "prod" => arithmetic::binary(Op::Mul, total, x, line),
+        _ => arithmetic::call(&aggregate[1..], &[total, x], line),
     }
 }
 
@@ -371,7 +466,7 @@ impl Runtime<'_> {
                             format!("Lag/lead not supported on multi-dimensional set '{name}'"),
                         ));
                     }
-                    if set.unordered && self.source.modes(line).enabled("order") {
+                    if set.unordered && self.source.modes(line).has(Mode::Order) {
                         return Err(Diagnostic::eval(
                             line,
                             format!(
@@ -395,10 +490,17 @@ impl Runtime<'_> {
                     let Some(pos) = set.position(bound) else {
                         return Ok(None);
                     };
-                    let mut at = (pos as i128).saturating_add(shift.round() as i128);
-                    if matches!(op, Op::Lead | Op::Lag) {
-                        at = at.rem_euclid(set.elements.len() as i128);
-                    }
+                    let at = if matches!(op, Op::Lead | Op::Lag) {
+                        // The offset can be much larger than i128. Both
+                        // operands of the remainder are integers and set
+                        // lengths fit exactly in f64. Reduce before casting
+                        // so the current position is never saturated away.
+                        let len = set.elements.len();
+                        let step = (shift.round() % len as f64) as i128;
+                        (pos as i128 + step).rem_euclid(len as i128)
+                    } else {
+                        (pos as i128).saturating_add(shift.round() as i128)
+                    };
                     let Some(v) = usize::try_from(at).ok().and_then(|i| set.at(i)) else {
                         return Ok(None);
                     };
@@ -474,12 +576,24 @@ impl Runtime<'_> {
         Ok(())
     }
     pub fn set_value(&self, r: &Reference, env: &Env) -> Result<f64> {
+        self.set_lookup(r, env, false)
+    }
+    fn set_lookup(&self, r: &Reference, env: &Env, filter: bool) -> Result<f64> {
         let line = r.line;
         let name = &r.name;
         let attr = r.attr.as_str();
         let s = self
             .set(name)
             .ok_or_else(|| Diagnostic::gap(line, "unknown set"))?;
+        if !matches!(
+            attr,
+            "" | "val" | "pos" | "ord" | "off" | "len" | "first" | "last" | "rev" | "uel"
+        ) {
+            return Err(Diagnostic::eval(
+                line,
+                format!("Set '{name}' has no numeric attribute '.{attr}'"),
+            ));
+        }
         let tmp;
         let key = if r.args.is_empty() && !attr.is_empty() {
             self.bound(r, env).map_err(|_| {
@@ -490,7 +604,9 @@ impl Runtime<'_> {
             })?
         } else {
             tmp = self.key(&r.args, env)?;
-            if let Some(k) = &tmp {
+            if let Some(k) = &tmp
+                && !self.controlled_membership(s, r, k, env, filter)
+            {
                 self.set_key(r, k)?;
             }
             tmp.as_ref()
@@ -499,7 +615,7 @@ impl Runtime<'_> {
             return Ok(0.0);
         };
         if attr.is_empty() {
-            return Ok(flag(s.elements.contains_key(k)));
+            return Ok(flag(s.contains(k)));
         }
         let &[id] = k.as_slice() else {
             return Err(Diagnostic::eval(
@@ -508,7 +624,7 @@ impl Runtime<'_> {
             ));
         };
         let label = &self.labels.folded[id as usize];
-        if attr == "ord" && s.unordered && self.source.modes(line).enabled("order") {
+        if attr == "ord" && s.unordered && self.source.modes(line).has(Mode::Order) {
             return Err(Diagnostic::eval(
                 line,
                 format!(
@@ -546,40 +662,55 @@ impl Runtime<'_> {
     }
 
     pub fn condition(&self, id: Id, env: &Env) -> Result<bool> {
-        if let Expr::Binary(Op::And, a, b) = &self.program.exprs[id].expr {
-            return Ok(self.condition(*a, env)? && self.condition(*b, env)?);
-        }
         self.eval(id, env).map(truth)
+    }
+
+    /// Domain filters are successive restrictions on the current tuple.
+    /// Test the outer dollar guard first. Ordinary boolean expressions
+    /// still evaluate both operands, including any errors on the right.
+    pub(crate) fn domain_guard(&self, id: Id, env: &Env) -> Result<bool> {
+        match self.program.exprs[id].expr {
+            Expr::Ref(ref r)
+                if r.attr.is_empty() && !r.args.is_empty() && self.set(&r.name).is_some() =>
+            {
+                self.set_lookup(r, env, true).map(truth)
+            }
+            Expr::Chain(ref chain) if chain.links.first().is_some_and(|s| s.op == Op::And) => {
+                for part in chain.operands() {
+                    if !self.domain_guard(part, env)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Expr::Binary(Op::And, first, second) | Expr::Binary(Op::When, second, first) => {
+                Ok(self.domain_guard(first, env)? && self.domain_guard(second, env)?)
+            }
+            _ => self.condition(id, env),
+        }
     }
 
     pub fn aggregate(
         &self,
         name: &str,
         domain: Id,
-        body: Id,
+        mut body: Id,
         env: &Env,
         line: usize,
     ) -> Result<f64> {
-        let mut plan = Domain::build(self, &[domain], env, true)?;
+        let mut plan = Domain::build(self, &[domain], env, true, line)?;
         if name == "sum" {
+            body = plan.sum_body(self, body);
             if let Some(value) = plan.parameter_sum(self, body, env, line) {
                 return value;
             }
-            plan.filter_sum(self, body, env, false);
+            plan.filter_term(self, body);
         }
-        let mut acc = match name {
-            "sum" => 0.0,
-            "prod" => 1.0,
-            "smin" => f64::INFINITY,
-            _ => f64::NEG_INFINITY,
-        };
+        plan.unordered = name != "sum" && name != "prod";
+        let mut acc = neutral(name);
         plan.walk(self, env, &mut |scope| {
             let x = self.eval(body, scope)?;
-            acc = match name {
-                "sum" => arithmetic::binary(Op::Add, acc, x, line)?,
-                "prod" => arithmetic::binary(Op::Mul, acc, x, line)?,
-                _ => arithmetic::call(&name[1..], &[acc, x], line)?,
-            };
+            acc = accumulate(name, acc, x, line)?;
             Ok(())
         })?;
         Ok(acc)
@@ -599,17 +730,25 @@ impl Runtime<'_> {
     pub fn order_or_card(&self, name: &str, args: &[Id], env: &Env, line: usize) -> Result<f64> {
         let first = args.first().map(|&i| &self.program.exprs[i].expr);
         if matches!(first, Some(Expr::Text(_)))
-            || matches!(first,Some(Expr::Ref(r)) if r.attr=="tl")
+            || matches!(first,Some(Expr::Ref(r)) if matches!(r.attr.as_str(),"tl"|"ts"|"te") || r.name=="system" && !r.attr.is_empty())
         {
-            let text = self.label_text(args[0], env)?;
-            if name == "card" {
-                return Ok(text.chars().count() as f64);
-            }
-            let pos = if args.len() == 2 {
+            // Text functions count characters in the original spelling.
+            // Label matching has separate case and whitespace rules.
+            let pos = if name == "ord" && args.len() == 2 {
                 self.eval(args[1], env)? as usize
             } else {
                 1
             };
+            let text = match first {
+                Some(Expr::Text(text)) => text.clone(),
+                Some(Expr::Ref(r)) => self
+                    .text_value(r, env, 0)?
+                    .ok_or_else(|| Diagnostic::gap(line, "expected text attribute"))?,
+                _ => return Err(Diagnostic::gap(line, "expected text operand")),
+            };
+            if name == "card" {
+                return Ok(text.chars().count() as f64);
+            }
             return Ok(pos
                 .checked_sub(1)
                 .and_then(|n| text.chars().nth(n))
@@ -652,7 +791,7 @@ impl Runtime<'_> {
                     format!("ord({index}): only 1-dimensional sets are supported"),
                 ));
             }
-            if s.unordered && self.source.modes(line).enabled("order") {
+            if s.unordered && self.source.modes(line).has(Mode::Order) {
                 return Err(Diagnostic::eval(
                     line,
                     format!("ord({index}): set '{}' {UNORDERED}", self.root(index)),
@@ -660,13 +799,17 @@ impl Runtime<'_> {
             }
             return Ok(s.position(k).map_or(0.0, |pos| (pos + 1) as f64));
         }
-        let what = if name == "ord" {
-            "a single set index identifier"
-        } else {
-            "a single set or parameter name"
-        };
-        Err(Diagnostic::eval(line, format!("{name}() expects {what}")))
+        Err(single_name(name, line))
     }
+}
+
+fn single_name(function: &str, line: usize) -> Diagnostic {
+    let what = if function == "ord" {
+        "a single set index identifier"
+    } else {
+        "a single set or parameter name"
+    };
+    Diagnostic::eval(line, format!("{function}() expects {what}"))
 }
 
 #[cfg(test)]
@@ -679,6 +822,43 @@ mod tests {
             ..Job::default()
         })
     }
+    #[test]
+    fn local_rebinds_only_the_outer_index() {
+        let out = sample(
+            "set i/a,b/; parameter v(i)/a 1,b 2/,r(i),t(i);
+             t(i)=0; r(i)=sum(i.local,v(i))+v(i);
+             loop(i, loop(i.local, t(i)=t(i)+1); t(i)=10*t(i));",
+        );
+        let params = &out["state"]["params"];
+        assert_eq!(
+            params["r"]["records"],
+            json!([[["a"], 4.], [["b"], 5.]]),
+            "{out}"
+        );
+        assert_eq!(params["t"]["records"], json!([[["a"], 11.], [["b"], 20.]]));
+        for indices in ["i,i.local", "i.local,i.local"] {
+            let out = sample(&format!("set i/a,b/;scalar s;s=sum(({indices}),1);"));
+            assert_eq!(out["error"]["message"], "Duplicate controlling index 'i'");
+        }
+    }
+
+    #[test]
+    fn numeric_writes_consume_draws_by_cardinality_without_reordering_sums() {
+        let v = sample(
+            "set i /n1*n3/, s(i) /n1,n2/; alias(i,j);
+             parameter p(i,j), q(i,j), a(i,j) /n1.n1 1e16, n1.n2 1, n2.n1 -1e16/;
+             variable x(i,j); scalar mismatches, total;
+             execseed=17; p(i,s)=uniform(0,1);
+             execseed=17; q(s,i)=uniform(0,1);
+             execseed=17; x.l(i,s)=uniform(0,1);
+             mismatches=sum((i,s),(p(i,s)<>q(s,i))+(x.l(i,s)<>q(s,i)));
+             total=sum((i,s),a(i,s));",
+        );
+        for name in ["mismatches", "total"] {
+            assert_eq!(v["state"]["params"][name]["records"], json!([]), "{v}");
+        }
+    }
+
     #[test]
     fn multi_index_reads_size_an_empty_set_only_when_evaluated() {
         let v = sample(
@@ -777,6 +957,62 @@ mod tests {
     }
 
     #[test]
+    fn text_ord_and_card_use_characters_and_the_original_spelling() {
+        let out = sample(
+            "set i 'My Set' /'Hello' 'First item','World'/;
+            scalars a,b,c,d,e,g,h,t; parameter p(i), q(i),r(i),n(i);
+            a=card('abc  '); b=ord('Abc',1); c=card(i.ts); d=ord(i.ts);
+            e=ord('Téλ',3); g=ord('ab  ',4); h=ord('A',0); t=ord(system.tab);
+            p(i)=ord(i.tl,1); q(i)=card(i.te);r(i)=ord(i.te,1);n(i)=card(i.te('Hello'));",
+        );
+        let p = &out["state"]["params"];
+        for (name, value) in [
+            ("a", 5.),
+            ("b", 65.),
+            ("c", 6.),
+            ("d", 77.),
+            ("e", 955.),
+            ("g", 32.),
+            ("t", 9.),
+        ] {
+            assert_eq!(p[name]["records"], json!([[[], value]]), "{out}");
+        }
+        assert_eq!(p["h"]["records"], json!([]), "{out}");
+        assert_eq!(
+            p["p"]["records"],
+            json!([[["hello"], 72.], [["world"], 87.]]),
+            "{out}"
+        );
+        assert_eq!(p["q"]["records"], json!([[["hello"], 10.]]), "{out}");
+        assert_eq!(p["r"]["records"], json!([[["hello"], 70.]]), "{out}");
+        assert_eq!(
+            p["n"]["records"],
+            json!([[["hello"], 10.], [["world"], 10.]]),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn huge_circular_offsets_rotate_every_member() {
+        let out = sample(
+            "set i /a,b,c/; parameter p(i) /a 1,b 2,c 3/,q(i),r(i),s(i);
+            q(i)=p(i++1e40); r(i)=p(i--1e40); s(i)=p(i+1e40);",
+        );
+        let p = &out["state"]["params"];
+        assert_eq!(
+            p["q"]["records"],
+            json!([[["a"], 2.], [["b"], 3.], [["c"], 1.]]),
+            "{out}"
+        );
+        assert_eq!(
+            p["r"]["records"],
+            json!([[["a"], 3.], [["b"], 1.], [["c"], 2.]]),
+            "{out}"
+        );
+        assert_eq!(p["s"]["records"], json!([]), "{out}");
+    }
+
+    #[test]
     fn shift_and_stage() {
         let v =
             sample("set i /a,b,c/;parameter p(i) /a 4,b 2/;p(i)=p(i-1);display p;p(i)=p(i++1);");
@@ -790,6 +1026,73 @@ mod tests {
             json!([[["a"], 4.0], [["b"], 2.0]])
         );
     }
+    #[test]
+    fn domain_conjunctions_skip_later_filters_in_dollar_order() {
+        let out = sample(
+            "set i /a,b/; scalar x /2/, y, z;
+             x$((0 and 1/0)$1)=5;
+             y=sum(i$((1/0 and 1)$0),1);
+             z=sum(i,1$(0 and 1/0));",
+        );
+        let p = &out["state"]["params"];
+        assert_eq!(p["x"]["records"], json!([[[], 2.]]), "{out}");
+        for name in ["y", "z"] {
+            assert_eq!(p[name]["records"], json!([]), "{out}");
+        }
+    }
+
+    #[test]
+    fn only_a_domain_conjunction_skips_a_failing_right_operand() {
+        for stmt in [
+            "x$((0 and 1/0)$(1/0))=1;",
+            "x$((1/0 and 0)$1)=1;",
+            "x=(0 and 1/0);",
+            "if(0 and 1/0,x=1;);",
+            "abort$(0 and 1/0);",
+            "x=prod(i,1$(0 and 1/0));",
+        ] {
+            let out = sample(&format!("set i /a,b/; scalar x; {stmt}"));
+            assert_eq!(out["error"]["message"], "Division by zero", "{stmt}: {out}");
+        }
+    }
+
+    #[test]
+    fn literal_and_index_equalities_keep_the_relation_binding() {
+        let result = sample(
+            "set i /i1*i10/, s(i) /i1*i8/, t /a,b/; alias(i,k,v);
+             set arc(i,t) /i1.a,i3.a,i7.b/;
+             parameter x(i,t,i,i) /i1.a.i4.i1 7,i3.a.i4.i3 -2,i7.b.i4.i7 eps/,
+                       y(t), q(t);
+             q(t)=sum((arc(k,t),s,v)$sameas(s,'i9')$sameas(v,k),1/0);
+             y(t)=sum((arc(k,t),s,v)$sameas('I4',s)$sameas(k,v),x(arc,s,v));",
+        );
+        let p = &result["state"]["params"];
+        assert_eq!(
+            p["y"]["records"],
+            json!([[["a"], 5.], [["b"], "EPS"]]),
+            "{result}"
+        );
+        assert_eq!(p["q"]["records"], json!([]), "{result}");
+    }
+
+    #[test]
+    fn a_literal_restricts_the_walk_but_cannot_hide_earlier_errors() {
+        let v = sample(
+            "set i /i1*i20/, s(i) /i2*i8/; alias(i,k);
+             scalar total; total=sum((s,k)$(1/0)$sameas(s,'i1'),1);",
+        );
+        assert_eq!(v["error"]["message"], "Division by zero", "{v}");
+        let v = sample(
+            "set i /i1*i400/; alias(i,k,u);
+             scalar total; total=sum((i,k,u)$sameas(k,'i2'),1);",
+        );
+        assert_eq!(
+            v["state"]["params"]["total"]["records"],
+            json!([[[], 160_000.]]),
+            "{v}"
+        );
+    }
+
     #[test]
     fn filtered_product_and_index_attributes() {
         let v = sample(

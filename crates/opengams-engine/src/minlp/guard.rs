@@ -4,8 +4,8 @@ use super::{Form, Search, TOL, domain::Span, point};
 use crate::algebra::Step;
 use crate::arithmetic::Op;
 use crate::generate::residual::ulp;
+use crate::rational::Q;
 use crate::tape::{Program, compile::Action, kernel::Kernel};
-use num_rational::BigRational as Q;
 use num_traits::{Signed, ToPrimitive};
 
 enum Visit {
@@ -293,8 +293,8 @@ impl Search<'_> {
             });
         }
         use crate::proof::quadratic::{Claim, unchanged};
-        // An integer bound is a claim over every open box. Only a
-        // locally optimal continuous point can use neighborhood bounds.
+        // Lost terms count over the whole box. Ordinary rounding of the
+        // compiled coefficients matters there only if they are the proof.
         let claim = if local {
             Claim::Minimum(&tolerances)
         } else {

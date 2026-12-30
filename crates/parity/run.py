@@ -10,6 +10,7 @@ import gzip
 import hashlib
 import json
 import math
+import multiprocessing
 import os
 import re
 import shutil
@@ -20,15 +21,21 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
+import economic_models
 import equivalence
 import gaps
+import listings
+import ordinary_linear
+import ordinary_models
 import output_files
+import snapshots
 import steel
 from claims import audit
 from controlled import scratch
-from random_models import program
+from random_models import check_cancellation, program, review
 from reference import REFERENCE, ROOT, observe
 
 from scripts import corpus_sweep as corpus
@@ -36,12 +43,31 @@ from scripts import corpus_sweep as corpus
 if corpus.ROOT != REFERENCE.root:
     raise RuntimeError("The corpus script must come from the selected reference")
 
-GROUPS = ("tests", "library", "tutorials", "public", "random", "steel", "manage")
+GROUPS = (
+    "tests",
+    "library",
+    "tutorials",
+    "public",
+    "random",
+    "random-review",
+    "models",
+    "ordinary",
+    "listings",
+    "steel",
+    "manage",
+)
 STEEL = "eunseong-park/mm2004-replication"
 
 
-def public(work, cache):
+def public(work, cache, repositories=None):
+    """Apply a repository selection before unpacking or reading any source."""
+    if repositories is not None:
+        unknown = repositories - {name for name, _, _ in corpus.CORPUS}
+        if unknown or not repositories:
+            raise ValueError(f"Empty or unknown public selection: {sorted(unknown)}")
     for repo, commit, _ in corpus.CORPUS:
+        if repositories is not None and repo not in repositories:
+            continue
         slug = corpus.slug(repo, commit)
         folder = work / "public" / slug
         if not folder.exists():
@@ -94,9 +120,8 @@ def cases(group, args):
     elif group in ("public", "steel"):
         if not args.cache:
             raise SystemExit("Use --cache with a pinned corpus_sweep.py cache")
-        for name, job, folder in public(args.work, args.cache):
-            if group == "public" or name.startswith(STEEL + "/"):
-                yield name, job, folder
+        repos = {STEEL} if group == "steel" else getattr(args, "public_recheck", None)
+        yield from public(args.work, args.cache, repos)
     elif group == "manage":
         root = args.work / "private" / "manage"
         if not root.is_dir():
@@ -107,6 +132,18 @@ def cases(group, args):
         for n, folder in enumerate(sorted(root.glob("job-*")), 1):
             job = json.loads((folder / "job.json").read_text())
             yield f"step-{n:03}", job, folder / "inputs"
+    elif group == "listings":
+        yield from listings.cases()
+    elif group == "models":
+        yield from economic_models.cases()
+    elif group == "ordinary":
+        yield from ordinary_models.cases()
+        for name, source in ordinary_linear.cases():
+            yield name, {"source": source}, None
+    elif group == "random-review":
+        for seed in range(args.start, args.start + args.count):
+            name, job = review(seed)
+            yield name, job, None
     elif group == "random":
         for seed in range(args.start, args.start + args.count):
             yield (
@@ -118,6 +155,8 @@ def cases(group, args):
 
 def diff(a, b, relaxed=False, path=""):
     """First differing observation. Never compare JSON numbers with Python's == alone."""
+    if a is b:
+        return
     if (
         isinstance(a, (int, float))
         and not isinstance(a, bool)
@@ -183,7 +222,8 @@ def hashes(root):
 
 @contextlib.contextmanager
 def isolated(job, folder, work):
-    with tempfile.TemporaryDirectory(dir=work) as temp:
+    # A hyphen keeps the random suffix out of declaration spellings.
+    with tempfile.TemporaryDirectory(prefix="case-", dir=work) as temp:
         dest = Path(temp, "run")
         if folder and work / "private" in folder.parents:
             shutil.copytree(folder, dest)
@@ -238,9 +278,12 @@ class Runner:
             # Once the final reply has arrived, a large recording need
             # not keep the worker's heap while decoding both snapshots.
             # Host requests are objects and must keep the worker alive.
+            line = line.replace(self.root, b"<work>")
             if self.release_on_reply:
                 self.close()
-            line = line.replace(self.root, b"<work>")
+                text = line.decode()
+                del line
+                return snapshots.loads(text)
         return json.loads(line)
 
     def hosted(self, result, managed_io=False):
@@ -253,6 +296,8 @@ class Runner:
                 "-B",
                 ROOT / "crates/parity/trusted.py",
                 "--trusted",
+                "--engine",
+                self.proc.args[0],
                 *(["--managed-io"] if managed_io else []),
             ],
             stdin=subprocess.PIPE,
@@ -418,16 +463,32 @@ def cache_key(job, name):
     return hashlib.sha256(payload).hexdigest()
 
 
+def cache_suffix(job, trusted, work):
+    """Keep distinct host environments separate without changing input IDs."""
+    if not trusted:
+        return ".gz"
+    source = job["source"].lower()
+    if "%gams.scrdir%" in source:
+        # Even individual components can be visible in the spelling map.
+        label = hashlib.sha256(os.fsencode(work.resolve())).hexdigest()[:16]
+        return f".scratch-{label}.trusted.gz"
+    if re.search(r"\bexec(?:ute)?\.async\b", source):
+        return ".pids.trusted.gz"
+    return ".trusted.gz"
+
+
 def reference(job, name, args, folder):
     REFERENCE.check_cache(args.work)
     trusted = (
         not folder and args.trust_fixtures and job.get("options", {}).get("allow_exec")
     )
-    cache = (
-        args.work
-        / "oracle"
-        / (cache_key(job, name) + (".trusted.gz" if trusted else ".gz"))
-    )
+    suffix = cache_suffix(job, trusted, args.work)
+    if not folder and re.search(
+        r"(?i)\b(?:solvelink|readycollect|handle(?:collect|status|submit)|execute_loadhandle)\b",
+        job["source"],
+    ):
+        suffix = ".grid" + suffix
+    cache = args.work / "oracle" / (cache_key(job, name) + suffix)
     if args.refresh or not cache.exists():
         if getattr(args, "skip_uncaptured", False):
             return {"failure": "observation not yet recorded"}, 0
@@ -454,7 +515,9 @@ def private_reference(folder, out):
         timing.write_text(str(seconds))
         return {}, seconds
     with gzip.open(cache, "rt") as stream:
-        return json.load(stream)
+        text = stream.read()
+    ref, seconds = snapshots.loads(text, [out, None])
+    return ref, seconds
 
 
 def metrics(ref, out, observed, work):
@@ -463,6 +526,26 @@ def metrics(ref, out, observed, work):
     observed.update(
         before_difference=first, claims=audit(ref, out), user=user, user_reason=reason
     )
+
+
+def with_files(ref, again):
+    """Take the files of a repeated reference run whose bytes cannot recur.
+
+    A workbook contains the time of writing. Everything else that the two
+    runs observed has to be identical, including all other files.
+    """
+    old, new = ref.get("files", {}), again.get("files", {})
+    fixed = [{k: v for k, v in run.items() if k != "files"} for run in (ref, again)]
+    if (
+        diff(*fixed)
+        or old.keys() != new.keys()
+        or any(
+            old[name] != new[name] and not name.lower().endswith((".xlsx", ".xlsm"))
+            for name in old
+        )
+    ):
+        return ref
+    return {**ref, "files": new}
 
 
 def verify_other_optimum(job, folder, args, ref, candidate):
@@ -513,6 +596,19 @@ def summary_row(group, observations):
     ]
 
 
+def public_baseline(full, recheck):
+    """Match a new sample against exactly the same jobs in the earlier run."""
+    previous = {entry["key"]: entry for entry in full}
+    keys = [entry["key"] for entry in recheck]
+    if not keys or len(set(keys)) != len(keys) or len(previous) != len(full):
+        raise ValueError("Empty public recheck or duplicate observation key")
+    if not previous:
+        return []
+    if any(key not in previous for key in keys):
+        raise ValueError("Public recheck does not match the recorded corpus")
+    return [previous[key] for key in keys]
+
+
 def report(work):
     fallback = {}
     rows = []
@@ -536,13 +632,50 @@ def report(work):
         else "MANAGE counts source invocations replayed with captured inputs. These are\n"
         "intermediate checks. An end-to-end run must produce its own inputs for later steps.\n"
     )
-    for group in GROUPS:
-        path = work / (group + ".jsonl")
+    groups = list(GROUPS)
+    if (work / "public-recheck.jsonl").exists():
+        groups.insert(groups.index("public") + 1, "public recheck")
+    public_run = []
+    public_note = ""
+    review_note = ""
+    ordinary_note = ""
+    for group in groups:
+        path = work / (group.replace(" ", "-") + ".jsonl")
         if path.exists():
             with path.open() as stream:
                 data = list(map(json.loads, stream))
                 row = summary_row(group, data)
-                gaps.count(group, data, fallback)
+                if group == "random-review":
+                    checks = [r["analytic"] for r in data if "analytic" in r]
+                    review_note = (
+                        "The separate random-review series covers changing domains, $onUni,\n"
+                        "tuple filters, text, control flow, cancellation, circular shifts and\n"
+                        "computed subscripts. For the cancellation cases the exact maximum\n"
+                        "is known from the sign of a perturbation. The independent check\n"
+                        f"found {sum(c['python'] == 'wrong' for c in checks)} incorrect Python and "
+                        f"{sum(c['rust'] == 'wrong' for c in checks)} incorrect Rust verdicts in {len(checks)} cases.\n"
+                        "Withholding a Python verdict still counts as a comparison difference.\n"
+                    )
+                if group == "ordinary":
+                    ordinary_note = (
+                        f"In {sum(r.get('confirmed', False) for r in data)} ordinary programs only Rust states a verdict. Python confirms\n"
+                        "each of them once the conditions of the model are computed beforehand\n"
+                        "as data, or without a gap. These are not flagged as claims.\n"
+                    )
+                if group == "public":
+                    public_run = data
+                if group == "public recheck":
+                    earlier = public_baseline(public_run, data)
+                    public_note = "The public recheck covers a selected subset.\n"
+                    if earlier:
+                        prior = summary_row(group, earlier)
+                        public_note += (
+                            f"On these same {prior[1]} inputs the full public run had {prior[2]} original\n"
+                            f"matches and {prior[5]} user matches. Fallback counts use the full run\n"
+                            "and exclude the overlapping recheck.\n"
+                        )
+                if group != "public recheck" or not public_run:
+                    gaps.count(group, data, fallback)
                 for r in data:
                     claims = r.get("claims") or {}
                     if not any(claims.values()):
@@ -550,12 +683,14 @@ def report(work):
                     key = {
                         "tests": r["name"].rsplit(".", 1)[-1],
                         "random": r["name"],
+                        "random-review": r["name"],
                         "manage": "private invocation",
                     }.get(group, r.get("key", "")[:12])
                     for k, label in [
                         ("wrong", "unconfirmed optimal or solved"),
                         ("incumbents", "unconfirmed incumbent"),
                         ("stronger", "global vs local"),
+                        ("negative", "unconfirmed infeasible or unbounded"),
                     ]:
                         if claims.get(k):
                             detail = (
@@ -567,7 +702,10 @@ def report(work):
         else:
             row = [group] + ["—"] * 8
         rows.append("| " + " | ".join(map(str, row)) + " |")
-    (ROOT / "crates/PARITY.md").write_text(
+    # The verdicts on remaining differences are written by hand.
+    table = ROOT / "crates/PARITY.md"
+    _, heading, verdicts = table.read_text().partition("\n## Remaining differences\n")
+    table.write_text(
         f"""# Engine parity against OpenGAMS {REFERENCE.version}
 
 | Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
@@ -591,6 +729,16 @@ evidence cannot turn a difference into a match. A distinct optimum needs
 independent verification on the Python problem at the same objective.
 It never counts toward either equality total.
 
+The listings group also compares the entire rendered text, including
+spaces, page breaks, equation previews, solve summaries and diagnostics.
+Both listings receive the same solver clock readings.
+
+For parallel solves the harness also records when each worker's completion
+first became visible to the model. Rust still solves every submitted
+problem and checks the result itself. The recorded schedule can delay a
+poll or make it wait, never mark a job successful. Host process numbers
+are recorded separately. Only trusted fixtures can launch processes.
+
 The last column counts identical states immediately before the first
 solve, over jobs where both runs supplied that snapshot. It includes
 partial runs. Only complete observations can count as equal. A dash means
@@ -602,10 +750,23 @@ feature gap never counts as a matching refusal. Crashes are differences.
 An unavailable reference, timeout or job requiring external execution stays
 unmeasured. See [STATUS.md](STATUS.md) for reproduction and coverage limits.
 
+Two known diagnostic and language differences remain visible to the
+comparator. Rust reports the origin of malformed embedded values where
+Python can return line 0. Rust's `sameas('a','a ')` ignores the trailing
+blank and returns 1. Python 0.6.4 returns 0.
+
 Tests are distinct source jobs recorded during discovery. Tutorials count
 runnable GAMS blocks. The steel row repeats one program from the public
 corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
+The models group holds programs of an economist, small programs for single
+faults, statements without a semicolon and random variations with typing
+mistakes. Most of its programs with an error were written to be refused.
+The ordinary group holds generated models with computed data, such as shares
+and changes of units. No check may cost one of them its verdict.
 """
+        + public_note
+        + review_note
+        + ordinary_note
         + comparison
         + manage_note
         + gaps.note(fallback)
@@ -613,10 +774,150 @@ corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
         + "The audit includes completed solves before a later failure. The table counts\n"
         + "programs claiming an optimum or solved system without corresponding reference\n"
         + "confirmation, over jobs with observations on both sides. A timeout can hide\n"
-        + "earlier results. The list also flags stronger claims and new incumbents.\n\n"
+        + "earlier results. The list also flags stronger claims, new\n"
+        + "incumbents and infeasible or unbounded verdicts that only Rust states.\n\n"
         + ("\n".join(issues) if issues else "No flags in the audited observations.")
         + "\n"
+        + heading
+        + verdicts
     )
+
+
+def measure(group, args, item):
+    """Replay and compare one input. Returns None when it is not selected."""
+    name, job, folder = item
+    private = group == "manage"
+    search = name if private else name + "\n" + job["source"]
+    if args.only and not re.search(args.only, search):
+        return None
+    key = cache_key(job, name)
+    if private:
+        if args.refresh:
+            raise SystemExit("Use manage_capture.py to refresh private inputs")
+        out, et = (
+            ({"unsupported": {}}, 0)
+            if args.oracle_only
+            else attempt(job, "rust", args, folder)
+        )
+        ref, rt = private_reference(folder, out)
+    else:
+        ref, rt = reference(job, name, args, folder)
+    if args.oracle_only:
+        return {
+            "oracle": "failures" if "failure" in ref else "reference",
+            "reference": rt,
+        }
+    published = {} if group == "steel" else None
+    if not private and args.skip_uncaptured and "failure" in ref:
+        out, et = {}, 0
+    elif not private:
+        for inputs in ("system_inputs", "solve_times"):
+            if inputs in ref:
+                job = dict(job, **{inputs: ref.pop(inputs)})
+        out, et = attempt(job, "rust", args, folder, published)
+    status, why = classify(ref, out)
+    entry = {
+        "name": name,
+        "key": key,
+        "status": status,
+        "reason": why,
+        "reference": rt,
+        "engine": et,
+        "reference_error": ref.get("error", {}).get("kind"),
+        "oracle_failure": ref.get("failure"),
+    }
+    metrics(ref, out, entry, args.work)
+    if group == "random-review" and (analytic := check_cancellation(name, ref, out)):
+        entry["analytic"] = analytic
+        if (
+            analytic["rust"] == "wrong"
+            and entry["claims"] is not None
+            and 1 not in entry["claims"]["wrong"]
+        ):
+            entry["claims"]["wrong"].append(1)
+    if (
+        group == "ordinary"
+        and entry["claims"]
+        and any(entry["claims"].values())
+        and name.split(".")[0] in ordinary_linear.SHAPES
+    ):
+        # The reference withholds some of these. Ask it about the same model
+        # in another form, so that only claims without a proof are flagged.
+        again, _ = attempt({"source": ordinary_linear.restated(name)}, "python", args)
+        outcome = ordinary_linear.outcome
+        if "solves" in again and ordinary_linear.confirmed(
+            outcome(again), outcome(out)
+        ):
+            entry["claims"] = {kind: [] for kind in entry["claims"]}
+            entry["confirmed"] = True
+    if not private and entry["user_reason"] == "output bytes unavailable":
+        # Legacy caches store just hashes. Replay without
+        # replacing the original observation or timings.
+        again, _ = attempt(job, "python", args, folder)
+        metrics(with_files(ref, again), out, entry, args.work)
+    if not private and entry["user"] == "different":
+        candidate = equivalence.alternate_candidate(
+            ref, out, entry["before_difference"]
+        )
+        if candidate and verify_other_optimum(job, folder, args, ref, candidate):
+            entry["user"] = "alternate"
+    if published:
+        entry["published"] = published
+        entry["same_csv"] = (
+            ref.get("files", {}).get("gams/results.csv")
+            == out["files"]["gams/results.csv"]
+        )
+    if private:
+        entry = {
+            k: entry[k]
+            for k in (
+                "name",
+                "status",
+                "reference",
+                "engine",
+                "before_difference",
+                "claims",
+                "user",
+            )
+        }
+        if entry["before_difference"]:
+            entry["before_difference"] = "different"
+        why = ""
+    claims = entry["claims"]
+    if private and claims is not None:
+        entry["claims"] = {k: len(v) for k, v in claims.items()}
+    if claims and any(claims.values()):
+        print(name, "check claims", entry["claims"], flush=True)
+    if args.verbose and (status != "equal" or args.verbose > 1):
+        print(name, status, why, flush=True)
+    if args.verbose and not private and entry["user"] == "different":
+        print(name, "user difference", entry["user_reason"], flush=True)
+    if args.verbose > 1 and not private:
+        print(job["source"], "\nPython", ref, "\nRust", out)
+    return entry
+
+
+def measure_selected(n):
+    return measure(*selection[:2], selection[2][n])
+
+
+def select(*chosen):
+    global selection
+    selection = chosen
+
+
+def measurements(group, args, items):
+    """Keep the input order, so reports do not depend on the worker count."""
+    if args.jobs == 1:
+        for item in items:
+            yield measure(group, args, item)
+        return
+    # Forked workers share the inputs. Each owns one engine process and
+    # its own watchdog, and every job has a directory of its own.
+    with ProcessPoolExecutor(
+        args.jobs, multiprocessing.get_context("fork"), select, (group, args, items)
+    ) as pool:
+        yield from pool.map(measure_selected, range(len(items)))
 
 
 def main():
@@ -625,6 +926,11 @@ def main():
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--bin", type=Path, default=ROOT / "target/release/ogrun")
     parser.add_argument("--cache", type=Path)
+    parser.add_argument(
+        "--public-recheck",
+        type=Path,
+        help="read one pinned repository name per line and save a separate public row",
+    )
     parser.add_argument("--count", type=int, default=5000)
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--timeout", type=float, default=60)
@@ -649,11 +955,25 @@ def main():
     parser.add_argument(
         "--only", help="regex on the case name or source, no report update"
     )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=1,
+        help="inputs replayed at the same time, use 1 to measure times",
+    )
     parser.add_argument("--report", action="store_true")
     parser.add_argument("--verbose", "-v", action="count", default=0)
     args = parser.parse_args()
     args.bin = args.bin.resolve()
     args.work = args.work.resolve()
+    if args.jobs < 1:
+        parser.error("--jobs needs at least one worker")
+    if not args.oracle_only and not os.access(args.bin, os.X_OK):
+        parser.error(f"build the engine first, or name it with --bin: {args.bin}")
+    if args.public_recheck is not None:
+        if "public" not in args.groups:
+            parser.error("--public-recheck requires the public group")
+        args.public_recheck = set(args.public_recheck.read_text().splitlines())
     if any(args.work.is_relative_to(root) for root in (ROOT, REFERENCE.root)):
         parser.error("keep inputs and observations outside the checkout and reference")
     try:
@@ -666,6 +986,14 @@ def main():
             print(group, "no inputs")
             continue
         path = args.work / (group + ".jsonl")
+        if group == "public" and args.public_recheck is not None:
+            if path.exists():
+                with path.open() as stream:
+                    public_baseline(
+                        list(map(json.loads, stream)),
+                        [{"key": cache_key(j, n)} for n, j, _ in items],
+                    )
+            path = args.work / "public-recheck.jsonl"
         stats = Counter()
         users = Counter()
         audited = wrong = 0
@@ -676,101 +1004,20 @@ def main():
         with tempfile.NamedTemporaryFile(
             mode="w", dir=args.work, prefix=group + "-", delete=not save
         ) as log:
-            for name, job, folder in items:
-                private = group == "manage"
-                search = name if private else name + "\n" + job["source"]
-                if args.only and not re.search(args.only, search):
+            for entry in measurements(group, args, items):
+                if entry is None:
                     continue
-                key = cache_key(job, name)
-                if private:
-                    if args.refresh:
-                        parser.error("Use manage_capture.py to refresh private inputs")
-                    out, et = (
-                        ({"unsupported": {}}, 0)
-                        if args.oracle_only
-                        else attempt(job, "rust", args, folder)
-                    )
-                    ref, rt = private_reference(folder, out)
-                else:
-                    ref, rt = reference(job, name, args, folder)
-                seconds[0] += rt
+                seconds[0] += entry["reference"]
                 if args.oracle_only:
-                    stats["failures" if "failure" in ref else "reference"] += 1
+                    stats[entry["oracle"]] += 1
                     continue
-                published = {} if group == "steel" else None
-                if not private and args.skip_uncaptured and "failure" in ref:
-                    out, et = {}, 0
-                elif not private:
-                    for inputs in ("system_inputs", "solve_times"):
-                        if inputs in ref:
-                            job = dict(job, **{inputs: ref.pop(inputs)})
-                    out, et = attempt(job, "rust", args, folder, published)
-                seconds[1] += et
-                status, why = classify(ref, out)
-                stats[status] += 1
-                entry = {
-                    "name": name,
-                    "key": key,
-                    "status": status,
-                    "reason": why,
-                    "reference": rt,
-                    "engine": et,
-                    "reference_error": ref.get("error", {}).get("kind"),
-                    "oracle_failure": ref.get("failure"),
-                }
-                metrics(ref, out, entry, args.work)
-                if not private and entry["user_reason"] == "output bytes unavailable":
-                    # Legacy caches store just hashes. Replay without
-                    # replacing the original observation or timings.
-                    attempt(job, "python", args, folder)
-                    metrics(ref, out, entry, args.work)
-                if not private and entry["user"] == "different":
-                    candidate = equivalence.alternate_candidate(
-                        ref, out, entry["before_difference"]
-                    )
-                    if candidate and verify_other_optimum(
-                        job, folder, args, ref, candidate
-                    ):
-                        entry["user"] = "alternate"
-                if published:
-                    entry["published"] = published
-                    entry["same_csv"] = (
-                        ref.get("files", {}).get("gams/results.csv")
-                        == out["files"]["gams/results.csv"]
-                    )
-                if private:
-                    entry = {
-                        k: entry[k]
-                        for k in (
-                            "name",
-                            "status",
-                            "reference",
-                            "engine",
-                            "before_difference",
-                            "claims",
-                            "user",
-                        )
-                    }
-                    if entry["before_difference"]:
-                        entry["before_difference"] = "different"
-                    why = ""
-                claims = entry["claims"]
+                seconds[1] += entry["engine"]
+                stats[entry["status"]] += 1
                 users[entry["user"]] += 1
-                if claims is not None:
+                if entry["claims"] is not None:
                     audited += 1
-                    wrong += bool(claims["wrong"])
-                if private and claims is not None:
-                    entry["claims"] = {k: len(v) for k, v in claims.items()}
-                if claims and any(claims.values()):
-                    print(name, "check claims", entry["claims"], flush=True)
+                    wrong += bool(entry["claims"]["wrong"])
                 print(json.dumps(entry), file=log, flush=True)
-                if args.verbose and (status != "equal" or args.verbose > 1):
-                    print(name, status, why, flush=True)
-                if args.verbose and not private and entry["user"] == "different":
-                    print(name, "user difference", entry["user_reason"], flush=True)
-                if args.verbose > 1 and not private:
-                    print(job["source"], "\nPython", ref, "\nRust", out)
-                del ref, out
         if users:
             print(
                 group,

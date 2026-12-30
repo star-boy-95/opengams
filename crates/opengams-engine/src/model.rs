@@ -7,6 +7,7 @@ use crate::arithmetic::number;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
 use crate::runtime::Runtime;
+use crate::source::Mode;
 pub(crate) use selection::Solver;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -94,7 +95,7 @@ impl Model {
 }
 #[derive(Default)]
 pub struct Models<'a> {
-    pub list: BTreeMap<String, Model>,
+    pub list: crate::symbols::Table<Model>,
     pub order: Vec<String>,
     pub definitions: BTreeMap<String, &'a Equation>,
 }
@@ -249,7 +250,7 @@ impl Runtime<'_> {
                 }
             }
         }
-        let phase = if self.source.modes(spec.line).enabled("multir") {
+        let phase = if self.source.modes(spec.line).has(Mode::MultiR) {
             Phase::Replace
         } else {
             Phase::Define
@@ -265,7 +266,10 @@ impl Runtime<'_> {
             .get_mut(&r.name)
             .ok_or_else(|| Diagnostic::gap(line, "unknown model"))?;
         if !r.args.is_empty() {
-            return Err(Diagnostic::gap(line, "indexed model option"));
+            return Err(Diagnostic::eval(
+                line,
+                format!("Model attribute {}.{} cannot be indexed", r.name, r.attr),
+            ));
         }
         let attr = r.attr.as_str();
         let result = result_attr(attr);
@@ -422,6 +426,14 @@ impl Runtime<'_> {
         self.solve_notices(&stmt.name, &p);
         let link = p.options.get("solvelink").copied().unwrap_or(2.) as u8;
         let solver = self.select_solver(stmt);
+        let sequence = self
+            .models
+            .list
+            .get(&stmt.name)
+            .and_then(|model| model.results.get("number"))
+            .copied()
+            .unwrap_or_default()
+            + 1.;
         let generated = ready - start;
         if !self.options.check_only && crate::grid::asynchronous(link) {
             let task = crate::grid::Task {
@@ -430,6 +442,7 @@ impl Runtime<'_> {
                 constants,
                 solver,
                 generated,
+                sequence,
             };
             return self.submit(task, link);
         }
@@ -439,17 +452,17 @@ impl Runtime<'_> {
             solver.solve(stmt, &mut p, &constants)?
         };
         let observed = [generated, self.system.elapsed() - ready];
-        self.submitted(stmt, 0.)?;
-        self.accept(stmt, &p, &result, observed, true)
+        self.submitted(stmt, 0., sequence)?;
+        self.accept(stmt, &p, &result, observed, true, sequence)
     }
 
-    pub(crate) fn submitted(&mut self, stmt: &Solve, handle: f64) -> Result<()> {
+    pub(crate) fn submitted(&mut self, stmt: &Solve, handle: f64, sequence: f64) -> Result<()> {
         let model = self
             .models
             .list
             .get_mut(&stmt.name)
             .ok_or_else(|| Diagnostic::gap(stmt.line, "unknown result model"))?;
-        *model.results.entry("number".into()).or_default() += 1.;
+        model.results.insert("number".into(), sequence);
         model.results.insert("handle".into(), handle);
         Ok(())
     }
@@ -491,13 +504,27 @@ impl Solver {
             "nlp" | "dnlp" | "qcp" | "cns" | "rminlp" | "rmiqcp"
         ) && matches!(requested, "ipopt" | "auto")
         {
-            return crate::nonlinear::solve(p, stmt, requested == "auto", self.targets);
+            return crate::nonlinear::solve_with_restarts(
+                p,
+                stmt,
+                requested == "auto",
+                self.targets,
+            );
         }
         #[cfg(feature = "native")]
-        if matches!(stmt.kind.as_str(), "minlp" | "miqcp")
-            && matches!(requested, "minlp" | "auto")
-            && p.rows.iter().any(|r| r.affine.is_none())
+        if matches!(stmt.kind.as_str(), "minlp" | "miqcp") && matches!(requested, "minlp" | "auto")
         {
+            // An explicit choice of the built-in MINLP solver carries
+            // over to the built-in MIP search for an affine instance.
+            if p.rows.iter().all(|r| r.affine.is_some()) {
+                let mip = Solve {
+                    kind: "mip".into(),
+                    ..stmt.clone()
+                };
+                let mut out = crate::linear::solve(p, &mip, "bnb")?;
+                out.message = format!("The model is linear, solved as MIP: {}", out.message);
+                return Ok(out);
+            }
             return crate::minlp::solve(p, stmt);
         }
         if !matches!(requested, "highs" | "scipy" | "simplex" | "bnb" | "auto") {

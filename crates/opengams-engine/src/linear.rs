@@ -2,8 +2,10 @@
 //! the result in original units before exposing the solution to statements.
 mod branch;
 pub(crate) mod interface;
+mod ray;
 mod recheck;
 pub(crate) mod simplex;
+mod tree;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::Problem;
@@ -20,6 +22,107 @@ fn clean(x: f64, tol: f64) -> f64 {
 
 pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let start = std::time::Instant::now();
+    let mut out = candidate(p, s, requested)?;
+    if matches!(out.model_status, 1 | 4 | 8 | 10) && crate::proof::certificate::irrational(p) {
+        confirm_written(p, s, requested, &mut out, start);
+    }
+    if (out.model_status, out.solve_status) == (7, 4)
+        && out.primal.is_empty()
+        && ray::unbounded(p, s)
+    {
+        out.model_status = 3;
+        out.solve_status = 1;
+    }
+    Ok(out)
+}
+
+/// Repeat the proof of a claim for the irrational coefficients as written.
+/// The solver and its proof have seen them rounded.
+fn confirm_written(
+    p: &Problem,
+    s: &Solve,
+    requested: &str,
+    out: &mut Solution,
+    start: std::time::Instant,
+) {
+    let limit = p.options.get("reslim").copied().unwrap_or(60.).min(60.);
+    let left = || limit - start.elapsed().as_secs_f64();
+    let tree = |claim: &Solution, nodes, seconds: f64| {
+        let time = std::time::Duration::from_secs_f64(left().clamp(0., seconds));
+        tree::confirms(p, s, claim, nodes, std::time::Instant::now() + time).is_some()
+    };
+    let integer = p.cols.iter().any(|v| v.integer);
+    let infeasible = matches!(out.model_status, 4 | 10);
+    let mut confirmed = infeasible && tree::infeasible(p, s).is_some()
+        || crate::proof::certificate::confirms_source(p, s.maximize, out).is_some()
+        // One relaxation settles a claim without an integrality gap. For
+        // the others repeat the whole proof on a weaker model, which has
+        // stronger bounds than a plain search with the intervals.
+        || tree(out, 1, 5.)
+        || confirms_weaker(p, s, requested, out, left()).is_some()
+        || integer && tree(out, 5000, 10.);
+    // Exact arithmetic on long fractions may leave the optimum of a small
+    // model open. Without a limit on the search that is not the answer.
+    if out.model_status == 8
+        && crate::proof::certificate::strict_gap(p)
+        && !p.options.contains_key("nodlim")
+        && left() > 0.
+    {
+        let claim = Solution {
+            model_status: 1,
+            ..out.clone()
+        };
+        if tree(&claim, 5000, 10.) {
+            out.model_status = 1;
+            out.bound = out.objective;
+            out.gap = Some(0.);
+            confirmed = true;
+        }
+    }
+    if !confirmed {
+        let found = integer && !infeasible && !out.primal.is_empty();
+        unproven(out);
+        // The point itself has been checked in the rows as written. Only
+        // the bound is open.
+        if found {
+            out.model_status = 8;
+            out.solve_status = 1;
+        }
+    }
+}
+
+/// Prove a claim for a model that is slightly weaker than the written one,
+/// whatever the exact value of its irrational coefficients.
+fn confirms_weaker(
+    p: &Problem,
+    s: &Solve,
+    requested: &str,
+    claim: &Solution,
+    left: f64,
+) -> Option<()> {
+    let mut weak = crate::proof::certificate::relaxation(p)?;
+    if left <= 0. {
+        return None;
+    }
+    weak.options.insert("reslim".into(), left);
+    let found = candidate(&weak, s, requested).ok()?;
+    if matches!(claim.model_status, 4 | 10) {
+        return matches!(found.model_status, 4 | 10).then_some(());
+    }
+    let lower = match found.model_status {
+        1 => Certificate::new(&weak, s.maximize, found.objective?)?.allowed(found.objective?)?,
+        8 => signed(s, found.bound?)?,
+        _ => return None,
+    };
+    (lower >= crate::proof::certificate::target(p, s.maximize, claim)?).then_some(())
+}
+
+fn signed(s: &Solve, x: f64) -> Option<crate::rational::Q> {
+    crate::rational::Q::from_float(if s.maximize { -x } else { x })
+}
+
+fn candidate(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
+    let start = std::time::Instant::now();
     let integer = s.kind == "mip";
     if requested == "simplex" && integer || requested == "bnb" && !integer {
         return Err(Diagnostic::gap(
@@ -32,7 +135,7 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
             return simplex::verified(p, s);
         }
         let out = branch::solve(p, s)?;
-        if requested == "auto" && out.model_status == 1 && p.cols.iter().any(|v| v.integer) {
+        if out.model_status == 1 && p.cols.iter().any(|v| v.integer) {
             recheck::check(p, s, out, start)
         } else {
             Ok(out)
@@ -48,13 +151,17 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     } else {
         Interface::Highs
     };
-    let mut out = external(p, s, interface)?;
+    let (mut out, settled) = external(p, s, interface)?;
     let discrete = p.cols.iter().any(|v| v.integer);
     if out.model_status == 1 && discrete {
         // The provisional point may have a nearly closed switch carrying
         // flow. Challenge it before the final gate so a verified replacement
         // can still be returned within the original limits.
+        let first = out.primal.clone();
         out = recheck::check(p, s, out, start)?;
+        if !settled && out.primal == first {
+            unproven(&mut out);
+        }
     }
     if matches!(out.model_status, 1 | 8)
         && crate::proof::verify_export(p, &out, s.maximize, s.line).is_err()
@@ -92,10 +199,13 @@ fn unproven(out: &mut Solution) {
 /// multiplying by a common denominator, provided its base is integral.
 fn confirm_negative(p: &Problem, s: &Solve, claim: u8) -> bool {
     use crate::proof::exact_lp::{self, Verdict};
+    if claim == 3 && ray::unbounded(p, s) {
+        return true;
+    }
     let Some(certificate) = Certificate::new(p, s.maximize, 0.) else {
         return false;
     };
-    if claim != 3 && certificate.infeasible() {
+    if claim != 3 && (tree::infeasible(p, s).is_some() || certificate.infeasible()) {
         return true;
     }
     if !small_problem(p) {
@@ -129,7 +239,9 @@ fn confirm_negative(p: &Problem, s: &Solve, claim: u8) -> bool {
     branch::solve(&check, s).is_ok_and(|out| out.model_status == claim)
 }
 
-fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
+/// A verified candidate, and whether its value is settled. If not, it may
+/// stand only if a recheck finds another point.
+fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<(Solution, bool)> {
     let mut out = raw(p, s, interface)?;
     if matches!(out.model_status, 3 | 4 | 10)
         && (crate::proof::changed(p, &[])? || !confirm_negative(p, s, out.model_status))
@@ -137,56 +249,54 @@ fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
         unproven(&mut out);
     }
     if out.model_status != 1 {
-        return Ok(out);
+        return Ok((out, true));
     }
     let gap = |why: &str| Diagnostic::gap(s.line, why);
     let z = out.objective.ok_or_else(|| gap("missing objective"))?;
     let proof = Certificate::new(p, s.maximize, z)
         .ok_or_else(|| gap("cannot reconstruct optimality certificate"))?;
     let confirmed = if p.cols.iter().any(|v| v.integer) {
-        proof
-            .mip(
-                p,
-                &mut out,
-                |fixed| {
-                    let mut lp = p.clone();
-                    for (j, v) in lp.cols.iter_mut().enumerate() {
-                        if v.integer
-                            && let Some(x) = fixed
-                        {
-                            let val = x.get(j)?.round().to_f64()?;
-                            v.lo = val;
-                            v.up = val;
-                        }
-                        v.integer = false;
+        proof.mip(
+            p,
+            &mut out,
+            |fixed| {
+                let mut lp = p.clone();
+                for (j, v) in lp.cols.iter_mut().enumerate() {
+                    if v.integer
+                        && let Some(x) = fixed
+                    {
+                        let val = x.get(j)?.round().to_f64()?;
+                        v.lo = val;
+                        v.up = val;
                     }
-                    let mut candidate = raw(&lp, s, interface).ok()?;
-                    if candidate.model_status != 1 {
-                        return None;
-                    }
-                    Certificate::new(&lp, s.maximize, candidate.objective?)?.lp(&lp, &mut candidate)
-                },
-                |exact, seconds| {
-                    let mut check = p.clone();
-                    if exact {
-                        check.options.insert("optca".into(), 0.);
-                        check.options.insert("optcr".into(), 0.);
-                    }
-                    if seconds <= 0. {
-                        return None;
-                    }
-                    check.options.insert("reslim".into(), seconds);
-                    branch::solve(&check, s).ok()
-                },
-            )
-            .is_some()
+                    v.integer = false;
+                }
+                let mut candidate = raw(&lp, s, interface).ok()?;
+                if candidate.model_status != 1 {
+                    return None;
+                }
+                Certificate::new(&lp, s.maximize, candidate.objective?)?.lp(&lp, &mut candidate)
+            },
+            |exact, seconds| {
+                let mut check = p.clone();
+                if exact {
+                    check.options.insert("optca".into(), 0.);
+                    check.options.insert("optcr".into(), 0.);
+                }
+                if seconds <= 0. {
+                    return None;
+                }
+                check.options.insert("reslim".into(), seconds);
+                branch::solve(&check, s).ok()
+            },
+        )
     } else {
-        proof.lp(p, &mut out).is_some()
+        proof.lp(p, &mut out).map(|_| true)
     };
-    if !confirmed {
+    if confirmed.is_none() {
         unproven(&mut out);
     }
-    Ok(out)
+    Ok((out, confirmed.unwrap_or(true)))
 }
 
 fn restore_primal(values: &[f64], scales: &scaling::Scales) -> Vec<f64> {
@@ -359,6 +469,113 @@ mod tests {
     use crate::{Job, run};
     use serde_json::json;
     #[test]
+    fn a_tiny_offset_can_decide_a_whole_unit_of_objective() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for (domain, kind) in [("positive", "lp"), ("binary", "mip")] {
+            let out = run(&Job {
+                source: format!(
+                    "{domain} variable x; positive variable y; variable z;
+                    equations f,g; f..z=e=x;
+                    g..sqrt(2)*sqrt(2)-2-1e-16+1e-16*x+y=l=0;
+                    x.up=1; model m/all/; solve m using {kind} maximizing z;"
+                ),
+                ..Job::default()
+            });
+            let s = &out["solves"][0];
+            assert!(
+                s["solve_status"] == 4 || s["model_status"] == 1 && s["objective"] == 1.,
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_recession_direction_must_fit_the_original_cone() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for solver in ["simplex", "highs"] {
+            if solver == "highs" && !opengams_native::HAS_HIGHS {
+                continue;
+            }
+            // The collected slope coincides with the larger number,
+            // but the written upper slope is two. Only the zero point
+            // satisfies both inequalities in the first case.
+            for (slope, status) in [("2.0000000000000004", 4), ("1.5", 1)] {
+                let out = run(&Job {
+                    source: format!(
+                        "positive variables x,y; variable z;
+                        equations f,g,h; f.. z=e=x; g.. y=l=sqrt(2)*sqrt(2)*x;
+                        h.. y=g={slope}*x; model m/all/; option lp={solver};
+                        solve m using lp maximizing z;"
+                    ),
+                    ..Job::default()
+                });
+                let s = &out["solves"][0];
+                assert_eq!(s["solve_status"], status, "{out}");
+                assert_eq!(s["model_status"] == 3, status == 1, "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancelled_coefficient_cannot_certify_the_wrong_endpoint() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The exact coefficient is negative, so x=1, y=0 is feasible.
+        // The rounded product is slightly greater than two and excludes
+        // that endpoint even though the row error is less than 1e-15.
+        for (domain, kind, solver) in [
+            ("positive", "lp", "simplex"),
+            ("binary", "mip", "bnb"),
+            ("positive", "lp", "highs"),
+            ("binary", "mip", "highs"),
+        ] {
+            if solver == "highs" && !opengams_native::HAS_HIGHS {
+                continue;
+            }
+            let out = run(&Job {
+                source: format!(
+                    "{domain} variable x; positive variable y; variable z;
+                    equations f,g; f..z=e=x; g..(sqrt(2)*sqrt(2)-2-1e-16)*x+y=l=0;
+                    x.up=1; model m/all/; option {kind}={solver};
+                    solve m using {kind} maximizing z;"
+                ),
+                ..Job::default()
+            });
+            let s = &out["solves"][0];
+            assert_eq!(s["solve_status"], 4, "{out}");
+            assert!(!matches!(s["model_status"].as_u64(), Some(1 | 8)), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_numerical_stop_does_not_certify_the_rounded_incumbent() {
+        if !opengams_native::HAS_HIGHS || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "variables x,y,z; x.lo=-1e12; x.up=1e12; y.lo=-1e12; y.up=1e12;
+                binary variable b; equations obj,e;
+                obj.. z=e=b+1000*x-1000.0000000001*y; e..x=e=y;
+                model m/all/; option mip=highs; solve m using mip min z;"
+                .into(),
+            ..Default::default()
+        });
+        let r = &out["solves"][0];
+        assert_eq!(r["solver"], "highs", "{out}");
+        if r["model_status"] == 1 {
+            // A solver able to settle the tiny slope must use the far bound.
+            assert!(r["objective"].as_f64().is_some_and(|v| v < -99.), "{r}");
+        } else {
+            assert_eq!(r["model_status"], 7, "{r}");
+            assert_eq!(r["solve_status"], 4, "{r}");
+        }
+    }
+    #[test]
     fn irrational_coefficients_are_checked_before_accepting_a_basis() {
         if !opengams_native::precise::available() {
             return;
@@ -491,6 +708,19 @@ mod tests {
             assert_eq!(record["model_status"], expected.0, "{out}");
             assert_eq!(record["solve_status"], expected.1, "{out}");
         }
+    }
+
+    #[test]
+    fn an_explicit_search_rechecks_a_rounded_switch() {
+        let source = "binary variable x; positive variable y; variable z; y.up=10;
+            equations o,d,c; o..z=e=1000*x+y; d..y=g=5e-8; c..y=l=1e8*x;
+            model m/all/; option mip=bnb; solve m using mip min z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let r = &out["solves"][0];
+        assert_eq!(r["objective"], 1000.00000005, "{r}");
     }
 
     #[test]

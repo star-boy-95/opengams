@@ -6,6 +6,7 @@ use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::index::Domain;
 use crate::runtime::{Env, Runtime};
+use crate::source::Mode;
 
 struct Part<'a> {
     /// Set which supplies this coordinate, and the coordinate in that set.
@@ -21,7 +22,7 @@ impl<'a> Runtime<'a> {
         let head = &def.head;
         let name = &head.name;
         let line = head.line;
-        if self.models.definitions.contains_key(name) && !self.source.modes(line).enabled("multir")
+        if self.models.definitions.contains_key(name) && !self.source.modes(line).has(Mode::MultiR)
         {
             return Err(Diagnostic::eval(
                 line,
@@ -217,7 +218,7 @@ impl<'a> Runtime<'a> {
             return Ok(());
         }
         let env = Env::new();
-        let plan = Domain::build(self, &head.args, &env, false)?;
+        let plan = Domain::build(self, &head.args, &env, false, head.line)?;
         let parts = self.head_parts(head)?;
         let expected = self.dimension(domain);
         if parts.len() != expected {
@@ -229,7 +230,7 @@ impl<'a> Runtime<'a> {
                 ),
             ));
         }
-        if self.source.modes(line).enabled("uni") {
+        if self.source.modes(line).has(Mode::Uni) {
             return Ok(());
         }
         let mut open = false;
@@ -348,6 +349,15 @@ impl<'a> Runtime<'a> {
             Expr::Number(x) => Some(*x),
             Expr::Neg(x) => Some(arithmetic::neg(self.fixed_value(*x)?)),
             Expr::Not(x) => Some(flag(!truth(self.fixed_value(*x)?))),
+            Expr::Chain(chain) => {
+                chain
+                    .links
+                    .iter()
+                    .try_fold(self.fixed_value(chain.first)?, |a, link| {
+                        arithmetic::binary(link.op, a, self.fixed_value(link.right)?, link.line)
+                            .ok()
+                    })
+            }
             Expr::Binary(op, a, b) => {
                 arithmetic::binary(*op, self.fixed_value(*a)?, self.fixed_value(*b)?, node.line)
                     .ok()

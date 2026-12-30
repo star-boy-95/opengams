@@ -96,8 +96,9 @@ impl Generator {
     }
 
     pub fn draw(&mut self, name: &str, args: &[f64], line: usize) -> Result<f64> {
-        let count = if name == "randtriangle" { 3 } else { 2 };
-        if args.len() != count {
+        if let Some(count) = arity(name)
+            && args.len() != count
+        {
             return Err(Diagnostic::eval(
                 line,
                 format!("{name}() expects {count} argument(s), got {}", args.len()),
@@ -139,7 +140,15 @@ impl Generator {
 }
 
 pub fn distribution(name: &str) -> bool {
-    matches!(name, "uniform" | "uniformint" | "normal" | "randtriangle")
+    arity(name).is_some()
+}
+
+pub fn arity(name: &str) -> Option<usize> {
+    match name {
+        "uniform" | "uniformint" | "normal" => Some(2),
+        "randtriangle" => Some(3),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

@@ -3,14 +3,14 @@
 //! weights, paying for every remaining slope over the whole node.
 use super::cuts::{Cut, Relaxation};
 use super::domain::{Empty, Span};
-use super::form::{Line, Terms, small};
 use super::{INF, Search, TOL};
 use crate::algebra::{Affine, Step};
 use crate::arithmetic::Op;
 use crate::ast::Solve;
 use crate::generate::{Column, Problem, Row};
 use crate::linear::{self, interface::Interface};
-use num_rational::BigRational as Q;
+use crate::proof::form::{Line, Terms, small};
+use crate::rational::Q;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::BTreeSet;
 
@@ -297,7 +297,11 @@ impl Search<'_> {
         } else {
             estimate.min(incumbent)
         };
-        target -= TOL * self.scale() * if self.enough(target) { 1e-3 } else { 1. };
+        target -= if self.enough(target) {
+            (1e-3 * TOL * self.scale()).min(self.allowance(incumbent))
+        } else {
+            TOL * self.scale()
+        };
         let mut cuts = Vec::new();
         let mut point = start.to_vec();
         let mut other = None;

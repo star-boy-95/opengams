@@ -71,6 +71,51 @@ pub struct Reference {
     pub args: Vec<Id>,
 }
 
+impl Reference {
+    /// Simple indices do not evaluate an offset expression. Computed
+    /// lags can fail even in a term with a zero coefficient.
+    pub(crate) fn simple_indices(&self, expressions: &Expressions) -> bool {
+        self.args.iter().all(|&id| match &expressions[id].expr {
+            Expr::Text(_) => true,
+            Expr::Ref(r) => r.args.is_empty() && r.attr.is_empty(),
+            _ => false,
+        })
+    }
+}
+
+/// One left-associative run of operators of the same precedence.
+/// Each operand still belongs to the ordinary expression arena. Retain
+/// the line of every operator so a late arithmetic error can locate it.
+#[derive(Debug)]
+pub struct Chain {
+    pub first: Id,
+    pub links: Vec<Link>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Link {
+    pub op: Op,
+    pub right: Id,
+    pub line: usize,
+}
+
+impl Chain {
+    pub fn operands(&self) -> impl DoubleEndedIterator<Item = Id> + '_ {
+        std::iter::once(self.first).chain(self.links.iter().map(|link| link.right))
+    }
+
+    pub fn logical(&self) -> bool {
+        matches!(
+            self.links.first().map(|s| s.op),
+            Some(Op::And | Op::Or | Op::Xor | Op::Imp | Op::Eqv)
+        )
+    }
+
+    pub fn product(&self) -> bool {
+        matches!(self.links.first().map(|s| s.op), Some(Op::Mul | Op::Div))
+    }
+}
+
 #[derive(Debug)]
 pub enum Expr {
     Number(f64),
@@ -81,6 +126,7 @@ pub enum Expr {
     Neg(Id),
     Not(Id),
     Binary(Op, Id, Id),
+    Chain(Chain),
 }
 #[derive(Debug)]
 pub struct Node {
@@ -113,6 +159,7 @@ impl Expressions {
                 Expr::Ref(r) => r.attr.is_empty() && variable(&r.name),
                 Expr::Neg(a) | Expr::Not(a) | Expr::Binary(Op::When, a, _) => flags[*a],
                 Expr::Binary(_, a, b) => flags[*a] || flags[*b],
+                Expr::Chain(chain) => chain.operands().any(|id| flags[id]),
                 Expr::Call(name, args)
                     if matches!(name.as_str(), "sum" | "prod" | "smin" | "smax")
                         && args.len() == 2 =>
@@ -127,10 +174,20 @@ impl Expressions {
         flags
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Forget the expressions of a text that was only looked at.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.0.truncate(len);
+    }
+
     pub fn add(&mut self, line: usize, expr: Expr) -> Result<Id> {
         let height = 1 + match &expr {
             Expr::Neg(x) | Expr::Not(x) => self[*x].height,
             Expr::Binary(_, a, b) => self[*a].height.max(self[*b].height),
+            Expr::Chain(chain) => chain.operands().map(|a| self[a].height).max().unwrap_or(0),
             Expr::Ref(Reference { args, .. }) | Expr::Call(_, args) | Expr::Tuple(args) => {
                 args.iter().map(|&x| self[x].height).max().unwrap_or(0)
             }
@@ -144,11 +201,11 @@ impl Expressions {
         Ok(id)
     }
 }
+pub const NESTING_ERROR: &str =
+    "This statement is nested too deeply. Split it into several statements";
+
 pub fn too_deep(line: usize) -> Diagnostic {
-    Diagnostic::gap(
-        line,
-        "This statement is nested too deeply. Split it into several statements",
-    )
+    Diagnostic::gap(line, NESTING_ERROR)
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -348,9 +405,15 @@ pub enum Statement {
         check: bool,
         wait: bool,
     },
+    Tool {
+        line: usize,
+        command: String,
+        check: bool,
+    },
     Put(Put),
     Files(usize, Vec<FileSpec>),
     Acronyms(usize, Vec<String>),
+    Functions(usize),
     Exchange(Exchange),
     Compile(usize, usize),
     Control(usize, Control),
@@ -377,8 +440,9 @@ impl Statement {
         match self {
             Self::Put(s) => s.line,
             Self::Embedded(line) => *line,
-            Self::Command { line, .. } => *line,
-            Self::Acronyms(line, _)
+            Self::Command { line, .. } | Self::Tool { line, .. } => *line,
+            Self::Functions(line)
+            | Self::Acronyms(line, _)
             | Self::Files(line, _)
             | Self::Control(line, _)
             | Self::Compile(line, _)

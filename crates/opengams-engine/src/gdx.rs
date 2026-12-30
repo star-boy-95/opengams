@@ -27,7 +27,7 @@ fn byte_order() -> Vec<u8> {
     b.extend(std::f64::consts::PI.to_le_bytes());
     b
 }
-fn identifier(name: &str) -> bool {
+pub(crate) fn identifier(name: &str) -> bool {
     name.len() <= 63
         && name.starts_with(|c: char| c.is_ascii_alphabetic())
         && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')

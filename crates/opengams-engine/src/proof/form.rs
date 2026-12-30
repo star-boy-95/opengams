@@ -1,24 +1,24 @@
 //! Separate exact polynomial coefficients from the remaining operations.
-//! The proof uses the input doubles as rationals, before any folding or
-//! collection by the numerical solver.
+//! Integer relaxations use the exact binary inputs. Curvature checks can
+//! also use the written decimals before any folding by the solver.
 use crate::algebra::Step;
 use crate::arithmetic::Op;
 use crate::generate::Column;
-use num_rational::BigRational as Q;
+use crate::rational::Q;
 use num_traits::{One, ToPrimitive, Zero};
 use std::collections::BTreeMap;
 
-pub(super) type Terms = BTreeMap<usize, Q>;
-pub(super) type Quadratic = BTreeMap<[usize; 2], Q>;
+pub(crate) type Terms = BTreeMap<usize, Q>;
+pub(crate) type Quadratic = BTreeMap<[usize; 2], Q>;
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Line {
+pub(crate) struct Line {
     pub b: Q,
     pub a: Terms,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Curve {
+pub(crate) enum Curve {
     Power(f64),
     Abs,
     Sqrt,
@@ -33,14 +33,14 @@ pub(super) enum Curve {
 }
 
 #[derive(Debug, PartialEq)]
-pub(super) enum Atom {
+pub(crate) enum Atom {
     Unary(Curve, Box<Form>),
     Product(Box<Form>, Box<Form>),
     Extremum(bool, Box<Form>, Box<Form>),
 }
 
 #[derive(Debug, Default, PartialEq)]
-pub(super) struct Form {
+pub(crate) struct Form {
     pub line: Line,
     pub quad: Quadratic,
     pub atoms: Vec<(Q, Atom)>,
@@ -49,11 +49,11 @@ pub(super) struct Form {
 
 // Cap both arithmetic growth and the recursive part of the proof. A row
 // too expensive to relax is still checked when considering a solution.
-pub(super) fn small(q: &Q) -> bool {
-    q.numer().bits().max(q.denom().bits()) <= 32_768
+pub(crate) fn small(q: &Q) -> bool {
+    q.bits() <= 32_768
 }
 
-pub(super) fn accumulate<K: Ord + Copy>(map: &mut BTreeMap<K, Q>, key: K, value: Q) -> Option<()> {
+pub(crate) fn accumulate<K: Ord + Copy>(map: &mut BTreeMap<K, Q>, key: K, value: Q) -> Option<()> {
     if !value.is_zero() {
         let v = map.entry(key).or_default();
         *v += value;
@@ -190,6 +190,15 @@ impl Form {
 
     /// The caller sets one budget for the complete problem.
     pub fn parse(ops: &[Step], cols: &[Column], budget: &mut usize) -> Option<Self> {
+        Self::with_numbers(ops, cols, budget, Q::from_float)
+    }
+
+    pub(crate) fn with_numbers(
+        ops: &[Step],
+        cols: &[Column],
+        budget: &mut usize,
+        number: fn(f64) -> Option<Q>,
+    ) -> Option<Self> {
         *budget = budget.checked_sub(ops.len())?;
         // A discarded column might cancel before the next operation.
         // Never assume a zero value for an uncancelled occurrence.
@@ -204,11 +213,11 @@ impl Form {
         let mut stack: Vec<Self> = Vec::new();
         for &step in ops {
             let item = match step {
-                Step::Number(x) => Self::number(Q::from_float(x)?),
+                Step::Number(x) => Self::number(number(x)?),
                 Step::Column(j) => {
                     let col = cols.get(j)?;
                     if col.lo == col.up {
-                        Self::number(Q::from_float(col.lo)?)
+                        Self::number(number(col.lo)?)
                     } else {
                         let mut v = Self::default();
                         v.line.a.insert(j, Q::one());

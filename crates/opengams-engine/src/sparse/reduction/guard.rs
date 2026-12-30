@@ -26,7 +26,7 @@ impl Domain {
         if self.axes.is_empty()
             || !self.filters.is_empty()
             || self.axes.len() != target.args.len()
-            || !(17..=MAX_VISITS).contains(&self.visits(rt, &[]))
+            || !(17..=MAX_VISITS).contains(&self.visits(rt))
         {
             return None;
         }
@@ -108,7 +108,7 @@ impl Guard<'_> {
                 Test::Absent(input, control) => {
                     input.bind(key);
                     if let Some(mut labels) = input.candidates() {
-                        if labels.any(|x| control.elements.contains_key(&[x][..])) {
+                        if labels.any(|x| control.contains(&[x])) {
                             return Ok(false);
                         }
                     } else {
@@ -143,12 +143,11 @@ mod tests {
 
     #[test]
     fn subset_counts_and_membership_are_checked_against_the_current_sets() {
-        let job = job(
-            "set i /n1*n20/, sub(i) /n1*n8/, t /a,b/; alias(i,j);
+        let job = job("set i /n1*n20/, sub(i) /n1*n8/, t /a,b/; alias(i,j);
              set active(j,t) /n2.a,n3.a,n2.b/, picked(i,j,t),
                  arc(i,j,t) /n1.n2.a,n9.n3.a,n3.n8.b,n2.n9.a/;
-             picked(i,j,t)$((active(j,t)$not sum(sub,arc(sub,j,t)))$not sum(sub,arc(i,sub,t)))=yes;",
-        );
+             picked(i,j,t)$((active(j,t)$(not sum(sub,arc(sub,j,t))))
+                            $(not sum(sub,arc(i,sub,t))))=yes;");
         let source = crate::source::preprocess(&job).unwrap();
         let program = crate::parser::parse(&source).unwrap();
         let mut rt = Runtime::new(&program, &source, &job.options);
@@ -162,13 +161,13 @@ mod tests {
             panic!("expected an assignment")
         };
         let env = Env::new();
-        let plan = Domain::build(&rt, &target.args, &env, false).unwrap();
+        let plan = Domain::build(&rt, &target.args, &env, false, target.line).unwrap();
         let mut guard = plan.prepare_guard(&rt, target, *id, &env).unwrap();
         let mut accepted = 0;
         plan.walk(&rt, &env, &mut |scope| {
             let key = rt.key(&target.args, scope)?.unwrap();
             let take = guard.accepts(&key)?;
-            assert_eq!(take, rt.condition(*id, scope)?);
+            assert_eq!(take, rt.domain_guard(*id, scope)?);
             accepted += usize::from(take);
             Ok(())
         })

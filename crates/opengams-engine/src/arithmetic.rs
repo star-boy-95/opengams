@@ -1,7 +1,7 @@
 //! GAMS extended-range arithmetic. Only the storage and execution layers
 //! interpret the sign of zero and the two distinct NaN payloads.
 use crate::error::{Diagnostic, Result, quoted};
-use crate::source::Modes;
+use crate::source::{Mode, Modes};
 use serde_json::{Value, json};
 use std::cmp::Ordering;
 
@@ -45,6 +45,16 @@ pub fn flag(b: bool) -> f64 {
 pub fn neg(x: f64) -> f64 {
     if x == 0.0 || x.is_nan() { x } else { -x }
 }
+pub(crate) fn read_number(value: &Value) -> Option<f64> {
+    match value.as_str() {
+        Some("NA") => Some(NA),
+        Some("UNDF") => Some(UNDF),
+        Some("EPS") => Some(EPS),
+        Some("INF") => Some(f64::INFINITY),
+        Some("-INF") => Some(f64::NEG_INFINITY),
+        _ => value.as_f64(),
+    }
+}
 pub fn number(x: f64) -> Value {
     if eps(x) {
         json!("EPS")
@@ -70,7 +80,7 @@ pub fn literal(text: &str, line: usize, modes: Modes, data: bool) -> Result<f64>
         "-inf" => Ok(-INF),
         "eps" => Ok(EPS),
         "na" => Ok(NA),
-        "undf" if data && !modes.enabled("undf") => Err(Diagnostic::parse(
+        "undf" if data && !modes.has(Mode::Undf) => Err(Diagnostic::parse(
             line,
             0,
             "UNDF can only be entered after $onUNDF; use NA for a value that is not available",
@@ -89,7 +99,7 @@ pub fn literal(text: &str, line: usize, modes: Modes, data: bool) -> Result<f64>
                 })
                 .ok_or_else(|| Diagnostic::parse(line, 0, invalid()))?;
             if x.abs() >= 1e300 {
-                return if modes.enabled("digit") {
+                return if modes.has(Mode::Digit) {
                     Err(Diagnostic::parse(
                         line,
                         0,
@@ -111,7 +121,7 @@ pub fn literal(text: &str, line: usize, modes: Modes, data: bool) -> Result<f64>
             {
                 return Ok(0.0);
             }
-            if modes.enabled("digit") {
+            if modes.has(Mode::Digit) {
                 Err(Diagnostic::parse(
                     line,
                     0,
@@ -130,6 +140,47 @@ pub fn literal(text: &str, line: usize, modes: Modes, data: bool) -> Result<f64>
 mod smoothing;
 pub use smoothing::Smoothing;
 
+/// Binary data functions which must survive until the written-row
+/// check, even though no variable enters either argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataFunction {
+    Remainder,
+    RoundDigits,
+    Div0,
+    CvPower,
+    LinearExp,
+    QuadraticExp,
+}
+
+impl DataFunction {
+    pub fn from_call(name: &str, count: usize) -> Option<Self> {
+        Some(match (name, count) {
+            ("mod", 2) => Self::Remainder,
+            ("round", 2) => Self::RoundDigits,
+            ("div0", 2) => Self::Div0,
+            ("cvpower", 2) => Self::CvPower,
+            ("slexp", 1 | 2) => Self::LinearExp,
+            ("sqexp", 1 | 2) => Self::QuadraticExp,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Remainder => "mod",
+            Self::RoundDigits => "round",
+            Self::Div0 => "div0",
+            Self::CvPower => "cvpower",
+            Self::LinearExp => "slexp",
+            Self::QuadraticExp => "sqexp",
+        }
+    }
+
+    pub fn discontinuous(self) -> bool {
+        matches!(self, Self::Remainder | Self::RoundDigits | Self::Div0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     Add,
@@ -140,6 +191,7 @@ pub enum Op {
     SignPow,
     Atan2,
     Binomial,
+    Data(DataFunction),
     Smooth(Smoothing),
     Eq,
     Ne,
@@ -194,6 +246,7 @@ impl Op {
             SignPow => "signpower",
             Atan2 => "arctan2",
             Binomial => "binomial",
+            Data(f) => f.name(),
             Smooth(f) => f.name(),
             Eq => "=",
             Ne => "<>",
@@ -221,7 +274,32 @@ fn nan(a: f64, b: f64) -> f64 {
     }
 }
 
+/// Six significant figures, shared by diagnostic arguments and affine listings.
+pub(crate) fn general(x: f64) -> String {
+    if !x.is_finite() {
+        return x.to_string().to_ascii_lowercase();
+    }
+    let sci = format!("{x:.5e}");
+    let Some((mantissa, e)) = sci.split_once('e') else {
+        return sci;
+    };
+    let e = e.parse::<i32>().unwrap_or_default();
+    if !(-4..6).contains(&e) {
+        let v = mantissa.trim_end_matches('0').trim_end_matches('.');
+        return format!("{v}e{e:+03}");
+    }
+    let raw = format!("{x:.*}", (5 - e) as usize);
+    if raw.contains('.') {
+        raw.trim_end_matches('0').trim_end_matches('.').into()
+    } else {
+        raw
+    }
+}
+
 pub(crate) fn repr(x: f64) -> String {
+    if x.is_nan() {
+        return "nan".into();
+    }
     let s = format!("{x:?}");
     if let Some((head, exp)) = s.split_once('e')
         && let Ok(n) = exp.parse::<i32>()
@@ -289,6 +367,7 @@ pub fn binary(op: Op, a: f64, b: f64, line: usize) -> Result<f64> {
         SignPow => return call("signpower", &[a, b], line),
         Atan2 => return call("arctan2", &[a, b], line),
         Binomial => return call("binomial", &[a, b], line),
+        Data(f) => return call(f.name(), &[a, b], line),
         Smooth(f) => return call(f.name(), &[a, b], line),
         Eq | Ne => {
             let equal = a == b || a.is_nan() && b.is_nan() && is_na(a) == is_na(b);
@@ -388,14 +467,14 @@ pub(crate) fn smooth_min(sine: bool, a: f64, b: f64, mu: f64) -> (f64, [f64; 2],
     )
 }
 
-pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
-    let error =
-        |s: &str| Diagnostic::eval(line, format!("Math domain/overflow error in {name}(): {s}"));
+/// Whether a function exists and takes this number of arguments.
+pub fn check_arguments(name: &str, count: usize, line: usize) -> Result<()> {
     let (lo, hi) = match name {
         "min" | "max" | "edist" => (1, 99),
         "ncpvupow" | "ncpvusin" | "centropy" => (2, 3),
         "poly" => (4, 22),
         "binomial" => (2, 2),
+        "stodclib.pdfnormal" | "stodclib.cdfnormal" | "stodclib.icdfnormal" => (3, 3),
         "gamma" | "loggamma" | "errorf" | "fact" => (1, 1),
         "round" | "slexp" | "sqexp" | "sllog10" | "sqlog10" | "slrec" | "sqrec" => (1, 2),
         "mod" | "power" | "div" | "div0" | "signpower" | "vcpower" | "rpower" | "cvpower"
@@ -405,8 +484,8 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
         | "ceil" | "trunc" | "frac" | "sign" | "mapval" | "entropy" => (1, 1),
         _ => return Err(Diagnostic::gap(line, format!("function {name}()"))),
     };
-    if !(lo..=hi).contains(&args.len()) {
-        let count = if lo == hi {
+    if !(lo..=hi).contains(&count) {
+        let expected = if lo == hi {
             lo.to_string()
         } else if hi == 99 {
             format!("at least {lo}")
@@ -415,9 +494,16 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
         };
         return Err(Diagnostic::eval(
             line,
-            format!("{name}() expects {count} argument(s), got {}", args.len()),
+            format!("{name}() expects {expected} argument(s), got {count}"),
         ));
     }
+    Ok(())
+}
+
+pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
+    check_arguments(name, args.len(), line)?;
+    let error =
+        |s: &str| Diagnostic::eval(line, format!("Math domain/overflow error in {name}(): {s}"));
     let a = args[0];
     let b = args.get(1).copied().unwrap_or(0.0);
     if name == "mapval" {
@@ -484,6 +570,9 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
             f.check(s, line)?;
             f.at(a, s)[0]
         }
+        "stodclib.pdfnormal" | "stodclib.cdfnormal" | "stodclib.icdfnormal" => {
+            crate::special::normal::evaluate(name, a, b, args[2], line)?
+        }
         "gamma" => crate::special::gamma(a),
         "fact" => crate::special::gamma(a + 1.),
         "loggamma" if a <= 0. => {
@@ -500,11 +589,11 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
             .ok_or_else(|| Diagnostic::gap(line, "normal CDF is unavailable in this build"))?,
         "poly" => args[1..].iter().rev().fold(0., |acc, c| acc * a + c),
         "edist" => {
-            use num_rational::BigRational;
+            use crate::rational::Q;
             use num_traits::ToPrimitive;
-            let mut sum = BigRational::default();
+            let mut sum = Q::default();
             for x in args {
-                let Some(term) = BigRational::from_float(x * x) else {
+                let Some(term) = Q::from_float(x * x) else {
                     if args.iter().any(|v| v.is_infinite()) {
                         return Ok(INF);
                     }

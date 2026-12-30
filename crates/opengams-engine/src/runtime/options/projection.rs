@@ -231,10 +231,7 @@ impl Runtime<'_> {
                 ));
             }
             let key = mapping.iter().map(|&i| key[i]).collect::<Key>();
-            if self
-                .domain_miss(out.name, out.domain, &key, line)?
-                .is_none()
-            {
+            if self.projection_member(out.name, out.domain, &key, line)? {
                 result.add(key, value, line)?;
             }
         }

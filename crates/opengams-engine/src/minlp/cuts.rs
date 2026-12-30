@@ -2,10 +2,10 @@
 //! Quadratic curvature, tangents and McCormick planes use exact arithmetic.
 //! Floating point scores choose among valid inequalities only.
 use super::domain::Span;
-use super::form::{Atom, Curve, Form, Line, Quadratic, accumulate, small};
-use num_rational::BigRational as Q;
+use crate::proof::form::{Atom, Curve, Form, Line, Quadratic, accumulate, small};
+use crate::rational::Q;
 use num_traits::{One, Signed, ToPrimitive, Zero};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[derive(Clone)]
 pub(super) struct Cut {
@@ -40,43 +40,14 @@ fn convex(quad: &Quadratic, bounds: &[Span], positive: bool) -> bool {
     if cols.len() > 40 {
         return false;
     }
-    let place: BTreeMap<_, _> = cols.into_iter().enumerate().map(|(i, j)| (j, i)).collect();
-    let n = place.len();
-    let mut matrix = vec![vec![Q::zero(); n]; n];
-    for (&[i, j], c) in quad {
-        if let (Some(&a), Some(&b)) = (place.get(&i), place.get(&j)) {
-            let value = sign(positive) * c;
-            matrix[a][b] += &value;
-            matrix[b][a] += value;
+    let entries = quad.iter().filter_map(|(&[i, j], c)| {
+        if !cols.contains(&i) || !cols.contains(&j) {
+            return None;
         }
-    }
-    for k in 0..n {
-        let (top, below) = matrix.split_at_mut(k + 1);
-        let row = &top[k];
-        if row[k].is_negative() {
-            return false;
-        }
-        if row[k].is_zero() {
-            if row[k + 1..].iter().any(|a| !a.is_zero()) {
-                return false;
-            }
-            continue;
-        }
-        for (i, dst) in below.iter_mut().enumerate() {
-            let j = k + 1 + i;
-            if row[j].is_zero() {
-                continue;
-            }
-            let factor = &row[j] / &row[k];
-            for t in j..n {
-                dst[t] -= &factor * &row[t];
-                if !small(&dst[t]) {
-                    return false;
-                }
-            }
-        }
-    }
-    true
+        let value = sign(positive) * c;
+        Some(([i, j], if i == j { &value + &value } else { value }))
+    });
+    crate::proof::curvature::nonnegative(entries, || false)
 }
 
 impl Line {
@@ -411,7 +382,7 @@ mod tests {
         );
     }
 
-    use crate::minlp::form::Terms;
+    use crate::proof::form::Terms;
 
     #[test]
     fn product_planes_respect_both_signs_over_the_box() {

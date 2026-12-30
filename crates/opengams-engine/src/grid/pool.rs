@@ -49,13 +49,26 @@ impl Pool {
             let worker = thread::Builder::new()
                 .name("opengams-solve".into())
                 .spawn(move || {
+                    // A fresh worker owns its first submission at creation.
+                    // Give up only work still waiting in the shared queue on
+                    // shutdown. Otherwise an immediate program exit can lose
+                    // even the first worker's solver diagnostic.
+                    let mut first = Some(work);
                     loop {
-                        // Hold the queue lock only while taking the next job.
-                        let Ok(mut job) = inputs.lock().unwrap_or_else(|e| e.into_inner()).recv()
-                        else {
-                            break;
+                        let mut job = if let Some(submission) = first.take() {
+                            submission
+                        } else {
+                            let Ok(queued) =
+                                inputs.lock().unwrap_or_else(|e| e.into_inner()).recv()
+                            else {
+                                break;
+                            };
+                            if stopping.load(Ordering::Acquire) {
+                                break;
+                            }
+                            queued
                         };
-                        if stopping.load(Ordering::Acquire) || job.deleted.load(Ordering::Acquire) {
+                        if job.deleted.load(Ordering::Acquire) {
                             continue;
                         }
                         let started = Instant::now();
@@ -87,6 +100,7 @@ impl Pool {
                 })
                 .map_err(|e| Diagnostic::gap(line, format!("cannot start solver worker: {e}")))?;
             self.workers.push(worker);
+            return Ok(());
         }
         let failure = || Diagnostic::gap(line, "cannot submit to a closed solve pool");
         self.tx
@@ -118,5 +132,29 @@ impl Pool {
 impl Drop for Pool {
     fn drop(&mut self) {
         self.close(true);
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod tests {
+    use crate::{Job, run};
+
+    #[test]
+    fn closing_immediately_preserves_the_error_of_a_dispatched_solve() {
+        let job = Job {
+            source: "variable x; equation e; e..x=e=1; model m/all/;
+                    option lp=nosuch, threadsasync=1; m.solvelink=6;
+                    solve m using lp min x;"
+                .into(),
+            ..Default::default()
+        };
+        let out = run(&job);
+        assert!(
+            out["state"]["log"][0]
+                .as_str()
+                .is_some_and(|s| s.contains("m (handle 1: Unknown solver 'nosuch'")),
+            "{out}"
+        );
+        assert_eq!(out["solves"].as_array().map(Vec::len), Some(0));
     }
 }

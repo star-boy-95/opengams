@@ -1,6 +1,7 @@
 //! Variables and equations share five sparse fields. Ordinary writes keep
 //! exceptions to the default. Solver records preserve explicit zeroes.
 use crate::arithmetic::{self, Op, number};
+use crate::source::Mode;
 mod bulk;
 mod declaration;
 use crate::ast::*;
@@ -30,6 +31,9 @@ pub struct Fields {
     pub scalar: bool,
     pub declared_domain: bool,
     pub loaded_type: bool,
+    // Whether a record may hold NA, UNDF or an infinity. Overwriting
+    // the record does not take this back.
+    nonfinite: [bool; 5],
     explicit_bounds: BTreeSet<(usize, Key)>,
     equation_data: BTreeMap<Key, [Option<f64>; 5]>,
     loaded: BTreeSet<Key>,
@@ -47,6 +51,7 @@ impl Fields {
             scalar: false,
             declared_domain: !item.domain.is_empty(),
             loaded_type: false,
+            nonfinite: [false; 5],
             explicit_bounds: Default::default(),
             equation_data: Default::default(),
             loaded: Default::default(),
@@ -115,8 +120,16 @@ impl Fields {
         if x.to_bits() == self.defaults[field].to_bits() {
             self.values[field].remove(&key);
         } else {
-            self.values[field].insert(key, x);
+            self.keep(field, key, x);
         }
+    }
+    /// Keep a record even if it equals the default.
+    pub(crate) fn keep(&mut self, field: usize, key: Key, x: f64) {
+        self.nonfinite[field] |= !x.is_finite();
+        self.values[field].insert(key, x);
+    }
+    pub(crate) fn special(&self, field: usize) -> bool {
+        self.nonfinite[field] || !self.defaults[field].is_finite()
     }
     pub fn derived(&self, attr: &str, k: &[Label], line: usize) -> Result<f64> {
         let (lo, up) = self.bounds(k);
@@ -169,20 +182,20 @@ impl Runtime<'_> {
     fn attr<'a>(&self, r: &'a Reference) -> &'a str {
         if r.attr.is_empty() {
             let modes = self.source.modes(r.line);
-            if modes.enabled("dotscale") {
+            if modes.has(Mode::DotScale) {
                 return "scale";
             }
-            if modes.enabled("dotl") {
+            if modes.has(Mode::DotL) {
                 return "l";
             }
         }
         &r.attr
     }
-    pub fn field_value(&self, r: &Reference, f: &Fields, env: &Env) -> Result<f64> {
+    /// Whether a number can be read from the field that a reference names.
+    pub(crate) fn readable(&self, r: &Reference, f: &Fields) -> Result<Option<usize>> {
         let name = &r.name;
         let attr = self.attr(r);
         let line = r.line;
-        let kind = if f.equation { "equation" } else { "variable" };
         if attr.is_empty() {
             let what = if f.equation { "Equation" } else { "Variable" };
             return Err(Diagnostic::eval(
@@ -193,11 +206,40 @@ impl Runtime<'_> {
             ));
         }
         let which = f.which(name, attr, line)?;
+        if which.is_none() && !matches!(attr, "range" | "slacklo" | "slackup" | "slack" | "infeas")
+        {
+            let kind = if f.equation { "equation" } else { "variable" };
+            return Err(Diagnostic::eval(
+                line,
+                format!("Unknown attribute '.{attr}' on {kind} '{name}'"),
+            ));
+        }
+        Ok(which)
+    }
+    pub fn field_value(&self, r: &Reference, f: &Fields, env: &Env) -> Result<f64> {
+        let (name, line) = (&r.name, r.line);
+        let which = self.readable(r, f)?;
         let Some(k) = self.key(&r.args, env)? else {
             return Ok(if which == Some(SCALE) { 1.0 } else { 0.0 });
         };
         self.validate_key(name, &f.domain, &k, line, f.declared_domain)?;
-        if let Some(fields) = self.pending_fields(name, f, &k) {
+        self.field_at(r, f, which, &k)
+    }
+
+    /// The caller has already checked the domain. Both prepared reads
+    /// and ordinary evaluation must consult pending results first.
+    pub(crate) fn field_at(
+        &self,
+        r: &Reference,
+        f: &Fields,
+        which: Option<usize>,
+        k: &Key,
+    ) -> Result<f64> {
+        let name = &r.name;
+        let attr = self.attr(r);
+        let line = r.line;
+        let kind = if f.equation { "equation" } else { "variable" };
+        if let Some(fields) = self.pending_fields(name, f, k) {
             if let Some(n) = which
                 && let Some(&v) = fields.get(n)
             {
@@ -208,11 +250,11 @@ impl Runtime<'_> {
             }
         }
         match which {
-            Some(LOWER) => Ok(f.bounds(&k).0),
-            Some(UPPER) => Ok(f.bounds(&k).1),
-            Some(n) => Ok(f.get(n, &k)),
+            Some(LOWER) => Ok(f.bounds(k).0),
+            Some(UPPER) => Ok(f.bounds(k).1),
+            Some(n) => Ok(f.get(n, k)),
             None if matches!(attr, "range" | "slacklo" | "slackup" | "slack" | "infeas") => {
-                f.derived(attr, &k, line)
+                f.derived(attr, k, line)
             }
             None => Err(Diagnostic::eval(
                 line,
@@ -250,8 +292,10 @@ impl Runtime<'_> {
                 format!("Unknown {kind} attribute '.{attr}' on '{name}'"),
             ));
         }
-        let mut plan = Domain::build(self, &r.args, env, false)?;
+        self.check_assignment(r, cond, value, env)?;
+        let mut plan = Domain::build(self, &r.args, env, false, r.line)?;
         plan.filters.extend(cond);
+        plan.unordered = true;
         if let Some(bulk) = bulk::prepare(self, &plan, r, which, value) {
             if let Some(out) = self.vars.get_mut(name).or_else(|| self.eqs.get_mut(name)) {
                 bulk.apply(out);
@@ -259,18 +303,28 @@ impl Runtime<'_> {
             return Ok(());
         }
         let mut staged = Vec::new();
-        plan.walk(self, env, &mut |scope| {
+        let validate = self.key_check(name, &f.domain, line, f.declared_domain);
+        // A default value needs no record, unless there is one to remove.
+        let sparse = which.filter(|_| attr != "scale" && plan.one_to_one(self, &r.args));
+        let mut rhs = crate::index::AssignmentValue::prepare(self, &plan, value);
+        plan.walk_field(self, env, r, value, &mut |scope| {
             let Some(k) = self.key(&r.args, scope)? else {
                 return Ok(());
             };
-            self.validate_key(name, &f.domain, &k, line, f.declared_domain)?;
-            let v = self.eval(value, scope)?;
-            if staged.len() >= crate::runtime::MAX_ASSIGNMENT_RECORDS {
-                return Err(Diagnostic::gap(line, "field assignment record limit"));
+            validate(&k)?;
+            let v = rhs.evaluate(self, scope)?;
+            if let Some(n) = sparse
+                && v.to_bits() == f.defaults[n].to_bits()
+                && !v.is_nan()
+                && !f.values[n].contains_key(&k)
+            {
+                return Ok(());
             }
+            crate::runtime::check_records(staged.len(), line)?;
             staged.push((k, v));
             Ok(())
         })?;
+        drop(validate);
         // Evaluate the entire right hand side before checking the records.
         // An expression error in a later row takes precedence over a bad
         // field value, and no part of the assignment has taken effect yet.

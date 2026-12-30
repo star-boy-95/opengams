@@ -3,11 +3,12 @@
 use super::{Form, Search, TOL, domain::Span};
 use crate::algebra::{Step, activity};
 use crate::arithmetic::{Op, UNDF};
+use crate::ast::Solve;
 use crate::error::Result;
 use crate::generate::{Problem, Row};
 use crate::nonlinear::System;
+use crate::rational::Q;
 use crate::tape::{Program, enclosure};
-use num_rational::BigRational as Q;
 use num_traits::ToPrimitive;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -130,9 +131,11 @@ impl Search<'_> {
             v.initial = x.max(v.lo).min(v.up);
             initial.push(v.initial);
         }
+        let shifted = self.centered.is_some();
+        let source = self.p;
         let restore = |mut x: Vec<f64>| {
-            if self.centered.is_some() {
-                for (a, v) in x.iter_mut().zip(&self.p.cols) {
+            if shifted {
+                for (a, v) in x.iter_mut().zip(&source.cols) {
                     if v.lo == v.up {
                         *a = v.lo;
                     }
@@ -147,55 +150,40 @@ impl Search<'_> {
         let iterations = (self.iterlim - self.iterations).min(1000);
         p.options.insert("reslim".into(), remaining);
         p.options.insert("iterlim".into(), iterations.into());
-        let mut system = System::new(&p, self.stmt)?;
-        let numerical = system.candidate(&p, &initial, false);
-        self.iterations = self.iterations.saturating_add(system.iterations);
-        let Ok(mut c) = numerical else {
-            return Ok(Trial::at(restore(initial)));
-        };
-        let used = system.iterations;
-        if matches!(c.status, 1 | 6)
-            && used < iterations
-            && self.remaining() > 0.
-            && let Ok(next) = system.candidate(&p, &c.primal, true)
-            && next.status == 0
-        {
-            c = next;
+        let (mut point, finished) = self.interior(&p, &initial, iterations)?;
+        // IPOPT can fail where an augmented Lagrangian does not, as with
+        // a Hessian beyond the range of doubles. A point where IPOPT did
+        // finish keeps its prices, which are the more accurate ones.
+        if !finished && !self.stopped() {
+            let left = (self.iterlim - self.iterations).min(1000);
+            p.options.insert("reslim".into(), 0.5 * self.remaining());
+            p.options.insert("iterlim".into(), left.into());
+            let stmt = Solve {
+                kind: "nlp".into(),
+                ..self.stmt.clone()
+            };
+            // A refusal of the second solver leaves the first answer.
+            if let Ok(second) = crate::auglag::solve(&p, &stmt) {
+                self.iterations = self.iterations.saturating_add(second.iterations);
+                if second.model_status == 2
+                    && second.primal.len() == p.cols.len()
+                    && second.primal.iter().all(|v| v.is_finite())
+                {
+                    point = Trial {
+                        x: second.primal,
+                        duals: second.duals,
+                        reduced: second.reduced,
+                        local: Local::Minimum,
+                    };
+                }
+            }
         }
-        let status = c.status;
-        let local = match status {
-            0 if system.certifies_minimum(&p, &mut c) => Local::Minimum,
-            2 => Local::Infeasible,
-            _ => Local::Unknown,
-        };
-        self.iterations = self.iterations.saturating_add(system.iterations - used);
-        if c.primal.len() != p.cols.len() || !c.primal.iter().all(|v| v.is_finite()) {
-            return Ok(Trial::at(restore(initial)));
-        }
-        for (x, v) in c.primal.iter_mut().zip(&p.cols) {
+        for (x, v) in point.x.iter_mut().zip(&p.cols) {
             *x = x.max(v.lo).min(v.up);
         }
-        let mut multipliers = c.multipliers.into_iter();
-        let mut point = Trial {
-            x: restore(c.primal),
-            local,
-            ..Trial::default()
-        };
-        for r in &p.rows {
-            let price = if r.sense == "n" {
-                0.
-            } else {
-                -self.sign * multipliers.next().unwrap_or(f64::NAN)
-            };
-            point.duals.push(price);
-        }
-        point.reduced = c
-            .lower_dual
-            .into_iter()
-            .zip(c.upper_dual)
-            .map(|(l, u)| self.sign * (l - u))
-            .collect();
+        point.x = restore(point.x);
         if point.reduced.len() != p.cols.len()
+            || point.duals.len() != p.rows.len()
             || !point
                 .reduced
                 .iter()
@@ -206,6 +194,61 @@ impl Search<'_> {
             point.duals.clear();
         }
         Ok(point)
+    }
+
+    /// One IPOPT solve, and whether it finished with a point of its own.
+    /// Without a usable result, return the start.
+    fn interior(&mut self, p: &Problem, initial: &[f64], iterations: i32) -> Result<(Trial, bool)> {
+        let mut system = System::new(p, self.stmt)?;
+        let numerical = system.candidate(p, initial, false);
+        self.iterations = self.iterations.saturating_add(system.iterations);
+        let Ok(mut c) = numerical else {
+            return Ok((Trial::at(initial.to_vec()), false));
+        };
+        let used = system.iterations;
+        if matches!(c.status, 1 | 6)
+            && used < iterations
+            && self.remaining() > 0.
+            && let Ok(next) = system.candidate(p, &c.primal, true)
+            && next.status == 0
+        {
+            c = next;
+        }
+        let status = c.status;
+        let local = match status {
+            0 if system.certifies_minimum(p, &mut c) => Local::Minimum,
+            2 => Local::Infeasible,
+            _ => Local::Unknown,
+        };
+        self.iterations = self.iterations.saturating_add(system.iterations - used);
+        if c.primal.len() != p.cols.len() || !c.primal.iter().all(|v| v.is_finite()) {
+            return Ok((Trial::at(initial.to_vec()), false));
+        }
+        let mut multipliers = c.multipliers.into_iter();
+        let duals = p
+            .rows
+            .iter()
+            .map(|r| {
+                if r.sense == "n" {
+                    0.
+                } else {
+                    -self.sign * multipliers.next().unwrap_or(f64::NAN)
+                }
+            })
+            .collect();
+        let reduced = c
+            .lower_dual
+            .into_iter()
+            .zip(c.upper_dual)
+            .map(|(l, u)| self.sign * (l - u))
+            .collect();
+        let point = Trial {
+            x: c.primal,
+            duals,
+            reduced,
+            local,
+        };
+        Ok((point, status == 0))
     }
 
     pub(super) fn fixed(&mut self, bounds: &[Span], start: &[f64]) -> Result<Trial> {

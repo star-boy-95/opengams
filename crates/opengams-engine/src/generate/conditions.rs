@@ -31,7 +31,7 @@ fn predicate(expr: &Expr) -> Option<Predicate> {
 }
 
 pub(super) fn boolean(expr: &Expr) -> bool {
-    predicate(expr).is_some()
+    matches!(expr,Expr::Chain(chain) if chain.logical()) || predicate(expr).is_some()
 }
 
 fn count(rt: &Runtime<'_>, id: Id) -> bool {
@@ -50,6 +50,7 @@ fn computes(rt: &Runtime<'_>, id: Id) -> bool {
             r.attr.as_str(),
             "range" | "slack" | "slacklo" | "slackup" | "infeas"
         ),
+        Expr::Chain(chain) => !chain.logical() || chain.operands().any(|part| computes(rt, part)),
         Expr::Binary(Op::Add | Op::Sub, _, _) => !count(rt, id),
         Expr::Binary(Op::Mul | Op::Div | Op::Pow, _, _) => true,
         Expr::Neg(a) | Expr::Not(a) => computes(rt, *a),
@@ -68,7 +69,13 @@ pub(super) fn deferred(rt: &Runtime<'_>, domain: &mut Domain) -> Vec<Id> {
         return Vec::new();
     }
     fn split(rt: &Runtime<'_>, id: Id, keep: &mut Vec<Id>, check: &mut Vec<Id>) {
-        if let Expr::Binary(Op::And, a, b) = rt.program.exprs[id].expr {
+        if let Expr::Chain(chain) = &rt.program.exprs[id].expr
+            && chain.links.first().is_some_and(|s| s.op == Op::And)
+        {
+            for part in chain.operands() {
+                split(rt, part, keep, check);
+            }
+        } else if let Expr::Binary(Op::And, a, b) = rt.program.exprs[id].expr {
             split(rt, a, keep, check);
             split(rt, b, keep, check);
         } else if !check.is_empty() || computes(rt, id) {
@@ -84,6 +91,29 @@ pub(super) fn deferred(rt: &Runtime<'_>, domain: &mut Domain) -> Vec<Id> {
     check
 }
 
+/// The truth value of a condition, and whether rounding could change it.
+#[derive(Clone, Copy)]
+struct Judged {
+    value: bool,
+    certain: bool,
+}
+
+impl Judged {
+    /// An uncertain operand matters only if its other value changes the
+    /// result. A certain `true or` or `false and` settles it alone.
+    fn combine(op: Op, a: Self, b: Self, line: usize) -> Result<Self> {
+        let result = |x, y| binary(op, flag(x), flag(y), line).map(truth);
+        let value = result(a.value, b.value)?;
+        let mut certain = true;
+        for x in [a.value, a.value == a.certain] {
+            for y in [b.value, b.value == b.certain] {
+                certain &= result(x, y)? == value;
+            }
+        }
+        Ok(Self { value, certain })
+    }
+}
+
 impl Builder<'_> {
     pub(super) fn decision(
         &mut self,
@@ -92,18 +122,88 @@ impl Builder<'_> {
         env: &Env,
         ops: &mut Vec<Step>,
     ) -> Result<bool> {
+        self.all(rt, &[id], env, ops)
+    }
+
+    /// Whether every condition holds, tested in order up to the first that
+    /// does not. A certain false settles the result even next to uncertain
+    /// ones.
+    pub(super) fn all(
+        &mut self,
+        rt: &Runtime<'_>,
+        checks: &[Id],
+        env: &Env,
+        ops: &mut Vec<Step>,
+    ) -> Result<bool> {
+        let mut open = false;
+        for (k, &id) in checks.iter().enumerate() {
+            let found = self.judge(rt, id, env, ops)?;
+            if found.value {
+                open |= !found.certain;
+                continue;
+            }
+            let start = ops.len();
+            // The rest is not part of the evaluation. An error in it only
+            // means that it cannot settle the result.
+            let settled = found.certain
+                || checks[k + 1..].iter().any(|&id| {
+                    let other = self.judge(rt, id, env, ops);
+                    self.truncate(ops, start);
+                    other.is_ok_and(|v| v.certain && !v.value)
+                });
+            if !settled {
+                self.constants.uncertain_condition();
+            }
+            return Ok(false);
+        }
+        if open {
+            self.constants.uncertain_condition();
+        }
+        Ok(true)
+    }
+
+    fn judge(
+        &mut self,
+        rt: &Runtime<'_>,
+        id: Id,
+        env: &Env,
+        ops: &mut Vec<Step>,
+    ) -> Result<Judged> {
         let node = &rt.program.exprs[id];
+        if let Expr::Chain(chain) = &node.expr
+            && chain.logical()
+        {
+            let mut left = self.judge(rt, chain.first, env, ops)?;
+            for link in &chain.links {
+                let right = self.judge(rt, link.right, env, ops)?;
+                left = Judged::combine(link.op, left, right, link.line)?;
+            }
+            return Ok(left);
+        }
         let (op, a, b) = match predicate(&node.expr) {
-            Some(Predicate::Not(a)) => return Ok(!self.decision(rt, a, env, ops)?),
+            Some(Predicate::Not(a)) => {
+                let x = self.judge(rt, a, env, ops)?;
+                return Ok(Judged {
+                    value: !x.value,
+                    ..x
+                });
+            }
             Some(Predicate::Logical(op, a, b)) => {
-                let x = self.decision(rt, a, env, ops)?;
-                let y = self.decision(rt, b, env, ops)?;
-                return binary(op, flag(x), flag(y), node.line).map(truth);
+                let x = self.judge(rt, a, env, ops)?;
+                let y = self.judge(rt, b, env, ops)?;
+                return Judged::combine(op, x, y, node.line);
             }
             Some(Predicate::Compare(op, a, b)) => (op, a, Some(b)),
             None => (Op::Ne, id, None),
         };
-        let found = if let Some(b) = b {
+        if let Some(part) = [Some(a), b]
+            .into_iter()
+            .flatten()
+            .find(|&i| self.varying[i])
+        {
+            return Err(self.endogenous(rt, part));
+        }
+        let value = if let Some(b) = b {
             truth(binary(
                 op,
                 self.numeric(rt, a, env)?,
@@ -114,19 +214,27 @@ impl Builder<'_> {
             truth(self.numeric(rt, a, env)?)
         };
         if !computes(rt, a) && b.is_none_or(|b| !computes(rt, b)) {
-            return Ok(found);
+            return Ok(Judged {
+                value,
+                certain: true,
+            });
         }
+        // Its sides may be infinite, unlike operands of the equation.
         let start = ops.len();
-        self.expr(rt, a, env, ops)?;
-        if let Some(b) = b {
-            self.expr(rt, b, env, ops)?;
-        } else {
-            ops.push(Step::Number(0.));
-        }
+        let outer = std::mem::replace(&mut self.inside_data, true);
+        let built = self.expr(rt, a, env, ops).and_then(|()| match b {
+            Some(b) => self.expr(rt, b, env, ops),
+            None => {
+                ops.push(Step::Number(0.));
+                Ok(())
+            }
+        });
+        self.inside_data = outer;
+        built?;
         ops.push(Step::Binary(Op::Sub));
-        self.constants.check_condition(&ops[start..], op, found);
+        let certain = crate::proof::settles(&ops[start..], op, value);
         self.truncate(ops, start);
-        Ok(found)
+        Ok(Judged { value, certain })
     }
 }
 
@@ -142,6 +250,58 @@ mod tests {
             ),
             ..Default::default()
         })
+    }
+
+    fn status(condition: &str) -> Value {
+        let v = run(&Job {
+            source: format!(
+                "Set i /1*3/; Parameter a(i) /2 0.5, 3 1/; Positive Variable x(i); Variable z; x.up(i) = 5;
+                 Equations o, l(i); o.. z =e= sum(i, x(i)); l(i)$({condition}).. x(i) =l= 1;
+                 Model m /all/; Solve m using lp max z;"
+            ),
+            ..Default::default()
+        });
+        v["solves"][0]["model_status"].clone()
+    }
+
+    #[test]
+    fn functions_are_exact_at_their_special_points() {
+        for condition in [
+            "sin(a(i)) > 0",
+            "sqrt(2)*sin(a(i)) > 0",
+            "tan(a(i)) > 0",
+            "arctan(a(i)) > 0",
+            "arcsin(a(i)) > 0",
+            "cos(a(i)) < 1",
+            "errorf(a(i)) > 0.5",
+            "exp(a(i)) > 1",
+            "log(1 + a(i)) > 0",
+            "sqrt(0.09) = 0.3",
+            "0.09**0.5 = 0.3",
+            "(1 + a(i))**0 = 1",
+            "0.01 + 0.02 = 0.03",
+        ] {
+            assert_eq!(status(condition), 1, "{condition}");
+        }
+        assert_eq!(status("exp(log(3)) = 3"), 7);
+    }
+
+    #[test]
+    fn an_uncertain_operand_counts_only_if_it_can_change_the_result() {
+        let open = "1e16 + 1 - 1e16 = 1";
+        for (condition, expected) in [
+            (format!("a(i) >= 0 or {open}"), 1),
+            (format!("{open} or a(i) >= 0"), 1),
+            (format!("a(i) < 0 and {open}"), 1),
+            (format!("({open}) and a(i) < 0"), 1),
+            (format!("not ({open} and a(i) < 0)"), 1),
+            (format!("a(i) < 0 or {open}"), 7),
+            (format!("a(i) >= 0 and {open}"), 7),
+            (format!("({open}) xor a(i) >= 0"), 7),
+            (format!("not ({open})"), 7),
+        ] {
+            assert_eq!(status(&condition), expected, "{condition}");
+        }
     }
 
     #[test]
@@ -162,6 +322,59 @@ mod tests {
     }
 
     #[test]
+    fn an_uncertain_condition_leaves_every_verdict_open() {
+        // sqrt(2)*sqrt(2) is 2, but larger once rounded.
+        let status = |condition: &str, sense: &str, kind: &str, hold: i32| {
+            let v = run(&Job {
+                source: format!(
+                    "positive variable x; binary variable b; variable z; equations o,c;
+                    x.up=1; b.fx=1; o..z=e=x+b; c$({condition})..{sense}; model m/all/;
+                    m.holdfixed={hold}; solve m using {kind} max z;"
+                ),
+                ..Default::default()
+            });
+            v["solves"][0]["model_status"]
+                .as_i64()
+                .unwrap_or_else(|| panic!("{v}"))
+        };
+        let near = "sqrt(2)*sqrt(2)-2-1e-16>0";
+        let far = "sqrt(2)*sqrt(2)-2+1e-9>0";
+        let mut kinds = vec!["rmip", "mip"];
+        if opengams_native::nonlinear::available() {
+            kinds.push("rminlp");
+        }
+        for kind in kinds {
+            let body = if kind == "rminlp" {
+                "sqr(x)=g=2"
+            } else {
+                "x=g=2"
+            };
+            assert_eq!(status(near, body, kind, 0), 7, "{kind}");
+            let sure = status(far, body, kind, 0);
+            assert!(matches!(sure, 4 | 5 | 10), "{kind} {sure}");
+        }
+        assert_eq!(status(near, "b=g=2", "mip", 1), 7);
+        // Decimals that agree with the branch taken settle it.
+        assert_eq!(status("0.1*10=1", "x=l=0.5", "mip", 0), 1);
+        let v = run(&Job {
+            source: "positive variable x; variable z; equations o,c; o..z=e=x;
+                c$(sqrt(2)*sqrt(2)-2-1e-16<0)..x=l=1; model m/all/; solve m using lp max z;"
+                .into(),
+            ..Default::default()
+        });
+        assert_eq!(v["solves"][0]["model_status"], 7);
+    }
+
+    #[test]
+    fn a_condition_on_a_variable_names_the_way_out() {
+        for expr in ["ifthen(x>0,x,-x)", "ifthen(x,1,2)"] {
+            let v = solve(expr);
+            let text = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(text.contains("use min, max or abs"), "{expr}: {v}");
+        }
+    }
+
+    #[test]
     fn later_predicate_does_not_hide_division_by_zero() {
         let v = solve("sum(i,(1$(ord(i)=1))$(1/(2-ord(i))))");
         assert_eq!(v["error"]["message"], "Division by zero", "{v}");
@@ -173,6 +386,10 @@ mod tests {
             "ifthen(0.5+0.5=1,0,1)",
             "sum(i$(ord(i)+1<1),1)",
             "1$(1.25-1.25)",
+            "1$(x.up-1 < inf)",
+            "1$(x.up+1 = inf)-1",
+            "1$(x.up-x.lo > 3)-1",
+            "1$(x.up/2 < 3)",
         ] {
             let v = solve(expr);
             assert_eq!(v["solves"][0]["model_status"], 1, "{expr}: {v}");

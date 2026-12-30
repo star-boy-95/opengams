@@ -14,6 +14,7 @@ if __name__ == "__main__":
     # Isolated workers (-I) do not have the script directory on sys.path.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import grid_clock
 import reference_pin
 
 ROOT = reference_pin.ROOT
@@ -122,6 +123,7 @@ class Oracle(opengams.GAMSRuntime):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         reads = self.system_inputs = []
+        grid_clock.record(self.grid, reads)
         self.solve_times = []
         lookup = self.system.function
 
@@ -140,6 +142,16 @@ class Oracle(opengams.GAMSRuntime):
 
         # Only record external readings, never symbol or expression results.
         self.system.function = measured
+        start = self.system.start_job
+
+        def started(job):
+            # A process number is an external input. The Rust host must
+            # launch its own child, observe its status and read its files.
+            # Only the number visible to the model is replayed.
+            start(job)
+            reads.append(["jobpid", job.pid])
+
+        self.system.start_job = started
 
     def _solve_results(self, job, result):
         # Durations are external clock samples. The model still computes
@@ -182,10 +194,13 @@ def observe(job, *, trusted=False):
     options = dict(job.get("options", {}))
     if options.get("allow_exec") and not trusted:
         raise ValueError("External execution requires a separate trusted host")
+    listing = options.pop("listing", False)
     options["forced_solver"] = options.pop("solver", None)
     if options.get("param_overrides"):
         options["param_overrides"] = {
-            k: {tuple(key): val for key, val in v} if isinstance(v, list) else v
+            k: {tuple(key) if isinstance(key, list) else key: val for key, val in v}
+            if isinstance(v, list)
+            else v
             for k, v in options["param_overrides"].items()
         }
     rt = Oracle(**options)
@@ -193,7 +208,13 @@ def observe(job, *, trusted=False):
     error = None
     try:
         rt.run_source(job["source"])
+        if listing:
+            from opengams.reporting.listing import generate_listing
+
+            rendered = generate_listing(rt.ctx)
     except OpenGAMSError as e:
+        if listing:
+            rendered = f"**** {e}\n"
         error = {
             "kind": type(e).__name__,
             "line": getattr(e, "line", 0),
@@ -204,6 +225,8 @@ def observe(job, *, trusted=False):
         }
     elapsed = time.perf_counter() - start - rt.observation
     out = {"solves": [solve(s) for s in rt.ctx.solves]}
+    if listing:
+        out["listing"] = rendered
     if rt.before is not None:
         out["before"] = rt.before
     if error is not None:
@@ -222,6 +245,23 @@ def observe(job, *, trusted=False):
     return out, elapsed
 
 
+def worker(job, trusted):
+    # A model may expand the scratch path in an unquoted file
+    # declaration. Both engines have to see the same directory
+    # components because the declaration scan records some as names.
+    if trusted and "%gams.scrdir%" in job["source"].lower():
+        import tempfile
+
+        from opengams.lang.preprocessor import use_scratch_dir
+
+        with (
+            tempfile.TemporaryDirectory(prefix="opengams-", dir=Path.cwd()) as temp,
+            use_scratch_dir(temp),
+        ):
+            return observe(job, trusted=True)
+    return observe(job, trusted=trusted)
+
+
 if __name__ == "__main__":
     # Native solvers can keep a Python signal handler from running. The
     # parent enforces the deadline and owns the temporary run directory.
@@ -230,5 +270,5 @@ if __name__ == "__main__":
 
     with os.fdopen(os.dup(1), "w") as protocol:
         os.dup2(2, 1)
-        result = observe(json.load(sys.stdin), trusted=sys.argv[1:] == ["--trusted"])
+        result = worker(json.load(sys.stdin), trusted=sys.argv[1:] == ["--trusted"])
         json.dump(result, protocol, allow_nan=False)

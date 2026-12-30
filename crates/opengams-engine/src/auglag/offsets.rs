@@ -5,8 +5,8 @@ use super::{Problem, TOL, sum, verify};
 use crate::algebra::Step;
 use crate::arithmetic::Op;
 use crate::error::{Diagnostic, Result};
+use crate::rational::Q;
 use crate::results::Solution;
-use num_rational::BigRational as Q;
 use num_traits::ToPrimitive;
 
 pub(crate) struct Offsets {

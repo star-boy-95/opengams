@@ -2,9 +2,9 @@
 //! as a certified value. On a half-line, choose the outward endpoint of
 //! the derivative interval and pay for its error on the finite side.
 use super::domain::Span;
-use super::form::{Curve, small};
+use crate::proof::form::{Curve, small};
+use crate::rational::Q;
 use crate::tape::enclosure::Range;
-use num_rational::BigRational as Q;
 use num_traits::{One, ToPrimitive, Zero};
 use opengams_native::precise::{Binary as B, Unary as U};
 

@@ -16,6 +16,22 @@ fn run_model(source: &str) -> Value {
 }
 
 #[test]
+fn affine_models_keep_the_requested_builtin_search() {
+    for kind in ["minlp", "miqcp"] {
+        let out = run_model(&format!(
+            "binary variable b; variable z; equations f, g;
+             f.. z=e=2*b; g.. b=g=0.25;
+             model m/all/; option {kind}=minlp; solve m using {kind} min z;"
+        ));
+        let result = &out["solves"][0];
+        assert_eq!(result["solver"], "bnb", "{out}");
+        assert_eq!(result["type"], kind);
+        assert_eq!(result["model_status"], 1);
+        assert_eq!(result["objective"], 2.);
+    }
+}
+
+#[test]
 fn integer_domains_and_objective() {
     if !available() {
         return;
@@ -440,4 +456,69 @@ fn infinite_priority_relaxes_just_that_column() {
     assert_eq!(sol["primal"][1], 2.);
     assert!((sol["primal"][2].as_f64().unwrap() - 0.25).abs() < 1e-6);
     assert!((sol["objective"].as_f64().unwrap() - 0.16).abs() < 1e-6);
+}
+
+#[test]
+fn a_strict_gap_leaves_a_worse_basin_unproven() {
+    if !available() {
+        return;
+    }
+    // At x=0 the first objective has a local minimum, 62 above the best
+    // point. The gap is small only next to the sum of the large terms.
+    for (rest, status) in [
+        ("200*sqr(x)-300*power(x,3)+100*power(x,4)", 8),
+        ("200*sqr(x-1)", 1),
+    ] {
+        let out = run_model(&format!(
+            "binary variable b; variables x,y,w,z; y.lo=0; y.up=1; w.lo=0; w.up=1;
+             x.lo=0; x.up=2; equations c,o; c.. y+w=e=1;
+             o.. z=e=1e9*y+1e9*w+b+{rest}; model m/all/;
+             m.optca=0; m.optcr=0; solve m using minlp min z;"
+        ));
+        assert_eq!(out["solves"][0]["model_status"], status, "{out}");
+    }
+}
+
+#[test]
+fn rounding_of_expanded_factors_on_free_columns_keeps_the_proof() {
+    if !available() {
+        return;
+    }
+    let solve = |more: &str, rows: &str| {
+        run_model(&format!(
+            "binary variable b; variables x, y, z; variable w; w.lo=0; w.up=1; equations o, e;
+             o.. z=e=2.7*(sqr(b-0.3)+sqr(x-1.1)+0.7*sqr(y))+0.9*b{more};
+             e.. {rows}; model m/all/; solve m using minlp min z;"
+        ))["solves"][0]
+            .clone()
+    };
+    let sol = solve("+w", "x+y=g=7.3+3*b");
+    assert_eq!(sol["model_status"], 1, "{sol}");
+    // At b=0 the shares of 6.2 are 0.7 and 1 to 1.7.
+    let best = 2.7 * (0.09 + 0.7 / 1.7 * 6.2 * 6.2);
+    assert!((sol["objective"].as_f64().unwrap() - best).abs() < 1e-6);
+    let sol = solve("+w", "sqr(2.7*x-1.1)+0.7*sqr(y)=l=-3*b-0.1");
+    assert_eq!(sol["model_status"], 10, "{sol}");
+    // The slope of w is lost in the compiled row, and with it its marginal.
+    let sol = solve("+w*(1+1e16)-w*1e16", "x+y=g=7.3+3*b");
+    assert_eq!(sol["model_status"], 7, "{sol}");
+}
+
+#[test]
+fn a_large_constant_part_does_not_hide_an_open_gap() {
+    if !available() {
+        return;
+    }
+    // At u = sqr(x) the variable part is 0.4 x^2 - 0.6 x^3 + 0.2 x^4. It
+    // is 0 at the start and -0.124 at x = 1.64.
+    let out = run_model(
+        "binary variable b; variables x, u, y, w, z; equations c, q, o;
+         y.lo=0; y.up=1; w.lo=0; w.up=1; x.lo=0; x.up=2; u.lo=0; u.up=4;
+         c.. y+w=e=1; q.. u=e=sqr(x);
+         o.. z=e=1e9*y+1e9*w+b+0.4*u-0.6*u*x+0.2*sqr(u);
+         model m/all/; m.optca=0; m.optcr=0; solve m using miqcp min z;",
+    );
+    let sol = &out["solves"][0];
+    let gap = sol["objective"].as_f64().unwrap() - sol["best_bound"].as_f64().unwrap();
+    assert!(gap > 0.1 && sol["model_status"] == 8, "{sol}");
 }

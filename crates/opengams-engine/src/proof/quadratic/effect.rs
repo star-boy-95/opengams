@@ -5,6 +5,9 @@
 use super::{Atoms, B, Kernel, Limits, ONE, Poly, Problem, Range, apply};
 use std::collections::BTreeMap;
 
+/// The usual neighborhood of a point, half its size to either side.
+const WIDE: f64 = 0.5;
+
 struct Effect {
     // None gives no finite magnitude bound. An unchanged operand can
     // still contribute exactly zero error on an unbounded interval.
@@ -60,6 +63,8 @@ impl Effect {
 struct Domain<'a> {
     p: &'a Problem,
     point: Option<&'a [f64]>,
+    /// Half the width of the box about the point, relative to its size.
+    reach: f64,
     lost_only: bool,
     repeated: Option<&'a super::repeated::Repeated>,
     values: BTreeMap<usize, Effect>,
@@ -73,8 +78,12 @@ impl Domain<'_> {
             let (mut lo, mut hi) = (col.lo, col.up);
             if let Some(point) = self.point {
                 let x = point[j];
-                let half = 0.5 * x.abs();
-                let reach = if half == 0. { 1e-3 } else { half.next_up() };
+                let half = self.reach * x.abs();
+                let reach = if half == 0. {
+                    1e-3 * (2. * self.reach)
+                } else {
+                    half.next_up()
+                };
                 lo = x.min(lo.max((x - reach).next_down()));
                 hi = x.max(hi.min((x + reach).next_up()));
             }
@@ -296,6 +305,27 @@ impl Domain<'_> {
 }
 
 impl Atoms {
+    /// Bound the effect of the coefficients that are not just rounded,
+    /// near the point for a local claim and else over the whole domain.
+    pub(super) fn lost(
+        &self,
+        original: &Poly,
+        graph: &Poly,
+        p: &Problem,
+        near: Option<&[f64]>,
+        budget: &mut usize,
+    ) -> Option<f64> {
+        let domain = Domain {
+            p,
+            point: near.filter(|_| !self.elided_power),
+            reach: WIDE,
+            lost_only: true,
+            repeated: self.repeated.as_ref(),
+            values: BTreeMap::new(),
+        };
+        domain.bound(self, original, graph, budget)
+    }
+
     pub(super) fn agrees(
         &self,
         original: &Poly,
@@ -309,19 +339,39 @@ impl Atoms {
             return Some(true);
         }
         for lost_only in [true, false] {
-            let domain = Domain {
-                p,
-                point: (limits.local && !lost_only && !self.elided_power).then_some(x),
-                lost_only,
-                repeated: self.repeated.as_ref().filter(|_| lost_only),
-                values: BTreeMap::new(),
-            };
+            let point = (limits.local && !lost_only && !self.elided_power).then_some(x);
             let limit = if lost_only || self.elided_power {
                 limits.lost
             } else {
                 limits.rounded
             };
-            if domain.bound(self, original, graph, budget)? > limit {
+            // At x=0.9 the wide box already contains the pole of log(1-x).
+            // A local claim needs no more than some neighborhood.
+            let mut boxes = if point.is_some() {
+                [WIDE, 1e-2, 1e-4].as_slice()
+            } else {
+                &[WIDE]
+            }
+            .iter();
+            let agrees = loop {
+                let Some(&reach) = boxes.next() else {
+                    break false;
+                };
+                let domain = Domain {
+                    p,
+                    point,
+                    reach,
+                    lost_only,
+                    repeated: self.repeated.as_ref().filter(|_| lost_only),
+                    values: BTreeMap::new(),
+                };
+                match domain.bound(self, original, graph, budget) {
+                    Some(error) if error <= limit => break true,
+                    None if boxes.len() == 0 => return None,
+                    _ => {}
+                }
+            };
+            if !agrees {
                 return Some(false);
             }
         }

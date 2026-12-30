@@ -3,21 +3,112 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from capture import inputs
 from reference import observe
 from run import (
     before_solve,
+    cache_suffix,
     classify,
     diff,
     metrics,
     private_reference,
+    public,
+    public_baseline,
     reference,
     reference_worker,
+    report,
     summary_row,
 )
 
 
 class CompareTests(unittest.TestCase):
+    def test_capture_preserves_mixed_override_keys_for_both_engines(self):
+        source = (
+            "set i /'a.1',b/, j /x,y/; parameter p(i,j); scalar t; t=sum((i,j),p(i,j));"
+        )
+        with TemporaryDirectory() as folder:
+            runtime = SimpleNamespace(
+                base_dir=folder,
+                forced_solver=None,
+                check_only=False,
+                allow_file_io=False,
+                allow_exec=False,
+                gams_args=None,
+                filename=None,
+                max_passes=float("inf"),
+                param_overrides={"p": {"a.1.x": 100, ("b", "y"): 200}},
+            )
+            job = json.loads(inputs(runtime, source))
+        self.assertEqual(
+            job["options"]["param_overrides"]["p"], [["a.1.x", 100], [["b", "y"], 200]]
+        )
+        expected, _ = observe(job)
+        self.assertEqual(expected["state"]["params"]["t"]["records"], [[[], 300.0]])
+
+    def test_public_recheck_is_paired_by_job_and_never_duplicated(self):
+        a = {"key": "a", "status": "equal"}
+        b = {"key": "b", "status": "different"}
+        c = {"key": "c", "status": "unsupported"}
+        self.assertEqual(public_baseline([a, b, c], [c, a]), [c, a])
+        self.assertEqual(public_baseline([], [a]), [])
+        for full, sample in [([a], []), ([a], [b]), ([b, b], [b]), ([c], [c, c])]:
+            with self.assertRaises(ValueError):
+                public_baseline(full, sample)
+
+    def test_public_selection_precedes_unpacking_and_reading(self):
+        repos = [("a/one", "111", ""), ("b/two", "222", "")]
+        with TemporaryDirectory() as tmp, patch("run.corpus.CORPUS", repos):
+            root = Path(tmp)
+            path = root / "public" / "selected"
+            path.mkdir(parents=True)
+            file = path / "in.gms"
+            file.write_text("scalar n /1/;")
+            with (
+                patch("run.corpus.slug", return_value="selected") as slug,
+                patch("run.corpus.main_files", return_value=([file], [])),
+                patch("run.corpus.unpack") as unpack,
+            ):
+                entries = list(public(root, root, {"b/two"}))
+                self.assertEqual([e[0] for e in entries], ["b/two/in.gms"])
+                for names in [set(), {"a/unlisted"}]:
+                    with self.assertRaises(ValueError):
+                        list(public(root, root, names))
+                slug.assert_called_once_with("b/two", "222")
+                unpack.assert_not_called()
+
+    def test_public_recheck_keeps_both_rows_and_counts_fallback_once(self):
+        gap = {
+            "key": "a",
+            "name": "a/one",
+            "user": "unsupported",
+            "status": "unsupported",
+        }
+        old = {"key": "b", "name": "b/two", "user": "different", "status": "different"}
+        new = dict(old, user="equal", status="equal")
+        with TemporaryDirectory() as tmp, patch("run.ROOT", Path(tmp)):
+            root = Path(tmp)
+            (root / "crates").mkdir()
+            verdicts = "\n## Remaining differences\n\nWritten by hand.\n"
+            (root / "crates/PARITY.md").write_text("old counts\n" + verdicts)
+            for name, entries in [
+                ("public", [gap, old]),
+                ("public-recheck", [new, gap]),
+            ]:
+                (root / (name + ".jsonl")).write_text(
+                    "\n".join(map(json.dumps, entries))
+                )
+            report(root)
+            text = (root / "crates/PARITY.md").read_text()
+            self.assertIn("| public | 2 | 0 | 1 | 1 | 0 |", text)
+            self.assertIn("| public recheck | 2 | 1 | 0 | 1 | 1 |", text)
+            self.assertIn("1 (public 1)", text)
+            self.assertIn("same 2 inputs", text)
+            self.assertNotIn("old counts", text)
+            self.assertTrue(text.endswith("\n" + verdicts))
+
     def test_pending_capture_is_unmeasured_without_a_cached_failure(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -39,6 +130,15 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(row["user"], "unsupported")
             self.assertIsNone(row["claims"])
             self.assertIsNone(row["before_difference"])
+
+    def test_trusted_host_cache_separates_measured_process_and_scratch_inputs(self):
+        a, b = Path("/a"), Path("/b")
+        command = {"source": "execute.async 'example';"}
+        self.assertEqual(cache_suffix(command, True, a), ".pids.trusted.gz")
+        self.assertEqual(cache_suffix(command, False, a), ".gz")
+        job = {"source": "file f / '%GAMS.SCRDIR%name' /;"}
+        self.assertNotEqual(cache_suffix(job, True, a), cache_suffix(job, True, b))
+        self.assertEqual(cache_suffix(job, False, a), ".gz")
 
     def test_external_archive_clock_and_scratch_are_scoped(self):
         import zipfile

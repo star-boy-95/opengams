@@ -105,6 +105,8 @@ fn error(msg: String) -> Diagnostic {
 #[derive(Clone)]
 pub(crate) struct Solver {
     name: String,
+    /// Installed only for the host, which then has to run the program.
+    foreign: bool,
     pub(super) targets: Option<crate::IpoptTolerances>,
 }
 
@@ -127,6 +129,11 @@ impl Runtime<'_> {
         let settings = &self.options.ipopt_tolerances;
         Solver {
             name: name.into(),
+            foreign: self
+                .options
+                .host_solvers
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(name)),
             targets: settings
                 .get(&stmt.name)
                 .or_else(|| settings.get("*"))
@@ -153,6 +160,7 @@ impl Solver {
             // problem. Enter below this wrapper so it cannot price again.
             Self {
                 name: "auto".into(),
+                foreign: false,
                 targets: self.targets,
             }
             .candidate(s, model, bad)
@@ -171,8 +179,18 @@ impl Solver {
                 ..Default::default()
             });
         }
+        if self.foreign {
+            return Err(Diagnostic::gap(
+                stmt.line,
+                format!("solver {}", quoted(name)),
+            ));
+        }
         let lower = name.to_ascii_lowercase();
-        let substitute = proxy(&lower, kind);
+        // An explicit request for PATH also covers square systems. A
+        // general `option solver = path` still concerns MCP models only.
+        let substitute = proxy(&lower, kind).or_else(|| {
+            (kind == "cns" && matches!(lower.as_str(), "path" | "pathc")).then_some("auto")
+        });
         let requested = substitute.unwrap_or(&lower);
         let linear_mixed = matches!(kind.as_str(), "minlp" | "miqcp")
             && p.rows.iter().all(|r| r.affine.is_some())
@@ -255,6 +273,29 @@ mod tests {
             assert_eq!(out["error"]["line"], 0);
             assert!(out["error"]["message"].as_str().unwrap().starts_with(text));
         }
+    }
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_solver_of_the_host_leaves_the_program_to_the_host() {
+        let solve = |request: &str, installed: &[&str]| {
+            run(&Job {
+                source: format!(
+                    "{request} variable z;equation a;a..z=e=1;model m/all/; solve m using lp min z;"
+                ),
+                options: crate::Options {
+                    host_solvers: installed.iter().map(|s| s.to_string()).collect(),
+                    ..Default::default()
+                },
+            })
+        };
+        // SCIP is otherwise replaced and GLPK refused.
+        for (request, name) in [("option lp=SCIP;", "scip"), ("option solver=glpk;", "glpk")] {
+            let out = solve(request, &[name]);
+            assert!(out["unsupported"].is_object(), "{out}");
+            assert!(solve(request, &[])["unsupported"].is_null());
+        }
+        let out = solve("", &["scip", "glpk"]);
+        assert_eq!(out["solves"][0]["model_status"], 1, "{out}");
     }
     #[cfg(feature = "native")]
     #[test]

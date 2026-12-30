@@ -90,7 +90,7 @@ pub(super) fn prepare(
                 if order
                     .iter()
                     .zip(&axes)
-                    .all(|(&j, axis)| axis.elements.contains_key(&row[j..=j]))
+                    .all(|(&j, axis)| axis.contains(&row[j..=j]))
                 {
                     keys.push(order.iter().map(|&j| row[j]).collect());
                 }
@@ -129,6 +129,7 @@ impl Fields {
     }
     pub fn clear(&mut self, n: usize) {
         self.defaults[n] = self.base[n];
+        self.nonfinite[n] = false;
         self.values[n].clear();
     }
     pub fn reset(&mut self, n: usize, key: &Key) {
@@ -169,11 +170,8 @@ impl Runtime<'_> {
         // Every key of the product has a record unless all its defaults
         // were explicitly undone. Keys outside the product can also exist.
         for key in f.keys() {
-            let inside = key.len() == axes.len()
-                && axes
-                    .iter()
-                    .zip(key)
-                    .all(|(s, &x)| s.elements.contains_key(&[x][..]));
+            let inside =
+                key.len() == axes.len() && axes.iter().zip(key).all(|(s, &x)| s.contains(&[x]));
             let kept = f.values.iter().enumerate().any(|(n, values)| {
                 if f.covered(n) {
                     values

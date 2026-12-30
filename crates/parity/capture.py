@@ -53,10 +53,11 @@ def inputs(runtime, source):
                     path.read_bytes()
                 ).decode()
     if runtime.param_overrides:
-        # Keep tuple keys intact when passing through JSON.
+        # A text key may contain dots. The interpreter, not capture,
+        # decides which dots separate the dimensions of its domain.
         opts["param_overrides"] = {
             k: [
-                [list(key) if isinstance(key, tuple) else [key], v]
+                [list(key) if isinstance(key, tuple) else key, v]
                 for key, v in vals.items()
             ]
             if isinstance(vals, dict)

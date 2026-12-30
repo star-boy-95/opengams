@@ -3,6 +3,7 @@
 //! scanner, even if the runtime can already represent those records.
 use super::{Diagnostic, LoadItem, Options, Result, Runtime, Source, Statement, files, quoted};
 use crate::ast::SymbolKind;
+use crate::source::Mode;
 use std::collections::HashSet;
 
 pub(super) fn destination(
@@ -19,7 +20,7 @@ pub(super) fn destination(
         )
     };
     let cwd = std::env::current_dir().map_err(|_| denied())?;
-    let path = files::absolute(&cwd, name);
+    let path = files::staged(files::absolute(&cwd, name), opts);
     let allowed = |real: &std::path::Path| {
         if let Some(root) = &opts.io_root {
             return real.starts_with(root);
@@ -33,20 +34,11 @@ pub(super) fn destination(
                 .and_then(|dir| cwd.join(dir).canonicalize().ok())
                 .is_some_and(|dir| real.starts_with(dir))
     };
-    // The writer renames a temporary file over the selected directory
-    // entry. Check both the parent and any existing symlink destination.
-    let parent = path
-        .parent()
-        .and_then(files::resolve_target)
-        .ok_or_else(denied)?;
-    if !opts.allow_file_io
-        || !allowed(&parent)
-        || !files::resolve_target(&path).as_deref().is_some_and(allowed)
-    {
+    if !opts.allow_file_io {
         return Err(denied());
     }
-    parent
-        .join(path.file_name().ok_or_else(denied)?)
+    files::checked_destination(&path, allowed)
+        .ok_or_else(denied)?
         .into_os_string()
         .into_string()
         .map_err(|_| denied())
@@ -60,8 +52,8 @@ fn unavailable(rt: &Runtime<'_>) -> HashSet<String> {
                 for d in items {
                     let Some(data) = &d.data else { continue };
                     let modes = rt.source.modes(d.line);
-                    let replace = modes.enabled("multir");
-                    if replace || d.kind == SymbolKind::Param && !modes.enabled("multi") {
+                    let replace = modes.has(Mode::MultiR);
+                    if replace || d.kind == SymbolKind::Param && !modes.has(Mode::Multi) {
                         unknown.remove(&d.name);
                     }
                     // The scanner can collect the labels from variable

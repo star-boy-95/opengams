@@ -5,15 +5,19 @@
 //! in its operands must be bounded and carried through every parent.
 mod effect;
 mod points;
+mod priced;
 mod repeated;
+mod witness;
 use crate::algebra::Step;
 use crate::arithmetic::Op;
-use crate::generate::{Column as Variable, Problem};
+use crate::generate::Problem;
 use crate::tape::enclosure::{Range, apply};
 use crate::tape::{Program, compile::Action, kernel::Kernel};
 use opengams_native::precise::Binary as B;
 pub(crate) use points::Claim;
 use points::{Activities, Limits};
+pub(crate) use priced::supports;
+pub(crate) use witness::{Coefficient, affine_terms, original_ray};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -60,25 +64,32 @@ impl Atoms {
         self.pair(k, a, b, None)
     }
 
-    fn power(&mut self, a: Poly, exponent: Range, columns: &[Variable]) -> Option<Poly> {
+    fn power(&mut self, a: Poly, exponent: Range, p: &Problem) -> Option<Poly> {
         // The affine collector can turn x^p into 1 or x when p rounds
         // to zero or one. Factor out that integer power and enclose the
         // remaining x^(p-n) over the whole positive finite box. The
         // resulting interval coefficient must pass the full loss bound.
         if self.pending.is_empty() && a.terms.len() == 1 {
             let (&[j, k], coefficient) = a.terms.first_key_value()?;
-            let variable = columns.get(j)?;
             let [lo, hi] = exponent.ends()?;
             let n = lo.round();
+            // A zero exponent may have removed the base from the
+            // solver altogether. Its declared box still constrains the
+            // original power. Never substitute the starting value.
+            let [lower, upper] = match p.cols.get(j) {
+                Some(col) => [col.lo, col.up],
+                None if n == 0. => *p.omitted.get(&(ONE - 1).checked_sub(j)?)?,
+                None => return None,
+            };
             if k == ONE
                 && coefficient.same_point(&Range::number(1.)?)
-                && variable.lo > 0.
-                && variable.lo <= variable.up
-                && variable.up.is_finite()
+                && lower > 0.
+                && lower <= upper
+                && upper.is_finite()
                 && n == hi.round()
                 && matches!(n, 0. | 1.)
             {
-                let base = Range::number(variable.lo)?.hull(Range::number(variable.up)?);
+                let base = Range::number(lower)?.hull(Range::number(upper)?);
                 let factor = base.binary(B::Pow, &exponent.binary(B::Sub, &Range::number(n)?)?)?;
                 self.elided_power = true;
                 if n == 0. {
@@ -318,14 +329,9 @@ impl Poly {
         }
         Some(out)
     }
-    fn original(
-        ops: &[Step],
-        columns: &[Variable],
-        budget: &mut usize,
-        atoms: &mut Atoms,
-    ) -> Option<Self> {
+    fn original(ops: &[Step], p: &Problem, budget: &mut usize, atoms: &mut Atoms) -> Option<Self> {
         let mut stack: Vec<Self> = Vec::new();
-        for &op in ops {
+        for (i, &op) in ops.iter().enumerate() {
             let value = match op {
                 Step::Number(x) => Self::number(x)?,
                 Step::Column(j) => Self::column(j)?,
@@ -346,6 +352,11 @@ impl Poly {
                         Op::Mul => atoms.take(Kernel::Mul, a, Some(b))?,
                         Op::Div if b.is_constant() => a.divide(&b.constant()?)?,
                         Op::Div => atoms.take(Kernel::Div, a, Some(b))?,
+                        Op::Data(f) => Self::scalar(crate::tape::enclosure::data_function(
+                            f,
+                            &a.constant()?,
+                            &b.constant()?,
+                        )?)?,
                         Op::Binomial if a.is_constant() && b.is_constant() => {
                             Self::scalar(a.constant()?.binomial(&b.constant()?)?)?
                         }
@@ -385,7 +396,7 @@ impl Poly {
                                 [0., 0.] => Self::number(1.)?,
                                 [1., 1.] => a,
                                 [2., 2.] if a.expand_square() => a.times(&a, budget)?,
-                                _ if !a.is_constant() => atoms.power(a, c, columns)?,
+                                _ if !a.is_constant() => atoms.power(a, c, p)?,
                                 _ => Self::scalar(a.constant()?.binary(B::Pow, &c)?)?,
                             }
                         }
@@ -438,6 +449,15 @@ impl Poly {
                     }
                 }
             };
+            let value = if op.discontinuous() {
+                Self::scalar(crate::tape::enclosure::include_observed(
+                    value.constant()?,
+                    &ops[..=i],
+                    budget,
+                )?)?
+            } else {
+                value
+            };
             stack.push(value);
         }
         if stack.len() != 1 {
@@ -458,8 +478,8 @@ pub(crate) fn affine_agreement(
     tolerance: f64,
 ) -> Option<bool> {
     let mut budget = LIMIT;
-    let mut original =
-        Poly::original(&row.expression, &p.cols, &mut budget, &mut Atoms::default())?;
+    let mut atoms = Atoms::default();
+    let mut original = Poly::original(&row.expression, p, &mut budget, &mut atoms)?;
     if original.terms.keys().any(|k| k[1] != ONE) {
         return None;
     }
@@ -482,9 +502,22 @@ pub(crate) fn affine_agreement(
             continue;
         }
         let have = affine.terms.get(&j).copied().unwrap_or(0.);
+        // Even a tiny coefficient can decide which side of a binding
+        // inequality is feasible. A bounded column and a small activity
+        // error do not justify reversing or losing its sign.
+        let [lower, upper] = c.ends()?;
+        if have > 0. && lower <= 0.
+            || have < 0. && upper >= 0.
+            || have == 0. && (lower > 0. || upper < 0.)
+        {
+            return Some(false);
+        }
         let [lo, hi] = c.binary(B::Sub, &Range::number(have)?)?.ends()?;
         let error = lo.abs().max(hi.abs());
-        if error <= 1e-12 * have.abs() || lo <= 0. && hi >= 0. && error <= 1e-60 {
+        if error == 0.
+            || !atoms.elided_power
+                && (error <= 1e-12 * have.abs() || lo <= 0. && hi >= 0. && error <= 1e-60)
+        {
             continue;
         }
         if error * col.lo.abs().max(col.up.abs()) > tolerance {
@@ -513,24 +546,37 @@ pub(crate) fn unchanged(p: &Problem, t: &mut Program, x: &[f64], claim: Claim<'_
         for ops in std::iter::once(&r.expression)
             .chain((!r.folded.is_empty() && r.expression != r.folded).then_some(&r.folded))
         {
-            atoms.used = 0;
-            atoms.elided_power = false;
-            atoms.changes.clear();
-            let Some(original) = Poly::original(ops, &p.cols, &mut budget, &mut atoms) else {
-                return tol
-                    .refuted_at_bound(p, r, x, atoms.missing)
-                    .then_some(false);
+            let mut same = |ops: &[Step], budget: &mut usize| {
+                atoms.used = 0;
+                atoms.elided_power = false;
+                atoms.changes.clear();
+                let Some(original) = Poly::original(ops, p, budget, &mut atoms) else {
+                    return tol
+                        .refuted_at_bound(p, r, x, atoms.missing)
+                        .then_some(false);
+                };
+                if atoms.used != atoms.pending.len() {
+                    return None;
+                }
+                let graph = atoms.inputs.get(&root)?;
+                if atoms.repeated.is_none()
+                    && (!atoms.changes.is_empty() || !original.identical(graph))
+                {
+                    atoms.repeated = atoms.repeats(t, budget)?;
+                }
+                let graph = atoms.inputs.get(&root)?;
+                atoms.agrees(&original, graph, p, x, tol, budget)
             };
-            if atoms.used != atoms.pending.len() {
-                return None;
+            let first = same(ops, &mut budget);
+            if first == Some(true) {
+                continue;
             }
-            let graph = atoms.inputs.get(&root)?;
-            if atoms.repeated.is_none() && (!atoms.changes.is_empty() || !original.identical(graph))
-            {
-                atoms.repeated = atoms.repeats(t, &mut budget)?;
-            }
-            if !atoms.agrees(&original, graph, p, x, tol, &mut budget)? {
-                return Some(false);
+            // In a + y/3 - y/3 the two enclosures of 1/3 do not cancel,
+            // but equal expressions do.
+            let equal = BTreeSet::new();
+            let reduced = crate::proof::certificate::cancel_copies(ops, &equal, &mut budget);
+            if reduced.is_none_or(|ops| same(&ops, &mut budget) != Some(true)) {
+                return first;
             }
         }
     }
@@ -540,6 +586,7 @@ pub(crate) fn unchanged(p: &Problem, t: &mut Program, x: &[f64], claim: Claim<'_
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generate::Column as Variable;
     fn single_row(expression: Vec<Step>, upper: f64) -> (Problem, Program) {
         let (affine, folded) = crate::algebra::fold(&expression, 1).unwrap();
         let problem = Problem {
@@ -617,6 +664,37 @@ mod tests {
         );
         assert_eq!(p.rows[0].expression, p.rows[0].folded);
         assert_eq!(unchanged(&p, &mut t, &[0.], Claim::Infeasible), Some(false));
+    }
+
+    #[test]
+    fn a_rounded_step_can_remove_an_entire_branch_at_a_bound() {
+        use Step::*;
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let (p, mut t) = single_row(
+            vec![
+                Column(0),
+                Function("sqr"),
+                Number(1e16),
+                Number(1.),
+                Binary(Op::Add),
+                Number(1e16),
+                Binary(Op::Sub),
+                Function("round"),
+                Number(0.),
+                Number(0.5),
+                Column(0),
+                Binary(Op::Sub),
+                Extremum(false),
+                Function("sqr"),
+                Binary(Op::Mul),
+                Binary(Op::Add),
+            ],
+            1.,
+        );
+        assert_eq!(p.rows[0].interval(&[0.]), Some([0., 0.25]));
+        assert_eq!(unchanged(&p, &mut t, &[1.], Claim::Infeasible), Some(false));
     }
 
     #[test]
@@ -725,6 +803,35 @@ mod tests {
         p.rows[0].expression[3] = Number(1.);
         p.rows[0].folded[3] = Number(0.);
         assert_ne!(check(&p), Some(true));
+    }
+
+    #[test]
+    fn a_base_removed_by_rounding_keeps_its_original_bounds() {
+        use Step::*;
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let (mut p, _) = single_row(vec![Column(0)], 9.);
+        p.rows[0].expression.extend([
+            Absent(3),
+            Number(1.),
+            Number(1e-16),
+            Binary(Op::Add),
+            Number(1.),
+            Binary(Op::Sub),
+            Binary(Op::Pow),
+            Binary(Op::Mul),
+        ]);
+        let agrees = |p: &Problem| affine_agreement(p, &p.rows[0], 0., 1e-6);
+        assert_ne!(agrees(&p), Some(true));
+        for bounds in [[0., 1.], [1., f64::INFINITY], [-1., 0.5]] {
+            p.omitted.insert(3, bounds);
+            assert_ne!(agrees(&p), Some(true));
+        }
+        p.omitted.insert(3, [0.1, 100.]);
+        assert_eq!(agrees(&p), Some(true));
+        p.cols[0].up = 1e12;
+        assert_eq!(agrees(&p), Some(false));
     }
 
     #[test]
@@ -996,7 +1103,8 @@ mod tests {
                 Binary(Op::Add),
             ]);
         }
-        let a = Poly::original(&ops, &[], &mut 5000, &mut Atoms::default()).unwrap();
+        let a =
+            Poly::original(&ops, &Problem::default(), &mut 5000, &mut Atoms::default()).unwrap();
         let [lo, hi] = a.terms[&[0, 0]].ends().unwrap();
         assert!(lo > 798. && hi < 801. && hi - lo < 1e-10);
     }
@@ -1017,7 +1125,13 @@ mod tests {
             Binary(Op::Mul),
         ];
         let mut budget = 10;
-        let q = Poly::original(&ops, &[], &mut budget, &mut Atoms::default()).unwrap();
+        let q = Poly::original(
+            &ops,
+            &Problem::default(),
+            &mut budget,
+            &mut Atoms::default(),
+        )
+        .unwrap();
         assert_eq!(q.terms[&[0, 0]].ends(), Some([1., 1.]));
         let p = Problem {
             cols: vec![Variable {

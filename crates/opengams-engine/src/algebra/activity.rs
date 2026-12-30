@@ -3,14 +3,48 @@
 use super::{Op, Step};
 use crate::arithmetic;
 use crate::error::{Diagnostic, Result};
+use crate::rational::Q;
 use crate::tape::kernel::Kernel;
-use num_rational::BigRational;
 use num_traits::ToPrimitive;
 use std::collections::BTreeMap;
 
 /// Evaluate the folded tree without regrouping additions or products.
 pub fn value(steps: &[Step], x: &[f64], line: usize) -> Result<f64> {
     forward(steps, x, line, |_| {})
+}
+
+/// A data expression can contain infinities. Diagnose its completed
+/// value, including its sign, before handing it to the finite solver.
+/// The separate collection and verification passes still inspect the
+/// operands. Never use this rule to evaluate a candidate.
+pub(crate) fn constant(steps: &[Step], line: usize) -> Result<f64> {
+    let value = evaluate::<true>(steps, &[], line, |_| {})?;
+    if !value.is_finite() {
+        return Err(nonfinite(value, line));
+    }
+    Ok(value)
+}
+
+pub(crate) fn nonfinite(value: f64, line: usize) -> Diagnostic {
+    let what = if value.is_nan() {
+        "nan"
+    } else if value > 0. {
+        "inf"
+    } else {
+        "-inf"
+    };
+    Diagnostic::eval(
+        line,
+        format!("Non-finite numeric value ({what}) in equation expression"),
+    )
+}
+
+/// Re-evaluate only the data subtree of a discontinuous operation.
+/// Bound the total work for nested steps and refuse variable operands.
+pub(crate) fn data_value(ops: &[Step], budget: &mut usize) -> Option<f64> {
+    let part = super::suffix(ops)?;
+    *budget = budget.checked_sub(part.len())?;
+    value(part, &[], 0).ok()
 }
 
 #[cfg(feature = "native")]
@@ -26,6 +60,15 @@ pub(crate) fn largest(steps: &[Step], x: &[f64], line: usize) -> Option<f64> {
 }
 
 pub(crate) fn forward(
+    steps: &[Step],
+    x: &[f64],
+    line: usize,
+    save: impl FnMut(&[f64]),
+) -> Result<f64> {
+    evaluate::<false>(steps, x, line, save)
+}
+
+fn evaluate<const DATA: bool>(
     steps: &[Step],
     x: &[f64],
     line: usize,
@@ -48,6 +91,9 @@ pub(crate) fn forward(
             Step::Binary(op) => {
                 let (a, b) = (args[0], args[1]);
                 match op {
+                    op if DATA && (!a.is_finite() || !b.is_finite() || op == Op::Div) => {
+                        arithmetic::binary(op, a, b, line)?
+                    }
                     Op::Add => a + b,
                     Op::Sub => a - b,
                     Op::Mul => a * b,
@@ -56,6 +102,7 @@ pub(crate) fn forward(
                     Op::Pow => a.powf(b),
                     Op::SignPow => a.abs().powf(b).copysign(a),
                     Op::Binomial => crate::special::binomial(a, b),
+                    Op::Data(_) => arithmetic::binary(op, a, b, line)?,
                     Op::Smooth(f) => f.at(a, b)[0],
                     Op::Atan2 if a != 0. || b != 0. => (a + 0.).atan2(b + 0.),
                     _ => return Err(bad()),
@@ -63,7 +110,7 @@ pub(crate) fn forward(
             }
             Step::Absent(_) => return Err(bad()),
         };
-        if !v.is_finite() {
+        if !DATA && !v.is_finite() {
             return Err(Diagnostic::gap(line, "non-finite equation activity"));
         }
         stack.truncate(start);
@@ -298,9 +345,9 @@ fn sum_shift(terms: &[f64]) -> Option<f64> {
     if terms.len() < 3 {
         return Some(terms.iter().sum());
     }
-    let mut exact = BigRational::default();
+    let mut exact = Q::default();
     for &v in terms {
-        exact += BigRational::from_float(v)?;
+        exact += Q::from_float(v)?;
     }
     exact.to_f64().filter(|x| x.is_finite())
 }
@@ -309,6 +356,17 @@ fn sum_shift(terms: &[f64]) -> Option<f64> {
 mod tests {
     use super::*;
     use Step::*;
+    #[test]
+    fn diagnose_nonfinite_data_after_arithmetic() {
+        let inf = Number(f64::INFINITY);
+        let err = constant(&[Number(3.), inf, Binary(Op::Sub)], 7).unwrap_err();
+        assert_eq!(err.line, 7);
+        assert_eq!(err.kind, "EvaluationError");
+        assert!(err.message.contains("(-inf)"));
+        let err = constant(&[Number(0.), inf, Binary(Op::Mul)], 7).unwrap_err();
+        assert_eq!(err.message, "Undefined multiplication of zero and infinity");
+        assert!(value(&[Number(2.), inf, Binary(Op::Div)], &[], 7).is_err());
+    }
     #[test]
     fn signed_power_and_scaled_angle_slopes() {
         let (y, g) = gradient(&[Column(0), Number(2.), Binary(Op::SignPow)], &[-2.], 1).unwrap();

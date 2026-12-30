@@ -29,7 +29,7 @@ impl Runtime<'_> {
                 _ => {
                     let mut shown = message(line, "");
                     shown["label"] = json!("expr");
-                    shown["data"] = number(self.eval(id, env)?);
+                    shown["data"] = number(self.number(id, env)?);
                     (shown, "expr")
                 }
             };

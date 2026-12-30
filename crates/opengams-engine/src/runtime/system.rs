@@ -98,7 +98,7 @@ impl System {
     }
 }
 impl Runtime<'_> {
-    pub(super) fn system_read(&self, name: &str, line: usize) -> Result<f64> {
+    pub(crate) fn system_read(&self, name: &str, line: usize) -> Result<f64> {
         if let Some(inputs) = &self.options.system_inputs {
             let i = self.system.next.get();
             let Some((expected, value)) = inputs.get(i) else {

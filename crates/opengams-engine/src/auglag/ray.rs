@@ -2,12 +2,12 @@
 //! one. Check the homogeneous part of every affine constraint and prove
 //! objective divergence independently on the written and collected rows.
 use super::{
-    Model, Row, TOL, Value, box_search::Stop, maximum, objective::linear_term, sum, verify,
+    Clock, Model, Row, TOL, Value, box_search::Stop, maximum, objective::linear_term, sum, verify,
 };
 use crate::algebra::Step;
 use crate::arithmetic::Op;
+use crate::rational::Q;
 use crate::{proof, tape::enclosure::Range};
-use num_rational::BigRational as Q;
 use num_traits::{One, Signed, Zero};
 use opengams_native::precise::{Binary as B, Unary as U};
 
@@ -110,7 +110,7 @@ impl Lead {
             return (p > 0.).then_some(self);
         }
         let exact = Q::from_float(p)?;
-        let (low, high, exponent) = if *exact.denom() <= 16.into() {
+        let (low, high, exponent) = if exact.denom() <= 16.into() {
             (exact.clone(), exact, Range::number(p)?)
         } else {
             // Widen non-dyadic exponents even when the folded literal
@@ -181,7 +181,7 @@ fn leading(steps: &[Step], x: &[f64], direction: &[f64]) -> Option<Lead> {
             _ => return None,
         };
         for d in [&term.low, &term.high] {
-            if d.numer().bits().max(d.denom().bits()) > 8192 {
+            if d.bits() > 8192 {
                 return None;
             }
         }
@@ -270,7 +270,7 @@ impl Model<'_> {
         Some(true)
     }
 
-    pub(super) fn ray(&self, x: &[f64], d: &[f64]) -> Option<bool> {
+    pub(super) fn ray(&self, x: &[f64], d: &[f64], clock: &Clock) -> Option<bool> {
         if !d.iter().any(|&a| a != 0.) {
             return Some(false);
         }
@@ -320,12 +320,55 @@ impl Model<'_> {
                 return Some(false);
             }
         }
-        let mut base = x.to_vec();
-        self.obj.recover(self.p, &mut base)?;
+        let Some(base) = self.anchor(x, d, clock) else {
+            return Some(false);
+        };
         Some(verify::supports(self.p, &base) && self.grows(&base, d)?)
     }
 
-    pub(super) fn blowup(&self, x: &[f64], obj: &Value, initial: f64, stop: Stop) -> bool {
+    /// A point of the feasible set at the start of a ray. A model that
+    /// only just misses feasibility has no such point, and its objective
+    /// is not unbounded. The search stops within the tolerance, so solve
+    /// the violated rows again before giving up.
+    fn anchor(&self, x: &[f64], d: &[f64], clock: &Clock) -> Option<Vec<f64>> {
+        let mut base = x.to_vec();
+        for (a, v) in base.iter_mut().zip(&self.p.cols) {
+            *a = a.max(v.lo).min(v.up);
+        }
+        self.obj.recover(self.p, &mut base)?;
+        if verify::strictly(self.p, &base)? {
+            return Some(base);
+        }
+        let mut violated = Vec::new();
+        for c in &self.constraints {
+            if c.equality() || c.sign * c.row.middle(&base)? > 0. {
+                violated.push((c.index, c.sign));
+            }
+        }
+        let free = |j: usize| {
+            let v = &self.p.cols[j];
+            d[j] == 0. && v.lo < base[j] && base[j] < v.up
+        };
+        let direction = self
+            .bounds
+            .free
+            .iter()
+            .filter(|&&j| free(j))
+            .map(|&j| (j, 0.))
+            .collect::<Vec<_>>();
+        self.project(&mut base, &violated, &direction, clock)?;
+        self.obj.recover(self.p, &mut base)?;
+        verify::strictly(self.p, &base)?.then_some(base)
+    }
+
+    pub(super) fn blowup(
+        &self,
+        x: &[f64],
+        obj: &Value,
+        initial: f64,
+        stop: Stop,
+        clock: &Clock,
+    ) -> bool {
         let mut d = vec![0.; x.len()];
         for &j in &self.bounds.free {
             let c = &self.p.cols[j];
@@ -346,7 +389,7 @@ impl Model<'_> {
                 }
             }
         }
-        self.ray(x, &d) == Some(true)
+        self.ray(x, &d, clock) == Some(true)
     }
 }
 

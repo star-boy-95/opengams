@@ -281,6 +281,83 @@ fn joint_moves_restore_a_linked_balance() {
 }
 
 #[test]
+fn a_step_ending_one_float_short_can_reach_a_strictly_active_corner() {
+    if !opengams_native::precise::available() {
+        return;
+    }
+    let out = solve_source(
+        "variables x,y,z; equation f;
+        f.. z=e=sqr(x)+sqr(y)-max(0,4*x*y);
+        x.lo=-1; y.lo=-1; x.up=1; y.up=1;
+        model m/all/; solve m using dnlp minimizing z;",
+    );
+    let s = &out["solves"][0];
+    assert_eq!(s["model_status"], 2, "{s}");
+    assert_eq!(s["objective"], -2.0, "{s}");
+    assert_eq!(s["primal"][1].as_f64().unwrap().abs(), 1.0, "{s}");
+    assert_eq!(s["primal"][2], s["primal"][1], "{s}");
+}
+
+#[test]
+fn a_nearby_bound_is_not_active_when_descent_leads_away() {
+    let mut p = problem(vec![Column(0), Column(1), Function("sqr"), Binary(Op::Sub)]);
+    p.cols[1].lo = -1.;
+    p.cols[1].up = 1.;
+    let mut x = [0., (-1.0f64).next_up(), 0.];
+    let before = x;
+    Model::new(&p, false).finish_box_step(&mut x);
+    assert_eq!(x, before);
+    Model::new(&p, true).finish_box_step(&mut x);
+    assert_eq!(x[1], -1.);
+}
+
+#[test]
+fn a_decimal_zero_eigenvalue_is_distinct_from_a_negative_direction() {
+    if !opengams_native::precise::available() {
+        return;
+    }
+    // At 1/10 the all-ones vector is in the null space. A larger
+    // coupling makes this direction negative even though all axes pass.
+    for (weight, expected) in [("0.1", true), ("0.10000000000000002", false)] {
+        let out = solve_source(&format!(
+            "set i/i1*i11/; alias(i,j); variables x(i),z; equation f;
+            f.. z=e=0.5*sum(i,sqr(x(i)))-{weight}*sum((i,j)$(ord(i)<ord(j)),x(i)*x(j));
+            model m/all/; solve m using qcp minimizing z;"
+        ));
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"] == 2, expected, "{s}");
+    }
+}
+
+#[test]
+fn a_mixed_saddle_above_the_pair_search_limit_is_not_a_minimum() {
+    if !opengams_native::precise::available() {
+        return;
+    }
+    for (n, term, accepted) in [
+        (17, "3*x('i1')*x('i2')", false),
+        (34, "3*x('i33')*x('i34')", false),
+        (
+            17,
+            "1.5*(x('i1')*x('i2') + x('i2')*x('i3') + x('i1')*x('i3'))",
+            false,
+        ),
+        (17, "2*x('i1')*x('i2')", true),
+        (64, "x('i1')*x('i2')", true),
+    ] {
+        let out = solve_source(&format!(
+            "set i/i1*i{n}/; variables z,x(i);
+            x.lo(i)=-1; x.up(i)=1; equation f;
+            f.. z=e=sum(i,sqr(x(i)))-{term}; model m/all/;
+            solve m using nlp minimizing z;"
+        ));
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"] == 2, accepted, "{s}");
+        assert_eq!(s["solve_status"], if accepted { 1 } else { 4 }, "{s}");
+    }
+}
+
+#[test]
 fn curvature_rules_out_saddles_and_unpriced_flat_axes() {
     if !opengams_native::precise::available()
         || opengams_native::dense::symmetric(vec![1.], 1).is_err()
@@ -573,5 +650,49 @@ fn positive_diagonals_do_not_mask_a_late_downhill_axis() {
             "Set i /i1*i40/; Variable x(i),z; Equation f; f.. z=e=sum(i, sqr(x(i))){term}; Model m/all/; Solve m using NLP minimizing z;"
         ));
         assert_eq!(out["solves"][0]["model_status"], status, "{term}");
+    }
+}
+
+fn statuses(source: &str) -> [u64; 2] {
+    let out = solve_source(source);
+    let result = &out["solves"][0];
+    ["model_status", "solve_status"].map(|k| result[k].as_u64().unwrap())
+}
+
+#[test]
+fn constraints_and_flat_hessians_do_not_hide_a_saddle() {
+    if !opengams_native::precise::available()
+        || opengams_native::dense::symmetric(vec![1.], 1).is_err()
+    {
+        return;
+    }
+    let model = |objective: &str, row: &str| {
+        statuses(&format!(
+            "set i/i1*i17/; variables x(i),z; equations f,g; x.lo(i)=-1; x.up(i)=1;
+             f.. z=e={objective}; g.. {row}; model m/all/; solve m using nlp min z;"
+        ))
+    };
+    let slack = "x('i1')=l=10";
+    let pair = |c: f64| format!("sum(i,sqr(x(i)))-{c}*x('i1')*x('i2')");
+    assert_eq!(model(&pair(3.), slack), [7, 4]);
+    assert_eq!(model(&pair(1.), slack), [2, 1]);
+    // The same saddle is a minimum along an active row.
+    assert_eq!(model(&pair(3.), "x('i1')+x('i2')=e=0"), [2, 1]);
+    let quartic = |c: f64| format!("sum(i,power(x(i),4))-{c}*sqr(x('i1'))*sqr(x('i2'))");
+    assert_eq!(model(&quartic(3.), slack), [7, 4]);
+    assert_eq!(model(&quartic(1.5), slack), [2, 1]);
+}
+
+#[test]
+fn an_unbounded_objective_needs_a_point_without_violation() {
+    if !opengams_native::precise::available() {
+        return;
+    }
+    for (bound, unbounded) in [("-5e-7", false), ("2", true)] {
+        let found = statuses(&format!(
+            "variables x,y,z; equations o,c; o.. z=e=y; c.. sqr(x)=l={bound};
+             model m/all/; solve m using nlp min z;"
+        ));
+        assert_eq!(found == [3, 1], unbounded, "{bound}: {found:?}");
     }
 }

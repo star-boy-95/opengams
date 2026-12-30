@@ -4,7 +4,6 @@
 mod curves;
 mod cuts;
 mod domain;
-mod form;
 mod guard;
 mod lp;
 mod point;
@@ -14,10 +13,10 @@ use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::Problem;
 use crate::generate::residual::ulp;
+use crate::proof::form::Form;
 use crate::results::Solution;
 use crate::tape::Program;
 use domain::{ANY, Empty, Span, ZERO};
-use form::Form;
 use num_traits::ToPrimitive;
 use point::{Incumbent, Local, Trial};
 use std::cmp::Ordering;
@@ -27,6 +26,8 @@ use std::time::Instant;
 
 const INF: f64 = f64::INFINITY;
 const TOL: f64 = 1e-6;
+/// The accuracy of a nonlinear optimum. A smaller gap is not worth closing.
+const RESOLUTION: f64 = 1e-7;
 
 struct Definition {
     row: usize,
@@ -242,18 +243,38 @@ impl Search<'_> {
         if !value.is_finite() {
             return 1.;
         }
-        let rounding = 1e-13 * value + 4. * ulp(best.value);
-        value.max(1.).min(width).max(rounding / TOL)
+        value
+            .max(1.)
+            .min(width)
+            .max(self.rounding(best.value) / TOL)
+    }
+
+    /// Rounding of an objective value, without its constant.
+    fn rounding(&self, best: f64) -> f64 {
+        let offset = self.definition.as_ref().map_or(0., |d| d.offset);
+        1e-13 * (self.sign * best - offset).abs() + 4. * ulp(best)
+    }
+
+    /// The gap that the user allows, and no less than the bounds resolve.
+    /// That part shrinks with a tiny objective but does not grow with a
+    /// large one, where a better point may lie within any share of it.
+    fn allowance(&self, best: f64) -> f64 {
+        self.optca
+            .max(self.optcr * best.abs())
+            .max(RESOLUTION * self.scale().min(1.))
+            .max(self.rounding(best))
     }
 
     fn enough(&self, bound: f64) -> bool {
         self.best.as_ref().is_some_and(|best| {
-            let allowance = self
-                .optca
-                .max(self.optcr * best.value.abs())
-                .max(1e-9 * self.scale());
-            bound.is_finite() && bound >= best.value - allowance
+            bound.is_finite() && bound >= best.value - self.allowance(best.value)
         })
+    }
+
+    /// The largest gap of a proven optimum. A generous optcr ends the
+    /// search, but proves nothing. A strict one also binds the proof.
+    fn proven(&self, best: f64) -> f64 {
+        self.allowance(best).min(TOL * self.scale())
     }
 
     fn is_fixed(&self, bounds: &[Span]) -> bool {
@@ -407,10 +428,12 @@ impl Search<'_> {
                 continue;
             }
             if (self.stack.len() + self.queue.len()).saturating_mul(bounds.len()) > 4_000_000 {
-                return Err(Diagnostic::gap(
-                    self.stmt.line,
-                    "MINLP open node storage limit",
-                ));
+                // Too many open boxes to store. End the search as at its
+                // node limit, with the bound of the boxes left out.
+                self.nodlim = self.nodes;
+                self.floor = self.floor.min(bound);
+                self.unresolved = Some(Local::Unknown);
+                return Ok(());
             }
             self.order += 1;
             let mut child = Node {
@@ -604,6 +627,7 @@ impl Search<'_> {
         };
         if self.best.is_some() {
             let tolerance = TOL * self.scale();
+            let proven = self.best.as_ref().map_or(0., |b| self.proven(b.value));
             let best = self
                 .best
                 .take()
@@ -621,7 +645,7 @@ impl Search<'_> {
             if conflict {
                 out.model_status = 7;
                 out.solve_status = 4;
-            } else if !open && gap.is_finite() && gap <= tolerance {
+            } else if !open && gap.is_finite() && gap <= proven {
                 out.model_status = 1;
             } else if let Some(interrupt) = limit {
                 out.model_status = 8;
@@ -658,8 +682,10 @@ impl Search<'_> {
                 }
             }
         }
+        // Bounds and empty boxes are proved exactly on the rows as written.
+        // Only an infeasible local solution rests on the compiled rows.
         if matches!(out.model_status, 1 | 2 | 4 | 5 | 8 | 10) {
-            match self.confirmed(&out.primal, out.model_status == 2) {
+            match self.confirmed(&out.primal, out.model_status != 5) {
                 Some(true) => {}
                 Some(false) => {
                     out.model_status = 7;
