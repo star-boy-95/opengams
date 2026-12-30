@@ -507,6 +507,10 @@ pub fn solve(
             p.options.get("reslim").copied().unwrap_or(60.) - started.elapsed().as_secs_f64();
         result = crate::auglag::refined(p, s, result, seconds)?;
     }
+    if s.kind != "cns" && !quadratic::supports(p, &result) {
+        result.model_status = 7;
+        result.solve_status = 4;
+    }
     Ok(result)
 }
 
@@ -745,6 +749,30 @@ mod tests {
         assert_eq!(result["model_status"], 7, "{out}");
         assert_eq!(result["solve_status"], 4);
         assert!(result["objective"].as_f64().is_some_and(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn a_cancelled_coefficient_with_a_large_marginal_decides_nothing() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        // The first slope is 1e-10 as written and 5e-10 in binary64.
+        for (slope, lo, status) in [
+            ("1e6*(sqrt(2)*sqrt(2)-2+1e-16)", 0., 7),
+            ("1e9*(sqrt(2)*sqrt(2)-2+1e-16)", 0.5, 7),
+            ("1e-3*sqrt(2)*sqrt(2)", 0., 2),
+        ] {
+            let bound = if lo == 0. { "1e-10" } else { "1e-7" };
+            let out = run(&Job {
+                source: format!(
+                    "positive variables x,y; variable z; x.lo={lo}; x.up=1; equations f,g;
+                     f.. z=e=x+0.01*sqr(x); g.. {slope}*x+y=l={bound};
+                     model m/all/; option qcp=ipopt; solve m using qcp max z;"
+                ),
+                ..Default::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], status, "{slope}: {out}");
+        }
     }
 
     #[test]

@@ -652,3 +652,47 @@ fn positive_diagonals_do_not_mask_a_late_downhill_axis() {
         assert_eq!(out["solves"][0]["model_status"], status, "{term}");
     }
 }
+
+fn statuses(source: &str) -> [u64; 2] {
+    let out = solve_source(source);
+    let result = &out["solves"][0];
+    ["model_status", "solve_status"].map(|k| result[k].as_u64().unwrap())
+}
+
+#[test]
+fn constraints_and_flat_hessians_do_not_hide_a_saddle() {
+    if !opengams_native::precise::available()
+        || opengams_native::dense::symmetric(vec![1.], 1).is_err()
+    {
+        return;
+    }
+    let model = |objective: &str, row: &str| {
+        statuses(&format!(
+            "set i/i1*i17/; variables x(i),z; equations f,g; x.lo(i)=-1; x.up(i)=1;
+             f.. z=e={objective}; g.. {row}; model m/all/; solve m using nlp min z;"
+        ))
+    };
+    let slack = "x('i1')=l=10";
+    let pair = |c: f64| format!("sum(i,sqr(x(i)))-{c}*x('i1')*x('i2')");
+    assert_eq!(model(&pair(3.), slack), [7, 4]);
+    assert_eq!(model(&pair(1.), slack), [2, 1]);
+    // The same saddle is a minimum along an active row.
+    assert_eq!(model(&pair(3.), "x('i1')+x('i2')=e=0"), [2, 1]);
+    let quartic = |c: f64| format!("sum(i,power(x(i),4))-{c}*sqr(x('i1'))*sqr(x('i2'))");
+    assert_eq!(model(&quartic(3.), slack), [7, 4]);
+    assert_eq!(model(&quartic(1.5), slack), [2, 1]);
+}
+
+#[test]
+fn an_unbounded_objective_needs_a_point_without_violation() {
+    if !opengams_native::precise::available() {
+        return;
+    }
+    for (bound, unbounded) in [("-5e-7", false), ("2", true)] {
+        let found = statuses(&format!(
+            "variables x,y,z; equations o,c; o.. z=e=y; c.. sqr(x)=l={bound};
+             model m/all/; solve m using nlp min z;"
+        ));
+        assert_eq!(found == [3, 1], unbounded, "{bound}: {found:?}");
+    }
+}

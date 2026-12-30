@@ -13,8 +13,9 @@ mod prices;
 mod ray;
 mod refine;
 mod rounding;
+mod saddle;
 mod stationarity;
-use crate::proof::uncertainty;
+use crate::proof::{self, uncertainty};
 mod units;
 mod verify;
 
@@ -343,7 +344,7 @@ impl<'a> Model<'a> {
             if v.raw < 1e-3
                 && v.scaled < 1e-3
                 && (inner == Stop::Diverging || x.iter().any(|a| a.abs() > 1e9))
-                && self.blowup(&x, &objective, initial.f, inner)
+                && self.blowup(&x, &objective, initial.f, inner, clock)
             {
                 unbounded = true;
                 break;
@@ -636,8 +637,9 @@ fn solve_inner(p: &Problem, s: &Solve, refine: bool) -> Result<Solution> {
     }
     // Refined and rescaled candidates need the same final check in
     // original units. First-order stationarity alone also holds at saddles.
-    if solution.model_status == 2
-        && Model::new(p, s.maximize).box_curvature(&solution.primal, &clock, s.line) != Some(true)
+    if !proof::quadratic::supports(p, &solution)
+        || solution.model_status == 2
+            && Model::new(p, s.maximize).minimum(&solution, &clock, s.line) != Some(true)
     {
         solution.model_status = 7;
         solution.solve_status = if clock.expired() { 3 } else { 4 };
