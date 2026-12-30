@@ -337,9 +337,13 @@ class TestOpengamsIpoptMetadata(unittest.TestCase):
         self.assertIn("dependencies = []", pyproject)
         self.assertIn('requires = ["setuptools>=77"]', pyproject)
 
-        # Version stays synced with root opengams package.
-        self.assertEqual(opengams_ipopt.__version__, ROOT_VERSION)
-        self.assertEqual(bundle_ipopt.read_package_version(PKG_ROOT), ROOT_VERSION)
+        # The package keeps its version while its library does not change.
+        # OpenGAMS asks for exactly this version or a newer one.
+        version = opengams_ipopt.__version__
+        self.assertEqual(bundle_ipopt.read_package_version(PKG_ROOT), version)
+        wanted = re.findall(r'"opengams-ipopt>=([^;]+);', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(wanted, [version] * 3)
+        self.assertLessEqual([int(n) for n in version.split(".")], [int(n) for n in ROOT_VERSION.split(".")])
 
     def test_license_and_readme_hygiene(self) -> None:
         self.assertTrue((PKG_ROOT / "LICENSE").is_file())

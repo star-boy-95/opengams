@@ -1,0 +1,445 @@
+//! Variables and equations share five sparse fields. Ordinary writes keep
+//! exceptions to the default. Solver records preserve explicit zeroes.
+use crate::arithmetic::{self, Op, number};
+use crate::source::Mode;
+mod bulk;
+mod declaration;
+use crate::ast::*;
+use crate::error::{Diagnostic, Result};
+use crate::index::Domain;
+use crate::runtime::{Env, Runtime};
+use crate::store::records;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const LEVEL: usize = 0;
+pub const MARGINAL: usize = 1;
+pub const LOWER: usize = 2;
+pub const UPPER: usize = 3;
+pub const SCALE: usize = 4;
+pub const NAMES: [&str; 5] = ["level", "marginal", "lower", "upper", "scale"];
+
+#[derive(Debug)]
+pub struct Fields {
+    pub domain: Vec<String>,
+    pub description: String,
+    pub kind: String,
+    pub base: [f64; 5],
+    pub defaults: [f64; 5],
+    pub values: [BTreeMap<Key, f64>; 5],
+    pub equation: bool,
+    pub scalar: bool,
+    pub declared_domain: bool,
+    pub loaded_type: bool,
+    // Whether a record may hold NA, UNDF or an infinity. Overwriting
+    // the record does not take this back.
+    nonfinite: [bool; 5],
+    explicit_bounds: BTreeSet<(usize, Key)>,
+    equation_data: BTreeMap<Key, [Option<f64>; 5]>,
+    loaded: BTreeSet<Key>,
+}
+impl Fields {
+    pub fn new(item: &Declaration, domain: Vec<String>) -> Self {
+        let mut f = Self {
+            domain,
+            description: item.description.clone(),
+            kind: String::new(),
+            base: [0.0, 0.0, 0.0, 0.0, 1.0],
+            defaults: [0.0, 0.0, 0.0, 0.0, 1.0],
+            values: Default::default(),
+            equation: item.kind == SymbolKind::Eq,
+            scalar: false,
+            declared_domain: !item.domain.is_empty(),
+            loaded_type: false,
+            nonfinite: [false; 5],
+            explicit_bounds: Default::default(),
+            equation_data: Default::default(),
+            loaded: Default::default(),
+        };
+        f.set_type(if item.subtype.is_empty() {
+            "free"
+        } else {
+            &item.subtype
+        });
+        f
+    }
+    pub fn set_type(&mut self, kind: &str) {
+        let (lo, up) = match kind {
+            "positive" | "integer" | "g" => (0.0, f64::INFINITY),
+            "negative" | "l" => (f64::NEG_INFINITY, 0.0),
+            "binary" => (0.0, 1.0),
+            "e" => (0.0, 0.0),
+            _ => (f64::NEG_INFINITY, f64::INFINITY),
+        };
+        self.kind = kind.into();
+        for (n, x) in [(LOWER, lo), (UPPER, up)] {
+            if !self.covered(n) {
+                self.defaults[n] = x;
+            }
+            self.base[n] = x;
+        }
+    }
+    pub fn discrete(&self) -> bool {
+        matches!(self.kind.as_str(), "binary" | "integer")
+    }
+    pub fn which(&self, name: &str, attr: &str, line: usize) -> Result<Option<usize>> {
+        Ok(Some(match attr {
+            "l" => LEVEL,
+            "m" => MARGINAL,
+            "lo" => LOWER,
+            "up" => UPPER,
+            "scale" => SCALE,
+            "prior" if self.discrete() => SCALE,
+            "prior" => {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!(
+                        "{name}.prior: only binary and integer variables have a branching priority"
+                    ),
+                ));
+            }
+            _ => return Ok(None),
+        }))
+    }
+    pub fn get(&self, field: usize, key: &[Label]) -> f64 {
+        self.values[field]
+            .get(key)
+            .copied()
+            .unwrap_or(self.defaults[field])
+    }
+    pub fn bounds(&self, key: &[Label]) -> (f64, f64) {
+        let lo = self.get(LOWER, key);
+        let up = self.get(UPPER, key);
+        if self.kind == "binary" {
+            (lo.max(0.0), up.min(1.0))
+        } else {
+            (lo, up)
+        }
+    }
+    pub fn write(&mut self, field: usize, key: Key, x: f64) {
+        if x.to_bits() == self.defaults[field].to_bits() {
+            self.values[field].remove(&key);
+        } else {
+            self.keep(field, key, x);
+        }
+    }
+    /// Keep a record even if it equals the default.
+    pub(crate) fn keep(&mut self, field: usize, key: Key, x: f64) {
+        self.nonfinite[field] |= !x.is_finite();
+        self.values[field].insert(key, x);
+    }
+    pub(crate) fn special(&self, field: usize) -> bool {
+        self.nonfinite[field] || !self.defaults[field].is_finite()
+    }
+    pub fn derived(&self, attr: &str, k: &[Label], line: usize) -> Result<f64> {
+        let (lo, up) = self.bounds(k);
+        Self::derive(attr, self.get(LEVEL, k), lo, up, line)
+    }
+    pub(crate) fn derive(attr: &str, level: f64, lo: f64, up: f64, line: usize) -> Result<f64> {
+        let excess = |a, b| -> Result<f64> {
+            let v = arithmetic::binary(Op::Sub, a, b, line)?;
+            Ok(if v > 0.0 || v.is_nan() { v } else { 0.0 })
+        };
+        match attr {
+            "range" => arithmetic::binary(Op::Sub, up, lo, line),
+            "slacklo" => excess(level, lo),
+            "slackup" => excess(up, level),
+            "slack" | "infeas" => {
+                let (a, b) = if attr == "slack" {
+                    (excess(level, lo)?, excess(up, level)?)
+                } else {
+                    (excess(lo, level)?, excess(level, up)?)
+                };
+                Ok(if a.is_nan() {
+                    a
+                } else if b.is_nan() {
+                    b
+                } else if attr == "slack" {
+                    a.min(b)
+                } else {
+                    a.max(b)
+                })
+            }
+            _ => Err(Diagnostic::gap(line, "derived field")),
+        }
+    }
+    pub fn keys(&self) -> BTreeSet<&Key> {
+        self.values.iter().flat_map(|x| x.keys()).collect()
+    }
+    pub fn snapshot(&self, labels: &Labels) -> Value {
+        let mut obj = json!({"domain":self.domain,"description":self.description,"type":self.kind,"defaults":self.defaults.map(number)});
+        for (i, name) in NAMES.iter().enumerate() {
+            obj[*name] = Value::Array(records(labels, &self.values[i]));
+        }
+        obj
+    }
+}
+
+impl Runtime<'_> {
+    pub fn field(&self, name: &str) -> Option<&Fields> {
+        self.vars.get(name).or_else(|| self.eqs.get(name))
+    }
+    fn attr<'a>(&self, r: &'a Reference) -> &'a str {
+        if r.attr.is_empty() {
+            let modes = self.source.modes(r.line);
+            if modes.has(Mode::DotScale) {
+                return "scale";
+            }
+            if modes.has(Mode::DotL) {
+                return "l";
+            }
+        }
+        &r.attr
+    }
+    /// Whether a number can be read from the field that a reference names.
+    pub(crate) fn readable(&self, r: &Reference, f: &Fields) -> Result<Option<usize>> {
+        let name = &r.name;
+        let attr = self.attr(r);
+        let line = r.line;
+        if attr.is_empty() {
+            let what = if f.equation { "Equation" } else { "Variable" };
+            return Err(Diagnostic::eval(
+                line,
+                format!(
+                    "{what} '{name}' cannot be referenced in a numeric expression without an attribute suffix (use {name}.l, {name}.m, {name}.lo, or {name}.up)"
+                ),
+            ));
+        }
+        let which = f.which(name, attr, line)?;
+        if which.is_none() && !matches!(attr, "range" | "slacklo" | "slackup" | "slack" | "infeas")
+        {
+            let kind = if f.equation { "equation" } else { "variable" };
+            return Err(Diagnostic::eval(
+                line,
+                format!("Unknown attribute '.{attr}' on {kind} '{name}'"),
+            ));
+        }
+        Ok(which)
+    }
+    pub fn field_value(&self, r: &Reference, f: &Fields, env: &Env) -> Result<f64> {
+        let (name, line) = (&r.name, r.line);
+        let which = self.readable(r, f)?;
+        let Some(k) = self.key(&r.args, env)? else {
+            return Ok(if which == Some(SCALE) { 1.0 } else { 0.0 });
+        };
+        self.validate_key(name, &f.domain, &k, line, f.declared_domain)?;
+        self.field_at(r, f, which, &k)
+    }
+
+    /// The caller has already checked the domain. Both prepared reads
+    /// and ordinary evaluation must consult pending results first.
+    pub(crate) fn field_at(
+        &self,
+        r: &Reference,
+        f: &Fields,
+        which: Option<usize>,
+        k: &Key,
+    ) -> Result<f64> {
+        let name = &r.name;
+        let attr = self.attr(r);
+        let line = r.line;
+        let kind = if f.equation { "equation" } else { "variable" };
+        if let Some(fields) = self.pending_fields(name, f, k) {
+            if let Some(n) = which
+                && let Some(&v) = fields.get(n)
+            {
+                return Ok(v);
+            }
+            if matches!(attr, "range" | "slacklo" | "slackup" | "slack" | "infeas") {
+                return Fields::derive(attr, fields[LEVEL], fields[LOWER], fields[UPPER], line);
+            }
+        }
+        match which {
+            Some(LOWER) => Ok(f.bounds(k).0),
+            Some(UPPER) => Ok(f.bounds(k).1),
+            Some(n) => Ok(f.get(n, k)),
+            None if matches!(attr, "range" | "slacklo" | "slackup" | "slack" | "infeas") => {
+                f.derived(attr, k, line)
+            }
+            None => Err(Diagnostic::eval(
+                line,
+                format!("Unknown attribute '.{attr}' on {kind} '{name}'"),
+            )),
+        }
+    }
+
+    pub fn assign_field(
+        &mut self,
+        r: &Reference,
+        cond: Option<Id>,
+        value: Id,
+        env: &Env,
+    ) -> Result<()> {
+        let line = r.line;
+        let name = &r.name;
+        let attr = self.attr(r);
+        if attr.is_empty() {
+            return Err(Diagnostic::eval(
+                line,
+                format!(
+                    "Cannot assign directly to variable '{name}'; use {name}.l, .lo, .up, .fx, or .m"
+                ),
+            ));
+        }
+        let f = self
+            .field(name)
+            .ok_or_else(|| Diagnostic::gap(line, "unknown field"))?;
+        let kind = if f.equation { "equation" } else { "variable" };
+        let which = f.which(name, attr, line)?;
+        if which.is_none() && (attr != "fx" || f.equation) {
+            return Err(Diagnostic::eval(
+                line,
+                format!("Unknown {kind} attribute '.{attr}' on '{name}'"),
+            ));
+        }
+        self.check_assignment(r, cond, value, env)?;
+        let mut plan = Domain::build(self, &r.args, env, false, r.line)?;
+        plan.filters.extend(cond);
+        plan.unordered = true;
+        if let Some(bulk) = bulk::prepare(self, &plan, r, which, value) {
+            if let Some(out) = self.vars.get_mut(name).or_else(|| self.eqs.get_mut(name)) {
+                bulk.apply(out);
+            }
+            return Ok(());
+        }
+        let mut staged = Vec::new();
+        let validate = self.key_check(name, &f.domain, line, f.declared_domain);
+        // A default value needs no record, unless there is one to remove.
+        let sparse = which.filter(|_| attr != "scale" && plan.one_to_one(self, &r.args));
+        let mut rhs = crate::index::AssignmentValue::prepare(self, &plan, value);
+        plan.walk_field(self, env, r, value, &mut |scope| {
+            let Some(k) = self.key(&r.args, scope)? else {
+                return Ok(());
+            };
+            validate(&k)?;
+            let v = rhs.evaluate(self, scope)?;
+            if let Some(n) = sparse
+                && v.to_bits() == f.defaults[n].to_bits()
+                && !v.is_nan()
+                && !f.values[n].contains_key(&k)
+            {
+                return Ok(());
+            }
+            crate::runtime::check_records(staged.len(), line)?;
+            staged.push((k, v));
+            Ok(())
+        })?;
+        drop(validate);
+        // Evaluate the entire right hand side before checking the records.
+        // An expression error in a later row takes precedence over a bad
+        // field value, and no part of the assignment has taken effect yet.
+        if attr == "scale" && f.discrete() {
+            for (key, value) in &staged {
+                f.check_scale(name, key, *value, line)?;
+            }
+        }
+        for &(_, v) in &staged {
+            if v.is_nan() {
+                let field = if attr == "prior" { "scale" } else { attr };
+                return Err(Diagnostic::eval(
+                    line,
+                    format!("NaN is not allowed for {name}.{field}"),
+                ));
+            }
+            if attr == "fx" && !v.is_finite() {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!("Variable bound {name}.fx must be finite, got {v}"),
+                ));
+            }
+        }
+        self.flush_grid()?;
+        let out = self
+            .vars
+            .get_mut(name)
+            .or_else(|| self.eqs.get_mut(name))
+            .ok_or_else(|| Diagnostic::gap(line, "unknown assignment field"))?;
+        if out.domain.is_empty() {
+            out.scalar = true;
+        }
+        for (key, x) in staged {
+            if let Some(i) = which {
+                out.write(i, key, x);
+            } else {
+                out.write(LOWER, key.clone(), x);
+                out.write(UPPER, key.clone(), x);
+                out.write(LEVEL, key, x);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Job, run};
+    use serde_json::json;
+    #[test]
+    fn inferred_arity_survives_writing_defaults() {
+        for (src, want) in [
+            (
+                "variable w; w.l=0; w.m('u')=7;",
+                "Index arity mismatch for scalar 'w': expected 0, got 1",
+            ),
+            (
+                "equation e; e.scale('u')=1; e.l=0;",
+                "Index arity mismatch for 'e': expected 1, got 0",
+            ),
+            (
+                "set i /u/; variable w(i); w.up=2;",
+                "Index arity mismatch for 'w': expected 1, got 0 (GAMS error 148). It is declared as w(i)",
+            ),
+        ] {
+            let v = run(&Job {
+                source: src.into(),
+                ..Job::default()
+            });
+            assert_eq!(v["error"]["message"], want, "{v}");
+        }
+    }
+    #[test]
+    fn fix_and_remove_default() {
+        let v=run(&Job{source:"set i /a,b/; positive variable x(i); x.l(i)=3; x.fx('a')=0; x.lo('b')=2; display x.l,x.up;".into(),..Job::default()});
+        let state = &v["state"];
+        assert_eq!(state["vars"]["x"]["level"], json!([[["b"], 3.0]]), "{v}");
+        assert_eq!(state["vars"]["x"]["lower"], json!([[["b"], 2.0]]));
+        assert_eq!(state["displays"][1]["default"], "INF");
+    }
+    #[test]
+    fn nonfinite_assignments_fail_after_evaluating_all_rows() {
+        for (src, want) in [
+            (
+                "set i /a,b/; variable x(i); x.fx(i)=inf;",
+                "Variable bound x.fx must be finite, got inf",
+            ),
+            (
+                "integer variable x; x.prior=na;",
+                "NaN is not allowed for x.scale",
+            ),
+            ("equation e; e.l=na;", "NaN is not allowed for e.l"),
+            (
+                "set i /a,b/; variable x(i); x.l(i)=ifthen(ord(i)=1,na,1/0);",
+                "Division by zero",
+            ),
+        ] {
+            let v = run(&Job {
+                source: src.into(),
+                ..Job::default()
+            });
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(want)),
+                "{v}"
+            );
+        }
+    }
+    #[test]
+    fn priority_guard() {
+        let v = run(&Job {
+            source: "integer variable x;x.prior=inf;x.scale=2;".into(),
+            ..Job::default()
+        });
+        assert_eq!(v["error"]["kind"], "EvaluationError", "{v}");
+    }
+}

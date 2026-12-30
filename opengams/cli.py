@@ -29,7 +29,6 @@ from opengams.lang.runtime import ExecutionContext, GAMSRuntime
 from opengams.models import get_library_model_source, list_library_models
 from opengams.reporting.listing import context_to_dict, generate_listing
 from opengams.solvers.external import export_cplex_lp, export_mps
-from opengams.solvers.registry import DEFAULT_REGISTRY
 from opengams.studio.server import _program_needs_full_execution
 
 
@@ -212,10 +211,12 @@ def _cmd_export(args: argparse.Namespace) -> int:
         raise OpenGAMSError("export writes OGDX JSON, not binary GDX: use `opengams run --ogdx file.gdx`, or a .json name")
     overrides = _parse_param_overrides(args.param or [])
     options = _source_options(args, path)
-    program = parse_gams(read_source(str(path)), **options)
-
+    source = read_source(str(path))
     fmt = args.format.lower()
-    check_only = fmt != "json" and not _program_needs_full_execution(program)
+    # LP/MPS export inspects and executes the same parsed program. Never
+    # preprocess twice, as directives can already have performed writes.
+    program = None if fmt == "json" else parse_gams(source, **options)
+    check_only = program is not None and not _program_needs_full_execution(program)
 
     rt = GAMSRuntime(
         forced_solver=getattr(args, "solver", None),
@@ -223,7 +224,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
         check_only=check_only,
         **options,
     )
-    ctx = rt.run_program(program)
+    ctx = rt.run_source(source) if program is None else rt.run_program(program)
     _validate_param_overrides(overrides, ctx)
 
     if fmt == "json":
@@ -244,10 +245,14 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
 
 def _cmd_solvers(args: argparse.Namespace) -> int:
-    solvers = DEFAULT_REGISTRY.list_solvers()
+    from opengams._backend import solvers as offered
+
+    engine, solvers = offered()
     if args.json:
         _print_result(json.dumps(solvers, indent=2))
         return 0
+    if engine:
+        _print_result(f"Engine: {engine}\n")
     _print_result(f"{'SOLVER':<12} {'STATUS':<12} {'TYPES':<20} DESCRIPTION")
     _print_result("-" * 80)
     for s in solvers:

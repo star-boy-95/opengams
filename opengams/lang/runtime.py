@@ -448,6 +448,7 @@ class GAMSRuntime:
         self._modes: Optional[ModeLog] = None
         self._had_skipped_solve = False
         self.ctx = ExecutionContext(base_dir=base_dir)
+        self.ran_in_rust = False
         self.record_solve = record_solve
         self.model_results_read: set[str] = set()  # only the current statement, including short-circuit conditions
         self.system = SystemState()
@@ -469,6 +470,12 @@ class GAMSRuntime:
         self._gdx: dict[str, str] = {}  # files named by put_utility 'gdxin' and 'gdxout'
 
     def run_source(self, source: str) -> ExecutionContext:
+        from opengams._backend import run
+
+        ctx = run(self, source)
+        return self.run_in_python(source) if ctx is None else ctx
+
+    def run_in_python(self, source: str) -> ExecutionContext:
         program = parse_gams(
             source,
             base_dir=self.base_dir,
@@ -480,6 +487,9 @@ class GAMSRuntime:
         return self.run_program(program)
 
     def run_program(self, program: ast.Program) -> ExecutionContext:
+        from opengams._backend import check_continuation
+
+        check_continuation(self)
         self._program, self._python, self._dimensions = program, None, None
         self._settled.update((name, self.ctx.set_dimension(symbol)) for name, symbol in self.ctx.sets.items())
         for table in (self.ctx.params, self.ctx.vars, self.ctx.eqs):  # what an earlier program left

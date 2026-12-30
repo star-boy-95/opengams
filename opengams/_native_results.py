@@ -1,0 +1,215 @@
+"""Decode the engine's Detailed observation without executing any statements."""
+
+from __future__ import annotations
+
+from opengams import errors
+from opengams.gdx.model import EPS, FIELDS, NA, UNDF, fold_label
+from opengams.ir import (
+    EqSense,
+    EquationIR,
+    ModelStatus,
+    ObjSense,
+    OptimizationProblem,
+    ProblemType,
+    SolveResult,
+    SolveStatus,
+    VariableIR,
+    VarType,
+)
+from opengams.lang.ad import (
+    SMOOTH_UNARY_FUNCS,
+    NLBinOp,
+    NLConst,
+    NLSmoothMin,
+    NLSmoothUnary,
+    NLUnaryOp,
+    NLVar,
+    format_affine_equation,
+)
+from opengams.lang.runtime import (
+    DisplayRecord,
+    ExecutionContext,
+    Match,
+    ModelSymbol,
+    SolveRecord,
+)
+from opengams.lang.storage import EqSymbol, ParamSymbol, SetSymbol, VarSymbol
+
+_SPECIAL = {"EPS": EPS, "NA": NA, "UNDF": UNDF, "INF": float("inf"), "-INF": float("-inf")}
+
+
+_HIGHS = {1: "HighsModelStatus.kOptimal", 3: "HighsModelStatus.kUnbounded",
+          4: "HighsModelStatus.kInfeasible", 10: "HighsModelStatus.kInfeasible"}
+_ENDINGS = {1: "Optimal solution found", 2: "Locally optimal solution found", 3: "Model is unbounded",
+            4: "Model is infeasible", 5: "No feasible point found near the start", 8: "Integer solution found",
+            10: "Model is infeasible", 16: "Solution found"}
+_STOPS = {2: "Stopped at the iteration limit", 3: "Stopped at the time limit"}
+
+
+def diagnostic(d, unsupported=False):
+    kind = errors.NotSupportedError if unsupported else getattr(errors, d["kind"], errors.OpenGAMSError)
+    message = ("Not supported by the Rust engine: " if unsupported else "") + d["message"]
+    if not issubclass(kind, errors.SourceError):
+        return kind(message)
+    exc = kind(message, d["line"])
+    exc.col = d["col"]
+    return exc.locate(errors.SourceOrigin(d["file"], d["line"], tuple(map(tuple, d["chain"]))))
+
+
+def number(value):
+    return _SPECIAL[value] if isinstance(value, str) else value
+
+
+def records(rows):
+    return {tuple(key): number(x) for key, x in rows}
+
+
+def expression(steps):
+    stack = []
+    for kind, arg in steps:
+        if kind == "number":
+            stack.append(NLConst(number(arg)))
+        elif kind == "column":
+            stack.append(NLVar(arg))
+        elif kind == "unary":
+            stack.append(NLUnaryOp(arg, stack.pop()))
+        elif kind == "smooth":
+            mu, right, left = stack.pop(), stack.pop(), stack.pop()
+            stack.append(NLSmoothMin(arg, left, right, mu.value))
+        elif kind == "binary":
+            right, left = stack.pop(), stack.pop()
+            if arg in SMOOTH_UNARY_FUNCS:
+                stack.append(NLSmoothUnary(arg, left, right.value))
+            else:
+                stack.append(NLBinOp(arg, left, right))
+        else:
+            raise errors.NotSupportedError(f"Not supported by the Rust engine: expression step {kind}")
+    node, = stack
+    return node
+
+
+def solve(ctx, item):
+    data = item["problem"]
+    report = named(item["report"])
+    objective = data["objective"]
+    problem = OptimizationProblem(
+        item["model"], ProblemType(item["type"]), ObjSense.MAX if data["maximize"] else ObjSense.MIN,
+        objective, 0 if objective else -1, options=data["options"],
+    )
+    for j, ((name, key), col) in enumerate(zip(item["columns"], data["columns"], strict=True)):
+        kind = VarType(col["type"])
+        if item["type"] in ("rmip", "rminlp", "rmiqcp") and kind in (VarType.BINARY, VarType.INTEGER):
+            kind = VarType.POSITIVE
+        problem.variables.append(VariableIR(
+            j, name, tuple(key), kind, number(col["lower"]), number(col["upper"]),
+            number(col["initial"]), col["description"], number(col["scale"]),
+        ))
+    names = ctx.full_names(problem.variables)
+    for i, ((name, key), row) in enumerate(zip(item["rows"], data["rows"], strict=True)):
+        eq = EquationIR(
+            i, name, tuple(key), EqSense(f"={row['sense']}="), rhs=number(row["rhs"]),
+            description=row["description"], scale=number(row["scale"]), level_shift=number(row["shift"]),
+            pair_col=-1 if row["pair"] is None else row["pair"],
+        )
+        if "terms" in row:
+            eq.linear_coeffs = {j: number(x) for j, x in row["terms"]}
+            eq.expr_text = format_affine_equation(eq.linear_coeffs, eq.rhs, eq.sense.value, names)
+        else:
+            eq.is_linear = False
+            eq.nl_node = expression(row["steps"])
+            eq.nl_eval = eq.nl_node.eval_and_grad
+            eq.expr_text = "<nonlinear expression>"
+        problem.equations.append(eq)
+    result = SolveResult(
+        report["solver_name"], SolveStatus(item["solve_status"]), ModelStatus(item["model_status"]),
+        objective_value=number(item["objective"]), best_bound=number(item["best_bound"]),
+        mip_gap=number(item["mip_gap"]), nodes=item["nodes"], iterations=report["iterations"],
+        solve_time=report["solve_time"], message="Model checked (solve skipped)" if item["solver"] == "check-only" else report["message"],
+        **{k: list(map(number, item[k])) for k in ("primal", "reduced_costs", "equation_levels", "duals")},
+    )
+    model = ctx.models[item["model"]]
+    model.last_problem, model.last_result = problem, result
+    return SolveRecord(item["line"], item["model"], problem, result)
+
+
+def named(report):
+    """Name the solver that ran, and say how the solve ended if the engine does not."""
+    solver, status = report["solver_name"], report["model_status_code"]
+    said = report.get("message", "")
+    if not said or said.endswith(": "):
+        text = _HIGHS.get(status) if solver in ("highs", "scipy") else _ENDINGS.get(status)
+        text = _STOPS.get(report["solve_status_code"], text or "No solution confirmed")
+        worst = report["max_residual"]
+        if worst and status not in (1, 2, 3, 8, 16):
+            text += f" (largest violation = {number(worst):.3e})"
+        report["message"] = said + text
+    if solver == "scipy":  # the same library, called with other settings
+        report["solver_name"] = "highs"
+        report["message"] += " (with the settings of SciPy)"
+    return report
+
+
+def context(out, rt):
+    s = out["state"]
+
+    def declared(table):
+        """The engine sends its tables sorted by name."""
+        return ((name, s[table][name]) for name in s["order"][table])
+
+    ctx = ExecutionContext(
+        page_width=int(rt._call_option(32767, 72, 32767, "pagewidth", "pw")),
+        base_dir=rt.base_dir, source=out["source"], title=s["title"], names=s["names"],
+        aliases=dict(declared("aliases")), acronyms=s["acronyms"], log=s["log"], values_read=out["values_read"],
+        labels={fold_label(label): label for label in s["labels"]}, options=s["options"] | s["solvers"],
+        display_formats={k: tuple(v) for k, v in s["formats"].items()},
+    )
+    for name, data in declared("sets"):
+        sym = SetSymbol(name, data["domain"], data["description"],
+                        singleton=data["singleton"], unordered=data["unordered"])
+        for key, desc in data["records"]:
+            sym.add(tuple(key), desc)
+        ctx.sets[name] = sym
+    initial = out["initial_params"] or {}
+    for table, target in ((initial, ctx.initial_params), (s["params"], ctx.params)):
+        for name in s["order"]["params"]:
+            if name not in table:
+                continue
+            data = table[name]
+            target[name] = ParamSymbol(name, data["domain"], data["description"], records(data["records"]),
+                                       is_scalar=not data["domain"], has_initial_data=name in initial)
+    ctx.applied_overrides = rt.param_overrides.keys() & ctx.params.keys()
+    ctx.unknown_param_overrides = sorted(rt.param_overrides.keys() - ctx.applied_overrides)
+    for table, target in (("vars", ctx.vars), ("eqs", ctx.eqs)):
+        for name, data in declared(table):
+            if table == "vars":
+                symbol = VarSymbol(name, data["domain"], VarType(data["type"]), data["description"])
+            else:
+                symbol = EqSymbol(name, data["domain"], data["description"], loaded_type=data["type"])
+            for attr, field, default in zip(FIELDS, symbol.fields(), data["defaults"], strict=True):
+                field.cover(number(default), ())
+                for key, value in data[attr]:
+                    field[tuple(key)] = number(value)
+            target[name] = symbol
+    for name, data in declared("models"):
+        pairs = {}
+        for eq, text in data["pairs"].items():
+            suffix = text.lstrip("-")[len(eq):]
+            names = (suffix[1:],) if suffix.startswith(".") else tuple(suffix[2:-1].split("|"))
+            pairs[eq] = Match(names, text.startswith("-"))
+        ctx.models[name] = ModelSymbol(
+            name, data["description"], data["equations"], data["excluded"], pairs, data["options"],
+            {k: number(v) for k, v in data["results"].items()}, defined=True,
+        )
+    for item in s["displays"]:
+        display = DisplayRecord(**item)
+        display.layout = tuple(display.layout)
+        display.default = number(display.default)
+        if display.kind == "SET":
+            display.data = list(map(tuple, display.data))
+        elif display.dim:
+            display.data = records(display.data)
+        elif display.label:
+            display.data = number(display.data)
+        ctx.displays.append(display)
+    ctx.solves = [solve(ctx, item) for item in out["solves"]]
+    return ctx

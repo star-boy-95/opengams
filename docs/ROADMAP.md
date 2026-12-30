@@ -28,6 +28,7 @@
 | Corrections | 0.6.3 | Equilibrium models (`MCP`) no longer end at a price of practically zero where an equation is undefined | [#171](https://github.com/star-boy-95/opengams/pull/171) |
 | Corrections | 0.6.4 | Shadow prices of integer models, and other differences found with published results of GAMS for 70 public models | [#175](https://github.com/star-boy-95/opengams/pull/175), [#176](https://github.com/star-boy-95/opengams/pull/176), [#177](https://github.com/star-boy-95/opengams/pull/177) |
 | Corrections | 0.6.5 | No wrong "optimal", "infeasible" or "unbounded" where numbers cancel almost completely | [#181](https://github.com/star-boy-95/opengams/pull/181), [#182](https://github.com/star-boy-95/opengams/pull/182), [#185](https://github.com/star-boy-95/opengams/pull/185) |
+| M10 | 0.7.0 | Optional engine in Rust for whole programs (`opengams-fast`); see the [guide](RUST_ENGINE.md). Corrections for balancing social accounting matrices and for equilibrium models | [#94](https://github.com/star-boy-95/opengams/issues/94), [#95](https://github.com/star-boy-95/opengams/issues/95), [#96](https://github.com/star-boy-95/opengams/issues/96), [#97](https://github.com/star-boy-95/opengams/issues/97), [#98](https://github.com/star-boy-95/opengams/issues/98), [#188](https://github.com/star-boy-95/opengams/issues/188), [#116](https://github.com/star-boy-95/opengams/issues/116) |
 
 [#22](https://github.com/star-boy-95/opengams/issues/22) is the tracking issue of these milestones. The [changelog](../CHANGELOG.md) lists all changes.
 
@@ -37,7 +38,6 @@ Issue [#104](https://github.com/star-boy-95/opengams/issues/104) has the complet
 
 | Milestone | Planned for | Content | Issues |
 |---|---|---|---|
-| M10 | 0.7.0 | Optional core in the language Rust: GDX, derivatives, calls to IPOPT | [#94](https://github.com/star-boy-95/opengams/issues/94), [#95](https://github.com/star-boy-95/opengams/issues/95), [#96](https://github.com/star-boy-95/opengams/issues/96), [#97](https://github.com/star-boy-95/opengams/issues/97), [#98](https://github.com/star-boy-95/opengams/issues/98) |
 | M11 | 0.8.0 | Rust for data and equation building. Target: as fast as GAMS (30 seconds or less for the baseline) | [#92](https://github.com/star-boy-95/opengams/issues/92), [#93](https://github.com/star-boy-95/opengams/issues/93), [#99](https://github.com/star-boy-95/opengams/issues/99), [#100](https://github.com/star-boy-95/opengams/issues/100), [#101](https://github.com/star-boy-95/opengams/issues/101) |
 | M12 | 0.9.0 | OpenGAMS in the browser, without installation and without internet | [#102](https://github.com/star-boy-95/opengams/issues/102), [#103](https://github.com/star-boy-95/opengams/issues/103), [#36](https://github.com/star-boy-95/opengams/issues/36) |
 

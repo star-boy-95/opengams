@@ -1,0 +1,414 @@
+//! Model result attributes and output records. Check-only runs leave all
+//! solution fields untouched while recording the generated model.
+mod point;
+mod report;
+use crate::arithmetic::{NA, number};
+use crate::ast::*;
+use crate::error::{Diagnostic, Result};
+use crate::fields::{LEVEL, LOWER, MARGINAL, UPPER};
+use crate::generate::Problem;
+use crate::runtime::Runtime;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug)]
+pub struct LocalCheck {
+    pub violation: f64,
+    pub kkt: f64,
+    pub complementarity: f64,
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct Solution {
+    pub solver: String,
+    /// Additional diagnostics for host-facing solve reports.
+    pub message: String,
+    /// Diagnostics at the final stationarity check, before small prices
+    /// are rounded to zero for the modeling language.
+    pub local_check: Option<LocalCheck>,
+    pub model_status: u8,
+    pub solve_status: u8,
+    pub objective: Option<f64>,
+    pub bound: Option<f64>,
+    pub gap: Option<f64>,
+    pub primal: Vec<f64>,
+    pub reduced: Vec<f64>,
+    pub levels: Vec<f64>,
+    pub duals: Vec<f64>,
+    pub iterations: i32,
+    pub nodes: i64,
+}
+
+impl Solution {
+    pub fn checked_model() -> Self {
+        Self {
+            solver: "check-only".into(),
+            model_status: 14,
+            solve_status: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Recompute violations at the solver's last point, including on
+    /// interruption. A missing or undefined activity has no statistics.
+    fn violations(&self, p: &Problem) -> Option<(f64, f64, f64)> {
+        if self.primal.is_empty()
+            || self.primal.len() != p.cols.len()
+            || !self.primal.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        if matches!(self.model_status, 1 | 2 | 8 | 16) {
+            return Some((0., 0., 0.));
+        }
+        let (mut count, mut total, mut worst) = (0., 0., 0f64);
+        let mut add = |amount: f64| {
+            if amount > 1e-6 {
+                count += 1.;
+                total += amount;
+                worst = worst.max(amount);
+            }
+        };
+        for (v, &x) in p.cols.iter().zip(&self.primal) {
+            add((v.lo - x).max(x - v.up));
+        }
+        for r in p.rows.iter().filter(|r| r.sense != "n") {
+            let residual = r.residual(&self.primal).ok()?;
+            if !residual.is_finite() {
+                return None;
+            }
+            add(match r.sense {
+                "l" => residual,
+                "g" => -residual,
+                _ => residual.abs(),
+            });
+        }
+        Some((count, total, worst))
+    }
+
+    fn attrs(&self, s: &Solve, p: &Problem, iteration: f64) -> BTreeMap<String, f64> {
+        let models = "lp mip rmip nlp mcp mpec rmpec cns dnlp rminlp minlp qcp miqcp rmiqcp emp";
+        let proc = models
+            .split_whitespace()
+            .position(|k| k == s.kind)
+            .map_or(0, |i| i + 1);
+        let mut out = BTreeMap::new();
+        for k in
+            "handle domusd numdepnd numvarproj rescalc resderiv resin resout".split_whitespace()
+        {
+            out.insert(k.into(), 0.0);
+        }
+        for k in "robj sysident sysver rngbndmax rngbndmin rngmatmax rngmatmin rngrhsmax rngrhsmin"
+            .split_whitespace()
+        {
+            out.insert(k.into(), NA);
+        }
+        let nl = if p.rows.iter().any(|r| r.affine.is_none()) {
+            NA
+        } else {
+            0.0
+        };
+        let optimal = matches!(self.model_status, 1 | 2 | 16);
+        let mut redefined = 0;
+        if s.kind == "mcp" && optimal {
+            for r in &p.rows {
+                if let Some(&v) = r.pair.and_then(|j| self.reduced.get(j)) {
+                    let gap = match r.sense {
+                        "e" => v.abs(),
+                        "g" => -v,
+                        "l" => v,
+                        _ => 0.,
+                    };
+                    redefined += usize::from(gap > 1e-6);
+                }
+            }
+        }
+        let (count, total, worst) = {
+            #[cfg(feature = "native")]
+            if s.kind == "mcp" && !optimal && !self.primal.is_empty() {
+                crate::mcp::certificate::failures(p, &self.primal)
+                    .map(|v| (v.count as f64, v.total, v.worst))
+            } else {
+                self.violations(p)
+            }
+            #[cfg(not(feature = "native"))]
+            self.violations(p)
+        }
+        .unwrap_or((NA, NA, NA));
+        let mean = if count.is_nan() {
+            NA
+        } else if count == 0. {
+            0.
+        } else {
+            total / count
+        };
+        let mut z = self
+            .objective
+            .unwrap_or(if s.kind == "cns" { 0. } else { NA });
+        if s.kind == "mcp"
+            && self.primal.len() == p.cols.len()
+            && self.reduced.len() == p.cols.len()
+            && self
+                .primal
+                .iter()
+                .chain(&self.reduced)
+                .all(|x| x.is_finite())
+        {
+            // Clamp the residual instead of subtracting nearly equal
+            // levels. A returned zero needs a confirmed solution.
+            let norm = p
+                .cols
+                .iter()
+                .zip(&self.primal)
+                .zip(&self.reduced)
+                .map(|((v, &x), &f)| (x - v.up).max(f.min(x - v.lo)).abs())
+                .fold(0., f64::max);
+            z = if norm != 0. || optimal { norm } else { NA };
+        }
+        let bound = self.bound.unwrap_or({
+            // A local optimum of a discrete model proves no bound.
+            if self.model_status == 1 && matches!(s.kind.as_str(), "mip" | "minlp" | "miqcp") {
+                z
+            } else {
+                NA
+            }
+        });
+        let gap = if self.primal.is_empty() {
+            NA
+        } else {
+            (z - bound).abs()
+        };
+        let rel = if gap == 0.0 {
+            0.0
+        } else if gap.is_nan() {
+            NA
+        } else {
+            gap / z.abs().max(bound.abs())
+        };
+        for (k, v) in [
+            ("solvestat", self.solve_status as f64),
+            ("modelstat", self.model_status as f64),
+            ("objval", z),
+            ("objest", bound),
+            ("absgap", if gap.is_nan() { NA } else { gap }),
+            ("relgap", rel),
+            ("iterusd", self.iterations as f64),
+            ("nodusd", self.nodes as f64),
+            ("numvar", p.cols.len() as f64),
+            ("numequ", p.rows.len() as f64),
+            (
+                "numdvar",
+                p.cols.iter().filter(|v| v.integer).count() as f64,
+            ),
+            ("numnz", p.nonzeros() as f64),
+            ("numredef", redefined as f64),
+            ("numinfes", count),
+            ("suminfes", total),
+            ("maxinfes", worst),
+            ("meaninfes", mean),
+            ("numnopt", if optimal { 0.0 } else { NA }),
+            (
+                "marginals",
+                f64::from(
+                    (if self.duals.is_empty() {
+                        &self.reduced
+                    } else {
+                        &self.duals
+                    })
+                    .iter()
+                    .any(|&v| !crate::arithmetic::is_na(v)),
+                ),
+            ),
+            ("line", s.line as f64),
+            ("procused", proc as f64),
+            (
+                "linkused",
+                p.options.get("solvelink").copied().unwrap_or(2.0),
+            ),
+            ("number", iteration),
+            ("numnlnz", nl),
+            ("numnlins", nl),
+        ] {
+            out.insert(k.into(), v);
+        }
+        out
+    }
+
+    fn record(&self, s: &Solve, p: &Problem, labels: &Labels) -> Value {
+        let values = |x: &[f64]| x.iter().copied().map(number).collect::<Vec<_>>();
+        let columns = p
+            .cols
+            .iter()
+            .map(|c| json!([c.name, labels.key(&c.key)]))
+            .collect::<Vec<_>>();
+        let rows = p
+            .rows
+            .iter()
+            .map(|r| json!([r.name, labels.key(&r.key)]))
+            .collect::<Vec<_>>();
+        json!({"model":s.name,"line":s.line,"type":s.kind,"solver":self.solver,"solve_status":self.solve_status,"model_status":self.model_status,
+            "objective":self.objective.map(number),"best_bound":self.bound.map(number),"mip_gap":self.gap.map(number),
+            "columns":columns,"rows":rows,"primal":values(&self.primal),"reduced_costs":values(&self.reduced),
+            "equation_levels":values(&self.levels),"duals":values(&self.duals)})
+    }
+}
+impl Solution {
+    pub(crate) fn attributes(
+        &self,
+        s: &Solve,
+        p: &Problem,
+        model: &crate::model::Model,
+        [generated, solved]: [f64; 2],
+    ) -> BTreeMap<String, f64> {
+        // An older handle may be collected after another solve has
+        // already advanced the model number or replaced its handle.
+        let number = model.results.get("number").copied().unwrap_or_default();
+        let handle = model.results.get("handle").copied().unwrap_or_default();
+        let mut attrs = self.attrs(s, p, number);
+        for (attr, v) in [
+            ("handle", handle),
+            ("resgen", generated),
+            ("resusd", solved),
+            ("etsolver", solved),
+            ("etsolve", generated + solved),
+            ("etalg", solved),
+        ] {
+            attrs.insert(attr.into(), v);
+        }
+        attrs
+    }
+}
+
+impl Runtime<'_> {
+    pub(crate) fn solve_times(
+        &self,
+        index: usize,
+        observed: [f64; 2],
+        line: usize,
+    ) -> Result<[f64; 2]> {
+        if let Some(times) = &self.options.solve_times {
+            times
+                .get(index)
+                .copied()
+                .filter(|pair| pair.iter().all(|x| x.is_finite() && *x >= 0.))
+                .ok_or_else(|| Diagnostic::gap(line, "missing or invalid solve clock reading"))
+        } else if self.options.check_only {
+            Ok([observed[0], 0.])
+        } else {
+            Ok(observed)
+        }
+    }
+    pub fn accept(
+        &mut self,
+        s: &Solve,
+        p: &Problem,
+        result: &Solution,
+        observed: [f64; 2],
+        record: bool,
+        sequence: f64,
+    ) -> Result<()> {
+        let times = self.solve_times(self.loads, observed, s.line)?;
+        self.loads += 1;
+        if !self.options.check_only {
+            for (j, col) in p.cols.iter().enumerate() {
+                let v = self
+                    .vars
+                    .get_mut(&col.name)
+                    .ok_or_else(|| Diagnostic::gap(s.line, "unknown result column"))?;
+                for (field, values) in [(LEVEL, &result.primal), (MARGINAL, &result.reduced)] {
+                    if let Some(&x) = values.get(j) {
+                        v.keep(field, col.key.clone(), x + 0.0);
+                    } else {
+                        v.reset(field, &col.key);
+                    }
+                }
+            }
+            for (i, row) in p.rows.iter().enumerate() {
+                let e = self
+                    .eqs
+                    .get_mut(&row.name)
+                    .ok_or_else(|| Diagnostic::gap(row.line, "unknown result row"))?;
+                for (field, values) in [(LEVEL, &result.levels), (MARGINAL, &result.duals)] {
+                    if let Some(&x) = values.get(i) {
+                        let shift = if field == LEVEL { row.level_shift } else { 0. };
+                        e.keep(field, row.key.clone(), x - shift + 0.0);
+                    } else {
+                        e.reset(field, &row.key);
+                    }
+                }
+                let (lo, up) = row.bounds();
+                e.keep(LOWER, row.key.clone(), lo - row.level_shift);
+                e.keep(UPPER, row.key.clone(), up - row.level_shift);
+            }
+        }
+        let m = self
+            .models
+            .list
+            .get_mut(&s.name)
+            .ok_or_else(|| Diagnostic::gap(s.line, "unknown result model"))?;
+        m.results = result.attributes(s, p, m, times);
+        if !record {
+            return self.save_point(s, p, sequence);
+        }
+        let elapsed = times[1];
+        if self.options.listing {
+            self.list_solve(s, p, result, elapsed);
+        }
+        use crate::Output;
+        let record = match self.options.output {
+            Output::Full => result.record(s, p, &self.labels),
+            Output::Summary => result.report(s, p, &self.labels, elapsed),
+            Output::Detailed | Output::Replay => {
+                let mut record = result.record(s, p, &self.labels);
+                if self.options.output == Output::Detailed {
+                    record["problem"] = report::problem(self, s, p);
+                    record["nodes"] = json!(result.nodes);
+                }
+                record["report"] = result.report(s, p, &self.labels, elapsed);
+                record
+            }
+        };
+        self.solves.push(record);
+        self.save_point(s, p, sequence)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Job, Options, run};
+    use serde_json::json;
+    #[test]
+    #[cfg(feature = "native")]
+    fn complementarity_objective_is_projected_and_free_prices_use_declaration_order() {
+        let v=run(&Job{source:"positive variable x; x.l=3; x.up=4; equation f; f..x=g=10; model p/f.x/;p.iterlim=0;option mcp=mcp; solve p using mcp;".into(),..Default::default()});
+        assert_eq!(v["state"]["models"]["p"]["results"]["objval"], 1., "{v}");
+        assert!(v["solves"][0]["objective"].is_null());
+        let v=run(&Job{source:"variables a,b; equations first,second; first..b=e=2; second..a=e=1; model m/all/; option mcp=mcp; solve m using mcp;".into(),..Default::default()});
+        let record = &v["solves"][0];
+        assert_eq!(record["columns"], json!([["b", []], ["a", []]]), "{v}");
+        assert_eq!(record["duals"][0], record["primal"][1]);
+        assert_eq!(record["duals"][1], record["primal"][0]);
+        assert_ne!(record["duals"][0], record["duals"][1]);
+    }
+
+    #[test]
+    #[cfg(feature = "native")]
+    fn infeasibility_does_not_leave_the_last_objective_in_the_model() {
+        let v=run(&Job{source:"variables x,z; equations cost,b; cost..z=e=2*x; b..x=g=4;model p/all/; option lp=simplex; solve p using lp min z; x.fx=1; solve p using lp min z;".into(),..Default::default()});
+        assert_eq!(v["state"]["models"]["p"]["results"]["objval"], "NA", "{v}");
+    }
+
+    #[test]
+    fn generation_keeps_first_use_and_drops_cancelled_columns() {
+        let v=run(&Job{source:"set i /b,a/; positive variable x(i); variables y,z; equations cost,lim(i); cost..z=e=sum(i,x(i))+y-y;lim(i)..x(i)=g=ord(i); model m/all/; solve m using lp min z;".into(),
+            options:Options{check_only:true,..Options::default()}});
+        assert_eq!(
+            v["solves"][0]["columns"],
+            json!([["z", []], ["x", ["b"]], ["x", ["a"]]]),
+            "{v}"
+        );
+        assert_eq!(v["solves"][0]["model_status"], 14);
+        assert_eq!(v["state"]["models"]["m"]["results"]["numnz"], 5.0);
+        assert_eq!(v["state"]["vars"], v["before"]["vars"]);
+    }
+}

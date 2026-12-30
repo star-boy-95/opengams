@@ -1,0 +1,262 @@
+//! Minimal HiGHS 1.x C ABI. The build checks that HighsInt is a 32-bit int.
+use crate::{Candidate, Limits, Linear, Result};
+use std::ffi::{CStr, c_char, c_void};
+use std::ptr::NonNull;
+
+type Ptr = *mut c_void;
+unsafe extern "C" {
+    fn Highs_create() -> Ptr;
+    fn Highs_destroy(h: Ptr);
+    fn Highs_setBoolOptionValue(h: Ptr, k: *const c_char, v: i32) -> i32;
+    fn Highs_setIntOptionValue(h: Ptr, k: *const c_char, v: i32) -> i32;
+    fn Highs_setDoubleOptionValue(h: Ptr, k: *const c_char, v: f64) -> i32;
+    fn Highs_setStringOptionValue(h: Ptr, k: *const c_char, v: *const c_char) -> i32;
+    fn Highs_passMip(
+        h: Ptr,
+        n: i32,
+        m: i32,
+        nnz: i32,
+        format: i32,
+        sense: i32,
+        offset: f64,
+        cost: *const f64,
+        lo: *const f64,
+        up: *const f64,
+        rlo: *const f64,
+        rup: *const f64,
+        start: *const i32,
+        index: *const i32,
+        value: *const f64,
+        integer: *const i32,
+    ) -> i32;
+    fn Highs_run(h: Ptr) -> i32;
+    #[cfg(has_highs_thread_scheduler)]
+    fn Highs_resetThreadScheduler(blocking: i32);
+    fn Highs_getModelStatus(h: Ptr) -> i32;
+    fn Highs_getObjectiveValue(h: Ptr) -> f64;
+    fn Highs_getSolution(h: Ptr, x: *mut f64, rc: *mut f64, level: *mut f64, dual: *mut f64)
+    -> i32;
+    fn Highs_getDoubleInfoValue(h: Ptr, k: *const c_char, v: *mut f64) -> i32;
+    fn Highs_getIntInfoValue(h: Ptr, k: *const c_char, v: *mut i32) -> i32;
+    fn Highs_getInt64InfoValue(h: Ptr, k: *const c_char, v: *mut i64) -> i32;
+}
+
+struct Instance(NonNull<c_void>);
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // SAFETY: exactly one Instance owns this non-null Highs_create result.
+        unsafe { Highs_destroy(self.0.as_ptr()) }
+    }
+}
+fn ok(status: i32) -> Result<()> {
+    if status < 0 {
+        Err("HiGHS rejected a call")
+    } else {
+        Ok(())
+    }
+}
+
+/// Rust's pointer to an empty slice is dangling. Pass C a null instead.
+fn input<T>(values: &[T]) -> *const T {
+    if values.is_empty() {
+        std::ptr::null()
+    } else {
+        values.as_ptr()
+    }
+}
+fn output<T>(values: &mut [T]) -> *mut T {
+    if values.is_empty() {
+        std::ptr::null_mut()
+    } else {
+        values.as_mut_ptr()
+    }
+}
+
+/// Before 1.16 all instances share one scheduler, so they take turns.
+#[cfg(not(has_highs_thread_scheduler))]
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(super) fn run(p: &Linear, limits: &Limits) -> Result<Candidate> {
+    #[cfg(not(has_highs_thread_scheduler))]
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: constructor takes no pointers. A null result is never passed on.
+    let h =
+        Instance(NonNull::new(unsafe { Highs_create() }).ok_or("cannot create HiGHS instance")?);
+    let ptr = h.0.as_ptr();
+    let n = p.cost.len();
+    let m = p.row_lower.len();
+    let mip = p.integer.contains(&1);
+    let requested = limits.threads.unwrap_or(1);
+    let threads = if cfg!(has_highs_thread_scheduler) {
+        requested
+    } else if requested == 0 || requested == 1 {
+        1
+    } else {
+        return Err("selecting HiGHS worker counts requires a per-thread scheduler");
+    };
+    if threads < 0
+        || (threads > 1
+            && threads as usize > std::thread::available_parallelism().map_or(1, |n| n.get()))
+    {
+        return Err("invalid HiGHS worker count");
+    }
+    // SAFETY: the owner lives until the end of this call. Keys and string
+    // values are static nul-terminated C strings. No callbacks are registered.
+    unsafe {
+        ok(Highs_setBoolOptionValue(ptr, c"output_flag".as_ptr(), 0))?;
+        ok(Highs_setIntOptionValue(ptr, c"threads".as_ptr(), threads))?;
+        let real = |key: &CStr, v| ok(Highs_setDoubleOptionValue(ptr, key.as_ptr(), v));
+        if !limits.default_feasibility {
+            real(c"primal_feasibility_tolerance", 1e-9)?;
+            real(c"dual_feasibility_tolerance", 1e-9)?;
+            real(c"mip_feasibility_tolerance", 1e-9)?;
+        }
+        if !limits.default_small_matrix {
+            real(c"small_matrix_value", 1e-12)?;
+        }
+        if let Some(t) = limits.time {
+            real(c"time_limit", t)?;
+        }
+        if let Some(g) = limits.relative_gap {
+            real(c"mip_rel_gap", g)?;
+        }
+        if let Some(g) = limits.absolute_gap {
+            real(c"mip_abs_gap", g)?;
+        }
+        if let Some(n) = limits.iterations {
+            ok(Highs_setIntOptionValue(
+                ptr,
+                c"simplex_iteration_limit".as_ptr(),
+                n,
+            ))?;
+        }
+        if let Some(n) = limits.nodes {
+            ok(Highs_setIntOptionValue(ptr, c"mip_max_nodes".as_ptr(), n))?;
+        }
+        if limits.disable_presolve {
+            ok(Highs_setStringOptionValue(
+                ptr,
+                c"presolve".as_ptr(),
+                c"off".as_ptr(),
+            ))?;
+        }
+    }
+    // SAFETY: Linear::validate checked every length, i32 conversion, CSR
+    // offset and column before entry. The borrowed arrays outlive the solve.
+    unsafe {
+        ok(Highs_passMip(
+            ptr,
+            n as i32,
+            m as i32,
+            p.values.len() as i32,
+            2,
+            if p.maximize { -1 } else { 1 },
+            0.0,
+            input(&p.cost),
+            input(&p.lower),
+            input(&p.upper),
+            input(&p.row_lower),
+            input(&p.row_upper),
+            input(&p.starts),
+            input(&p.indices),
+            input(&p.values),
+            input(&p.integer),
+        ))?;
+        let status = Highs_run(ptr);
+        // SAFETY: Highs_run is synchronous. We are still on its calling
+        // thread, outside any run, presolve or worker callback. The
+        // scheduler belongs to this thread, not to the solver instance.
+        // Release it even after a failed run so the next problem can
+        // request another size and no worker survives its owning job.
+        #[cfg(has_highs_thread_scheduler)]
+        Highs_resetThreadScheduler(1);
+        // A numerical failure during presolve, solve or postsolve
+        // terminates the search. HiGHS may still have an incumbent and
+        // a bound. Only continue to read those for explicit non-success
+        // model statuses. A failed API call can never authorize a claim.
+        if status < 0 && !matches!(Highs_getModelStatus(ptr), 3..=5 | 15) {
+            return Err("HiGHS failed without a solver termination status");
+        }
+    }
+    let mut primal = vec![0.0; n];
+    let mut reduced = vec![0.0; n];
+    let mut levels = vec![0.0; m];
+    let mut duals = vec![0.0; m];
+    let mut iterations = 0;
+    let mut nodes = 0;
+    let mut gap = f64::NAN;
+    let mut bound = 0.0;
+    let mut feasible = 0;
+    // SAFETY: each output buffer is distinct, initialized, and sized to the
+    // original columns or rows. Native info calls write one typed scalar.
+    let (status, objective) = unsafe {
+        let status = Highs_getModelStatus(ptr);
+        ok(Highs_getIntInfoValue(
+            ptr,
+            c"primal_solution_status".as_ptr(),
+            &mut feasible,
+        ))?;
+        if feasible == 2 {
+            ok(Highs_getSolution(
+                ptr,
+                output(&mut primal),
+                output(&mut reduced),
+                output(&mut levels),
+                output(&mut duals),
+            ))?;
+        } else {
+            primal.clear();
+            reduced.clear();
+            levels.clear();
+            duals.clear();
+        }
+        ok(Highs_getIntInfoValue(
+            ptr,
+            c"simplex_iteration_count".as_ptr(),
+            &mut iterations,
+        ))?;
+        if mip {
+            ok(Highs_getDoubleInfoValue(ptr, c"mip_gap".as_ptr(), &mut gap))?;
+            ok(Highs_getInt64InfoValue(
+                ptr,
+                c"mip_node_count".as_ptr(),
+                &mut nodes,
+            ))?;
+            ok(Highs_getDoubleInfoValue(
+                ptr,
+                c"mip_dual_bound".as_ptr(),
+                &mut bound,
+            ))?;
+        }
+        (status, Highs_getObjectiveValue(ptr))
+    };
+    let bound = (mip && bound.is_finite()).then_some(bound);
+    let gap = if gap.is_finite() {
+        Some(gap.max(0.0))
+    } else {
+        // Even a numerical stop can retain finite objective and dual
+        // estimates while omitting the relative gap. This is diagnostic
+        // information only. The model status still records the stop.
+        bound.filter(|_| objective.is_finite()).and_then(|b| {
+            let diff = (objective - b).abs();
+            let ratio = if diff <= 1e-12 {
+                0.
+            } else {
+                diff / objective.abs().max(1e-10)
+            };
+            ratio.is_finite().then_some(ratio)
+        })
+    };
+    Ok(Candidate {
+        status,
+        primal,
+        reduced,
+        levels,
+        duals,
+        objective,
+        bound,
+        gap,
+        iterations,
+        nodes,
+    })
+}

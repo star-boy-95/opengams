@@ -1,0 +1,260 @@
+"""Select a whole-program interpreter. Python is always the default."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import re
+import shutil
+import sys
+from importlib.util import find_spec
+from pathlib import Path
+
+from opengams._version import __version__
+from opengams.errors import NotSupportedError, OpenGAMSError
+
+
+logger = logging.getLogger(__name__)
+
+ABI = 5
+
+
+def choice():
+    mode = os.environ.get("OPENGAMS_BACKEND", "").strip().lower() or "python"
+    if mode not in ("python", "rust", "auto"):
+        raise OpenGAMSError("OPENGAMS_BACKEND must be python, rust or auto")
+    return mode
+
+
+def load():
+    """The installed Rust engine. An ImportError or OSError says why there is none."""
+    import opengams_fast as engine
+
+    version = getattr(engine, "__version__", None)
+    if version != __version__:
+        raise ImportError(
+            f"opengams-fast {version} does not match OpenGAMS {__version__}"
+        )
+    if getattr(engine, "ABI_VERSION", None) != ABI:
+        raise ImportError("opengams-fast was built for another version of OpenGAMS")
+    return engine
+
+
+def select():
+    mode = choice()
+    if mode == "python":
+        return mode, None
+    try:
+        return mode, load()
+    except (ImportError, OSError) as exc:
+        if mode == "rust":
+            raise OpenGAMSError(
+                f"Rust engine unavailable ({exc}). Install opengams-fast=={__version__} with pip, or set OPENGAMS_BACKEND=python"
+            ) from exc
+        fallback(f"Rust engine unavailable: {exc}")
+        return mode, None
+
+
+def fallback(reason, line=0, filename=None):
+    where = f" for {filename}" if filename else ""
+    where += f" line {line}" if line else ""
+    print(
+        " ".join(f"OpenGAMS: using Python{where} ({reason})".split()), file=sys.stderr
+    )
+
+
+def verification_limit(engine):
+    if engine.HAS_MPFR:
+        return ""
+    return "The math library (MPFR/GMP) in opengams-fast could not be loaded. Reinstall opengams-fast or set OPENGAMS_BACKEND=python"
+
+
+def _decode(raw):
+    reply = json.loads(raw)
+    if not isinstance(reply, dict) or not any(
+        k in reply for k in ("error", "unsupported", "state", "log")
+    ):
+        raise OpenGAMSError("Unexpected reply from the Rust engine")
+    return reply
+
+
+def invoke(engine, payload, host=None):
+    from opengams import _native_client
+
+    roots = [str(Path(p).resolve().parents[1]) for p in (__file__, engine.__file__)]
+    worker = Path(__file__).resolve().with_name("_native_worker.py")
+    try:
+        return _native_client.request(
+            [sys.executable, "-I", str(worker), *roots],
+            payload.encode(),
+            _decode,
+            host,
+        )
+    except (OSError, ValueError) as exc:
+        raise OpenGAMSError(f"The Rust engine failed: {exc}") from exc
+
+
+def _host_solvers():
+    """Solvers that are installed here but unknown to the engine. Importing them would slow down every run."""
+    modules = {"clarabel": ("clarabel", "numpy", "scipy"), "scip": ("pyscipopt",)}
+    programs = {"bonmin": "bonmin", "glpk": "glpsol"}
+    return [name for name, needed in modules.items() if all(map(find_spec, needed))] + [
+        name for name, program in programs.items() if shutil.which(program)
+    ]
+
+
+def solvers():
+    """The active engine's name, or "" for Python, and the solvers that programs can use."""
+    from opengams.solvers.registry import DEFAULT_REGISTRY
+
+    listed = DEFAULT_REGISTRY.list_solvers()
+    mode, engine = select()
+    if engine is None:
+        return "", listed
+    for s in listed:
+        name = s["name"]
+        s["description"] = s["description"].replace("pure-Python ", "")
+        if name == "highs":
+            s |= {"available": engine.HAS_HIGHS, "builtin": True, "description": "HiGHS LP/MIP solver, part of opengams-fast"}
+        elif name == "scipy":
+            s |= {"available": engine.HAS_HIGHS, "builtin": True, "description": "The same HiGHS, called with the settings of SciPy"}
+        elif name == "ipopt":
+            s["available"] = bool(os.environ.get("OPENGAMS_IPOPT_LIB")) or find_spec("opengams_ipopt") is not None
+        elif not s["builtin"] and s["available"]:
+            s["available"] = mode == "auto"
+            s["description"] += "; only with the Python engine"
+    return f"Rust {engine.__version__} (OPENGAMS_BACKEND={mode})", listed
+
+
+def check_continuation(rt):
+    """The context of a run in Rust lacks the equations' definitions, the
+    random stream and open files, so a later program could go wrong unnoticed."""
+    if rt.ran_in_rust:
+        raise NotSupportedError(
+            "A GAMSRuntime whose earlier program ran in the Rust engine cannot run another one. Put both "
+            "programs into one, or set OPENGAMS_BACKEND=python before the first and start again"
+        )
+
+
+def run(rt, source, *, manage_targets=None, on_report=None):
+    """Run the program in Rust, or return None if Python has to run it.
+
+    The engine works in the model's own folder. It parses the whole program
+    before the first statement, and it can take back its own file changes
+    until it asks for the first command or embedded code. If something is
+    not supported before that, ``auto`` starts again in Python. After that,
+    a second start would repeat the command, so it is an error.
+    """
+    check_continuation(rt)
+    mode, engine = select()
+    if engine is None:
+        return None
+    host_solvers = _host_solvers()
+    if str(rt.forced_solver or "").lower() in host_solvers:
+        reason = f"solver {rt.forced_solver} works only with the Python engine"
+        if mode == "auto":
+            fallback(reason, filename=rt.filename)
+            return None
+        raise NotSupportedError(f"Not supported by the Rust engine: {reason}")
+    callbacks = (rt.solve_callback or rt.record_solve) and manage_targets is None
+    if callbacks or any(
+        (
+            rt.ctx.names,
+            rt.ctx.sets,
+            rt.ctx.params,
+            rt.ctx.vars,
+            rt.ctx.eqs,
+            rt.ctx.models,
+            rt.ctx.source,
+        )
+    ):
+        reason = (
+            "a Python callback is used during solves"
+            if callbacks
+            else "the program continues an earlier run"
+        )
+        if mode == "auto":
+            fallback(reason, filename=rt.filename)
+            return None
+        raise NotSupportedError(f"Not supported by the Rust engine: {reason}")
+    opts = {
+        "filename": os.fspath(rt.filename) if rt.filename else None,
+        "check_only": rt.check_only,
+        "allow_file_io": rt.allow_file_io,
+        "allow_exec": rt.allow_exec,
+        "undo": True,
+        "solver": rt.forced_solver,
+        "host_solvers": host_solvers,
+        "max_passes": None if math.isinf(rt.max_passes) else int(rt.max_passes),
+        "gams_args": dict(rt.gams_args or {}),
+        "output": "summary" if on_report else "detailed",
+        "ipopt_tolerances": manage_targets or {},
+        "param_overrides": {
+            k: [
+                [list(key) if isinstance(key, tuple) else key, x]
+                for key, x in v.items()
+            ]
+            if isinstance(v, dict) and any(isinstance(key, tuple) for key in v)
+            else v
+            for k, v in rt.param_overrides.items()
+        },
+    }
+    request = {
+        "job": {"source": source, "options": opts},
+        "directory": str(Path(rt.base_dir).resolve()),
+        # Loading IPOPT takes time. An included file may contain a solve.
+        "solver": re.search(r"solve|[$%]", source, re.IGNORECASE) is not None,
+    }
+    try:
+        payload = json.dumps(request, allow_nan=False)
+    except (ValueError, TypeError) as exc:
+        if mode == "auto":
+            fallback(f"unsupported input: {exc}", filename=rt.filename)
+            return None
+        raise NotSupportedError(f"Input not supported by the Rust engine: {exc}") from exc
+    from opengams._native_results import context, diagnostic, named
+
+    host = None
+    if rt.allow_exec and rt.allow_file_io:
+        from opengams._native_host import Session
+
+        host = Session(request["directory"]).handle
+    out = invoke(engine, payload, host)
+    if "unsupported" in out and "error" not in out:
+        gap = out["unsupported"]
+        if gap["message"].startswith("solver "):
+            gap["message"] += " works only with the Python engine"
+        no_ipopt = gap["message"].startswith("IPOPT unavailable: set") and engine.HAS_MPFR
+        if no_ipopt or gap["message"] == "MINLP relaxations need IPOPT":
+            gap["message"] = 'IPOPT is not installed: pip install "opengams[ipopt]"'
+        if mode == "auto" and out.get("restart"):
+            fallback(gap["message"], gap.get("line"), gap.get("file") or rt.filename)
+            return None
+        if gap["message"].startswith(
+            ("IPOPT unavailable", "nonlinear verification needs system MPFR")
+        ):
+            gap["message"] = verification_limit(engine) or gap["message"]
+        if mode == "auto":
+            gap["message"] += (
+                ". The program has already changed files or run commands, so OpenGAMS did not start it "
+                "again in Python. Set OPENGAMS_BACKEND=python to run the program in Python."
+            )
+        raise diagnostic(gap, unsupported=True)
+    # Python prints these lines while the program runs. Here it is certain
+    # that no second run follows, which would print them again.
+    for line in out.get("state", out).get("log", ()):
+        logger.info("%s", line)
+    if on_report:
+        for report in out["solves"]:
+            on_report(named(report))
+    rt.ran_in_rust = "state" in out or "error" not in out
+    if "state" in out:  # also after an error, as far as the program got
+        rt.ctx = context(out, rt)
+    elif "error" not in out:
+        rt.ctx.log = out["log"]
+        rt.ctx.values_read = out["values_read"]
+    if "error" in out:
+        raise diagnostic(out["error"])
+    return rt.ctx

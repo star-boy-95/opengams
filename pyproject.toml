@@ -49,6 +49,7 @@ Changelog = "https://github.com/star-boy-95/opengams/blob/main/CHANGELOG.md"
 Documentation = "https://github.com/star-boy-95/opengams/blob/main/docs/FEATURE_SUPPORT.md"
 
 [project.optional-dependencies]
+fast = ["opengams-fast==0.7.0"]
 solvers = [
     "scipy>=1.11",
     "highspy>=1.7",

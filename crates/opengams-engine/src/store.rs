@@ -1,0 +1,378 @@
+//! Sparse records use numeric label ids. Their lexicographic order is the
+//! entry order, independent of the order in which the records were written.
+mod membership;
+use crate::arithmetic::{number, truth};
+use crate::ast::{Key, Labels};
+use crate::error::Result;
+use serde_json::{Value, json};
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Bound::{Included, Unbounded};
+use std::rc::Rc;
+
+/// Lazy secondary indexes for the common cases where the remaining
+/// free position is not the final one. Existing indexes receive point
+/// updates in the same commit as the primary parameter records.
+#[derive(Debug, Default)]
+pub struct Reverse {
+    binary: OnceCell<BTreeSet<[u32; 2]>>,
+    ternary: [OnceCell<BTreeSet<[u32; 3]>>; 2],
+    wide: OnceCell<Box<Index>>,
+    distinct: RefCell<(usize, Rc<[usize]>)>,
+}
+
+/// The keys of any other selection, with the chosen positions first.
+/// Each selection that a program uses adds one index to the chain.
+#[derive(Debug)]
+struct Index {
+    positions: Vec<usize>,
+    keys: BTreeSet<Key>,
+    next: OnceCell<Box<Index>>,
+}
+
+impl Index {
+    fn arrange(positions: &[usize], key: &[u32]) -> Key {
+        let chosen = positions.iter().filter_map(|&n| key.get(n));
+        let rest = key.iter().enumerate();
+        let rest = rest.filter(|(n, _)| !positions.contains(n));
+        chosen
+            .chain(rest.map(|(_, label)| label))
+            .copied()
+            .collect()
+    }
+}
+
+fn starting<'a>(
+    keys: impl Iterator<Item = &'a [u32]>,
+    fixed: &[u32],
+    visit: &mut dyn FnMut(&[u32]) -> Result<bool>,
+) -> Result<()> {
+    for key in keys {
+        let Some(tail) = key.strip_prefix(fixed) else {
+            break;
+        };
+        if !visit(tail)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn permute([a, b, c]: [u32; 3], axis: usize) -> [u32; 3] {
+    if axis == 0 { [b, c, a] } else { [a, c, b] }
+}
+fn set_member<T: Ord>(set: &mut BTreeSet<T>, key: T, present: bool) {
+    if present {
+        set.insert(key);
+    } else {
+        set.remove(&key);
+    }
+}
+impl Reverse {
+    pub fn remaining<'a, V>(
+        &'a self,
+        rows: &BTreeMap<Key, V>,
+        axis: usize,
+        fixed: &[u32],
+    ) -> Option<Box<dyn Iterator<Item = u32> + 'a>> {
+        match *fixed {
+            [column] if axis == 0 => {
+                let keys = self.binary.get_or_init(|| {
+                    rows.keys()
+                        .filter_map(|k| match k.as_slice() {
+                            [a, b] => Some([*b, *a]),
+                            _ => None,
+                        })
+                        .collect()
+                });
+                Some(Box::new(
+                    keys.range([column, 0]..=[column, u32::MAX]).map(|k| k[1]),
+                ))
+            }
+            [x, y] => {
+                let keys = self.ternary.get(axis)?.get_or_init(|| {
+                    rows.keys()
+                        .filter_map(|k| Some(permute(k.as_slice().try_into().ok()?, axis)))
+                        .collect()
+                });
+                Some(Box::new(
+                    keys.range([x, y, 0]..=[x, y, u32::MAX]).map(|k| k[2]),
+                ))
+            }
+            _ => None,
+        }
+    }
+    /// Visit the keys with the given labels at `positions`, which ascend,
+    /// in label order until `visit` returns false. It gets the labels at
+    /// the other positions.
+    pub(crate) fn matching<V>(
+        &self,
+        rows: &BTreeMap<Key, V>,
+        width: usize,
+        positions: &[usize],
+        fixed: &[u32],
+        visit: &mut dyn FnMut(&[u32]) -> Result<bool>,
+    ) -> Result<()> {
+        if positions.iter().enumerate().all(|(n, &p)| n == p) {
+            let keys = rows.range::<[u32], _>((Included(fixed), Unbounded));
+            return starting(keys.map(|(k, _)| k.as_slice()), fixed, visit);
+        }
+        let axis = match (width, positions) {
+            (2, [1]) | (3, [1, 2]) => Some(0),
+            (3, [0, 2]) => Some(1),
+            _ => None,
+        };
+        if let Some(axis) = axis
+            && let Some(labels) = self.remaining(rows, axis, fixed)
+        {
+            for label in labels {
+                if !visit(&[label])? {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        let mut place = &self.wide;
+        loop {
+            let index = place.get_or_init(|| {
+                Box::new(Index {
+                    positions: positions.to_vec(),
+                    keys: rows.keys().map(|k| Index::arrange(positions, k)).collect(),
+                    next: OnceCell::new(),
+                })
+            });
+            if index.positions == positions {
+                let keys = index.keys.range::<[u32], _>((Included(fixed), Unbounded));
+                return starting(keys.map(Vec::as_slice), fixed, visit);
+            }
+            place = &index.next;
+        }
+    }
+    /// The number of different labels at each position. It steers the join
+    /// order, and is counted again once the size has doubled or halved.
+    pub(crate) fn distinct<V>(&self, rows: &BTreeMap<Key, V>, width: usize) -> Rc<[usize]> {
+        let mut known = self.distinct.borrow_mut();
+        let (size, n) = (known.0, rows.len());
+        if known.1.len() != width || size > 2 * n || 2 * n > 4 * size {
+            let mut last = vec![None; width];
+            let mut seen = vec![HashSet::new(); width];
+            for key in rows.keys() {
+                for ((labels, last), &label) in seen.iter_mut().zip(&mut last).zip(key) {
+                    if last.replace(label) != Some(label) {
+                        labels.insert(label);
+                    }
+                }
+            }
+            *known = (n, seen.iter().map(|labels| labels.len().max(1)).collect());
+        }
+        known.1.clone()
+    }
+    pub fn invalidate(&mut self) {
+        self.wide.take();
+        self.binary.take();
+        for index in &mut self.ternary {
+            index.take();
+        }
+    }
+    fn update(&mut self, key: &Key, present: bool) {
+        match key.as_slice() {
+            [a, b] => {
+                if let Some(index) = self.binary.get_mut() {
+                    set_member(index, [*b, *a], present)
+                }
+            }
+            [a, b, c] => {
+                for (axis, index) in self.ternary.iter_mut().enumerate() {
+                    if let Some(keys) = index.get_mut() {
+                        set_member(keys, permute([*a, *b, *c], axis), present);
+                    }
+                }
+            }
+            _ => (),
+        }
+        let mut place = &mut self.wide;
+        while let Some(index) = place.get_mut() {
+            set_member(
+                &mut index.keys,
+                Index::arrange(&index.positions, key),
+                present,
+            );
+            place = &mut index.next;
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Parameter {
+    pub reverse: Reverse,
+    pub description: String,
+    pub domain: Vec<String>,
+    pub values: BTreeMap<Key, f64>,
+    pub data: bool,
+    pub given: bool,
+    pub scalar: bool,
+    pub inferred: bool,
+    // Conservative after overwrites. A full reset makes it exact again.
+    pub special: bool,
+}
+
+impl Parameter {
+    pub fn get(&self, key: &[u32]) -> f64 {
+        self.values.get(key).copied().unwrap_or(0.0)
+    }
+    pub fn clear(&mut self) {
+        self.reverse.invalidate();
+        self.values.clear();
+        self.special = false;
+    }
+    pub fn replace(&mut self, mut values: BTreeMap<Key, f64>) {
+        self.reverse.invalidate();
+        values.retain(|_, v| truth(*v));
+        self.special = values.values().any(|x| !x.is_finite());
+        self.values = values;
+        self.given = true;
+    }
+    pub fn set(&mut self, key: Key, value: f64) {
+        self.reverse.update(&key, truth(value));
+        self.special |= !value.is_finite();
+        if truth(value) {
+            self.values.insert(key, value);
+        } else {
+            self.values.remove(&key);
+        }
+    }
+    pub fn snapshot(&self, labels: &Labels) -> Value {
+        let mut out = json!({"description":self.description,"domain":self.domain});
+        out["records"] = Value::Array(records(labels, &self.values));
+        out
+    }
+}
+fn key_value(labels: &Labels, key: &Key) -> Value {
+    Value::Array(
+        key.iter()
+            .map(|&id| Value::String(labels.folded[id as usize].clone()))
+            .collect(),
+    )
+}
+pub fn records(labels: &Labels, values: &BTreeMap<Key, f64>) -> Vec<Value> {
+    values
+        .iter()
+        .map(|(key, &x)| record(labels, key, x))
+        .collect()
+}
+pub(crate) fn record(labels: &Labels, key: &Key, x: f64) -> Value {
+    Value::Array(vec![key_value(labels, key), number(x)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_positive_zero_removes_a_record() {
+        let mut p = Parameter::default();
+        p.set(vec![2], -0.0);
+        p.set(vec![1], 3.0);
+        assert_eq!(p.values.len(), 2);
+        p.set(vec![1], 0.0);
+        assert_eq!(p.values.len(), 1);
+        assert_eq!(p.get(&[2]).to_bits(), (-0.0_f64).to_bits());
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct Set {
+    pub reverse: Reverse,
+    pub description: String,
+    pub domain: Vec<String>,
+    pub elements: BTreeMap<Key, String>,
+    pub singleton: bool,
+    pub unordered: bool,
+    pub dim: usize,
+    /// An embedded write can still use the most recently stated width
+    /// after a clear removes every record of a domainless set.
+    pub stated_dim: Option<usize>,
+    pub positions: OnceCell<HashMap<Key, usize>>,
+    pub ordered: OnceCell<Vec<Key>>,
+    pub(crate) membership: OnceCell<Option<membership::Members>>,
+    pub(crate) parents: membership::Parents,
+    /// Goes up with every change that can add members, by which a loop
+    /// notices that more tuples may meet its condition.
+    pub(crate) grown: u64,
+}
+
+impl Set {
+    pub fn infer_dimension(&mut self, dim: usize) {
+        self.dim = dim;
+        self.stated_dim = Some(dim);
+        if self.domain.is_empty() && dim > 1 {
+            self.domain = vec!["*".into(); dim];
+        }
+    }
+    pub fn replace(&mut self, elements: BTreeMap<Key, String>) {
+        self.invalidate();
+        // A tuple list alone does not declare a domain. Once cleared,
+        // its width is open again until the next indexed assignment.
+        if self.domain.is_empty() {
+            self.dim = elements.keys().next().map_or(1, Vec::len);
+        }
+        self.elements = elements;
+        self.unordered = false;
+    }
+    pub fn invalidate(&mut self) {
+        self.reverse.invalidate();
+        self.grown += 1;
+        self.renumber();
+    }
+    fn renumber(&mut self) {
+        self.positions.take();
+        self.ordered.take();
+        self.membership.take();
+        self.parents = Default::default();
+    }
+    /// Add or remove one member and keep the secondary indexes.
+    pub(crate) fn put(&mut self, key: Key, member: bool) {
+        if self.elements.contains_key(&key) == member {
+            return;
+        }
+        self.renumber();
+        self.reverse.update(&key, member);
+        if member {
+            self.grown += 1;
+            self.elements.insert(key, String::new());
+        } else {
+            self.elements.remove(&key);
+        }
+    }
+    pub fn position(&self, key: &[u32]) -> Option<usize> {
+        if let Some(place) = self.interval_position(key) {
+            return place;
+        }
+        self.positions
+            .get_or_init(|| {
+                self.elements
+                    .keys()
+                    .enumerate()
+                    .map(|(n, k)| (k.clone(), n))
+                    .collect()
+            })
+            .get(key)
+            .copied()
+    }
+    pub fn at(&self, index: usize) -> Option<&Key> {
+        self.ordered
+            .get_or_init(|| self.elements.keys().cloned().collect())
+            .get(index)
+    }
+    pub fn snapshot(&self, labels: &Labels) -> Value {
+        let records: Vec<_> = self
+            .elements
+            .iter()
+            .map(|(key, text)| {
+                Value::Array(vec![key_value(labels, key), Value::String(text.clone())])
+            })
+            .collect();
+        let mut out = json!({"description":self.description,"domain":self.domain,"singleton":self.singleton,"unordered":self.unordered});
+        out["records"] = Value::Array(records);
+        out
+    }
+}

@@ -13,6 +13,7 @@ import stat
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
@@ -413,6 +414,45 @@ def _check_python() -> CheckResult:
     )
 
 
+def _check_engine() -> CheckResult:
+    """Which engine runs a program, and why it is Python if it is."""
+    from opengams import _backend
+
+    try:
+        mode = _backend.choice()
+    except OpenGAMSError as exc:
+        return CheckResult("engine", "fail", str(exc), fix="Set OPENGAMS_BACKEND=python")
+    try:
+        engine, reason = _backend.load(), ""
+    except (ImportError, OSError) as exc:
+        engine, reason = None, str(exc)
+        if isinstance(exc, ModuleNotFoundError) and exc.name == "opengams_fast":
+            reason = "opengams-fast is not installed"
+    install = f"pip install opengams-fast=={__version__}"
+    python = f"Engine: Python {__version__}"
+    if mode == "python":
+        detail = f"Optional Rust engine is not active ({reason})"
+        if engine:
+            detail = f"Rust {engine.__version__} is installed. Set OPENGAMS_BACKEND=auto to use it"
+        return CheckResult("engine", "ok", python, detail)
+    if engine is None and mode == "auto":
+        return CheckResult(
+            "engine", "warn", python,
+            f"OPENGAMS_BACKEND=auto, but the Rust engine cannot be used: {reason}",
+            f"{install}, or set OPENGAMS_BACKEND=python",
+        )
+    if engine is None:
+        return CheckResult(
+            "engine", "fail", "OPENGAMS_BACKEND=rust, but the Rust engine cannot be used",
+            reason, f"{install}, or set OPENGAMS_BACKEND=python",
+        )
+    limit = _backend.verification_limit(engine)
+    detail = "OPENGAMS_BACKEND=rust: programs that Rust cannot run stop with an error"
+    if mode == "auto":
+        detail = "OPENGAMS_BACKEND=auto: programs that Rust cannot run use Python, and a message says why"
+    return CheckResult("engine", "warn" if limit else "ok", f"Engine: Rust {engine.__version__}", limit or detail)
+
+
 def _check_opengams() -> CheckResult:
     return CheckResult(
         name="opengams",
@@ -522,6 +562,11 @@ def _check_linear_solvers() -> CheckResult:
             detail=detail,
             fix="",
         )
+    from opengams import _backend
+
+    with suppress(OpenGAMSError, ImportError, OSError):
+        if _backend.choice() != "python" and _backend.load().HAS_HIGHS:
+            return CheckResult("linear_solvers", "ok", "HiGHS, part of the Rust engine", "Not installed for the Python engine: " + ", ".join(missing))
     return CheckResult(
         name="linear_solvers",
         status="warn",
@@ -859,6 +904,7 @@ def run_doctor(
     checks: list[CheckResult] = [
         _check_python(),
         _check_opengams(),
+        _check_engine(),
     ]
     ipopt_check, ipopt_ok = _check_ipopt(required=manage)
     excel_check, excel_ok = _check_openpyxl(required=manage)
@@ -907,6 +953,7 @@ def preflight_check(
     checks: list[CheckResult] = [
         _check_python(),
         _check_opengams(),
+        _check_engine(),
     ]
     ipopt_check, ipopt_ok = _check_ipopt(required=require_ipopt)
     excel_check, excel_ok = _check_openpyxl(required=require_excel)

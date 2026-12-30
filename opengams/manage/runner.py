@@ -42,9 +42,11 @@ from opengams.gdx.model import fold_label
 from opengams.ir import (
     NO_OBJECTIVE_TYPES,
     EqSense,
+    ModelStatus,
     OptimizationProblem,
     ProblemType,
     SolveResult,
+    SolveStatus,
     accurate_residual,
     constant_objective,
     verify_primal_feasibility,
@@ -1285,32 +1287,40 @@ def _failed_solve(solves: Sequence[Mapping[str, Any]], read: Optional[set[str]] 
 
 
 def _solver_report(problem: OptimizationProblem, result: SolveResult, sam: Optional[str]) -> str:
-    status = result.solve_status.name
+    gap = None
+    if result.primal and len(result.primal) == problem.num_vars and problem.problem_type != ProblemType.MCP:
+        gap = largest_equation_gap(problem, result.primal)
+    return _solver_advice(result.solve_status, result.model_status, result.message, result.has_feasible_solution, gap, sam)
+
+
+def _solver_advice(
+    solve_status: SolveStatus, model_status: ModelStatus, message: str, feasible: bool,
+    gap: Optional[Sequence[Any]], sam: Optional[str],
+) -> str:
+    status = solve_status.name
     option = {"RESOURCE_INTERRUPT": ("time", "resLim"), "ITERATION_INTERRUPT": ("iteration", "iterlim")}.get(status)
     steps = []
     if option:
         fact = f"stopped at the {option[0]} limit."
         steps.append(f"You could raise {option[1]} for this solve.")
-    elif status == "CAPABILITY_PROBLEM" and "degrees of freedom" in result.message.lower():
+    elif status == "CAPABILITY_PROBLEM" and "degrees of freedom" in message.lower():
         fact = "reported more equations than free variables."
         steps.append("You could check which variables are fixed.")
-    elif result.model_status.name == "LOCALLY_INFEASIBLE":
+    elif model_status.name == "LOCALLY_INFEASIBLE":
         fact = "found no point that satisfies all equations. This can be due to the data or the starting point."
-    elif result.model_status.name in ("INFEASIBLE", "INTEGER_INFEASIBLE", "NO_SOLUTION"):
+    elif model_status.name in ("INFEASIBLE", "INTEGER_INFEASIBLE", "NO_SOLUTION"):
         fact = "found no solution."
-    elif result.model_status.name == "UNBOUNDED":
+    elif model_status.name == "UNBOUNDED":
         fact = "reported that the objective can improve without limit."
-    elif result.has_feasible_solution:
+    elif feasible:
         fact = "returned values, but the run checks did not pass."
     else:
         fact = "did not confirm a solution."
-    if result.primal and len(result.primal) == problem.num_vars and problem.problem_type != ProblemType.MCP:
-        gap = largest_equation_gap(problem, result.primal)
-        if gap and gap[0] > 1e-6:
-            amount = f"{gap[0]:.5g}" if gap[0] >= 0.0001 else f"{gap[0]:.9f}".rstrip("0")
-            fact += f"\nThe largest gap was in equation {gap[1]} ({amount} in model units)."
-            if not steps:
-                steps.append("You could check the inputs and starting values for this equation.")
+    if gap and gap[0] > 1e-6:
+        amount = f"{gap[0]:.5g}" if gap[0] >= 0.0001 else f"{gap[0]:.9f}".rstrip("0")
+        fact += f"\nThe largest gap was in equation {gap[1]} ({amount} in model units)."
+        if not steps:
+            steps.append("You could check the inputs and starting values for this equation.")
     if sam and sam.lower().endswith(".xlsx"):
         from opengams.cli import _command_line
 
@@ -1418,12 +1428,11 @@ def _execute_step(
                 subject = "On the last solve of this model, the solver"
         return f"{heading}\n{subject} {reports[id(solve)]}"
 
-    def _solve_hook(problem: OptimizationProblem, solver_pref: Optional[str]) -> SolveResult:
+    def _started(model: str, year: Optional[str]) -> None:
         nonlocal solve_counter, year_counter
         solve_counter += 1
         if threading.get_ident() != thread:
-            background.add(problem.model_name)
-        year = infer_solve_year(problem)
+            background.add(model)
         if year is not None and year not in seen_years:
             seen_years.add(year)
             year_counter += 1
@@ -1442,16 +1451,19 @@ def _execute_step(
                 step_index=step_index,
                 total_steps=total_steps,
                 year=year,
-                model_name=problem.model_name,
+                model_name=model,
                 solve_index=solve_counter,
                 total_years=expected_years,
                 pct=pct,
-                message=f"[{step_name}] Solving {problem.model_name}" + (f" (year {year})" if year else ""),
+                message=f"[{step_name}] Solving {model}" + (f" (year {year})" if year else ""),
                 status="running",
                 elapsed_seconds=time.perf_counter() - run_started_perf,
             ),
         )
 
+    def _solve_hook(problem: OptimizationProblem, solver_pref: Optional[str]) -> SolveResult:
+        year = infer_solve_year(problem)
+        _started(problem.model_name, year)
         is_sam_bal = _is_sam_balancing_problem(step_name, problem)
         effective_problem = (
             _with_tight_sam_options(
@@ -1517,6 +1529,10 @@ def _execute_step(
         if not _evaluate_record(summary)[0]:
             reports[id(summary)] = _solver_report(problem, other if other is not None else res, own_sam)
 
+        _completed(problem.model_name, res.model_status.name, year)
+        return res
+
+    def _completed(model: str, status: str, year: Optional[str]) -> None:
         done_frac = 0.5
         if expected_years and year_counter > 0:
             done_frac = min(0.99, year_counter / expected_years)
@@ -1530,20 +1546,39 @@ def _execute_step(
                 step_index=step_index,
                 total_steps=total_steps,
                 year=year,
-                model_name=problem.model_name,
+                model_name=model,
                 solve_index=solve_counter,
                 total_years=expected_years,
                 pct=pct_done,
                 message=(
-                    f"[{step_name}] Solved {problem.model_name}"
+                    f"[{step_name}] Solved {model}"
                     + (f" ({year})" if year else "")
-                    + f": {res.model_status.name}"
+                    + f": {status}"
                 ),
-                status=res.model_status.name,
+                status=status,
                 elapsed_seconds=time.perf_counter() - run_started_perf,
             ),
         )
-        return res
+
+    def native_report(summary: dict[str, Any]) -> None:
+        # Keep the engine's residuals measured against the original rows.
+        model, year = summary["model_name"], summary["year"]
+        _started(model, year)
+        gap = summary.pop("equation_gap", None)
+        model_status, solve_status = ModelStatus(summary["model_status_code"]), SolveStatus(summary["solve_status_code"])
+        summary.update(
+            model_status=model_status.name,
+            solve_status=solve_status.name,
+            num_infes=summary["primal_violations"], step=step_name,
+            auxiliary=step_name != "data" and year is None and not model.lower().startswith("cge"),
+            message=summary.get("message", ""),
+        )
+        if not _evaluate_record(summary)[0]:
+            reports[id(summary)] = _solver_advice(
+                solve_status, model_status, summary["message"], summary["has_feasible_solution"], gap, own_sam)
+        collected_solves.append(summary)
+        solve_summaries.append(summary)
+        _completed(model, summary["model_status"], year)
 
     def record_solve(rec: SolveRecord) -> None:
         # Async results can be collected out of order or left uncollected. Retain only summaries.
@@ -1572,7 +1607,18 @@ def _execute_step(
 
     source = read_source(str(entry_path))
     try:
-        ctx = rt.run_source(source)
+        from opengams._backend import run
+
+        if custom_solve_wrapper is None and os.environ.get("OPENGAMS_BACKEND", "").strip().lower() in ("auto", "rust"):
+            targets = ("*",) if step_name == "data" else ("hpd", "sam", "sambal", "sam_balance")
+            ctx = run(rt, source, on_report=native_report, manage_targets={
+                name: {"tol": project.sam_tol, "constr_viol_tol": project.sam_constr_viol_tol}
+                for name in targets
+            })
+            if ctx is None:  # the reason has been printed
+                ctx = rt.run_in_python(source)
+        else:
+            ctx = rt.run_source(source)
     except BaseException as exc:
         wall = time.perf_counter() - step_started
         if isinstance(exc, EvaluationError):

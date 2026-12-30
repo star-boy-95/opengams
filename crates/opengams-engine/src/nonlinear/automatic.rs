@@ -1,0 +1,417 @@
+//! Small nonlinear models can be checked by a second solver. All of the
+//! attempts draw from the same time and iteration budgets.
+use super::{Candidate, Problem, Result, Solution, Solve, System, TOL, local};
+use crate::auglag;
+use crate::error::{Diagnostic, decided};
+use std::time::Instant;
+
+enum Recheck {
+    Clear,
+    Unconfirmed,
+    Disputed,
+}
+
+pub(super) struct Search<'a> {
+    pub p: &'a Problem,
+    pub s: &'a Solve,
+    pub started: Instant,
+    pub targets: Option<crate::IpoptTolerances>,
+}
+
+impl Search<'_> {
+    fn limit(&self) -> i32 {
+        self.p.options.get("iterlim").copied().unwrap_or(100000.) as i32
+    }
+
+    fn seconds(&self) -> f64 {
+        self.p.options.get("reslim").copied().unwrap_or(60.) - self.started.elapsed().as_secs_f64()
+    }
+
+    fn remaining(&self, used: i32, cap: f64) -> Option<Problem> {
+        let steps = self.limit().saturating_sub(used);
+        let seconds = self.seconds().min(cap);
+        if steps <= 0 || seconds <= 0. {
+            return None;
+        }
+        let mut next = self.p.clone();
+        next.options.insert("iterlim".into(), f64::from(steps));
+        next.options.insert("reslim".into(), seconds);
+        Some(next)
+    }
+
+    fn interrupted(&self, mut first: Solution) -> Solution {
+        first.model_status = 7;
+        first.solve_status = if first.iterations >= self.limit() {
+            2
+        } else {
+            3
+        };
+        first
+    }
+
+    /// The point stands, but nobody could check whether it is a minimum.
+    fn unconfirmed(&self, mut first: Solution) -> Solution {
+        (first.model_status, first.solve_status) = (7, 4);
+        first
+    }
+
+    /// Require a gain greater than the value of all residuals allowed by
+    /// the row and bound tolerances. Multipliers are in the original units.
+    fn better(&self, candidate: &Solution, current: &Solution) -> bool {
+        let (Some(a), Some(b)) = (candidate.objective, current.objective) else {
+            return false;
+        };
+        let gain = if self.s.maximize { a - b } else { b - a };
+        let x = &candidate.primal;
+        if gain <= TOL || !auglag::supported(self.p, x) {
+            return false;
+        }
+        let mut worth = 0.;
+        for ((c, &v), &price) in self.p.cols.iter().zip(x).zip(&candidate.reduced) {
+            if price != 0. {
+                worth += price.abs() * (c.lo - v).max(v - c.up).max(0.);
+            }
+        }
+        for (row, &price) in self.p.rows.iter().zip(&candidate.duals) {
+            if row.sense == "n" || price == 0. {
+                continue;
+            }
+            let Ok(v) = row.residual(x) else {
+                return false;
+            };
+            let amount = match row.sense {
+                "l" => v,
+                "g" => -v,
+                _ => v.abs(),
+            };
+            worth += price.abs() * amount.max(0.);
+        }
+        gain > TOL + worth
+    }
+
+    fn try_ipopt(&self, first: &mut Solution, start: &[f64]) -> Result<Option<Solution>> {
+        let Some(mut next) = self.remaining(first.iterations, f64::INFINITY) else {
+            return Ok(None);
+        };
+        for (c, &v) in next.cols.iter_mut().zip(start) {
+            c.initial = v;
+        }
+        let mut third = super::scaling::decide(&next, self.s, false, self.targets, false)?.result;
+        first.iterations = first.iterations.saturating_add(third.iterations);
+        third.iterations = first.iterations;
+        Ok(Some(third))
+    }
+
+    /// The built-in solver checks stationarity. Probe a claimed minimum
+    /// again from its own primal and multipliers to catch a saddle.
+    fn recheck(&self, first: &mut Solution, other: &Solution) -> Result<Recheck> {
+        let budget = self.remaining(first.iterations, f64::INFINITY);
+        let left = budget.as_ref().unwrap_or(self.p);
+        if other.primal.len() != left.cols.len()
+            || other.duals.len() != left.rows.len()
+            || other.reduced.len() != left.cols.len()
+        {
+            return Err(Diagnostic::gap(
+                self.s.line,
+                "incomplete multipliers for descent check",
+            ));
+        }
+        let sign = if self.s.maximize { -1. } else { 1. };
+        let mut c = Candidate {
+            status: 0,
+            primal: other.primal.clone(),
+            lower_dual: other.reduced.iter().map(|r| (sign * r).max(0.)).collect(),
+            upper_dual: other.reduced.iter().map(|r| (-sign * r).max(0.)).collect(),
+            multipliers: left
+                .rows
+                .iter()
+                .zip(&other.duals)
+                .filter(|(r, _)| r.sense != "n")
+                .map(|(_, price)| -sign * price)
+                .collect(),
+            iterations: 0,
+            regularization: 0.,
+        };
+        let mut session = System::new(left, self.s)?;
+        let mut at = session.primal(left, &c.primal)?;
+        // The second solver uses a different evaluation tree. Audit the
+        // coefficients as seen by this graph as well, even for a point
+        // with a satisfactory dual bound.
+        let same = crate::proof::quadratic::unchanged(
+            left,
+            &mut session.graph,
+            &c.primal,
+            crate::proof::quadratic::Claim::Minimum(&at.tolerances),
+        );
+        let Some(same) = same else {
+            return Ok(Recheck::Unconfirmed);
+        };
+        if !same {
+            return Ok(Recheck::Disputed);
+        }
+        // A downhill direction can disappear in the original units.
+        // Never promote the alternate result without a scaled check.
+        let scaled;
+        let units = auglag::ObjectiveScale::detect(left, &c.primal);
+        if matches!(units, auglag::ObjectiveUnits::Plateau) {
+            return Ok(Recheck::Unconfirmed);
+        }
+        let left = if let auglag::ObjectiveUnits::Small(unit) = units {
+            if budget.is_none() {
+                return Ok(Recheck::Unconfirmed);
+            }
+            scaled = super::scaling::in_units(left, &c.primal, unit)?;
+            c.primal[0] *= unit.factor;
+            for value in c
+                .lower_dual
+                .iter_mut()
+                .skip(1)
+                .chain(c.upper_dual.iter_mut().skip(1))
+            {
+                *value *= unit.factor;
+            }
+            for ((i, _), v) in left
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.sense != "n")
+                .zip(&mut c.multipliers)
+            {
+                if i != unit.row {
+                    *v *= unit.factor;
+                }
+            }
+            session = System::new(&scaled, self.s)?;
+            at = session.primal(&scaled, &c.primal)?;
+            &scaled
+        } else {
+            left
+        };
+        // The built-in solver already checked stationarity. At the
+        // iteration boundary still require the independent feasibility
+        // and coefficient audit above, but do not launch more solves.
+        if budget.is_none()
+            || session
+                .dual_bound(&c, &at.values, &at.jac)
+                .is_some_and(|gap| gap <= TOL)
+        {
+            return Ok(Recheck::Clear);
+        }
+        let minimum = session.local_minimum(left, &c, &at)?;
+        first.iterations = first.iterations.saturating_add(session.iterations);
+        let rejected = match minimum {
+            local::Minimum::Better(trial) => trial
+                .primal
+                .iter()
+                .zip(&c.primal)
+                .any(|(new, old)| (new - old).abs() > 1e-4 * old.abs().max(1.)),
+            local::Minimum::Rejected(_) => session.descent,
+            local::Minimum::Confirmed => false,
+        };
+        Ok(if rejected {
+            Recheck::Unconfirmed
+        } else {
+            Recheck::Clear
+        })
+    }
+
+    /// A small model that IPOPT did not settle can benefit from a
+    /// different search. All attempts start from the original point.
+    /// Keep a feasible intermediate point in preference to no solution.
+    pub(super) fn retry(&self, mut first: Solution) -> Result<Solution> {
+        let stopped = self.limit() > 3000 && first.iterations >= 3000 && first.model_status != 5;
+        let Some(left) = self.remaining(first.iterations, f64::INFINITY) else {
+            return Ok(first);
+        };
+        let Some(mut second) = decided(auglag::probe(&left, self.s))? else {
+            return Ok(first);
+        };
+        first.iterations = first.iterations.saturating_add(second.iterations);
+        if second.model_status == 2 {
+            match decided(self.recheck(&mut first, &second))? {
+                Some(Recheck::Clear) => {}
+                None | Some(Recheck::Unconfirmed) => return Ok(first),
+                Some(Recheck::Disputed) => {
+                    second.model_status = 7;
+                    second.solve_status = 4;
+                }
+            }
+            second.iterations = first.iterations;
+            return Ok(second);
+        }
+        if second.model_status == 3 {
+            second.iterations = first.iterations;
+            return Ok(second);
+        }
+
+        // IPOPT's first attempt is capped to leave room for the second
+        // solver. A real user limit still bounds the final attempt.
+        if stopped
+            && let Some(third) = decided(self.try_ipopt(&mut first, &[]))?.flatten()
+            && (matches!(third.model_status, 1 | 2 | 3 | 4 | 5 | 8 | 10 | 16)
+                || first.solve_status == 2)
+        {
+            first = third;
+        }
+        if second.model_status == 7 && matches!(first.model_status, 5 | 6 | 12 | 14) {
+            second.iterations = first.iterations;
+            return Ok(second);
+        }
+        Ok(first)
+    }
+
+    pub(super) fn check_flat(&self, mut first: Solution, flat: bool) -> Result<Solution> {
+        let x = &first.primal;
+        let near_start = self.p.cols.len() <= 50
+            || x.iter()
+                .zip(&self.p.cols)
+                .skip(1)
+                .all(|(&v, c)| (v - c.initial).abs() <= 0.01 * c.initial.abs().max(1.));
+        if !(flat && near_start) && auglag::smooth(self.p) {
+            return Ok(first);
+        }
+        let alone = first.iterations;
+        let Some(left) = self.remaining(alone, 5.) else {
+            return Ok(self.interrupted(first));
+        };
+        let Some(mut second) = decided(auglag::probe(&left, self.s))? else {
+            return Ok(self.unconfirmed(first));
+        };
+        first.iterations = alone.saturating_add(second.iterations);
+        second.iterations = first.iterations;
+        if second.model_status == 3 {
+            return Ok(second);
+        }
+        if !self.better(&second, &first) {
+            if matches!(second.solve_status, 2 | 3)
+                && (first.iterations >= self.limit() || self.seconds() <= 0.)
+                && first.iterations < alone.saturating_mul(2)
+            {
+                return Ok(self.interrupted(first));
+            }
+            return Ok(first);
+        }
+        let third = decided(self.try_ipopt(&mut first, &second.primal))?.flatten();
+        if let Some(third) = third {
+            if third.model_status == 3 || third.model_status == 2 && self.better(&third, &first) {
+                return Ok(third);
+            }
+            if second.model_status != 2 && third.model_status == 2 && !self.better(&first, &third) {
+                return Ok(first);
+            }
+        }
+        if second.model_status == 2
+            && !matches!(
+                decided(self.recheck(&mut first, &second))?,
+                Some(Recheck::Clear)
+            )
+        {
+            second.model_status = 7;
+            second.solve_status = 4;
+        }
+        second.iterations = first.iterations;
+        Ok(second)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Job, run};
+    #[test]
+    fn a_second_solver_cannot_override_a_lost_coefficient() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let source = "positive variables x,y; x.up=4; y.up=1e9; equation e;
+            e.. sqr(x)=g=2-(sqr((1+1e-16)*y)-y*y);
+            model m/all/; solve m using nlp min x;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let result = &out["solves"][0];
+        assert_eq!(result["solver"], "auglag", "{out}");
+        assert_eq!(result["model_status"], 7);
+        assert_eq!(result["solve_status"], 4);
+        assert!(result["primal"][0].is_number());
+    }
+
+    #[test]
+    fn cancellation_cannot_be_cleared_by_retrying_on_a_different_scale() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let source = "positive variables x,y; x.up=4; y.up=1e9; equation e;
+            e.. sqr(x)=g=2-abs((1+1e-16)*sqr(y)-(sqr(y+1)-2*y-1));
+            model m/all/; solve m using qcp min x;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let result = &out["solves"][0];
+        assert_eq!(result["model_status"], 7, "{out}");
+        assert_eq!(result["solve_status"], 4);
+        assert_eq!(result["solver"], "ipopt");
+    }
+
+    #[test]
+    fn inconclusive_restarts_do_not_erase_a_coefficient_dispute() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let source = "positive variables x,y,w; x.up=4; y.up=1e9; equation e;
+            e.. sqr(x)=g=2-((1+1e-16)*sqr(y)-(sqr(y+1)-2*y-1))+w;
+            model m/all/; solve m using nlp min x;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let result = &out["solves"][0];
+        assert_eq!(result["model_status"], 7, "{out}");
+        assert_eq!(result["solve_status"], 4);
+        assert_eq!(result["solver"], "ipopt");
+    }
+
+    #[test]
+    fn a_tiny_concave_objective_cannot_be_accepted_at_its_maximum() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let source = "positive variables a,b; variable z; equations f,g;
+            f.. z=e=1e-9*(log(a)+log(b)); g.. a+b=e=2e6;
+            a.lo=1e3; b.lo=1e3; a.l=1e6; b.l=1e6;
+            model m/all/; solve m using nlp min z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let result = &out["solves"][0];
+        assert_eq!(result["solver"], "ipopt", "{out}");
+        assert_eq!(result["model_status"], 7);
+        assert_eq!(result["solve_status"], 4);
+    }
+
+    #[test]
+    fn a_better_unfinished_point_refutes_a_flat_minimum() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        for limit in [15, 25] {
+            let v = run(&Job {
+                source: format!(
+                    "variables x,y,z; equation f; f..z=e=sqr(y-power(x,3))+power(x,6)*(sqr(x)-0.5); option iterlim={limit}; model m/all/; solve m using nlp min z;"
+                ),
+                ..Job::default()
+            });
+            let r = &v["solves"][0];
+            assert_eq!(r["model_status"], 7, "{v}");
+            assert_eq!(r["solve_status"], 2);
+            assert_eq!(r["solver"], "auglag");
+            assert!(r["objective"].as_f64().unwrap() < -1e-6);
+            assert_eq!(
+                v["state"]["models"]["m"]["results"]["iterusd"],
+                f64::from(limit)
+            );
+        }
+    }
+}

@@ -1,0 +1,1495 @@
+//! Expand equation domains into ordered rows and assign columns at first
+//! use. The objective, when present, is column zero.
+mod conditions;
+mod infinite;
+mod matching;
+mod order;
+use crate::index::reads;
+pub(crate) use order::Orders;
+#[cfg(test)]
+mod read_tests;
+pub(crate) mod residual;
+mod rewrites;
+mod vanished;
+use crate::algebra::{self, Affine, Reduction, Step};
+use crate::arithmetic::Op;
+use crate::ast::*;
+use crate::error::{Diagnostic, Result};
+use crate::fields::{LEVEL, SCALE};
+use crate::index::Domain;
+use crate::runtime::{Env, Runtime};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+#[derive(Clone, Debug)]
+pub struct Column {
+    pub name: String,
+    pub key: Key,
+    pub lo: f64,
+    pub up: f64,
+    pub initial: f64,
+    pub integer: bool,
+}
+
+impl Column {
+    // Infinite endpoints are valid only on their open side. Finite
+    // contradictory bounds are passed to the chosen solver for a verdict.
+    fn invalid(&self) -> Option<String> {
+        let show = crate::arithmetic::repr;
+        if self.lo.is_nan() || self.up.is_nan() {
+            Some(format!(
+                "NaN bound ([{}, {}])",
+                show(self.lo),
+                show(self.up)
+            ))
+        } else if self.lo == f64::INFINITY {
+            Some("invalid lower bound +INF".into())
+        } else if self.up == f64::NEG_INFINITY {
+            Some("invalid upper bound -INF".into())
+        } else if !self.initial.is_finite() {
+            Some(format!("non-finite initial level ({})", show(self.initial)))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub name: String,
+    pub key: Key,
+    pub sense: &'static str,
+    pub expression: Vec<Step>,
+    pub folded: Vec<Step>,
+    pub level_shift: f64,
+    pub affine: Option<Affine>,
+    pub rhs: f64,
+    pub line: usize,
+    pub pair: Option<usize>,
+}
+impl Row {
+    /// Another linear row in the place of this one. Its source is the sum
+    /// of its terms.
+    #[cfg(feature = "native")]
+    pub(crate) fn replaced(&self, sense: &'static str, affine: Affine) -> Self {
+        let mut expression = Vec::new();
+        affine.append(&mut expression);
+        Self {
+            sense,
+            folded: expression.clone(),
+            expression,
+            level_shift: 0.,
+            rhs: -affine.constant,
+            affine: Some(affine),
+            ..self.clone()
+        }
+    }
+    pub fn residual(&self, x: &[f64]) -> Result<f64> {
+        if let Some(a) = &self.affine {
+            a.value(x)
+                .ok_or_else(|| Diagnostic::gap(self.line, "missing activity column"))
+        } else {
+            algebra::activity::gradient(&self.folded, x, self.line).map(|(value, _)| value)
+        }
+    }
+    pub fn bounds(&self) -> (f64, f64) {
+        (
+            if matches!(self.sense, "e" | "g") {
+                self.rhs
+            } else {
+                f64::NEG_INFINITY
+            },
+            if matches!(self.sense, "e" | "l") {
+                self.rhs
+            } else {
+                f64::INFINITY
+            },
+        )
+    }
+}
+#[derive(Clone, Default, Debug)]
+pub struct Problem {
+    pub cols: Vec<Column>,
+    pub rows: Vec<Row>,
+    pub options: BTreeMap<String, f64>,
+    /// Bounds of unfixed variables that disappeared from the collected
+    /// model. Step::Absent uses their indices before column compaction.
+    pub omitted: BTreeMap<usize, [f64; 2]>,
+    /// Presentation order for the free, unmatched MCP columns. The
+    /// search continues to use first-appearance order.
+    pub mcp_columns: Vec<usize>,
+}
+impl Problem {
+    pub fn nonzeros(&self) -> usize {
+        self.rows
+            .iter()
+            .map(|r| {
+                if let Some(a) = &r.affine {
+                    a.terms.len()
+                } else {
+                    r.folded
+                        .iter()
+                        .filter_map(|s| {
+                            if let Step::Column(j) = s {
+                                Some(*j)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<HashSet<_>>()
+                        .len()
+                }
+            })
+            .sum()
+    }
+    fn drop_unused(&mut self, objective: bool) {
+        let mut used = vec![false; self.cols.len()];
+        if objective && let Some(x) = used.first_mut() {
+            *x = true;
+        }
+        for r in &self.rows {
+            if let Some(a) = &r.affine {
+                for &j in a.terms.keys() {
+                    used[j] = true;
+                }
+            } else {
+                for s in &r.folded {
+                    if let Step::Column(j) = s {
+                        used[*j] = true;
+                    }
+                }
+            }
+        }
+        if used.iter().all(|&x| x) {
+            return;
+        }
+        let mut place = vec![None; used.len()];
+        let mut original = Vec::with_capacity(used.len());
+        for (i, col) in std::mem::take(&mut self.cols).into_iter().enumerate() {
+            if used[i] {
+                place[i] = Some(self.cols.len());
+                original.push(Step::Column(self.cols.len()));
+                self.cols.push(col);
+            } else if col.lo == col.up {
+                // In the equation as written a fixed symbol remains a
+                // constant, even after its collected slope cancels.
+                original.push(Step::Number(col.lo));
+            } else {
+                self.omitted.insert(i, [col.lo, col.up]);
+                original.push(Step::Absent(i));
+            }
+        }
+        for r in &mut self.rows {
+            if let Some(a) = &mut r.affine {
+                a.remap(&place);
+            }
+            for step in &mut r.expression {
+                if let Step::Column(j) = step {
+                    *step = original[*j];
+                }
+            }
+            for step in &mut r.folded {
+                if let Step::Column(j) = step {
+                    *step = place[*j].map_or(Step::Absent(*j), Step::Column);
+                }
+            }
+            // An affine row with a constant such as sqrt(2) has no exact form.
+            let dropped = r.expression.iter().any(|op| matches!(op, Step::Absent(_)));
+            if dropped && (r.affine.is_none() || !crate::proof::is_exact_affine(&r.expression)) {
+                crate::proof::remove_additive_cancellations(&mut r.expression);
+            }
+        }
+    }
+}
+
+pub(crate) fn full(labels: &Labels, name: &str, k: &[Label]) -> String {
+    if k.is_empty() {
+        name.into()
+    } else {
+        format!("{name}({})", labels.key(k).join(","))
+    }
+}
+fn model_error(s: &Solve, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::new("ModelError", s.line, 0, message)
+}
+
+#[derive(Default)]
+struct Builder<'a> {
+    reads: HashMap<Id, reads::Read<'a>>,
+    p: Problem,
+    constants: crate::proof::Decisions,
+    lookup: HashMap<String, HashMap<Key, usize>>,
+    hold: bool,
+    checking_omitted: bool,
+    /// Within a maximal operand without variables, or a condition.
+    inside_data: bool,
+    /// Whether an operand of this row has no provable value.
+    undefined_row: bool,
+    instructions: usize,
+    varying: Vec<bool>,
+    planner: order::Planner,
+    reductions: Vec<(usize, Reduction)>,
+    vanished: vanished::Vanished,
+}
+impl<'a> Builder<'a> {
+    fn truncate(&mut self, ops: &mut Vec<Step>, n: usize) {
+        ops.truncate(n);
+        self.vanished.truncate(n);
+        self.reductions
+            .truncate(self.reductions.partition_point(|&(i, _)| i < n));
+    }
+    fn collect(&self, ops: &[Step], start: usize, line: usize) -> Result<Option<Affine>> {
+        algebra::fold_marked(ops, line, &self.reductions, start).map(|(affine, _)| affine)
+    }
+
+    fn column(
+        &mut self,
+        rt: &Runtime<'_>,
+        name: &str,
+        key: Key,
+        objective: bool,
+        line: usize,
+    ) -> Result<Step> {
+        if let Some(&j) = self.lookup.get(name).and_then(|keys| keys.get(&key)) {
+            return Ok(Step::Column(j));
+        }
+        let vs = rt
+            .vars
+            .get(name)
+            .ok_or_else(|| Diagnostic::gap(line, "undeclared column"))?;
+        rt.validate_key(name, &vs.domain, &key, line, true)?;
+        let (lo, up) = vs.bounds(&key);
+        if self.hold && !objective && lo == up {
+            return Ok(Step::Number(lo));
+        }
+        let mut initial = vs.get(LEVEL, &key);
+        if lo.is_finite() && initial < lo {
+            initial = lo;
+        }
+        if up.is_finite() && initial > up {
+            initial = up;
+        }
+        let integer = vs.discrete() && vs.get(SCALE, &key) != f64::INFINITY;
+        let j = self.p.cols.len();
+        if j >= 2_000_000 {
+            return Err(Diagnostic::gap(line, "column count limit"));
+        }
+        self.lookup
+            .entry(name.into())
+            .or_default()
+            .insert(key.clone(), j);
+        self.p.cols.push(Column {
+            name: name.into(),
+            key,
+            lo,
+            up,
+            initial,
+            integer,
+        });
+        Ok(Step::Column(j))
+    }
+    /// Fold the constant factors of a product before allocating columns.
+    /// A zero coefficient must not reserve a place in the column order.
+    fn product(&mut self, rt: &Runtime<'_>, id: Id, env: &Env, ops: &mut Vec<Step>) -> Result<()> {
+        let line = rt.program.exprs[id].line;
+        let mut factors = Vec::new();
+        let mut first = id;
+        loop {
+            match &rt.program.exprs[first].expr {
+                Expr::Binary(op @ (Op::Mul | Op::Div), a, b) => {
+                    factors.push((*op, *b));
+                    first = *a;
+                }
+                Expr::Chain(chain) if chain.product() => {
+                    factors.extend(chain.links.iter().rev().map(|link| (link.op, link.right)));
+                    first = chain.first;
+                }
+                _ => break,
+            }
+        }
+        factors.push((Op::Mul, first));
+        let start = ops.len();
+        let mut omitted = None;
+        for variable in [false, true] {
+            let zero = variable
+                && match &ops[start..] {
+                    [] => false,
+                    [Step::Number(value)] => *value == 0.,
+                    _ => self
+                        .collect(ops, start, line)?
+                        .is_some_and(|a| a.constant == 0. && a.terms.is_empty()),
+                };
+            if zero && crate::proof::exactly_zero(&ops[start..]) {
+                // Still evaluate the constant parts of compound factors. They
+                // can contain a domain error or a zero denominator.
+                let cols = self.p.cols.len();
+                for &(_, term) in factors.iter().rev() {
+                    if !self.varying[term] {
+                        continue;
+                    }
+                    if let Expr::Ref(r) = &rt.program.exprs[term].expr {
+                        if !r.simple_indices(&rt.program.exprs) {
+                            rt.key(&r.args, env)?;
+                        }
+                    } else {
+                        let pos = ops.len();
+                        let outer = std::mem::replace(&mut self.checking_omitted, true);
+                        self.expr(rt, term, env, ops)?;
+                        self.checking_omitted = outer;
+                        self.collect(ops, pos, line)?;
+                        self.truncate(ops, pos);
+                    }
+                }
+                for v in self.p.cols.drain(cols..) {
+                    if let Some(keys) = self.lookup.get_mut(&v.name) {
+                        keys.remove(&v.key);
+                    }
+                }
+                self.truncate(ops, start);
+                ops.push(Step::Number(0.));
+                return Ok(());
+            }
+            // The solver's coefficient may vanish even when the exact
+            // coefficient does not. In that case build both forms.
+            if zero {
+                omitted = Some(self.p.cols.len());
+            }
+            for &(op, term) in factors.iter().rev() {
+                if self.varying[term] != variable {
+                    continue;
+                }
+                if ops.len() == start && (variable || op == Op::Div) {
+                    ops.push(Step::Number(1.));
+                }
+                let offset = ops.len();
+                self.expr(rt, term, env, ops)?;
+                let possible_zero = variable
+                    && op == Op::Mul
+                    && match &ops[offset..] {
+                        [Step::Number(v)] => *v == 0.,
+                        [Step::Column(_)] => false,
+                        _ => matches!(ops.last(), Some(Step::Binary(Op::Sub | Op::Add))),
+                    };
+                if offset != start {
+                    ops.push(Step::Binary(op));
+                    // A fixed variable or a false dollar filter can turn a
+                    // factor into zero only after column discovery. Preserve
+                    // first use in later rows, but drop this term when its
+                    // affine value is identically zero in both arithmetics.
+                    if possible_zero
+                        && !self.vanished.from(start)
+                        && self
+                            .collect(ops, start, line)?
+                            .is_some_and(|a| a.constant == 0. && a.terms.is_empty())
+                        && crate::proof::exactly_zero(&ops[start..])
+                    {
+                        self.truncate(ops, start);
+                        ops.push(Step::Number(0.));
+                    }
+                }
+            }
+        }
+        if let Some(columns) = omitted {
+            // Validate constant subexpressions even on an omitted term.
+            self.collect(ops, start, line)?;
+            self.omit_product(ops, start, columns, line)?;
+        }
+        Ok(())
+    }
+
+    fn endogenous(&self, rt: &Runtime<'_>, mut id: Id) -> Diagnostic {
+        loop {
+            let node = &rt.program.exprs[id];
+            id = match &node.expr {
+                Expr::Ref(r) => {
+                    return endogenous(r);
+                }
+                Expr::Neg(a) | Expr::Not(a) => *a,
+                Expr::Binary(_, a, b) => {
+                    if self.varying[*a] {
+                        *a
+                    } else {
+                        *b
+                    }
+                }
+                Expr::Call(_, args) if let Some(&j) = args.iter().find(|&&j| self.varying[j]) => j,
+                _ => return Diagnostic::gap(node.line, "endogenous function"),
+            };
+        }
+    }
+
+    /// The error of the operands before the one that failed. They are
+    /// folded only once the row is complete, but come first.
+    fn earlier_error(&self, ops: &[Step], line: usize) -> Option<Diagnostic> {
+        if ops
+            .iter()
+            .any(|op| matches!(op, Step::Number(x) if !x.is_finite()))
+        {
+            return None;
+        }
+        let why = algebra::reduce(ops, line, &self.reductions, 0).err()?;
+        (why.kind != "Unsupported").then_some(why)
+    }
+
+    fn numeric(&mut self, rt: &Runtime<'_>, id: Id, env: &Env) -> Result<f64> {
+        match self.reads.get_mut(&id).and_then(|read| read.value(rt, env)) {
+            Some(x) => Ok(x),
+            None => rt.eval(id, env),
+        }
+    }
+
+    fn quotient(&mut self, ops: &mut Vec<Step>, start: usize) {
+        // A finite data leaf divided by either infinity is exactly zero in
+        // both forms. Keep compound numerators intact for the original check.
+        match ops[start..] {
+            [Step::Number(a), Step::Number(b)] | [Step::Number(a), Step::Number(b), Step::Neg]
+                if a.is_finite() && b.is_infinite() =>
+            {
+                ops.truncate(start);
+                ops.push(Step::Number(0.));
+            }
+            _ => {
+                self.reductions.push((ops.len(), Reduction::Quotient));
+                ops.push(Step::Binary(Op::Div));
+            }
+        }
+    }
+
+    fn expr(&mut self, rt: &Runtime<'_>, id: Id, env: &Env, ops: &mut Vec<Step>) -> Result<()> {
+        let node = &rt.program.exprs[id];
+        let line = node.line;
+        if !self.inside_data && !self.varying[id] {
+            // Validate each maximal data operand under its own guards
+            // and before the operands after it. Extended arithmetic can
+            // turn an infinite intermediate into a finite result, for
+            // example INF - INF.
+            let start = ops.len();
+            self.inside_data = true;
+            let built = self.expr(rt, id, env, ops);
+            self.inside_data = false;
+            if let Err(why) = built {
+                self.truncate(ops, start);
+                return Err(data_error(rt, id, env, line).unwrap_or(why));
+            }
+            let value = match ops[start..] {
+                [Step::Number(x)] if x.is_finite() => x,
+                _ => match algebra::activity::constant(&ops[start..], line) {
+                    Ok(x) => x,
+                    Err(why) => match data_error(rt, id, env, line) {
+                        Some(first) => {
+                            self.truncate(ops, start);
+                            return Err(first);
+                        }
+                        None if self.checking_omitted => return Err(why),
+                        None => return Ok(()),
+                    },
+                },
+            };
+            if self.checking_omitted {
+                // An operand of an omitted term will never be part of a
+                // candidate or its verification.
+                self.truncate(ops, start);
+                ops.push(Step::Number(value));
+            } else {
+                self.settle_infinite(ops, start, value);
+            }
+            return Ok(());
+        }
+        self.instructions += match &node.expr {
+            Expr::Chain(chain) => chain.links.len(),
+            _ => 1,
+        };
+        if self.instructions > 20_000_000 {
+            return Err(Diagnostic::gap(line, "equation operation limit"));
+        }
+        let step = match &node.expr {
+            Expr::Call(name, args) if crate::grid::function(name) => {
+                return Err(crate::grid::in_equation(name, args.len(), line));
+            }
+            Expr::Call(name, _) if crate::random::distribution(name) => {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!("{name}() cannot be used in an equation"),
+                ));
+            }
+            Expr::Number(n) => Step::Number(*n),
+            Expr::Ref(r) if self.varying[id] => {
+                if let Some(key) = rt.key(&r.args, env)? {
+                    self.column(rt, &r.name, key, false, line)?
+                } else {
+                    Step::Number(0.0)
+                }
+            }
+            Expr::Ref(r)
+                if r.attr == "range"
+                    && let Some(field) = rt.field(&r.name) =>
+            {
+                let mut bound = r.clone();
+                bound.attr = "up".into();
+                let up = rt.field_value(&bound, field, env)?;
+                bound.attr = "lo".into();
+                let lo = rt.field_value(&bound, field, env)?;
+                ops.extend([Step::Number(up), Step::Number(lo)]);
+                Step::Binary(Op::Sub)
+            }
+            Expr::Ref(_) => Step::Number(self.numeric(rt, id, env)?),
+            expression if conditions::boolean(expression) => {
+                Step::Number(crate::arithmetic::flag(self.decision(rt, id, env, ops)?))
+            }
+            Expr::Neg(a) if let Expr::Number(x) = rt.program.exprs[*a].expr => {
+                Step::Number(crate::arithmetic::neg(x))
+            }
+            Expr::Neg(a) => {
+                self.expr(rt, *a, env, ops)?;
+                Step::Neg
+            }
+            Expr::Binary(Op::When, a, c) => {
+                if self.decision(rt, *c, env, ops)? {
+                    return self.expr(rt, *a, env, ops);
+                }
+                Step::Number(0.0)
+            }
+            Expr::Chain(chain) if chain.product() && self.varying[id] => {
+                return self.product(rt, id, env, ops);
+            }
+            Expr::Chain(chain) if !chain.logical() => {
+                let start = ops.len();
+                self.expr(rt, chain.first, env, ops)?;
+                for link in &chain.links {
+                    self.expr(rt, link.right, env, ops)?;
+                    if link.op == Op::Div {
+                        self.quotient(ops, start);
+                    } else {
+                        ops.push(Step::Binary(link.op));
+                    }
+                }
+                return Ok(());
+            }
+            Expr::Binary(Op::Mul | Op::Div, _, _) if self.varying[id] => {
+                return self.product(rt, id, env, ops);
+            }
+            Expr::Binary(op @ (Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Pow), a, b) => {
+                let start = ops.len();
+                self.expr(rt, *a, env, ops)?;
+                self.expr(rt, *b, env, ops)?;
+                if *op == Op::Div {
+                    // Products with a variable take the separate path above.
+                    self.quotient(ops, start);
+                    return Ok(());
+                }
+                Step::Binary(*op)
+            }
+            Expr::Call(name, args)
+                if matches!(name.as_str(), "sum" | "prod" | "smin" | "smax") && args.len() == 2 =>
+            {
+                let mut domain =
+                    Domain::build(rt, &[args[0]], env, true, rt.program.exprs[id].line)?;
+                let sum = name == "sum";
+                let (op, neutral) = match name.as_str() {
+                    "smin" => (Step::Extremum(true), f64::INFINITY),
+                    "smax" => (Step::Extremum(false), f64::NEG_INFINITY),
+                    "prod" => (Step::Binary(Op::Mul), 1.),
+                    _ => (Step::Binary(Op::Add), 0.),
+                };
+                let body = if sum {
+                    domain.sum_body(rt, args[1])
+                } else {
+                    args[1]
+                };
+                let checks = conditions::deferred(rt, &mut domain);
+                if sum && checks.is_empty() {
+                    domain.filter_sum(rt, body, env);
+                }
+                let start = ops.len();
+                let mut original = self.planner.arrange(id, &mut domain);
+                let mut empty = true;
+                let mut first_add = true;
+                // A sole field predicate has no sparse parameter or set
+                // driver. Keep the entire walk and test the prepared key
+                // at the same point, after all implied bindings.
+                let field = match domain.filters.as_slice() {
+                    [id] if self.reads.get(id).is_some_and(reads::Read::field) => {
+                        domain.filters.pop()
+                    }
+                    _ => None,
+                };
+                let selected = reads::select(&self.reads, rt, env, args[0], &domain);
+                let mut visit = |scope: &Env| {
+                    if let Some(id) = field
+                        && !crate::arithmetic::truth(self.numeric(rt, id, scope)?)
+                    {
+                        return Ok(());
+                    }
+                    if !self.all(rt, &checks, scope, ops)? {
+                        return Ok(());
+                    }
+                    let offset = ops.len();
+                    self.expr(rt, body, scope, ops)?;
+                    if neutral.is_infinite()
+                        && matches!(&ops[offset..],[Step::Number(x)] if *x==neutral)
+                    {
+                        self.truncate(ops, offset);
+                        return Ok(());
+                    }
+                    if let Some(original) = &mut original {
+                        let term = self.vanished.restore(ops[offset..].to_vec(), offset);
+                        original.term(scope, term);
+                    }
+                    if !empty {
+                        if sum && self.varying[id] {
+                            self.reductions.push((ops.len(), Reduction::Sum(first_add)));
+                            first_add = false;
+                        }
+                        ops.push(op);
+                    }
+                    empty = false;
+                    Ok(())
+                };
+                if let Some(selection) = selected {
+                    selection.walk(env, &mut visit)?;
+                } else {
+                    domain.walk(rt, env, &mut visit)?;
+                }
+                if let Some(original) = original {
+                    original.finish(&mut self.vanished, start, ops.len(), op);
+                }
+                if empty {
+                    if neutral.is_infinite() && self.varying[id] {
+                        return Err(Diagnostic::eval(
+                            line,
+                            format!("{name}() over an empty domain in an equation"),
+                        ));
+                    }
+                    ops.push(Step::Number(neutral));
+                }
+                return Ok(());
+            }
+            Expr::Call(name, args)
+                if matches!(name.as_str(), "min" | "max") && !args.is_empty() =>
+            {
+                let start = ops.len();
+                let neutral = if name == "min" {
+                    f64::INFINITY
+                } else {
+                    f64::NEG_INFINITY
+                };
+                for &arg in args {
+                    let offset = ops.len();
+                    self.expr(rt, arg, env, ops)?;
+                    if matches!(&ops[offset..],[Step::Number(x)] if *x==neutral) {
+                        self.truncate(ops, offset);
+                    } else if offset != start {
+                        ops.push(Step::Extremum(name == "min"));
+                    }
+                }
+                if ops.len() == start {
+                    ops.push(Step::Number(neutral));
+                }
+                return Ok(());
+            }
+            Expr::Call(name, args)
+                if let Some(f) = crate::arithmetic::Smoothing::from_name(name) =>
+            {
+                if !(1..=2).contains(&args.len()) {
+                    return Err(Diagnostic::eval(
+                        line,
+                        format!("{name}() expects 1 to 2 argument(s)"),
+                    ));
+                }
+                self.expr(rt, args[0], env, ops)?;
+                if let Some(&arg) = args.get(1) {
+                    self.expr(rt, arg, env, ops)?;
+                } else {
+                    ops.push(Step::Number(f.threshold()));
+                }
+                Step::Binary(Op::Smooth(f))
+            }
+            Expr::Call(name, args) if matches!(name.as_str(), "ncpvupow" | "ncpvusin") => {
+                if !(2..=3).contains(&args.len()) {
+                    return Err(Diagnostic::eval(
+                        line,
+                        format!("{name}() expects 2 to 3 argument(s)"),
+                    ));
+                }
+                for &child in args {
+                    self.expr(rt, child, env, ops)?;
+                }
+                if args.len() == 2 {
+                    ops.push(Step::Number(0.));
+                }
+                Step::SmoothMin(name == "ncpvusin")
+            }
+            Expr::Call(name, args) if name == "ifthen" && args.len() == 3 => {
+                let branch = if self.decision(rt, args[0], env, ops)? {
+                    args[1]
+                } else {
+                    args[2]
+                };
+                return self.expr(rt, branch, env, ops);
+            }
+            Expr::Call(name, args) if self.expand(rt, env, name, args, line, ops)? => return Ok(()),
+            Expr::Call(name, args)
+                if matches!(
+                    name.as_str(),
+                    "power" | "rpower" | "signpower" | "arctan2" | "binomial" | "vcpower"
+                ) && args.len() == 2 =>
+            {
+                self.expr(rt, args[0], env, ops)?;
+                self.expr(rt, args[1], env, ops)?;
+                Step::Binary(match name.as_str() {
+                    "signpower" => Op::SignPow,
+                    "arctan2" => Op::Atan2,
+                    "binomial" => Op::Binomial,
+                    _ => Op::Pow,
+                })
+            }
+            Expr::Call(name, args)
+                if args.len() == 1
+                    && let Some(fun) = unary(name) =>
+            {
+                if matches!(fun, "sign" | "floor" | "ceil" | "round" | "trunc" | "frac")
+                    && self.varying[args[0]]
+                {
+                    return Err(self.endogenous(rt, args[0]));
+                }
+                self.expr(rt, args[0], env, ops)?;
+                Step::Function(fun)
+            }
+            Expr::Call(name, args)
+                if !args.is_empty()
+                    && !matches!(name.as_str(), "ord" | "card" | "sameas" | "diag") =>
+            {
+                if let Some(&arg) = args.iter().find(|&&arg| self.varying[arg]) {
+                    return Err(self.endogenous(rt, arg));
+                }
+                if name == "poly" {
+                    return rt.eval(id, env).map(|n| ops.push(Step::Number(n)));
+                }
+                return Err(Diagnostic::gap(
+                    line,
+                    format!("unfolded equation function {name}"),
+                ));
+            }
+            _ => Step::Number(rt.eval(id, env)?),
+        };
+        ops.push(step);
+        Ok(())
+    }
+    /// The reference compiles both sides before visiting a single row.
+    /// A refused literal is a compilation error even under a false guard.
+    fn prepare(&mut self, rt: &'a Runtime<'_>, eq: &Equation) -> Result<Domain> {
+        rt.check_equation(eq, &self.varying)?;
+        let mut head = Domain::build(rt, &eq.head.args, &Env::new(), false, eq.head.line)?;
+        head.filters.extend(eq.condition);
+        self.reads.clear();
+        // Only explicit controls prevent a nested relation from binding
+        // the same name. Planning needs their names, never actual labels.
+        let scope = |outer: &Env, domain: &Domain| {
+            let mut env = outer.clone();
+            for name in &domain.axes {
+                env.bind(name, Vec::new(), false);
+            }
+            env
+        };
+        let mut scopes = vec![scope(&Env::new(), &head)];
+        let mut todo = vec![(eq.right, 0), (eq.left, 0)];
+        while let Some((id, frame)) = todo.pop() {
+            let node = &rt.program.exprs[id];
+            match &node.expr {
+                Expr::Call(name, _) if name == "$undf" => {
+                    return Err(Diagnostic::eval(node.line, "UNDF needs $onUndf"));
+                }
+                Expr::Ref(r) => {
+                    if let Some(read) = reads::Read::resolve(rt, r) {
+                        self.reads.insert(id, read);
+                    }
+                    todo.extend(r.args.iter().rev().map(|&a| (a, frame)));
+                }
+                Expr::Call(name, args)
+                    if self.varying[id]
+                        && args.len() == 2
+                        && matches!(name.as_str(), "sum" | "prod" | "smin" | "smax")
+                        && let Ok(domain) = Domain::build(
+                            rt,
+                            &[args[0]],
+                            &scopes[frame],
+                            true,
+                            rt.program.exprs[id].line,
+                        ) =>
+                {
+                    let child = scopes.len();
+                    scopes.push(scope(&scopes[frame], &domain));
+                    self.planner.prepare(rt, id, name, domain, args[1]);
+                    todo.extend(args.iter().rev().map(|&a| (a, child)));
+                }
+                Expr::Tuple(args) | Expr::Call(_, args) => {
+                    todo.extend(args.iter().rev().map(|&a| (a, frame)))
+                }
+                Expr::Neg(a) | Expr::Not(a) => todo.push((*a, frame)),
+                Expr::Binary(_, a, b) => todo.extend([(*b, frame), (*a, frame)]),
+                Expr::Chain(chain) => todo.extend(chain.operands().rev().map(|a| (a, frame))),
+                _ => (),
+            }
+        }
+        Ok(head)
+    }
+
+    fn equation(
+        &mut self,
+        rt: &'a Runtime<'_>,
+        eq: &Equation,
+        flip: bool,
+        matched: bool,
+    ) -> Result<()> {
+        let head = &eq.head;
+        let name = &head.name;
+        let line = head.line;
+        let f = rt
+            .eqs
+            .get(name)
+            .ok_or_else(|| Diagnostic::gap(line, "missing equation"))?;
+        let mut plan = self.prepare(rt, eq)?;
+        // A row that a rounded condition adds or removes makes another
+        // model, so its sign needs the same proof as one in a sum.
+        let checks = conditions::deferred(rt, &mut plan);
+        let validate = rt.key_check(name, &f.domain, line, true);
+        let mut seen = HashSet::new();
+        plan.walk(rt, &Env::new(), &mut |env| {
+            if !self.all(rt, &checks, env, &mut Vec::new())? {
+                return Ok(());
+            }
+            let Some(key) = rt.key(&head.args, env)? else {
+                return Ok(());
+            };
+            validate(&key)?;
+            if !seen.insert(key.clone()) {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!(
+                        "The lags in the head of equation '{name}' give '{}' twice",
+                        rt.labels.key(&key).join(".")
+                    ),
+                ));
+            }
+            let mut expression = Vec::new();
+            self.reductions.clear();
+            self.undefined_row = false;
+            // Drop only the infinite side of a bound. Keep the finite
+            // expression for the reported activity and its domain checks.
+            let mut sense = eq.relation;
+            let limit = match sense {
+                "l" => Some(f64::INFINITY),
+                "g" => Some(f64::NEG_INFINITY),
+                _ => None,
+            };
+            let mut side = |id: Id, other: Id, limit: Option<f64>, ops: &mut Vec<Step>| {
+                if let Some(inf) = limit
+                    && !self.varying[id]
+                    && self.varying[other]
+                    && rt.eval(id, env)? == inf
+                {
+                    if matched {
+                        return Err(Diagnostic::eval(
+                            line,
+                            "An infinite side is not possible in an equation that is matched with a variable",
+                        ));
+                    }
+                    ops.push(Step::Number(0.));
+                    sense = "n";
+                    Ok(())
+                } else {
+                    self.expr(rt, id, env, ops)
+                }
+            };
+            let built = side(eq.left, eq.right, limit.map(|x| -x), &mut expression)
+                .map(|()| expression.len())
+                .and_then(|split| side(eq.right, eq.left, limit, &mut expression).map(|()| split));
+            let split =
+                built.map_err(|why| self.earlier_error(&expression, line).unwrap_or(why))?;
+            let rhs = match &expression[split..] {
+                [Step::Number(n)] => *n,
+                ops if !self.varying[eq.right] => algebra::activity::constant(ops, line)?,
+                ops if self.vanished.from(split)
+                    && !ops.iter().any(|op| matches!(op, Step::Column(_))) =>
+                {
+                    algebra::activity::value(ops, &[], line)?
+                }
+                _ => 0.,
+            };
+            if flip {
+                sense = match sense {
+                    "l" => "g",
+                    "g" => "l",
+                    s => s,
+                };
+                expression.insert(split, Step::Neg);
+                self.vanished.insert_negation(split);
+                for (pos, _) in &mut self.reductions {
+                    if *pos >= split {
+                        *pos += 1;
+                    }
+                }
+                expression.push(Step::Neg);
+            }
+            expression.push(Step::Binary(Op::Sub));
+            let (affine, folded) = algebra::fold_marked(&expression, line, &self.reductions, 0)?;
+            let expression = self.vanished.restore(expression, 0);
+            let rhs = if let Some(a) = &affine {
+                if !a.constant.is_finite() || a.terms.values().any(|x| !x.is_finite()) {
+                    return Err(Diagnostic::eval(
+                        line,
+                        format!("Overflow in equation {}", full(&rt.labels, name, &key)),
+                    ));
+                }
+                if a.terms.is_empty() && self.hold && !matched {
+                    if sense == "n" || self.undefined_row {
+                        return Ok(());
+                    }
+                    return self.eliminated(expression, sense, line, &full(&rt.labels, name, &key));
+                }
+                if a.constant == 0.0 { 0.0 } else { -a.constant }
+            } else if flip {
+                -rhs
+            } else {
+                rhs
+            };
+            let level_shift = if affine.is_some() {
+                0.
+            } else {
+                algebra::activity::level_shift(&folded, rhs, line)?
+            };
+            if self.p.rows.len() >= 2_000_000 {
+                return Err(Diagnostic::gap(line, "row count limit"));
+            }
+            self.p.rows.push(Row {
+                name: name.clone(),
+                key,
+                sense,
+                expression,
+                folded,
+                level_shift,
+                affine,
+                rhs,
+                line,
+                pair: None,
+            });
+            Ok(())
+        })
+    }
+}
+/// The first error of a data operand, in the order of data statements.
+/// Its value itself is an error unless it is finite.
+fn data_error(rt: &Runtime<'_>, id: Id, env: &Env, line: usize) -> Option<Diagnostic> {
+    match rt.eval(id, env) {
+        Ok(x) if x.is_finite() => None,
+        Ok(x) => Some(algebra::activity::nonfinite(x, line)),
+        Err(why) => Some(why),
+    }
+}
+pub(crate) fn endogenous(r: &Reference) -> Diagnostic {
+    Diagnostic::eval(
+        r.line,
+        format!(
+            "Decision variable '{}' cannot appear in an endogenous condition or unsupported function inside an equation. To switch between two formulas, as with ifthen, use min, max or abs where possible",
+            r.name
+        ),
+    )
+}
+
+/// Whether variables may appear in the arguments of a function.
+pub(crate) fn symbolic(name: &str, count: usize, line: usize) -> Result<bool> {
+    let (low, high) = match name {
+        "centropy" => return Ok((2..=3).contains(&count)),
+        "poly" => return Ok((4..=22).contains(&count)),
+        "edist" => return Ok(count > 0),
+        "div" | "div0" => return Ok(count == 2),
+        "sign" | "floor" | "ceil" | "round" | "trunc" | "frac" | "fact" => return Ok(false),
+        "min" | "max" => (1, 99),
+        "ncpvupow" | "ncpvusin" => (2, 3),
+        "signpower" | "power" | "rpower" | "vcpower" | "arctan2" | "binomial" => (2, 2),
+        _ if crate::arithmetic::Smoothing::from_name(name).is_some() => (1, 2),
+        _ if unary(name).is_some() => (1, 1),
+        _ => return Ok(false),
+    };
+    if (low..=high).contains(&count) {
+        return Ok(true);
+    }
+    let expected = if low == high {
+        low.to_string()
+    } else {
+        format!("{low} to {high}")
+    };
+    Err(Diagnostic::eval(
+        line,
+        format!("{name}() expects {expected} argument(s)"),
+    ))
+}
+
+fn unary(name: &str) -> Option<&'static str> {
+    [
+        "sqr", "sqrt", "exp", "log", "log10", "log2", "sin", "cos", "tan", "abs", "arctan",
+        "arcsin", "arccos", "sinh", "cosh", "tanh", "sigmoid", "entropy", "gamma", "loggamma",
+        "errorf", "fact", "sign", "floor", "ceil", "round", "trunc", "frac",
+    ]
+    .into_iter()
+    .find(|&n| n == name)
+}
+
+pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<(Problem, crate::proof::Decisions)> {
+    let name = &s.name;
+    let m = rt
+        .models
+        .list
+        .get(name)
+        .ok_or_else(|| model_error(s, format!("Undeclared model '{name}'")))?;
+    let mut b = Builder {
+        varying: rt.program.exprs.varying(|name| rt.vars.contains_key(name)),
+        ..Builder::default()
+    };
+    b.p.options.clone_from(&rt.settings);
+    b.p.options.extend(m.options.clone());
+    // Zero cancels an inherited node limit. Preserve the setting on
+    // the model, but every solver and independent retry sees no limit.
+    if b.p.options.get("nodlim") == Some(&0.) {
+        b.p.options.remove("nodlim");
+    }
+    b.hold =
+        b.p.options.get("holdfixed").is_some_and(|&v| v != 0.0) && !crate::grid::ignore_fixed(&b.p);
+    if !s.objective.is_empty() {
+        let obj = &s.objective;
+        let Some(v) = rt.vars.get(obj) else {
+            return Err(model_error(
+                s,
+                format!("Objective variable '{obj}' is not declared"),
+            ));
+        };
+        if !v.domain.is_empty() {
+            return Err(model_error(
+                s,
+                format!("Objective variable '{obj}' must be a scalar variable"),
+            ));
+        }
+        b.column(rt, obj, vec![], true, s.line)?;
+    }
+    for eq in &m.excluded {
+        if !rt.eqs.contains_key(eq) {
+            return Err(model_error(
+                s,
+                format!("Model '{name}' excludes unknown equation '{eq}'"),
+            ));
+        }
+    }
+    let equations = if !m.defined {
+        &rt.models.order
+    } else {
+        &m.equations
+    };
+    for eq in equations {
+        if m.excluded.contains(eq) {
+            continue;
+        }
+        if !rt.eqs.contains_key(eq) {
+            return Err(model_error(
+                s,
+                format!("Model '{name}' references unknown equation '{eq}'"),
+            ));
+        }
+        let Some(def) = rt.models.definitions.get(eq) else {
+            if !m.defined {
+                continue;
+            }
+            return Err(model_error(
+                s,
+                format!("Equation '{eq}' declared but never defined with '..'"),
+            ));
+        };
+        let pair = m.pairs.get(eq).filter(|_| s.kind == "mcp");
+        b.equation(rt, def, pair.is_some_and(|p| p.flipped), pair.is_some())?;
+    }
+    b.restore_columns(s.line)?;
+    let objective = !s.objective.is_empty();
+    if s.kind != "mcp" && !rt.options.check_only {
+        b.constants.check(&b.p, objective);
+    }
+    b.p.drop_unused(objective);
+    if matches!(s.kind.as_str(), "rmip" | "rminlp" | "rmiqcp") {
+        for col in &mut b.p.cols {
+            col.integer = false;
+        }
+    }
+    if s.kind == "mcp" {
+        b.p.match_pairs(rt, s, &m.pairs)?;
+        let mut rank = HashMap::new();
+        for stmt in &rt.program.statements {
+            if let Statement::Declare(items) = stmt {
+                for item in items.iter().filter(|d| d.kind == SymbolKind::Var) {
+                    let i = rank.len();
+                    rank.entry(&item.name).or_insert(i);
+                }
+            }
+        }
+        let cols = &b.p.cols;
+        b.p.mcp_columns = (0..cols.len()).collect();
+        b.p.mcp_columns.sort_by_key(|&j| {
+            (
+                rank.get(&cols[j].name).copied().unwrap_or(usize::MAX),
+                &cols[j].key,
+            )
+        });
+        if !rt.options.check_only {
+            b.constants.check(&b.p, false);
+        }
+    }
+    b.p.validate(rt, s)?;
+    Ok((b.p, b.constants))
+}
+
+impl Problem {
+    fn validate(&self, rt: &Runtime<'_>, s: &Solve) -> Result<()> {
+        let name = &s.name;
+        let kind = s.kind.to_ascii_uppercase();
+        let labels = &rt.labels;
+        if s.kind == "mcp" {
+            self.validate_matching(labels, s)?;
+        }
+        if s.kind == "cns" {
+            let eq = self.rows.iter().filter(|r| r.sense == "e").count();
+            let free = self.cols.iter().filter(|v| v.lo != v.up).count();
+            if eq != free || eq == 0 {
+                return Err(model_error(
+                    s,
+                    format!(
+                        "CNS model '{name}' is not square: {eq} equality equation(s) but {free} unfixed variable(s)"
+                    ),
+                ));
+            }
+        }
+        if matches!(s.kind.as_str(), "lp" | "mip" | "rmip") {
+            let nl = self
+                .rows
+                .iter()
+                .filter(|r| r.affine.is_none())
+                .take(5)
+                .map(|r| full(labels, &r.name, &r.key))
+                .collect::<Vec<_>>();
+            if !nl.is_empty() {
+                return Err(model_error(
+                    s,
+                    format!(
+                        "Model '{name}' solved as {kind} contains nonlinear equation(s): {}. Use 'using NLP' instead.",
+                        nl.join(", ")
+                    ),
+                ));
+            }
+        }
+        if matches!(
+            s.kind.as_str(),
+            "lp" | "nlp" | "qcp" | "dnlp" | "mcp" | "cns"
+        ) {
+            let discrete = self
+                .cols
+                .iter()
+                .filter(|c| c.integer)
+                .take(5)
+                .map(|v| full(labels, &v.name, &v.key))
+                .collect::<Vec<_>>();
+            if !discrete.is_empty() {
+                let hint = if s.kind == "lp" {
+                    "Use 'using MIP' or 'using RMIP'"
+                } else {
+                    "Discrete variables are not supported in continuous NLP/QCP/DNLP/MCP/CNS; use MINLP or MIQCP, or RMINLP or RMIQCP to relax them"
+                };
+                return Err(model_error(
+                    s,
+                    format!(
+                        "Model '{name}' solved as {kind} contains discrete variable(s): {}. {hint}.",
+                        discrete.join(", ")
+                    ),
+                ));
+            }
+        }
+        for v in &self.cols {
+            if let Some(reason) = v.invalid() {
+                let name = full(labels, &v.name, &v.key);
+                return Err(model_error(s, format!("Variable {name} has {reason}")));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Job, Options, run};
+    use serde_json::json;
+    #[test]
+    fn sparse_equation_checks_computed_indices_without_a_coefficient_record() {
+        for term in ["p(i)*x(i+1/(ord(i)-2))", "x(i+1/(ord(i)-2))*p(i)"] {
+            let out = run(&Job {
+                source: format!(
+                    "set i/i1*i30/; parameter p(i)/i1 2/;
+                    variables x(i),z; equation e;
+                    e.. z=e=sum(i,{term}); model m/all/;solve m using lp min z;"
+                ),
+                options: Options {
+                    check_only: true,
+                    ..Default::default()
+                },
+            });
+            assert_eq!(out["error"]["message"], "Division by zero", "{term}: {out}");
+            assert_eq!(out["error"]["line"], 3, "{term}: {out}");
+        }
+    }
+    #[test]
+    fn a_zero_coefficient_still_checks_lags_and_complete_data_operands() {
+        let check = |term: &str| {
+            run(&Job {
+                source: format!(
+                    "set i/a,b/; parameter p(i)/a 1/, c(i)/a 2,b inf/;
+                 variables x(i),z; equation f; f.. z=e=sum(i,p(i)*{term});
+                 model m/all/; solve m using nlp min z;"
+                ),
+                options: Options {
+                    check_only: true,
+                    ..Default::default()
+                },
+            })
+        };
+        for term in ["x(i+(1/p(i)))", "(1*x(i+(1/p(i))))"] {
+            let out = check(term);
+            assert_eq!(out["error"]["message"], "Division by zero", "{term}: {out}");
+        }
+        let out = check("((c(i)-c(i)+1)*x(i))");
+        assert!(out["state"].is_object(), "{out}");
+        let out = check("(c(i)+x(i))");
+        assert_eq!(out["error"]["kind"], "EvaluationError", "{out}");
+    }
+    #[test]
+    fn infinite_divisors_leave_the_rest_of_the_equation_for_verification() {
+        for (rhs, status) in [
+            ("1/inf", 1),
+            ("-2/(-inf)", 1),
+            ("5/inf + ((1e16 + 1)-1e16)", 5),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "positive variable x; equation e; e.. -x =n= {rhs};
+                     model m/e.x/; solve m using mcp;"
+                ),
+                ..Job::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], status, "{rhs}: {out}");
+        }
+    }
+    #[test]
+    fn wrong_way_infinite_bounds_report_the_column_at_solve_time() {
+        for (attr, value, reason) in [
+            ("lo", "inf", "invalid lower bound +INF"),
+            ("up", "-inf", "invalid upper bound -INF"),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "set i/a/; variables z,x(i); x.{attr}(i)={value};\n\
+                     equation cost; cost..z=e=sum(i,x(i)); model m/all/;\n\
+                     solve m using lp min z;"
+                ),
+                ..Job::default()
+            });
+            let error = &out["error"];
+            assert_eq!(error["kind"], "ModelError", "{out}");
+            assert_eq!(error["line"], 3);
+            assert_eq!(error["message"], format!("Variable x(a) has {reason}"));
+        }
+    }
+    #[test]
+    fn data_quotients_and_symbolic_products_round_at_different_steps() {
+        use super::{Builder, Env, Op, Step, algebra};
+        use crate::{parser, runtime::Runtime, source};
+        let job = Job {
+            source: "scalar p /3/, q /10/; variables z,x; equations a,b,c;
+                a.. z=e=p/q; b.. z=e=x*(p/q); c.. z=e=x*p/q; model m/all/;"
+                .into(),
+            ..Job::default()
+        };
+        let src = source::preprocess(&job).unwrap();
+        let program = parser::parse(&src).unwrap();
+        let mut rt = Runtime::new(&program, &src, &job.options);
+        rt.run().unwrap();
+        let direct = 3.0_f64 / 10.;
+        let scaled = 3.0 * (1.0 / 10.);
+        assert_ne!(direct, scaled);
+        for (name, expected) in [("a", direct), ("b", direct), ("c", scaled)] {
+            let eq = rt.models.definitions[name];
+            let mut b = Builder {
+                varying: program.exprs.varying(|name| rt.vars.contains_key(name)),
+                ..Builder::default()
+            };
+            b.prepare(&rt, eq).unwrap();
+            let mut ops = Vec::new();
+            b.expr(&rt, eq.right, &Env::new(), &mut ops).unwrap();
+            assert!(ops.contains(&Step::Binary(Op::Div)));
+            let a = b.collect(&ops, 0, 1).unwrap().unwrap();
+            assert_eq!(a.terms.get(&0).copied().unwrap_or(a.constant), expected);
+            assert_eq!(algebra::activity::value(&ops, &[1.], 1).unwrap(), direct);
+        }
+    }
+
+    #[test]
+    fn a_rounded_data_difference_cannot_insert_a_spurious_column() {
+        let out = run(&Job {
+            source: "variables z,x; equation e; e.. z=e=(3/10-0.3)*x; model m/all/;
+            solve m using lp min z;"
+                .into(),
+            options: Options {
+                check_only: true,
+                ..Options::default()
+            },
+        });
+        assert_eq!(
+            out["solves"][0]["columns"].as_array().map(Vec::len),
+            Some(1),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn compile_refused_literals_before_evaluating_factors() {
+        for expr in ["(x-x)/eps=e=undf", "x=e=undf$0"] {
+            let out = run(&Job {
+                source: format!(
+                    "variable x;equation e;
+e..{expr};model m/e.x/;solve m using mcp;"
+                ),
+                ..Job::default()
+            });
+            assert_eq!(out["error"]["line"], 2, "{out}");
+            assert_eq!(out["error"]["message"], "UNDF needs $onUndf", "{out}");
+        }
+    }
+
+    #[test]
+    fn extrema_in_rows_and_vacuous_infinite_bounds() {
+        let run_checked = |body: &str| {
+            run(&Job {
+                source: format!(
+                    "set i/1*3/; variables z,x(i); equations def,lim; def..z=e=1; lim..{body};model m/all/;solve m using dnlp min z;"
+                ),
+                options: Options {
+                    check_only: true,
+                    ..Default::default()
+                },
+            })
+        };
+        let empty = run_checked("z=g=smin(i$(ord(i)>3),x(i))");
+        assert_eq!(
+            empty["error"]["message"],
+            "smin() over an empty domain in an equation"
+        );
+        let binary = run_checked("z=g=smax(i,x(i))");
+        assert_eq!(binary["solves"][0]["columns"].as_array().unwrap().len(), 4);
+        for body in [
+            "z=l=smin(i$(ord(i)>3),1)",
+            "smax(i$(ord(i)>3),1)=l=z",
+            "z=l=2*inf",
+            "min(inf,4)=g=z",
+        ] {
+            let out = run_checked(body);
+            assert_eq!(
+                out["solves"][0]["rows"].as_array().map(Vec::len),
+                Some(2),
+                "{body} {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_variable_products_disappear_inside_nonlinear_rows() {
+        for expr in ["x*y$t", "x*w", "x*(y-y)", "(x+y)*y$t", "x*y$t+v+x"] {
+            let job = Job {
+                source: format!(
+                    "scalar t/0/;variable x,y,z,v,w;w.fx=0;equation e;e..z=e=sqr(y)+{expr};model m/all/;m.holdfixed=1;solve m using nlp min z;"
+                ),
+                options: Options {
+                    check_only: true,
+                    ..Default::default()
+                },
+            };
+            let out = run(&job);
+            let mut expected = vec![("z", vec![] as Vec<String>), ("y", vec![])];
+            if expr.ends_with("+v+x") {
+                expected.extend([("x", vec![]), ("v", vec![])]);
+            }
+            assert_eq!(
+                out["solves"][0]["columns"],
+                json!(expected),
+                "{expr}: {out}"
+            );
+        }
+    }
+    #[test]
+    fn discontinuous_functions_must_be_exogenous() {
+        for arg in ["p", "p+z"] {
+            let job = Job {
+                source: format!(
+                    "scalar p/-2/; variable z; equation e; e.. z=e=sign({arg}); model m/all/; solve m using lp min z;"
+                ),
+                options: Options {
+                    check_only: true,
+                    ..Default::default()
+                },
+            };
+            let out = run(&job);
+            if arg == "p" {
+                assert_eq!(out["solves"][0]["columns"], json!([["z", []]]), "{out}");
+            } else {
+                assert_eq!(
+                    out["error"]["message"],
+                    "Decision variable 'z' cannot appear in an endogenous condition or unsupported function inside an equation. To switch between two formulas, as with ifthen, use min, max or abs where possible",
+                    "{out}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn exact_zero_must_not_erase_a_nonzero_solver_coefficient() {
+        for factor in [
+            "(1e16+1-1e16-1)",
+            "ncpvupow(0.1875,0.1875,0.5+((1e16+0.5)-1e16))",
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "variables z,x; equation e;e..z=e=x*{factor};model m/all/;solve m using lp min z;"
+                ),
+                options: Options {
+                    check_only: true,
+                    ..Options::default()
+                },
+            });
+            assert_eq!(
+                out["solves"][0]["columns"].as_array().map(Vec::len),
+                Some(2),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_factors_do_not_reserve_column_positions() {
+        for expr in ["0*x", "x*0", "x*2*0", "x/2*0", "0*(x+y)"] {
+            let job = Job {
+                source: format!(
+                    "variables z,x,y; equations a,b;a..z=e={expr}+y; b..x=g=1; model m/all/; solve m using lp min z;"
+                ),
+                options: Options {
+                    check_only: true,
+                    ..Options::default()
+                },
+            };
+            let out = run(&job);
+            assert_eq!(
+                out["solves"][0]["columns"],
+                json!([["z", []], ["y", []], ["x", []]]),
+                "{out}"
+            );
+        }
+    }
+}
