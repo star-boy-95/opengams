@@ -46,7 +46,7 @@ from opengams.lang.ad import (
 from opengams.lang.arith import (
     ACRONYM, ARITHMETIC, COMPARISONS, FUNCTIONS, INF, add, function, is_true, mapval, mul, neg
 )
-from opengams.lang.precise import is_nothing, loses_constants, precise_interval
+from opengams.lang.precise import is_nothing, loses_constants, precise_interval, rounded
 from opengams.lang.storage import FIELD_NAMES, EqSymbol, Field, ParamSymbol, SetSymbol, VarSymbol, subkey
 
 if TYPE_CHECKING:
@@ -1418,8 +1418,17 @@ class Evaluator:
             inner = self._truth(cond.operand, sc)
             return lambda f: None if (found := inner(f)) is None else not found
         if isinstance(cond, ast.BinaryOp) and cond.op in LOGICAL_OPS:
-            left, right = self._truth(cond.left, sc), self._truth(cond.right, sc)
-            return lambda f: None if left(f) is None or right(f) is None else test(f)
+            first, second = self._truth(cond.left, sc), self._truth(cond.right, sc)
+            decisive = {"and": False, "or": True}.get(cond.op)
+
+            def both(f: Frame) -> Optional[bool]:
+                found = first(f)
+                if found is not None and found == decisive:
+                    return found
+                other = second(f)
+                return other if other is not None and other == decisive else None if found is None or other is None else test(f)
+
+            return both
         compare = isinstance(cond, ast.BinaryOp) and cond.op in COMPARISONS
         if not compare and not _computes(cond) or compare and not (_computes(cond.left) or _computes(cond.right)):
             return test
@@ -1429,6 +1438,8 @@ class Evaluator:
 
         def truth(f: Frame) -> Optional[bool]:
             a, b = _to_nl(left(f)), _to_nl(right(f))
+            if all(error <= 1e-12 * abs(value) + 1e-290 for value, error in map(rounded, (a, b))):
+                return test(f)  # Ordinary arithmetic, as in a sum of shares that is 1: floats decide, as in GAMS
             low, high = precise_interval(gap := NLBinOp("-", a, b), ())
             if low <= 0.0 <= high and low < high and is_nothing(gap):
                 low = high = 0.0
@@ -1438,7 +1449,8 @@ class Evaluator:
                     return None
                 low = 0.0
             found = test(f)
-            return found if holds(low, 0.0) == found else None
+            # With decimal numbers, 0.01 + 0.02 and 0.03 are a tie. The floats next to them are not
+            return found if holds(low, 0.0) == found or holds(0.0, 0.0) == found and is_nothing(gap, written=True) else None
 
         return truth
 

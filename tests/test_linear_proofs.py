@@ -22,7 +22,7 @@ from opengams.gdx.model import NA
 from opengams.ir import (
     EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VariableIR, VarType,
 )
-from opengams.solvers.duality import _Claim, _solve_exactly, is_unproven
+from opengams.solvers.duality import _Claim, _solve_dense, _solve_exactly, is_unproven
 from opengams.solvers.external import _highs_gave_up, _interpret_highs_result
 from opengams.solvers.registry import DEFAULT_REGISTRY
 from opengams.solvers.simplex import SimplexLPSolver, _solve_in_rationals
@@ -675,12 +675,16 @@ def random_lp(seed, size):
 class ConditionTests(unittest.TestCase):
     def test_condition_that_rounding_decides(self):
         """sqrt(2)*sqrt(2) is 2, but 4.4e-16 more in floats: that leaves out a row, or adds one."""
-        base = POSITIVE + "Set i / 1*3 /; Parameter p(i) / 1 1, 2 0.1 /; Equations obj, c(i); x.up = 9; obj.. z =e= x; "
+        base = (POSITIVE + "Set i / 1*3 /; Parameter p(i) / 1 1, 2 0.1 /; Equations obj, c(i); x.up = 9; obj.. z =e= x; "
+                "Parameter a(i) / 2 0.5 /; ")
         for condition, row, expected in (
             ("sqrt(2)*sqrt(2) - 2 - 1e-16 < 0", "x =l= 1", None), ("sqrt(2)*sqrt(2) - 2 - 1e-16 > 0", "x =g= 10", None),
             ("sqrt(2)*sqrt(2) > 2", "0*x =g= 1", None), ("p(i)*2 > 1 and sqrt(2)*sqrt(2) = 2", "x =l= 1", None),
             # Not these: the difference is large, exactly 0, or does not matter
             ("sqrt(2)*sqrt(2) - 2 - 1e-6 < 0", "x =l= 1", 1), ("1/3 + 1/3 - 2/3", "x =l= 1", 9), ("p(i) and 1/p(i) > 5", "x =l= 1", 1),
+            ("0.01 + 0.02 > 0.03", "x =l= 1", 9), ("0.01 + 0.02 - 0.03 > 0", "x =l= 1", 9), ("p(i) + 0.2 >= 0.3", "x =l= 1", 1),  # ties of decimal numbers
+            ("sin(a(i)) > 0", "x =l= 1", 1), ("cos(a(i)) < 1 and errorf(a(i)) > 0.5", "x =l= 1", 1), ("arctan(a(i)) < 0", "x =l= 1", 9),
+            ("p(i) > 0 or sqrt(2)*sqrt(2) = 2", "x =l= 1", None), ("p(i) >= 0 or sqrt(2)*sqrt(2) = 2", "x =l= 1", 1),
             ("p(i) = 7 and sqrt(2)*sqrt(2) = 2", "x =l= 1", 9), ("sqrt(2)*sqrt(2) = 2 and p(i)*2 > 7", "x =l= 1", 9),
         ):
             for kind in ("lp", "mip", "nlp"):
@@ -701,6 +705,23 @@ class ProofTests(unittest.TestCase):
                               "Model m /all/; Solve m using lp max z;").solves[-1]
             claim = _Claim(solved.problem, solved.result, SimplexLPSolver(prove=False).solve)
             self.assertEqual(claim.is_misread, is_misread, factor)
+
+    def test_dense_rows_with_numbers_that_are_not_rational(self):
+        """60 digits for each number need not take long, and equations that depend on each other are left to the elimination."""
+        size = 40
+        rows = [({k: Fraction(math.sqrt(n + k + 1) / 10) + (10 if n == k else 0) for k in range(size)}, Fraction(n, 7)) for n in range(size)]
+        rows = [({k: a + Fraction(1, 3**(n + k + 60)) for k, a in row.items()}, value) for n, (row, value) in enumerate(rows)]
+        found = _solve_dense(rows, INF)
+        assert found is not None
+        self.assertTrue(all(sum(a * found[k] for k, a in row.items()) == value for row, value in rows))
+        self.assertIsNone(_solve_dense([*rows[1:], rows[1]], INF))
+
+    def test_sine_that_floats_cannot_tell_from_a_number(self):
+        """sin(1) is 6.7e-18 more than the number, so x = 0 is the only solution, but floats leave out x."""
+        for number, status in (("0.8414709848078965", UNDECIDED), ("0.5", OPTIMAL), ("0.9", OPTIMAL)):
+            result = run_gams(f"{POSITIVE} Equations obj, e; x.up = 1; obj.. z =e= x; e.. 1e8*(sin(1) - {number})*x + y =l= 0; "
+                              "Model m /all/; Solve m using lp max z;").solves[-1].result
+            self.assertEqual(result.model_status, status, result.message)
 
     def test_rational_simplex(self):
         """It is only used for disputed models, so here it solves the others, too."""

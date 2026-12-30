@@ -62,6 +62,10 @@ _LIBM = Decimal(2) ** -49  # generous bound on the relative error of the functio
 _COARSE = Decimal(2) ** -44  # the same for gamma, whose error grows with its argument
 
 
+# Exact values of functions that are otherwise known as floats only. A parameter without an entry is 0
+_AT_ZERO = {"sin": Decimal(0), "cos": Decimal(1), "tan": Decimal(0), "arctan": Decimal(0), "arcsin": Decimal(0), "errorf": Decimal("0.5")}
+
+
 class _Undecided(Exception):
     """The value is undefined, too large, or not covered by the rules below."""
 
@@ -129,10 +133,32 @@ def written_numbers(root: NLNode) -> Optional[tuple[dict[int, Fraction], dict[in
     return known, vague
 
 
-def is_nothing(root: NLNode) -> bool:
-    """Whether a graph without variables is 0, as 1/3 + 1/3 - 2/3 is: all but the last of 128 digits cancel."""
+def rounded(node: NLNode) -> tuple[float, float]:
+    """The value of a graph of numbers and basic arithmetic in floats, and a bound on its error: infinity for anything else."""
+    if type(node) is NLConst:
+        return node.value, 0.0
+    if type(node) is not NLBinOp or node.op not in ("+", "-", "*", "/"):
+        return 0.0, math.inf
+    (a, error), (b, other) = rounded(node.left), rounded(node.right)
+    if node.op in ("+", "-"):
+        value, error = a + b if node.op == "+" else a - b, error + other
+    elif node.op == "*":
+        value, error = a * b, abs(a) * other + (abs(b) + other) * error
+    elif abs(b) > 2.0 * other:
+        value = a / b
+        error = 2.0 * (error + abs(value) * other) / abs(b)
+    else:
+        return 0.0, math.inf
+    return value, 1.01 * error + 2.3e-16 * abs(value) + 1e-300
+
+
+def is_nothing(root: NLNode, written: bool = False) -> bool:
+    """Whether a graph without variables is 0, as 1/3 + 1/3 - 2/3 is: all but the last of 128 digits cancel.
+
+    With ``written``, 0.1 is the number that is written, so 0.1 + 0.2 - 0.3 is 0, too.
+    """
     try:
-        form = _Rules(PRECISIONS[-1]).affine(_post_order(root), {})
+        form = (_WrittenRules if written else _Rules)(PRECISIONS[-1]).affine(_post_order(root), {})
     except (_Undecided, ArithmeticError, ValueError):
         return False
     return form is not None and -_NOTHING <= form[0][0] <= 0 <= form[0][1] <= _NOTHING
@@ -1013,6 +1039,8 @@ class _Rules:
     def function(self, name: str, args: list[_Range]) -> _Range:
         a = args[0] if args else (_ZERO, _ZERO)
         b = args[1] if len(args) > 1 else a
+        if a[0] == a[1] == 0 and name in _AT_ZERO:
+            return (_AT_ZERO[name],) * 2
         if name == "-":
             return self.neg(a)
         if name == "+":
