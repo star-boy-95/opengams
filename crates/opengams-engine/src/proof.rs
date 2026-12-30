@@ -378,6 +378,11 @@ fn interval_of(written: &Exact, bounds: impl Fn(usize) -> Option<[f64; 2]>) -> O
     Some(ends)
 }
 
+/// Whether the row is a sum of numbers and columns with exact factors.
+pub fn is_exact_affine(ops: &[Step]) -> bool {
+    Exact::rebuild(ops).is_some()
+}
+
 /// A discarded column is arbitrary. It is safe to remove it only if
 /// its coefficient cancels over exact rationals in the original row.
 #[cfg(feature = "native")]
@@ -450,6 +455,8 @@ pub fn remove_additive_cancellations(steps: &mut [Step]) {
     type Part = (BTreeMap<usize, Q>, Option<Q>);
     let kept = |x: Q| small(&x).then_some(x);
     let mut stack: Vec<Part> = Vec::new();
+    // Columns with the power 0, which is 1. As 0 they would give 0**0.
+    let mut ones = std::collections::BTreeSet::new();
     for &step in steps.iter() {
         let value = match step {
             Step::Number(x) => (BTreeMap::new(), rational(x).and_then(kept)),
@@ -490,7 +497,10 @@ pub fn remove_additive_cancellations(steps: &mut [Step]) {
                     if parts.is_empty() {
                         return Some(parts);
                     }
-                    let factor = factor.filter(|f| !f.is_zero())?;
+                    let factor = factor?;
+                    if factor.is_zero() {
+                        return Some(BTreeMap::new());
+                    }
                     let scaled = parts.into_iter().map(|(j, c)| (j, c * factor));
                     let scaled: BTreeMap<_, _> = scaled.collect();
                     scaled.values().all(small).then_some(scaled)
@@ -507,7 +517,35 @@ pub fn remove_additive_cancellations(steps: &mut [Step]) {
                     return;
                 };
                 a.extend(b);
-                (a, v.zip(w).and_then(|(v, w)| kept(v * w)))
+                // Every finite value times 0 is 0. No operation is taken
+                // out, so 0*log(-1) and 0*(1/0) stay undefined.
+                let zero = [&v, &w].iter().any(|v| v.as_ref().is_some_and(Q::is_zero));
+                let product = if zero {
+                    Some(Q::zero())
+                } else {
+                    v.zip(w).and_then(|(v, w)| kept(v * w))
+                };
+                (a, product)
+            }
+            Step::Binary(Op::Pow) => {
+                let (Some((b, w)), Some((a, v))) = (stack.pop(), stack.pop()) else {
+                    return;
+                };
+                if !b.is_empty() {
+                    return;
+                }
+                let zero = |v: &Option<Q>| v.as_ref().is_some_and(Q::is_zero);
+                if zero(&w) {
+                    ones.extend(a.into_keys());
+                    (BTreeMap::new(), Some(Q::one()))
+                } else if !a.is_empty() {
+                    return;
+                } else {
+                    // Only what is exact: 0**w for a positive w, and 1**w.
+                    let same = zero(&v) && w.is_some_and(|w| w.is_positive())
+                        || v.as_ref().is_some_and(Q::is_one);
+                    (BTreeMap::new(), v.filter(|_| same))
+                }
             }
             other => {
                 let count = match other {
@@ -527,8 +565,8 @@ pub fn remove_additive_cancellations(steps: &mut [Step]) {
     }
     if stack.len() == 1 && stack[0].0.is_empty() {
         for step in steps {
-            if matches!(step, Step::Absent(_)) {
-                *step = Step::Number(0.);
+            if let Step::Absent(j) = step {
+                *step = Step::Number(if ones.contains(j) { 1. } else { 0. });
             }
         }
     }
