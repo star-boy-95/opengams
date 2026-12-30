@@ -39,7 +39,10 @@ The editor is not persisted. Clearing site data or browser storage eviction
 removes the offline copy.
 
 Wait for “Available offline” and “Ready”. Paste a program or load a UTF-8
-file. Supply includes by their base names. For a multi-file project, select
+file. Select a group of files together to choose the main file and make
+the others available by base name. The editor uses the first .gms file by
+default. Switching the selected file replaces the editor contents. For
+projects with relative paths, select
 the project folder and choose the main program from its list. Only select
 a directory whose contents you intend to make available to the model.
 Paths are relative to the main program's directory. Each run gets a new in-memory
@@ -51,6 +54,25 @@ minutes before Run for a larger model. This also sets the default solver
 reslim to 300 seconds. A program can set its own solver limit. The page
 timer still covers the entire job and Stop remains available. Keep your own copy
 of edits and results before refreshing.
+
+## Results
+
+The first solve shows variables and equations. Expand later tables as
+needed. The CSV download includes objectives, all solve variables and
+equations, and the same display records as the page. A row is identified
+by its table type, one-based solve or display number, symbol and JSON
+array of indices. Set members have value 1. The last column gives the
+record count before the display limit. The file uses UTF-8, commas and
+CRLF. Text starting with a spreadsheet formula marker is prefixed with
+an apostrophe. Numeric values retain their signs. Use JSON for the
+original text and GDX for full final symbols.
+
+Select the listing option before running for a text report with model
+statistics, solver output and displays. The preview shows the first
+32,000 characters. Download results.lst for the rest. A source error
+may return a diagnostic listing. No solution downloads are offered when
+a solve is declined. Files written by a model with the same name as a
+built-in download receive a model- prefix.
 
 ## Scope
 
@@ -70,14 +92,14 @@ Displays show up to 500 records. Above 10,000 stored records, the JSON
 omits the full symbol snapshot. Select the GDX checkbox before running
 to download final symbol records, including records beyond the preview.
 This is the state at program end, not a history of displays or solves.
-JSON retains all solve columns. The worker produces both downloads and
+JSON retains all solve columns. The worker prepares the downloads and
 sends the page a bounded preview per table. GDX needs additional memory
 and may cause large jobs to reach the limit. The Rust memory ceiling is 512 MiB on demand. HiGHS, JS and the browser have their
 own allocations. Large jobs can still exhaust memory.
 
 The service worker caches HiGHS for offline use. The worker only loads it
 when the engine calls HiGHS, then restarts the isolated job with the solver.
-The worker uses the same HiGHS C ABI as the engine. A bridge copies CSR
+The worker uses the same HiGHS C ABI as the engine. A bridge copies column bounds and CSR
 arrays into a separate Wasm heap and returns primal and dual vectors to
 Rust for checking. Keep the pinned HiGHS version and the declarations in
 sync. The browser WASI shim supplies clocks and a memory-only directory.

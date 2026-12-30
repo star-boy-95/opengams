@@ -1,3 +1,4 @@
+import {csv} from './records.js';
 import {WASI, OpenFile, File, Directory, PreopenDirectory} from './wasi/index.js';
 // WASI calls are synchronous. If the engine actually asks for HiGHS,
 // restart in a fresh private filesystem after the asynchronous import.
@@ -36,7 +37,13 @@ function project(files, cwd) {
   return root;
 }
 
-async function run({source, files, modules, seconds = 60, gdx = false, preview = false, main = ''}, solver) {
+function listingFiles(text) {
+  if (!text) return {};
+  return {listing:new Blob([text],{type:'text/plain;charset=utf-8'}),
+    listingPreview:text.slice(0,32000), listingTruncated:text.length > 32000};
+}
+
+async function run({source, files, modules, seconds = 60, gdx = false, preview = false, listing = false, main = ''}, solver) {
   const path = main.split('/');
   const filename = path.pop();
   const cwd = path.join('/');
@@ -54,7 +61,7 @@ async function run({source, files, modules, seconds = 60, gdx = false, preview =
   instance = new WebAssembly.Instance(modules[0], {env, wasi_snapshot_preview1: wasi.wasiImport});
   wasi.initialize(instance);
   const e = instance.exports;
-  const data = new TextEncoder().encode(JSON.stringify({source, options:{filename:filename || null}}));
+  const data = new TextEncoder().encode(JSON.stringify({source, options:{listing,filename:filename || null}}));
   const start = e.reserve(data.length);
   new Uint8Array(e.memory.buffer, start, data.length).set(data);
   const ptr = e.execute(seconds,gdx);
@@ -62,8 +69,11 @@ async function run({source, files, modules, seconds = 60, gdx = false, preview =
   const result = JSON.parse(new TextDecoder().decode(bytes));
   if (result.error || result.unsupported) {
     const error = result.error || result.unsupported;
-    if (error.message.includes('IPOPT unavailable')) error.message = 'This model needs a nonlinear solver.';
-    return {result:{error}, files:[]};
+    if (/IPOPT unavailable|IPOPT is not supported/.test(error.message))
+      error.message = 'IPOPT is unavailable in this browser. Try the built-in solver if your model allows it.';
+    if (/external code|allow.exec/i.test(error.message))
+      error.message = 'External commands are disabled in this browser. Prepare the input files separately and remove the command.';
+    return {result:{error}, files:[], ...listingFiles(result.listing)};
   }
   for (const s of result.solves || []) {
     const nonlinear = s.type === 'nlp' || s.type === 'qcp';
@@ -79,7 +89,12 @@ async function run({source, files, modules, seconds = 60, gdx = false, preview =
       ? s.solver === 'auglag' && s.model_status === 2
       : (mixed || ['lp','mip','rmip','mcp','cns'].includes(s.type)) && s.model_status === (s.type === 'cns' ? 16 : 1);
     if (!confirmed || s.solve_status !== 1) {
-      return {result:{unsupported: {line:s.line, message:'Could not confirm ' + s.type.toUpperCase() + ' solution (model ' + s.model_status + ', solve ' + s.solve_status + ').'}}, files:[]};
+      const reason = s.solve_status === 1
+        ? ({3:'Solver reported unboundedness',4:'Infeasible according to the solver',5:'Local solver found no feasible point. Feasibility remains open',8:'Integer solution without a proof of optimality',10:'Integer infeasible according to the solver'})[s.model_status]
+        : ({2:'Iteration limit reached',3:'Resource limit reached',5:'Evaluation failed'})[s.solve_status];
+      const message = (reason || 'No confirmed solution') + ' (' + s.type.toUpperCase() +
+        ', model ' + s.model_status + ', solve ' + s.solve_status + ').';
+      return {result:{unsupported:{line:s.line,message}}, files:[]};
     }
   }
   const outputs = [];
@@ -93,6 +108,8 @@ async function run({source, files, modules, seconds = 60, gdx = false, preview =
     reply.gdx = new Blob([new Uint8Array(e.memory.buffer,e.gdx_data(),e.gdx_length())]);
   }
   if (preview) {
+    reply.csv = csv(result);
+    Object.assign(reply,listingFiles(result.listing));
     // Snapshot the original JSON in the worker. Only clone the visible rows.
     reply.json = new Blob([bytes],{type:'application/json'});
     const {state,before,solves,gdx_error} = result;
@@ -101,6 +118,8 @@ async function run({source, files, modules, seconds = 60, gdx = false, preview =
       solves:solves.map(s => ({
         model:s.model, type:s.type, model_status:s.model_status, solve_status:s.solve_status,
         objective:s.objective, total:s.columns.length, columns:s.columns.slice(0,500),
+        rowCount:s.rows.length, rows:s.rows.slice(0,500),
+        levels:s.equation_levels.slice(0,500), duals:s.duals.slice(0,500),
         primal:s.primal.slice(0,500), reduced_costs:s.reduced_costs.slice(0,500)
       }))};
   }

@@ -59,11 +59,55 @@ try {
   }
   assert.match(await solve(), /Objective 40/);
   assert.equal(await page.locator('#status').getAttribute('role'),'status');
-  const table = page.getByRole('region',{name:'factory · Solve 1'});
+  const table = page.getByRole('region',{name:'factory · Solve 1',exact:true});
   await table.focus();
   assert.ok(await table.evaluate(el=>el === document.activeElement));
   assert.equal(await table.getByRole('columnheader').count(),3);
+  assert.match(await page.getByRole('region',{name:'factory · Solve 1 · Equations'}).innerText(),/labour/i);
   const input = (name, body) => ({name, mimeType:'text/plain',buffer:Buffer.from(body)});
+  async function textDownload(name) {
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),page.getByRole('link',{name,exact:true}).click()
+    ]);
+    return readFileSync(await download.path(),'utf8');
+  }
+  await page.setInputFiles('#program',[
+    input('cap.inc','scalar cap /8/;'),
+    input('first.gms', '$include cap.inc\npositive variable x; equation e; e.. x=l=cap; model m/all/; solve m using lp max x; x.up=4; solve m using lp max x;'),
+    input('second.gms', 'set i /a,b/; parameter y(i); y(i)=-ord(i); display i,y,"=1+1";')
+  ]);
+  await page.check('#listing');
+  assert.match(await solve(), /Objective 8[\s\S]*Objective 4/);
+  await page.getByText('m · Solve 2 · Tables').click();
+  await page.getByRole('region',{name:'m · Solve 2',exact:true}).waitFor();
+  await page.getByText('m · Solve 2 · Tables').click();
+  await page.getByRole('region',{name:'m · Solve 2',exact:true}).waitFor({state:'detached'});
+  assert.match(await textDownload('results.lst'), /Optimal/);
+  assert.match(await textDownload('results.csv'), /"Solve",2,"m","x","\[\]",4,/);
+  assert.match(await textDownload('results.csv'), /"Equation",1,"m","e"/);
+  await page.selectOption('#entry','second.gms');
+  await solve();
+  assert.equal(await page.getByRole('region',{name:'y · Display 2'}).getByRole('row').count(),3);
+  const csv = await textDownload('results.csv');
+  assert.match(csv, /"Display",2,"","y","\[""b""\]",-2,/);
+  assert.ok(csv.includes("'=1+1"));
+  await page.fill('#source','scalar z;\nz = ;');
+  await page.click('#run');
+  await page.getByText('Declined').waitFor();
+  assert.match(await textDownload('results.lst'), /\*\*\*\*/);
+  await page.fill('#source','set i /i1*i500/; parameter y(i); y(i)=ord(i); display y,y,y,y,y,y,y,y,y,y;');
+  await solve();
+  assert.ok((await textDownload('results.lst')).length > 32000);
+  await page.getByText('Listing',{exact:true}).click();
+  await page.getByText('Download the listing for the rest.').waitFor();
+  await page.uncheck('#listing');
+  await page.fill('#source','$call echo test');
+  await page.click('#run');
+  await page.getByText(/External commands are disabled/).waitFor();
+  assert.equal(await page.locator('#results a').count(),0);
+  await page.fill('#source','positive variable x; equation e; e.. x=l=-1; model m/all/; solve m using lp max x;');
+  await page.click('#run');
+  await page.getByText(/Infeasible .*model 4/).waitFor();
   await page.setInputFiles('#program',input('test.gms',
     '$include cost.inc\ninteger variable x; equation cap; cap.. x =l= limit; model m/all/; solve m using mip max x;'));
   await page.setInputFiles('#includes',input('cost.inc','scalar limit /3.5/;'));
@@ -87,6 +131,9 @@ try {
   await page.getByText('Remove').click();
   await page.fill('#source','file report /out.txt/; put report; put "hello"; putclose; put report; put "again"; putclose;');
   assert.match(await solve(),/out.txt/);
+  await page.fill('#source','file report /results.csv/; put report; put "model output"; putclose;');
+  await solve();
+  assert.match(await textDownload('model-results.csv'),/model output/);
   await page.fill('#source','scalar a;\na = ;');
   await page.click('#run');
   await page.getByText(/Line 2/).waitFor();
@@ -101,6 +148,7 @@ try {
   await page.getByText('results.json').click();
   const {columns,primal} = JSON.parse(readFileSync(await (await trade).path())).solves[0];
   assert.equal(columns.length,2010);
+  assert.equal((await textDownload('results.csv')).split('\r\n').filter(l=>l.startsWith('"Solve"')).length,2010);
   const rows = page.locator('.table-scroll').first();
   await rows.focus();
   await page.keyboard.press('ArrowDown');

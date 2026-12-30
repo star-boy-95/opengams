@@ -1,3 +1,4 @@
+import {records} from './records.js';
 const byId = id => document.getElementById(id);
 const run = byId('run'), stop = byId('stop'), status = byId('status');
 const results = byId('results'), source = byId('source');
@@ -16,7 +17,36 @@ function download(name, data) {
   link.href = URL.createObjectURL(data instanceof Blob ? data : new Blob([data]));
   urls.push(link.href);
 }
-function report({result, files, json, gdx}) {
+function resultTable(label, headings, parent = results) {
+  const region = show('div','',parent);
+  region.className = 'table-scroll';
+  region.tabIndex = 0;
+  region.setAttribute('role','region');
+  region.setAttribute('aria-label',label);
+  const table = show('table','',region);
+  table.setAttribute('aria-label',label);
+  const head = show('tr','',table);
+  for (const name of headings) show('th',name,head).scope = 'col';
+  return table;
+}
+function solutionTable(parent,label,kind,price,items,levels,prices,total) {
+  const table = resultTable(label,[kind,'Level',price],parent);
+  items.forEach(([name,keys],i) => {
+    const row = show('tr','',table);
+    show('td',keys.length ? name+'('+keys.join(', ')+')' : name,row);
+    show('td',levels[i] ?? '',row);
+    show('td',prices[i] ?? '',row);
+  });
+  if (total > items.length) show('p','First 500 rows shown. Download for all rows.',parent);
+}
+function report({result, files, json, gdx, csv, listing, listingPreview, listingTruncated}) {
+  if (listing) {
+    download('results.lst', listing);
+    const details = show('details','');
+    show('summary','Listing',details);
+    show('pre',listingPreview,details).tabIndex = 0;
+    if (listingTruncated) show('p','Download the listing for the rest.',details);
+  }
   const error = result.error || result.unsupported;
   if (error) {
     status.textContent = 'Declined';
@@ -28,36 +58,43 @@ function report({result, files, json, gdx}) {
   }
   status.textContent = 'Done';
   download('results.json', json);
+  download('results.csv', csv);
   if (gdx) download('results.gdx', gdx);
   if (result.gdx_error) show('p','GDX export failed. ' + result.gdx_error);
-  for (const [name, data] of files) download(name, data);
+  for (const [name, data] of files) download(/^results\.(json|gdx|csv|lst)$/i.test(name) ? 'model-'+name : name, data);
   for (const [i,s] of result.solves.entries()) {
     show('h2', s.model + (s.model_status === 2 ? ' · Locally optimal' : s.type === 'cns' || s.type === 'mcp' ? ' · Solved' : ' · Optimal'));
     show('p', (s.objective == null ? '' : 'Objective ' + s.objective + ' · ') + 'Solve status ' + s.solve_status + ' · Model status ' + s.model_status);
-    const region = show('div','');
-    region.className = 'table-scroll';
-    region.tabIndex = 0;
-    region.setAttribute('role','region');
-    const label = s.model + ' · Solve ' + (i+1);
-    region.setAttribute('aria-label',label);
-    const table = show('table', '', region);
-    table.setAttribute('aria-label',label);
-    const head = show('tr', '', table);
-    for (const label of ['Variable','Level','Reduced cost']) show('th', label, head).scope = 'col';
-    s.columns.slice(0,500).forEach(([name, keys],i) => {
-      const row = show('tr','',table);
-      show('td', keys.length ? name+'('+keys.join(', ')+')' : name, row);
-      show('td', s.primal[i], row);
-      show('td', s.reduced_costs[i] ?? '', row);
-    });
-    if (s.total > 500) show('p','First 500 rows shown. Download for all rows.');
+    const label = s.model+' · Solve '+(i+1);
+    const tables = parent => {
+      solutionTable(parent,label,'Variable','Reduced cost',s.columns,s.primal,s.reduced_costs,s.total);
+      if (s.rowCount) solutionTable(parent,label+' · Equations','Equation','Dual',s.rows,s.levels,s.duals,s.rowCount);
+    };
+    if (i === 0) tables(results);
+    else {
+      const details = show('details','');
+      show('summary',label+' · Tables',details);
+      details.ontoggle = () => {
+        if (details.open) tables(details);
+        else details.querySelectorAll(':scope > div,:scope > p').forEach(node=>node.remove());
+      };
+    }
   }
   if (result.state.symbols_omitted || result.before?.symbols_omitted)
     show('p','Large symbol tables omitted from JSON.');
-  for (const d of result.state.displays) {
-    if (d.total_rows) show('p', 'Showing ' + d.data.length + ' of ' + d.total_rows + ' rows. JSON has the same limit.');
+  for (const [i,d] of result.state.displays.entries()) {
+    if (d.total_rows) show('p', 'Showing ' + d.data.length + ' of ' + d.total_rows + ' rows. JSON and CSV have the same display limit.');
     show('h2', d.label || 'Display');
-    show('pre', JSON.stringify(d.data, null, 2)).tabIndex = 0;
+    if (!Array.isArray(d.data)) {
+      show('pre',String(d.data)).tabIndex = 0;
+      continue;
+    }
+    const table = resultTable((d.label || 'Display')+' · Display '+(i+1), ['Indices','Value']);
+    for (const [keys,value] of records(d)) {
+      const row = show('tr','',table);
+      show('td',JSON.stringify(keys),row);
+      show('td',value,row);
+    }
   }
 }
 let includeNumber = 0;
@@ -96,10 +133,25 @@ folder.onchange = () => {
     if (/\.gms$/i.test(file.name)) main.add(new Option(relative(file),relative(file)));
   }
 };
-main.onchange = () => loadProgram([...folder.files].find(f => relative(f) === main.value));
-byId('program').onchange = event => {
+const programFiles = byId('program'), entryFile = byId('entry');
+main.onchange = () => {
+  if (main.value) {
+    programFiles.value = '';
+    entryFile.replaceChildren();
+    byId('entryLabel').hidden = true;
+    loadProgram([...folder.files].find(f => relative(f) === main.value));
+  }
+};
+entryFile.onchange = () => loadProgram(programFiles.files[entryFile.selectedIndex]);
+programFiles.onchange = () => {
   main.value = '';
-  loadProgram(event.target.files[0]);
+  folder.value = '';
+  folder.onchange();
+  const files = [...programFiles.files];
+  entryFile.replaceChildren(...files.map(f=>new Option(f.name,f.name)));
+  byId('entryLabel').hidden = files.length < 2;
+  entryFile.selectedIndex = Math.max(0,files.findIndex(f=>/\.gms$/i.test(f.name)));
+  entryFile.onchange();
 };
 let generation = 0;
 async function loadProgram(file) {
@@ -111,7 +163,7 @@ async function loadProgram(file) {
     if (request !== generation) return;
     source.value = text;
   }
-  catch { finish('Cannot read program'); return; }
+  catch { if (request === generation) finish('Cannot read program'); return; }
   finish('Ready');
 };
 run.onclick = async () => {
@@ -127,14 +179,15 @@ run.onclick = async () => {
     current = worker = new Worker('./worker.js', {type:'module'});
     const seconds = Number(byId('seconds').value);
     timeout = setTimeout(() => finish('Stopped after ' + seconds + ' seconds'), seconds * 1000);
-    current.onerror = () => finish('Worker failed');
+    current.onerror = () => finish('Worker stopped unexpectedly. The browser may be out of memory. No results were accepted.');
     current.onmessage = ({data}) => {
       if (current !== worker) return;
       finish('');
       report(data);
     };
     const program = source.value, entry = main.value;
-    const selected = [...byId('includes').files];
+    const selected = [...byId('includes').files,
+      ...[...programFiles.files].filter((_,i)=>i !== entryFile.selectedIndex)];
     for (const block of byId('pasted').children) {
       const name = block.querySelector('input').value.trim();
       if (!name || ['.', '..'].includes(name) || /[\\/]/.test(name)) throw Error('Enter a file name without folders');
@@ -146,7 +199,7 @@ run.onclick = async () => {
       if (current !== worker) return;
       files.push([relative(f),await f.arrayBuffer()]);
     }
-    if (current === worker) current.postMessage({source:program, files, modules, seconds, main:entry, preview:true, gdx:byId("gdx").checked},
+    if (current === worker) current.postMessage({source:program, files, modules, seconds, main:entry, preview:true, listing:byId('listing').checked, gdx:byId("gdx").checked},
       files.map(([,buffer]) => buffer));
   } catch (e) { if (!current || current === worker) finish(e.message); }
 };
