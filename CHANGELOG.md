@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Rust engine: a term with the coefficient 0 is left out before it is evaluated, as in Python. With `holdfixed = 1`, a model such as IFPRI's standard CGE model stopped with "Division by zero in 0 ** -0.25".
+- Rust engine: if a model asks for CONOPT, KNITRO or another solver that is not there, a small model that IPOPT cannot solve gets a second attempt with the solver of OpenGAMS, and the message names the replacement, both as in Python.
+- Rust engine: optimal solutions of DICE and similar models are confirmed. They were rejected if a denominator held a constant without an exact binary value, such as `0.0133/9`, or if a power such as `x**1.8` had no second derivative at a bound of 0.
+
 ## [0.7.1] - 2026-12-30
 
 This version makes the Python engine faster for large square systems (`cns`), such as the baseline of a CGE model. Results do not change. The solver library `opengams-ipopt` stays at 0.6.5.

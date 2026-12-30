@@ -44,7 +44,7 @@ pub(super) fn attach(
     // branch solver left multipliers from its last relaxation.
     result.duals = vec![NA; p.rows.len()];
     result.reduced = vec![NA; p.cols.len()];
-    if !result.message.is_empty() {
+    if !result.message.is_empty() && !result.message.ends_with("; ") {
         result.message.push_str("; ");
     }
     result.message.push_str("fixed-model marginals unavailable");
@@ -396,7 +396,7 @@ mod tests {
             assert!(!bad);
             assert_eq!(s.kind, "nlp");
             assert_eq!(rest.options["iterlim"], 3000.);
-            crate::nonlinear::solve(rest, s, true, None)
+            crate::nonlinear::solve(rest, s, crate::nonlinear::Second::Always, None)
         });
         assert_eq!(r.primal, vec![131., 1., 4.]);
         assert_eq!(r.objective, Some(131.));

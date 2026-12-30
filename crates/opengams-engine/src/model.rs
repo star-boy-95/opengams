@@ -474,9 +474,10 @@ impl Solver {
         stmt: &Solve,
         p: &crate::generate::Problem,
         requested: &str,
+        stand_in: bool,
     ) -> Result<crate::results::Solution> {
         #[cfg(not(feature = "native"))]
-        let _ = (p, self.targets);
+        let _ = (p, self.targets, stand_in);
         #[cfg(feature = "native")]
         if requested == "auglag" {
             return crate::nonlinear::solve_auglag(p, stmt);
@@ -503,7 +504,13 @@ impl Solver {
             return crate::nonlinear::solve_with_restarts(
                 p,
                 stmt,
-                requested == "auto",
+                if stand_in {
+                    crate::nonlinear::Second::AfterFailure
+                } else if requested == "auto" {
+                    crate::nonlinear::Second::Always
+                } else {
+                    crate::nonlinear::Second::Never
+                },
                 self.targets,
             );
         }
