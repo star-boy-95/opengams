@@ -1,5 +1,5 @@
 //! Strings cross the ABI. A host exchange can request symbols only during invoke.
-use opengams_engine::{Job, host::Host};
+use opengams_engine::{Job, host::Host, log::Listener};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use serde_json::Value;
 
@@ -26,9 +26,28 @@ impl Host for Bridge {
     }
 }
 
+/// Passes messages on without an answer. A message that cannot be shown must not end a run.
+#[derive(Debug)]
+struct Say(Py<PyAny>);
+
+impl Listener for Say {
+    fn say(&self, text: &str) {
+        Python::attach(|py| {
+            if let Err(e) = self.0.call1(py, (text,)) {
+                e.write_unraisable(py, None);
+            }
+        });
+    }
+}
+
 #[pyfunction]
-#[pyo3(signature = (payload, exchange=None))]
-fn run(py: Python<'_>, payload: String, exchange: Option<Py<PyAny>>) -> PyResult<String> {
+#[pyo3(signature = (payload, exchange=None, say=None))]
+fn run(
+    py: Python<'_>,
+    payload: String,
+    exchange: Option<Py<PyAny>>,
+    say: Option<Py<PyAny>>,
+) -> PyResult<String> {
     py.detach(move || {
         let mut job: Job =
             serde_json::from_str(&payload).map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -37,6 +56,7 @@ fn run(py: Python<'_>, payload: String, exchange: Option<Py<PyAny>>) -> PyResult
             job.options.host = bridge.clone().map(|x| x as _);
         }
         job.options.caller = bridge.map(|x| x as _);
+        job.options.listener = say.map(|x| std::rc::Rc::new(Say(x)) as _);
         let mut out = opengams_engine::run(&job);
         out.as_object_mut().unwrap().remove("before");
         Ok(out.to_string())

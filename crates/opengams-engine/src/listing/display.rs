@@ -96,7 +96,11 @@ pub(super) fn append(rt: &Runtime<'_>, output: &mut String) {
             );
         }
         output.push_str(&shown);
-        output.truncate(output.trim_end_matches([' ', '\t']).len());
+        output.truncate(
+            output
+                .trim_end_matches(|c: char| c != '\n' && c.is_whitespace())
+                .len(),
+        );
         output.push('\n');
         if now == Item::Data {
             output.push('\n');

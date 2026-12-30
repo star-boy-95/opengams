@@ -7,6 +7,7 @@ import copy
 import importlib.util
 import io
 import json
+import logging
 import os
 import re
 import signal
@@ -813,6 +814,55 @@ execute_unload 'result.gdx', a, b, c, z;
         self.assertEqual(list(ctx.labels.values()), ["Ä", "ä"])
         self.assertTrue(ctx.vars["x"].level.special)
         self.assertEqual(ctx.displays[0].data[("Ä",)], float("inf"))
+
+    def test_the_command_line_needs_no_python_objects_for_a_listing(self):
+        from opengams.cli import main
+
+        with tempfile.TemporaryDirectory() as folder:
+            model = Path(folder, "m.gms")
+            model.write_text("$title T\nset i /b, a/; parameter p(i) /a 1/; scalar q /1/; " + LP + " p('b')=z.l; display 'x', i, p, q, z.l;")
+            shown = {}
+            for name, options in {"listing": [], "json": ["--json"]}.items():
+                out = io.StringIO()
+                with backend("rust"), contextlib.redirect_stdout(out):
+                    if name == "listing":
+                        with patch("opengams._native_results.context", side_effect=AssertionError):
+                            self.assertEqual(main(["run", str(model), "--lst", f"{folder}/x.lst", "--param", "q=2"]), 0)
+                            with self.assertRaisesRegex(OpenGAMSError, "nosuch"):
+                                main.__globals__["_cmd_run"](main.__globals__["build_parser"]().parse_args(
+                                    ["run", str(model), "--param", "nosuch=2"]))
+                    else:
+                        self.assertEqual(main(["run", str(model), *options, "--param", "q=2"]), 0)
+                shown[name] = out.getvalue()
+            expected = json.loads(shown["json"])["listing"]
+            clean = lambda text: re.sub(r"LIMIT .*", "", text)
+            self.assertEqual(clean(shown["listing"]), clean(expected) + "\n")
+            self.assertEqual(Path(folder, "x.lst").read_text() + "\n", shown["listing"])
+
+    def test_messages_appear_while_the_program_runs(self):
+        source = ("$log one\nfile f; put_utility f 'log' / 'two'; execute 'echo three'; put_utility f 'log' / 'four';")
+        seen = []
+        handler = logging.Handler()
+        handler.emit = lambda record: seen.append(record.getMessage())
+        log = logging.getLogger("opengams")
+        log.addHandler(handler)
+        self.addCleanup(log.removeHandler, handler)
+        level = log.level
+        log.setLevel(logging.INFO)
+        self.addCleanup(log.setLevel, level)
+        from opengams import _native_host as services
+
+        run_command = services.run_command
+        with backend("rust"), patch.object(services, "run_command", lambda *a: (seen.append("command"), run_command(*a))[1]):
+            opengams.GAMSRuntime(allow_exec=True).run_source(source)
+        self.assertEqual(seen, ["one", "two", "command", "three", "four"])
+        seen.clear()  # Python starts again, but says nothing twice
+        gap = source.replace("execute 'echo three'", LP.replace("solve", "option lp=glpk; solve"))
+        with backend("auto"), patch.object(_backend, "_host_solvers", lambda: ["glpk"]), contextlib.redirect_stderr(io.StringIO()):
+            with contextlib.suppress(OpenGAMSError):
+                opengams.run_gams(gap)
+        self.assertEqual(seen[:2], ["one", "two"])
+        self.assertEqual(seen.count("one"), 1)
 
     def test_packed_records(self):
         source = ("set i /b 'text', a/, ij(i,i) /b.a, a.b 'pair'/, none(i), u /b, a/, uv(i,i) /b.a/; parameter p(i,i), q(i), s /na/;"

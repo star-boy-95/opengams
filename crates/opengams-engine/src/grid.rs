@@ -372,7 +372,7 @@ impl Runtime<'_> {
 
     pub(crate) fn flush_grid(&mut self) -> Result<()> {
         let grid = self.grid.get_mut();
-        self.log.append(&mut grid.messages);
+        self.log.extend(grid.messages.drain(..));
         for load in std::mem::take(&mut grid.pending) {
             let a = load.answer;
             let result = a.result.as_ref().map_err(Clone::clone)?;

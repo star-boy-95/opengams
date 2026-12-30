@@ -32,6 +32,7 @@ class Worker:
         self.owner = os.getpid()
         self.command = command
         self.env = os.environ.copy()
+        self.say = None  # shows a message of the running program
         # Removed here, because a killed child cannot do it.
         self.temporary = tempfile.mkdtemp(prefix="opengams-", dir=folder)
         # The child enters the model's folder for each job and leaves it
@@ -59,7 +60,9 @@ class Worker:
     def exchange(self, request):
         self.proc.stdin.write(request + b"\n")
         self.proc.stdin.flush()
-        return self.proc.stdout.readline()
+        while (line := self.proc.stdout.readline()).startswith(b'{"say":') and line.endswith(b"\n"):
+            self.say(json.loads(line)["say"])
+        return line
 
     def request(self, payload):
         if os.name != "nt":
@@ -109,10 +112,12 @@ def _borrow(command):
             worker.stop()
 
 
-def request(command, payload, decode, host=None):
-    """Run one job. ``host`` answers the engine's requests for commands and embedded code."""
+def request(command, payload, decode, host=None, say=None):
+    """Run one job. ``host`` answers the engine's requests for commands and embedded code.
+    ``say`` gets each message of the program at once."""
     start = time.monotonic()
     with _borrow(command) as worker:
+        worker.say = say
         raw = worker.request(payload)
 
         def ask(message):

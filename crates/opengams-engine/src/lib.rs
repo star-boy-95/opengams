@@ -24,6 +24,7 @@ pub mod lexer;
 #[cfg(feature = "native")]
 mod linear;
 mod listing;
+pub mod log;
 #[cfg(feature = "native")]
 mod mcp;
 #[cfg(feature = "native")]
@@ -113,6 +114,9 @@ pub struct Options {
     pub callbacks: Callbacks,
     #[serde(skip)]
     pub caller: Option<std::rc::Rc<dyn host::Host>>,
+    /// Shows messages at once. The result then has no `messages`.
+    #[serde(skip)]
+    pub listener: Option<std::rc::Rc<dyn log::Listener>>,
     pub gams_args: Option<std::collections::BTreeMap<String, String>>,
     pub solver: Option<String>,
     /// Lower-case names of solvers that only the host has installed. A solve
@@ -154,6 +158,7 @@ impl Default for Options {
             host: None,
             callbacks: Callbacks::default(),
             caller: None,
+            listener: None,
             gams_args: None,
             solver: None,
             host_solvers: Vec::new(),
@@ -175,11 +180,12 @@ pub fn set_temporary_folder(path: std::path::PathBuf) -> bool {
 pub fn run(job: &Job) -> Value {
     let system = runtime::System::default();
     let mut source = source::Source::default();
+    source.messages.listener.clone_from(&job.options.listener);
     let mut out = match source::read(job, &mut source) {
         Ok(()) => execute(job, &source, system),
         Err(e) => failure(job, e, None),
     };
-    if job.options.reports() {
+    if job.options.reports() && job.options.listener.is_none() {
         let run = out["messages"].take();
         let mut messages = json!(source.messages);
         if let (Value::Array(all), Value::Array(run)) = (&mut messages, run) {
@@ -199,6 +205,7 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
     // An export needs results only if a statement can depend on them.
     rt.check_only |= job.options.export.is_some() && !export::needs_solves(&program.statements);
     rt.system = system;
+    rt.log.listener.clone_from(&job.options.listener);
     let mut out = match rt.run().and_then(|()| rt.exported.take().transpose()) {
         Ok(exported) => {
             let mut out = json!({});
@@ -210,6 +217,9 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
             }
             if job.options.output == Output::Summary {
                 out["log"] = json!(rt.log);
+                if job.options.param_overrides.is_some() {
+                    out["params"] = json!(rt.params.declared());
+                }
             } else {
                 out["state"] = rt.snapshot();
                 if job.options.output == Output::Detailed {
@@ -236,7 +246,8 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
         }
     };
     // After a compile-time abort, the log is that of the source.
-    if job.options.reports() && !source.aborted_no_error {
+    let kept = job.options.reports() && job.options.listener.is_none();
+    if kept && !source.aborted_no_error {
         out["messages"] = json!(rt.log);
     }
     if let Some(before) = rt.before {

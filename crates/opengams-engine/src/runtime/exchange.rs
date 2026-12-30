@@ -33,7 +33,7 @@ impl Runtime<'_> {
         }
         let mut reply = self.hosted(block, &self.env)?;
         let items = reply.items();
-        self.log.append(&mut reply.log);
+        self.log.extend(reply.log.drain(..));
         self.apply(Input::Host(&mut reply), &items, line, block.what(), "")?;
         self.env.extend(reply.env);
         Ok(())

@@ -50,7 +50,7 @@ pub struct Source {
     pub text: String,
     pub log: Vec<String>,
     /// What the user should see of the log: not what commands print.
-    pub(crate) messages: Vec<String>,
+    pub(crate) messages: crate::log::Log,
     modes: Vec<Modes>,
     inputs: Vec<Input>,
     locations: Vec<(usize, usize)>,

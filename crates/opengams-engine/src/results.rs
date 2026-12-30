@@ -304,6 +304,7 @@ impl Runtime<'_> {
             Output::Full => result.record(s, p, &self.labels),
             Output::Summary => {
                 let mut report = result.report(s, p, &self.labels, elapsed);
+                result.finish(&mut report);
                 let link = p.options.get("solvelink").copied().unwrap_or(2.);
                 if [3., 4., 6., 7.].contains(&link) {
                     report["background"] = json!(true);
@@ -312,11 +313,12 @@ impl Runtime<'_> {
             }
             Output::Detailed | Output::Replay => {
                 let mut record = result.record(s, p, &self.labels);
+                record["report"] = result.report(s, p, &self.labels, elapsed);
                 if self.options.output == Output::Detailed {
+                    result.finish(&mut record["report"]);
                     record["problem"] = report::problem(self, s, p);
                     record["nodes"] = json!(result.nodes);
                 }
-                record["report"] = result.report(s, p, &self.labels, elapsed);
                 record
             }
         }
@@ -387,10 +389,20 @@ impl Runtime<'_> {
             return self.save_point(s, p, sequence);
         }
         let elapsed = times[1];
-        if self.options.listing {
-            self.list_solve(s, p, result, elapsed);
-        }
         let record = self.solve_record(s, p, result, elapsed);
+        if self.options.listing {
+            let report = record.get("report").unwrap_or(&record);
+            let (solver, message) = if self.options.reports() {
+                let text = |name: &str| report[name].as_str().unwrap_or_default().to_owned();
+                (text("solver_name"), text("message"))
+            } else {
+                (
+                    result.solver.clone(),
+                    crate::listing::solve::message(result),
+                )
+            };
+            self.list_solve(s, p, result, elapsed, &solver, &message);
+        }
         self.solves.push(record);
         self.save_point(s, p, sequence)
     }

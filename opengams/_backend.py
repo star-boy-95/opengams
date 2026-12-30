@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import math
 import os
 import re
 import shutil
 import sys
+from collections import deque
+from contextlib import contextmanager
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -79,7 +82,7 @@ def _decode(raw):
     return reply
 
 
-def invoke(engine, payload, host=None):
+def invoke(engine, payload, host=None, say=None):
     from opengams import _native_client
 
     roots = [str(Path(p).resolve().parents[1]) for p in (__file__, engine.__file__)]
@@ -90,6 +93,7 @@ def invoke(engine, payload, host=None):
             payload.encode(),
             _decode,
             host,
+            say,
         )
     except (OSError, ValueError) as exc:
         raise OpenGAMSError(f"The Rust engine failed: {exc}") from exc
@@ -161,17 +165,15 @@ def run(rt, source, *, manage_targets=None, on_report=None):
 
         callbacks = Callbacks(rt)
     out = _attempt(
-        rt, source, manage_targets, callbacks, output="summary" if on_report else "detailed", packed=True
+        rt, source, manage_targets, callbacks, talk=True, output="summary" if on_report else "detailed", packed=True
     )
     if out is None:
         return None
-    from opengams._native_results import context, diagnostic, named
+    from opengams._native_results import context, diagnostic
 
-    for text in out.get("messages", ()):
-        logger.info("%s", text)
     if on_report:
         for report in out["solves"]:
-            on_report(named(report))
+            on_report(report)
     rt.ran_in_rust |= "state" in out or "error" not in out
     rt.reads_in_rust = set(out.get("results_read", ()))
     if "state" in out:  # also after an error, as far as the program got
@@ -217,10 +219,24 @@ def solve(problem, solver=None, *, written=False):
     return answer(problem, out["solves"][-1])
 
 
+def listing(rt, source, wanted=True):
+    """The listing of the program, if it is wanted, and the names of its parameters if values were given
+    for some. None if Python has to run it. The engine writes the listing, so no symbols come back."""
+    out = _attempt(rt, source, talk=True, output="summary", listing=wanted)
+    if out is None:
+        return None
+    rt.ran_in_rust = True
+    if "error" in out:
+        from opengams._native_results import diagnostic
+
+        raise diagnostic(out["error"])
+    return out.get("listing"), out.get("params", ())
+
+
 def export(rt, source, form):
     """The last model of the program as LP or MPS text, or None if it has no Solve statement, and the
     names of the program's parameters. Nothing is solved unless a later statement can depend on it."""
-    out = _attempt(rt, source, output="full", export=form)
+    out = _attempt(rt, source, talk=True, output="full", export=form)
     if out is not None:
         rt.ran_in_rust = True
         if "error" in out:
@@ -232,23 +248,56 @@ def export(rt, source, form):
     from opengams.solvers.external import export_cplex_lp, export_mps
     from opengams.studio.server import _program_needs_full_execution
 
-    rt = rt.in_python()
-    # The same parsed program is inspected and executed. Never preprocess
-    # twice, as directives can already have performed writes.
-    program = parse_gams(
-        source, base_dir=rt.base_dir, allow_file_io=rt.allow_file_io, filename=rt.filename,
-        allow_exec=rt.allow_exec, gams_args=rt.gams_args,
-    )
-    rt.check_only = not _program_needs_full_execution(program)
-    ctx = rt._run_program(program)
+    with without_repeats(rt):
+        rt = rt.in_python()
+        # The same parsed program is inspected and executed. Never preprocess
+        # twice, as directives can already have performed writes.
+        program = parse_gams(
+            source, base_dir=rt.base_dir, allow_file_io=rt.allow_file_io, filename=rt.filename,
+            allow_exec=rt.allow_exec, gams_args=rt.gams_args,
+        )
+        rt.check_only = not _program_needs_full_execution(program)
+        ctx = rt._run_program(program)
     if not ctx.solves:
         return None, ctx.params.keys()
     write = export_cplex_lp if form == "lp" else export_mps
     return write(ctx.solves[-1].problem, ctx.full_names), ctx.params.keys()
 
 
-def _attempt(rt, source, manage_targets=None, callbacks=None, **options):
-    """The engine's reply, or None if Python has to run the program.
+class _Repeated(logging.Filter):
+    """Drops the messages that a program has already shown, when Python runs it again from the start."""
+
+    def __init__(self, said):
+        super().__init__()
+        self.said = deque(said)
+        self.thread = threading.get_ident()
+
+    def filter(self, record):
+        if self.said and threading.get_ident() == self.thread and record.getMessage() == self.said[0]:
+            self.said.popleft()
+            return False
+        return True
+
+
+@contextmanager
+def without_repeats(rt):
+    """Run Python's engine after Rust's, without showing messages twice."""
+    if not rt.said_in_rust:
+        yield
+        return
+    repeated, rt.said_in_rust = _Repeated(rt.said_in_rust), []
+    talking = [logging.getLogger("opengams.lang." + name) for name in ("preprocessor", "runtime")]
+    for each in talking:
+        each.addFilter(repeated)
+    try:
+        yield
+    finally:
+        for each in talking:
+            each.removeFilter(repeated)
+
+
+def _attempt(rt, source, manage_targets=None, callbacks=None, talk=False, **options):
+    """The engine's reply, or None if Python has to run the program. ``talk`` shows its messages while it runs.
 
     The engine works in the model's own folder. It parses the whole program
     before the first statement, and it can take back its own file changes
@@ -310,6 +359,7 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, **options):
         "job": {"source": source, "options": opts},
         "directory": str(Path(rt.base_dir).resolve()),
         "scratch": own_scratch_dir() if rt.allow_file_io else None,
+        "say": talk,
         # Loading IPOPT takes time. An included file may contain a solve.
         "solver": re.search(r"solve|[$%]", source, re.IGNORECASE) is not None,
     }
@@ -333,7 +383,13 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, **options):
                 return callbacks.handle(message, ask)
             return services(message, ask)
 
-    out = invoke(engine, payload, host)
+    said = []
+
+    def say(text):
+        said.append(text)
+        logger.info("%s", text)
+
+    out = invoke(engine, payload, host, say)
     if "unsupported" in out and "error" not in out:
         gap = out["unsupported"]
         if gap["message"].startswith("solver "):
@@ -343,6 +399,7 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, **options):
             gap["message"] = 'IPOPT is not installed: pip install "opengams[ipopt]"'
         if mode == "auto" and out.get("restart"):
             fallback(gap["message"], gap.get("line"), gap.get("file") or rt.filename)
+            rt.said_in_rust = said
             return None
         if gap["message"].startswith(
             ("IPOPT unavailable", "nonlinear verification needs system MPFR")
