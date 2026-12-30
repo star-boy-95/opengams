@@ -1110,6 +1110,28 @@ loop(i, d(i) = d(i) + 1; solve m using lp minimizing z;); scalar q; q = z.l;"""
             rt.run_source(head % 7)
         self.assertIn("s", rt.ctx.params)
 
+    def test_the_result_is_checked_on_the_equation_as_written(self):
+        source = """scalar big / 1e16 /; variables x, z; equations o, e; o.. z =e= x; e.. x =e= %s; x.lo = -9; x.up = 9;
+            model m / all /; m.solveLink = %d; solve m using lp min z;"""
+        problems = []
+
+        def keep(problem, solver):
+            problems.append(problem)
+            return opengams.solve_problem(problem, solver)
+
+        for link in (0, 7):
+            result = opengams.GAMSRuntime(solve_callback=keep).run_source(source % ("(big + 1) - big", link)).solves[0].result
+            self.assertEqual(result.model_status.value, 7, link)
+        problems.append(opengams.run_gams(source % ("(big + 1) - big", 0)).solves[0].problem)
+        for problem in problems:  # also after the program
+            self.assertEqual(opengams.solve_problem(copy.deepcopy(problem)).model_status.value, 7)
+        # Whoever changes a row means the changed one
+        problem = opengams.run_gams(source % ("1 + 1e-6 - 1", 0)).solves[0].problem
+        row = problem.equations[1]
+        self.assertIsNotNone(row.exact)
+        problem.equations[1] = replace(row, rhs=row.rhs + 3)
+        self.assertAlmostEqual(opengams.solve_problem(problem).objective_value, 3.000001)
+
     def test_an_error_of_the_callers_function_reaches_the_caller(self):
         class Own(Exception):
             pass

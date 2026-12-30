@@ -1,6 +1,6 @@
 //! Host-facing solve diagnostics computed while the generated rows and
 //! point still exist. Nothing here participates in solver certification.
-use super::{Labels, Problem, Solution, Solve};
+use super::{Labels, Problem, Solution, Solve, written};
 use serde_json::{Value, json};
 
 fn diagnostics(problem: &Problem, x: &[f64]) -> Option<(usize, f64)> {
@@ -141,10 +141,31 @@ impl Solution {
     }
 }
 
+fn step_value(p: &Problem, step: &crate::algebra::Step) -> Value {
+    use crate::algebra::Step;
+    use crate::arithmetic::number;
+    match *step {
+        Step::Number(x) => json!(["number", number(x)]),
+        Step::Column(j) => json!(["column", j]),
+        Step::Absent(j) => {
+            let [low, high] = p
+                .omitted
+                .get(&j)
+                .copied()
+                .unwrap_or([f64::NEG_INFINITY, f64::INFINITY]);
+            json!(["absent", [j, number(low), number(high)]])
+        }
+        Step::Neg => json!(["unary", "-"]),
+        Step::Function(f) => json!(["unary", f]),
+        Step::Binary(op) => json!(["binary", op.text()]),
+        Step::Extremum(min) => json!(["binary", if min { "min" } else { "max" }]),
+        Step::SmoothMin(sin) => json!(["smooth", if sin { "ncpvusin" } else { "ncpvupow" }]),
+    }
+}
+
 /// Snapshot generated rows here, before a later solve changes symbols.
 /// Flat postfix instructions keep deeply nested expressions out of JSON recursion.
 pub(crate) fn problem(rt: &crate::runtime::Runtime<'_>, s: &Solve, p: &Problem) -> Value {
-    use crate::algebra::Step;
     use crate::arithmetic::number;
     use crate::fields::SCALE;
     let columns = p
@@ -170,21 +191,13 @@ pub(crate) fn problem(rt: &crate::runtime::Runtime<'_>, s: &Solve, p: &Problem) 
             if let Some(a) = &r.affine {
                 row["terms"] = a.ordered().map(|(j, x)| json!([j, number(x)])).collect();
             } else {
-                row["steps"] = r
-                    .folded
+                row["steps"] = r.folded.iter().map(|step| step_value(p, step)).collect();
+            }
+            if written::differs(r) {
+                row["written"] = r
+                    .expression
                     .iter()
-                    .map(|step| match *step {
-                        Step::Number(x) => json!(["number", number(x)]),
-                        Step::Column(j) => json!(["column", j]),
-                        Step::Absent(j) => json!(["absent", j]),
-                        Step::Neg => json!(["unary", "-"]),
-                        Step::Function(f) => json!(["unary", f]),
-                        Step::Binary(op) => json!(["binary", op.text()]),
-                        Step::Extremum(min) => json!(["binary", if min { "min" } else { "max" }]),
-                        Step::SmoothMin(sin) => {
-                            json!(["smooth", if sin { "ncpvusin" } else { "ncpvupow" }])
-                        }
-                    })
+                    .map(|step| step_value(p, step))
                     .collect();
             }
             row

@@ -6,6 +6,7 @@ import math
 import sys
 from array import array
 from base64 import b64decode
+from functools import partial
 
 from opengams import errors
 from opengams.gdx.model import EPS, FIELDS, NA, UNDF, fold_label, is_eps, is_na
@@ -22,6 +23,7 @@ from opengams.ir import (
     VarType,
 )
 from opengams.lang.ad import (
+    NLAbsent,
     SMOOTH_UNARY_FUNCS,
     NLBinOp,
     NLConst,
@@ -116,6 +118,8 @@ def expression(steps):
             stack.append(NLConst(number(arg)))
         elif kind == "column":
             stack.append(NLVar(arg))
+        elif kind == "absent":
+            stack.append(NLAbsent(-1 - arg[0], number(arg[1]), number(arg[2])))
         elif kind == "unary":
             stack.append(NLUnaryOp(arg, stack.pop()))
         elif kind == "smooth":
@@ -163,6 +167,8 @@ def problem(ctx, item):
             eq.nl_node = expression(row["steps"])
             eq.nl_eval = eq.nl_node.eval_and_grad
             eq.expr_text = "<nonlinear expression>"
+        if "written" in row:  # only where the finished row has lost digits or a variable
+            eq.exact = partial(expression, row["written"])
         out.equations.append(eq)
     return out
 

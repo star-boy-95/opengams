@@ -211,7 +211,8 @@ def _ipopt_options(given):
 def solve(problem, solver=None, *, written=False):
     """Solve a finished problem in Rust, or return None if Python has to do it.
 
-    ``written`` takes the equations as the user wrote them, so that the result is checked on those."""
+    The result is checked on the equations as the user wrote them. ``written`` says that these are the
+    ones to solve. Otherwise somebody may have changed the finished rows, and then those count."""
     mode, engine = select()
     if engine is None:
         return None

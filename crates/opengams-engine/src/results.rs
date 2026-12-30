@@ -2,6 +2,7 @@
 //! solution fields untouched while recording the generated model.
 mod point;
 pub(crate) mod report;
+mod written;
 use crate::arithmetic::{NA, number};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};

@@ -105,8 +105,14 @@ the original exception. The first call makes the file changes final.
 column j is the variable `vj`, row i the scalar equation `ri`. Bounds, levels
 and types travel in `context`, so no number is rounded in text. Python then
 puts the reply back in the order of the model and the user's names into the
-messages. `Model.solve` passes the equations as they were written, so the
-engine checks the result on those; `solve_problem` has only the finished ones.
+messages. Both pass the equations as they were written, so the engine checks
+the result on those. `solve_problem` takes the finished row instead if the two
+no longer agree, because somebody has changed it.
+
+A finished row that the engine sends has `written`, the steps of left minus
+right side before terms were collected, only if collecting them may have
+changed something: constants or slopes that cancel, a variable that vanishes,
+a function of constants. It becomes `EquationIR.exact`.
 
 ## ABI 6
 
