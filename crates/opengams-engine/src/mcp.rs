@@ -142,6 +142,31 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
 }
 
 pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
+    let mut result = search(p, s, requested)?;
+    if result.model_status != 1 {
+        return Ok(result);
+    }
+    // The verdict stays if there is a solution next to the point. Only the
+    // numbers get closer to it.
+    if let Some((root, steps)) = complementarity::refined(p, &result.primal, s.line)
+        && certificate::solved(p, &root)
+    {
+        let steps = result.iterations.saturating_add(steps);
+        result = Solution {
+            solver: result.solver,
+            message: result.message,
+            ..finish(p, s, root, 1, steps)?
+        };
+    }
+    if result.model_status == 1 && complementarity::rough(p, &result.primal) {
+        (result.model_status, result.solve_status) = (7, 4);
+        result.message = crate::nonlinear::newton::ROUGH.into();
+    }
+    Ok(result)
+}
+
+/// The solution as the solvers leave it.
+pub(crate) fn search(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let started = std::time::Instant::now();
     let fallback = requested == "auto" && opengams_native::nonlinear::available();
     let direct = requested == "ipopt" || fallback && p.rows.len() > 500;
@@ -311,6 +336,200 @@ mod tests {
             });
             assert_eq!(out["solves"][0]["model_status"], status, "{out}");
         }
+    }
+
+    #[test]
+    fn a_point_that_passes_in_tiny_units_moves_to_the_solution() {
+        // Every start passes the absolute check. The solution is q = u and
+        // p = 1; the last row holds w at its bound.
+        for (option, solve) in [
+            ("cns=ipopt", "using cns"),
+            ("cns=mcp", "using cns"),
+            ("nlp=ipopt", "using nlp min z"),
+        ] {
+            let source = format!(
+                "variables z,q,p; equations s,d,o; s.. q =e= 1e-8*p**0.8; d.. q =e= 1e-8*p**(-0.7);
+                 o.. z =e= 1; p.lo=0.001; q.l=1.1e-8; p.l=1.1; model m/all/; option {option}; solve m {solve};"
+            );
+            let out = run(&Job {
+                source,
+                ..Default::default()
+            });
+            let s = &out["solves"][0];
+            if s.is_null() {
+                continue; // not installed
+            }
+            assert!(
+                [2, 16].contains(&s["model_status"].as_i64().unwrap()),
+                "{out}"
+            );
+            let columns = s["columns"].as_array().unwrap();
+            let at = |name: &str| columns.iter().position(|c| c[0] == name).unwrap();
+            let level = |name: &str| s["primal"][at(name)].as_f64().unwrap();
+            assert!((level("p") - 1.).abs() < 1e-6, "{option}: {out}");
+            assert!((level("q") * 1e8 - 1.).abs() < 1e-6, "{option}: {out}");
+        }
+        for unit in ["1e-9", "1e-7", "1e-4"] {
+            for (off, solver) in [("1.1", "default"), ("1.1", "ipopt"), ("1", "default")] {
+                let source = format!(
+                    "scalar u /{unit}/; variables q,p; positive variable w; equations s,d,b;
+                     s.. q =e= u*p**0.8; d.. q =e= u*p**(-0.7); b.. w =g= -1; p.lo=0.001;
+                     q.l=u*{off}; p.l=1; model m/s.q,d.p,b.w/; option mcp={solver}; solve m using mcp;"
+                );
+                let out = run(&Job {
+                    source,
+                    ..Default::default()
+                });
+                let s = &out["solves"][0];
+                if solver == "ipopt" && s.is_null() {
+                    continue; // not installed
+                }
+                assert_eq!(s["model_status"], 1, "{out}");
+                let level = |j: usize| s["primal"][j].as_f64().unwrap();
+                let u: f64 = unit.parse().unwrap();
+                assert!(
+                    (level(0) / u - 1.).abs() < 1e-6,
+                    "{unit} {off} {solver}: {out}"
+                );
+                assert!((level(1) - 1.).abs() < 1e-6 && level(2) == 0., "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tiny_column_leaves_a_bound_chosen_too_early() {
+        // The start of b is far off, which first puts a at 0. The only
+        // solution is a = b = u/2.
+        for unit in ["1e-7", "1e-9", "1e-13"] {
+            let out = run(&Job {
+                source: format!(
+                    "scalar u /{unit}/; positive variables a,b; equations e,f; e.. a+b =g= u;
+                     f.. b =g= u/2; a.l=u/2; b.l=3*u; model m/e.a,f.b/; solve m using mcp;"
+                ),
+                ..Default::default()
+            });
+            let s = &out["solves"][0];
+            assert_eq!(s["model_status"], 1, "{out}");
+            let u: f64 = unit.parse().unwrap();
+            for j in 0..2 {
+                let level = s["primal"][j].as_f64().unwrap();
+                assert!((level / u - 0.5).abs() < 1e-6, "{unit}: {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tiny_point_far_from_its_equations_is_no_solution() {
+        if !opengams_native::nonlinear::available() {
+            return;
+        }
+        // Newton's method cannot improve q, because both rows have the same
+        // slopes there. Its right value is 1e-8.
+        let rows = "a.. q =e= 1e-8*p; b.. q =e= 1e-8*(p + sqr(p-1)); p.l=1; q.l=1.1e-8;";
+        for rest in [
+            "model m/a.q,b.p/; solve m using mcp;",
+            "model m/all/; option cns=mcp; solve m using cns;",
+            "model m/all/; solve m using cns;",
+            "variable z; equation o; o.. z =e= 0; model m/all/; option nlp=ipopt;
+             solve m using nlp min z;",
+        ] {
+            let out = run(&Job {
+                source: format!("positive variables p,q; equations a,b; {rows} {rest}"),
+                ..Default::default()
+            });
+            let s = &out["solves"][0];
+            let columns = s["columns"].as_array().unwrap();
+            let q = columns.iter().position(|c| c[0] == "q").unwrap();
+            let right = (s["primal"][q].as_f64().unwrap() / 1e-8 - 1.).abs() < 5e-3;
+            assert!(right || s["model_status"] == 7, "{rest}: {out}");
+        }
+    }
+
+    #[test]
+    fn a_tiny_row_that_holds_exactly_at_a_bound_does_not_stop_the_refinement() {
+        // The row of a column at its bound holds as an equation. Rounding
+        // decides on which side it is.
+        for (source, right) in [
+            (
+                "positive variables x1,x2; equations e1,e2; x2.l=2.0019287e-8;
+                 e1.. -1.5*x1-0.6*x2 =n= -1.2e-8; e2.. 0.4*x1-1.9*x2 =n= -3.8e-8;",
+                vec![0., 0.2],
+            ),
+            (
+                "positive variables x1,x2,x3,x4; equations e1,e2,e3,e4;
+                 x1.l=9.188e-11; x2.l=4.627e-11; x3.l=7.0036e-8; x4.l=1.200473e-7;
+                 e1.. 1.4*x1-1.5*x2 =n= 0; e2.. 1.5*x2+0.2*x3-0.5*x4 =n= -4.6e-8;
+                 e3.. -2*x1-0.6*x2+2.5*x3+0.2*x4 =n= 1.99e-7;
+                 e4.. 0.5*x1+0.4*x2+0.6*x3+x4 =n= 1.62e-7;",
+                vec![0., 0., 0.7, 1.2],
+            ),
+            // Here a column that is kept at its bound too early is in the way.
+            (
+                "positive variables x1,x2,x3,x4; equations e1,e2,e3,e4;
+                 x1.up=3e-7; x2.up=1e-7; x1.l=2.5003819387656474e-7;
+                 x2.l=9.124787241409349e-9; x3.l=1.2802113364052238e-7;
+                 x4.l=5.61166075593018e-8;
+                 e1.. x1-1.9*x2-1.2*x3-2*x4 =n= -8e-9;
+                 e2.. 1.9*x2-0.3*x3+1.3*x4 =n= 2.34e-7;
+                 e3.. 1.3*x2+x3+1.4*x4 =n= 3.66e-7;
+                 e4.. (1.1*x3+2.2*x4-3.96e-7)*(1+sqr(x4/1e-7)) =n= 0;",
+                vec![3., 0.6, 1.2, 1.2],
+            ),
+        ] {
+            let pairs = (1..=right.len()).map(|i| format!("e{i}.x{i}"));
+            let pairs = pairs.collect::<Vec<_>>().join(",");
+            let out = run(&Job {
+                source: format!("{source} model m/{pairs}/; solve m using mcp;"),
+                ..Default::default()
+            });
+            let s = &out["solves"][0];
+            assert_eq!(s["model_status"], 1, "{out}");
+            for (name, level) in s["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(s["primal"].as_array().unwrap())
+            {
+                let i: usize = name[0].as_str().unwrap()[1..].parse().unwrap();
+                let level = level.as_f64().unwrap_or(0.);
+                assert!((level / 1e-7 - right[i - 1]).abs() < 1e-6, "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_misfit_below_the_digits_of_the_row_counts_as_solved() {
+        for source in [
+            "variable x; equation e; e.. exp(x) - 1 =n= 0; x.l=-720; model m/e.x/;",
+            "positive variables p,y; equations e,f; p.l=0.5; p.up=8; y.l=0.001;
+             e.. 1e-8*(p-1) + (y-0.001) + (1e16+1-1e16-1)*sqr(p) =e= 0;
+             f.. y =e= 0.001; model m/e.p,f.y/;",
+            // Ends some 1e-143 beside 0.
+            "variable x; equation e; e.. x/3 =e= 0; x.lo=-2; x.up=2; x.l=0.48; model m/e.x/;",
+        ] {
+            let out = run(&Job {
+                source: format!("{source} solve m using mcp;"),
+                ..Default::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], 1, "{out}");
+        }
+    }
+
+    #[test]
+    fn a_tiny_column_beside_a_large_one_still_leaves_its_bound() {
+        // The solution is x = 1e-8. That is no rounding error beside 1e4.
+        let out = run(&Job {
+            source: "positive variables x,y,z; equations e1,e2,e3;
+                     y.l=10000.00000003; z.l=1.1e-8;
+                     e1.. x+y =n= 10000+1e-8; e2.. y =n= 10000; e3.. z =n= 1e-8;
+                     model m/e1.x,e2.y,e3.z/; solve m using mcp;"
+                .into(),
+            ..Default::default()
+        });
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"], 1, "{out}");
+        let x = s["primal"][0].as_f64().unwrap_or(0.);
+        assert!((x / 1e-8 - 1.).abs() < 1e-3, "{out}");
     }
 
     #[test]

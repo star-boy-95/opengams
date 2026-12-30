@@ -2,12 +2,12 @@
 //! Minimize distance-to-bound times slack, then solve the implied
 //! square system with active variables fixed exactly at their bounds.
 //! Neither auxiliary problem is used to certify the original model.
-use super::{Instant, System};
+use super::{Instant, System, newton};
 use crate::algebra::{Affine, Step};
 use crate::arithmetic::Op;
 use crate::ast::Solve;
 use crate::error::Result;
-use crate::generate::{Column, Problem, Row};
+use crate::generate::{Column, Problem, Row, residual::Evaluation};
 use crate::mcp::certificate;
 
 fn auxiliary(p: &mut Problem, name: &str, lo: f64, initial: f64) -> usize {
@@ -111,6 +111,114 @@ fn gap(p: &Problem, x: &[f64], line: usize) -> (Problem, Option<usize>) {
 
 type Active = Vec<(usize, bool)>;
 
+/// How often the refinement may choose the columns at a bound.
+const CHOICES: usize = 20;
+
+/// Whether the column of this row belongs at its lower bound (true) or
+/// its upper one near this point.
+fn at_bound(cols: &[Column], r: &Row, x: &[f64], at: &Evaluation) -> Option<(usize, bool)> {
+    let j = r.pair?;
+    let norm = at
+        .gradient
+        .iter()
+        .filter(|&(&k, _)| cols[k].lo != cols[k].up)
+        .map(|(_, g)| g.abs())
+        .fold(0., f64::max);
+    let goal = x[j] - r.accurate(x, at) / if norm == 0. { 1. } else { norm };
+    let v = &cols[j];
+    (goal <= v.lo || goal >= v.up).then_some((j, goal <= v.lo))
+}
+
+/// Whether a solution is too rough to count in the units of the model.
+/// The rows of the columns at a bound need not be zero.
+pub(crate) fn rough(p: &Problem, x: &[f64]) -> bool {
+    let free = |j: usize| p.cols[j].lo != p.cols[j].up;
+    let zero = |r: &&Row| {
+        r.pair.is_none_or(free)
+            && r.evaluate(x)
+                .is_none_or(|at| at_bound(&p.cols, r, x, &at).is_none())
+    };
+    newton::rough(p, x, p.rows.iter().filter(zero))
+}
+
+/// The bound at which the last choice held the column of this row, if only
+/// rounding speaks for leaving it. Without this a column whose row holds
+/// exactly at the bound can leave it and come back without an end.
+fn kept(r: &Row, x: &[f64], at: &Evaluation, places: &[Option<bool>]) -> Option<(usize, bool)> {
+    let j = r.pair?;
+    let lower = places[j]?;
+    let terms = at.gradient.iter().map(|(&k, g)| (g * x[k]).abs());
+    let size = terms.fold(0., f64::max);
+    (r.accurate(x, at).abs() <= 32. * f64::EPSILON * size).then_some((j, lower))
+}
+
+/// The solution next to a point that passes the check, if the check is
+/// too coarse for the units of the model and they differ. The columns
+/// at a bound stay there. The caller checks the point again.
+pub(crate) fn refined(p: &Problem, x: &[f64], line: usize) -> Option<(Vec<f64>, i32)> {
+    if !newton::coarse(p, x) {
+        return None;
+    }
+    let free = |j: usize| p.cols[j].lo != p.cols[j].up;
+    // The columns at a bound are chosen anew at every point, until the
+    // choice agrees with the solution that it leads to.
+    let (mut at, mut steps, mut last) = (x.to_vec(), 0, None);
+    let mut places = vec![None; p.cols.len()];
+    // All the choices together get the time of one attempt.
+    let started = std::time::Instant::now();
+    let seconds = p.options.get("reslim").copied().unwrap_or(60.) / 4.;
+    for choice in 0..CHOICES {
+        if started.elapsed().as_secs_f64() > seconds {
+            return None;
+        }
+        let mut held = Vec::new();
+        let mut rows = Vec::with_capacity(p.rows.len());
+        for r in p.rows.iter().filter(|r| r.pair.is_none_or(free)) {
+            let values = r.evaluate(&at)?;
+            let bound = at_bound(&p.cols, r, &at, &values);
+            // A free choice comes first: a kept column can stand in its way.
+            let late = choice >= CHOICES / 2;
+            match bound.or_else(|| kept(r, &at, &values, &places).filter(|_| late)) {
+                Some(bound) => held.push(bound),
+                None => rows.push(r),
+            }
+        }
+        if last.as_ref() == Some(&held) {
+            // Rounding can leave a column just outside its range.
+            for (x, v) in at.iter_mut().zip(&p.cols) {
+                *x = x.max(v.lo).min(v.up);
+            }
+            return newton::moved(&at, x).then_some((at, steps));
+        }
+        let mut q = Problem {
+            cols: p.cols.clone(),
+            options: p.options.clone(),
+            ..Problem::default()
+        };
+        places.fill(None);
+        for &(j, lower) in &held {
+            places[j] = Some(lower);
+            let v = &mut q.cols[j];
+            at[j] = if lower { v.lo } else { v.up };
+            (v.lo, v.up) = (at[j], at[j]);
+        }
+        last = Some(held);
+        if rows.is_empty() {
+            continue;
+        }
+        // A column that leaves its range belongs at the bound next time.
+        let mut open = q.clone();
+        for j in rows.iter().filter_map(|r| r.pair) {
+            (open.cols[j].lo, open.cols[j].up) = (f64::NEG_INFINITY, f64::INFINITY);
+        }
+        let root = |q: &Problem| newton::exact_root(q, rows.iter().copied(), line, at.clone());
+        let (root, more) = root(&open).or_else(|| root(&q))?;
+        at = root;
+        steps += more;
+    }
+    None
+}
+
 fn reduced(p: &Problem, x: &[f64]) -> Option<(Problem, Active)> {
     let mut q = system(p, x);
     let mut active = vec![];
@@ -119,22 +227,13 @@ fn reduced(p: &Problem, x: &[f64]) -> Option<(Problem, Active)> {
             continue;
         }
         let at = r.evaluate(x)?;
-        if let Some(j) = r.pair {
-            let norm = at
-                .gradient
-                .iter()
-                .filter(|&(&k, _)| q.cols[k].lo != q.cols[k].up)
-                .map(|(_, g)| g.abs())
-                .fold(0., f64::max);
-            let goal = x[j] - r.accurate(x, &at) / if norm == 0. { 1. } else { norm };
+        if let Some((j, lower)) = at_bound(&q.cols, r, x, &at) {
             let v = &mut q.cols[j];
-            if goal <= v.lo || goal >= v.up {
-                active.push((j, goal <= v.lo));
-                v.initial = if goal <= v.lo { v.lo } else { v.up };
-                v.lo = v.initial;
-                v.up = v.initial;
-                continue;
-            }
+            active.push((j, lower));
+            v.initial = if lower { v.lo } else { v.up };
+            v.lo = v.initial;
+            v.up = v.initial;
+            continue;
         }
         let mut row = equation(r);
         let allowed = certificate::zero_tolerance(p, r, &at.gradient, x);

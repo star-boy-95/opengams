@@ -8,9 +8,8 @@ on:
       - 'Cargo.*'
       - 'packages/opengams-fast/**'
       - 'pyproject.toml'
-      - 'opengams/_backend.py'
-      - 'opengams/_native*.py'
-      - 'tests/*native*.py'
+      - 'opengams/**'
+      - 'tests/**'
       - '.github/workflows/build-rust-wheels.yml'
 permissions:
   contents: read
@@ -92,6 +91,27 @@ jobs:
           PY
           python -I tests/check_native_wheel.py ${{ matrix.tag }}
           python -I -m unittest discover -s tests -p test_native_backend.py
+          python -I -m unittest discover -s tests -p test_manage_runner.py -k rust_runs_every_step
+
+          # As users do it: a new installation, and an update from the last release
+          # with and without [fast]. Nobody sets OPENGAMS_BACKEND.
+          unset OPENGAMS_BACKEND
+          version=$(python -I -c 'import opengams; print(opengams.__version__)')
+          python -m pip wheel --quiet --no-deps --wheel-dir "$RUNNER_TEMP/root" .
+          links=(--no-index --find-links "$RUNNER_TEMP/root" --find-links dist)
+          for before in "" "opengams<$version" "opengams[fast]<$version"; do
+            python -m venv --clear "$RUNNER_TEMP/user"
+            bin="$RUNNER_TEMP/user/bin"
+            [[ "$RUNNER_OS" != Windows ]] || bin="$RUNNER_TEMP/user/Scripts"
+            [[ -z "$before" ]] || "$bin/python" -m pip install --quiet "$before"
+            "$bin/python" -m pip install "${links[@]}" --upgrade opengams
+            "$bin/python" -m pip check
+            (cd "$RUNNER_TEMP" && "$bin/opengams" doctor) > "$RUNNER_TEMP/doctor.txt" || { cat "$RUNNER_TEMP/doctor.txt"; exit 1; }
+            grep "Engine: Rust $version" "$RUNNER_TEMP/doctor.txt"
+            (cd "$RUNNER_TEMP" && "$bin/opengams" library run trnsport) > "$RUNNER_TEMP/run.txt" 2> "$RUNNER_TEMP/err.txt"
+            grep "153.675" "$RUNNER_TEMP/run.txt"
+            if [[ -s "$RUNNER_TEMP/err.txt" ]]; then cat "$RUNNER_TEMP/err.txt"; exit 1; fi
+          done
           SCRIPT
           case "$RUNNER_OS" in
             Linux)
@@ -113,3 +133,85 @@ jobs:
           name: opengams-fast-${{ matrix.tag }}
           path: dist/*.whl
           if-no-files-found: error
+
+  without-engine:
+    name: wheel without an engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Write the wheel
+        run: python3 packages/opengams-fast/without_engine.py dist
+      - name: Install it on Alpine Linux, which has no built engine
+        run: |
+          docker run --rm -v "$PWD:/src:ro" python:3.12-alpine sh -euc '
+            cp -r /src /tmp/src
+            cd /tmp/src
+            pip install --quiet . dist/*.whl
+            pip check
+            cd /tmp
+            opengams doctor > doctor.txt || { cat doctor.txt; exit 1; }
+            grep "Engine: Python" doctor.txt
+            grep "no Rust engine for this computer" doctor.txt
+            opengams library run trnsport > run.txt 2> err.txt
+            grep "153.675" run.txt
+            if [ -s err.txt ]; then cat err.txt; exit 1; fi
+          '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: opengams-fast-without-engine
+          path: dist/*.whl
+          if-no-files-found: error
+
+  suite:
+    name: Test suite with Rust as the default
+    needs: wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: opengams-fast-manylinux_2_28_x86_64
+          path: dist
+      - run: pip install -e ".[manage]" dist/*.whl
+      - name: Run every test that does not need the Python engine
+        run: |
+          python - <<'PY'
+          import os
+          import pathlib
+          import sys
+          import unittest
+
+          from opengams import _backend
+
+          assert "OPENGAMS_BACKEND" not in os.environ and _backend.select()[1], "Rust is not the default here"
+          # One test per line, with its reason after a #. The other jobs run them.
+          lines = pathlib.Path("tests/python_engine.txt").read_text(encoding="utf-8").splitlines()
+          listed = {line.partition("#")[0].strip() for line in lines} - {""}
+          found = set()
+
+          def rest(suite):
+              for test in suite:
+                  if isinstance(test, unittest.TestSuite):
+                      yield from rest(test)
+                  elif test.id() in listed:
+                      found.add(test.id())
+                  else:
+                      yield test
+
+          tests = unittest.TestSuite(rest(unittest.defaultTestLoader.discover("tests")))
+          if listed != found:
+              sys.exit(f"Not a test: {sorted(listed - found)}")
+          print(f"{len(found)} tests need the Python engine")
+          sys.exit(not unittest.TextTestRunner(verbosity=2).run(tests).wasSuccessful())
+          PY

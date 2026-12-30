@@ -313,6 +313,22 @@ mod tests {
     }
 
     #[test]
+    fn a_default_gap_needs_more_than_the_word_of_the_solver() {
+        // The optimum is -1e-6 at (1, 2, 0). HiGHS calls -1.9e10 optimal.
+        for (solver, gap) in [("highs", 0.1), ("highs", 1e-6), ("bnb", 0.1)] {
+            let source = format!(
+                "integer variables x0, x1, x2; x0.up = 1; x1.up = 2; x2.up = 3; variable z;
+                 equations o, e0, e1; option mip = {solver};
+                 o.. z =e= -1.6e-5*x0 - 1.7e10*x1 - 1.9e10*x2 + 34000000000.000015;
+                 e0.. 3e6*x0 + 7e6*x1 + 5e6*x2 =g= 1.6e7;
+                 e1.. 7e-9*x0 + 1e-9*x1 + 7e-9*x2 =g= 7e-9;
+                 model m /all/; m.optcr = {gap}; solve m using mip max z;"
+            );
+            assert_eq!(statuses(&source), [8], "{solver} {gap}");
+        }
+    }
+
+    #[test]
     fn ordinary_irrational_coefficients_keep_their_verdicts() {
         let model = |columns: &str, sense: &str, kind: &str| {
             format!(

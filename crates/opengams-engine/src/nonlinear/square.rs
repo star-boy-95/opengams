@@ -1,7 +1,7 @@
 //! Constrained nonlinear systems. The built-in solver works in the
 //! space of free variables and equality rows. A root of that system
 //! still has to satisfy the bounds and all inequalities of the model.
-use super::{Candidate, System, TOL};
+use super::{Candidate, System, TOL, newton};
 use crate::ast::Solve;
 use crate::error::{Result, decided};
 use crate::generate::{Problem, residual::ulp};
@@ -120,6 +120,30 @@ fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
     Ok(verdict)
 }
 
+/// Move a solution closer to the exact one, if the check is too coarse for
+/// the units of the model. Without one the verdict is withheld.
+fn refine(p: &Problem, line: usize, result: &mut Solution) {
+    let x = &result.primal;
+    if !newton::coarse(p, x) {
+        return;
+    }
+    let rows = || p.rows.iter().filter(|r| r.sense == "e");
+    let mut start = x.clone();
+    for (x, v) in start.iter_mut().zip(&p.cols) {
+        *x = x.max(v.lo).min(v.up);
+    }
+    if let Some((root, steps)) = newton::beside(p, rows(), line, start, x)
+        && solved(p, &root).unwrap_or(false)
+    {
+        result.primal = root;
+        result.iterations = result.iterations.saturating_add(steps);
+    }
+    if newton::rough(p, &result.primal, rows()) {
+        (result.model_status, result.solve_status) = (7, 4);
+        result.message = newton::ROUGH.into();
+    }
+}
+
 pub(super) fn levels(p: &Problem, x: &[f64]) -> Vec<f64> {
     p.rows
         .iter()
@@ -156,12 +180,9 @@ pub(crate) fn builtin(p: &Problem, s: &Solve, remaining: Option<(i32, f64)>) -> 
             (v.lo, v.up) = (f64::NEG_INFINITY, f64::INFINITY);
         }
     }
-    let mut result = crate::mcp::solve(&equations, s, "mcp")?;
+    let mut result = crate::mcp::search(&equations, s, "mcp")?;
     result.duals.clear();
     result.reduced.clear();
-    if !result.primal.is_empty() {
-        result.levels = levels(p, &result.primal);
-    }
     if result.model_status == 1 {
         (result.model_status, result.solve_status) = match check(p, &result.primal)? {
             Verdict::Solved => (16, 1),
@@ -169,6 +190,12 @@ pub(crate) fn builtin(p: &Problem, s: &Solve, remaining: Option<(i32, f64)>) -> 
             Verdict::Violated => (5, 1),
             Verdict::Undefined => (12, 5),
         };
+        if result.model_status == 16 {
+            refine(p, s.line, &mut result);
+        }
+    }
+    if !result.primal.is_empty() {
+        result.levels = levels(p, &result.primal);
     }
     Ok(result)
 }
@@ -222,8 +249,11 @@ pub(super) fn finish(
         result.message = super::TOO_FEW.into();
     }
     if (solve_status != 5 || session.iterations != 0) && c.primal.iter().all(|v| v.is_finite()) {
-        result.levels = levels(p, &c.primal);
         result.primal = c.primal;
+        if model_status == 16 {
+            refine(p, s.line, &mut result);
+        }
+        result.levels = levels(p, &result.primal);
     }
     if result.model_status == 5 {
         (result.model_status, result.solve_status) = session.infeasibility(p, &result.primal)?;

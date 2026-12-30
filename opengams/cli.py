@@ -150,6 +150,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         **_source_options(args, path),
     )
     need_stdout_listing = not args.json and not args.quiet
+    listing = None
     try:
         source = read_source(str(path))
         if args.json or args.ogdx:
@@ -160,7 +161,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             listing, params = rt.listing(source, bool(args.lst or need_stdout_listing))
         _validate_param_overrides(overrides, params)
     except OpenGAMSError as exc:
-        listing = getattr(exc, "listing", "")  # what the Rust engine wrote before the error
+        # What the Rust engine wrote before the error, or all of it if only --param is wrong
+        listing = getattr(exc, "listing", "") or listing or ""
         if not listing and (args.lst or need_stdout_listing) and (rt.ctx.solves or rt.ctx.displays):
             listing = generate_listing(rt.ctx)
         if args.lst:

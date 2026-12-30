@@ -43,6 +43,8 @@ struct Equations<'a> {
     rows: Vec<usize>,
     own: Vec<Option<usize>>,
     budget: Budget,
+    /// No step improves a residual below this one.
+    rounding: f64,
 }
 
 /// Values and slopes at a point.
@@ -146,6 +148,7 @@ impl<'a> Equations<'a> {
             rows,
             own,
             budget,
+            rounding: ROUNDING,
         })
     }
 
@@ -279,7 +282,7 @@ impl<'a> Equations<'a> {
             };
             // Go on below the tolerance as long as the steps still help. A
             // few more digits cost little so close to the root.
-            if residual < RESIDUAL && (residual <= ROUNDING || residual > last / 1.5) {
+            if residual < RESIDUAL && (residual <= self.rounding || residual > last / 1.5) {
                 return Ok(Some(found(at, 0.)));
             }
             if residual < RESIDUAL {
@@ -358,9 +361,88 @@ pub(crate) fn root<'a>(
     line: usize,
     start: Vec<f64>,
 ) -> Option<(Option<Vec<f64>>, i32)> {
-    let root = equations(p, rows, line)?.search(start)?;
+    search_from(equations(p, rows, line)?, start)
+}
+
+/// The same in tiny units, in which a residual of 1e-15 can be an error.
+pub(crate) fn exact_root<'a>(
+    p: &'a Problem,
+    rows: impl IntoIterator<Item = &'a Row>,
+    line: usize,
+    start: Vec<f64>,
+) -> Option<(Vec<f64>, i32)> {
+    let mut equations = equations(p, rows, line)?;
+    equations.rounding = 0.;
+    let (root, steps) = search_from(equations, start)?;
+    Some((root?, steps))
+}
+
+fn search_from(mut equations: Equations<'_>, start: Vec<f64>) -> Option<(Option<Vec<f64>>, i32)> {
+    let root = equations.search(start)?;
     let found = root.residual <= super::TOL;
     Some((found.then_some(root.x), root.steps))
+}
+
+/// A quantity below this size may miss its solution by more than one
+/// part in ten thousand and still pass a check, which is absolute.
+const TINY: f64 = 1e-2;
+
+/// Whether the units of a free column are too small for the checks.
+pub(crate) fn coarse(p: &Problem, x: &[f64]) -> bool {
+    let mut each = p.cols.iter().zip(x);
+    each.any(|(v, x)| v.lo != v.up && *x != 0. && x.abs() < TINY)
+}
+
+/// A step this short makes no difference. A solver ends that near to 0
+/// where 0 is the solution.
+const SPECK: f64 = 1e-13;
+
+/// What the report says about a point that is too rough to count.
+pub(crate) const ROUGH: &str = "The point passes the absolute check, but the values are so small that \
+     an equation misses by more than a thousandth of its own terms. Give the model units in which its \
+     values are near 1.";
+
+/// Whether an accepted point with tiny values misses one of its equations
+/// by more than a thousandth of the equation's own terms. The refinement
+/// has then found no solution beside it, and there may be none.
+pub(crate) fn rough<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &'a Row>) -> bool {
+    coarse(p, x)
+        && rows.into_iter().any(|r| {
+            // A misfit that binary64 numbers do not show, as in exp(x) - 1
+            // near 0, is none.
+            let Some([lo, hi]) = crate::proof::written_range(p, r, x) else {
+                return false;
+            };
+            r.evaluate(x).is_some_and(|at| {
+                let misfit = hi.max(-lo) - r.hidden(x, [lo, hi]);
+                let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
+                let steepest = at.gradient.values().fold(0f64, |a, g| a.max(g.abs()));
+                misfit > 1e-3 * terms.sum::<f64>() && misfit > SPECK * steepest
+            })
+        })
+}
+
+/// The root from a start next to an accepted point, and the steps to it,
+/// if they differ. The caller checks the root like any other point.
+pub(crate) fn beside<'a>(
+    p: &'a Problem,
+    rows: impl IntoIterator<Item = &'a Row>,
+    line: usize,
+    start: Vec<f64>,
+    accepted: &[f64],
+) -> Option<(Vec<f64>, i32)> {
+    let mut rows = rows.into_iter().peekable();
+    let (root, steps) = if rows.peek().is_some() {
+        exact_root(p, rows, line, start)?
+    } else {
+        (start, 0) // every column is held at a bound
+    };
+    moved(&root, accepted).then_some((root, steps))
+}
+
+pub(crate) fn moved(new: &[f64], old: &[f64]) -> bool {
+    let moved = |(new, old): (&f64, &f64)| (new - old).abs() > 1e-6 * new.abs().max(old.abs());
+    new.iter().zip(old).any(moved)
 }
 
 /// What the report says about a solution from here.
@@ -411,7 +493,7 @@ pub(super) fn attempt(p: &Problem, s: &Solve) -> Attempt {
                 .filter(|m| quadratic::supports(p, m))
         };
         if result.solution.is_none() {
-            result.misfit = system.misfit(&root, equalities);
+            result.misfit = system.misfit(&root, equalities.clone());
         }
     }
     // The check allows an absolute error, which can be large in small
@@ -424,6 +506,10 @@ pub(super) fn attempt(p: &Problem, s: &Solve) -> Attempt {
     {
         result.solution = Some(root_of_system(p, start, 0));
     }
+    // The general solvers may still find a better point than a rough one.
+    let square = cns || crate::proof::constant_objective(p).is_some();
+    let rough = |found: &mut Solution| rough(p, &found.primal, equalities);
+    result.solution = result.solution.take_if(|found| !(square && rough(found)));
     result
 }
 

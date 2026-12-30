@@ -55,6 +55,16 @@ def load():
     return engine
 
 
+def installed():
+    """Whether there is an engine here. One that is damaged or does not fit is an error."""
+    try:
+        return bool(load())
+    except ModuleNotFoundError as exc:
+        if absent(exc):
+            return False
+        raise
+
+
 def select():
     mode = choice()
     if mode == "python":
@@ -63,9 +73,10 @@ def select():
         return mode, load()
     except (ImportError, OSError) as exc:
         if mode == "rust":
-            raise OpenGAMSError(
-                f"Rust engine unavailable ({exc}). Install opengams-fast=={__version__} with pip, or set OPENGAMS_BACKEND=python"
-            ) from exc
+            # The package without an engine is installed already.
+            here = "no Rust engine for this computer" in str(exc)
+            what = "Set" if here else f"Install opengams-fast=={__version__} with pip, or set"
+            raise OpenGAMSError(f"Rust engine unavailable ({exc}). {what} OPENGAMS_BACKEND=python") from exc
         # Many computers have no package, so the default says nothing about it.
         if chosen() or not absent(exc):
             fallback(f"Rust engine unavailable: {exc}")
@@ -112,6 +123,9 @@ def invoke(engine, payload, host=None, say=None):
         raise OpenGAMSError(f"The Rust engine failed: {exc}") from exc
 
 
+_COMMAND = re.compile(r"execute|call|embeddedcode", re.IGNORECASE)
+
+
 def _host_solvers():
     """Solvers that are installed here but unknown to the engine. Importing them would slow down every run."""
     registry = sys.modules.get("opengams.solvers.registry")
@@ -121,6 +135,19 @@ def _host_solvers():
         + [name for name, program in programs.items() if shutil.which(program)]
         + (registry.DEFAULT_REGISTRY.added() if registry else [])
     )
+
+
+def _only_in_python(host_solvers, source, allow_exec):
+    """A solver for which the program must start in Python: one that takes the place of a built-in solver, as the
+    automatic choice may need it, or one that the text names beside a command, after which there is no second start."""
+    registry = sys.modules.get("opengams.solvers.registry")  # without it, no solver was added
+    built_in = registry.SolverRegistry()._solvers if registry else {}
+    for name in host_solvers:
+        if name not in ("scip", "glpk", "bonmin") and name in built_in:
+            return name
+        if allow_exec and _COMMAND.search(source) and re.search(rf"\b{re.escape(name)}\b", source, re.IGNORECASE):
+            return name
+    return None
 
 
 def _instead(solver):
@@ -377,6 +404,9 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, talk=False, **opti
             fallback(reason, filename=rt.filename)
             return None
         raise NotSupportedError(f"Not supported by the Rust engine: {reason}{_instead(rt.forced_solver)}")
+    if mode == "auto" and not callbacks and (name := _only_in_python(host_solvers, source, rt.allow_exec)):
+        fallback(f"solver {name} works only with the Python engine", filename=rt.filename)
+        return None
     if start is False:
         reason = "the program continues an earlier run of the Python engine"
         if mode == "auto":
