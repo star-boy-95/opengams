@@ -171,6 +171,7 @@ def candidate(binary, program):
         capture_output=True,
         text=True,
         timeout=120,
+        check=False,
     )
     out = json.loads(out.stdout)
     if not out["solves"]:
@@ -186,9 +187,9 @@ def lost(ref, out):
     if out[0] != ref[0]:
         return f"status {out[0]} instead of {ref[0]}"
     a, b = (0.0 if v == "EPS" else v for v in (ref[1], out[1]))
-    if ref[0] in (1, 2) and None not in (a, b):
-        if abs(a - b) > 1e-5 * max(1, abs(a)):
-            return f"objective {b} instead of {a}"
+    known = ref[0] in (1, 2) and None not in (a, b)
+    if known and abs(a - b) > 1e-5 * max(1, abs(a)):
+        return f"objective {b} instead of {a}"
     return None
 
 
