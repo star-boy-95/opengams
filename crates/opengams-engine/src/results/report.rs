@@ -162,6 +162,12 @@ mod tests {
         };
         let full = run(&job);
         assert!(full.get("before").is_some(), "{full}");
+        job.options.packed = true;
+        let packed = run(&job);
+        assert!(packed.get("before").is_none());
+        assert_eq!(packed["solves"], full["solves"]);
+        assert_eq!(packed["state"]["sets"]["i"]["records"]["count"], 1);
+        job.options.packed = false;
         job.options.output = Output::Replay;
         let replay = run(&job);
         assert!(replay["solves"][0].get("problem").is_none());

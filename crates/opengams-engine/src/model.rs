@@ -413,7 +413,9 @@ impl Runtime<'_> {
     }
 
     pub fn solve(&mut self, stmt: &Solve) -> Result<()> {
-        if self.before.is_none() && self.options.output != crate::Output::Summary {
+        // Only tools that compare runs read the state before the first solve.
+        let wanted = self.options.output != crate::Output::Summary && !self.options.packed;
+        if wanted && self.before.is_none() {
             self.before = Some(self.snapshot());
         }
         self.system.check(stmt.line)?;
