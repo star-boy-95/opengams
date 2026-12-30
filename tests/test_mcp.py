@@ -305,7 +305,11 @@ class ConventionTests(unittest.TestCase):
         """The example of the GAMS documentation: -supply.price is price =g= 10."""
         ctx = one("10 =l= x", model="-e.x", kind="Positive Variable")
         self.assertEqual((ctx.vars["x"].level[()], ctx.eqs["e"].lower[()]), (10.0, 10.0))
-        self.assertAlmostEqual(one("sqr(x) =l= 9", "x.up = 9; x.lo = 0; x.l = 1;", model="-e.x").vars["x"].level[()], 0.0)
+        ctx = one("sqr(x) =l= 9", "x.up = 9; x.lo = 0; x.l = 1;", model="-e.x")
+        self.assertTrue(outcome(ctx).is_optimal, outcome(ctx).message)
+        # x = 0 and x = 3 are both equilibria. Python ends at 0, and an MCP promises no particular one.
+        x = ctx.vars["x"].level[()]
+        self.assertAlmostEqual(min((0.0, 3.0), key=lambda root: abs(x - root)) if RUST else 0.0, x, places=6)
 
     def test_redefined_rows_are_counted(self):
         for body, bounds, count in (("x =e= 5", "x.up = 2;", 1), ("x =e= 1", "x.up = 2;", 0), ("x =n= 5", "x.up = 2;", 0),

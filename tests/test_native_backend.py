@@ -965,8 +965,10 @@ $if setenv OPENGAMS_IPOPT_LIB visible=1;"""
                         with patch("opengams._native_results.context", side_effect=AssertionError):
                             self.assertEqual(main(["run", str(model), "--lst", f"{folder}/x.lst", "--param", "q=2"]), 0)
                             with self.assertRaisesRegex(OpenGAMSError, "nosuch"):
-                                main.__globals__["_cmd_run"](main.__globals__["build_parser"]().parse_args(
-                                    ["run", str(model), "--param", "nosuch=2"]))
+                                with contextlib.redirect_stdout(io.StringIO()) as kept:
+                                    main.__globals__["_cmd_run"](main.__globals__["build_parser"]().parse_args(
+                                        ["run", str(model), "--param", "nosuch=2"]))
+                            self.assertIn("MODEL STATISTICS", kept.getvalue())  # the listing is there all the same
                     else:
                         self.assertEqual(main(["run", str(model), *options, "--param", "q=2"]), 0)
                 shown[name] = out.getvalue()
