@@ -1036,13 +1036,43 @@ def written_gradient(eq: EquationIR, x: Sequence[float]) -> Optional[dict[int, f
     node = eq.exact() if eq.exact is not None else eq.nl_node
     if node is None:
         return eq.eval_residual(x)[1]  # type: ignore[arg-type]
-    grad = precise_gradient(node, x)
+    return _with_seen_slopes(eq, node, x, precise_gradient(node, x))
+
+
+def _with_seen_slopes(
+    eq: EquationIR, node: NLNode, x: Sequence[float], grad: Optional[dict[int, float]]
+) -> Optional[dict[int, float]]:
+    """Fill in slopes that the graph leaves open: all of them if grad is None, else those that are 0 (a kink, for instance).
+
+    The solver's slope counts if a small step along the variable shows it in the exact value of the row. If the
+    terms cancel, the row does not follow, and the slope stays out.
+    """
+    if grad is not None and all(grad.values()):
+        return grad
     if grad is None and eq.nl_node is None and eq.nl_eval is None:
-        # A removed column can still occur in the written graph.
         row = affine_intervals(node, {})
         if row is not None:
             return {j: lo if lo > 0 else hi for j, (lo, hi) in row[1].items() if j >= 0 and (lo > 0 or hi < 0)}
-    return grad
+    try:
+        seen = eq.eval_residual(x)[1]  # type: ignore[arg-type]
+    except (OpenGAMSError, ArithmeticError, ValueError):
+        return grad
+    low, high = precise_interval(node, x)
+    if not (math.isfinite(low) and math.isfinite(high)):
+        return grad
+    found, point = dict(grad or {}), list(x)
+    for col, g in seen.items():
+        if not g or not math.isfinite(g) or grad is not None and grad.get(col) != 0.0:
+            continue
+        found[col] = 0.0
+        for step in (1e-9, -1e-9):  # at a kink or the end of a domain one side is enough
+            point[col] = x[col] + step * max(1.0, abs(x[col]))
+            a, b = precise_interval(node, point)
+            if max(a - high, low - b) >= 0.5 * abs(g * (point[col] - x[col])):
+                found[col] = g
+                break
+        point[col] = x[col]
+    return found
 
 
 def _unit_slope(eq: EquationIR) -> Optional[int]:
@@ -1074,7 +1104,8 @@ def _square_limits(problem: OptimizationProblem, x: Sequence[float], last_digit:
                 # borrow a spurious nonzero slope from the solver.
                 node = eq.exact() if eq.exact is not None else eq.nl_node
                 folded = eq.eval_residual(x)[1]  # type: ignore[arg-type]
-                allowed = 0.0 if folded and node is not None and node.referenced_vars() else STRICT_TOLERANCE
+                spurious = any(g and problem.variables[col].lower < problem.variables[col].upper for col, g in folded.items())
+                allowed = 0.0 if spurious and node is not None and node.referenced_vars() else STRICT_TOLERANCE
                 if last_digit and allowed:
                     grad = folded
             elif not any(grad.values()):
@@ -1241,6 +1272,8 @@ def _failures(
         node = eq.exact() if not allowed and eq.nl_node is not None and eq.exact is not None else None
         if node is not None:
             (low, high), written = precise_row(node, x, None if last_digit else tol)
+            if not allowed and (last_digit or low <= tol and high >= -tol) and not low == high == 0.0:
+                written = _with_seen_slopes(eq, node, x, written)
         else:
             low, high = residual_interval(eq, x)
         if low == high == 0.0:  # floats may have no value or slope there

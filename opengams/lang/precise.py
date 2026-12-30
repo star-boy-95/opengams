@@ -95,9 +95,9 @@ def precise_row(
             values: dict[int, _Range] = {}
             active: set[int] = set()
             for node in order:
-                if isinstance(node, NLAbsent):
-                    raise _Undecided
-                if isinstance(node, NLVar):
+                if isinstance(node, NLAbsent):  # any of its values, as in the residual; it has no slope of its own
+                    values[id(node)] = Decimal(node.lower), Decimal(node.upper)
+                elif isinstance(node, NLVar):
                     values[id(node)] = (Decimal(x[node.col]),) * 2
                     active.add(id(node))
                 else:
