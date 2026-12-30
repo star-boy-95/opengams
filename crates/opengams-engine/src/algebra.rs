@@ -153,7 +153,7 @@ impl Affine {
 /// Switch representations at the first non-affine operation. This keeps
 /// the collected affine children in their original order when making the
 /// nonlinear tree. Postfix storage handles sums of arbitrary length.
-enum Form {
+pub(super) enum Form {
     Linear(Affine),
     Other(Vec<Step>),
 }
@@ -313,7 +313,7 @@ impl Form {
 /// The '+' between iterations of sum() collects even affine terms
 /// that occur after nonlinear ones. Ordinary written additions keep
 /// their order. A nested sum finishes before entering its parent's total.
-enum Item {
+pub(super) enum Item {
     Term(Form),
     Sum(Affine, Vec<Step>),
 }
@@ -394,6 +394,26 @@ pub(super) fn fold_marked(
     reductions: &[(usize, Reduction)],
     start: usize,
 ) -> Result<(Option<Affine>, Vec<Step>)> {
+    let mut stack = reduce(ops, line, reductions, start)?;
+    match (stack.pop(), stack.is_empty()) {
+        (Some(top), true) => Ok(match top.finish() {
+            Linear(a) => (Some(a), Vec::new()),
+            Other(v) => (None, v),
+        }),
+        _ => Err(Diagnostic::gap(
+            line,
+            "invalid equation instruction sequence",
+        )),
+    }
+}
+
+/// The operands that a possibly unfinished sequence leaves.
+pub(super) fn reduce(
+    ops: &[Step],
+    line: usize,
+    reductions: &[(usize, Reduction)],
+    start: usize,
+) -> Result<Vec<Item>> {
     let bad = || Diagnostic::gap(line, "invalid equation instruction sequence");
     let mut stack: Vec<Item> = Vec::new();
     let first = reductions.partition_point(|&(i, _)| i < start);
@@ -503,13 +523,10 @@ pub(super) fn fold_marked(
         };
         stack.push(Item::Term(top));
     }
-    if stack.len() != 1 || markers.next().is_some() {
+    if markers.next().is_some() {
         return Err(bad());
     }
-    Ok(match stack.pop().ok_or_else(bad)?.finish() {
-        Linear(a) => (Some(a), Vec::new()),
-        Other(v) => (None, v),
-    })
+    Ok(stack)
 }
 
 #[cfg(test)]

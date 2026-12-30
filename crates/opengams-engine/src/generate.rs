@@ -406,6 +406,19 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The error of the operands before the one that failed. They are
+    /// folded only once the row is complete, but come first.
+    fn earlier_error(&self, ops: &[Step], line: usize) -> Option<Diagnostic> {
+        if ops
+            .iter()
+            .any(|op| matches!(op, Step::Number(x) if !x.is_finite()))
+        {
+            return None;
+        }
+        let why = algebra::reduce(ops, line, &self.reductions, 0).err()?;
+        (why.kind != "Unsupported").then_some(why)
+    }
+
     fn numeric(&mut self, rt: &Runtime<'_>, id: Id, env: &Env) -> Result<f64> {
         match self.reads.get_mut(&id).and_then(|read| read.value(rt, env)) {
             Some(x) => Ok(x),
@@ -442,13 +455,19 @@ impl<'a> Builder<'a> {
             self.inside_data = true;
             let built = self.expr(rt, id, env, ops);
             self.inside_data = false;
-            built.map_err(|why| data_error(rt, id, env, line).unwrap_or(why))?;
+            if let Err(why) = built {
+                self.truncate(ops, start);
+                return Err(data_error(rt, id, env, line).unwrap_or(why));
+            }
             let value = match ops[start..] {
                 [Step::Number(x)] if x.is_finite() => x,
                 _ => match algebra::activity::constant(&ops[start..], line) {
                     Ok(x) => x,
                     Err(why) => match data_error(rt, id, env, line) {
-                        Some(first) => return Err(first),
+                        Some(first) => {
+                            self.truncate(ops, start);
+                            return Err(first);
+                        }
                         None if self.checking_omitted => return Err(why),
                         None => return Ok(()),
                     },
@@ -865,9 +884,11 @@ impl<'a> Builder<'a> {
                     self.expr(rt, id, env, ops)
                 }
             };
-            side(eq.left, eq.right, limit.map(|x| -x), &mut expression)?;
-            let split = expression.len();
-            side(eq.right, eq.left, limit, &mut expression)?;
+            let built = side(eq.left, eq.right, limit.map(|x| -x), &mut expression)
+                .map(|()| expression.len())
+                .and_then(|split| side(eq.right, eq.left, limit, &mut expression).map(|()| split));
+            let split =
+                built.map_err(|why| self.earlier_error(&expression, line).unwrap_or(why))?;
             let rhs = match &expression[split..] {
                 [Step::Number(n)] => *n,
                 ops if !self.varying[eq.right] => algebra::activity::constant(ops, line)?,
