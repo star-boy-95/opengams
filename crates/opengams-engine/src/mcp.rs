@@ -139,7 +139,7 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let direct = requested == "ipopt" || fallback && p.rows.len() > 500;
     let seconds = p.options.get("reslim").copied().unwrap_or(60.);
     let limit = p.options.get("iterlim").copied().unwrap_or(100000.) as i32;
-    let budget = Budget::new(if fallback { 0.5 * seconds } else { seconds }, limit);
+    let mut budget = Budget::new(if fallback { 0.5 * seconds } else { seconds }, limit);
     if p.cols.iter().any(|v| v.lo > v.up) {
         return Ok(Solution {
             solver: if direct { "ipopt" } else { "mcp" }.into(),
@@ -160,13 +160,12 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         }
         return Ok(result);
     }
-    let mut newton = 0;
     if requested == "auto" {
         // Between its bounds a column meets its row as an equation.
         let open = |r: &&crate::generate::Row| r.pair.is_none_or(|j| p.cols[j].lo != p.cols[j].up);
         let rows = p.rows.iter().filter(open);
         if let Some((root, steps)) = crate::nonlinear::newton::root(p, rows, s.line, x.clone()) {
-            newton = steps;
+            budget.iterations = steps;
             if let Some(root) = root.filter(|x| certificate::solved(p, x)) {
                 let mut result = finish(p, s, root, 1, steps)?;
                 result.message = crate::nonlinear::newton::message(steps);
@@ -177,9 +176,7 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
             }
         }
     }
-    let mut result = general(p, s, x, started, budget, (direct, fallback))?;
-    result.iterations = result.iterations.saturating_add(newton);
-    Ok(result)
+    general(p, s, x, started, budget, (direct, fallback))
 }
 
 /// The search for a solution where some columns are at a bound.
@@ -214,7 +211,7 @@ fn general(
         Ok(result)
     };
     if direct {
-        return attempt(0);
+        return attempt(budget.iterations);
     }
     if p.rows.len() > SEARCH {
         return Err(Diagnostic::missing(

@@ -47,11 +47,16 @@ pub(crate) fn solve_with_restarts(
     if let Some(solution) = newton.solution {
         return Ok(solution);
     }
+    // The attempt shares the limits of the model.
+    let seconds = p.options.get("reslim").copied().unwrap_or(60.);
     let used = started.elapsed().as_secs_f64();
-    let limit = p.options.get("reslim").copied().unwrap_or(60.);
-    let mut result = if used > 0.01 * limit {
+    let mut result = if newton.steps > 0 || used > 0.01 * seconds {
+        let steps = p.options.get("iterlim").copied().unwrap_or(100_000.);
         let mut rest = p.clone();
-        rest.options.insert("reslim".into(), (limit - used).max(0.));
+        rest.options
+            .insert("reslim".into(), (seconds - used).max(0.));
+        rest.options
+            .insert("iterlim".into(), (steps - f64::from(newton.steps)).max(0.));
         general(&rest, s, automatic, targets)
     } else {
         general(p, s, automatic, targets)

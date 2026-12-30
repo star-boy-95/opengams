@@ -11,10 +11,12 @@ use crate::mcp::{Budget, Stop};
 use crate::proof::quadratic;
 use crate::results::Solution;
 
-/// The largest part of the time and the step limit for this attempt. Its
-/// time is taken from the general solvers, its steps are not.
+/// The largest part of the time and of the steps for this attempt. The
+/// general solvers get what it leaves of both.
 const SHARE: i32 = 4;
 const STEPS: i32 = 60;
+/// Below this step limit every step would be missed later.
+const PATIENCE: i32 = 100;
 /// Largest residual of a converged point, relative to the slopes.
 const RESIDUAL: f64 = 1e-9;
 /// No step improves a residual below this one.
@@ -338,7 +340,12 @@ fn equations<'a>(
     rows: impl IntoIterator<Item = &'a Row>,
     line: usize,
 ) -> Option<Equations<'a>> {
-    let steps = (option(p, "iterlim", 100_000.) as i32 / SHARE).min(STEPS);
+    let limit = option(p, "iterlim", 100_000.) as i32;
+    let steps = if limit < PATIENCE {
+        0
+    } else {
+        STEPS.min(limit / SHARE)
+    };
     let seconds = option(p, "reslim", 60.) / f64::from(SHARE);
     Equations::new(p, rows, line, Budget::new(seconds, steps))
 }
@@ -645,7 +652,7 @@ mod tests {
 
     #[test]
     fn a_flat_equation_without_a_root_is_not_solved() {
-        for limit in ["iterlim=0", "iterlim=1", "iterlim=100", "reslim=0"] {
+        for limit in ["iterlim=0", "iterlim=1", "iterlim=400", "reslim=0"] {
             for start in ["0", "1e-5", "1"] {
                 let Some(out) = solve(&format!(
                     "variable x; equation e; x.l={start}; e.. sqr(x)=e=-1e-8;
