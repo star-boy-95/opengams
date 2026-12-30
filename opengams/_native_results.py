@@ -151,14 +151,19 @@ def named(report):
 
 def context(out, rt):
     s = out["state"]
+
+    def declared(table):
+        """The engine sends its tables sorted by name."""
+        return ((name, s[table][name]) for name in s["order"][table])
+
     ctx = ExecutionContext(
         page_width=int(rt._call_option(32767, 72, 32767, "pagewidth", "pw")),
         base_dir=rt.base_dir, source=out["source"], title=s["title"], names=s["names"],
-        aliases=s["aliases"], acronyms=s["acronyms"], log=s["log"], values_read=out["values_read"],
+        aliases=dict(declared("aliases")), acronyms=s["acronyms"], log=s["log"], values_read=out["values_read"],
         labels={fold_label(label): label for label in s["labels"]}, options=s["options"] | s["solvers"],
         display_formats={k: tuple(v) for k, v in s["formats"].items()},
     )
-    for name, data in s["sets"].items():
+    for name, data in declared("sets"):
         sym = SetSymbol(name, data["domain"], data["description"],
                         singleton=data["singleton"], unordered=data["unordered"])
         for key, desc in data["records"]:
@@ -166,13 +171,16 @@ def context(out, rt):
         ctx.sets[name] = sym
     initial = out["initial_params"] or {}
     for table, target in ((initial, ctx.initial_params), (s["params"], ctx.params)):
-        for name, data in table.items():
+        for name in s["order"]["params"]:
+            if name not in table:
+                continue
+            data = table[name]
             target[name] = ParamSymbol(name, data["domain"], data["description"], records(data["records"]),
                                        is_scalar=not data["domain"], has_initial_data=name in initial)
     ctx.applied_overrides = rt.param_overrides.keys() & ctx.params.keys()
     ctx.unknown_param_overrides = sorted(rt.param_overrides.keys() - ctx.applied_overrides)
     for table, target in (("vars", ctx.vars), ("eqs", ctx.eqs)):
-        for name, data in s[table].items():
+        for name, data in declared(table):
             if table == "vars":
                 symbol = VarSymbol(name, data["domain"], VarType(data["type"]), data["description"])
             else:
@@ -182,7 +190,7 @@ def context(out, rt):
                 for key, value in data[attr]:
                     field[tuple(key)] = number(value)
             target[name] = symbol
-    for name, data in s["models"].items():
+    for name, data in declared("models"):
         pairs = {}
         for eq, text in data["pairs"].items():
             suffix = text.lstrip("-")[len(eq):]

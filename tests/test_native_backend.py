@@ -301,10 +301,9 @@ class Native(unittest.TestCase):
                     ctx = opengams.run_gams("scalar a /3/;", **options)
                 self.assertEqual(ctx.params["a"].get(()), 3)
                 self.assertRegex(log.getvalue(), rf"^OpenGAMS: using Python \(.*{reason}.*\)\n$")
-                worker = _native_client._idle
                 with backend("rust"), self.assertRaisesRegex(NotSupportedError, reason):
                     opengams.run_gams("scalar a /3/;", **options)
-                self.assertIsNone(worker and worker.proc.poll())
+                self.assertIsNone(_native_client._idle.proc.poll())
 
     def test_solves_name_the_solver_that_ran_and_how_they_ended(self):
         lp = "variable z; positive variable x; equation e, f; e.. z=e=x; f.. x=g={}; x.up=5; model m/all/; solve m using lp min z;"
@@ -323,6 +322,29 @@ class Native(unittest.TestCase):
                 listing = opengams.generate_listing(ctx)
                 self.assertIn(result.message, listing)
                 self.assertIn(f"SOLVER  {name.upper()}", listing)
+
+    def test_symbols_keep_the_order_of_declaration(self):
+        from opengams.cli import main
+        from opengams.gdx.binary import GdxFile
+
+        source = (
+            "set z /b, a/, a1 /x, y/; alias (z, k), (a1, c); scalar zebra /3/, apple /1/;\n"
+            "variables v, o; equations f, e; e.. o =e= 1; f.. v =e= o;\n"
+            "model n /e/, m /all/; solve n using lp min o; execute_unload 'all.gdx';"
+        )
+        seen = []
+        for mode in ("python", "rust"):
+            with backend(mode), tempfile.TemporaryDirectory() as root:
+                Path(root, "order.gms").write_text(source)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(main(["run", f"{root}/order.gms", "--json", "--ogdx", f"{root}/end.gdx"]), 0)
+                ctx = opengams.run_gams(source, base_dir=root)
+                tables = [list(t) for t in (ctx.sets, ctx.aliases, ctx.params, ctx.vars, ctx.eqs, ctx.models)]
+                files = [list(GdxFile(f"{root}/{name}.gdx").symbols) for name in ("end", "all")]
+                names = re.findall(r'"(\w+)": [\[{]', out.getvalue())
+            seen.append((tables, files, names))
+        self.assertEqual(seen[0], seen[1])
+        self.assertEqual(seen[0][0][2], ["zebra", "apple"])
 
     def test_list_of_solvers_belongs_to_the_active_engine(self):
         from opengams.cli import main
