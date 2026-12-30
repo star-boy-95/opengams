@@ -3,8 +3,8 @@
 use super::{Op, Step};
 use crate::arithmetic;
 use crate::error::{Diagnostic, Result};
+use crate::rational::Q;
 use crate::tape::kernel::Kernel;
-use num_rational::BigRational;
 use num_traits::ToPrimitive;
 use std::collections::BTreeMap;
 
@@ -345,9 +345,9 @@ fn sum_shift(terms: &[f64]) -> Option<f64> {
     if terms.len() < 3 {
         return Some(terms.iter().sum());
     }
-    let mut exact = BigRational::default();
+    let mut exact = Q::default();
     for &v in terms {
-        exact += BigRational::from_float(v)?;
+        exact += Q::from_float(v)?;
     }
     exact.to_f64().filter(|x| x.is_finite())
 }

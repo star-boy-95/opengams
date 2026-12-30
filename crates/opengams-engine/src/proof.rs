@@ -7,7 +7,7 @@ use crate::arithmetic::Op;
 use crate::error::{Diagnostic, Result};
 #[cfg(feature = "native")]
 use crate::generate::Problem;
-use num_rational::BigRational as Q;
+use crate::rational::Q;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::BTreeMap;
 
@@ -80,7 +80,7 @@ pub(crate) fn decimal(value: f64) -> Option<Q> {
 }
 
 fn small(x: &Q) -> bool {
-    x.numer().bits().max(x.denom().bits()) <= MAX_BITS
+    x.bits() <= MAX_BITS
 }
 
 #[derive(Default, Debug)]

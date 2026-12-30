@@ -4,7 +4,7 @@
 use crate::algebra::Step;
 use crate::arithmetic::Op;
 use crate::generate::Column;
-use num_rational::BigRational as Q;
+use crate::rational::Q;
 use num_traits::{One, ToPrimitive, Zero};
 use std::collections::BTreeMap;
 
@@ -50,7 +50,7 @@ pub(crate) struct Form {
 // Cap both arithmetic growth and the recursive part of the proof. A row
 // too expensive to relax is still checked when considering a solution.
 pub(crate) fn small(q: &Q) -> bool {
-    q.numer().bits().max(q.denom().bits()) <= 32_768
+    q.bits() <= 32_768
 }
 
 pub(crate) fn accumulate<K: Ord + Copy>(map: &mut BTreeMap<K, Q>, key: K, value: Q) -> Option<()> {

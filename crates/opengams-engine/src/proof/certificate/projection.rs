@@ -23,9 +23,9 @@ struct Row {
 
 impl Row {
     fn new(n: usize, terms: &Line, rhs: &Q, strict: bool) -> Option<Self> {
-        let mut d = rhs.denom().clone();
+        let mut d = rhs.denom();
         for v in terms.values() {
-            d = d.lcm(v.denom());
+            d = d.lcm(&v.denom());
             if d.bits() > MAX_BITS {
                 return None;
             }
