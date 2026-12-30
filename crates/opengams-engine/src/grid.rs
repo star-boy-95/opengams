@@ -331,7 +331,7 @@ impl Runtime<'_> {
         if !stmt.filename.is_empty() || !item.source.eq_ignore_ascii_case(&name) {
             return Err(invalid());
         }
-        if self.options.check_only {
+        if self.check_only {
             return Ok(());
         }
         let handle = model.results.get("handle").copied().unwrap_or_default();

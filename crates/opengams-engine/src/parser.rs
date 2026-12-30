@@ -11,6 +11,7 @@ mod put;
 mod table;
 use crate::arithmetic::{self, Op};
 use crate::ast::*;
+use crate::context::Context;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::lexer::{Kind, Token, lex};
 use crate::source::Mode;
@@ -32,7 +33,16 @@ fn reserved(name: &str) -> bool {
 }
 
 pub fn parse(source: &Source) -> Result<Program> {
-    parse_program(source, false)
+    parse_after(source, None)
+}
+
+/// Parse a program that starts from the state of earlier ones.
+pub(crate) fn parse_after(source: &Source, context: Option<&Context>) -> Result<Program> {
+    let mut program = parse_program(source, false)?;
+    if let Some(context) = context {
+        program.start_from(context)?;
+    }
+    Ok(program)
 }
 
 /// During preprocessing a condition can occur inside an open execution
@@ -53,7 +63,11 @@ fn parse_program(source: &Source, partial: bool) -> Result<Program> {
         next_batch: 0,
         statement: 0,
         trial: false,
-        program: Program::default(),
+        program: Program {
+            labels: source.labels.clone(),
+            acronyms: source.acronyms.clone(),
+            ..Program::default()
+        },
     };
     // The line-oriented declaration scanner can still be in a declaration
     // after the parser has started a new statement. Keep any extra spellings
@@ -278,8 +292,13 @@ impl Parser<'_> {
                     Expr::Binary(Op::Add | Op::Sub | Op::Lag | Op::Lead, base, _) => base,
                     _ => id,
                 };
-                matches!(&exprs[base].expr, Expr::Ref(r) if !self.program.names.contains_key(&r.name))
+                matches!(&exprs[base].expr, Expr::Ref(r) if !self.symbol(&r.name))
             })
+    }
+
+    /// Whether this program or an earlier one declares the name.
+    fn symbol(&self, name: &str) -> bool {
+        self.program.names.contains_key(name) || self.source.earlier.contains(name)
     }
 
     fn declare_name(&mut self) -> Result<String> {
@@ -882,7 +901,9 @@ impl Parser<'_> {
             } else {
                 x
             }
-        } else if self.take("not") {
+        } else if min <= 3 && self.take("not") {
+            // An operand of a comparison or of arithmetic takes "not"
+            // only in parentheses. Without them it is a name there.
             let x = self.expr(3, depth + 1)?;
             self.program.exprs.add(line, Expr::Not(x))?
         } else {
@@ -1059,7 +1080,7 @@ impl Parser<'_> {
             Kind::Text => Expr::Text(token.text),
             Kind::Name => {
                 let name = token.text.to_ascii_lowercase();
-                let declared = self.program.names.contains_key(&name);
+                let declared = self.symbol(&name);
                 if reserved(&name) {
                     if name == "undf"
                         && self.compile_time.is_none()
@@ -1135,7 +1156,10 @@ impl Parser<'_> {
         let args = if matches!(attr.as_str(), "ts" | "tl") {
             Vec::new()
         } else {
-            self.index_arguments(depth, true)?
+            // An unknown name with parentheses reads as a function, whose
+            // arguments are no labels.
+            let symbol = !attr.is_empty() || self.symbol(&name);
+            self.index_arguments(depth, symbol)?
         };
         if attr.is_empty() && self.peek().line == self.prev().line && self.take(".") {
             attr = self.suffix()?.text.to_ascii_lowercase();
@@ -1360,6 +1384,8 @@ mod tests {
             ("s$0 = (3,1);", "expected ')' but found ','"),
             ("s$0 = s ++ 1;", ""),
             ("s$-s = 1;", "Unexpected '-' in expression"),
+            ("s = 4*not s;", "expected '=' but found ';'"),
+            ("s = 0 < not s;", "expected '=' but found ';'"),
             (
                 "s = x.\nl;",
                 "expected a name but found the end of the line",
@@ -1377,6 +1403,21 @@ mod tests {
             if !message.is_empty() {
                 assert_eq!(out["error"]["message"], message, "{text}: {out}");
             }
+        }
+    }
+
+    #[test]
+    fn arguments_of_an_unknown_name_are_no_labels() {
+        for (value, labels) in [
+            ("nope('q')", serde_json::json!(["a"])),
+            ("4*not(8.5)", serde_json::json!(["a"])),
+            ("nope.l('q')", serde_json::json!(["a", "q"])),
+        ] {
+            let out = crate::run(&Job {
+                source: format!("set i/a/; scalar s; if(0, s = {value};);"),
+                ..Default::default()
+            });
+            assert_eq!(out["state"]["labels"], labels, "{value}: {out}");
         }
     }
 

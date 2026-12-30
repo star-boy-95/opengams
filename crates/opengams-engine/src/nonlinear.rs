@@ -21,6 +21,7 @@ use opengams_native::nonlinear::{self as ipopt, Candidate, Options};
 use std::time::Instant;
 
 const TOL: f64 = 1e-6;
+const TOO_FEW: &str = "IPOPT: Problem has too few degrees of freedom.";
 
 pub(crate) fn compile<'a>(
     n: usize,
@@ -856,6 +857,9 @@ fn solution(
         iterations,
         ..Default::default()
     };
+    if c.status == -10 {
+        solution.message = TOO_FEW.into();
+    }
     let sign = if s.maximize { -1. } else { 1. };
     solution.objective = Some(c.primal[0]);
     solution.reduced = c
@@ -883,6 +887,23 @@ fn solution(
 mod tests {
     use super::*;
     use crate::{Job, run};
+    #[test]
+    fn too_many_equations_are_the_reason_of_a_refusal() {
+        if !ipopt::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "variables x,y,z; equations a,b,c,o; o..z=e=sqr(x)+sqr(y); a..x+y=e=60;
+                b..x=e=41; c..y=e=5; model m/all/; option nlp=ipopt; solve m using nlp min z;"
+                .into(),
+            options: crate::Options {
+                output: crate::Output::Summary,
+                ..Default::default()
+            },
+        });
+        assert_eq!(out["solves"][0]["solve_status_code"], 6, "{out}");
+        assert_eq!(out["solves"][0]["message"], TOO_FEW);
+    }
     #[test]
     fn vanishing_step_in_an_ill_scaled_valley_keeps_the_iterate_without_approval() {
         if !ipopt::available() {

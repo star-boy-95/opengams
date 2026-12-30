@@ -7,7 +7,7 @@ use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::runtime::Runtime;
 use crate::source::Mode;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 struct Literal {
     name: String,
@@ -19,9 +19,18 @@ struct Literal {
 /// The enclosing top-level statement fixes the point at which the set's
 /// declaration data must contain the label, even inside a loop or branch.
 #[derive(Default)]
-pub(crate) struct LabelChecks(HashMap<usize, Vec<Literal>>);
+pub(crate) struct LabelChecks(HashMap<usize, Vec<Literal>>, BTreeSet<String>);
 
 impl LabelChecks {
+    pub(super) fn with_given(mut self, given: HashSet<String>) -> Self {
+        self.1 = given.into_iter().collect();
+        self
+    }
+    /// The names that have data or a value after the last statement.
+    pub(crate) fn given(&self) -> BTreeSet<String> {
+        self.1.clone()
+    }
+
     pub(crate) fn validate(&self, position: usize, rt: &Runtime<'_>) -> Result<()> {
         for item in self.0.get(&position).into_iter().flatten() {
             if let Some(set) = rt.sets.get(&item.domain)

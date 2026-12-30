@@ -217,6 +217,9 @@ pub(super) fn finish(
         iterations,
         ..Default::default()
     };
+    if c.status == -10 {
+        result.message = super::TOO_FEW.into();
+    }
     if (solve_status != 5 || session.iterations != 0) && c.primal.iter().all(|v| v.is_finite()) {
         result.levels = levels(p, &c.primal);
         result.primal = c.primal;

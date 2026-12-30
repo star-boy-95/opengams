@@ -72,7 +72,7 @@ impl Solution {
 
 /// Snapshot generated rows here, before a later solve changes symbols.
 /// Flat postfix instructions keep deeply nested expressions out of JSON recursion.
-pub(super) fn problem(rt: &crate::runtime::Runtime<'_>, s: &Solve, p: &Problem) -> Value {
+pub(crate) fn problem(rt: &crate::runtime::Runtime<'_>, s: &Solve, p: &Problem) -> Value {
     use crate::algebra::Step;
     use crate::arithmetic::number;
     use crate::fields::SCALE;
@@ -81,8 +81,12 @@ pub(super) fn problem(rt: &crate::runtime::Runtime<'_>, s: &Solve, p: &Problem) 
         .iter()
         .map(|c| {
             let v = &rt.vars[&c.name];
+            // .prior = inf relaxes a single discrete variable
+            let relaxed = !c.integer && matches!(v.kind.as_str(), "integer" | "binary");
+            let kind = if relaxed { "positive" } else { &v.kind };
+            let scale = if relaxed { 1. } else { v.get(SCALE, &c.key) };
             json!({"lower":number(c.lo),"upper":number(c.up),"initial":number(c.initial),
-               "type":v.kind,"scale":number(v.get(SCALE,&c.key)),"description":v.description})
+               "type":kind,"scale":number(scale),"description":v.description})
         })
         .collect::<Vec<_>>();
     let rows = p
@@ -124,6 +128,23 @@ mod tests {
     use crate::{Job, Options, Output, run};
     use serde_json::json;
     #[test]
+    fn a_relaxed_discrete_variable_is_reported_as_continuous() {
+        let out = crate::run(&crate::Job {
+            source: "integer variables x,y; variable z; equation e; e..z=e=x+y; x.up=3.5; y.up=2;
+                x.prior=inf; model m/all/; solve m using mip max z;"
+                .into(),
+            options: crate::Options {
+                output: crate::Output::Detailed,
+                check_only: true,
+                ..Default::default()
+            },
+        });
+        let columns = &out["solves"][0]["problem"]["columns"];
+        let types: Vec<_> = (0..3).map(|j| columns[j]["type"].as_str()).collect();
+        assert_eq!(types, [Some("free"), Some("positive"), Some("integer")]);
+        assert_eq!(columns[1]["scale"], 1.);
+    }
+    #[test]
     fn detailed_keeps_each_generated_problem() {
         let out = run(&Job {
             source: "scalar a /2/; variable z; equation e; e.. z=g=a; model m/all/; solve m using lp min z; a=4; solve m using lp min z;".into(),
@@ -141,6 +162,12 @@ mod tests {
         };
         let full = run(&job);
         assert!(full.get("before").is_some(), "{full}");
+        job.options.packed = true;
+        let packed = run(&job);
+        assert!(packed.get("before").is_none());
+        assert_eq!(packed["solves"], full["solves"]);
+        assert_eq!(packed["state"]["sets"]["i"]["records"]["count"], 1);
+        job.options.packed = false;
         job.options.output = Output::Replay;
         let replay = run(&job);
         assert!(replay["solves"][0].get("problem").is_none());

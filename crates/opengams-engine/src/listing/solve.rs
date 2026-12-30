@@ -42,10 +42,10 @@ fn solve_status(status: u8) -> &'static str {
     }
 }
 
-struct Names {
+pub(crate) struct Names {
     blocks: usize,
     order: Vec<usize>,
-    text: Vec<String>,
+    pub text: Vec<String>,
 }
 
 fn quote(label: &str) -> String {
@@ -61,7 +61,7 @@ fn spelled<'a>(rt: &'a Runtime<'_>, name: &'a str) -> &'a str {
 }
 
 impl Names {
-    fn new<'a>(rt: &Runtime<'_>, items: impl Iterator<Item = (&'a str, &'a Key)>) -> Self {
+    pub fn new<'a>(rt: &Runtime<'_>, items: impl Iterator<Item = (&'a str, &'a Key)>) -> Self {
         let mut ranks = HashMap::new();
         let items = items
             .map(|(symbol, key)| {

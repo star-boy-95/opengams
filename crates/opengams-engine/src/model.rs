@@ -41,16 +41,18 @@ pub struct Model {
     pub defined: bool,
 }
 impl Model {
+    /// Measured times, which are not part of the results.
+    pub(crate) fn hidden(result: &str) -> bool {
+        matches!(
+            result,
+            "resusd" | "resgen" | "etsolver" | "etsolve" | "etalg"
+        )
+    }
     pub fn snapshot(&self) -> Value {
         let results: BTreeMap<_, _> = self
             .results
             .iter()
-            .filter(|(k, _)| {
-                !matches!(
-                    k.as_str(),
-                    "resusd" | "resgen" | "etsolver" | "etsolve" | "etalg"
-                )
-            })
+            .filter(|(k, _)| !Self::hidden(k))
             .map(|(k, &v)| (k, number(v)))
             .collect();
         let pairs = self
@@ -343,6 +345,7 @@ impl Runtime<'_> {
             ));
         }
         if result_attr(attr) {
+            self.results_read.borrow_mut().insert(name.clone());
             if let Some(v) = self.pending_model(r, model)? {
                 return Ok(v);
             }
@@ -410,13 +413,18 @@ impl Runtime<'_> {
     }
 
     pub fn solve(&mut self, stmt: &Solve) -> Result<()> {
-        if self.before.is_none() && self.options.output != crate::Output::Summary {
+        // Only tools that compare runs read the state before the first solve.
+        let wanted = self.options.output != crate::Output::Summary && !self.options.packed;
+        if wanted && self.before.is_none() {
             self.before = Some(self.snapshot());
         }
         self.system.check(stmt.line)?;
         let start = self.system.elapsed();
         let (mut p, constants) = crate::generate::generate(self, stmt)?;
         let ready = self.system.elapsed();
+        if let Some(format) = self.options.export {
+            self.exported = Some(self.model_text(format, stmt, &p));
+        }
         if crate::grid::ignore_fixed(&p) {
             self.notice(format!(
                 "{}.holdFixed is ignored by asynchronous solves (see option holdFixedAsync)",
@@ -424,6 +432,7 @@ impl Runtime<'_> {
             ));
         }
         self.solve_notices(&stmt.name, &p);
+        let ask = self.options.callbacks.solve && !self.check_only;
         let link = p.options.get("solvelink").copied().unwrap_or(2.) as u8;
         let solver = self.select_solver(stmt);
         let sequence = self
@@ -435,7 +444,11 @@ impl Runtime<'_> {
             .unwrap_or_default()
             + 1.;
         let generated = ready - start;
-        if !self.options.check_only && crate::grid::asynchronous(link) {
+        if !self.check_only && crate::grid::asynchronous(link) {
+            if ask {
+                let why = "a solve callback together with asynchronous solves";
+                return Err(Diagnostic::gap(stmt.line, why));
+            }
             let task = crate::grid::Task {
                 s: stmt.clone(),
                 p,
@@ -446,12 +459,19 @@ impl Runtime<'_> {
             };
             return self.submit(task, link);
         }
-        let result = if self.options.check_only {
+        let mut observed = [generated, 0.];
+        let result = if ask {
+            let (result, time) = self.ask_solution(stmt, &p, solver.requested())?;
+            observed[1] = time;
+            result
+        } else if self.check_only {
             crate::results::Solution::checked_model()
         } else {
             solver.solve(stmt, &mut p, &constants)?
         };
-        let observed = [generated, self.system.elapsed() - ready];
+        if !ask {
+            observed[1] = self.system.elapsed() - ready;
+        }
         self.submitted(stmt, 0., sequence)?;
         self.accept(stmt, &p, &result, observed, true, sequence)
     }

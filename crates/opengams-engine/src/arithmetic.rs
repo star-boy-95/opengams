@@ -142,7 +142,7 @@ pub use smoothing::Smoothing;
 
 /// Binary data functions which must survive until the written-row
 /// check, even though no variable enters either argument.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DataFunction {
     Remainder,
     RoundDigits,
@@ -181,7 +181,7 @@ impl DataFunction {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Op {
     Add,
     Sub,
@@ -467,6 +467,11 @@ pub(crate) fn smooth_min(sine: bool, a: f64, b: f64, mu: f64) -> (f64, [f64; 2],
     )
 }
 
+fn unknown(name: &str, line: usize) -> Diagnostic {
+    let message = format!("Unknown built-in function '{name}'");
+    Diagnostic::new("EvaluationError", line, 0, message)
+}
+
 /// Whether a function exists and takes this number of arguments.
 pub fn check_arguments(name: &str, count: usize, line: usize) -> Result<()> {
     let (lo, hi) = match name {
@@ -482,7 +487,7 @@ pub fn check_arguments(name: &str, count: usize, line: usize) -> Result<()> {
         "exp" | "log" | "log10" | "log2" | "sqrt" | "abs" | "sqr" | "sin" | "cos" | "tan"
         | "arcsin" | "arccos" | "arctan" | "sinh" | "cosh" | "tanh" | "sigmoid" | "floor"
         | "ceil" | "trunc" | "frac" | "sign" | "mapval" | "entropy" => (1, 1),
-        _ => return Err(Diagnostic::gap(line, format!("function {name}()"))),
+        _ => return Err(unknown(name, line)),
     };
     if !(lo..=hi).contains(&count) {
         let expected = if lo == hi {
@@ -704,9 +709,13 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
                         })
             }
         }
-        _ => return Err(Diagnostic::gap(line, format!("function {name}()"))),
+        _ => return Err(unknown(name, line)),
     };
     if y.is_nan() {
+        // Their sums and products of infinities are undefined, not an error.
+        if matches!(name, "poly" | "binomial") {
+            return Ok(UNDF);
+        }
         return Err(error("math domain error"));
     }
     if y.is_infinite() && args.iter().all(|a| a.is_finite()) {
@@ -741,6 +750,13 @@ mod tests {
     #[test]
     fn numeric_polynomial_distance_and_cross_entropy() {
         assert_eq!(call("poly", &[2., 1., 2., 3.], 7).unwrap(), 17.);
+        let why = call("gyear", &[1.], 7).unwrap_err();
+        assert_eq!(why.message, "Unknown built-in function 'gyear'");
+        // Infinite arguments leave them undefined.
+        for (name, args) in [("poly", &[INF, 0., 1., 1.][..]), ("binomial", &[INF, 2.])] {
+            let value = call(name, args, 7).unwrap();
+            assert_eq!(value.to_bits(), UNDF.to_bits());
+        }
         assert_eq!(call("edist", &[3., 4.], 7).unwrap(), 5.);
         assert_eq!(call("centropy", &[2., 4.], 7).unwrap(), 2. * 0.5f64.ln());
         assert_eq!(call("centropy", &[0., 2., 0.], 7).unwrap(), 0.);

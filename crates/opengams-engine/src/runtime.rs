@@ -23,7 +23,7 @@ mod replacement;
 mod system;
 mod text;
 use control::Transfer;
-pub(crate) use system::System;
+pub(crate) use system::{System, SystemNote};
 
 pub(crate) const MAX_ASSIGNMENT_RECORDS: usize = 50_000_000;
 
@@ -43,21 +43,25 @@ pub struct Runtime<'a> {
     pub labels: std::borrow::Cow<'a, Labels>,
     pub source: &'a Source,
     pub options: &'a Options,
+    /// Generate models, but solve none and write no files.
+    pub(crate) check_only: bool,
     pub universe: std::cell::OnceCell<Set>,
     pub vars: Table<Fields>,
     pub eqs: Table<Fields>,
     pub models: crate::model::Models<'a>,
     pub(crate) symbolic_orders: crate::generate::Orders,
     pub settings: BTreeMap<String, f64>,
-    formats: BTreeMap<String, Vec<u32>>,
+    pub(crate) formats: BTreeMap<String, Vec<u32>>,
     pub solver_names: BTreeMap<String, String>,
     pub sets: Table<Set>,
+    /// Names that have data or a value somewhere in the programs so far.
+    pub(crate) given: std::collections::BTreeSet<String>,
     pub implicit: HashMap<String, Vec<usize>>,
     pub aliases: Table<String>,
     pub params: Table<Parameter>,
     pub displays: Vec<Value>,
     pub log: Vec<String>,
-    notices: std::collections::HashSet<String>,
+    pub(crate) notices: std::collections::HashSet<String>,
     pub(crate) env: BTreeMap<String, Option<String>>,
     pub(crate) system: System,
     pub(crate) grid: std::cell::RefCell<crate::grid::Grid>,
@@ -66,6 +70,10 @@ pub struct Runtime<'a> {
     pub(crate) jobs: crate::host::Jobs,
     pub solves: Vec<Value>,
     pub(crate) solve_listings: String,
+    /// Text of the last model, or why it has none.
+    pub(crate) exported: Option<Result<String>>,
+    /// Models whose results the current statement has read, also in the test around an abort.
+    pub(crate) results_read: std::cell::RefCell<std::collections::BTreeSet<String>>,
     pub before: Option<Value>,
     pub initial_params: Value,
     pub(crate) card_expansions: std::cell::RefCell<BTreeMap<String, usize>>,
@@ -73,7 +81,8 @@ pub struct Runtime<'a> {
     /// Which expressions have been checked as a whole.
     pub(crate) checked: std::cell::RefCell<Vec<bool>>,
     pub(crate) put: crate::put::Books,
-    passes: usize,
+    pub(crate) told: crate::callback::Told,
+    pub(crate) passes: usize,
     transfer: Option<Transfer>,
 }
 
@@ -83,6 +92,7 @@ impl<'a> Runtime<'a> {
             program,
             source,
             options,
+            check_only: options.check_only,
             universe: std::cell::OnceCell::new(),
             labels: std::borrow::Cow::Borrowed(&program.labels),
             vars: Table::default(),
@@ -99,6 +109,7 @@ impl<'a> Runtime<'a> {
             formats: BTreeMap::new(),
             solver_names: BTreeMap::new(),
             sets: Table::default(),
+            given: Default::default(),
             implicit: HashMap::new(),
             aliases: Table::default(),
             params: Table::default(),
@@ -113,12 +124,15 @@ impl<'a> Runtime<'a> {
             loads: 0,
             solves: Vec::new(),
             solve_listings: String::new(),
+            exported: None,
+            results_read: Default::default(),
             before: None,
             initial_params: Value::Null,
             card_expansions: Default::default(),
             inferred_sets: Default::default(),
             checked: Default::default(),
             put: Default::default(),
+            told: Default::default(),
             passes: 0,
             transfer: None,
         }
@@ -126,9 +140,16 @@ impl<'a> Runtime<'a> {
 
     pub fn snapshot(&self) -> Value {
         let p = self.program;
+        let packed = self.options.packed;
         // Move each table into the result. Serializing an already assembled
         // Value through json! would duplicate every record and label.
         let mut out = json!({"title":self.source.title,"labels":self.labels.visible(),"names":p.names,"aliases":self.aliases,"acronyms":p.acronyms,"displays":self.displays,"log":self.log});
+        if packed {
+            out["folded"] = match self.labels.visible() {
+                std::borrow::Cow::Borrowed(_) => Value::Null, // the host can fold the labels
+                std::borrow::Cow::Owned(_) => json!(self.labels.folded),
+            };
+        }
         if self.options.output == crate::Output::Detailed {
             out["options"] = json!(self.settings);
             out["formats"] = json!(self.formats);
@@ -141,17 +162,17 @@ impl<'a> Runtime<'a> {
         out["params"] = self
             .params
             .iter()
-            .map(|(n, v)| (n.clone(), v.snapshot(&self.labels)))
+            .map(|(n, v)| (n.clone(), v.snapshot(&self.labels, packed)))
             .collect();
         out["sets"] = self
             .sets
             .iter()
-            .map(|(n, v)| (n.clone(), v.snapshot(&self.labels)))
+            .map(|(n, v)| (n.clone(), v.snapshot(&self.labels, packed)))
             .collect();
         for (key, fields) in [("vars", &self.vars), ("eqs", &self.eqs)] {
             out[key] = fields
                 .iter()
-                .map(|(n, v)| (n.clone(), v.snapshot(&self.labels)))
+                .map(|(n, v)| (n.clone(), v.snapshot(&self.labels, packed)))
                 .collect();
         }
         out["models"] = self
@@ -247,6 +268,10 @@ impl<'a> Runtime<'a> {
                 .flat_map(|m| m.keys())
                 .map(|n| n.to_ascii_lowercase()),
         )?;
+        self.given = checks.given();
+        if let Some(context) = &self.options.context {
+            self.resume(context)?;
+        }
         // First definitions take effect at compile time. Replacements
         // and model lists must wait for their own position in the run.
         self.install_checked_declarations(Some(&checks))?;
@@ -258,7 +283,7 @@ impl<'a> Runtime<'a> {
                 .params
                 .iter()
                 .filter(|(k, v)| v.data || overrides.is_some_and(|o| o.contains_key(*k)))
-                .map(|(k, v)| (k.clone(), v.snapshot(&self.labels)))
+                .map(|(k, v)| (k.clone(), v.snapshot(&self.labels, self.options.packed)))
                 .collect();
         }
         let execution = self.execute_statements();
@@ -323,6 +348,10 @@ impl<'a> Runtime<'a> {
         self.flush_grid()?;
         self.finish_set_reads(stmt.line())?;
         self.flush_expansions(stmt.line())?;
+        if !matches!(stmt, Statement::Control(_, Control::Abort { conditions, .. }) if conditions.is_empty())
+        {
+            self.results_read.get_mut().clear();
+        }
         match stmt {
             Statement::Files(_, _) | Statement::Acronyms(_, _) | Statement::Functions(_) => {}
             Statement::Command {
@@ -370,6 +399,7 @@ impl<'a> Runtime<'a> {
                 }
             }
         }
+        self.results_read.get_mut().clear();
         self.flush_grid()?;
         self.finish_set_reads(stmt.line())?;
         self.flush_expansions(stmt.line())
