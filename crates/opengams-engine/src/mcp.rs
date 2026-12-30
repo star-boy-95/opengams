@@ -139,7 +139,7 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let direct = requested == "ipopt" || fallback && p.rows.len() > 500;
     let seconds = p.options.get("reslim").copied().unwrap_or(60.);
     let limit = p.options.get("iterlim").copied().unwrap_or(100000.) as i32;
-    let mut budget = Budget::new(if fallback { 0.5 * seconds } else { seconds }, limit);
+    let budget = Budget::new(if fallback { 0.5 * seconds } else { seconds }, limit);
     if p.cols.iter().any(|v| v.lo > v.up) {
         return Ok(Solution {
             solver: if direct { "ipopt" } else { "mcp" }.into(),
@@ -160,23 +160,33 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         }
         return Ok(result);
     }
+    let mut root = None;
     if requested == "auto" {
         // Between its bounds a column meets its row as an equation.
         let open = |r: &&crate::generate::Row| r.pair.is_none_or(|j| p.cols[j].lo != p.cols[j].up);
         let rows = p.rows.iter().filter(open);
-        if let Some((root, steps)) = crate::nonlinear::newton::root(p, rows, s.line, x.clone()) {
-            budget.iterations = steps;
-            if let Some(root) = root.filter(|x| certificate::solved(p, x)) {
-                let mut result = finish(p, s, root, 1, steps)?;
-                result.message = crate::nonlinear::newton::message(steps);
-                if direct {
-                    result.solver = "ipopt".into();
-                }
-                return Ok(result);
-            }
+        if let Some((Some(point), steps)) =
+            crate::nonlinear::newton::root(p, rows, s.line, x.clone())
+            && certificate::solved(p, &point)
+        {
+            root = Some((point, steps));
         }
     }
-    general(p, s, x, started, budget, (direct, fallback))
+    let result = general(p, s, x, started, budget, (direct, fallback));
+    // With several solutions, the one of the general search stands. Newton's
+    // steps ignore the bounds, so they can pass it by.
+    if result.as_ref().is_ok_and(|first| first.model_status == 1) {
+        return result;
+    }
+    let Some((root, steps)) = root else {
+        return result;
+    };
+    let mut result = finish(p, s, root, 1, steps)?;
+    result.message = crate::nonlinear::newton::message(steps);
+    if direct {
+        result.solver = "ipopt".into();
+    }
+    Ok(result)
 }
 
 /// The search for a solution where some columns are at a bound.

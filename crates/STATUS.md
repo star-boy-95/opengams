@@ -208,13 +208,18 @@ Things that are easy to break and not obvious from one file:
   units or with another solver only proposes a point. Every test runs
   again in the original units. A verdict reached on different
   coefficients cannot be reversed by a retry (`Attempt::Disputed`).
-- `nonlinear/newton.rs` comes before IPOPT and the search for an MCP. It
-  takes systems with at least as many equations as free columns and only
+- `nonlinear/newton.rs` runs before IPOPT and the search for an MCP, but
+  their solution stands if they find one: with several solutions Newton's
+  steps often end at another one (7 % of random systems), and a program
+  must not get another equilibrium with a new version. Do not use its
+  digits either: 1e-10 in the start of the next solve can lead to another
+  solution there (19 of 1,700 solves of the CGE models). It takes systems with at least as many equations as free columns and only
   proposes points. The length of the next simplified step, not the
   residual, judges a trial point. Do not give up on short steps early:
   three steps below 1e-3 in a row are normal far from the root. It gets at
-  most a quarter of `reslim` and `iterlim`, and the solvers after it get
-  the rest. Below 100 iterations only the start is checked. A program that
+  most a quarter of `reslim` and `iterlim`. The solvers after it get the
+  rest of the time and all iterations, so that they take the same way as
+  without it. Below 100 iterations only the start is checked. A program that
   names `ipopt` or `mcp` skips all of it.
 - The check of a CNS lets a row with zero slopes pass by its absolute
   value. Before a start or a Newton point goes there, its residuals must be
