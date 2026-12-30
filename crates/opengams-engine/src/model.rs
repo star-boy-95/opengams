@@ -417,6 +417,9 @@ impl Runtime<'_> {
         let start = self.system.elapsed();
         let (mut p, constants) = crate::generate::generate(self, stmt)?;
         let ready = self.system.elapsed();
+        if let Some(format) = self.options.export {
+            self.exported = Some(self.model_text(format, stmt, &p));
+        }
         if crate::grid::ignore_fixed(&p) {
             self.notice(format!(
                 "{}.holdFixed is ignored by asynchronous solves (see option holdFixedAsync)",

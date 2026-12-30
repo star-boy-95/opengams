@@ -2,7 +2,7 @@
 //! returned to API clients. A listing never changes numeric or solve state.
 mod display;
 mod expression;
-mod solve;
+pub(crate) mod solve;
 use crate::arithmetic::{eps, is_na};
 use crate::runtime::Runtime;
 use std::fmt::Write as _;
@@ -66,6 +66,9 @@ impl Runtime<'_> {
 }
 
 pub(crate) fn diagnostic(error: &crate::error::Diagnostic) -> String {
+    if error.kind == "SolverError" {
+        return error.message.clone();
+    }
     let mut text = error.kind.to_owned();
     if error.line != 0 {
         text.push_str(" (");
@@ -127,6 +130,16 @@ mod rendering {
             .as_str()
             .unwrap_or_else(|| panic!("{result}"))
             .into()
+    }
+
+    #[test]
+    fn a_solver_problem_is_listed_by_its_message_alone() {
+        let text = listing(
+            "variables x, z; equation e; e.. z =e= x; x.up = 1; model m /all/;
+             option lp=nosuch; solve m using lp maximizing z;",
+        );
+        assert!(!text.contains("SolverError"), "{text}");
+        assert!(text.starts_with("**** "), "{text}");
     }
 
     #[test]
