@@ -31,22 +31,31 @@ export async function bridge(module, engine) {
     try { return body(copy, string, output); }
     finally { allocated.forEach(p => h._free(p)); }
   }
-  let cols, rows;
+  const dimensions = new Map();
   const api = {
     Highs_create: h._Highs_create,
-    Highs_destroy: h._Highs_destroy,
+    Highs_destroy(handle) {
+      dimensions.delete(handle);
+      h._Highs_destroy(handle);
+    },
+    Highs_changeColsBoundsByRange(handle, from, to, lower, upper) {
+      const size = (to-from+1)*8;
+      return call(copy => h._Highs_changeColsBoundsByRange(handle, from, to,
+        copy(lower,size),copy(upper,size)));
+    },
     Highs_run: h._Highs_run,
     Highs_getModelStatus: h._Highs_getModelStatus,
     Highs_getObjectiveValue: h._Highs_getObjectiveValue,
     Highs_passMip(handle, n, m, nnz, format, sense, offset, ...arrays) {
       if (format !== 2) throw Error('Expected CSR');
-      cols = n * 8;
-      rows = m * 8;
+      const cols = n * 8, rows = m * 8;
+      dimensions.set(handle,{cols,rows});
       const sizes = [cols, cols, cols, rows, rows, (m+1)*4, nnz*4, nnz*8, n*4];
       return call(copy => h._Highs_passMip(handle, n, m, nnz, format, sense, offset,
         ...arrays.map((p,i) => copy(p,sizes[i]))));
     },
     Highs_getSolution(handle, ...arrays) {
+      const {cols,rows} = dimensions.get(handle);
       return call((_, __, output) => {
         const buffers = arrays.map((p,i) => output(p, i < 2 ? cols : rows));
         const status = h._Highs_getSolution(handle, ...buffers.map(b => b.address));
