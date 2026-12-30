@@ -203,19 +203,21 @@ pub(crate) fn slopes(row: &Row, x: &[f64]) -> Option<Slopes> {
 /// Whether the search saw a slope that the written equations do not have.
 /// Such a point is no evidence that they have no solution.
 pub(crate) fn misled(p: &Problem, x: &[f64]) -> bool {
-    p.rows.iter().any(|r| {
-        let Some(at) = r.evaluate(x) else {
-            return false;
-        };
-        let known = enclosed(r, x);
-        let norm = at.gradient.values().fold(0f64, |m, g| m.max(g.abs()));
-        at.gradient.iter().any(|(&j, &g)| {
-            p.cols[j].lo != p.cols[j].up
-                && g.abs() > 1e-9 * norm
-                && match known.as_ref().map(|k| k.get(&j)) {
-                    Some(Some(Some(slope))) => slope.abs() < 0.5 * g.abs(),
-                    _ => r.lost_slope(x, j, g).is_some(),
-                }
-        })
+    p.rows.iter().any(|r| misled_by(p, r, x))
+}
+
+pub(crate) fn misled_by(p: &Problem, r: &Row, x: &[f64]) -> bool {
+    let Some(at) = r.evaluate(x) else {
+        return false;
+    };
+    let known = enclosed(r, x);
+    let norm = at.gradient.values().fold(0f64, |m, g| m.max(g.abs()));
+    at.gradient.iter().any(|(&j, &g)| {
+        p.cols[j].lo != p.cols[j].up
+            && g.abs() > 1e-9 * norm
+            && match known.as_ref().map(|k| k.get(&j)) {
+                Some(Some(Some(slope))) => slope.abs() < 0.5 * g.abs(),
+                _ => r.lost_slope(x, j, g).is_some(),
+            }
     })
 }
