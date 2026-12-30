@@ -38,6 +38,10 @@ impl Range {
         self.lo.double(Down) <= 0. && self.hi.double(Up) >= 0.
     }
     pub fn increasing(&self, op: U) -> Option<Self> {
+        if self.point() {
+            let [lo, hi] = self.lo.unary_bounds(op)?;
+            return Some(Self { lo, hi });
+        }
         Some(Self {
             lo: self.lo.unary(op, Down)?,
             hi: self.hi.unary(op, Up)?,
@@ -76,15 +80,13 @@ impl Range {
     // line attain their extrema at corners. Integer powers also need the
     // interior extremum at zero, handled separately below.
     fn corners(&self, op: B, rhs: &Self) -> Option<Self> {
-        let mut lo = self.lo.binary(op, &rhs.lo, Down)?;
-        let mut hi = self.lo.binary(op, &rhs.lo, Up)?;
+        let [mut lo, mut hi] = self.lo.binary_bounds(op, &rhs.lo)?;
         let (a, b) = (!self.point(), !rhs.point());
         let mut include = |x: &Real, y: &Real| -> Option<()> {
-            let l = x.binary(op, y, Down)?;
+            let [l, h] = x.binary_bounds(op, y)?;
             if lo.compare(&l).is_gt() {
                 lo = l;
             }
-            let h = x.binary(op, y, Up)?;
             if hi.compare(&h).is_lt() {
                 hi = h;
             }
