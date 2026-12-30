@@ -17,20 +17,13 @@
 //!
 //! M is positive definite exactly if [H A'; A -1/W] has one negative
 //! eigenvalue for each row of A and no more. That matrix is sparse.
-use super::{Candidate, Face, Primal, Problem, System, TOL, inertia};
+use super::{Candidate, Face, Primal, System, TOL, inertia};
 
 /// 1/w of an equation, for rows and columns of unit size.
 const SOFT: f64 = 1e-9;
 
 /// The distance d within which prices hold, relative to each column.
 const NEAR: f64 = 1e-3;
-
-pub(super) enum Order {
-    /// A strict local minimum up to TOL.
-    Strict,
-    /// The Newton step promises a better point, here before any check.
-    Falls(Vec<f64>),
-}
 
 struct Tangent {
     /// Positions of the free columns, then of the rows with a weight.
@@ -217,14 +210,13 @@ impl System {
         inertia::factor(t.diagonal.len(), entries, || self.remaining() == 0.)
     }
 
-    /// None only means that this proof does not apply.
-    pub(super) fn second_order(
-        &mut self,
-        p: &Problem,
-        c: &Candidate,
-        at: &Primal,
-        face: &Face,
-    ) -> Option<Order> {
+    /// Whether the candidate is a strict local minimum up to TOL. False
+    /// only means that this proof does not apply.
+    pub(super) fn is_strict(&mut self, c: &Candidate, at: &Primal, face: &Face) -> bool {
+        self.strict(c, at, face).unwrap_or(false)
+    }
+
+    fn strict(&mut self, c: &Candidate, at: &Primal, face: &Face) -> Option<bool> {
         let x = &c.primal;
         let (objective, sign) = self.problem.objective?;
         // A multiplier of the wrong side, or one that costs something at
@@ -236,7 +228,7 @@ impl System {
                 || sides.1.is_infinite() && m > 0.
                 || !face.equal[i] && (m * at.values[i]).abs() > TOL
             {
-                return None;
+                return Some(false);
             }
         }
         let mut t = self.tangent_space(c, at, face);
@@ -247,15 +239,8 @@ impl System {
         // holds nothing back gets none, and brings no curvature.
         let own = self.explicit_objective(at).map(|(i, _, _)| i);
         let mut prices = c.multipliers.clone();
-        // Dependent equations can have prices of any size, which hide the
-        // slope of the objective. Linear ones get theirs from the matrix.
-        let rows = p.rows.iter().filter(|r| r.sense != "n");
-        let fresh = rows.zip(&t.rows).zip(&face.equal);
-        let fresh = fresh
-            .map(|((r, k), &equal)| equal && k.is_some() && r.affine.is_some())
-            .collect::<Vec<_>>();
         for (i, m) in prices.iter_mut().enumerate() {
-            if t.rows[i].is_none() && !face.equal[i] && own != Some(i) || fresh[i] {
+            if t.rows[i].is_none() && !face.equal[i] && own != Some(i) {
                 *m = 0.;
             }
         }
@@ -266,7 +251,7 @@ impl System {
             let cost = |z: f64, bound: f64| if z == 0. { 0. } else { z * (v - bound).abs() };
             let gap = cost(lo, self.problem.lower[j]).max(cost(up, self.problem.upper[j]));
             if !(lo >= 0. && up >= 0. && gap <= TOL) {
-                return None;
+                return Some(false);
             }
             gradient[j] += up - lo;
         }
@@ -275,7 +260,7 @@ impl System {
         }
         // The price of the objective equation is one, up to rounding.
         if own.is_some() && gradient[objective].abs() > TOL {
-            return None;
+            return Some(false);
         }
 
         let h = self.hessian(x, &prices).ok()?;
@@ -300,37 +285,25 @@ impl System {
                 slope[k] = gradient[j] * face.scale[j];
             }
         }
-        let first = factors.solve(slope.iter().map(|g| -g).collect());
-        for (&[i, j], &v) in self.problem.jacobian.iter().zip(&at.jac) {
-            let (i, j) = (i as usize, j as usize);
-            if let (true, Some(row), Some(k)) = (fresh[i], t.rows[i], t.columns[j]) {
-                slope[k] += first[row] * v * face.scale[j] / t.norms[i];
-            }
-        }
         let step = factors.solve(slope.iter().map(|g| -g).collect());
         // The lowered matrix gives the larger decrement of the two.
         let decrement = -0.5 * step.iter().zip(&slope).map(|(d, g)| d * g).sum::<f64>();
-        let beside = |length: f64| {
-            let mut y = x.clone();
-            for (j, position) in t.columns.iter().enumerate() {
-                if let Some(k) = *position {
-                    y[j] += length * step[k] * face.scale[j];
-                }
-            }
-            y
-        };
-        if decrement.is_nan() {
-            return None;
-        }
-        if decrement > TOL {
-            return Some(Order::Falls(beside(1.)));
+        if decrement.is_nan() || decrement > TOL {
+            return Some(false);
         }
         // Curvature at a single point can hide a nearby inflection. Four
         // Newton lengths away it must still be positive.
-        let mut y = beside(4.);
+        let mut y = x.clone();
+        for (j, position) in t.columns.iter().enumerate() {
+            if let Some(k) = *position {
+                y[j] += 4. * step[k] * face.scale[j];
+            }
+        }
         self.clip(&mut y);
         let h = self.hessian(&y, &prices).ok()?;
-        self.definite(at, face, &t, &h, 2. * SOFT)?;
+        if self.definite(at, face, &t, &h, 2. * SOFT).is_none() {
+            return Some(false);
+        }
         // So must it on both sides of the columns with little of it.
         if t.weak.contains(&true) {
             let weak = |j: usize| t.columns[j].is_some_and(|k| t.weak[k]);
@@ -339,7 +312,7 @@ impl System {
                 self.definite(at, face, &t, &h.ok()?, floor)?;
             }
         }
-        Some(Order::Strict)
+        Some(true)
     }
 }
 
@@ -355,24 +328,6 @@ mod tests {
 
     fn native() -> bool {
         opengams_native::precise::available() && opengams_native::nonlinear::available()
-    }
-
-    #[test]
-    fn large_prices_of_dependent_balances_do_not_hide_the_slope() {
-        if !opengams_native::nonlinear::available() {
-            return;
-        }
-        let cells = "s0.s0 5009.75, s0.s1 2.25881e+06, s0.s2 1.71852e+07,
-                s0.s3 6.33489e+06, s0.s4 111.369, s1.s0 2.12641e+07,
-                s1.s2 3529.97, s1.s3 91.8933, s1.s4 22243.2,
-                s2.s0 3.86005e+06, s2.s2 6.14532e+07, s2.s3 1.20833e+07,
-                s2.s4 721863, s3.s1 1.89296e+07, s3.s2 205.39,
-                s3.s3 5.97594e+06, s3.s4 4.82058e+06, s4.s0 107780,
-                s4.s2 3992.44, s4.s3 5.48406e+06";
-        // The value of a linear system. IPOPT stops at 0.0152.
-        let (status, z) = crate::nonlinear::tests::balanced(4, cells, "sqr(x(i,j)/t(i,j)-1)", "");
-        assert_eq!(status, 2);
-        assert!((z - 0.0008169469961).abs() < 1e-8, "{z}");
     }
 
     #[test]

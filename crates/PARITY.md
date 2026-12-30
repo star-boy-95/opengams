@@ -2,14 +2,14 @@
 
 | Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| tests | 14870 | 14295 | 575 | 0 | 14722 | 1 | 1/14870 | 6520/6520 |
+| tests | 14870 | 14280 | 590 | 0 | 14720 | 1 | 2/14870 | 6520/6520 |
 | library | 7 | 7 | 0 | 0 | 7 | 0 | 0/7 | 7/7 |
 | tutorials | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
 | public | 304 | 276 | 16 | 12 | 285 | 0 | 0/292 | 146/146 |
 | random | 5000 | 5000 | 0 | 0 | 5000 | 0 | 0/5000 | 5000/5000 |
 | random-review | 5000 | 4852 | 148 | 0 | 4852 | 0 | 0/5000 | 1250/1250 |
-| models | 7323 | 6989 | 330 | 4 | 6998 | 0 | 1/7320 | 1279/1313 |
-| ordinary | 800 | 635 | 165 | 0 | 677 | 0 | 0/800 | 800/800 |
+| models | 7323 | 6978 | 342 | 3 | 6994 | 0 | 1/7320 | 1279/1313 |
+| ordinary | 800 | 612 | 188 | 0 | 654 | 0 | 0/800 | 800/800 |
 | listings | 256 | 256 | 0 | 0 | 256 | 0 | 0/256 | 64/64 |
 | steel | 1 | 1 | 0 | 0 | 1 | 0 | 0/1 | 1/1 |
 | manage | 4 | 4 | 0 | 0 | 4 | 0 | 0/4 | 4/4 |
@@ -69,7 +69,7 @@ computed subscripts. For the cancellation cases the exact maximum
 is known from the sign of a perturbation. The independent check
 found 122 incorrect Python and 0 incorrect Rust verdicts in 625 cases.
 Withholding a Python verdict still counts as a comparison difference.
-In 118 ordinary programs only Rust states a verdict. Python confirms
+In 139 ordinary programs only Rust states a verdict. Python confirms
 each of them once the conditions of the model are computed beforehand
 as data, or without a gap. These are not flagged as claims.
 Of 175 published steel percentages, 58 are within half a unit of the last
@@ -88,7 +88,6 @@ A matching refusal is a completed comparison. Ordinary differences and
 engine failures remain separate from this list.
 
 - **Missing Python observation** — 15 (models 3, public 12). Measure separately before attributing a Rust gap.
-- **Other engine gaps** — 1 (models 1). Review the first unsupported operation in each replay.
 
 ## Solve claims
 
@@ -98,6 +97,7 @@ confirmation, over jobs with observations on both sides. A timeout can hide
 earlier results. The list also flags stronger claims, new
 incumbents and infeasible or unbounded verdicts that only Rust states.
 
+- tests `06ed74a9e5ee` unconfirmed optimal or solved at solve 1
 - tests `2d0e68531a48` unconfirmed infeasible or unbounded at solve 1
 - tests `30939b48b6db` unconfirmed infeasible or unbounded at solve 1
 - tests `32e03d120421` unconfirmed infeasible or unbounded at solve 1
@@ -141,8 +141,10 @@ These verdicts are written by hand and kept by the report.
 - **Rust finds the better answer.** `47c9bcd5908e` (`TestIPOPT`,
   shifted variables) ends in the exact endpoint of the interval, a true
   optimum of `1e14 - sqr(x-1e6)`. The audit flags it because Python withholds
-  its verdict. `a8f4f0d10466` stops at the node limit with a valid integer
-  solution, where Python keeps an infeasible point.
+  its verdict. So it does for `06ed74a9e5ee`, `min 1e9*x + sqr(x)` with
+  `1e-5*x =g= 0`, where Rust proves the optimum `x = 0`. `a8f4f0d10466`
+  stops at the node limit with a valid integer solution, where Python keeps
+  an infeasible point.
 - **Other solver, both withhold.** `c6bf023c3b8a` and `8eca2a3a8dc4` are
   unbounded. Python names IPOPT and Rust the built-in solver.
 - **Error line.** `6329fb59894b` names line 1 and Python line 0.
@@ -165,19 +167,19 @@ These verdicts are written by hand and kept by the report.
 - **Rust withholds a verdict.** In
   `test_rounded_coefficients_of_terms_that_cancel` (12) Python confirms
   `x = 1.414`, although the model as written also permits `x = 0`. In
-  `HugeConstantTests` (2), `ExtremeScaleTests.test_unbounded_is_not_optimal`
-  (2) and `test_probe_must_pay_for_exceeding_a_cap` (2) Python's point is
-  right and Rust cannot confirm one, because numbers near 1e16, 1e-200 or 1e9
-  meet in one equation. Choosing smaller units helps.
-- **Iteration limits.** `test_all_attempts_share_the_limits` (4),
-  `test_proof_and_refinement_share_iterlim` and
+  `HugeConstantTests` (2) and `ExtremeScaleTests.test_unbounded_is_not_optimal`
+  (2) Python's point is right and Rust cannot confirm one, because numbers near
+  1e16 or 1e-200 meet in one equation. Choosing smaller units helps.
+- **Iteration limits.** `test_all_attempts_share_the_limits` (6) and
   `test_a_refinement_leaves_the_proof_its_iterations` set very low limits. Rust
-  uses its iterations up on the way and reports the limit or no verdict.
+  uses its iterations up on the way and reports the limit or no verdict. In 2 of
+  them it stops at the optimum, where Python stops before.
 - **Both withhold, at another last point.**
   `test_tiny_losses_that_a_nonlinear_operation_amplifies` (12),
   `test_lost_coefficients_in_nonlinear_rows` (4), `test_far_bounds_do_not_hide_it`
   and two programs of `TestClarabelUnit`.
-- **Same verdict, equivalent values.** Several optimal points
+- **Same verdict, equivalent values.** An objective of -5e-8 instead of 0
+  within the tolerance (`test_probe_must_pay_for_exceeding_a_cap` 2), several optimal points
   (`Options` 3, `UnboundedColumnTests` 10, `test_exact_zero_slope_is_optimal`,
   `test_never_optimal_with_continuous_basins`), last digits within the tolerance
   of complementarity (`test_lost_coefficients` 16), a bound of 0 instead of
@@ -200,18 +202,27 @@ These verdicts are written by hand and kept by the report.
   for a model that has a solution. It is the wrong claim of this group.
 - **models, 2: a statement after a table without a semicolon.** Python drops
   `alias(i,j);` or `loop(...);` without a word. Rust refuses the program.
-- **models, 8 single programs.** In `units.25` Rust withholds a local optimum.
-  `mutate.47` stops as unsupported at a square system whose infeasibility Rust
-  cannot confirm, where Python withholds. `reduced.nlp_units` and `cge.14`
+- **models and ordinary, 6: balancing.** The search for tables gives sharper
+  values. In `units.22`, `units.25`, `units.30`, `units.37` and `qcp.71` levels or
+  marginals that are 0 differ by rounding, in `units.35` the solver's name.
+- **models, `mutate.132`: Python stops too early.** Its prices of the first solve
+  are off by 1.4e-3, and the program aborts because two models disagree. Rust has
+  the right prices and goes on. The replay has no clock readings for the later
+  solves and counts the program as unsupported.
+- **models, 7 single programs.**
+  `mutate.47` differs in the sign of a rounding error of 7e-15. `reduced.nlp_units` and `cge.14`
   differ in a level or marginal near 0, `mutate.33` in the sign of a zero and
   `mutate.93` in the order of labels after an error. Another early error is
   reported in `mutate.245` and `mutate.847`.
 - **models, 3 without a comparison.** Python stops with an internal error or at
   the time limit.
-- **ordinary, 118: Rust states a verdict, Python withholds.** Python doubts a
-  condition such as `$(sin(a(i)) > 0)` even where the sine of 0 is exact, and an
-  `or` whose certain side settles it. The other 5 programs name another solver
-  (2) or differ in last digits within the tolerance (3).
+- **ordinary, 139: Rust states a verdict, Python withholds.** Python 0.6.4
+  doubts conditions such as `sum(j, s(j)) >= 1` on shares, `$(sin(a(i)) > 0)`
+  even where the sine of 0 is exact, and an `or` whose certain side settles it.
+  The code of 0.6.5 gives the same statuses as Rust in 137 of them. In the other
+  2 it leaves the gap of an integer transport model open and Rust proves the
+  optimum. The other 5 programs name another solver (2) or differ in last
+  digits within the tolerance (3).
 - **public, 7 different.** `39920a78` and `055a7d74` depend on the number of
   processor cores, which HiGHS uses to choose its path. With equal numbers
   both engines agree. `fffe814f`, `f7d329e1` and `fbfbf34d` end at a time

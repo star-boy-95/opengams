@@ -1,10 +1,11 @@
 //! Mixed complementarity problems. Solver candidates and the exact
 //! complementarity certificate use separate representations of each row.
 pub(crate) mod certificate;
+pub(crate) mod gradient;
 mod newton;
 mod sparse;
 use crate::ast::Solve;
-use crate::error::{Diagnostic, Result};
+use crate::error::{Diagnostic, Result, decided};
 use crate::generate::Problem;
 use crate::nonlinear::complementarity;
 use crate::proof::quadratic;
@@ -93,7 +94,7 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
     let verified = certificate::solved(p, &x);
     let (model_status, solve_status) = if verified {
         (1, 1)
-    } else if certificate::undecided(p, &x) || status == 1 && certificate::misled(p, &x) {
+    } else if certificate::unproven(p, &x) || status == 1 && gradient::misled(p, &x) {
         (7, 4)
     } else if status == 1 {
         (5, 1)
@@ -178,7 +179,10 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         return attempt(0);
     }
     if p.rows.len() > SEARCH {
-        return Err(Diagnostic::gap(s.line, "built-in MCP search size limit"));
+        return Err(Diagnostic::missing(
+            s.line,
+            "built-in MCP search size limit",
+        ));
     }
     let (point, stop, iterations) = newton::candidate(p, x.clone(), budget)
         .ok_or_else(|| Diagnostic::gap(s.line, "incomplete MCP system"))?;
@@ -188,8 +192,8 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         && result.solve_status != 2
         && iterations < limit
         && started.elapsed().as_secs_f64() < seconds
+        && let Some(second) = decided(attempt(iterations))?
     {
-        let second = attempt(iterations)?;
         if second.model_status == 1 || matches!(second.solve_status, 2 | 3) {
             return Ok(second);
         }

@@ -30,8 +30,6 @@ pub struct Options {
     pub near_bound: bool,
     pub local: bool,
     pub strict: bool,
-    /// Go on to the last digits, but accept a little less if stuck.
-    pub sharp: bool,
     pub tol: f64,
     pub constr_viol_tol: f64,
 }
@@ -44,7 +42,6 @@ impl Default for Options {
             near_bound: false,
             local: false,
             strict: false,
-            sharp: false,
             tol: 1e-9,
             constr_viol_tol: 1e-7,
         }

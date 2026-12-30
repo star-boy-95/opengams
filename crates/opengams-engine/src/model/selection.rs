@@ -186,7 +186,7 @@ impl Solver {
             });
         }
         if self.foreign {
-            return Err(Diagnostic::gap(
+            return Err(Diagnostic::missing(
                 stmt.line,
                 format!("solver {}", quoted(name)),
             ));
@@ -260,7 +260,18 @@ impl Solver {
                 )));
             }
         }
-        let result = self.backend(problem_kind, p, requested)?;
+        let result = match self.backend(problem_kind, p, requested) {
+            // What a solver or its checks cannot decide is the outcome of
+            // this solve. The program goes on.
+            Err(e) if e.kind == "Unsupported" && !e.missing => Solution {
+                model_status: 12,
+                solve_status: 4,
+                solver: requested.into(),
+                message: e.message,
+                ..Default::default()
+            },
+            result => result?,
+        };
         if substitute.is_some() {
             // The reference logs this warning separately from the model's
             // output and reports the real solver in its solve record.

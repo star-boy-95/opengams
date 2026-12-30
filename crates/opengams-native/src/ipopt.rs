@@ -258,11 +258,6 @@ unsafe extern "C" fn progress(
 impl Instance {
     fn configure(&self, o: Options) -> Result<()> {
         let push = if o.near_bound { f64::EPSILON } else { 1e-6 };
-        let (tol, dual, complementary) = if o.sharp {
-            (1e-14, 1e-12, 1e-14)
-        } else {
-            (o.tol, 1e-4, 1e-6)
-        };
         let Self(a, h) = *self;
         // SAFETY: the instance is live and every option string is a static
         // nul-terminated C string. IPOPT receives no borrowed option buffers.
@@ -270,15 +265,12 @@ impl Instance {
             (a.integer)(h, c"print_level".as_ptr(), 0)
                 && (a.string)(h, c"sb".as_ptr(), c"yes".as_ptr())
                 && (a.string)(h, c"option_file_name".as_ptr(), c"".as_ptr())
-                && (a.number)(h, c"tol".as_ptr(), tol)
+                && (a.number)(h, c"tol".as_ptr(), o.tol)
                 && (a.number)(h, c"constr_viol_tol".as_ptr(), o.constr_viol_tol)
-                && (a.number)(h, c"dual_inf_tol".as_ptr(), dual)
-                && (a.number)(h, c"compl_inf_tol".as_ptr(), complementary)
+                && (a.number)(h, c"dual_inf_tol".as_ptr(), 1e-4)
+                && (a.number)(h, c"compl_inf_tol".as_ptr(), 1e-6)
                 && (a.number)(h, c"bound_relax_factor".as_ptr(), o.bound_relax)
-                && (a.integer)(h, c"acceptable_iter".as_ptr(), if o.sharp { 5 } else { 0 })
-                && (!o.sharp
-                    || (a.number)(h, c"acceptable_tol".as_ptr(), 1e-11)
-                        && (a.number)(h, c"acceptable_dual_inf_tol".as_ptr(), 1e-8))
+                && (a.integer)(h, c"acceptable_iter".as_ptr(), 0)
                 && (a.string)(h, c"check_derivatives_for_naninf".as_ptr(), c"yes".as_ptr())
                 && (!o.strict
                     || (a.number)(h, c"gamma_phi".as_ptr(), 0.9)

@@ -8,7 +8,7 @@ package in this branch is older and unchanged.
 Current counts are in [PARITY.md](PARITY.md), written by complete replays
 only. The remaining differences and their verdicts are listed there under
 Remaining differences. Progress by date stays in the git history.
-The present counts come from the engine at 45b7575.
+The present counts come from the engine at 890368a.
 The test `solution_checks` holds reviewed models with a known answer. A wrong
 verdict on one of them fails the build.
 
@@ -440,7 +440,6 @@ The scope of 0.7.0 was frozen on 30 December 2026. Not in it:
 - Refuse `4*not(x)`. Do not record the arguments of an unknown function in code
   that never runs as labels. Both are finished on a local branch of the helper.
 - Which of two errors comes first, and files written before an error.
-- `mutate.47`: withhold the verdict on a square system instead of stopping.
 - Find out why `f784e3ca` (public) ends at another point with one thread too.
 - In a linear model with data near 1e200 or 1e-200, Rust can withhold an
   optimum that Python confirms (about 12 of 15,000 random programs, all with such

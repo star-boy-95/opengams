@@ -125,6 +125,14 @@ impl System {
             ))
         }
     }
+    /// Without LAPACK the check is not there. Otherwise it has failed.
+    fn dense(&self, why: &str) -> Diagnostic {
+        if opengams_native::dense::available() {
+            Diagnostic::gap(self.line, why)
+        } else {
+            Diagnostic::missing(self.line, why)
+        }
+    }
     fn clip(&self, x: &mut [f64]) {
         for (j, v) in x.iter_mut().enumerate() {
             *v = v.clamp(self.problem.lower[j], self.problem.upper[j]);
@@ -174,52 +182,9 @@ impl System {
             Err(_) if self.remaining() == 0. => Ok(Minimum::Rejected(
                 "time limit reached while checking for descent",
             )),
+            Err(e) if !e.missing => Ok(Minimum::Rejected("the check for descent failed")),
             found => found,
         }
-    }
-
-    /// Follow a Newton step to a point that satisfies the model. If the
-    /// objective falls there, the candidate is no minimum.
-    fn newton(
-        &mut self,
-        p: &Problem,
-        c: &Candidate,
-        at: &Primal,
-        face: &Face,
-        y: &[f64],
-    ) -> Result<Option<Minimum>> {
-        let Some((j, sign)) = self.problem.objective else {
-            return Ok(None);
-        };
-        let row = self.explicit_objective(at);
-        let path = restore::Path {
-            active: &face.equal,
-            pinned: &face.fixed,
-        };
-        let value = |x: &[f64]| sign * x[j];
-        let mut share = 1.;
-        for _ in 0..8 {
-            let mid = c.primal.iter().zip(y).map(|(a, b)| a + share * (b - a));
-            let Some(point) = self.restore(mid.collect(), face, &path, row, c)? else {
-                return Ok(None);
-            };
-            if value(&c.primal) - value(&point) > TOL && self.primal(p, &point).is_ok() {
-                let trial = self.candidate(p, &point, true)?;
-                let leak = self.leak(&trial)?;
-                if trial.status == 0
-                    && value(&c.primal) - value(&trial.primal) - leak > TOL
-                    && self.primal(p, &trial.primal).is_ok()
-                {
-                    return Ok(Some(Minimum::Better(trial)));
-                }
-                self.descent = true;
-                return Ok(Some(Minimum::Rejected(
-                    "a Newton step leads to a better feasible point",
-                )));
-            }
-            share *= 0.25;
-        }
-        Ok(None)
     }
 
     fn descends(&mut self, p: &Problem, c: &Candidate, at: &Primal) -> Result<Minimum> {
@@ -238,14 +203,8 @@ impl System {
         let face = self.face(c, at);
         // The sparse proof covers every tangent direction at once. Small
         // models keep the dense check, which also searches them.
-        let order = self.second_order(p, c, at, &face);
-        if let Some(curvature::Order::Falls(y)) = &order
-            && let Some(better) = self.newton(p, c, at, &face, y)?
-        {
-            return Ok(better);
-        }
-        let strict = matches!(order, Some(curvature::Order::Strict));
-        let modes = if strict && x.len() > FEW {
+        let strict = x.len() > FEW && self.is_strict(c, at, &face);
+        let modes = if strict {
             geometry::Modes::default()
         } else {
             self.modes(p, c, at, &face)?

@@ -82,7 +82,7 @@ impl System {
             }
         }
         if h.iter().any(|&v| v != 0.) {
-            let b = dense::symmetric(h, k).map_err(|why| Diagnostic::gap(self.line, why))?;
+            let b = dense::symmetric(h, k).map_err(|why| self.dense(why))?;
             let first = &b.vectors[..k];
             out.push(mix(flat, first.iter().copied()));
             out.push(mix(
