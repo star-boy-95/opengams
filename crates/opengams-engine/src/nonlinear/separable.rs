@@ -569,21 +569,39 @@ impl System {
     }
 }
 
+/// A linear row at a point, without the rounding of a plain sum, and the
+/// size of its largest term.
+fn residual(a: &crate::algebra::Affine, x: &[f64]) -> (f64, f64) {
+    let (mut sum, mut size) = (Twice::from(a.constant), a.constant.abs());
+    for (j, c) in a.ordered() {
+        sum = sum + Twice::from(c) * x[j].into();
+        size = size.max((c * x[j]).abs());
+    }
+    (sum.high, size)
+}
+
+/// What the residuals of the linear equations cost at their prices. A sum of
+/// large numbers can be zero in floats and still miss what a tiny one adds.
+pub(super) fn rounded_cost(p: &Problem, c: &Candidate) -> f64 {
+    let rows = p.rows.iter().filter(|r| r.sense != "n");
+    let costs = rows.zip(&c.multipliers).filter_map(|(r, m)| {
+        let a = r.affine.as_ref().filter(|_| r.sense == "e")?;
+        Some((m * residual(a, &c.primal).0).abs())
+    });
+    costs.sum()
+}
+
 /// Whether a linear row holds up to rounding. Its ordinary tolerance could
 /// hide that the rows contradict each other.
 fn holds(r: &super::Row, x: &[f64]) -> bool {
     let Some(a) = &r.affine else {
         return false;
     };
-    let (mut sum, mut size) = (Twice::from(a.constant), a.constant.abs());
-    for (j, c) in a.ordered() {
-        sum = sum + Twice::from(c) * x[j].into();
-        size = size.max((c * x[j]).abs());
-    }
+    let (sum, size) = residual(a, x);
     let excess = match r.sense {
-        "l" => sum.high,
-        "g" => -sum.high,
-        _ => sum.high.abs(),
+        "l" => sum,
+        "g" => -sum,
+        _ => sum.abs(),
     };
     // IPOPT calls no point infeasible that is off by 1e-7.
     excess <= f64::max(1e-7, 1e-12 * size)
@@ -819,6 +837,18 @@ mod tests {
         let Some((status, z)) = found else { return };
         assert_eq!(status, 2);
         assert!((z / 3.5159314767402003e17 - 1.).abs() < 1e-12, "{z}");
+    }
+
+    #[test]
+    fn a_row_that_is_zero_in_floats_only_does_not_hide_a_better_table() {
+        let cells = "s0.s1 154982200, s0.s2 0.004862984, s1.s0 155046800,
+            s1.s1 85686120, s1.s2 0.000966504, s2.s1 0.0004590736,
+            s2.s3 61640720, s3.s2 61551960, s3.s3 840864700";
+        let Some((status, z)) = balanced(3, cells, "sqr(x(i,j)/t(i,j)-1)", "") else {
+            return;
+        };
+        assert_eq!(status, 2);
+        assert!((z - 1.2249032427119957).abs() < 1e-6, "{z}");
     }
 
     #[test]
