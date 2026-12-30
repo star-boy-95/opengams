@@ -20,7 +20,8 @@ from opengams.gdx.model import (
 )
 from opengams.ir import VarType
 from opengams.lang.arith import acronym_number
-from opengams.lang.runtime import EqSymbol, ExecutionContext, VarSymbol
+from opengams.lang.context import ExecutionContext
+from opengams.lang.storage import EqSymbol, VarSymbol
 
 
 _NAME = re.compile(r"[^\W\d]\w*")  # what the language accepts, or some files it writes could not be read

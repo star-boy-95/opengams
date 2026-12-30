@@ -19,7 +19,7 @@ from urllib.parse import unquote, urlparse
 from opengams.errors import OpenGAMSError
 from opengams.gdx.ogdx import context_to_ogdx_dict
 from opengams.lang import ast_nodes as ast
-from opengams.lang.runtime import GAMSRuntime
+from opengams.lang.session import Runtime
 from opengams.models import get_library_model_source, list_library_models
 from opengams.reporting.listing import context_to_dict
 from opengams.solvers.registry import DEFAULT_REGISTRY
@@ -206,7 +206,7 @@ def handle_run_request(payload: Any) -> tuple[int, dict[str, Any]]:
     check_only = bool(payload.get("check_only", False))
 
     try:
-        rt = GAMSRuntime(
+        rt = Runtime(
             forced_solver=solver,
             param_overrides=param_overrides,
             check_only=check_only,
@@ -240,7 +240,7 @@ def handle_export_request(payload: Any) -> tuple[int, dict[str, Any]]:
 
     try:
         if fmt == "json":
-            rt = GAMSRuntime(
+            rt = Runtime(
                 forced_solver=solver,
                 param_overrides=param_overrides,
                 check_only=False,
@@ -254,7 +254,7 @@ def handle_export_request(payload: Any) -> tuple[int, dict[str, Any]]:
         else:
             from opengams._backend import export
 
-            rt = GAMSRuntime(
+            rt = Runtime(
                 forced_solver=solver,
                 param_overrides=param_overrides,
                 allow_file_io=False,

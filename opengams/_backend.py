@@ -197,6 +197,7 @@ def export(rt, source, form):
     from opengams.solvers.external import export_cplex_lp, export_mps
     from opengams.studio.server import _program_needs_full_execution
 
+    rt = rt.in_python()
     # The same parsed program is inspected and executed. Never preprocess
     # twice, as directives can already have performed writes.
     program = parse_gams(

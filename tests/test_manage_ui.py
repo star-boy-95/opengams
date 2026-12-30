@@ -1370,11 +1370,11 @@ class TestStudioSandboxNotWeakened(unittest.TestCase):
                 name = func.id if isinstance(func, ast.Name) else (
                     func.attr if isinstance(func, ast.Attribute) else ""
                 )
-                if name == "GAMSRuntime":
+                if name in ("GAMSRuntime", "Runtime"):
                     runtime_calls.append(node)
 
         self.assertGreaterEqual(
-            len(runtime_calls), 3, "Expected Studio server to construct sandboxed GAMSRuntime instances"
+            len(runtime_calls), 3, "Expected Studio server to construct sandboxed runtimes"
         )
         for call in runtime_calls:
             kw_map = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}

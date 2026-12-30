@@ -746,11 +746,11 @@ def _check_write_permission(target_dir: Path, *, active_probe: bool) -> CheckRes
 
 def _check_smoke_lp() -> CheckResult:
     from opengams.ir import ModelStatus, verify_primal_feasibility
-    from opengams.lang.runtime import GAMSRuntime
+    from opengams.lang.session import Runtime
 
     t0 = time.perf_counter()
     try:
-        rt = GAMSRuntime(forced_solver="simplex", allow_file_io=False, allow_exec=False)
+        rt = Runtime(forced_solver="simplex", allow_file_io=False, allow_exec=False)
         ctx = rt.run_source(_SMOKE_LP_SOURCE)
         if not ctx.solves:
             return CheckResult(
@@ -803,11 +803,11 @@ def _check_smoke_lp() -> CheckResult:
 
 def _check_smoke_ipopt() -> CheckResult:
     from opengams.ir import ModelStatus, verify_primal_feasibility
-    from opengams.lang.runtime import GAMSRuntime
+    from opengams.lang.session import Runtime
 
     t0 = time.perf_counter()
     try:
-        rt = GAMSRuntime(forced_solver="ipopt", allow_file_io=False, allow_exec=False)
+        rt = Runtime(forced_solver="ipopt", allow_file_io=False, allow_exec=False)
         ctx = rt.run_source(_SMOKE_NLP_SOURCE)
         if not ctx.solves:
             return CheckResult(

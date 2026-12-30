@@ -10,7 +10,7 @@ import math
 import os
 import time
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from fractions import Fraction
 from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, Optional, Sequence, Union
 
@@ -23,7 +23,7 @@ from opengams.gdx.exchange import (
     KIND_NAMES, LoadItem, checked, default_extension, domain_entries, domains_first, fill, in_domain, one_element, open_data, select,
     wants_compression,
 )
-from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, equation_bounds, fold_label, in_order, is_na, ranking
+from opengams.gdx.model import NA, GdxSymbol, Key, equation_bounds, fold_label, is_na
 from opengams.ir import (
     DISCRETE_TYPES,
     NO_OBJECTIVE_TYPES,
@@ -37,7 +37,6 @@ from opengams.ir import (
     SolveStatus,
     VariableIR,
     VarType,
-    distinct,
     holds,
     match_pairs,
     quoted_label,
@@ -51,6 +50,7 @@ from opengams.lang.ad import (
 )
 from opengams.lang.arith import INF, SystemState, acronym_number, add as arith_add
 from opengams.lang.compile_check import Checker, check_program
+from opengams.lang.context import DisplayRecord, ExecutionContext, Match, ModelSymbol, SolveRecord
 from opengams.lang.evaluator import (
     DERIVED_ATTRS, LOGICAL_OPS, VALUE_OPS, Evaluator, Frame, Implied, IndexEnv, Records, Scope, Unit, conjuncts,
     has_varying_lag, special, unwind_left
@@ -64,6 +64,7 @@ from opengams.lang.precise import precise_interval
 from opengams.lang.preprocessor import CompileLoad, ModeLog, scratch_dir
 from opengams.lang.put import PAGE_NUMBER, PutFiles, SymbolName
 from opengams.lang.symbols import removed_records
+from opengams.lang.session import Runtime
 from opengams.lang.storage import FIELD_NAMES, EqSymbol, ParamSymbol, SetSymbol, VarSymbol, restore, snapshot
 
 logger = logging.getLogger(__name__)
@@ -192,19 +193,6 @@ def _drop_unused(
     return place.get(objective, -1), kept
 
 
-@dataclass(frozen=True)
-class Match:
-    """The variables an equation is matched with in an MCP, and whether it is flipped (`-eq.var`)."""
-
-    variables: tuple[str, ...]
-    flipped: bool = False
-
-    def text(self, equation: str) -> str:
-        """As written in a model list."""
-        names = f".{self.variables[0]}" if len(self.variables) == 1 else f":({'|'.join(self.variables)})"
-        return f"{'-' * self.flipped}{equation}{names}"
-
-
 class Originals:
     """The equations of a generated model as written, with every operation, built only if someone asks.
 
@@ -229,165 +217,6 @@ class Originals:
 
     def close(self) -> None:
         self.runtime = None
-
-
-@dataclass
-class ModelSymbol:
-    name: str
-    description: str = ""
-    equations: list[str] = field(default_factory=list)
-    excluded_equations: list[str] = field(default_factory=list)
-    pairs: dict[str, Match] = field(default_factory=dict)  # of an MCP, by equation
-    options: dict[str, Any] = field(default_factory=dict)
-    results: dict[str, float] = field(default_factory=dict)  # of the last solve, or assigned
-    last_problem: Optional[OptimizationProblem] = None
-    last_result: Optional[SolveResult] = None
-    defined: bool = False  # by a list; "Model m;" alone stands for all equations
-
-
-@dataclass
-class DisplayRecord:
-    line: int
-    label: str
-    data: Any  # float, str, list[tuple[str, ...]] (a set) or dict[tuple[str, ...], float]
-    dim: int = 0
-    kind: str = ""  # PARAMETER, SET and so on; empty for text
-    text: str = ""  # the explanatory text of the symbol
-    default: Optional[float] = 0.0  # the value that is not shown; None shows all
-    decimals: int = 3
-    layout: tuple[int, ...] = ()  # index positions in the rows and in the columns, from "option x:d:r:c"
-    width: int = 10  # of the labels in column headings: option dispWidth
-    follows: bool = False  # another item of the same statement
-
-
-@dataclass
-class SolveRecord:
-    line: int
-    model_name: str
-    problem: OptimizationProblem
-    result: SolveResult
-
-
-@dataclass
-class ExecutionContext:
-    """Full state of an executed GAMS program."""
-
-    title: str = ""
-    source: str = ""
-    base_dir: str = "."
-    sets: dict[str, SetSymbol] = field(default_factory=dict)
-    aliases: dict[str, str] = field(default_factory=dict)  # alias -> canonical set name
-    params: dict[str, ParamSymbol] = field(default_factory=dict)
-    initial_params: dict[str, ParamSymbol] = field(default_factory=dict)
-    external_inputs: set[str] = field(default_factory=set)
-    assigned: set[str] = field(default_factory=set)  # sets and parameters changed by statements
-    applied_overrides: set[str] = field(default_factory=set)
-    unknown_param_overrides: list[str] = field(default_factory=list)
-    values_read: dict[str, list[str]] = field(default_factory=dict)  # of each compile-time %variable%
-    vars: dict[str, VarSymbol] = field(default_factory=dict)
-    eqs: dict[str, EqSymbol] = field(default_factory=dict)
-    models: dict[str, ModelSymbol] = field(default_factory=dict)
-    options: dict[str, Any] = field(default_factory=lambda: {
-        "decimals": 3,
-        "optcr": 1e-6,
-        "optca": 1e-9,
-        "iterlim": 100000,
-        "reslim": 60.0,
-    })
-    display_formats: dict[str, tuple[int, ...]] = field(default_factory=dict)  # decimals {, rows, columns}
-    displays: list[DisplayRecord] = field(default_factory=list)
-    solves: list[SolveRecord] = field(default_factory=list)
-    log: list[str] = field(default_factory=list)  # output of put_utility, execute and embedded code
-    acronyms: list[str] = field(default_factory=list)
-    # The unique elements, lower case -> spelling, in entry order: that of the first occurrence in the program, in which
-    # sets are visited and written. Those that only come up while the program runs follow
-    labels: dict[str, str] = field(default_factory=dict)
-    names: dict[str, str] = field(default_factory=dict)  # of declared symbols: lower case -> spelling
-    page_width: int = 32767  # of the listing
-
-    def spell(self, key: Key) -> Key:
-        """The labels of a key as GAMS shows them: in the spelling of their first occurrence."""
-        labels = self.labels
-        return tuple([labels.get(label, label) for label in key])
-
-    def spell_all(self, keys: Collection[Key]) -> list[Key]:
-        """The same for many keys of one symbol: an index position at a time, which is faster."""
-        names = self.labels
-        if all(low == label for low, label in names.items()):
-            return list(keys)
-        columns = ([key[n] for key in keys] for n in range(len(next(iter(keys), ()))))
-        return list(zip(*[map(names.get, column, column) for column in columns])) or [()] * len(keys)
-
-    def in_order(self, keys: Collection[Key]) -> list[Key]:
-        """Keys of one symbol by the entry order of their labels, the first index varying slowest."""
-        return in_order(keys, ranking(self.labels))
-
-    def file_labels(self, names: Iterable[str] = ()) -> dict[str, str]:
-        """The labels that a GDX or OGDX file of these symbols needs, in entry order (UG_GamsCall, "gdxUels")."""
-        used: dict[str, None] = {}
-        for name in names or [*self.sets, *self.params, *self.vars, *self.eqs, *self.aliases]:
-            name = self.resolve_set_name(name)
-            if name == "*":  # an alias of the universe
-                return dict(self.labels)
-            keys: Iterable[Key] = ()
-            if name in self.sets:
-                keys = self.sets[name].elements
-            elif name in self.params:
-                keys = self.params[name].values
-            elif single := self.vars.get(name) or self.eqs.get(name):
-                single.expand(self.members)
-                keys = itertools.chain.from_iterable(single.fields())
-            used.update(dict.fromkeys(itertools.chain.from_iterable(keys)))
-        return {low: label for low, label in self.labels.items() if low in used} | {
-            low: low for low in used if low not in self.labels}
-
-    def full_name(self, item: Union[VariableIR, EquationIR]) -> str:
-        """x(i,j) of a single variable or equation, as spelled in the program."""
-        name = self.names.get(item.symbol, item.symbol)
-        return f"{name}({','.join(self.spell(item.indices))})" if item.indices else name
-
-    def full_names(self, items: Sequence[Union[VariableIR, EquationIR]]) -> list[str]:
-        """Their full names; those that look the same have quoted labels."""
-        def quoted(item: Union[VariableIR, EquationIR]) -> str:
-            name = self.names.get(item.symbol, item.symbol)
-            return f"{name}({','.join(map(quoted_label, self.spell(item.indices)))})" if item.indices else name
-
-        return distinct(items, self.full_name, quoted)
-
-    def members(self, name: str) -> list[Key]:
-        """Elements of a declared domain set, for output."""
-        found = self.resolve_set(name)
-        if found is None:
-            raise EvaluationError(f"The elements of domain {name!r} cannot be listed")
-        return found.elements
-
-    def resolve_set(self, name: str) -> Optional[SetSymbol]:
-        low = name.lower()
-        while low in self.aliases:
-            low = self.aliases[low]
-        return self.sets.get(low)
-
-    def dimension(self, domain: Sequence[str], changed: Mapping[str, tuple[int, Any]] = {}) -> int:
-        """Index positions of a domain; ``changed`` gives the dimension of sets about to change."""
-
-        def find(name: str) -> Optional[tuple[int, Sequence[str]]]:
-            found = self.resolve_set(name)
-            if found is None:
-                return None
-            if found.name in changed:
-                return changed[found.name][0], ()
-            return len(found.elements[0]) if found.elements else 0, found.domain
-
-        return domain_dimension(domain, find)
-
-    def set_dimension(self, symbol: SetSymbol) -> int:
-        return len(symbol.elements[0]) if symbol.elements else self.dimension(symbol.domain) or 1
-
-    def resolve_set_name(self, name: str) -> str:
-        low = name.lower()
-        while low in self.aliases:
-            low = self.aliases[low]
-        return low
 
 
 # ---------------------------------------------------------------------------
@@ -418,39 +247,14 @@ DECLARATIONS: dict[type[ast.Statement], str] = {
 }
 
 
-class GAMSRuntime:
+class GAMSRuntime(Runtime):
     """Executes a GAMS Program AST and invokes solver backends on Solve statements."""
 
-    def __init__(
-        self,
-        solve_callback: Optional[Callable[[OptimizationProblem, Optional[str]], SolveResult]] = None,
-        forced_solver: Optional[str] = None,
-        base_dir: str = ".",
-        param_overrides: Optional[dict[str, Any]] = None,
-        check_only: bool = False,
-        allow_file_io: bool = True,
-        allow_exec: bool = False,
-        gams_args: Optional[Mapping[str, str]] = None,
-        filename: Optional[str] = None,
-        record_solve: Optional[Callable[[SolveRecord], None]] = None,
-        max_passes: float = math.inf,
-    ) -> None:
-        self.solve_callback = solve_callback
-        self.forced_solver = forced_solver
-        self.base_dir = base_dir
-        self.param_overrides = {k.lower(): v for k, v in (param_overrides or {}).items()}
-        self.check_only = check_only
-        self.allow_file_io = allow_file_io
-        self.allow_exec = allow_exec
-        self.gams_args = gams_args
-        self.max_passes, self._passes = max_passes, 0  # of all loop statements together, whatever forLim says
-        self.filename = filename
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._passes = 0  # of all loop statements together, whatever forLim says
         self._modes: Optional[ModeLog] = None
         self._had_skipped_solve = False
-        self.ctx = ExecutionContext(base_dir=base_dir)
-        self.ran_in_rust = False
-        self.carry = None  # what the Rust engine needs besides ctx to go on with another program
-        self.record_solve = record_solve
         self.model_results_read: set[str] = set()  # only the current statement, including short-circuit conditions
         self.system = SystemState()
         self.put = PutFiles(self._put_path, self._put_text, self._put_number, self._put_utility)
@@ -470,11 +274,8 @@ class GAMSRuntime:
         self._settled: dict[str, int] = {}  # index positions that symbols got while running, though they may be empty again
         self._gdx: dict[str, str] = {}  # files named by put_utility 'gdxin' and 'gdxout'
 
-    def run_source(self, source: str) -> ExecutionContext:
-        from opengams._backend import run
-
-        ctx = run(self, source)
-        return self.run_in_python(source) if ctx is None else ctx
+    def in_python(self) -> GAMSRuntime:
+        return self
 
     def run_in_python(self, source: str) -> ExecutionContext:
         program = parse_gams(
@@ -735,15 +536,6 @@ class GAMSRuntime:
         if isinstance(expr, ast.AggregateExpr):
             return self._expr_uses_model_attr(expr.body) or self._expr_uses_model_attr(expr.domain.cond)
         return False
-
-    def _call_option(self, default: float, least: float, most: float, *names: str) -> float:
-        """A number given on the command line (GAMS call options); outside its range, the default counts."""
-        for key, value in (self.gams_args or {}).items():
-            if not key.startswith("--") and key.lstrip("-").lower() in names:
-                with suppress(ValueError):
-                    if least <= float(value) <= most:
-                        return float(value)
-        return default
 
     @property
     def _loop_limit(self) -> float:

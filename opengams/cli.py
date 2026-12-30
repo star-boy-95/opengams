@@ -24,7 +24,7 @@ from opengams.gdx.context import unload
 from opengams.gdx.model import fold_label
 from opengams.gdx.ogdx import context_to_ogdx_dict, save_ogdx
 from opengams.lang.external import read_source
-from opengams.lang.runtime import GAMSRuntime
+from opengams.lang.session import Runtime
 from opengams.models import get_library_model_source, list_library_models
 from opengams.reporting.listing import context_to_dict, generate_listing
 
@@ -144,7 +144,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     _check_output(args.lst, path)
     _check_output(args.ogdx, path)
     overrides = _parse_param_overrides(args.param or [])
-    rt = GAMSRuntime(
+    rt = Runtime(
         forced_solver=args.solver,
         param_overrides=overrides,
         **_source_options(args, path),
@@ -166,7 +166,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if args.ogdx:
         with naming(args.ogdx):
             if args.ogdx.lower().endswith(".gdx"):
-                unload(ctx, args.ogdx, rt._labels)
+                unload(ctx, args.ogdx, ctx.labels)
             else:
                 save_ogdx(ctx, args.ogdx)
 
@@ -183,7 +183,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
         print(f"Error: file not found: {path}", file=sys.stderr)
         return 1
 
-    rt = GAMSRuntime(check_only=True, **_source_options(args, path))
+    rt = Runtime(check_only=True, **_source_options(args, path))
     ctx = rt.run_source(read_source(str(path)))
     _print_result(f"Syntax & instantiation OK: {path.name}")
     _print_result(f"  Sets: {len(ctx.sets)}, Parameters: {len(ctx.params)}, Variables: {len(ctx.vars)}, Equations: {len(ctx.eqs)}")
@@ -209,7 +209,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
     overrides = _parse_param_overrides(args.param or [])
     source = read_source(str(path))
     fmt = args.format.lower()
-    rt = GAMSRuntime(
+    rt = Runtime(
         forced_solver=getattr(args, "solver", None),
         param_overrides=overrides,
         **_source_options(args, path),
@@ -272,7 +272,7 @@ def _cmd_library(args: argparse.Namespace) -> int:
         _print_result(src)
         return 0
     if action == "run":
-        rt = GAMSRuntime(forced_solver=args.solver)
+        rt = Runtime(forced_solver=args.solver)
         ctx = rt.run_source(src)
         _print_result(generate_listing(ctx))
         return 0

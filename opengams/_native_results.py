@@ -28,7 +28,7 @@ from opengams.lang.ad import (
     NLVar,
     format_affine_equation,
 )
-from opengams.lang.runtime import (
+from opengams.lang.context import (
     DisplayRecord,
     ExecutionContext,
     Match,

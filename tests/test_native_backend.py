@@ -1023,3 +1023,24 @@ embeddedCode Python:
 gams.set('b', [next(iter(gams.get('a'))) + 1])
 endEmbeddedCode b;"""
             self.assertEqual(opengams.run_gams(src, base_dir=folder, allow_exec=True).params["b"].get(()), 43)
+
+
+class StartTests(unittest.TestCase):
+    def test_the_command_line_loads_no_python_engine(self):
+        code = (
+            "import sys, opengams.cli, opengams.doctor, opengams.gdx.ogdx, opengams._native_results\n"
+            "print([n for n in ('evaluator', 'parser', 'preprocessor', 'compile_check', 'runtime') if 'opengams.lang.' + n in sys.modules])"
+        )
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=Path(__file__).parents[1])
+        self.assertEqual(out.stdout.strip(), "[]", out.stderr)
+
+    def test_all_public_names_load_on_first_use(self):
+        code = (
+            "import opengams\n"
+            "from opengams import *\n"
+            "assert all(hasattr(opengams, n) for n in opengams.__all__) and opengams.solvers.registry\n"
+            "assert not hasattr(opengams, 'nothing') and not hasattr(opengams, '__main__')\n"
+            "print(run_gams('Scalar a /2/;').params['a'].get(()))"
+        )
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=Path(__file__).parents[1])
+        self.assertEqual(out.stdout.strip(), "2.0", out.stderr)

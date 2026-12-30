@@ -7,7 +7,7 @@ from dataclasses import fields
 from opengams import _native_results as results
 from opengams.errors import NotSupportedError, OpenGAMSError, SourceError, SourceOrigin
 from opengams.gdx.model import fold_label
-from opengams.lang.runtime import ExecutionContext, SolveRecord
+from opengams.lang.context import ExecutionContext, SolveRecord
 
 
 class LiveContext(ExecutionContext):
