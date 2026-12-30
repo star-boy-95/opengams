@@ -768,4 +768,16 @@ fn a_saddle_is_left_for_the_minimum_beside_it() {
         let r = &out["solves"][0];
         assert!(number(&r["objective"]) < -0.999, "{n}: {r}");
     }
+    // One bound turns the flat directions, and above 32 of them no pairs
+    // were tried. Columns that share a term are tried in any case.
+    for (n, bound, i, j) in [(17, 0., 3, 4), (60, -1., 1, 36), (600, 0., 3, 7)] {
+        let out = solve_source(&format!(
+            "set i/1*{n}/; variables x(i),z; equation f; x.lo(i)=-1; x.up(i)=1;
+             x.lo('{i}')={bound};
+             f..z=e=sum(i,power(x(i),4))-3*sqr(x('{i}'))*sqr(x('{j}'));
+             model m/all/; solve m using nlp min z;"
+        ));
+        let r = &out["solves"][0];
+        assert!(number(&r["objective"]) < -0.999, "{n}: {r}");
+    }
 }

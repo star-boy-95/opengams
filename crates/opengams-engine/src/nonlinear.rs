@@ -628,8 +628,9 @@ pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
     let left = || limit - started.elapsed().as_secs_f64();
     let mut found = crate::auglag::solve(p, s)?;
     let mut next = p.clone();
-    for _ in 0..RESTARTS {
-        if p.cols.len() > local::SMALL || left() <= 0. {
+    // The last pass only checks the point of the last restart.
+    for pass in 0..=RESTARTS {
+        if p.cols.len() > local::DENSE || left() <= 0. {
             break;
         }
         let beats = |y: &Vec<f64>| crate::auglag::beats(p, s, y, &found.primal);
@@ -651,7 +652,7 @@ pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
         let Some(better) = better else { break };
         (found.model_status, found.solve_status) = (7, 4);
         let rest = steps - f64::from(found.iterations);
-        if rest < 1. || left() <= 0. {
+        if pass == RESTARTS || rest < 1. || left() <= 0. {
             break;
         }
         for (v, x) in next.cols.iter_mut().zip(better) {

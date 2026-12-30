@@ -10,9 +10,11 @@ mod search;
 use super::{Candidate, Diagnostic, Primal, Problem, Result, Solution, Solve, System, TOL};
 use std::f64::consts::SQRT_2;
 
-const DENSE: usize = 2000;
+pub(super) const DENSE: usize = 2000;
 pub(super) const SMALL: usize = 500;
 const FEW: usize = 50;
+/// Directions along two coupled columns after another solver.
+const COUPLED: usize = 2000;
 
 // A negative result of a completed descent check is distinct from a
 // missing derivative or an unsupported numerical operation.
@@ -334,7 +336,39 @@ pub(super) fn descent(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) ->
     }
     let modes = system.modes(p, &c, &at, &face).ok()?;
     let probe = system.probe(p, &c, &at, &face, &modes).ok()?;
-    probe.descent.or(modes.endpoint)
+    if probe.descent.is_some() || modes.endpoint.is_some() {
+        return probe.descent.or(modes.endpoint);
+    }
+    // Every pair of columns that share a term, where the point is flat.
+    // The modes may mix such a pair with all the others.
+    let flat = &modes.flat;
+    let norms = flat.iter().map(|v| geometry::dot(v, v));
+    let norms = norms.collect::<Vec<_>>();
+    let mut pairs = Vec::new();
+    for &[i, j] in &system.problem.hessian {
+        let (i, j) = (i as usize, j as usize);
+        if i == j || face.pinned[i] || face.pinned[j] {
+            continue;
+        }
+        if pairs.len() >= COUPLED {
+            break;
+        }
+        for side in [1., -1.] {
+            let mut d = vec![0.; n];
+            for (v, norm) in flat.iter().zip(&norms) {
+                geometry::add_to(&mut d, v, (v[i] + side * v[j]) / norm);
+            }
+            if geometry::dot(&d, &d) > 0.5 {
+                pairs.push(d);
+            }
+        }
+    }
+    let modes = geometry::Modes {
+        flat: pairs,
+        sampled: true,
+        ..modes
+    };
+    system.probe(p, &c, &at, &face, &modes).ok()?.descent
 }
 
 #[cfg(test)]
