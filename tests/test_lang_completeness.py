@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from opengams.cli import main as cli_main
@@ -337,6 +339,25 @@ b = 99;
         rc = cli_main(["run", str(gms), "--lst", str(lst)])
         self.assertEqual(rc, 0)
         self.assertIn("done", lst.read_text(encoding="utf-8"))
+
+    def test_listing_before_runtime_error(self):
+        gms, lst = self.dir / "stop.gms", self.dir / "stop.lst"
+        for stop, message in (("abort 'stop here';", "stop here"), ("scalar a; a=1/0;", "Division by zero")):
+            gms.write_text("variable z; equation e; e.. z=e=3; model m/all/; solve m using lp min z; "
+                           f"display z.l; {stop}", encoding="utf-8")
+            for flags in ([], ["--quiet"], ["--json"]):
+                with self.subTest(stop=stop, flags=flags):
+                    out, err = io.StringIO(), io.StringIO()
+                    with redirect_stdout(out), redirect_stderr(err):
+                        code = cli_main(["run", str(gms), "--lst", str(lst), *flags])
+                    self.assertEqual(code, 2)
+                    self.assertIn(message, err.getvalue())
+                    prefix, diagnostic = lst.read_text(encoding="utf-8").split("**** EvaluationError")
+                    self.assertIn("SOLVER STATUS", prefix)
+                    self.assertIn("E x e c u t i o n", prefix)
+                    self.assertIn("3.000", prefix)
+                    self.assertIn(message, diagnostic)
+                    self.assertEqual(out.getvalue(), "" if flags else prefix)
 
     def test_abort_noerror_preserves_solve_results(self) -> None:
         ctx = self.run_gams(
