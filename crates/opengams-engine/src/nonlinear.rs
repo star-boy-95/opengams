@@ -27,17 +27,17 @@ pub(crate) fn compile<'a>(
     line: usize,
 ) -> Result<Program> {
     let mut b =
-        Builder::new(n).ok_or_else(|| Diagnostic::gap(line, "nonlinear column count limit"))?;
+        Builder::new(n).ok_or_else(|| Diagnostic::missing(line, "nonlinear column count limit"))?;
     for r in rows {
         if let Some(a) = &r.affine {
             b.affine(a.constant, a.ordered())
         } else {
             b.expression(&r.folded)
         }
-        .ok_or_else(|| Diagnostic::gap(r.line, "cannot compile nonlinear residual"))?;
+        .ok_or_else(|| Diagnostic::missing(r.line, "cannot compile nonlinear residual"))?;
     }
     b.finish()
-        .ok_or_else(|| Diagnostic::gap(line, "nonlinear derivative schedule limit"))
+        .ok_or_else(|| Diagnostic::missing(line, "nonlinear derivative schedule limit"))
 }
 
 /// Keep the first IPOPT attempt within its ordinary iteration budget
