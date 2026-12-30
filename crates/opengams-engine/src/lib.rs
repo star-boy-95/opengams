@@ -215,6 +215,10 @@ fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&mut runtime::Runti
     // unsupported. The harness still classifies the entire job as a gap.
     let (displays, solves) = rt
         .map(|r| {
+            let read = r.results_read.take();
+            if !read.is_empty() {
+                out["results_read"] = json!(read);
+            }
             (
                 std::mem::take(&mut r.displays),
                 std::mem::take(&mut r.solves),
@@ -244,6 +248,31 @@ mod tests {
         assert!(out["unsupported"].is_object(), "{out}");
         assert_eq!(out["solves"][0]["model_status"], 14, "{out}");
         assert_eq!(out["displays"].as_array().unwrap().len(), 1);
+    }
+    #[test]
+    fn an_error_names_the_results_that_its_statement_read() {
+        let model = "variable z; equation e; e.. z=e=1; model m/all/, n/all/; solve m using lp min z; scalar s;";
+        for (end, read) in [
+            ("abort$(m.modelstat > 0) 'a';", json!(["m"])),
+            (
+                "if(m.modelstat > 0 or n.solvestat, abort 'a');",
+                json!(["m", "n"]),
+            ),
+            (
+                "if(m.numinfes + n.solvestat >= 0, abort 'a');",
+                json!(["m", "n"]),
+            ),
+            ("s = m.modelstat; abort 'a';", Value::Null),
+            ("if(m.modelstat > 0, s = 1; abort 'a');", Value::Null),
+            ("abort$(m.iterlim > 0) 'a';", Value::Null),
+        ] {
+            let out = run(&Job {
+                source: format!("{model} {end}"),
+                ..Job::default()
+            });
+            assert_eq!(out["error"]["message"], "Aborted: a", "{out}");
+            assert_eq!(out["results_read"], read, "{end}");
+        }
     }
     #[test]
     fn refuses_invalid_collect() {

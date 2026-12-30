@@ -345,6 +345,7 @@ impl Runtime<'_> {
             ));
         }
         if result_attr(attr) {
+            self.results_read.borrow_mut().insert(name.clone());
             if let Some(v) = self.pending_model(r, model)? {
                 return Ok(v);
             }
