@@ -169,6 +169,7 @@ def run(rt, source, *, manage_targets=None, on_report=None):
         for report in out["solves"]:
             on_report(named(report))
     rt.ran_in_rust |= "state" in out or "error" not in out
+    rt.reads_in_rust = set(out.get("results_read", ()))
     if "state" in out:  # also after an error, as far as the program got
         vars(rt.ctx).update(vars(context(out, rt)))
         rt.carry = out["carry"]
@@ -194,15 +195,16 @@ def solve(problem, solver=None, *, written=False):
 
     rt = runtime(solver)
     try:
-        if problem.options.get("ipopt_options"):
-            raise NotSupportedError("ipopt_options work only with the Python engine")
+        tolerances = problem.options.get("ipopt_options") or {}
+        if tolerances and tolerances.keys() != {"tol", "constr_viol_tol"}:
+            raise NotSupportedError("ipopt_options other than tol together with constr_viol_tol work only with the Python engine")
         source = program(problem, rt, written)
     except NotSupportedError as exc:
         if mode == "auto":
             fallback(exc.message)
             return None
         raise NotSupportedError(f"Not supported by the Rust engine: {exc.message}") from exc
-    out = _attempt(rt, source, output="detailed")
+    out = _attempt(rt, source, {"m": tolerances} if tolerances else None, output="detailed")
     if out is None:
         return None
     if "error" in out:  # its line is one of the generated program

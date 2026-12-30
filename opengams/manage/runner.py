@@ -52,8 +52,9 @@ from opengams.ir import (
     verify_primal_feasibility,
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar
+from opengams.lang.context import SolveRecord
 from opengams.lang.external import read_source
-from opengams.lang.runtime import ExecutionContext, GAMSRuntime, SolveRecord
+from opengams.lang.session import Runtime
 from opengams.manage.checks import _evaluate_record, superseded_solves
 from opengams.manage.custom_sam import SMALL_FORM, SamIssue, SamValidationReport, read_base_year, validate_sam_workbook
 from opengams.manage.provenance import (
@@ -80,16 +81,6 @@ from opengams.manage.trust import (
 from opengams.manage.setup import sha256_file, shock_files
 from opengams.manage.workers import Workers, hold_run
 from opengams.manage.xml_settings import STEP_GLOBALS, loads_manage_toml, sanitize_gams_value
-from opengams.solvers.base import remaining
-from opengams.solvers.ipopt import strict_retry_options
-from opengams.solvers.registry import (
-    DEFAULT_REGISTRY,
-    IPOPT_STANDS_IN_FOR,
-    OTHER_LP_SOLVERS,
-    OTHER_MINLP_SOLVERS,
-    PROPRIETARY_MCP_SOLVERS,
-    solve_problem,
-)
 
 STATE_FILENAME = "state.json"
 SENSITIVITY_FILENAME = "sam_sensitivity.json"
@@ -852,8 +843,21 @@ def _pick(name: str, known: Sequence[str], what: str, where: str) -> str:
     raise RunnerError(f"There is no {what} {name!r}.{hint} Available: {', '.join(known)}. {where}")
 
 
+def solve_problem(problem: OptimizationProblem, solver_name: Optional[str] = None) -> SolveResult:
+    """Solve a model of a step that the Python engine runs."""
+    from opengams.solvers.registry import DEFAULT_REGISTRY
+
+    return DEFAULT_REGISTRY.solve(problem, solver_name)
+
+
 def _check_solver_name(name: str, setting: str) -> None:
-    if not name or name.lower() == "auto" or any(
+    if not name or name.lower() == "auto":
+        return
+    from opengams.solvers.registry import (
+        DEFAULT_REGISTRY, IPOPT_STANDS_IN_FOR, OTHER_LP_SOLVERS, OTHER_MINLP_SOLVERS, PROPRIETARY_MCP_SOLVERS,
+    )
+
+    if any(
         name.lower() in names for names in (IPOPT_STANDS_IN_FOR, OTHER_LP_SOLVERS, OTHER_MINLP_SOLVERS, PROPRIETARY_MCP_SOLVERS)
     ):
         return
@@ -1498,6 +1502,9 @@ def _execute_step(
                 and 200 <= int(problem.options.get("iterlim", 100000)) < 1000  # type: ignore[call-overload]
                 and constant_objective(problem) is not None
             ):
+                from opengams.solvers.base import remaining
+                from opengams.solvers.ipopt import strict_retry_options
+
                 # Keep the full annual solve intact. Only the time budget carries over.
                 options = {**effective_problem.options, **strict_retry_options(effective_problem)}
                 extra = remaining(replace(effective_problem, options=options), started, 0)
@@ -1591,7 +1598,7 @@ def _execute_step(
         solve_summaries.append(summary)
 
     forced_solver = solver if solver and solver.lower() != "auto" else None
-    rt = GAMSRuntime(
+    rt = Runtime(
         solve_callback=_solve_hook,
         record_solve=record_solve,
         forced_solver=forced_solver,
@@ -1616,13 +1623,13 @@ def _execute_step(
                 for name in targets
             })
             if ctx is None:  # the reason has been printed
-                ctx = rt.run_in_python(source)
+                ctx = rt.in_python().run_in_python(source)
         else:
             ctx = rt.run_source(source)
     except BaseException as exc:
         wall = time.perf_counter() - step_started
         if isinstance(exc, EvaluationError):
-            if exc.message.startswith("Aborted:") and (why := explain(rt.model_results_read)):
+            if exc.message.startswith("Aborted:") and (why := explain(rt.model_results_read())):
                 exc.args = (f"{exc}\n{why}",)
             elif (not own_sam and re.fullmatch("X[A-Z]{2}", country) and project.project_config
                   and project.project_config.settings.gtap_version == "gtapData9"):
@@ -2115,6 +2122,8 @@ def _run_sensitivity_draw(
     k: int, *, seed: int, sens_root: Path, inputs: RunInputs, run_id: str, started: float,
     epsilon: float, obj_rel_tol: float, sector_symbols: Sequence[str], on_event: Any = None,
 ) -> tuple[dict[str, Any], dict[tuple[str, str], float]]:
+    from opengams.solvers.registry import solve_problem
+
     pert_seed = int(seed) + k * 997
     rng = random.Random(pert_seed)
     pert_dir = sens_root / f"pert_{k}"

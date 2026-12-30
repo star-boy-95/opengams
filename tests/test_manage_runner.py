@@ -998,7 +998,7 @@ $if not exist "._draft.inc" $abort the model did not see a file of the user
 
     @unittest.skipIf(os.name == "nt", "creating links needs special rights on Windows")
     def test_scenarios_work_on_copies_of_the_scratch_folder(self) -> None:
-        from opengams.lang.preprocessor import use_scratch_dir
+        from opengams.lang.external import use_scratch_dir
 
         outside = self.project / "outside.txt"
         outside.write_text("9\n")
@@ -2015,7 +2015,7 @@ $endif
         self.assertEqual(run_project(self.project, resume_dir=run_dir, **self.options).scenario_gdxs, {})
 
     def test_sensitivity_leaves_the_same_files_with_and_without_jobs(self) -> None:
-        from opengams.lang.preprocessor import use_scratch_dir
+        from opengams.lang.external import use_scratch_dir
 
         self._append_run_code("""
 $iftheni %task%==Baseline
@@ -2322,13 +2322,13 @@ class TestProvenance(unittest.TestCase):
 
     def test_record_without_pending_summary(self) -> None:
         from opengams.manage import runner
-        from opengams.lang.runtime import GAMSRuntime
+        from opengams.lang.session import Runtime
 
         def without_hook(**kwargs):
             kwargs.pop("solve_callback")
-            return GAMSRuntime(**kwargs)
+            return Runtime(**kwargs)
 
-        with mock.patch.object(runner, "GAMSRuntime", without_hook):
+        with mock.patch.object(runner, "Runtime", without_hook):
             result = run_project(self.proj, country="SYN", to_year=2015, scenarios=(),
                                  trust_model=True, skip_preflight=True)
         record, = result.steps["baseline"].solves

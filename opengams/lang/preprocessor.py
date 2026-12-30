@@ -15,17 +15,13 @@ Semantics follow the public GAMS documentation, chapter "Dollar Control Options"
 
 from __future__ import annotations
 
-import atexit
 import functools
 import logging
 import os
 import random
 import re
-import shutil
-import tempfile
 from bisect import bisect_right
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING, Any, Callable, Collection, Container, Iterator, Mapping, NamedTuple, NoReturn, Optional, Union,
@@ -41,7 +37,7 @@ from opengams.gdx.exchange import (
 from opengams.gdx.model import EPS, GdxSymbol, Key, fold_label, is_eps
 from opengams.lang.ctexpr import CTExpr, CTExprError, format_number
 from opengams.lang.embedded import EmbeddedPython, PythonGlobals
-from opengams.lang.external import ignore_case, read_source, run_command
+from opengams.lang.external import ignore_case, read_source, run_command, scratch_dir
 from opengams.lang.symbols import APOSTROPHE, SymbolScanner
 
 if TYPE_CHECKING:
@@ -311,30 +307,6 @@ class _Frame:
     ifs: list[_If] = field(default_factory=list)
     skip_next: bool = False
     labels: Optional[list[tuple[int, str, list[int]]]] = None  # see Preprocessor._labels
-
-
-_scratch_override: ContextVar[Optional[str]] = ContextVar("_scratch_override", default=None)
-
-
-@contextmanager
-def use_scratch_dir(path: str) -> Iterator[None]:
-    token = _scratch_override.set(path)
-    try:
-        yield
-    finally:
-        _scratch_override.reset(token)
-
-
-def scratch_dir() -> str:
-    """Use the process scratch directory unless the current run supplies one."""
-    return _scratch_override.get() or _process_scratch_dir()
-
-
-@functools.lru_cache(maxsize=None)
-def _process_scratch_dir() -> str:
-    path = tempfile.mkdtemp(prefix="opengams-")
-    atexit.register(shutil.rmtree, path, ignore_errors=True)
-    return path
 
 
 def _unquote(text: str) -> str:

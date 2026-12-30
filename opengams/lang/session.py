@@ -44,6 +44,7 @@ class Runtime:
         self.ctx = ExecutionContext(base_dir=base_dir) if ctx is None else ctx
         self.ran_in_rust = False
         self.carry = None  # what the Rust engine needs besides ctx to go on with another program
+        self.reads_in_rust: set[str] = set()  # the same as model_results_read
         self.record_solve = record_solve
         self._interpreter: Optional[GAMSRuntime] = None
 
@@ -64,6 +65,10 @@ class Runtime:
             )
         self._interpreter.ran_in_rust = self.ran_in_rust
         return self._interpreter
+
+    def model_results_read(self) -> set[str]:
+        """Models whose results the last statement read, if it failed."""
+        return self.reads_in_rust if self._interpreter is None else self._interpreter.results_read
 
     def _call_option(self, default: float, least: float, most: float, *names: str) -> float:
         """A number given on the command line (GAMS call options); outside its range, the default counts."""

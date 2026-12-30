@@ -20,7 +20,7 @@ from opengams.lang.external import (
     run_command,
     start_command,
 )
-from opengams.lang.preprocessor import scratch_dir
+from opengams.lang.external import scratch_dir
 
 def record(kind, value, convert):
     if kind == "set":

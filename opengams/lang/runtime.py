@@ -58,10 +58,10 @@ from opengams.lang.evaluator import (
 from opengams.lang.parser import MATCH_EXPR, SET_REFERENCE, _split_label_tuple, parse_gams
 from opengams.lang.dimensions import Dimensions
 from opengams.lang.embedded import EmbeddedPython, PythonGlobals
-from opengams.lang.external import ignore_case, run_command, start_command
+from opengams.lang.external import ignore_case, run_command, scratch_dir, start_command
 from opengams.lang.grid import ASYNC_LINKS, GRID_TEST, THREADS_TEST, SolveGrid, SolveJob
 from opengams.lang.precise import precise_interval
-from opengams.lang.preprocessor import CompileLoad, ModeLog, scratch_dir
+from opengams.lang.preprocessor import CompileLoad, ModeLog
 from opengams.lang.put import PAGE_NUMBER, PutFiles, SymbolName
 from opengams.lang.symbols import removed_records
 from opengams.lang.loading import Loader
@@ -257,7 +257,7 @@ class GAMSRuntime(Runtime, Loader):
         self._passes = 0  # of all loop statements together, whatever forLim says
         self._modes: Optional[ModeLog] = None
         self._had_skipped_solve = False
-        self.model_results_read: set[str] = set()  # only the current statement, including short-circuit conditions
+        self.results_read: set[str] = set()  # only the current statement, including short-circuit conditions
         self.system = SystemState()
         self.put = PutFiles(self._put_path, self._put_text, self._put_number, self._put_utility)
         self.grid = SolveGrid(self._load_solution, self._count_error)
@@ -402,7 +402,7 @@ class GAMSRuntime(Runtime, Loader):
         -> (canonical_set_name, element_tuple).
         """
         if not isinstance(stmt, ast.AbortStmt) or stmt.cond is not None:  # keep the guard of if(..., abort ...)
-            self.model_results_read.clear()
+            self.results_read.clear()
         if type(stmt) in DECLARATIONS:
             self.ev.epoch += 1
             with self._all_or_nothing(stmt):
@@ -477,7 +477,7 @@ class GAMSRuntime(Runtime, Loader):
                 raise LoopControl(stmt.levels if isinstance(stmt, ast.BreakStmt) else 0)
         else:
             raise EvaluationError(f"Unsupported statement type: {type(stmt).__name__}", stmt.line)
-        self.model_results_read.clear()
+        self.results_read.clear()
 
     def _exec_declaration(self, stmt: ast.Statement) -> None:
         kind = DECLARATIONS[type(stmt)]
@@ -2949,7 +2949,7 @@ class GAMSRuntime(Runtime, Loader):
 
     def _get_model_attr(self, m: ModelSymbol, attr: str, line: int) -> float:
         if attr in MODEL_RESULT_ATTRS:
-            self.model_results_read.add(m.name.lower())
+            self.results_read.add(m.name.lower())
             return m.results.get(attr, 0.0)
         if attr in MODEL_NUMBERS or attr == "solveopt":
             return float(self._model_option(m, attr))
