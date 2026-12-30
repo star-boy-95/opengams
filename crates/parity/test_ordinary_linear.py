@@ -14,6 +14,17 @@ class OrdinaryLinearModels(unittest.TestCase):
         self.assertEqual(set(counts), set(ordinary_linear.SHAPES))
         self.assertGreaterEqual(min(counts.values()), 25)
 
+    def test_restated_programs_differ_only_in_their_conditions(self):
+        for name, source in list(ordinary_linear.cases())[:40]:
+            again = ordinary_linear.restated(name)
+            self.assertNotEqual(source, again)
+            self.assertEqual(source.splitlines()[-1], again.splitlines()[-1])
+        confirmed = ordinary_linear.confirmed
+        self.assertTrue(confirmed([(1, 2.0)], [(1, 2.0)]))
+        self.assertFalse(confirmed([(7, 2.0)], [(1, 2.0)]))
+        self.assertFalse(confirmed([(1, 3.0)], [(1, 2.0)]))
+        self.assertFalse(confirmed("an error", "an error"))
+
     def test_a_withheld_or_changed_verdict_is_a_loss(self):
         lost = ordinary_linear.lost
         self.assertIsNone(lost([(1, 2.0)], [(1, 2.0 + 1e-9)]))

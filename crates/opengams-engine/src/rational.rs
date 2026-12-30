@@ -150,7 +150,6 @@ impl Q {
         BigRational::from_float(x).map(Self::long)
     }
 
-    #[cfg(feature = "native")]
     pub fn numer(&self) -> BigInt {
         match &self.0 {
             &Short(n, _) => n.into(),
@@ -158,7 +157,6 @@ impl Q {
         }
     }
 
-    #[cfg(feature = "native")]
     pub fn denom(&self) -> BigInt {
         match &self.0 {
             &Short(_, d) => d.into(),

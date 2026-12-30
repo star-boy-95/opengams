@@ -117,7 +117,7 @@ def condition(rng):
     )
 
 
-def conditions(rng):
+def conditions(rng, condition=condition):
     """Rows and terms selected by a computed condition."""
     n = rng.randint(3, 9)
     first, second = condition(rng), condition(rng)
@@ -273,6 +273,36 @@ def program(seed):
 def cases(start=0, count=COUNT):
     for seed in range(start, start + count):
         yield program(seed)
+
+
+def restated(name):
+    """The same model in a form that lets the reference state a verdict.
+
+    Its conditions become data before the model, where the reference does not
+    ask whether rounding decides them. An integer program loses its gap.
+    """
+    shape, seed = name.split(".")
+    found = []
+
+    def evaluated(rng):
+        found.append(condition(rng))
+        return f"flag{len(found)}(i)"
+
+    if shape != "conditions":
+        return "option optcr = 0;\n" + program(int(seed))[1]
+    rng = random.Random(int(seed))
+    source = conditions(rng, evaluated)
+    data = "".join(
+        f"Parameter flag{k}(i); flag{k}(i) = 1$({text});\n"
+        for k, text in enumerate(found, 1)
+    )
+    return "option optcr = 0;\n" + source.replace("Equations", data + "Equations", 1)
+
+
+def confirmed(expected, found):
+    """Whether the reference states the verdict of the engine for this model."""
+    stated = isinstance(expected, list) and all(v in VERDICTS for v, _ in expected)
+    return stated and lost(expected, found) is None
 
 
 def engine(binary, sources):
