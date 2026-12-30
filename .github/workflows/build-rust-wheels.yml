@@ -1,5 +1,6 @@
 name: Test optional Rust wheels
 on:
+  workflow_dispatch:
   pull_request:
     branches: [main]
     paths:
@@ -42,7 +43,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           # Test the matching interpreter and engine versions on this branch.
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -50,17 +51,12 @@ jobs:
       - name: Build on manylinux 2.28
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y libmpfr6
           docker run --rm -v "$PWD:/src" -w /src quay.io/pypa/manylinux_2_28_${{ matrix.arch }} bash -ec '
             export PATH=/opt/python/cp312-cp312/bin:$HOME/.cargo/bin:$PATH
             curl --fail --silent --show-error https://sh.rustup.rs | sh -s -- -y --profile minimal
             python -m pip install "maturin>=1.9,<2" cmake
             python packages/opengams-fast/build.py --compatibility manylinux_2_28
           '
-      - name: Install system MPFR
-        if: runner.os == 'macOS'
-        run: brew list mpfr >/dev/null 2>&1 || brew install mpfr
       - name: Build on macOS and Windows
         if: runner.os != 'Linux'
         shell: bash
@@ -68,9 +64,11 @@ jobs:
           rustup default stable
           python -m pip install "maturin>=1.9,<2"
           python packages/opengams-fast/build.py
-      - name: Install both distributions in a fresh environment
+      - name: Install and test both distributions without system MPFR
         shell: bash
         run: |
+          cat > "$RUNNER_TEMP/test-wheel.sh" <<'SCRIPT'
+          set -eu
           python -m venv "$RUNNER_TEMP/clean"
           if [[ "$RUNNER_OS" == Windows ]]; then
             source "$RUNNER_TEMP/clean/Scripts/activate"
@@ -78,8 +76,38 @@ jobs:
             source "$RUNNER_TEMP/clean/bin/activate"
           fi
           python -m pip install ".[manage]" highspy==1.16.1 dist/*.whl
+          python -I - <<'PY'
+          import ctypes, sys
+          names = {
+              "linux": ["libmpfr.so.6"],
+              "darwin": ["libmpfr.6.dylib", "/opt/homebrew/opt/mpfr/lib/libmpfr.6.dylib"],
+              "win32": ["libmpfr-6.dll"],
+          }
+          for name in names[sys.platform]:
+              try:
+                  ctypes.CDLL(name)
+              except OSError:
+                  continue
+              raise SystemExit(f"System MPFR available during wheel test: {name}")
+          PY
           python -I tests/check_native_wheel.py ${{ matrix.tag }}
           python -I -m unittest discover -s tests -p test_native_backend.py
+          SCRIPT
+          case "$RUNNER_OS" in
+            Linux)
+              # Hosted runners already carry MPFR for GCC. Keep the build
+              # toolchain out of the installation environment.
+              docker run --rm -v "$PWD:/src" -w /src -e RUNNER_OS -e RUNNER_TEMP=/tmp \
+                -v "$RUNNER_TEMP/test-wheel.sh:/test-wheel.sh:ro" python:3.12-slim \
+                bash -ec 'apt-get update -qq && apt-get install -y --no-install-recommends libstdc++6 libgomp1 && bash /test-wheel.sh'
+              ;;
+            macOS)
+              # Hide any Homebrew copy from the test and its subprocesses.
+              sandbox-exec -p '(version 1) (allow default) (deny file-read* (regex #"/(opt|Cellar)/mpfr/"))' \
+                /bin/bash "$RUNNER_TEMP/test-wheel.sh"
+              ;;
+            Windows) bash "$RUNNER_TEMP/test-wheel.sh" ;;
+          esac
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: opengams-fast-${{ matrix.tag }}
