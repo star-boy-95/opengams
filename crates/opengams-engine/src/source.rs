@@ -1732,12 +1732,43 @@ abort$(b <> 6) 'wrong expansion';"
 scalar a /na/, u /undf/;
 abort$(not a or not u or not eps or not inf or not (-inf)) 'missing record';
 abort$(eps <> 0 or inf <= 5 or -inf >= 5) 'numeric comparison';
-abort$(a > 5 or a = a or 5 <> a or rel_lt(a,5) or a >= a or 5 <= a) 'NA comparison';
-abort$(u < 5 or u = u or u <> a or 5 >= u or u <= 5 or 5 > u) 'UNDF comparison';"
+abort$(not (a = na) or not (u = undf) or a = u) 'special equality';"
                 .into(),
             ..Job::default()
         });
         assert!(v["state"].is_object(), "{v}");
+    }
+
+    #[test]
+    fn report_only_available_node_counts() {
+        let v = crate::run(&Job {
+            source: r"Set i /first, second/;
+Parameter nodes(i) /first 17, second NA/, report(i);
+report(i)$(nodes(i) <> NA) = nodes(i);
+abort$(report('first') <> 17 or report('second') <> 0) 'unexpected report';
+abort$(not rel_ne(17,NA) or not rel_eq(NA,NA) or rel_ne(NA,NA)) 'missing value';"
+                .into(),
+            ..Job::default()
+        });
+        assert!(v["state"].is_object(), "{v}");
+    }
+
+    #[test]
+    fn ordering_missing_values() {
+        for op in ["<", "<=", ">", ">="] {
+            for expr in [format!("na {op} 5"), format!("5 {op} undf")] {
+                let v = crate::run(&Job {
+                    source: format!("$onundf\nScalar r; r = 1$({expr});"),
+                    ..Job::default()
+                });
+                let message = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(
+                    message.contains(&format!("Cannot order NA or UNDF with '{op}'"))
+                        && message.contains("x = NA"),
+                    "{v}"
+                );
+            }
+        }
     }
 
     #[test]

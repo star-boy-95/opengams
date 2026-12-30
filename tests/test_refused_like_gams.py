@@ -473,9 +473,7 @@ class DataListTests(Case):
             ("trunc(inf)", "inf"), ("power(3,1.5)", "undf"), ("power(3,2)", "9"), ("ifthen(undf,1,2)", "undf"), ("sign(undf)", "undf"),
             ("fact(-1)", "undf"), ("fact(167)", "undf"), ("1e200*1e200", "inf"), ("na", "na"), ("eps", "eps")):
             with self.subTest(text):
-                # Compare missing and undefined results by their codes, not runtime equality.
-                check = "mapval(a) = mapval(b)" if expected in ("undf", "na") else "a = b and mapval(a) = mapval(b)"
-                self.assertEqual(self.value(f"$onUNDF\nScalar a / [{text}] /, b / {expected} /, r;\nr = 1$({check});"), 1)
+                self.assertEqual(self.value(f"$onUNDF\nScalar a / [{text}] /, b / {expected} /, r;\nr = 1$(a = b and mapval(a) = mapval(b));"), 1)
 
     def test_special_value_equality(self):
         for left in ("na", "undf"):
@@ -485,9 +483,7 @@ class DataListTests(Case):
                     with self.subTest(expr):
                         source = f"$onUNDF\n$eval k {expr}\nScalars a /%k%/, b /[{expr}]/, r; r = {expr};"
                         params = self.run_source(source).params
-                        # Compile-time expressions distinguish the two special constants.
-                        self.assertEqual([params[n].get(()) for n in "ab"], [int((left == right) == (op == "="))] * 2)
-                        self.assertEqual(params["r"].get(()), 0)
+                        self.assertEqual([params[n].get(()) for n in "abr"], [int((left == right) == (op == "="))] * 3)
 
     def test_functions_at_compile_time(self):  # UG_DollarControlOptions, "$eval" lists sameas and uniform
         found = self.run_source("$eval a uniform(2,3)\n$eval b uniform(2,3)\n$eval c sameas('X y', \"x Y\") + sameas (u,v)\n"

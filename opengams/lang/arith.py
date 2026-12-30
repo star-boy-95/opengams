@@ -143,19 +143,29 @@ def _raise(a: float, b: float) -> float:
     return float(res) or 0.0
 
 
+def _order(op: str, test: Callable[[float, float], bool]) -> Callable[[float, float], bool]:
+    def compare(a: float, b: float) -> bool:
+        if a != a or b != b:
+            raise EvaluationError(
+                f"Cannot order NA or UNDF with {op!r}. Check x = NA or x = UNDF before comparing."
+            )
+        return test(a, b)
+
+    return compare
+
+
 def equal(a: float, b: float) -> bool:
     return a == b if a == a or b == b else is_na(a) == is_na(b)
 
 
 ARITHMETIC: dict[str, Callable[[float, float], float]] = {"+": add, "-": sub, "*": mul, "/": div, "**": power}
 COMPARISONS: dict[str, Callable[[float, float], bool]] = {
-    # Extended-range comparisons are false for NA and UNDF, even <>.
-    "=": lambda a, b: a == b,
-    "<>": lambda a, b: a == a and b == b and a != b,
-    "<": lambda a, b: a < b,
-    "<=": lambda a, b: a <= b,
-    ">": lambda a, b: a > b,
-    ">=": lambda a, b: a >= b,
+    "=": equal,
+    "<>": lambda a, b: not equal(a, b),
+    "<": _order("<", lambda a, b: a < b),
+    "<=": _order("<=", lambda a, b: a <= b),
+    ">": _order(">", lambda a, b: a > b),
+    ">=": _order(">=", lambda a, b: a >= b),
 }
 
 

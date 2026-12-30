@@ -9,9 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- In both engines, a runtime comparison with `NA` or `UNDF` is now false, even for `<>`. A value used directly as a condition still counts as true for `NA`, `UNDF`, `EPS` and either infinity. Use `mapVal` to identify missing or undefined data.
+- When `<`, `<=`, `>` or `>=` encounters `NA` or `UNDF`, the error now explains how to check for missing or undefined data first. Equality and inequality still work as before.
 - A `$macro` definition can continue on the next line with a backslash immediately after the closing parenthesis.
-- `execute_unload` accepts fields such as `z.l` and `e.m` and writes the whole variable or equation, including its other fields.
+- `execute_unload` accepts fields such as `z.l` and `e.m` and writes the whole variable or equation, including its other fields. Repeated field selections write the symbol once.
 
 ## [0.7.1] - 2026-12-30
 

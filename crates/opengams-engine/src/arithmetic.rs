@@ -3,6 +3,7 @@
 use crate::error::{Diagnostic, Result, quoted};
 use crate::source::{Mode, Modes};
 use serde_json::{Value, json};
+use std::cmp::Ordering;
 
 pub const NA: f64 = f64::from_bits(0x7ff8_0000_0000_07a2);
 pub const UNDF: f64 = f64::from_bits(0x7ff8_0000_0000_0000);
@@ -368,13 +369,24 @@ pub fn binary(op: Op, a: f64, b: f64, line: usize) -> Result<f64> {
         Binomial => return call("binomial", &[a, b], line),
         Data(f) => return call(f.name(), &[a, b], line),
         Smooth(f) => return call(f.name(), &[a, b], line),
-        // Extended-range comparisons are false for NA and UNDF, even <>.
-        Eq => return Ok(flag(a == b)),
-        Ne => return Ok(flag(!a.is_nan() && !b.is_nan() && a != b)),
-        Lt => return Ok(flag(a < b)),
-        Le => return Ok(flag(a <= b)),
-        Gt => return Ok(flag(a > b)),
-        Ge => return Ok(flag(a >= b)),
+        Eq | Ne => {
+            let equal = a == b || a.is_nan() && b.is_nan() && is_na(a) == is_na(b);
+            return Ok(flag(equal == (op == Eq)));
+        }
+        Lt | Le | Gt | Ge => {
+            let ord = a.partial_cmp(&b).ok_or_else(|| {
+                Diagnostic::eval(
+                    line,
+                    format!("Cannot order NA or UNDF with '{}'. Check x = NA or x = UNDF before comparing.", op.text()),
+                )
+            })?;
+            return Ok(flag(match op {
+                Lt => ord == Ordering::Less,
+                Le => ord != Ordering::Greater,
+                Gt => ord == Ordering::Greater,
+                _ => ord != Ordering::Less,
+            }));
+        }
         And => return Ok(flag(truth(a) && truth(b))),
         Or => return Ok(flag(truth(a) || truth(b))),
         Imp => return Ok(flag(!truth(a) || truth(b))),
