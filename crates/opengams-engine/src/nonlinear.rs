@@ -6,6 +6,7 @@ mod constant;
 mod local;
 mod primal;
 mod restart;
+pub(crate) use primal::levels;
 pub(crate) use restart::solve_with_restarts;
 mod scaling;
 mod separable;
@@ -567,6 +568,23 @@ impl System {
             "continued descent near successive stationary points",
         )
     }
+}
+
+/// Whether a point of another solver satisfies the equations, both as they
+/// are written and with the coefficients that a solver sees.
+pub(crate) fn as_written(p: &Problem, s: &Solve, x: &[f64]) -> Result<bool> {
+    let mut system = System::new(p, s)?;
+    let Some(check) = system.inspect(p, x)? else {
+        return Ok(false);
+    };
+    if !check.collected || !check.written? {
+        return Ok(false);
+    }
+    if p.rows.iter().all(|r| r.sense == "n" || r.affine.is_some()) {
+        return Ok(!crate::proof::changed(p, x)?);
+    }
+    let claim = Claim::Minimum(&check.at.tolerances);
+    Ok(quadratic::unchanged(p, &mut system.graph, x, claim) == Some(true))
 }
 
 // A free row contributes no constraint to IPOPT. An undefined value at

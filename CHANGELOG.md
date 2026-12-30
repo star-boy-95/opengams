@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With the Rust engine, text from `$log`, `put_utility 'log'` and external commands appears while the program runs and no longer at its end. What embedded Python prints appears when its block ends.
 - More of the Python API works with the Rust engine: all `ipopt_options`, a `solve_callback` together with solves in the background (`solveLink` 3, 4, 6 and 7), and the fields `degenerate` and `rejected` of a result.
 
+- **Clarabel in the Rust engine.** `option lp = clarabel;`, `option qcp = clarabel;` and `--solver clarabel` work in the Rust engine without installing another package, for `LP`, `RMIP` and convex `QCP`. GLPK, SCIP and Bonmin stay with the Python engine; with `OPENGAMS_BACKEND=rust`, the message names a solver to choose instead.
+
 ### Deprecated
 
 - `GAMSRuntime.run_program`, which runs a program that has already been parsed, works only with the Python engine and will be removed together with it. Use `run_source` with the text of the program.

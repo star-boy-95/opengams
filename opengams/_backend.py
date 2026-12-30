@@ -102,11 +102,17 @@ def invoke(engine, payload, host=None, say=None):
 
 def _host_solvers():
     """Solvers that are installed here but unknown to the engine. Importing them would slow down every run."""
-    modules = {"clarabel": ("clarabel", "numpy", "scipy"), "scip": ("pyscipopt",)}
     programs = {"bonmin": "bonmin", "glpk": "glpsol"}
-    return [name for name, needed in modules.items() if all(map(find_spec, needed))] + [
-        name for name, program in programs.items() if shutil.which(program)
-    ]
+    return ["scip"] * bool(find_spec("pyscipopt")) + [name for name, program in programs.items() if shutil.which(program)]
+
+
+def _instead(solver):
+    """What to choose in the Rust engine."""
+    return {
+        "bonmin": "; choose 'minlp' instead",
+        "glpk": "; choose 'highs' instead",
+        "scip": "; choose 'highs' for linear, 'ipopt' for nonlinear and 'minlp' for integer nonlinear models",
+    }.get(str(solver).lower(), "")
 
 
 def solvers():
@@ -124,6 +130,8 @@ def solvers():
             s |= {"available": engine.HAS_HIGHS, "builtin": True, "description": "HiGHS LP/MIP solver, part of opengams-fast"}
         elif name == "scipy":
             s |= {"available": engine.HAS_HIGHS, "builtin": True, "description": "The same HiGHS, called with the settings of SciPy"}
+        elif name == "clarabel":
+            s |= {"available": True, "builtin": True, "description": "Clarabel solver for LP and convex QCP, part of opengams-fast"}
         elif name == "ipopt":
             s["available"] = bool(os.environ.get("OPENGAMS_IPOPT_LIB")) or find_spec("opengams_ipopt") is not None
         elif not s["builtin"] and s["available"]:
@@ -344,7 +352,7 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, talk=False, **opti
         if mode == "auto":
             fallback(reason, filename=rt.filename)
             return None
-        raise NotSupportedError(f"Not supported by the Rust engine: {reason}")
+        raise NotSupportedError(f"Not supported by the Rust engine: {reason}{_instead(rt.forced_solver)}")
     if start is False:
         reason = "the program continues an earlier run of the Python engine"
         if mode == "auto":
@@ -412,7 +420,9 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, talk=False, **opti
     out = invoke(engine, payload, host, say)
     if "unsupported" in out and "error" not in out:
         gap = out["unsupported"]
+        instead = ""
         if gap["message"].startswith("solver "):
+            instead = _instead(gap["message"][8:-1])
             gap["message"] += " works only with the Python engine"
         no_ipopt = gap["message"].startswith("IPOPT unavailable: set") and engine.HAS_MPFR
         if no_ipopt or gap["message"] == "MINLP relaxations need IPOPT":
@@ -421,6 +431,7 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, talk=False, **opti
             fallback(gap["message"], gap.get("line"), gap.get("file") or rt.filename)
             rt.said_in_rust = said
             return None
+        gap["message"] += instead
         if gap["message"].startswith(
             ("IPOPT unavailable", "nonlinear verification needs system MPFR")
         ):

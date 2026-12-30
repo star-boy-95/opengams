@@ -10,6 +10,8 @@ use std::time::Instant;
 pub(crate) enum Interface {
     Highs,
     Scipy,
+    /// The conic interface compiles the model for this one.
+    Clarabel,
 }
 
 /// Positive counts request workers. Negative counts leave that many
@@ -27,6 +29,7 @@ impl Interface {
         match self {
             Self::Highs => "highs",
             Self::Scipy => "scipy",
+            Self::Clarabel => "clarabel",
         }
     }
     pub fn objective_sign(self, maximize: bool) -> f64 {

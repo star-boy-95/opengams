@@ -507,6 +507,10 @@ impl Solver {
         {
             return crate::nonlinear::square::builtin(p, stmt, None);
         }
+        #[cfg(feature = "native")]
+        if requested == "clarabel" && stmt.kind == "qcp" {
+            return crate::conic::solve(p, stmt);
+        }
         // Without IPOPT the built-in solver takes the models it can.
         #[cfg(feature = "native")]
         if requested == "auto"
@@ -554,7 +558,10 @@ impl Solver {
             }
             return crate::minlp::solve(p, stmt);
         }
-        if !matches!(requested, "highs" | "scipy" | "simplex" | "bnb" | "auto") {
+        if !matches!(
+            requested,
+            "highs" | "scipy" | "clarabel" | "simplex" | "bnb" | "auto"
+        ) {
             return Err(Diagnostic::missing(
                 stmt.line,
                 format!("requested solver '{requested}'"),

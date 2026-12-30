@@ -31,16 +31,24 @@ use objective::Objective;
 pub(crate) use offsets::Offsets;
 pub(crate) use refine::escape_plateau;
 use stationarity::Movement;
+pub(crate) use stationarity::least_squares;
 use std::time::Instant;
 use units::{Coordinates, Point};
 pub(crate) use units::{ObjectiveScale, ObjectiveUnits, Sizes, change_units, large_units};
 
-struct Clock {
+pub(crate) struct Clock {
     started: Instant,
     seconds: f64,
 }
 
 impl Clock {
+    pub(crate) fn new(seconds: f64) -> Self {
+        Self {
+            started: Instant::now(),
+            seconds,
+        }
+    }
+
     fn expired(&self) -> bool {
         self.started.elapsed().as_secs_f64() >= self.seconds
     }

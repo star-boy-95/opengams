@@ -683,8 +683,11 @@ impl Certificate {
             return Some(bound);
         }
         let x = self.vertex_point(&point, &out.duals)?;
-        let bound = self.lower_bound(&x, &out.duals)?;
-        if !self.closes(&(&self.sign * x.first()?), &bound) {
+        // Another point has another value. The gap that the first one may
+        // have can be far too wide for it.
+        let moved = Self::new(p, self.sign.is_negative(), x.first()?.to_f64()?)?;
+        let bound = moved.lower_bound(&x, &out.duals)?;
+        if !moved.closes(&(&self.sign * x.first()?), &bound) {
             return None;
         }
         self.apply(p, out, &x, false, None)?;
