@@ -632,8 +632,11 @@ impl Certificate {
             return Some(bound);
         }
         let x = self.vertex_point(&point, &out.duals)?;
-        let bound = self.lower_bound(&x, &out.duals)?;
-        if !self.closes(&(&self.sign * x.first()?), &bound) {
+        // Another point has another value. The gap that the first one may
+        // have can be far too wide for it.
+        let moved = Self::new(p, self.sign.is_negative(), x.first()?.to_f64()?)?;
+        let bound = moved.lower_bound(&x, &out.duals)?;
+        if !moved.closes(&(&self.sign * x.first()?), &bound) {
             return None;
         }
         self.apply(p, out, &x, false, None)?;
@@ -841,6 +844,64 @@ mod tests {
     fn q(n: i64) -> Q {
         Q::from_integer(n.into())
     }
+    #[test]
+    fn a_reconstructed_lp_point_needs_its_own_gap() {
+        use crate::algebra::{Step::*, fold};
+        use crate::arithmetic::Op;
+        // Maximize z = 1e16*x + y - 1e16. Moving x onto its upper
+        // bound changes the objective by ten million.
+        let expression = vec![
+            Column(0),
+            Number(1e16),
+            Column(1),
+            Binary(Op::Mul),
+            Column(2),
+            Binary(Op::Add),
+            Number(1e16),
+            Binary(Op::Sub),
+            Binary(Op::Sub),
+        ];
+        let (affine, folded) = fold(&expression, 1).unwrap();
+        let p = Problem {
+            cols: ["z", "x", "y"]
+                .into_iter()
+                .map(|name| crate::generate::Column {
+                    name: name.into(),
+                    key: vec![],
+                    integer: false,
+                    initial: 0.,
+                    lo: if name == "z" { f64::NEG_INFINITY } else { 0. },
+                    up: if name == "z" { f64::INFINITY } else { 1. },
+                })
+                .collect(),
+            rows: vec![crate::generate::Row {
+                name: "f".into(),
+                key: vec![],
+                sense: "e",
+                expression,
+                folded,
+                affine,
+                rhs: -1e16,
+                level_shift: 0.,
+                line: 1,
+                pair: None,
+            }],
+            ..Default::default()
+        };
+        for y in [0.5, 1.] {
+            let z = -1e7 + y;
+            let mut out = Solution {
+                objective: Some(z),
+                primal: vec![z, 1. - 1e-9, y],
+                duals: vec![1.],
+                ..Default::default()
+            };
+            let cert = Certificate::new(&p, true, z).unwrap();
+            assert_eq!(cert.lp(&p, &mut out).is_some(), y == 1., "{:?}", out.primal);
+            assert_eq!(out.objective, Some(if y == 1. { 1. } else { z }));
+        }
+    }
+
     #[test]
     fn a_price_cannot_hide_a_tolerated_violation() {
         // x=0 violates x >= 5e-10 within the tolerance of the solver.
