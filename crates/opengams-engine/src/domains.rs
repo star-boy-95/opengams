@@ -6,7 +6,7 @@ use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::runtime::Runtime;
 use crate::source::Mode;
-use crate::store::Set;
+use crate::store::{Parameter, Set};
 
 impl Runtime<'_> {
     pub fn root<'a>(&'a self, name: &'a str) -> &'a str {
@@ -258,7 +258,7 @@ impl Runtime<'_> {
         }
         match item.kind {
             SymbolKind::Param => {
-                let p = self.params.entry(name.clone()).or_default();
+                let p = self.params.slot(name, Parameter::default);
                 // A fresh data declaration creates a fresh symbol. Scalar
                 // values are replacements even under $onMulti. A bare
                 // redeclaration keeps the existing explanatory text.
@@ -295,7 +295,7 @@ impl Runtime<'_> {
                         .collect();
                     self.retain_domain(name, keys, None, line)?;
                 }
-                let s = self.sets.entry(name.clone()).or_default();
+                let s = self.sets.slot(name, Set::default);
                 if !domain.is_empty() {
                     s.domain = domain;
                 }

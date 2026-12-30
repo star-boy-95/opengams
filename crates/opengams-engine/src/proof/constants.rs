@@ -10,6 +10,9 @@ use crate::results::Solution;
 pub(crate) struct Decisions {
     pub infeasible: bool,
     uncertain: bool,
+    /// A coefficient or constant is a convention such as INF - INF = 0.
+    /// No statement about the model can then be proved.
+    undefined: bool,
     free: Vec<(usize, &'static str)>,
 }
 
@@ -124,6 +127,15 @@ pub(crate) fn without_constant_rows(p: &Problem) -> Option<Problem> {
     changed.then_some(rest)
 }
 
+/// The provable sign of an operand without variables, 1 or -1.
+pub(crate) fn sign(ops: &[Step]) -> Option<f64> {
+    match bounds(ops, &[])? {
+        [lo, _] if lo > 0. => Some(1.),
+        [_, hi] if hi < 0. => Some(-1.),
+        _ => None,
+    }
+}
+
 fn gap_text(gap: f64) -> String {
     let sci = format!("{gap:.5e}");
     let Some((m, e)) = sci.split_once('e') else {
@@ -153,6 +165,10 @@ impl Decisions {
                 .is_ok_and(|v| crate::arithmetic::truth(v) == found)
         });
         self.uncertain |= !settled;
+    }
+
+    pub fn undefined(&mut self) {
+        self.undefined = true;
     }
 
     pub fn eliminated(
@@ -229,7 +245,9 @@ impl Decisions {
             p.rows[i].sense = sense;
         }
         let mut out = candidate?;
-        if self.uncertain && matches!(out.model_status, 1 | 2 | 8 | 16) {
+        if self.uncertain && matches!(out.model_status, 1 | 2 | 8 | 16)
+            || self.undefined && matches!(out.model_status, 1..=5 | 8 | 10 | 16..=19)
+        {
             out.model_status = 7;
             out.solve_status = 4;
         }

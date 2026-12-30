@@ -297,6 +297,9 @@ pub(crate) fn general(x: f64) -> String {
 }
 
 pub(crate) fn repr(x: f64) -> String {
+    if x.is_nan() {
+        return "nan".into();
+    }
     let s = format!("{x:?}");
     if let Some((head, exp)) = s.split_once('e')
         && let Ok(n) = exp.parse::<i32>()

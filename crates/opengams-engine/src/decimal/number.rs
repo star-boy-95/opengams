@@ -5,7 +5,9 @@ use num_bigint::BigInt;
 use num_integer::Integer;
 use num_traits::{Float, Signed, Zero};
 use opengams_native::precise::{Unary, decimal_function};
+use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::sync::OnceLock;
 
 #[derive(Clone, Debug)]
 pub(super) struct Decimal {
@@ -29,8 +31,19 @@ impl Context {
     }
 }
 
-fn ten(n: i32) -> BigInt {
-    BigInt::from(10u32).pow(n as u32)
+/// Aligning two numbers and rounding a result need the same small powers
+/// again and again. Larger ones are rare and computed when needed.
+fn ten(n: i32) -> Cow<'static, BigInt> {
+    static POWERS: OnceLock<Vec<BigInt>> = OnceLock::new();
+    let powers = POWERS.get_or_init(|| {
+        std::iter::successors(Some(BigInt::from(1u8)), |x| Some(x * 10u8))
+            .take(400)
+            .collect()
+    });
+    match powers.get(n as usize) {
+        Some(x) => Cow::Borrowed(x),
+        None => Cow::Owned(BigInt::from(10u8).pow(n as u32)),
+    }
 }
 
 fn quotient(a: &BigInt, b: &BigInt, side: Side) -> BigInt {
@@ -78,7 +91,11 @@ impl Decimal {
         })
     }
     fn digits(&self) -> i32 {
-        self.coefficient.magnitude().to_str_radix(10).len() as i32
+        // A number of b bits is at least 2^(b-1), which fixes the count
+        // up to one. No power of two but 1 is also a power of ten.
+        let bits = self.coefficient.bits().max(1) - 1;
+        let least = (bits as f64 * std::f64::consts::LOG10_2) as i32 + 1;
+        least + i32::from(self.coefficient.magnitude() >= ten(least).magnitude())
     }
     fn order(&self) -> i32 {
         self.exponent + self.digits() - 1
@@ -105,7 +122,7 @@ impl Decimal {
             Self::new(BigInt::ZERO, 0, self.sign())
         } else {
             // BigInt division truncates toward zero for both signs.
-            Self::new(&self.coefficient / ten(-self.exponent), 0, self.sign())
+            Self::new(&self.coefficient / &*ten(-self.exponent), 0, self.sign())
         }
     }
     pub fn cmp(&self, b: &Self) -> Ordering {
@@ -125,7 +142,8 @@ impl Decimal {
             };
         }
         let e = self.exponent.min(b.exponent);
-        (&self.coefficient * ten(self.exponent - e)).cmp(&(&b.coefficient * ten(b.exponent - e)))
+        (&self.coefficient * &*ten(self.exponent - e))
+            .cmp(&(&b.coefficient * &*ten(b.exponent - e)))
     }
     fn text(&self) -> String {
         format!("{}e{}", self.coefficient, self.exponent)
@@ -199,7 +217,7 @@ impl Decimal {
         } else {
             (small.coefficient.clone(), small.exponent)
         };
-        let n = &big.coefficient * ten(big.exponent - e) + low;
+        let n = &big.coefficient * &*ten(big.exponent - e) + low;
         Self::new(n, e, side == Lower).rounded(c, side)
     }
     pub fn mul(&self, b: &Self, c: Context, side: Side) -> Option<Self> {
@@ -220,12 +238,12 @@ impl Decimal {
         }
         let k = c.0 + b.digits() - self.digits();
         let (a, mut d) = if k >= 0 {
-            (&self.coefficient * ten(k), b.coefficient.clone())
+            (&self.coefficient * &*ten(k), b.coefficient.clone())
         } else {
-            (self.coefficient.clone(), &b.coefficient * ten(-k))
+            (self.coefficient.clone(), &b.coefficient * &*ten(-k))
         };
         let mut exponent = self.exponent - b.exponent - k;
-        if a.abs() >= d.abs() * ten(c.0) {
+        if a.abs() >= d.abs() * &*ten(c.0) {
             d *= 10;
             exponent += 1;
         }
@@ -256,7 +274,7 @@ impl Decimal {
         }
         let digits = self.digits();
         let toward_zero = (side == Upper) == self.negative();
-        let extra = i32::from(toward_zero && self.coefficient.abs() == ten(digits - 1));
+        let extra = i32::from(toward_zero && self.coefficient.abs() == *ten(digits - 1));
         let exp = (self.exponent + digits - c.0 - extra).max(c.minimum());
         self.add(&Self::new(step.into(), exp, false), c, side)
     }
@@ -265,6 +283,24 @@ impl Decimal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn digits_change_at_every_power_of_ten() {
+        for n in [0, 1, 2, 18, 19, 127, 399, 400, 1300] {
+            let power = ten(n).into_owned();
+            for (value, digits) in [
+                (&power - 1, n.max(1)),
+                (power.clone(), n + 1),
+                (-&power, n + 1),
+            ] {
+                assert_eq!(Decimal::new(value, 0, false).digits(), digits);
+            }
+        }
+        for n in 0..1300 {
+            let value: BigInt = BigInt::from(1u8) << n;
+            let digits = value.to_string().len() as i32;
+            assert_eq!(Decimal::new(value, 0, false).digits(), digits);
+        }
+    }
     #[test]
     fn exact_conversion_and_signed_directed_rounding() {
         for value in [
