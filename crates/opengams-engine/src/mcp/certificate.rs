@@ -366,6 +366,30 @@ mod tests {
     }
 
     #[test]
+    fn a_slope_that_does_not_exist_leaves_the_others_their_tolerance() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        // The price y of a factor in excess supply is 0.
+        for term in ["sqrt(y)", "y**0.5", "entropy(y)", "y**0.3*w**0.7"] {
+            for solver in ["mcp", "ipopt"] {
+                let out = crate::run(&crate::Job {
+                    source: format!(
+                        "positive variables p, y, w; equations e1, e2; p.lo=0.01; p.up=9;
+                         p.l=1; w.fx=2; e1.. p*p+p*{term}=e=3.3; e2.. y=g=p-7;
+                         model m/e1.p,e2.y/; option mcp={solver}; solve m using mcp;"
+                    ),
+                    ..Default::default()
+                });
+                let s = &out["solves"][0];
+                assert_eq!(s["model_status"], 1, "{term} {solver} {s}");
+                let p = s["primal"][0].as_f64().unwrap();
+                assert!((p - 3.3f64.sqrt()).abs() < 1e-4, "{term} {solver} {p}");
+            }
+        }
+    }
+
+    #[test]
     fn a_large_slope_on_another_variable_excuses_only_small_residuals() {
         if !opengams_native::precise::available() {
             return;

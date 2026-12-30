@@ -185,16 +185,19 @@ pub(crate) fn slopes(row: &Row, x: &[f64]) -> Option<Slopes> {
             return Some(out);
         }
     }
-    let at = row.evaluate(x)?;
+    let Some(at) = row.evaluate(x) else {
+        // As for sqrt(y) at y = 0. That slope earns no tolerance, but the
+        // others keep theirs.
+        return known.map(|_| out);
+    };
     for (&j, &g) in at.gradient.iter() {
-        if !g.is_finite() {
-            return None;
-        }
         // A column that is not in the written row at all has no slope.
         let ask = known.as_ref().is_none_or(|k| k.get(&j) == Some(&None));
-        if ask {
+        if ask && g.is_finite() {
             out.terms.insert(j, g);
             out.unsure.insert(j);
+        } else if ask && known.is_none() {
+            return None;
         }
     }
     Some(out)
