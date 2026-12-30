@@ -94,6 +94,11 @@ impl Linear {
     }
 }
 
+fn relative(values: &[f64], row_scale: &[f64]) -> f64 {
+    let each = values.iter().zip(row_scale).map(|(v, w)| (v * w).abs());
+    each.fold(0., f64::max)
+}
+
 fn norm(x: &[f64]) -> f64 {
     sum(x.iter().map(|v| v * v)).sqrt()
 }
@@ -218,6 +223,13 @@ impl<'a> Equations<'a> {
         }))
     }
 
+    /// The residual of a point relative to the slopes.
+    fn residual(&mut self, x: &[f64]) -> Option<f64> {
+        let mut at = self.at(x.to_vec())?;
+        let (_, row_scale) = self.slopes(&mut at)?;
+        Some(relative(&at.values, &row_scale))
+    }
+
     /// The largest part of a step that leaves a tenth of the distance to
     /// every bound ahead of it.
     fn reach(&self, x: &[f64], step: &[f64]) -> f64 {
@@ -244,8 +256,7 @@ impl<'a> Equations<'a> {
             let Some((matrix, row_scale)) = self.slopes(&mut at) else {
                 return Ok(None);
             };
-            let residual = at.values.iter().zip(&row_scale);
-            let residual = residual.fold(0f64, |most, (v, w)| most.max((v * w).abs()));
+            let residual = relative(&at.values, &row_scale);
             let steps = self.budget.iterations;
             let found = |at: Point, step| Root {
                 x: at.x,
@@ -303,31 +314,27 @@ fn option(p: &Problem, name: &str, default: f64) -> f64 {
     p.options.get(name).copied().unwrap_or(default)
 }
 
-fn search<'a>(
+fn equations<'a>(
     p: &'a Problem,
     rows: impl IntoIterator<Item = &'a Row>,
     line: usize,
-    start: Vec<f64>,
-) -> Option<(Equations<'a>, Root)> {
+) -> Option<Equations<'a>> {
     let steps = (option(p, "iterlim", 100_000.) as i32 / SHARE).min(STEPS);
-    if steps == 0 {
-        return None;
-    }
     let seconds = option(p, "reslim", 60.) / f64::from(SHARE);
-    let mut equations = Equations::new(p, rows, line, Budget::new(seconds, steps))?;
-    let root = equations.search(start).ok()??;
-    Some((equations, root))
+    Equations::new(p, rows, line, Budget::new(seconds, steps))
 }
 
-/// The point where the search from the start ends. It need not be a root,
-/// and a root need not be a solution.
+/// A root near the start with the number of steps to it. It need not be a
+/// solution.
 pub(crate) fn root<'a>(
     p: &'a Problem,
     rows: impl IntoIterator<Item = &'a Row>,
     line: usize,
     start: Vec<f64>,
-) -> Option<Root> {
-    search(p, rows, line, start).map(|(_, root)| root)
+) -> Option<(Option<Vec<f64>>, i32)> {
+    let root = equations(p, rows, line)?.search(start).ok()??;
+    let found = root.residual <= super::TOL;
+    Some((found.then_some(root.x), root.steps))
 }
 
 /// What the report says about a solution from here.
@@ -358,29 +365,38 @@ pub(super) fn attempt(p: &Problem, s: &Solve) -> Attempt {
         .iter()
         .map(|v| v.initial.max(v.lo).min(v.up))
         .collect();
-    let equations = p.rows.iter().filter(|r| r.sense == "e");
+    let equalities = p.rows.iter().filter(|r| r.sense == "e");
     let cns = s.kind == "cns";
-    // The check allows an absolute error, which can be large in small
-    // units. So a start that passes only stands if no root is found.
-    let passes = cns && square::solved(p, &start).unwrap_or(false);
-    let first = passes.then(|| root_of_system(p, start.clone(), 0));
-    let Some((mut system, root)) = search(p, equations.clone(), s.line, start) else {
-        result.solution = first;
+    let Some(mut system) = equations(p, equalities.clone(), s.line) else {
         return result;
     };
-    result.steps = root.steps;
-    result.solution = if cns {
-        square::solved(p, &root.x)
-            .unwrap_or(false)
-            .then(|| root_of_system(p, root.x.clone(), root.steps))
-            .or(first)
-    } else {
-        system
-            .minimum(s, &root)
-            .filter(|m| quadratic::supports(p, m))
-    };
-    if result.solution.is_none() {
-        result.misfit = system.misfit(&root, equations);
+    let root = system.search(start.clone()).ok().flatten();
+    result.steps = system.budget.iterations;
+    if let Some(root) = root {
+        result.solution = if root.residual > super::TOL {
+            None
+        } else if cns {
+            square::solved(p, &root.x)
+                .unwrap_or(false)
+                .then(|| root_of_system(p, root.x.clone(), root.steps))
+        } else {
+            system
+                .minimum(s, &root)
+                .filter(|m| quadratic::supports(p, m))
+        };
+        if result.solution.is_none() {
+            result.misfit = system.misfit(&root, equalities);
+        }
+    }
+    // The check allows an absolute error, which can be large in small
+    // units. So a start that passes only stands if no root is found. A
+    // row without slopes there proves nothing, as in sqr(x) =e= -1e-8.
+    if cns
+        && result.solution.is_none()
+        && system.residual(&start).is_some_and(|r| r <= super::TOL)
+        && square::solved(p, &start).unwrap_or(false)
+    {
+        result.solution = Some(root_of_system(p, start, 0));
     }
     result
 }
@@ -404,9 +420,6 @@ impl Equations<'_> {
     /// inequalities is a local optimum, with prices from the slopes alone.
     fn minimum(&mut self, s: &Solve, root: &Root) -> Option<Solution> {
         let p = self.p;
-        if root.residual > super::TOL {
-            return None;
-        }
         if let Some((row, price)) = crate::proof::constant_objective(p) {
             if !square::solved(p, &root.x).ok()? {
                 return None;
@@ -456,6 +469,7 @@ impl Equations<'_> {
             regularization: 0.,
         };
         let mut system = System::new(p, s).ok()?;
+        system.limit.seconds = self.budget.left();
         let Ok((2, 1, levels)) = system.verify(p, &mut c, None) else {
             return None;
         };
@@ -602,6 +616,21 @@ mod tests {
             (out["primal"][0].as_f64().unwrap() - 1.8e-3).abs() < 1e-12,
             "{out}"
         );
+    }
+
+    #[test]
+    fn a_flat_equation_without_a_root_is_not_solved() {
+        for limit in ["iterlim=0", "iterlim=1", "iterlim=100", "reslim=0"] {
+            for start in ["0", "1e-5", "1"] {
+                let Some(out) = solve(&format!(
+                    "variable x; equation e; x.l={start}; e.. sqr(x)=e=-1e-8;
+                     model m/e/; m.{limit}; solve m using cns;"
+                )) else {
+                    return;
+                };
+                assert_ne!(out["model_status"], 16, "{limit}: {out}");
+            }
+        }
     }
 
     #[test]

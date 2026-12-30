@@ -36,6 +36,9 @@ impl Budget {
             iterations: 0,
         }
     }
+    pub(crate) fn left(&self) -> f64 {
+        (self.seconds - self.started.elapsed().as_secs_f64()).max(0.)
+    }
     pub(crate) fn time(&self) -> std::result::Result<(), Stop> {
         if self.started.elapsed().as_secs_f64() > self.seconds {
             Err(Stop::Time)
@@ -162,11 +165,11 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         // Between its bounds a column meets its row as an equation.
         let open = |r: &&crate::generate::Row| r.pair.is_none_or(|j| p.cols[j].lo != p.cols[j].up);
         let rows = p.rows.iter().filter(open);
-        if let Some(root) = crate::nonlinear::newton::root(p, rows, s.line, x.clone()) {
-            newton = root.steps;
-            if certificate::solved(p, &root.x) {
-                let mut result = finish(p, s, root.x, 1, root.steps)?;
-                result.message = crate::nonlinear::newton::message(root.steps);
+        if let Some((root, steps)) = crate::nonlinear::newton::root(p, rows, s.line, x.clone()) {
+            newton = steps;
+            if let Some(root) = root.filter(|x| certificate::solved(p, x)) {
+                let mut result = finish(p, s, root, 1, steps)?;
+                result.message = crate::nonlinear::newton::message(steps);
                 if direct {
                     result.solver = "ipopt".into();
                 }

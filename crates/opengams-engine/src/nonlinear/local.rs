@@ -115,6 +115,11 @@ impl System {
         }
     }
 
+    fn has_redundant_rows(&self, face: &Face) -> bool {
+        let count = |flags: &[bool], value| flags.iter().filter(|&&v| v == value).count();
+        count(&face.equal, true) > count(&face.fixed, false)
+    }
+
     fn time_left(&self) -> Result<()> {
         if self.remaining() > 0. {
             Ok(())
@@ -219,6 +224,13 @@ impl System {
             return Err(Diagnostic::gap(
                 self.line,
                 "non-finite reduced Hessian direction",
+            ));
+        }
+        // IPOPT refuses more equations than free columns. So no restart
+        // could show that a flat direction leads back to this point.
+        if !modes.flat.is_empty() && self.has_redundant_rows(&face) {
+            return Ok(Minimum::Rejected(
+                "redundant equations preclude restarts near a flat nonlinear point",
             ));
         }
         let probe = self.probe(p, c, at, &face, &modes)?;
