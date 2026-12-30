@@ -195,9 +195,7 @@ impl Runtime<'_> {
         } else {
             &mut self.eqs
         };
-        let f = target
-            .entry(name.clone())
-            .or_insert_with(|| Fields::new(item, domain.clone()));
+        let f = target.slot(name, || Fields::new(item, domain.clone()));
         f.domain = domain;
         f.declared_domain |= !item.domain.is_empty();
         if f.description.is_empty() {
