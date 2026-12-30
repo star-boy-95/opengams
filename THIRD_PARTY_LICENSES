@@ -340,10 +340,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 opengams-fast Python binding
 
-PyO3, pyo3-ffi, memoffset, once_cell, cfg-if, portable-atomic and
+PyO3, pyo3-ffi, once_cell, cfg-if, portable-atomic and
 windows-link use the MIT license reproduced above. The wheel includes a CycloneDX dependency inventory.
 Copyright (c) 2023-present PyO3 Project and Contributors. https://github.com/PyO3
-Copyright (c) 2017 Gilad Naaman (memoffset)
 Copyright (c) 2014 Alex Crichton (cfg-if)
 portable-atomic https://github.com/taiki-e/portable-atomic
 Copyright (c) Microsoft Corporation (windows-link)
