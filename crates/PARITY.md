@@ -103,3 +103,39 @@ These verdicts are written by hand and kept by the report.
 - **random-review, 148.** Intended. In 122 cancellation models Python
   confirms a false optimum and Rust withholds it. In the other 26 neither
   engine confirms an optimum and the unconfirmed point or bound differs.
+- **Rust proves infeasibility, Python withholds.** Correct in Rust.
+  `OffsetTests` (12 programs) and the CNS half of `test_lost_constants` (12)
+  have no solution, for example `x =g= (1e16+1)-1e16` with `x =e= 0`.
+- **Rust finds the better answer.** `47c9bcd5908e` (`TestIPOPT`,
+  shifted variables) ends in the exact endpoint of the interval, a true
+  optimum of `1e14 - sqr(x-1e6)`. The audit flags it because Python withholds
+  its verdict. `a8f4f0d10466` stops at the node limit with a valid integer
+  solution, where Python keeps an infeasible point.
+- **Other solver, both withhold.** `c6bf023c3b8a` and `8eca2a3a8dc4` are
+  unbounded. Python names IPOPT and Rust the built-in solver.
+- **Error line.** `6329fb59894b` names line 1 and Python line 0.
+  `b0f66941d7c6` is refused at line 2 only because the replay confines Rust
+  to its work directory.
+- **Time limit.** `b833b984cb77` and `519c88670770` stop after a fraction of a
+  second. What they have found by then depends on the load of the machine.
+
+## Tolerances
+
+A verdict means that the point satisfies rows, bounds and integrality within
+the feasibility tolerance and that the bound agrees within the gap tolerance.
+It is not a proof in exact arithmetic. Both engines work this way, like the
+solvers they call. Models whose data are smaller than the tolerance can
+therefore get a verdict that exact arithmetic would refuse:
+
+```gams
+positive variables x, y; variable z; equations o, a, b; x.up = 500;
+o.. z =e= x;
+a.. y =l= x;
+b.. y =g= 1.000000000001*x;
+model m /all/; solve m using lp maximizing z;
+```
+
+In exact arithmetic `x = 0` is the only solution. Both engines report 500,
+because that point violates `b` by only 5e-10. Write such a model in units in which its data are
+near 1. The same holds for bounds that contradict each other by less than the
+tolerance, and for integer variables with bounds that close to an integer.
