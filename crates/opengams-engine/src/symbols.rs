@@ -129,6 +129,10 @@ impl<T> Table<T> {
     pub fn keys(&self) -> impl Iterator<Item = &String> {
         self.iter().map(|(name, _)| name)
     }
+    /// Names in the order in which they entered the table.
+    pub fn declared(&self) -> Vec<&String> {
+        self.entries.iter().map(|(name, _)| name).collect()
+    }
 }
 
 impl<T> std::ops::Index<&str> for Table<T> {
