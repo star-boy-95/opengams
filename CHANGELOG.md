@@ -7,12 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
+This version adds an optional engine written in Rust that runs large models faster. Python stays the default. With `opengams run`, generated large models and a loop of 500 solves were 1.6 to 4 times faster than in Python 0.6.5, with about as much memory. Small models, one long solve and large tables without a solve gain little or take longer. It also corrects two faults in both engines. **Please run models again that balance a social accounting matrix with one balance equation for every account, or that returned an unexpected "infeasible" for such a table, and equilibrium models in which terms cancel almost completely.** In a complete MANAGE test for Ghana, all 114 solves in the Rust engine have the same status and values as in 0.6.5. The solver library `opengams-ipopt` stays at 0.6.5.
+
 ### Added
 
 - **Optional Rust engine (`opengams-fast`).** A new engine written in Rust can run large models faster, while Python remains the default. Install it with `pip install --upgrade "opengams[fast]"`, turn it on with `OPENGAMS_BACKEND=auto` (or `rust`), and check which engine is active with `opengams doctor`. With `auto`, programs that use a feature Rust does not yet support switch back to Python with a message, unless an external command has already run or file changes cannot be undone safely. Ready-made packages cover 64-bit Windows, macOS 14+ on Apple processors, and Linux (x86-64 and ARM64, glibc 2.28+). See the [Rust engine guide](docs/RUST_ENGINE.md).
 
+### Changed
+
+- Square systems (`cns`) take longer to check in the Python engine, because the slopes of each equation are now computed exactly: about 30 % more time for the baseline of MANAGE for Ghana. The Rust engine needs 36 seconds for it, Python 225, and 169 in 0.6.5.
+- `opengams solvers` shows the solvers of the engine that is switched on, and marks installed ones that work only with Python.
+
 ### Fixed
 
+- **Equilibrium models (`mcp`) and square systems (`cns`)** could be reported as solved at a wrong point if terms cancel almost completely, as in `(1e16 + 1 - 1e16)*x`. The check allowed too large a remainder, because it used the rounded coefficient. It now uses the slope of the equation as written. In badly scaled models, where another variable has to move by only about 1e-8 to hide the error, this can still happen.
 - **Balancing a social accounting matrix** could end with a wrong result in every version so far, above all if each account has its own balance equation: "locally optimal" far from the optimum, or "infeasible" for a table that can be balanced. One of these balances follows from the others, so their prices are fixed only up to a constant. IPOPT could return prices of 1e11 and more, in which the slope of the objective is lost to rounding. For models with linear equations and a separable convex objective, such as least squares, relative squares or cross entropy, OpenGAMS now looks for the optimum itself where that of IPOPT is not proven, and gives it if a duality gap proves it. This also solves many tables with large or very different cells that ended without a solution. In other models such a point gets model status 7 if smaller prices do not confirm it.
 - A model with only linear equations beside its objective is called infeasible only if a linear program finds no solution either.
 

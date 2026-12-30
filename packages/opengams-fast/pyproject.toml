@@ -7,7 +7,7 @@ name = "opengams-fast"
 dynamic = ["version"]
 requires-python = ">=3.10"
 # An older core would ignore the engine without a message.
-dependencies = ["opengams==0.6.5"]
+dependencies = ["opengams==0.7.0"]
 license = "MIT AND ISC AND Zlib AND LGPL-3.0-or-later"
 license-files = ["LICENSE", "THIRD_PARTY_LICENSES", "licenses/*.txt", "python/opengams_fast/_libs/COPYING*"]
 description = "Optional whole-program engine for OpenGAMS"
