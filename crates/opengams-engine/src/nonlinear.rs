@@ -475,7 +475,7 @@ pub fn solve(
         mut result,
         flat,
         disputed,
-    } = scaling::decide(p, s, automatic, targets)?;
+    } = scaling::decide(p, s, automatic, targets, false)?;
     if disputed {
         return Ok(result);
     }
@@ -512,10 +512,10 @@ pub fn solve(
     Ok(result)
 }
 
-/// One run of IPOPT on a model in other units. The caller repeats every
-/// check in the original units.
-pub(crate) fn search(p: &Problem, s: &Solve) -> Result<Solution> {
-    Ok(scaling::decide(p, s, false, None)?.result)
+/// The ordinary verdict of IPOPT on a model in other units, without any
+/// refinement. The caller repeats every check in the original units.
+pub(crate) fn search(p: &Problem, s: &Solve, near_bound: bool) -> Result<Solution> {
+    Ok(scaling::decide(p, s, false, None, near_bound)?.result)
 }
 
 /// A candidate in tiny objective units can seed a second search. It is

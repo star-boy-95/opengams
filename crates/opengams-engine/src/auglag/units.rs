@@ -198,8 +198,6 @@ impl<'a> Point<'a> {
 pub(super) enum Scale {
     Original,
     Start,
-    /// Assess the initial and returned points in the same units.
-    AfterSolve,
 }
 
 /// A retry has its own search coordinates. Discard its prices and fit
@@ -266,8 +264,8 @@ fn objective_size(p: &Problem, row: usize, coef: f64, trial: Option<&[f64]>) -> 
     size
 }
 
-fn objective_factor(p: &Problem, row: usize, coef: f64, trial: Option<&[f64]>) -> f64 {
-    let size = objective_size(p, row, coef, trial);
+fn objective_factor(p: &Problem, row: usize, coef: f64) -> f64 {
+    let size = objective_size(p, row, coef, None);
     if size > 1e-100 && size < 1e-2 {
         1. / size
     } else {
@@ -397,20 +395,7 @@ impl Retry {
         }
         let factor = match scale {
             Scale::Original => 1.,
-            Scale::Start => objective_factor(&p, row, coef, None),
-            Scale::AfterSolve if units.is_empty() => {
-                // A power of two at least as large as the desired scale
-                // keeps binary coefficients exact when the independent
-                // solver collects an outer product into an inner sum.
-                let k = objective_factor(model.p, row, coef, Some(start));
-                if p.rows[row].affine.is_some() {
-                    k
-                } else {
-                    let lower = f64::from_bits(k.to_bits() & (0x7ff_u64 << 52));
-                    if lower < k { lower * 2. } else { lower }
-                }
-            }
-            Scale::AfterSolve => return None,
+            Scale::Start => objective_factor(&p, row, coef),
         };
         if factor != 1. {
             ObjectiveScale { row, coef, factor }.apply(&mut p);
@@ -451,10 +436,6 @@ impl Retry {
             });
         }
         Some(m)
-    }
-
-    pub(super) fn scaled(&self) -> bool {
-        self.factor != 1.
     }
 
     pub(super) fn restore(&self, mut x: Vec<f64>) -> Option<Vec<f64>> {
