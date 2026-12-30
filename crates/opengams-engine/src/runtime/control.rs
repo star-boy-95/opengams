@@ -37,7 +37,7 @@ impl Runtime<'_> {
                 otherwise,
             } => {
                 for (test, body) in branches {
-                    if self.condition(*test, env)? {
+                    if self.holds(*test, env)? {
                         return self.block(body, env);
                     }
                 }
@@ -105,7 +105,7 @@ impl Runtime<'_> {
 
     fn all(&self, conditions: &[Id], env: &Env) -> Result<bool> {
         for &id in conditions {
-            if !self.condition(id, env)? {
+            if !self.holds(id, env)? {
                 return Ok(false);
             }
         }
@@ -206,8 +206,10 @@ impl Runtime<'_> {
         let mut n = 0usize;
         match kind {
             Loop::Domain(id) => {
+                self.check_loop(*id, env, line)?;
                 let domain = Domain::build(self, &[*id], env, true, line)?;
                 let mut scope = env.clone();
+                let mut checked = false;
                 let mut size = 1usize;
                 let mut values = Vec::new();
                 for axis in &domain.axes {
@@ -245,6 +247,9 @@ impl Runtime<'_> {
                         for (axis, &x) in domain.axes.iter().zip(key) {
                             scope.bind(axis, vec![x], false);
                         }
+                        if !std::mem::replace(&mut checked, true) {
+                            self.check_loop_conditions(&domain, env)?;
+                        }
                         if domain.accepts(self, &mut scope)?
                             && !self.pass(line, body, &mut scope)?
                         {
@@ -263,6 +268,9 @@ impl Runtime<'_> {
                             slot.clone_from(&values[n][positions[n]]);
                         }
                     }
+                    if !std::mem::replace(&mut checked, true) {
+                        self.check_loop_conditions(&domain, env)?;
+                    }
                     if domain.accepts(self, &mut scope)? && !self.pass(line, body, &mut scope)? {
                         break;
                     }
@@ -276,7 +284,7 @@ impl Runtime<'_> {
                 }
             }
             Loop::While(cond) => {
-                while self.condition(*cond, env)? {
+                while self.holds(*cond, env)? {
                     check("while", n)?;
                     n += 1;
                     if !self.pass(line, body, env)? {
@@ -287,7 +295,7 @@ impl Runtime<'_> {
             Loop::Repeat(cond) => loop {
                 check("repeat", n)?;
                 n += 1;
-                if !self.pass(line, body, env)? || self.condition(*cond, env)? {
+                if !self.pass(line, body, env)? || self.holds(*cond, env)? {
                     break;
                 }
             },
@@ -304,10 +312,10 @@ impl Runtime<'_> {
                         format!("for-loop control variable '{name}' must be a scalar parameter"),
                     ));
                 }
-                let start = self.eval(*start, env)?;
-                let end = self.eval(*end, env)?;
+                let start = self.number(*start, env)?;
+                let end = self.number(*end, env)?;
                 let by = match step {
-                    Some(id) => self.eval(*id, env)?,
+                    Some(id) => self.number(*id, env)?,
                     None => 1.,
                 };
                 if !start.is_finite() || !end.is_finite() || !by.is_finite() {

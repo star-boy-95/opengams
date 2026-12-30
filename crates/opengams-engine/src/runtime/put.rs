@@ -38,7 +38,7 @@ fn status(number: f64, model: bool) -> String {
 
 impl Runtime<'_> {
     fn whole(&self, id: Id, env: &Env, line: usize, low: usize, what: &str) -> Result<usize> {
-        let x = self.eval(id, env)?;
+        let x = self.number(id, env)?;
         let n = x.round_ties_even();
         if !n.is_finite() || n < low as f64 || n > 32767. {
             return Err(Diagnostic::eval(line, format!("Invalid put {what} {x:?}")));
@@ -47,7 +47,7 @@ impl Runtime<'_> {
     }
     fn put_value<'i>(&'i self, id: Id, env: &Env, file: &Output) -> Result<(OutputValue, &'i str)> {
         let number = || -> Result<(OutputValue, &'static str)> {
-            let value = self.eval(id, env)?;
+            let value = self.number(id, env)?;
             if (1e301..f64::INFINITY).contains(&value)
                 && let Some(name) = self
                     .program
@@ -113,11 +113,7 @@ impl Runtime<'_> {
                 status(self.model_value(&r)?, model)
             }
             "" if self.set(name).is_some() && !args.is_empty() => {
-                let s = if self.condition(id, env)? {
-                    "YES"
-                } else {
-                    "NO"
-                };
+                let s = if self.holds(id, env)? { "YES" } else { "NO" };
                 return Ok((OutputValue::Text(s.into()), "set"));
             }
             // A bare variable or equation is its declaration spelling,
@@ -163,7 +159,7 @@ impl Runtime<'_> {
             return Ok(());
         }
         for &id in &p.conditions {
-            if !self.condition(id, env)? {
+            if !self.holds(id, env)? {
                 return Ok(());
             }
         }

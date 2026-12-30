@@ -193,6 +193,19 @@ mod tests {
                 "Non-finite numeric value (inf) in expression",
             ),
             ("x + 1/0 + s =g= 1", "Division by zero"),
+            // Nonlinear functions of variables that cancel come first too.
+            (
+                "log(x-x) =e= -s",
+                "Domain error in log(0.0): argument must be > 0",
+            ),
+            (
+                "log(x-x) =e= na",
+                "Domain error in log(0.0): argument must be > 0",
+            ),
+            (
+                "log(x-x) + 1/0 =e= 1",
+                "Domain error in log(0.0): argument must be > 0",
+            ),
         ] {
             let out = run(&Job {
                 source: format!(
