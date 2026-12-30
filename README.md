@@ -36,7 +36,7 @@ Repeat the second line, which activates the environment, in every new terminal. 
 
 ### Try the optional Rust engine
 
-OpenGAMS has a new, optional engine written in Rust that can run large models faster. Python remains the default in 0.7.0. Install `opengams-fast` in the same virtual environment (`pip install --upgrade "opengams[fast]"`), set `OPENGAMS_BACKEND=auto`, and check with `opengams doctor`. See the [Rust engine guide](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md) for platforms, details and how to switch back.
+OpenGAMS has a new, optional engine written in Rust that can run large models faster. Python remains the default in 0.7. Install `opengams-fast` in the same virtual environment (`pip install --upgrade "opengams[fast]"`), set `OPENGAMS_BACKEND=auto`, and check with `opengams doctor`. See the [Rust engine guide](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md) for platforms, details and how to switch back.
 
 ## Run a model
 

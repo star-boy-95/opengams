@@ -7,9 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-30
+
+This version makes the Python engine faster for large square systems (`cns`), such as the baseline of a CGE model. Results do not change. The solver library `opengams-ipopt` stays at 0.6.5.
+
 ### Changed
 
-- The Python engine checks solutions of large square systems (CNS) faster with NumPy. On a generated model with 9,999 equations, checking the solution took 86% less CPU time and the full solve took 28% less.
+- The Python engine needs about a fifth less time than in 0.7.0 for the baseline of MANAGE for Ghana: 184 seconds instead of 227. That is still about 9 % more than the 169 seconds of 0.6.5, because solutions are checked more exactly since 0.7.0. The gain comes from checking large square systems with NumPy.
+- `opengams-fast` is built with pyo3 0.30.1, the library that connects Rust and Python. GitHub lists two security notices for its older versions. They concern functions that OpenGAMS does not use, so 0.7.0 is not affected.
 
 ## [0.7.0] - 2026-12-30
 

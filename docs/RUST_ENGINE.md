@@ -2,11 +2,11 @@
 
 OpenGAMS 0.7.0 adds a new, optional engine written in Rust (`opengams-fast`). It runs `.gms` programs in place of the Python engine with the same commands, options and Python API.
 
-**Python remains the default in 0.7.0**, even after you install `opengams-fast`. The Rust engine is new, and you turn it on yourself to test it on your models. Later releases plan to make Rust the default once enough models have been tested (see [issue #184](https://github.com/star-boy-95/opengams/issues/184)).
+**Python remains the default in 0.7**, even after you install `opengams-fast`. The Rust engine is new, and you turn it on yourself to test it on your models. Later releases plan to make Rust the default once enough models have been tested (see [issue #184](https://github.com/star-boy-95/opengams/issues/184)).
 
 ## Whom it helps
 
-The Rust engine helps most on **large models with many assignments, loops and solves**, such as multi-year CGE models. On one server, a multi-year CGE project with 39 solves took 36 seconds in Rust and 169 seconds in Python 0.6.5, so Rust was more than four times as fast. The Python engine of 0.7.0 took about 225 seconds, because it checks each equation more exactly. With `opengams run`, generated CGE, energy and growth models and a loop of 500 solves were 1.6 to 4 times faster than Python 0.6.5 on a busy server. They needed about as much memory as in Python, because all results are handed over to Python at the end.
+The Rust engine helps most on **large models with many assignments, loops and solves**, such as multi-year CGE models. On one server, a multi-year CGE project with 39 solves took 36 seconds in Rust and 169 seconds in Python 0.6.5, so Rust was more than four times as fast. The Python engine took 227 seconds in 0.7.0, because it checks each equation more exactly, and takes 184 seconds since 0.7.1. With `opengams run`, generated CGE, energy and growth models and a loop of 500 solves were 1.6 to 4 times faster than Python 0.6.5 on a busy server. They needed about as much memory as in Python, because all results are handed over to Python at the end.
 
 Programs that spend their time in one long solve, in proving the optimum of small integer models, or in Excel files and Python code gain little.
 
