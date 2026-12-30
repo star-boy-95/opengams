@@ -6,7 +6,8 @@ mod threads;
 use self::api::{Api, Ptr, api};
 pub(crate) use self::threads::Session;
 use crate::Result;
-use crate::nonlinear::{Candidate, Evaluate, Options, Problem};
+use crate::nonlinear::{Candidate, Evaluate, Options, Problem, Setting};
+use std::ffi::CString;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -256,7 +257,7 @@ unsafe extern "C" fn progress(
 }
 
 impl Instance {
-    fn configure(&self, o: Options) -> Result<()> {
+    fn configure(&self, o: Options, settings: &[(CString, Setting)]) -> Result<()> {
         let push = if o.near_bound { f64::EPSILON } else { 1e-6 };
         let Self(a, h) = *self;
         // SAFETY: the instance is live and every option string is a static
@@ -282,6 +283,27 @@ impl Instance {
                 && (a.integer)(h, c"max_iter".as_ptr(), o.iterations)
                 && (a.intermediate)(h, progress)
         };
+        // A later value replaces an earlier one.
+        let ok = ok
+            && settings.iter().all(|(name, value)| {
+                // SAFETY: as above. IPOPT copies the name and the text.
+                unsafe {
+                    match value {
+                        // A retry without room at the bounds keeps to them.
+                        Setting::Number(_) | Setting::Integer(_)
+                            if name.as_c_str() == c"bound_relax_factor" && o.bound_relax == 0. =>
+                        {
+                            true
+                        }
+                        Setting::Integer(v) if name.as_c_str() == c"max_iter" => {
+                            (a.integer)(h, name.as_ptr(), o.iterations.min(*v))
+                        }
+                        Setting::Text(v) => (a.string)(h, name.as_ptr(), v.as_ptr()),
+                        Setting::Integer(v) => (a.integer)(h, name.as_ptr(), *v),
+                        Setting::Number(v) => (a.number)(h, name.as_ptr(), *v),
+                    }
+                }
+            });
         if ok {
             Ok(())
         } else {
@@ -338,6 +360,7 @@ fn without_rows(
             upper: p.upper.clone(),
             objective: p.objective,
             hessian: p.hessian.clone(),
+            settings: p.settings.clone(),
             ..Problem::default()
         };
         run(&free, x, &mut Constant { eval, rows }, options)?
@@ -356,18 +379,8 @@ fn without_rows(
     Ok(out)
 }
 
-pub(super) fn run(
-    p: &Problem,
-    x: &[f64],
-    eval: &mut dyn Evaluate,
-    options: Options,
-) -> Result<Candidate> {
-    if p.jacobian.is_empty() && !p.row_lower.is_empty() {
-        return without_rows(p, x, eval, options);
-    }
-    let api = api()?;
-    let _session = session(api)?;
-    let n = x.len();
+fn create(api: &'static Api, p: &Problem) -> Result<Instance> {
+    let n = p.lower.len();
     let m = p.row_lower.len();
     // SAFETY: Problem::validate checks each array length, integer conversion,
     // row/column index and Hessian orientation. The bounds are inputs only.
@@ -392,8 +405,39 @@ pub(super) fn run(
     if handle.is_null() {
         return Err("cannot create IPOPT instance");
     }
-    let instance = Instance(api, handle);
-    instance.configure(options)?;
+    Ok(Instance(api, handle))
+}
+
+/// IPOPT itself knows the names, types and values of its options.
+pub(super) fn accepts(setting: (CString, Setting)) -> Result<bool> {
+    let api = api()?;
+    let _session = session(api)?;
+    let p = Problem {
+        lower: vec![0.],
+        upper: vec![1.],
+        settings: vec![setting],
+        ..Problem::default()
+    };
+    let instance = create(api, &p)?;
+    instance.configure(Options::default(), &[])?;
+    Ok(instance.configure(Options::default(), &p.settings).is_ok())
+}
+
+pub(super) fn run(
+    p: &Problem,
+    x: &[f64],
+    eval: &mut dyn Evaluate,
+    options: Options,
+) -> Result<Candidate> {
+    if p.jacobian.is_empty() && !p.row_lower.is_empty() {
+        return without_rows(p, x, eval, options);
+    }
+    let api = api()?;
+    let _session = session(api)?;
+    let n = x.len();
+    let m = p.row_lower.len();
+    let instance = create(api, p)?;
+    instance.configure(options, &p.settings)?;
     let mut primal = x.to_vec();
     let mut values = vec![0.; m.max(1)];
     let mut objective = 0.;
@@ -414,7 +458,7 @@ pub(super) fn run(
     // valid for this entire synchronous call. The handle is freed on return.
     let status = unsafe {
         (api.solve)(
-            handle,
+            instance.1,
             primal.as_mut_ptr(),
             values.as_mut_ptr(),
             &mut objective,

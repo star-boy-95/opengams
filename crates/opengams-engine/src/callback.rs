@@ -41,6 +41,7 @@ fn solution(reply: &Value, p: &Problem) -> Option<(Solution, f64)> {
         Solution {
             solver: reply["solver"].as_str()?.into(),
             message: reply["message"].as_str()?.into(),
+            asked: reply["asked"].as_u64(),
             model_status: status("model_status")?,
             solve_status: status("solve_status")?,
             objective: optional("objective")?,

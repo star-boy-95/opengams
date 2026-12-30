@@ -174,6 +174,7 @@ def result(item):
         objective_value=number(item["objective"]), best_bound=number(item["best_bound"]),
         mip_gap=number(item["mip_gap"]), nodes=item["nodes"], iterations=report["iterations"],
         solve_time=report["solve_time"], message=report["message"],
+        degenerate=item.get("degenerate", False), rejected=item.get("rejected", False),
         **{k: list(map(number, item[k])) for k in ("primal", "reduced_costs", "equation_levels", "duals")},
     )
 

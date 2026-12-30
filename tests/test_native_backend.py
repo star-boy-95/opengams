@@ -1024,6 +1024,32 @@ loop(i, d(i) = d(i) + 1; solve m using lp minimizing z;); scalar q; q = z.l;"""
                     expected = run(solve, record)
                 self.assertEqual(run(solve, record), expected)
 
+    def test_functions_with_solves_in_the_background(self):
+        source = """set k / 1*2 /; parameter h(k), r; variable x, z; equation e; e.. z =g= x; model m / all /;
+            m.solveLink = %d;
+            loop(k, x.lo = ord(k); solve m using lp min z; h(k) = m.handle; );
+            repeat r = smin(k, handleStatus(h(k))); until r = 2;
+            r = handleCollect(h('2')); display z.l; r = handleSubmit(h('1'));
+            repeat r = handleStatus(h('1')); until r = 2;
+            r = handleCollect(h('1')); display z.l;"""
+
+        def run(link):
+            asked, told = [], []
+
+            def solver(problem, name):
+                asked.append(max(v.lower for v in problem.variables))
+                return replace(opengams.solve_problem(problem, name), message=f"mine {asked[-1]}")
+
+            rt = opengams.GAMSRuntime(solve_callback=solver, record_solve=lambda rec: told.append((rec.line, rec.result.message)))
+            ctx = rt.run_source(source % link)
+            return sorted(asked), told, [s.result.message for s in ctx.solves], [d.data for d in ctx.displays]
+
+        for link in (3, 6):
+            with self.subTest(link=link):
+                with backend("python"):
+                    expected = run(link)
+                self.assertEqual(run(link), expected)
+
     def test_an_error_of_the_callers_function_reaches_the_caller(self):
         class Own(Exception):
             pass
@@ -1208,13 +1234,36 @@ class PythonModels(unittest.TestCase):
         def tuned(**options):
             return replace(problem, options={**problem.options, "ipopt_options": options})
 
-        with backend("rust"):
-            self.assertAlmostEqual(opengams.solve_problem(tuned(tol=1e-10, constr_viol_tol=1e-10)).objective_value, 0)
-            with self.assertRaisesRegex(NotSupportedError, "ipopt_options"):
-                opengams.solve_problem(tuned(mu_init=0.1))
-        with backend("auto"), contextlib.redirect_stderr(io.StringIO()) as log:
-            self.assertTrue(opengams.solve_problem(tuned(mu_init=0.1)).is_optimal)
-        self.assertRegex(log.getvalue(), "^OpenGAMS: using Python .ipopt_options")
+        seen = set()
+        for options in (dict(tol=1e-10, constr_viol_tol=1e-10), dict(mu_init=1e-6), dict(max_iter=2),
+                        dict(mu_strategy="adaptive", BOUND_RELAX_FACTOR=1e-8), dict(hessian_approximation="limited-memory")):
+            with self.subTest(options):
+                with backend("python"):
+                    expected = opengams.solve_problem(tuned(**options))
+                with backend("rust"):
+                    result = opengams.solve_problem(tuned(**options))
+                self.assertAlmostEqual(result.objective_value, 0)
+                self.assertEqual(result.model_status, expected.model_status)
+                if "max_iter" not in options:  # then the second solver goes on
+                    self.assertEqual(result.iterations, expected.iterations)
+                seen.add(result.iterations)
+        self.assertGreater(len(seen), 1)
+        for option in (dict(nosuch=1), dict(tol=1), dict(mu_strategy="wrong"), dict(tol=True)):
+            with self.subTest(option):
+                name, = option
+                with backend("rust"), self.assertRaisesRegex(NotSupportedError, name):
+                    opengams.solve_problem(tuned(**option))
+                with backend("auto"), contextlib.redirect_stderr(io.StringIO()) as log:
+                    with self.assertRaisesRegex((OpenGAMSError, TypeError), f"(rejected )?option '{name}'"):
+                        opengams.solve_problem(tuned(**option))
+                self.assertRegex(log.getvalue(), "^OpenGAMS: using Python .*IPOPT option")
+
+    def test_a_flat_point_is_marked(self):
+        for power, flat in ((2, False), (4, True)):
+            source = f"Variable x, z; Equation e; e.. z =e= power(x, {power}); Model m /e/; Solve m using nlp min z;"
+            for mode in ("python", "rust"):
+                with self.subTest(power=power, mode=mode), backend(mode):
+                    self.assertIs(opengams.run_gams(source).solves[0].result.degenerate, flat)
 
 
 class StartTests(unittest.TestCase):

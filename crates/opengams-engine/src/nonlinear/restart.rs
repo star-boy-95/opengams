@@ -56,6 +56,7 @@ fn square(
     targets: Option<IpoptTolerances>,
 ) -> Result<Solution> {
     if !matches!(s.kind.as_str(), "cns" | "nlp")
+        || !p.ipopt.is_empty()
         || !matches!(first.model_status, 5 | 6 | 7 | 12)
         || matches!(first.solve_status, 2 | 3)
         || p.cols.len().max(p.rows.len()) > SMALL

@@ -23,6 +23,12 @@ pub struct Solution {
     pub solver: String,
     /// Additional diagnostics for host-facing solve reports.
     pub message: String,
+    /// A local optimum with directions of no clear curvature.
+    pub degenerate: bool,
+    /// The descent check ruled this point out.
+    pub rejected: bool,
+    /// The number of the caller's answer.
+    pub asked: Option<u64>,
     /// Diagnostics at the final stationarity check, before small prices
     /// are rounded to zero for the modeling language.
     pub local_check: Option<LocalCheck>,
@@ -246,10 +252,19 @@ impl Solution {
             .iter()
             .map(|r| json!([r.name, labels.key(&r.key)]))
             .collect::<Vec<_>>();
-        json!({"model":s.name,"line":s.line,"type":s.kind,"solver":self.solver,"solve_status":self.solve_status,"model_status":self.model_status,
+        let mut out = json!({"model":s.name,"line":s.line,"type":s.kind,"solver":self.solver,"solve_status":self.solve_status,"model_status":self.model_status,
             "objective":self.objective.map(number),"best_bound":self.bound.map(number),"mip_gap":self.gap.map(number),
             "columns":columns,"rows":rows,"primal":values(&self.primal),"reduced_costs":values(&self.reduced),
-            "equation_levels":values(&self.levels),"duals":values(&self.duals)})
+            "equation_levels":values(&self.levels),"duals":values(&self.duals)});
+        for (name, holds) in [("degenerate", self.degenerate), ("rejected", self.rejected)] {
+            if holds {
+                out[name] = json!(true);
+            }
+        }
+        if let Some(n) = self.asked {
+            out["asked"] = json!(n);
+        }
+        out
     }
 }
 impl Solution {

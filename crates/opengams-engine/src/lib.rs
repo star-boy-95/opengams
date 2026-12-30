@@ -72,6 +72,10 @@ pub struct IpoptTolerances {
     pub constr_viol_tol: f64,
 }
 
+/// Options for IPOPT itself in the order of the caller. The JSON type of a
+/// value decides which kind of option it is.
+pub type IpoptOptions = Vec<(String, Value)>;
+
 /// Full observations are the default for the parity CLI. A host that
 /// needs just solve reports and files can skip materializing every symbol.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -124,6 +128,7 @@ pub struct Options {
     pub host_solvers: Vec<String>,
     /// Keys are lower-case model names. A star supplies the default.
     pub ipopt_tolerances: std::collections::BTreeMap<String, IpoptTolerances>,
+    pub ipopt_options: IpoptOptions,
     pub param_overrides: Option<Value>,
     /// The state that the program starts from.
     pub context: Option<Context>,
@@ -163,6 +168,7 @@ impl Default for Options {
             solver: None,
             host_solvers: Vec::new(),
             ipopt_tolerances: Default::default(),
+            ipopt_options: Vec::new(),
             param_overrides: None,
             context: None,
             system_inputs: None,

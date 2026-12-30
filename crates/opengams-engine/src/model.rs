@@ -445,10 +445,6 @@ impl Runtime<'_> {
             + 1.;
         let generated = ready - start;
         if !self.check_only && crate::grid::asynchronous(link) {
-            if ask {
-                let why = "a solve callback together with asynchronous solves";
-                return Err(Diagnostic::gap(stmt.line, why));
-            }
             let task = crate::grid::Task {
                 s: stmt.clone(),
                 p,

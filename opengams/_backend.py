@@ -11,6 +11,7 @@ import re
 import shutil
 import sys
 from collections import deque
+from collections.abc import Mapping
 from contextlib import contextmanager
 from importlib.util import find_spec
 from pathlib import Path
@@ -183,10 +184,24 @@ def run(rt, source, *, manage_targets=None, on_report=None):
         rt.ctx.log = out["log"]
         rt.ctx.values_read = out["values_read"]
     if callbacks:
-        callbacks.finish(rt.ctx, out.get("error"))
+        callbacks.finish(rt.ctx, out.get("solves", ()), out.get("error"))
     if "error" in out:
         raise diagnostic(out["error"])
     return rt.ctx
+
+
+def _ipopt_options(given):
+    """The caller's options for IPOPT as pairs. The type of a value decides which kind of option it is."""
+    pairs = []
+    for name, value in given.items() if isinstance(given, Mapping) else ():
+        name = str(name)
+        if name.lower() == "bound_relax_factor" or name.lower() == "max_iter" and isinstance(value, int):
+            name = name.lower()  # as in the Python engine
+        if not (isinstance(value, str) or type(value) is int and abs(value) < 2**31
+                or type(value) is float and math.isfinite(value)):
+            raise NotSupportedError(f"the value {value!r} of the IPOPT option {name} works only with the Python engine")
+        pairs.append((name, value))
+    return pairs
 
 
 def solve(problem, solver=None, *, written=False):
@@ -201,16 +216,14 @@ def solve(problem, solver=None, *, written=False):
 
     rt = runtime(solver)
     try:
-        tolerances = problem.options.get("ipopt_options") or {}
-        if tolerances and tolerances.keys() != {"tol", "constr_viol_tol"}:
-            raise NotSupportedError("ipopt_options other than tol together with constr_viol_tol work only with the Python engine")
+        ipopt_options = _ipopt_options(problem.options.get("ipopt_options"))
         source = program(problem, rt, written)
     except NotSupportedError as exc:
         if mode == "auto":
             fallback(exc.message)
             return None
         raise NotSupportedError(f"Not supported by the Rust engine: {exc.message}") from exc
-    out = _attempt(rt, source, {"m": tolerances} if tolerances else None, output="detailed")
+    out = _attempt(rt, source, output="detailed", ipopt_options=ipopt_options)
     if out is None:
         return None
     if "error" in out:  # its line is one of the generated program

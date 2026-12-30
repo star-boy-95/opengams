@@ -43,7 +43,8 @@ class Callbacks:
     def __init__(self, rt):
         self.rt = rt
         self.known = ExecutionContext()  # names and labels, for the names of variables
-        self.solved = []  # what the callback returned, unless record_solve takes it
+        self.solved = {}  # what the callback returned for each request, until it is recorded
+        self.asked = 0
         self.latest = {}  # problem and result of each model
         self.error = None
 
@@ -76,9 +77,8 @@ class Callbacks:
         item = message["solve"]
         problem = results.problem(self.known, item)
         result = self.rt.solve_callback(problem, message["solver"])
-        self.latest[item["model"]] = problem, result
-        if self.rt.record_solve is None:
-            self.solved.append((problem, result))
+        self.asked += 1
+        self.solved[self.asked] = problem, result
         sizes = {"primal": problem.num_vars, "reduced_costs": problem.num_vars,
                  "equation_levels": problem.num_eqs, "duals": problem.num_eqs}
         for name, size in sizes.items():
@@ -89,22 +89,25 @@ class Callbacks:
             for name, value in (("objective", result.objective_value), ("best_bound", result.best_bound), ("mip_gap", result.mip_gap))
         }
         return {
-            "solver": result.solver_name, "message": result.message or "",
+            "asked": self.asked, "solver": result.solver_name, "message": result.message or "",
             "model_status": result.model_status.value, "solve_status": result.solve_status.value,
             "iterations": int(result.iterations), "nodes": int(result.nodes), "solve_time": float(result.solve_time),
             **optional, **{name: list(map(results.pack, getattr(result, name))) for name in sizes},
         }
 
     def _record(self, item):
-        if self.rt.solve_callback is None or self.rt.check_only:
+        if "asked" in item:  # with solves in the background, not always the latest answer
+            self.latest[item["model"]] = self.solved.pop(item["asked"])
+        else:
             self.latest[item["model"]] = results.problem(self.known, item), results.result(item)
         self.rt.record_solve(SolveRecord(item["line"], item["model"], *self.latest[item["model"]]))
         return {}
 
-    def finish(self, ctx, diagnostic):
+    def finish(self, ctx, solves, diagnostic):
         """Leave the caller's own objects in the context, and pass on its error."""
-        for record, (problem, result) in zip(ctx.solves[len(ctx.solves) - len(self.solved):], self.solved):
-            record.problem, record.result = problem, result
+        for record, item in zip(ctx.solves[len(ctx.solves) - len(solves):], solves):
+            if "asked" in item:
+                self.latest[item["model"]] = record.problem, record.result = self.solved[item["asked"]]
         for name, (problem, result) in self.latest.items():
             ctx.models[name].last_problem, ctx.models[name].last_result = problem, result
         if self.error is not None:

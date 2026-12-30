@@ -1,6 +1,7 @@
 //! Checked problem layout and a solver-independent callback interface.
 //! Bounds and derivatives refer to the unscaled rows given to IPOPT.
 use crate::Result;
+use std::ffi::CString;
 
 #[derive(Default, Debug)]
 pub struct Problem {
@@ -12,6 +13,16 @@ pub struct Problem {
     pub jacobian: Vec<[i32; 2]>,
     /// Lower triangle only. Repeated entries are summed by IPOPT.
     pub hessian: Vec<[i32; 2]>,
+    /// The caller's own options. They come after the usual ones.
+    pub settings: Vec<(CString, Setting)>,
+}
+
+/// IPOPT wants the type that belongs to an option.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Setting {
+    Text(CString),
+    Integer(i32),
+    Number(f64),
 }
 
 pub trait Evaluate {
@@ -72,6 +83,19 @@ pub fn ready() -> Result<()> {
     #[cfg(not(any(unix, windows)))]
     {
         Err("IPOPT is not supported on this system")
+    }
+}
+
+/// Whether IPOPT takes an option of the caller.
+pub fn accepts(name: CString, value: Setting) -> Result<bool> {
+    #[cfg(any(unix, windows))]
+    {
+        crate::ipopt::accepts((name, value))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (name, value);
+        ready().map(|_| false)
     }
 }
 
@@ -171,6 +195,7 @@ mod tests {
             row_upper: vec![0.],
             jacobian: vec![[0, 0], [0, 1]],
             hessian: vec![[0, 0]],
+            settings: vec![],
         }
     }
 

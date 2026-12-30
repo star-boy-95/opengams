@@ -122,6 +122,22 @@ impl Grid {
         Ok(())
     }
 
+    /// The caller has solved the model already.
+    fn solved(&mut self, answer: Answer, link: u8) -> u64 {
+        self.last += 1;
+        let entry = Entry {
+            model: answer.task.s.name.clone(),
+            link,
+            deleted: Arc::default(),
+            answer: Some(Rc::new(answer)),
+            hidden: self.controlled,
+            collected: false,
+            reported: false,
+        };
+        self.jobs.insert(self.last, entry);
+        self.last
+    }
+
     fn start(&mut self, task: Task, link: u8, limit: usize) -> Result<u64> {
         if cfg!(target_family = "wasm") {
             return Err(Diagnostic::gap(
@@ -263,11 +279,17 @@ impl Grid {
         0.
     }
 
-    fn resubmit(&mut self, handle: f64) -> Result<f64> {
+    fn resubmit(&mut self, handle: f64, asked: Option<Rc<Answer>>) -> Result<f64> {
         let id = handle as u64;
         let (code, why) = if !functions::valid(handle) {
             (1., "not a handle")
         } else if let Some(entry) = self.jobs.get_mut(&id) {
+            if asked.is_some() {
+                entry.answer = asked;
+                entry.reported = false;
+                entry.collected = false;
+                return Ok(0.);
+            }
             if !entry.hidden
                 && let Some(answer) = &entry.answer
                 && let Some(pool) = &mut self.pool
@@ -294,6 +316,27 @@ impl Grid {
 }
 
 impl Runtime<'_> {
+    /// A function of the caller solves in its own thread, so its answer is
+    /// there when the program goes on.
+    fn ask_answer(&self, task: Task) -> Result<Answer> {
+        let (result, solved) = self.ask_solution(&task.s, &task.p, task.solver.requested())?;
+        Ok(Answer {
+            task,
+            result: Ok(result),
+            solved,
+        })
+    }
+
+    fn ask_again(&self, handle: f64) -> Result<Option<Rc<Answer>>> {
+        let id = handle as u64;
+        let task = match self.grid.borrow().jobs.get(&id) {
+            Some(job) if functions::valid(handle) => job.answer.as_ref().map(|a| a.task.clone()),
+            _ => None,
+        };
+        task.map(|task| self.ask_answer(task).map(Rc::new))
+            .transpose()
+    }
+
     pub(crate) fn submit(&mut self, task: Task, link: u8) -> Result<()> {
         let n = self.settings.get("threadsasync").copied().unwrap_or(-1.) as i64;
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as i64;
@@ -302,7 +345,12 @@ impl Runtime<'_> {
         let limit = workers.min(128) as usize;
         let s = task.s.clone();
         let sequence = task.sequence;
-        let id = self.grid.get_mut().start(task, link, limit)?;
+        let id = if self.options.callbacks.solve {
+            let answer = self.ask_answer(task)?;
+            self.grid.get_mut().solved(answer, link)
+        } else {
+            self.grid.get_mut().start(task, link, limit)?
+        };
         self.submitted(&s, id as f64, sequence)?;
         if matches!(link, 4 | 7) {
             let mut grid = self.grid.borrow_mut();
