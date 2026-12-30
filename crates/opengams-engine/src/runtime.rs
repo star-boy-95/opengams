@@ -140,7 +140,7 @@ impl<'a> Runtime<'a> {
 
     pub fn snapshot(&self) -> Value {
         let p = self.program;
-        let packed = self.options.output == crate::Output::Detailed;
+        let packed = self.options.packed;
         // Move each table into the result. Serializing an already assembled
         // Value through json! would duplicate every record and label.
         let mut out = json!({"title":self.source.title,"labels":self.labels.visible(),"names":p.names,"aliases":self.aliases,"acronyms":p.acronyms,"displays":self.displays,"log":self.log});
@@ -149,6 +149,8 @@ impl<'a> Runtime<'a> {
                 std::borrow::Cow::Borrowed(_) => Value::Null, // the host can fold the labels
                 std::borrow::Cow::Owned(_) => json!(self.labels.folded),
             };
+        }
+        if self.options.output == crate::Output::Detailed {
             out["options"] = json!(self.settings);
             out["formats"] = json!(self.formats);
             out["solvers"] = json!(self.solver_names);
@@ -281,7 +283,7 @@ impl<'a> Runtime<'a> {
                 .params
                 .iter()
                 .filter(|(k, v)| v.data || overrides.is_some_and(|o| o.contains_key(*k)))
-                .map(|(k, v)| (k.clone(), v.snapshot(&self.labels, true)))
+                .map(|(k, v)| (k.clone(), v.snapshot(&self.labels, self.options.packed)))
                 .collect();
         }
         let execution = self.execute_statements();

@@ -91,6 +91,8 @@ pub struct Options {
     pub output: Output,
     /// Render a text listing as well as the requested structured output.
     pub listing: bool,
+    /// Give the records of all symbols as packed arrays instead of nested lists.
+    pub packed: bool,
     pub filename: Option<String>,
     pub check_only: bool,
     /// Return the last generated linear model as text for other solvers.
@@ -139,6 +141,7 @@ impl Default for Options {
         Self {
             output: Output::Full,
             listing: false,
+            packed: false,
             filename: None,
             check_only: false,
             export: None,
