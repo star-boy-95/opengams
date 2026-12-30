@@ -448,6 +448,7 @@ class GAMSRuntime:
         self._had_skipped_solve = False
         self.ctx = ExecutionContext(base_dir=base_dir)
         self.ran_in_rust = False
+        self.carry = None  # what the Rust engine needs besides ctx to go on with another program
         self.record_solve = record_solve
         self.model_results_read: set[str] = set()  # only the current statement, including short-circuit conditions
         self.system = SystemState()

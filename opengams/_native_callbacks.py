@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import fields
 
 from opengams import _native_results as results
-from opengams.errors import OpenGAMSError, SourceError, SourceOrigin
+from opengams.errors import NotSupportedError, OpenGAMSError, SourceError, SourceOrigin
 from opengams.gdx.model import fold_label
 from opengams.lang.runtime import ExecutionContext, SolveRecord
 
@@ -16,6 +16,10 @@ class LiveContext(ExecutionContext):
     def __init__(self, load):
         self._load = load
 
+    @property
+    def loaded(self):
+        return "_load" not in vars(self)
+
     def __getattribute__(self, name):
         state = object.__getattribute__(self, "__dict__")
         if "_load" in state and name in _FIELDS:
@@ -24,6 +28,15 @@ class LiveContext(ExecutionContext):
 
 
 _FIELDS = {f.name for f in fields(ExecutionContext)}
+
+
+def _same(ctx, other):
+    if results.encode(ctx) == results.encode(other):
+        return True
+    for state in (ctx, other):  # writing a file lists the records of a default, which changes nothing
+        for sym in (*state.vars.values(), *state.eqs.values()):
+            sym.expand(state.members)
+    return results.encode(ctx) == results.encode(other)
 
 
 class Callbacks:
@@ -38,9 +51,21 @@ class Callbacks:
         self.known.names = message.get("names", self.known.names)
         self.known.labels.update((fold_label(label), label) for label in message["labels"])
         before = self.rt.ctx
-        self.rt.ctx = LiveContext(lambda: results.context(ask({"get": "*"}), self.rt))
+
+        def load():
+            self.rt.ctx = before  # what earlier programs left
+            state = results.context(ask({"get": "*"}), self.rt)
+            self.rt.ctx = live
+            return state
+
+        self.rt.ctx = live = LiveContext(load)
         try:
-            return self._solve(message) if "solve" in message else self._record(message["solved"])
+            reply = self._solve(message) if "solve" in message else self._record(message["solved"])
+            if live.loaded and not _same(live, load()):
+                raise NotSupportedError(
+                    "A function called during a solve changed the symbols of the program. The Rust engine cannot take "
+                    "over such a change. Change them between two programs, or set OPENGAMS_BACKEND=python")
+            return reply
         except Exception as exc:  # it reaches the caller after the engine has ended the run
             self.error = exc
             return {"error": str(exc) or type(exc).__name__}
@@ -78,7 +103,7 @@ class Callbacks:
 
     def finish(self, ctx, diagnostic):
         """Leave the caller's own objects in the context, and pass on its error."""
-        for record, (problem, result) in zip(ctx.solves, self.solved):
+        for record, (problem, result) in zip(ctx.solves[len(ctx.solves) - len(self.solved):], self.solved):
             record.problem, record.result = problem, result
         for name, (problem, result) in self.latest.items():
             ctx.models[name].last_problem, ctx.models[name].last_result = problem, result

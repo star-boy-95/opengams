@@ -167,6 +167,60 @@ def named(report):
     return report
 
 
+def encode(ctx):
+    """The symbols, options and models of a context, from which another program can start."""
+
+    def rows(values):
+        labels.update(dict.fromkeys(label for key in values for label in key if label not in labels))
+        return [(key, pack(x)) for key, x in values.items()]
+
+    def fields(table):
+        return [(name, {
+            "domain": sym.domain, "description": sym.description,
+            "type": sym.var_type.value if table is ctx.vars else sym.type_letter,
+            "defaults": [pack(field.default) for field in sym.fields()],
+            **{attr: rows(field) for attr, field in zip(FIELDS, sym.fields(), strict=True)},
+        }) for name, sym in table.items()]
+
+    labels = dict(ctx.labels)
+    sets = []
+    for name, sym in ctx.sets.items():
+        labels.update(dict.fromkeys(label for key in sym.elements for label in key if label not in labels))
+        sets.append((name, {
+            "description": sym.description, "domain": sym.domain, "singleton": sym.singleton, "unordered": sym.unordered,
+            "records": [(key, sym.element_descs.get(key, "")) for key in sym.elements],
+        }))
+    out = {
+        "sets": sets,
+        "params": [(name, {"description": sym.description, "domain": sym.domain, "records": rows(sym.values)})
+                   for name, sym in ctx.params.items()],
+        "vars": fields(ctx.vars), "eqs": fields(ctx.eqs),
+        "models": [(name, {
+            "description": model.description, "equations": model.equations, "excluded": model.excluded_equations,
+            "pairs": {eq: (match.flipped, match.variables) for eq, match in model.pairs.items()},
+            "options": {k: pack(x) for k, x in model.options.items()},
+            "results": {k: pack(x) for k, x in model.results.items()},
+        }) for name, model in ctx.models.items()],
+        "aliases": list(ctx.aliases.items()), "acronyms": ctx.acronyms, "formats": ctx.display_formats,
+        "options": {k: pack(x) for k, x in ctx.options.items() if not isinstance(x, str)},
+        "solvers": {k: x for k, x in ctx.options.items() if isinstance(x, str)},
+        "overridden": sorted(ctx.applied_overrides),
+    }
+    return {"labels": [text or label for label, text in labels.items()], **out}
+
+
+def follow(before, ctx):
+    """Put what earlier programs reported in front."""
+    for name in ("displays", "solves", "log"):
+        setattr(ctx, name, getattr(before, name) + getattr(ctx, name))
+    ctx.initial_params = before.initial_params | ctx.initial_params
+    for name, model in ctx.models.items():
+        old = before.models.get(name)
+        if old and model.last_result is None:
+            model.last_problem, model.last_result = old.last_problem, old.last_result
+    return ctx
+
+
 def context(out, rt):
     s = out["state"]
 
@@ -230,4 +284,4 @@ def context(out, rt):
             display.data = number(display.data)
         ctx.displays.append(display)
     ctx.solves = [solve(ctx, item) for item in out["solves"]]
-    return ctx
+    return follow(rt.ctx, ctx)

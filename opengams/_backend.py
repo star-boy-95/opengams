@@ -126,13 +126,29 @@ def solvers():
 
 
 def check_continuation(rt):
-    """The context of a run in Rust lacks the equations' definitions, the
-    random stream and open files, so a later program could go wrong unnoticed."""
+    """Python cannot go on after Rust: the context lacks the equations'
+    definitions and the random stream, so a later program could go wrong unnoticed."""
     if rt.ran_in_rust:
         raise NotSupportedError(
-            "A GAMSRuntime whose earlier program ran in the Rust engine cannot run another one. Put both "
-            "programs into one, or set OPENGAMS_BACKEND=python before the first and start again"
+            "An earlier program of this GAMSRuntime ran in the Rust engine, so this one cannot run in "
+            "Python. Set OPENGAMS_BACKEND=python before the first and start again"
         )
+
+
+def _start(rt):
+    """What the program starts from: None for nothing, False if only Python can go on."""
+    from opengams._native_results import encode
+
+    if rt.ran_in_rust and rt.carry is None:
+        raise NotSupportedError(
+            "A GAMSRuntime whose earlier program only wrote LP or MPS text or solve reports in the Rust "
+            "engine cannot run another one"
+        )
+    ctx = rt.ctx
+    if rt.carry is None and (ctx.source or any(eq.definition for eq in ctx.eqs.values())):
+        return False
+    start = encode(ctx)
+    return start | {"carry": rt.carry} if start != encode(type(ctx)()) else None
 
 
 def run(rt, source, *, manage_targets=None, on_report=None):
@@ -152,9 +168,10 @@ def run(rt, source, *, manage_targets=None, on_report=None):
     if on_report:
         for report in out["solves"]:
             on_report(named(report))
-    rt.ran_in_rust = "state" in out or "error" not in out
+    rt.ran_in_rust |= "state" in out or "error" not in out
     if "state" in out:  # also after an error, as far as the program got
-        rt.ctx = context(out, rt)
+        vars(rt.ctx).update(vars(context(out, rt)))
+        rt.carry = out["carry"]
     elif "error" not in out:
         rt.ctx.log = out["log"]
         rt.ctx.values_read = out["values_read"]
@@ -203,10 +220,12 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, **options):
     not supported before that, ``auto`` starts again in Python. After that,
     a second start would repeat the command, so it is an error.
     """
-    check_continuation(rt)
     mode, engine = select()
     if engine is None:
         return None
+    start = _start(rt)
+    if rt.ran_in_rust:
+        mode = "rust"  # Python could not go on
     host_solvers = _host_solvers()
     if callbacks and rt.solve_callback:
         host_solvers = []  # its choice is the caller's
@@ -219,18 +238,8 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, **options):
             fallback(reason, filename=rt.filename)
             return None
         raise NotSupportedError(f"Not supported by the Rust engine: {reason}")
-    if any(
-        (
-            rt.ctx.names,
-            rt.ctx.sets,
-            rt.ctx.params,
-            rt.ctx.vars,
-            rt.ctx.eqs,
-            rt.ctx.models,
-            rt.ctx.source,
-        )
-    ):
-        reason = "the program continues an earlier run"
+    if start is False:
+        reason = "the program continues an earlier run of the Python engine"
         if mode == "auto":
             fallback(reason, filename=rt.filename)
             return None
@@ -246,6 +255,7 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, **options):
         "max_passes": None if math.isinf(rt.max_passes) else int(rt.max_passes),
         "gams_args": dict(rt.gams_args or {}),
         "ipopt_tolerances": manage_targets or {},
+        "context": start,
         "param_overrides": {
             k: [
                 [list(key) if isinstance(key, tuple) else key, x]
@@ -298,6 +308,11 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, **options):
             ("IPOPT unavailable", "nonlinear verification needs system MPFR")
         ):
             gap["message"] = verification_limit(engine) or gap["message"]
+        if rt.ran_in_rust:
+            gap["message"] += (
+                ". An earlier program of this GAMSRuntime ran in the Rust engine, so Python cannot take over. "
+                "Set OPENGAMS_BACKEND=python before the first program"
+            )
         if mode == "auto":
             gap["message"] += (
                 ". The program has already changed files or run commands, so OpenGAMS did not start it "
