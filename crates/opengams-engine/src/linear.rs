@@ -809,6 +809,21 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_of_no_iterations_stops_an_unbounded_model() {
+        let out = run(&Job {
+            source: "variable x,y,z; equation e,f; e..x=e=1; f..z=e=y; model m/all/;
+                m.iterlim=0; solve m using lp min z;"
+                .into(),
+            ..Job::default()
+        });
+        let r = &out["solves"][0];
+        assert_eq!(
+            (&r["model_status"], &r["solve_status"]),
+            (&6.into(), &2.into())
+        );
+    }
+
+    #[test]
     fn strict_integer_incumbents_expose_only_outward_relaxation_bounds() {
         if !opengams_native::HAS_HIGHS {
             return;

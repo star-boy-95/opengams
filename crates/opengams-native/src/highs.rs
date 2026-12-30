@@ -235,7 +235,10 @@ impl Loaded {
             // terminates the search. HiGHS may still have an incumbent and
             // a bound. Only continue to read those for explicit non-success
             // model statuses. A failed API call can never authorize a claim.
-            if status < 0 && !matches!(Highs_getModelStatus(ptr), 3..=5 | 15) {
+            // HiGHS can also stop before it sets one (0), and an
+            // iteration limit can end the search that would tell an
+            // unbounded model from an infeasible one (9).
+            if status < 0 && !matches!(Highs_getModelStatus(ptr), 0 | 3..=5 | 9 | 15) {
                 return Err("HiGHS failed without a solver termination status");
             }
         }
