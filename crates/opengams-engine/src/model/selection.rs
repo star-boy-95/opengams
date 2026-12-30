@@ -170,7 +170,11 @@ impl Solver {
             });
         }
         let lower = name.to_ascii_lowercase();
-        let substitute = proxy(&lower, kind);
+        // An explicit request for PATH also covers square systems. A
+        // general `option solver = path` still concerns MCP models only.
+        let substitute = proxy(&lower, kind).or_else(|| {
+            (kind == "cns" && matches!(lower.as_str(), "path" | "pathc")).then_some("auto")
+        });
         let requested = substitute.unwrap_or(&lower);
         let linear_mixed = matches!(kind.as_str(), "minlp" | "miqcp")
             && p.rows.iter().all(|r| r.affine.is_some())

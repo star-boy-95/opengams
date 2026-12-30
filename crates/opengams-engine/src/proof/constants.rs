@@ -10,6 +10,9 @@ use crate::results::Solution;
 pub(crate) struct Decisions {
     pub infeasible: bool,
     uncertain: bool,
+    /// A coefficient or constant is a convention such as INF - INF = 0.
+    /// No statement about the model can then be proved.
+    undefined: bool,
     free: Vec<(usize, &'static str)>,
 }
 
@@ -117,6 +120,10 @@ impl Decisions {
         self.uncertain |= !settled;
     }
 
+    pub fn undefined(&mut self) {
+        self.undefined = true;
+    }
+
     pub fn eliminated(
         &mut self,
         ops: &[Step],
@@ -201,7 +208,9 @@ impl Decisions {
             p.rows[i].sense = sense;
         }
         let mut out = candidate?;
-        if self.uncertain && matches!(out.model_status, 1 | 2 | 8 | 16) {
+        if self.uncertain && matches!(out.model_status, 1 | 2 | 8 | 16)
+            || self.undefined && matches!(out.model_status, 1..=5 | 8 | 10 | 16..=19)
+        {
             out.model_status = 7;
             out.solve_status = 4;
         }

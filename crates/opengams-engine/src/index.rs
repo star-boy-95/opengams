@@ -602,6 +602,15 @@ impl Runtime<'_> {
         let s = self
             .set(name)
             .ok_or_else(|| Diagnostic::gap(line, "unknown set"))?;
+        if !matches!(
+            attr,
+            "" | "val" | "pos" | "ord" | "off" | "len" | "first" | "last" | "rev" | "uel"
+        ) {
+            return Err(Diagnostic::eval(
+                line,
+                format!("Set '{name}' has no numeric attribute '.{attr}'"),
+            ));
+        }
         let tmp;
         let key = if r.args.is_empty() && !attr.is_empty() {
             self.bound(r, env).map_err(|_| {
