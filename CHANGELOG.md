@@ -30,13 +30,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Equation systems in very small units (Rust engine)**: `MCP`, `CNS` and `NLP` with a dummy objective. The check of a solution allows an absolute error of 1e-6. If quantities are about 1e-8, a start that was 10 % off could pass and was returned unchanged. The Rust engine now moves such a point to the solution next to it. The status and the check stay the same. The Python engine still returns the start, so the two can differ here.
-- When either engine corrects a solution to a linear or mixed-integer linear program, it now checks the allowed gap using the corrected objective value. A large starting value could make a worse solution look optimal.
-- In the Rust engine, `%sysenv.NAME%` and `$if setenv NAME` now read environment variables inherited by the process. Restricted runs still block access to the process environment.
+- **Equation systems in very small units (Rust engine)**: `MCP`, `CNS` and `NLP` with a dummy objective. The check of a solution allows an absolute error of 1e-6. If quantities are about 1e-8, a start that was 10 % off could pass and was returned unchanged. The Rust engine now moves such a point to the solution next to it. If it finds none and an equation is off by more than a thousandth of its own terms, it gives no verdict. The Python engine still returns the start as solved.
+- **Integer models with `option mip=highs` (Rust engine)**: with the default gap, a wrong optimum of HiGHS could be reported as optimal if the numbers of the model differ by many orders of magnitude. If the engine's own check fails, a small model now ends as an integer solution, not as optimal.
+- **Saddle points with `option nlp=auglag` (Rust engine)**: in models with more than 16 variables, a point where every variable alone looks best could be reported as a local optimum. The solver now also tries pairs of variables, up to 2,000 variables.
 - **MANAGE with the Rust engine** now gives a year that has failed twice one more attempt with a stricter IPOPT setting, as with the Python engine.
 - With the Rust engine, the solver message says again if another solver than the requested one ran, and warnings go through Python's `logging` as warnings. The warnings for very small numbers after `$onDigit` and for a second `$else` were missing.
 - After a run in the Rust engine, equations written from Python (`save_ogdx`, GDX) had extra records without any value.
 - If a `Model` statement fails in the Rust engine, the caller no longer finds some of its models declared.
+
+## [0.7.3] - 2026-12-30
+
+This version corrects a check of linear and mixed-integer linear programs, and how the Rust engine reads environment variables. We found the first fault with solutions that we made up for tests, not in the run of a model. **You need not run any model again, except programs in the Rust engine that read a variable of the computer with `%sysenv.NAME%` or `$if setenv NAME`:** the engine did not see such variables, so `$if setenv` could take the wrong branch. The solver library `opengams-ipopt` stays at 0.6.5.
+
+### Fixed
+
+- When either engine corrects a solution to a linear or mixed-integer linear program, it now checks the allowed gap using the corrected objective value. A large starting value could make a worse solution look optimal.
+- In the Rust engine, `%sysenv.NAME%` and `$if setenv NAME` now read environment variables inherited by the process. Restricted runs still block access to the process environment.
 
 ## [0.7.2] - 2026-12-30
 
