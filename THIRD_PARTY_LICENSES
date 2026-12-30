@@ -257,7 +257,8 @@ Distributed under LGPL-3.0-or-later. See COPYING.LESSER and COPYING in _libs.
 Source and build instructions:
 https://www.mpfr.org/mpfr-4.2.2/mpfr-4.2.2.tar.xz
 https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz
-https://github.com/gmpy2/gmpy2/tree/v2.3.2
+https://github.com/gmpy2/gmpy2/tree/v2.3.2 (scripts: build script and patches for GMP)
+The same three sources are attached to the OpenGAMS release on GitHub.
 The shared libraries are copied unchanged from https://pypi.org/project/gmpy2/2.3.2/
 Users may replace them with compatible builds and reverse engineer for
 debugging modifications. No gmpy2 Python extension or MPC is included.
