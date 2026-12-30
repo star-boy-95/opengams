@@ -147,7 +147,7 @@ def _order(op: str, test: Callable[[float, float], bool]) -> Callable[[float, fl
     def compare(a: float, b: float) -> bool:
         if a != a or b != b:
             raise EvaluationError(
-                f"Cannot order NA or UNDF with {op!r}. Check x = NA or x = UNDF before comparing."
+                f"Cannot order NA or UNDF with {op!r}. Check mapVal(x) first: it is 5 for NA and 4 for UNDF."
             )
         return test(a, b)
 

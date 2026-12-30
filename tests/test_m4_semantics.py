@@ -137,7 +137,7 @@ class SpecialValueTables(Case):
     def test_ordering_missing_values(self):
         for op in ("<", "<=", ">", ">="):
             for expr in (f"na {op} 5", f"5 {op} undf"):
-                with self.assertRaisesRegex(EvaluationError, f"Cannot order NA or UNDF with '{op}'.*x = NA"):
+                with self.assertRaisesRegex(EvaluationError, f"Cannot order NA or UNDF with '{op}'.*mapVal"):
                     run(f"$onundf\nScalar r; r = 1$({expr});")
 
     def test_parameter_data(self):

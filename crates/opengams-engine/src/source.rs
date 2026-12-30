@@ -1764,7 +1764,7 @@ abort$(not rel_ne(17,NA) or not rel_eq(NA,NA) or rel_ne(NA,NA)) 'missing value';
                 let message = v["error"]["message"].as_str().unwrap_or_default();
                 assert!(
                     message.contains(&format!("Cannot order NA or UNDF with '{op}'"))
-                        && message.contains("x = NA"),
+                        && message.contains("mapVal"),
                     "{v}"
                 );
             }

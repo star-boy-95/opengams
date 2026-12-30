@@ -377,7 +377,7 @@ pub fn binary(op: Op, a: f64, b: f64, line: usize) -> Result<f64> {
             let ord = a.partial_cmp(&b).ok_or_else(|| {
                 Diagnostic::eval(
                     line,
-                    format!("Cannot order NA or UNDF with '{}'. Check x = NA or x = UNDF before comparing.", op.text()),
+                    format!("Cannot order NA or UNDF with '{}'. Check mapVal(x) first: it is 5 for NA and 4 for UNDF.", op.text()),
                 )
             })?;
             return Ok(flag(match op {
