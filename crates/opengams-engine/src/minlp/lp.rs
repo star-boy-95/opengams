@@ -299,9 +299,14 @@ impl Search<'_> {
         };
         target -= if self.enough(target) {
             (1e-3 * TOL * self.scale()).min(self.allowance(incumbent))
+        } else if incumbent.is_finite() {
+            // Tangents have to come closer than the gap of a proof.
+            0.5 * self.proven(incumbent)
         } else {
             TOL * self.scale()
         };
+        // What the linear programs alone reach.
+        let mut reached = -INF;
         let mut cuts = Vec::new();
         let mut point = start.to_vec();
         let mut other = None;
@@ -356,11 +361,12 @@ impl Search<'_> {
             if slack {
                 candidate.remove(0);
             } else if let Some(v) = proposed.lower {
-                let stalled = round > 3 && v - lower < 0.05 * (target - lower);
+                let stalled = round > 3 && v - reached < 0.05 * (target - reached);
                 if stalled {
                     other = Some(candidate);
                     break;
                 }
+                reached = reached.max(v);
                 lower = lower.max(v);
             }
             for (j, &v) in candidate.iter().enumerate() {
@@ -376,6 +382,10 @@ impl Search<'_> {
         }
         if other.is_none() {
             lower = lower.max(self.bound(bounds));
+        }
+        if self.best.is_some() && self.is_fixed(bounds) && !self.enough(lower) {
+            // The incumbent may use the tolerance. That is no contradiction.
+            lower = lower.max(self.exact_bound(bounds).min(incumbent));
         }
         Ok((lower, other))
     }

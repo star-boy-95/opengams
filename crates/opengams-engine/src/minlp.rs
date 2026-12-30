@@ -288,7 +288,17 @@ impl Search<'_> {
             };
             bounds[0].restrict(cutoff, self.p.cols[0].integer)?;
         }
-        for _ in 0..if self.nodes == 1 { 20 } else { 5 } {
+        self.narrow(bounds, TOL, if self.nodes == 1 { 20 } else { 5 })
+    }
+
+    /// Keep the points of the box that satisfy each row within the tolerance.
+    fn narrow(
+        &self,
+        bounds: &mut [Span],
+        tolerance: f64,
+        rounds: usize,
+    ) -> std::result::Result<(), Empty> {
+        for _ in 0..rounds {
             let mut changed = false;
             for (r, form) in self.p.rows.iter().zip(&self.forms) {
                 let Some(form) = form else { continue };
@@ -296,8 +306,8 @@ impl Search<'_> {
                     return Ok(());
                 }
                 let target = Span {
-                    lo: if r.sense == "l" { -INF } else { -TOL },
-                    hi: if r.sense == "g" { INF } else { TOL },
+                    lo: if r.sense == "l" { -INF } else { -tolerance },
+                    hi: if r.sense == "g" { INF } else { tolerance },
                 };
                 changed |= form.require(target, &self.p.cols, bounds)?;
             }
@@ -333,6 +343,18 @@ impl Search<'_> {
     fn bound(&self, bounds: &[Span]) -> f64 {
         let z = self.objective(bounds);
         if self.sign > 0. { z.lo } else { -z.hi }
+    }
+
+    /// A bound for the points that satisfy the rows without the tolerance
+    /// that the box includes. That tolerance alone can be worth more than
+    /// the gap which the user allows.
+    fn exact_bound(&self, bounds: &[Span]) -> f64 {
+        let mut exact = bounds.to_vec();
+        // Perhaps only the tolerance leaves a point. Then this says nothing.
+        if self.narrow(&mut exact, 0., 5).is_err() {
+            return -INF;
+        }
+        self.bound(&exact)
     }
 
     fn rounded(&mut self, bounds: &[Span], x: &[f64]) -> Result<bool> {

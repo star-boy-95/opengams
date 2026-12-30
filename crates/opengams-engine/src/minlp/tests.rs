@@ -522,3 +522,29 @@ fn a_large_constant_part_does_not_hide_an_open_gap() {
     let gap = sol["objective"].as_f64().unwrap() - sol["best_bound"].as_f64().unwrap();
     assert!(gap > 0.1 && sol["model_status"] == 8, "{sol}");
 }
+
+#[test]
+fn a_convex_switch_is_proven_without_an_allowed_gap() {
+    // The tolerance of the rows alone is worth more than the gap of 0. The
+    // optimum follows by hand from the four choices of the switches.
+    if !available() {
+        return;
+    }
+    for (goals, weights, costs, constant, best) in [
+        ([3.8, 3.8], [0.6, 2.6], [4.6, 4.4], 0., 9.),
+        ([0.8, 3.4], [2.3, 2.2], [2.5, 4.], 0., 5.472),
+        ([2.9, 1.], [17., 22.], [50., 33.], 1e6, 1_000_072.),
+    ] {
+        let ([g, h], [v, w], [c, d]) = (goals, weights, costs);
+        let out = run_model(&format!(
+            "positive variables x, y; binary variables a, b; variable z; x.up=5; y.up=5;
+             equations o, e, f; e.. x=l=5*a; f.. y=l=5*b;
+             o.. z=e={constant}+{v}*power(x-{g},2)+{c}*a+{w}*power(y-{h},2)+{d}*b;
+             model m/all/; m.optca=0; m.optcr=0; solve m using minlp min z;"
+        ));
+        let result = &out["solves"][0];
+        assert_eq!(result["model_status"], 1, "{result}");
+        let gap = result["objective"].as_f64().unwrap() - best;
+        assert!(gap.abs() <= 1e-9 * best, "{result}");
+    }
+}
