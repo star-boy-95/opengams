@@ -4,7 +4,7 @@ use super::{Form, Search, TOL, domain::Span};
 use crate::algebra::{Step, activity};
 use crate::arithmetic::{Op, UNDF};
 use crate::ast::Solve;
-use crate::error::Result;
+use crate::error::{Result, decided};
 use crate::generate::{Problem, Row};
 use crate::nonlinear::System;
 use crate::rational::Q;
@@ -150,7 +150,9 @@ impl Search<'_> {
         let iterations = (self.iterlim - self.iterations).min(1000);
         p.options.insert("reslim".into(), remaining);
         p.options.insert("iterlim".into(), iterations.into());
-        let (mut point, finished) = self.interior(&p, &initial, iterations)?;
+        // A subproblem without an answer leaves its box open.
+        let (mut point, finished) = decided(self.interior(&p, &initial, iterations))?
+            .unwrap_or_else(|| (Trial::at(initial.clone()), false));
         // IPOPT can fail where an augmented Lagrangian does not, as with
         // a Hessian beyond the range of doubles. A point where IPOPT did
         // finish keeps its prices, which are the more accurate ones.

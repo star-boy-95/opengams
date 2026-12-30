@@ -541,7 +541,7 @@ impl Solver {
             return crate::minlp::solve(p, stmt);
         }
         if !matches!(requested, "highs" | "scipy" | "simplex" | "bnb" | "auto") {
-            return Err(Diagnostic::gap(
+            return Err(Diagnostic::missing(
                 stmt.line,
                 format!("requested solver '{requested}'"),
             ));
@@ -550,7 +550,10 @@ impl Solver {
         if matches!(stmt.kind.as_str(), "lp" | "mip" | "rmip") {
             return crate::linear::solve(p, stmt, requested);
         }
-        Err(Diagnostic::gap(stmt.line, format!("{} solver", stmt.kind)))
+        Err(Diagnostic::missing(
+            stmt.line,
+            format!("{} solver", stmt.kind),
+        ))
     }
 }
 

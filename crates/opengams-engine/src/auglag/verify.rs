@@ -237,9 +237,7 @@ pub(super) fn unchanged(p: &Problem, x: &[f64], local: bool, line: usize) -> Res
         for ops in
             std::iter::once(&r.expression).chain((r.expression != r.folded).then_some(&r.folded))
         {
-            if !super::identity::retained(p.cols.len(), ops).ok_or_else(|| {
-                Diagnostic::gap(r.line, "cannot confirm repeated auglag coefficients")
-            })? {
+            if super::identity::retained(p.cols.len(), ops) != Some(true) {
                 return Ok(false);
             }
         }
@@ -270,6 +268,5 @@ pub(super) fn unchanged(p: &Problem, x: &[f64], local: bool, line: usize) -> Res
     } else {
         proof::quadratic::Claim::Infeasible
     };
-    proof::quadratic::unchanged(&subset, &mut graph, x, claim)
-        .ok_or_else(|| Diagnostic::gap(line, "cannot confirm auglag nonlinear coefficients"))
+    Ok(proof::quadratic::unchanged(&subset, &mut graph, x, claim) == Some(true))
 }

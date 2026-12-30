@@ -122,6 +122,14 @@ impl System {
             ))
         }
     }
+    /// Without LAPACK the check is not there. Otherwise it has failed.
+    fn dense(&self, why: &str) -> Diagnostic {
+        if opengams_native::dense::available() {
+            Diagnostic::gap(self.line, why)
+        } else {
+            Diagnostic::missing(self.line, why)
+        }
+    }
     fn clip(&self, x: &mut [f64]) {
         for (j, v) in x.iter_mut().enumerate() {
             *v = v.clamp(self.problem.lower[j], self.problem.upper[j]);
@@ -168,7 +176,7 @@ impl System {
     ) -> Result<Minimum> {
         match self.descends(p, c, at) {
             // The solve ends with its limit and the program goes on.
-            Err(_) if self.remaining() == 0. => Ok(Minimum::Rejected(
+            Err(e) if self.remaining() == 0. || !e.missing => Ok(Minimum::Rejected(
                 "time limit reached while checking for descent",
             )),
             found => found,

@@ -85,7 +85,7 @@ pub(crate) fn diagnostic(error: &crate::error::Diagnostic) -> String {
     for (name, line) in error.chain.iter().rev() {
         let _ = write!(
             text,
-            "\\n    included from {}, line {line}",
+            "\n    included from {}, line {line}",
             name.as_deref().unwrap_or("<source>")
         );
     }
@@ -95,6 +95,16 @@ pub(crate) fn diagnostic(error: &crate::error::Diagnostic) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_error_names_each_including_file_on_a_line_of_its_own() {
+        let mut error = crate::error::Diagnostic::eval(2, "Division by zero");
+        error.file = Some("e.inc".into());
+        error.chain = vec![(Some("job.gms".into()), 6)];
+        assert_eq!(
+            diagnostic(&error),
+            "EvaluationError (e.inc, line 2): Division by zero\n    included from job.gms, line 6"
+        );
+    }
     #[test]
     fn small_numbers_and_special_values_preserve_their_meaning() {
         for (x, s) in [

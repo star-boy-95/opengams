@@ -2,7 +2,7 @@
 //! attempts draw from the same time and iteration budgets.
 use super::{Candidate, Problem, Result, Solution, Solve, System, TOL, local};
 use crate::auglag;
-use crate::error::Diagnostic;
+use crate::error::{Diagnostic, decided};
 use std::time::Instant;
 
 enum Recheck {
@@ -46,6 +46,12 @@ impl Search<'_> {
         } else {
             3
         };
+        first
+    }
+
+    /// The point stands, but nobody could check whether it is a minimum.
+    fn unconfirmed(&self, mut first: Solution) -> Solution {
+        (first.model_status, first.solve_status) = (7, 4);
         first
     }
 
@@ -136,8 +142,10 @@ impl Search<'_> {
             &mut session.graph,
             &c.primal,
             crate::proof::quadratic::Claim::Minimum(&at.tolerances),
-        )
-        .ok_or_else(|| Diagnostic::gap(self.s.line, "cannot confirm secondary coefficients"))?;
+        );
+        let Some(same) = same else {
+            return Ok(Recheck::Unconfirmed);
+        };
         if !same {
             return Ok(Recheck::Disputed);
         }
@@ -215,13 +223,15 @@ impl Search<'_> {
         let Some(left) = self.remaining(first.iterations, f64::INFINITY) else {
             return Ok(first);
         };
-        let mut second = auglag::probe(&left, self.s)?;
+        let Some(mut second) = decided(auglag::probe(&left, self.s))? else {
+            return Ok(first);
+        };
         first.iterations = first.iterations.saturating_add(second.iterations);
         if second.model_status == 2 {
-            match self.recheck(&mut first, &second)? {
-                Recheck::Clear => {}
-                Recheck::Unconfirmed => return Ok(first),
-                Recheck::Disputed => {
+            match decided(self.recheck(&mut first, &second))? {
+                Some(Recheck::Clear) => {}
+                None | Some(Recheck::Unconfirmed) => return Ok(first),
+                Some(Recheck::Disputed) => {
                     second.model_status = 7;
                     second.solve_status = 4;
                 }
@@ -237,7 +247,7 @@ impl Search<'_> {
         // IPOPT's first attempt is capped to leave room for the second
         // solver. A real user limit still bounds the final attempt.
         if stopped
-            && let Some(third) = self.try_ipopt(&mut first, &[])?
+            && let Some(third) = decided(self.try_ipopt(&mut first, &[]))?.flatten()
             && (matches!(third.model_status, 1 | 2 | 3 | 4 | 5 | 8 | 10 | 16)
                 || first.solve_status == 2)
         {
@@ -264,7 +274,9 @@ impl Search<'_> {
         let Some(left) = self.remaining(alone, 5.) else {
             return Ok(self.interrupted(first));
         };
-        let mut second = auglag::probe(&left, self.s)?;
+        let Some(mut second) = decided(auglag::probe(&left, self.s))? else {
+            return Ok(self.unconfirmed(first));
+        };
         first.iterations = alone.saturating_add(second.iterations);
         second.iterations = first.iterations;
         if second.model_status == 3 {
@@ -279,7 +291,7 @@ impl Search<'_> {
             }
             return Ok(first);
         }
-        let third = self.try_ipopt(&mut first, &second.primal)?;
+        let third = decided(self.try_ipopt(&mut first, &second.primal))?.flatten();
         if let Some(third) = third {
             if third.model_status == 3 || third.model_status == 2 && self.better(&third, &first) {
                 return Ok(third);
@@ -288,7 +300,11 @@ impl Search<'_> {
                 return Ok(first);
             }
         }
-        if second.model_status == 2 && !matches!(self.recheck(&mut first, &second)?, Recheck::Clear)
+        if second.model_status == 2
+            && !matches!(
+                decided(self.recheck(&mut first, &second))?,
+                Some(Recheck::Clear)
+            )
         {
             second.model_status = 7;
             second.solve_status = 4;

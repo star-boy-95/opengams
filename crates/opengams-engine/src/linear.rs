@@ -7,7 +7,7 @@ mod recheck;
 pub(crate) mod simplex;
 mod tree;
 use crate::ast::Solve;
-use crate::error::{Diagnostic, Result};
+use crate::error::{Diagnostic, Result, decided};
 use crate::generate::Problem;
 use crate::proof::certificate::{Certificate, small_problem};
 use crate::results::Solution;
@@ -125,7 +125,7 @@ fn candidate(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let start = std::time::Instant::now();
     let integer = s.kind == "mip";
     if requested == "simplex" && integer || requested == "bnb" && !integer {
-        return Err(Diagnostic::gap(
+        return Err(Diagnostic::missing(
             s.line,
             "incompatible built-in linear solver",
         ));
@@ -144,7 +144,12 @@ fn candidate(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     if matches!(requested, "simplex" | "bnb")
         || requested == "auto" && (scaling::needs_builtin(p) || !opengams_native::HAS_HIGHS)
     {
-        return builtin();
+        let out = decided(builtin())?;
+        if out.is_some() || requested != "auto" || !opengams_native::HAS_HIGHS {
+            return out.ok_or_else(|| {
+                Diagnostic::gap(s.line, "the built-in linear solver found no answer")
+            });
+        }
     }
     let interface = if requested == "scipy" {
         Interface::Scipy
@@ -177,11 +182,10 @@ fn candidate(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     if requested == "auto"
         && (matches!(out.model_status, 6 | 12) || out.model_status == 7 && out.solve_status == 4)
         && small_problem(p)
+        && let Some(second) = decided(builtin())?
+        && (matches!(out.model_status, 6 | 12) || matches!(second.model_status, 1 | 3 | 4 | 8 | 10))
     {
-        let second = builtin()?;
-        if matches!(out.model_status, 6 | 12) || matches!(second.model_status, 1 | 3 | 4 | 8 | 10) {
-            return Ok(second);
-        }
+        return Ok(second);
     }
     Ok(out)
 }
@@ -383,7 +387,13 @@ pub(crate) fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Soluti
         lp.starts
             .push(i32::try_from(lp.indices.len()).map_err(|_| gap("too many LP coefficients"))?);
     }
-    let c = interface.run(p, integer, &lp, &scales).map_err(gap)?;
+    let c = interface.run(p, integer, &lp, &scales).map_err(|why| {
+        if opengams_native::HAS_HIGHS {
+            gap(why)
+        } else {
+            Diagnostic::missing(s.line, why)
+        }
+    })?;
     let (model_status, solve_status) =
         interface.status(c.status, integer, !c.primal.is_empty(), c.gap);
     let shift = scales.shift.map_or(0.0, |(_, x)| x);
