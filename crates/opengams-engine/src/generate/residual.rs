@@ -48,10 +48,23 @@ impl Row {
             .or_else(|| crate::proof::affine_enclosure(&self.expression, x))
     }
 
+    /// The part of a small enclosed residual that its binary64 value
+    /// misses. A residual above the tolerance is a violation in any case.
     #[cfg(feature = "native")]
+    pub(crate) fn hidden(&self, x: &[f64], [lo, hi]: [f64; 2]) -> f64 {
+        let seen = self.residual(x).unwrap_or(f64::NAN);
+        let missed = (lo - seen).max(seen - hi);
+        if missed > 0. && missed.is_finite() && lo.max(-hi) <= 1e-6 {
+            missed.next_up()
+        } else {
+            0.
+        }
+    }
+
     /// Terms that cancel in binary64, as in (1e16+1-1e16-1)*x, leave a
     /// wrong coefficient behind. Return the largest slope that the row as
     /// written can have along a column, if the given one is far above it.
+    #[cfg(feature = "native")]
     pub(crate) fn lost_slope(&self, x: &[f64], j: usize, slope: f64) -> Option<f64> {
         let [lo, hi] = self.interval(x)?;
         let h = 1e-6 * if x[j] == 0. { 1e-3 } else { x[j].abs() };

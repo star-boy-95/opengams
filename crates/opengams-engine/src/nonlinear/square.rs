@@ -94,7 +94,8 @@ fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
             .iter()
             .filter(|(j, _)| p.cols[**j].lo != p.cols[**j].up)
             .map(|(&j, g)| g.abs() * ulp(x[j]))
-            .sum();
+            .sum::<f64>()
+            + r.hidden(x, [lo, hi]);
         // Preserve the absolute check for genuine constants and flat
         // points. A spurious nonzero solver slope cannot invoke it.
         let flat = grad.terms.values().all(|g| *g == 0.);
