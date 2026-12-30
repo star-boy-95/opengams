@@ -2,6 +2,7 @@
 //! available. A zero *collected* coefficient need not be zero as written.
 //! Repeated uses of the same column have the same value throughout.
 use super::{Exact, Step, interval_of};
+use crate::arithmetic::Op;
 use crate::error::{Diagnostic, Result};
 use crate::generate::{Column, Problem};
 use crate::results::Solution;
@@ -86,6 +87,99 @@ fn bounds(ops: &[Step], cols: &[Column]) -> Option<[f64; 2]> {
     })
 }
 
+/// Remove data infinities from a comparison `a - b` before the finite
+/// checks. An infinity as written absorbs any finite operand, however it
+/// was rounded. Return None where the result is undefined or depends on
+/// the sign of an operand that cannot be settled.
+fn extended_difference(ops: &[Step]) -> Option<[f64; 2]> {
+    enum Part {
+        // The operations of a finite operand start here in the output.
+        Finite(usize),
+        Infinite(f64),
+    }
+    use Part::{Finite, Infinite};
+    let (&Step::Binary(Op::Sub), ops) = ops.split_last()? else {
+        return None;
+    };
+    let mut out: Vec<Step> = Vec::with_capacity(ops.len());
+    let mut stack: Vec<Part> = Vec::new();
+    for &step in ops {
+        if let Step::Number(v) = step {
+            if v.is_nan() {
+                return None;
+            }
+            stack.push(if v.is_infinite() {
+                Infinite(v)
+            } else {
+                out.push(step);
+                Finite(out.len() - 1)
+            });
+            continue;
+        }
+        let args = stack.split_off(stack.len().checked_sub(step.arity())?);
+        if let Some(start) = args.iter().try_fold(out.len(), |first, a| match a {
+            Finite(i) => Some(first.min(*i)),
+            Infinite(_) => None,
+        }) {
+            out.push(step);
+            stack.push(Finite(start));
+            continue;
+        }
+        let part = match (step, args.as_slice()) {
+            (Step::Neg, [Infinite(a)]) => Infinite(-a),
+            (Step::Function("abs" | "sqr"), [Infinite(_)]) => Infinite(f64::INFINITY),
+            (Step::Binary(op), [a, b]) => {
+                // The finite operand must have a value as written.
+                let mut finite = |i: usize| {
+                    let ends = bounds(&out[i..], &[])?;
+                    out.truncate(i);
+                    ends.iter().all(|v| v.is_finite()).then_some(ends)
+                };
+                match (op, a, b) {
+                    (Op::Add, Infinite(a), Infinite(b)) if a == b => Infinite(*a),
+                    (Op::Sub, Infinite(a), Infinite(b)) if a != b => Infinite(*a),
+                    (Op::Mul, Infinite(a), Infinite(b)) => Infinite(a * b),
+                    (Op::Add | Op::Sub, Infinite(v), &Finite(i)) => {
+                        finite(i)?;
+                        Infinite(*v)
+                    }
+                    (Op::Add | Op::Sub, &Finite(i), Infinite(v)) => {
+                        finite(i)?;
+                        Infinite(if op == Op::Add { *v } else { -v })
+                    }
+                    (Op::Mul | Op::Div, Infinite(v), &Finite(i))
+                    | (Op::Mul, &Finite(i), Infinite(v)) => {
+                        let [lo, hi] = finite(i)?;
+                        if lo <= 0. && hi >= 0. {
+                            return None;
+                        }
+                        Infinite(v * lo.signum())
+                    }
+                    (Op::Div, &Finite(i), Infinite(_)) => {
+                        finite(i)?;
+                        out.push(Step::Number(0.));
+                        Finite(i)
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        stack.push(part);
+    }
+    match stack.as_slice() {
+        [Infinite(a), Infinite(b)] if a == b => Some([0.; 2]),
+        [Infinite(a), Infinite(_)] => Some([*a; 2]),
+        [Infinite(a), Finite(i)] => bounds(&out[*i..], &[]).map(|_| [*a; 2]),
+        [Finite(i), Infinite(b)] => bounds(&out[*i..], &[]).map(|_| [-b; 2]),
+        [Finite(_), Finite(_)] => {
+            out.push(Step::Binary(Op::Sub));
+            bounds(&out, &[])
+        }
+        _ => None,
+    }
+}
+
 fn gap_text(gap: f64) -> String {
     let sci = format!("{gap:.5e}");
     let Some((m, e)) = sci.split_once('e') else {
@@ -107,7 +201,15 @@ impl Decisions {
     /// Sign of the difference in the original comparison. An interval
     /// containing zero cannot decide a branch unless it is a singleton.
     pub(crate) fn check_condition(&mut self, ops: &[Step], op: crate::arithmetic::Op, found: bool) {
-        let settled = bounds(ops, &[]).is_some_and(|[lo, hi]| {
+        let difference = if ops
+            .iter()
+            .any(|s| matches!(s, Step::Number(v) if v.is_infinite()))
+        {
+            extended_difference(ops)
+        } else {
+            bounds(ops, &[])
+        };
+        let settled = difference.is_some_and(|[lo, hi]| {
             if lo <= 0. && hi >= 0. && lo < hi {
                 return false;
             }
@@ -212,7 +314,6 @@ impl Decisions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arithmetic::Op;
     use Step::{Binary, Function, Number};
 
     #[test]
@@ -257,6 +358,27 @@ mod tests {
         let sub = Binary(Op::Sub);
         assert_eq!(bounds(&[x, x, sub, sqrt], &cols), Some([0., 0.]));
         assert!(bounds(&[x, sqrt, x, sqrt, sub], &cols).is_none());
+    }
+    #[test]
+    fn written_infinities_settle_a_comparison() {
+        let inf = Number(f64::INFINITY);
+        let (add, sub) = (Binary(Op::Add), Binary(Op::Sub));
+        let (mul, div) = (Binary(Op::Mul), Binary(Op::Div));
+        let one = Number(1.);
+        let check = |ops: &[Step]| extended_difference(ops);
+        assert_eq!(check(&[inf, one, add, inf, sub]), Some([0., 0.]));
+        assert_eq!(
+            check(&[inf, one, sub, Number(3.), sub]),
+            Some([f64::INFINITY; 2])
+        );
+        assert_eq!(
+            check(&[one, inf, Number(-2.), mul, sub]),
+            Some([f64::INFINITY; 2])
+        );
+        assert_eq!(check(&[one, inf, div, one, sub]), Some([-1., -1.]));
+        // Undefined, or the sign of a cancelled factor is unknown.
+        assert!(check(&[inf, inf, sub, one, sub]).is_none());
+        assert!(check(&[inf, one, one, sub, mul, one, sub]).is_none());
     }
     #[test]
     fn lost_units_do_not_cross_discontinuities() {
