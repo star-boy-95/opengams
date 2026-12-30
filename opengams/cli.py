@@ -151,23 +151,25 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
     need_stdout_listing = not args.json and not args.quiet
     try:
-        ctx = rt.run_source(read_source(str(path)))
-        _validate_param_overrides(overrides, ctx.params)
+        source = read_source(str(path))
+        if args.json or args.ogdx:
+            ctx = rt.run_source(source)
+            listing = generate_listing(ctx) if args.lst or need_stdout_listing else None
+            params: Collection[str] = ctx.params
+        else:
+            listing, params = rt.listing(source, bool(args.lst or need_stdout_listing))
+        _validate_param_overrides(overrides, params)
     except OpenGAMSError as exc:
-        listing = ""
-        if (args.lst or need_stdout_listing) and (rt.ctx.solves or rt.ctx.displays):
+        listing = getattr(exc, "listing", "")  # what the Rust engine wrote before the error
+        if not listing and (args.lst or need_stdout_listing) and (rt.ctx.solves or rt.ctx.displays):
             listing = generate_listing(rt.ctx)
         if args.lst:
             Path(args.lst).write_text(f"{listing}**** {exc}\n", encoding="utf-8")
         if listing and need_stdout_listing:
             _print_result(listing, end="")
         raise
-    if args.lst or need_stdout_listing:
-        listing = generate_listing(ctx)
-        if args.lst:
-            Path(args.lst).write_text(listing, encoding="utf-8")
-    else:
-        listing = None
+    if args.lst:
+        Path(args.lst).write_text(listing, encoding="utf-8")
     if args.ogdx:
         with naming(args.ogdx):
             if args.ogdx.lower().endswith(".gdx"):
@@ -278,8 +280,7 @@ def _cmd_library(args: argparse.Namespace) -> int:
         return 0
     if action == "run":
         rt = Runtime(forced_solver=args.solver)
-        ctx = rt.run_source(src)
-        _print_result(generate_listing(ctx))
+        _print_result(rt.listing(src)[0])
         return 0
     return 1
 

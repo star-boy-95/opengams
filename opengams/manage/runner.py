@@ -1625,7 +1625,7 @@ def _execute_step(
                 for name in targets
             })
             if ctx is None:  # the reason has been printed
-                ctx = rt.in_python().run_in_python(source)
+                ctx = rt.take_over(source)
         else:
             ctx = rt.run_source(source)
     except BaseException as exc:

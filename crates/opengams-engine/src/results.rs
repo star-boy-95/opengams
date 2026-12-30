@@ -2,6 +2,7 @@
 //! solution fields untouched while recording the generated model.
 mod point;
 pub(crate) mod report;
+mod written;
 use crate::arithmetic::{NA, number};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
@@ -23,6 +24,12 @@ pub struct Solution {
     pub solver: String,
     /// Additional diagnostics for host-facing solve reports.
     pub message: String,
+    /// A local optimum with directions of no clear curvature.
+    pub degenerate: bool,
+    /// The descent check ruled this point out.
+    pub rejected: bool,
+    /// The number of the caller's answer.
+    pub asked: Option<u64>,
     /// Diagnostics at the final stationarity check, before small prices
     /// are rounded to zero for the modeling language.
     pub local_check: Option<LocalCheck>,
@@ -246,10 +253,19 @@ impl Solution {
             .iter()
             .map(|r| json!([r.name, labels.key(&r.key)]))
             .collect::<Vec<_>>();
-        json!({"model":s.name,"line":s.line,"type":s.kind,"solver":self.solver,"solve_status":self.solve_status,"model_status":self.model_status,
+        let mut out = json!({"model":s.name,"line":s.line,"type":s.kind,"solver":self.solver,"solve_status":self.solve_status,"model_status":self.model_status,
             "objective":self.objective.map(number),"best_bound":self.bound.map(number),"mip_gap":self.gap.map(number),
             "columns":columns,"rows":rows,"primal":values(&self.primal),"reduced_costs":values(&self.reduced),
-            "equation_levels":values(&self.levels),"duals":values(&self.duals)})
+            "equation_levels":values(&self.levels),"duals":values(&self.duals)});
+        for (name, holds) in [("degenerate", self.degenerate), ("rejected", self.rejected)] {
+            if holds {
+                out[name] = json!(true);
+            }
+        }
+        if let Some(n) = self.asked {
+            out["asked"] = json!(n);
+        }
+        out
     }
 }
 impl Solution {
@@ -304,6 +320,7 @@ impl Runtime<'_> {
             Output::Full => result.record(s, p, &self.labels),
             Output::Summary => {
                 let mut report = result.report(s, p, &self.labels, elapsed);
+                result.finish(&mut report);
                 let link = p.options.get("solvelink").copied().unwrap_or(2.);
                 if [3., 4., 6., 7.].contains(&link) {
                     report["background"] = json!(true);
@@ -312,11 +329,12 @@ impl Runtime<'_> {
             }
             Output::Detailed | Output::Replay => {
                 let mut record = result.record(s, p, &self.labels);
+                record["report"] = result.report(s, p, &self.labels, elapsed);
                 if self.options.output == Output::Detailed {
+                    result.finish(&mut record["report"]);
                     record["problem"] = report::problem(self, s, p);
                     record["nodes"] = json!(result.nodes);
                 }
-                record["report"] = result.report(s, p, &self.labels, elapsed);
                 record
             }
         }
@@ -387,10 +405,20 @@ impl Runtime<'_> {
             return self.save_point(s, p, sequence);
         }
         let elapsed = times[1];
-        if self.options.listing {
-            self.list_solve(s, p, result, elapsed);
-        }
         let record = self.solve_record(s, p, result, elapsed);
+        if self.options.listing {
+            let report = record.get("report").unwrap_or(&record);
+            let (solver, message) = if self.options.reports() {
+                let text = |name: &str| report[name].as_str().unwrap_or_default().to_owned();
+                (text("solver_name"), text("message"))
+            } else {
+                (
+                    result.solver.clone(),
+                    crate::listing::solve::message(result),
+                )
+            };
+            self.list_solve(s, p, result, elapsed, &solver, &message);
+        }
         self.solves.push(record);
         self.save_point(s, p, sequence)
     }

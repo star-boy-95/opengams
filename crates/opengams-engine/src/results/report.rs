@@ -1,6 +1,6 @@
 //! Host-facing solve diagnostics computed while the generated rows and
 //! point still exist. Nothing here participates in solver certification.
-use super::{Labels, Problem, Solution, Solve};
+use super::{Labels, Problem, Solution, Solve, written};
 use serde_json::{Value, json};
 
 fn diagnostics(problem: &Problem, x: &[f64]) -> Option<(usize, f64)> {
@@ -102,12 +102,71 @@ impl Solution {
         }
         report
     }
+
+    /// Name the solver that ran, and say how the solve ended if nothing did yet.
+    pub(super) fn finish(&self, report: &mut Value) {
+        let mut message = self.message.clone();
+        if self.solver == "check-only" {
+            message = "Model checked (solve skipped)".into();
+        } else if message.is_empty() || [": ", "; ", ". "].iter().any(|end| message.ends_with(end))
+        {
+            message += match (self.solve_status, self.solver.as_str(), self.model_status) {
+                (2, ..) => "Stopped at the iteration limit",
+                (3, ..) => "Stopped at the time limit",
+                (_, "highs" | "scipy", 1) => "HighsModelStatus.kOptimal",
+                (_, "highs" | "scipy", 3) => "HighsModelStatus.kUnbounded",
+                (_, "highs" | "scipy", 4 | 10) => "HighsModelStatus.kInfeasible",
+                (_, "highs" | "scipy", _) => "No solution confirmed",
+                (.., 1) => "Optimal solution found",
+                (.., 2) => "Locally optimal solution found",
+                (.., 3) => "Model is unbounded",
+                (.., 4 | 10) => "Model is infeasible",
+                (.., 5) => "No feasible point found near the start",
+                (.., 8) => "Integer solution found",
+                (.., 16) => "Solution found",
+                _ => "No solution confirmed",
+            };
+            let worst = report["max_residual"].as_f64().filter(|x| *x != 0.);
+            if let Some(worst) = worst.filter(|_| !matches!(self.model_status, 1 | 2 | 3 | 8 | 16))
+            {
+                let worst = crate::listing::solve::scientific(worst, 3);
+                message += &format!(" (largest violation = {worst})");
+            }
+        }
+        if self.solver == "scipy" {
+            // the same library, called with other settings
+            report["solver_name"] = json!("highs");
+            message += " (with the settings of SciPy)";
+        }
+        report["message"] = json!(message);
+    }
+}
+
+fn step_value(p: &Problem, step: &crate::algebra::Step) -> Value {
+    use crate::algebra::Step;
+    use crate::arithmetic::number;
+    match *step {
+        Step::Number(x) => json!(["number", number(x)]),
+        Step::Column(j) => json!(["column", j]),
+        Step::Absent(j) => {
+            let [low, high] = p
+                .omitted
+                .get(&j)
+                .copied()
+                .unwrap_or([f64::NEG_INFINITY, f64::INFINITY]);
+            json!(["absent", [j, number(low), number(high)]])
+        }
+        Step::Neg => json!(["unary", "-"]),
+        Step::Function(f) => json!(["unary", f]),
+        Step::Binary(op) => json!(["binary", op.text()]),
+        Step::Extremum(min) => json!(["binary", if min { "min" } else { "max" }]),
+        Step::SmoothMin(sin) => json!(["smooth", if sin { "ncpvusin" } else { "ncpvupow" }]),
+    }
 }
 
 /// Snapshot generated rows here, before a later solve changes symbols.
 /// Flat postfix instructions keep deeply nested expressions out of JSON recursion.
 pub(crate) fn problem(rt: &crate::runtime::Runtime<'_>, s: &Solve, p: &Problem) -> Value {
-    use crate::algebra::Step;
     use crate::arithmetic::number;
     use crate::fields::SCALE;
     let columns = p
@@ -133,21 +192,13 @@ pub(crate) fn problem(rt: &crate::runtime::Runtime<'_>, s: &Solve, p: &Problem) 
             if let Some(a) = &r.affine {
                 row["terms"] = a.ordered().map(|(j, x)| json!([j, number(x)])).collect();
             } else {
-                row["steps"] = r
-                    .folded
+                row["steps"] = r.folded.iter().map(|step| step_value(p, step)).collect();
+            }
+            if written::differs(r) {
+                row["written"] = r
+                    .expression
                     .iter()
-                    .map(|step| match *step {
-                        Step::Number(x) => json!(["number", number(x)]),
-                        Step::Column(j) => json!(["column", j]),
-                        Step::Absent(j) => json!(["absent", j]),
-                        Step::Neg => json!(["unary", "-"]),
-                        Step::Function(f) => json!(["unary", f]),
-                        Step::Binary(op) => json!(["binary", op.text()]),
-                        Step::Extremum(min) => json!(["binary", if min { "min" } else { "max" }]),
-                        Step::SmoothMin(sin) => {
-                            json!(["smooth", if sin { "ncpvusin" } else { "ncpvupow" }])
-                        }
-                    })
+                    .map(|step| step_value(p, step))
                     .collect();
             }
             row
@@ -207,7 +258,10 @@ mod tests {
         assert!(replay["solves"][0].get("problem").is_none());
         assert!(replay.get("initial_params").is_none());
         assert!(replay["before"].get("formats").is_none());
-        assert_eq!(replay["solves"][0]["report"], full["solves"][0]["report"]);
+        let mut told = full["solves"][0]["report"].clone();
+        let message = told.as_object_mut().unwrap().remove("message");
+        assert_eq!(message, Some(json!("Model checked (solve skipped)")));
+        assert_eq!(replay["solves"][0]["report"], told);
         job.options.output = Output::Summary;
         let summary = run(&job);
         assert!(summary.get("before").is_none() && summary.get("state").is_none());

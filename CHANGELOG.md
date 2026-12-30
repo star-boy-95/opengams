@@ -7,9 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`opengams run` with the Rust engine needs less time and memory**, because the engine writes the listing itself. A model with 16,300 equations takes half the computing time and 40 % of the memory. `--json` and `--ogdx` still transfer all values, which now takes less room.
+- With the Rust engine, text from `$log`, `put_utility 'log'` and external commands appears while the program runs and no longer at its end. What embedded Python prints appears when its block ends.
+- More of the Python API works with the Rust engine: all `ipopt_options`, a `solve_callback` together with solves in the background (`solveLink` 3, 4, 6 and 7), and the fields `degenerate` and `rejected` of a result.
+
 ### Deprecated
 
 - `GAMSRuntime.run_program`, which runs a program that has already been parsed, works only with the Python engine and will be removed together with it. Use `run_source` with the text of the program.
+
+### Fixed
+
+- **The Rust engine ignored the environment of the process** in `%sysenv.NAME%` and `$if setenv NAME`. The text `%sysenv.NAME%` stayed in the program without an error.
 
 ## [0.7.2] - 2026-12-30
 
@@ -34,6 +44,7 @@ This version makes the Python engine faster for large square systems (`cns`), su
 
 - The Python engine needs about a fifth less time than in 0.7.0 for the baseline of MANAGE for Ghana: 184 seconds instead of 227. That is still about 9 % more than the 169 seconds of 0.6.5, because solutions are checked more exactly since 0.7.0. The gain comes from checking large square systems with NumPy.
 - `opengams-fast` is built with pyo3 0.30.1, the library that connects Rust and Python. GitHub lists two security notices for its older versions. They concern functions that OpenGAMS does not use, so 0.7.0 is not affected.
+
 ## [0.7.0] - 2026-12-30
 
 This version adds an optional engine written in Rust that runs large models faster. Python stays the default. With `opengams run`, generated large models and a loop of 500 solves were 1.6 to 4 times faster than in Python 0.6.5, with about as much memory. Small models, one long solve and large tables without a solve gain little or take longer. It also corrects two faults in both engines. **Please run models again that balance a social accounting matrix with one balance equation for every account, or that returned an unexpected "infeasible" for such a table, and equilibrium models in which terms cancel almost completely.** In a complete MANAGE test for Ghana, all 114 solves in the Rust engine have the same status and values as in 0.6.5. The solver library `opengams-ipopt` stays at 0.6.5.

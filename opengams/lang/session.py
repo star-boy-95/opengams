@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping, Optional
 
 from opengams.ir import OptimizationProblem, SolveResult
 from opengams.lang.context import ExecutionContext, SolveRecord
@@ -44,6 +44,7 @@ class Runtime:
         self.ctx = ExecutionContext(base_dir=base_dir) if ctx is None else ctx
         self.ran_in_rust = False
         self.carry = None  # what the Rust engine needs besides ctx to go on with another program
+        self.said_in_rust: list[str] = []  # messages shown by a run that Python starts again
         self.reads_in_rust: set[str] = set()  # the same as model_results_read
         self.record_solve = record_solve
         self._interpreter: Optional[GAMSRuntime] = None
@@ -52,7 +53,26 @@ class Runtime:
         from opengams._backend import run
 
         ctx = run(self, source)
-        return self.in_python().run_in_python(source) if ctx is None else ctx
+        return self.take_over(source) if ctx is None else ctx
+
+    def take_over(self, source: str) -> ExecutionContext:
+        """Run the program in the Python engine, also after Rust has given up on it."""
+        from opengams._backend import without_repeats
+
+        with without_repeats(self):
+            return self.in_python().run_in_python(source)
+
+    def listing(self, source: str, wanted: bool = True) -> tuple[Optional[str], Collection[str]]:
+        """Run a program only for its listing, which saves building its symbols and solves as Python objects.
+        Also the names of its parameters, if ``param_overrides`` are given."""
+        from opengams._backend import listing
+
+        if (out := listing(self, source, wanted)) is not None:
+            return out
+        from opengams.reporting.listing import generate_listing
+
+        ctx = self.take_over(source)
+        return generate_listing(ctx) if wanted else None, ctx.params
 
     def in_python(self) -> GAMSRuntime:
         """The Python engine with the same settings and context."""

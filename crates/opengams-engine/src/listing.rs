@@ -152,6 +152,41 @@ mod rendering {
         assert!(text.starts_with("**** "), "{text}");
     }
 
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_host_gets_the_final_message_in_the_listing_and_the_report() {
+        let source =
+            "variables x,z; binary variable b; equation e; e.. z =g= x + b; x.lo=1; model m /all/;
+             option mip=bnb; solve m using mip min z; option mip=scipy; solve m using mip min z;";
+        for output in [crate::Output::Summary, crate::Output::Detailed] {
+            let out = run(&Job {
+                source: source.into(),
+                options: Options {
+                    output,
+                    listing: true,
+                    ..Default::default()
+                },
+            });
+            let shown = out["listing"].as_str().unwrap_or_default();
+            for (n, text) in [
+                "Optimal solution found",
+                "HighsModelStatus.kOptimal (with the settings of SciPy)",
+            ]
+            .iter()
+            .enumerate()
+            {
+                assert!(
+                    shown.contains(&format!(" SOLVER MESSAGE            {text}\n")),
+                    "{shown}"
+                );
+                let solve = &out["solves"][n];
+                let report = solve.get("report").unwrap_or(solve);
+                assert_eq!(report["message"], *text);
+            }
+            assert!(shown.contains("SOLVER  HIGHS  ") && !shown.contains("SCIPY"));
+        }
+    }
+
     #[test]
     fn listing_is_opt_in_and_reports_the_error_location() {
         assert_eq!(

@@ -60,7 +60,7 @@ pub struct Runtime<'a> {
     pub aliases: Table<String>,
     pub params: Table<Parameter>,
     pub displays: Vec<Value>,
-    pub log: Vec<String>,
+    pub log: crate::log::Log,
     pub(crate) notices: std::collections::HashSet<String>,
     pub(crate) env: BTreeMap<String, Option<String>>,
     pub(crate) system: System,
@@ -114,7 +114,7 @@ impl<'a> Runtime<'a> {
             aliases: Table::default(),
             params: Table::default(),
             displays: Vec::new(),
-            log: Vec::new(),
+            log: Default::default(),
             notices: Default::default(),
             env: source.env.clone(),
             system: Default::default(),
@@ -248,7 +248,7 @@ impl<'a> Runtime<'a> {
         // $abort.noError ends compilation after parsing. Names and
         // labels are visible, but no declarations or writes take effect.
         if self.source.aborted_no_error {
-            self.log.clone_from(&self.source.log);
+            self.log.lines.clone_from(&self.source.log);
             return Ok(());
         }
         let overrides = self

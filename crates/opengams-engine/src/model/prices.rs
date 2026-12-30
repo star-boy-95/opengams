@@ -103,6 +103,7 @@ fn fixed_prices(
         omitted: p.omitted.clone(),
         rows: std::mem::take(&mut p.rows),
         options,
+        ipopt: p.ipopt.clone(),
         ..Default::default()
     };
     let mut constants = Decisions::default();

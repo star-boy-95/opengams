@@ -108,6 +108,7 @@ pub(crate) struct Solver {
     /// The host has an IPOPT that this library cannot load.
     host_ipopt: bool,
     pub(super) targets: Option<crate::IpoptTolerances>,
+    ipopt: crate::IpoptOptions,
 }
 
 impl Runtime<'_> {
@@ -143,13 +144,14 @@ impl Runtime<'_> {
                 .get(&stmt.name)
                 .or_else(|| settings.get("*"))
                 .copied(),
+            ipopt: self.options.ipopt_options.clone(),
         }
     }
 }
 
 impl Solver {
     /// The solver that the program or the caller asks for.
-    pub(super) fn requested(&self) -> Option<&str> {
+    pub(crate) fn requested(&self) -> Option<&str> {
         (self.name != "auto").then_some(self.name.as_str())
     }
 
@@ -163,6 +165,7 @@ impl Solver {
     ) -> Result<Solution> {
         #[cfg(feature = "native")]
         let started = std::time::Instant::now();
+        p.ipopt = self.ipopt.clone();
         let result = constants.solve(p, |model, bad| self.candidate(stmt, model, bad))?;
         #[cfg(feature = "native")]
         let result = super::prices::attach(stmt, p, result, started, |s, model, bad| {
@@ -173,6 +176,7 @@ impl Solver {
                 foreign: false,
                 host_ipopt: self.host_ipopt,
                 targets: self.targets,
+                ipopt: self.ipopt.clone(),
             }
             .candidate(s, model, bad)
         });
@@ -195,6 +199,10 @@ impl Solver {
                 stmt.line,
                 format!("solver {}", quoted(name)),
             ));
+        }
+        #[cfg(feature = "native")]
+        if kind != "mcp" {
+            crate::nonlinear::check_options(p, stmt.line)?;
         }
         let lower = name.to_ascii_lowercase();
         // It is the better choice for these models, except by name.

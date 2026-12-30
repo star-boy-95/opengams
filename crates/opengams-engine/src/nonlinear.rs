@@ -18,6 +18,7 @@ use crate::proof::quadratic::{self, Claim};
 use crate::results::Solution;
 use crate::tape::{Builder, Program};
 use opengams_native::nonlinear::{self as ipopt, Candidate, Options};
+use std::ffi::CString;
 use std::time::Instant;
 
 const TOL: f64 = 1e-6;
@@ -114,6 +115,52 @@ pub(crate) struct System {
     elsewhere: bool,
     line: usize,
 }
+
+/// A wrong option is an error of the caller, not a failed solve.
+pub(crate) fn check_options(p: &Problem, line: usize) -> Result<()> {
+    if p.ipopt.is_empty() || p.rows.iter().all(|r| r.affine.is_some()) || !ipopt::available() {
+        return Ok(());
+    }
+    for option in &p.ipopt {
+        let known = match settings(std::slice::from_ref(option)).as_deref() {
+            Some([(name, value)]) => ipopt::accepts(name.clone(), value.clone())
+                .map_err(|why| Diagnostic::gap(line, why))?,
+            _ => false,
+        };
+        if !known {
+            return Err(Diagnostic::missing(
+                line,
+                format!("IPOPT option {:?} with the value {}", option.0, option.1),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Who limits the iterations of IPOPT itself wants its result as it is,
+/// not that of a further search.
+fn stops_early(p: &Problem) -> bool {
+    let limit = |(name, _): &(String, _)| name.eq_ignore_ascii_case("max_iter");
+    p.ipopt.iter().any(limit)
+}
+
+/// The options in the form of IPOPT. None if it has none for a value.
+fn settings(options: &[(String, serde_json::Value)]) -> Option<Vec<(CString, ipopt::Setting)>> {
+    use serde_json::Value;
+    let convert = |(name, value): &(String, Value)| {
+        let value = match value {
+            Value::String(v) => ipopt::Setting::Text(CString::new(v.as_str()).ok()?),
+            Value::Number(v) => match v.as_i64() {
+                Some(v) => ipopt::Setting::Integer(v.try_into().ok()?),
+                None => ipopt::Setting::Number(v.as_f64()?),
+            },
+            _ => return None,
+        };
+        Some((CString::new(name.as_str()).ok()?, value))
+    };
+    options.iter().map(convert).collect()
+}
+
 impl System {
     pub(crate) fn new(p: &Problem, s: &Solve) -> Result<Self> {
         let rows = p.rows.iter().filter(|r| r.sense != "n");
@@ -124,6 +171,8 @@ impl System {
             jacobian: graph.jacobian_pattern().to_vec(),
             hessian: graph.hessian_pattern().to_vec(),
             objective: (!s.objective.is_empty()).then_some((0, if s.maximize { -1. } else { 1. })),
+            settings: settings(&p.ipopt)
+                .ok_or_else(|| Diagnostic::gap(s.line, "this value of an IPOPT option"))?,
             ..Default::default()
         };
         for r in rows {
@@ -617,7 +666,7 @@ pub fn solve(
     {
         result = crate::auglag::refined(p, s, result, left());
     }
-    if matches!(result.model_status, 1 | 2 | 5) {
+    if matches!(result.model_status, 1 | 2 | 5) && !stops_early(p) {
         result = separable::settle(p, s, result, left());
     }
     if s.kind != "cns" && !quadratic::supports(p, &result) {
@@ -678,7 +727,8 @@ pub(crate) fn solve_from(
         && p.cols.len() <= local::SMALL
         && p.rows.len() <= local::SMALL;
     if system.limit.iterations > 3000
-        && (second || matches!(s.kind.as_str(), "nlp" | "dnlp") && unreachable(p))
+        && (second
+            || matches!(s.kind.as_str(), "nlp" | "dnlp") && p.ipopt.is_empty() && unreachable(p))
     {
         system.limit.iterations = 3000;
     }
@@ -748,7 +798,9 @@ pub(crate) fn solve_from(
 }
 
 fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Result<Solution> {
-    let table = separable::Table::new(p, system);
+    let table = (!stops_early(p))
+        .then(|| separable::Table::new(p, system))
+        .flatten();
     let whole = system.limit;
     if table.is_some() && system.graph.quadratic() {
         // Leave time for the search that suits a table.
@@ -844,14 +896,11 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
         let levels = primal::levels(p, &c.primal);
         (ms, ss, levels)
     };
-    solution(
-        p,
-        s,
-        c,
-        (model_status, solve_status),
-        levels,
-        system.iterations,
-    )
+    let verdict = (model_status, solve_status);
+    let mut result = solution(p, s, c, verdict, levels, system.iterations)?;
+    result.degenerate = system.weak && model_status == 2;
+    result.rejected = system.descent && model_status != 2;
+    Ok(result)
 }
 
 /// Marginals are derivatives of the objective in the model's own sense.

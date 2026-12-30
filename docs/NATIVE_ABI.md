@@ -87,7 +87,13 @@ Its labels come after theirs, in the order of the text.
 ## Functions of the caller
 
 With the option `callbacks`, the engine sends each generated model
-(`solve`) and each finished solve (`record`) to the host and waits. These
+(`solve`) and each finished solve (`record`) to the host and waits. Each answer has a
+number, which returns as `asked` in the record of that solve. For a solve in
+the background the request has its number (`background`) and the `limit` of
+solves at the same time. The host replies at once and solves in its own
+threads. The engine then asks for what has ended (`{"answers":seconds}`, or
+`null` at the end of the program), or for the same solve once more (`again`),
+or drops one (`forget`). Meanwhile the host cannot ask for the state. These
 requests do not need `allow_exec`: the program cannot name or trigger
 them. While the host serves one, it can ask for the state with
 `{"get":"*"}`. An error of the function ends the program, and Python raises
@@ -99,8 +105,14 @@ the original exception. The first call makes the file changes final.
 column j is the variable `vj`, row i the scalar equation `ri`. Bounds, levels
 and types travel in `context`, so no number is rounded in text. Python then
 puts the reply back in the order of the model and the user's names into the
-messages. `Model.solve` passes the equations as they were written, so the
-engine checks the result on those; `solve_problem` has only the finished ones.
+messages. Both pass the equations as they were written, so the engine checks
+the result on those. `solve_problem` takes the finished row instead if the two
+no longer agree, because somebody has changed it.
+
+A finished row that the engine sends has `written`, the steps of left minus
+right side before terms were collected, only if collecting them may have
+changed something: constants or slopes that cancel, a variable that vanishes,
+a function of constants. It becomes `EquationIR.exact`.
 
 ## ABI 6
 
@@ -108,7 +120,13 @@ ABI 6 adds `export`, `callbacks` and `context` to the options, and `export`
 and `carry` to the reply. With an error, `results_read` lists the models whose
 results the failed statement read. MANAGE needs it to explain an `abort`.
 `messages` holds what the program says to the user (`$log`, `put_utility`,
-records left out); Python logs it after the run. The option `scratch` names
+records left out). A host that passes `say`, a function for one text, gets
+each message while the program runs, and then the reply has no `messages`.
+With the output `summary` and `listing`, the engine writes the listing itself
+and sends no symbols; `params` lists the names of the parameters if the job
+has `param_overrides`. `opengams run` works like this unless JSON or GDX
+output is wanted. `ipopt_options` holds pairs of name and value for IPOPT; a
+JSON integer, number or text decides the type. The option `scratch` names
 the caller's folder for `%gams.scrdir%`, which later programs can still read.
 
 With the option `packed` the records of a symbol are not nested lists but `count`, `keys` (the

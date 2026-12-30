@@ -7,12 +7,14 @@ import copy
 import importlib.util
 import io
 import json
+import logging
 import os
 import re
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import warnings
@@ -840,6 +842,66 @@ execute_unload 'result.gdx', a, b, c, z;
         self.assertTrue(ctx.vars["x"].level.special)
         self.assertEqual(ctx.displays[0].data[("Ä",)], float("inf"))
 
+    def test_the_command_line_needs_no_python_objects_for_a_listing(self):
+        from opengams.cli import main
+
+        with tempfile.TemporaryDirectory() as folder:
+            model = Path(folder, "m.gms")
+            model.write_text("$title T\nset i /b, a/; parameter p(i) /a 1/; scalar q /1/; " + LP + " p('b')=z.l; display 'x', i, p, q, z.l;")
+            shown = {}
+            for name, options in {"listing": [], "json": ["--json"]}.items():
+                out = io.StringIO()
+                with backend("rust"), contextlib.redirect_stdout(out):
+                    if name == "listing":
+                        with patch("opengams._native_results.context", side_effect=AssertionError):
+                            self.assertEqual(main(["run", str(model), "--lst", f"{folder}/x.lst", "--param", "q=2"]), 0)
+                            with self.assertRaisesRegex(OpenGAMSError, "nosuch"):
+                                main.__globals__["_cmd_run"](main.__globals__["build_parser"]().parse_args(
+                                    ["run", str(model), "--param", "nosuch=2"]))
+                    else:
+                        self.assertEqual(main(["run", str(model), *options, "--param", "q=2"]), 0)
+                shown[name] = out.getvalue()
+            expected = json.loads(shown["json"])["listing"]
+            clean = lambda text: re.sub(r"LIMIT .*", "", text)
+            self.assertEqual(clean(shown["listing"]), clean(expected) + "\n")
+            self.assertEqual(Path(folder, "x.lst").read_text() + "\n", shown["listing"])
+
+    def test_messages_appear_while_the_program_runs(self):
+        source = ("$log one\nfile f; put_utility f 'log' / 'two'; execute 'echo three'; put_utility f 'log' / 'four';")
+        seen = []
+        handler = logging.Handler()
+        handler.emit = lambda record: seen.append(record.getMessage())
+        log = logging.getLogger("opengams")
+        log.addHandler(handler)
+        self.addCleanup(log.removeHandler, handler)
+        level = log.level
+        log.setLevel(logging.INFO)
+        self.addCleanup(log.setLevel, level)
+        from opengams import _native_host as services
+
+        run_command = services.run_command
+        with backend("rust"), patch.object(services, "run_command", lambda *a: (seen.append("command"), run_command(*a))[1]):
+            opengams.GAMSRuntime(allow_exec=True).run_source(source)
+        self.assertEqual(seen, ["one", "two", "command", "three", "four"])
+        seen.clear()  # Python starts again, but says nothing twice
+        gap = source.replace("execute 'echo three'", LP.replace("solve", "option lp=glpk; solve"))
+        with backend("auto"), patch.object(_backend, "_host_solvers", lambda: ["glpk"]), contextlib.redirect_stderr(io.StringIO()):
+            with contextlib.suppress(OpenGAMSError):
+                opengams.run_gams(gap)
+        self.assertEqual(seen[:2], ["one", "two"])
+        self.assertEqual(seen.count("one"), 1)
+
+    def test_the_process_environment(self):
+        source = ("$log %sysenv.OgOne% %sysenv.ogone% %sysenv.OGTWO% %sysenv.OgNone%\n$if setenv OgOne $log set\n"
+                  "$setenv ogTwo mine\n$log %sysenv.OgTwo% %sysenv.ogTWO%\nscalar a /%sysenv.OgOne%/;")
+        seen = []
+        for mode in ("python", "rust"):
+            with backend(mode), patch.dict(os.environ, OgOne="1", OgTwo="two"), self.assertLogs("opengams", "INFO") as log:
+                value = opengams.run_gams(source).params["a"].get(())
+            seen.append(([r.getMessage() for r in log.records], value))
+        self.assertEqual(*seen)
+        self.assertEqual(seen[1], (["1 1 two %sysenv.OgNone%", "set", "two mine"], 1))
+
     def test_packed_records(self):
         source = ("set i /b 'text', a/, ij(i,i) /b.a, a.b 'pair'/, none(i), u /b, a/, uv(i,i) /b.a/; parameter p(i,i), q(i), s /na/;"
                   "p('a','b')=1.5; p('b','a')=eps; p('a','a')=-inf; q('b')=na;\n$onundf\nq('a')=undf;"
@@ -988,6 +1050,111 @@ loop(i, d(i) = d(i) + 1; solve m using lp minimizing z;); scalar q; q = z.l;"""
                 with backend("python"):
                     expected = run(solve, record)
                 self.assertEqual(run(solve, record), expected)
+
+    def test_functions_with_solves_in_the_background(self):
+        source = """set k / 1*2 /; parameter h(k), r; variable x, z; equation e; e.. z =g= x; model m / all /;
+            m.solveLink = %d;
+            loop(k, x.lo = ord(k); solve m using lp min z; h(k) = m.handle; );
+            repeat r = smin(k, handleStatus(h(k))); until r = 2;
+            r = handleCollect(h('2')); display z.l; r = handleSubmit(h('1'));
+            repeat r = handleStatus(h('1')); until r = 2;
+            r = handleCollect(h('1')); display z.l;"""
+
+        def run(link):
+            asked, told = [], []
+
+            def solver(problem, name):
+                asked.append(max(v.lower for v in problem.variables))
+                return replace(opengams.solve_problem(problem, name), message=f"mine {asked[-1]}")
+
+            rt = opengams.GAMSRuntime(solve_callback=solver, record_solve=lambda rec: told.append((rec.line, rec.result.message)))
+            ctx = rt.run_source(source % link)
+            return sorted(asked), told, [s.result.message for s in ctx.solves], [d.data for d in ctx.displays]
+
+        for link in (3, 6):
+            with self.subTest(link=link):
+                with backend("python"):
+                    expected = run(link)
+                self.assertEqual(run(link), expected)
+
+    def test_solves_of_a_function_run_side_by_side(self):
+        source = """set k / 1*3 /; scalar r, s; variable x, z; equation e; e.. z =g= x; model m / all /; x.lo = 1;
+            option threadsAsync = %d; m.solveLink = 6; loop(k, solve m using lp min z;);
+            s = handleStatus(1); r = readyCollect(m.handle, 0.01); put_utility 'log' / 'open';
+            r = readyCollect(m.handle); r = handleCollect(m.handle);"""
+        for limit in (1, 2):
+            opened, together, begun, running = threading.Event(), threading.Barrier(limit), [], []
+
+            class Gate(logging.Handler):
+                def emit(self, record):
+                    if record.getMessage() == "open":
+                        opened.set()
+
+            def solver(problem, name):
+                begun.append(name)
+                running.append(name)
+                if len(begun) <= limit:
+                    together.wait(20)  # for as many solves as the limit allows
+                self.assertLessEqual(len(running), limit)
+                self.assertTrue(opened.wait(20))  # the program goes on meanwhile
+                running.pop()
+                return opengams.solve_problem(problem, name)
+
+            gate, logger = Gate(), logging.getLogger("opengams._backend")
+            level = logger.level
+            logger.addHandler(gate)
+            logger.setLevel(logging.INFO)
+            try:
+                with self.subTest(limit=limit):
+                    ctx = opengams.GAMSRuntime(solve_callback=solver).run_source(source % limit)
+                    self.assertEqual([ctx.params[name].get(()) for name in "sr"], [1, 1])
+            finally:
+                logger.removeHandler(gate)
+                logger.setLevel(level)
+
+    def test_a_function_that_fails_in_the_background(self):
+        class Own(Exception):
+            pass
+
+        def broken(problem, solver):
+            raise Own("mine")
+
+        def look(problem, solver):
+            return rt.ctx.params
+
+        head = "scalar s; " + LP.replace("solve ", "m.solveLink = %d; solve ", 1)
+        rt = opengams.GAMSRuntime(solve_callback=broken)
+        ctx = rt.run_source(head % 3 + "s = readyCollect(m.handle); s = 10*handleStatus(m.handle) + handleCollect(m.handle); execError = 0;")
+        self.assertEqual((ctx.params["s"].get(()), ctx.solves), (30, []))
+        self.assertIn("failed: mine", "".join(ctx.log))
+        with self.assertRaisesRegex(Own, "mine"):  # here the program waits for the solve
+            opengams.GAMSRuntime(solve_callback=broken).run_source(head % 7)
+        rt = opengams.GAMSRuntime(solve_callback=look)
+        with self.assertRaisesRegex(NotSupportedError, "cannot read rt.ctx"):
+            rt.run_source(head % 7)
+        self.assertIn("s", rt.ctx.params)
+
+    def test_the_result_is_checked_on_the_equation_as_written(self):
+        source = """scalar big / 1e16 /; variables x, z; equations o, e; o.. z =e= x; e.. x =e= %s; x.lo = -9; x.up = 9;
+            model m / all /; m.solveLink = %d; solve m using lp min z;"""
+        problems = []
+
+        def keep(problem, solver):
+            problems.append(problem)
+            return opengams.solve_problem(problem, solver)
+
+        for link in (0, 7):
+            result = opengams.GAMSRuntime(solve_callback=keep).run_source(source % ("(big + 1) - big", link)).solves[0].result
+            self.assertEqual(result.model_status.value, 7, link)
+        problems.append(opengams.run_gams(source % ("(big + 1) - big", 0)).solves[0].problem)
+        for problem in problems:  # also after the program
+            self.assertEqual(opengams.solve_problem(copy.deepcopy(problem)).model_status.value, 7)
+        # Whoever changes a row means the changed one
+        problem = opengams.run_gams(source % ("1 + 1e-6 - 1", 0)).solves[0].problem
+        row = problem.equations[1]
+        self.assertIsNotNone(row.exact)
+        problem.equations[1] = replace(row, rhs=row.rhs + 3)
+        self.assertAlmostEqual(opengams.solve_problem(problem).objective_value, 3.000001)
 
     def test_an_error_of_the_callers_function_reaches_the_caller(self):
         class Own(Exception):
@@ -1173,13 +1340,36 @@ class PythonModels(unittest.TestCase):
         def tuned(**options):
             return replace(problem, options={**problem.options, "ipopt_options": options})
 
-        with backend("rust"):
-            self.assertAlmostEqual(opengams.solve_problem(tuned(tol=1e-10, constr_viol_tol=1e-10)).objective_value, 0)
-            with self.assertRaisesRegex(NotSupportedError, "ipopt_options"):
-                opengams.solve_problem(tuned(mu_init=0.1))
-        with backend("auto"), contextlib.redirect_stderr(io.StringIO()) as log:
-            self.assertTrue(opengams.solve_problem(tuned(mu_init=0.1)).is_optimal)
-        self.assertRegex(log.getvalue(), "^OpenGAMS: using Python .ipopt_options")
+        seen = set()
+        for options in (dict(tol=1e-10, constr_viol_tol=1e-10), dict(mu_init=1e-6), dict(max_iter=2),
+                        dict(mu_strategy="adaptive", BOUND_RELAX_FACTOR=1e-8), dict(hessian_approximation="limited-memory")):
+            with self.subTest(options):
+                with backend("python"):
+                    expected = opengams.solve_problem(tuned(**options))
+                with backend("rust"):
+                    result = opengams.solve_problem(tuned(**options))
+                self.assertAlmostEqual(result.objective_value, 0)
+                self.assertEqual(result.model_status, expected.model_status)
+                if "max_iter" not in options:  # then the second solver goes on
+                    self.assertEqual(result.iterations, expected.iterations)
+                seen.add(result.iterations)
+        self.assertGreater(len(seen), 1)
+        for option in (dict(nosuch=1), dict(tol=1), dict(mu_strategy="wrong"), dict(tol=True)):
+            with self.subTest(option):
+                name, = option
+                with backend("rust"), self.assertRaisesRegex(NotSupportedError, name):
+                    opengams.solve_problem(tuned(**option))
+                with backend("auto"), contextlib.redirect_stderr(io.StringIO()) as log:
+                    with self.assertRaisesRegex((OpenGAMSError, TypeError), f"(rejected )?option '{name}'"):
+                        opengams.solve_problem(tuned(**option))
+                self.assertRegex(log.getvalue(), "^OpenGAMS: using Python .*IPOPT option")
+
+    def test_a_flat_point_is_marked(self):
+        for power, flat in ((2, False), (4, True)):
+            source = f"Variable x, z; Equation e; e.. z =e= power(x, {power}); Model m /e/; Solve m using nlp min z;"
+            for mode in ("python", "rust"):
+                with self.subTest(power=power, mode=mode), backend(mode):
+                    self.assertIs(opengams.run_gams(source).solves[0].result.degenerate, flat)
 
 
 class StartTests(unittest.TestCase):

@@ -117,6 +117,8 @@ pub struct Problem {
     /// Presentation order for the free, unmatched MCP columns. The
     /// search continues to use first-appearance order.
     pub mcp_columns: Vec<usize>,
+    /// Options of the caller for IPOPT itself.
+    pub ipopt: crate::IpoptOptions,
 }
 impl Problem {
     pub fn nonzeros(&self) -> usize {
