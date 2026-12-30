@@ -158,20 +158,33 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         return Ok(result);
     }
     let attempt = |used: i32| -> Result<_> {
-        let (point, stop, total) = complementarity::candidate(p, s, &x, started, used)?;
+        let (point, stop, total, infeasible) = complementarity::candidate(p, s, &x, started, used)?;
         let mut result = finish(p, s, point, stop, total)?;
         result.solver = "ipopt".into();
-        if result.model_status == 5 && !same_system(p, &result.primal, s.line) {
-            // The built-in search decides whether the written equations
-            // have no solution either.
+        let no_solution = result.model_status == 5;
+        if no_solution || direct && result.solve_status == 4 {
+            // IPOPT can stop short of a solution, and it gets the folded
+            // equations, which can have lost one. The built-in search follows
+            // them as written, from the start of the model unless it has
+            // already failed there.
             let left = Budget::new(
                 seconds - started.elapsed().as_secs_f64(),
                 limit.saturating_sub(result.iterations),
             );
-            let fails = p.rows.len() <= SEARCH
-                && newton::candidate(p, result.primal.clone(), left)
-                    .is_some_and(|(y, stop, _)| stop == 1 && !certificate::solved(p, &y));
-            if !fails {
+            let from = if direct { &x } else { &result.primal };
+            let end = (p.rows.len() <= SEARCH)
+                .then(|| newton::candidate(p, from.clone(), left))
+                .flatten();
+            if let Some(end) = &end
+                && certificate::solved(p, &end.point)
+            {
+                let used = result.iterations.saturating_add(end.iterations);
+                result = finish(p, s, end.point.clone(), 1, used)?;
+                result.solver = "ipopt".into();
+            } else if no_solution
+                && !end.is_some_and(|end| end.violated)
+                && !(infeasible && same_system(p, &result.primal, s.line))
+            {
                 (result.model_status, result.solve_status) = (7, 4);
             }
         }
@@ -186,9 +199,13 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
             "built-in MCP search size limit",
         ));
     }
-    let (point, stop, iterations) = newton::candidate(p, x.clone(), budget)
+    let end = newton::candidate(p, x.clone(), budget)
         .ok_or_else(|| Diagnostic::gap(s.line, "incomplete MCP system"))?;
-    let mut result = finish(p, s, point, stop, iterations)?;
+    let iterations = end.iterations;
+    let mut result = finish(p, s, end.point, end.stop, iterations)?;
+    if result.model_status == 5 && !end.violated {
+        (result.model_status, result.solve_status) = (7, 4);
+    }
     if fallback
         && result.model_status != 1
         && result.solve_status != 2
@@ -236,9 +253,10 @@ mod tests {
         if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
             return;
         }
-        // As written x=1 solves the first row. The last two have no solution.
+        // As written x=1 solves the first row, which IPOPT cannot see. The
+        // last two have no solution.
         for (kind, row, solver, status) in [
-            ("free", "x=e=(1e16+1)-1e16", "ipopt", 7),
+            ("free", "x=e=(1e16+1)-1e16", "ipopt", 1),
             ("free", "x=e=(1e16+1)-1e16", "mcp", 1),
             ("free", "x=e=-1-sqr(x)+x", "ipopt", 5),
             ("positive", "-x=n=(1e16+1)-1e16", "ipopt", 5),
