@@ -128,6 +128,7 @@ impl Real {
         } else {
             let count = 64 / WORD_BIT_SIZE;
             let (low, top) = words.split_at(words.len() - count);
+            #[allow(clippy::unnecessary_cast, reason = "Wasm uses 32-bit words")]
             let m = top.iter().rev().fold(0u64, |a, &w| {
                 a.wrapping_shl(WORD_BIT_SIZE as u32) | w as u64
             });
