@@ -66,7 +66,7 @@ from opengams.manage.workers import FOLDER, Workers, _is_free, _programs, _remov
 from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.registry import solve_problem
 
-RUST = os.environ.get("OPENGAMS_BACKEND") == "rust"
+RUST = _backend.select()[1] is not None  # the engine of run_gams and GAMSRuntime here
 
 
 # ---------------------------------------------------------------------------
@@ -2357,7 +2357,6 @@ class TestProvenance(unittest.TestCase):
         record, = result.steps["baseline"].solves
         self.assertEqual((record["step"], record["model_name"]), ("baseline", "cge"))
 
-    @unittest.skipIf(RUST, "replaces the solver of the Python engine; see test_annual_retry_in_the_records")
     def test_failed_annual_retry_gets_a_separate_ipopt_attempt(self) -> None:
         extra = """
             Variables amount(all_t), dummy; Equations target, obj;
@@ -2646,7 +2645,15 @@ class TestStoppedRun(unittest.TestCase):
                 message, _ = self.failure(self.project(source + collect))
                 self.assertTrue(message.endswith("SAM from the model data.\nAt least one solve of this model failed."), message)
 
-    @unittest.skipIf(RUST, "replaces the solver of the Python engine")
+    def test_limits_of_a_program(self) -> None:
+        for option, text in (("resLim", "time limit"), ("iterlim", "iteration limit")):
+            data = (f"Variables x, cost; Equation obj; obj.. cost =e= exp(x) - 2*x; Model hpd /obj/; hpd.{option} = 0; "
+                    "Solve hpd using nlp minimizing cost; abort$(hpd.modelstat > 2) 'Check';")
+            with self.subTest(option):
+                message, _ = self.failure(self.project(data))
+                self.assertIn(f"The solver stopped at the {text}.", message)
+                self.assertIn(f"raise {option}", message)
+
     def test_limit_options(self) -> None:
         for status, text, option in ((SolveStatus.RESOURCE_INTERRUPT, "time limit", "resLim"),
                                      (SolveStatus.ITERATION_INTERRUPT, "iteration limit", "iterlim")):
@@ -2744,7 +2751,6 @@ class TestSamBalancingAndSensitivity(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
 
-    @unittest.skipIf(RUST, "looks at the calls of the Python engine's solver")
     def test_sam_balancing_injects_tight_ipopt_tolerances_and_single_thread_env(self) -> None:
         proj = _build_synthetic_project(self.root)
         observed: list[dict[str, Any]] = []

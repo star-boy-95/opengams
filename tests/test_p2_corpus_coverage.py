@@ -15,6 +15,7 @@ import unittest
 from decimal import Decimal
 from pathlib import Path
 
+from opengams import _backend
 from opengams.errors import EvaluationError, LexError, NotSupportedError, OpenGAMSError, ParseError
 from opengams.gdx.model import is_eps
 from opengams.ir import (
@@ -35,6 +36,7 @@ HAS_IPOPT = IPOPTSolver().is_available()
 NLP_SOLVERS = ("auglag", "ipopt") if HAS_IPOPT else ("auglag",)
 SQUARE_SOLVERS = ("mcp", "ipopt") if HAS_IPOPT else ("mcp",)
 UNDECIDED = (ModelStatus.INTERMEDIATE_NONOPTIMAL,)
+RUST = _backend.select()[1] is not None  # the engine of run_gams and GAMSRuntime here
 GOOD = (ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL, ModelStatus.INTEGER_SOLUTION, ModelStatus.SOLVED)
 
 
@@ -590,7 +592,8 @@ class FunctionTests(Case):
             with self.subTest(text), self.assertRaisesRegex(OpenGAMSError, message):
                 self.node(text)
         # of constants they are fine
-        self.node("gamma(3)*x + round(2.4)*sqr(x)")
+        ctx = self.run_source("Variables x, y; Equation e; e.. gamma(3)*x + round(2.4)*sqr(x) =e= y; Model m /all/; Solve m using nlp min y;")
+        self.assertAlmostEqual(level(ctx, "y"), -0.5, places=6)
 
 
 # ---------------------------------------------------------------------------
@@ -1020,7 +1023,8 @@ class CertificationTests(Case):
         for ctx in self.verdicts(source, solvers):
             solve = ctx.solves[-1]
             if solve.result.model_status == ModelStatus.LOCALLY_OPTIMAL:
-                self.assertTrue(misjudged_rows(solve.problem, solve.result.primal))
+                if not RUST:  # the problem from the Rust engine has the rows in floats only
+                    self.assertTrue(misjudged_rows(solve.problem, solve.result.primal))
                 for scale in (0.5, 1.0, 1.5):  # floats and the equations as written agree around the point
                     point = [min(max(scale * value, v.lower), v.upper)
                              for value, v in zip(solve.result.primal, solve.problem.variables)]

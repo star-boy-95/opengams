@@ -1026,7 +1026,7 @@ class TestIPOPT(unittest.TestCase):
         self.assertAlmostEqual(SolverRegistry().solve(prob, "ipopt").objective_value, 2.0, places=6)
 
     def test_substitution_for_unavailable_solver_is_announced(self):
-        with self.assertLogs("opengams.solvers.registry", "WARNING") as log:
+        with self.assertLogs("opengams", "WARNING") as log:
             ctx = run("option cns = conopt4;" + SQUARE + "Solve m using CNS;")
         self.assertIn("conopt4", log.output[0])
         result = ctx.solves[0].result

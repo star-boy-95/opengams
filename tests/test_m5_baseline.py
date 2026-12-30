@@ -24,7 +24,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from opengams import run_gams
+from opengams import _backend, run_gams
 from opengams.gdx.exchange import open_data
 from opengams.ir import (
     EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveStatus, VariableIR, row_violations,
@@ -33,6 +33,7 @@ from opengams.lang.runtime import GAMSRuntime
 from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.registry import SolverRegistry, solve_problem
 
+RUST = _backend.select()[1] is not None  # the engine of run_gams and GAMSRuntime here
 SOURCE = os.environ.get("OPENGAMS_MANAGE_WB_DIR", "")
 KIT = os.environ.get("OPENGAMS_MANAGE_KIT_DIR", "")
 REFERENCE = Path(KIT) / "reference"
@@ -171,7 +172,8 @@ loop(t, level = ord(t);  Solve year using lp minimizing y;  out(t) = y.l;  stat(
 
             with self.subTest(row), mock.patch.object(SolverRegistry, "_solve", spy):
                 result = run_gams(text, solver="ipopt" if IPOPTSolver().is_available() else "auglag").solves[-1].result
-                self.assertEqual(limits[0], 3000 if impossible else 90000)
+                if not RUST:  # the limit for the first solver, which only the Python engine shows
+                    self.assertEqual(limits[0], 3000 if impossible else 90000)
                 self.assertEqual("e cannot hold within the bounds" in result.message, impossible)
                 self.assertFalse(impossible and result.has_feasible_solution)
 

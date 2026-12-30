@@ -8,12 +8,13 @@ Live solver tests run automatically whenever pyscipopt and/or clarabel+scipy are
 from __future__ import annotations
 
 import math
+import os
 import sys
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from opengams import run_gams
+from opengams import _backend, run_gams
 from opengams.api import Container, Equation, Model, Variable
 from opengams.errors import SolverError
 from opengams.ir import (
@@ -52,7 +53,8 @@ from opengams.solvers.scip import (
 )
 
 HAS_SCIP = SCIPSolver().is_available()
-HAS_CLARABEL = ClarabelSolver().is_available()
+RUST = _backend.select()[1] is not None  # the engine of run_gams here
+HAS_CLARABEL = RUST or ClarabelSolver().is_available()  # Clarabel is part of opengams-fast
 
 OPTIMAL = ModelStatus.OPTIMAL
 INFEASIBLE = ModelStatus.INFEASIBLE
@@ -169,7 +171,8 @@ def _qcp_from_gams(src: str) -> OptimizationProblem:
         captured.append(prob)
         return SolveResult("mock", SolveStatus.NORMAL_COMPLETION, ModelStatus.NO_SOLUTION)
 
-    with mock.patch.object(DEFAULT_REGISTRY, "solve", side_effect=_capture):
+    # Only the Python engine hands over a finished problem
+    with mock.patch.object(DEFAULT_REGISTRY, "solve", side_effect=_capture), mock.patch.dict(os.environ, OPENGAMS_BACKEND="python"):
         run_gams(src)
     assert len(captured) == 1, f"Expected 1 problem, got {len(captured)}"
     return captured[0]
@@ -1375,7 +1378,8 @@ class TestClarabelUnit(unittest.TestCase):
             cu_results.append(res_cu)
             return res_cu
 
-        with mock.patch.object(DEFAULT_REGISTRY, "solve", side_effect=_run_cu):
+        # The check needs the running program of the Python engine
+        with mock.patch.object(DEFAULT_REGISTRY, "solve", side_effect=_run_cu), mock.patch.dict(os.environ, OPENGAMS_BACKEND="python"):
             run_gams(cancel_unb_src)
         self.assertEqual(len(cu_results), 1)
         self.assertEqual(cu_results[0].model_status, UNDECIDED)
@@ -1716,7 +1720,10 @@ class TestClarabelLive(unittest.TestCase):
             "Model m /all/; Solve m using QCP min z;"
         )
         r_cancel = run_gams(cancel_src, solver="clarabel").solves[-1].result
-        self.assertNotIn(r_cancel.model_status, (OPTIMAL, ModelStatus.LOCALLY_OPTIMAL), r_cancel.message)
+        if r_cancel.model_status == ModelStatus.LOCALLY_OPTIMAL:  # Rust gives Clarabel the exact constant, 1
+            self.assertAlmostEqual(r_cancel.objective_value, 1.0, places=6)
+        else:
+            self.assertNotEqual(r_cancel.model_status, OPTIMAL, r_cancel.message)
 
         zero_gap_src = (
             "Positive Variables x, y; Variable z; Equations o, e, f; "
