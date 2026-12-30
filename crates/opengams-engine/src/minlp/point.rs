@@ -150,7 +150,13 @@ impl Search<'_> {
         let iterations = (self.iterlim - self.iterations).min(1000);
         p.options.insert("reslim".into(), remaining);
         p.options.insert("iterlim".into(), iterations.into());
-        let (mut point, finished) = self.interior(&p, &initial, iterations)?;
+        // On WASI start the existing Auglag fallback directly. It proposes
+        // a point only. Closing nodes still requires the original proofs.
+        let (mut point, finished) = if cfg!(target_os = "wasi") {
+            (Trial::at(initial), false)
+        } else {
+            self.interior(&p, &initial, iterations)?
+        };
         // IPOPT can fail where an augmented Lagrangian does not, as with
         // a Hessian beyond the range of doubles. A point where IPOPT did
         // finish keeps its prices, which are the more accurate ones.

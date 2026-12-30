@@ -158,7 +158,7 @@ pub(crate) fn solve(p: &Problem, stmt: &Solve) -> Result<Solution> {
             "MINLP verification needs system MPFR",
         ));
     }
-    if !opengams_native::nonlinear::available() {
+    if !cfg!(target_os = "wasi") && !opengams_native::nonlinear::available() {
         return Err(Diagnostic::gap(stmt.line, "MINLP relaxations need IPOPT"));
     }
     let graph = crate::nonlinear::compile(
