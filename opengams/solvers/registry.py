@@ -1358,7 +1358,7 @@ class SolverRegistry:
                 f"; {', '.join(undecided[:5])} with only fixed variables or terms that cancel cannot be checked to 1e-6, because terms are too "
                 "large or cancel, or a function jumps: scale the model")
         if (result.model_status == ModelStatus.OPTIMAL and problem.problem_type in (ProblemType.MIP, ProblemType.MINLP, ProblemType.MIQCP)
-                and problem.is_linear and problem.has_discrete_vars and result.primal and (is_auto or result.solver_name != "bnb")):
+                and problem.is_linear and problem.has_discrete_vars and result.primal):
             mip = replace(problem, problem_type=ProblemType.MIP)
             highs = HiGHSSolver(prove=False)
             result.solve_time = time.perf_counter() - timer.started

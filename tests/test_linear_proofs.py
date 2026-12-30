@@ -634,6 +634,15 @@ class IntegerSolutionTests(unittest.TestCase):
                 self.assertIn(result.objective_value, (1.01, 5.0))
 
 
+    def test_switch_with_the_solver_named(self):
+        """A tiny flow needs its switch, also if the built-in solver is chosen by name."""
+        declare = "Binary Variable b; Positive Variable y; Variable z; Equations obj, need, use; y.up = 10; "
+        for need, cost in (("5e-8", 1000), ("0.5", 1000.5), ("0", 0)):
+            result = run_gams(f"{declare} obj.. z =e= 1000*b + y; need.. y =g= {need}; use.. y =l= 1e8*b; "
+                              "Model m /all/; option mip = bnb; Solve m using mip min z;").solves[-1].result
+            self.assertAlmostEqual(result.objective_value, cost, places=5)
+
+
 def random_lp(seed, size):
     """An LP with a feasible point x and multipliers y that satisfy the conditions of optimality without any rounding."""
     rng = random.Random(seed)
