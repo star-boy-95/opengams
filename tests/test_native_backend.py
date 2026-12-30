@@ -381,8 +381,10 @@ execute_unload 'result.gdx', a, b, c, z;
                 example, = [
                     block for block in re.findall(rf"```{language}\n(.*?)```", text, re.S) if "opengams run" in block
                 ]
+                model = [sys.executable, "-m", "opengams.cli", "library", "show", "trnsport"]
+                Path(root, "trnsport.gms").write_bytes(subprocess.run(model, capture_output=True, check=True).stdout)
                 Path(root, "guide" + ending).write_text(
-                    f"opengams library show trnsport > trnsport.gms\n{example}opengams doctor\n{back}\nopengams doctor\n"
+                    f"{example}opengams doctor\n{back}\nopengams doctor\n"
                 )
                 path = os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"]
                 env = {k: v for k, v in os.environ.items() if k != "OPENGAMS_BACKEND"} | {"PATH": path}
