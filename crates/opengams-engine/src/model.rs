@@ -497,7 +497,12 @@ impl Solver {
             "nlp" | "dnlp" | "qcp" | "cns" | "rminlp" | "rmiqcp"
         ) && matches!(requested, "ipopt" | "auto")
         {
-            return crate::nonlinear::solve(p, stmt, requested == "auto", self.targets);
+            return crate::nonlinear::solve_with_restarts(
+                p,
+                stmt,
+                requested == "auto",
+                self.targets,
+            );
         }
         #[cfg(feature = "native")]
         if matches!(stmt.kind.as_str(), "minlp" | "miqcp") && matches!(requested, "minlp" | "auto")

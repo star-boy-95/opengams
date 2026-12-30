@@ -5,6 +5,8 @@ pub(crate) mod complementarity;
 mod constant;
 mod local;
 mod primal;
+mod restart;
+pub(crate) use restart::solve_with_restarts;
 mod scaling;
 pub(crate) mod square;
 mod units;
