@@ -244,4 +244,28 @@ mod tests {
         assert_eq!(s["primal"][1], 0.);
         assert!((s["primal"][2].as_f64().unwrap().abs() - 2.).abs() < 1e-6);
     }
+
+    #[test]
+    fn a_constant_that_ipopt_cannot_see_leaves_no_verdict() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        for (row, solver, status) in [
+            ("x =e= sqr((1e16+1)-1e16)", "ipopt", 7),
+            ("x =e= sqr((1e16+1)-1e16)", "default", 1),
+            ("sqr(x)+1 =e= 0", "ipopt", 5),
+            ("sqr(x)+1+((1e16+1)-1e16) =e= 0", "default", 5),
+        ] {
+            let source = format!(
+                "variable x; equation e; e.. {row}; model m/all/;
+                 option mcp={solver}; solve m using mcp;"
+            );
+            let out = run(&Job {
+                source,
+                ..Default::default()
+            });
+            let s = &out["solves"][0];
+            assert_eq!(s["model_status"], status, "{row} {solver}: {out}");
+        }
+    }
 }

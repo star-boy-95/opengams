@@ -10,6 +10,8 @@ use crate::lexer::Kind;
 use crate::source::Mode;
 use std::collections::{BTreeMap, BTreeSet};
 
+const EMBEDDED: &str = "Embedded values in table labels are not supported";
+
 #[derive(Debug)]
 struct Cell {
     text: String,
@@ -24,7 +26,7 @@ fn cells(text: &str) -> Vec<Cell> {
     let mut pos = 0;
     let mut quote = None;
     let mut depth = 0usize;
-    for c in text.chars().chain(std::iter::once('\n')) {
+    for (at, c) in text.char_indices().chain([(text.len(), '\n')]) {
         let next = if c == '\t' {
             (pos / 8 + 1) * 8
         } else {
@@ -44,6 +46,19 @@ fn cells(text: &str) -> Vec<Cell> {
                 quote = None;
             } else if quote.is_none() {
                 match c {
+                    // A quote without an end separates like a blank.
+                    '\'' | '"' if !text[at + 1..].contains(c) => {
+                        if !word.is_empty() {
+                            result.push(Cell {
+                                text: std::mem::take(&mut word),
+                                start,
+                                end: pos,
+                            });
+                        }
+                        start = next;
+                        pos = next;
+                        continue;
+                    }
                     '\'' | '"' => quote = Some(c),
                     '(' | '[' | '{' => depth += 1,
                     ')' | ']' | '}' => depth = depth.saturating_sub(1),
@@ -149,11 +164,7 @@ impl Parser<'_> {
         };
         let keys = reader.keys(0, 0)?;
         if !reader.rest.trim().is_empty() {
-            return Err(Diagnostic::parse(
-                line,
-                0,
-                "Embedded values in table labels are not supported",
-            ));
+            return Err(Diagnostic::parse(line, 0, EMBEDDED));
         }
         if let Some(labels) = original {
             // The final position of a column is an attribute, even if a
@@ -284,13 +295,26 @@ impl Parser<'_> {
             .cloned();
         let mut start = self.prev().end;
         if !self.at(";") && self.peek().line == self.prev().line {
-            return Err(Diagnostic::gap(kw.line, "table header"));
+            let next = self.peek();
+            return Err(next.error(format!(
+                "Unexpected {} in the heading of table '{name}'",
+                quoted(&next.text)
+            )));
         }
         let first = self.prev().line + 1;
+        let mut row = None;
         while !self.at(";") && !self.end() {
-            if self.prev().line >= first && self.peek().line > self.prev().line && self.ends_table()
+            if self.peek().line > self.prev().line {
+                if self.prev().line >= first && self.ends_table() {
+                    break;
+                }
+                row = Some(self.pos);
+            }
+            if let Some(row) = row
+                && (self.at("=") || self.at(".."))
             {
-                break;
+                // The row "s=5" would pass for blank cells.
+                self.refuse_statement(row, false)?;
             }
             self.next();
         }
@@ -434,6 +458,10 @@ impl Parser<'_> {
                 continue;
             }
             let mut count = 1;
+            // A parenthesis without an end takes in the rest of the row.
+            if pieces[0].text.starts_with('(') && !pieces[0].text.contains(')') {
+                return Err(fail(EMBEDDED.into()));
+            }
             let mut label = std::mem::take(&mut prefix);
             label.push_str(&pieces[0].text);
             let width = dim.saturating_sub(columns[0].keys.first().map_or(0, Vec::len));
@@ -458,6 +486,12 @@ impl Parser<'_> {
             if pieces.len() == count {
                 if label.ends_with('.') {
                     prefix = label;
+                } else if label
+                    .split_once('(')
+                    .is_some_and(|(name, _)| name.ends_with(|c: char| c.is_alphanumeric()))
+                {
+                    // Not a label, but a statement such as loop(...).
+                    return Err(fail(EMBEDDED.into()));
                 } else {
                     // A row with no values contributes labels only.
                     let _ = self.table_keys(
@@ -572,6 +606,24 @@ mod tests {
             assert_eq!(f["upper"], json!([[["a"], 4.], [["l"], 9.]]));
         }
     }
+    #[test]
+    fn an_apostrophe_does_not_hide_a_row() {
+        let out = run(&Job {
+            source: "table t(*,*)\n    a b\na's 1 2\nb   3 4;".into(),
+            ..Default::default()
+        });
+        let why = out["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            why.starts_with("Table value 's' on row 'a' stands under no column label"),
+            "{out}"
+        );
+        let out = run(&Job {
+            source: "table t(*,*)\n       a b\n\"a's\" 1 2\nb     3 4;".into(),
+            ..Default::default()
+        });
+        assert_eq!(out["state"]["labels"], json!(["a", "b", "a's"]), "{out}");
+    }
+
     #[test]
     fn explicit_free_changes_an_existing_type() {
         let a = run(&Job {

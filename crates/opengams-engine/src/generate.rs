@@ -384,13 +384,7 @@ impl<'a> Builder<'a> {
             let node = &rt.program.exprs[id];
             id = match &node.expr {
                 Expr::Ref(r) => {
-                    return Diagnostic::eval(
-                        r.line,
-                        format!(
-                            "Decision variable '{}' cannot appear in an endogenous condition or unsupported function inside an equation. To switch between two formulas, as with ifthen, use min, max or abs where possible",
-                            r.name
-                        ),
-                    );
+                    return endogenous(r);
                 }
                 Expr::Neg(a) | Expr::Not(a) => *a,
                 Expr::Binary(_, a, b) => {
@@ -404,6 +398,19 @@ impl<'a> Builder<'a> {
                 _ => return Diagnostic::gap(node.line, "endogenous function"),
             };
         }
+    }
+
+    /// The error of the operands before the one that failed. They are
+    /// folded only once the row is complete, but come first.
+    fn earlier_error(&self, ops: &[Step], line: usize) -> Option<Diagnostic> {
+        if ops
+            .iter()
+            .any(|op| matches!(op, Step::Number(x) if !x.is_finite()))
+        {
+            return None;
+        }
+        let why = algebra::reduce(ops, line, &self.reductions, 0).err()?;
+        (why.kind != "Unsupported").then_some(why)
     }
 
     fn numeric(&mut self, rt: &Runtime<'_>, id: Id, env: &Env) -> Result<f64> {
@@ -442,13 +449,19 @@ impl<'a> Builder<'a> {
             self.inside_data = true;
             let built = self.expr(rt, id, env, ops);
             self.inside_data = false;
-            built.map_err(|why| data_error(rt, id, env, line).unwrap_or(why))?;
+            if let Err(why) = built {
+                self.truncate(ops, start);
+                return Err(data_error(rt, id, env, line).unwrap_or(why));
+            }
             let value = match ops[start..] {
                 [Step::Number(x)] if x.is_finite() => x,
                 _ => match algebra::activity::constant(&ops[start..], line) {
                     Ok(x) => x,
                     Err(why) => match data_error(rt, id, env, line) {
-                        Some(first) => return Err(first),
+                        Some(first) => {
+                            self.truncate(ops, start);
+                            return Err(first);
+                        }
                         None if self.checking_omitted => return Err(why),
                         None => return Ok(()),
                     },
@@ -749,6 +762,7 @@ impl<'a> Builder<'a> {
     /// The reference compiles both sides before visiting a single row.
     /// A refused literal is a compilation error even under a false guard.
     fn prepare(&mut self, rt: &'a Runtime<'_>, eq: &Equation) -> Result<Domain> {
+        rt.check_equation(eq, &self.varying)?;
         let mut head = Domain::build(rt, &eq.head.args, &Env::new(), false, eq.head.line)?;
         head.filters.extend(eq.condition);
         self.reads.clear();
@@ -874,9 +888,11 @@ impl<'a> Builder<'a> {
                     self.expr(rt, id, env, ops)
                 }
             };
-            side(eq.left, eq.right, limit.map(|x| -x), &mut expression)?;
-            let split = expression.len();
-            side(eq.right, eq.left, limit, &mut expression)?;
+            let built = side(eq.left, eq.right, limit.map(|x| -x), &mut expression)
+                .map(|()| expression.len())
+                .and_then(|split| side(eq.right, eq.left, limit, &mut expression).map(|()| split));
+            let split =
+                built.map_err(|why| self.earlier_error(&expression, line).unwrap_or(why))?;
             let rhs = match &expression[split..] {
                 [Step::Number(n)] => *n,
                 ops if !self.varying[eq.right] => algebra::activity::constant(ops, line)?,
@@ -957,6 +973,45 @@ fn data_error(rt: &Runtime<'_>, id: Id, env: &Env, line: usize) -> Option<Diagno
         Err(why) => Some(why),
     }
 }
+pub(crate) fn endogenous(r: &Reference) -> Diagnostic {
+    Diagnostic::eval(
+        r.line,
+        format!(
+            "Decision variable '{}' cannot appear in an endogenous condition or unsupported function inside an equation. To switch between two formulas, as with ifthen, use min, max or abs where possible",
+            r.name
+        ),
+    )
+}
+
+/// Whether variables may appear in the arguments of a function.
+pub(crate) fn symbolic(name: &str, count: usize, line: usize) -> Result<bool> {
+    let (low, high) = match name {
+        "centropy" => return Ok((2..=3).contains(&count)),
+        "poly" => return Ok((4..=22).contains(&count)),
+        "edist" => return Ok(count > 0),
+        "div" | "div0" => return Ok(count == 2),
+        "sign" | "floor" | "ceil" | "round" | "trunc" | "frac" | "fact" => return Ok(false),
+        "min" | "max" => (1, 99),
+        "ncpvupow" | "ncpvusin" => (2, 3),
+        "signpower" | "power" | "rpower" | "vcpower" | "arctan2" | "binomial" => (2, 2),
+        _ if crate::arithmetic::Smoothing::from_name(name).is_some() => (1, 2),
+        _ if unary(name).is_some() => (1, 1),
+        _ => return Ok(false),
+    };
+    if (low..=high).contains(&count) {
+        return Ok(true);
+    }
+    let expected = if low == high {
+        low.to_string()
+    } else {
+        format!("{low} to {high}")
+    };
+    Err(Diagnostic::eval(
+        line,
+        format!("{name}() expects {expected} argument(s)"),
+    ))
+}
+
 fn unary(name: &str) -> Option<&'static str> {
     [
         "sqr", "sqrt", "exp", "log", "log10", "log2", "sin", "cos", "tan", "abs", "arctan",

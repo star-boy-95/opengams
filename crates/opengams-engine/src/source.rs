@@ -865,7 +865,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 if tail.trim().is_empty() {
                     frame.skip = !yes;
                 }
-                if !yes || tail.trim().is_empty() {
+                if !yes || tail.trim().is_empty() || comments.line_comment(tail.trim_start()) {
                     result.emit("", modes);
                     continue 'input;
                 }
@@ -1329,11 +1329,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         return Err(fail(&format!("${name} file not found: {arg}")));
                     };
                     let mut args = Vec::new();
-                    if name == "include" {
-                        if !matches!(after.trim(), "" | ";") {
-                            frame.pending = Some(after.to_owned());
-                        }
-                    } else {
+                    if name != "include" {
                         while !after.trim().is_empty() {
                             let (arg, t) = word(after);
                             args.push(arg.to_owned());
@@ -1347,6 +1343,12 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         return Err(fail(&format!("${name} nested deeper than 40 files")));
                     }
                     let source = files::read(&path, line, &mut remaining)?;
+                    if name == "include"
+                        && !matches!(after.trim(), "" | ";")
+                        && let Some(frame) = frames.last_mut()
+                    {
+                        frame.pending = Some(governed(after.trim(), line)?);
+                    }
                     let shown = files::working_directory()
                         .ok()
                         .and_then(|p| path.strip_prefix(p).ok())
@@ -1442,24 +1444,38 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 result.emit("", modes);
                 continue 'input;
             }
-            if tail.starts_with('$') {
-                text = format!("{}{}", " ".repeat(text.len() - tail.len()), tail);
-            } else if directive(&format!("${tail}"))
-                .is_some_and(|(key, _, _)| listed(DIRECTIVES, &key) || switch(&key).is_some())
-            {
-                text = format!("${tail}");
+            let next = governed(tail, line)?;
+            let column = if tail.starts_with('$') {
+                text.len() - tail.len()
             } else {
-                return Err(fail(&format!(
-                    "Unexpected text after directive: {}",
-                    quoted(tail)
-                )));
-            }
+                0
+            };
+            text = format!("{}{next}", " ".repeat(column));
         }
     }
     if let Some(reads) = vars.reads {
         result.values_read = reads.into_inner();
     }
     datafiles.finish(result, &job.options, result.current.1)
+}
+
+/// What follows a complete directive on its line: only another
+/// directive, whose dollar sign may be missing.
+fn governed(rest: &str, line: usize) -> Result<String> {
+    if rest.starts_with('$') {
+        return Ok(rest.to_owned());
+    }
+    let text = format!("${rest}");
+    if directive(&text)
+        .is_some_and(|(key, _, _)| listed(DIRECTIVES, &key) || switch(&key).is_some())
+    {
+        return Ok(text);
+    }
+    Err(Diagnostic::lex(
+        line,
+        1,
+        format!("Unexpected text after directive: {}", quoted(rest)),
+    ))
 }
 
 #[cfg(test)]
@@ -1471,6 +1487,24 @@ mod tests {
             ..Job::default()
         })
     }
+    #[test]
+    fn text_after_an_included_file_is_only_a_directive() {
+        let run = |rest: &str| {
+            pp(&format!(
+                "$onEchoV > %gams.scrDir%rest.inc\nscalar q;\n$offEcho\n$include %gams.scrDir%rest.inc {rest}\n"
+            ))
+        };
+        for rest in ["", ";", "$offListing", "offListing"] {
+            assert!(run(rest).is_ok(), "{rest}");
+        }
+        let why = run("scalar x /5/;").err().unwrap();
+        assert_eq!(
+            why.message,
+            "Unexpected text after directive: 'scalar x /5/;'"
+        );
+        assert_eq!((why.line, why.col), (4, 1));
+    }
+
     #[test]
     fn command_placeholder_is_only_supplied_to_trusted_jobs() {
         assert_eq!(pp("%gamsexe%").unwrap().text.trim(), "%gamsexe%");

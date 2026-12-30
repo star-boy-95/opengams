@@ -676,8 +676,10 @@ impl Search<'_> {
                 }
             }
         }
+        // Bounds and empty boxes are proved exactly on the rows as written.
+        // Only an infeasible local solution rests on the compiled rows.
         if matches!(out.model_status, 1 | 2 | 4 | 5 | 8 | 10) {
-            match self.confirmed(&out.primal, out.model_status == 2) {
+            match self.confirmed(&out.primal, out.model_status != 5) {
                 Some(true) => {}
                 Some(false) => {
                     out.model_status = 7;

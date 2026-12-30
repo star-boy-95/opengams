@@ -7,7 +7,11 @@ use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::Problem;
 use crate::nonlinear::complementarity;
+use crate::proof::quadratic;
 use crate::results::Solution;
+
+/// Rows that the built-in search accepts.
+const SEARCH: usize = 2000;
 
 #[derive(Debug)]
 enum Stop {
@@ -70,6 +74,19 @@ fn matching(p: &Problem, reporting: bool) -> Option<Vec<usize>> {
         .iter()
         .map(|r| r.pair.or_else(|| free.next()))
         .collect()
+}
+
+/// The built-in search follows the equations as written, but IPOPT gets
+/// the folded ones. With lost digits, a solution of the folded ones
+/// fails the check in finish though the model has another.
+fn same_system(p: &Problem, x: &[f64], line: usize) -> bool {
+    let mut q = p.clone();
+    for r in &mut q.rows {
+        r.sense = "e";
+    }
+    crate::nonlinear::compile(q.cols.len(), &q.rows, line).is_ok_and(|mut graph| {
+        quadratic::unchanged(&q, &mut graph, x, quadratic::Claim::Infeasible) == Some(true)
+    })
 }
 
 fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> Result<Solution> {
@@ -141,12 +158,26 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         let (point, stop, total) = complementarity::candidate(p, s, &x, started, used)?;
         let mut result = finish(p, s, point, stop, total)?;
         result.solver = "ipopt".into();
+        if result.model_status == 5 && !same_system(p, &result.primal, s.line) {
+            // The built-in search decides whether the written equations
+            // have no solution either.
+            let left = Budget::new(
+                seconds - started.elapsed().as_secs_f64(),
+                limit.saturating_sub(result.iterations),
+            );
+            let fails = p.rows.len() <= SEARCH
+                && newton::candidate(p, result.primal.clone(), left)
+                    .is_some_and(|(y, stop, _)| stop == 1 && !certificate::solved(p, &y));
+            if !fails {
+                (result.model_status, result.solve_status) = (7, 4);
+            }
+        }
         Ok(result)
     };
     if direct {
         return attempt(0);
     }
-    if p.rows.len() > 2000 {
+    if p.rows.len() > SEARCH {
         return Err(Diagnostic::gap(s.line, "built-in MCP search size limit"));
     }
     let (point, stop, iterations) = newton::candidate(p, x.clone(), budget)
@@ -194,6 +225,29 @@ mod tests {
         assert!(x == 0. || (x + y - 3.).abs() < 1e-9);
         assert!(y == 0. || (2. * x + y - 4.).abs() < 1e-9);
     }
+    #[test]
+    fn a_lost_constant_does_not_make_a_solvable_equation_infeasible() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        // As written x=1 solves the first row. The last two have no solution.
+        for (kind, row, solver, status) in [
+            ("free", "x=e=(1e16+1)-1e16", "ipopt", 7),
+            ("free", "x=e=(1e16+1)-1e16", "mcp", 1),
+            ("free", "x=e=-1-sqr(x)+x", "ipopt", 5),
+            ("positive", "-x=n=(1e16+1)-1e16", "ipopt", 5),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "{kind} variable x; equation e; e.. {row}; model m/e.x/;
+                     option mcp={solver}; solve m using mcp;"
+                ),
+                ..Default::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], status, "{out}");
+        }
+    }
+
     #[test]
     fn search_limit_does_not_certify_an_unsolved_equation() {
         let src =
