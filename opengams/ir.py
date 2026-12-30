@@ -665,7 +665,7 @@ def misjudged_rows(
     is_refuted = result is not None and result.model_status in (
         ModelStatus.INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.INTEGER_INFEASIBLE, ModelStatus.UNBOUNDED)
     prices = result.duals if result is not None and not is_refuted and len(result.duals) == problem.num_eqs else ()
-    worth = STRICT_TOLERANCE * max(1.0, abs(x[problem.objective_col])) if solved and problem.objective_col >= 0 else INF
+    worth = STRICT_TOLERANCE * _objective_size(problem, x) if prices and solved and problem.objective_col >= 0 else INF
     if local and solved and constant_objective(problem) is not None and _solves_square(problem, x):
         return []
     rows = Counter(col for eq in problem.equations
@@ -684,6 +684,20 @@ def misjudged_rows(
                 eq, problem.variables, [start, x] if solved else [start], results, rounding, local and solved, allowed):
             found.append(eq.full_name)
     return found
+
+
+def _objective_size(problem: OptimizationProblem, x: Sequence[float]) -> float:
+    """The size of the objective at x, but at least 1. A constant in the row that defines it does not count."""
+    goal = problem.objective_col
+    size = abs(x[goal])
+    for eq in problem.equations:
+        try:
+            slopes = eq.all_slopes(x) if goal in (eq.nl_node.referenced_vars() if eq.nl_node is not None else eq.linear_coeffs) else {}
+        except (OpenGAMSError, ArithmeticError, ValueError):
+            continue
+        if slopes.get(goal):
+            size = min(size, max((abs(g / slopes[goal] * x[col]) for col, g in slopes.items() if col != goal), default=0.0))
+    return max(1.0, size)
 
 
 def constant_objective(problem: OptimizationProblem) -> Optional[EquationIR]:
@@ -899,7 +913,10 @@ def _linear_row_differs(
     constant = float(sum((Fraction(c) * Fraction(fixed[col]) for col, c in eq.linear_coeffs.items() if col in fixed),
                          -Fraction(eq.rhs)))
     slack = _float_slack(eq, eq.linear_coeffs, x)
-    if max(abs(end - constant) for end in exact[0]) > slack:
+    error = max(abs(end - constant) for end in exact[0])
+    # A constant of which little is left counts as much as a coefficient, see below
+    size = max([abs(eq.rhs), *(abs(c * fixed[col]) for col, c in eq.linear_coeffs.items() if col in fixed)])
+    if error > (slack if proven or error <= 1e-9 * size else min(slack, allowed)):
         return True
     absent: Optional[dict[int, Interval]] = None
     for col in exact[1].keys() | eq.linear_coeffs.keys() - fixed.keys():
