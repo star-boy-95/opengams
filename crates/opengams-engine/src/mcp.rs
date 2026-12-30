@@ -10,6 +10,9 @@ use crate::nonlinear::complementarity;
 use crate::proof::quadratic;
 use crate::results::Solution;
 
+/// Rows that the built-in search accepts.
+const SEARCH: usize = 2000;
+
 #[derive(Debug)]
 enum Stop {
     Iterations = 2,
@@ -74,8 +77,7 @@ fn matching(p: &Problem, reporting: bool) -> Option<Vec<usize>> {
 }
 
 /// The built-in search follows the equations as written, but IPOPT gets
-/// the folded ones. Its failure says something about the model only if
-/// these are the same. With lost digits, a solution of the folded ones
+/// the folded ones. With lost digits, a solution of the folded ones
 /// fails the check in finish though the model has another.
 fn same_system(p: &Problem, x: &[f64], line: usize) -> bool {
     let mut q = p.clone();
@@ -157,14 +159,25 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         let mut result = finish(p, s, point, stop, total)?;
         result.solver = "ipopt".into();
         if result.model_status == 5 && !same_system(p, &result.primal, s.line) {
-            (result.model_status, result.solve_status) = (7, 4);
+            // The built-in search decides whether the written equations
+            // have no solution either.
+            let left = Budget::new(
+                seconds - started.elapsed().as_secs_f64(),
+                limit.saturating_sub(result.iterations),
+            );
+            let fails = p.rows.len() <= SEARCH
+                && newton::candidate(p, result.primal.clone(), left)
+                    .is_some_and(|(y, stop, _)| stop == 1 && !certificate::solved(p, &y));
+            if !fails {
+                (result.model_status, result.solve_status) = (7, 4);
+            }
         }
         Ok(result)
     };
     if direct {
         return attempt(0);
     }
-    if p.rows.len() > 2000 {
+    if p.rows.len() > SEARCH {
         return Err(Diagnostic::gap(s.line, "built-in MCP search size limit"));
     }
     let (point, stop, iterations) = newton::candidate(p, x.clone(), budget)
@@ -217,15 +230,16 @@ mod tests {
         if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
             return;
         }
-        // As written x=1 solves the first. The second has no solution.
-        for (rhs, solver, status) in [
-            ("(1e16+1)-1e16", "ipopt", 7),
-            ("(1e16+1)-1e16", "mcp", 1),
-            ("-1-sqr(x)+x", "ipopt", 5),
+        // As written x=1 solves the first row. The last two have no solution.
+        for (kind, row, solver, status) in [
+            ("free", "x=e=(1e16+1)-1e16", "ipopt", 7),
+            ("free", "x=e=(1e16+1)-1e16", "mcp", 1),
+            ("free", "x=e=-1-sqr(x)+x", "ipopt", 5),
+            ("positive", "-x=n=(1e16+1)-1e16", "ipopt", 5),
         ] {
             let out = run(&Job {
                 source: format!(
-                    "variable x; equation e; e.. x=e={rhs}; model m/all/;
+                    "{kind} variable x; equation e; e.. {row}; model m/e.x/;
                      option mcp={solver}; solve m using mcp;"
                 ),
                 ..Default::default()
