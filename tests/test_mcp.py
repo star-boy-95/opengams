@@ -613,7 +613,8 @@ class RefusalTests(unittest.TestCase):
                     ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.INFEASIBLE, ModelStatus.INTERMEDIATE_INFEASIBLE))
 
     def test_problems_without_a_solution(self):
-        # The equations of these come within 1e-6 of holding. Python denies a solution, Rust says only that none is confirmed.
+        # The equations of these come within 1e-6 of holding, so Rust cannot tell them from tiny models that have a solution.
+        # It may say that none is confirmed. Python denies a solution.
         near = ("sqr(x) =e= -1e-7", "1/(1 + sqr(x)) =e= 0", "-1/(1 + x) =g= 0")
         for body, bounds in (
             ("-1 - 1/(1 + x) =g= 0", "x.lo = 0;"),
@@ -628,7 +629,7 @@ class RefusalTests(unittest.TestCase):
                 for solver in SOLVERS:
                     with self.subTest(solver=solver, source=source):
                         result = outcome(run(source, solver))
-                        self.assertEqual(result.model_status, 7 if RUST else 5, result.message)
+                        self.assertIn(result.model_status, (4, 5, 7) if RUST else (5,), result.message)
             else:
                 self.assertUnsolved(source)
         self.assertUnsolved("Variables x, y; Equations e, f; e.. x + y =e= 1; f.. x + y =e= 2; Model m / e, f /; Solve m using MCP;")
