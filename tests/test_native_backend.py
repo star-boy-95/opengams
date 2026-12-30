@@ -363,6 +363,17 @@ class Native(unittest.TestCase):
                     self.assertRegex(text, r"scipy +available .*same HiGHS")
                     self.assertRegex(text, r"ipopt +not installed")
 
+    def test_outputs_name_the_version(self):
+        with tempfile.TemporaryDirectory() as folder, backend("rust"):
+            Path(folder, "model.gms").write_text("scalar a /1/; execute_unload 'a.gdx', a;", encoding="utf-8")
+            done = subprocess.run(
+                [sys.executable, "-m", "opengams", "run", "model.gms"],
+                cwd=folder, check=False, capture_output=True, text=True,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(f"OpenGAMS {opengams.__version__} ", done.stdout)
+            self.assertIn(f"OpenGAMS {opengams.__version__}".encode(), Path(folder, "a.gdx").read_bytes())
+
     def test_solver_that_only_python_has(self):
         with patch.object(_backend, "_host_solvers", return_value=["glpk", "scip"]):
             with backend("rust"), self.assertRaisesRegex(NotSupportedError, "solver GLPK works only with the Python engine"):
