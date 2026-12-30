@@ -13,6 +13,7 @@ import heapq
 import math
 import time
 from contextlib import suppress
+from copy import copy
 from dataclasses import dataclass, replace
 from typing import Optional, Sequence
 
@@ -49,8 +50,8 @@ from opengams.solvers.simplex import SimplexLPSolver
 
 FEAS_TOL = 1e-6
 INT_TOL = 1e-6
-SLOPE_TOL = 1e-7  # slope that auglag leaves at an optimum, so what a tangent there loses per unit of length
-SIZE_TOL = 1e-8  # what the scaling of the solvers adds to that, relative to the size of the objective
+SLOPE_TOL = 1e-7  # slope that auglag leaves at an optimum, so what the bound may lose there
+BOX_TOL = 2e-12  # the margins for rounding in the bounds of a box, see Box.restrict
 PROOF_TOL = 1e-6  # accuracy of a nonlinear optimum, relative to the size of the objective without its constant
 MAX_DIRECTIONS = 20
 REACH = 1e3
@@ -152,16 +153,20 @@ class _Search:
         """Whether the bound shows that nothing better than the incumbent, by optca and optcr, is left."""
         if self.best is None:
             return False
-        value = self.best.value
-        return bound >= value - max(self.optca, self.optcr * abs(value), 1e-3 * PROOF_TOL * self.scale)
+        return bound >= self.best.value - max(self.optca, self.optcr * abs(self.best.value), self.rounding)
+
+    @property
+    def rounding(self) -> float:
+        """The gap that is left at the optimum because the solvers are not exact."""
+        assert self.best is not None
+        return min(PROOF_TOL * self.scale, SLOPE_TOL + BOX_TOL * abs(self.best.value))
 
     @property
     def proof_gap(self) -> float:
         """The largest gap with which a solution counts as optimal: what optca and optcr allow, or the accuracy of the solvers."""
         if self.best is None:
             return PROOF_TOL * self.scale
-        value = abs(self.best.value)
-        return min(PROOF_TOL * self.scale, max(self.optca, self.optcr * value, SLOPE_TOL + SIZE_TOL * value))
+        return min(PROOF_TOL * self.scale, max(self.optca, self.optcr * abs(self.best.value), self.rounding))
 
     # -- search -------------------------------------------------------------------
 
@@ -182,6 +187,7 @@ class _Search:
             name = self.problem.equations[self.objective_row].full_name
             for row in self.rows:
                 if row.name == name and row.form.lin.get(self.goal):
+                    row.wanted = 0.0, 0.0  # its free variable can take the exact value, so it needs no tolerance
                     with suppress(OverflowError):
                         self.offset = -float(row.form.const / row.form.lin[self.goal])
         self.root = box
@@ -418,9 +424,10 @@ class _Search:
         bound = ends[0] if self.sign > 0 else -ends[1]
         # Beyond the local optimum of the relaxation there is nothing to gain, and beyond the incumbent no need
         target = min(estimate if estimate > -INF else INF, self.best.value if self.best is not None else INF)
-        target -= 1e-3 * PROOF_TOL * self.scale if self.good_enough(target) else 0.5 * self.proof_gap
+        target -= 0.5 * (self.rounding if self.good_enough(target) else self.proof_gap)
         cuts: list[Cut] = []
         primal: Optional[list[float]] = None
+        reached = -INF  # by the LP alone
         infeasible = estimate == INF
         start = point
         for n in range(rounds):
@@ -441,15 +448,27 @@ class _Search:
                     break
                 continue
             if not infeasible:
-                # An LP that only finds the end of the box again tells nothing about the progress of the tangents
-                close = found == bound and target - bound < 10.0 * PROOF_TOL * self.scale
-                if n > 3 and found - bound < 0.05 * (target - bound) and not close:
+                if n > 3 and found - reached < 0.05 * (target - reached):
                     break
+                reached = max(reached, found)
                 bound = max(bound, found)
             # Far out, where a tiny slope may lead, tangents are too steep for LP solvers
             point = [min(max(value, at - REACH * (1.0 + abs(at))), at + REACH * (1.0 + abs(at))) if math.isinf(low) or math.isinf(high)
                      else value for value, at, low, high in zip(primal, start, box.low, box.high)]
+        if self.is_fixed(box) and self.best is not None and not self.good_enough(bound):
+            bound = max(bound, self.exact_end(box))
         return bound, primal
+
+    def exact_end(self, box: Box) -> float:
+        """A bound from single equations for points that satisfy them without the tolerance that the box includes."""
+        rows, exact = [copy(row) for row in self.rows], box.copy()
+        for row in rows:
+            row.wanted = tuple(end if math.isinf(end) else 0.0 for end in row.wanted)
+        try:
+            tighten(rows, exact, 5, self.expired)
+        except Infeasible:  # only within the tolerance is there a point
+            return -INF
+        return exact.low[self.goal] if self.sign > 0 else -exact.high[self.goal]
 
     def add_cuts(self, cuts: list[Cut], relaxation: Relaxation) -> None:
         first = not cuts
@@ -482,7 +501,10 @@ class _Search:
         point, infinity means that the LP seems to be infeasible, which is no proof. An elastic LP always has a
         solution, so there it only means that the LP solver failed.
         """
-        low, high, goal, sign = box.low, box.high, self.goal, self.sign
+        low, high, goal, sign = list(box.low), list(box.high), self.goal, self.sign
+        # At the end of the box, which a row reaches with its tolerance, an LP solver would stop without multipliers
+        low[goal] -= max(1.0, 1e-3 * abs(low[goal]))
+        high[goal] += max(1.0, 1e-3 * abs(high[goal]))
         if elastic:
             goal, sign = len(low), 1.0
             low, high = [*low, 0.0], [*high, INF]

@@ -235,6 +235,15 @@ class NonconvexTests(Case):
             else:
                 self.assertIn(result.model_status, statuses, result.message)
 
+    def test_small_gap_beside_a_large_objective(self):
+        """With 1e9*(y + w) = 1e9 the best solution is 0.124 below 1e9. A point with a gap of 0.88 is no proven optimum."""
+        source = """Binary Variable b; Variables x, u, y, w, z; Equations c, q, o;
+            y.lo = 0; y.up = 1; w.lo = 0; w.up = 1; x.lo = 0; x.up = 2; u.lo = 0; u.up = 4;
+            c.. y + w =e= 1; q.. u =e= sqr(x); o.. z =e= 1e9*y + 1e9*w + b + 0.4*u - 0.6*u*x + 0.2*sqr(u);
+            Model m /all/; m.optca = 0; m.optcr = 0; Solve m using miqcp min z;"""
+        result = solve(source)
+        self.assertFalse(result.model_status == OPTIMAL and result.objective_value - result.best_bound > 0.1, result.message)
+
     def test_ordinary_models_are_proven_without_any_gap(self):
         """The first bound is what the row o says with its tolerance, 1e-6 too low. More tangents close that gap."""
         source = """Positive Variables x, y; Binary Variables b, c; Variable z; Equations o, d, u, v; x.up = 5; y.up = 5;
