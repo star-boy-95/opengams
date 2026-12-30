@@ -529,7 +529,24 @@ class _Session:
 
         with np.errstate(all="ignore"):
             closed = self._dual_bound(run, np.maximum(1.0, np.abs(run.x))) <= self._allowance(run.x)
-        return closed and is_solution(self.problem, run.x.tolist(), 1e-9, 1e-14)
+        return closed and is_solution(self.problem, run.x.tolist(), 1e-9, 1e-14) and self._remainders_are_small(run.x)
+
+    def _remainders_are_small(self, x: Any) -> bool:
+        """Whether no cell can change the objective noticeably by taking up what its rows miss. 1e-3 is nothing in a
+        row of 1e11, but everything for a cell of 1e-3 in it."""
+        own, values, allowance = self.separable, x.tolist(), self._allowance(x)
+        curvature = own.curvature(x) if own is not None else None
+        if own is None or curvature is None:
+            return False
+        slope = abs(own.slope(x))
+        for i, eq in enumerate(self.system.rows):
+            excess = _excess(eq, values)[0] if i != own.row else 0.0
+            if excess > 0:
+                for j, a in eq.linear_coeffs.items():
+                    step = excess / abs(a) if a and self.lb[j] < self.ub[j] else 0.0
+                    if not step * (slope[j] + 0.5 * curvature[j] * step) <= allowance:
+                        return False
+        return True
 
     def fill(self, result: SolveResult, run: _Run) -> None:
         problem = self.problem
@@ -1209,13 +1226,18 @@ def recheck_minimum(
     return confirmed and best is run, session.found_descent and moved
 
 
+def _excess(eq: EquationIR, x: list[float]) -> tuple[float, list[float]]:
+    """By how much a linear row is missed, and its terms."""
+    terms = [-eq.rhs, *(a * x[j] for j, a in eq.linear_coeffs.items())]
+    excess = math.fsum(terms)
+    return abs(excess) if eq.sense == EqSense.EQ else excess if eq.sense == EqSense.LE else -excess, terms
+
+
 def is_solution(problem: OptimizationProblem, x: list[float], floor: float = 1e-7, share: float = 1e-12) -> bool:
     """Whether the linear rows hold up to rounding. Their ordinary tolerance could hide that they contradict each other."""
     for eq in problem.equations:
         if eq.is_linear and eq.sense != EqSense.FREE:
-            terms = [-eq.rhs, *(a * x[j] for j, a in eq.linear_coeffs.items())]
-            excess = math.fsum(terms)
-            excess = abs(excess) if eq.sense == EqSense.EQ else excess if eq.sense == EqSense.LE else -excess
+            excess, terms = _excess(eq, x)
             # A cell that shrank to 0 still carries the rounding of what it was
             size = max([*map(abs, terms), *(abs(a * problem.variables[j].initial) for j, a in eq.linear_coeffs.items())])
             if excess > max(floor, share * size):

@@ -119,6 +119,30 @@ class BalancingTests(unittest.TestCase):
             self.assertLess(abs(x["x(0,3)"] - x["x(4,1)"]), 1e-7)
 
     @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
+    def test_a_remainder_must_not_matter_for_the_smallest_cell_of_its_row(self):
+        """As above with 1e11: a remainder of 1e-3 is within the rounding of the row, but 100 % of the smallest cell."""
+        import numpy as np
+
+        big = 1e11
+        cells = {(i + k, j + k): big for k in (0, 3) for i in range(3) for j in range(3) if i != j}
+        cells.update({(0, 3): 0.001, (4, 1): 0.006})
+        problem = run_gams(table(cells, "relative")).solves[-1].problem
+        session = _Session(problem, time.perf_counter() + 30)
+        at = np.array([v.initial for v in problem.variables])
+        self.assertFalse(session._remainders_are_small(at))  # nothing has moved, and the rows miss 1e-3 and 6e-3
+        for v in problem.variables:
+            if v.full_name in ("x(0,3)", "x(4,1)"):
+                at[v.col] = 0.0
+        self.assertTrue(session._remainders_are_small(at))  # now each row holds
+        for seed in range(3):
+            r = random.Random(seed)
+            source = table({c: round(v * r.uniform(0.1, 1)) if v == big else v for c, v in cells.items()}, "relative")
+            solve = run_gams("option nlp = ipopt;" + source).solves[-1]
+            if solve.result.is_optimal:
+                x = {v.full_name: value for v, value in zip(solve.problem.variables, solve.result.primal)}
+                self.assertLess(abs(x["x(0,3)"] - x["x(4,1)"]), 1e-6)
+
+    @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
     def test_an_optimum_elsewhere_proves_nothing_about_a_point(self):
         """The own search ends at (0, 0). The saddle at (-6, -2.4) is lower, but y falls on from there, to 0 or to -6."""
         import numpy as np

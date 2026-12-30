@@ -1402,7 +1402,11 @@ class SolverRegistry:
         rows = [replace(eq, row=n) for n, eq in enumerate(eq for eq in problem.equations if eq.row != row)]
         if row is None or problem.is_linear or not all(eq.is_linear for eq in rows):
             return result
-        left = timer.remaining(problem, result.iterations) or replace(problem, options={**problem.options, "reslim": 1.0})
+        left = timer.remaining(problem, result.iterations)
+        if left is None:
+            if not infeasible and float(problem.options.get("reslim", 60.0)) < 1.0:  # type: ignore[arg-type]
+                return result  # the search would take longer than the user allows for the whole solve
+            left = replace(problem, options={**problem.options, "reslim": 1.0})
         start = result.primal or [v.initial for v in problem.variables]
         own = own_optimum(left, result, start) if result.solver_name != "ipopt" else None
         if own is not None or not infeasible:
