@@ -183,6 +183,11 @@ def compare(name, source, library=False):
     if library:
         assert expected["solves"][0]["model_status"] in (1, 2), name
     actual = observe(source, "rust")
+    if library:
+        # The engines may confirm an optimum with a different number of runs.
+        for result in (expected, actual):
+            for model in result["state"]["models"].values():
+                assert model["results"].pop("iterusd") is not None, name
     why = diff(expected, actual, bool(expected.get("solves")))
     assert not why, (name, why)
     print(name, "matched")
