@@ -65,6 +65,20 @@ def installed():
         raise
 
 
+def without_engine(reason):
+    """Whether the package for computers without an engine gives this reason."""
+    return "No Rust engine is installed" in reason
+
+
+def advice(reason):
+    package = f"opengams-fast=={__version__}"
+    if without_engine(reason):  # the package is there already
+        install = f"Try a newer pip (pip install --upgrade pip, then pip install --force-reinstall --no-deps {package})"
+    else:
+        install = f"Install opengams-fast (pip install {package})"
+    return f"{install}, or set OPENGAMS_BACKEND=python"
+
+
 def select():
     mode = choice()
     if mode == "python":
@@ -73,10 +87,7 @@ def select():
         return mode, load()
     except (ImportError, OSError) as exc:
         if mode == "rust":
-            # The package without an engine is installed already.
-            here = "no Rust engine for this computer" in str(exc)
-            what = "Set" if here else f"Install opengams-fast=={__version__} with pip, or set"
-            raise OpenGAMSError(f"Rust engine unavailable ({exc}). {what} OPENGAMS_BACKEND=python") from exc
+            raise OpenGAMSError(f"Rust engine unavailable ({exc}). {advice(str(exc))}") from exc
         # Many computers have no package, so the default says nothing about it.
         if chosen() or not absent(exc):
             fallback(f"Rust engine unavailable: {exc}")

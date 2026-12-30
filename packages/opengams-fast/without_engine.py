@@ -19,7 +19,7 @@ INIT = '''"""This computer has no built engine. OpenGAMS uses its Python engine.
 
 __version__ = "{version}"
 raise ModuleNotFoundError(
-    "There is no Rust engine for this computer, or pip is too old to find it (pip install --upgrade pip). "
+    "No Rust engine is installed: there is none for this computer, or pip is too old to find it. "
     "The Python engine runs every program. "
     "See https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md#1-install",
     name="opengams_fast",

@@ -47,7 +47,7 @@ def backend(mode):
 
 class Selection(unittest.TestCase):
     def test_only_a_missing_engine_counts_as_not_installed(self):
-        missing = ModuleNotFoundError("There is no Rust engine for this computer", name="opengams_fast")
+        missing = ModuleNotFoundError("No Rust engine is installed: there is none for this computer", name="opengams_fast")
         with patch.object(_backend, "load", side_effect=missing):
             self.assertFalse(_backend.installed())
         for broken in (ModuleNotFoundError("x", name="numpy"), ImportError("does not match"), OSError("damaged")):
@@ -141,15 +141,20 @@ class Selection(unittest.TestCase):
     def test_the_package_without_an_engine(self):
         root = Path(__file__).resolve().parents[1]
         code = ("import sys; sys.path[:0] = sys.argv[1:]; import opengams; from opengams.doctor import _check_engine; "
-                "assert opengams.run_gams('scalar x /2/;').params['x'].get(()) == 2; r = _check_engine(); print(r.status, r.detail)")
+                "assert opengams.run_gams('scalar x /2/;').params['x'].get(()) == 2; r = _check_engine(); print(r.status, r.detail); "
+                "import os; os.environ['OPENGAMS_BACKEND'] = 'rust'; r = _check_engine(); print(r.status, r.fix); "
+                "opengams.run_gams('scalar x;')")
         env = {k: v for k, v in os.environ.items() if k != "OPENGAMS_BACKEND"}
         with tempfile.TemporaryDirectory() as folder:
             subprocess.run([sys.executable, str(root / "packages/opengams-fast/without_engine.py"), folder], check=True, capture_output=True)
             (wheel,) = Path(folder).iterdir()
             self.assertEqual(wheel.name, f"opengams_fast-{opengams.__version__}-py3-none-any.whl")
             done = subprocess.run([sys.executable, "-c", code, str(wheel), str(root)], env=env, capture_output=True, text=True)
-        self.assertEqual((done.returncode, done.stderr), (0, ""))
-        self.assertRegex(done.stdout, "^ok .*no Rust engine for this computer")
+        # The package is installed, so the advice is a newer pip.
+        advice = "Try a newer pip .*, or set OPENGAMS_BACKEND=python"
+        self.assertRegex(done.stdout, f"\nfail {advice}")
+        self.assertRegex(done.stderr, f"^Traceback[^$]*Rust engine unavailable .*{advice}\n$")
+        self.assertRegex(done.stdout, "^ok .*No Rust engine is installed: there is none for this computer")
 
     def test_versions_agree(self):
         root = Path(__file__).resolve().parents[1]
