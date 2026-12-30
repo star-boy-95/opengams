@@ -25,7 +25,7 @@ pub(crate) struct Budget {
     started: std::time::Instant,
     seconds: f64,
     limit: i32,
-    iterations: i32,
+    pub(crate) iterations: i32,
 }
 impl Budget {
     pub(crate) fn new(seconds: f64, limit: i32) -> Self {
@@ -43,7 +43,7 @@ impl Budget {
             Ok(())
         }
     }
-    fn count(&mut self) -> std::result::Result<(), Stop> {
+    pub(crate) fn count(&mut self) -> std::result::Result<(), Stop> {
         if self.iterations >= self.limit {
             return Err(Stop::Iterations);
         }
@@ -157,6 +157,39 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         }
         return Ok(result);
     }
+    let mut newton = 0;
+    if requested == "auto" {
+        // Between its bounds a column meets its row as an equation.
+        let open = |r: &&crate::generate::Row| r.pair.is_none_or(|j| p.cols[j].lo != p.cols[j].up);
+        let rows = p.rows.iter().filter(open);
+        if let Some(root) = crate::nonlinear::newton::root(p, rows, s.line, x.clone()) {
+            newton = root.steps;
+            if certificate::solved(p, &root.x) {
+                let mut result = finish(p, s, root.x, 1, root.steps)?;
+                result.message = crate::nonlinear::newton::message(root.steps);
+                if direct {
+                    result.solver = "ipopt".into();
+                }
+                return Ok(result);
+            }
+        }
+    }
+    let mut result = general(p, s, x, started, budget, (direct, fallback))?;
+    result.iterations = result.iterations.saturating_add(newton);
+    Ok(result)
+}
+
+/// The search for a solution where some columns are at a bound.
+fn general(
+    p: &Problem,
+    s: &Solve,
+    x: Vec<f64>,
+    started: std::time::Instant,
+    budget: Budget,
+    (direct, fallback): (bool, bool),
+) -> Result<Solution> {
+    let seconds = p.options.get("reslim").copied().unwrap_or(60.);
+    let limit = budget.limit;
     let attempt = |used: i32| -> Result<_> {
         let (point, stop, total) = complementarity::candidate(p, s, &x, started, used)?;
         let mut result = finish(p, s, point, stop, total)?;

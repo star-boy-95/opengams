@@ -142,6 +142,27 @@ impl Factors {
         }
         x.iter().all(|v| v.is_finite()).then_some(x)
     }
+
+    /// Solve with the transposed matrix.
+    pub(crate) fn solve_transposed(&self, mut rhs: Vec<f64>) -> Option<Vec<f64>> {
+        if rhs.len() != self.0.len() {
+            return None;
+        }
+        let mut x = vec![0.; rhs.len()];
+        for p in &self.0 {
+            let v = rhs[p.col] / p.value;
+            for &(j, a) in p.entries.iter().filter(|(j, _)| *j != p.col) {
+                rhs[j] -= a * v;
+            }
+            x[p.row] = v;
+        }
+        for p in self.0.iter().rev() {
+            for &(k, factor) in &p.below {
+                x[p.row] -= factor * x[k];
+            }
+        }
+        x.iter().all(|v| v.is_finite()).then_some(x)
+    }
 }
 
 pub(super) fn solve(
@@ -181,10 +202,11 @@ mod tests {
                 .is_none()
         );
         // The elimination serves other right-hand sides as well.
-        let rows = vec![vec![(0, 2.), (1, 1.)], vec![(0, 1.), (1, -1.)]];
+        let rows = vec![vec![(0, 2.), (1, 1.)], vec![(0, 4.), (1, -1.)]];
         let factors = factor(rows, &budget).unwrap().unwrap();
-        assert_eq!(factors.solve(vec![4., -1.]).unwrap(), [1., 2.]);
-        assert_eq!(factors.solve(vec![3., 0.]).unwrap(), [1., 1.]);
+        assert_eq!(factors.solve(vec![4., 2.]).unwrap(), [1., 2.]);
+        assert_eq!(factors.solve(vec![3., 3.]).unwrap(), [1., 1.]);
+        assert_eq!(factors.solve_transposed(vec![10., -1.]).unwrap(), [1., 2.]);
         assert!(factors.solve(vec![3.]).is_none());
         assert_eq!(sum([1e16, 1., -1e16].into_iter()), 1.);
     }

@@ -44,6 +44,47 @@ fn nearby(p: &Problem, x: &[f64]) -> Option<bool> {
 }
 
 impl System {
+    /// A root of the equations is a solution if one of them fixes the
+    /// objective. Prices follow from that row alone.
+    pub(super) fn fixed_objective(
+        &mut self,
+        p: &Problem,
+        s: &Solve,
+        answer: &mut Solution,
+        row: usize,
+        price: f64,
+    ) -> Result<()> {
+        // Primal verifies both the original and the generated
+        // equations with outward rounding. Retain the CNS check
+        // and independently guard the local coefficient test.
+        let at = self.primal(p, &answer.primal)?;
+        let verified = nearby(p, &answer.primal) == Some(true)
+            || crate::proof::quadratic::unchanged(
+                p,
+                &mut self.graph,
+                &answer.primal,
+                super::Claim::Minimum(&at.tolerances),
+            ) == Some(true);
+        answer.levels = at.levels;
+        answer.duals = vec![0.; p.rows.len()];
+        answer.duals[row] = price;
+        let definition = p.rows[row]
+            .affine
+            .as_ref()
+            .ok_or_else(|| crate::error::Diagnostic::gap(s.line, "missing objective definition"))?;
+        answer.reduced = (0..p.cols.len())
+            .map(|j| {
+                if j == 0 {
+                    0.
+                } else {
+                    -price * definition.terms.get(&j).copied().unwrap_or(0.)
+                }
+            })
+            .collect();
+        (answer.model_status, answer.solve_status) = if verified { (2, 1) } else { (7, 4) };
+        Ok(())
+    }
+
     pub(super) fn equations(
         &mut self,
         p: &Problem,
@@ -71,33 +112,7 @@ impl System {
             let mut answer = square::finish(p, s, self, c, false)?;
             answer.objective = answer.primal.first().copied();
             if answer.model_status == 16 {
-                // Primal verifies both the original and the generated
-                // equations with outward rounding. Retain the CNS check
-                // and independently guard the local coefficient test.
-                let at = self.primal(p, &answer.primal)?;
-                let verified = nearby(p, &answer.primal) == Some(true)
-                    || crate::proof::quadratic::unchanged(
-                        p,
-                        &mut self.graph,
-                        &answer.primal,
-                        super::Claim::Minimum(&at.tolerances),
-                    ) == Some(true);
-                answer.levels = at.levels;
-                answer.duals = vec![0.; p.rows.len()];
-                answer.duals[row] = price;
-                let definition = p.rows[row].affine.as_ref().ok_or_else(|| {
-                    crate::error::Diagnostic::gap(s.line, "missing objective definition")
-                })?;
-                answer.reduced = (0..p.cols.len())
-                    .map(|j| {
-                        if j == 0 {
-                            0.
-                        } else {
-                            -price * definition.terms.get(&j).copied().unwrap_or(0.)
-                        }
-                    })
-                    .collect();
-                (answer.model_status, answer.solve_status) = if verified { (2, 1) } else { (7, 4) };
+                self.fixed_objective(p, s, &mut answer, row, price)?;
                 return Ok(answer);
             }
             if self.iterations >= limit.iterations || self.remaining() == 0. {

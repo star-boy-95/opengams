@@ -532,6 +532,8 @@ impl Solver {
                 p,
                 stmt,
                 requested == "auto",
+                self.requested()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("ipopt")),
                 self.targets,
             );
         }

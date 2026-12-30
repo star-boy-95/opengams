@@ -120,7 +120,7 @@ fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
     Ok(verdict)
 }
 
-fn levels(p: &Problem, x: &[f64]) -> Vec<f64> {
+pub(super) fn levels(p: &Problem, x: &[f64]) -> Vec<f64> {
     p.rows
         .iter()
         .map(|r| r.residual(x).map_or(crate::arithmetic::UNDF, |v| v + r.rhs))
