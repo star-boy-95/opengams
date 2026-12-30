@@ -77,10 +77,19 @@ jobs:
       - name: Run MANAGE runner tests
         run: python -m unittest tests.test_manage_runner tests.test_new_user -v
 
-  test-ipopt:
-    name: Test with IPOPT
+  test-ipopt-part:
+    name: IPOPT part ${{ matrix.part }}
     runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}
-    timeout-minutes: 30
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    env:
+      # About five minutes each; part 4 takes every test file that is not named here
+      PART_1: test_solver_scaling
+      PART_2: test_reaudit_fixes test_minlp test_balancing
+      PART_3: test_manage_runner test_p2_corpus_coverage test_m4_semantics test_corpus_sweep test_linear_proofs
     # With HiGHS and SciPy, as opengams[manage] installs them: some checks need these solvers together.
     # The suite uses the system libipopt C API; the last step forces the cyipopt fallback. cyipopt needs IPOPT >= 3.12: Ubuntu 24.04 packages 3.11, Debian 13 packages 3.14
     container: python:3.13-trixie
@@ -92,9 +101,20 @@ jobs:
         run: |
           apt-get update -qq && apt-get install -y -qq coinor-libipopt-dev pkg-config
           pip install -e ".[excel]" "cyipopt>=1.4" "numpy>=1.24" "scipy>=1.11" "highspy>=1.7"
-      - name: Run test suite with IPOPT, HiGHS, SciPy and Excel enabled
-        run: python -m unittest discover -s tests -v
+      - name: Run a quarter of the test suite with IPOPT, HiGHS, SciPy and Excel enabled
+        env:
+          PART: ${{ matrix.part }}
+          PYTHONPATH: tests
+        run: |
+          case $PART in
+            1) files=$PART_1 ;;
+            2) files=$PART_2 ;;
+            3) files=$PART_3 ;;
+            4) files=$(cd tests && ls test_*.py | sed 's/\.py$//' | grep -vxF "$(printf '%s\n' $PART_1 $PART_2 $PART_3)") ;;
+          esac
+          python -m unittest -v $files
       - name: Solve a small NLP through the cyipopt fallback
+        if: matrix.part == 4
         run: |
           python - <<'PY'
           from unittest import mock
@@ -109,6 +129,18 @@ jobs:
           print(result.summary, result.detail, sep="\n")
           assert used.called and result.status == "ok"
           PY
+
+  test-ipopt:
+    name: Test with IPOPT
+    needs: test-ipopt-part
+    if: always()
+    runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - name: All four parts passed
+        env:
+          RESULT: ${{ needs.test-ipopt-part.result }}
+        run: test "$RESULT" = success
 
   package-check:
     name: Package Check
