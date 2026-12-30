@@ -81,7 +81,7 @@ jobs:
       - name: Check synthetic CPU time against the pinned release
         shell: bash
         env:
-          BASELINE_SHA: d4549ca56d939a4209eba67e532f7291eed4289b # v0.6.2
+          BASELINE_SHA: a6d1c5f0adc24b2606d5bd82fde2f8f0ef548864 # v0.6.5
           OMP_NUM_THREADS: "1"
           OPENBLAS_NUM_THREADS: "1"
           MKL_NUM_THREADS: "1"

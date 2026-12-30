@@ -101,8 +101,9 @@ pub struct Options {
     pub max_passes: Option<usize>,
     pub allow_file_io: bool,
     pub io_root: Option<std::path::PathBuf>,
-    /// Model directory represented by a private copy in io_root.
-    pub original_root: Option<std::path::PathBuf>,
+    /// Take back the job's own file changes if it proves unsupported before
+    /// its first host request. The reply then has `restart` set.
+    pub undo: source::undo::Undo,
     pub allow_exec: bool,
     /// Scratch directory of the caller, for files that a later program reads.
     pub scratch: Option<std::path::PathBuf>,
@@ -147,7 +148,7 @@ impl Default for Options {
             max_passes: None,
             allow_file_io: true,
             io_root: None,
-            original_root: None,
+            undo: Default::default(),
             allow_exec: false,
             scratch: None,
             host: None,
@@ -163,6 +164,12 @@ impl Default for Options {
             solve_times: None,
         }
     }
+}
+
+/// Keep all temporary files of this process in a folder that the host
+/// removes, even if the process is killed. Only the first call counts.
+pub fn set_temporary_folder(path: std::path::PathBuf) -> bool {
+    source::files::set_temporary_folder(path)
 }
 
 pub fn run(job: &Job) -> Value {
@@ -206,9 +213,7 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
             } else {
                 out["state"] = rt.snapshot();
                 if job.options.output == Output::Detailed {
-                    out["initial_params"] = rt.initial_params.take();
-                    out["source"] = json!(source.text);
-                    out["carry"] = rt.carry();
+                    detail(&mut out, &mut rt, source);
                 }
             }
             if job.options.output != Output::Full {
@@ -217,7 +222,18 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
             out["solves"] = Value::Array(std::mem::take(&mut rt.solves));
             out
         }
-        Err(e) => failure(job, source.locate(e), Some(&mut rt)),
+        Err(e) => {
+            let mut out = failure(job, source.locate(e), Some(&mut rt));
+            // A caller can look at everything computed before the error.
+            if !rt.initial_params.is_null() && out.get("error").is_some() {
+                if let Value::Array(displays) = out["displays"].take() {
+                    rt.displays = displays;
+                }
+                out["state"] = rt.snapshot();
+                detail(&mut out, &mut rt, source);
+            }
+            out
+        }
     };
     // After a compile-time abort, the log is that of the source.
     if job.options.reports() && !source.aborted_no_error {
@@ -229,7 +245,21 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
     out
 }
 
+fn detail(out: &mut Value, rt: &mut runtime::Runtime<'_>, source: &source::Source) {
+    out["initial_params"] = rt.initial_params.take();
+    out["source"] = json!(source.text);
+    out["carry"] = rt.carry();
+    out["values_read"] = json!(source.values_read);
+}
+
 fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&mut runtime::Runtime<'_>>) -> Value {
+    let mut restart = false;
+    if err.kind == "Unsupported" {
+        match job.options.undo.restore() {
+            Ok(clean) => restart = clean,
+            Err(why) => err.message += &format!("; its file changes could not be undone: {why}"),
+        }
+    }
     if err.file.is_none() && err.line != 0 {
         err.file = job.options.filename.clone();
     }
@@ -240,6 +270,9 @@ fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&mut runtime::Runti
     };
     if job.options.listing && err.kind != "Unsupported" {
         out["listing"] = Value::String(format!("**** {}\n", listing::diagnostic(&err)));
+    }
+    if restart {
+        out["restart"] = json!(true);
     }
     // Keep completed solves and displays when a later statement is
     // unsupported. The harness still classifies the entire job as a gap.

@@ -222,6 +222,40 @@ class NonconvexTests(Case):
         self.assertLessEqual({OPTIMAL, INTEGER, ModelStatus.INTEGER_INFEASIBLE}, seen)
 
 
+    def test_gap_beside_a_large_objective(self):
+        """The best solution is 62 below 1e9. An open gap of 70 is within 1e-6 of the objective, but not within optcr = 0."""
+        source = """Binary Variable b; Variables x, u, y, w, z; Equations c, q, o;
+            y.lo = 0; y.up = 1; w.lo = 0; w.up = 1; x.lo = 0; x.up = 2; u.lo = 0; u.up = 4;
+            c.. y + w =e= 1; q.. u =e= sqr(x); o.. z =e= 1e9*y + 1e9*w + b + 40*u - 60*u*x + 20*sqr(u);
+            Model m /all/; m.optca = 0; m.optcr = %s; Solve m using miqcp min z;"""
+        for optcr, statuses in (("0", (INTEGER,)), ("1e-6", (OPTIMAL,))):
+            result = solve(source % optcr)
+            if result.model_status == OPTIMAL:
+                self.assertLessEqual(abs(result.objective_value - result.best_bound), float(optcr) * 1e9 + 11, result.message)
+            else:
+                self.assertIn(result.model_status, statuses, result.message)
+
+    def test_small_gap_beside_a_large_objective(self):
+        """With 1e9*(y + w) = 1e9 the best solution is 0.124 below 1e9. A point with a gap of 0.88 is no proven optimum."""
+        source = """Binary Variable b; Variables x, u, y, w, z; Equations c, q, o;
+            y.lo = 0; y.up = 1; w.lo = 0; w.up = 1; x.lo = 0; x.up = 2; u.lo = 0; u.up = 4;
+            c.. y + w =e= 1; q.. u =e= sqr(x); o.. z =e= 1e9*y + 1e9*w + b + 0.4*u - 0.6*u*x + 0.2*sqr(u);
+            Model m /all/; m.optca = 0; m.optcr = 0; Solve m using miqcp min z;"""
+        result = solve(source)
+        self.assertFalse(result.model_status == OPTIMAL and result.objective_value - result.best_bound > 0.1, result.message)
+
+    def test_ordinary_models_are_proven_without_any_gap(self):
+        """The first bound is what the row o says with its tolerance, 1e-6 too low. More tangents close that gap."""
+        source = """Positive Variables x, y; Binary Variables b, c; Variable z; Equations o, d, u, v; x.up = 5; y.up = 5;
+            o.. z =e= %s + 1.18*sqr(x - 3.46) + 0.9*y*log(y + 1) + 0.65*b + 2.84*c;
+            d.. x + y =g= 1.94; u.. x =l= 5*b; v.. y =l= 5*c;
+            Model m /all/; m.optca = 0; m.optcr = 0; Solve m using minlp min z;"""
+        for constant in (0, 50000):
+            result = solve(source % constant)
+            self.assertEqual(result.model_status, OPTIMAL, result.message)
+            self.assertAlmostEqual(result.objective_value, constant + 0.65, places=5)
+
+
 class ExactnessTests(Case):
     def test_integers_are_exact_and_within_bounds(self):
         for bounds, expected in (("n.lo = 1.5; n.up = 2.7;", 2), ("n.lo = -5; n.up = -1.5;", -2), ("n.fx = 4;", 4)):

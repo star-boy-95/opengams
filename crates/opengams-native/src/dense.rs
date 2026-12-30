@@ -22,25 +22,19 @@ pub(crate) struct Lapack {
     gelsd: Gelsd,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Lapack {
     /// SAFETY: the handle must be a live IPOPT library retained for
     /// the lifetime of the program, including its loaded dependencies.
-    pub(crate) unsafe fn load(handle: *mut std::ffi::c_void) -> Option<Self> {
-        use std::ffi::{CStr, c_void};
+    pub(crate) unsafe fn load(handle: &libloading::Library) -> Option<Self> {
+        use std::ffi::CStr;
         type Config = unsafe extern "C" fn() -> *const c_char;
         macro_rules! load {
             ($name:literal,$ty:ty) => {{
                 // SAFETY: the caller keeps the handle alive. Each symbol
                 // below has its documented C signature. Reject a missing
                 // symbol before converting the pointer.
-                unsafe {
-                    let p = libc::dlsym(handle, $name.as_ptr());
-                    if p.is_null() {
-                        return None;
-                    }
-                    std::mem::transmute::<*mut c_void, $ty>(p)
-                }
+                *unsafe { handle.get::<$ty>($name.to_bytes_with_nul()) }.ok()?
             }};
         }
         let config = load!(c"openblas_get_config", Config);
@@ -62,13 +56,13 @@ impl Lapack {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 type Session = crate::ipopt::Session;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 type Session = ();
 
 fn library() -> Result<(&'static Lapack, Session)> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Some(api) = crate::ipopt::lapack()? {
         return Ok(api);
     }

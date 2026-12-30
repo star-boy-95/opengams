@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Optional Rust engine (`opengams-fast`).** A new engine written in Rust can run large models faster, while Python remains the default. Install it with `pip install --upgrade "opengams[fast]"`, turn it on with `OPENGAMS_BACKEND=auto` (or `rust`), and check which engine is active with `opengams doctor`. With `auto`, programs that use a feature Rust does not yet support switch back to Python with a message, unless an external command has already run or file changes cannot be undone safely. Ready-made packages cover 64-bit Windows, macOS 14+ on Apple processors, and Linux (x86-64 and ARM64, glibc 2.28+). See the [Rust engine guide](docs/RUST_ENGINE.md).
+
+### Deprecated
+
+- `GAMSRuntime.run_program`, which runs a program that has already been parsed, works only with the Python engine and will be removed together with it. Use `run_source` with the text of the program.
+
+## [0.6.5] - 2026-12-30
+
+This version corrects wrong results in rare models: a solution could be called optimal, or a model infeasible or unbounded, because rounding had changed a coefficient or a condition. **Models are concerned only if numbers in an equation or its condition cancel almost completely, if they use `minlp` with a very large objective, or if `auglag` or `bnb` is chosen or no other solver is installed.** The results of the 304 public models tested are unchanged, and in a MANAGE run for Ghana to 2050 all 114 solves are the same as in 0.6.4. The solver library `opengams-ipopt` is the same as in 0.6.1.
+
+### Changed
+
+- Checking the linear equations of large models takes less time where coefficients are plain numbers times 1 or -1.
+- The error for `ifthen` with variables in its condition says what can be used instead.
+
+### Fixed
+
+- The shadow prices of a model with integer variables were `NA` if the search had used up `iterLim`, 100,000 iterations by default. The solve for the prices now has its own count.
+- A line that becomes a comment when a `%variable%` is replaced, as `%off%$include x.gms` with `off` set to `*`, stopped with "Unexpected '*'". It is left out now, as in GAMS.
+- `display a b, c;`, with a comma missing between two names, stopped with an error.
+- Some models got a wrong result where numbers cancel almost completely, as in `(sqrt(2)*sqrt(2) - 2 - 1e-16)*x`. Rounding can change the sign of such a coefficient, and the solution was then checked with the rounded one: a wrong optimum, "infeasible" for a model that has a solution, or "unbounded" for one that is not. The check now computes such numbers with 60 digits. If that does not settle it, the solve ends with model status 7 and solve status 4, and a message says why. The same holds for nonlinear models if a tiny difference matters because of a large shadow price.
+- If terms cancel in the condition of an equation, so that rounding decides whether it holds, as in `c$(sqrt(2)*sqrt(2) - 2 - 1e-16 > 0)..`, a solve still reported "infeasible" or "unbounded", or an optimum. It ends with model status 7 now. Compare with a small tolerance instead, as in `$(a - b > 1e-9)`. Ordinary conditions such as `$(0.01 + 0.02 > 0.03)` or `$(sum(i, share(i)) = 1)` are decided as before.
+- The built-in solver `auglag` called a saddle point a local optimum in some models with more than 16 variables. It now looks for a direction that mixes several variables, and goes on from there. It also called a model without a solution "unbounded" if a point was feasible only within the tolerance.
+- The built-in solver `minlp` reported model status 1 with a gap larger than `optCr` and `optCa` allow, if the objective is large, for example because of a constant. That is model status 8 now. In return, more models are proven optimal with `optCr = 0`.
+- With `option mip = bnb`, a switch such as `y =l= 1e8*b` could stay off although `y` was a tiny positive number. Solutions of `bnb` now get the same additional check as with the automatic choice.
+
+## [0.6.4] - 2026-12-29
+
+This version corrects differences found by comparing OpenGAMS with published results of real GAMS for 70 public models. **Please rerun programs that use the shadow prices or reduced costs (`.m`) of models with integer or binary variables**: they were 0 in most cases, without a message. In a MANAGE run for Ghana to 2050, all results are the same as in 0.6.2; only the reported level of one emission equation has its constant on the other side. The solver library `opengams-ipopt` is the same as in 0.6.1.
+
+### Added
+
+- `$declareAndLoad file.gdx` declares the symbols of a GDX file and loads their data.
+
+### Changed
+
+- The model status "Error Unknown" has the number 12, as in GAMS, not 13. Check programs that test for `modelStat = 13`.
+- After an `MCP`, `objVal` is the largest remaining error of its conditions, as PATH reports it, or `NA` if that is unknown. It was always 0.
+- After a solve without a solution, `objVal` is `NA`, not 0 or an old value.
+- A MIP solution that violates the model has the model status 6 (Intermediate Infeasible), not "Error Unknown".
+- Checking solutions takes less time for linear equations and for equations with scaled terms.
+
+### Fixed
+
+- **Models with integer or binary variables returned 0 for shadow prices and reduced costs (`.m`), without a message**: every `MIP`, and `MIQCP` and `MINLP` with most solvers. OpenGAMS now fixes the integers at the solution and solves the rest once more to get them, as GAMS does. Where that is not possible, or with `requestMarginals = 0`, they are `NA`.
+- The level and bounds of a nonlinear equation left out constants inside a product or quotient, as in `y =e= (x**(-1) - 1)/(-1)`. They are now on the right-hand side, as in GAMS. The solution itself was right.
+- In an `MCP`, the marginals of equations without a matched variable could belong to another variable. They now follow the order of the declarations.
+- `option nlp = conopt;` and similar names switched off the second attempts that OpenGAMS makes without this option. They now follow a failure of IPOPT.
+- Small square models (`CNS`, or an `NLP` with a dummy objective) are tried from other starting points when all other attempts fail. This helps small CGE models with a poor starting point.
+- `Parameter Table p(i,j)` was read as a parameter named `Table`. If `p` already had data, the values of the table were lost without a message.
+- `Table p(i) / a 5 /;` lost its data without a message. It is an error now: a table has rows and columns.
+- `option cns = path;` stopped with "Unknown solver". The default solver for `CNS` now stands in for PATH, with a notice.
+- `put x x.l x.m /;`, as Pyomo writes it, stopped with an error. The name of a variable or equation without indices now prints as text.
+- `executeTool 'win32.ShellExecute ...'`, which opens a file for the user, stopped the program before it began. OpenGAMS leaves it out with a notice and sets `errorLevel` to 1; other GAMS tools are refused by name.
+
 ## [0.6.3] - 2026-12-29
 
 This version corrects wrong results of equilibrium models (`MCP`). MANAGE is not affected: it solves its yearly model as a `CNS`, where the results are the same as in 0.6.2. The solver library `opengams-ipopt` is the same as in 0.6.1.

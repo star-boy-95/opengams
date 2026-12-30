@@ -85,8 +85,8 @@ authorization of the copyright holder.
 
 HiGHS (https://github.com/ERGO-Code/HiGHS)
 
-The optional native Rust build links a separately supplied HiGHS library.
-The MIT release used for testing carries the following notice.
+The opengams-fast wheel statically links HiGHS 1.16.1 and highs_extras
+from the highspy source distribution, with zlib disabled in HiGHS.
 
 MIT License
 
@@ -250,13 +250,35 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-MPFR (optional system library for the experimental Rust engine)
+opengams-fast shared libraries (separate and replaceable in opengams_fast/_libs)
 
-The Linux native adapter can open libmpfr.so.6 from the system. The
-library is not included in this repository. GNU MPFR is distributed under
-the GNU Lesser General Public License, version 3 or later.
-https://www.mpfr.org/
-https://www.gnu.org/licenses/lgpl-3.0.html
+GNU MPFR 4.2.2 and GNU GMP 6.3.0, Copyright Free Software Foundation, Inc.
+Distributed under LGPL-3.0-or-later. See COPYING.LESSER and COPYING in _libs.
+Source and build instructions:
+https://www.mpfr.org/mpfr-4.2.2/mpfr-4.2.2.tar.xz
+https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz
+https://github.com/gmpy2/gmpy2/tree/v2.3.2 (scripts: build script and patches for GMP)
+The same three sources are attached to the OpenGAMS release on GitHub.
+The shared libraries are copied unchanged from https://pypi.org/project/gmpy2/2.3.2/
+Users may replace them with compatible builds and reverse engineer for
+debugging modifications. No gmpy2 Python extension or MPC is included.
+Windows also includes MinGW winpthreads (see winpthreads.txt) and libgcc_s,
+GPLv3 with GCC Runtime Library Exception 3.1 (see GCC-EXCEPTION.txt).
+https://gcc.gnu.org/git/ and https://www.mingw-w64.org/
+
+libloading (ISC)
+Copyright © 2015, Simonas Kazlauskas
+
+Permission to use, copy, modify, and/or distribute this software for any purpose with or without
+fee is hereby granted, provided that the above copyright notice and this permission notice appear
+in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
+AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
+NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
 
 zlib (optional system library for byte-compatible GDX compression)
 
@@ -314,3 +336,38 @@ DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
 THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+opengams-fast Python binding
+
+PyO3, pyo3-ffi, memoffset, once_cell, cfg-if, portable-atomic and
+windows-link use the MIT license reproduced above. The wheel includes a CycloneDX dependency inventory.
+Copyright (c) 2023-present PyO3 Project and Contributors. https://github.com/PyO3
+Copyright (c) 2017 Gilad Naaman (memoffset)
+Copyright (c) 2014 Alex Crichton (cfg-if)
+portable-atomic https://github.com/taiki-e/portable-atomic
+Copyright (c) Microsoft Corporation (windows-link)
+
+The adapter uses the platform C/C++ and math runtimes. Linux can use
+system libz.so.1. No external zlib, IPOPT or SVML binary is bundled.
+
+HiGHS includes cuPDLP-C (MIT, reproduced above)
+Copyright (c) 2023 COPT-Public.
+
+HiGHS also includes pdqsort (zlib license)
+Copyright (c) 2021 Orson Peters <orsonpeters@gmail.com>
+
+This software is provided 'as-is', without any express or implied warranty. In no event will the
+authors be held liable for any damages arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose, including commercial
+applications, and to alter it and redistribute it freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not claim that you wrote the
+   original software. If you use this software in a product, an acknowledgment in the product
+   documentation would be appreciated but is not required.
+
+2. Altered source versions must be plainly marked as such, and must not be misrepresented as
+   being the original software.
+
+3. This notice may not be removed or altered from any source distribution.

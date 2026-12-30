@@ -4,7 +4,7 @@ use super::Runtime;
 use crate::ast::Statement;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::put::MAX_TEXT;
-use crate::source::files;
+use crate::source::{files, undo::Mode};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
@@ -23,7 +23,7 @@ impl Runtime<'_> {
         } else {
             files::working_directory().map_err(|why| Diagnostic::eval(line, why.to_string()))?
         };
-        let path = files::staged(files::absolute(&base, name), self.options);
+        let path = files::absolute(&base, name);
         self.check_target(name, &path, line)
     }
 
@@ -93,20 +93,14 @@ impl Runtime<'_> {
         }
         let path = self.check_target(&name, &target, line)?;
         let write = || -> io::Result<()> {
-            let existing = match path.metadata() {
-                Ok(m) if m.is_file() => true,
+            match path.metadata() {
                 Ok(m) if m.is_dir() => return Err(io::Error::other("Is a directory")),
-                Ok(_) => return Err(io::Error::other("not a regular file")),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-                Err(e) => return Err(e),
-            };
-            if append && existing {
-                let mut bytes = read_bounded(&path, MAX_TEXT.saturating_sub(content.len()))?;
-                bytes.extend_from_slice(content.as_bytes());
-                files::atomic_write(&path, &bytes)
-            } else {
-                files::atomic_write(&path, content.as_bytes())
+                Ok(m) if !m.is_file() => return Err(io::Error::other("not a regular file")),
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
             }
+            let mode = if append { Mode::Append } else { Mode::Truncate };
+            self.options.undo.write(&path, content.as_bytes(), mode)
         };
         write().map_err(|why| {
             let text = why.to_string();

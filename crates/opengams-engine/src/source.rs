@@ -13,6 +13,7 @@ pub(crate) mod files;
 mod macros;
 
 mod modes;
+pub mod undo;
 pub(crate) use modes::Mode;
 pub use modes::Modes;
 const DIRECTIVES: &str = "set setlocal setglobal drop droplocal dropglobal eval evallocal evalglobal setddlist setenv dropenv setargs shift macro include batinclude libinclude if ifi ife ifthen ifthene iftheni elseif elseifi elseife else endif stop error exit abort label goto ontext offtext title stitle hidden double single eject lines stars remark show showfiles showmacros showvariables use999 maxgoto comment log funclibin eolcom inlinecom onecho onechos onechov offecho echo echon onput onputs onputv offput clear gdxin gdxout gdxload declareandload load loaddc loaddcm loaddcr loadm loadr unload call onembeddedcode onembeddedcodes onembeddedcodev offembeddedcode";
@@ -144,6 +145,16 @@ impl Variables {
             .or_else(|| self.global.get(name))
             .map(String::as_str)
     }
+    /// Record what a program read of a variable that a caller can set.
+    fn note(&self, key: &str, value: &str) {
+        if let Some(reads) = &self.reads {
+            let mut reads = reads.borrow_mut();
+            let history = reads.entry(key.into()).or_default();
+            if history.last().is_none_or(|last| last != value) {
+                history.push(value.into());
+            }
+        }
+    }
     fn env_key(&self, name: &str) -> String {
         if self.io {
             name.to_lowercase()
@@ -200,14 +211,8 @@ impl Variables {
             {
                 let key = name.to_lowercase();
                 if let Some(value) = self.get(&key) {
-                    if let Some(reads) = self.reads.as_ref()
-                        && !self.local.contains_key(&key)
-                    {
-                        let mut reads = reads.borrow_mut();
-                        let history = reads.entry(key).or_default();
-                        if history.last().is_none_or(|last| last != value) {
-                            history.push(value.into());
-                        }
+                    if !self.local.contains_key(&key) {
+                        self.note(&key, value);
                     }
                     out.push_str(value);
                 } else if key == "gamsexe" && self.allow_exec {
@@ -1062,16 +1067,16 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     if !lines.is_empty() {
                         text.push('\n');
                     }
-                    target.write(&text, frame.pos)?;
+                    target.write(&text, frame.pos, &job.options.undo)?;
                     continue 'input;
                 }
                 "echo" | "echon" => {
                     let (target, body) =
                         echo::Target::parse(kind, line, rest, &job.options, vars.scratch.path())?;
                     if kind == "echo" {
-                        target.write(&format!("{body}\n"), line)?;
+                        target.write(&format!("{body}\n"), line, &job.options.undo)?;
                     } else {
-                        target.write(body, line)?;
+                        target.write(body, line, &job.options.undo)?;
                     }
                 }
                 _ if matches!(kind, "onput" | "onputs" | "onputv") => {

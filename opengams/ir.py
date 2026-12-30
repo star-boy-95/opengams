@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import math
+import sys
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from decimal import DefaultContext, DivisionByZero, InvalidOperation, Overflow, getcontext
 from enum import Enum
 from fractions import Fraction
+from functools import cached_property
 from typing import Any, Callable, Container, Iterable, Iterator, Mapping, Optional, Sequence, TypeVar, Union
 
 from opengams.errors import ModelError, OpenGAMSError
-from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, remap_columns
+from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, additive_constant, remap_columns
 from opengams.lang.limits import has_limit
 from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_interval
 
@@ -103,7 +105,8 @@ class ModelStatus(int, Enum):
     INTEGER_SOLUTION = 8
     INTERMEDIATE_NON_INTEGER = 9
     INTEGER_INFEASIBLE = 10
-    ERROR_UNKNOWN = 13
+    ERROR_UNKNOWN = 12
+    ERROR_NO_SOLUTION = 13
     NO_SOLUTION = 14
     SOLVED = 16  # CNS only: feasible square system (GAMS "Solved")
 
@@ -161,8 +164,15 @@ class EquationIR:
     pair_col: int = -1  # MCP: column of the variable this row is matched with; -1 if unmatched
     # Returns lhs - rhs as written, an NLNode in which no constants are folded, or None if that is unknown
     exact: Optional[Callable[[], Any]] = field(default=None, repr=False, compare=False)
-    # GAMS states a nonlinear row with all constant terms on the right: its .l, .lo and .up are less by this
+    # GAMS collects additive constants on the right, including terms scaled by constants.
     level_shift: float = 0.0
+
+    @cached_property
+    def solver_shift(self) -> float:
+        """Scaling and objective centering only remove unscaled additive constants."""
+        if self.nl_node is None:
+            return self.level_shift
+        return additive_constant(self.nl_node, self.rhs)
 
     @property
     def full_name(self) -> str:
@@ -258,6 +268,16 @@ class OptimizationProblem:
     options: dict[str, object] = field(default_factory=dict)
     # Equations left out because all their variables are fixed, although it is not clear whether they hold
     undecided: list[str] = field(default_factory=list)
+    doubtful: list[str] = field(default_factory=list)  # equations whose rows depend on a condition that floats may get wrong
+    # Reporting order only. Solvers can pair the remaining free columns in any order.
+    mcp_columns: list[int] = field(default_factory=list)
+
+    def order_mcp_columns(self, symbols: Iterable[str], labels: Iterable[str]) -> None:
+        names = {name: n for n, name in enumerate(symbols)}
+        ranks = {label: n for n, label in enumerate(dict.fromkeys(labels))}
+        ordered = sorted(self.variables, key=lambda v: (
+            names[v.symbol], tuple(ranks.get(i, len(ranks)) for i in v.indices)))
+        self.mcp_columns = [v.col for v in ordered]
 
     @property
     def num_vars(self) -> int:
@@ -621,7 +641,8 @@ def is_defined(eq: EquationIR, x: Sequence[float]) -> bool:
 
 
 def misjudged_rows(
-    problem: OptimizationProblem, x: Sequence[float], rounding: bool = True, local: bool = False
+    problem: OptimizationProblem, x: Sequence[float], rounding: bool = True, local: bool = False,
+    result: Optional[SolveResult] = None,
 ) -> list[str]:
     """Equations whose constants cancel or are rounded away, so that floats solve another problem than the written one.
 
@@ -632,11 +653,19 @@ def misjudged_rows(
     if the equations as written confirm a solution. ``local`` is for a verdict on the neighborhood of x only: there,
     rounded numbers count within half the size of each variable. Lost ones still count for all points. With a constant
     objective, as in a square model solved as an NLP, every feasible point is optimal: what confirms a CNS is enough.
+    ``result`` is what a solver says at x. Its multipliers tell how much a difference is worth in the objective, and
+    without a solution there is no x that a small difference would leave feasible.
     """
     solved = len(x) == problem.num_vars
     start = [min(max(v.initial or 1.0, v.lower), v.upper) for v in problem.variables]
     fixed = {v.col: v.lower for v in problem.variables if v.lower == v.upper}
     found: list[str] = []
+    # What a solver says of a linear problem is proven with the coefficients as written, see duality.py
+    proven = problem.problem_type in (ProblemType.LP, ProblemType.RMIP, ProblemType.MIP)
+    is_refuted = result is not None and result.model_status in (
+        ModelStatus.INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.INTEGER_INFEASIBLE, ModelStatus.UNBOUNDED)
+    prices = result.duals if result is not None and not is_refuted and len(result.duals) == problem.num_eqs else ()
+    worth = STRICT_TOLERANCE * _objective_size(problem, x) if prices and solved and problem.objective_col >= 0 else INF
     if local and solved and constant_objective(problem) is not None and _solves_square(problem, x):
         return []
     rows = Counter(col for eq in problem.equations
@@ -646,12 +675,29 @@ def misjudged_rows(
     for eq in problem.equations:
         if eq.sense == EqSense.FREE:
             continue
+        price = abs(prices[eq.row]) if prices else 0.0
+        allowed = worth / price if price else 1e-3 * STRICT_TOLERANCE if is_refuted else INF
         if eq.nl_node is None and eq.nl_eval is None:
-            if _linear_row_differs(eq, problem.variables, fixed, x if solved else start):
+            if _linear_row_differs(eq, problem.variables, fixed, x if solved else start, proven, allowed):
                 found.append(eq.full_name)
-        elif _nonlinear_row_differs(eq, problem.variables, [start, x] if solved else [start], results, rounding, local and solved):
+        elif _nonlinear_row_differs(
+                eq, problem.variables, [start, x] if solved else [start], results, rounding, local and solved, allowed):
             found.append(eq.full_name)
     return found
+
+
+def _objective_size(problem: OptimizationProblem, x: Sequence[float]) -> float:
+    """The size of the objective at x, but at least 1. A constant in the row that defines it does not count."""
+    goal = problem.objective_col
+    size = abs(x[goal])
+    for eq in problem.equations:
+        try:
+            slopes = eq.all_slopes(x) if goal in (eq.nl_node.referenced_vars() if eq.nl_node is not None else eq.linear_coeffs) else {}
+        except (OpenGAMSError, ArithmeticError, ValueError):
+            continue
+        if slopes.get(goal):
+            size = min(size, max((abs(g / slopes[goal] * x[col]) for col, g in slopes.items() if col != goal), default=0.0))
+    return max(1.0, size)
 
 
 def constant_objective(problem: OptimizationProblem) -> Optional[EquationIR]:
@@ -759,7 +805,7 @@ def no_less_feasible(problem: OptimizationProblem, x: Sequence[float], trial: Se
 
 def _nonlinear_row_differs(
     eq: EquationIR, variables: Sequence[VariableIR], points: Sequence[Sequence[float]],
-    results: Container[int] = (), rounding: bool = True, local: bool = False,
+    results: Container[int] = (), rounding: bool = True, local: bool = False, allowed: float = INF,
 ) -> bool:
     slacks = [_slack_unless_different(eq, point) for point in points]
     if None in slacks:
@@ -776,7 +822,7 @@ def _nonlinear_row_differs(
         reach = 0.5 * abs(value) or 1e-3
         return min(value, max(low, value - reach)), max(value, min(high, value + reach))
 
-    lost = 1e-3 * min(STRICT_TOLERANCE, *slacks)  # type: ignore[type-var]
+    lost = min(1e-3 * min(STRICT_TOLERANCE, *slacks), allowed)  # type: ignore[type-var]
     if local and rounding:
         return (loses_constants(node, bounds, lost, INF, results)
                 or loses_constants(node, nearby, INF, min(STRICT_TOLERANCE, slacks[-1]), results))  # type: ignore[type-var]
@@ -797,26 +843,80 @@ def _slack_unless_different(eq: EquationIR, point: Sequence[float]) -> Optional[
 
 def exact_row(eq: EquationIR, fixed: Mapping[int, float]) -> Optional[tuple[Interval, dict[int, Interval]]]:
     """Constant and coefficients of lhs - rhs of a linear row as written, or None if they cannot be determined."""
-    node = eq.exact() if eq.exact is not None else None
+    return _row_intervals(eq, fixed, eq.exact() if eq.exact is not None else None)
+
+
+def _row_intervals(
+    eq: EquationIR, fixed: Mapping[int, float], node: NLNode | None,
+) -> tuple[Interval, dict[int, Interval]] | None:
     if node is None:
         constant = -eq.rhs + math.fsum(c * fixed[col] for col, c in eq.linear_coeffs.items() if col in fixed)
         return (constant,) * 2, {col: (c, c) for col, c in eq.linear_coeffs.items() if col not in fixed}
     return affine_intervals(node, fixed)
 
 
+def _literal_row(node: NLNode, eq: EquationIR) -> bool:
+    """Match sums of distinct literal multiples of variables and at most one constant.
+
+    Only signs change, so no addition or multiplication can round a coefficient.
+    Leave subnormal coefficients and very large offsets to the interval check.
+    """
+    pending = [(node, 1.0)]
+    seen: set[int] = set()
+    constant = None
+    while pending:
+        term, sign = pending.pop()
+        if type(term) is NLBinOp and term.op in ("+", "-"):
+            pending.append((term.right, sign if term.op == "+" else -sign))
+            pending.append((term.left, sign))
+            continue
+        if type(term) is NLBinOp and term.op == "*":
+            factor = term.left
+            if type(factor) is NLConst:
+                value = factor.value
+            elif (type(factor) is NLBinOp and factor.op == "*" and type(factor.left) is NLConst
+                  and type(factor.right) is NLConst and 1 in (abs(factor.left.value), abs(factor.right.value))):
+                value = factor.left.value * factor.right.value
+            else:
+                return False
+            if abs(value) != 1 and type(term.right) is not NLVar:
+                return False
+            pending.append((term.right, sign * value))
+            continue
+        if type(term) is NLConst and constant is None and abs(term.value) <= 1e6:
+            constant = sign * term.value
+        elif (type(term) is NLVar and term.col not in seen and abs(sign) >= sys.float_info.min
+              and eq.linear_coeffs.get(term.col) == sign):
+            seen.add(term.col)
+        else:
+            return False
+    return len(seen) == len(eq.linear_coeffs) and (constant or 0.0) == -eq.rhs
+
+
 def _linear_row_differs(
-    eq: EquationIR, variables: Sequence[VariableIR], fixed: Mapping[int, float], x: Sequence[float]
+    eq: EquationIR, variables: Sequence[VariableIR], fixed: Mapping[int, float], x: Sequence[float], proven: bool = False,
+    allowed: float = INF,
 ) -> bool:
-    """Whether a linear row is, or may be, another one than the equation as written."""
+    """Whether a linear row is, or may be, another one than the equation as written.
+
+    A coefficient with the wrong sign can turn a verdict around as soon as a solver notices it. So can one of which little
+    is left, if the row may be off by ``allowed`` only. ``proven`` says that the verdict does not depend on that.
+    """
     if eq.exact is None:
         return False
-    exact = exact_row(eq, fixed)
+    node = eq.exact()
+    if node is not None and not fixed and _literal_row(node, eq):
+        return False
+    exact = _row_intervals(eq, fixed, node)
     if exact is None:  # not linear as written, such as x**(1 - sum of shares), where the exponent is 0 in floats
         return _nonlinear_row_differs(eq, variables, [x])
     constant = float(sum((Fraction(c) * Fraction(fixed[col]) for col, c in eq.linear_coeffs.items() if col in fixed),
                          -Fraction(eq.rhs)))
     slack = _float_slack(eq, eq.linear_coeffs, x)
-    if max(abs(end - constant) for end in exact[0]) > slack:
+    error = max(abs(end - constant) for end in exact[0])
+    # A constant of which little is left counts as much as a coefficient, see below
+    size = max([abs(eq.rhs), *(abs(c * fixed[col]) for col, c in eq.linear_coeffs.items() if col in fixed)])
+    if error > (slack if proven or error <= 1e-9 * size else min(slack, allowed)):
         return True
     absent: Optional[dict[int, Interval]] = None
     for col in exact[1].keys() | eq.linear_coeffs.keys() - fixed.keys():
@@ -829,7 +929,11 @@ def _linear_row_differs(
         if col < 0 and absent is None:
             absent = absent_bounds(eq.exact())
         ends = absent[col] if col < 0 and absent is not None else (variables[col].lower, variables[col].upper)
-        if error * max(map(abs, ends)) > slack:  # without a bound, any difference does
+        limit = slack
+        if not proven and error > 1e-9 * abs(have):  # terms have cancelled
+            is_turned = have > 0.0 >= wanted[0] or have < 0.0 <= wanted[1] or not (have or wanted[0] <= 0.0 <= wanted[1])
+            limit = min(1e-3 * slack if is_turned else slack, allowed)
+        if error * max(map(abs, ends)) > limit:  # without a bound, any difference does
             return True
     return False
 

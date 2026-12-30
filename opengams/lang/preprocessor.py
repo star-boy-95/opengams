@@ -15,17 +15,13 @@ Semantics follow the public GAMS documentation, chapter "Dollar Control Options"
 
 from __future__ import annotations
 
-import atexit
 import functools
 import logging
 import os
 import random
 import re
-import shutil
-import tempfile
 from bisect import bisect_right
 from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import (
     TYPE_CHECKING, Any, Callable, Collection, Container, Iterator, Mapping, NamedTuple, NoReturn, Optional, Union,
@@ -41,7 +37,7 @@ from opengams.gdx.exchange import (
 from opengams.gdx.model import EPS, GdxSymbol, Key, fold_label, is_eps
 from opengams.lang.ctexpr import CTExpr, CTExprError, format_number
 from opengams.lang.embedded import EmbeddedPython, PythonGlobals
-from opengams.lang.external import ignore_case, read_source, run_command
+from opengams.lang.external import ignore_case, read_source, run_command, scratch_dir
 from opengams.lang.symbols import APOSTROPHE, SymbolScanner
 
 if TYPE_CHECKING:
@@ -313,30 +309,6 @@ class _Frame:
     labels: Optional[list[tuple[int, str, list[int]]]] = None  # see Preprocessor._labels
 
 
-_scratch_override: ContextVar[Optional[str]] = ContextVar("_scratch_override", default=None)
-
-
-@contextmanager
-def use_scratch_dir(path: str) -> Iterator[None]:
-    token = _scratch_override.set(path)
-    try:
-        yield
-    finally:
-        _scratch_override.reset(token)
-
-
-def scratch_dir() -> str:
-    """Use the process scratch directory unless the current run supplies one."""
-    return _scratch_override.get() or _process_scratch_dir()
-
-
-@functools.lru_cache(maxsize=None)
-def _process_scratch_dir() -> str:
-    path = tempfile.mkdtemp(prefix="opengams-")
-    atexit.register(shutil.rmtree, path, ignore_errors=True)
-    return path
-
-
 def _unquote(text: str) -> str:
     text = text.strip()
     if len(text) >= 2 and text[0] in "'\"" and text[-1] == text[0]:
@@ -528,7 +500,13 @@ class Preprocessor:
             self._emit("")
             self._branch(match[4].lower(), match[5][1:].lower(), text, match.end(), raw=True)
         else:
-            self._statement(self._substitute(self._strip_comments(text)))
+            open_before = self.inline_open is not None
+            text = self._substitute(self._strip_comments(text))
+            if not open_before and self._is_comment(text):  # "%off%$include x.gms", where off is "*"
+                self.inline_open = None
+                self._emit("")
+            else:
+                self._statement(text)
 
     def _statement(self, text: str, governed: bool = False) -> None:
         """Run the directive in ``text`` or emit it as GAMS code.
@@ -1531,26 +1509,85 @@ class Preprocessor:
     def _do_gdxload(self, name: str, tag: str, text: str, end: int) -> None:
         """One $load with a temporary input file, preserving a surrounding $gdxIn."""
         self._no_tag(name, tag)
-        self._require_file_io("$gdxLoad")
+        name = "declareAndLoad" if name == "declareandload" else "gdxLoad"
+        self._require_file_io(f"${name}")
         file, items = _take_word(text[end:])
         if not file:
-            self._fail("$gdxLoad needs a file name")
+            self._fail(f"${name} needs a file name")
         items, more, tail = items.partition("$")
+        if name == "declareAndLoad" and items.strip(" ;"):
+            self._fail("$declareAndLoad takes only a file name")
         previous, opened = self.gdx_in, self.gdx_open["gdxin"]
         self.gdx_in, self.gdx_open["gdxin"] = None, True
         try:
             if not self.dry_run:
                 path = self._find_file(file, extension=".gdx")
                 if path is None:
-                    self._fail(f"$gdxLoad file not found: {file}")
+                    self._fail(f"${name} file not found: {file}")
                 with self._errors():
                     self.gdx_in = open_data(path)
+                    if name == "declareAndLoad":
+                        items = self._declare_file(self.gdx_in)
             self._load("load", "", items, 0)
         finally:
             self._close_gdx("gdxin")
             self.gdx_in, self.gdx_open["gdxin"] = previous, opened
         if more:
             self._govern(text, len(text) - len(tail) - 1)
+
+    _do_declareandload = _do_gdxload
+
+    def _declare_file(self, file: DataFile) -> str:
+        """Declare the file's symbols before loading their records, with domains before dependents."""
+        from opengams.gdx.context import check_declarable
+
+        table = self.symbols
+        items = [LoadItem(s.name, s.name) for s in file.symbols.values()]
+        domains = {}
+        for key, symbol in file.symbols.items():
+            check_declarable(symbol)
+            domain = symbol.domain or ["*"] * symbol.dim
+            if symbol.kind == "alias":
+                domain = [symbol.alias_of]
+            # Only identifiers may enter generated declarations. Descriptions are quoted separately.
+            if not all(re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,62}", n) for n in [symbol.name, *(d for d in domain if d != "*")]):
+                self._fail(f"$declareAndLoad: invalid name or domain of {symbol.name!r}")
+            domains[key] = domain
+
+        targets = []
+        for item, _ in domains_first(items, str.lower, lambda n: domains.get(n, []), lambda _: []):
+            key = item.target.lower()
+            s = file.symbols[key]
+            domain = domains[key]
+            for d in domain:
+                if d != "*" and table.kinds.get(d.lower()) != "set":
+                    self._fail(f"$declareAndLoad: unknown or circular domain {d!r} of {s.name!r}")
+            old = table.kinds.get(key)
+            if s.kind == "alias":
+                if old and table.resolve(key) != table.resolve(s.alias_of):
+                    self._fail(f"$declareAndLoad: incompatible alias {s.name!r}")
+                if not old:
+                    self._emit(f"Alias ({s.alias_of},{s.name});")
+                    table = self.symbols
+                continue
+            if old:
+                previous = table.domains.get(key)
+                subtype = table.types.get(key) or table.loaded_types.get(key)
+                if (old != s.kind or table.resolve(key) != key or table.dimension(key) not in (None, s.dim)
+                        or previous and list(map(table.resolve, previous)) != list(map(table.resolve, domain))
+                        or s.kind == "var" and subtype not in (None, "free", s.subtype)
+                        or s.kind == "equ" and subtype not in (None, s.subtype)
+                        or s.kind == "set" and (key in table.singletons) != (s.subtype == "singleton")):
+                    self._fail(f"$declareAndLoad: incompatible declaration of {s.name!r}")
+            kind = {"set": "Set", "par": "Parameter" if domain else "Scalar", "var": "Variable", "equ": "Equation"}[s.kind]
+            if s.kind == "var" or s.kind == "set" and s.subtype == "singleton":
+                kind = f"{s.subtype} {kind}"
+            indices = f"({','.join(domain)})" if domain else ""
+            description = " ".join(s.text.splitlines()).replace('"', '""')
+            self._emit(f'{kind} {s.name}{indices} "{description}";')
+            table = self.symbols
+            targets.append(s.name)
+        return " ".join(targets)
 
     def _gdx(self, name: str, tag: str, text: str, end: int) -> None:
         self._no_tag(name, tag)

@@ -19,11 +19,9 @@ from urllib.parse import unquote, urlparse
 from opengams.errors import OpenGAMSError
 from opengams.gdx.ogdx import context_to_ogdx_dict
 from opengams.lang import ast_nodes as ast
-from opengams.lang.parser import parse_gams
-from opengams.lang.runtime import GAMSRuntime
+from opengams.lang.session import Runtime
 from opengams.models import get_library_model_source, list_library_models
 from opengams.reporting.listing import context_to_dict
-from opengams.solvers.external import export_cplex_lp, export_mps
 from opengams.solvers.registry import DEFAULT_REGISTRY
 
 
@@ -145,17 +143,6 @@ def _program_needs_full_execution(program: ast.Program) -> bool:
     return needs_full
 
 
-def _needs_full_execution_for_export(
-    source: str,
-    *,
-    base_dir: Optional[str] = None,
-    allow_file_io: bool = True,
-) -> bool:
-    """Parse GAMS source and return True if LP/MPS export requires full solve execution."""
-    program = parse_gams(source, base_dir=base_dir, allow_file_io=allow_file_io)
-    return _program_needs_full_execution(program)
-
-
 def _is_finite_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
@@ -219,7 +206,7 @@ def handle_run_request(payload: Any) -> tuple[int, dict[str, Any]]:
     check_only = bool(payload.get("check_only", False))
 
     try:
-        rt = GAMSRuntime(
+        rt = Runtime(
             forced_solver=solver,
             param_overrides=param_overrides,
             check_only=check_only,
@@ -253,7 +240,7 @@ def handle_export_request(payload: Any) -> tuple[int, dict[str, Any]]:
 
     try:
         if fmt == "json":
-            rt = GAMSRuntime(
+            rt = Runtime(
                 forced_solver=solver,
                 param_overrides=param_overrides,
                 check_only=False,
@@ -265,22 +252,18 @@ def handle_export_request(payload: Any) -> tuple[int, dict[str, Any]]:
             content = json.dumps(context_to_ogdx_dict(ctx), indent=2)
             ext = "ogdx.json"
         else:
-            check_only = not _needs_full_execution_for_export(
-                source, allow_file_io=False
-            )
-            rt = GAMSRuntime(
+            from opengams._backend import export
+
+            rt = Runtime(
                 forced_solver=solver,
                 param_overrides=param_overrides,
-                check_only=check_only,
                 allow_file_io=False,
                 allow_exec=False,
                 max_passes=MAX_LOOP_PASSES,
             )
-            ctx = rt.run_source(source)
-            if not ctx.solves:
+            content, _ = export(rt, source, fmt)
+            if content is None:
                 return 400, {"ok": False, "error": "No Solve statement found in model"}
-            prob = ctx.solves[-1].problem
-            content = export_cplex_lp(prob, ctx.full_names) if fmt == "lp" else export_mps(prob, ctx.full_names)
             ext = fmt
         return 200, {"ok": True, "format": fmt, "extension": ext, "content": content}
     except OpenGAMSError as exc:

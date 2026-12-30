@@ -30,6 +30,35 @@ fn diagnostics(problem: &Problem, x: &[f64]) -> Option<(usize, f64)> {
     Some((count, maximum))
 }
 
+/// The equation that the point misses most, without bounds.
+fn equation_gap(problem: &Problem, x: &[f64], labels: &Labels) -> Option<Value> {
+    if x.is_empty() || x.len() != problem.cols.len() {
+        return None;
+    }
+    let mut worst = (1e-6, None);
+    for row in &problem.rows {
+        let at = row.evaluate(x)?;
+        let value = row.accurate(x, &at);
+        if !value.is_finite() {
+            return None;
+        }
+        let gap = match row.sense {
+            "e" => value.abs(),
+            "l" => value,
+            "g" => -value,
+            _ => 0.,
+        };
+        if gap > worst.0 {
+            worst = (gap, Some(row));
+        }
+    }
+    let row = worst.1?;
+    Some(json!([
+        worst.0,
+        crate::generate::full(labels, &row.name, &row.key)
+    ]))
+}
+
 impl Solution {
     pub(super) fn report(&self, s: &Solve, p: &Problem, labels: &Labels, elapsed: f64) -> Value {
         let year = p
@@ -63,6 +92,11 @@ impl Solution {
             "iterations":self.iterations,"solve_time":elapsed,
             "objective_value":self.objective,"max_residual":stats.map(|v|v.1)
         });
+        if s.kind != "mcp"
+            && let Some(gap) = equation_gap(p, &self.primal, labels)
+        {
+            report["equation_gap"] = gap;
+        }
         if !self.message.is_empty() {
             report["message"] = json!(self.message);
         }
@@ -184,5 +218,21 @@ mod tests {
         assert_eq!(report["model_status_code"], 14);
         assert_eq!(report["num_vars"], 2);
         assert!(report["max_residual"].is_null());
+    }
+
+    #[test]
+    fn names_the_largest_equation_gap_and_every_read_of_a_variable() {
+        if !opengams_native::nonlinear::available() {
+            return;
+        }
+        let job = Job {
+            source: "$setlocal a 1\n$setglobal b 2\n$setglobal c 3\n$setglobal d 4\n$setlocal d 5\n$setlocal e 6\n$if set b $log b\n$if setglobal d $log d\n$if set e $log e\nset i/U,v/; positive variable x(i); variable z; x.up(i)=1; equations f, e(i); f..z=e=0; e(i)..sqr(x(i))=e=3; model m/all/; solve m using nlp min z;".into(),
+            options: Options { output: Output::Summary, ..Default::default() },
+        };
+        let out = run(&job);
+        assert_eq!(out["values_read"], json!({"b":["2"],"d":["4"]}), "{out}");
+        let gap = &out["solves"][0]["equation_gap"];
+        assert!((gap[0].as_f64().unwrap() - 2.).abs() < 1e-6, "{out}");
+        assert_eq!(gap[1], "e(u)");
     }
 }

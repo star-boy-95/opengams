@@ -65,6 +65,8 @@ impl Runtime<'_> {
             .caller
             .as_ref()
             .ok_or_else(|| Diagnostic::gap(line, "a callback requires a caller"))?;
+        // A second run would call the function again.
+        self.options.undo.finish();
         let labels = self.labels.visible();
         let known = self.told.labels.replace(labels.len());
         if known == 0 {

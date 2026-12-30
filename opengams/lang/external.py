@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import atexit
+import functools
 import logging
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
-from typing import Any, Callable, Mapping, Optional
+import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Callable, Iterator, Mapping, Optional
 
 from opengams.errors import NotSupportedError, OpenGAMSError
 from opengams.gdx import excel
@@ -245,3 +251,36 @@ def start_command(
             return subprocess.Popen(arguments, stdout=subprocess.DEVNULL, stderr=log, **options)
     except (OSError, ValueError) as exc:
         raise OpenGAMSError(f"could not run {command!r}: {exc}") from exc
+
+
+_scratch_owner = 0
+_scratch_override: ContextVar[Optional[str]] = ContextVar("_scratch_override", default=None)
+
+
+@contextmanager
+def use_scratch_dir(path: str) -> Iterator[None]:
+    token = _scratch_override.set(path)
+    try:
+        yield
+    finally:
+        _scratch_override.reset(token)
+
+
+def scratch_dir() -> str:
+    """Use the process scratch directory unless the current run supplies one."""
+    return _scratch_override.get() or _process_scratch_dir()
+
+
+@functools.lru_cache(maxsize=None)
+def _process_scratch_dir() -> str:
+    global _scratch_owner
+    path = tempfile.mkdtemp(prefix="opengams-")
+    atexit.register(shutil.rmtree, path, ignore_errors=True)
+    _scratch_owner = os.getpid()
+    return path
+
+
+def own_scratch_dir() -> Optional[str]:
+    """The scratch directory, if only this process can remove it. A fork shares that of its parent."""
+    path = scratch_dir()
+    return path if _scratch_override.get() is None and _scratch_owner == os.getpid() else None

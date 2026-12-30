@@ -1046,13 +1046,13 @@ class EmbeddedCodeTests(DataCase):
     def test_jobs_do_not_share_names(self):
         src = self.python("Scalar r, q;\n", ("c", "n = 1"), ("x", "gams.set('q', ['late' in globals()])\nlate = 1\n%s"))
         program = parse_gams(src % "n += 1\ngams.set('r', [n])", allow_exec=True)
-        ctx = GAMSRuntime(allow_exec=True).run_program(program)
+        ctx = GAMSRuntime(allow_exec=True)._run_program(program)
         self.assertEqual((ctx.params["r"].get(()), ctx.params["q"].get(())), (2, 0))
         with self.assertRaisesRegex(EvaluationError, "'n' was defined at compile time.*Parse the source again"):
-            GAMSRuntime(allow_exec=True).run_program(program)
+            GAMSRuntime(allow_exec=True)._run_program(program)
         program = parse_gams(src % "", allow_exec=True)
         for again in (program, program, copy.deepcopy(program)):
-            self.assertEqual(GAMSRuntime(allow_exec=True).run_program(again).params["q"].get(()), 0)
+            self.assertEqual(GAMSRuntime(allow_exec=True)._run_program(again).params["q"].get(()), 0)
 
         results = {}
 

@@ -240,9 +240,22 @@ impl Context<'_> {
         }
         let key = arg.to_lowercase();
         let value = match name {
-            "set" => self.vars.get(&key).is_some(),
+            "set" => {
+                let value = self.vars.get(&key);
+                if let Some(value) = value.filter(|_| !self.vars.local.contains_key(&key)) {
+                    self.vars.note(&key, value);
+                }
+                value.is_some()
+            }
             "setlocal" => self.vars.local.contains_key(&key),
-            "setglobal" => self.vars.global.contains_key(&key),
+            // Also where another $set hides it.
+            "setglobal" => {
+                let value = self.vars.global.get(&key);
+                if let Some(value) = value {
+                    self.vars.note(&key, value);
+                }
+                value.is_some()
+            }
             "setenv" => self.vars.environment(arg, self.line)?.is_some(),
             "declared" if self.vars.macros.contains_key(&key) => true,
             "defined" | "declared" | "settype" | "partype" | "vartype" | "equtype" | "modtype"

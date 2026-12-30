@@ -16,7 +16,7 @@ import subprocess
 import sys
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Collection, Iterator, Optional
 
 from opengams._version import __version__
 from opengams.errors import OpenGAMSError, Terminated, naming
@@ -24,13 +24,9 @@ from opengams.gdx.context import unload
 from opengams.gdx.model import fold_label
 from opengams.gdx.ogdx import context_to_ogdx_dict, save_ogdx
 from opengams.lang.external import read_source
-from opengams.lang.parser import parse_gams
-from opengams.lang.runtime import ExecutionContext, GAMSRuntime
+from opengams.lang.session import Runtime
 from opengams.models import get_library_model_source, list_library_models
 from opengams.reporting.listing import context_to_dict, generate_listing
-from opengams.solvers.external import export_cplex_lp, export_mps
-from opengams.solvers.registry import DEFAULT_REGISTRY
-from opengams.studio.server import _program_needs_full_execution
 
 
 class _OutputClosed(Exception):
@@ -111,12 +107,12 @@ def _source_options(args: argparse.Namespace, path: Path) -> dict[str, Any]:
     }
 
 
-def _validate_param_overrides(overrides: dict[str, Any], ctx: ExecutionContext) -> None:
+def _validate_param_overrides(overrides: dict[str, Any], params: Collection[str]) -> None:
     if not overrides:
         return
-    unknown = [name for name in overrides if name not in ctx.params]
+    unknown = [name for name in overrides if name not in params]
     if unknown:
-        available = ", ".join(sorted(ctx.params.keys())) or "(none)"
+        available = ", ".join(sorted(params)) or "(none)"
         names_str = ", ".join(repr(n) for n in unknown)
         raise OpenGAMSError(
             f"Unknown parameter(s) in --param: {names_str}. Available parameters: {available}"
@@ -148,14 +144,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
     _check_output(args.lst, path)
     _check_output(args.ogdx, path)
     overrides = _parse_param_overrides(args.param or [])
-    rt = GAMSRuntime(
+    rt = Runtime(
         forced_solver=args.solver,
         param_overrides=overrides,
         **_source_options(args, path),
     )
     try:
         ctx = rt.run_source(read_source(str(path)))
-        _validate_param_overrides(overrides, ctx)
+        _validate_param_overrides(overrides, ctx.params)
     except OpenGAMSError as exc:
         if args.lst:  # a background run has no other place for its error
             Path(args.lst).write_text(f"**** {exc}\n", encoding="utf-8")
@@ -170,7 +166,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if args.ogdx:
         with naming(args.ogdx):
             if args.ogdx.lower().endswith(".gdx"):
-                unload(ctx, args.ogdx, rt._labels)
+                unload(ctx, args.ogdx, ctx.labels)
             else:
                 save_ogdx(ctx, args.ogdx)
 
@@ -187,7 +183,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
         print(f"Error: file not found: {path}", file=sys.stderr)
         return 1
 
-    rt = GAMSRuntime(check_only=True, **_source_options(args, path))
+    rt = Runtime(check_only=True, **_source_options(args, path))
     ctx = rt.run_source(read_source(str(path)))
     _print_result(f"Syntax & instantiation OK: {path.name}")
     _print_result(f"  Sets: {len(ctx.sets)}, Parameters: {len(ctx.params)}, Variables: {len(ctx.vars)}, Equations: {len(ctx.eqs)}")
@@ -211,29 +207,25 @@ def _cmd_export(args: argparse.Namespace) -> int:
     if args.format == "json" and str(args.output).lower().endswith(".gdx"):
         raise OpenGAMSError("export writes OGDX JSON, not binary GDX: use `opengams run --ogdx file.gdx`, or a .json name")
     overrides = _parse_param_overrides(args.param or [])
-    options = _source_options(args, path)
-    program = parse_gams(read_source(str(path)), **options)
-
+    source = read_source(str(path))
     fmt = args.format.lower()
-    check_only = fmt != "json" and not _program_needs_full_execution(program)
-
-    rt = GAMSRuntime(
+    rt = Runtime(
         forced_solver=getattr(args, "solver", None),
         param_overrides=overrides,
-        check_only=check_only,
-        **options,
+        **_source_options(args, path),
     )
-    ctx = rt.run_program(program)
-    _validate_param_overrides(overrides, ctx)
-
     if fmt == "json":
+        ctx = rt.run_source(source)
+        _validate_param_overrides(overrides, ctx.params)
         out_text = json.dumps(context_to_ogdx_dict(ctx), indent=2)
     else:
-        if not ctx.solves:
+        from opengams._backend import export
+
+        out_text, params = export(rt, source, fmt)
+        _validate_param_overrides(overrides, params)
+        if out_text is None:
             print("Error: model file contains no Solve statement to export", file=sys.stderr)
             return 1
-        prob = ctx.solves[-1].problem
-        out_text = export_cplex_lp(prob, ctx.full_names) if fmt == "lp" else export_mps(prob, ctx.full_names)
 
     if args.output:
         Path(args.output).write_text(out_text, encoding="utf-8")
@@ -244,10 +236,14 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
 
 def _cmd_solvers(args: argparse.Namespace) -> int:
-    solvers = DEFAULT_REGISTRY.list_solvers()
+    from opengams._backend import solvers as offered
+
+    engine, solvers = offered()
     if args.json:
         _print_result(json.dumps(solvers, indent=2))
         return 0
+    if engine:
+        _print_result(f"Engine: {engine}\n")
     _print_result(f"{'SOLVER':<12} {'STATUS':<12} {'TYPES':<20} DESCRIPTION")
     _print_result("-" * 80)
     for s in solvers:
@@ -276,7 +272,7 @@ def _cmd_library(args: argparse.Namespace) -> int:
         _print_result(src)
         return 0
     if action == "run":
-        rt = GAMSRuntime(forced_solver=args.solver)
+        rt = Runtime(forced_solver=args.solver)
         ctx = rt.run_source(src)
         _print_result(generate_listing(ctx))
         return 0

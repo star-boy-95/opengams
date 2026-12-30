@@ -3,10 +3,13 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 pub mod clock;
 pub mod dense;
+pub mod files;
 #[cfg(has_highs)]
 mod highs;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod ipopt;
+#[cfg(any(unix, windows))]
+mod library;
 pub mod nonlinear;
 pub mod precise;
 pub mod vector_math;
@@ -14,9 +17,9 @@ pub mod zlib;
 
 /// The library distribution uses erf, while errorf uses erfc. Subtracting
 /// one from the other would lose low bits, especially near zero.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn erf(x: f64) -> Option<f64> {
-    #[link(name = "m")]
+    #[cfg_attr(unix, link(name = "m"))]
     unsafe extern "C" {
         #[link_name = "erf"]
         fn c_erf(x: f64) -> f64;
@@ -25,16 +28,16 @@ pub fn erf(x: f64) -> Option<f64> {
     Some(unsafe { c_erf(x) })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn erf(_x: f64) -> Option<f64> {
     None
 }
 
 /// Use the host math library for the scalar Gaussian CDF, just as
 /// the reference does. Directed verification has a separate MPFR path.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn erfc(x: f64) -> Option<f64> {
-    #[link(name = "m")]
+    #[cfg_attr(unix, link(name = "m"))]
     unsafe extern "C" {
         #[link_name = "erfc"]
         fn c_erfc(x: f64) -> f64;
@@ -44,7 +47,7 @@ pub fn erfc(x: f64) -> Option<f64> {
     Some(unsafe { c_erfc(x) })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn erfc(_x: f64) -> Option<f64> {
     None
 }

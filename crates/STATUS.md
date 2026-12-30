@@ -122,10 +122,9 @@ recorded inputs. It does not test the handoff of files between steps.
   `filename` for diagnostics, and specify a confined `io_root`. Set
   `allow_file_io=false` for restricted jobs. External code is off by
   default. Enabling it requires an explicitly supplied `host::Host`.
-- A caller that runs a private copy of a model directory passes the copy
-  as working directory and `io_root` and the original directory as
-  `original_root`. Absolute names under the original map to the copy
-  after substitutions, before the confinement check.
+- With `undo` a job runs in the model's own directory. If it proves
+  unsupported before the first host request, it takes back its file
+  changes and sets `restart` in the reply. Later gaps leave the files.
 - `Options` supports `gams_args`, `param_overrides`, `solver`,
   `ipopt_tolerances`, `check_only` and a shared loop budget `max_passes`.
   Enforce a separate wall timeout in the host. `system_inputs` and

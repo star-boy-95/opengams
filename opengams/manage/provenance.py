@@ -30,7 +30,7 @@ from opengams.ir import (
     complementarity_failures,
     row_violations,
 )
-from opengams.lang.runtime import SolveRecord
+from opengams.lang.context import SolveRecord
 from opengams.manage.trust import is_system_file
 
 PROVENANCE_FILENAME = "provenance.json"

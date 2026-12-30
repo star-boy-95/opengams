@@ -7,6 +7,7 @@ fast with zero third-party dependencies.
 
 from __future__ import annotations
 
+import importlib.util
 import _thread
 import atexit
 import contextlib
@@ -514,6 +515,46 @@ class TestPreflightAndSafety(unittest.TestCase):
         self.assertFalse((self.proj / "runs").exists())
         self.assertFalse((self.proj / TRUST_FILENAME).exists())
 
+    def test_one_notice_for_each_program_that_changes_to_python(self) -> None:
+        from opengams import _backend
+
+        gap = {"unsupported": {"kind": "Unsupported", "message": "a gap", "line": 1}, "restart": True}
+        with (
+            mock.patch.dict(os.environ, OPENGAMS_BACKEND="auto"),
+            mock.patch.object(_backend, "select", return_value=("auto", _backend)),
+            mock.patch.object(_backend, "invoke", return_value=gap) as invoke,
+            mock.patch("sys.stderr", new_callable=io.StringIO) as log,
+        ):
+            result = run_project(
+                self.proj, country="SYN", to_year=2015, scenarios=(), trust_model=True, skip_preflight=True)
+        self.assertEqual(result.status, "completed")
+        notices = [line for line in log.getvalue().splitlines() if "using Python" in line]
+        self.assertEqual(len(notices), invoke.call_count)
+        self.assertEqual(invoke.call_count, len(result.steps))
+        self.assertTrue(all(line.endswith("(a gap)") for line in notices), notices)
+
+    @unittest.skipUnless(importlib.util.find_spec("opengams_fast"), "needs opengams-fast")
+    def test_rust_runs_every_step_and_check_without_the_python_engine(self) -> None:
+        from opengams.lang.session import Runtime
+
+        def run():
+            shutil.rmtree(self.proj / "runs", ignore_errors=True)
+            result = run_project(self.proj, country="SYN", to_year=2016, scenarios=("none",), trust_model=True,
+                                 skip_preflight=True, sam_sensitivity=True, sensitivity_perturbations=1)
+            self.assertEqual(result.status, "completed")
+            return result, [(name, [(s["model_name"], s["model_status"]) for s in step.solves])
+                            for name, step in result.steps.items()] + [result.sam_sensitivity.perturbations[0]["solved"]]
+
+        expected = run()[1]
+        stop = AssertionError("the Python engine")
+        with (
+            mock.patch.dict(os.environ, OPENGAMS_BACKEND="rust"),
+            mock.patch.object(Runtime, "in_python", side_effect=stop),
+            mock.patch("opengams.solvers.registry.SolverRegistry.solve", side_effect=stop),
+        ):
+            result, found = run()
+        self.assertEqual(found, expected)
+
     def test_unsafe_country_or_scenario_rejected_before_creating_run_dir(self) -> None:
         for bad_country in ("../evil", "GHA\n$call rm", "GHA;bad", ".hidden"):
             with self.subTest(country=bad_country), self.assertRaises(RunnerError):
@@ -980,7 +1021,7 @@ $if not exist "._draft.inc" $abort the model did not see a file of the user
 
     @unittest.skipIf(os.name == "nt", "creating links needs special rights on Windows")
     def test_scenarios_work_on_copies_of_the_scratch_folder(self) -> None:
-        from opengams.lang.preprocessor import use_scratch_dir
+        from opengams.lang.external import use_scratch_dir
 
         outside = self.project / "outside.txt"
         outside.write_text("9\n")
@@ -1997,7 +2038,7 @@ $endif
         self.assertEqual(run_project(self.project, resume_dir=run_dir, **self.options).scenario_gdxs, {})
 
     def test_sensitivity_leaves_the_same_files_with_and_without_jobs(self) -> None:
-        from opengams.lang.preprocessor import use_scratch_dir
+        from opengams.lang.external import use_scratch_dir
 
         self._append_run_code("""
 $iftheni %task%==Baseline
@@ -2304,13 +2345,13 @@ class TestProvenance(unittest.TestCase):
 
     def test_record_without_pending_summary(self) -> None:
         from opengams.manage import runner
-        from opengams.lang.runtime import GAMSRuntime
+        from opengams.lang.session import Runtime
 
         def without_hook(**kwargs):
             kwargs.pop("solve_callback")
-            return GAMSRuntime(**kwargs)
+            return Runtime(**kwargs)
 
-        with mock.patch.object(runner, "GAMSRuntime", without_hook):
+        with mock.patch.object(runner, "Runtime", without_hook):
             result = run_project(self.proj, country="SYN", to_year=2015, scenarios=(),
                                  trust_model=True, skip_preflight=True)
         record, = result.steps["baseline"].solves

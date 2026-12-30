@@ -20,7 +20,8 @@ from opengams.gdx.model import (
 )
 from opengams.ir import VarType
 from opengams.lang.arith import acronym_number
-from opengams.lang.runtime import EqSymbol, ExecutionContext, VarSymbol
+from opengams.lang.context import ExecutionContext
+from opengams.lang.storage import EqSymbol, VarSymbol
 
 
 _NAME = re.compile(r"[^\W\d]\w*")  # what the language accepts, or some files it writes could not be read
@@ -237,7 +238,7 @@ def load_ogdx(ctx: ExecutionContext, path: str | Path, symbols: Optional[list[st
     sets and parameters.
     """
     from opengams.gdx.context import OgdxFile, declare
-    from opengams.lang.runtime import GAMSRuntime
+    from opengams.lang.loading import Loader
 
     with naming(str(path)):
         file = OgdxFile(str(path))
@@ -245,28 +246,27 @@ def load_ogdx(ctx: ExecutionContext, path: str | Path, symbols: Optional[list[st
         trial = replace(ctx, sets={**ctx.sets}, params={**ctx.params}, vars={**ctx.vars}, eqs={**ctx.eqs},
                         acronyms=ctx.acronyms or file.names, labels={**ctx.labels})
         file.acronyms = trial.acronyms
-        runtime = GAMSRuntime()
-        runtime.ctx = trial
+        loader = Loader(trial)
         names = list(dict.fromkeys(map(str.lower, file.symbols if symbols is None else symbols)))
         if missing := [name for name in names if name not in file.symbols]:
             raise OpenGAMSError(f"Symbol {missing[0]!r} is not in the file")
         for name in trial.acronyms if not ctx.acronyms else ():
-            runtime.check_free(name, "acronym")
+            loader.check_free(name, "acronym")
         loaded = [file.symbols[name] for name in names]
-        new = runtime.undeclared(loaded)
+        new = loader.undeclared(loaded)
         for symbol in new:
             declare(trial, symbol, file.domains[symbol.name])
         sizes = {symbol.name: (symbol.dim, None) for symbol in loaded if symbol.kind == "set"}  # their elements are checked below
         for symbol in new:
             domain = file.domains[symbol.name]
-            if domain and trial.dimension(domain, sizes) != symbol.dim or runtime.in_domain(symbol, symbol.name, False, sizes)[1]:
+            if domain and trial.dimension(domain, sizes) != symbol.dim or loader.in_domain(symbol, symbol.name, False, sizes)[1]:
                 declare(trial, symbol)  # the program has another set of this name
         if file.labels:
             used = {label for symbol in loaded for label in symbol.labels()}
             for label in file.uels:
                 if label in used:
                     trial.labels.setdefault(label, label)
-        runtime.store_all([LoadItem(name, name) for name in names],
+        loader.store_all([LoadItem(name, name) for name in names],
                           lambda item, kind, dim: (select(file, item, kind, dim), True, True), "load_ogdx", exact=True)
         if file.labels:  # older files do not tell the order of the labels
             ctx.labels.update(trial.labels)

@@ -145,6 +145,7 @@ fn command_reply(
         .host
         .as_ref()
         .ok_or_else(|| Diagnostic::gap(line, "external commands require the host"))?;
+    options.undo.finish();
     let reply = host
         .invoke(request, &|_, _| Value::Null)
         .map_err(|why| Diagnostic::gap(line, why))?;
@@ -396,6 +397,7 @@ impl Runtime<'_> {
             "labels":(!compile).then_some(&self.labels.folded)
         });
         let hints = OnceCell::new();
+        self.options.undo.finish();
         let value = host
             .invoke(&request, &|name, records| {
                 self.host_symbol(name, records, compile, python.then_some(&hints))

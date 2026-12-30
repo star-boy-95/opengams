@@ -2,7 +2,6 @@
 //! configures another number. The fronts of these sparse systems are too
 //! small for more: they slow the solver down several times, and the last
 //! digits of its iterates change from run to run.
-use super::api::Ptr;
 use std::ffi::CStr;
 use std::sync::MutexGuard;
 
@@ -15,12 +14,7 @@ pub(super) struct Runtimes(Vec<(Get, Set)>);
 impl Runtimes {
     /// SAFETY: the handle must be a live IPOPT library that is retained
     /// for the lifetime of the program, including its dependencies.
-    pub(super) unsafe fn load(handle: Ptr) -> Self {
-        let symbol = |name: &CStr| {
-            // SAFETY: the caller keeps the handle alive.
-            let p = unsafe { libc::dlsym(handle, name.as_ptr()) };
-            (!p.is_null()).then_some(p)
-        };
+    pub(super) unsafe fn load(handle: &libloading::Library) -> Self {
         let mut found = Vec::new();
         for (variable, get, set) in [
             (
@@ -35,16 +29,17 @@ impl Runtimes {
             ),
         ] {
             if std::env::var_os(variable).is_none()
-                && let (Some(get), Some(set)) = (symbol(get), symbol(set))
-            {
-                // SAFETY: both functions have these documented signatures
-                // in every version of OpenMP and OpenBLAS.
-                found.push(unsafe {
+                // SAFETY: both functions have these documented signatures in
+                // every version of OpenMP and OpenBLAS. The caller keeps
+                // the library.
+                && let (Ok(get), Ok(set)) = unsafe {
                     (
-                        std::mem::transmute::<Ptr, Get>(get),
-                        std::mem::transmute::<Ptr, Set>(set),
+                        handle.get::<Get>(CStr::to_bytes_with_nul(get)),
+                        handle.get::<Set>(CStr::to_bytes_with_nul(set)),
                     )
-                });
+                }
+            {
+                found.push((*get, *set));
             }
         }
         Self(found)

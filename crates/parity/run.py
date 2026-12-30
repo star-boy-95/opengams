@@ -9,13 +9,11 @@ import contextlib
 import gzip
 import hashlib
 import json
-import math
 import multiprocessing
 import os
 import re
 import shutil
 import signal
-import struct
 import subprocess
 import sys
 import tempfile
@@ -37,6 +35,7 @@ from claims import audit
 from controlled import scratch
 from random_models import check_cancellation, program, review
 from reference import REFERENCE, ROOT, observe
+from observations import diff
 
 from scripts import corpus_sweep as corpus
 
@@ -151,46 +150,6 @@ def cases(group, args):
                 {"source": program(seed), "options": {"allow_file_io": False}},
                 None,
             )
-
-
-def diff(a, b, relaxed=False, path=""):
-    """First differing observation. Never compare JSON numbers with Python's == alone."""
-    if a is b:
-        return
-    if (
-        isinstance(a, (int, float))
-        and not isinstance(a, bool)
-        and type(b) in (int, float)
-    ):
-        if struct.pack("!d", a) == struct.pack("!d", b):
-            return
-        if relaxed and math.isclose(a, b, rel_tol=1e-6):
-            return
-    elif isinstance(a, dict) and isinstance(b, dict):
-        if a.keys() != b.keys():
-            return f"{path} keys: missing {sorted(a.keys() - b.keys())}, extra {sorted(b.keys() - a.keys())}"
-        for k in a:
-            why = diff(
-                a[k],
-                b[k],
-                relaxed
-                and k not in ("before", "line", "col", "model_status", "solve_status"),
-                f"{path}.{k}",
-            )
-            if why:
-                return why
-        return
-    elif isinstance(a, list) and isinstance(b, list):
-        if len(a) != len(b):
-            return f"{path} length {len(a)} != {len(b)}"
-        for i, (x, y) in enumerate(zip(a, b)):
-            why = diff(x, y, relaxed, f"{path}[{i}]")
-            if why:
-                return why
-        return
-    elif type(a) is type(b) and a == b:
-        return
-    return f"{path}: {str(a)[:180]!r} != {str(b)[:180]!r}"
 
 
 def before_solve(ref, out):

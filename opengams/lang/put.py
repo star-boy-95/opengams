@@ -15,7 +15,7 @@ from typing import Any, Callable, Optional, Union
 from opengams.errors import EvaluationError
 from opengams.gdx.model import is_eps, is_na
 from opengams.lang import ast_nodes as ast
-from opengams.lang.preprocessor import scratch_dir
+from opengams.lang.external import scratch_dir
 
 _DEFAULTS = {
     "ap": 0, "bm": 0, "case": 0, "lcase": 0, "lj": 2, "lm": 0, "lw": 12, "nd": 2, "nj": 1, "nr": 1,
@@ -38,6 +38,10 @@ _AREAS = {"puttl": "title", "puthd": "header"}
 _DELIMITERS = {4: " ", 5: ",", 6: "\t", 8: " "}
 _PAGED = (0, 1, 3)  # print controls that break pages at .ps
 _JUSTIFY = {1: ">", 2: "<", 3: "<>"}
+
+
+class SymbolName(str):
+    """The name of a variable or equation, printed as a text."""
 
 
 class _PageNumber(str):
@@ -350,7 +354,7 @@ class PutFiles:
                 default, justify = attrs["lw"], attrs["lj"]
                 if attrs["lcase"]:
                     text = text.lower() if attrs["lcase"] == 1 else text.upper()
-            elif attr is None:  # set values: YES or NO
+            elif attr is None and not isinstance(text, SymbolName):  # set values: YES or NO
                 default, justify = attrs["sw"], attrs["sj"]
             else:
                 default, justify = attrs["tw"], attrs["tj"]

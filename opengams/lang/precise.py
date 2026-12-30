@@ -12,6 +12,7 @@ import math
 from collections import Counter
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow
+from fractions import Fraction
 from typing import Callable, Container, Mapping, Optional, Sequence, Union
 
 from opengams.errors import OpenGAMSError
@@ -42,6 +43,8 @@ _Form = tuple[_Range, dict[int, _Range]]  # constant and coefficients of variabl
 UNKNOWN: Interval = (-math.inf, math.inf)
 PRECISIONS = (40, 128)  # digits; the second only where the first leaves too much open
 _SHARP = Decimal("1e-20")  # an interval this narrow needs no more digits
+_NOTHING = Decimal("1e-60")  # no two numbers made of a few floats differ by so little
+_SIXTY = Context(prec=60)
 _KNOWN = 1e-9  # and one this narrow stands for a number
 
 _ZERO, _HALF, _ONE, _TWO = Decimal(0), Decimal("0.5"), Decimal(1), Decimal(2)
@@ -57,6 +60,10 @@ _EXACT = Context(prec=5000)  # more digits than any float or sum of two floats h
 _LIBM = Decimal(2) ** -49  # generous bound on the relative error of the functions of the C library
 
 _COARSE = Decimal(2) ** -44  # the same for gamma, whose error grows with its argument
+
+
+# Exact values of functions that are otherwise known as floats only. A parameter without an entry is 0
+_AT_ZERO = {"sin": Decimal(0), "cos": Decimal(1), "tan": Decimal(0), "arctan": Decimal(0), "arcsin": Decimal(0), "errorf": Decimal("0.5")}
 
 
 class _Undecided(Exception):
@@ -97,6 +104,69 @@ def affine_intervals(root: NLNode, fixed: Mapping[int, float]) -> Optional[tuple
         return None
     constant, *factors = ((_outward(low, -math.inf), _outward(high, math.inf)) for low, high in (found[0], *found[1].values()))
     return constant, dict(zip(found[1], factors))
+
+
+def written_numbers(root: NLNode) -> Optional[tuple[dict[int, Fraction], dict[int, Interval]]]:
+    """The coefficients of an affine graph, with its constant under column -1, for numbers that are not rational; None if it
+    is not affine.
+
+    Numbers count as the decimals they are written as, and results have 60 digits. No two results made of a few such
+    numbers differ by so little, so what cancels to within that is 0, and sqrt(2)*sqrt(2) is 2. What is known less well,
+    such as a sine, is returned as an interval instead. Variables that are not part of the model are left out.
+    """
+    try:
+        form = _WrittenRules(PRECISIONS[-1]).affine(_post_order(root), {})
+    except (_Undecided, ArithmeticError, ValueError):
+        return None
+    if form is None:
+        return None
+    known: dict[int, Fraction] = {}
+    vague: dict[int, Interval] = {}
+    for col, (low, high) in ((-1, form[0]), *((col, ends) for col, ends in form[1].items() if col >= 0)):
+        gap = high - low
+        if low <= 0 <= high and gap <= _NOTHING:
+            continue
+        if gap <= _NOTHING * min(abs(low), abs(high)):
+            known[col] = Fraction(_SIXTY.plus(low))
+        else:
+            vague[col] = _outward(low, -math.inf), _outward(high, math.inf)
+    return known, vague
+
+
+def rounded(node: NLNode) -> tuple[float, float]:
+    """The value of a graph of numbers and basic arithmetic in floats, and a bound on its error.
+
+    That is infinity for anything else, and where a term is lost beside a much larger one.
+    """
+    if type(node) is NLConst:
+        return node.value, 0.0
+    if type(node) is not NLBinOp or node.op not in ("+", "-", "*", "/"):
+        return 0.0, math.inf
+    (a, error), (b, other) = rounded(node.left), rounded(node.right)
+    if node.op in ("+", "-"):
+        value, error = a + b if node.op == "+" else a - b, error + other
+        if a and b and 2.3e-16 * abs(value) > 1e-6 * min(abs(a), abs(b)):  # as in 1e16 + 1, where the 1 is lost
+            return value, math.inf
+    elif node.op == "*":
+        value, error = a * b, abs(a) * other + (abs(b) + other) * error
+    elif abs(b) > 2.0 * other:
+        value = a / b
+        error = 2.0 * (error + abs(value) * other) / abs(b)
+    else:
+        return 0.0, math.inf
+    return value, 1.01 * error + 2.3e-16 * abs(value) + 1e-300
+
+
+def is_nothing(root: NLNode, written: bool = False) -> bool:
+    """Whether a graph without variables is 0, as 1/3 + 1/3 - 2/3 is: all but the last of 128 digits cancel.
+
+    With ``written``, 0.1 is the number that is written, so 0.1 + 0.2 - 0.3 is 0, too.
+    """
+    try:
+        form = (_WrittenRules if written else _Rules)(PRECISIONS[-1]).affine(_post_order(root), {})
+    except (_Undecided, ArithmeticError, ValueError):
+        return False
+    return form is not None and -_NOTHING <= form[0][0] <= 0 <= form[0][1] <= _NOTHING
 
 
 def absent_bounds(root: NLNode) -> dict[int, Interval]:
@@ -974,6 +1044,8 @@ class _Rules:
     def function(self, name: str, args: list[_Range]) -> _Range:
         a = args[0] if args else (_ZERO, _ZERO)
         b = args[1] if len(args) > 1 else a
+        if a[0] == a[1] == 0 and name in _AT_ZERO:
+            return (_AT_ZERO[name],) * 2
         if name == "-":
             return self.neg(a)
         if name == "+":
@@ -1043,6 +1115,13 @@ class _Rules:
                     factor = self.add(factor, self.mul((_HALF, _HALF), self.sqr(rest)))
                 return self.mul(self.exp(s), factor)
         raise _Undecided(name)
+
+
+class _WrittenRules(_Rules):
+    """With 0.1 as the number that is written, not as the float next to it."""
+
+    def constant(self, node: NLNode, values: dict[int, _Range], fixed: Mapping[int, float]) -> _Range:
+        return (Decimal(repr(node.value)),) * 2 if isinstance(node, NLConst) else super().constant(node, values, fixed)
 
 
 # Functions that jump: the value of the equation with floats and as written may differ by a whole step

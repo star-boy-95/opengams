@@ -199,7 +199,7 @@ impl Problem {
     }
 }
 
-fn full(labels: &Labels, name: &str, k: &[Label]) -> String {
+pub(crate) fn full(labels: &Labels, name: &str, k: &[Label]) -> String {
     if k.is_empty() {
         name.into()
     } else {

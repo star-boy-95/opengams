@@ -18,10 +18,11 @@ from types import SimpleNamespace
 from unittest import mock
 
 from opengams import run_gams
+from opengams.gdx.model import NA
 from opengams.ir import (
     EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VariableIR, VarType,
 )
-from opengams.solvers.duality import _solve_exactly, is_unproven
+from opengams.solvers.duality import _Claim, _solve_dense, _solve_exactly, is_unproven
 from opengams.solvers.external import _highs_gave_up, _interpret_highs_result
 from opengams.solvers.registry import DEFAULT_REGISTRY
 from opengams.solvers.simplex import SimplexLPSolver, _solve_in_rationals
@@ -226,6 +227,42 @@ class LinearCase:
                 self.assertIn(result.model_status, CLAIMS_INFEASIBLE, result.message)
                 self.assertFalse(any(result.duals))
 
+    def test_sign_of_a_coefficient_that_almost_cancels(self):
+        """In floats, sqrt(2)*sqrt(2) - 2 is 4.4e-16. That turns 1e9*(... - 1e-16) from -1e-7 to 3.4e-7, which forces x = 0."""
+        for rest, scale, expected in (("- 1e-16", "1e9", 1.0), ("+ 1e-16", "1e9", 0.0), ("- 1e-6", "1", 1.0), ("+ 1e-6", "1e6", 0.0)):
+            declare, row = POSITIVE + "x.up = 1; ", f"obj.. z =e= x; e.. {scale}*(sqrt(2)*sqrt(2) - 2 {rest})*x + y =l= 0;"
+            clear = rest.endswith("1e-6")
+            for result in self.solves([(declare, row, "maximizing")]):
+                if clear or self.settles and not any(kind in result.message for kind in ("MINLP", "MIQCP")):
+                    self.assertEqual(result.model_status, OPTIMAL, result.message)
+                self.assertIn(result.model_status, (OPTIMAL, UNDECIDED), result.message)
+                if result.is_optimal:
+                    self.assertAlmostEqual(result.objective_value, expected, msg=result.message)
+            for result in self.solves([(declare + "x.lo = 0.8; ", row, "maximizing")]):
+                if expected:
+                    self.assertNotIn(result.model_status, CLAIMS_INFEASIBLE, result.message)
+                elif clear:
+                    self.assertIn(result.model_status, CLAIMS_INFEASIBLE, result.message)
+
+    def test_unbounded_between_rows_that_are_nearly_parallel(self):
+        """Without sqrt(2)*sqrt(2)*x >= y >= 2.0000000000000004*x, only x = y = 0 is left."""
+        for slope, is_unbounded in (("2.0000000000000004", False), ("2", True), ("1.5", True)):
+            rows = f"obj.. z =e= x; e.. y =l= sqrt(2)*sqrt(2)*x; f.. y =g= {slope}*x;"
+            for result in self.solves([(POSITIVE, rows, "maximizing")]):
+                if self.settles:
+                    self.assertEqual(result.model_status, UNBOUNDED if is_unbounded else OPTIMAL, result.message)
+                else:
+                    self.assertNotEqual(result.model_status, OPTIMAL if is_unbounded else UNBOUNDED, result.message)
+
+    def test_numbers_that_are_not_rational(self):
+        """Ordinary discount factors keep their verdicts, also with a free variable for the cost of each year."""
+        declare = ("Set t / 1*4 /; Positive Variable x(t); Variables z, c(t); Equations obj, cost(t), need(t); ")
+        rows = ("obj.. z =e= sum(t, exp(-0.05*ord(t))*c(t)); cost(t).. c(t) =e= 3*x(t) - 2*x(t-1); need(t).. x(t) =g= ord(t)/3;")
+        solver = {"solver": self.lp or None}
+        for bound, sense, expected in (("", "minimizing", OPTIMAL), ("", "maximizing", UNBOUNDED), ("x.up(t) = 0.1; ", "minimizing", None)):
+            result = run_gams(f"{declare}{rows} {bound}Model m /all/; Solve m using LP {sense} z;", **solver).solves[-1].result
+            self.assertIn(result.model_status, (expected,) if expected else CLAIMS_INFEASIBLE, result.message)
+
     def test_known_optimum(self):
         """Degenerate models that were built around their solution, with numbers that floats represent exactly."""
         for seed in range(60):
@@ -427,7 +464,7 @@ class IntegerSolutionTests(unittest.TestCase):
                     model = f"{text} Model m /all/; Solve m using {kind} minimizing z;"
                     answer = run_gams(model, solver=solver).solves[-1].result
                     if answer.objective_value != best and ((text, best) in borderline or
-                                                           solver == "glpk" and answer.model_status == ModelStatus.ERROR_UNKNOWN):
+                                                           solver == "glpk" and answer.model_status == ModelStatus.INTERMEDIATE_INFEASIBLE):
                         self.check_unchanged(model, solver, answer)
                         continue
                     self.assertIn(answer.model_status, (OPTIMAL, ModelStatus.INTEGER_SOLUTION), answer.message)
@@ -465,7 +502,7 @@ class IntegerSolutionTests(unittest.TestCase):
         for sense, demand in (("l", 1e-9), ("e", 1e-5)):
             text = ("Set i /1*251/; Positive Variables w(i),x,t; Binary Variable y; Variable z; Equations o,c,d;"
                     f"o.. z =e= 0.001*y+sum(i,w(i)); c.. x ={sense}= 1000*y; d.. t =g= {demand};"
-                    "Model m /all/; Solve m using mip minimizing z;")
+                    "Model m /all/; m.requestMarginals=0; Solve m using mip minimizing z;")
 
             def answer(self, part):
                 fixed = part.problem_type == ProblemType.LP
@@ -500,14 +537,14 @@ class IntegerSolutionTests(unittest.TestCase):
     @unittest.skipUnless(is_available("highs"), "needs HiGHS")
     def test_only_a_strict_improvement_counts(self):
         text = ("Integer Variable y; Positive Variable x; Variable z; Equations o,d; y.up=1e7; x.up=1e7;"
-                "o.. z =e= y; d.. y-1000*x =g= 3.0000005; Model m /all/; Solve m using mip minimizing z;")
+                "o.. z =e= y; d.. y-1000*x =g= 3.0000005; Model m /all/; m.requestMarginals=0; Solve m using mip minimizing z;")
         backend = type(DEFAULT_REGISTRY.get("highs"))
         for candidate in ([3.0, 3.0, -5e-10], [4.0, 4.0, 0.0001], [5.0, 5.0, 0.0], []):
             primary = SolveResult("highs", SolveStatus.NORMAL_COMPLETION, OPTIMAL, 4.0, [4.0, 4.0, 0.0], best_bound=4.0,
                                   mip_gap=0.0, nodes=1, iterations=4, equation_levels=[0.0, 4.0], message="first")
             other = SolveResult("highs", SolveStatus.NORMAL_COMPLETION, OPTIMAL, candidate[0] if candidate else None,
                                 candidate, nodes=2, iterations=7)
-            expected = replace(primary)
+            expected = replace(primary, duals=[NA] * 2, reduced_costs=[NA] * 3, message="first; fixed-model marginals unavailable")
             with self.subTest(candidate=candidate), mock.patch.object(backend, "_solve", side_effect=[primary, other]):
                 result = run_gams(text, solver="highs").solves[-1].result
                 self.assertEqual(replace(result, solve_time=0.0), expected)
@@ -516,7 +553,7 @@ class IntegerSolutionTests(unittest.TestCase):
     def test_ordinary_knapsack_needs_one_solve(self):
         backend = DEFAULT_REGISTRY.get("highs")
         text = ("Set i /1*1000/; Binary Variables x(i),y; Variable z; Equations o,c;"
-                "o.. z =e= sum(i,x(i))+y; c.. 100*sum(i,x(i))+y =l= 50050; Model m /all/; Solve m using mip maximizing z;")
+                "o.. z =e= sum(i,x(i))+y; c.. 100*sum(i,x(i))+y =l= 50050; Model m /all/; m.requestMarginals=0; Solve m using mip maximizing z;")
         with mock.patch.object(type(backend), "_solve", wraps=backend._solve) as solve:
             result = run_gams(text, solver="highs").solves[-1].result
             self.assertEqual((result.model_status, result.objective_value), (OPTIMAL, 501.0))
@@ -535,7 +572,7 @@ class IntegerSolutionTests(unittest.TestCase):
                 "n.lo=-1e8; n.up=1e8; u.lo=-1e8; u.up=1e8; v1.lo=-1e8; v1.up=1e8; Equations o,r1,r2,d,e;"
                 "o.. z =e= sum(i,(a(i)+b(i)+c(i)/10000)*x(i))-sum(j,w(j));"
                 f"r1.. sum(i,a(i)*x(i)) =l= {sum(a)//2}; r2.. sum(i,b(i)*x(i)) =l= {sum(b)//2};"
-                "d.. u-v1 =e= n; e.. n =g= 5; Model m /all/; Solve m using mip maximizing z;")
+                "d.. u-v1 =e= n; e.. n =g= 5; Model m /all/; m.requestMarginals=0; Solve m using mip maximizing z;")
         backend = DEFAULT_REGISTRY.get("highs")
         with mock.patch.object(type(backend), "_solve", wraps=backend._solve) as solve:
             result = run_gams(text, solver="highs").solves[-1].result
@@ -597,6 +634,15 @@ class IntegerSolutionTests(unittest.TestCase):
                 self.assertIn(result.objective_value, (1.01, 5.0))
 
 
+    def test_switch_with_the_solver_named(self):
+        """A tiny flow needs its switch, also if the built-in solver is chosen by name."""
+        declare = "Binary Variable b; Positive Variable y; Variable z; Equations obj, need, use; y.up = 10; "
+        for need, cost in (("5e-8", 1000), ("0.5", 1000.5), ("0", 0)):
+            result = run_gams(f"{declare} obj.. z =e= 1000*b + y; need.. y =g= {need}; use.. y =l= 1e8*b; "
+                              "Model m /all/; option mip = bnb; Solve m using mip min z;").solves[-1].result
+            self.assertAlmostEqual(result.objective_value, cost, places=5)
+
+
 def random_lp(seed, size):
     """An LP with a feasible point x and multipliers y that satisfy the conditions of optimality without any rounding."""
     rng = random.Random(seed)
@@ -626,7 +672,57 @@ def random_lp(seed, size):
     return problem, float(sign * sum(c * value for c, value in zip(cost, x)))
 
 
+class ConditionTests(unittest.TestCase):
+    def test_condition_that_rounding_decides(self):
+        """sqrt(2)*sqrt(2) is 2, but 4.4e-16 more in floats: that leaves out a row, or adds one."""
+        base = (POSITIVE + "Set i / 1*3 /; Parameter p(i) / 1 1, 2 0.1 /; Equations obj, c(i); x.up = 9; obj.. z =e= x; "
+                "Parameter a(i) / 2 0.5 /; ")
+        for condition, row, expected in (
+            ("sqrt(2)*sqrt(2) - 2 - 1e-16 < 0", "x =l= 1", None), ("sqrt(2)*sqrt(2) - 2 - 1e-16 > 0", "x =g= 10", None),
+            ("sqrt(2)*sqrt(2) > 2", "0*x =g= 1", None), ("p(i)*2 > 1 and sqrt(2)*sqrt(2) = 2", "x =l= 1", None),
+            # Not these: the difference is large, exactly 0, or does not matter
+            ("sqrt(2)*sqrt(2) - 2 - 1e-6 < 0", "x =l= 1", 1), ("1/3 + 1/3 - 2/3", "x =l= 1", 9), ("p(i) and 1/p(i) > 5", "x =l= 1", 1),
+            ("0.01 + 0.02 > 0.03", "x =l= 1", 9), ("0.01 + 0.02 - 0.03 > 0", "x =l= 1", 9), ("p(i) + 0.2 >= 0.3", "x =l= 1", 1),  # ties of decimal numbers
+            ("sin(a(i)) > 0", "x =l= 1", 1), ("cos(a(i)) < 1 and errorf(a(i)) > 0.5", "x =l= 1", 1), ("arctan(a(i)) < 0", "x =l= 1", 9),
+            ("p(i) > 0 or sqrt(2)*sqrt(2) = 2", "x =l= 1", None), ("p(i) >= 0 or sqrt(2)*sqrt(2) = 2", "x =l= 1", 1),
+            ("p(i) = 7 and sqrt(2)*sqrt(2) = 2", "x =l= 1", 9), ("sqrt(2)*sqrt(2) = 2 and p(i)*2 > 7", "x =l= 1", 9),
+        ):
+            for kind in ("lp", "mip", "nlp"):
+                with self.subTest(condition=condition, kind=kind):
+                    result = run_gams(f"{base} c(i)$({condition}).. {row}; Model m /all/; Solve m using {kind} max z;").solves[-1].result
+                    if expected is None:
+                        self.assertEqual(result.model_status, UNDECIDED, result.message)
+                    else:
+                        self.assertTrue(result.is_optimal, result.message)
+                        self.assertAlmostEqual(result.objective_value, expected, places=6)
+
+
 class ProofTests(unittest.TestCase):
+    def test_a_fixed_variable_is_a_constant(self):
+        """The row as written has 3*0.4 for 3*y, which is no difference. A coefficient that almost cancels is one."""
+        for factor, is_misread in (("3", False), ("0.1", False), ("sqrt(2)", False), ("1e9*(sqrt(2)*sqrt(2) - 2 - 1e-16)", True)):
+            solved = run_gams(f"{POSITIVE} Equations obj, e; x.up = 9; y.fx = 0.4; obj.. z =e= x; e.. x + {factor}*y + {factor}*x =l= 5; "
+                              "Model m /all/; Solve m using lp max z;").solves[-1]
+            claim = _Claim(solved.problem, solved.result, SimplexLPSolver(prove=False).solve)
+            self.assertEqual(claim.is_misread, is_misread, factor)
+
+    def test_dense_rows_with_numbers_that_are_not_rational(self):
+        """60 digits for each number need not take long, and equations that depend on each other are left to the elimination."""
+        size = 40
+        rows = [({k: Fraction(math.sqrt(n + k + 1) / 10) + (10 if n == k else 0) for k in range(size)}, Fraction(n, 7)) for n in range(size)]
+        rows = [({k: a + Fraction(1, 3**(n + k + 60)) for k, a in row.items()}, value) for n, (row, value) in enumerate(rows)]
+        found = _solve_dense(rows, INF)
+        assert found is not None
+        self.assertTrue(all(sum(a * found[k] for k, a in row.items()) == value for row, value in rows))
+        self.assertIsNone(_solve_dense([*rows[1:], rows[1]], INF))
+
+    def test_sine_that_floats_cannot_tell_from_a_number(self):
+        """sin(1) is 6.7e-18 more than the number, so x = 0 is the only solution, but floats leave out x."""
+        for number, status in (("0.8414709848078965", UNDECIDED), ("0.5", OPTIMAL), ("0.9", OPTIMAL)):
+            result = run_gams(f"{POSITIVE} Equations obj, e; x.up = 1; obj.. z =e= x; e.. 1e8*(sin(1) - {number})*x + y =l= 0; "
+                              "Model m /all/; Solve m using lp max z;").solves[-1].result
+            self.assertEqual(result.model_status, status, result.message)
+
     def test_rational_simplex(self):
         """It is only used for disputed models, so here it solves the others, too."""
         for seed in range(80):

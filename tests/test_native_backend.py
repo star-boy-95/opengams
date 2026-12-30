@@ -1,0 +1,1189 @@
+"""Backend policy tests also run with a standard-library-only installation."""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import importlib.util
+import io
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import warnings
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import opengams
+from opengams import _backend, _native_client
+from opengams.doctor import _check_engine
+from opengams.errors import EvaluationError, NotSupportedError, OpenGAMSError
+from opengams.gdx.model import is_na
+from opengams.gdx.ogdx import export_symbol_csv
+from opengams.lang.storage import ParamSymbol
+from opengams.studio.server import handle_run_request
+
+WHEEL = importlib.util.find_spec("opengams_fast") is not None
+DIAGNOSTIC = {"kind": "EvaluationError", "message": "original", "line": 3, "col": 0, "file": "inner.inc", "chain": [["main.gms", 2]]}
+LP = "variable z; equation e; e.. z=g=3; model m/all/; solve m using lp min z;"
+
+
+def backend(mode):
+    return patch.dict(os.environ, OPENGAMS_BACKEND=mode)
+
+
+class Selection(unittest.TestCase):
+    def test_default_and_configuration(self):
+        with patch.dict(os.environ), patch.dict(sys.modules, opengams_fast=None):
+            os.environ.pop("OPENGAMS_BACKEND", None)
+            self.assertEqual(_backend.select(), ("python", None))
+            self.assertEqual(_check_engine().summary, f"Engine: Python {opengams.__version__}")
+            self.assertIn("not installed", _check_engine().detail)
+            with backend("auto"):
+                self.assertEqual(opengams.run_gams("scalar x /2/;").params["x"].get(()), 2)
+                self.assertEqual(_check_engine().status, "warn")
+                self.assertIn("pip install", _check_engine().fix)
+            with backend("rust"):
+                self.assertEqual(_check_engine().status, "fail")
+                with self.assertRaisesRegex(OpenGAMSError, "Install opengams-fast"):
+                    opengams.run_gams("")
+            with backend("native"), self.assertRaisesRegex(OpenGAMSError, "python, rust or auto"):
+                opengams.run_gams("")
+
+    def test_auto_unavailable_reports_import_reason(self):
+        for module, reason in ((None, "opengams_fast"), (object(), "does not match")):
+            with backend("auto"), patch.dict(sys.modules, opengams_fast=module), patch(
+                "sys.stderr", new_callable=io.StringIO
+            ) as log:
+                opengams.run_gams("scalar x;")
+                self.assertIn(reason, log.getvalue())
+                self.assertEqual(len(log.getvalue().splitlines()), 1)
+
+        import builtins
+
+        original = builtins.__import__
+
+        def broken(name, *args, **kwargs):
+            if name == "opengams_fast":
+                raise OSError("broken library\nsecond line")
+            return original(name, *args, **kwargs)
+
+        with backend("auto"), patch("builtins.__import__", broken), patch(
+            "sys.stderr", new_callable=io.StringIO
+        ) as log:
+            opengams.run_gams("scalar x;")
+            self.assertIn("broken library second line", log.getvalue())
+            self.assertEqual(len(log.getvalue().splitlines()), 1)
+
+    def test_auto_runtime_and_input_notices(self):
+        with patch.object(_backend, "select", return_value=("auto", object())), patch.object(
+            _backend, "invoke", side_effect=AssertionError
+        ), patch("sys.stderr", new_callable=io.StringIO) as log:
+            rt = opengams.GAMSRuntime()
+            with backend("python"), patch.object(_backend, "select", return_value=("python", None)):
+                rt.run_source("scalar x;")
+            rt.run_source("x=2;")
+            for value in (float("inf"), float("nan")):
+                opengams.run_gams("scalar a /1/;", param_overrides={"a": value})
+            lines = log.getvalue().splitlines()
+            self.assertEqual(len(lines), 3)
+            for reason, line in zip(["continues"] + ["unsupported input"] * 2, lines):
+                self.assertRegex(line, rf"using Python \(.*{reason}")
+
+    def test_a_second_program_continues_only_in_python(self):
+        first = "variable x; equation e; e.. x=e=3; model m /all/;"
+        second = "solve m using lp minimizing x;"
+        with backend("python"):
+            rt = opengams.GAMSRuntime()
+            rt.run_source(first)
+        with backend("auto"), patch.object(_backend, "select", return_value=("auto", object())), patch(
+            "sys.stderr", new_callable=io.StringIO
+        ) as log:
+            self.assertEqual(rt.run_source(second).solves[-1].result.objective_value, 3)
+        self.assertEqual(len(log.getvalue().splitlines()), 1)
+
+    def test_versions_agree(self):
+        root = Path(__file__).resolve().parents[1]
+        for name, text in (("pyproject.toml", '"opengams-fast=={}"'), ("packages/opengams-fast/pyproject.toml", '"opengams=={}"'),
+                           ("packages/opengams-fast/Cargo.toml", 'version = "{}"')):
+            self.assertIn(text.format(opengams.__version__), (root / name).read_text(encoding="utf-8"), name)
+
+    def test_version_gate(self):
+        for abi, version in ((1, opengams.__version__), (_backend.ABI, "wrong")):
+            fake = SimpleNamespace(ABI_VERSION=abi, __version__=version)
+            with patch.dict(sys.modules, opengams_fast=fake), backend("auto"):
+                self.assertEqual(_backend.select(), ("auto", None))
+                with backend("rust"), self.assertRaisesRegex(OpenGAMSError, "does not match|another version of OpenGAMS"):
+                    _backend.select()
+
+    def test_platform_verification_limits(self):
+        engine = SimpleNamespace(HAS_MPFR=False, __version__=opengams.__version__)
+        with backend("rust"), patch.object(_backend, "load", return_value=engine), patch.object(
+            _backend, "_host_solvers", return_value=[]  # looks for programs with the real system's functions
+        ):
+            for system, missing in (("darwin", "MPFR/GMP"), ("win32", "MPFR/GMP"),
+                                    ("linux", "MPFR/GMP")):
+                with patch.object(sys, "platform", system):
+                    self.assertIn(missing, _check_engine().detail)
+                    with patch.object(_backend, "invoke", return_value={
+                        "unsupported": dict(DIAGNOSTIC, message="IPOPT unavailable")
+                    }), self.assertRaisesRegex(NotSupportedError, "OPENGAMS_BACKEND=python"):
+                        opengams.run_gams(LP)
+
+    def test_only_explicit_gap_can_retry(self):
+        source = "scalar x /17/;"
+        with patch.object(_backend, "select", return_value=("auto", object())), patch.object(_backend, "invoke") as call:
+            call.return_value = {"unsupported": DIAGNOSTIC, "restart": True}
+            self.assertEqual(opengams.run_gams(source).params["x"].get(()), 17)
+            opts = json.loads(call.call_args.args[1])["job"]["options"]
+            self.assertFalse(opts["allow_exec"])
+            call.return_value = {"unsupported": dict(DIAGNOSTIC)}
+            with self.assertRaisesRegex(NotSupportedError, "did not start it again"):
+                opengams.run_gams(source)
+            call.return_value = {"error": DIAGNOSTIC}
+            with self.assertRaises(EvaluationError) as caught:
+                opengams.run_gams(source)
+            self.assertEqual(caught.exception.include_chain, (("main.gms", 2),))
+            call.side_effect = OpenGAMSError("worker failed")
+            with self.assertRaisesRegex(OpenGAMSError, "worker failed"):
+                opengams.run_gams(source)
+        with patch.object(_backend, "select", return_value=("rust", object())), patch.object(
+            _backend, "invoke", return_value={"unsupported": DIAGNOSTIC}
+        ), self.assertRaisesRegex(NotSupportedError, "Not supported by the Rust engine"):
+            opengams.run_gams(source)
+
+    def test_malformed_worker_reply(self):
+        with self.assertRaisesRegex(OpenGAMSError, "Unexpected reply from the Rust engine"):
+            _backend._decode("{}")
+
+    @unittest.skipUnless(os.name == "posix", "uses a POSIX interval timer")
+    def test_interrupt_during_blocked_read(self):
+        import signal
+
+        command = [sys.executable, "-I", "-c", "import time; time.sleep(3)"]
+        previous = signal.signal(signal.SIGALRM, signal.default_int_handler)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0.2)
+            with self.assertRaises(KeyboardInterrupt):
+                _native_client.request(command, b"{}", _backend._decode)
+            self.assertIsNone(_native_client._idle)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
+
+@unittest.skipUnless(WHEEL, "install opengams-fast for integration tests")
+class Native(unittest.TestCase):
+    def setUp(self):
+        mode = backend("rust")
+        mode.start()
+        self.addCleanup(mode.stop)
+        self.addCleanup(_native_client.close)
+
+    def test_reuse_resets_job_and_random_state(self):
+        src = "scalar x; x=uniform(0,1); display x;"
+        first = opengams.run_gams(src)
+        worker = _native_client._idle
+        self.assertIsNotNone(worker)
+        with self.assertRaises(EvaluationError):
+            opengams.run_gams("scalar other /1/; execseed=9; abort 'stop';")
+        second = opengams.run_gams(src)
+        self.assertIs(worker, _native_client._idle)
+        self.assertEqual(first.params["x"].get(()), second.params["x"].get(()))
+        self.assertNotIn("other", second.params)
+        self.assertEqual(first.displays, second.displays)
+        with patch.dict(os.environ, OPENGAMS_WORKER_TEST="changed"):
+            opengams.run_gams(src)
+            self.assertIsNot(worker, _native_client._idle)
+            self.assertIsNotNone(worker.proc.poll())
+            worker = _native_client._idle
+            opengams.run_gams(LP)
+            self.assertIs(worker, _native_client._idle)
+
+    def test_interrupted_or_crashed_worker_is_discarded(self):
+        with backend("auto"), patch.object(_backend, "fallback", side_effect=AssertionError):
+            for interrupt in (True, False):
+                opengams.run_gams("scalar first;")
+                worker = _native_client._idle
+
+                def fail(data, interrupt=interrupt, worker=worker):
+                    if interrupt:
+                        worker.proc.stdin.write(data + b"\n")
+                        worker.proc.stdin.flush()
+                        raise KeyboardInterrupt
+                    worker.proc.kill()
+                    worker.proc.wait()
+                    return worker.proc.stdout.readline()
+
+                with patch.object(worker, "exchange", fail), self.assertRaises(
+                    KeyboardInterrupt if interrupt else OpenGAMSError
+                ):
+                    opengams.run_gams("scalar stale;")
+                self.assertIsNone(_native_client._idle)
+                self.assertIsNotNone(worker.proc.poll())
+                ctx = opengams.run_gams("scalar fresh;")
+                self.assertIn("fresh", ctx.params)
+                self.assertNotIn("stale", ctx.params)
+
+    def test_a_later_program_repeats_nothing_of_the_first(self):
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root, "log.txt")
+            programs = [
+                "variable x; equation e; e.. x=e=3; model m /all/; execute 'echo once >> log.txt';",
+                "execseed=5;",
+                "abort 'stop';",
+            ]
+            for mode in ("auto", "rust"):
+                for program in programs:
+                    for later in ("auto", "rust", "python"):
+                        with self.subTest(mode=mode, program=program, later=later):
+                            log.unlink(missing_ok=True)
+                            rt = opengams.GAMSRuntime(base_dir=root, allow_exec=True)
+                            with backend(mode), contextlib.suppress(EvaluationError):
+                                rt.run_source(program)
+                            refused = self.assertRaisesRegex(NotSupportedError, "OPENGAMS_BACKEND=python before the first")
+                            with backend(later), refused if later == "python" else contextlib.nullcontext():
+                                self.assertEqual(rt.run_source("scalar a /1/;").params["a"].get(()), 1)
+                            if "once" in program:
+                                self.assertEqual(log.read_text().split(), ["once"])
+
+    def test_a_second_name_of_a_file_is_never_restored_halfway(self):
+        source = (
+            "$include input.inc\n$echo scalar a /9/; > out.gdx\n"
+            "execute_unload 'out.gdx', a;\nexecseed=1e21;\ndisplay a;"
+        )
+        for mode in ("python", "auto", "rust"):
+            with self.subTest(mode), backend(mode), tempfile.TemporaryDirectory() as root:
+                given = Path(root, "input.inc")
+                given.write_text("scalar a /3/;\n")
+                os.link(given, Path(root, "out.gdx"))
+                if mode == "python":
+                    self.assertEqual(opengams.run_gams(source, base_dir=root).params["a"].get(()), 3)
+                else:
+                    with self.assertRaises(NotSupportedError):
+                        opengams.run_gams(source, base_dir=root)
+                # What the program wrote stays, as in Python.
+                self.assertEqual(given.read_text(), "scalar a /9/;\n")
+
+    def test_a_stopped_run_leaves_no_copies(self):
+        source = "$echo new > old.txt\n$echo x > %gams.scrdir%x\n$echo started > started.txt\nwhile(1, a=1;);"
+        code = (
+            "import sys, opengams; opengams.run_gams('scalar a;\\n' + sys.argv[1], base_dir='.')"
+        )
+        stops = [(None, False)] if os.name == "nt" else [
+            (signal.SIGINT, False), (signal.SIGTERM, False), (signal.SIGKILL, False),
+            # As from timeout or a closed terminal, which reach the worker too
+            (signal.SIGINT, True), (signal.SIGTERM, True), (signal.SIGHUP, True),
+        ]
+        for stop, group in stops:
+            with self.subTest(stop, group=group), tempfile.TemporaryDirectory() as root:
+                work, temporary = Path(root, "work"), Path(root, "temporary")
+                work.mkdir()
+                temporary.mkdir()
+                (work / "old.txt").write_text("old")
+                env = os.environ | dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(temporary)) | {"OPENGAMS_BACKEND": "auto"}
+                run = subprocess.Popen([sys.executable, "-c", code, source], cwd=work, env=env, stderr=subprocess.DEVNULL, start_new_session=group)
+                try:
+                    limit = time.monotonic() + 30
+                    while not (work / "started.txt").exists() and time.monotonic() < limit:
+                        time.sleep(0.02)
+                    self.assertTrue([p for p in temporary.rglob("*") if p.is_file()])
+                finally:
+                    run.kill() if stop is None else os.killpg(run.pid, stop) if group else run.send_signal(stop)
+                    run.wait()
+                # Without its caller the worker cleans up by itself.
+                limit = time.monotonic() + 10
+                while list(temporary.iterdir()) and time.monotonic() < limit:
+                    time.sleep(0.02)
+                self.assertEqual(list(temporary.iterdir()), [])
+                self.assertEqual((work / "old.txt").read_text(), "new\n")
+
+    def test_unusable_folder_or_option(self):
+        for options, reason in (
+            ({"base_dir": "missing"}, "working folder"),
+            ({"gams_args": {"u1": 5}}, "wrong type"),
+            ({"solver": 5}, "wrong type"),
+        ):
+            with self.subTest(options), patch("sys.stderr", new_callable=io.StringIO) as log:
+                with backend("auto"):
+                    ctx = opengams.run_gams("scalar a /3/;", **options)
+                self.assertEqual(ctx.params["a"].get(()), 3)
+                self.assertRegex(log.getvalue(), rf"^OpenGAMS: using Python \(.*{reason}.*\)\n$")
+                with backend("rust"), self.assertRaisesRegex(NotSupportedError, reason):
+                    opengams.run_gams("scalar a /3/;", **options)
+                self.assertIsNone(_native_client._idle.proc.poll())
+
+    def test_solves_name_the_solver_that_ran_and_how_they_ended(self):
+        lp = "variable z; positive variable x; equation e, f; e.. z=e=x; f.. x=g={}; x.up=5; model m/all/; solve m using lp min z;"
+        for solver, bound, name, message in (
+            (None, 3, "highs", "HighsModelStatus.kOptimal"),
+            ("simplex", 3, "simplex", "Optimal solution found"),
+            ("scipy", 3, "highs", r"HighsModelStatus.kOptimal \(with the settings of SciPy\)"),
+            ("simplex", 8, "simplex", r"Model is infeasible"),
+            ("highs", 8, "highs", r"HighsModelStatus.kInfeasible"),
+        ):
+            with self.subTest(solver=solver, bound=bound), backend("rust"):
+                ctx = opengams.run_gams(lp.format(bound), solver=solver)
+                result = ctx.solves[-1].result
+                self.assertEqual(result.solver_name, name)
+                self.assertRegex(result.message, "^" + message)
+                listing = opengams.generate_listing(ctx)
+                self.assertIn(result.message, listing)
+                self.assertIn(f"SOLVER  {name.upper()}", listing)
+
+    def test_symbols_keep_the_order_of_declaration(self):
+        from opengams.cli import main
+        from opengams.gdx.binary import GdxFile
+
+        source = (
+            "set z /b, a/, a1 /x, y/; alias (z, k), (a1, c); scalar zebra /3/, apple /1/;\n"
+            "variables v, o; equations f, e; e.. o =e= 1; f.. v =e= o;\n"
+            "model n /e/, m /all/; solve n using lp min o; execute_unload 'all.gdx';"
+        )
+        seen = []
+        for mode in ("python", "rust"):
+            with backend(mode), tempfile.TemporaryDirectory() as root:
+                Path(root, "order.gms").write_text(source)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(main(["run", f"{root}/order.gms", "--json", "--ogdx", f"{root}/end.gdx"]), 0)
+                ctx = opengams.run_gams(source, base_dir=root)
+                tables = [list(t) for t in (ctx.sets, ctx.aliases, ctx.params, ctx.vars, ctx.eqs, ctx.models)]
+                files = [list(GdxFile(f"{root}/{name}.gdx").symbols) for name in ("end", "all")]
+                names = re.findall(r'"(\w+)": [\[{]', out.getvalue())
+            seen.append((tables, files, names))
+        self.assertEqual(seen[0], seen[1])
+        self.assertEqual(seen[0][0][2], ["zebra", "apple"])
+
+    def test_list_of_solvers_belongs_to_the_active_engine(self):
+        from opengams.cli import main
+
+        with patch.object(_backend, "find_spec", return_value=None), patch.dict(os.environ):
+            os.environ.pop("OPENGAMS_IPOPT_LIB", None)
+            for mode in ("rust", "auto", "python"):
+                with backend(mode), contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(main(["solvers"]), 0)
+                text = out.getvalue()
+                self.assertEqual("Engine: Rust" in text, mode != "python")
+                if mode != "python":
+                    self.assertRegex(text, r"highs +available .*part of opengams-fast")
+                    self.assertRegex(text, r"scipy +available .*same HiGHS")
+                    self.assertRegex(text, r"ipopt +not installed")
+
+    def test_outputs_name_the_version(self):
+        with tempfile.TemporaryDirectory() as folder, backend("rust"):
+            Path(folder, "model.gms").write_text("scalar a /1/; execute_unload 'a.gdx', a;", encoding="utf-8")
+            done = subprocess.run(
+                [sys.executable, "-m", "opengams", "run", "model.gms"],
+                cwd=folder, check=False, capture_output=True, text=True,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(f"OpenGAMS {opengams.__version__} ", done.stdout)
+            self.assertIn(f"OpenGAMS {opengams.__version__}".encode(), Path(folder, "a.gdx").read_bytes())
+
+    def test_messages_of_a_program_are_printed_once(self):
+        said = "$log from log\nput_utility 'log' / 'from put'; execute 'echo from command';"
+        gap = f"put_utility 'log' / 'from put'; option lp = glpk; {LP}"
+        for source, expected in ((said, ["from log", "from put", "from command"]),
+                                 (said + " scalar a; a = 1/0;", ["from log", "from put", "from command"]),
+                                 (gap, ["from put"])):
+            for mode in ("python", "auto"):
+                with self.subTest(source, mode=mode), backend(mode), self.assertLogs("opengams", "INFO") as logs, patch.object(
+                    _backend, "_host_solvers", return_value=["glpk"]
+                ), contextlib.redirect_stderr(io.StringIO()):
+                    try:
+                        opengams.run_gams(source, allow_exec=True)
+                    except OpenGAMSError:
+                        pass
+                    self.assertEqual([r.getMessage().strip() for r in logs.records if r.levelname == "INFO"], expected)
+
+    def test_solver_that_only_python_has(self):
+        with patch.object(_backend, "_host_solvers", return_value=["glpk", "scip"]):
+            with backend("rust"), self.assertRaisesRegex(NotSupportedError, "solver GLPK works only with the Python engine"):
+                opengams.run_gams(LP, solver="GLPK")
+            for name in ("glpk", "scip"):
+                source = f"option lp = {name}; {LP}"
+                with backend("rust"), self.assertRaisesRegex(NotSupportedError, f"solver '{name}' works only with"):
+                    opengams.run_gams(source)
+                with backend("auto"), contextlib.redirect_stderr(io.StringIO()) as err:
+                    try:  # Python has the last word, also if the solver is not really there
+                        opengams.run_gams(source)
+                    except OpenGAMSError:
+                        pass
+                self.assertRegex(err.getvalue(), rf"using Python line 1 .*solver '{name}'")
+            with backend("rust"):
+                self.assertEqual(len(opengams.run_gams(LP).solves), 1)
+
+    @unittest.skipUnless(os.name == "posix", "signals")
+    def test_interrupt_of_an_idle_worker_is_silent(self):
+        # A notebook interrupts the whole process group when its kernel ends.
+        code = (
+            "import opengams, os, signal, time; from opengams import _native_client as c\n"
+            "opengams.run_gams('scalar a;'); p = c._idle.proc; os.kill(p.pid, signal.SIGINT); time.sleep(.3)\n"
+            "assert p.poll() is None; opengams.run_gams('scalar a;'); assert c._idle.proc is p"
+        )
+        env = os.environ | {"OPENGAMS_BACKEND": "rust"}
+        done = subprocess.run([sys.executable, "-c", code], check=False, env=env, capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+
+    def test_background_calls_use_fresh_processes(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            ctx = pool.submit(opengams.run_gams, "scalar n /7/;").result()
+        self.assertEqual(ctx.params["n"].get(()), 7)
+        self.assertIsNone(_native_client._idle)
+
+    def test_mixed_override_keys_keep_dotted_labels(self):
+        source = ("set i /'a.1', b/, j /x, y/; parameter p(i, j); "
+                  "scalar t; t = sum((i,j), p(i,j));")
+        overrides = {"p": {"a.1.x": 100, ("b", "y"): 200}}
+        for mode in ("python", "rust", "auto"):
+            with self.subTest(mode=mode), backend(mode), patch.object(
+                _backend, "fallback", side_effect=AssertionError
+            ):
+                ctx = opengams.run_gams(source, param_overrides=overrides)
+                self.assertEqual(ctx.params["t"].get(()), 300)
+                self.assertEqual(ctx.params["p"].get(("a.1", "x")), 100)
+                self.assertEqual(ctx.params["p"].get(("b", "y")), 200)
+
+    def test_auto_runs_a_project_with_files_commands_and_python(self):
+        (command, script) = (f'"{sys.executable}" double.py', (
+            "from pathlib import Path\n"
+            "n = int(Path('in.txt').read_text())\n"
+            "Path('out.inc').write_text(f'b = {2 * n};')\n"
+            "print('doubled', n)\n"
+            "with open('calls.txt', 'a') as log: print('once', file=log)\n"))
+        source = f"""$call {command}
+scalar a /1/, b, c;
+$include out.inc
+file f /in.txt/; put f '7' putclose;
+execute.checkErrorLevel '{command}';
+put_utility 'exec' / 'echo utility';
+execute_unload 'data.gdx', a, b;
+a = 0; execute_load 'data.gdx', a;
+embeddedCode Python:
+gams.set('c', [next(iter(gams.get('b'))) + 100])
+endEmbeddedCode c
+{LP}
+execute_unload 'result.gdx', a, b, c, z;
+"""
+        seen = {}
+        for mode in ("python", "auto"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder, backend(mode), patch.object(
+                _backend, "fallback", side_effect=AssertionError
+            ):
+                root = Path(folder)
+                (root / "in.txt").write_text("4")
+                (root / "double.py").write_text(script)
+                ctx = opengams.run_gams(source, base_dir=folder, allow_exec=True)
+                self.assertEqual((root / "calls.txt").read_text().split(), ["once"] * 2)
+                self.assertEqual((root / "out.inc").read_text(), "b = 14;")
+                self.assertTrue((root / "result.gdx").is_file())
+                seen[mode] = (
+                    [ctx.params[k].get(()) for k in "abc"], ctx.log, ctx.solves[0].result.objective_value
+                )
+        self.assertEqual(seen["python"], seen["auto"])
+        self.assertEqual(seen["auto"][0], [1, 8, 108])
+
+    def test_auto_never_repeats_a_command(self):
+        start = "$echo written >> note.txt\n"
+        command = "execute 'echo ran >> calls.txt';\n"
+        gap = "execseed=1e21;\n"
+        for source, restarts in ((start + gap + command, True), (start + command + gap, False)):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as folder, backend("auto"), patch(
+                "sys.stderr", new_callable=io.StringIO
+            ) as log:
+                if restarts:
+                    opengams.run_gams(source, base_dir=folder, allow_exec=True)
+                else:
+                    with self.assertRaisesRegex(NotSupportedError, "did not start it again in Python"):
+                        opengams.run_gams(source, base_dir=folder, allow_exec=True)
+                self.assertEqual(log.getvalue().count("using Python"), restarts)
+                for name, word in (("note.txt", "written"), ("calls.txt", "ran")):
+                    self.assertEqual(Path(folder, name).read_text().split(), [word])
+
+    def test_auto_does_not_run_commands_without_permission(self):
+        for source in ("execute 'echo no > out.txt';", "$call echo no > out.txt",
+                       "put_utility 'exec' / 'echo no > out.txt';",
+                       "embeddedCode Python:\nopen('out.txt', 'w')\nendEmbeddedCode"):
+            errors = []
+            for mode in ("python", "auto"):
+                with tempfile.TemporaryDirectory() as folder, backend(mode), patch.object(
+                    _backend, "fallback", side_effect=AssertionError
+                ), self.assertRaisesRegex(OpenGAMSError, "disabled by default") as caught:
+                    opengams.run_gams(source, base_dir=folder)
+                self.assertFalse(Path(folder, "out.txt").exists())
+                errors.append(str(caught.exception))
+            self.assertEqual(*errors)
+
+    def test_nested_models_choose_their_own_engine(self):
+        for mode in ("python", "rust", "auto"):
+            with self.subTest(mode=mode), backend(mode), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                (root / "child.gms").write_text("scalar b; b = 2*%x%; execute_unload 'child.gdx', b;")
+                ctx = opengams.run_gams(
+                    "scalar b; execute.checkErrorLevel 'gams child --x=21'; execute_load 'child.gdx', b;",
+                    base_dir=folder, allow_exec=True)
+                self.assertEqual(ctx.params["b"].get(()), 42)
+                self.assertTrue((root / "child.lst").is_file())
+
+    # Writes a.txt and b.gdx, waits a second and then needs Python.
+    WAITS = (
+        "$onecho > a.txt\nnew\n$offecho\nscalar a /1/, t; execute_unload 'b.gdx', a; t = timeelapsed;"
+        "repeat(a = a; until timeelapsed - t > 1); execseed=1e21;"
+    )
+
+    def test_auto_keeps_what_another_program_wrote(self):
+        from threading import Thread
+
+        with tempfile.TemporaryDirectory() as root:
+            old, new = Path(root, "a.txt"), Path(root, "b.gdx")
+            old.write_text("old")
+
+            def change():
+                while not new.exists():
+                    time.sleep(0.01)
+                time.sleep(0.2)
+                old.write_text("foreign")
+
+            other = Thread(target=change)
+            other.start()
+            with backend("auto"), self.assertRaisesRegex(
+                NotSupportedError, "(?s)could not be undone: another program has changed .*a.txt.*did not start it again"
+            ):
+                opengams.run_gams(self.WAITS, base_dir=root, allow_file_io=True)
+            other.join()
+            self.assertEqual(old.read_text(), "foreign")
+            self.assertTrue(new.exists())
+
+    def test_two_runs_in_one_folder(self):
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "a.txt").write_text("old")
+            Path(root, "m.gms").write_text(self.WAITS)
+            run = [sys.executable, "-m", "opengams.cli", "run", "m.gms"]
+            runs = [
+                subprocess.Popen(run, cwd=root, env={**os.environ, "OPENGAMS_BACKEND": "auto"},
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                for _ in range(2)
+            ]
+            said = [r.communicate(timeout=60)[0] for r in runs]
+            # Each run ends in Python or with an error, never with a lost or half file.
+            self.assertTrue(all("using Python" in s or "did not start it again" in s for s in said), said)
+            self.assertEqual(Path(root, "a.txt").read_text(), "new\n", said)
+            self.assertEqual(sorted(os.listdir(root)), ["a.txt", "b.gdx", "m.gms"], said)
+
+    def test_a_job_ends_with_its_caller(self):
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "m.gms").write_text(
+                self.WAITS.replace("execseed=1e21;", "file f /late.txt/; put f 'x'; putclose;"))
+            run = subprocess.Popen(
+                [sys.executable, "-m", "opengams.cli", "run", "m.gms"], cwd=root,
+                env={**os.environ, "OPENGAMS_BACKEND": "rust"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            while not Path(root, "b.gdx").exists():
+                self.assertIsNone(run.poll())
+                time.sleep(0.01)
+            run.kill()
+            run.wait()
+            time.sleep(2)
+            self.assertEqual(sorted(os.listdir(root)), ["a.txt", "b.gdx", "m.gms"])
+
+    def test_commands_of_the_guide(self):
+        guide = Path(__file__).resolve().parents[1] / "docs" / "RUST_ENGINE.md"
+        shells = [
+            ("powershell", ".ps1", "powershell -NoProfile -ExecutionPolicy Bypass -File", '$env:OPENGAMS_BACKEND = "python"'),
+            ("bat", ".bat", "cmd /d /c", "set OPENGAMS_BACKEND=python"),
+        ] if os.name == "nt" else [("bash", ".sh", "sh -e", "export OPENGAMS_BACKEND=python")]
+        text = guide.read_text(encoding="utf-8")
+        for language, ending, shell, back in shells:
+            with self.subTest(language), tempfile.TemporaryDirectory() as root:
+                self.assertIn(f"`{back}`", text)
+                example, = [
+                    block for block in re.findall(rf"```{language}\n(.*?)```", text, re.S) if "opengams run" in block
+                ]
+                model = [sys.executable, "-m", "opengams.cli", "library", "show", "trnsport"]
+                Path(root, "trnsport.gms").write_bytes(subprocess.run(model, capture_output=True, check=True).stdout)
+                Path(root, "guide" + ending).write_text(
+                    f"{example}opengams doctor\n{back}\nopengams doctor\n"
+                )
+                path = os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"]
+                env = {k: v for k, v in os.environ.items() if k != "OPENGAMS_BACKEND"} | {"PATH": path}
+                done = subprocess.run([*shell.split(), "guide" + ending], cwd=root, env=env, capture_output=True, text=True)
+                said = done.stdout + done.stderr
+                self.assertRegex(done.stdout, r"153\.67", said)
+                self.assertRegex(done.stdout, rf"(?s)Engine: Rust {opengams.__version__}.*Engine: Python {opengams.__version__}", said)
+                self.assertNotIn("using Python", said)
+
+    def test_clocks_of_the_system(self):
+        seen = {}
+        for mode in ("python", "rust"):
+            with backend(mode):
+                p = opengams.run_gams("scalar now, cpu, heap; now = jnow; cpu = timeexec; heap = heapsize;").params
+            seen[mode] = [p[name].get(()) for name in ("now", "cpu", "heap")]
+        (now, cpu, heap), (then, _, other) = seen["rust"], seen["python"]
+        self.assertAlmostEqual(now, then, delta=0.01)
+        self.assertTrue(0 <= cpu < 60)
+        self.assertEqual(heap > 0, other > 0)
+
+    def test_one_file_through_two_folder_names(self):
+        with tempfile.TemporaryDirectory() as root:
+            real, link = Path(root, "real"), Path(root, "link")
+            real.mkdir()
+            if os.name == "nt":  # a junction needs no special rights
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(real)], check=True, stdout=subprocess.DEVNULL)
+            else:
+                link.symlink_to(real, target_is_directory=True)
+            old = real / "a.txt"
+            old.write_text("old")
+            source = (
+                f"$echo one > '{link / 'a.txt'}'\n$echo two >> '{old}'\n$echo x > '{link / 'b.txt'}'\n"
+                "execseed=1e21;"
+            )
+            with backend("rust"), self.assertRaises(NotSupportedError):
+                opengams.run_gams(source, base_dir=str(real), allow_file_io=True)
+            self.assertEqual((old.read_text(), os.listdir(real)), ("old", ["a.txt"]))
+            self.assertTrue(link.is_dir())
+
+    def test_files_outside_the_model_folder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / "model").mkdir()
+            (root / "common.inc").write_text("scalar a /3/;")
+            for mode in ("python", "auto"):
+                with self.subTest(mode=mode), backend(mode), patch.object(
+                    _backend, "fallback", side_effect=AssertionError
+                ):
+                    ctx = opengams.run_gams(
+                        f"$include ../common.inc\nexecute_unload '../{mode}.gdx', a; a = 0;"
+                        f"execute_load '../{mode}.gdx', a;", base_dir=root / "model")
+                    self.assertEqual(ctx.params["a"].get(()), 3)
+                    self.assertTrue((root / f"{mode}.gdx").is_file())
+
+    def test_expanded_absolute_paths(self):
+        for mode in ("python", "rust", "auto"):
+            with self.subTest(mode=mode), backend(mode), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                (root / "input.inc").write_text("scalar n /5/;\n")
+                src = (
+                    f"$include '{root / 'input.inc'}'\n"
+                    f"$set outdir {root}\n"
+                    "$echo n=n+1; > '%outdir%/next.inc'\n"
+                    "$include '%system.fp%next.inc'\n"
+                    f"execute_unload '{root / 'result.gdx'}',n; n=0; "
+                    "execute_load '%outdir%/result.gdx',n; "
+                    f"file f /'{root / 'result.txt'}'/; put f 'done'; putclose;"
+                )
+                with patch.object(_backend, "fallback", side_effect=AssertionError):
+                    ctx = opengams.run_gams(src, base_dir=root, filename=str(root / "main.gms"))
+                self.assertEqual(ctx.params["n"].get(()), 6)
+                self.assertEqual((root / "result.txt").read_text().strip(), "done")
+                self.assertTrue((root / "result.gdx").is_file())
+                self.assertEqual((root / "next.inc").read_text().strip(), "n=n+1;")
+
+    def test_echo_cannot_leave_the_model_folder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            parent = Path(folder).resolve()
+            root = parent / "work"
+            root.mkdir()
+            outside = parent / "work-other"
+            outside.mkdir()
+            target = outside / "note.txt"
+            target.write_text("unchanged")
+            for path in (target, root / ".." / outside.name / target.name):
+                for mode in ("rust", "auto"):
+                    with self.subTest(path=path, mode=mode), backend(mode), patch.object(
+                        _backend, "fallback", side_effect=AssertionError
+                    ), self.assertRaises(OpenGAMSError):
+                        opengams.run_gams(f"$echo no > '{path}'", base_dir=root)
+                    self.assertEqual(target.read_text(), "unchanged")
+            if os.name != "nt":
+                (root / "link").symlink_to(outside, target_is_directory=True)
+                with self.assertRaisesRegex(OpenGAMSError, "may only write below"):
+                    opengams.run_gams(f"$echo no > '{root / 'link' / target.name}'", base_dir=root)
+                self.assertEqual(target.read_text(), "unchanged")
+
+    def test_absolute_writes_are_discarded_on_unsupported(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            target = root / "note.txt"
+            target.write_text("before\n")
+            src = f"$echo once >> '{target}'\nexecseed=1e21;"
+            with self.assertRaises(NotSupportedError):
+                opengams.run_gams(src, base_dir=root)
+            self.assertEqual(target.read_text(), "before\n")
+            with backend("auto"), patch("sys.stderr", new_callable=io.StringIO) as log:
+                opengams.run_gams(src, base_dir=root)
+                self.assertEqual(len(log.getvalue().splitlines()), 1)
+            self.assertEqual(target.read_text().splitlines(), ["before", "once"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows drive and verbatim paths")
+    def test_windows_path_spellings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            for parent in (root.as_posix(), str(root).swapcase(), "\\\\?\\" + str(root)):
+                with self.subTest(parent=parent):
+                    out = root / "note.txt"
+                    opengams.run_gams(f"$echo once > '{parent}\\note.txt'", base_dir=root)
+                    self.assertEqual(out.read_text().strip(), "once")
+                    out.unlink()
+
+    def test_auto_reads_loops_and_solves(self):
+        with tempfile.TemporaryDirectory() as folder, backend("auto"), patch(
+            "opengams.lang.runtime.parse_gams", side_effect=AssertionError
+        ):
+            src = ("$echo scalar a /0/; > child.inc\n$include child.inc\n"
+                   "while(a<2, a=a+1); execute_unload 'data.gdx',a; a=0; execute_load 'data.gdx',a;"
+                   "file f /out.txt/; put f 'hello'/; putclose;" + LP)
+            ctx = opengams.run_gams(src, base_dir=folder)
+            self.assertEqual(Path(folder, "child.inc").read_bytes(), b"scalar a /0/;" + os.linesep.encode())
+            self.assertEqual(ctx.params["a"].get(()), 2)
+            self.assertEqual(ctx.solves[0].result.objective_value, 3)
+            self.assertEqual(Path(folder, "out.txt").read_text().strip(), "hello")
+
+    def test_error_publishes_gap_discards(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder, "note.txt")
+            target.write_text("before\n")
+            src = "$echo once >> note.txt\n" + LP + "\nexecseed=1e21;"
+            with self.assertRaises(NotSupportedError):
+                opengams.run_gams(src, base_dir=folder)
+            self.assertEqual(target.read_text(), "before\n")
+            with backend("auto"), patch("sys.stderr", new_callable=io.StringIO) as log:
+                ctx = opengams.run_gams(src, base_dir=folder)
+                self.assertEqual(len(ctx.solves), 1)
+                self.assertEqual(len(log.getvalue().splitlines()), 1)
+                self.assertIn("line 3", log.getvalue())
+            self.assertEqual(target.read_text().splitlines(), ["before", "once"])
+            with backend("auto"), self.assertRaises(EvaluationError):
+                opengams.run_gams("$echo error >> note.txt\nabort 'stop';", base_dir=folder)
+            self.assertEqual(target.read_text().splitlines(), ["before", "once", "error"])
+
+    def test_auto_pure_job_uses_native(self):
+        with backend("auto"), patch("opengams.lang.runtime.parse_gams", side_effect=AssertionError):
+            ctx = opengams.run_gams("set i /One,Two/; parameter p(i); p(i)=ord(i); display i,p;")
+        self.assertEqual(ctx.spell(("one",)), ("One",))
+        self.assertEqual(ctx.displays[1].data, {("one",): 1, ("two",): 2})
+
+    def test_results_before_an_error_stay_available(self):
+        seen = []
+        for mode in ("python", "rust"):
+            rt = opengams.GAMSRuntime()
+            with backend(mode), self.assertRaises(EvaluationError):
+                rt.run_source("scalar a /2/; a = a + 1; display a;" + LP + "abort 'stop';")
+            seen.append((rt.ctx.params["a"].get(()), rt.ctx.displays[0].data, len(rt.ctx.solves), rt.ctx.vars["z"].level[()]))
+        self.assertEqual(*seen)
+
+    def test_variables_that_the_program_asked_for(self):
+        seen = []
+        for mode in ("python", "rust"):
+            rt = opengams.GAMSRuntime()
+            with backend(mode):
+                rt.run_source(
+                    "$setglobal a 1\n$setlocal a 2\n$if setglobal a $log a\n$setglobal b 1\n$if set b $log b\n"
+                    "$setlocal c 1\n$if set c $log %c%\n$setglobal d 1\nscalar x;"
+                )
+            seen.append(rt.ctx.values_read)
+        self.assertEqual(seen, [{"a": ["1"], "b": ["1"]}] * 2)
+
+    def test_manage_names_the_largest_gap(self):
+        from opengams.manage.runner import _solver_report
+
+        source = (
+            "set i /U, v/; positive variable x(i); variable z; x.up(i) = 1; equations f, e(i); f.. z =e= 0;"
+            "e(i).. sqr(x(i)) =e= 3; model m /all/; solve m using nlp min z;"
+        )
+        with backend("python"):
+            solve, = opengams.run_gams(source).solves
+        expected = _solver_report(solve.problem, solve.result, None)
+        self.assertIn("The largest gap was in equation e(u) (2 in model units).", expected)
+        reports = []
+        with backend("rust"):
+            _backend.run(opengams.GAMSRuntime(), source, manage_targets={}, on_report=reports.append)
+        gap, name = reports[0]["equation_gap"]
+        self.assertEqual((round(gap, 5), name), (2, "e(u)"))
+
+    def test_label_spelling_and_special_values(self):
+        ctx = opengams.run_gams("set i /'Ä','ä'/; variable x(i); x.l('Ä')=inf; display x.l;")
+        self.assertEqual(list(ctx.labels.values()), ["Ä", "ä"])
+        self.assertTrue(ctx.vars["x"].level.special)
+        self.assertEqual(ctx.displays[0].data[("Ä",)], float("inf"))
+
+    def test_packed_records(self):
+        source = ("set i /b 'text', a/, ij(i,i) /b.a, a.b 'pair'/, none(i), u /b, a/, uv(i,i) /b.a/; parameter p(i,i), q(i), s /na/;"
+                  "p('a','b')=1.5; p('b','a')=eps; p('a','a')=-inf; q('b')=na;\n$onundf\nq('a')=undf;"
+                  "variable x(i); x.lo('b')=0; x.up(i)=eps;")
+        shown = []
+        for mode in ("python", "rust"):
+            with backend(mode):
+                ctx = opengams.run_gams(source)
+            shown.append([(s.elements, s.element_descs) for s in ctx.sets.values()]
+                         + [[(k, repr(v), is_na(v)) for k, v in sorted(p.values.items())] for p in ctx.params.values()]
+                         + [(sorted(f.items()), f.special) for f in ctx.vars["x"].fields()])
+        self.assertEqual(*map(repr, shown))
+        self.assertEqual(shown[0][0], ([("b",), ("a",)], {("b",): "text"}))
+
+    def test_manage_preserves_completed_reports_on_failure(self):
+        reports = []
+        rt = opengams.GAMSRuntime(allow_exec=True, record_solve=lambda _: self.fail("unexpected callback"))
+        with self.assertRaises(EvaluationError):
+            _backend.run(rt, LP + " abort 'stop';", manage_targets={}, on_report=reports.append)
+        self.assertEqual([r["objective_value"] for r in reports], [3])
+
+    def test_nonlinear_rows_and_indexed_overrides(self):
+        src = ("set i /a,b/; parameter p(i) /a 2,b 3/; variable x(i),z; equation cost;"
+               "cost.. z=e=sum(i,p(i)*sqr(x(i))); model m/all/; solve m using nlp min z;")
+        ctx = opengams.run_gams(src, param_overrides={"p": {("a",): 4}}, check_only=True)
+        row = ctx.solves[0].problem.equations[0]
+        self.assertFalse(row.is_linear)
+        self.assertEqual(row.eval_residual([7, 1, 1])[0], 0)
+        self.assertIn("sqr", opengams.generate_listing(ctx))
+
+    def test_cli_json_export_preprocesses_once(self):
+        from opengams.cli import main
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            model = root / "example.gms"
+            model.write_text("$echo once >> calls.txt\nscalar a /2/;")
+            with patch("opengams.lang.runtime.parse_gams", side_effect=AssertionError):
+                self.assertEqual(main(["export", str(model), "--format", "json", "-o", str(root / "out.json")]), 0)
+            self.assertEqual((root / "calls.txt").read_text().splitlines(), ["once"])
+            self.assertTrue(json.loads((root / "out.json").read_text()))
+
+    def test_model_text_is_the_same_as_in_python(self):
+        from opengams.cli import main
+        from opengams.studio.server import handle_export_request
+
+        source = ("set i /a, 'b c'/; positive variable x(i); integer variable n; free variable z; parameter p /2/; n.up = 9; "
+                  "equations obj, c(i); obj.. z =e= p*sum(i, x(i)) + n; c(i).. x(i) + n =g= 1; model m /all/; solve m using mip min z;")
+        again = " p = x.l('a') + 3; solve m using mip min z;"
+        with tempfile.TemporaryDirectory() as directory:
+            for text in (source, source + again):
+                Path(directory, "m.gms").write_text(text)
+                for form in ("lp", "mps"):
+                    results = []
+                    for mode in ("python", "rust"):
+                        out = Path(directory, f"{mode}.{form}")
+                        with backend(mode), contextlib.redirect_stdout(io.StringIO()):
+                            self.assertEqual(main(["export", f"{directory}/m.gms", "--format", form, "--param", "p=4", "-o", str(out)]), 0)
+                            status, reply = handle_export_request({"source": text, "format": form, "param_overrides": {"p": 4}})
+                        self.assertEqual((status, reply["content"]), (200, out.read_text()))
+                        results.append(out.read_text())
+                    self.assertEqual(*results)
+
+    def test_model_text_that_cannot_be_written(self):
+        from opengams.cli import main
+
+        with tempfile.TemporaryDirectory() as directory, backend("rust"):
+            model = Path(directory, "m.gms")
+            for source, options, said in (
+                ("parameter p /1/;", (), "contains no Solve statement"),
+                (LP, ("--param", "nosuch=1"), "Unknown parameter"),
+                (LP.replace("z=g=3", "z=g=sqr(z)").replace("lp", "qcp"), (), "Cannot export nonlinear problem to CPLEX LP format"),
+                ("scalar x; x = 1/0;", (), "division by zero"),
+            ):
+                model.write_text(source)
+                error = io.StringIO()
+                with contextlib.redirect_stderr(error):
+                    self.assertNotEqual(main(["export", str(model), "--format", "lp", *options]), 0)
+                self.assertIn(said.lower(), error.getvalue().lower())
+
+    def test_doctor_and_studio(self):
+        self.assertEqual(_check_engine().summary, f"Engine: Rust {opengams.__version__}")
+        with backend("python"):
+            self.assertIn("OPENGAMS_BACKEND=auto", _check_engine().detail)
+        status, data = handle_run_request({"source": LP})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["solves"][0]["objective_value"], 3)
+        self.assertEqual(handle_run_request({"source": "$include missing.inc"})[0], 400)
+
+    def test_infeasible_after_optimal_uses_reference_objective(self):
+        src = LP + " z.fx=1; solve m using lp min z;"
+        with backend("python"):
+            expected = opengams.run_gams(src)
+        actual = opengams.run_gams(src)
+        self.assertIsNone(actual.solves[-1].result.objective_value)
+        self.assertEqual(str(actual.models["m"].results["objval"]), str(expected.models["m"].results["objval"]))
+
+    def test_multiple_solves_and_overrides(self):
+        src = ("scalar a /2/; variable z; equation e; e..z=g=a; model m/all/; solve m using lp min z;"
+               "a=4; solve m using lp min z; display z.l;")
+        ctx = opengams.run_gams(src, param_overrides={"a": 3, "missing": 1})
+        self.assertEqual(ctx.unknown_param_overrides, ["missing"])
+        self.assertEqual(ctx.initial_params["a"].get(()), 3)
+        self.assertEqual([s.problem.equations[0].rhs for s in ctx.solves], [3, 4])
+        self.assertEqual(ctx.displays[0].data, 4)
+        self.assertIn("SOLVE #2", opengams.generate_listing(ctx))
+        self.assertEqual(opengams.run_gams(src, check_only=True).solves[0].result.solver_name, "check-only")
+
+    def test_files_and_diagnostic(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "child.inc").write_text("scalar a;\na=missing;")
+            with self.assertRaises(EvaluationError) as caught:
+                opengams.run_gams("$include child.inc", base_dir=folder, filename="outer.gms")
+            exc = caught.exception
+            self.assertEqual((exc.file, exc.line, exc.include_chain), ("child.inc", 2, (("outer.gms", 1),)))
+            opengams.run_gams("file f /out.txt/; put f 'hello'/; putclose; scalar a /42/;"
+                              "execute_unload 'data.gdx',a;", base_dir=folder)
+            self.assertEqual((root / "out.txt").read_text().strip(), "hello")
+            with backend("python"):
+                ctx = opengams.run_gams("scalar a; execute_load 'data.gdx',a;", base_dir=folder)
+            self.assertEqual(ctx.params["a"].get(()), 42)
+
+    def test_the_callers_functions_see_the_same_in_both_engines(self):
+        source = """set i /a, 'B c'/; parameter d(i) /a 1, 'b c' 2/; positive variable x(i); variable z; equation o, c(i);
+o.. z =e= sum(i, d(i)*x(i)); c(i).. x(i) =g= d(i); model m /all/; option lp = simplex;
+loop(i, d(i) = d(i) + 1; solve m using lp minimizing z;); scalar q; q = z.l;"""
+
+        def run(solve, record):
+            seen = []
+
+            def solver(problem, name):
+                seen.append((name, problem.equations[1].expr_text, problem.variables[1].full_name, dict(rt.ctx.params["d"].values)))
+                return opengams.solve_problem(problem, name)
+
+            def sink(rec):
+                seen.append((rec.line, rec.result.primal, rec.problem.num_vars, dict(rt.ctx.vars["x"].level)))
+
+            rt = opengams.GAMSRuntime(solve_callback=solver if solve else None, record_solve=sink if record else None)
+            ctx = rt.run_source(source)
+            last = ctx.models["m"].last_result
+            return seen, len(ctx.solves), ctx.params["q"].values, last.solver_name, last.primal
+
+        for solve, record in ((True, False), (False, True), (True, True)):
+            with self.subTest(solve=solve, record=record):
+                with backend("python"):
+                    expected = run(solve, record)
+                self.assertEqual(run(solve, record), expected)
+
+    def test_an_error_of_the_callers_function_reaches_the_caller(self):
+        class Own(Exception):
+            pass
+
+        def broken(problem, solver):
+            raise Own("mine")
+
+        for callback in (dict(solve_callback=broken), dict(record_solve=lambda rec: broken(rec, None))):
+            rt = opengams.GAMSRuntime(**callback)
+            with self.assertRaisesRegex(Own, "mine"):
+                rt.run_source("scalar a; a = 4; " + LP + " a = 5;")
+            self.assertEqual(rt.ctx.params["a"].get(()), 4)
+        rt = opengams.GAMSRuntime(solve_callback=lambda problem, solver: opengams.SolveResult(
+            "own", opengams.SolveStatus.NORMAL_COMPLETION, opengams.ModelStatus.OPTIMAL, primal=[1.0] * 9))
+        with self.assertRaisesRegex(OpenGAMSError, "returned 9 primal for 1"):
+            rt.run_source(LP)
+
+    def test_a_function_cannot_change_the_program(self):
+        def look(rec):
+            for name in ("x", "e"):
+                export_symbol_csv(rt.ctx, name)
+
+        source = "set i /a, b/; variable x(i), z; equation e; x.lo(i) = 1; x.up(i) = 5; e.. z =e= sum(i, x(i)); " \
+                 "model m /all/; solve m using lp minimizing z;"
+        rt = opengams.GAMSRuntime(record_solve=look)
+        rt.run_source(source)
+
+        def change(rec):
+            rt.ctx.params["p"].set((), 7.0)
+
+        rt = opengams.GAMSRuntime(record_solve=change)
+        with self.assertRaisesRegex(NotSupportedError, "changed the symbols"):
+            rt.run_source("scalar p; p = 2; " + source)
+
+    def test_an_empty_recorder_is_used(self):
+        class Records(list):
+            __call__ = list.append
+
+        records = Records()
+        self.assertEqual(opengams.GAMSRuntime(record_solve=records).run_source(LP).solves, [])
+        self.assertEqual([rec.result.objective_value for rec in records], [3])
+
+    def test_programs_go_on_with_the_context(self):
+        first = """set i /b, a/; alias (i, j); parameter d(i) /a 1, b 2/; positive variable x(i); variable z;
+equation o, c(i); o.. z =e= sum(i, d(i)*x(i)); c(i).. x(i) =g= d(i); model m /all/;
+file f /out.txt/; f.pw = 90; scalar r; r = uniform(0, 1); option optcr = 0.25; solve m using lp minimizing z;"""
+        second = "d(j) = d(j) + r; r = normal(0, 1); solve m using lp minimizing z; file f /out.txt/; put f, z.l; scalar w; w = f.pw; display d;"
+
+        def run(folder):
+            rt = opengams.GAMSRuntime(base_dir=folder)
+            ctx = rt.run_source(first)
+            ctx.params["d"].set(("a",), 4.0)  # the caller's change counts
+            copies = [copy.deepcopy(rt) for _ in range(2)]
+            copies[1].ctx.params["d"].set(("b",), 9.0)
+            out = []
+            for each in (rt, *copies):
+                self.assertIs(each.run_source(second), each.ctx)
+                state = each.ctx
+                out.append((
+                    [rec.result.objective_value for rec in state.solves], dict(state.params["r"].values), dict(state.params["w"].values),
+                    dict(state.vars["x"].level), state.options["optcr"], len(state.displays), sorted(state.initial_params),
+                    Path(folder, "out.txt").read_text(),
+                ))
+            self.assertIs(rt.ctx, ctx)
+            with self.assertRaisesRegex(EvaluationError, "already defined"):
+                rt.run_source("o.. z =e= 1;")
+            with self.assertRaisesRegex(EvaluationError, "Domain violation"):
+                rt.run_source("d('c') = 1;")
+            out.append(rt.run_source("$onMultiR\no.. z =e= 1; r = z.l; solve m using lp minimizing z;").solves[-1].result.objective_value)
+            return out
+
+        with tempfile.TemporaryDirectory() as folder:
+            with backend("python"):
+                expected = run(folder)
+            self.assertEqual(run(folder), expected)
+
+    def test_a_program_goes_on_only_in_the_engine_of_the_first(self):
+        rt = opengams.GAMSRuntime()
+        rt.run_source("scalar a /1/;")
+        for mode in ("python", "auto"):
+            with backend(mode), self.assertRaisesRegex(NotSupportedError, "ran in the Rust engine"):
+                rt.run_source("a = 2;" if mode == "python" else "execseed = 1e21;")
+        self.assertEqual(rt.run_source("a = a + 1;").params["a"].get(()), 2)
+
+    def test_options_and_symbols_set_before_the_first_program(self):
+        rt = opengams.GAMSRuntime()
+        rt.ctx.options["decimals"] = 7
+        rt.ctx.params["p"] = ParamSymbol("p", [], values={(): 3.0})
+        ctx = rt.run_source("scalar q; q = p + 1; display q;")
+        self.assertEqual((ctx.params["q"].get(()), ctx.displays[0].decimals), (4, 7))
+
+    def test_trusted_host_and_disabled_exec(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = "execute 'echo once >> out.txt';"
+            with self.assertRaises(EvaluationError):
+                opengams.run_gams(source, base_dir=folder)
+            opengams.run_gams(source, base_dir=folder, allow_exec=True)
+            self.assertEqual(Path(folder, "out.txt").read_text().strip(), "once")
+            src = """scalar a /42/, b;
+embeddedCode Python:
+gams.set('b', [next(iter(gams.get('a'))) + 1])
+endEmbeddedCode b;"""
+            self.assertEqual(opengams.run_gams(src, base_dir=folder, allow_exec=True).params["b"].get(()), 43)
+
+
+@unittest.skipUnless(WHEEL, "install opengams-fast for integration tests")
+class PythonModels(unittest.TestCase):
+    """Models of opengams.api and finished problems in both engines."""
+
+    def setUp(self):
+        self.addCleanup(_native_client.close)
+        c = self.c = opengams.Container()
+        self.i = opengams.Set(c, "i", ["a", "b c"])
+        self.x = opengams.Variable(c, "x", domain=[self.i], type="positive")
+        self.z = opengams.Variable(c, "z")
+        self.need, self.goal = opengams.Equation(c, "need", domain=[self.i]), opengams.Equation(c, "goal")
+        self.need.define(lambda i: self.x[i] >= (2 if i == "a" else 3))
+        self.goal.define(self.z == opengams.Sum(self.x[i] for i in self.i))
+
+    def both(self, solve):
+        """The answer of Rust, which must be that of Python; the Python engine may not help."""
+        with backend("python"):
+            expected = solve()
+        with backend("rust"), patch("opengams.solvers.registry.SolverRegistry.solve", side_effect=AssertionError):
+            found = solve()
+        self.assertEqual((found.model_status, found.solve_status), (expected.model_status, expected.solve_status))
+        for name in ("primal", "duals", "reduced_costs", "equation_levels"):
+            a, b = getattr(found, name), getattr(expected, name)
+            self.assertEqual(len(a), len(b), name)
+            for x, y in zip(a, b):
+                self.assertAlmostEqual(x, y, 5, name)
+        if expected.objective_value is not None:
+            self.assertAlmostEqual(found.objective_value, expected.objective_value, 5)
+        return found
+
+    def test_linear_model(self):
+        result = self.both(lambda: opengams.Model(self.c, "m", problem="lp", objective=self.z).solve())
+        self.assertAlmostEqual(result.objective_value, 5)
+        self.assertAlmostEqual(self.x.l["b c"], 3)
+
+    def test_a_variable_that_cancels_out(self):
+        gone = opengams.Variable(self.c, "gone")
+        self.goal.define(self.z == self.x["a"] + self.x["b c"] + 1e3 + gone - gone)
+        self.assertAlmostEqual(
+            self.both(lambda: opengams.Model(self.c, "m", problem="lp", objective=self.z).solve()).objective_value, 1005)
+
+    def test_a_bounded_variable_that_cancels_out_of_a_complementarity_model(self):
+        gone = opengams.Variable(self.c, "gone")
+        gone.lo[()], gone.up[()] = 1, 5
+        self.need.define(lambda i: gone - gone + self.x[i]**2 >= 4)
+        self.both(lambda: opengams.Model(self.c, "m", problem="mcp", matches={self.need: self.x}).solve())
+        self.assertAlmostEqual(self.x.l["a"], 2)
+
+    def test_nonlinear_model_from_its_level(self):
+        self.goal.define(self.z == (self.x["a"] - 4)**2 + opengams.exp(self.x["b c"] - 3) - self.x["b c"] / (1 + self.x["a"]))
+        self.x.l["a"] = 5
+        self.both(lambda: opengams.Model(self.c, "m", problem="nlp", objective=self.z).solve())
+
+    def test_finished_problems(self):
+        for source in (
+            "Positive Variable x; Equation f; f.. x*x + x =g= 6; x.l = 1; Model m /f.x/; Solve m using mcp;",
+            "Variable x, y; Equation a, b; a.. x*y =e= 6; b.. x - y =e= 1; x.l = 2; y.l = 2; Model m /all/; Solve m using cns;",
+            "Integer Variable n; n.up = 9; Variable z; Equation e, f; e.. z =e= 3*n; f.. 2*n =g= 5; Model m /all/; Solve m using mip min z;",
+            "Variable x, z; Equation e, f; e.. z =e= x; f.. x + 1 =l= 0; x.lo = 0; Model m /all/; Solve m using lp min z;",
+        ):
+            with self.subTest(source):
+                with backend("python"):
+                    problem = opengams.run_gams(source).solves[-1].problem
+                self.both(lambda: opengams.solve_problem(problem))
+
+    def test_messages_name_the_users_symbols(self):
+        from opengams._native_solve import renamed
+
+        with backend("python"):
+            problem = opengams.run_gams("Variable z, y(*); Equation e; e.. z =e= y('b c'); Model m /e/; Solve m using lp min z;").solves[0].problem
+        self.assertEqual(renamed("r0 at v1, not v9 or rv0", problem), f"e at {problem.variables[1].full_name}, not v9 or rv0")
+
+    def test_options_of_ipopt(self):
+        with backend("python"):
+            problem = opengams.run_gams("Variable x, z; Equation e; e.. z =e= sqr(x - 1); Model m /e/; Solve m using nlp min z;").solves[0].problem
+
+        def tuned(**options):
+            return replace(problem, options={**problem.options, "ipopt_options": options})
+
+        with backend("rust"):
+            self.assertAlmostEqual(opengams.solve_problem(tuned(tol=1e-10, constr_viol_tol=1e-10)).objective_value, 0)
+            with self.assertRaisesRegex(NotSupportedError, "ipopt_options"):
+                opengams.solve_problem(tuned(mu_init=0.1))
+        with backend("auto"), contextlib.redirect_stderr(io.StringIO()) as log:
+            self.assertTrue(opengams.solve_problem(tuned(mu_init=0.1)).is_optimal)
+        self.assertRegex(log.getvalue(), "^OpenGAMS: using Python .ipopt_options")
+
+
+class StartTests(unittest.TestCase):
+    def test_a_parsed_program_is_outdated(self):
+        from opengams.lang.parser import parse_gams
+
+        with self.assertWarnsRegex(DeprecationWarning, "run_source") as seen:
+            opengams.GAMSRuntime().run_program(parse_gams("Scalar a;"))
+        self.assertEqual(seen.filename, __file__)
+        with warnings.catch_warnings(), backend("python"):
+            warnings.simplefilter("error")
+            opengams.run_gams("Scalar a;")
+
+    def test_the_command_line_loads_no_python_engine(self):
+        code = (
+            "import sys, opengams.cli, opengams.doctor, opengams.manage, opengams.gdx.ogdx, opengams._native_results\n"
+            "print([n for n in ('evaluator', 'parser', 'preprocessor', 'compile_check', 'runtime') if 'opengams.lang.' + n in sys.modules])"
+        )
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=Path(__file__).parents[1])
+        self.assertEqual(out.stdout.strip(), "[]", out.stderr)
+
+    def test_all_public_names_load_on_first_use(self):
+        code = (
+            "import opengams\n"
+            "from opengams import *\n"
+            "assert all(hasattr(opengams, n) for n in opengams.__all__) and opengams.solvers.registry\n"
+            "assert opengams.lang.runtime.GAMSRuntime and opengams.gdx.binary and opengams.solvers.ipopt and opengams.reporting.listing\n"
+            "assert not hasattr(opengams.lang, 'nothing')\n"
+            "assert not hasattr(opengams, 'nothing') and not hasattr(opengams, '__main__')\n"
+            "print(run_gams('Scalar a /2/;').params['a'].get(()))"
+        )
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=Path(__file__).parents[1])
+        self.assertEqual(out.stdout.strip(), "2.0", out.stderr)

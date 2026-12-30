@@ -14,6 +14,13 @@ fn process_id() -> u32 {
 #[cfg(not(target_os = "wasi"))]
 use std::process::id as process_id;
 
+static TEMPORARY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// See the function of the same name in the crate root.
+pub(crate) fn set_temporary_folder(path: PathBuf) -> bool {
+    TEMPORARY.set(path).is_ok()
+}
+
 /// A run owns its implicit scratch directory from the first expansion
 /// through the last executable statement. An explicit scrdir is always
 /// caller-owned, and so is the directory that a host keeps for several
@@ -48,6 +55,7 @@ impl Scratch {
             Diagnostic::lex(line, 1, format!("Cannot create scratch directory: {e}"))
         };
         let base = root
+            .or(TEMPORARY.get().map(PathBuf::as_path))
             .map_or_else(std::env::temp_dir, PathBuf::from)
             .canonicalize()
             .map_err(err)?;
@@ -93,51 +101,6 @@ pub(crate) fn working_directory() -> std::io::Result<PathBuf> {
     #[cfg(windows)]
     let cwd = cwd.canonicalize()?;
     Ok(cwd)
-}
-
-/// Translate the model's logical work directory only after substitutions.
-/// This is a name mapping, never an authorization check. Callers still
-/// check the resolved target against the physical I/O root.
-pub(crate) fn staged(path: PathBuf, opts: &Options) -> PathBuf {
-    let (Some(original), Some(stage)) = (&opts.original_root, &opts.io_root) else {
-        return path;
-    };
-    if !path.is_absolute() {
-        return path;
-    }
-    #[cfg(not(windows))]
-    let suffix = path.strip_prefix(original).ok();
-    #[cfg(windows)]
-    let suffix = windows_suffix(&path, original);
-    match suffix {
-        Some(relative) => stage.join(relative),
-        None => path,
-    }
-}
-
-#[cfg(windows)]
-fn windows_suffix(path: &Path, original: &Path) -> Option<PathBuf> {
-    // The primary filename can have a verbatim prefix after canonicalize.
-    // Normalize separators first, including those appended by %system.fp%.
-    fn ordinary(path: &Path) -> Option<PathBuf> {
-        let name = path.to_str()?.replace('/', r"\");
-        if let Some(share) = name.strip_prefix(r"\\?\UNC\") {
-            return Some(PathBuf::from(format!(r"\\{share}")));
-        }
-        Some(PathBuf::from(name.strip_prefix(r"\\?\").unwrap_or(&name)))
-    }
-    let path = ordinary(path)?;
-    let mut parts = path.components();
-    for expected in ordinary(original)?.components() {
-        let actual = parts.next()?;
-        if actual != expected
-            && actual.as_os_str().to_str()?.to_lowercase()
-                != expected.as_os_str().to_str()?.to_lowercase()
-        {
-            return None;
-        }
-    }
-    Some(parts.as_path().to_owned())
 }
 
 pub(crate) fn permitted(path: &Path, opts: &Options) -> bool {
@@ -215,8 +178,8 @@ pub(super) fn find_with_extension(
     let mut candidates = Vec::new();
     for root in roots {
         for piece in &names {
-            candidates.push(staged(root.join(piece), opts));
-            candidates.push(staged(root.join(format!("{piece}{extension}")), opts));
+            candidates.push(root.join(piece));
+            candidates.push(root.join(format!("{piece}{extension}")));
         }
     }
     for folded in [false, true] {
@@ -286,7 +249,7 @@ pub(super) fn read(path: &Path, line: usize, remaining: &mut usize) -> Result<St
 
 /// Only follow existing input paths under the requested run root.
 pub(crate) fn input(filename: &str, opts: &Options) -> Option<PathBuf> {
-    let path = by_case(&staged(PathBuf::from(filename.replace('\\', "/")), opts))?;
+    let path = by_case(&PathBuf::from(filename.replace('\\', "/")))?;
     (path.is_file() && permitted(&path, opts)).then_some(path)
 }
 
@@ -344,13 +307,14 @@ pub(crate) fn output(filename: &str, opts: &Options) -> std::io::Result<PathBuf>
     if !opts.allow_file_io {
         return Err(denied());
     }
-    let path = staged(absolute(&working_directory()?, filename), opts);
+    let path = absolute(&working_directory()?, filename);
     let path = if let Some(root) = &opts.io_root {
         checked_destination(&path, |real| real.starts_with(root)).ok_or_else(denied)?
     } else {
         path
     };
     let parent = path.parent().ok_or_else(denied)?;
+    opts.undo.keep_folder(parent);
     std::fs::create_dir_all(parent)?;
     if !permitted(parent, opts) {
         return Err(denied());
@@ -358,14 +322,17 @@ pub(crate) fn output(filename: &str, opts: &Options) -> std::io::Result<PathBuf>
     Ok(path)
 }
 
-pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+/// Fill a new file next to `path`, then give it that name.
+pub(crate) fn replace(
+    path: &Path,
+    fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let id = COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!(".opengams-{}-{id}.tmp", process_id()));
     let mut file = std::fs::File::create_new(&tmp)?;
-    let result = file.write_all(bytes).and_then(|_| {
+    let result = fill(&mut file).and_then(|()| {
         drop(file);
         std::fs::rename(&tmp, path)
     });
@@ -375,70 +342,18 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// Whether files in the folder can be replaced, created and removed.
+pub(crate) fn replaceable(folder: &Path) -> std::io::Result<()> {
+    let tmp = folder.join(format!(".opengams-{}.tmp", process_id()));
+    std::fs::File::create_new(&tmp)?;
+    std::fs::remove_file(tmp)
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::Options;
-    #[cfg(windows)]
-    use std::path::Path;
-
     #[test]
     fn encodings() {
         assert_eq!(super::decode(b"\xef\xbb\xbfabc".to_vec()), "abc");
         assert_eq!(super::decode(vec![0x80, 0xe9, 0x93, 0x81]), "€é“�");
-    }
-
-    #[test]
-    fn staged_paths_match_whole_components_only() {
-        let base = std::env::temp_dir();
-        let original = base.join("model");
-        let copy = base.join("copy");
-        let opts = Options {
-            original_root: Some(original.clone()),
-            io_root: Some(copy.clone()),
-            ..Options::default()
-        };
-        assert_eq!(
-            super::staged(original.join("new.gdx"), &opts),
-            copy.join("new.gdx")
-        );
-        let sibling = base.join("model-other/new.gdx");
-        assert_eq!(super::staged(sibling.clone(), &opts), sibling);
-        #[cfg(windows)]
-        for name in [r"C:\Model\file", "c:/model/file", r"\\?\C:\MODEL\file"] {
-            assert_eq!(
-                super::windows_suffix(Path::new(name), Path::new(r"C:\model")).as_deref(),
-                Some(Path::new("file"))
-            );
-        }
-    }
-
-    #[test]
-    fn expanded_absolute_names_use_the_copy_and_stay_confined() {
-        let dir = std::env::temp_dir().join(format!("og-staged-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let dir = dir.canonicalize().unwrap();
-        let (original, copy) = (dir.join("model"), dir.join("copy"));
-        for d in [&original, &copy] {
-            std::fs::create_dir(d).unwrap();
-        }
-        std::fs::write(copy.join("part.inc"), "s = 3;").unwrap();
-        let run = |source: &str| {
-            crate::run(&crate::Job {
-                source: format!("$set root {}\n{source}", original.display()),
-                options: Options {
-                    original_root: Some(original.clone()),
-                    io_root: Some(copy.clone()),
-                    ..Options::default()
-                },
-            })
-        };
-        let out = run("scalar s;\n$include '%root%/part.inc'\nexecute_unload '%root%/s.gdx', s;");
-        assert!(out.get("error").is_none(), "{out}");
-        assert!(copy.join("s.gdx").is_file());
-        assert_eq!(std::fs::read_dir(&original).unwrap().count(), 0);
-        let out = run("scalar s /1/; execute_unload '%root%/../s.gdx', s;");
-        assert!(out.get("error").is_some(), "{out}");
-        assert!(!dir.join("s.gdx").exists());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

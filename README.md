@@ -34,6 +34,10 @@ Repeat the second line, which activates the environment, in every new terminal. 
 
 `[ipopt]` adds the solver IPOPT, which you want for nonlinear (CGE) models. `pip install opengams` alone also works and installs no other package. For Excel, HiGHS and other solvers, see [Installation](https://github.com/star-boy-95/opengams/blob/main/docs/GETTING_STARTED.md#1-installation).
 
+### Try the optional Rust engine
+
+OpenGAMS has a new, optional engine written in Rust that can run large models faster. Python remains the default in 0.7.0. Install `opengams-fast` in the same virtual environment (`pip install --upgrade "opengams[fast]"`), set `OPENGAMS_BACKEND=auto`, and check with `opengams doctor`. See the [Rust engine guide](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md) for platforms, details and how to switch back.
+
 ## Run a model
 
 OpenGAMS contains seven small example models. This saves one as a file and solves it:
@@ -147,11 +151,12 @@ A GAMS model can start programs on your computer (`$call`, `execute`, embedded P
 ## Documentation
 
 - [Getting Started](https://github.com/star-boy-95/opengams/blob/main/docs/GETTING_STARTED.md): installation, commands, data files, choice of solver
+- [Rust engine guide](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md): optional faster engine, installation, limits and switching back
 - [MANAGE guide](https://github.com/star-boy-95/opengams/blob/main/docs/MANAGE_GUIDE.md): run MANAGE-WB, step by step
 - [Tutorials](https://github.com/star-boy-95/opengams/blob/main/docs/tutorials/README.md): five complete examples
 - [Feature list](https://github.com/star-boy-95/opengams/blob/main/docs/FEATURE_SUPPORT.md): what is supported, and how it differs from GAMS
 - [Roadmap](https://github.com/star-boy-95/opengams/blob/main/docs/ROADMAP.md) and [changelog](https://github.com/star-boy-95/opengams/blob/main/CHANGELOG.md)
-- For developers: [contributing](https://github.com/star-boy-95/opengams/blob/main/CONTRIBUTING.md), [architecture](https://github.com/star-boy-95/opengams/blob/main/docs/ARCHITECTURE.md), [profiling](https://github.com/star-boy-95/opengams/blob/main/docs/PROFILING.md), [code of conduct](https://github.com/star-boy-95/opengams/blob/main/CODE_OF_CONDUCT.md)
+- For developers: [contributing](https://github.com/star-boy-95/opengams/blob/main/CONTRIBUTING.md), [architecture](https://github.com/star-boy-95/opengams/blob/main/docs/ARCHITECTURE.md), [native ABI](https://github.com/star-boy-95/opengams/blob/main/docs/NATIVE_ABI.md), [profiling](https://github.com/star-boy-95/opengams/blob/main/docs/PROFILING.md), [code of conduct](https://github.com/star-boy-95/opengams/blob/main/CODE_OF_CONDUCT.md)
 
 ## License
 

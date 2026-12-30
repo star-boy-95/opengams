@@ -26,6 +26,8 @@
 | Corrections | 0.6.1 | All data before the first calculation, load rules and more data statements as in GAMS; no crash of IPOPT on Linux. Some [differences from GAMS](https://github.com/star-boy-95/opengams/issues/134) stay open | [#156](https://github.com/star-boy-95/opengams/pull/156), [#157](https://github.com/star-boy-95/opengams/pull/157), [#159](https://github.com/star-boy-95/opengams/pull/159) |
 | Corrections | 0.6.2 | Order of labels, loads and embedded Python as in GAMS; `.uel` and `.prior`. A few [differences from GAMS](https://github.com/star-boy-95/opengams/issues/134) stay open | [#163](https://github.com/star-boy-95/opengams/pull/163), [#164](https://github.com/star-boy-95/opengams/pull/164), [#165](https://github.com/star-boy-95/opengams/pull/165) |
 | Corrections | 0.6.3 | Equilibrium models (`MCP`) no longer end at a price of practically zero where an equation is undefined | [#171](https://github.com/star-boy-95/opengams/pull/171) |
+| Corrections | 0.6.4 | Shadow prices of integer models, and other differences found with published results of GAMS for 70 public models | [#175](https://github.com/star-boy-95/opengams/pull/175), [#176](https://github.com/star-boy-95/opengams/pull/176), [#177](https://github.com/star-boy-95/opengams/pull/177) |
+| Corrections | 0.6.5 | No wrong "optimal", "infeasible" or "unbounded" where numbers cancel almost completely | [#181](https://github.com/star-boy-95/opengams/pull/181), [#182](https://github.com/star-boy-95/opengams/pull/182), [#185](https://github.com/star-boy-95/opengams/pull/185) |
 
 [#22](https://github.com/star-boy-95/opengams/issues/22) is the tracking issue of these milestones. The [changelog](../CHANGELOG.md) lists all changes.
 
