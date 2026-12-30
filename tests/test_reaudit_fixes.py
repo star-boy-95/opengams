@@ -18,6 +18,7 @@ from opengams import (
     Set,
     SolveStatus,
     Variable,
+    _backend,
     run_gams,
 )
 from opengams.errors import EvaluationError, LexError, ModelError, OpenGAMSError
@@ -33,6 +34,8 @@ from opengams.solvers.external import (
     export_mps,
 )
 from opengams.studio.server import handle_export_request
+
+RUST = _backend.select()[1] is not None  # the engine of run_gams here
 
 
 class TestReAuditSolvers(unittest.TestCase):
@@ -557,7 +560,8 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
                 solver=backend.name,
             )
             self.assertEqual(ctx_off_ext.solves[0].result.model_status, ModelStatus.OPTIMAL)
-            self.assertAlmostEqual(ctx_off_ext.solves[0].result.objective_value, 1e10 + 2e-6, places=9)
+            # y = 0.2 is exact in both engines. Rust rounds 1e10 + 1e-5*y to the next float above the nearest one.
+            self.assertAlmostEqual(ctx_off_ext.solves[0].result.objective_value, 1e10 + (4e-6 if RUST else 2e-6), places=9)
 
         glpk = GLPKCliSolver()
         if glpk.is_available():

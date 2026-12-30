@@ -609,7 +609,7 @@ class RefusalTests(unittest.TestCase):
                     ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.INFEASIBLE, ModelStatus.INTERMEDIATE_INFEASIBLE))
 
     def test_problems_without_a_solution(self):
-        # Of these, whose equation comes within 1e-6 of holding, the Rust engine says only that no solution is confirmed
+        # The equations of these come within 1e-6 of holding. Python denies a solution, Rust says only that none is confirmed.
         near = ("sqr(x) =e= -1e-7", "1/(1 + sqr(x)) =e= 0", "-1/(1 + x) =g= 0")
         for body, bounds in (
             ("-1 - 1/(1 + x) =g= 0", "x.lo = 0;"),
@@ -619,8 +619,14 @@ class RefusalTests(unittest.TestCase):
             ("1/(1 + sqr(x)) =e= 0", "x.l = 1;"),  # only in the limit
             ("-1/(1 + x) =g= 0", "x.lo = 0;"),  # so is this
         ):
-            self.assertUnsolved(f"Variable x; Equation e; e.. {body}; {bounds} Model m / e.x /; Solve m using MCP;",
-                                *(ModelStatus.INTERMEDIATE_NONOPTIMAL,) * (RUST and body in near))
+            source = f"Variable x; Equation e; e.. {body}; {bounds} Model m / e.x /; Solve m using MCP;"
+            if body in near:
+                for solver in SOLVERS:
+                    with self.subTest(solver=solver, source=source):
+                        result = outcome(run(source, solver))
+                        self.assertEqual(result.model_status, 7 if RUST else 5, result.message)
+            else:
+                self.assertUnsolved(source)
         self.assertUnsolved("Variables x, y; Equations e, f; e.. x + y =e= 1; f.. x + y =e= 2; Model m / e, f /; Solve m using MCP;")
         self.assertUnsolved("Positive Variable x; Equation e; e.. x =g= 1; x.up = -1; Model m / e.x /; Solve m using MCP;")
 
@@ -908,7 +914,12 @@ class WrittenSlopeTests(unittest.TestCase):
                     e.. {row}; f.. sqr(y) + x$({int("0*x" in row)}) =e= 2 + 1/7;
                     Model m / e, f /; Solve m using CNS;
                 """, solver).solves[-1]
-                self.assertNotEqual(solve.result.model_status, 7, solve.result.message)
+                if "u*y" in row and solver == "mcp":
+                    # Neither built-in solver accepts it, for a residual of 5.6e-17 as written and 2.8e-17 in floats:
+                    # a slope of 0 leaves a nonlinear row no tolerance. Rust confirms nothing, Python denies a solution.
+                    self.assertEqual(solve.result.model_status, 7 if RUST else 5, solve.result.message)
+                else:
+                    self.assertEqual(solve.result.model_status, 16, solve.result.message)
 
     def test_smoothed_minimum_and_idle_factor(self):
         # An unknown derivative must override even a separate linear occurrence of y.

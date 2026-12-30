@@ -24,12 +24,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The size limit for nonlinear models follows the free memory (Rust engine).** Models with more than 4 million derivative entries were refused on every computer. They now may use half of the free memory. If that is not enough, the message says how much memory is free.
 - If redundant equations of a model contradict each other, for example because of rounded data, the message now says by how much and in which equation.
 
+- **Clearer messages from the Rust engine.** If numbers in an equation cancel or are rounded away, so that no solution can be confirmed, the message names the equation and says what helps. It also names a linear equation that cannot hold within the bounds of its variables. A search that ends at `nodLim` says so, and no longer speaks of a time limit.
+
 ### Deprecated
 
 - `GAMSRuntime.run_program`, which runs a program that has already been parsed, works only with the Python engine and will be removed together with it. Use `run_source` with the text of the program.
 
 ### Fixed
 
+- With the Rust engine, a nonlinear model whose objective falls without end, but hardly, could take a minute and then stop at a limit. It now ends within seconds, without a claim.
+- If the time limit left no time for the marginals of a mixed-integer model, the message of the Rust engine did not mention the time limit.
 - With the Rust engine, Ctrl-C while Python imports a module inside a `solve_callback` could make every later import in another thread wait forever.
 - When either engine corrects a solution to a linear or mixed-integer linear program, it now checks the allowed gap using the corrected objective value. A large starting value could make a worse solution look optimal.
 - In the Rust engine, `%sysenv.NAME%` and `$if setenv NAME` now read environment variables inherited by the process. Restricted runs still block access to the process environment.

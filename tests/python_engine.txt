@@ -41,6 +41,7 @@ test_linear_proofs.ProofTests.test_integer_solution_has_the_objective_of_its_exa
 test_linear_proofs.ProofTests.test_large_strict_mip  # replaces HiGHS to give an unproven point
 test_linear_proofs.ProofTests.test_mip_objective_that_no_exact_point_has  # replaces HiGHS to give an impossible point
 test_linear_proofs.ProofTests.test_too_large_to_settle  # lowers EXACT_SIZE of the Python simplex
+test_m5_baseline.FailedSolveTests.test_first_limit_depends_on_the_options_of_ipopt  # watches the limit that the registry gives IPOPT; test_model_without_a_solution_ends... is for both engines
 test_manage_runner.TestProvenance.test_failed_annual_retry_gets_a_separate_ipopt_attempt  # replaces the solves of the runner
 test_manage_runner.TestSamBalancingAndSensitivity.test_sam_balancing_injects_tight_ipopt_tolerances_and_single_thread_env  # watches the solves of the runner
 test_manage_runner.TestStoppedRun.test_limit_options  # replaces the solves of the runner; test_limits_of_a_program is for both engines

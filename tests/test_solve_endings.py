@@ -51,6 +51,18 @@ class LimitTests(unittest.TestCase):
         self.ends(KNAPSACK + "m.iterLim = 5; Solve m using mip max z;", "bnb", (2, 14), "Stopped at the iteration limit",
                   "Root LP relaxation interrupted: Iteration limit reached")
 
+    @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
+    def test_iteration_limit_of_a_sum_of_squares(self):
+        # Python still finds the minimum from the squares alone, which the Rust engine does not do. It says where it stopped.
+        for limit, expected in ((1, (2, 12)), (2, (2, 12)), (3, (1, 2))):
+            result = last(f"option iterLim = {limit}; Variables x, z; Equation e; e.. z =e= sqr(x - 2); Model m / all /; "
+                          "Solve m using nlp min z;")
+            self.assertEqual(status(result), expected if RUST else (1, 2), result.message)
+            if status(result) == (1, 2):
+                self.assertAlmostEqual(result.objective_value, 0.0)
+            else:
+                self.assertTrue(result.message.startswith("Stopped at the iteration limit"), result.message)
+
     def test_both_limits(self):
         # The nodes of a search that is far from its time limit
         self.ends(KNAPSACK + "m.nodLim = 3; m.resLim = 1000; Solve m using mip max z;", "bnb", (3, 14),
