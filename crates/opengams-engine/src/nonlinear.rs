@@ -279,6 +279,49 @@ impl System {
         gap.is_finite().then_some(gap)
     }
 
+    /// A row like z =e= f(x) constrains nothing if z occurs in no other
+    /// row and may take the value. Where only such rows are violated,
+    /// return the feasible point beside x.
+    fn repaired(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>> {
+        let values = self.residuals(x)?;
+        let mut jac = vec![0.; self.problem.jacobian.len()];
+        if !self.graph.jacobian(x, &mut jac) {
+            return Ok(None);
+        }
+        let mut linear = vec![true; x.len()];
+        for &[i, j] in &self.problem.hessian {
+            linear[i as usize] = false;
+            linear[j as usize] = false;
+        }
+        let mut rows = vec![0; x.len()];
+        for &[_, j] in &self.problem.jacobian {
+            rows[j as usize] += 1;
+        }
+        let mut wanted = values
+            .iter()
+            .zip(self.problem.row_lower.iter().zip(&self.problem.row_upper))
+            .map(|(&v, (&lo, &up))| {
+                let change = (lo - v).max(0.) + (up - v).min(0.);
+                (change.abs() > TOL).then_some(change)
+            })
+            .collect::<Vec<_>>();
+        let mut point = x.to_vec();
+        for (&[i, j], &g) in self.problem.jacobian.iter().zip(&jac) {
+            let j = j as usize;
+            if let Some(change) = wanted[i as usize]
+                && linear[j]
+                && rows[j] == 1
+            {
+                let to = x[j] + change / g;
+                if to.is_finite() && self.problem.lower[j] <= to && to <= self.problem.upper[j] {
+                    point[j] = to;
+                    wanted[i as usize] = None;
+                }
+            }
+        }
+        Ok((wanted.iter().all(Option::is_none) && point != x).then_some(point))
+    }
+
     /// A local infeasibility verdict makes no claim to a neighborhood
     /// with a verified solution. Check rounding over the full bounds.
     fn infeasibility(&mut self, p: &Problem, x: &[f64]) -> Result<(u8, u8)> {
@@ -639,6 +682,15 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
             c = polished;
         }
     }
+    // IPOPT can stop at an infeasible point only because a large offset
+    // of the objective row was not yet matched.
+    if c.status == 2
+        && let Some(point) = system.repaired(&c.primal)?
+        && system.iterations < system.limit.iterations
+        && system.remaining() > 0.
+    {
+        c = system.candidate(p, &point, false)?;
+    }
     let undefined = c.status == 0 && undefined_free_row(p, &c.primal);
     let (model_status, solve_status, levels) = if c.status == 0 && !undefined {
         system.verify(p, &mut c, Some(s))?
@@ -656,6 +708,7 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
             // A tiny search step (3) is a numerical stop. Keep the
             // final iterate without treating it as a stationary point.
             -2 | 3 | 4 | 6 => (12, 4),
+            2 if system.repaired(&c.primal)?.is_some() => (7, 4),
             2 => system.infeasibility(p, &c.primal)?,
             status => {
                 return Err(Diagnostic::gap(
@@ -749,6 +802,25 @@ mod tests {
         assert_eq!(result["model_status"], 7, "{out}");
         assert_eq!(result["solve_status"], 4);
         assert!(result["objective"].as_f64().is_some_and(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn a_free_objective_variable_leaves_no_violation() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        // With z bounded the offset does decide.
+        for (bound, status) in [("", 2), ("z.up=1e11;", 5)] {
+            let out = run(&Job {
+                source: format!(
+                    "variables x,z; x.lo=1e-6; x.up=1000; x.l=0.1; {bound}
+                     equation o; o.. z =e= 1000*(x-2*log(x))+1e12;
+                     model m/all/; option nlp=ipopt; solve m using nlp min z;"
+                ),
+                ..Default::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], status, "{out}");
+        }
     }
 
     #[test]
