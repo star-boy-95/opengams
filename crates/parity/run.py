@@ -721,7 +721,7 @@ unmeasured. See [STATUS.md](STATUS.md) for reproduction and coverage limits.
 Two known diagnostic and language differences remain visible to the
 comparator. Rust reports the origin of malformed embedded values where
 Python can return line 0. Rust's `sameas('a','a ')` ignores the trailing
-blank and returns 1. Python 0.6.4 returns 0.
+blank and returns 1. Python returns 0.
 
 Tests are distinct source jobs recorded during discovery. Tutorials count
 runnable GAMS blocks. The steel row repeats one program from the public

@@ -7,7 +7,7 @@ reference is pinned at 3f6d6862, the Python engine of OpenGAMS 0.7.0.
 Current counts are in [PARITY.md](PARITY.md), written by complete replays
 only. The remaining differences and their verdicts are listed there under
 Remaining differences. Progress by date stays in the git history.
-The present counts come from the engine at eb5c183.
+The present counts come from the engine at 98d5a78.
 The test `solution_checks` holds reviewed models with a known answer. A wrong
 verdict on one of them fails the build.
 
