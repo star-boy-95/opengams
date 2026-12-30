@@ -425,6 +425,15 @@ execute_unload 'result.gdx', a, b, c, z;
         self.assertEqual(ctx.spell(("one",)), ("One",))
         self.assertEqual(ctx.displays[1].data, {("one",): 1, ("two",): 2})
 
+    def test_results_before_an_error_stay_available(self):
+        seen = []
+        for mode in ("python", "rust"):
+            rt = opengams.GAMSRuntime()
+            with backend(mode), self.assertRaises(EvaluationError):
+                rt.run_source("scalar a /2/; a = a + 1; display a;" + LP + "abort 'stop';")
+            seen.append((rt.ctx.params["a"].get(()), rt.ctx.displays[0].data, len(rt.ctx.solves), rt.ctx.vars["z"].level[()]))
+        self.assertEqual(*seen)
+
     def test_label_spelling_and_special_values(self):
         ctx = opengams.run_gams("set i /'Ä','ä'/; variable x(i); x.l('Ä')=inf; display x.l;")
         self.assertEqual(list(ctx.labels.values()), ["Ä", "ä"])

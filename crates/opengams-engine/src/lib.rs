@@ -151,8 +151,7 @@ pub fn run(job: &Job) -> Value {
             } else {
                 out["state"] = rt.snapshot();
                 if job.options.output == Output::Detailed {
-                    out["initial_params"] = rt.initial_params.take();
-                    out["source"] = json!(source.text);
+                    detail(&mut out, &mut rt, &source);
                 }
             }
             if job.options.output != Output::Full {
@@ -161,12 +160,29 @@ pub fn run(job: &Job) -> Value {
             out["solves"] = Value::Array(std::mem::take(&mut rt.solves));
             out
         }
-        Err(e) => failure(job, source.locate(e), Some(&mut rt)),
+        Err(e) => {
+            let mut out = failure(job, source.locate(e), Some(&mut rt));
+            // A caller can look at everything computed before the error.
+            if !rt.initial_params.is_null() && out.get("error").is_some() {
+                if let Value::Array(displays) = out["displays"].take() {
+                    rt.displays = displays;
+                }
+                out["state"] = rt.snapshot();
+                detail(&mut out, &mut rt, &source);
+            }
+            out
+        }
     };
     if let Some(before) = rt.before {
         out["before"] = before;
     }
     out
+}
+
+fn detail(out: &mut Value, rt: &mut runtime::Runtime<'_>, source: &source::Source) {
+    out["initial_params"] = rt.initial_params.take();
+    out["source"] = json!(source.text);
+    out["values_read"] = json!(source.values_read);
 }
 
 fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&mut runtime::Runtime<'_>>) -> Value {

@@ -127,7 +127,7 @@ def run(rt, source, *, manage_targets=None, on_report=None):
         "filename": os.fspath(rt.filename) if rt.filename else None,
         "check_only": rt.check_only,
         "allow_file_io": rt.allow_file_io,
-        "allow_exec": rt.allow_exec and rt.allow_file_io,
+        "allow_exec": rt.allow_exec,
         "undo": True,
         "solver": rt.forced_solver,
         "max_passes": None if math.isinf(rt.max_passes) else int(rt.max_passes),
@@ -178,11 +178,11 @@ def run(rt, source, *, manage_targets=None, on_report=None):
     if on_report:
         for report in out["solves"]:
             on_report(report)
-    if "error" in out:
-        raise diagnostic(out["error"])
-    if on_report:
+    if "state" in out:  # also after an error, as far as the program got
+        rt.ctx = context(out, rt)
+    elif "error" not in out:
         rt.ctx.log = out["log"]
         rt.ctx.values_read = out["values_read"]
-    else:
-        rt.ctx = context(out, rt)
+    if "error" in out:
+        raise diagnostic(out["error"])
     return rt.ctx
