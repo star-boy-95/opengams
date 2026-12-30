@@ -165,7 +165,8 @@ impl Solver {
         #[cfg(feature = "native")]
         let started = std::time::Instant::now();
         p.ipopt = self.ipopt.clone();
-        let result = constants.solve(p, |model, bad| self.candidate(stmt, model, bad))?;
+        let mut result = constants.solve(p, |model, bad| self.candidate(stmt, model, bad))?;
+        result.describe_integer_solution();
         #[cfg(feature = "native")]
         let result = super::prices::attach(stmt, p, result, started, |s, model, bad| {
             // Pricing always uses automatic selection for the continuous
@@ -182,13 +183,14 @@ impl Solver {
         Ok(result)
     }
 
-    fn candidate(&self, stmt: &Solve, p: &Problem, infeasible: bool) -> Result<Solution> {
+    fn candidate(&self, stmt: &Solve, p: &Problem, infeasible: Option<&str>) -> Result<Solution> {
         let kind = &stmt.kind;
         let name = self.name.as_str();
-        if infeasible {
+        if let Some(reason) = infeasible {
             return Ok(Solution {
                 model_status: 4,
                 solve_status: 1,
+                message: reason.into(),
                 solver: name.into(),
                 ..Default::default()
             });

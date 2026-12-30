@@ -1128,7 +1128,8 @@ pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<(Problem, crate::proof::D
     b.restore_columns(s.line)?;
     let objective = !s.objective.is_empty();
     if s.kind != "mcp" && !rt.check_only {
-        b.constants.check(&b.p, objective);
+        b.constants
+            .check(&b.p, objective, |r| full(&rt.labels, &r.name, &r.key));
     }
     b.p.drop_unused(objective);
     if matches!(s.kind.as_str(), "rmip" | "rminlp" | "rmiqcp") {
@@ -1156,7 +1157,8 @@ pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<(Problem, crate::proof::D
             )
         });
         if !rt.check_only {
-            b.constants.check(&b.p, false);
+            b.constants
+                .check(&b.p, false, |r| full(&rt.labels, &r.name, &r.key));
         }
     }
     b.p.validate(rt, s)?;

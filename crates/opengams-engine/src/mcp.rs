@@ -95,9 +95,10 @@ fn same_system(p: &Problem, x: &[f64], line: usize) -> bool {
 
 fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> Result<Solution> {
     let verified = certificate::solved(p, &x);
+    let unproven = !verified && certificate::unproven(p, &x);
     let (model_status, solve_status) = if verified {
         (1, 1)
-    } else if certificate::unproven(p, &x)
+    } else if unproven
         || status == 1 && (gradient::misled(p, &x) || certificate::within_tolerance(p, &x))
     {
         (7, 4)
@@ -120,7 +121,7 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
         levels.push(f + r.rhs);
         duals.push(x[j]);
     }
-    Ok(Solution {
+    let mut out = Solution {
         solver: "mcp".into(),
         model_status,
         solve_status,
@@ -130,7 +131,14 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
         levels,
         duals,
         ..Default::default()
-    })
+    };
+    if unproven {
+        out.unconfirmed(
+            "whether this is a solution cannot be shown to 1e-6, because terms are too large or \
+             cancel, or a function jumps: scale the model",
+        );
+    }
+    Ok(out)
 }
 
 pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {

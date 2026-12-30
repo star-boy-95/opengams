@@ -14,7 +14,7 @@ pub(super) fn attach(
     p: &mut Problem,
     mut result: Solution,
     started: Instant,
-    solve: impl FnOnce(&Solve, &Problem, bool) -> Result<Solution>,
+    solve: impl FnOnce(&Solve, &Problem, Option<&str>) -> Result<Solution>,
 ) -> Solution {
     if !matches!(stmt.kind.as_str(), "mip" | "miqcp" | "minlp")
         || !matches!(result.model_status, 1 | 2 | 8 | 16)
@@ -56,7 +56,7 @@ fn fixed_prices(
     p: &mut Problem,
     primal: &[f64],
     started: Instant,
-    solve: impl FnOnce(&Solve, &Problem, bool) -> Result<Solution>,
+    solve: impl FnOnce(&Solve, &Problem, Option<&str>) -> Result<Solution>,
 ) -> Option<(Vec<f64>, Vec<f64>)> {
     let seconds = p.options.get("reslim").copied().unwrap_or(60.);
     let iterations = p.options.get("iterlim").copied().unwrap_or(100_000.);
@@ -107,7 +107,7 @@ fn fixed_prices(
         ..Default::default()
     };
     let mut constants = Decisions::default();
-    constants.check(&fixed, true);
+    constants.check(&fixed, true, |r| r.name.clone());
     let remaining = seconds - started.elapsed().as_secs_f64();
     let trial = if remaining > 0. {
         fixed.options.insert("reslim".into(), remaining);
@@ -276,7 +276,7 @@ mod tests {
         let (s, mut p) = problem(MODEL, "mip");
         p.options.insert("iterlim".into(), 1.);
         let r = attach(&s, &mut p, incumbent(), Instant::now(), |s, fixed, bad| {
-            assert!(!bad);
+            assert!(bad.is_none());
             assert_eq!(s.kind, "lp");
             assert_eq!(fixed.options["iterlim"], 1.);
             assert!(fixed.options["reslim"] > 0. && fixed.options["reslim"] <= 60.);
@@ -330,7 +330,7 @@ mod tests {
         let mut first = incumbent();
         first.primal[1] = 0.9999999;
         let r = attach(&s, &mut p, first, Instant::now(), |_, _, bad| {
-            assert!(bad);
+            assert!(bad.is_some());
             Ok(Solution {
                 model_status: 4,
                 ..Default::default()
@@ -394,7 +394,7 @@ mod tests {
             ..incumbent()
         };
         let r = attach(&s, &mut p, first, Instant::now(), |s, rest, bad| {
-            assert!(!bad);
+            assert!(bad.is_none());
             assert_eq!(s.kind, "nlp");
             assert_eq!(rest.options["iterlim"], 3000.);
             crate::nonlinear::solve(rest, s, crate::nonlinear::Second::Always, None)
