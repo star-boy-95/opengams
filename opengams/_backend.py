@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -14,6 +15,8 @@ from pathlib import Path
 from opengams._version import __version__
 from opengams.errors import NotSupportedError, OpenGAMSError
 
+
+logger = logging.getLogger(__name__)
 
 ABI = 5
 
@@ -239,6 +242,10 @@ def run(rt, source, *, manage_targets=None, on_report=None):
                 "again in Python. Set OPENGAMS_BACKEND=python to run the program in Python."
             )
         raise diagnostic(gap, unsupported=True)
+    # Python prints these lines while the program runs. Here it is certain
+    # that no second run follows, which would print them again.
+    for line in out.get("state", out).get("log", ()):
+        logger.info("%s", line)
     if on_report:
         for report in out["solves"]:
             on_report(named(report))
