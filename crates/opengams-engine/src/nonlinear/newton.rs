@@ -404,9 +404,14 @@ pub(crate) const ROUGH: &str = "The point passes the absolute check, but the val
 pub(crate) fn rough<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &'a Row>) -> bool {
     coarse(p, x)
         && rows.into_iter().any(|r| {
+            // A misfit that binary64 numbers do not show, as in exp(x) - 1
+            // near 0, is none.
+            let Some([lo, hi]) = crate::proof::written_range(p, r, x) else {
+                return false;
+            };
             r.evaluate(x).is_some_and(|at| {
                 let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
-                r.accurate(x, &at).abs() > 1e-3 * terms.sum::<f64>()
+                hi.max(-lo) - r.hidden(x, [lo, hi]) > 1e-3 * terms.sum::<f64>()
             })
         })
 }

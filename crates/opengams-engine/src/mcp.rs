@@ -438,6 +438,22 @@ mod tests {
     }
 
     #[test]
+    fn a_misfit_below_the_digits_of_the_row_counts_as_solved() {
+        for source in [
+            "variable x; equation e; e.. exp(x) - 1 =n= 0; x.l=-720; model m/e.x/;",
+            "positive variables p,y; equations e,f; p.l=0.5; p.up=8; y.l=0.001;
+             e.. 1e-8*(p-1) + (y-0.001) + (1e16+1-1e16-1)*sqr(p) =e= 0;
+             f.. y =e= 0.001; model m/e.p,f.y/;",
+        ] {
+            let out = run(&Job {
+                source: format!("{source} solve m using mcp;"),
+                ..Default::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], 1, "{out}");
+        }
+    }
+
+    #[test]
     fn a_dropped_column_that_cancels_leaves_the_solution() {
         if !opengams_native::precise::available() {
             return;
