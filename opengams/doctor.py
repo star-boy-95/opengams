@@ -427,7 +427,7 @@ def _check_engine() -> CheckResult:
         engine, reason, absent = _backend.load(), "", False
     except (ImportError, OSError) as exc:
         engine, reason, absent = None, str(exc), _backend.absent(exc)
-        if absent and "no Rust engine" not in reason:
+        if absent and not _backend.without_engine(reason):
             reason = f"opengams-fast, the faster Rust engine, is not installed. {install} adds it"
     python = f"Engine: Python {__version__}"
     if mode == "python":
@@ -440,12 +440,12 @@ def _check_engine() -> CheckResult:
             return CheckResult("engine", "ok", python, reason)
         return CheckResult(
             "engine", "warn", python, f"The Rust engine cannot be used: {reason}",
-            f"{install}, or set OPENGAMS_BACKEND=python",
+            _backend.advice(reason),
         )
     if engine is None:
         return CheckResult(
             "engine", "fail", "OPENGAMS_BACKEND=rust, but the Rust engine cannot be used",
-            reason, f"{install}, or set OPENGAMS_BACKEND=python",
+            reason, _backend.advice(reason),
         )
     limit = _backend.verification_limit(engine)
     detail = "OPENGAMS_BACKEND=rust: programs that Rust cannot run stop with an error"
