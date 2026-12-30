@@ -2,13 +2,13 @@
 
 | Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| tests | 14870 | 14178 | 692 | 0 | 14655 | 1 | 0/14870 | 6520/6520 |
+| tests | 14870 | 14285 | 585 | 0 | 14710 | 1 | 1/14870 | 6520/6520 |
 | library | 7 | 7 | 0 | 0 | 7 | 0 | 0/7 | 7/7 |
 | tutorials | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
-| public | 304 | 252 | 39 | 13 | 267 | 0 | 0/289 | 143/143 |
-| public recheck | 272 | 252 | 17 | 3 | 261 | 0 | 0/269 | 133/133 |
-| random | 5000 | 5000 | 0 | 0 | 5000 | 0 | 0/5000 | 5000/5000 |
+| public | 304 | 276 | 16 | 12 | 285 | 0 | 0/292 | 146/146 |
+| random | 5000 | 4995 | 5 | 0 | 4995 | 0 | 0/5000 | 5000/5000 |
 | random-review | 5000 | 4852 | 148 | 0 | 4852 | 0 | 0/5000 | 1250/1250 |
+| models | 7323 | 6772 | 528 | 23 | 6781 | 0 | 9/7320 | 1279/1313 |
 | listings | 256 | 256 | 0 | 0 | 256 | 0 | 0/256 | 64/64 |
 | steel | 1 | 1 | 0 | 0 | 1 | 0 | 0/1 | 1/1 |
 | manage | 4 | 4 | 0 | 0 | 4 | 0 | 0/4 | 4/4 |
@@ -57,10 +57,9 @@ blank and returns 1. Python 0.6.4 returns 0.
 Tests are distinct source jobs recorded during discovery. Tutorials count
 runnable GAMS blocks. The steel row repeats one program from the public
 corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
-The public recheck covers a selected subset.
-On these same 272 inputs the full public run had 236 original
-matches and 249 user matches. Fallback counts use the full run
-and exclude the overlapping recheck.
+The models group holds programs of an economist, small programs for single
+faults, statements without a semicolon and random variations with typing
+mistakes. Most of its programs with an error were written to be refused.
 The separate random-review series covers changing domains, $onUni,
 tuple filters, text, control flow, cancellation, circular shifts and
 computed subscripts. For the cancellation cases the exact maximum
@@ -82,19 +81,30 @@ once. A missing Python observation does not establish a need for fallback.
 A matching refusal is a completed comparison. Ordinary differences and
 engine failures remain separate from this list.
 
-- **Missing Python observation** — 12 (public 12). Measure separately before attributing a Rust gap.
-- **Host input replay** — 1 (public 1). Reconcile the order of clock and memory reads.
+- **Other engine gaps** — 20 (models 20). Review the first unsupported operation in each replay.
+- **Missing Python observation** — 15 (models 3, public 12). Measure separately before attributing a Rust gap.
 
 ## Solve claims
 
 The audit includes completed solves before a later failure. The table counts
 programs claiming an optimum or solved system without corresponding reference
 confirmation, over jobs with observations on both sides. A timeout can hide
-earlier results. The list also flags stronger claims and new incumbents.
+earlier results. The list also flags stronger claims, new
+incumbents and infeasible or unbounded verdicts that only Rust states.
 
+- tests `47c9bcd5908e` unconfirmed optimal or solved at solve 1
 - tests `519c88670770` unconfirmed incumbent at solve 1
-- public recheck `6958bcef882b` unconfirmed incumbent at solve 2
-- public recheck `39920a787aa5` unconfirmed incumbent at solve 1
+- tests `a8f4f0d10466` unconfirmed incumbent at solve 1
+- public `39920a787aa5` unconfirmed incumbent at solve 1
+- models `e8eccfc37d76` unconfirmed optimal or solved at solve 1
+- models `0582eecd3e49` unconfirmed optimal or solved at solve 1
+- models `3f9b2a9af771` unconfirmed optimal or solved at solve 1
+- models `f0bdc32d0956` unconfirmed optimal or solved at solve 1, 2, 3, 4
+- models `ef5d30e65864` unconfirmed optimal or solved at solve 1, 2, 3
+- models `79b9438237f9` unconfirmed optimal or solved at solve 1
+- models `ebdbae2c66e5` unconfirmed optimal or solved at solve 1
+- models `337ea16b3c7e` unconfirmed optimal or solved at solve 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+- models `25d482546437` unconfirmed optimal or solved at solve 1
 
 ## Remaining differences
 
@@ -136,6 +146,7 @@ model m /all/; solve m using lp maximizing z;
 ```
 
 In exact arithmetic `x = 0` is the only solution. Both engines report 500,
-because that point violates `b` by only 5e-10. Write such a model in units in which its data are
-near 1. The same holds for bounds that contradict each other by less than the
-tolerance, and for integer variables with bounds that close to an integer.
+because that point violates `b` by only 5e-10. Write such a model in units in
+which its data are near 1. The same holds for bounds that contradict each other
+by less than the tolerance, and for integer variables with bounds that close to
+an integer.
