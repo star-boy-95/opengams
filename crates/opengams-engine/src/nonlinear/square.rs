@@ -3,7 +3,7 @@
 //! still has to satisfy the bounds and all inequalities of the model.
 use super::{Candidate, System, TOL};
 use crate::ast::Solve;
-use crate::error::{Diagnostic, Result};
+use crate::error::{Result, decided};
 use crate::generate::{Problem, residual::ulp};
 use crate::results::Solution;
 
@@ -47,7 +47,7 @@ fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
                 {
                     return Ok(Verdict::Undefined);
                 }
-                return Err(Diagnostic::gap(r.line, "cannot enclose free CNS equation"));
+                return Ok(Verdict::Uncertain);
             }
             continue;
         }
@@ -57,8 +57,9 @@ fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
         // The folded gradient sets the scale. Only the interval of the
         // equation as written judges a root. A large cancelled offset
         // can leave the solver's reported activity far from zero.
-        let [lo, hi] = crate::proof::written_range(p, r, x)
-            .ok_or_else(|| Diagnostic::gap(r.line, "cannot enclose original CNS equation"))?;
+        let Some([lo, hi]) = crate::proof::written_range(p, r, x) else {
+            return Ok(Verdict::Uncertain);
+        };
         let (mut norm, mut unit, mut last) = (0f64, TOL, 0f64);
         for (&j, &g) in at.gradient.iter() {
             norm = norm.max(g.abs());
@@ -162,8 +163,8 @@ pub(super) fn finish(
         && p.rows.len() <= 500
         && left > 0
         && seconds > 0.
+        && let Some(mut next) = decided(builtin(p, s, Some((left, seconds))))?
     {
-        let mut next = builtin(p, s, Some((left, seconds)))?;
         iterations = iterations.saturating_add(next.iterations);
         if next.model_status == 16 {
             next.iterations = iterations;
@@ -209,6 +210,35 @@ mod tests {
             assert!(record["duals"].as_array().unwrap().is_empty());
             assert!(record["reduced_costs"].as_array().unwrap().is_empty());
         }
+    }
+    #[test]
+    fn a_verdict_that_cannot_be_given_is_a_status_and_the_program_goes_on() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        // Armington demand at prices whose lower bounds rule out a solution.
+        let out = run(&Job {
+            source: "Set r /a,b/, g /x,m/; Alias (r,s); Parameter sig(g) /x 2, m 4/, d(g,r,s), t(g,r,s), th(g,r,s), w(g,r), mu(g,s), i0(s);
+                d(g,r,s) = 10 + 5*ord(g)*ord(r) - 3*ord(s) + 20$sameas(r,s); w(g,r) = sum(s, d(g,r,s)); i0(s) = sum((g,r), d(g,r,s));
+                th(g,r,s) = d(g,r,s)/sum(r.local, d(g,r,s)); mu(g,s) = sum(r, d(g,r,s))/i0(s); t(g,r,s) = 0; t(g,'b','a') = 0.3;
+                Variables p(g,r), pc(g,s), inc(s), c(g,s), tb(s); Equations mk(g,r), cpi(g,s), bud(s), dem(g,s), num;
+                cpi(g,s).. pc(g,s) =e= sum(r, th(g,r,s)*(p(g,r)*(1+t(g,r,s)))**(1-sig(g)))**(1/(1-sig(g)));
+                dem(g,s).. pc(g,s)*c(g,s) =e= mu(g,s)*inc(s);
+                bud(s)$(ord(s) = 1).. inc(s) =e= sum(g, p(g,s)*w(g,s)) + tb.l(s) + sum((g,r), t(g,r,s)*p(g,r)*th(g,r,s)*c(g,s)*(pc(g,s)/(p(g,r)*(1+t(g,r,s))))**sig(g));
+                mk(g,r).. w(g,r) =e= sum(s, th(g,r,s)*c(g,s)*(pc(g,s)/(p(g,r)*(1+t(g,r,s))))**sig(g));
+                num.. p('x','a') =e= 1; tb.l(s) = i0(s) - sum(g, w(g,s));
+                p.lo(g,r) = 1; pc.lo(g,s) = .001; p.l(g,r) = 1; pc.l(g,s) = 1; inc.l(s) = i0(s); c.l(g,s) = mu(g,s)*i0(s);
+                Model m /all/; solve m using cns; Scalar after; after = m.modelstat;"
+                .into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            out["solves"][0]["model_status"], 7,
+            "{}",
+            out["unsupported"]
+        );
+        assert_eq!(out["solves"][0]["solve_status"], 4);
+        assert_eq!(out["state"]["params"]["after"]["records"][0][1], 7.);
     }
     #[test]
     fn both_solvers_share_the_iteration_budget() {

@@ -4,7 +4,7 @@ pub(crate) mod certificate;
 mod newton;
 mod sparse;
 use crate::ast::Solve;
-use crate::error::{Diagnostic, Result};
+use crate::error::{Diagnostic, Result, decided};
 use crate::generate::Problem;
 use crate::nonlinear::complementarity;
 use crate::proof::quadratic;
@@ -178,7 +178,10 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         return attempt(0);
     }
     if p.rows.len() > SEARCH {
-        return Err(Diagnostic::gap(s.line, "built-in MCP search size limit"));
+        return Err(Diagnostic::missing(
+            s.line,
+            "built-in MCP search size limit",
+        ));
     }
     let (point, stop, iterations) = newton::candidate(p, x.clone(), budget)
         .ok_or_else(|| Diagnostic::gap(s.line, "incomplete MCP system"))?;
@@ -188,8 +191,8 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         && result.solve_status != 2
         && iterations < limit
         && started.elapsed().as_secs_f64() < seconds
+        && let Some(second) = decided(attempt(iterations))?
     {
-        let second = attempt(iterations)?;
         if second.model_status == 1 || matches!(second.solve_status, 2 | 3) {
             return Ok(second);
         }

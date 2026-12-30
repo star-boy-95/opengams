@@ -4,6 +4,7 @@
 use super::{Attempt, Claim, Diagnostic, Problem, Result, Solution, Solve, System, quadratic};
 use crate::IpoptTolerances;
 use crate::auglag::{ObjectiveScale, Offsets};
+use crate::error::decided;
 use std::time::Instant;
 
 pub(super) struct Decision {
@@ -100,9 +101,7 @@ fn restore(p: &Problem, s: &Solve, unit: ObjectiveScale, out: &mut Solution) -> 
             .collect();
         quadratic::unchanged(p, &mut system.graph, &out.primal, Claim::Infeasible)
     };
-    if !claim
-        .ok_or_else(|| Diagnostic::gap(s.line, "cannot confirm restored objective coefficients"))?
-    {
+    if claim != Some(true) {
         out.model_status = 7;
         out.solve_status = 4;
     }
@@ -152,11 +151,15 @@ fn in_coordinates(
         first.solve_status = if steps <= 0 { 2 } else { 3 };
         return Ok(Decision::refuse(first));
     }
-    let mut next = in_units(p, &first.primal, scale)?;
+    let Some(mut next) = decided(in_units(p, &first.primal, scale))? else {
+        return Ok(Decision::refuse(first));
+    };
     next.options.insert("iterlim".into(), f64::from(steps));
     next.options.insert("reslim".into(), seconds);
-    let mut second =
-        Decision::from_attempt(super::solve_from(&next, s, false, targets, near_bound)?);
+    let Some(second) = decided(super::solve_from(&next, s, false, targets, near_bound))? else {
+        return Ok(Decision::refuse(first));
+    };
+    let mut second = Decision::from_attempt(second);
     let out = &mut second.result;
     first.iterations = first.iterations.saturating_add(out.iterations);
     if matches!(out.solve_status, 2 | 3) {
@@ -166,7 +169,9 @@ fn in_coordinates(
         return Ok(Decision::refuse(first));
     }
     out.iterations = first.iterations;
-    restore(p, s, scale, out)?;
+    if decided(restore(p, s, scale, out))?.is_none() {
+        return Ok(Decision::refuse(first));
+    }
     second.disputed = out.model_status == 7;
     Ok(second)
 }
@@ -265,11 +270,8 @@ mod tests {
             "1e-6*(1-exp(-sqr((x-10)/5)-sqr((y-10)/5)))",
             "x.l=100; x.lo=1e-5; x.up=200; y.l=100; y.lo=1e-5; y.up=200;",
         );
-        assert!(
-            out["unsupported"]["message"]
-                .as_str()
-                .is_some_and(|s| s.contains("plateau")),
-            "{out}"
-        );
+        let solve = &out["solves"][0];
+        assert_eq!(solve["model_status"], 7, "{out}");
+        assert_eq!(solve["solve_status"], 4);
     }
 }

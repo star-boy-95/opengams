@@ -11,7 +11,7 @@ mod scaling;
 pub(crate) mod square;
 mod units;
 use crate::ast::Solve;
-use crate::error::{Diagnostic, Result};
+use crate::error::{Diagnostic, Result, decided};
 use crate::generate::{Problem, Row};
 use crate::proof::quadratic::{self, Claim};
 use crate::results::Solution;
@@ -349,12 +349,7 @@ impl System {
         let same = if p.rows.iter().all(|r| r.sense == "n" || r.affine.is_some()) {
             !crate::proof::changed(p, x)?
         } else {
-            quadratic::unchanged(p, &mut self.graph, x, Claim::Infeasible).ok_or_else(|| {
-                Diagnostic::gap(
-                    self.line,
-                    "cannot confirm local infeasibility of original rows",
-                )
-            })?
+            quadratic::unchanged(p, &mut self.graph, x, Claim::Infeasible) == Some(true)
         };
         Ok(if same { (5, 1) } else { (7, 4) })
     }
@@ -475,16 +470,14 @@ impl System {
             // Descent can disprove a local minimum even when the
             // coefficient comparison was inconclusive. A positive
             // verdict still needs that proof on the final candidate.
-            let unchanged = unchanged.ok_or_else(|| {
-                Diagnostic::gap(self.line, "cannot confirm original nonlinear coefficients")
-            })?;
             // A point violating the written equations has failed
             // verification. A point satisfying them but obtained on
-            // different coefficients carries no optimality claim.
-            self.disputed = !unchanged;
+            // different coefficients carries no optimality claim. If the
+            // comparison is open, another search may still settle it.
+            self.disputed = unchanged == Some(false) || self.disputed;
             let (ms, ss) = match written {
                 Ok(false) if !collected => (12, 4),
-                _ if !unchanged => (7, 4),
+                _ if unchanged != Some(true) => (7, 4),
                 Ok(true) if collected => (2, 1),
                 Ok(_) => (12, 4),
                 Err(why) => return Err(why),
@@ -607,9 +600,9 @@ pub(crate) fn solve_from(
     targets: Option<crate::IpoptTolerances>,
     near_bound: bool,
 ) -> Result<Attempt> {
-    ipopt::ready().map_err(|why| Diagnostic::gap(s.line, why))?;
+    ipopt::ready().map_err(|why| Diagnostic::missing(s.line, why))?;
     if !opengams_native::precise::available() {
-        return Err(Diagnostic::gap(
+        return Err(Diagnostic::missing(
             s.line,
             "nonlinear verification needs system MPFR",
         ));
@@ -660,32 +653,32 @@ pub(crate) fn solve_from(
                 });
             }
             ObjectiveUnits::Plateau => {
-                let inconclusive = || {
-                    Diagnostic::gap(
-                        s.line,
-                        "rounded objective plateau requires a descent check in original units",
-                    )
-                };
-                let mut better = crate::auglag::escape_plateau(
+                // A rounded objective needs a descent check in its own
+                // units. Without one the point stands, but no claim.
+                let better = crate::auglag::escape_plateau(
                     p,
                     s,
                     &result,
                     system.remaining(),
                     system.limit.iterations,
-                )
-                .ok_or_else(inconclusive)?;
-                let at = system.primal(p, &better.primal)?;
-                if quadratic::unchanged(
-                    p,
-                    &mut system.graph,
-                    &better.primal,
-                    Claim::Minimum(&at.tolerances),
-                ) != Some(true)
+                );
+                if let Some(mut better) = better
+                    && let Some(at) = decided(system.primal(p, &better.primal))?
+                    && quadratic::unchanged(
+                        p,
+                        &mut system.graph,
+                        &better.primal,
+                        Claim::Minimum(&at.tolerances),
+                    ) == Some(true)
                 {
-                    return Err(inconclusive());
+                    better.levels = at.levels;
+                    return Ok(Attempt::Final(better));
                 }
-                better.levels = at.levels;
-                return Ok(Attempt::Final(better));
+                return Ok(Attempt::Final(Solution {
+                    model_status: 7,
+                    solve_status: 4,
+                    ..result
+                }));
             }
             ObjectiveUnits::Ordinary => {}
         }
@@ -713,7 +706,20 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
     let (model_status, solve_status, levels) = if let Some(levels) = found {
         (2, 1, levels)
     } else if c.status == 0 && !undefined {
-        system.verify(p, &mut c, Some(s))?
+        match decided(system.verify(p, &mut c, Some(s)))? {
+            Some(verdict) => verdict,
+            // The equations cannot even be evaluated safely at the point.
+            None => {
+                let why = if system.iterations >= system.limit.iterations {
+                    2
+                } else if system.remaining() == 0. {
+                    3
+                } else {
+                    4
+                };
+                (12, why, primal::levels(p, &c.primal))
+            }
+        }
     } else {
         // Iteration, resource and evaluation failures still carry the
         // final iterate. It can seed another solve but is never optimal.

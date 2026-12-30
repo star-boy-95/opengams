@@ -21,7 +21,7 @@ mod verify;
 
 use crate::arithmetic::compensated as sum;
 use crate::ast::Solve;
-use crate::error::{Diagnostic, Result};
+use crate::error::{Diagnostic, Result, decided};
 use crate::generate::Column;
 use crate::generate::{Problem, Row};
 use crate::results::Solution;
@@ -493,7 +493,7 @@ impl Model<'_> {
         } else if movement == Some(Movement::Descent) {
             (7, 1)
         } else if movement.is_none() {
-            return Err(Diagnostic::gap(line, "cannot evaluate auglag descent"));
+            stopped(4)
         } else if !evidence.feasible {
             (5, 1)
         } else if out.inner != Stop::Converged && !(out.inner == Stop::Stalled && out.norm <= 1e-5)
@@ -504,7 +504,7 @@ impl Model<'_> {
                 Some(true) => (2, 1),
                 Some(false) => (7, 1),
                 None if clock.expired() => stopped(3),
-                None => return Err(Diagnostic::gap(line, "cannot evaluate auglag stationarity")),
+                None => stopped(4),
             }
         };
         if model_status == 2 && self.axis_descent(x, clock) {
@@ -599,7 +599,7 @@ fn solve_inner(p: &Problem, s: &Solve, refine: bool) -> Result<Solution> {
         s.kind.as_str(),
         "nlp" | "qcp" | "dnlp" | "rminlp" | "rmiqcp"
     ) {
-        return Err(Diagnostic::gap(
+        return Err(Diagnostic::missing(
             s.line,
             "unsupported problem type for auglag",
         ));
@@ -611,7 +611,7 @@ fn solve_inner(p: &Problem, s: &Solve, refine: bool) -> Result<Solution> {
         ));
     }
     if !opengams_native::precise::available() {
-        return Err(Diagnostic::gap(
+        return Err(Diagnostic::missing(
             s.line,
             "auglag verification needs system MPFR",
         ));
@@ -635,12 +635,29 @@ fn solve_inner(p: &Problem, s: &Solve, refine: bool) -> Result<Solution> {
     };
     let first = model.finish(out, &clock, s.line)?;
     let mut solution = if refine {
-        model.refine(first, &clock, limit, s)?
+        match decided(model.refine(first.clone(), &clock, limit, s))? {
+            Some(refined) => refined,
+            None => Solution {
+                model_status: if first.model_status == 2 {
+                    7
+                } else {
+                    first.model_status
+                },
+                solve_status: if first.model_status == 2 {
+                    4
+                } else {
+                    first.solve_status
+                },
+                ..first
+            },
+        }
     } else {
         first
     };
-    if let Some(shift) = shifted {
-        shift.restore(p, &mut solution, s.line)?;
+    if let Some(shift) = shifted
+        && decided(shift.restore(p, &mut solution, s.line))?.is_none()
+    {
+        (solution.model_status, solution.solve_status) = (12, 4);
     }
     // Refined and rescaled candidates need the same final check in
     // original units. First-order stationarity alone also holds at saddles.

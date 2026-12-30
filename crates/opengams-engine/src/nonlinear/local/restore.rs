@@ -1,7 +1,7 @@
 //! Trace a feasible path through a trial point. Work in scaled
 //! coordinates, correcting equalities and binding constraints before
 //! solving an explicit objective row for its free objective variable.
-use super::{Candidate, Diagnostic, Face, Primal, Result, System, geometry::add_to};
+use super::{Candidate, Face, Primal, Result, System, geometry::add_to};
 use opengams_native::dense;
 
 pub(super) struct Path<'a> {
@@ -132,8 +132,8 @@ impl System {
             rows.truncate(error.len());
             matrix.truncate(n * error.len());
             let old = error.iter().map(|v| v * v).sum::<f64>();
-            let mut delta = dense::least_squares(matrix, error, n)
-                .map_err(|why| Diagnostic::gap(self.line, why))?;
+            let mut delta =
+                dense::least_squares(matrix, error, n).map_err(|why| self.dense(why))?;
             for (d, s) in delta.iter_mut().zip(&face.scale) {
                 *d *= s;
             }

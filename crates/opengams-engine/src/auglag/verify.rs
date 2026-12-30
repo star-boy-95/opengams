@@ -2,7 +2,7 @@
 //! the distinction between an infeasible iterate, a disagreement between
 //! representations, and a residual that could not be enclosed.
 use super::{Problem, Row, TOL, maximum, uncertainty};
-use crate::error::{Diagnostic, Result};
+use crate::error::{Diagnostic, Result, decided};
 use crate::generate::residual::Evaluation;
 use crate::proof;
 use crate::tape::enclosure::{self, Range};
@@ -28,6 +28,14 @@ pub(super) struct Evidence {
 }
 
 pub(super) fn primal(p: &Problem, x: &[f64], values: &[Evaluation<'_>]) -> Result<Evidence> {
+    // Where rows cannot be enclosed, no verdict stands.
+    Ok(decided(enclosed(p, x, values))?.unwrap_or(Evidence {
+        feasible: false,
+        agrees: false,
+    }))
+}
+
+fn enclosed(p: &Problem, x: &[f64], values: &[Evaluation<'_>]) -> Result<Evidence> {
     let mut feasible = true;
     let mut verified = true;
     let mut violation = false;
@@ -237,9 +245,7 @@ pub(super) fn unchanged(p: &Problem, x: &[f64], local: bool, line: usize) -> Res
         for ops in
             std::iter::once(&r.expression).chain((r.expression != r.folded).then_some(&r.folded))
         {
-            if !super::identity::retained(p.cols.len(), ops).ok_or_else(|| {
-                Diagnostic::gap(r.line, "cannot confirm repeated auglag coefficients")
-            })? {
+            if super::identity::retained(p.cols.len(), ops) != Some(true) {
                 return Ok(false);
             }
         }
@@ -270,6 +276,5 @@ pub(super) fn unchanged(p: &Problem, x: &[f64], local: bool, line: usize) -> Res
     } else {
         proof::quadratic::Claim::Infeasible
     };
-    proof::quadratic::unchanged(&subset, &mut graph, x, claim)
-        .ok_or_else(|| Diagnostic::gap(line, "cannot confirm auglag nonlinear coefficients"))
+    Ok(proof::quadratic::unchanged(&subset, &mut graph, x, claim) == Some(true))
 }

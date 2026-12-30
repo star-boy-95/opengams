@@ -15,6 +15,10 @@ pub struct Diagnostic {
     // whether an expanded line has already been mapped to its input.
     #[serde(skip)]
     pub(crate) located: bool,
+    /// A gap that a solve cannot answer with a status: a solver, library
+    /// or model type is not there at all, and another engine may have it.
+    #[serde(skip)]
+    pub(crate) missing: bool,
 }
 
 impl Diagnostic {
@@ -27,6 +31,7 @@ impl Diagnostic {
             file: None,
             chain: Vec::new(),
             located: false,
+            missing: false,
         }
     }
     pub fn lex(line: usize, col: usize, message: impl Into<String>) -> Self {
@@ -41,6 +46,21 @@ impl Diagnostic {
     /// Missing engine support, distinct from a language-level NotSupportedError.
     pub fn gap(line: usize, message: impl Into<String>) -> Self {
         Self::new("Unsupported", line, 0, message)
+    }
+    pub(crate) fn missing(line: usize, message: impl Into<String>) -> Self {
+        Self {
+            missing: true,
+            ..Self::gap(line, message)
+        }
+    }
+}
+
+/// The answer of a solver or check, or None if it could not decide. That
+/// is an outcome of the solve and never ends the program.
+pub(crate) fn decided<T>(answer: Result<T>) -> Result<Option<T>> {
+    match answer {
+        Err(e) if e.kind == "Unsupported" && !e.missing => Ok(None),
+        answer => answer.map(Some),
     }
 }
 

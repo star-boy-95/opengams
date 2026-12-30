@@ -72,6 +72,10 @@ fn library() -> Result<(&'static Lapack, Session)> {
     Err("LP64 LAPACKE unavailable in the configured IPOPT library")
 }
 
+pub fn available() -> bool {
+    library().is_ok()
+}
+
 fn validate(a: &[f64], m: usize, n: usize) -> Result<()> {
     if m == 0 || n == 0 || m > MAX_DIM || n > MAX_DIM || a.len() != m * n {
         return Err("invalid dense matrix dimensions");
