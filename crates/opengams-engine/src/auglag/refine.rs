@@ -190,7 +190,7 @@ impl Refinement<'_> {
             crate::linear::solve(&retry.p, self.solve, "simplex").ok()?
         } else if self.ipopt {
             self.clock.limit(&mut retry.p, left.min(3000))?;
-            crate::nonlinear::search(&retry.p, self.solve).ok()?
+            crate::nonlinear::search(&retry.p, self.solve, false).ok()?
         } else {
             let mut scaled = retry.solver(m)?;
             let out = scaled.run(self.clock, left)?;

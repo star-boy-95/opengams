@@ -90,7 +90,7 @@ impl Search<'_> {
         for (c, &v) in next.cols.iter_mut().zip(start) {
             c.initial = v;
         }
-        let mut third = super::scaling::decide(&next, self.s, false, self.targets)?.result;
+        let mut third = super::scaling::decide(&next, self.s, false, self.targets, false)?.result;
         first.iterations = first.iterations.saturating_add(third.iterations);
         third.iterations = first.iterations;
         Ok(Some(third))
