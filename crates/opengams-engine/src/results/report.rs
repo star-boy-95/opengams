@@ -74,6 +74,31 @@ pub(crate) fn year<'a>(p: &Problem, labels: &'a Labels) -> Option<&'a String> {
 }
 
 impl Solution {
+    pub(crate) fn silent(&self) -> bool {
+        self.message.is_empty() || self.message.ends_with(": ")
+    }
+
+    /// Say why a solution was withheld.
+    pub(crate) fn unconfirmed(&mut self, reason: &str) {
+        if self.silent() {
+            self.message += "No solution confirmed";
+        }
+        self.message += "; ";
+        self.message += reason;
+    }
+
+    /// Say what an integer solution lacks that is not called optimal.
+    pub(crate) fn describe_integer_solution(&mut self) {
+        if self.model_status == 8 && self.solve_status == 1 && self.silent() {
+            // A search that ended at its gap leaves a bound.
+            self.message += if self.bound.is_some() {
+                "Integer solution found"
+            } else {
+                "Integer solution found, but not proven optimal. Use tighter bounds"
+            };
+        }
+    }
+
     pub(super) fn report(&self, s: &Solve, p: &Problem, labels: &Labels, elapsed: f64) -> Value {
         let year = year(p, labels);
         let feasible = matches!(self.model_status, 1 | 2 | 8 | 16) && !self.primal.is_empty();
@@ -110,6 +135,27 @@ impl Solution {
         report
     }
 
+    /// What the statuses say, where the solver has said nothing.
+    pub(crate) fn ending(&self) -> &'static str {
+        match (self.solve_status, self.solver.as_str(), self.model_status) {
+            (2, ..) => "Stopped at the iteration limit",
+            (3 | 4, ..) if self.node_limit => "Stopped at the node limit",
+            (3, ..) => "Stopped at the time limit",
+            (_, "highs" | "scipy", 1) => "HighsModelStatus.kOptimal",
+            (_, "highs" | "scipy", 3) => "HighsModelStatus.kUnbounded",
+            (_, "highs" | "scipy", 4 | 10) => "HighsModelStatus.kInfeasible",
+            (_, "highs" | "scipy", _) => "No solution confirmed",
+            (.., 1) => "Optimal solution found",
+            (.., 2) => "Locally optimal solution found",
+            (.., 3) => "Model is unbounded",
+            (.., 4 | 10) => "Model is infeasible",
+            (.., 5) => "No feasible point found near the start",
+            (.., 8) => "Integer solution found",
+            (.., 16) => "Solution found",
+            _ => "No solution confirmed",
+        }
+    }
+
     /// Name the solver that ran, and say how the solve ended if nothing did yet.
     pub(super) fn finish(&self, report: &mut Value) {
         let mut message = self.message.clone();
@@ -117,22 +163,7 @@ impl Solution {
             message = "Model checked (solve skipped)".into();
         } else if message.is_empty() || [": ", "; ", ". "].iter().any(|end| message.ends_with(end))
         {
-            message += match (self.solve_status, self.solver.as_str(), self.model_status) {
-                (2, ..) => "Stopped at the iteration limit",
-                (3, ..) => "Stopped at the time limit",
-                (_, "highs" | "scipy", 1) => "HighsModelStatus.kOptimal",
-                (_, "highs" | "scipy", 3) => "HighsModelStatus.kUnbounded",
-                (_, "highs" | "scipy", 4 | 10) => "HighsModelStatus.kInfeasible",
-                (_, "highs" | "scipy", _) => "No solution confirmed",
-                (.., 1) => "Optimal solution found",
-                (.., 2) => "Locally optimal solution found",
-                (.., 3) => "Model is unbounded",
-                (.., 4 | 10) => "Model is infeasible",
-                (.., 5) => "No feasible point found near the start",
-                (.., 8) => "Integer solution found",
-                (.., 16) => "Solution found",
-                _ => "No solution confirmed",
-            };
+            message += self.ending();
             let worst = report["max_residual"].as_f64().filter(|x| *x != 0.);
             if let Some(worst) = worst.filter(|_| !matches!(self.model_status, 1 | 2 | 3 | 8 | 16))
             {
@@ -239,6 +270,48 @@ mod tests {
         let types: Vec<_> = (0..3).map(|j| columns[j]["type"].as_str()).collect();
         assert_eq!(types, [Some("free"), Some("positive"), Some("integer")]);
         assert_eq!(columns[1]["scale"], 1.);
+    }
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_verdict_names_its_reason() {
+        if !opengams_native::HAS_HIGHS || !opengams_native::precise::available() {
+            return;
+        }
+        for (model, using, status, reason) in [
+            (
+                "x.fx(i)=2; e(i)..x(i)=e=5;",
+                "lp min z",
+                4,
+                "Equation e(a) has only fixed variables or terms that cancel and is infeasible by 3",
+            ),
+            (
+                "e(i)..round(1e16+1-1e16)=e=1; x.up(i)=1;",
+                "lp min z",
+                7,
+                "No solution confirmed; e(a) with only fixed variables or terms that cancel",
+            ),
+            (
+                "e(i)$(sqrt(2)*sqrt(2)-2>0)..z=g=1; z.lo=0;",
+                "lp min z",
+                7,
+                "No solution confirmed; terms cancel in a condition",
+            ),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "set i/a/; variable x(i),z; equation o,e(i); o..z=g=sum(i,x(i)); x.lo(i)=0; {model} \
+                     model m/all/; solve m using {using};"
+                ),
+                options: Options {
+                    output: Output::Detailed,
+                    ..Default::default()
+                },
+            });
+            let solve = &out["solves"][0];
+            assert_eq!(solve["model_status"], status, "{out}");
+            let message = solve["report"]["message"].as_str().unwrap_or_default();
+            assert!(message.starts_with(reason), "{out}");
+        }
     }
     #[test]
     fn detailed_keeps_each_generated_problem() {

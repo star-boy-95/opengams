@@ -10,9 +10,10 @@ use num_traits::{Signed, ToPrimitive, Zero};
 
 #[derive(Clone, Default)]
 pub(crate) struct Decisions {
-    pub infeasible: bool,
-    /// A dropped row that could not be decided. It can only remove points.
-    uncertain: bool,
+    /// The first row that no point can satisfy, and by how much.
+    infeasible: Option<String>,
+    /// Rows that could not be decided. They can only remove points.
+    uncertain: Vec<String>,
     /// A coefficient or constant is a convention such as INF - INF = 0.
     /// No statement about the model can then be proved.
     undefined: bool,
@@ -350,6 +351,13 @@ pub(crate) fn settles(ops: &[Step], op: Op, found: bool) -> bool {
         .is_some_and(agrees)
 }
 
+fn violated(name: &str, gap: f64) -> String {
+    format!(
+        "Equation {name} has only fixed variables or terms that cancel and is infeasible by {}",
+        gap_text(gap)
+    )
+}
+
 impl Decisions {
     pub(crate) fn uncertain_condition(&mut self) {
         self.condition = true;
@@ -373,20 +381,14 @@ impl Decisions {
             // The row itself may be absent. The verdict is withheld later.
             Verdict::Violated(_) if self.condition => (),
             Verdict::Violated(gap) => {
-                return Err(Diagnostic::eval(
-                    line,
-                    format!(
-                        "Equation {name} has only fixed variables or terms that cancel and is infeasible by {}",
-                        gap_text(gap)
-                    ),
-                ));
+                return Err(Diagnostic::eval(line, violated(name, gap)));
             }
-            Verdict::Unknown => self.uncertain = true,
+            Verdict::Unknown => self.uncertain.push(name.into()),
         }
         Ok(())
     }
 
-    pub fn check(&mut self, p: &Problem, objective: bool) {
+    pub fn check(&mut self, p: &Problem, objective: bool, name: impl Fn(&Row) -> String) {
         let fixed = std::cell::OnceCell::new();
         for (i, row) in p.rows.iter().enumerate() {
             if row.sense == "n" || row.pair.is_some() {
@@ -398,11 +400,11 @@ impl Decisions {
             match holds(row.sense, bounds(&row.expression, &p.cols)) {
                 Verdict::Violated(_) | Verdict::Unknown
                     if holds_as_written(row.sense, &row.expression, &p.cols) => {}
-                Verdict::Violated(_) => {
-                    self.infeasible = true;
+                Verdict::Violated(gap) => {
+                    self.infeasible = Some(violated(&name(row), gap));
                     return;
                 }
-                Verdict::Unknown => self.uncertain = true,
+                Verdict::Unknown => self.uncertain.push(name(row)),
                 Verdict::Holds([lo, hi]) if lo == hi => {
                     let x = fixed.get_or_init(|| {
                         p.cols
@@ -428,18 +430,18 @@ impl Decisions {
     pub fn solve(
         &self,
         p: &mut Problem,
-        run: impl FnOnce(&Problem, bool) -> Result<Solution>,
+        run: impl FnOnce(&Problem, Option<&str>) -> Result<Solution>,
     ) -> Result<Solution> {
         for &(i, _) in &self.free {
             p.rows[i].sense = "n";
         }
-        let candidate = run(p, self.infeasible);
+        let candidate = run(p, self.infeasible.as_deref());
         for &(i, sense) in &self.free {
             p.rows[i].sense = sense;
         }
         let mut out = candidate?;
         let unknown = match out.model_status {
-            1 | 2 | 3 | 8 | 16 => self.uncertain || self.condition || self.undefined,
+            1 | 2 | 3 | 8 | 16 => !self.uncertain.is_empty() || self.condition || self.undefined,
             4 | 5 | 10 => self.condition || self.undefined,
             17..=19 => self.undefined,
             _ => false,
@@ -447,7 +449,19 @@ impl Decisions {
         if unknown {
             out.model_status = 7;
             out.solve_status = 4;
+            if !self.uncertain.is_empty() {
+                let rows = &self.uncertain[..self.uncertain.len().min(5)];
+                out.unconfirmed(&format!(
+                    "{} with only fixed variables or terms that cancel cannot be checked to 1e-6, \
+                     because terms are too large or cancel, or a function jumps: scale the model",
+                    rows.join(", ")
+                ));
+            }
             if self.condition {
+                out.unconfirmed(
+                    "terms cancel in a condition, so rounding may have left out a row or added \
+                     one: compare with a small tolerance instead of 0",
+                );
                 out.bound = None;
                 out.gap = None;
             }

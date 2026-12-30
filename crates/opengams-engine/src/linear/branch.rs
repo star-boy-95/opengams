@@ -98,6 +98,9 @@ impl<'a> Search<'a> {
     fn remaining(&self) -> f64 {
         (self.seconds - self.start.elapsed().as_secs_f64()).max(0.)
     }
+    fn out_of_nodes(&self) -> bool {
+        self.nodes >= self.nodlim && self.remaining() > 0.
+    }
     fn proof_tol(&self, value: f64) -> f64 {
         1e-9f64.min(self.absolute.max(self.relative * value.abs()))
     }
@@ -107,6 +110,7 @@ impl<'a> Search<'a> {
             model_status: ms,
             solve_status: ss,
             nodes: self.nodes,
+            node_limit: ss == 3 && self.out_of_nodes(),
             iterations: self.iterations,
             ..Default::default()
         }
@@ -411,6 +415,7 @@ impl<'a> Search<'a> {
         });
         out.iterations = self.iterations;
         out.nodes = self.nodes;
+        out.node_limit = limit && self.out_of_nodes();
         Ok(out)
     }
     fn unbounded(&mut self) -> Result<Solution> {
@@ -469,7 +474,10 @@ impl<'a> Search<'a> {
                     self.stop(7, 4)
                 }
             }
-            _ => self.stop(14, 3),
+            _ => Solution {
+                node_limit: res.node_limit,
+                ..self.stop(14, 3)
+            },
         })
     }
 }

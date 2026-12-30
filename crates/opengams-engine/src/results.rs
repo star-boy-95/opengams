@@ -1,6 +1,8 @@
 //! Model result attributes and output records. Check-only runs leave all
 //! solution fields untouched while recording the generated model.
 mod point;
+#[cfg(feature = "native")]
+mod reasons;
 pub(crate) mod report;
 mod written;
 use crate::arithmetic::{NA, number};
@@ -30,6 +32,8 @@ pub struct Solution {
     pub retry: Option<(i32, u8)>,
     /// A local optimum with directions of no clear curvature.
     pub degenerate: bool,
+    /// The search ended at its limit on nodes, not at the time limit.
+    pub node_limit: bool,
     /// The descent check ruled this point out.
     pub rejected: bool,
     /// The number of the caller's answer.
@@ -367,6 +371,10 @@ impl Runtime<'_> {
         record: bool,
         sequence: f64,
     ) -> Result<()> {
+        #[cfg(feature = "native")]
+        let explained = self.explained(&s.kind, p, result);
+        #[cfg(feature = "native")]
+        let result = explained.as_ref().unwrap_or(result);
         if record && !result.notice.is_empty() {
             self.log.warn(&result.notice);
         }

@@ -10,7 +10,7 @@ mod source;
 mod vertex;
 pub(crate) use enclosed::{Program, Row as WrittenRow};
 pub(crate) use source::{
-    cancel_copies, confirms as confirms_source, irrational, limits, relaxation, target,
+    cancel_copies, confirms as confirms_source, irrational, limits, project, relaxation, target,
     written_rows,
 };
 

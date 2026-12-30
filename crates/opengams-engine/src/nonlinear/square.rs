@@ -99,7 +99,10 @@ fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
         // Preserve the absolute check for genuine constants and flat
         // points. A spurious nonzero solver slope cannot invoke it.
         let flat = grad.terms.values().all(|g| *g == 0.);
-        let allowed = if flat && !at.gradient.is_empty() {
+        let allowed = if crate::mcp::certificate::constant(p, &r.expression) {
+            // The slope of a fixed column says nothing about the residual.
+            TOL
+        } else if flat && !at.gradient.is_empty() {
             0.
         } else {
             allowed(&grad.terms)

@@ -177,6 +177,7 @@ loop(t, level = ord(t);  Solve year using lp minimizing y;  out(t) = y.l;  stat(
                 self.assertEqual("e cannot hold within the bounds" in result.message, impossible)
                 self.assertFalse(impossible and result.has_feasible_solution)
 
+    def test_first_limit_depends_on_the_options_of_ipopt(self):
         problem = OptimizationProblem(
             "m", ProblemType.NLP, ObjSense.MIN, "z", 0, [VariableIR(0, "z", ()), VariableIR(1, "x", (), lower=0, upper=1)],
             [EquationIR(0, "e", (), EqSense.EQ, linear_coeffs={1: 1.0}, rhs=3.0)], options={"iterlim": 90000})

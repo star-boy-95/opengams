@@ -422,7 +422,7 @@ pub(crate) fn written_range(
         }
     })
 }
-fn outward_pair(exact: &Q) -> Option<[f64; 2]> {
+pub(crate) fn outward_pair(exact: &Q) -> Option<[f64; 2]> {
     let v = exact.to_f64()?;
     let rounded = rational(v)?;
     Some([
@@ -639,6 +639,23 @@ mod linear {
     /// A solver can prove the wrong linear model infeasible just as it can
     /// optimize the wrong model. Compare *coefficients* even without a point.
     pub fn changed(p: &Problem, primal: &[f64]) -> Result<bool> {
+        let origin = std::cell::OnceCell::new();
+        for row in &p.rows {
+            if row.sense != "n" && row_changed(p, row, primal, &origin)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The same for one row. `origin` keeps the point with every free
+    /// column at zero for the next one.
+    pub(crate) fn row_changed(
+        p: &Problem,
+        row: &crate::generate::Row,
+        primal: &[f64],
+        origin: &std::cell::OnceCell<Vec<f64>>,
+    ) -> Result<bool> {
         // Recognize a sum or difference of distinct literal multiples and
         // one small literal offset. The affine reconstruction already
         // checked the stack. Counting the variable occurrences against
@@ -673,105 +690,94 @@ mod linear {
             }
             offset && terms == columns
         }
-        let mut origin = None;
-        for row in &p.rows {
-            if row.sense == "n" {
-                continue;
+        let uncertain =
+            || Diagnostic::gap(row.line, "cannot bound rounding in the original equation");
+        let a = row.affine.as_ref().ok_or_else(uncertain)?;
+        let mut constant = rational(a.constant).ok_or_else(uncertain)?;
+        let mut largest = a.constant.abs();
+        let mut norm = 0.0_f64;
+        let mut extent = 0.0_f64;
+        for (&j, &coef) in &a.terms {
+            let col = &p.cols[j];
+            let start = if col.initial == 0.0 { 1.0 } else { col.initial };
+            let x = primal
+                .get(j)
+                .copied()
+                .unwrap_or(start.max(col.lo).min(col.up));
+            largest = largest.max((x * coef).abs());
+            norm = norm.max(coef.abs());
+            extent = extent.max(x.abs());
+            if col.lo == col.up {
+                constant += rational(coef).ok_or_else(uncertain)?
+                    * rational(col.lo).ok_or_else(uncertain)?;
             }
-            let uncertain =
-                || Diagnostic::gap(row.line, "cannot bound rounding in the original equation");
-            let a = row.affine.as_ref().ok_or_else(uncertain)?;
-            let mut constant = rational(a.constant).ok_or_else(uncertain)?;
-            let mut largest = a.constant.abs();
-            let mut norm = 0.0_f64;
-            let mut extent = 0.0_f64;
-            for (&j, &coef) in &a.terms {
-                let col = &p.cols[j];
-                let start = if col.initial == 0.0 { 1.0 } else { col.initial };
-                let x = primal
-                    .get(j)
-                    .copied()
-                    .unwrap_or(start.max(col.lo).min(col.up));
-                largest = largest.max((x * coef).abs());
-                norm = norm.max(coef.abs());
-                extent = extent.max(x.abs());
-                if col.lo == col.up {
-                    constant += rational(coef).ok_or_else(uncertain)?
-                        * rational(col.lo).ok_or_else(uncertain)?;
-                }
-            }
-            let mut slack = 1e-6_f64.max(1e-9 * largest);
-            if norm > 0.0 && norm < 1.0 {
-                slack = slack.min(norm * 1e-6_f64.max(1e-9 * extent));
-            }
-            let Some(mut original) = Exact::rebuild(&row.expression) else {
-                if !quadratic::affine_agreement(
-                    p,
-                    row,
-                    constant.to_f64().ok_or_else(uncertain)?,
-                    slack,
-                )
+        }
+        let mut slack = 1e-6_f64.max(1e-9 * largest);
+        if norm > 0.0 && norm < 1.0 {
+            slack = slack.min(norm * 1e-6_f64.max(1e-9 * extent));
+        }
+        let Some(mut original) = Exact::rebuild(&row.expression) else {
+            if !quadratic::affine_agreement(p, row, constant.to_f64().ok_or_else(uncertain)?, slack)
                 .ok_or_else(uncertain)?
-                {
-                    return Ok(true);
-                }
-                continue;
-            };
-            for (&j, wanted) in &original.coefficients {
-                let Some(col) = p.cols.get(j) else {
-                    return Ok(true);
-                };
-                if col.lo == col.up {
-                    original.offset += wanted * rational(col.lo).ok_or_else(uncertain)?;
-                    continue;
-                }
-                let have = a.terms.get(&j).copied().unwrap_or(0.0);
-                // A sign change can remove every improving direction
-                // even when its activity is smaller than the row slack.
-                if wanted.is_positive() != (have > 0.) || wanted.is_negative() != (have < 0.) {
-                    return Ok(true);
-                }
-                let error = (wanted - rational(have).ok_or_else(uncertain)?)
-                    .abs()
-                    .to_f64()
-                    .ok_or_else(uncertain)?;
-                if error > 1e-12 * have.abs() && error * col.lo.abs().max(col.up.abs()) > slack {
-                    return Ok(true);
-                }
-            }
-            for (&j, coef) in &a.terms {
-                let col = &p.cols[j];
-                if col.lo != col.up && !original.coefficients.contains_key(&j) && *coef != 0. {
-                    return Ok(true);
-                }
-            }
-            // For a small slope, even the spacing of the floating-point
-            // endpoints of the decimal constant can exceed the slack.
-            // Substitute zero only after establishing affinity above.
-            let value = constant.to_f64().ok_or_else(uncertain)?;
-            if slack < crate::generate::residual::ulp(value).max(1e-20) {
-                let x = origin.get_or_insert_with(|| {
-                    p.cols
-                        .iter()
-                        .map(|v| if v.lo == v.up { v.lo } else { 0. })
-                        .collect::<Vec<_>>()
-                });
-                // Even a decimal interval much narrower than one ulp may
-                // straddle the exact binary offset. Try more digits before
-                // rejecting it, with the same slack and outward rounding.
-                let exceeds = |ends: [f64; 2]| ends.into_iter().any(|v| (v - value).abs() > slack);
-                if crate::decimal::interval(&row.expression, x).is_some_and(exceeds)
-                    && (original.offset != constant
-                        || !literal_row(&row.expression, original.coefficients.len())
-                        || p.cols.iter().any(|v| v.lo == v.up)
-                        || crate::decimal::refined_interval(&row.expression, x).is_none_or(exceeds))
-                {
-                    return Ok(true);
-                }
-            }
-            if (original.offset - constant).abs() > rational(slack).ok_or_else(uncertain)? {
+            {
                 return Ok(true);
             }
+            return Ok(false);
+        };
+        for (&j, wanted) in &original.coefficients {
+            let Some(col) = p.cols.get(j) else {
+                return Ok(true);
+            };
+            if col.lo == col.up {
+                original.offset += wanted * rational(col.lo).ok_or_else(uncertain)?;
+                continue;
+            }
+            let have = a.terms.get(&j).copied().unwrap_or(0.0);
+            // A sign change can remove every improving direction
+            // even when its activity is smaller than the row slack.
+            if wanted.is_positive() != (have > 0.) || wanted.is_negative() != (have < 0.) {
+                return Ok(true);
+            }
+            let error = (wanted - rational(have).ok_or_else(uncertain)?)
+                .abs()
+                .to_f64()
+                .ok_or_else(uncertain)?;
+            if error > 1e-12 * have.abs() && error * col.lo.abs().max(col.up.abs()) > slack {
+                return Ok(true);
+            }
+        }
+        for (&j, coef) in &a.terms {
+            let col = &p.cols[j];
+            if col.lo != col.up && !original.coefficients.contains_key(&j) && *coef != 0. {
+                return Ok(true);
+            }
+        }
+        // For a small slope, even the spacing of the floating-point
+        // endpoints of the decimal constant can exceed the slack.
+        // Substitute zero only after establishing affinity above.
+        let value = constant.to_f64().ok_or_else(uncertain)?;
+        if slack < crate::generate::residual::ulp(value).max(1e-20) {
+            let x = origin.get_or_init(|| {
+                p.cols
+                    .iter()
+                    .map(|v| if v.lo == v.up { v.lo } else { 0. })
+                    .collect::<Vec<_>>()
+            });
+            // Even a decimal interval much narrower than one ulp may
+            // straddle the exact binary offset. Try more digits before
+            // rejecting it, with the same slack and outward rounding.
+            let exceeds = |ends: [f64; 2]| ends.into_iter().any(|v| (v - value).abs() > slack);
+            if crate::decimal::interval(&row.expression, x).is_some_and(exceeds)
+                && (original.offset != constant
+                    || !literal_row(&row.expression, original.coefficients.len())
+                    || p.cols.iter().any(|v| v.lo == v.up)
+                    || crate::decimal::refined_interval(&row.expression, x).is_none_or(exceeds))
+            {
+                return Ok(true);
+            }
+        }
+        if (original.offset - constant).abs() > rational(slack).ok_or_else(uncertain)? {
+            return Ok(true);
         }
         Ok(false)
     }
@@ -899,7 +905,7 @@ mod linear {
     }
 }
 #[cfg(feature = "native")]
-pub(crate) use linear::{changed, holds_as_written, verify_export};
+pub(crate) use linear::{changed, holds_as_written, row_changed, verify_export};
 
 #[cfg(test)]
 mod tests {

@@ -209,6 +209,47 @@ pub(crate) fn written_rows(p: &Problem) -> Option<Vec<enclosed::Row>> {
     Some(rows)
 }
 
+/// The nearest exact solution of the equalities with rational coefficients
+/// that changes only the given columns. With `slope` their constants count
+/// as zero. The first result tells which rows it satisfies.
+pub(crate) fn project(
+    p: &Problem,
+    mut point: Vec<Q>,
+    movable: &[bool],
+    slope: bool,
+    skip: usize,
+) -> Option<(Vec<bool>, Vec<Q>)> {
+    let mut rows = Vec::new();
+    let mut met = vec![false; p.rows.len()];
+    for (i, row) in p.rows.iter().enumerate() {
+        if row.sense == "e"
+            && i != skip
+            && let Some(mut form) = Exact::with_numbers(&row.expression, decimal)
+        {
+            if slope {
+                form.offset = Q::zero();
+            }
+            met[i] = true;
+            rows.push(form);
+        }
+    }
+    let value = |form: &Exact, point: &[Q]| form.value(|j| point.get(j).cloned());
+    let equations = rows
+        .iter()
+        .map(|form| {
+            let mut line = form.coefficients.clone();
+            line.retain(|&j, _| movable.get(j) == Some(&true));
+            Some((line, -value(form, &point)?))
+        })
+        .collect::<Option<_>>()?;
+    for (j, step) in super::solve(equations)? {
+        *point.get_mut(j)? += step;
+    }
+    rows.iter()
+        .all(|form| value(form, &point).is_some_and(|v| v.is_zero()))
+        .then_some((met, point))
+}
+
 /// A model with rational coefficients that contains every point of the
 /// written one. Each irrational row becomes a slightly weaker inequality,
 /// an equality becomes two. None if there is no such row, or if a column

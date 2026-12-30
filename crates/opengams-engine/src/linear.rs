@@ -29,14 +29,33 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
             unproven(&mut out);
         }
     }
-    if (out.model_status, out.solve_status) == (7, 4)
-        && out.primal.is_empty()
-        && ray::unbounded(p, s)
+    let open = (out.model_status, out.solve_status) == (7, 4) && out.primal.is_empty();
+    if (open || out.model_status == 3)
+        && let Some(rate) = ray::rate(p, s).or_else(|| slow_rate(p, s, &out))
     {
         out.model_status = 3;
         out.solve_status = 1;
+        out.message = format!(
+            "Model is unbounded: the objective improves by {} for each unit of the variable that \
+             moves most, without end. If that is only rounding in the coefficients, give the \
+             variables bounds",
+            crate::arithmetic::general(rate)
+        );
     }
     Ok(out)
+}
+
+/// The rate from the exact proof of an unbounded model. It also finds a
+/// direction in which the objective hardly improves.
+fn slow_rate(p: &Problem, s: &Solve, out: &Solution) -> Option<f64> {
+    use crate::proof::exact_lp::{self, Verdict};
+    if out.model_status != 3 || !small_problem(p) {
+        return None;
+    }
+    match exact_lp::solve(p, s.maximize, 1.)?.verdict {
+        Verdict::Unbounded { rate, .. } => rate.to_f64(),
+        _ => None,
+    }
 }
 
 /// How far a level can exceed what the numbers of the model explain.
@@ -308,7 +327,7 @@ fn confirm_negative(p: &Problem, s: &Solve, claim: u8) -> bool {
     if let Some(result) = exact_lp::solve(p, s.maximize, seconds) {
         match result.verdict {
             Verdict::Infeasible => return claim != 3,
-            Verdict::Unbounded { base } => {
+            Verdict::Unbounded { base, .. } => {
                 if base.len() == p.cols.len()
                     && p.cols
                         .iter()
@@ -531,6 +550,8 @@ pub(crate) fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Soluti
             c.iterations
         },
         nodes: if stats { c.nodes.max(0) } else { 0 },
+        // HiGHS calls its limit on nodes kSolutionLimit.
+        node_limit: integer && c.status == 16,
         bound: c.bound.filter(|_| stats).map(|v| sign * v + shift),
         gap: c.gap.filter(|_| stats),
         ..Default::default()
@@ -605,7 +626,7 @@ fn activity(p: &Problem, s: &Solve, out: &mut Solution) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use crate::{Job, run};
-    use serde_json::json;
+    use serde_json::{Value, json};
     #[test]
     fn a_tiny_offset_can_decide_a_whole_unit_of_objective() {
         if !opengams_native::precise::available() {
@@ -735,13 +756,74 @@ mod tests {
         }
     }
 
-    fn claims(source: &str) -> (serde_json::Value, serde_json::Value) {
+    fn claims(source: &str) -> (Value, Value) {
         let out = run(&Job {
             source: source.into(),
             ..Job::default()
         });
         let r = &out["solves"][0];
         (r["model_status"].clone(), r["objective"].clone())
+    }
+
+    #[test]
+    fn rounding_in_a_long_sum_does_not_open_a_proof() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The terms add up to 1e4 and cancel at the optimum, x(i)=i.
+        let row = "10*x(i)+sum(j,sqrt(ord(i)+ord(j))/10*x(j))";
+        let rest = "10*ord(i)+sum(j,sqrt(ord(i)+ord(j))/10*ord(j))";
+        let source = format!(
+            "set i/1*30/; alias(i,j); variables x(i),z; equations o,e(i);
+             e(i)..{row}=g={rest}; o..z=e=sum(i,{row})-sum(i,{rest});
+             model m/all/; option lp=simplex; solve m using lp min z;"
+        );
+        let (status, objective) = claims(&source);
+        assert_eq!(status, 1);
+        assert!(objective.as_f64().is_some_and(|z| z.abs() < 1e-9));
+    }
+
+    #[test]
+    fn an_unbounded_model_says_how_fast_it_improves() {
+        for (cost, rate) in [("1000*x-1000.0000000001*y", "1e-10"), ("(x+y)/4", "0.5")] {
+            let source = format!(
+                "variables x,y,z; equations o,e; o..z=e={cost}; e..x=e=y; model m/all/;
+                 solve m using lp min z;"
+            );
+            let out = run(&Job {
+                source,
+                options: crate::Options {
+                    output: crate::Output::Detailed,
+                    ..Default::default()
+                },
+            });
+            let message = out["solves"][0]["report"]["message"].as_str().unwrap();
+            let start = format!("Model is unbounded: the objective improves by {rate} for each");
+            assert!(message.starts_with(&start), "{message}");
+        }
+    }
+    #[test]
+    fn a_ray_may_change_an_equality_with_rational_coefficients() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for (cost, limit, status) in [
+            ("c(t)=e=3*x(t)-2*x(t-1)", "", 3),
+            ("c(t)=e=0.1*x(t)+7/3", "", 3),
+            ("c(t)=e=0.1*x(t)+7/3", "c.up(t)=9;", 1),
+            ("c(t)=e=0.1*x(t)+7/3", "x.up(t)=9;", 1),
+            // Without a point that meets the equalities there is no ray.
+            ("c(t)=e=x(t)-1/3", "c.lo(t)=1; c.up(t)=0.5;", 4),
+            ("c(t)=e=sqrt(2)*x(t)", "", 7),
+        ] {
+            let source = format!(
+                "set t/1*4/; positive variable x(t); variables z,c(t);
+                 equations o,e(t),f(t); o..z=e=sum(t,exp(-0.05*ord(t))*c(t));
+                 e(t)..{cost}; f(t)..x(t)=g=ord(t)/3; {limit}
+                 model m/all/; option lp=simplex; solve m using lp max z;"
+            );
+            assert_eq!(claims(&source).0, status, "{cost} {limit}");
+        }
     }
 
     #[test]
@@ -798,6 +880,26 @@ mod tests {
              e..1e-10*sqrt(2)*x+1e-10*y=g=5; model m/all/; solve m using lp min z;",
         ] {
             assert_eq!(claims(source).0, 1, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_ray_may_start_at_any_decimal_bound() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The nearest float lies below 0.7 and -0.3, and above 0.1.
+        for start in ["0.5", "0.7", "-0.3", "0.1"] {
+            for bound in ["x.lo(t)", "w.fx"] {
+                // Too many columns for the proof in exact arithmetic.
+                let source = format!(
+                    "set t/1*300/; positive variables x(t),y(t); variables w,z;
+                     equations o,e(t); o..z=e=sum(t,x(t)-0.5*y(t))+w; w.fx=0;
+                     e(t)..y(t)=g=x(t)+w; {bound}={start};
+                     model m/all/; solve m using lp max z;"
+                );
+                assert_eq!(claims(&source).0, 3, "{bound}={start}");
+            }
         }
     }
 

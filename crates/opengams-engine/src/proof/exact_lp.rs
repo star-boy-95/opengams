@@ -12,8 +12,16 @@ const RHS: usize = usize::MAX;
 
 pub(crate) enum Verdict {
     Infeasible,
-    Unbounded { base: Vec<Q> },
-    Optimal { point: Vec<Q>, duals: Vec<Q> },
+    /// The objective improves by `rate` for each unit of the column that
+    /// moves most.
+    Unbounded {
+        base: Vec<Q>,
+        rate: Q,
+    },
+    Optimal {
+        point: Vec<Q>,
+        duals: Vec<Q>,
+    },
 }
 
 pub(crate) struct Result {
@@ -302,7 +310,11 @@ impl Pivot {
             {
                 return None;
             }
-            return Some(Verdict::Unbounded { base: point });
+            let gain = direction[0].abs();
+            let others = direction[1..].iter().map(Signed::abs).max();
+            let most = others.filter(|q| !q.is_zero());
+            let rate = most.map_or_else(Q::one, |most| gain / most);
+            return Some(Verdict::Unbounded { base: point, rate });
         }
         let mut duals = vec![Q::zero(); p.rows.len()];
         for row in &self.rows {

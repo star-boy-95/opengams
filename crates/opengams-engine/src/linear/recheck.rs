@@ -202,6 +202,7 @@ struct Budget {
     nodes: i64,
     iterations: i32,
     interrupted: Option<u8>,
+    node_limit: bool,
 }
 impl Budget {
     fn attempt(
@@ -216,6 +217,7 @@ impl Budget {
         let integer = p.cols.iter().any(|v| v.integer);
         if left <= 0. || integer && nodes <= 0 {
             self.interrupted = Some(3);
+            self.node_limit = left > 0.;
             return None;
         }
         if let Some(n) = p.options.get_mut("iterlim") {
@@ -237,6 +239,7 @@ impl Budget {
         .ok()?;
         if matches!(out.solve_status, 2 | 3) {
             self.interrupted = Some(out.solve_status);
+            self.node_limit = out.node_limit;
         }
         self.nodes = self.nodes.saturating_add(out.nodes);
         self.iterations = self.iterations.saturating_add(out.iterations);
@@ -298,6 +301,7 @@ pub(super) fn check(p: &Problem, s: &Solve, mut out: Solution, start: Instant) -
         nodes: out.nodes,
         iterations: out.iterations,
         interrupted: None,
+        node_limit: out.node_limit,
     };
     let sign = if s.maximize { -1. } else { 1. };
     let mut fake = test.suspect || invalid;
@@ -373,7 +377,9 @@ pub(super) fn check(p: &Problem, s: &Solve, mut out: Solution, start: Instant) -
     }
     if start.elapsed().as_secs_f64() >= seconds {
         budget.interrupted = Some(3);
+        budget.node_limit = false;
     }
+    out.node_limit = budget.node_limit;
     out.nodes = budget.nodes;
     out.iterations = budget.iterations;
     let Some(x) = best else {
@@ -383,6 +389,7 @@ pub(super) fn check(p: &Problem, s: &Solve, mut out: Solution, start: Instant) -
             model_status: 14,
             iterations: out.iterations,
             nodes: out.nodes,
+            node_limit: out.node_limit,
             ..Default::default()
         });
     };

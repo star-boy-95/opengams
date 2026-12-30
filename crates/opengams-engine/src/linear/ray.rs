@@ -1,19 +1,26 @@
 //! Prove a model unbounded without solving its face exactly. A direction
 //! that increases every row it changes by a clear margin needs no exact
 //! arithmetic: the rounding of a coefficient cannot reverse its effect.
+//! An equality that it changes has to hold exactly, so the direction is
+//! moved onto the equalities with rational coefficients.
 use super::{Interface, raw};
 use crate::algebra::{Affine, Step};
 use crate::ast::Solve;
 use crate::generate::Problem;
-use crate::proof::certificate::written_rows;
+use crate::proof::certificate::{project, written_rows};
+use crate::proof::{decimal, outward_pair};
+use crate::rational::Q;
+use num_traits::Signed;
 
 /// Whether the objective certainly improves without limit. False only
 /// means that this simple argument does not apply.
 pub(super) fn unbounded(p: &Problem, s: &Solve) -> bool {
-    improves(p, s).is_some()
+    rate(p, s).is_some()
 }
 
-fn improves(p: &Problem, s: &Solve) -> Option<()> {
+/// How much the objective improves for each unit of the column that moves
+/// most along a direction without a limit.
+pub(super) fn rate(p: &Problem, s: &Solve) -> Option<f64> {
     let objective = p.cols.first()?;
     if objective.integer || objective.lo.is_finite() || objective.up.is_finite() {
         return None;
@@ -63,7 +70,10 @@ fn improves(p: &Problem, s: &Solve) -> Option<()> {
             _ if i == defined => upward,
             "g" => true,
             "l" => false,
-            _ => return None,
+            _ => {
+                trial.rows.push(row.replaced("e", effect));
+                continue;
+            }
         };
         let margin = if greater { -largest } else { largest };
         let effect = effect.add(Affine::column(0).scaled(margin), false);
@@ -89,6 +99,7 @@ fn improves(p: &Problem, s: &Solve) -> Option<()> {
     // Start at the allowed point next to zero. Far enough along the
     // direction every row that it changes holds. The others hold here.
     let mut start = Vec::with_capacity(p.cols.len());
+    let mut free = Vec::with_capacity(p.cols.len());
     for v in &p.cols {
         let mut x = 0f64.max(v.lo).min(v.up);
         if v.integer {
@@ -97,14 +108,40 @@ fn improves(p: &Problem, s: &Solve) -> Option<()> {
         if x < v.lo || x > v.up {
             return None;
         }
-        start.push(x);
+        free.push(!v.integer && v.lo < x && x < v.up);
+        // A bound counts as the decimal it is written as, like the rows.
+        start.push(decimal(x)?);
     }
+    let (met, start) = project(p, start, &free, false, defined)?;
+    // A column at its limit may leave it in one direction only.
+    let free: Vec<bool> = trial
+        .cols
+        .iter()
+        .zip(&direction)
+        .map(|(v, &d)| (v.lo < 0. || d > 0.) && (v.up > 0. || d < 0.))
+        .collect();
+    let direction = direction
+        .into_iter()
+        .map(Q::from_float)
+        .collect::<Option<_>>()?;
+    let (_, direction) = project(p, direction, &free, true, defined)?;
+    for ((v, x), d) in p.cols.iter().zip(&start).zip(&direction) {
+        if v.lo.is_finite() && (*x < decimal(v.lo)? || d.is_negative())
+            || v.up.is_finite() && (*x > decimal(v.up)? || d.is_positive())
+        {
+            return None;
+        }
+    }
+    let ends = |x: &[Q]| x.iter().map(outward_pair).collect::<Option<Vec<_>>>();
+    let (start, direction) = (ends(&start)?, ends(&direction)?);
+    let mut gain = 0.;
     for (i, (row, written)) in p.rows.iter().zip(written_rows(p)?).enumerate() {
-        if row.sense == "n" {
+        if row.sense == "n" || met[i] {
             continue;
         }
         let [low, high] = written.activity(&direction, false)?;
         let holds = if i == defined {
+            gain = low.abs().min(high.abs()) / slope.abs();
             if upward { low > 0. } else { high < 0. }
         } else if written.moves(&direction) {
             match row.sense {
@@ -124,5 +161,6 @@ fn improves(p: &Problem, s: &Solve) -> Option<()> {
             return None;
         }
     }
-    Some(())
+    let most = direction.iter().flatten().fold(0f64, |m, d| m.max(d.abs()));
+    Some(gain / most)
 }

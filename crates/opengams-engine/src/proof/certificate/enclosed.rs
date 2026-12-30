@@ -66,6 +66,8 @@ impl Ball {
 #[derive(Clone, Copy, Default)]
 struct Sum {
     mid: f64,
+    /// What the additions to `mid` have lost so far.
+    low: f64,
     rad: f64,
     size: f64,
     count: f64,
@@ -77,7 +79,10 @@ impl Sum {
             return;
         }
         let term = a.mid * b.mid;
-        self.mid += term;
+        let next = self.mid + term;
+        let part = next - self.mid;
+        self.low += (self.mid - (next - part)) + (term - part);
+        self.mid = next;
         self.size += term.abs();
         self.rad += a.mid.abs() * b.rad + a.rad * (b.mid.abs() + b.rad);
         self.count += 1.;
@@ -87,12 +92,16 @@ impl Sum {
         if self.count == 0. {
             return Ball::default();
         }
-        // Each product and each addition loses at most half an EPSILON of
-        // the sum of the sizes. The factor covers the error of this bound
-        // itself. The last term is for products that underflow.
-        let lost = self.size * f64::EPSILON * (self.count + 1.);
+        // Each product loses at most half an EPSILON of its size, and so
+        // does the last addition here. Of the losses in `low`, each at most
+        // half an EPSILON of the sum of the sizes, only their own sum is
+        // rounded. The factor covers the error of this bound itself. The
+        // last term is for products that underflow.
+        let small = self.count * f64::EPSILON;
+        let lost = self.size * (f64::EPSILON + small * small);
         let rad = (self.rad + lost) * (1. + 1e-6) + self.count * 4. * f64::MIN_POSITIVE;
-        Ball { mid: self.mid, rad }
+        let mid = self.mid + self.low;
+        Ball { mid, rad }
     }
 }
 
@@ -141,24 +150,24 @@ impl Row {
     }
 
     /// The range of the row's activity at a point, with or without its
-    /// constant term.
-    pub(crate) fn activity(&self, x: &[f64], constant: bool) -> Option<[f64; 2]> {
+    /// constant term. The point is known within the ends for each column.
+    pub(crate) fn activity(&self, x: &[[f64; 2]], constant: bool) -> Option<[f64; 2]> {
         let mut sum = Sum::default();
         if constant {
             sum.add(self.offset, Ball::exact(1.));
         }
         for &(j, a) in &self.terms {
-            sum.add(a, Ball::exact(*x.get(j)?));
+            sum.add(a, Ball::new(*x.get(j)?)?);
         }
         let ball = sum.ball();
         let ends = [ball.lower(), ball.upper()];
         ends.iter().all(|v| v.is_finite()).then_some(ends)
     }
 
-    pub(crate) fn moves(&self, direction: &[f64]) -> bool {
+    pub(crate) fn moves(&self, direction: &[[f64; 2]]) -> bool {
         self.terms
             .iter()
-            .any(|&(j, _)| direction.get(j).is_none_or(|&d| d != 0.))
+            .any(|&(j, _)| direction.get(j).is_none_or(|&d| d != [0.; 2]))
     }
 
     /// The same row for columns that are numbered from one, with a column
