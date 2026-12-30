@@ -42,7 +42,7 @@ fn candidate(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
             return simplex::verified(p, s);
         }
         let out = branch::solve(p, s)?;
-        if requested == "auto" && out.model_status == 1 && p.cols.iter().any(|v| v.integer) {
+        if out.model_status == 1 && p.cols.iter().any(|v| v.integer) {
             recheck::check(p, s, out, start)
         } else {
             Ok(out)
@@ -58,13 +58,17 @@ fn candidate(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     } else {
         Interface::Highs
     };
-    let mut out = external(p, s, interface)?;
+    let (mut out, settled) = external(p, s, interface)?;
     let discrete = p.cols.iter().any(|v| v.integer);
     if out.model_status == 1 && discrete {
         // The provisional point may have a nearly closed switch carrying
         // flow. Challenge it before the final gate so a verified replacement
         // can still be returned within the original limits.
+        let first = out.primal.clone();
         out = recheck::check(p, s, out, start)?;
+        if !settled && out.primal == first {
+            unproven(&mut out);
+        }
     }
     if matches!(out.model_status, 1 | 8)
         && crate::proof::verify_export(p, &out, s.maximize, s.line).is_err()
@@ -139,7 +143,9 @@ fn confirm_negative(p: &Problem, s: &Solve, claim: u8) -> bool {
     branch::solve(&check, s).is_ok_and(|out| out.model_status == claim)
 }
 
-fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
+/// A verified candidate, and whether its value is settled. If not, it may
+/// stand only if a recheck finds another point.
+fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<(Solution, bool)> {
     let mut out = raw(p, s, interface)?;
     if matches!(out.model_status, 3 | 4 | 10)
         && (crate::proof::changed(p, &[])? || !confirm_negative(p, s, out.model_status))
@@ -147,56 +153,54 @@ fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
         unproven(&mut out);
     }
     if out.model_status != 1 {
-        return Ok(out);
+        return Ok((out, true));
     }
     let gap = |why: &str| Diagnostic::gap(s.line, why);
     let z = out.objective.ok_or_else(|| gap("missing objective"))?;
     let proof = Certificate::new(p, s.maximize, z)
         .ok_or_else(|| gap("cannot reconstruct optimality certificate"))?;
     let confirmed = if p.cols.iter().any(|v| v.integer) {
-        proof
-            .mip(
-                p,
-                &mut out,
-                |fixed| {
-                    let mut lp = p.clone();
-                    for (j, v) in lp.cols.iter_mut().enumerate() {
-                        if v.integer
-                            && let Some(x) = fixed
-                        {
-                            let val = x.get(j)?.round().to_f64()?;
-                            v.lo = val;
-                            v.up = val;
-                        }
-                        v.integer = false;
+        proof.mip(
+            p,
+            &mut out,
+            |fixed| {
+                let mut lp = p.clone();
+                for (j, v) in lp.cols.iter_mut().enumerate() {
+                    if v.integer
+                        && let Some(x) = fixed
+                    {
+                        let val = x.get(j)?.round().to_f64()?;
+                        v.lo = val;
+                        v.up = val;
                     }
-                    let mut candidate = raw(&lp, s, interface).ok()?;
-                    if candidate.model_status != 1 {
-                        return None;
-                    }
-                    Certificate::new(&lp, s.maximize, candidate.objective?)?.lp(&lp, &mut candidate)
-                },
-                |exact, seconds| {
-                    let mut check = p.clone();
-                    if exact {
-                        check.options.insert("optca".into(), 0.);
-                        check.options.insert("optcr".into(), 0.);
-                    }
-                    if seconds <= 0. {
-                        return None;
-                    }
-                    check.options.insert("reslim".into(), seconds);
-                    branch::solve(&check, s).ok()
-                },
-            )
-            .is_some()
+                    v.integer = false;
+                }
+                let mut candidate = raw(&lp, s, interface).ok()?;
+                if candidate.model_status != 1 {
+                    return None;
+                }
+                Certificate::new(&lp, s.maximize, candidate.objective?)?.lp(&lp, &mut candidate)
+            },
+            |exact, seconds| {
+                let mut check = p.clone();
+                if exact {
+                    check.options.insert("optca".into(), 0.);
+                    check.options.insert("optcr".into(), 0.);
+                }
+                if seconds <= 0. {
+                    return None;
+                }
+                check.options.insert("reslim".into(), seconds);
+                branch::solve(&check, s).ok()
+            },
+        )
     } else {
-        proof.lp(p, &mut out).is_some()
+        proof.lp(p, &mut out).map(|_| true)
     };
-    if !confirmed {
+    if confirmed.is_none() {
         unproven(&mut out);
     }
-    Ok(out)
+    Ok((out, confirmed.unwrap_or(true)))
 }
 
 fn restore_primal(values: &[f64], scales: &scaling::Scales) -> Vec<f64> {
@@ -608,6 +612,19 @@ mod tests {
             assert_eq!(record["model_status"], expected.0, "{out}");
             assert_eq!(record["solve_status"], expected.1, "{out}");
         }
+    }
+
+    #[test]
+    fn an_explicit_search_rechecks_a_rounded_switch() {
+        let source = "binary variable x; positive variable y; variable z; y.up=10;
+            equations o,d,c; o..z=e=1000*x+y; d..y=g=5e-8; c..y=l=1e8*x;
+            model m/all/; option mip=bnb; solve m using mip min z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let r = &out["solves"][0];
+        assert_eq!(r["objective"], 1000.00000005, "{r}");
     }
 
     #[test]

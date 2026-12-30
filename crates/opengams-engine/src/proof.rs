@@ -283,7 +283,6 @@ impl Exact {
         }
         stack.pop()
     }
-    #[cfg(feature = "native")]
     fn value(&self, mut read: impl FnMut(usize) -> Option<Q>) -> Option<Q> {
         let mut value = self.offset.clone();
         for (&j, coeff) in &self.coefficients {
@@ -511,7 +510,6 @@ pub fn exactly_zero(ops: &[Step]) -> bool {
     Exact::rebuild(ops).is_some_and(|x| x.constant() && x.offset.is_zero())
 }
 
-#[cfg(feature = "native")]
 fn violates(sense: &str, v: &Q, tol: &Q) -> bool {
     match sense {
         "l" => v > tol,
@@ -668,15 +666,13 @@ mod linear {
 
     /// Large decimal coefficients that balance as written can miss by
     /// several units in the last place once each is rounded to binary.
-    /// The program contains the decimals. A row holds if both its source
-    /// and its collected form hold for them exactly, without a tolerance.
+    /// The program contains the decimals. A row holds if its source does
+    /// for them exactly, without a tolerance. Collecting terms can round
+    /// again, so the collected row is no better witness.
     pub(crate) fn holds_as_written(row: &crate::generate::Row, x: &[f64]) -> bool {
-        let holds = |form: Option<Exact>| {
-            form.and_then(|f| f.value(|j| decimal(*x.get(j)?)))
-                .is_some_and(|v| !violates(row.sense, &v, &Q::zero()))
-        };
-        holds(Exact::with_numbers(&row.expression, decimal))
-            && holds(row.affine.as_ref().and_then(Exact::collected))
+        Exact::with_numbers(&row.expression, decimal)
+            .and_then(|f| f.value(|j| decimal(*x.get(j)?)))
+            .is_some_and(|v| !violates(row.sense, &v, &Q::zero()))
     }
 
     // Test both the original and the generated equation in exact binary
