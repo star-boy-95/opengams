@@ -8,8 +8,8 @@
 | public | 304 | 276 | 16 | 12 | 285 | 0 | 0/292 | 146/146 |
 | random | 5000 | 5000 | 0 | 0 | 5000 | 0 | 0/5000 | 5000/5000 |
 | random-review | 5000 | 4852 | 148 | 0 | 4852 | 0 | 0/5000 | 1250/1250 |
-| models | 7323 | 6989 | 330 | 4 | 6998 | 0 | 1/7320 | 1279/1313 |
-| ordinary | 800 | 635 | 165 | 0 | 677 | 0 | 0/800 | 800/800 |
+| models | 7323 | 6989 | 331 | 3 | 6999 | 0 | 1/7320 | 1279/1313 |
+| ordinary | 800 | 613 | 187 | 0 | 656 | 0 | 0/800 | 800/800 |
 | listings | 256 | 256 | 0 | 0 | 256 | 0 | 0/256 | 64/64 |
 | steel | 1 | 1 | 0 | 0 | 1 | 0 | 0/1 | 1/1 |
 | manage | 4 | 4 | 0 | 0 | 4 | 0 | 0/4 | 4/4 |
@@ -69,7 +69,7 @@ computed subscripts. For the cancellation cases the exact maximum
 is known from the sign of a perturbation. The independent check
 found 122 incorrect Python and 0 incorrect Rust verdicts in 625 cases.
 Withholding a Python verdict still counts as a comparison difference.
-In 118 ordinary programs only Rust states a verdict. Python confirms
+In 139 ordinary programs only Rust states a verdict. Python confirms
 each of them once the conditions of the model are computed beforehand
 as data, or without a gap. These are not flagged as claims.
 Of 175 published steel percentages, 58 are within half a unit of the last
@@ -88,7 +88,6 @@ A matching refusal is a completed comparison. Ordinary differences and
 engine failures remain separate from this list.
 
 - **Missing Python observation** — 15 (models 3, public 12). Measure separately before attributing a Rust gap.
-- **Other engine gaps** — 1 (models 1). Review the first unsupported operation in each replay.
 
 ## Solve claims
 
@@ -201,17 +200,19 @@ These verdicts are written by hand and kept by the report.
 - **models, 2: a statement after a table without a semicolon.** Python drops
   `alias(i,j);` or `loop(...);` without a word. Rust refuses the program.
 - **models, 8 single programs.** In `units.25` Rust withholds a local optimum.
-  `mutate.47` stops as unsupported at a square system whose infeasibility Rust
-  cannot confirm, where Python withholds. `reduced.nlp_units` and `cge.14`
+  `mutate.47` differs in the sign of a rounding error of 7e-15. `reduced.nlp_units` and `cge.14`
   differ in a level or marginal near 0, `mutate.33` in the sign of a zero and
   `mutate.93` in the order of labels after an error. Another early error is
   reported in `mutate.245` and `mutate.847`.
 - **models, 3 without a comparison.** Python stops with an internal error or at
   the time limit.
-- **ordinary, 118: Rust states a verdict, Python withholds.** Python doubts a
-  condition such as `$(sin(a(i)) > 0)` even where the sine of 0 is exact, and an
-  `or` whose certain side settles it. The other 5 programs name another solver
-  (2) or differ in last digits within the tolerance (3).
+- **ordinary, 139: Rust states a verdict, Python withholds.** Python 0.6.4
+  doubts conditions such as `sum(j, s(j)) >= 1` on shares, `$(sin(a(i)) > 0)`
+  even where the sine of 0 is exact, and an `or` whose certain side settles it.
+  The code of 0.6.5 gives the same statuses as Rust in 137 of them. In the other
+  2 it leaves the gap of an integer transport model open and Rust proves the
+  optimum. The other 5 programs name another solver (2) or differ in last
+  digits within the tolerance (3).
 - **public, 7 different.** `39920a78` and `055a7d74` depend on the number of
   processor cores, which HiGHS uses to choose its path. With equal numbers
   both engines agree. `fffe814f`, `f7d329e1` and `fbfbf34d` end at a time

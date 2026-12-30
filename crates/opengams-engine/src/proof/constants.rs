@@ -265,6 +265,47 @@ fn gap_text(gap: f64) -> String {
     }
 }
 
+/// Whether a side of a comparison is ordinary arithmetic on data, such as
+/// a sum of shares. Its floats decide then, as in GAMS. It is not when its
+/// terms cancel, when one is lost beside a much larger one, or when it has
+/// anything but + - * /.
+pub(crate) fn ordinary(ops: &[Step]) -> bool {
+    // Each value with a bound on its error.
+    let mut stack: Vec<(f64, f64)> = Vec::new();
+    for &step in ops {
+        let op = match step {
+            Step::Number(x) => {
+                stack.push((x, 0.));
+                continue;
+            }
+            Step::Binary(op) => op,
+            _ => return false,
+        };
+        let (Some((b, other)), Some((a, error))) = (stack.pop(), stack.pop()) else {
+            return false;
+        };
+        let (value, error) = match op {
+            Op::Add | Op::Sub => {
+                let value = if op == Op::Add { a + b } else { a - b };
+                let least = a.abs().min(b.abs());
+                if least != 0. && 2.3e-16 * value.abs() > 1e-6 * least {
+                    return false;
+                }
+                (value, error + other)
+            }
+            Op::Mul => (a * b, a.abs() * other + (b.abs() + other) * error),
+            Op::Div if b.abs() > 2. * other => {
+                let value = a / b;
+                (value, 2. * (error + value.abs() * other) / b.abs())
+            }
+            _ => return false,
+        };
+        stack.push((value, 1.01 * error + 2.3e-16 * value.abs() + 1e-300));
+    }
+    matches!(stack[..], [(value, error)]
+        if value.is_finite() && error <= 1e-12 * value.abs() + 1e-290)
+}
+
 /// Whether the difference in the original comparison has the sign that
 /// was found. An interval containing zero cannot decide a branch unless
 /// it is a singleton.
@@ -498,5 +539,24 @@ mod tests {
         assert_eq!(gap_text(0.000010000000125), "1e-05");
         assert_eq!(gap_text(0.123456789), "0.123457");
         assert_eq!(gap_text(100000.), "100000");
+    }
+    #[test]
+    fn ordinary_arithmetic_neither_cancels_nor_loses_a_term() {
+        let [add, sub, mul, div] = [Op::Add, Op::Sub, Op::Mul, Op::Div].map(Binary);
+        let n = Number;
+        for (ops, expected) in [
+            (vec![n(1. / 7.), n(2. / 7.), add, n(4. / 7.), add], true),
+            (vec![n(1.), n(3.), div, n(3.), mul], true),
+            (vec![n(0.), n(1e16), add], true),
+            (vec![n(0.3), n(0.2), sub], true),
+            (vec![n(0.3), n(0.1), n(3.), mul, sub], false),
+            (vec![n(1e16), n(1.), add], false),
+            (vec![n(1.), n(0.3), n(0.3), sub, div], false),
+            (vec![n(1.), n(f64::INFINITY), add], false),
+            (vec![n(2.), Function("sqrt")], false),
+            (vec![n(2.), n(2.), Binary(Op::Pow)], false),
+        ] {
+            assert_eq!(ordinary(&ops), expected, "{ops:?}");
+        }
     }
 }
