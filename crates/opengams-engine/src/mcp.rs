@@ -93,7 +93,7 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
     let verified = certificate::solved(p, &x);
     let (model_status, solve_status) = if verified {
         (1, 1)
-    } else if certificate::undecided(p, &x) {
+    } else if certificate::undecided(p, &x) || status == 1 && certificate::misled(p, &x) {
         (7, 4)
     } else if status == 1 {
         (5, 1)

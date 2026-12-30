@@ -36,17 +36,34 @@ fn step(v: &Column) -> f64 {
 /// a different variable pinned at its bound cannot mask a violation. One
 /// on a different variable between its bounds excuses a residual that is
 /// small against the terms of the equation at this point, not another.
+/// Every slope that widens the tolerance must belong to the written row.
 pub(crate) fn zero_tolerance(p: &Problem, r: &Row, grad: &BTreeMap<usize, f64>, x: &[f64]) -> f64 {
+    let mut grad = grad.clone();
+    let mut seen = Vec::new();
+    loop {
+        let (allowed, by) = tolerance(p, r, &grad, x);
+        let own = r.pair.filter(|j| grad.contains_key(j));
+        let next = by.into_iter().chain(own).find(|j| !seen.contains(j));
+        let Some(j) = next else { return allowed };
+        seen.push(j);
+        if let Some(most) = r.lost_slope(x, j, grad[&j]) {
+            grad.insert(j, most);
+        }
+    }
+}
+
+/// The tolerance, and the column whose slope decides it.
+fn tolerance(p: &Problem, r: &Row, grad: &BTreeMap<usize, f64>, x: &[f64]) -> (f64, Option<usize>) {
     let own = r.pair;
     if own.is_none()
         && r.affine
             .as_ref()
             .is_some_and(|a| a.terms.keys().all(|&j| p.cols[j].lo == p.cols[j].up))
     {
-        return TOL;
+        return (TOL, None);
     }
     let limit = own.map_or(TOL, |j| step(&p.cols[j]));
-    let (mut inside, mut any) = (0f64, 0f64);
+    let (mut inside, mut any) = ((0f64, None), (0f64, None));
     let mut change_own = 0f64;
     for (&j, &g) in grad {
         let v = &p.cols[j];
@@ -54,24 +71,28 @@ pub(crate) fn zero_tolerance(p: &Problem, r: &Row, grad: &BTreeMap<usize, f64>, 
             continue;
         }
         let change = g.abs() * step(v).min(limit);
-        any = any.max(change);
+        if change > any.0 {
+            any = (change, Some(j));
+        }
         if own == Some(j) {
             change_own = change;
         }
-        if own == Some(j) || v.lo < x[j] && x[j] < v.up {
-            inside = inside.max(change);
+        if (own == Some(j) || v.lo < x[j] && x[j] < v.up) && change > inside.0 {
+            inside = (change, Some(j));
         }
     }
-    let allowed = TOL.min(if inside == 0. { any } else { inside });
+    let (change, by) = if inside.0 == 0. { any } else { inside };
+    let allowed = TOL.min(change);
     if own.is_none() || allowed <= change_own {
-        return allowed;
+        return (allowed, by);
     }
     let terms = grad
         .iter()
         .map(|(&j, &g)| (g * x[j]).abs())
         .fold(r.rhs.abs(), f64::max)
         .max(uncertainty::peak(r, x).unwrap_or(f64::INFINITY));
-    allowed.min(change_own.max(TOL * terms).max(1e-3 * TOL))
+    let allowed = allowed.min(change_own.max(TOL * terms).max(1e-3 * TOL));
+    (allowed, by)
 }
 
 fn allowance(dist: f64, near: f64, tol: f64) -> f64 {
@@ -168,6 +189,22 @@ fn check(p: &Problem, x: &[f64], last_digit: bool, first: bool) -> Option<Failur
     Some(failures)
 }
 
+/// Whether the search saw a slope that the written equations do not have.
+/// Such a point is no evidence that they have no solution.
+pub(crate) fn misled(p: &Problem, x: &[f64]) -> bool {
+    p.rows.iter().any(|r| {
+        r.evaluate(x).is_some_and(|at| {
+            let norm = at.gradient.values().fold(0f64, |m, g| m.max(g.abs()));
+            let mut slopes = at.gradient.iter();
+            slopes.any(|(&j, &g)| {
+                p.cols[j].lo != p.cols[j].up
+                    && g.abs() > 1e-9 * norm
+                    && r.lost_slope(x, j, g).is_some()
+            })
+        })
+    })
+}
+
 pub(crate) fn failures(p: &Problem, x: &[f64]) -> Option<Failures> {
     check(p, x, false, false)
 }
@@ -228,6 +265,32 @@ mod tests {
         assert!(solved(&p, &[0.]));
         p.rows[0].expression = vec![Variable(0), Number(-0.5), Binary(Op::Pow)];
         assert!(!solved(&p, &[1e-14]));
+    }
+
+    #[test]
+    fn a_slope_lost_to_cancellation_does_not_widen_the_tolerance() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The only solution is p = 1. Binary64 sees the slope -1.
+        let run = |term: &str, start: f64| {
+            let out = crate::run(&crate::Job {
+                source: format!(
+                    "positive variable p; equation e; p.l={start};
+                     e.. 1e-8*({term}-1)+(1e16+1-1e16-1)*p=e=0;
+                     model m/e.p/; option mcp=mcp; solve m using mcp;"
+                ),
+                ..Default::default()
+            });
+            out["solves"][0].clone()
+        };
+        for start in [0.5, 1.] {
+            let result = run("p", start);
+            assert_eq!(result["model_status"], 1, "{result}");
+            assert!((result["primal"][0].as_f64().unwrap() - 1.).abs() < 1e-3);
+        }
+        // The search itself is misled here. It must not claim anything.
+        assert_eq!(run("sqr(p)", 0.5)["model_status"], 7);
     }
 
     #[test]

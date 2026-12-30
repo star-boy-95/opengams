@@ -54,14 +54,18 @@ fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
         let Some(at) = r.evaluate(x) else {
             return Ok(Verdict::Undefined);
         };
-        // The folded gradient sets the scale. Only the interval of the
+        // The gradient sets the scale. Only the interval of the
         // equation as written judges a root. A large cancelled offset
         // can leave the solver's reported activity far from zero.
         let [lo, hi] = crate::proof::written_range(p, r, x)
             .ok_or_else(|| Diagnostic::gap(r.line, "cannot enclose original CNS equation"))?;
         let (mut norm, mut unit, mut last) = (0f64, TOL, 0f64);
+        let exact = lo == 0. && hi == 0.;
         for (&j, &g) in at.gradient.iter() {
-            norm = norm.max(g.abs());
+            // Only a slope of the written row widens the tolerance.
+            if !exact && g.abs() > norm {
+                norm = norm.max(r.lost_slope(x, j, g).unwrap_or(g.abs()));
+            }
             unit = unit.max(1e-9 * x[j].abs());
             if p.cols[j].lo != p.cols[j].up {
                 last += g.abs() * ulp(x[j]);
@@ -208,6 +212,29 @@ mod tests {
             assert_eq!(record["solver"], "mcp");
             assert!(record["duals"].as_array().unwrap().is_empty());
             assert!(record["reduced_costs"].as_array().unwrap().is_empty());
+        }
+    }
+    #[test]
+    fn a_slope_lost_to_cancellation_does_not_confirm_a_root() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        // The only root is p = 1. Binary64 sees the slope -1.
+        for term in ["p", "sqr(p)"] {
+            let out = run(&Job {
+                source: format!(
+                    "variable p; equation e; p.l=0.5; p.lo=0;
+                     e.. 1e-8*({term}-1)+(1e16+1-1e16-1)*p=e=0;
+                     model m/e/; solve m using cns;"
+                ),
+                ..Default::default()
+            });
+            let result = &out["solves"][0];
+            let level = result["primal"][0].as_f64().unwrap_or(0.);
+            assert!(
+                result["model_status"] != 16 || (level - 1.).abs() < 1e-3,
+                "{out}"
+            );
         }
     }
     #[test]
