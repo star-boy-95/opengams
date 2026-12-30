@@ -1071,12 +1071,9 @@ impl Parser<'_> {
                 }
                 Expr::Number(value)
             }
-            Kind::Number => Expr::Number(arithmetic::literal(
-                &token.text,
-                line,
-                self.source.modes(line),
-                false,
-            )?),
+            Kind::Number => {
+                Expr::Number(arithmetic::constant(&token.text, line, self.source, false)?)
+            }
             Kind::Text => Expr::Text(token.text),
             Kind::Name => {
                 let name = token.text.to_ascii_lowercase();

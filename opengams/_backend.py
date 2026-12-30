@@ -158,7 +158,7 @@ def _start(rt):
     return start | {"carry": rt.carry} if start != encode(type(ctx)()) else None
 
 
-def run(rt, source, *, manage_targets=None, on_report=None):
+def run(rt, source, *, manage_targets=None, on_report=None, annual_retry=False):
     """Run the program in Rust, or return None if Python has to run it."""
     callbacks = None
     if (rt.solve_callback is not None or rt.record_solve is not None) and manage_targets is None:
@@ -167,7 +167,8 @@ def run(rt, source, *, manage_targets=None, on_report=None):
         callbacks = Callbacks(rt)
     try:
         out = _attempt(
-            rt, source, manage_targets, callbacks, talk=True, output="summary" if on_report else "detailed", packed=True
+            rt, source, manage_targets, callbacks, talk=True, output="summary" if on_report else "detailed", packed=True,
+            annual_retry=annual_retry,
         )
     finally:
         if callbacks:
@@ -291,8 +292,9 @@ class _Repeated(logging.Filter):
         self.thread = threading.get_ident()
 
     def filter(self, record):
-        if self.said and threading.get_ident() == self.thread and record.getMessage() == self.said[0]:
-            self.said.popleft()
+        if threading.get_ident() == self.thread and (message := record.getMessage()) in self.said:
+            while self.said.popleft() != message:  # Python says it in other words or through another logger
+                pass
             return False
         return True
 
@@ -403,9 +405,9 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, talk=False, **opti
 
     said = []
 
-    def say(text):
+    def say(text, warning):
         said.append(text)
-        logger.info("%s", text)
+        logger.log(logging.WARNING if warning else logging.INFO, "%s", text)
 
     out = invoke(engine, payload, host, say)
     if "unsupported" in out and "error" not in out:

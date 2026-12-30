@@ -24,6 +24,10 @@ pub struct Solution {
     pub solver: String,
     /// Additional diagnostics for host-facing solve reports.
     pub message: String,
+    /// Why another solver than the requested one ran.
+    pub notice: String,
+    /// Iterations and model status of an additional attempt.
+    pub retry: Option<(i32, u8)>,
     /// A local optimum with directions of no clear curvature.
     pub degenerate: bool,
     /// The descent check ruled this point out.
@@ -47,6 +51,10 @@ pub struct Solution {
 }
 
 impl Solution {
+    pub fn optimal(&self) -> bool {
+        matches!(self.model_status, 1 | 2 | 16)
+    }
+
     pub fn checked_model() -> Self {
         Self {
             solver: "check-only".into(),
@@ -349,6 +357,9 @@ impl Runtime<'_> {
         record: bool,
         sequence: f64,
     ) -> Result<()> {
+        if record && !result.notice.is_empty() {
+            self.log.warn(&result.notice);
+        }
         let times = self.solve_times(self.loads, observed, s.line)?;
         self.loads += 1;
         let model = |rt: &mut Self| -> Result<()> {

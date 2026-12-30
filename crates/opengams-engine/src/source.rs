@@ -93,6 +93,13 @@ impl Source {
         }
         err
     }
+    /// Tell the user about a place in the program that is no error.
+    pub(crate) fn warn(&self, what: Diagnostic) {
+        let at = self.locate(what);
+        let file = at.file.map(|name| name + ", ").unwrap_or_default();
+        let text = format!("{file}line {}: {}", at.line, at.message);
+        self.messages.warn(&text);
+    }
     pub fn modes(&self, line: usize) -> Modes {
         self.modes
             .get(line.saturating_sub(1))
@@ -927,6 +934,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         tag: tag.to_owned(),
                         active: false,
                         taken: !parent,
+                        has_else: false,
                     };
                     if parent {
                         let stripped = comments.strip(rest, line, modes);
@@ -964,6 +972,12 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                             )?;
                         }
                     } else {
+                        if b.has_else {
+                            // The first $else has already decided the block.
+                            let what = fail(&format!("${name} after $else is never used"));
+                            result.warn(result.location(what, frame.id));
+                        }
+                        b.has_else |= kind == "else";
                         b.active = false;
                         if !b.taken {
                             let expanded = vars.expand(

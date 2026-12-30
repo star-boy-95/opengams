@@ -1,7 +1,7 @@
 //! GAMS extended-range arithmetic. Only the storage and execution layers
 //! interpret the sign of zero and the two distinct NaN payloads.
 use crate::error::{Diagnostic, Result, quoted};
-use crate::source::{Mode, Modes};
+use crate::source::{Mode, Modes, Source};
 use serde_json::{Value, json};
 use std::cmp::Ordering;
 
@@ -69,6 +69,20 @@ pub fn number(x: f64) -> Value {
     } else {
         json!(x)
     }
+}
+
+/// A number of the program. Very small ones get the warning of GAMS.
+pub fn constant(text: &str, line: usize, source: &Source, data: bool) -> Result<f64> {
+    let modes = source.modes(line);
+    let x = literal(text, line, modes, data)?;
+    if modes.has(Mode::Digit) && x != 0. && x.abs() <= 1e-275 {
+        let what = format!(
+            "very small exponent in {} (GAMS warning 595)",
+            quoted(text.trim())
+        );
+        source.warn(Diagnostic::parse(line, 0, what));
+    }
+    Ok(x)
 }
 
 pub fn literal(text: &str, line: usize, modes: Modes, data: bool) -> Result<f64> {

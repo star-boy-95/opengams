@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **The Rust engine ignored the environment of the process** in `%sysenv.NAME%` and `$if setenv NAME`. The text `%sysenv.NAME%` stayed in the program without an error.
+- **MANAGE with the Rust engine** now gives a year that has failed twice one more attempt with a stricter IPOPT setting, as with the Python engine.
+- With the Rust engine, the solver message says again if another solver than the requested one ran, and warnings go through Python's `logging` as warnings. The warnings for very small numbers after `$onDigit` and for a second `$else` were missing.
+- After a run in the Rust engine, equations written from Python (`save_ogdx`, GDX) had extra records without any value.
+- If a `Model` statement fails in the Rust engine, the caller no longer finds some of its models declared.
 
 ## [0.7.0] - 2026-12-30
 

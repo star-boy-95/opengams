@@ -73,8 +73,8 @@ def main():
             result.flush()
             return lines.get().decode()
 
-        def say(text):
-            result.write(json.dumps({"say": text}).encode() + b"\n")
+        def say(text, warning):
+            result.write(json.dumps({"say": text, "warning": warning}).encode() + b"\n")
             result.flush()
 
         while True:

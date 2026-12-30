@@ -229,7 +229,7 @@ impl Runtime<'_> {
             ));
         }
         self.log
-            .push(format!("executeTool: {message} and was left out"));
+            .keep(format!("executeTool: {message} and was left out"), true);
         Ok(())
     }
 

@@ -5,7 +5,6 @@ use crate::error::{Diagnostic, Result, quoted};
 use crate::generate::Problem;
 use crate::results::Solution;
 use crate::runtime::Runtime;
-use std::io::Write;
 
 const REGISTERED: &[&str] = &[
     "auglag", "bnb", "bonmin", "clarabel", "glpk", "highs", "ipopt", "mcp", "minlp", "scip",
@@ -102,13 +101,13 @@ fn error(msg: String) -> Diagnostic {
 /// can replace model options or select a different solver.
 #[derive(Clone)]
 pub(crate) struct Solver {
-    name: String,
+    pub(super) name: String,
     /// Installed only for the host, which then has to run the program.
     foreign: bool,
     /// The host has an IPOPT that this library cannot load.
     host_ipopt: bool,
     pub(super) targets: Option<crate::IpoptTolerances>,
-    ipopt: crate::IpoptOptions,
+    pub(super) ipopt: crate::IpoptOptions,
 }
 
 impl Runtime<'_> {
@@ -273,7 +272,7 @@ impl Solver {
                 )));
             }
         }
-        let result = match self.backend(problem_kind, p, requested) {
+        let mut result = match self.backend(problem_kind, p, requested) {
             // What a solver or its checks cannot decide is the outcome of
             // this solve. The program goes on.
             Err(e) if e.kind == "Unsupported" && !e.missing => Solution {
@@ -286,10 +285,7 @@ impl Solver {
             result => result?,
         };
         if substitute.is_some() {
-            // The reference logs this warning separately from the model's
-            // output and reports the real solver in its solve record.
-            let _ = writeln!(
-                std::io::stderr().lock(),
+            result.notice = format!(
                 "Requested solver {} is not available; using '{}' instead",
                 quoted(name),
                 result.solver
