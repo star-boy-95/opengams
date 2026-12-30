@@ -247,7 +247,18 @@ impl<'a> Equations<'a> {
     /// Follow Newton steps. The next step with the same factors, not the
     /// residual, judges a trial point. So the units of the rows and their
     /// curvature far from the solution do not matter.
-    fn search(&mut self, start: Vec<f64>) -> std::result::Result<Option<Root>, Stop> {
+    fn search(&mut self, start: Vec<f64>) -> Option<Root> {
+        let mut best = None;
+        let end = self.follow(start, &mut best);
+        // A limit, or a singular matrix, can also end the last refinement.
+        end.ok().flatten().or(best)
+    }
+
+    fn follow(
+        &mut self,
+        start: Vec<f64>,
+        best: &mut Option<Root>,
+    ) -> std::result::Result<Option<Root>, Stop> {
         let Some(mut at) = self.at(start) else {
             return Ok(None);
         };
@@ -268,6 +279,14 @@ impl<'a> Equations<'a> {
             // few more digits cost little so close to the root.
             if residual < RESIDUAL && (residual <= ROUNDING || residual > last / 1.5) {
                 return Ok(Some(found(at, 0.)));
+            }
+            if residual < RESIDUAL {
+                *best = Some(Root {
+                    x: at.x.clone(),
+                    steps,
+                    residual,
+                    step: 0.,
+                });
             }
             last = residual;
             let Some(linear) = self.linear(&at, matrix, row_scale)? else {
@@ -332,7 +351,7 @@ pub(crate) fn root<'a>(
     line: usize,
     start: Vec<f64>,
 ) -> Option<(Option<Vec<f64>>, i32)> {
-    let root = equations(p, rows, line)?.search(start).ok()??;
+    let root = equations(p, rows, line)?.search(start)?;
     let found = root.residual <= super::TOL;
     Some((found.then_some(root.x), root.steps))
 }
@@ -370,7 +389,7 @@ pub(super) fn attempt(p: &Problem, s: &Solve) -> Attempt {
     let Some(mut system) = equations(p, equalities.clone(), s.line) else {
         return result;
     };
-    let root = system.search(start.clone()).ok().flatten();
+    let root = system.search(start.clone());
     result.steps = system.budget.iterations;
     if let Some(root) = root {
         result.solution = if root.residual > super::TOL {
@@ -420,6 +439,9 @@ impl Equations<'_> {
     /// inequalities is a local optimum, with prices from the slopes alone.
     fn minimum(&mut self, s: &Solve, root: &Root) -> Option<Solution> {
         let p = self.p;
+        if super::undefined_free_row(p, &root.x) {
+            return None;
+        }
         if let Some((row, price)) = crate::proof::constant_objective(p) {
             if !square::solved(p, &root.x).ok()? {
                 return None;
@@ -473,10 +495,13 @@ impl Equations<'_> {
         let Ok((2, 1, levels)) = system.verify(p, &mut c, None) else {
             return None;
         };
-        if !matches!(
-            crate::auglag::ObjectiveScale::detect(p, &c.primal),
-            crate::auglag::ObjectiveUnits::Ordinary
-        ) {
+        // Such points get further searches, which belong to the solvers.
+        if system.weak
+            || !matches!(
+                crate::auglag::ObjectiveScale::detect(p, &c.primal),
+                crate::auglag::ObjectiveUnits::Ordinary
+            )
+        {
             return None;
         }
         let steps = root.steps.saturating_add(system.iterations);
