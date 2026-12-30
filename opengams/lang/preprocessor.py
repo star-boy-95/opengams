@@ -110,6 +110,11 @@ _PREDICATES = frozenset(
 
 _DIRECTIVE = re.compile(r"([ \t]*)(\$\$?)([ \t]*)([A-Za-z]\w*)((?:\.\w+)*)")
 _VARIABLE = re.compile(r"%(?:([0-9]+)|(\*)|([A-Za-z_]\w*(?:\.\w+)?)%)")
+def _env_name(name: str) -> str:
+    """On Windows an environment variable has one name, whatever its case."""
+    return name.upper() if os.name == "nt" else name
+
+
 _UNRESOLVED_ENV = re.compile(r"%sysenv\.(\w+)%", re.IGNORECASE)
 _CODE_TOKEN = re.compile(r"""'[^']*'|"[^"]*"|[A-Za-z_]\w*|\d[\w.]*|.""", re.DOTALL)
 _BODY_TOKEN = re.compile(r"""(&&|&)?([A-Za-z_]\w*)|&&?|'[^']*'|"[^"]*"|\d[\w.]*|.""", re.DOTALL)
@@ -346,7 +351,7 @@ class Preprocessor:
         self.allow_file_io = allow_file_io
         self.allow_exec = allow_exec
         self.dry_run = dry_run
-        self.env: dict[str, Optional[str]] = dict(env or {})  # None marks a dropped variable
+        self.env: dict[str, Optional[str]] = {_env_name(k): v for k, v in (env or {}).items()}  # None marks a dropped variable
         self.gams_args = {k.lower(): str(v) for k, v in (gams_args or {}).items() if not k.startswith("--")}
         self.double_dash = {k[2:].lower(): str(v) for k, v in (gams_args or {}).items() if k.startswith("--")}
 
@@ -751,8 +756,8 @@ class Preprocessor:
         self._fail(f"GAMS option %gams.{key}% is not set (pass it with --gams-arg {key}=value)")
 
     def _environment(self, name: str) -> Optional[str]:
-        if name in self.env:
-            return self.env[name]
+        if _env_name(name) in self.env:
+            return self.env[_env_name(name)]
         self._require_file_io(f"%sysenv.{name}%")  # the process environment may hold secrets
         value = os.environ.get(name)
         if value is None:  # like Windows, where MANAGE-WB sets nutcont and reads nutCont
@@ -815,7 +820,7 @@ class Preprocessor:
         key, value = _take_word(text[end:])
         if not key:
             self._fail("$setenv needs a variable name")
-        self.env[key] = _unquote(value)
+        self.env[_env_name(key)] = _unquote(value)
         self._emit("")
 
     def _drop(self, target: Optional[dict[str, Any]], text: str, end: int) -> None:
@@ -836,7 +841,7 @@ class Preprocessor:
         self._drop(self.global_vars, text, end)
 
     def _do_dropenv(self, name: str, tag: str, text: str, end: int) -> None:
-        self.env[_take_word(text[end:])[0]] = None
+        self.env[_env_name(_take_word(text[end:])[0])] = None
         self._drop(None, text, end)
 
     def _evaluate(self, target: dict[str, str], name: str, tag: str, text: str, end: int) -> None:

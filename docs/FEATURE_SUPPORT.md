@@ -39,7 +39,7 @@ A feature that is not listed stops the model with an error, too.
 - An indented single `$name` is a directive only when `name` is a known directive that is not followed by `(`. Anything else stays code, such as a line starting with `$ flag(i)`.
 - `defined` is true for symbols with a data statement, a `$load` or an assignment.
 - `%system.fn%`, `fp` and `fe` describe the main input file; `%system.incname%` and `incline` the current one. `%system.gamsrelease%` is `55.2`.
-- `%sysenv.NAME%` prefers the exact case. Without an exact match it ignores case, as Windows does; the variable set last wins.
+- `%sysenv.NAME%` prefers the exact case. Without an exact match it ignores case; the variable set last wins. On Windows, names that differ only in case are one variable.
 - On case-sensitive file systems, `$include`, `$if exist`, GDX and Excel file names and existing paths in `$call`/`execute` commands also match when only the case differs. An exact match wins, and several inexact matches count as none.
 - In a command, `gams model.gms …` and `%GAMSEXE%` run OpenGAMS; see [Programs that OpenGAMS replaces](#programs-that-opengams-replaces). `%gamsexe%` is `gams` with `--allow-exec`, unless the model sets it.
 - A macro replaces its parameters in quoted text too, and drops every `&`, as GAMS 55.2 does.
