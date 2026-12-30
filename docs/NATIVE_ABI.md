@@ -1,11 +1,17 @@
-# Optional whole-program engine
+# Whole-program engine
 
-The pure Python wheel remains independent. Install the matching
-`opengams-fast` wheel to enable Rust. Once the wheels are published,
-`pip install "opengams[fast]"` will install the pair. For nonlinear models
-also install `opengams-ipopt` or configure your own IPOPT library.
-Use `OPENGAMS_BACKEND=rust` for explicit native execution. Python remains
-the default even if the extension is installed.
+`opengams` depends on `opengams-fast` of the same version, and the other way
+round. `opengams-fast` has a wheel with the engine for each supported system
+and one for all others (`without_engine.py`), whose import fails with the
+reason. The pure Python package also works alone, without the engine. For
+nonlinear models also install `opengams-ipopt` or configure your own IPOPT
+library. Without `OPENGAMS_BACKEND`, `auto` holds, but a missing engine is not
+mentioned. Use `OPENGAMS_BACKEND=rust` to run in Rust only.
+
+To install from a checkout before `opengams-fast` of its version is published,
+write the wheel without an engine and point pip to it:
+`python packages/opengams-fast/without_engine.py dist` and
+`pip install --find-links dist .`
 
 ## How `auto` chooses
 

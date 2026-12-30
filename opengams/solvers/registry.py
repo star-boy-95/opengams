@@ -961,6 +961,10 @@ class SolverRegistry:
     def register(self, backend: SolverBackend) -> None:
         self._solvers[backend.name.lower()] = backend
 
+    def added(self) -> list[str]:
+        """Names of the solvers that are not part of OpenGAMS."""
+        return [name for name, s in self._solvers.items() if type(s).__module__.partition(".")[0] != "opengams"]
+
     def list_solvers(self) -> list[dict[str, object]]:
         out = []
         for s in self._solvers.values():

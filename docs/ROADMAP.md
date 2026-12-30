@@ -43,7 +43,7 @@ Issue [#104](https://github.com/star-boy-95/opengams/issues/104) has the complet
 | M11 | 0.8.0 | Rust for data and equation building. Target: as fast as GAMS (30 seconds or less for the baseline) | [#92](https://github.com/star-boy-95/opengams/issues/92), [#93](https://github.com/star-boy-95/opengams/issues/93), [#99](https://github.com/star-boy-95/opengams/issues/99), [#100](https://github.com/star-boy-95/opengams/issues/100), [#101](https://github.com/star-boy-95/opengams/issues/101) |
 | M12 | 0.9.0 | OpenGAMS in the browser, without installation and without internet | [#102](https://github.com/star-boy-95/opengams/issues/102), [#103](https://github.com/star-boy-95/opengams/issues/103), [#36](https://github.com/star-boy-95/opengams/issues/36) |
 
-The Rust core stays optional: `pip install opengams` will still work without it. No milestone may weaken the checks of the results.
+On computers without a ready-made Rust package, `pip install opengams` still works, with the Python engine. No milestone may weaken the checks of the results.
 
 ### M9: speed of 0.6.0
 

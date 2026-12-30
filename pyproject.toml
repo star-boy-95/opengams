@@ -39,7 +39,8 @@ classifiers = [
     "Topic :: Scientific/Engineering",
     "Topic :: Scientific/Engineering :: Mathematics",
 ]
-dependencies = []
+# Computers without a built engine get a wheel that only says so (packages/opengams-fast/without_engine.py).
+dependencies = ["opengams-fast==0.7.2"]
 
 [project.urls]
 Homepage = "https://github.com/star-boy-95/opengams"

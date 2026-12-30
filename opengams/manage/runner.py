@@ -1616,9 +1616,9 @@ def _execute_step(
 
     source = read_source(str(entry_path))
     try:
-        from opengams._backend import run
+        from opengams._backend import choice, run
 
-        if custom_solve_wrapper is None and os.environ.get("OPENGAMS_BACKEND", "").strip().lower() in ("auto", "rust"):
+        if custom_solve_wrapper is None and choice() != "python":
             targets = ("*",) if step_name == "data" else ("hpd", "sam", "sambal", "sam_balance")
             ctx = run(rt, source, on_report=native_report, manage_targets={
                 name: {"tol": project.sam_tol, "constr_viol_tol": project.sam_constr_viol_tol}

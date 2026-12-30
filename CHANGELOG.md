@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**OpenGAMS now runs programs in the Rust engine by default.** `pip install --upgrade opengams` installs it along, as `opengams-fast`, on Windows, macOS on Apple processors and most Linux systems. You need not change your models or commands. On other computers, and for the few features that Rust does not have, the Python engine runs the program. To go back, set `OPENGAMS_BACKEND=python`. See the [Rust engine guide](docs/RUST_ENGINE.md).
+
 ### Added
 
 - **Newton's method for equation systems (Rust engine).** Models whose equations determine every variable, such as most CGE models (`CNS`, `MCP`, and `NLP` with a dummy objective), are now first solved with Newton's method. If that fails, the usual solvers go on as before. This solves large models that were left open until now, among them systems with 236,000 equations, and models with more equations than free variables, such as a CGE model that keeps the redundant equation of Walras' law. These ended with `14 No Solution Returned`. The steps can lead to another solution than before if a model has several. To keep the previous search, name the solver: `option nlp = ipopt;`. Every solution still has to pass the same checks.
@@ -14,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `opengams` now depends on `opengams-fast`. On computers without a ready-made engine, `pip` installs a small package without an engine.
+- A solver that you add with `DEFAULT_REGISTRY.register` changes the program to the Python engine if the program names it. The Rust engine ignored it.
 - **`opengams run` with the Rust engine needs less time and memory**, because the engine writes the listing itself. A model with 16,300 equations takes half the computing time and 40 % of the memory. `--json` and `--ogdx` still transfer all values, which now takes less room.
 - With the Rust engine, text from `$log`, `put_utility 'log'` and external commands appears while the program runs and no longer at its end. What embedded Python prints appears when its block ends.
 - More of the Python API works with the Rust engine: all `ipopt_options`, a `solve_callback` together with solves in the background (`solveLink` 3, 4, 6 and 7), and the fields `degenerate` and `rejected` of a result.

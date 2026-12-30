@@ -32,11 +32,11 @@ pip install "opengams[ipopt]"
 
 Repeat the second line, which activates the environment, in every new terminal. If the first line fails on Debian or Ubuntu, run `sudo apt install python3-venv` and try again.
 
-`[ipopt]` adds the solver IPOPT, which you want for nonlinear (CGE) models. `pip install opengams` alone also works and installs no other package. For Excel, HiGHS and other solvers, see [Installation](https://github.com/star-boy-95/opengams/blob/main/docs/GETTING_STARTED.md#1-installation).
+`[ipopt]` adds the solver IPOPT, which you want for nonlinear (CGE) models. `pip install opengams` alone also works and installs only OpenGAMS itself. For Excel, HiGHS and other solvers, see [Installation](https://github.com/star-boy-95/opengams/blob/main/docs/GETTING_STARTED.md#1-installation).
 
-### Try the optional Rust engine
+### The Rust engine
 
-OpenGAMS has a new, optional engine written in Rust that can run large models faster. Python remains the default in 0.7. Install `opengams-fast` in the same virtual environment (`pip install --upgrade "opengams[fast]"`), set `OPENGAMS_BACKEND=auto`, and check with `opengams doctor`. See the [Rust engine guide](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md) for platforms, details and how to switch back.
+Since 0.8.0, OpenGAMS runs programs in an engine written in Rust, which is faster for large models. `pip install opengams` brings it along. On computers without a ready-made package, and for the few features that Rust does not have, OpenGAMS uses its Python engine. `opengams doctor` shows which one is active, and `OPENGAMS_BACKEND=python` goes back to Python. See the [Rust engine guide](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md).
 
 ## Run a model
 
@@ -151,7 +151,7 @@ A GAMS model can start programs on your computer (`$call`, `execute`, embedded P
 ## Documentation
 
 - [Getting Started](https://github.com/star-boy-95/opengams/blob/main/docs/GETTING_STARTED.md): installation, commands, data files, choice of solver
-- [Rust engine guide](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md): optional faster engine, installation, limits and switching back
+- [Rust engine guide](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md): the default engine, its limits, and how to choose the Python engine
 - [MANAGE guide](https://github.com/star-boy-95/opengams/blob/main/docs/MANAGE_GUIDE.md): run MANAGE-WB, step by step
 - [Tutorials](https://github.com/star-boy-95/opengams/blob/main/docs/tutorials/README.md): five complete examples
 - [Feature list](https://github.com/star-boy-95/opengams/blob/main/docs/FEATURE_SUPPORT.md): what is supported, and how it differs from GAMS

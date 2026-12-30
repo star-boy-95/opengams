@@ -50,9 +50,16 @@ class Selection(unittest.TestCase):
     def test_default_and_configuration(self):
         with patch.dict(os.environ), patch.dict(sys.modules, opengams_fast=None):
             os.environ.pop("OPENGAMS_BACKEND", None)
-            self.assertEqual(_backend.select(), ("python", None))
+            with contextlib.redirect_stderr(io.StringIO()) as log:
+                self.assertEqual(_backend.select(), ("auto", None))
+                self.assertEqual(opengams.run_gams("scalar x /2/;").params["x"].get(()), 2)
+            self.assertEqual(log.getvalue(), "")  # no package, no message
             self.assertEqual(_check_engine().summary, f"Engine: Python {opengams.__version__}")
+            self.assertEqual(_check_engine().status, "ok")
             self.assertIn("not installed", _check_engine().detail)
+            with backend("python"):
+                self.assertEqual(_backend.select(), ("python", None))
+                self.assertIn("OPENGAMS_BACKEND=python", _check_engine().detail)
             with backend("auto"):
                 self.assertEqual(opengams.run_gams("scalar x /2/;").params["x"].get(()), 2)
                 self.assertEqual(_check_engine().status, "warn")
@@ -115,6 +122,27 @@ class Selection(unittest.TestCase):
         ) as log:
             self.assertEqual(rt.run_source(second).solves[-1].result.objective_value, 3)
         self.assertEqual(len(log.getvalue().splitlines()), 1)
+
+    def test_a_package_that_does_not_fit_is_reported_by_default(self):
+        fake = SimpleNamespace(ABI_VERSION=_backend.ABI, __version__="0.0.0")
+        with patch.dict(os.environ), patch.dict(sys.modules, opengams_fast=fake), contextlib.redirect_stderr(io.StringIO()) as log:
+            os.environ.pop("OPENGAMS_BACKEND", None)
+            self.assertEqual(_backend.select(), ("auto", None))
+            self.assertIn("does not match", log.getvalue())
+            self.assertEqual(_check_engine().status, "warn")
+
+    def test_the_package_without_an_engine(self):
+        root = Path(__file__).resolve().parents[1]
+        code = ("import sys; sys.path[:0] = sys.argv[1:]; import opengams; from opengams.doctor import _check_engine; "
+                "assert opengams.run_gams('scalar x /2/;').params['x'].get(()) == 2; r = _check_engine(); print(r.status, r.detail)")
+        env = {k: v for k, v in os.environ.items() if k != "OPENGAMS_BACKEND"}
+        with tempfile.TemporaryDirectory() as folder:
+            subprocess.run([sys.executable, str(root / "packages/opengams-fast/without_engine.py"), folder], check=True, capture_output=True)
+            (wheel,) = Path(folder).iterdir()
+            self.assertEqual(wheel.name, f"opengams_fast-{opengams.__version__}-py3-none-any.whl")
+            done = subprocess.run([sys.executable, "-c", code, str(wheel), str(root)], env=env, capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertRegex(done.stdout, "^ok .*no Rust engine for this computer")
 
     def test_versions_agree(self):
         root = Path(__file__).resolve().parents[1]
@@ -409,6 +437,23 @@ class Native(unittest.TestCase):
                     self.assertRegex(text, r"scipy +available .*same HiGHS")
                     self.assertRegex(text, r"ipopt +not installed")
 
+    def test_a_solver_added_in_python_needs_the_python_engine(self):
+        from opengams.solvers.registry import DEFAULT_REGISTRY
+        from opengams.solvers.simplex import SimplexLPSolver
+
+        class Mine(SimplexLPSolver):
+            name = "mine"
+
+        with patch.dict(DEFAULT_REGISTRY._solvers, mine=Mine()):
+            with backend("auto"), contextlib.redirect_stderr(io.StringIO()) as log:
+                self.assertEqual(opengams.run_gams(LP).solves[0].result.objective_value, 3)
+                self.assertEqual(log.getvalue(), "")
+                for source, options in ((LP, {"solver": "mine"}), ("option lp = mine; " + LP, {})):
+                    self.assertEqual(opengams.run_gams(source, **options).solves[0].result.objective_value, 3)
+            self.assertEqual(len(log.getvalue().splitlines()), 2)
+            with backend("rust"), self.assertRaisesRegex(NotSupportedError, "solver mine works only with the Python engine"):
+                opengams.run_gams(LP, solver="mine")
+
     def test_outputs_name_the_version(self):
         with tempfile.TemporaryDirectory() as folder, backend("rust"):
             Path(folder, "model.gms").write_text("scalar a /1/; execute_unload 'a.gdx', a;", encoding="utf-8")
@@ -662,14 +707,14 @@ execute_unload 'result.gdx', a, b, c, z;
         text = guide.read_text(encoding="utf-8")
         for language, ending, shell, back in shells:
             with self.subTest(language), tempfile.TemporaryDirectory() as root:
-                self.assertIn(f"`{back}`", text)
                 example, = [
                     block for block in re.findall(rf"```{language}\n(.*?)```", text, re.S) if "opengams run" in block
                 ]
+                self.assertIn(back, example)
                 model = [sys.executable, "-m", "opengams.cli", "library", "show", "trnsport"]
                 Path(root, "trnsport.gms").write_bytes(subprocess.run(model, capture_output=True, check=True).stdout)
                 Path(root, "guide" + ending).write_text(
-                    f"{example}opengams doctor\n{back}\nopengams doctor\n"
+                    f"opengams doctor\n{example}opengams doctor\n"
                 )
                 path = os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"]
                 env = {k: v for k, v in os.environ.items() if k != "OPENGAMS_BACKEND"} | {"PATH": path}
@@ -1042,7 +1087,10 @@ $if setenv OPENGAMS_IPOPT_LIB visible=1;"""
     def test_doctor_and_studio(self):
         self.assertEqual(_check_engine().summary, f"Engine: Rust {opengams.__version__}")
         with backend("python"):
-            self.assertIn("OPENGAMS_BACKEND=auto", _check_engine().detail)
+            self.assertIn("Clear it to use Rust", _check_engine().detail)
+        with patch.dict(os.environ):
+            os.environ.pop("OPENGAMS_BACKEND", None)
+            self.assertEqual(_check_engine().summary, f"Engine: Rust {opengams.__version__}")
         status, data = handle_run_request({"source": LP})
         self.assertEqual(status, 200, data)
         self.assertEqual(data["solves"][0]["objective_value"], 3)
