@@ -38,11 +38,7 @@ fn step(v: &Column) -> f64 {
 /// small against the terms of the equation at this point, not another.
 pub(crate) fn zero_tolerance(p: &Problem, r: &Row, grad: &BTreeMap<usize, f64>, x: &[f64]) -> f64 {
     let own = r.pair;
-    if own.is_none()
-        && r.affine
-            .as_ref()
-            .is_some_and(|a| a.terms.keys().all(|&j| p.cols[j].lo == p.cols[j].up))
-    {
+    if own.is_none() && r.affine.is_some() && grad.keys().all(|&j| p.cols[j].lo == p.cols[j].up) {
         return TOL;
     }
     let limit = own.map_or(TOL, |j| step(&p.cols[j]));
@@ -107,12 +103,21 @@ fn check(p: &Problem, x: &[f64], last_digit: bool, first: bool) -> Option<Failur
         if lo == 0. && hi == 0. {
             continue;
         }
-        let eval = r.evaluate(x)?;
-        let grad = &eval.gradient;
-        if !grad.values().all(|v| v.is_finite()) {
-            return None;
-        }
-        let mut tol = zero_tolerance(p, r, grad, x);
+        // Away from zero only the bound sign can settle the row. Avoid
+        // differentiating there during the search.
+        let need = last_digit || lo <= TOL && hi >= -TOL;
+        let grad = if need {
+            super::gradient::written(r, x)
+        } else {
+            Some(BTreeMap::new())
+        };
+        let unknown = grad.is_none();
+        let grad = grad.unwrap_or_default();
+        let mut tol = if unknown {
+            0.
+        } else {
+            zero_tolerance(p, r, &grad, x)
+        };
         if last_digit {
             tol += grad
                 .iter()
@@ -141,7 +146,7 @@ fn check(p: &Problem, x: &[f64], last_digit: bool, first: bool) -> Option<Failur
                 }
             }
         } else {
-            let gap = if hi >= low && lo <= high {
+            let gap = if unknown || hi >= low && lo <= high {
                 0.
             } else if let Some(j) = r.pair {
                 let v = &p.cols[j];
@@ -228,6 +233,38 @@ mod tests {
         assert!(solved(&p, &[0.]));
         p.rows[0].expression = vec![Variable(0), Number(-0.5), Binary(Op::Pow)];
         assert!(!solved(&p, &[1e-14]));
+    }
+
+    #[test]
+    fn cancelled_slopes_do_not_certify_the_start() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for term in [
+            "1e-8*(p-1)+(1e16+1-1e16-1)*p",
+            "(1e16+1-1e16-1+1e-8)*p-1e-8",
+            "1e-8*(p-1)+(sum(i,c(i))-1)*p",
+            "1e-8*(p-1)+(a*a+1-a*a-1)*sqr(p)",
+            "1e-8*(p-1)+(1e16+1-1e16-1)",
+            "1e-7*1e7*p-1",
+        ] {
+            for (kind, rows, status) in [("mcp", "e.p", 1), ("cns", "e", 16)] {
+                let out = crate::run(&crate::Job {
+                    source: format!(
+                        "set i /1*3/; parameter c(i) /1 1e16, 2 1, 3 -1e16/;
+                         scalar a /1e8/; positive variable p; equation e; p.l=0.5; p.up=2;
+                         e.. {term}=e=0; model m /{rows}/; option {kind}=mcp; solve m using {kind};"
+                    ),
+                    ..Default::default()
+                });
+                let result = &out["solves"][0];
+                assert_eq!(result["model_status"], status, "{term} {out}");
+                assert!(
+                    (result["primal"][0].as_f64().unwrap() - 1.).abs() <= 1e-6,
+                    "{term} {out}"
+                );
+            }
+        }
     }
 
     #[test]

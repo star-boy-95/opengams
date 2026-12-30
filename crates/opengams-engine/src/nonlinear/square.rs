@@ -11,6 +11,7 @@ use crate::results::Solution;
 enum Verdict {
     Solved,
     Violated,
+    UnverifiedSlope,
     Uncertain,
     Undefined,
 }
@@ -51,30 +52,39 @@ fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
             }
             continue;
         }
-        let Some(at) = r.evaluate(x) else {
-            return Ok(Verdict::Undefined);
-        };
-        // The folded gradient sets the scale. Only the interval of the
-        // equation as written judges a root. A large cancelled offset
-        // can leave the solver's reported activity far from zero.
         let Some([lo, hi]) = crate::proof::written_range(p, r, x) else {
             return Ok(Verdict::Uncertain);
         };
+        let holds = |tol: f64| (r.sense == "l" || lo >= -tol) && (r.sense == "g" || hi <= tol);
+        if holds(0.) {
+            continue;
+        }
+        let Some(grad) = crate::mcp::gradient::written(r, x) else {
+            return Ok(Verdict::UnverifiedSlope);
+        };
         let (mut norm, mut unit, mut last) = (0f64, TOL, 0f64);
-        for (&j, &g) in at.gradient.iter() {
+        for (&j, &g) in &grad {
             norm = norm.max(g.abs());
             unit = unit.max(1e-9 * x[j].abs());
             if p.cols[j].lo != p.cols[j].up {
                 last += g.abs() * ulp(x[j]);
             }
         }
-        let allowed = if norm > 0. && norm < 1. {
+        // Preserve the absolute check for genuine constants and flat
+        // points. A spurious nonzero solver slope cannot invoke it.
+        let allowed = if norm == 0. && r.evaluate(x).is_some_and(|at| !at.gradient.is_empty()) {
+            0.
+        } else if norm > 0. && norm < 1. {
             TOL.min(norm * unit)
         } else {
             TOL
         };
-        let holds = |tol: f64| (r.sense == "l" || lo >= -tol) && (r.sense == "g" || hi <= tol);
         if !holds(allowed) {
+            // A solver may report convergence inside the absolute
+            // tolerance even when the written slope rules it out.
+            if holds(TOL) {
+                return Ok(Verdict::UnverifiedSlope);
+            }
             let disjoint = (r.sense != "l" && hi < -allowed) || (r.sense != "g" && lo > allowed);
             if disjoint && !holds(allowed + last) {
                 return Ok(Verdict::Violated);
@@ -129,7 +139,7 @@ pub(crate) fn builtin(p: &Problem, s: &Solve, remaining: Option<(i32, f64)>) -> 
     if result.model_status == 1 {
         (result.model_status, result.solve_status) = match check(p, &result.primal)? {
             Verdict::Solved => (16, 1),
-            Verdict::Uncertain => (7, 4),
+            Verdict::Uncertain | Verdict::UnverifiedSlope => (7, 4),
             Verdict::Violated => (5, 1),
             Verdict::Undefined => (12, 5),
         };
@@ -145,12 +155,16 @@ pub(super) fn finish(
     automatic: bool,
 ) -> Result<Solution> {
     let (model_status, solve_status) = match c.status {
-        0 | 1 | 6 if check(p, &c.primal)? == Verdict::Solved => (16, 1),
+        0 | 1 | 6 => match check(p, &c.primal)? {
+            Verdict::Solved => (16, 1),
+            Verdict::UnverifiedSlope => (7, 4),
+            _ if c.status == 1 => (7, 4),
+            _ => (12, 4),
+        },
         -1 => (12, 2),
         5 | -4 | -5 => (12, 3),
         -10 => (14, 6),
         -13 => (12, 5),
-        1 => (7, 4),
         2 => (5, 1),
         _ => (12, 4),
     };
