@@ -39,6 +39,12 @@ pub(crate) fn solve_with_restarts(
 ) -> Result<Solution> {
     let started = Instant::now();
     let first = super::solve(p, s, automatic, targets)?;
+    // More equations than free columns, perhaps only by empty ones.
+    if (first.model_status, first.solve_status) == (14, 6)
+        && let Some(rest) = crate::proof::without_constant_rows(p)
+    {
+        return super::solve(&rest, s, automatic, targets);
+    }
     square(p, s, first, started, targets)
 }
 
@@ -351,5 +357,23 @@ mod tests {
             Binary(Op::Sub),
         ]);
         assert_ne!(super::true_root(&edge, &[2.5e-7]), Some(true));
+    }
+
+    #[test]
+    fn empty_equations_do_not_use_up_the_degrees_of_freedom() {
+        let model = |rest: &str| {
+            format!(
+                "set i /a,b/, n(i); n(i)=no; variable q(i), z; equations o,b(i);
+                 o.. z =e= 3 + sum(n, sqr(q(n)-1)); b(i).. sum(n, q(n)) =e= {rest};
+                 model m /o,b/; option qcp=ipopt; solve m using qcp min z;"
+            )
+        };
+        let Some(out) = solve(&model("0")) else {
+            return;
+        };
+        assert_eq!(out["model_status"], 2, "{out}");
+        assert_eq!(out["objective"], 3.);
+        assert_eq!(out["equation_levels"], json!([3., 0., 0.]));
+        assert_eq!(out["duals"], json!([1., 0., 0.]));
     }
 }
