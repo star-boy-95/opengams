@@ -881,13 +881,19 @@ impl Certificate {
         if bound.as_ref().is_some_and(|b| b >= &target) {
             return Some(IntegerVerdict::Optimal);
         }
-        if (self.strict || recovered) && !p.options.contains_key("nodlim") {
+        let exact = self.strict || recovered;
+        // Without a strict gap the word of the solver can be enough, but not
+        // if the search runs into a better point or into prices that prove
+        // nothing: then the solver may have lost the same digits.
+        let mut doubtful = false;
+        if (exact || self.small_problem) && !p.options.contains_key("nodlim") {
             match prove(self, &target) {
                 Some(true) => return Some(IntegerVerdict::Optimal),
                 // The searches below stop after a time, so their success
                 // would depend on the computer.
-                Some(false) => return Some(IntegerVerdict::Open(bound)),
-                None => (),
+                Some(false) if exact => return Some(IntegerVerdict::Open(bound)),
+                Some(false) => (),
+                None => doubtful = true,
             }
         }
         let start = std::time::Instant::now();
@@ -924,7 +930,7 @@ impl Certificate {
                 }
             }
         }
-        if self.strict || recovered {
+        if exact || doubtful {
             return Some(IntegerVerdict::Open(bound));
         }
         if bound.is_none()
