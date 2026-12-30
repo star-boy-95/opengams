@@ -99,7 +99,11 @@ impl Log {
         let (path, meta) = real(path, mode)?;
         // A write through one name changes the file under all its names,
         // and a replacement takes one of them away.
-        if meta.is_some() && opengams_native::files::links(&path).ok() != Some(1) {
+        #[cfg(feature = "native")]
+        let single = opengams_native::files::links(&path).ok() == Some(1);
+        #[cfg(not(feature = "native"))]
+        let single = false;
+        if meta.is_some() && !single {
             return None;
         }
         if let Some(known) = self.files.iter_mut().find(|c| c.path == path) {
