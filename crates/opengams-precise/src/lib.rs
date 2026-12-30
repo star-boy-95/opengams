@@ -137,6 +137,18 @@ impl Real {
         };
         f64::from_bits(sign | mag)
     }
+    pub fn unary_bounds(&self, op: Unary) -> Option<[Self; 2]> {
+        Some([self.unary(op, Down)?, self.unary(op, Up)?])
+    }
+    pub fn binary_bounds(&self, op: Binary, rhs: &Self) -> Option<[Self; 2]> {
+        let lo = self.binary(op, rhs, Down)?;
+        let mut hi = self.binary(op, rhs, Up)?;
+        // Match MPFR's paired endpoint convention for exact cancellation.
+        if lo.x.is_zero() && hi.x.is_zero() {
+            hi = lo.clone();
+        }
+        Some([lo, hi])
+    }
     // astro-float 0.9.6 documents correct rounding of individual operations
     // (not compound expressions). Up/Down in astro-float-num 0.3.7 round
     // every nonzero discarded tail toward +/- infinity. Thus each direct

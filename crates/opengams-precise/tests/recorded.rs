@@ -40,8 +40,14 @@ fn recorded_mpfr_endpoints() {
         (Unary::LogGamma, 0.20328095143129535, 0.20328095143129538),
         (Unary::Digamma, -1.0858608797864724, -1.0858608797864722),
     ] {
-        let endpoint = |d| x.unary(op, d).unwrap().double(d);
-        check(&format!("{op:?}"), endpoint(Down), endpoint(Up), lo, hi);
+        let [lower, upper] = x.unary_bounds(op).unwrap();
+        check(
+            &format!("{op:?}"),
+            lower.double(Down),
+            upper.double(Up),
+            lo,
+            hi,
+        );
     }
     for (op, lo, hi) in [
         (Binary::Add, 2.125, 2.125),
@@ -53,7 +59,21 @@ fn recorded_mpfr_endpoints() {
         (Binary::Min, 0.75, 0.75),
         (Binary::Max, 1.375, 1.375),
     ] {
-        let endpoint = |d| x.binary(op, &y, d).unwrap().double(d);
-        check(&format!("{op:?}"), endpoint(Down), endpoint(Up), lo, hi);
+        let [lower, upper] = x.binary_bounds(op, &y).unwrap();
+        check(
+            &format!("{op:?}"),
+            lower.double(Down),
+            upper.double(Up),
+            lo,
+            hi,
+        );
     }
+}
+
+#[test]
+fn paired_cancellation_and_domain() {
+    let x = Real::new(-1., 448).unwrap();
+    let [lo, hi] = x.binary_bounds(Binary::Sub, &x).unwrap();
+    assert_eq!(lo.double(Down).to_bits(), hi.double(Up).to_bits());
+    assert!(x.unary_bounds(Unary::Log).is_none());
 }
