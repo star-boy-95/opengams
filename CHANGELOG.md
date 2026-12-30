@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Balancing a social accounting matrix** could end with a wrong result in every version so far, above all if each account has its own balance equation: "locally optimal" far from the optimum, or "infeasible" for a table that can be balanced. One of these balances follows from the others, so their prices are fixed only up to a constant. IPOPT could return prices of 1e11 and more, in which the slope of the objective is lost to rounding. For models with linear equations and a separable convex objective, such as least squares, relative squares or cross entropy, OpenGAMS now looks for the optimum itself where that of IPOPT is not proven, and gives it if a duality gap proves it. This also solves many tables with large or very different cells that ended without a solution. In other models such a point gets model status 7 if smaller prices do not confirm it.
+- A model with only linear equations beside its objective is called infeasible only if a linear program finds no solution either.
+
 ## [0.6.5] - 2026-12-30
 
 This version corrects wrong results in rare models: a solution could be called optimal, or a model infeasible or unbounded, because rounding had changed a coefficient or a condition. **Models are concerned only if numbers in an equation or its condition cancel almost completely, if they use `minlp` with a very large objective, or if `auglag` or `bnb` is chosen or no other solver is installed.** The results of the 304 public models tested are unchanged, and in a MANAGE run for Ghana to 2050 all 114 solves are the same as in 0.6.4. The solver library `opengams-ipopt` is the same as in 0.6.1.
