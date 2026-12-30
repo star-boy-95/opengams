@@ -57,6 +57,7 @@ impl Diagnostic {
 
 /// The answer of a solver or check, or None if it could not decide. That
 /// is an outcome of the solve and never ends the program.
+#[cfg(feature = "native")]
 pub(crate) fn decided<T>(answer: Result<T>) -> Result<Option<T>> {
     match answer {
         Err(e) if e.kind == "Unsupported" && !e.missing => Ok(None),
