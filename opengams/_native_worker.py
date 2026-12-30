@@ -12,6 +12,12 @@ import traceback
 from queue import SimpleQueue
 
 if __name__ == "__main__":
+    # These signals often go to all processes of a command, as from Ctrl+C,
+    # timeout or a closed terminal. The caller decides what ends. If it ends
+    # itself, receive() notices and removes the private files.
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), signal.SIG_IGN)
     # -I and absolute package roots supplied by the parent. Commands and
     # embedded code run in the parent, which has imported opengams already.
     sys.path[:0] = sys.argv[1:3]
@@ -86,8 +92,6 @@ def main():
 
 
 if __name__ == "__main__":
-    # Ctrl+C also reaches this process. Its caller decides what ends.
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         main()
     except BaseException:  # noqa: BLE001

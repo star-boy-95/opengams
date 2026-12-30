@@ -12,15 +12,17 @@ Programs that spend their time in one long solve, in proving the optimum of smal
 
 A single small model gains little too, because starting the Rust engine takes a fraction of a second.
 
+**Rust is not faster everywhere.** Two dense tables of 500 x 400 numbers took 3.0 seconds and 353 MiB of memory in Rust, and 2.1 seconds and 118 MiB in Python.
+
 ## 1. Install
 
 Activate the virtual environment where OpenGAMS is installed (see [Installation](GETTING_STARTED.md#1-installation)), then run:
 
 ```bash
-pip install opengams-fast
+pip install --upgrade "opengams[fast]"
 ```
 
-Both packages must have the same version; when you update OpenGAMS, update `opengams-fast` too (or run `pip install "opengams[fast]"`). You do not need Rust. For nonlinear models such as CGE models, also run `pip install "opengams[ipopt]"`: **without IPOPT, Rust does not solve nonlinear models with an objective** (`nlp`, `dnlp`, `qcp`, `minlp` and the like). `auto` then runs the program in Python and says that IPOPT is not installed; `rust` stops with that message.
+This also updates an OpenGAMS that is already installed, because both packages must have the same version. Use the same command for later updates. You do not need Rust. For nonlinear models such as CGE models, also run `pip install "opengams[ipopt]"`: **without IPOPT, Rust does not solve nonlinear models with an objective** (`nlp`, `dnlp`, `qcp`, `minlp` and the like). `auto` then runs the program in Python and says that IPOPT is not installed; `rust` stops with that message. This concerns the default choice of the solver: with `--solver auglag`, the built-in solver works in Rust too.
 
 **Supported computers:** Python 3.10 or newer on Windows (64-bit Intel/AMD), macOS 14 or newer on Apple processors, and Linux with glibc 2.28 or newer (64-bit Intel/AMD and ARM). Other systems keep using Python.
 
@@ -81,12 +83,12 @@ With `OPENGAMS_BACKEND=auto`:
 
 - **Before any external command** (`$call`, `execute`, embedded Python or GAMS Connect): OpenGAMS undoes Rust's file changes, runs the program from the start in Python, and prints one line saying why.
 - **After an external command has started**, or if file changes cannot be undone safely: OpenGAMS stops with an error so external commands never run twice. Set `OPENGAMS_BACKEND=python` to run the program in Python.
-- **Model errors** (syntax errors, division by zero, `abort`, missing files): reported directly; OpenGAMS never restarts a broken program in Python.
+- **Model errors** (syntax errors, division by zero, `abort`, missing files): reported directly; OpenGAMS never restarts a broken program in Python. Files that the program has already written stay, as with the Python engine. Rust's file changes are undone only for the change to Python.
 - **Python functions called during solves** (`solve_callback`, `record_solve`): they work in Rust. They can read `rt.ctx`, but a change to it stops the run with an error; change symbols between two programs instead. Once such a function has been called, OpenGAMS no longer starts again in Python. A `solve_callback` together with solves in the background (`solveLink` 3, 4, 6 or 7) needs Python. With Rust, `solve_callback` is the only way to use a solver of your own: solvers registered in Python are not used.
 - **Models built in Python** (`opengams.api`, `solve_problem`): Rust solves them. `ipopt_options` need Python, except `tol` together with `constr_viol_tol`. So does an equation that is only given as a Python function (`nl_eval`).
 - **Several programs on one `GAMSRuntime`** (Python code only): the next program starts from `rt.ctx`, with the changes you made to it. All programs of a runtime run in the engine of the first one. If a later one needs something that Rust lacks, OpenGAMS stops with an error; set `OPENGAMS_BACKEND=python` before the first program. A program that is refused before it starts, for example because of a typing error, leaves `rt.ctx` as it was.
 
-With `OPENGAMS_BACKEND=rust`, any unsupported feature stops with an error (and undoes file changes if no external command has run yet).
+With `OPENGAMS_BACKEND=rust`, any unsupported feature stops with an error (and undoes its file changes if no external command has run yet).
 
 ## 5. What stays the same and what may differ
 
@@ -108,8 +110,8 @@ With `OPENGAMS_BACKEND=rust`, any unsupported feature stops with an error (and u
 Rust runs directly in your model's folder, just like Python:
 
 - Before the first external command, it saves copies of files it is about to overwrite (up to 256 MB total) and tracks new files and folders so `auto` can put everything back if needed.
-- If another program changes or deletes one of those files, if the disk fills up, if the copies exceed 256 MB, if a file is first appended to and then overwritten, or if a file to be written has several names (hard links), OpenGAMS undoes nothing: files stay as the program wrote them. If Rust then cannot run something, OpenGAMS stops with an error instead of restarting in Python.
-- If you stop a run (Ctrl+C or killing the process), Rust stops at once; files stay as far as written, as in Python. The saved copies are removed.
+- If another program changes or deletes one of those files, if the disk fills up, if the copies exceed 256 MB, if a file is first appended to and then overwritten, if a file to be written has several names (hard links), if `execute_unload` replaces a symbolic link, or if one of the files cannot be written any more, OpenGAMS undoes nothing: files stay as the program wrote them. If Rust then cannot run something, OpenGAMS stops with an error instead of restarting in Python.
+- If you stop a run (Ctrl+C or killing the process), Rust stops at once; files stay as far as written, as in Python. The saved copies in the temporary folder are removed. Only a hard kill of all processes at once (such as `timeout -s KILL`, or a power cut) leaves them there, in a folder whose name starts with `opengams-`. You can delete it when OpenGAMS is not running.
 - Text files (`put`, `$echo`) keep links and access rights, and read-only text files are refused; GDX files replace the target file, as in Python.
 
 ## 7. Report a difference

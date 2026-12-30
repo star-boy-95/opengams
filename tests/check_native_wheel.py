@@ -45,6 +45,7 @@ with zipfile.ZipFile(wheel) as archive:
     if sys.platform == "win32":
         expression += " AND BSD-3-Clause AND (GPL-3.0-or-later WITH GCC-exception-3.1)"
     assert fields["License-Expression"] == expression
+    assert fields.get_all("Requires-Dist") == [f"opengams=={opengams.__version__}"]
     folder = metadata.removesuffix("METADATA") + "licenses/"
     texts = {Path(p).name: archive.read(folder + p) for p in fields.get_all("License-File")}
     for name in ("LICENSE", "THIRD_PARTY_LICENSES", "GCC-EXCEPTION.txt", "winpthreads.txt"):

@@ -108,6 +108,12 @@ class Selection(unittest.TestCase):
             self.assertEqual(rt.run_source(second).solves[-1].result.objective_value, 3)
         self.assertEqual(len(log.getvalue().splitlines()), 1)
 
+    def test_versions_agree(self):
+        root = Path(__file__).resolve().parents[1]
+        for name, text in (("pyproject.toml", '"opengams-fast=={}"'), ("packages/opengams-fast/pyproject.toml", '"opengams=={}"'),
+                           ("packages/opengams-fast/Cargo.toml", 'version = "{}"')):
+            self.assertIn(text.format(opengams.__version__), (root / name).read_text(encoding="utf-8"), name)
+
     def test_version_gate(self):
         for abi, version in ((1, opengams.__version__), (_backend.ABI, "wrong")):
             fake = SimpleNamespace(ABI_VERSION=abi, __version__=version)
@@ -270,22 +276,26 @@ class Native(unittest.TestCase):
         code = (
             "import sys, opengams; opengams.run_gams('scalar a;\\n' + sys.argv[1], base_dir='.')"
         )
-        stops = [None] if os.name == "nt" else [signal.SIGINT, signal.SIGTERM, signal.SIGKILL]
-        for stop in stops:
-            with self.subTest(stop), tempfile.TemporaryDirectory() as root:
+        stops = [(None, False)] if os.name == "nt" else [
+            (signal.SIGINT, False), (signal.SIGTERM, False), (signal.SIGKILL, False),
+            # As from timeout or a closed terminal, which reach the worker too
+            (signal.SIGINT, True), (signal.SIGTERM, True), (signal.SIGHUP, True),
+        ]
+        for stop, group in stops:
+            with self.subTest(stop, group=group), tempfile.TemporaryDirectory() as root:
                 work, temporary = Path(root, "work"), Path(root, "temporary")
                 work.mkdir()
                 temporary.mkdir()
                 (work / "old.txt").write_text("old")
                 env = os.environ | dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(temporary)) | {"OPENGAMS_BACKEND": "auto"}
-                run = subprocess.Popen([sys.executable, "-c", code, source], cwd=work, env=env, stderr=subprocess.DEVNULL)
+                run = subprocess.Popen([sys.executable, "-c", code, source], cwd=work, env=env, stderr=subprocess.DEVNULL, start_new_session=group)
                 try:
                     limit = time.monotonic() + 30
                     while not (work / "started.txt").exists() and time.monotonic() < limit:
                         time.sleep(0.02)
                     self.assertTrue([p for p in temporary.rglob("*") if p.is_file()])
                 finally:
-                    run.kill() if stop is None else run.send_signal(stop)
+                    run.kill() if stop is None else os.killpg(run.pid, stop) if group else run.send_signal(stop)
                     run.wait()
                 # Without its caller the worker cleans up by itself.
                 limit = time.monotonic() + 10

@@ -153,15 +153,33 @@ impl Log {
         let named = |path: &Path, e: Error| {
             Error::new(e.kind(), format!("cannot restore {}: {e}", path.display()))
         };
+        let unchanged = |e: Error| Error::new(e.kind(), format!("{e}, so nothing was restored"));
         // Look at everything first, so that a foreign change leaves all
         // files as the program has written them.
         for c in &self.files {
             if c.after.is_none() || stamp(&c.path).ok() != c.after {
-                return Err(Error::other(format!(
+                return Err(unchanged(Error::other(format!(
                     "another program has changed {}",
                     c.path.display()
-                )));
+                ))));
             }
+        }
+        // Do not restore one file and then fail at the next.
+        let parents = self
+            .files
+            .iter()
+            .filter(|c| c.enters_folder())
+            .map(|c| &c.path)
+            .chain(&self.folders)
+            .filter_map(|p| Some((p, p.parent()?)));
+        let mut seen = std::collections::HashSet::new();
+        for (path, parent) in parents {
+            if seen.insert(parent) && parent.exists() {
+                super::files::replaceable(parent).map_err(|e| unchanged(named(path, e)))?;
+            }
+        }
+        for c in &self.files {
+            c.check().map_err(|e| unchanged(named(&c.path, e)))?;
         }
         // The steps that need space on the disk come first.
         for c in &self.files {
@@ -188,6 +206,29 @@ impl Log {
 }
 
 impl Change {
+    /// Whether restoring needs a new or removed entry in the file's folder.
+    fn enters_folder(&self) -> bool {
+        matches!(
+            self.before,
+            Before::Missing | Before::Content { replaced: true, .. }
+        )
+    }
+
+    /// Whether it can be put back, without changing anything.
+    fn check(&self) -> Result<()> {
+        if let Before::Content { copy, size, .. } = &self.before
+            && File::open(copy)?.metadata()?.len() != *size
+        {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        if !self.enters_folder() {
+            OpenOptions::new().write(true).open(&self.path)?;
+        } else if cfg!(windows) && self.path.metadata()?.permissions().readonly() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
     fn put_back(&self) -> Result<()> {
         match &self.before {
             Before::Missing => Ok(()),
@@ -449,6 +490,46 @@ mod tests {
                     // Also seen when this program writes the file again.
                     undo.write(&path, b"x", mode).unwrap();
                     assert!(!undo.restore().unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_restored_if_one_file_cannot_be() {
+        for mode in MODES {
+            for folder_only in [false, true] {
+                let (_tmp, path) = folder();
+                let sub = path.with_file_name("sub");
+                std::fs::create_dir(&sub).unwrap();
+                let second = sub.join("b.txt");
+                std::fs::write(&second, "old").unwrap();
+                let undo = Undo::from(true);
+                for p in [&path, &second] {
+                    undo.write(p, b"new", mode).unwrap();
+                }
+                let left = [text(&path), text(&second)];
+                let locked = if folder_only { &sub } else { &second };
+                let rights = locked.metadata().unwrap().permissions();
+                let mut fixed = rights.clone();
+                fixed.set_readonly(true);
+                std::fs::set_permissions(locked, fixed).unwrap();
+                let possible = if folder_only {
+                    // Windows ignores the mark on folders, and root all.
+                    mode != Mode::Replace || super::super::files::replaceable(&sub).is_ok()
+                } else {
+                    (cfg!(unix) && mode == Mode::Replace)
+                        || OpenOptions::new().write(true).open(&second).is_ok()
+                };
+                let done = undo.restore();
+                std::fs::set_permissions(locked, rights).unwrap();
+                if possible {
+                    assert!(done.unwrap());
+                    assert_eq!([text(&path), text(&second)], ["old", "old"]);
+                } else {
+                    let why = done.unwrap_err().to_string();
+                    assert!(why.ends_with("so nothing was restored"), "{why}");
+                    assert_eq!([text(&path), text(&second)], left);
                 }
             }
         }
