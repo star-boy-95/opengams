@@ -95,6 +95,8 @@ pub struct Runtime<'a> {
     pub initial_params: Value,
     pub(crate) card_expansions: std::cell::RefCell<BTreeMap<String, usize>>,
     pub(crate) inferred_sets: std::cell::RefCell<BTreeMap<String, usize>>,
+    /// Which expressions have been checked as a whole.
+    pub(crate) checked: std::cell::RefCell<Vec<bool>>,
     pub(crate) put: crate::put::Books,
     passes: usize,
     transfer: Option<Transfer>,
@@ -140,6 +142,7 @@ impl<'a> Runtime<'a> {
             initial_params: Value::Null,
             card_expansions: Default::default(),
             inferred_sets: Default::default(),
+            checked: Default::default(),
             put: Default::default(),
             passes: 0,
             transfer: None,
@@ -406,20 +409,20 @@ impl<'a> Runtime<'a> {
             && !self.params.contains_key(name)
         {
             if self.test(cond, env)? {
-                self.system.set(name, self.eval(value, env)?, line)?;
+                self.system.set(name, self.number(value, env)?, line)?;
             }
             return Ok(());
         }
         if self.put.is_file(name) && !target.attr.is_empty() {
             if self.test(cond, env)? {
                 self.put
-                    .set(name, &target.attr, self.eval(value, env)?, line)?;
+                    .set(name, &target.attr, self.number(value, env)?, line)?;
             }
             return Ok(());
         }
         if self.models.list.contains_key(name) {
             if self.test(cond, env)? {
-                let v = self.eval(value, env)?;
+                let v = self.number(value, env)?;
                 self.flush_grid()?;
                 self.set_model_attr(target, v)?;
             }
@@ -463,6 +466,7 @@ impl<'a> Runtime<'a> {
                 }
             }
         }
+        self.check_assignment(target, cond, value, env)?;
         let mut plan = Domain::build(self, &target.args, env, false, target.line)?;
         let mut guard = if is_set {
             cond.and_then(|id| plan.prepare_guard(self, target, id, env))
@@ -600,7 +604,7 @@ impl<'a> Runtime<'a> {
         Ok(p.get(&k))
     }
     fn test(&self, id: Option<Id>, env: &Env) -> Result<bool> {
-        id.map_or(Ok(true), |x| self.condition(x, env))
+        id.map_or(Ok(true), |x| self.holds(x, env))
     }
     pub fn eval(&self, id: Id, env: &Env) -> Result<f64> {
         let node = &self.program.exprs[id];

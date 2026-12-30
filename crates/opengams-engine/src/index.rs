@@ -4,6 +4,7 @@ mod membership;
 pub(crate) mod reads;
 mod sum;
 mod value;
+mod whole;
 pub(crate) use value::Value as AssignmentValue;
 
 use crate::arithmetic::{self, Op, flag, truth};
@@ -23,6 +24,8 @@ pub struct Domain {
     pub axes: Vec<String>,
     pub filters: Vec<Id>,
     implied: Vec<Id>,
+    /// The set relations among the filters.
+    relations: Vec<Id>,
 }
 
 impl Domain {
@@ -86,10 +89,19 @@ impl Domain {
                 self.axes.push(name.clone());
             }
             Expr::Ref(Reference { args, .. }) | Expr::Call(_, args) => {
+                if let Expr::Ref(r) = &node.expr
+                    && rt.set(&r.name).is_none()
+                {
+                    return Err(Diagnostic::eval(
+                        line,
+                        format!("Unknown relation set '{}'", r.name),
+                    ));
+                }
                 for &arg in args {
                     self.collect(rt, arg, env, strict, false)?;
                 }
                 self.filters.push(id);
+                self.relations.push(id);
                 if let Expr::Ref(r) = &node.expr
                     && !env.controls(&r.name)
                 {
@@ -828,13 +840,17 @@ impl Runtime<'_> {
             }
             return Ok(s.position(k).map_or(0.0, |pos| (pos + 1) as f64));
         }
-        let what = if name == "ord" {
-            "a single set index identifier"
-        } else {
-            "a single set or parameter name"
-        };
-        Err(Diagnostic::eval(line, format!("{name}() expects {what}")))
+        Err(single_name(name, line))
     }
+}
+
+fn single_name(function: &str, line: usize) -> Diagnostic {
+    let what = if function == "ord" {
+        "a single set index identifier"
+    } else {
+        "a single set or parameter name"
+    };
+    Diagnostic::eval(line, format!("{function}() expects {what}"))
 }
 
 #[cfg(test)]

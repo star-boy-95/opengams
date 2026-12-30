@@ -467,9 +467,8 @@ pub(crate) fn smooth_min(sine: bool, a: f64, b: f64, mu: f64) -> (f64, [f64; 2],
     )
 }
 
-pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
-    let error =
-        |s: &str| Diagnostic::eval(line, format!("Math domain/overflow error in {name}(): {s}"));
+/// Whether a function exists and takes this number of arguments.
+pub fn check_arguments(name: &str, count: usize, line: usize) -> Result<()> {
     let (lo, hi) = match name {
         "min" | "max" | "edist" => (1, 99),
         "ncpvupow" | "ncpvusin" | "centropy" => (2, 3),
@@ -485,8 +484,8 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
         | "ceil" | "trunc" | "frac" | "sign" | "mapval" | "entropy" => (1, 1),
         _ => return Err(Diagnostic::gap(line, format!("function {name}()"))),
     };
-    if !(lo..=hi).contains(&args.len()) {
-        let count = if lo == hi {
+    if !(lo..=hi).contains(&count) {
+        let expected = if lo == hi {
             lo.to_string()
         } else if hi == 99 {
             format!("at least {lo}")
@@ -495,9 +494,16 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
         };
         return Err(Diagnostic::eval(
             line,
-            format!("{name}() expects {count} argument(s), got {}", args.len()),
+            format!("{name}() expects {expected} argument(s), got {count}"),
         ));
     }
+    Ok(())
+}
+
+pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
+    check_arguments(name, args.len(), line)?;
+    let error =
+        |s: &str| Diagnostic::eval(line, format!("Math domain/overflow error in {name}(): {s}"));
     let a = args[0];
     let b = args.get(1).copied().unwrap_or(0.0);
     if name == "mapval" {

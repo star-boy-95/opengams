@@ -12,7 +12,7 @@ use crate::model::Solver;
 use crate::proof::Decisions;
 use crate::results::Solution;
 use crate::runtime::Runtime;
-pub(crate) use functions::{function, in_equation};
+pub(crate) use functions::{function, in_equation, ready_operand};
 use pool::{Pool, Work};
 use std::collections::BTreeMap;
 use std::rc::Rc;
