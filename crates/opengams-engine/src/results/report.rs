@@ -81,8 +81,12 @@ pub(crate) fn problem(rt: &crate::runtime::Runtime<'_>, s: &Solve, p: &Problem) 
         .iter()
         .map(|c| {
             let v = &rt.vars[&c.name];
+            // .prior = inf relaxes a single discrete variable
+            let relaxed = !c.integer && matches!(v.kind.as_str(), "integer" | "binary");
+            let kind = if relaxed { "positive" } else { &v.kind };
+            let scale = if relaxed { 1. } else { v.get(SCALE, &c.key) };
             json!({"lower":number(c.lo),"upper":number(c.up),"initial":number(c.initial),
-               "type":v.kind,"scale":number(v.get(SCALE,&c.key)),"description":v.description})
+               "type":kind,"scale":number(scale),"description":v.description})
         })
         .collect::<Vec<_>>();
     let rows = p
@@ -123,6 +127,23 @@ pub(crate) fn problem(rt: &crate::runtime::Runtime<'_>, s: &Solve, p: &Problem) 
 mod tests {
     use crate::{Job, Options, Output, run};
     use serde_json::json;
+    #[test]
+    fn a_relaxed_discrete_variable_is_reported_as_continuous() {
+        let out = crate::run(&crate::Job {
+            source: "integer variables x,y; variable z; equation e; e..z=e=x+y; x.up=3.5; y.up=2;
+                x.prior=inf; model m/all/; solve m using mip max z;"
+                .into(),
+            options: crate::Options {
+                output: crate::Output::Detailed,
+                check_only: true,
+                ..Default::default()
+            },
+        });
+        let columns = &out["solves"][0]["problem"]["columns"];
+        let types: Vec<_> = (0..3).map(|j| columns[j]["type"].as_str()).collect();
+        assert_eq!(types, [Some("free"), Some("positive"), Some("integer")]);
+        assert_eq!(columns[1]["scale"], 1.);
+    }
     #[test]
     fn detailed_keeps_each_generated_problem() {
         let out = run(&Job {
