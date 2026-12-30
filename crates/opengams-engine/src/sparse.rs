@@ -7,33 +7,9 @@ mod segment;
 use crate::arithmetic::Op;
 use crate::ast::*;
 use crate::index::Domain;
-use crate::runtime::{Env, MAX_ASSIGNMENT_RECORDS, Runtime};
-pub(crate) use segment::Segment;
+use crate::runtime::{Env, Runtime};
+pub(crate) use segment::compatible;
 use std::collections::BTreeMap;
-
-pub(crate) struct Replacement {
-    pub filter: Id,
-    /// A complete sparse assignment writes implicit zeroes only within
-    /// the current Cartesian product. None means a point update.
-    pub outside: Option<BTreeMap<Key, f64>>,
-}
-
-pub struct Scan<'a> {
-    prefix: Key,
-    rows: Box<dyn Iterator<Item = &'a Key> + 'a>,
-}
-
-impl<'a> Scan<'a> {
-    fn new<T>(records: &'a BTreeMap<Key, T>, prefix: Key) -> Self {
-        let rows = Box::new(records.range(prefix.clone()..).map(|(key, _)| key));
-        Self { prefix, rows }
-    }
-    pub fn tuples(self) -> impl Iterator<Item = &'a [Label]> {
-        let prefix = self.prefix;
-        self.rows
-            .map_while(move |key| key.strip_prefix(prefix.as_slice()))
-    }
-}
 
 fn rows<T>(map: &BTreeMap<Key, T>, prefix: Key) -> Box<dyn Iterator<Item = Label> + '_> {
     let n = prefix.len();
@@ -83,119 +59,6 @@ impl Domain {
         let axis = axis?;
         let set = rt.set(axis)?;
         (set.dim == 1 && set.elements.len() <= 100_000).then_some((axis, *id))
-    }
-
-    /// Intersect a single axis with one already constrained row or
-    /// column. Stop at any predicate that could raise an error, since
-    /// later filters must not short-circuit evaluation of earlier ones.
-    pub fn axis_scan<'a>(
-        &self,
-        rt: &'a Runtime<'_>,
-        pos: usize,
-        env: &Env,
-    ) -> Option<Box<dyn Iterator<Item = Label> + 'a>> {
-        let axis = &self.axes[pos];
-        let mut filters = self.filters.iter().copied();
-        let mut later = Vec::new();
-        while let Some(mut id) = later.pop().or_else(|| filters.next()) {
-            loop {
-                match rt.program.exprs[id].expr {
-                    Expr::Binary(Op::And, a, b) => {
-                        later.push(b);
-                        id = a;
-                    }
-                    Expr::Binary(Op::When, a, b) => {
-                        later.push(a);
-                        id = b;
-                    }
-                    _ => break,
-                }
-            }
-            let Expr::Ref(r) = &rt.program.exprs[id].expr else {
-                return None;
-            };
-            if !plain(rt, r) {
-                return None;
-            }
-            let names = r
-                .args
-                .iter()
-                .map(|&id| match &rt.program.exprs[id].expr {
-                    Expr::Ref(a) => Some(a.name.as_str()),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()?;
-            // Only reorder checks that are pure membership or value
-            // lookups with every argument bound to the declared domain.
-            if !names.iter().all(|&name| env.contains_key(name)) {
-                return None;
-            }
-            if !names.contains(&axis.as_str()) {
-                continue;
-            }
-            let mut fixed = Vec::new();
-            for name in &names {
-                if name == axis {
-                    continue;
-                }
-                if self.axes[pos + 1..].iter().any(|a| a == name) {
-                    return None;
-                }
-                let &[label] = env.get(name)?.as_slice() else {
-                    return None;
-                };
-                fixed.push(label);
-            }
-            if fixed.len() + 1 != names.len() {
-                return None;
-            }
-            let free = names.iter().position(|&n| n == axis)?;
-            let forward = free + 1 == names.len();
-            if let Some(p) = rt.params.get(&r.name) {
-                return if forward {
-                    Some(rows(&p.values, fixed))
-                } else {
-                    p.reverse.remaining(&p.values, free, &fixed)
-                };
-            }
-            let set = rt.set(&r.name)?;
-            return if forward {
-                Some(rows(&set.elements, fixed))
-            } else {
-                set.reverse.remaining(&set.elements, free, &fixed)
-            };
-        }
-        None
-    }
-
-    pub fn scan<'a>(&self, rt: &'a Runtime<'_>, env: &Env) -> Option<Scan<'a>> {
-        let mut id = *self.filters.first()?;
-        loop {
-            match rt.program.exprs[id].expr {
-                Expr::Binary(Op::And, a, _) => id = a,
-                Expr::Binary(Op::When, _, b) => id = b,
-                _ => break,
-            }
-        }
-        let mut finite = false;
-        if let Expr::Binary(Op::Gt | Op::Lt | Op::Ne, a, b) = rt.program.exprs[id].expr
-            && matches!(rt.program.exprs[b].expr,Expr::Number(x) if x==0.0)
-        {
-            finite = true;
-            id = a;
-        }
-        let Expr::Ref(r) = &rt.program.exprs[id].expr else {
-            return None;
-        };
-        let prefix = self.prefix(rt, r, env)?;
-        if let Some(p) = rt.params.get(&r.name) {
-            if finite && p.special {
-                return None;
-            }
-            return Some(Scan::new(&p.values, prefix));
-        }
-        let s = rt.set(&r.name)?;
-        Some(Scan::new(&s.elements, prefix))
     }
 
     fn prefix(&self, rt: &Runtime<'_>, r: &Reference, env: &Env) -> Option<Key> {
@@ -294,16 +157,12 @@ impl Domain {
         Some(pairs)
     }
 
-    /// Treat a missing coefficient as an exact zero only when the
-    /// other factor is a direct variable in a generated row (the same
-    /// rule as Builder::product) or a known finite, valid data lookup.
-    pub fn filter_sum(&mut self, rt: &Runtime<'_>, body: Id, env: &Env, equation: bool) {
+    /// In a generated row, treat a missing coefficient as an exact zero
+    /// only when the other factor is a direct variable, which is the rule
+    /// of Builder::product. Other factors can still restrict the walk.
+    pub fn filter_sum(&mut self, rt: &Runtime<'_>, body: Id, env: &Env) {
+        self.term = Some(body);
         if !self.filters.is_empty() || self.axes.is_empty() {
-            return;
-        }
-        if !equation && let Expr::Ref(r)=&rt.program.exprs[body].expr && plain(rt,r) && !r.args.is_empty()
-            && r.args.iter().all(|&id|matches!(&rt.program.exprs[id].expr,Expr::Ref(x) if self.axes.contains(&x.name)||env.contains_key(&x.name))) {
-            self.filters.push(body);
             return;
         }
         let Expr::Binary(Op::Mul, a, b) = rt.program.exprs[body].expr else {
@@ -319,17 +178,12 @@ impl Domain {
             if !rt.params.contains_key(&r.name) || self.prefix(rt, r, env).is_none() {
                 continue;
             }
-            if equation
-                && x.attr.is_empty()
+            if x.attr.is_empty()
                 && rt.vars.contains_key(&x.name)
                 && x.simple_indices(&rt.program.exprs)
             {
                 self.filters.push(factor);
-                return;
-            }
-            if !equation && rt.params.get(&x.name).is_some_and(|p|!p.special) && plain(rt,x)
-                && x.args.iter().all(|&id|matches!(&rt.program.exprs[id].expr,Expr::Ref(d) if self.axes.contains(&d.name)||env.contains_key(&d.name))) {
-                self.filters.push(factor);
+                self.term = None;
                 return;
             }
         }
@@ -352,103 +206,6 @@ impl Domain {
         } else {
             None
         }
-    }
-
-    /// Omit implicit zeroes when replacing a complete parameter or updating
-    /// a subset from the value already stored at each target key.
-    pub fn replacement(
-        &self,
-        rt: &Runtime<'_>,
-        target: &Reference,
-        value: Id,
-        env: &Env,
-    ) -> Option<Replacement> {
-        let parameter = rt.params.get(&target.name)?;
-        if self.axes.len() != target.args.len()
-            || !self.filters.is_empty()
-            || !self.prefix(rt, target, env)?.is_empty()
-        {
-            return None;
-        }
-        let complete = parameter
-            .domain
-            .iter()
-            .zip(&self.axes)
-            .all(|(d, a)| rt.root(d) == rt.root(a));
-        let factor = match rt.program.exprs[value].expr {
-            Expr::Binary(Op::Mul | Op::When, a, b) => {
-                let Expr::Ref(r) = &rt.program.exprs[b].expr else {
-                    return None;
-                };
-                // The second operand is evaluated even at implicit zeroes.
-                // Prove it is finite and every lookup is in-domain before
-                // allowing a sparse walk to skip any such evaluation.
-                let factor = rt.params.get(&r.name)?;
-                if factor.special || !r.attr.is_empty() || r.args.len() != factor.domain.len() {
-                    return None;
-                }
-                for (&arg, d) in r.args.iter().zip(&factor.domain) {
-                    match &rt.program.exprs[arg].expr {
-                        Expr::Ref(x)
-                            if x.args.is_empty()
-                                && x.attr.is_empty()
-                                && self.axes.contains(&x.name)
-                                && rt.set(&x.name)?.dim == 1
-                                && segment::compatible(rt, &x.name, d, env) => {}
-                        Expr::Text(t) => {
-                            let k = rt.labels.find(t)?;
-                            if rt.root(d) != "*" && !rt.set(d)?.elements.contains_key(&[k][..]) {
-                                return None;
-                            }
-                        }
-                        _ => return None,
-                    }
-                }
-                a
-            }
-            Expr::Ref(_) => value,
-            _ => return None,
-        };
-        let Expr::Ref(r) = &rt.program.exprs[factor].expr else {
-            return None;
-        };
-        rt.params.get(&r.name)?;
-        self.prefix(rt, r, env)?;
-        // For a subset, both plain references must address the same
-        // parameter in the same axis order. Absent records then stay
-        // positive zero. Keep records outside the subset and preserve
-        // the dense assignment's record limit.
-        if !complete && (r.name != target.name || self.visits(rt, &[]) > MAX_ASSIGNMENT_RECORDS) {
-            return None;
-        }
-        let outside = if complete {
-            // A domain name stays the same when members are removed.
-            // $onUni can also have populated keys outside that domain.
-            let axes = self
-                .axes
-                .iter()
-                .map(|name| rt.set(name))
-                .collect::<Option<Vec<_>>>()?;
-            Some(
-                parameter
-                    .values
-                    .iter()
-                    .filter(|(key, _)| {
-                        key.len() != axes.len()
-                            || key.iter().zip(&axes).any(|(label, set)| {
-                                !set.elements.contains_key(std::slice::from_ref(label))
-                            })
-                    })
-                    .map(|(key, &v)| (key.clone(), v))
-                    .collect(),
-            )
-        } else {
-            None
-        };
-        Some(Replacement {
-            filter: factor,
-            outside,
-        })
     }
 }
 

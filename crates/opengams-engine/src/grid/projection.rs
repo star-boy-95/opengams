@@ -8,6 +8,9 @@ use crate::model::Model;
 use crate::runtime::Runtime;
 
 impl Runtime<'_> {
+    pub(crate) fn results_pending(&self) -> bool {
+        !self.grid.borrow().pending.is_empty()
+    }
     pub(crate) fn pending_model(&self, r: &Reference, m: &Model) -> Result<Option<f64>> {
         let grid = self.grid.borrow();
         for (i, load) in grid.pending.iter().enumerate().rev() {

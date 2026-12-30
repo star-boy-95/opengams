@@ -1594,7 +1594,7 @@ mod tests {
         let child = root.join("child.inc");
         let job = Job {
             source: format!(
-                "set i/i1*i400/;alias(i,j,k);\n* 2\n$include '{}'",
+                "set i/i1*i2200/;alias(i,j,k);\n* 2\n$include '{}'",
                 child.display()
             ),
             options: Options {
@@ -1602,18 +1602,19 @@ mod tests {
                 ..Default::default()
             },
         };
+        let too_dense = "the indices run over 10648000000 tuples, more than the limit of 10000000000. Restrict them by a condition on a set or parameter, such as $p(i,j)";
         for (src, kind, line, message) in [
             (
                 "* 1\n* 2\n* 3\n* 4\nscalar t; t=sum((i,j,k),1);",
                 "unsupported",
                 5,
-                "dense domain exceeds the visit limit",
+                too_dense,
             ),
             (
                 "* 1\n* 2\nparameter p(i,j,k);\np(i,j,k)=1;",
                 "unsupported",
                 4,
-                "dense domain exceeds the visit limit",
+                too_dense,
             ),
             (
                 "* 1\n* 2\n* 3\nparameter p(*) / (a 2,b 3) = /;",

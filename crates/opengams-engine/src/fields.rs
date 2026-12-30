@@ -31,6 +31,9 @@ pub struct Fields {
     pub scalar: bool,
     pub declared_domain: bool,
     pub loaded_type: bool,
+    // Whether a record may hold NA, UNDF or an infinity. Overwriting
+    // the record does not take this back.
+    nonfinite: [bool; 5],
     explicit_bounds: BTreeSet<(usize, Key)>,
     equation_data: BTreeMap<Key, [Option<f64>; 5]>,
     loaded: BTreeSet<Key>,
@@ -48,6 +51,7 @@ impl Fields {
             scalar: false,
             declared_domain: !item.domain.is_empty(),
             loaded_type: false,
+            nonfinite: [false; 5],
             explicit_bounds: Default::default(),
             equation_data: Default::default(),
             loaded: Default::default(),
@@ -116,8 +120,16 @@ impl Fields {
         if x.to_bits() == self.defaults[field].to_bits() {
             self.values[field].remove(&key);
         } else {
-            self.values[field].insert(key, x);
+            self.keep(field, key, x);
         }
+    }
+    /// Keep a record even if it equals the default.
+    pub(crate) fn keep(&mut self, field: usize, key: Key, x: f64) {
+        self.nonfinite[field] |= !x.is_finite();
+        self.values[field].insert(key, x);
+    }
+    pub(crate) fn special(&self, field: usize) -> bool {
+        self.nonfinite[field] || !self.defaults[field].is_finite()
     }
     pub fn derived(&self, attr: &str, k: &[Label], line: usize) -> Result<f64> {
         let (lo, up) = self.bounds(k);
@@ -283,6 +295,7 @@ impl Runtime<'_> {
         self.check_assignment(r, cond, value, env)?;
         let mut plan = Domain::build(self, &r.args, env, false, r.line)?;
         plan.filters.extend(cond);
+        plan.unordered = true;
         if let Some(bulk) = bulk::prepare(self, &plan, r, which, value) {
             if let Some(out) = self.vars.get_mut(name).or_else(|| self.eqs.get_mut(name)) {
                 bulk.apply(out);
@@ -291,6 +304,8 @@ impl Runtime<'_> {
         }
         let mut staged = Vec::new();
         let validate = self.key_check(name, &f.domain, line, f.declared_domain);
+        // A default value needs no record, unless there is one to remove.
+        let sparse = which.filter(|_| attr != "scale" && plan.one_to_one(self, &r.args));
         let mut rhs = crate::index::AssignmentValue::prepare(self, &plan, value);
         plan.walk_field(self, env, r, value, &mut |scope| {
             let Some(k) = self.key(&r.args, scope)? else {
@@ -298,9 +313,14 @@ impl Runtime<'_> {
             };
             validate(&k)?;
             let v = rhs.evaluate(self, scope)?;
-            if staged.len() >= crate::runtime::MAX_ASSIGNMENT_RECORDS {
-                return Err(Diagnostic::gap(line, "field assignment record limit"));
+            if let Some(n) = sparse
+                && v.to_bits() == f.defaults[n].to_bits()
+                && !v.is_nan()
+                && !f.values[n].contains_key(&k)
+            {
+                return Ok(());
             }
+            crate::runtime::check_records(staged.len(), line)?;
             staged.push((k, v));
             Ok(())
         })?;

@@ -317,7 +317,7 @@ impl Runtime<'_> {
                     .ok_or_else(|| Diagnostic::gap(s.line, "unknown result column"))?;
                 for (field, values) in [(LEVEL, &result.primal), (MARGINAL, &result.reduced)] {
                     if let Some(&x) = values.get(j) {
-                        v.values[field].insert(col.key.clone(), x + 0.0);
+                        v.keep(field, col.key.clone(), x + 0.0);
                     } else {
                         v.reset(field, &col.key);
                     }
@@ -331,14 +331,14 @@ impl Runtime<'_> {
                 for (field, values) in [(LEVEL, &result.levels), (MARGINAL, &result.duals)] {
                     if let Some(&x) = values.get(i) {
                         let shift = if field == LEVEL { row.level_shift } else { 0. };
-                        e.values[field].insert(row.key.clone(), x - shift + 0.0);
+                        e.keep(field, row.key.clone(), x - shift + 0.0);
                     } else {
                         e.reset(field, &row.key);
                     }
                 }
                 let (lo, up) = row.bounds();
-                e.values[LOWER].insert(row.key.clone(), lo - row.level_shift);
-                e.values[UPPER].insert(row.key.clone(), up - row.level_shift);
+                e.keep(LOWER, row.key.clone(), lo - row.level_shift);
+                e.keep(UPPER, row.key.clone(), up - row.level_shift);
             }
         }
         let m = self

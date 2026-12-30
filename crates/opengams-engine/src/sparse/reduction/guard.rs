@@ -26,7 +26,7 @@ impl Domain {
         if self.axes.is_empty()
             || !self.filters.is_empty()
             || self.axes.len() != target.args.len()
-            || !(17..=MAX_VISITS).contains(&self.visits(rt, &[]))
+            || !(17..=MAX_VISITS).contains(&self.visits(rt))
         {
             return None;
         }

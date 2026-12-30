@@ -3,7 +3,7 @@
 //! lowered here, and all other subexpressions run in the current frame at
 //! their original position, including random draws. A nested aggregate
 //! keeps its own plan from one tuple to the next.
-use super::{Domain, Env, Expr, Guard, Id, Op, Result, Runtime, accumulate, neutral, reads::Read};
+use super::{Domain, Env, Expr, Id, Op, Result, Runtime, Walk, accumulate, neutral, reads::Read};
 use crate::arithmetic::{binary, call, flag, neg, truth};
 use crate::error::Diagnostic;
 
@@ -43,7 +43,7 @@ struct Plan<'a> {
     // Sums of a single parameter try their direct route on each tuple.
     direct: Option<(Domain, Id)>,
     domain: Domain,
-    guards: Vec<Guard<'a>>,
+    walk: Walk<'a>,
     term: Value<'a>,
 }
 
@@ -58,17 +58,13 @@ impl<'a> Aggregate<'a> {
             {
                 direct = Some((domain.clone(), body));
             }
-            domain.filter_term(rt, body, env);
+            domain.filter_term(rt, body);
         }
-        let guards = domain
-            .filters
-            .iter()
-            .map(|&id| Guard::prepare(rt, id))
-            .collect();
+        domain.unordered = self.name != "sum" && self.name != "prod";
         Ok(Plan {
             direct,
             domain,
-            guards,
+            walk: Walk::default(),
             term: Value::compile(rt, body, self.depth).unwrap_or_else(|| Value::plain(body)),
         })
     }
@@ -87,7 +83,7 @@ impl<'a> Aggregate<'a> {
             }
             let term = &mut plan.term;
             plan.domain
-                .walk_with(rt, env, &mut plan.guards, &mut |scope| {
+                .walk_with(rt, env, &mut plan.walk, &mut |scope| {
                     total = accumulate(name, total, term.evaluate(rt, scope)?, line)?;
                     Ok(())
                 })?;
@@ -98,7 +94,7 @@ impl<'a> Aggregate<'a> {
 
 impl<'a> Value<'a> {
     pub(crate) fn prepare(rt: &'a Runtime<'_>, domain: &Domain, id: Id) -> Self {
-        (domain.visits(rt, &[]) > 16)
+        (domain.visits(rt) > 16)
             .then(|| Self::compile(rt, id, 0))
             .flatten()
             .unwrap_or_else(|| Self::plain(id))

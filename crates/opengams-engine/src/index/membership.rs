@@ -10,7 +10,7 @@ use crate::store::Set;
 impl Runtime<'_> {
     /// A subset index remains in scope if its parent changes during a
     /// loop. Follow declared one-dimensional domains, stopping on cycles.
-    fn declared_subset<'a>(&'a self, mut index: &'a str, parent: &str) -> bool {
+    pub(super) fn declared_subset<'a>(&'a self, mut index: &'a str, parent: &str) -> bool {
         let parent = self.root(parent);
         for _ in 0..=self.sets.len() {
             let root = self.root(index);
