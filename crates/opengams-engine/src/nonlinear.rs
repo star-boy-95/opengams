@@ -534,12 +534,7 @@ pub(crate) fn solve_from(
     targets: Option<crate::IpoptTolerances>,
     near_bound: bool,
 ) -> Result<Attempt> {
-    if !ipopt::available() {
-        return Err(Diagnostic::gap(
-            s.line,
-            "IPOPT unavailable: set OPENGAMS_IPOPT_LIB",
-        ));
-    }
+    ipopt::ready().map_err(|why| Diagnostic::gap(s.line, why))?;
     if !opengams_native::precise::available() {
         return Err(Diagnostic::gap(
             s.line,
