@@ -87,7 +87,7 @@ With `OPENGAMS_BACKEND=auto`:
 - **Python solve callbacks** (`solve_callback`, `record_solve`): the program runs in Python from the start, with one line saying why.
 - **Several programs on one `GAMSRuntime`** (Python code only): once a program has run in Rust, a second `run_source` on the same runtime stops with an error. Put both programs into one, or set `OPENGAMS_BACKEND=python` before the first.
 
-With `OPENGAMS_BACKEND=rust`, any unsupported feature stops with an error (and undoes its file changes if no external command has run yet).
+With `OPENGAMS_BACKEND=rust`, any unsupported feature stops with an error (and undoes its file changes if no external command has run yet, within the limits of [section 6](#6-how-files-are-treated)).
 
 ## 5. What stays the same and what may differ
 
@@ -110,7 +110,7 @@ Rust runs directly in your model's folder, just like Python:
 
 - Before the first external command, it saves copies of files it is about to overwrite (up to 256 MB total) and tracks new files and folders so `auto` can put everything back if needed.
 - If another program changes or deletes one of those files, if the disk fills up, if the copies exceed 256 MB, if a file is first appended to and then overwritten, if a file to be written has several names (hard links), if `execute_unload` replaces a symbolic link, or if one of the files cannot be written any more, OpenGAMS undoes nothing: files stay as the program wrote them. If Rust then cannot run something, OpenGAMS stops with an error instead of restarting in Python.
-- If you stop a run (Ctrl+C or killing the process), Rust stops at once; files stay as far as written, as in Python. The saved copies in the temporary folder are removed. Only a hard kill of all processes at once (such as `timeout -s KILL`, or a power cut) leaves them there, in a folder whose name starts with `opengams-`. You can delete it when OpenGAMS is not running.
+- If you stop a run (Ctrl+C or killing the process), Rust stops at once; files stay as far as written, as in Python. OpenGAMS then normally removes the saved copies from the temporary folder. They can stay there after a hard kill (such as `timeout -s KILL`), a crash or a power cut, in a folder whose name starts with `opengams-`. You can delete it when OpenGAMS is not running.
 - Text files (`put`, `$echo`) keep links and access rights, and read-only text files are refused; GDX files replace the target file, as in Python.
 
 ## 7. Report a difference
