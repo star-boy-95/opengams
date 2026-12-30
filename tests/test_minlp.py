@@ -222,6 +222,20 @@ class NonconvexTests(Case):
         self.assertLessEqual({OPTIMAL, INTEGER, ModelStatus.INTEGER_INFEASIBLE}, seen)
 
 
+    def test_gap_beside_a_large_objective(self):
+        """The best solution is 62 below 1e9. An open gap of 70 is within 1e-6 of the objective, but not within optcr = 0."""
+        source = """Binary Variable b; Variables x, u, y, w, z; Equations c, q, o;
+            y.lo = 0; y.up = 1; w.lo = 0; w.up = 1; x.lo = 0; x.up = 2; u.lo = 0; u.up = 4;
+            c.. y + w =e= 1; q.. u =e= sqr(x); o.. z =e= 1e9*y + 1e9*w + b + 40*u - 60*u*x + 20*sqr(u);
+            Model m /all/; m.optca = 0; m.optcr = %s; Solve m using miqcp min z;"""
+        for optcr, statuses in (("0", (INTEGER,)), ("1e-6", (OPTIMAL,))):
+            result = solve(source % optcr)
+            if result.model_status == OPTIMAL:
+                self.assertLessEqual(abs(result.objective_value - result.best_bound), float(optcr) * 1e9 + 1, result.message)
+            else:
+                self.assertIn(result.model_status, statuses, result.message)
+
+
 class ExactnessTests(Case):
     def test_integers_are_exact_and_within_bounds(self):
         for bounds, expected in (("n.lo = 1.5; n.up = 2.7;", 2), ("n.lo = -5; n.up = -1.5;", -2), ("n.fx = 4;", 4)):

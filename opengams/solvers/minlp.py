@@ -153,6 +153,15 @@ class _Search:
         value = self.best.value
         return bound >= value - max(self.optca, self.optcr * abs(value), 1e-3 * PROOF_TOL * self.scale)
 
+    @property
+    def proof_gap(self) -> float:
+        """The largest gap with which a solution counts as optimal: never more than optca and optcr allow, but for rounding."""
+        if self.best is None:
+            return PROOF_TOL * self.scale
+        size = max(1.0, abs(self.best.value))
+        allowed = max(self.optca, self.optcr * size, 1e-3 * PROOF_TOL * self.scale, 4.0 * math.ulp(size))
+        return min(PROOF_TOL * self.scale, allowed)
+
     # -- search -------------------------------------------------------------------
 
     def prepare(self) -> Optional[SolveResult]:
@@ -514,7 +523,7 @@ class _Search:
         gap = best.value - floor
         relative = gap / max(1.0, abs(best.value))
         found = f"bound {self.sign * floor:.12g}, relative gap {relative:.2g}" if math.isfinite(gap) else "no bound"
-        if not self.open and gap <= PROOF_TOL * self.scale:
+        if not self.open and gap <= self.proof_gap:
             status, message, interrupt = ModelStatus.OPTIMAL, f"Proven optimal ({found})", None
         elif interrupt is not None:
             status, message = ModelStatus.INTEGER_SOLUTION, f"Stopped by a limit; feasible, but not proven optimal ({found})"
