@@ -655,7 +655,10 @@ def report(work):
         else:
             row = [group] + ["—"] * 8
         rows.append("| " + " | ".join(map(str, row)) + " |")
-    (ROOT / "crates/PARITY.md").write_text(
+    # The verdicts on remaining differences are written by hand.
+    table = ROOT / "crates/PARITY.md"
+    _, heading, verdicts = table.read_text().partition("\n## Remaining differences\n")
+    table.write_text(
         f"""# Engine parity against OpenGAMS {REFERENCE.version}
 
 | Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
@@ -721,6 +724,8 @@ corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
         + "earlier results. The list also flags stronger claims and new incumbents.\n\n"
         + ("\n".join(issues) if issues else "No flags in the audited observations.")
         + "\n"
+        + heading
+        + verdicts
     )
 
 

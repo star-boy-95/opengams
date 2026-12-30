@@ -95,3 +95,11 @@ earlier results. The list also flags stronger claims and new incumbents.
 - tests `519c88670770` unconfirmed incumbent at solve 1
 - public recheck `6958bcef882b` unconfirmed incumbent at solve 2
 - public recheck `39920a787aa5` unconfirmed incumbent at solve 1
+
+## Remaining differences
+
+These verdicts are written by hand and kept by the report.
+
+- **random-review, 148.** Intended. In 122 cancellation models Python
+  confirms a false optimum and Rust withholds it. In the other 26 neither
+  engine confirms an optimum and the unconfirmed point or bound differs.
