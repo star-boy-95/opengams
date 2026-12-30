@@ -1,0 +1,20 @@
+$title Dynamic sets, lags, ordered comparisons, set arithmetic
+Set all /n01*n12/, a(all), b(all), c(all), grid(all,all); Alias (all,i,j);
+a(all) = mod(ord(all),2) = 0; b(all)$(mod(ord(all),3) = 0) = yes;
+c(all) = a(all) + b(all); display c; c(all) = a(all)*b(all); display c;
+c(all) = a(all) - b(all); display c; c(all) = not a(all); display c; c(all) = a(all) xor b(all); display c;
+grid(i,j) = ord(i) < ord(j) and a(i) and b(j); option grid:0:0:3; display grid; option grid:0:1:1; display grid;
+Parameter lagv(all), lead(all), circ(all), cs(all); lagv(all)$a(all) = 10*ord(all); display lagv;
+lagv(i) = ord(i); lead(i) = lagv(i+2) - lagv(i-1); circ(i) = lagv(i++3) + 100*lagv(i--1); display lead, circ;
+cs(i) = 0; loop(i, cs(i) = cs(i-1) + lagv(i)); display cs;
+lagv(i-1) = lagv(i)*2; display lagv; lagv(i+1)$a(i) = -1; display lagv;
+a(i) = no; a('n03') = yes; a('n07') = yes; Scalar cnt; cnt = card(a); display cnt;
+loop(all$a(all), b(all+1) = yes; b(all-2) = no); display b;
+a(i)$(not a(i)) = yes$(i.pos > 9); display a;
+Parameter pr(all,*); pr(i,'pos') = i.pos; pr(i,'off') = i.off; pr(i,'rev') = i.rev; pr(i,'val') = i.len; pr(i,'uel') = i.uel; pr(i,'first') = i.first; pr(i,'last') = i.last; display pr;
+Singleton Set one(all); one(i)$(ord(i) = 5) = yes; Scalar v5; v5 = lagv(one); display one, v5; one('n09') = yes; display one;
+Set band(i,j); band(i,i+1) = yes; band(i,i-1) = yes; display band; Scalar nb; nb = sum(band, 1); display nb;
+Parameter tri(i,j); tri(i,j)$(ord(j) <= ord(i) and ord(i) < 5) = ord(i)*10 + ord(j); option tri:0; display tri;
+Parameter mx(i); mx(i) = smax(j$tri(i,j), tri(i,j)); display mx; mx(i)$(mx(i) = -inf) = 0; display mx;
+Scalar pr0, sm0; pr0 = prod(i$(ord(i) > 20), 5); sm0 = smin(i$(ord(i) > 20), 5); display pr0, sm0;
+Set letters /a,B,c/, L2(letters); L2('b') = yes; display L2; Set mult(letters,all) / a.n01, B.(n02,n03), c.n04 /; display mult;

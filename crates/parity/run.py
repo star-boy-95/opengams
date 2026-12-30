@@ -22,6 +22,7 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
+import economic_models
 import equivalence
 import gaps
 import listings
@@ -46,6 +47,7 @@ GROUPS = (
     "public",
     "random",
     "random-review",
+    "models",
     "listings",
     "steel",
     "manage",
@@ -128,6 +130,8 @@ def cases(group, args):
             yield f"step-{n:03}", job, folder / "inputs"
     elif group == "listings":
         yield from listings.cases()
+    elif group == "models":
+        yield from economic_models.cases()
     elif group == "random-review":
         for seed in range(args.start, args.start + args.count):
             name, job = review(seed)
@@ -698,6 +702,9 @@ blank and returns 1. Python 0.6.4 returns 0.
 Tests are distinct source jobs recorded during discovery. Tutorials count
 runnable GAMS blocks. The steel row repeats one program from the public
 corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
+The models group holds programs of an economist, small programs for single
+faults, statements without a semicolon and random variations with typing
+mistakes. Most of its programs with an error were written to be refused.
 """
         + public_note
         + review_note
@@ -886,6 +893,8 @@ def main():
     args.work = args.work.resolve()
     if args.jobs < 1:
         parser.error("--jobs needs at least one worker")
+    if not args.oracle_only and not os.access(args.bin, os.X_OK):
+        parser.error(f"build the engine first, or name it with --bin: {args.bin}")
     if args.public_recheck is not None:
         if "public" not in args.groups:
             parser.error("--public-recheck requires the public group")
