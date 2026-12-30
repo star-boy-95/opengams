@@ -49,6 +49,21 @@ struct Local {
 struct Proof {
     x: Vec<f64>,
     y: Vec<Twice>,
+    rest: f64,
+}
+
+/// How far a point can be from the optimum.
+struct Distance {
+    /// What it can gain at most.
+    gap: f64,
+    /// What it gains or loses since its rows hold up to a residual only.
+    rest: f64,
+    allowed: f64,
+}
+impl Distance {
+    fn holds(&self) -> bool {
+        self.gap <= self.allowed && self.rest <= self.allowed
+    }
 }
 
 impl Table {
@@ -190,7 +205,8 @@ impl Table {
             }
             .solve(&mut y, until)?;
             let done = self.local(system, &next)?;
-            let proof = Proof { x: next, y };
+            let rest = self.rest(&next, &y);
+            let proof = Proof { x: next, y, rest };
             let (gap, size) = self.gap(&done, &proof.x, &proof.y);
             if gap <= 1e-12 * size.min(1.) || gap <= 1e-14 * size {
                 return Some(proof);
@@ -205,9 +221,19 @@ impl Table {
         None
     }
 
+    /// The residuals of the rows at their prices. A row can hold to all
+    /// digits of its large cells and still move more than a small cell
+    /// that joins two blocks, whose prices differ. A residual that only
+    /// comes from rounding cancels: each cell counts by its own slope.
+    fn rest(&self, x: &[f64], y: &[Twice]) -> f64 {
+        let x = x.iter().map(|&x| x.into()).collect::<Vec<_>>();
+        let left = self.rows.residual(&x);
+        let cost = left.iter().zip(y).map(|(&r, &y)| r * y);
+        cost.fold(Twice::default(), |s, v| s + v).high.abs()
+    }
+
     /// What a point can gain at most in the model of second order, with y
-    /// as prices, and the size of the objective. Rows count as satisfied:
-    /// they have their own check and tolerance.
+    /// as prices, and the size of the objective. See `rest` for the rows.
     fn gap(&self, at: &Local, x: &[f64], y: &[Twice]) -> (f64, f64) {
         let (mut gap, mut size) = (0., 0.);
         for (j, &x) in x.iter().enumerate() {
@@ -262,8 +288,7 @@ impl Table {
             })
     }
 
-    /// The gap of a point and the one it may have.
-    fn tested(&self, system: &mut System, x: &[f64], y: &[Twice]) -> Option<(f64, f64)> {
+    fn tested(&self, system: &mut System, x: &[f64], y: &[Twice]) -> Option<Distance> {
         let at = self.local(system, x)?;
         if !self.is_steady(system, x, &at) {
             return None;
@@ -272,7 +297,11 @@ impl Table {
         let mut origin = x[..system.problem.lower.len()].to_vec();
         origin[self.objective] = 0.;
         let value = system.residuals(&origin).ok()?[self.home].abs();
-        Some((gap, TOL.max(SHARE * size.min(value))))
+        Some(Distance {
+            gap,
+            rest: self.rest(x, y),
+            allowed: TOL.max(SHARE * size.min(value)),
+        })
     }
 
     fn proof(&self, system: &mut System, starts: &[&[f64]]) -> Option<Proof> {
@@ -292,10 +321,11 @@ impl Table {
         system: &mut System,
         proof: &Proof,
     ) -> Option<(Candidate, Vec<f64>)> {
-        let (gap, allowed) = self.tested(system, &proof.x, &proof.y)?;
-        if gap > allowed {
+        let distance = self.tested(system, &proof.x, &proof.y)?;
+        if !distance.holds() {
             return None;
         }
+        let allowed = distance.allowed;
         let c = self.candidate(system, proof)?;
         let check = system.inspect(p, &c.primal).ok()??;
         // The value itself must be able to show a difference of this size.
@@ -349,8 +379,8 @@ impl Table {
         let y = self.places.iter().map(|&i| c.multipliers[i].into());
         let y = y.collect::<Vec<_>>();
         if !system.graph.quadratic()
-            && let Some((gap, allowed)) = self.tested(system, &given, &y)
-            && gap <= allowed
+            && let Some(distance) = self.tested(system, &given, &y)
+            && distance.holds()
         {
             return Verdict::Local;
         }
@@ -358,20 +388,20 @@ impl Table {
             return Verdict::Open;
         };
         match self.tested(system, &given, &proof.y) {
-            Some((gap, allowed)) if gap <= allowed => {
+            Some(d) if d.holds() && proof.rest <= d.allowed => {
                 // Only squares are known everywhere. Anything else still
                 // has to pass the restarts nearby.
                 if !system.graph.quadratic() {
                     return Verdict::Local;
                 }
-                if self.is_unchanged(p, system, c, at, allowed) {
+                if self.is_unchanged(p, system, c, at, d.allowed) {
                     return Verdict::Proven;
                 }
                 Verdict::Open
             }
             tested => match self.better(p, system, &proof) {
                 Some((c, levels)) => Verdict::Better(c, levels),
-                None if tested.is_some() => Verdict::Refuted,
+                None if tested.is_some_and(|d| d.gap > d.allowed) => Verdict::Refuted,
                 None => Verdict::Open,
             },
         }
@@ -539,21 +569,39 @@ impl System {
     }
 }
 
+/// A linear row at a point, without the rounding of a plain sum, and the
+/// size of its largest term.
+fn residual(a: &crate::algebra::Affine, x: &[f64]) -> (f64, f64) {
+    let (mut sum, mut size) = (Twice::from(a.constant), a.constant.abs());
+    for (j, c) in a.ordered() {
+        sum = sum + Twice::from(c) * x[j].into();
+        size = size.max((c * x[j]).abs());
+    }
+    (sum.high, size)
+}
+
+/// What the residuals of the linear equations cost at their prices. A sum of
+/// large numbers can be zero in floats and still miss what a tiny one adds.
+pub(super) fn rounded_cost(p: &Problem, c: &Candidate) -> f64 {
+    let rows = p.rows.iter().filter(|r| r.sense != "n");
+    let costs = rows.zip(&c.multipliers).filter_map(|(r, m)| {
+        let a = r.affine.as_ref().filter(|_| r.sense == "e")?;
+        Some((m * residual(a, &c.primal).0).abs())
+    });
+    costs.sum()
+}
+
 /// Whether a linear row holds up to rounding. Its ordinary tolerance could
 /// hide that the rows contradict each other.
 fn holds(r: &super::Row, x: &[f64]) -> bool {
     let Some(a) = &r.affine else {
         return false;
     };
-    let (mut sum, mut size) = (Twice::from(a.constant), a.constant.abs());
-    for (j, c) in a.ordered() {
-        sum = sum + Twice::from(c) * x[j].into();
-        size = size.max((c * x[j]).abs());
-    }
+    let (sum, size) = residual(a, x);
     let excess = match r.sense {
-        "l" => sum.high,
-        "g" => -sum.high,
-        _ => sum.high.abs(),
+        "l" => sum,
+        "g" => -sum,
+        _ => sum.abs(),
     };
     // IPOPT calls no point infeasible that is off by 1e-7.
     excess <= f64::max(1e-7, 1e-12 * size)
@@ -633,6 +681,16 @@ pub(super) fn settle(p: &Problem, s: &Solve, mut first: Solution, seconds: f64) 
     };
     system.limit.seconds = seconds;
     if first.model_status == 5 {
+        // IPOPT has made this search before it said so.
+        if first.solver != "ipopt"
+            && let Some(table) = Table::new(p, &system)
+            && let Some((c, levels)) = table.minimum(p, &mut system, &[&first.primal])
+            && hold(p, &c.primal)
+            && let Ok(mut better) = solution(p, s, c, (2, 1), levels, first.iterations)
+        {
+            better.solver = first.solver;
+            return better;
+        }
         if feasible(p, s, &system, seconds) {
             (first.model_status, first.solve_status) = (6, 4);
         }
@@ -645,16 +703,20 @@ pub(super) fn settle(p: &Problem, s: &Solve, mut first: Solution, seconds: f64) 
         return first;
     };
     let given = table.complete(&first.primal);
-    let Some((gap, allowed)) = table.tested(&mut system, &given, &proof.y) else {
+    let Some(distance) = table.tested(&mut system, &given, &proof.y) else {
         return first;
     };
-    if gap <= allowed {
+    if distance.holds() {
         return first;
     }
     if let Some((c, levels)) = table.better(p, &mut system, &proof)
-        && let Ok(better) = solution(p, s, c, (2, 1), levels, first.iterations)
+        && let Ok(mut better) = solution(p, s, c, (2, 1), levels, first.iterations)
     {
+        better.solver = first.solver;
         return better;
+    }
+    if distance.gap <= distance.allowed {
+        return first;
     }
     (first.model_status, first.solve_status) = (7, 4);
     first
@@ -676,9 +738,34 @@ mod tests {
             s2.s2 4.06429e+08, s2.s3 236.077, s3.s0 9.4703e+06,
             s3.s1 547117";
 
+    /// Two blocks of 1e8 that two cells of 1e-3 join.
+    const BRIDGE: &str = "s0.s1 4852190, s0.s2 193555000, s0.s3 70752600, s0.s4 14374700,
+            s0.s5 1504960, s0.s6 0.006, s1.s0 1772990, s1.s4 75231200,
+            s1.s5 6714300, s2.s0 253653000, s2.s3 89967800, s2.s4 11523600,
+            s2.s5 4854380, s3.s0 11272700, s3.s1 70904500, s3.s2 73253100,
+            s3.s5 14913500, s4.s2 89735200, s4.s4 195078000, s4.s5 11213600,
+            s5.s0 18993700, s5.s1 6950330, s5.s2 213075, s5.s3 11237100,
+            s5.s4 1492830, s7.s1 0.001, s7.s7 105354000, s7.s6 218923000,
+            s7.s8 189306000, s7.s9 1516890, s7.s11 235992000, s6.s7 423277000,
+            s6.s8 200230000, s6.s11 20694200, s10.s7 200647000,
+            s10.s6 190631000, s10.s9 25801400, s10.s11 1493660, s8.s7 1529630,
+            s8.s10 203802000, s8.s9 2184860, s8.s11 187534000, s9.s7 19251200,
+            s9.s10 194901000, s9.s8 6422800, s9.s11 474382, s11.s6 237294000,
+            s11.s10 20075800, s11.s8 2790480, s11.s9 190077000, s11.s11 557863";
+
     /// The table closest to `cells` whose row and column sums agree: the
     /// model status and the objective. None without the libraries.
     fn balanced(n: usize, cells: &str, term: &str, more: &str) -> Option<(u64, f64)> {
+        balanced_by("ipopt", n, cells, term, more)
+    }
+
+    fn balanced_by(
+        solver: &str,
+        n: usize,
+        cells: &str,
+        term: &str,
+        more: &str,
+    ) -> Option<(u64, f64)> {
         if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
             return None;
         }
@@ -688,7 +775,7 @@ mod tests {
                 positive variable x(i,j); variable z; equations o,b(i);
                 o.. z=e=sum((i,j)$t(i,j),{term});
                 b(i).. sum(j$t(i,j),x(i,j))=e=sum(j$t(j,i),x(j,i));
-                {more} x.l(i,j)=t(i,j); model m/all/; option nlp=ipopt;
+                {more} x.l(i,j)=t(i,j); model m/all/; option nlp={solver};
                 solve m using nlp min z;"
             ),
             ..Default::default()
@@ -722,6 +809,58 @@ mod tests {
         let more = "equations u,v; u.. sum((i,j)$t(i,j),x(i,j))=g=5e8;
             v.. sum((i,j)$t(i,j),x(i,j))=l=4e8;";
         assert_eq!(balanced(3, SHORT, square, more).unwrap().0, 5);
+    }
+
+    #[test]
+    fn a_tiny_cell_between_large_blocks_carries_its_price() {
+        // The minima are known to 60 digits. The rows of a large block hold
+        // to all digits while it loses as much as the cell carries.
+        let small = "s0.s1 1e9, s1.s2 1e9, s2.s0 1e9, s3.s4 1e9, s4.s5 1e9,
+            s5.s3 1e9, s0.s3 0.005, s4.s1 0.001";
+        for (n, cells, value) in [(11, BRIDGE, 0.67635346), (5, small, 0.61538461)] {
+            let Some((status, z)) = balanced(n, cells, "sqr(x(i,j)/t(i,j)-1)", "") else {
+                return;
+            };
+            assert_eq!(status, 2);
+            assert!((z - value).abs() < 2e-6, "{z}");
+        }
+    }
+
+    #[test]
+    fn the_built_in_solver_does_not_call_a_table_infeasible() {
+        let cells = "s0.s1 853993200, s0.s3 0.003652099, s1.s0 1057883000,
+            s1.s1 609034700, s1.s3 0.0006406471, s2.s2 5452079000,
+            s2.s3 1296281000, s3.s2 1819633000, s3.s3 2941898000,
+            s3.s4 0.0001339637, s4.s4 6034920000, s4.s5 1184880000,
+            s5.s0 0.0007922833, s5.s4 1807550000, s5.s5 3741978000";
+        let found = balanced_by("auglag", 5, cells, "sqr(x(i,j)-t(i,j))", "");
+        let Some((status, z)) = found else { return };
+        assert_eq!(status, 2);
+        assert!((z / 3.5159314767402003e17 - 1.).abs() < 1e-12, "{z}");
+    }
+
+    #[test]
+    fn a_row_that_is_zero_in_floats_only_does_not_hide_a_better_table() {
+        let cells = "s0.s1 154982200, s0.s2 0.004862984, s1.s0 155046800,
+            s1.s1 85686120, s1.s2 0.000966504, s2.s1 0.0004590736,
+            s2.s3 61640720, s3.s2 61551960, s3.s3 840864700";
+        let Some((status, z)) = balanced(3, cells, "sqr(x(i,j)/t(i,j)-1)", "") else {
+            return;
+        };
+        assert_eq!(status, 2);
+        assert!((z - 1.2249032427119957).abs() < 1e-6, "{z}");
+    }
+
+    #[test]
+    fn totals_that_differ_in_the_last_digit_keep_the_verdict() {
+        // Sums of the rows and of the columns: 0.1 + 0.2 is not 0.3.
+        let more = "equations r(i),c(j); r(i).. sum(j$t(i,j),x(i,j))=e=1e7*(0.1+0.2);
+            c(j).. sum(i$t(i,j),x(i,j))=e=1e7*0.3;";
+        let cells = "s0.s0 1e6, s0.s1 2.1e6, s1.s0 1.9e6, s1.s1 1.2e6";
+        let term = "sqr(x(i,j)-t(i,j))/t(i,j)";
+        if let Some((status, _)) = balanced(1, cells, term, more) {
+            assert_eq!(status, 2);
+        }
     }
 
     #[test]

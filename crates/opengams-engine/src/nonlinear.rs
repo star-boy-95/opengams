@@ -448,10 +448,11 @@ impl System {
                 );
             }
             self.weak = false;
-            if !self
+            let bounded = self
                 .dual_bound(c, &at.values, &at.jac)
-                .is_some_and(|gap| gap <= TOL)
-            {
+                .is_some_and(|gap| gap <= TOL);
+            // The bound knows the rows as floats compute them.
+            if !bounded || separable::rounded_cost(p, c) > TOL {
                 let table = separable::Table::new(p, self);
                 let verdict = table.as_ref().map(|t| t.verdict(p, self, c, &at));
                 match verdict {
@@ -465,7 +466,7 @@ impl System {
                     }
                     _ => {}
                 }
-                let proven = matches!(verdict, Some(separable::Verdict::Proven));
+                let proven = bounded || matches!(verdict, Some(separable::Verdict::Proven));
                 let open =
                     matches!(verdict, Some(separable::Verdict::Open)) && self.graph.quadratic();
                 if !proven && (open || !self.sees_slopes(c, &at)) && !self.is_stationary(c, &at) {
@@ -528,6 +529,19 @@ fn undefined_free_row(p: &Problem, x: &[f64]) -> bool {
             && crate::algebra::activity::value(&r.folded, x, r.line).is_err()
             && r.interval(x).is_none()
     })
+}
+
+/// The built-in solver, where a program asks for it by name. Its search
+/// cannot tell a table it did not balance from one without a solution.
+pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
+    let started = Instant::now();
+    let limit = p.options.get("reslim").copied().unwrap_or(60.);
+    let first = crate::auglag::solve(p, s)?;
+    if first.model_status != 5 {
+        return Ok(first);
+    }
+    let left = limit - started.elapsed().as_secs_f64();
+    Ok(separable::settle(p, s, first, left))
 }
 
 pub fn solve(
