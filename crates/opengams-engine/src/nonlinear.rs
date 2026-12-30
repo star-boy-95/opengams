@@ -643,7 +643,7 @@ pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
         let better = better.map(|y| {
             let moves = y.iter().zip(&found.primal).map(|(a, b)| (a - b).abs());
             let most = moves.clone().fold(0., f64::max);
-            let kept = moves.map(|d| d <= 1e-6 * most);
+            let kept = moves.map(|d| d <= 1e-2 * most);
             let calm = kept.zip(y.iter().zip(&found.primal));
             let calm = calm.map(|(kept, (&a, &b))| if kept { b } else { a });
             Some(calm.collect()).filter(beats).unwrap_or(y)
