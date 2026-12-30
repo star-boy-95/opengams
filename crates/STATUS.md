@@ -216,6 +216,13 @@ Things that are easy to break and not obvious from one file:
   most a quarter of `reslim` and `iterlim`, and the solvers after it get
   the rest. Below 100 iterations only the start is checked. A program that
   names `ipopt` or `mcp` skips all of it.
+- `nonlinear/local/isolated.rs` can only take a confirmed NLP optimum
+  back, never confirm one. It asks whether other solutions meet at the
+  point, if there are enough equations for all free columns. Looking at the
+  rows one by one is not enough: in `s =e= x*y; s =e= 0` the slope of `s`
+  hides that those of `x*y` vanish. So a step that all slopes together
+  leave free must change the rows as the slopes tell. If it does not, only
+  the proof that the point is isolated keeps the verdict.
 - The check of a CNS lets a row with zero slopes pass by its absolute
   value. Before a start or a Newton point goes there, its residuals must be
   small relative to the slopes. Otherwise `sqr(x) =e= -1e-8` is solved at 0.

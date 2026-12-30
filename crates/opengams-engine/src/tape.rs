@@ -8,6 +8,8 @@ pub mod enclosure;
 mod execute;
 pub(crate) mod kernel;
 mod room;
+#[cfg(feature = "native")]
+mod slopes;
 pub use crate::algebra::Step;
 pub use compile::Builder;
 pub use execute::Program;

@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A point that is no local optimum is no longer reported as one (Rust engine).** This could happen in nonlinear models with at least as many equations as free variables, at a point where several solutions meet: for example at zero with `x*y =e= 0`, `x*w =e= 0` and `y*w =e= 0`, where each variable alone can still leave zero. The engine reported `2 Locally Optimal` there, now it searches on or ends with `7 Intermediate Nonoptimal`. CGE models are not affected unless they contain such products.
 - When either engine corrects a solution to a linear or mixed-integer linear program, it now checks the allowed gap using the corrected objective value. A large starting value could make a worse solution look optimal.
 - In the Rust engine, `%sysenv.NAME%` and `$if setenv NAME` now read environment variables inherited by the process. Restricted runs still block access to the process environment.
 - **MANAGE with the Rust engine** now gives a year that has failed twice one more attempt with a stricter IPOPT setting, as with the Python engine.

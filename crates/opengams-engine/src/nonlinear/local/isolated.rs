@@ -1,0 +1,590 @@
+//! Whether other solutions meet at a point that the equations seem to
+//! determine. An optimum confirmed there by its slopes would be wrong. Only
+//! a proof that the equations alone hold the point in place keeps it.
+//!
+//! For the proof take a small box around the point, and outward bounds [C - D, C + D]
+//! of the Jacobian of the equations over that box. Between two points y
+//! and z of the box each equation has a mean slope within these bounds.
+//! So F(y) - F(z) = J (y - z) for one J of them. If no such J has a null
+//! direction, two points of the box cannot both solve the equations. A
+//! solution is then the only feasible point of the box, and a minimum of
+//! every objective there. No curvature and no multiplier matters.
+//!
+//! No J has one if the smallest singular value of C exceeds the norm of
+//! D. That holds if [d I, C'; C, I] has one negative eigenvalue for each
+//! column, for a d above the square of that norm. The matrix is sparse,
+//! and redundant equations only add rows.
+//!
+//! A point close to a solution is not one. Where solutions meet, as in
+//! x*y =e= 0 at the origin, the slopes vanish only at the origin itself,
+//! and a box that misses it looks regular. So a few Newton steps from
+//! the point have to end well inside a box.
+use super::{Candidate, Face, Primal, System, TOL, inertia, signs};
+
+/// Half the width of the box relative to the columns. Beside a column of
+/// thousands only the smaller one can hold a column of cents.
+const REACH: [f64; 2] = [1e-6, 1e-8];
+/// The part of the box that may lie between the point and a solution.
+const NEAR: f64 = 0.1;
+/// The way from the point to the solution, relative to the columns.
+const CLOSE: f64 = 1e-5;
+/// A joint step of the columns that moves the equations by less than this
+/// part can lead to a point where solutions meet. With x*y within the
+/// tolerance of zero, x and y can be as large as its root.
+const WEAK: f64 = 2e-3;
+/// The lengths of such a step, relative to the columns.
+const ALONG: [f64; 2] = [1e-2, 1e-4];
+/// The unit of a column near zero, if its equations do not tell more.
+const UNIT: f64 = 1e-3;
+/// A joint step of the columns, relative to their units, counts as free
+/// if it moves no equation by more than this part of its terms.
+const FLAT: f64 = TOL;
+
+/// A power of two does not round what it scales.
+fn power_of_two(v: f64) -> f64 {
+    v.log2().floor().exp2()
+}
+
+fn unit(v: f64) -> f64 {
+    power_of_two(v.abs().max(UNIT))
+}
+
+impl System {
+    /// Whether other solutions can meet at the candidate, although there are
+    /// enough equations to determine every column.
+    pub(super) fn may_meet(&mut self, c: &Candidate, at: &Primal) -> bool {
+        let face = self.face(c, at);
+        let equations = face.equal.iter().filter(|&&e| e).count();
+        let columns = face.fixed.iter().filter(|&&f| !f).count();
+        equations >= columns
+            && !(self.slopes_describe(&c.primal, at, &face)
+                && self.slopes_determine(&c.primal, at, &face))
+            && !self.is_isolated(c, &face)
+    }
+
+    /// Do the slopes at the point tell every joint step that the equations
+    /// allow? The name s in s =e= x*y hides from its row that the slopes of
+    /// x*y vanish. After a step that they leave free, the rows must change
+    /// as the slopes tell, up to a correction in the other columns. Where
+    /// solutions meet, no correction takes the product back.
+    fn slopes_determine(&mut self, x: &[f64], at: &Primal, face: &Face) -> bool {
+        let mut free = Vec::new();
+        let mut columns = vec![None; x.len()];
+        for (j, column) in columns.iter_mut().enumerate() {
+            if !face.fixed[j] {
+                *column = Some(free.len());
+                free.push(j);
+            }
+        }
+        let (n, m) = (free.len(), at.values.len());
+        let size = |j: usize| x[j].abs().max(1.);
+        let mut slopes = Vec::new();
+        let mut largest = vec![0f64; m];
+        for (&[i, j], &g) in self.problem.jacobian.iter().zip(&at.jac) {
+            let (i, j) = (i as usize, j as usize);
+            if let Some(k) = columns[j].filter(|_| face.equal[i] && g != 0.) {
+                largest[i] = largest[i].max(g.abs() * size(j));
+                slopes.push((i, k, g * size(j)));
+            }
+        }
+        for (i, _, g) in &mut slopes {
+            *g /= largest[*i];
+        }
+        let factor = |own: f64| {
+            let diagonal = (0..n + m).map(move |i| (i, i, if i < n { WEAK * WEAK } else { own }));
+            let slopes = slopes.iter().map(|&(i, k, g)| (n + i, k, g));
+            inertia::factor(n + m, slopes.chain(diagonal), || self.remaining() == 0.)
+        };
+        // Without an answer the earlier checks decide.
+        let Some(strong) = factor(1.).map(|f| f.negative == n) else {
+            return true;
+        };
+        if strong {
+            return true;
+        }
+        let Some(back) = factor(-1.) else {
+            return true;
+        };
+        // The columns that take a change of the rows back, as far as the
+        // slopes are not weak.
+        let back = |rows: &[f64]| {
+            let mut v = vec![0.; n];
+            v.extend_from_slice(rows);
+            let mut v = back.solve(v);
+            v.truncate(n);
+            v
+        };
+        let mut step: Vec<_> = signs(n).collect();
+        let mut change = vec![0.; m];
+        for &(i, k, g) in &slopes {
+            change[i] += g * step[k];
+        }
+        for (s, b) in step.iter_mut().zip(back(&change)) {
+            *s -= b;
+        }
+        let mut told = vec![0.; m];
+        for &(i, k, g) in &slopes {
+            told[i] += g * step[k];
+        }
+        let longest = step.iter().fold(0f64, |a, v| a.max(v.abs()));
+        let mut holds = |length: f64| {
+            let mut y = x.to_vec();
+            for (&j, s) in free.iter().zip(&step) {
+                y[j] += length * s / longest * size(j);
+            }
+            for _ in 0..12 {
+                let near = self.residuals(&y).ok()?;
+                let gap: Vec<_> = (0..m)
+                    .map(|i| {
+                        if largest[i] > 0. {
+                            (near[i] - at.values[i]) / largest[i] - told[i] * length / longest
+                        } else {
+                            0.
+                        }
+                    })
+                    .collect();
+                if gap.iter().all(|g| g.abs() <= 1e-10) {
+                    // Not back at the point itself.
+                    let far = |j: usize| (y[j] - x[j]).abs() > 0.5 * length.abs() * size(j);
+                    return Some(free.iter().any(|&j| far(j)));
+                }
+                for (&j, b) in free.iter().zip(back(&gap)) {
+                    y[j] -= b * size(j);
+                }
+            }
+            Some(false)
+        };
+        // A long step from a small value can leave the domain of log.
+        for length in ALONG {
+            let found = [holds(length), holds(-length)];
+            if found != [None; 2] {
+                return found.contains(&Some(true));
+            }
+        }
+        false
+    }
+
+    /// Whether the equations leave no other point near the candidate.
+    /// False only means that this proof does not apply.
+    fn is_isolated(&self, c: &Candidate, face: &Face) -> bool {
+        REACH.iter().any(|&reach| self.isolated(c, face, reach))
+    }
+
+    fn isolated(&self, c: &Candidate, face: &Face, reach: f64) -> bool {
+        let mut x = c.primal.clone();
+        // A solver can stop a little before the solution. Beside a place
+        // where solutions meet, these steps never become short enough.
+        for _ in 0..4 {
+            let Some(step) = self.last_step(&x, face, reach) else {
+                return false;
+            };
+            if step.iter().all(|d| d.abs() <= NEAR * reach) {
+                return true;
+            }
+            for (j, d) in step.into_iter().enumerate() {
+                x[j] -= d * unit(x[j]);
+                if (x[j] - c.primal[j]).abs() > CLOSE * unit(c.primal[j]) {
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
+    /// Do the slopes of the equations describe them around the point?
+    /// Where all slopes of a row vanish, as in x*y =e= 0 at the origin,
+    /// only rounding makes them independent, and other solutions meet.
+    fn slopes_describe(&mut self, x: &[f64], at: &Primal, face: &Face) -> bool {
+        [1e-4, -1e-4].into_iter().any(|size| {
+            let mut y = x.to_vec();
+            for (j, v) in y.iter_mut().enumerate().filter(|(j, _)| !face.fixed[*j]) {
+                let part = 0.5 + 0.5 * (0.618 * (j + 1) as f64).fract();
+                let d = size * part * v.abs().max(1.);
+                // From a bound the way leads inward.
+                let inside = self.problem.lower[j] <= *v + d && *v + d <= self.problem.upper[j];
+                *v += if inside { d } else { -d };
+            }
+            // A point without a value tells nothing.
+            let Ok(near) = self.residuals(&y) else {
+                return true;
+            };
+            let mut change = vec![0.; near.len()];
+            let mut terms = vec![0.; near.len()];
+            for (&[i, j], &g) in self.problem.jacobian.iter().zip(&at.jac) {
+                let part = g * (y[j as usize] - x[j as usize]);
+                change[i as usize] += part;
+                terms[i as usize] += part.abs();
+            }
+            (0..near.len())
+                .filter(|&i| face.equal[i])
+                .all(|i| (near[i] - at.values[i] - change[i]).abs() <= 0.5 * terms[i])
+        })
+    }
+
+    /// The Newton step from the point, relative to the units, if no two
+    /// points of the box around it solve the equations.
+    fn last_step(&self, x: &[f64], face: &Face, reach: f64) -> Option<Vec<f64>> {
+        let p = &self.problem;
+        let units: Vec<_> = x.iter().map(|&v| unit(v)).collect();
+        let end = |side: f64| -> Vec<f64> {
+            (0..x.len())
+                .map(|j| {
+                    let v = if face.fixed[j] {
+                        x[j]
+                    } else {
+                        x[j] + side * reach * units[j]
+                    };
+                    v.max(p.lower[j].min(x[j])).min(p.upper[j].max(x[j]))
+                })
+                .collect()
+        };
+        let bounds = self.graph.slope_bounds(&end(-1.), &end(1.), &face.equal)?;
+
+        let mut columns = vec![None; x.len()];
+        let mut n = 0;
+        for (j, column) in columns.iter_mut().enumerate() {
+            if !face.fixed[j] {
+                *column = Some(n);
+                n += 1;
+            }
+        }
+        // Each entry with its row, column, middle and half width.
+        let mut entries = Vec::new();
+        let mut largest = vec![0f64; face.equal.len()];
+        let mut norms = vec![0f64; face.equal.len()];
+        for (&[i, j], &[lo, hi]) in p.jacobian.iter().zip(&bounds) {
+            let (i, j) = (i as usize, j as usize);
+            if let Some(k) = columns[j].filter(|_| (lo, hi) != (0., 0.)) {
+                let middle = lo / 2. + hi / 2.;
+                let half = (hi - middle).max(middle - lo).next_up();
+                norms[i] = norms[i].max(middle.abs());
+                let (middle, half) = (middle * units[j], half * units[j]);
+                largest[i] = largest[i].max(middle.abs());
+                entries.push((i, k, middle, half));
+            }
+        }
+        // A profit of zero has a weak slope beside a revenue of millions.
+        // Its unit is what its equation can tell. But a column can move
+        // freely if a change by its size, or by one, stays within the
+        // error that the check of a solution allows.
+        let mut strongest = vec![0f64; n];
+        let mut held = vec![false; n];
+        let mut place = vec![0; n];
+        for (j, k) in columns.iter().enumerate() {
+            if let Some(k) = *k {
+                place[k] = j;
+            }
+        }
+        for &(i, k, middle, _) in &entries {
+            if largest[i] > 0. {
+                strongest[k] = strongest[k].max(middle.abs() / largest[i]);
+                let j = place[k];
+                let change = middle.abs() / units[j] * x[j].abs().max(1.);
+                held[k] |= change > (TOL * norms[i].min(1.)).max(1e-9 * largest[i]);
+            }
+        }
+        if held.contains(&false) {
+            return None;
+        }
+        let wider: Vec<_> = strongest
+            .iter()
+            .map(|&s| power_of_two(1. / s).max(1.))
+            .collect();
+        let mut rows = vec![None; largest.len()];
+        let mut m = 0;
+        // In (x+1)*(y+1)-x-y =e= 1 rounding can hide the whole residual.
+        let values = self.graph.enclosures(x)?;
+        let mut residuals = vec![0.; n];
+        for ((row, &size), [lo, hi]) in rows.iter_mut().zip(&largest).zip(values) {
+            if size > 0. {
+                let w = 1. / power_of_two(size);
+                *row = Some((n + m, w));
+                residuals.push(w * if hi > -lo { hi } else { lo });
+                m += 1;
+            }
+        }
+        let (mut across, mut down) = (vec![0f64; m], vec![0f64; n]);
+        let mut matrix = Vec::with_capacity(entries.len());
+        for (i, k, middle, half) in entries {
+            let (middle, half) = (middle * wider[k], half * wider[k]);
+            // Without a slope in the middle the row can vanish.
+            let Some((i, w)) = rows[i] else {
+                continue;
+            };
+            across[i - n] = (across[i - n] + half * w).next_up();
+            down[k] = (down[k] + half * w).next_up();
+            matrix.push((i, k, middle * w));
+        }
+        let most = |v: &[f64]| v.iter().copied().fold(0., f64::max);
+        let square = (most(&across) * most(&down)).next_up();
+        let needed = square.max(FLAT * FLAT);
+        let mut margin = 4. * needed;
+        for _ in 0..2 {
+            let diagonal = (0..n + m).map(|i| (i, i, if i < n { margin } else { 1. }));
+            let entries = matrix.iter().copied().chain(diagonal);
+            let f = inertia::factor(n + m, entries, || self.remaining() == 0.)?;
+            if f.negative != n {
+                return None;
+            }
+            // The matrix differs from the product of its factors.
+            let error = most(&f.error);
+            if error < 0.25 && (margin - error) * (1. - error) > 1.01 * needed {
+                // The margin makes this step longer, never shorter.
+                let mut step = vec![0.; x.len()];
+                for ((&j, d), w) in place.iter().zip(f.solve(residuals)).zip(&wider) {
+                    step[j] = d * w;
+                }
+                return Some(step);
+            }
+            margin = margin.max(8. * error);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Job, ast::Solve};
+
+    /// The verdict at the levels that the source gives.
+    fn proven(source: &str) -> Option<bool> {
+        if !opengams_native::precise::available() {
+            return None;
+        }
+        let job = Job {
+            source: format!("{source}; model m/all/;"),
+            ..Default::default()
+        };
+        let input = crate::source::preprocess(&job).unwrap();
+        let program = crate::parser::parse(&input).unwrap();
+        let mut rt = crate::runtime::Runtime::new(&program, &input, &job.options);
+        rt.run().unwrap();
+        let s = Solve {
+            name: "m".into(),
+            line: 1,
+            kind: "nlp".into(),
+            objective: "z".into(),
+            maximize: false,
+        };
+        let (p, _) = crate::generate::generate(&rt, &s).unwrap();
+        let mut system = System::new(&p, &s).unwrap();
+        let x: Vec<_> = p.cols.iter().map(|v| v.initial).collect();
+        let at = system.inspect(&p, &x).ok()??.at;
+        let c = Candidate {
+            status: 0,
+            lower_dual: vec![0.; x.len()],
+            upper_dual: vec![0.; x.len()],
+            multipliers: vec![0.; at.values.len()],
+            primal: x,
+            iterations: 1,
+            regularization: 0.,
+        };
+        let face = system.face(&c, &at);
+        Some(system.is_isolated(&c, &face))
+    }
+
+    #[test]
+    fn equations_with_independent_slopes_leave_one_point() {
+        let two = "variables z,x,y; z.l=1; x.l=1; y.l=2; equations o,a,b,c,d; o.. z=e=x;";
+        for rest in [
+            // A square system, and one with a redundant equation.
+            "a.. x+y=e=3; b.. x*y=e=2; c$none.. x=e=y; d$none.. x=e=y",
+            "a.. x+y=e=3; b.. x*y=e=2; c.. sqr(x)+sqr(y)=e=5; d$none.. x=e=y",
+            // An inequality can only take points away.
+            "a.. x+y=e=3; b.. x**1.5=e=1; c.. exp(x-1)=e=1; d.. x=l=1",
+        ] {
+            let source = format!("scalar none/0/; {two} {rest}");
+            assert_ne!(proven(&source), Some(false), "{rest}");
+        }
+    }
+
+    #[test]
+    fn a_profit_of_zero_beside_millions_is_held() {
+        // Beside billions the check allows it an error above one.
+        for (size, held) in [("1e3", true), ("1e6", true), ("1e10", false)] {
+            let source = format!(
+                "variables z,p,q; positive variable g; equations o,a,b,c,d;
+                 z.l=2; p.l=2; q.l=3; o.. z=e=p; a.. g=e={size}*p*q-{size}*6;
+                 b.. p+q=e=5; c.. p*q=e=6; d.. 2*p+2*q=e=10"
+            );
+            assert_ne!(proven(&source), Some(!held), "{size}");
+        }
+    }
+
+    #[test]
+    fn a_free_direction_is_never_missed() {
+        let head = "variables z,x,y; z.l=1; x.l=1; y.l=2; equations o,a,b,c; o.. z=e=x;";
+        for rest in [
+            // The same line three times: x can grow while y falls.
+            "a.. x+y=e=3; b.. 2*x+2*y=e=6; c.. exp(x+y)=e=exp(3)",
+            // Almost the same line, by less than a solution may miss it.
+            "a.. x+y=e=3; b.. x+(1+1e-9)*y=e=3+2e-9; c.. 3*x+3*y=e=9",
+            // Two of the three equations are the same curve.
+            "a.. x*y=e=2; b.. log(x)+log(y)=e=log(2); c.. sqr(x*y)=e=4",
+            // Only an inequality holds x back.
+            "a.. y=e=2; b.. sqr(y)=e=4; c.. x=l=1",
+            // x enters by less than the error that the check allows.
+            "a.. y=e=2; b.. 1e-9*x+y=e=2+1e-9; c.. sqr(y)=e=4",
+            // No slope at the solution, or one that changes its sign there.
+            "a.. sqr(x-1)=e=0; b.. y=e=2; c.. sqr(y)=e=4",
+            "a.. power(x-1,3)=e=0; b.. y=e=2; c.. sqr(y)=e=4",
+            // The line touches both curves without crossing them.
+            "a.. sqr(2*x)+sqr(y)=e=8; b.. 2*x+y=e=4; c.. 2*x*y=e=4",
+            // No derivative at the point, or no bound of it.
+            "a.. abs(x-1)=e=0; b.. y=e=2; c.. sqr(y)=e=4",
+            "a.. sqrt(x-1)=e=0; b.. y=e=2; c.. sqr(y)=e=4",
+        ] {
+            assert_ne!(proven(&format!("{head} {rest}")), Some(true), "{rest}");
+        }
+    }
+
+    #[test]
+    fn a_point_where_solutions_meet_is_not_proven() {
+        // Any one of the three can leave zero alone.
+        let rows = [
+            ("x*y=e=0", "x*w=e=0", "y*w=e=0"),
+            (
+                "(x+1)*(y+1)-x-y=e=1",
+                "(x+1)*(w+1)-x-w=e=1",
+                "log(1+y*w)=e=0",
+            ),
+        ];
+        // The product can also have a name of its own.
+        let named = "variables u,v; equations d,e; u.l=2*sqr(x.l); v.l=0.7*sqr(x.l);
+                     d.. u=e=x*y; e.. v=e=x*w";
+        for (a, b, c) in rows.into_iter().chain([("u=e=0", "v=e=0", "y*w=e=0")]) {
+            let more = if a.starts_with('u') { named } else { "" };
+            for x in [
+                "0", "1e-15", "1e-12", "1e-10", "1e-9", "1e-8", "1e-7", "1e-5",
+            ] {
+                for lower in ["-inf", "0"] {
+                    let source = format!(
+                        "variables z,x,y,w; x.lo={lower}; x.l={x}; y.l=2*x.l; w.l=0.7*x.l;
+                         z.l=x.l; equations o,a,b,c; o.. z=e=x; {more}; a.. {a}; b.. {b}; c.. {c}"
+                    );
+                    assert_ne!(proven(&source), Some(true), "{a} {x} {lower}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_point_beside_a_flat_one_is_not_proven() {
+        for x in ["1+1e-6", "1+1e-8", "1-1e-7", "1"] {
+            let source = format!(
+                "variables z,x,y; x.l={x}; z.l=x.l; y.l=2; equations o,a,b,c;
+                 o.. z=e=x; a.. sqr(x-1)=e=0; b.. y=e=2; c.. sqr(y)=e=4"
+            );
+            assert_ne!(proven(&source), Some(true), "{x}");
+        }
+    }
+
+    #[test]
+    fn no_solver_confirms_a_point_where_solutions_meet() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        // The start solves the equations within the tolerance.
+        for solver in ["ipopt", "conopt"] {
+            for x in ["1e-10", "1e-8", "1e-7", "1"] {
+                let out = crate::run(&Job {
+                    source: format!(
+                        "set i/1*3/; alias(i,j); variables x(i),z; equations o,one(i,j);
+                         x.l(i)={x}*(1-ord(i)/10); x.lo(i)=0; x.up(i)=10;
+                         one(i,j)$(ord(i)<ord(j)).. x(i)*x(j)=e=0;
+                         o.. z=e=sum(i,sqr(x(i)-ord(i))); model m/all/;
+                         option nlp={solver}; solve m using nlp min z;"
+                    ),
+                    ..Default::default()
+                });
+                let s = &out["solves"][0];
+                let cost = s["objective"].as_f64().unwrap_or(0.);
+                assert!(s["model_status"] != 2 || cost < 13.5, "{solver} {x}: {out}");
+            }
+        }
+    }
+
+    /// The model status and the solution of an NLP with these statements.
+    fn verdict(body: &str) -> Option<(i64, f64)> {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return None;
+        }
+        let out = crate::run(&Job {
+            source: format!("{body} model m/all/; option nlp=ipopt; solve m using nlp min z;"),
+            ..Default::default()
+        });
+        let s = &out["solves"][0];
+        Some((
+            s["model_status"].as_i64()?,
+            s["objective"].as_f64().unwrap_or(0.),
+        ))
+    }
+
+    #[test]
+    fn a_name_for_the_product_does_not_hide_where_solutions_meet() {
+        // The solver stops near the origin, where every x can leave zero.
+        for (row, last) in [
+            ("s(i,j)=e=x(i)*x(j)", "s(i,j)=e=0"),
+            ("1000*s(i,j)=e=1000*x(i)*x(j)", "5*s(i,j)=e=0"),
+            ("s(i,j)=e=2+x(i)*x(j)", "sqr(s(i,j))=e=4"),
+        ] {
+            for x in ["1e-9", "1e-5", "1e-3", "0.3", "1"] {
+                for limit in ["", "option iterlim=20;"] {
+                    let start = if row.contains('2') { "2" } else { "0" };
+                    let found = verdict(&format!(
+                        "set i/1*3/; alias(i,j); variables x(i),s(i,j),z; equations o,a(i,j),b(i,j);
+                         x.l(i)={x}*(1-ord(i)/10); x.lo(i)=-10; x.up(i)=10; s.l(i,j)={start};
+                         a(i,j)$(ord(i)<ord(j)).. {row}; b(i,j)$(ord(i)<ord(j)).. {last};
+                         o.. z=e=sum(i,sqr(x(i)-ord(i))); {limit}"
+                    ));
+                    let wrong = found.is_some_and(|(status, z)| status == 2 && z > 13.5);
+                    assert!(!wrong, "{row} {x} {limit}: {found:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_optimum_with_a_free_or_weak_direction_is_kept() {
+        for (body, best) in [
+            // The equations are one curve. The bound of x ends the way.
+            (
+                "variables z,x,y; x.lo=0.5; x.up=9; y.lo=0.1; y.up=9; x.l=1; y.l=2;
+                 equations o,a,b; o.. z=e=x; a.. x*y=e=2; b.. log(x)+log(y)=e=log(2);",
+                0.5,
+            ),
+            // A small column in equations of a large one.
+            (
+                "variables z,x,y,w; x.l=0.03; y.l=2; w.l=30000; x.lo=1e-5; x.up=30;
+                 y.lo=0.01; y.up=99; w.lo=30; w.up=1e7; equations o,a,b,c; o.. z=e=x;
+                 a.. sqr((x+y+w)/30002.03+2)=e=9; b.. exp((w-y)/29998)=e=exp(1);
+                 c.. x-2*y+w=e=29996.03;",
+                0.03,
+            ),
+        ] {
+            let found = verdict(body);
+            let kept = found.is_none_or(|(status, z)| status == 2 && (z - best).abs() < 1e-5);
+            assert!(kept, "{body}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn many_copies_of_meeting_solutions_are_no_optimum() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        // Above the size limit of the dense tests. x = y = 0.5 is better.
+        let out = crate::run(&Job {
+            source: "set k/1*300/; variables x(k),y(k),z; equations e(k),f(k),o;
+                     x.l(k)=2; y.l(k)=1; e(k).. sqr(x(k))-sqr(y(k))=e=0;
+                     f(k).. x(k)*(x(k)-y(k))=e=0; o.. z=e=sum(k,sqr(x(k)-1)+y(k));
+                     model m/all/; option nlp=ipopt; solve m using nlp min z;"
+                .into(),
+            ..Default::default()
+        });
+        let s = &out["solves"][0];
+        let cost = s["objective"].as_f64().unwrap_or(0.);
+        assert!(s["model_status"] != 2 || cost < 226., "{s}");
+    }
+}
