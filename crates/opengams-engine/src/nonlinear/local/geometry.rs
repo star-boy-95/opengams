@@ -16,6 +16,9 @@ pub(super) struct Modes {
     pub negative: bool,
     /// Explicit probes from the sparse fallback are already fully formed.
     pub sampled: bool,
+    /// Residuals within the tolerance are worth something in the objective.
+    /// A gain of that size alone does not make the point a saddle.
+    pub lenient: bool,
 }
 
 pub(super) fn dot(a: &[f64], b: &[f64]) -> f64 {
