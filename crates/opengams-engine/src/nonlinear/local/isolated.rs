@@ -30,13 +30,40 @@ const NEAR: f64 = 0.1;
 /// part can lead to a point where solutions meet. With x*y within the
 /// tolerance of zero, x and y can be as large as its root.
 const WEAK: f64 = 2e-3;
-/// The lengths of such a step, relative to the columns.
-const ALONG: [f64; 2] = [1e-2, 1e-4];
+/// The length of such a step, relative to the columns, and the longer ones
+/// where it changes too little. The unit of a column at zero is not known:
+/// counted in single dollars, x*y/1e8 =e= 0 looks linear for a long way.
+const ALONG: [f64; 5] = [1e-2, 1., 1e2, 1e4, 1e6];
+/// A length that also stays in the domain of log beside a small value.
+const SHORT: f64 = 1e-4;
+/// The rows show their curvature if they leave their slopes by this part.
+/// Where solutions meet, a point within the tolerance is so close that the
+/// curvature of such a step exceeds the change that the slopes tell.
+const SEEN: f64 = TOL;
+/// Curvature below this part of that change does not undo it.
+const SMALL: f64 = 0.1;
+/// Newton steps that take the curvature back end here.
+const BACK: f64 = 1e-10;
 /// The unit of a column near zero, if its equations do not tell more.
 const UNIT: f64 = 1e-3;
 /// A joint step of the columns, relative to their units, counts as free
 /// if it moves no equation by more than this part of its terms.
 const FLAT: f64 = TOL;
+
+/// What the rows do along a joint step that their slopes leave free.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    /// They have no value there.
+    Undefined,
+    /// They seem linear so far, which tells nothing about a longer step.
+    Straight,
+    /// A correction in the other columns takes their curvature back.
+    Open,
+    /// None does, but the change that the slopes tell remains.
+    Steep,
+    /// None does.
+    Closed,
+}
 
 /// A power of two does not round what it scales.
 fn power_of_two(v: f64) -> f64 {
@@ -85,6 +112,11 @@ impl System {
                 slopes.push((i, k, g * size(j)));
             }
         }
+        // A row that a whole step moves by less than its tolerance, as
+        // power(x*y,3) near the origin, is as weak as its slopes.
+        for size in largest.iter_mut().filter(|size| **size > 0.) {
+            *size = size.max(TOL);
+        }
         for (i, _, g) in &mut slopes {
             *g /= largest[*i];
         }
@@ -125,13 +157,16 @@ impl System {
             told[i] += g * step[k];
         }
         let longest = step.iter().fold(0f64, |a, v| a.max(v.abs()));
-        let mut holds = |length: f64| {
+        let mut follow = |length: f64| {
             let mut y = x.to_vec();
             for (&j, s) in free.iter().zip(&step) {
                 y[j] += length * s / longest * size(j);
             }
-            for _ in 0..12 {
-                let near = self.residuals(&y).ok()?;
+            let mut steep = false;
+            for round in 0..12 {
+                let Ok(near) = self.residuals(&y) else {
+                    return Way::Undefined;
+                };
                 let gap: Vec<_> = (0..m)
                     .map(|i| {
                         if largest[i] > 0. {
@@ -141,25 +176,45 @@ impl System {
                         }
                     })
                     .collect();
-                if gap.iter().all(|g| g.abs() <= 1e-10) {
+                let within = |limit: f64| gap.iter().all(|g| g.abs() <= limit);
+                steep = gap
+                    .iter()
+                    .zip(&told)
+                    .all(|(g, t)| g.abs() <= BACK + SMALL * (t * length / longest).abs());
+                if round == 0 && within(SEEN) {
+                    return Way::Straight;
+                }
+                if within(BACK) {
                     // Not back at the point itself.
                     let far = |j: usize| (y[j] - x[j]).abs() > 0.5 * length.abs() * size(j);
-                    return Some(free.iter().any(|&j| far(j)));
+                    return if free.iter().any(|&j| far(j)) {
+                        Way::Open
+                    } else {
+                        Way::Closed
+                    };
                 }
                 for (&j, b) in free.iter().zip(back(&gap)) {
                     y[j] -= b * size(j);
                 }
             }
-            Some(false)
+            if steep { Way::Steep } else { Way::Closed }
         };
-        // A long step from a small value can leave the domain of log.
+        let mut both = |length: f64| [follow(length), follow(-length)];
         for length in ALONG {
-            let found = [holds(length), holds(-length)];
-            if found != [None; 2] {
-                return found.contains(&Some(true));
+            let ways = both(length);
+            if ways.contains(&Way::Open) || ways.contains(&Way::Steep) {
+                return true;
+            }
+            if ways.contains(&Way::Closed) || ways == [Way::Undefined; 2] {
+                if length > ALONG[0] {
+                    return ways == [Way::Undefined; 2];
+                }
+                let short = both(SHORT);
+                return short.contains(&Way::Open)
+                    || ways == [Way::Undefined; 2] && short.contains(&Way::Straight);
             }
         }
-        false
+        true
     }
 
     /// Whether the equations leave no other point near the candidate.
@@ -523,6 +578,26 @@ mod tests {
                     let wrong = found.is_some_and(|(status, z)| status == 2 && z > 13.5);
                     assert!(!wrong, "{row} {x} {limit}: {found:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_unit_of_the_columns_does_not_hide_where_solutions_meet() {
+        // Near zero, x*y/sqr(unit) changes by less than any tolerance.
+        for unit in ["1", "1e2", "1e3", "1e5"] {
+            for (row, start) in [
+                ("s(i,j)=e=x(i)*x(j)/sqr(u)", 1e-2),
+                ("s(i,j)=e=power(x(i)*x(j)/sqr(u),3)", 2e-3),
+            ] {
+                let found = verdict(&format!(
+                    "scalar u/{unit}/; set i/1*3/; alias(i,j); variables x(i),s(i,j),z;
+                     equations o,a(i,j),b(i,j); x.lo(i)=0; x.up(i)=10*u;
+                     x.l(i)=u*{start}*(1+ord(i)/10); a(i,j)$(ord(i)<ord(j)).. {row};
+                     b(i,j)$(ord(i)<ord(j)).. s(i,j)=e=0; o.. z=e=sum(i,sqr(x(i)/u-ord(i)));"
+                ));
+                let wrong = found.is_some_and(|(status, z)| status == 2 && z > 13.5);
+                assert!(!wrong, "{row} {unit}: {found:?}");
             }
         }
     }
