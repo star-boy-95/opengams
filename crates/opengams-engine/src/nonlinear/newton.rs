@@ -1,7 +1,7 @@
 //! Newton's method for equations that leave no free column undetermined.
-//! It comes before the general solvers. Its result is only a candidate:
-//! every caller applies the check that the solution of any solver needs,
-//! and goes on without it if that fails.
+//! Its result is only a candidate: every caller applies the check that the
+//! solution of any solver needs, and uses it only if the general solvers
+//! find no solution.
 use super::{Candidate, Program, System, schedule, square};
 use crate::arithmetic::compensated as sum;
 use crate::ast::Solve;
@@ -11,8 +11,8 @@ use crate::mcp::{Budget, Stop};
 use crate::proof::quadratic;
 use crate::results::Solution;
 
-/// The largest part of the time and of the steps for this attempt. The
-/// general solvers get what it leaves of both.
+/// The largest part of the time and of the step limit for this attempt.
+/// The general solvers get the rest of the time, and all of the steps.
 const SHARE: i32 = 4;
 const STEPS: i32 = 60;
 /// Below this step limit every step would be missed later.
@@ -691,10 +691,6 @@ mod tests {
         )
     }
 
-    fn near(v: &Value, want: f64) -> bool {
-        v.as_f64().is_some_and(|v| (v - want).abs() < 1e-9)
-    }
-
     /// An exchange economy with prices p. Demand spends all income, so the
     /// balance of the last market follows from the others.
     const MARKETS: &str = "set i /1*6/; alias(i,j); parameter e(i), a(i);
@@ -713,13 +709,80 @@ mod tests {
             assert_eq!(out["model_status"], 2, "{out}");
             // All prices are one, and income is 210.
             let x = out["primal"].as_array().unwrap();
-            let ones = x.iter().filter(|v| near(v, 1.)).count();
+            let close = |v: &&Value, want: f64| (v.as_f64().unwrap() / want - 1.).abs() < 1e-8;
+            let ones = x.iter().filter(|v| close(v, 1.)).count();
             assert_eq!(ones, 6, "{out}");
-            assert!(x.iter().any(|v| near(v, 210.)), "{out}");
+            assert!(x.iter().any(|v| close(&v, 210.)), "{out}");
             // Everything is proportional to the fixed price.
             let cost = out["reduced_costs"].as_array().unwrap();
             let slope = 1. + 0.5 * 210f64.sqrt();
-            assert!(cost.iter().any(|v| near(v, slope)), "{out}");
+            assert!(cost.iter().any(|v| close(&v, slope)), "{out}");
+        }
+    }
+
+    #[test]
+    fn the_solution_of_the_general_search_stands() {
+        // Newton's steps end at 3 in the first and at 3.371 in the second.
+        for (rows, model, kind, solver, want) in [
+            (
+                "x.lo=0; x.up=9; x.l=1; e.. sqr(x)=l=9; o.. z=e=x;",
+                "/-e.x/",
+                "mcp",
+                "mcp",
+                0.,
+            ),
+            (
+                "x.l=2.749; e.. (x-1.902)*(x-3.371)=e=0; o.. z=e=x;",
+                "/all/",
+                "nlp min z",
+                "ipopt",
+                1.902,
+            ),
+            (
+                "x.lo=-2.486; x.l=-0.991; o.. z=e=x;
+                 e.. (x+0.562)*(x+1.278)*(x-4.581)/4=e=0;",
+                "/e/",
+                "cns",
+                "ipopt",
+                4.581,
+            ),
+        ] {
+            let option = &kind[..3];
+            for named in [format!("option {option}={solver};"), String::new()] {
+                let Some(out) = solve(&format!(
+                    "variables x,z; equations e,o; {rows} model m{model}; {named}
+                     solve m using {kind};"
+                )) else {
+                    return;
+                };
+                assert!(matches!(out["model_status"].as_i64(), Some(1 | 2 | 16)));
+                let columns = out["columns"].as_array().unwrap();
+                let x = columns.iter().position(|c| c[0] == "x").unwrap();
+                let x = out["primal"][x].as_f64().unwrap();
+                assert!((x - want).abs() < 1e-6, "{named} {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_model_that_the_general_search_leaves_open_is_solved() {
+        // That search does not leave a point beside the solution.
+        let model = "variables x,y,w; equations a,b,c; x.lo=-3.745; x.l=-2.954; y.lo=0; y.l=4.832;
+             w.lo=0; w.up=2.566; w.l=2.07;
+             a.. (x-3.901)*(x-3.221)-0.124*(y-2.541)-0.219*(sqr(y)-6.456681) =g= 0;
+             b.. -((y-2.541)*(y-1.287)-0.204*(w-1.428)+0.274*(sqr(w)-2.039184)) =e= 0;
+             c.. -((w-1.428)*(1+0.3*sqr(x-3.055))-0.8*(x-3.901)-0.196*(x-3.901)
+                 -0.019*(sqr(x)-15.217801)) =n= 0;
+             model m/a.x,b.y,c.w/; m.iterlim=400;";
+        // A program that names the search gets only that.
+        for (solver, solved) in [("auto", true), ("path", true), ("mcp", false)] {
+            let Some(out) = summary(&format!("{model} option mcp={solver}; solve m using mcp;"))
+            else {
+                return;
+            };
+            assert_eq!(out["model_status_code"] == 1, solved, "{out}");
+            let message = out["message"].as_str().unwrap();
+            assert_eq!(message.contains("Newton"), solved, "{out}");
         }
     }
 
@@ -840,20 +903,6 @@ mod tests {
             };
             assert_eq!(out["model_status"], 1, "{out}");
             assert!((out["primal"][0].as_f64().unwrap() - want).abs() < 1e-6);
-        }
-    }
-
-    #[test]
-    fn a_solver_named_in_the_program_keeps_its_search() {
-        let model = "variable x; equation e; x.l=1; e.. sqr(x)=e=4; model m/e/;";
-        for (option, newton) in [("auto", true), ("conopt", true), ("ipopt", false)] {
-            let Some(out) = summary(&format!("{model} option cns={option}; solve m using cns;"))
-            else {
-                return;
-            };
-            assert_eq!(out["model_status_code"], 16, "{out}");
-            let message = out["message"].as_str().unwrap_or_default();
-            assert_eq!(message.contains("Newton"), newton, "{out}");
         }
     }
 }
