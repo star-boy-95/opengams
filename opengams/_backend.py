@@ -73,9 +73,10 @@ def select():
         return mode, load()
     except (ImportError, OSError) as exc:
         if mode == "rust":
-            raise OpenGAMSError(
-                f"Rust engine unavailable ({exc}). Install opengams-fast=={__version__} with pip, or set OPENGAMS_BACKEND=python"
-            ) from exc
+            # The package without an engine is installed already.
+            here = "no Rust engine for this computer" in str(exc)
+            what = "Set" if here else f"Install opengams-fast=={__version__} with pip, or set"
+            raise OpenGAMSError(f"Rust engine unavailable ({exc}). {what} OPENGAMS_BACKEND=python") from exc
         # Many computers have no package, so the default says nothing about it.
         if chosen() or not absent(exc):
             fallback(f"Rust engine unavailable: {exc}")
