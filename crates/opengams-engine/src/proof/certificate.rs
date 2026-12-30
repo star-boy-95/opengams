@@ -761,9 +761,19 @@ impl Certificate {
                 return Some(false);
             }
         }
+        // The limits hold for every point at least as good. If each of them
+        // is better by more than the gap, no exact point has this cost: an
+        // integer that is off by 1e-10 can move it far with a large price.
+        let attainable = self.strict
+            || impossible
+            || bounds
+                .first()?
+                .end(self.sign.is_positive())
+                .is_none_or(|worst| &value - &self.sign * worst <= self.tolerance);
         let settled = !recovered
             && (impossible
                 || !self.strict
+                    && attainable
                     && bounds.iter().all(|r| {
                         r.lower.as_ref().is_some_and(|v| v >= &-&near)
                             && r.upper.as_ref().is_some_and(|v| v <= &near)
@@ -771,6 +781,9 @@ impl Certificate {
         let verdict = if settled {
             IntegerVerdict::Optimal
         } else {
+            if point.is_none() && !attainable {
+                point = self.integer_vertex(&out.primal);
+            }
             if point.is_none() {
                 point = self.snap(&out.primal, &[]);
             }
@@ -1098,6 +1111,68 @@ mod tests {
         assert_eq!(out.objective, Some(nearest));
         assert_eq!(out.primal, [nearest]);
         assert_eq!(out.bound, Some(lower));
+    }
+
+    #[test]
+    fn a_rounded_integer_cannot_settle_a_cost_that_no_point_has() {
+        // z = 8e14 x - 1.6e15 for an integer x up to 2, in both directions.
+        for (maximize, x, exact) in [(true, 1.9999999998, 2.), (false, 1e-9, 0.)] {
+            let factor = 800_000_000_000_000;
+            let offset = if maximize { 2 * factor } else { 0 };
+            let sign = if maximize { -Q::one() } else { Q::one() };
+            let z = factor as f64 * x - offset as f64;
+            let cert = Certificate {
+                rows: vec![Cut {
+                    sense: "e",
+                    form: Exact {
+                        offset: q(offset),
+                        coefficients: Line::from([(0, q(1)), (1, q(-factor))]),
+                    },
+                }],
+                bounds: vec![
+                    Range::default(),
+                    Range {
+                        lower: Some(q(0)),
+                        upper: Some(q(2)),
+                        integer: true,
+                    },
+                ],
+                sign,
+                strict: false,
+                tolerance: rational(1e-6 * z.abs()).unwrap(),
+                excess: q(1),
+                small_problem: false,
+            };
+            let claim = |z: f64, x: f64| Solution {
+                objective: Some(z),
+                primal: vec![z, x],
+                model_status: 1,
+                ..Solution::default()
+            };
+            let run = |out: &mut Solution, bound: Option<Q>| {
+                let asked = std::cell::Cell::new(false);
+                let verdict = cert.mip(
+                    &Problem::default(),
+                    out,
+                    |_| {
+                        asked.set(true);
+                        bound.clone()
+                    },
+                    |_| None,
+                    |_, _| None,
+                );
+                (verdict, asked.get())
+            };
+            // Without a proof the claim falls; it is not taken on trust.
+            assert_eq!(run(&mut claim(z, x), None), (None, true));
+            // With one, the exact point replaces it.
+            let mut out = claim(z, x);
+            assert_eq!(run(&mut out, Some(q(0))), (Some(true), true));
+            assert_eq!(out.objective, Some(0.));
+            assert_eq!(out.primal, [0., exact]);
+            // The exact point itself still needs no further work.
+            assert_eq!(run(&mut claim(0., exact), None), (Some(true), false));
+        }
     }
 
     #[test]
