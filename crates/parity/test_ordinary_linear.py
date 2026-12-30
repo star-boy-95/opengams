@@ -19,6 +19,9 @@ class OrdinaryLinearModels(unittest.TestCase):
             again = ordinary_linear.restated(name)
             self.assertNotEqual(source, again)
             self.assertEqual(source.splitlines()[-1], again.splitlines()[-1])
+        shares = [n for n, _ in ordinary_linear.cases() if n.startswith("shares")]
+        for name in shares[:5]:
+            self.assertIn("flag1(i) = 1$(", ordinary_linear.restated(name))
         confirmed = ordinary_linear.confirmed
         self.assertTrue(confirmed([(1, 2.0)], [(1, 2.0)]))
         self.assertFalse(confirmed([(7, 2.0)], [(1, 2.0)]))

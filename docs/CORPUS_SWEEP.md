@@ -52,6 +52,8 @@ In a second run with IPOPT, HiGHS, SciPy and 60 seconds per program, 152 program
 
 One program can be compared with GAMS: the [steel industry model](https://github.com/eunseong-park/mm2004-replication) (an `MCP` with 29 scenarios) publishes the results of its author with GAMS 54.6.1 and PATH. OpenGAMS solves all 29 and agrees with every value that the author's page states, to the last digit: world output and emissions, the changes and the leakage of the three policies, and the changes in shipping. This needs OpenGAMS 0.6.3 or newer.
 
+In December 2026, 70 public models from 19 repositories that publish listings of real GAMS were compared number by number. With 0.6.4, 51 of them run, and 92 % of 41,322 numbers agree with the listing. The other 8 % come mostly from other solutions that are equally good, from random data, which OpenGAMS draws differently, and from programs that were changed after their listing. The differences that remain are in [#178](https://github.com/star-boy-95/opengams/issues/178).
+
 OpenGAMS accepted the whole program in 100 cases before P2, 158 at P2, and 155 in the `v0.4.0` zero-dependency 5-second run (where `model type minlp` and `model type miqcp` errors dropped from 5 to **0**, `stops in parse` dropped from 13 to **12**, distinct error categories dropped from 22 to **20**, and 9 additional programs reached the 5-second time limit before acceptance—raising total timeouts from 76 to 85 as newly runnable `MINLP`/`MIQCP` models and exact rational/interval checks ran within the 5 s cutoff).
 
 ### Before

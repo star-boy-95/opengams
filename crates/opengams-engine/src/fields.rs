@@ -8,7 +8,7 @@ use crate::ast::*;
 use crate::error::{Diagnostic, Result};
 use crate::index::Domain;
 use crate::runtime::{Env, Runtime};
-use crate::store::records;
+use crate::store::table;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,7 +38,90 @@ pub struct Fields {
     equation_data: BTreeMap<Key, [Option<f64>; 5]>,
     loaded: BTreeSet<Key>,
 }
+/// What the snapshot of a symbol does not show.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Note {
+    pub scalar: bool,
+    declared_domain: bool,
+    loaded_type: bool,
+    nonfinite: [bool; 5],
+    explicit_bounds: Vec<(usize, Vec<String>)>,
+    equation_data: Vec<(Vec<String>, [Option<crate::context::Number>; 5])>,
+    loaded: Vec<Vec<String>>,
+}
+
 impl Fields {
+    pub(crate) fn note(&self, labels: &Labels) -> Note {
+        let key = |key: &Key| labels.key(key).into_iter().map(str::to_owned).collect();
+        Note {
+            scalar: self.scalar,
+            declared_domain: self.declared_domain,
+            loaded_type: self.loaded_type,
+            nonfinite: self.nonfinite,
+            explicit_bounds: self
+                .explicit_bounds
+                .iter()
+                .map(|(n, k)| (*n, key(k)))
+                .collect(),
+            equation_data: self
+                .equation_data
+                .iter()
+                .map(|(k, row)| (key(k), row.map(|x| x.map(crate::context::Number))))
+                .collect(),
+            loaded: self.loaded.iter().map(key).collect(),
+        }
+    }
+    /// The records of an earlier program, with its notes if it had any.
+    pub(crate) fn resume(
+        equation: bool,
+        kind: &str,
+        defaults: [f64; 5],
+        values: [BTreeMap<Key, f64>; 5],
+        note: Option<&Note>,
+        key: &dyn Fn(&[String]) -> Result<Key>,
+    ) -> Result<Self> {
+        let special = |n: usize| values[n].values().any(|x| !x.is_finite());
+        let mut out = Self {
+            domain: Vec::new(),
+            description: String::new(),
+            kind: String::new(),
+            base: [0., 0., 0., 0., 1.],
+            defaults: [0., 0., 0., 0., 1.],
+            equation,
+            scalar: false,
+            declared_domain: true,
+            // Without notes the records come from a data file.
+            loaded_type: equation,
+            nonfinite: std::array::from_fn(special),
+            explicit_bounds: Default::default(),
+            equation_data: Default::default(),
+            loaded: Default::default(),
+            values,
+        };
+        out.set_type(kind);
+        out.defaults = defaults;
+        if let Some(note) = note {
+            out.scalar = note.scalar;
+            out.declared_domain = note.declared_domain;
+            out.loaded_type = note.loaded_type;
+            for (new, &old) in out.nonfinite.iter_mut().zip(&note.nonfinite) {
+                *new |= old;
+            }
+            for (n, k) in &note.explicit_bounds {
+                if matches!(*n, LOWER | UPPER) {
+                    out.explicit_bounds.insert((*n, key(k)?));
+                }
+            }
+            for (k, row) in &note.equation_data {
+                out.equation_data
+                    .insert(key(k)?, row.map(|x| x.map(|x| x.0)));
+            }
+            for k in &note.loaded {
+                out.loaded.insert(key(k)?);
+            }
+        }
+        Ok(out)
+    }
     pub fn new(item: &Declaration, domain: Vec<String>) -> Self {
         let mut f = Self {
             domain,
@@ -166,10 +249,10 @@ impl Fields {
     pub fn keys(&self) -> BTreeSet<&Key> {
         self.values.iter().flat_map(|x| x.keys()).collect()
     }
-    pub fn snapshot(&self, labels: &Labels) -> Value {
+    pub fn snapshot(&self, labels: &Labels, packed: bool) -> Value {
         let mut obj = json!({"domain":self.domain,"description":self.description,"type":self.kind,"defaults":self.defaults.map(number)});
         for (i, name) in NAMES.iter().enumerate() {
-            obj[*name] = Value::Array(records(labels, &self.values[i]));
+            obj[*name] = table(labels, &self.values[i], packed);
         }
         obj
     }

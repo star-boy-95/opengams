@@ -10,7 +10,7 @@ from opengams._version import __version__
 from opengams.gdx.model import is_eps, is_na
 from opengams.ir import EqSense, EquationIR, ModelStatus, SolveStatus, VariableIR, distinct, quoted_label
 from opengams.lang.arith import acronym_number
-from opengams.lang.runtime import DisplayRecord, ExecutionContext, SolveRecord
+from opengams.lang.context import DisplayRecord, ExecutionContext, SolveRecord
 
 _Single = TypeVar("_Single", VariableIR, EquationIR)
 
@@ -36,7 +36,8 @@ MODEL_STATUS_LABELS = {
     ModelStatus.INTEGER_SOLUTION: "8 Integer Solution",
     ModelStatus.INTERMEDIATE_NON_INTEGER: "9 Intermediate Non-Integer",
     ModelStatus.INTEGER_INFEASIBLE: "10 Integer Infeasible",
-    ModelStatus.ERROR_UNKNOWN: "13 Error Unknown",
+    ModelStatus.ERROR_UNKNOWN: "12 Error Unknown",
+    ModelStatus.ERROR_NO_SOLUTION: "13 Error No Solution",
     ModelStatus.NO_SOLUTION: "14 No Solution Returned",
     ModelStatus.SOLVED: "16 Solved",
 }

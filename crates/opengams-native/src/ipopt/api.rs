@@ -2,8 +2,7 @@
 //! Index, double Number). Only a host-supplied absolute library path
 //! can enable it. Loading is independent of the model's working directory.
 use crate::Result;
-use std::ffi::{CString, c_char, c_void};
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::{c_char, c_void};
 use std::sync::OnceLock;
 
 pub(super) type Ptr = *mut c_void;
@@ -70,6 +69,9 @@ type NumOption = unsafe extern "C" fn(Ptr, *const c_char, f64) -> bool;
 type Intermediate = unsafe extern "C" fn(Ptr, Progress) -> bool;
 
 pub(super) struct Api {
+    #[cfg(windows)]
+    _blas: Option<libloading::Library>,
+    _library: libloading::Library,
     pub lapack: Option<crate::dense::Lapack>,
     pub runtimes: super::threads::Runtimes,
     pub create: Create,
@@ -166,26 +168,14 @@ fn load() -> Result<Api> {
     if !std::path::Path::new(&file).is_absolute() {
         return Err("IPOPT unavailable: OPENGAMS_IPOPT_LIB must be an absolute path");
     }
-    let path = CString::new(file.as_bytes()).map_err(|_| "invalid IPOPT path")?;
-    // SAFETY: the operator explicitly supplies an ABI-compatible shared
-    // object. The path is nul-terminated. Retain one handle for the
-    // process lifetime so no cached symbol can outlive the library.
-    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-    if handle.is_null() {
-        return Err("cannot open the configured IPOPT library");
-    }
+    // SAFETY: the host selects an ABI-compatible IPOPT shared object.
+    // Keep ownership alongside the function pointers for their full lifetime.
+    let handle = unsafe { crate::library::open(file.as_ref()) }
+        .ok_or("cannot open the configured IPOPT library")?;
     macro_rules! function {
         ($name:literal,$ty:ty,$missing:expr) => {{
-            // SAFETY: the names and corresponding function signatures are
-            // those of the standard IPOPT C API. Check dlsym before casting.
-            unsafe {
-                let p = libc::dlsym(handle, $name.as_ptr());
-                if p.is_null() {
-                    libc::dlclose(handle);
-                    return Err($missing);
-                }
-                std::mem::transmute::<Ptr, $ty>(p)
-            }
+            // SAFETY: signatures follow the standard IPOPT C API.
+            *unsafe { handle.get::<$ty>($name.to_bytes_with_nul()) }.map_err(|_| $missing)?
         }};
         ($name:literal,$ty:ty) => {
             function!($name, $ty, "incomplete IPOPT C interface")
@@ -206,11 +196,18 @@ fn load() -> Result<Api> {
     } else {
         Ok(())
     };
-    if let Err(why) = supported {
-        // SAFETY: no function pointer of this library is kept.
-        unsafe { libc::dlclose(handle) };
-        return Err(why);
-    }
+    supported?; // An error closes the library. No pointer into it is kept.
+    // GetProcAddress does not search dependencies. The Windows IPOPT
+    // wheel puts LP64 OpenBLAS next to ipopt-3.dll.
+    #[cfg(windows)]
+    let blas = std::path::Path::new(&file).parent().and_then(|dir| {
+        // SAFETY: same trusted dependency directory as the configured DLL.
+        unsafe { crate::library::open(&dir.join("openblas.dll")) }
+    });
+    #[cfg(windows)]
+    let dense = blas.as_ref().unwrap_or(&handle);
+    #[cfg(unix)]
+    let dense = &handle;
     Ok(Api {
         create: function!(c"CreateIpoptProblem", Create),
         solve: function!(c"IpoptSolve", Solve),
@@ -220,8 +217,11 @@ fn load() -> Result<Api> {
         number: function!(c"AddIpoptNumOption", NumOption),
         intermediate: function!(c"SetIntermediateCallback", Intermediate),
         // SAFETY: all required symbols resolved. The loader retains this handle.
-        lapack: unsafe { crate::dense::Lapack::load(handle) },
+        lapack: unsafe { crate::dense::Lapack::load(dense) },
         // SAFETY: as above.
-        runtimes: unsafe { super::threads::Runtimes::load(handle) },
+        runtimes: unsafe { super::threads::Runtimes::load(dense) },
+        #[cfg(windows)]
+        _blas: blas,
+        _library: handle,
     })
 }

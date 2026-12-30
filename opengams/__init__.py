@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
-from opengams.api import Container, Equation, Model, Parameter, Set, Sum, Variable, exp, log, sqr, sqrt
-from opengams.ir import ModelStatus, OptimizationProblem, ProblemType, SolveResult, SolveStatus
-from opengams.lang.runtime import ExecutionContext, GAMSRuntime
-from opengams.reporting.listing import context_to_dict, generate_listing
-from opengams.solvers.registry import DEFAULT_REGISTRY, solve_problem
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
 
 from opengams._version import __version__
+
+if TYPE_CHECKING:
+    from opengams.api import Container, Equation, Model, Parameter, Set, Sum, Variable, exp, log, sqr, sqrt
+    from opengams.ir import ModelStatus, OptimizationProblem, ProblemType, SolveResult, SolveStatus
+    from opengams.lang.context import ExecutionContext
+    from opengams.lang.runtime import GAMSRuntime
+    from opengams.reporting.listing import context_to_dict, generate_listing
+    from opengams.solvers.registry import DEFAULT_REGISTRY, solve_problem
 
 __all__ = [
     "__version__",
@@ -37,6 +42,33 @@ __all__ = [
     "run_gams",
 ]
 
+# Loaded on first use: a program that runs in the Rust engine needs little of it.
+_MODULES = {
+    "opengams.api": ("Container", "Equation", "Model", "Parameter", "Set", "Sum", "Variable", "exp", "log", "sqr", "sqrt"),
+    "opengams.ir": ("ModelStatus", "OptimizationProblem", "ProblemType", "SolveResult", "SolveStatus"),
+    "opengams.lang.context": ("ExecutionContext",),
+    "opengams.lang.runtime": ("GAMSRuntime",),
+    "opengams.reporting.listing": ("context_to_dict", "generate_listing"),
+    "opengams.solvers.registry": ("DEFAULT_REGISTRY", "solve_problem"),
+}
+_HOME = {name: module for module, names in _MODULES.items() for name in names}
+_SUBMODULES = ("api", "errors", "gdx", "ir", "lang", "reporting", "solvers")
+
+
+def __getattr__(name: str) -> Any:
+    if name in _HOME:
+        value = getattr(import_module(_HOME[name]), name)
+    elif name in _SUBMODULES:
+        value = import_module(f"{__name__}.{name}")
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *__all__})
+
 
 def run_gams(
     source: str,
@@ -50,7 +82,9 @@ def run_gams(
     filename: str | None = None,
 ) -> ExecutionContext:
     """Convenience helper to parse and execute GAMS (.gms) source code."""
-    rt = GAMSRuntime(
+    from opengams.lang.session import Runtime
+
+    rt = Runtime(
         forced_solver=solver,
         base_dir=base_dir,
         param_overrides=param_overrides,

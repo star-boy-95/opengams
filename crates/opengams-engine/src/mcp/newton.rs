@@ -196,6 +196,13 @@ impl<'a> Newton<'a> {
                 for &(j, g) in slopes {
                     append(j, g)?;
                 }
+            } else if self.exact
+                && row.affine.is_none()
+                && let Some(grad) = super::gradient::written(row, &full)
+            {
+                for (j, g) in grad {
+                    append(j, g)?;
+                }
             } else if let Some(a) = &row.affine {
                 for (j, g) in a.ordered() {
                     append(j, g)?;
@@ -212,11 +219,12 @@ impl<'a> Newton<'a> {
         }
         Some((values, grads))
     }
-    fn scale(&mut self, x: &[f64], balance: bool) -> Option<()> {
+    fn scale(&mut self, x: &[f64], balance: bool, own: bool) -> Option<()> {
         let (_, grads) = self.raw(x)?;
         for (i, &v) in x.iter().enumerate() {
             let (lo, up) = self.bounds(i);
-            let magnitude = if v.abs() > 1e-6 { v.abs() } else { 1. };
+            let sized = v.abs() > 1e-6 || own && v != 0.;
+            let magnitude = if sized { v.abs() } else { 1. };
             self.cs[i] = magnitude.min(1e9).min(up - lo);
         }
         for _ in 0..if balance { 10 } else { 1 } {
@@ -462,14 +470,20 @@ impl<'a> Newton<'a> {
         }
         let start = self.cols.iter().map(|&j| self.start[j]).collect::<Vec<_>>();
         let mut random = Generator::new(0);
-        'start: for (size, balance) in [
-            (0., false),
-            (0., true),
-            (0.1, false),
-            (1., true),
-            (1., true),
-            (10., false),
+        // A level such as 1e-8 can be zero or a quantity in large units.
+        let tiny = start.iter().any(|v| *v != 0. && v.abs() <= 1e-6);
+        'start: for (size, balance, own) in [
+            (0., false, false),
+            (0., true, false),
+            (0., false, true),
+            (0.1, false, false),
+            (1., true, false),
+            (1., true, false),
+            (10., false, false),
         ] {
+            if own && !tiny {
+                continue;
+            }
             let mut x = start.clone();
             if size > 0. {
                 for (i, v) in x.iter_mut().enumerate() {
@@ -491,7 +505,7 @@ impl<'a> Newton<'a> {
                     }
                 }
             }
-            if self.scale(&x, balance).is_none() {
+            if self.scale(&x, balance, own).is_none() {
                 continue;
             }
             if let (Some(v), _) = self.descend(&x, None)? {
@@ -518,14 +532,33 @@ impl<'a> Newton<'a> {
     }
 }
 
-pub(super) fn candidate(p: &Problem, x: Vec<f64>, budget: Budget) -> Option<(Vec<f64>, u8, i32)> {
+/// Where the search ended.
+pub(super) struct End {
+    pub point: Vec<f64>,
+    pub stop: u8,
+    pub iterations: i32,
+    /// Every start ended away from a solution. If one came within the
+    /// tolerance in the units of the search, the point is no evidence that
+    /// the model has none, however far its equations are from holding.
+    pub violated: bool,
+}
+
+pub(super) fn candidate(p: &Problem, x: Vec<f64>, budget: Budget) -> Option<End> {
     let mut search = Newton::new(p, x, budget)?;
-    let (point, code) = match search.solve() {
+    let ended = search.solve();
+    let near = 0.5 * certificate::TOL * certificate::TOL;
+    let violated = matches!(ended, Ok(None)) && search.best.0 > near;
+    let (point, stop) = match ended {
         Ok(Some(v)) => (v, 1),
         Ok(None) => (search.best.1, if search.best.0.is_finite() { 1 } else { 5 }),
         Err(stopped) => (search.best.1, stopped as u8),
     };
-    Some((point, code, search.budget.iterations))
+    Some(End {
+        point,
+        stop,
+        iterations: search.budget.iterations,
+        violated,
+    })
 }
 
 #[cfg(test)]

@@ -153,7 +153,7 @@ class Profile:
             hook(cli, "context_to_dict", "reporting")
             hook(cli, "save_ogdx", "gdx_io")
             stack.enter_context(patch.object(runner, "_execute_step", self.step(runner._execute_step)))
-            stack.enter_context(patch.object(rt, "run_program", self.program(rt.run_program)))
+            stack.enter_context(patch.object(rt, "_run_program", self.program(rt._run_program)))
             stack.enter_context(patch.object(rt, "_exec_solve", self.solve_statement(rt._exec_solve)))
             self.last_solve = None
             cpu_start = process_time()

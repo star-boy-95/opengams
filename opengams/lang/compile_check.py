@@ -19,7 +19,7 @@ from opengams.lang import ast_nodes as ast
 from opengams.lang.parser import MATCH_EXPR, SET_REFERENCE
 
 if TYPE_CHECKING:
-    from opengams.lang.runtime import ExecutionContext
+    from opengams.lang.context import ExecutionContext
 
 UNIVERSE = "*"
 Domain = Optional[list[str]]  # one-dimensional set of every index position; None: not known from the text

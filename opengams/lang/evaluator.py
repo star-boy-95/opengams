@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, Sequence, U
 
 from opengams.errors import EvaluationError
 from opengams.gdx.model import EPS, UNDF, Key, fold_label, is_eps
+from opengams.ir import _cns_decimal_context
 from opengams.lang import ast_nodes as ast
 from opengams.lang.ad import (
     SMOOTH_MIN_FUNCS,
@@ -28,6 +29,7 @@ from opengams.lang.ad import (
     NLConst,
     NLFunction,
     NLNode,
+    NLUnaryOp,
     SymExpr,
     _to_nl,
     sym_binary_func,
@@ -44,7 +46,7 @@ from opengams.lang.ad import (
 from opengams.lang.arith import (
     ACRONYM, ARITHMETIC, COMPARISONS, FUNCTIONS, INF, add, function, is_true, mapval, mul, neg
 )
-from opengams.lang.precise import loses_constants, precise_interval
+from opengams.lang.precise import is_nothing, loses_constants, precise_interval, rounded
 from opengams.lang.storage import FIELD_NAMES, EqSymbol, Field, ParamSymbol, SetSymbol, VarSymbol, subkey
 
 if TYPE_CHECKING:
@@ -570,7 +572,7 @@ class Evaluator:
             if sc.in_equation:
                 raise EvaluationError(
                     f"Decision variable {name!r} cannot appear in an endogenous condition or unsupported function "
-                    "inside an equation", line)
+                    "inside an equation. To switch between two formulas, as with ifthen, use min, max or abs where possible", line)
             raise EvaluationError(
                 f"{kind.capitalize()} {name!r} cannot be referenced in a numeric expression without an attribute "
                 f"suffix (use {name}.l, {name}.m, {name}.lo, or {name}.up)", line)
@@ -1382,6 +1384,30 @@ class Evaluator:
 
         return constant
 
+    def is_doubtful(self, indices: Sequence[ast.IndexArg], condition: ast.Expr, line: int) -> bool:
+        """Whether a condition on the rows of an equation cancels so that floats, which chose the rows, do not settle it."""
+        parts = conjuncts(condition)
+        computed = [cond for cond in parts if _computes(cond)]
+        if not computed:
+            return False
+        scope = Scope(Unit(), {}, {}, in_equation=True)
+        with self.unfolded(lambda symbol, key: NLConst(symbol.effective_bounds(key)[0])):  # not used: no condition has variables
+            walk = self.domain(indices, [cond for cond in parts if not _computes(cond)], scope, line, strict=False).walk()
+            truths = [self._truth(cond, scope) for cond in computed]
+        frame = scope.unit.start({})
+        for _ in walk(frame):
+            found: list[Optional[bool]] = []
+            for truth in truths:
+                try:
+                    found.append(truth(frame))
+                except EvaluationError:  # which a condition before this one prevents
+                    break
+                if found[-1] is False:
+                    break
+            if None in found and False not in found:
+                return True
+        return False
+
     def _truth(self, cond: ast.Expr, sc: Scope) -> Callable[[Frame], Optional[bool]]:
         """A condition inside an equation as written; None if floats, which built the model, do not settle it."""
         test = self.cond(cond, sc)
@@ -1392,8 +1418,17 @@ class Evaluator:
             inner = self._truth(cond.operand, sc)
             return lambda f: None if (found := inner(f)) is None else not found
         if isinstance(cond, ast.BinaryOp) and cond.op in LOGICAL_OPS:
-            left, right = self._truth(cond.left, sc), self._truth(cond.right, sc)
-            return lambda f: None if left(f) is None or right(f) is None else test(f)
+            first, second = self._truth(cond.left, sc), self._truth(cond.right, sc)
+            decisive = {"and": False, "or": True}.get(cond.op)
+
+            def both(f: Frame) -> Optional[bool]:
+                found = first(f)
+                if found is not None and found == decisive:
+                    return found
+                other = second(f)
+                return other if other is not None and other == decisive else None if found is None or other is None else test(f)
+
+            return both
         compare = isinstance(cond, ast.BinaryOp) and cond.op in COMPARISONS
         if not compare and not _computes(cond) or compare and not (_computes(cond.left) or _computes(cond.right)):
             return test
@@ -1403,14 +1438,19 @@ class Evaluator:
 
         def truth(f: Frame) -> Optional[bool]:
             a, b = _to_nl(left(f)), _to_nl(right(f))
-            low, high = precise_interval(NLBinOp("-", a, b), ())
+            if all(error <= 1e-12 * abs(value) + 1e-290 for value, error in map(rounded, (a, b))):
+                return test(f)  # Ordinary arithmetic, as in a sum of shares that is 1: floats decide, as in GAMS
+            low, high = precise_interval(gap := NLBinOp("-", a, b), ())
+            if low <= 0.0 <= high and low < high and is_nothing(gap):
+                low = high = 0.0
             if low <= 0.0 <= high and low < high:  # undecided, unless both sides are infinite
                 ends = {*precise_interval(a, ()), *precise_interval(b, ())}
                 if len(ends) > 1 or math.isfinite(low := ends.pop()):
                     return None
                 low = 0.0
             found = test(f)
-            return found if holds(low, 0.0) == found else None
+            # With decimal numbers, 0.01 + 0.02 and 0.03 are a tie. The floats next to them are not
+            return found if holds(low, 0.0) == found or holds(0.0, 0.0) == found and is_nothing(gap, written=True) else None
 
         return truth
 
@@ -1518,10 +1558,7 @@ class Evaluator:
                 for op, _, factor in fixed:
                     part = _to_nl(factor(f))
                     acc = part if acc is None and op == "*" else NLBinOp(op, acc or NLConst(1.0), part)
-                if acc is not None and varying and (
-                    acc.value == 0.0 if isinstance(acc, NLConst) else precise_interval(acc, ()) == (0.0, 0.0)
-                    and not loses_constants(acc, lambda _: (0.0, 0.0), 0.0, 0.0)
-                ):
+                if acc is not None and varying and _zero_factor(acc):
                     return 0.0
                 for op, _, factor in varying:
                     acc = NLBinOp(op, acc or NLConst(1.0), _to_nl(factor(f)))
@@ -1671,6 +1708,32 @@ class Evaluator:
 
 # Stands for a part of an equation about which nothing can be said
 UNDECIDED = NLFunction("undecided", (), 0.0)
+
+
+def _finite_expression(node: NLNode, depth: int = 6) -> bool:
+    """A small tree of finite constants with no operation that can introduce infinity."""
+    if type(node) is NLConst:
+        return True
+    if not depth:
+        return False
+    if type(node) is NLUnaryOp and node.op in ("abs", "+", "-"):
+        return _finite_expression(node.arg, depth - 1)
+    return (type(node) is NLBinOp and node.op in ("+", "-", "*", "min", "max")
+            and _finite_expression(node.left, depth - 1) and _finite_expression(node.right, depth - 1))
+
+
+def _zero_factor(node: NLNode) -> bool:
+    """Whether the original product can drop the rest of its factors."""
+    if isinstance(node, NLConst):
+        return node.value == 0.0
+    # A nonzero literal divided by a finite expression cannot give [0, 0].
+    # At most 64 binary64 leaves put the denominator below 10**(64*310)
+    # even with directed rounding. A divisor containing zero is undecided.
+    # In either case keep the whole division in the graph for verification.
+    if (type(node) is NLBinOp and node.op == "/" and type(node.left) is NLConst and node.left.value
+            and _finite_expression(node.right) and _cns_decimal_context()):
+        return False
+    return precise_interval(node, ()) == (0.0, 0.0) and not loses_constants(node, lambda _: (0.0, 0.0), 0.0, 0.0)
 
 
 def _constant_node(value: float) -> NLNode:

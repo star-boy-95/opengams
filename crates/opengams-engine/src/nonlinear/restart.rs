@@ -307,9 +307,7 @@ mod tests {
     fn a_residual_close_to_zero_is_not_a_root() {
         use crate::algebra::{Step::*, fold};
         use crate::arithmetic::Op;
-        if !opengams_native::precise::available()
-            || opengams_native::dense::symmetric(vec![1.], 1).is_err()
-        {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
             return;
         }
         let problem = |expression: Vec<crate::algebra::Step>| {

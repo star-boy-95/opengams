@@ -430,6 +430,9 @@ mod tests {
     #[test]
     #[cfg(feature = "native")]
     fn a_reused_solver_walk_never_replaces_the_fresh_original_check() {
+        if !opengams_native::nonlinear::available() {
+            return;
+        }
         let out = run(&Job {
             source: "set i /i1*i3/; alias(i,j); parameter p(i,i); variables x(i,i), y;
                 p('i3','i3')=1; x.fx(i,j)=1;

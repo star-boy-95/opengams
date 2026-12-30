@@ -1,7 +1,7 @@
 //! Trace a feasible path through a trial point. Work in scaled
 //! coordinates, correcting equalities and binding constraints before
 //! solving an explicit objective row for its free objective variable.
-use super::{Candidate, Diagnostic, Face, Primal, Result, System, geometry::add_to};
+use super::{Candidate, Face, Primal, Result, System, geometry::add_to};
 use opengams_native::dense;
 
 pub(super) struct Path<'a> {
@@ -132,8 +132,8 @@ impl System {
             rows.truncate(error.len());
             matrix.truncate(n * error.len());
             let old = error.iter().map(|v| v * v).sum::<f64>();
-            let mut delta = dense::least_squares(matrix, error, n)
-                .map_err(|why| Diagnostic::gap(self.line, why))?;
+            let mut delta =
+                dense::least_squares(matrix, error, n).map_err(|why| self.dense(why))?;
             for (d, s) in delta.iter_mut().zip(&face.scale) {
                 *d *= s;
             }
@@ -169,16 +169,15 @@ mod tests {
 
     #[test]
     fn a_wide_model_keeps_its_solve_and_the_program_goes_on() {
-        if !opengams_native::precise::available()
-            || opengams_native::dense::symmetric(vec![1.], 1).is_err()
-        {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
             return;
         }
-        // More columns than the dense projection takes, but few rows.
+        // More columns than the dense projection takes, but few rows. The
+        // curvature of w vanishes, so the sparse proof does not apply.
         let result = run(&Job {
-            source: "set i/1*2100/; positive variables x(i); variable z;
+            source: "set i/1*2100/; positive variables x(i); variables w,z;
                  equations o,b,s(i); scalar after;
-                 o.. z=e=sum(i,log(x(i)+1)/ord(i)); b.. sum(i,x(i))=l=500;
+                 o.. z=e=sum(i,log(x(i)+1)/ord(i))-power(w,4); b.. sum(i,x(i))=l=500;
                  s(i)$(ord(i)<=200).. x(i)+x(i+200)=l=3;
                  model m/all/; solve m using nlp max z; after=1;"
                 .into(),
@@ -189,9 +188,7 @@ mod tests {
 
     #[test]
     fn constrained_maximum_and_curved_valley_are_escaped() {
-        if !opengams_native::precise::available()
-            || opengams_native::dense::symmetric(vec![1.], 1).is_err()
-        {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
             return;
         }
         for (body, minimum) in [

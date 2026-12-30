@@ -408,11 +408,12 @@ class GdxStmt(Statement):
 
 @dataclass
 class ExecuteStmt(Statement):
-    """execute[.checkErrorLevel | .async] 'command';"""
+    """execute[.checkErrorLevel | .async] 'command'; or executeTool[.checkErrorLevel] 'category.tool arguments';"""
 
     command: str = ""
     check: bool = False
     wait: bool = True
+    tool: bool = False
 
 
 @dataclass

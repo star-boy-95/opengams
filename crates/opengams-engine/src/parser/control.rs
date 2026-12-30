@@ -64,7 +64,7 @@ impl Parser<'_> {
             // Unlike a declared symbol's subscript, it cannot introduce
             // a new universe element for a later execute_load.
             let name = token.text.to_ascii_lowercase();
-            let builtin = name == "sameas" && !self.program.names.contains_key(&name);
+            let builtin = name == "sameas" && !self.symbol(&name);
             let args = self.index_arguments(depth, !builtin)?;
             if matches!(self.peek().text.as_str(), "+" | "-" | "++" | "--") {
                 return Err(invalid());

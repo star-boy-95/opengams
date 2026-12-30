@@ -58,7 +58,7 @@ impl Runtime<'_> {
             .or_else(|| self.settings.get("savepoint"))
             .copied()
             .unwrap_or_default() as u8;
-        if mode == 0 || self.options.check_only {
+        if mode == 0 || self.check_only {
             return Ok(());
         }
         let suffix = if matches!(mode, 2 | 4) {
@@ -86,7 +86,11 @@ impl Runtime<'_> {
             .encode_gdx(&data)
             .map_err(|why| Diagnostic::eval(stmt.line, why))?;
         files::output(&destination, self.options)
-            .and_then(|path| files::atomic_write(&path, &bytes))
+            .and_then(|path| {
+                self.options
+                    .undo
+                    .write(&path, &bytes, crate::source::undo::Mode::Replace)
+            })
             .map_err(|why| {
                 Diagnostic::eval(
                     stmt.line,

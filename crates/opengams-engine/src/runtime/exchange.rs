@@ -28,7 +28,7 @@ impl Runtime<'_> {
                 crate::host::external_disabled("embeddedCode"),
             ));
         }
-        if self.options.check_only {
+        if self.check_only {
             return Ok(());
         }
         let mut reply = self.hosted(block, &self.env)?;
@@ -48,7 +48,7 @@ impl Runtime<'_> {
             ));
         }
         let unload = action == "unload";
-        if self.options.check_only && (unload || e.filename.is_empty()) {
+        if self.check_only && (unload || e.filename.is_empty()) {
             return Ok(());
         }
         if unload {
@@ -93,7 +93,11 @@ impl Runtime<'_> {
                 self.encode_gdx(&dataset).map_err(err)?
             };
             files::output(&file, self.options)
-                .and_then(|path| files::atomic_write(&path, &bytes))
+                .and_then(|path| {
+                    self.options
+                        .undo
+                        .write(&path, &bytes, crate::source::undo::Mode::Replace)
+                })
                 .map_err(|why| err(format!("cannot write GDX file {file}: {why}")))
         } else {
             let Some(path) = files::input(&file, self.options) else {

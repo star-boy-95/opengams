@@ -9,13 +9,11 @@ import contextlib
 import gzip
 import hashlib
 import json
-import math
 import multiprocessing
 import os
 import re
 import shutil
 import signal
-import struct
 import subprocess
 import sys
 import tempfile
@@ -24,6 +22,7 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
+import cge_models
 import economic_models
 import equivalence
 import gaps
@@ -37,6 +36,7 @@ from claims import audit
 from controlled import scratch
 from random_models import check_cancellation, program, review
 from reference import REFERENCE, ROOT, observe
+from observations import diff
 
 from scripts import corpus_sweep as corpus
 
@@ -52,6 +52,7 @@ GROUPS = (
     "random-review",
     "models",
     "ordinary",
+    "cge",
     "listings",
     "steel",
     "manage",
@@ -140,6 +141,8 @@ def cases(group, args):
         yield from ordinary_models.cases()
         for name, source in ordinary_linear.cases():
             yield name, {"source": source}, None
+    elif group == "cge":
+        yield from cge_models.cases()
     elif group == "random-review":
         for seed in range(args.start, args.start + args.count):
             name, job = review(seed)
@@ -151,46 +154,6 @@ def cases(group, args):
                 {"source": program(seed), "options": {"allow_file_io": False}},
                 None,
             )
-
-
-def diff(a, b, relaxed=False, path=""):
-    """First differing observation. Never compare JSON numbers with Python's == alone."""
-    if a is b:
-        return
-    if (
-        isinstance(a, (int, float))
-        and not isinstance(a, bool)
-        and type(b) in (int, float)
-    ):
-        if struct.pack("!d", a) == struct.pack("!d", b):
-            return
-        if relaxed and math.isclose(a, b, rel_tol=1e-6):
-            return
-    elif isinstance(a, dict) and isinstance(b, dict):
-        if a.keys() != b.keys():
-            return f"{path} keys: missing {sorted(a.keys() - b.keys())}, extra {sorted(b.keys() - a.keys())}"
-        for k in a:
-            why = diff(
-                a[k],
-                b[k],
-                relaxed
-                and k not in ("before", "line", "col", "model_status", "solve_status"),
-                f"{path}.{k}",
-            )
-            if why:
-                return why
-        return
-    elif isinstance(a, list) and isinstance(b, list):
-        if len(a) != len(b):
-            return f"{path} length {len(a)} != {len(b)}"
-        for i, (x, y) in enumerate(zip(a, b)):
-            why = diff(x, y, relaxed, f"{path}[{i}]")
-            if why:
-                return why
-        return
-    elif type(a) is type(b) and a == b:
-        return
-    return f"{path}: {str(a)[:180]!r} != {str(b)[:180]!r}"
 
 
 def before_solve(ref, out):
@@ -424,6 +387,8 @@ def replay(job, run, args, folder=None, published=None):
             managed = trusted and job.get("managed_io", False)
             with scratch(root) if managed else contextlib.nullcontext():
                 obs, seconds = runner.run(args, data, trusted or fixture, managed)
+            # Tells the package what to explain, says nothing about the run.
+            obs.pop("results_read", None)
         after = hashes(root)
         outputs = {
             k: after.get(k)
@@ -639,6 +604,7 @@ def report(work):
     public_note = ""
     review_note = ""
     ordinary_note = ""
+    cge_note = ""
     for group in groups:
         path = work / (group.replace(" ", "-") + ".jsonl")
         if path.exists():
@@ -662,6 +628,8 @@ def report(work):
                         "each of them once the conditions of the model are computed beforehand\n"
                         "as data, or without a gap. These are not flagged as claims.\n"
                     )
+                if group == "cge":
+                    cge_note = cge_models.note(data)
                 if group == "public":
                     public_run = data
                 if group == "public recheck":
@@ -753,7 +721,7 @@ unmeasured. See [STATUS.md](STATUS.md) for reproduction and coverage limits.
 Two known diagnostic and language differences remain visible to the
 comparator. Rust reports the origin of malformed embedded values where
 Python can return line 0. Rust's `sameas('a','a ')` ignores the trailing
-blank and returns 1. Python 0.6.4 returns 0.
+blank and returns 1. Python returns 0.
 
 Tests are distinct source jobs recorded during discovery. Tutorials count
 runnable GAMS blocks. The steel row repeats one program from the public
@@ -767,6 +735,7 @@ and changes of units. No check may cost one of them its verdict.
         + public_note
         + review_note
         + ordinary_note
+        + cge_note
         + comparison
         + manage_note
         + gaps.note(fallback)
@@ -826,6 +795,11 @@ def measure(group, args, item):
         "reference_error": ref.get("error", {}).get("kind"),
         "oracle_failure": ref.get("failure"),
     }
+    if group == "cge":
+        entry["known"] = {
+            "python": cge_models.outcome(ref),
+            "rust": cge_models.outcome(out),
+        }
     metrics(ref, out, entry, args.work)
     if group == "random-review" and (analytic := check_cancellation(name, ref, out)):
         entry["analytic"] = analytic

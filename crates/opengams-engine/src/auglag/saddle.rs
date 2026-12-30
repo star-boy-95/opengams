@@ -3,7 +3,7 @@
 //! free and, if that cannot decide, search again from nearby points.
 use super::{
     Clock, Model, Solution, TOL,
-    curvature::{active, dot, null_space},
+    curvature::{active, dot, null_space, pinned},
     maximum,
     stationarity::{Sparse, all_slopes},
 };
@@ -89,7 +89,8 @@ impl Model<'_> {
                 .copied()
                 .filter(|&j| {
                     let v = &self.p.cols[j];
-                    v.lo < x[j] && x[j] < v.up || broad && out.reduced[j].abs() <= 1e-9
+                    v.lo < x[j] && x[j] < v.up && !pinned(v, x[j], self.sign * out.reduced[j])
+                        || broad && out.reduced[j].abs() <= 1e-9
                 })
                 .collect::<Vec<_>>();
             let n = free.len();

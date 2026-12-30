@@ -1,10 +1,11 @@
 //! Mixed complementarity problems. Solver candidates and the exact
 //! complementarity certificate use separate representations of each row.
 pub(crate) mod certificate;
+pub(crate) mod gradient;
 mod newton;
 mod sparse;
 use crate::ast::Solve;
-use crate::error::{Diagnostic, Result};
+use crate::error::{Diagnostic, Result, decided};
 use crate::generate::Problem;
 use crate::nonlinear::complementarity;
 use crate::proof::quadratic;
@@ -93,7 +94,9 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
     let verified = certificate::solved(p, &x);
     let (model_status, solve_status) = if verified {
         (1, 1)
-    } else if certificate::undecided(p, &x) {
+    } else if certificate::unproven(p, &x)
+        || status == 1 && (gradient::misled(p, &x) || certificate::within_tolerance(p, &x))
+    {
         (7, 4)
     } else if status == 1 {
         (5, 1)
@@ -102,18 +105,6 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
     };
     let pairs =
         matching(p, true).ok_or_else(|| Diagnostic::gap(s.line, "incomplete MCP matching"))?;
-    // The CNS caller clears both price vectors and recomputes levels using
-    // all original rows. Keep the certificate and matching checks above.
-    if cfg!(target_os = "wasi") && s.kind == "cns" {
-        return Ok(Solution {
-            solver: "mcp".into(),
-            model_status,
-            solve_status,
-            iterations,
-            primal: x,
-            ..Default::default()
-        });
-    }
     let mut reduced = vec![0.; p.cols.len()];
     let mut levels = Vec::with_capacity(p.rows.len());
     let mut duals = Vec::with_capacity(p.rows.len());
@@ -167,20 +158,33 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         return Ok(result);
     }
     let attempt = |used: i32| -> Result<_> {
-        let (point, stop, total) = complementarity::candidate(p, s, &x, started, used)?;
+        let (point, stop, total, infeasible) = complementarity::candidate(p, s, &x, started, used)?;
         let mut result = finish(p, s, point, stop, total)?;
         result.solver = "ipopt".into();
-        if result.model_status == 5 && !same_system(p, &result.primal, s.line) {
-            // The built-in search decides whether the written equations
-            // have no solution either.
+        let no_solution = result.model_status == 5;
+        if no_solution || direct && result.solve_status == 4 {
+            // IPOPT can stop short of a solution, and it gets the folded
+            // equations, which can have lost one. The built-in search follows
+            // them as written, from the start of the model unless it has
+            // already failed there.
             let left = Budget::new(
                 seconds - started.elapsed().as_secs_f64(),
                 limit.saturating_sub(result.iterations),
             );
-            let fails = p.rows.len() <= SEARCH
-                && newton::candidate(p, result.primal.clone(), left)
-                    .is_some_and(|(y, stop, _)| stop == 1 && !certificate::solved(p, &y));
-            if !fails {
+            let from = if direct { &x } else { &result.primal };
+            let end = (p.rows.len() <= SEARCH)
+                .then(|| newton::candidate(p, from.clone(), left))
+                .flatten();
+            if let Some(end) = &end
+                && certificate::solved(p, &end.point)
+            {
+                let used = result.iterations.saturating_add(end.iterations);
+                result = finish(p, s, end.point.clone(), 1, used)?;
+                result.solver = "ipopt".into();
+            } else if no_solution
+                && !end.is_some_and(|end| end.violated)
+                && !(infeasible && same_system(p, &result.primal, s.line))
+            {
                 (result.model_status, result.solve_status) = (7, 4);
             }
         }
@@ -190,18 +194,25 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         return attempt(0);
     }
     if p.rows.len() > SEARCH && !(cfg!(target_os = "wasi") && s.kind == "cns") {
-        return Err(Diagnostic::gap(s.line, "built-in MCP search size limit"));
+        return Err(Diagnostic::missing(
+            s.line,
+            "built-in MCP search size limit",
+        ));
     }
-    let (point, stop, iterations) = newton::candidate(p, x.clone(), budget)
+    let end = newton::candidate(p, x.clone(), budget)
         .ok_or_else(|| Diagnostic::gap(s.line, "incomplete MCP system"))?;
-    let mut result = finish(p, s, point, stop, iterations)?;
+    let iterations = end.iterations;
+    let mut result = finish(p, s, end.point, end.stop, iterations)?;
+    if result.model_status == 5 && !end.violated {
+        (result.model_status, result.solve_status) = (7, 4);
+    }
     if fallback
         && result.model_status != 1
         && result.solve_status != 2
         && iterations < limit
         && started.elapsed().as_secs_f64() < seconds
+        && let Some(second) = decided(attempt(iterations))?
     {
-        let second = attempt(iterations)?;
         if second.model_status == 1 || matches!(second.solve_status, 2 | 3) {
             return Ok(second);
         }
@@ -242,9 +253,10 @@ mod tests {
         if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
             return;
         }
-        // As written x=1 solves the first row. The last two have no solution.
+        // As written x=1 solves the first row, which IPOPT cannot see. The
+        // last two have no solution.
         for (kind, row, solver, status) in [
-            ("free", "x=e=(1e16+1)-1e16", "ipopt", 7),
+            ("free", "x=e=(1e16+1)-1e16", "ipopt", 1),
             ("free", "x=e=(1e16+1)-1e16", "mcp", 1),
             ("free", "x=e=-1-sqr(x)+x", "ipopt", 5),
             ("positive", "-x=n=(1e16+1)-1e16", "ipopt", 5),
@@ -257,6 +269,114 @@ mod tests {
                 ..Default::default()
             });
             assert_eq!(out["solves"][0]["model_status"], status, "{out}");
+        }
+    }
+
+    #[test]
+    fn a_dropped_column_that_cancels_leaves_the_solution() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The solution is y = sqrt(2) and s = 1 for any w. In the last row
+        // only rounding drops w, so nothing is proven, not even status 5.
+        for (term, fixed, solved) in [
+            ("r*w-w", 1., true),
+            ("2*w-r*w", 2., true),
+            ("w*r/4-w/2", 2., true),
+            ("y*(r*w-w)", 1., true),
+            ("sqrt(y+r*w-w)-sqrt(y)", 1., true),
+            // The factor 0 is a product or a power, as in FD*WF*WD.
+            ("sqrt(y)*(r*r*w)", 0., true),
+            ("sqrt(y+r*r*w)-sqrt(y)", 0., true),
+            ("r**1.5*w", 0., true),
+            ("w**r-1", 0., true),
+            ("r**1.5*w-w", 1., true),
+            ("sqrt(3)*y-sqrt(3)*y+r*w", 0., true),
+            // The factor is a function that is 0 at the fixed value.
+            ("sqr(r)*w", 0., true),
+            ("w*abs(r)*y", 0., true),
+            ("min(r,0)*w", 0., true),
+            ("max(r,-1)*w", 0., true),
+            ("signpower(r,1.5)*w", 0., true),
+            ("(sqr(r)-4)*y*w", 2., true),
+            ("log(r)*w", 1., true),
+            ("entropy(r)*w", 1., true),
+            ("sqr(1e-200*r)*w", 1., false),
+            ("(exp(1e-17*r)-1)*w", 1., false),
+            ("(sqrt(r)-1.4142135623730951)*w", 2., false),
+            ("(1e16+1-1e16)*w", 1., false),
+        ] {
+            for (kind, pairs, done) in [("mcp", "e.y,f.s", 1), ("cns", "e,f", 16)] {
+                let out = run(&Job {
+                    source: format!(
+                        "variables y,r,w,s; r.fx={fixed}; y.l=1; s.l=1; equations e,f;
+                         e.. sqr(y)=e=2; f.. 0.2*s*y=e=0.2*y+{term};
+                         model m/{pairs}/; m.holdfixed=1; solve m using {kind};"
+                    ),
+                    ..Default::default()
+                });
+                let status = out["solves"][0]["model_status"].as_i64().unwrap();
+                assert!(
+                    status == done || !solved && matches!(status, 7 | 12),
+                    "{term}: {out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_zero_factor_does_not_hide_an_undefined_one() {
+        // With q = -1 and o = 0 neither factor has a value.
+        for term in [
+            "r*log(q)*w",
+            "(r/o)*w",
+            "(r*(1/o))*w",
+            "w*(r*q**0.5)",
+            "abs(r)*log(q)*w",
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "variables y,r,w,q,o; r.fx=0; q.fx=-1; o.fx=0; y.l=1; equation e;
+                     e.. sqr(y)=e=2+{term}; model m/e.y/; m.holdfixed=1;
+                     solve m using mcp;"
+                ),
+                ..Default::default()
+            });
+            assert_ne!(out["solves"][0]["model_status"], 1, "{term}: {out}");
+        }
+    }
+
+    #[test]
+    fn a_violation_below_the_tolerance_is_not_infeasible() {
+        // No x solves the row, but its value at 0 is only 1e-8.
+        for (gap, status) in [("1e-8", 7), ("1e-3", 5)] {
+            let out = run(&Job {
+                source: format!(
+                    "variable x; equation e; x.l=0.1; e.. sqr(x)=e=-{gap}; model m/e.x/;
+                     option mcp=mcp; solve m using mcp;"
+                ),
+                ..Default::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], status, "{out}");
+        }
+    }
+
+    #[test]
+    fn a_dropped_column_beside_a_constant_without_exact_value() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The row is linear, but sqrt(2) has no exact value.
+        for (kind, pairs, done) in [("mcp", "e.y,f.s", 1), ("cns", "e,f", 16)] {
+            let out = run(&Job {
+                source: format!(
+                    "variables y,r,w,s; r.fx=0; y.l=1; s.l=1; equations e,f;
+                     e.. sqr(y)=e=2; f.. 2*s+0.1*y=e=sqrt(2)+0.7+r*w;
+                     model m/{pairs}/; m.holdfixed=1; solve m using {kind};"
+                ),
+                ..Default::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], done, "{out}");
         }
     }
 

@@ -718,7 +718,14 @@ impl Runtime<'_> {
     pub fn label_text(&self, arg: Id, env: &Env) -> Result<String> {
         match &self.program.exprs[arg].expr {
             Expr::Text(text) => Ok(text.trim_end().to_ascii_lowercase()),
-            Expr::Ref(r) if r.args.is_empty() && matches!(r.attr.as_str(), "" | "tl") => {
+            Expr::Ref(r)
+                if matches!(r.attr.as_str(), "tl" | "te" | "ts")
+                    || r.name == "system" && !r.attr.is_empty() =>
+            {
+                let text = self.text_value(r, env, 0)?.unwrap_or_default();
+                Ok(text.to_ascii_lowercase())
+            }
+            Expr::Ref(r) if r.args.is_empty() && r.attr.is_empty() => {
                 let Some(k) = self.bound(r, env)? else {
                     return Ok(String::new());
                 };
@@ -840,6 +847,17 @@ mod tests {
             let out = sample(&format!("set i/a,b/;scalar s;s=sum(({indices}),1);"));
             assert_eq!(out["error"]["message"], "Duplicate controlling index 'i'");
         }
+    }
+
+    #[test]
+    fn sameas_reads_the_explanatory_text_of_a_label() {
+        let out = sample(
+            "set t /a 'Coal', b 'gas'/; scalar n, m; n = sum(t$sameas(t.te,'coal'), ord(t));
+             m = sum(t$sameas(t.tl,'b'), ord(t));",
+        );
+        let params = &out["state"]["params"];
+        assert_eq!(params["n"]["records"], json!([[[], 1.]]), "{out}");
+        assert_eq!(params["m"]["records"], json!([[[], 2.]]));
     }
 
     #[test]

@@ -10,7 +10,7 @@ mod point;
 
 use crate::algebra::Step;
 use crate::ast::Solve;
-use crate::error::{Diagnostic, Result};
+use crate::error::{Diagnostic, Result, decided};
 use crate::generate::Problem;
 use crate::generate::residual::ulp;
 use crate::proof::form::Form;
@@ -153,13 +153,10 @@ pub(crate) fn solve(p: &Problem, stmt: &Solve) -> Result<Solution> {
         });
     }
     if !opengams_native::precise::available() {
-        return Err(Diagnostic::gap(
+        return Err(Diagnostic::missing(
             stmt.line,
             "MINLP verification needs system MPFR",
         ));
-    }
-    if !cfg!(target_os = "wasi") && !opengams_native::nonlinear::available() {
-        return Err(Diagnostic::gap(stmt.line, "MINLP relaxations need IPOPT"));
     }
     let graph = crate::nonlinear::compile(
         p.cols.len(),
@@ -291,7 +288,17 @@ impl Search<'_> {
             };
             bounds[0].restrict(cutoff, self.p.cols[0].integer)?;
         }
-        for _ in 0..if self.nodes == 1 { 20 } else { 5 } {
+        self.narrow(bounds, TOL, if self.nodes == 1 { 20 } else { 5 })
+    }
+
+    /// Keep the points of the box that satisfy each row within the tolerance.
+    fn narrow(
+        &self,
+        bounds: &mut [Span],
+        tolerance: f64,
+        rounds: usize,
+    ) -> std::result::Result<(), Empty> {
+        for _ in 0..rounds {
             let mut changed = false;
             for (r, form) in self.p.rows.iter().zip(&self.forms) {
                 let Some(form) = form else { continue };
@@ -299,8 +306,8 @@ impl Search<'_> {
                     return Ok(());
                 }
                 let target = Span {
-                    lo: if r.sense == "l" { -INF } else { -TOL },
-                    hi: if r.sense == "g" { INF } else { TOL },
+                    lo: if r.sense == "l" { -INF } else { -tolerance },
+                    hi: if r.sense == "g" { INF } else { tolerance },
                 };
                 changed |= form.require(target, &self.p.cols, bounds)?;
             }
@@ -336,6 +343,18 @@ impl Search<'_> {
     fn bound(&self, bounds: &[Span]) -> f64 {
         let z = self.objective(bounds);
         if self.sign > 0. { z.lo } else { -z.hi }
+    }
+
+    /// A bound for the points that satisfy the rows without the tolerance
+    /// that the box includes. That tolerance alone can be worth more than
+    /// the gap which the user allows.
+    fn exact_bound(&self, bounds: &[Span]) -> f64 {
+        let mut exact = bounds.to_vec();
+        // Perhaps only the tolerance leaves a point. Then this says nothing.
+        if self.narrow(&mut exact, 0., 5).is_err() {
+            return -INF;
+        }
+        self.bound(&exact)
     }
 
     fn rounded(&mut self, bounds: &[Span], x: &[f64]) -> Result<bool> {
@@ -599,7 +618,12 @@ impl Search<'_> {
                 continue;
             }
             self.nodes += 1;
-            self.process(node)?;
+            let bound = node.bound;
+            if decided(self.process(node))?.is_none() {
+                // This box stays open, with the bound of its parent.
+                self.floor = self.floor.min(bound);
+                self.unresolved = Some(Local::Unknown);
+            }
             // Until the first incumbent, descend into the most recently
             // pushed child. Then search all open boxes by best bound.
             if self.best.is_some() && !self.stack.is_empty() {
@@ -684,20 +708,11 @@ impl Search<'_> {
         }
         // Bounds and empty boxes are proved exactly on the rows as written.
         // Only an infeasible local solution rests on the compiled rows.
-        if matches!(out.model_status, 1 | 2 | 4 | 5 | 8 | 10) {
-            match self.confirmed(&out.primal, out.model_status != 5) {
-                Some(true) => {}
-                Some(false) => {
-                    out.model_status = 7;
-                    out.solve_status = 4;
-                }
-                None => {
-                    return Err(Diagnostic::gap(
-                        self.stmt.line,
-                        "cannot confirm original MINLP coefficients",
-                    ));
-                }
-            }
+        if matches!(out.model_status, 1 | 2 | 4 | 5 | 8 | 10)
+            && self.confirmed(&out.primal, out.model_status != 5) != Some(true)
+        {
+            out.model_status = 7;
+            out.solve_status = 4;
         }
         Ok(out)
     }

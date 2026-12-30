@@ -30,7 +30,29 @@ impl Default for System {
     }
 }
 
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SystemNote {
+    errors: i64,
+    /// The seed and the place in its stream.
+    random: Option<(i64, crate::random::Place)>,
+}
+
 impl System {
+    pub(crate) fn note(&self) -> SystemNote {
+        SystemNote {
+            errors: self.errors.get(),
+            random: Some((self.seed, self.random.borrow().place())),
+        }
+    }
+    pub(crate) fn resume(&mut self, note: &SystemNote) -> Result<()> {
+        self.errors.set(note.errors);
+        if let Some((seed, place)) = &note.random {
+            self.seed = *seed;
+            *self.random.get_mut() = crate::random::Generator::at(place)
+                .ok_or_else(|| Diagnostic::eval(0, "Invalid state of the random numbers"))?;
+        }
+        Ok(())
+    }
     pub(crate) fn elapsed(&self) -> f64 {
         #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
         {

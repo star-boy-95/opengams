@@ -192,14 +192,16 @@ impl Problem {
                     *step = place[*j].map_or(Step::Absent(*j), Step::Column);
                 }
             }
-            if r.affine.is_none() {
+            // An affine row with a constant such as sqrt(2) has no exact form.
+            let dropped = r.expression.iter().any(|op| matches!(op, Step::Absent(_)));
+            if dropped && (r.affine.is_none() || !crate::proof::is_exact_affine(&r.expression)) {
                 crate::proof::remove_additive_cancellations(&mut r.expression);
             }
         }
     }
 }
 
-fn full(labels: &Labels, name: &str, k: &[Label]) -> String {
+pub(crate) fn full(labels: &Labels, name: &str, k: &[Label]) -> String {
     if k.is_empty() {
         name.into()
     } else {
@@ -1105,7 +1107,7 @@ pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<(Problem, crate::proof::D
     }
     b.restore_columns(s.line)?;
     let objective = !s.objective.is_empty();
-    if s.kind != "mcp" && !rt.options.check_only {
+    if s.kind != "mcp" && !rt.check_only {
         b.constants.check(&b.p, objective);
     }
     b.p.drop_unused(objective);
@@ -1133,7 +1135,7 @@ pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<(Problem, crate::proof::D
                 &cols[j].key,
             )
         });
-        if !rt.options.check_only {
+        if !rt.check_only {
             b.constants.check(&b.p, false);
         }
     }

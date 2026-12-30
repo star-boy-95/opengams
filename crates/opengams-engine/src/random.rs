@@ -11,7 +11,29 @@ pub struct Generator {
     normal: Option<f64>,
 }
 
+/// A place in a stream.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Place {
+    words: Vec<u32>,
+    pos: usize,
+    normal: Option<f64>,
+}
+
 impl Generator {
+    pub(crate) fn place(&self) -> Place {
+        Place {
+            words: self.words.to_vec(),
+            pos: self.pos,
+            normal: self.normal,
+        }
+    }
+    pub(crate) fn at(place: &Place) -> Option<Self> {
+        Some(Self {
+            words: place.words.as_slice().try_into().ok()?,
+            pos: (place.pos <= N).then_some(place.pos)?,
+            normal: place.normal,
+        })
+    }
     pub fn new(seed: u64) -> Self {
         let keys = [seed as u32, (seed >> 32) as u32];
         let count = if keys[1] != 0 { 2 } else { 1 };

@@ -1,10 +1,11 @@
 //! Complementarity is a property of the original rows. A small merit
 //! on a scaled or folded system is never a certificate.
+use super::gradient::Slopes;
+use crate::algebra::Step;
 use crate::generate::{Column, Problem, Row, residual::ulp};
-use crate::proof::uncertainty;
 use std::collections::BTreeMap;
 
-const TOL: f64 = 1e-6;
+pub(super) const TOL: f64 = 1e-6;
 
 #[derive(Default, Debug)]
 pub(crate) struct Failures {
@@ -37,16 +38,34 @@ fn step(v: &Column) -> f64 {
 /// on a different variable between its bounds excuses a residual that is
 /// small against the terms of the equation at this point, not another.
 pub(crate) fn zero_tolerance(p: &Problem, r: &Row, grad: &BTreeMap<usize, f64>, x: &[f64]) -> f64 {
+    tolerance(p, r, grad, x).0
+}
+
+/// The same, after settling every slope that decides it.
+fn settled_tolerance(p: &Problem, r: &Row, slopes: &mut Slopes, x: &[f64]) -> f64 {
+    loop {
+        let (allowed, by) = tolerance(p, r, &slopes.terms, x);
+        let mut deciding = by.into_iter().flatten().chain(r.pair);
+        let Some(j) = deciding.find(|j| slopes.unsure.contains(j)) else {
+            return allowed;
+        };
+        slopes.settle(r, x, j);
+    }
+}
+
+/// The tolerance, and the columns whose slopes decide it.
+fn tolerance(
+    p: &Problem,
+    r: &Row,
+    grad: &BTreeMap<usize, f64>,
+    x: &[f64],
+) -> (f64, [Option<usize>; 2]) {
     let own = r.pair;
-    if own.is_none()
-        && r.affine
-            .as_ref()
-            .is_some_and(|a| a.terms.keys().all(|&j| p.cols[j].lo == p.cols[j].up))
-    {
-        return TOL;
+    if own.is_none() && r.affine.is_some() && grad.keys().all(|&j| p.cols[j].lo == p.cols[j].up) {
+        return (TOL, [None; 2]);
     }
     let limit = own.map_or(TOL, |j| step(&p.cols[j]));
-    let (mut inside, mut any) = (0f64, 0f64);
+    let (mut inside, mut any) = ((0f64, None), (0f64, None));
     let mut change_own = 0f64;
     for (&j, &g) in grad {
         let v = &p.cols[j];
@@ -54,24 +73,33 @@ pub(crate) fn zero_tolerance(p: &Problem, r: &Row, grad: &BTreeMap<usize, f64>, 
             continue;
         }
         let change = g.abs() * step(v).min(limit);
-        any = any.max(change);
+        if change > any.0 {
+            any = (change, Some(j));
+        }
         if own == Some(j) {
             change_own = change;
         }
-        if own == Some(j) || v.lo < x[j] && x[j] < v.up {
-            inside = inside.max(change);
+        if (own == Some(j) || v.lo < x[j] && x[j] < v.up) && change > inside.0 {
+            inside = (change, Some(j));
         }
     }
-    let allowed = TOL.min(if inside == 0. { any } else { inside });
+    let (change, by) = if inside.0 == 0. { any } else { inside };
+    let allowed = TOL.min(change);
     if own.is_none() || allowed <= change_own {
-        return allowed;
+        return (allowed, [by, None]);
     }
-    let terms = grad
-        .iter()
-        .map(|(&j, &g)| (g * x[j]).abs())
-        .fold(r.rhs.abs(), f64::max)
-        .max(uncertainty::peak(r, x).unwrap_or(f64::INFINITY));
-    allowed.min(change_own.max(TOL * terms).max(1e-3 * TOL))
+    // Only slopes give the size of the terms. A term that cancels, as in
+    // 1e6*sqr(p)-1e6*sqr(p), is no part of the equation.
+    let (mut terms, mut largest) = (r.rhs.abs(), None);
+    for (&j, &g) in grad {
+        if (g * x[j]).abs() > terms {
+            (terms, largest) = ((g * x[j]).abs(), Some(j));
+        }
+    }
+    (
+        allowed.min(change_own.max(TOL * terms).max(1e-3 * TOL)),
+        [by, largest],
+    )
 }
 
 fn allowance(dist: f64, near: f64, tol: f64) -> f64 {
@@ -84,7 +112,18 @@ fn allowance(dist: f64, near: f64, tol: f64) -> f64 {
     }
 }
 
-fn check(p: &Problem, x: &[f64], last_digit: bool, first: bool) -> Option<Failures> {
+/// What a residual may exceed its tolerance by, to tell a violation from
+/// a point that no search can improve.
+#[derive(Clone, Copy, PartialEq)]
+enum Slack {
+    None,
+    /// A step to the next number changes the residual by this much.
+    LastDigit,
+    /// Also what binary64 does not show of it.
+    Unseen,
+}
+
+fn check(p: &Problem, x: &[f64], slack: Slack, first: bool) -> Option<Failures> {
     if x.len() != p.cols.len() || !x.iter().all(|v| v.is_finite()) {
         return None;
     }
@@ -107,18 +146,31 @@ fn check(p: &Problem, x: &[f64], last_digit: bool, first: bool) -> Option<Failur
         if lo == 0. && hi == 0. {
             continue;
         }
-        let eval = r.evaluate(x)?;
-        let grad = &eval.gradient;
-        if !grad.values().all(|v| v.is_finite()) {
-            return None;
-        }
-        let mut tol = zero_tolerance(p, r, grad, x);
-        if last_digit {
+        // Away from zero only the bound sign can settle the row. Avoid
+        // differentiating there during the search.
+        let need = slack != Slack::None || lo <= TOL && hi >= -TOL;
+        let grad = if need {
+            super::gradient::slopes(r, x)
+        } else {
+            Some(Slopes::default())
+        };
+        let unknown = grad.is_none();
+        let mut grad = grad.unwrap_or_default();
+        let mut tol = if unknown {
+            0.
+        } else {
+            settled_tolerance(p, r, &mut grad, x)
+        };
+        if slack != Slack::None {
             tol += grad
+                .terms
                 .iter()
                 .filter(|(j, _)| p.cols[**j].lo != p.cols[**j].up)
                 .map(|(&j, &g)| g.abs() * ulp(x[j]))
                 .sum::<f64>();
+            if slack == Slack::Unseen {
+                tol += r.hidden(x, [lo, hi]);
+            }
         }
         let (low, high) = if let Some(j) = r.pair {
             let v = &p.cols[j];
@@ -141,7 +193,7 @@ fn check(p: &Problem, x: &[f64], last_digit: bool, first: bool) -> Option<Failur
                 }
             }
         } else {
-            let gap = if hi >= low && lo <= high {
+            let gap = if unknown || hi >= low && lo <= high {
                 0.
             } else if let Some(j) = r.pair {
                 let v = &p.cols[j];
@@ -169,15 +221,32 @@ fn check(p: &Problem, x: &[f64], last_digit: bool, first: bool) -> Option<Failur
 }
 
 pub(crate) fn failures(p: &Problem, x: &[f64]) -> Option<Failures> {
-    check(p, x, false, false)
+    check(p, x, Slack::None, false)
 }
 pub fn solved(p: &Problem, x: &[f64]) -> bool {
-    check(p, x, false, true).is_some_and(|f| f.clean())
+    check(p, x, Slack::None, true).is_some_and(|f| f.clean())
 }
-pub fn undecided(p: &Problem, x: &[f64]) -> bool {
+fn open(p: &Problem, x: &[f64], slack: Slack) -> bool {
     failures(p, x).is_some_and(|v| {
-        !v.clean() && (v.worst == 0. || check(p, x, true, true).is_some_and(|f| f.clean()))
+        !v.clean() && (v.worst == 0. || check(p, x, slack, true).is_some_and(|f| f.clean()))
     })
+}
+/// Whether the search ends here without a verdict.
+pub fn undecided(p: &Problem, x: &[f64]) -> bool {
+    open(p, x, Slack::LastDigit)
+}
+/// Whether the point where it ended proves nothing.
+pub fn unproven(p: &Problem, x: &[f64]) -> bool {
+    open(p, x, Slack::Unseen) || p.rows.iter().any(|r| depends_on_omitted(r, x))
+}
+/// Whether no equation misses by more than the feasibility tolerance. Such
+/// a point is no evidence that the model has no solution.
+pub fn within_tolerance(p: &Problem, x: &[f64]) -> bool {
+    failures(p, x).is_some_and(|f| f.worst <= TOL)
+}
+/// Whether a column that is not in the model leaves the row without a value.
+fn depends_on_omitted(r: &Row, x: &[f64]) -> bool {
+    r.expression.iter().any(|op| matches!(op, Step::Absent(_))) && r.interval(x).is_none()
 }
 
 #[cfg(test)]
@@ -228,6 +297,106 @@ mod tests {
         assert!(solved(&p, &[0.]));
         p.rows[0].expression = vec![Variable(0), Number(-0.5), Binary(Op::Pow)];
         assert!(!solved(&p, &[1e-14]));
+    }
+
+    #[test]
+    fn cancelled_slopes_do_not_certify_the_start() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for term in [
+            "1e-8*(p-1)+(1e16+1-1e16-1)*p",
+            "(1e16+1-1e16-1+1e-8)*p-1e-8",
+            "1e-8*(p-1)+(sum(i,c(i))-1)*p",
+            "1e-8*(p-1)+(a*a+1-a*a-1)*sqr(p)",
+            "1e-8*(p-1)+(1e16+1-1e16-1)",
+            "1e-7*1e7*p-1",
+        ] {
+            for (kind, rows, status) in [("mcp", "e.p", 1), ("cns", "e", 16)] {
+                let out = crate::run(&crate::Job {
+                    source: format!(
+                        "set i /1*3/; parameter c(i) /1 1e16, 2 1, 3 -1e16/;
+                         scalar a /1e8/; positive variable p; equation e; p.l=0.5; p.up=2;
+                         e.. {term}=e=0; model m /{rows}/; option {kind}=mcp; solve m using {kind};"
+                    ),
+                    ..Default::default()
+                });
+                let result = &out["solves"][0];
+                assert_eq!(result["model_status"], status, "{term} {out}");
+                assert!(
+                    (result["primal"][0].as_f64().unwrap() - 1.).abs() <= 1e-6,
+                    "{term} {out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_cancelled_term_neither_excuses_a_residual_nor_proves_infeasibility() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let run = |rows: &str| {
+            let out = crate::run(&crate::Job {
+                source: format!(
+                    "positive variables p, y; equations e1, e2; p.l=0.5; p.up=8; y.l=0.001;
+                     e1.. {rows}=e=0; e2.. y=e=0.001;
+                     model m/e1.p,e2.y/; option mcp=mcp; solve m using mcp;"
+                ),
+                ..Default::default()
+            });
+            let s = &out["solves"][0];
+            (
+                s["model_status"].as_u64().unwrap(),
+                s["primal"][0].as_f64().unwrap(),
+            )
+        };
+        for term in [
+            "(1e16+1-1e16-1)*sqr(p)",
+            "1e6*sqr(p)-1e6*sqr(p)",
+            "1e6*exp(p)-1e6*exp(p)",
+        ] {
+            let (status, p) = run(&format!("1e-8*(p-1)+(y-0.001)+{term}"));
+            assert!(
+                status == 7 || status == 1 && (p - 1.).abs() < 0.2,
+                "{term} {status} {p}"
+            );
+        }
+        // The root p = 1 exists, but binary64 does not see the way to it.
+        for row in [
+            "1e-8*(p-1)+(1e4+1e-13-1e4-1e-13)*sqr(p)",
+            "1e-10*((1e16+1-1e16)*p-1)+(1e4+1e-13-1e4-1e-13)*sqr(p)",
+        ] {
+            let (status, p) = run(row);
+            assert!(
+                status == 7 || status == 1 && (p - 1.).abs() < 1e-5,
+                "{row} {status} {p}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_slope_that_does_not_exist_leaves_the_others_their_tolerance() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        // The price y of a factor in excess supply is 0.
+        for term in ["sqrt(y)", "y**0.5", "entropy(y)", "y**0.3*w**0.7"] {
+            for solver in ["mcp", "ipopt"] {
+                let out = crate::run(&crate::Job {
+                    source: format!(
+                        "positive variables p, y, w; equations e1, e2; p.lo=0.01; p.up=9;
+                         p.l=1; w.fx=2; e1.. p*p+p*{term}=e=3.3; e2.. y=g=p-7;
+                         model m/e1.p,e2.y/; option mcp={solver}; solve m using mcp;"
+                    ),
+                    ..Default::default()
+                });
+                let s = &out["solves"][0];
+                assert_eq!(s["model_status"], 1, "{term} {solver} {s}");
+                let p = s["primal"][0].as_f64().unwrap();
+                assert!((p - 3.3f64.sqrt()).abs() < 1e-4, "{term} {solver} {p}");
+            }
+        }
     }
 
     #[test]

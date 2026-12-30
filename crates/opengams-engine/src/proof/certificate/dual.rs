@@ -259,20 +259,28 @@ impl Certificate {
         enclosed::Program::new(rows, bounds, self.sign.is_negative())
     }
 
-    fn enclosed(&self, duals: &[f64]) -> Option<Q> {
+    /// The first bound in floats that reaches the target, if any.
+    fn enclosed(&self, duals: &[f64], value: &Q, target: &Q) -> Option<Q> {
         let rows = self
             .rows
             .iter()
             .map(enclosed::Row::cut)
             .collect::<Option<_>>()?;
-        rational(self.program(rows)?.lower_bound(duals)?)
+        let program = self.program(rows)?;
+        // Far enough above the value to show when a point costs too little.
+        let cutoff = value + (&self.tolerance + &self.excess) * Q::from_integer(2.into());
+        let cutoff = super::super::outward_pair(&cutoff)?[0];
+        let reached = |bound| rational(bound).filter(|bound| bound >= target);
+        (program.bound_below(duals, cutoff).and_then(reached))
+            .or_else(|| program.lower_bound(duals).and_then(reached))
     }
 
     pub(super) fn lower_bound(&self, point: &[Q], duals: &[f64]) -> Option<Q> {
         let system = System::new(self);
         let y = self.weights(duals)?;
         let form = system.cost(&y)?;
-        let target = &self.sign * point.first()? - &self.tolerance;
+        let value = &self.sign * point.first()?;
+        let target = &value - &self.tolerance;
         let mut best = minimum(&form, &self.bounds);
         if best.as_ref().is_some_and(|b| *b >= target) {
             return best;
@@ -280,9 +288,7 @@ impl Certificate {
         // The same correction in floats is much faster and does not suffer
         // from the growth of exact fractions. It leaves a rounding error,
         // so a gap of zero still needs the exact prices.
-        if let Some(bound) = self.enclosed(duals)
-            && bound >= target
-        {
+        if let Some(bound) = self.enclosed(duals, &value, &target) {
             return Some(bound);
         }
         for (_, corrected) in system.candidates(&y) {

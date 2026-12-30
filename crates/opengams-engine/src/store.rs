@@ -1,7 +1,7 @@
 //! Sparse records use numeric label ids. Their lexicographic order is the
 //! entry order, independent of the order in which the records were written.
 mod membership;
-use crate::arithmetic::{number, truth};
+use crate::arithmetic::{UNDF, is_na, number, truth};
 use crate::ast::{Key, Labels};
 use crate::error::Result;
 use serde_json::{Value, json};
@@ -241,9 +241,9 @@ impl Parameter {
             self.values.remove(&key);
         }
     }
-    pub fn snapshot(&self, labels: &Labels) -> Value {
+    pub fn snapshot(&self, labels: &Labels, packed: bool) -> Value {
         let mut out = json!({"description":self.description,"domain":self.domain});
-        out["records"] = Value::Array(records(labels, &self.values));
+        out["records"] = table(labels, &self.values, packed);
         out
     }
 }
@@ -268,6 +268,48 @@ pub(crate) fn first_records(
         .map(|(key, &x)| record(labels, key, x))
         .collect()
 }
+/// The records of a symbol, for a host in packed form: a nested list needs
+/// about ten times the memory, here and where it is read.
+pub(crate) fn table(labels: &Labels, values: &BTreeMap<Key, f64>, packed: bool) -> Value {
+    packed
+        .then(|| packed_keys(values))
+        .flatten()
+        .map(|mut out| {
+            // An undefined value has one form on both sides.
+            let value = |x: &f64| if x.is_nan() && !is_na(*x) { UNDF } else { *x };
+            out["values"] = base64(values.values().flat_map(|x| value(x).to_le_bytes())).into();
+            out
+        })
+        .unwrap_or_else(|| Value::Array(records(labels, values)))
+}
+/// Label numbers of all keys, one key after the other. None if they differ in length.
+fn packed_keys<T>(rows: &BTreeMap<Key, T>) -> Option<Value> {
+    let dim = rows.keys().next().map_or(0, Vec::len);
+    rows.keys().all(|key| key.len() == dim).then(|| {
+        json!({"count":rows.len(),
+            "keys":base64(rows.keys().flatten().flat_map(|id| id.to_le_bytes()))})
+    })
+}
+fn base64(bytes: impl Iterator<Item = u8>) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let (mut bits, mut n) = (0_u32, 0);
+    for byte in bytes {
+        bits = bits << 8 | u32::from(byte);
+        n += 8;
+        while n >= 6 {
+            n -= 6;
+            out.push(DIGITS[(bits >> n) as usize & 63] as char);
+        }
+    }
+    if n > 0 {
+        out.push(DIGITS[(bits << (6 - n)) as usize & 63] as char);
+    }
+    while !out.len().is_multiple_of(4) {
+        out.push('=');
+    }
+    out
+}
 pub(crate) fn record(labels: &Labels, key: &Key, x: f64) -> Value {
     Value::Array(vec![key_value(labels, key), number(x)])
 }
@@ -275,6 +317,26 @@ pub(crate) fn record(labels: &Labels, key: &Key, x: f64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packed_records() {
+        for (bytes, text) in [
+            ("", ""),
+            ("a", "YQ=="),
+            ("ab", "YWI="),
+            ("abc", "YWJj"),
+            ("a~?>", "YX4/Pg=="),
+        ] {
+            assert_eq!(base64(bytes.bytes()), text);
+        }
+        let labels = Labels::default();
+        let rows = BTreeMap::from([(vec![1, 2], 1.5), (vec![1, 3], -f64::NAN)]);
+        let out = table(&labels, &rows, true);
+        assert_eq!(out["count"], 2);
+        assert_eq!(out["keys"], "AQAAAAIAAAABAAAAAwAAAA==");
+        assert_eq!(out["values"], "AAAAAAAA+D8AAAAAAAD4fw==");
+        let scalar = table(&labels, &BTreeMap::from([(vec![], 1.0)]), true);
+        assert_eq!(scalar, json!({"count":1,"keys":"","values":"AAAAAAAA8D8="}));
+    }
     #[test]
     fn only_positive_zero_removes_a_record() {
         let mut p = Parameter::default();
@@ -371,16 +433,29 @@ impl Set {
             .get_or_init(|| self.elements.keys().cloned().collect())
             .get(index)
     }
-    pub fn snapshot(&self, labels: &Labels) -> Value {
-        let records: Vec<_> = self
-            .elements
-            .iter()
-            .map(|(key, text)| {
-                Value::Array(vec![key_value(labels, key), Value::String(text.clone())])
+    pub fn snapshot(&self, labels: &Labels, packed: bool) -> Value {
+        let nested = || {
+            self.elements
+                .iter()
+                .map(|(key, text)| {
+                    Value::Array(vec![key_value(labels, key), Value::String(text.clone())])
+                })
+                .collect()
+        };
+        let records = packed
+            .then(|| packed_keys(&self.elements))
+            .flatten()
+            .map(|mut out| {
+                let texts = self.elements.values().enumerate();
+                out["texts"] = texts
+                    .filter(|(_, text)| !text.is_empty())
+                    .map(|(n, text)| json!([n, text]))
+                    .collect();
+                out
             })
-            .collect();
+            .unwrap_or_else(nested);
         let mut out = json!({"description":self.description,"domain":self.domain,"singleton":self.singleton,"unordered":self.unordered});
-        out["records"] = Value::Array(records);
+        out["records"] = records;
         out
     }
 }

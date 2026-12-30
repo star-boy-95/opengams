@@ -5,12 +5,15 @@ pub mod arithmetic;
 pub mod ast;
 #[cfg(feature = "native")]
 mod auglag;
+mod callback;
 mod check;
+mod context;
 mod data;
 #[cfg(feature = "native")]
 mod decimal;
 mod domains;
 pub mod error;
+mod export;
 mod fields;
 pub mod gdx;
 mod generate;
@@ -44,6 +47,9 @@ pub mod store;
 mod symbols;
 pub mod tape;
 
+pub use callback::Callbacks;
+pub use context::Context;
+pub use export::Format as ExportFormat;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -91,16 +97,28 @@ pub struct Options {
     pub default_reslim: Option<u32>,
     /// Render a text listing as well as the requested structured output.
     pub listing: bool,
+    /// Give the records of all symbols as packed arrays instead of nested lists.
+    pub packed: bool,
     pub filename: Option<String>,
     pub check_only: bool,
+    /// Return the last generated linear model as text for other solvers.
+    /// Nothing is solved unless the model can depend on it.
+    pub export: Option<ExportFormat>,
     pub max_passes: Option<usize>,
     pub allow_file_io: bool,
     pub io_root: Option<std::path::PathBuf>,
-    /// Model directory represented by a private copy in io_root.
-    pub original_root: Option<std::path::PathBuf>,
+    /// Take back the job's own file changes if it proves unsupported before
+    /// its first host request. The reply then has `restart` set.
+    pub undo: source::undo::Undo,
     pub allow_exec: bool,
+    /// Scratch directory of the caller, for files that a later program reads.
+    pub scratch: Option<std::path::PathBuf>,
     #[serde(skip)]
     pub host: Option<std::rc::Rc<dyn host::Host>>,
+    /// Functions of the caller that take part in solves, and the way to them.
+    pub callbacks: Callbacks,
+    #[serde(skip)]
+    pub caller: Option<std::rc::Rc<dyn host::Host>>,
     pub gams_args: Option<std::collections::BTreeMap<String, String>>,
     pub solver: Option<String>,
     /// Lower-case names of solvers that only the host has installed. A solve
@@ -109,10 +127,19 @@ pub struct Options {
     /// Keys are lower-case model names. A star supplies the default.
     pub ipopt_tolerances: std::collections::BTreeMap<String, IpoptTolerances>,
     pub param_overrides: Option<Value>,
+    /// The state that the program starts from.
+    pub context: Option<Context>,
     /// Optional ordered measurements of time and process memory for deterministic replay.
     pub system_inputs: Option<Vec<(String, f64)>>,
     /// Optional generation and solver clock readings, one pair per solve.
     pub solve_times: Option<Vec<[f64; 2]>>,
+}
+
+impl Options {
+    /// Whether the output is for a host that runs programs.
+    fn reports(&self) -> bool {
+        matches!(self.output, Output::Detailed | Output::Summary)
+    }
 }
 
 impl Default for Options {
@@ -122,23 +149,35 @@ impl Default for Options {
             display_limit: None,
             default_reslim: None,
             listing: false,
+            packed: false,
             filename: None,
             check_only: false,
+            export: None,
             max_passes: None,
             allow_file_io: true,
             io_root: None,
-            original_root: None,
+            undo: Default::default(),
             allow_exec: false,
+            scratch: None,
             host: None,
+            callbacks: Callbacks::default(),
+            caller: None,
             gams_args: None,
             solver: None,
             host_solvers: Vec::new(),
             ipopt_tolerances: Default::default(),
             param_overrides: None,
+            context: None,
             system_inputs: None,
             solve_times: None,
         }
     }
+}
+
+/// Keep all temporary files of this process in a folder that the host
+/// removes, even if the process is killed. Only the first call counts.
+pub fn set_temporary_folder(path: std::path::PathBuf) -> bool {
+    source::files::set_temporary_folder(path)
 }
 
 pub fn run(job: &Job) -> Value {
@@ -152,24 +191,47 @@ pub fn run_with_gdx(job: &Job, mut output: Option<&mut Vec<u8>>) -> Value {
         bytes.clear();
     }
     let system = runtime::System::default();
-    let source = match source::preprocess(job) {
-        Ok(x) => x,
-        Err(e) => return failure(job, e, None),
+    let mut source = source::Source::default();
+    let mut out = match source::read(job, &mut source) {
+        Ok(()) => execute(job, &source, system, output),
+        Err(e) => failure(job, e, None),
     };
-    let program = match parser::parse(&source) {
+    if job.options.reports() {
+        let run = out["messages"].take();
+        let mut messages = json!(source.messages);
+        if let (Value::Array(all), Value::Array(run)) = (&mut messages, run) {
+            all.extend(run);
+        }
+        out["messages"] = messages;
+    }
+    out
+}
+
+fn execute(
+    job: &Job,
+    source: &source::Source,
+    system: runtime::System,
+    output: Option<&mut Vec<u8>>,
+) -> Value {
+    let program = match parser::parse_after(source, job.options.context.as_ref()) {
         Ok(x) => x,
         Err(e) => return failure(job, source.locate(e), None),
     };
-    let mut rt = runtime::Runtime::new(&program, &source, &job.options);
+    let mut rt = runtime::Runtime::new(&program, source, &job.options);
+    // An export needs results only if a statement can depend on them.
+    rt.check_only |= job.options.export.is_some() && !export::needs_solves(&program.statements);
     rt.system = system;
-    let mut out = match rt.run() {
-        Ok(()) => {
+    let mut out = match rt.run().and_then(|()| rt.exported.take().transpose()) {
+        Ok(exported) => {
             let mut out = json!({});
             if let Some(bytes) = output {
                 match rt.export(&[], false, false).and_then(|d| rt.encode_gdx(&d)) {
                     Ok(data) => *bytes = data,
                     Err(message) => out["gdx_error"] = Value::String(message),
                 }
+            }
+            if let Some(text) = exported {
+                out["export"] = json!(text);
             }
             if job.options.listing {
                 out["listing"] = Value::String(rt.listing_text());
@@ -179,8 +241,7 @@ pub fn run_with_gdx(job: &Job, mut output: Option<&mut Vec<u8>>) -> Value {
             } else {
                 out["state"] = rt.snapshot();
                 if job.options.output == Output::Detailed {
-                    out["initial_params"] = rt.initial_params.take();
-                    out["source"] = json!(source.text);
+                    detail(&mut out, &mut rt, source);
                 }
             }
             if job.options.output != Output::Full {
@@ -189,15 +250,44 @@ pub fn run_with_gdx(job: &Job, mut output: Option<&mut Vec<u8>>) -> Value {
             out["solves"] = Value::Array(std::mem::take(&mut rt.solves));
             out
         }
-        Err(e) => failure(job, source.locate(e), Some(&mut rt)),
+        Err(e) => {
+            let mut out = failure(job, source.locate(e), Some(&mut rt));
+            // A caller can look at everything computed before the error.
+            if !rt.initial_params.is_null() && out.get("error").is_some() {
+                if let Value::Array(displays) = out["displays"].take() {
+                    rt.displays = displays;
+                }
+                out["state"] = rt.snapshot();
+                detail(&mut out, &mut rt, source);
+            }
+            out
+        }
     };
+    // After a compile-time abort, the log is that of the source.
+    if job.options.reports() && !source.aborted_no_error {
+        out["messages"] = json!(rt.log);
+    }
     if let Some(before) = rt.before {
         out["before"] = before;
     }
     out
 }
 
+fn detail(out: &mut Value, rt: &mut runtime::Runtime<'_>, source: &source::Source) {
+    out["initial_params"] = rt.initial_params.take();
+    out["source"] = json!(source.text);
+    out["carry"] = rt.carry();
+    out["values_read"] = json!(source.values_read);
+}
+
 fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&mut runtime::Runtime<'_>>) -> Value {
+    let mut restart = false;
+    if err.kind == "Unsupported" {
+        match job.options.undo.restore() {
+            Ok(clean) => restart = clean,
+            Err(why) => err.message += &format!("; its file changes could not be undone: {why}"),
+        }
+    }
     if err.file.is_none() && err.line != 0 {
         err.file = job.options.filename.clone();
     }
@@ -209,10 +299,17 @@ fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&mut runtime::Runti
     if job.options.listing && err.kind != "Unsupported" {
         out["listing"] = Value::String(format!("**** {}\n", listing::diagnostic(&err)));
     }
+    if restart {
+        out["restart"] = json!(true);
+    }
     // Keep completed solves and displays when a later statement is
     // unsupported. The harness still classifies the entire job as a gap.
     let (displays, solves) = rt
         .map(|r| {
+            let read = r.results_read.take();
+            if !read.is_empty() {
+                out["results_read"] = json!(read);
+            }
             (
                 std::mem::take(&mut r.displays),
                 std::mem::take(&mut r.solves),
@@ -242,6 +339,76 @@ mod tests {
         assert!(out["unsupported"].is_object(), "{out}");
         assert_eq!(out["solves"][0]["model_status"], 14, "{out}");
         assert_eq!(out["displays"].as_array().unwrap().len(), 1);
+    }
+    #[test]
+    fn an_error_names_the_results_that_its_statement_read() {
+        let model = "variable z; equation e; e.. z=e=1; model m/all/, n/all/; solve m using lp min z; scalar s;";
+        for (end, read) in [
+            ("abort$(m.modelstat > 0) 'a';", json!(["m"])),
+            (
+                "if(m.modelstat > 0 or n.solvestat, abort 'a');",
+                json!(["m", "n"]),
+            ),
+            (
+                "if(m.numinfes + n.solvestat >= 0, abort 'a');",
+                json!(["m", "n"]),
+            ),
+            ("s = m.modelstat; abort 'a';", Value::Null),
+            ("if(m.modelstat > 0, s = 1; abort 'a');", Value::Null),
+            ("abort$(m.iterlim > 0) 'a';", Value::Null),
+        ] {
+            let out = run(&Job {
+                source: format!("{model} {end}"),
+                ..Job::default()
+            });
+            assert_eq!(out["error"]["message"], "Aborted: a", "{out}");
+            assert_eq!(out["results_read"], read, "{end}");
+        }
+    }
+    #[test]
+    fn a_host_gets_the_messages_and_keeps_its_scratch_directory() {
+        let folder = std::env::temp_dir().join(format!("og-kept-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let run = |source: &str, output| {
+            run(&Job {
+                source: source.into(),
+                options: Options {
+                    output,
+                    scratch: Some(folder.clone()),
+                    ..Default::default()
+                },
+            })
+        };
+        let first =
+            "$log one\n$onEcho > %gams.scrdir%x.inc\nscalar a /4/;\n$offEcho\nabort.noError 'two';";
+        assert_eq!(
+            run(first, Output::Summary)["messages"],
+            json!(["one", "abort.noError: two"])
+        );
+        assert!(run(first, Output::Replay)["messages"].is_null());
+        let next = "$include %gams.scrdir%x.inc\n$log one\nabort$(a = 4) 'x';";
+        let out = run(next, Output::Detailed);
+        assert_eq!(out["error"]["message"], "Aborted: x", "{out}");
+        assert_eq!(out["messages"], json!(["one"]));
+        let out = run("$log one\n$abort.noError 'two'", Output::Summary);
+        assert_eq!(out["messages"], json!(["one", "two"]));
+        let out = run("$log one\n$abort 'two'", Output::Summary);
+        assert_eq!(out["messages"], json!(["one"]), "{out}");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+    #[test]
+    fn a_summary_tells_background_solves() {
+        let source = "variable z; equation e; e.. z=g=1; model m/all/; scalar h; solve m using lp min z;
+            m.solvelink=3; solve m using lp min z; h = m.handle; h = readycollect(h); h = handlecollect(m.handle);";
+        let out = run(&Job {
+            source: source.into(),
+            options: Options {
+                output: Output::Summary,
+                ..Default::default()
+            },
+        });
+        assert_eq!(out["solves"][0]["background"], Value::Null, "{out}");
+        assert_eq!(out["solves"][1]["background"], true, "{out}");
     }
     #[test]
     fn refuses_invalid_collect() {

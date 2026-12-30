@@ -15,7 +15,8 @@ from opengams.gdx.exchange import LoadItem
 from opengams.gdx.model import ACRONYM, GdxSymbol, Key, SymbolTable, arranged, equation_bounds, fold_label, is_eps, ranking
 from opengams.gdx.ogdx import adopted, read_ogdx, save_ogdx
 from opengams.ir import VarType
-from opengams.lang.runtime import EqSymbol, ExecutionContext, ParamSymbol, SetSymbol, VarSymbol
+from opengams.lang.context import ExecutionContext
+from opengams.lang.storage import EqSymbol, ParamSymbol, SetSymbol, VarSymbol
 
 
 class OgdxFile:

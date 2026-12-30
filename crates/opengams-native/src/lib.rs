@@ -3,10 +3,13 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 pub mod clock;
 pub mod dense;
+pub mod files;
 #[cfg(has_highs)]
 mod highs;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod ipopt;
+#[cfg(any(unix, windows))]
+mod library;
 pub mod nonlinear;
 #[cfg(target_os = "wasi")]
 pub use opengams_precise as precise;
@@ -17,9 +20,9 @@ pub mod zlib;
 
 /// The library distribution uses erf, while errorf uses erfc. Subtracting
 /// one from the other would lose low bits, especially near zero.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn erf(x: f64) -> Option<f64> {
-    #[link(name = "m")]
+    #[cfg_attr(unix, link(name = "m"))]
     unsafe extern "C" {
         #[link_name = "erf"]
         fn c_erf(x: f64) -> f64;
@@ -28,16 +31,16 @@ pub fn erf(x: f64) -> Option<f64> {
     Some(unsafe { c_erf(x) })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn erf(_x: f64) -> Option<f64> {
     None
 }
 
 /// Use the host math library for the scalar Gaussian CDF, just as
 /// the reference does. Directed verification has a separate MPFR path.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn erfc(x: f64) -> Option<f64> {
-    #[link(name = "m")]
+    #[cfg_attr(unix, link(name = "m"))]
     unsafe extern "C" {
         #[link_name = "erfc"]
         fn c_erfc(x: f64) -> f64;
@@ -47,7 +50,7 @@ pub fn erfc(x: f64) -> Option<f64> {
     Some(unsafe { c_erfc(x) })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn erfc(_x: f64) -> Option<f64> {
     None
 }
@@ -182,6 +185,45 @@ impl Linear {
     }
 }
 
+/// A linear model that is solved again and again with other bounds.
+pub struct Session {
+    columns: usize,
+    #[cfg(has_highs)]
+    model: highs::Loaded,
+}
+
+impl Session {
+    pub fn new(p: &Linear, limits: &Limits) -> Result<Self> {
+        p.validate()?;
+        limits.validate()?;
+        #[cfg(has_highs)]
+        {
+            Ok(Self {
+                columns: p.cost.len(),
+                model: highs::Loaded::new(p, limits)?,
+            })
+        }
+        #[cfg(not(has_highs))]
+        Err("HiGHS is unavailable in this build")
+    }
+
+    /// As for Linear::solve, the candidate has not been verified.
+    pub fn solve(&mut self, lower: &[f64], upper: &[f64]) -> Result<Candidate> {
+        if lower.len() != self.columns || upper.len() != self.columns {
+            return Err("invalid LP dimensions");
+        }
+        let ordered =
+            |(&lo, &up): (&f64, &f64)| lo <= up && lo < f64::INFINITY && up > f64::NEG_INFINITY;
+        if !lower.iter().zip(upper).all(ordered) {
+            return Err("contradictory LP bounds");
+        }
+        #[cfg(has_highs)]
+        return self.model.solve(lower, upper);
+        #[cfg(not(has_highs))]
+        Err("HiGHS is unavailable in this build")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +283,23 @@ mod tests {
             };
             assert_eq!(l.validate().is_ok(), valid);
         }
+    }
+    #[cfg(has_highs)]
+    #[test]
+    fn a_session_solves_the_same_model_with_other_bounds() {
+        let mut session = Session::new(&lp(), &Limits::default()).unwrap();
+        for (lower, upper, status, z) in [
+            (0., 2., 7, Some(1.5)),
+            (0., 1., 7, Some(1.)),
+            (2., 3., 8, None),
+            (0., 2., 7, Some(1.5)),
+        ] {
+            let out = session.solve(&[lower], &[upper]).unwrap();
+            assert_eq!((out.status, z.map(|_| out.objective)), (status, z));
+        }
+        assert!(session.solve(&[1.], &[0.]).is_err());
+        assert!(session.solve(&[f64::NAN], &[0.]).is_err());
+        assert!(session.solve(&[], &[]).is_err());
     }
     #[cfg(has_highs)]
     #[test]

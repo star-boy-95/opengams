@@ -2,7 +2,7 @@
 //! returned to API clients. A listing never changes numeric or solve state.
 mod display;
 mod expression;
-mod solve;
+pub(crate) mod solve;
 use crate::arithmetic::{eps, is_na};
 use crate::runtime::Runtime;
 use std::fmt::Write as _;
@@ -51,7 +51,7 @@ fn number(value: f64, digits: usize, width: usize, acronyms: &[String]) -> Strin
 impl Runtime<'_> {
     pub(crate) fn listing_text(&self) -> String {
         let mut output =
-            format!("{RULE}\nOpenGAMS 0.6.4   Open-Source General Algebraic Modeling System\n");
+            format!("{RULE}\nOpenGAMS 0.7.0   Open-Source General Algebraic Modeling System\n");
         if !self.source.title.is_empty() {
             let _ = writeln!(output, "Title: {}", self.source.title);
         }
@@ -66,6 +66,9 @@ impl Runtime<'_> {
 }
 
 pub(crate) fn diagnostic(error: &crate::error::Diagnostic) -> String {
+    if error.kind == "SolverError" {
+        return error.message.clone();
+    }
     let mut text = error.kind.to_owned();
     if error.line != 0 {
         text.push_str(" (");
@@ -82,7 +85,7 @@ pub(crate) fn diagnostic(error: &crate::error::Diagnostic) -> String {
     for (name, line) in error.chain.iter().rev() {
         let _ = write!(
             text,
-            "\\n    included from {}, line {line}",
+            "\n    included from {}, line {line}",
             name.as_deref().unwrap_or("<source>")
         );
     }
@@ -92,6 +95,16 @@ pub(crate) fn diagnostic(error: &crate::error::Diagnostic) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_error_names_each_including_file_on_a_line_of_its_own() {
+        let mut error = crate::error::Diagnostic::eval(2, "Division by zero");
+        error.file = Some("e.inc".into());
+        error.chain = vec![(Some("job.gms".into()), 6)];
+        assert_eq!(
+            diagnostic(&error),
+            "EvaluationError (e.inc, line 2): Division by zero\n    included from job.gms, line 6"
+        );
+    }
     #[test]
     fn small_numbers_and_special_values_preserve_their_meaning() {
         for (x, s) in [
@@ -127,6 +140,16 @@ mod rendering {
             .as_str()
             .unwrap_or_else(|| panic!("{result}"))
             .into()
+    }
+
+    #[test]
+    fn a_solver_problem_is_listed_by_its_message_alone() {
+        let text = listing(
+            "variables x, z; equation e; e.. z =e= x; x.up = 1; model m /all/;
+             option lp=nosuch; solve m using lp maximizing z;",
+        );
+        assert!(!text.contains("SolverError"), "{text}");
+        assert!(text.starts_with("**** "), "{text}");
     }
 
     #[test]

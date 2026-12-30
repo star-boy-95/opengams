@@ -145,6 +145,7 @@ fn command_reply(
         .host
         .as_ref()
         .ok_or_else(|| Diagnostic::gap(line, "external commands require the host"))?;
+    options.undo.finish();
     let reply = host
         .invoke(request, &|_, _| Value::Null)
         .map_err(|why| Diagnostic::gap(line, why))?;
@@ -217,7 +218,7 @@ impl Runtime<'_> {
                 format!("executeTool: {message}"),
             ));
         }
-        if self.options.check_only {
+        if self.check_only {
             return Ok(());
         }
         self.errorlevel.set(1);
@@ -240,11 +241,7 @@ impl Runtime<'_> {
         check: bool,
         wait: bool,
     ) -> Result<()> {
-        if !wait
-            && self.options.allow_exec
-            && self.options.allow_file_io
-            && !self.options.check_only
-        {
+        if !wait && self.options.allow_exec && self.options.allow_file_io && !self.check_only {
             return self.start_command(line, command);
         }
         let check = check
@@ -400,6 +397,7 @@ impl Runtime<'_> {
             "labels":(!compile).then_some(&self.labels.folded)
         });
         let hints = OnceCell::new();
+        self.options.undo.finish();
         let value = host
             .invoke(&request, &|name, records| {
                 self.host_symbol(name, records, compile, python.then_some(&hints))

@@ -31,7 +31,7 @@ pub(crate) mod uncertainty;
 mod constants;
 #[cfg(feature = "native")]
 pub(crate) use constants::without_constant_rows;
-pub(crate) use constants::{Decisions, settles, sign};
+pub(crate) use constants::{Decisions, ordinary, settles, sign};
 
 /// Find an affine equality that still fixes the objective after fixing
 /// columns and reconstructing all coefficients of the original equation.
@@ -101,12 +101,55 @@ fn square_root(x: &Q) -> Option<Q> {
 fn special_value(name: &str, x: &Q) -> Option<Q> {
     match name {
         "sqrt" => square_root(x),
-        "sin" | "tan" | "arcsin" | "arctan" | "sinh" | "tanh" if x.is_zero() => Some(Q::zero()),
+        "sin" | "tan" | "arcsin" | "arctan" | "sinh" | "tanh" | "entropy" if x.is_zero() => {
+            Some(Q::zero())
+        }
         "cos" | "cosh" | "exp" if x.is_zero() => Some(Q::one()),
         "errorf" if x.is_zero() => Q::from_float(0.5),
-        "log" | "log2" | "log10" if x.is_one() => Some(Q::zero()),
+        "log" | "log2" | "log10" | "entropy" if x.is_one() => Some(Q::zero()),
         _ => None,
     }
+}
+
+/// The value of an operation on constants, if it is known without rounding.
+fn exact_value(op: Step, args: &[Q]) -> Option<Q> {
+    let value = match (op, args) {
+        (Step::Binary(op), [a, b]) => {
+            let value = Exact::number(a.clone()).operation(op, Exact::number(b.clone()))?;
+            value.offset
+        }
+        (Step::SmoothMin(sine), [a, b, mu]) => {
+            if mu.is_negative() {
+                return None;
+            }
+            let d = a - b;
+            if d.abs() >= *mu {
+                a.min(b).clone()
+            } else if sine {
+                return None;
+            } else {
+                let n = |x: i32| Q::from_integer(x.into());
+                let z2 = (d / mu).pow(2);
+                let h = (n(3) + &z2 * (n(6) - &z2)) / n(8);
+                (a + b - mu * h) / n(2)
+            }
+        }
+        (Step::Extremum(true), [a, b]) => a.min(b).clone(),
+        (Step::Extremum(false), [a, b]) => a.max(b).clone(),
+        (Step::Function(name), [a]) => match name {
+            "abs" => a.abs(),
+            "sign" => a.signum(),
+            "floor" => a.floor(),
+            "ceil" => a.ceil(),
+            "trunc" => a.trunc(),
+            "round" => a.round(),
+            "frac" => a.fract(),
+            "sqr" => a.pow(2),
+            _ => special_value(name, a)?,
+        },
+        _ => return None,
+    };
+    small(&value).then_some(value)
 }
 
 impl Exact {
@@ -183,6 +226,14 @@ impl Exact {
             Op::Pow
                 if b.constant()
                     && self.constant()
+                    && (self.offset.is_one()
+                        || self.offset.is_zero() && b.offset.is_positive()) =>
+            {
+                Some(self)
+            }
+            Op::Pow
+                if b.constant()
+                    && self.constant()
                     && Q::from_float(0.5).as_ref() == Some(&b.offset) =>
             {
                 square_root(&self.offset).map(Self::number)
@@ -241,61 +292,13 @@ impl Exact {
                     let b = stack.pop()?;
                     stack.pop()?.operation(op, b)?
                 }
-                Step::SmoothMin(sine) => {
-                    let mu = stack.pop()?;
-                    let b = stack.pop()?;
-                    let a = stack.pop()?;
-                    if !mu.constant() || !a.constant() || !b.constant() || mu.offset.is_negative() {
-                        return None;
-                    }
-                    let d = &a.offset - &b.offset;
-                    if d.abs() >= mu.offset {
-                        if d.is_negative() { a } else { b }
-                    } else if sine {
-                        return None;
-                    } else {
-                        let n = |x: i32| Q::from_integer(x.into());
-                        let z2 = (d / &mu.offset).pow(2);
-                        let h = (n(3) + &z2 * (n(6) - &z2)) / n(8);
-                        let value = (a.offset + b.offset - mu.offset * h) / n(2);
-                        if !small(&value) {
-                            return None;
-                        }
-                        Self::number(value)
-                    }
-                }
-                Step::Extremum(minimum) => {
-                    let b = stack.pop()?;
-                    let a = stack.pop()?;
-                    if !a.constant() || !b.constant() {
-                        return None;
-                    }
-                    if (a.offset < b.offset) == minimum {
-                        a
-                    } else {
-                        b
-                    }
-                }
-                Step::Function(name) => {
-                    let a = stack.pop()?;
-                    if !a.constant() {
-                        return None;
-                    }
-                    let value = match name {
-                        "abs" => a.offset.abs(),
-                        "sign" => a.offset.signum(),
-                        "floor" => a.offset.floor(),
-                        "ceil" => a.offset.ceil(),
-                        "trunc" => a.offset.trunc(),
-                        "round" => a.offset.round(),
-                        "frac" => a.offset.fract(),
-                        "sqr" => a.offset.pow(2),
-                        _ => special_value(name, &a.offset)?,
-                    };
-                    if !small(&value) {
-                        return None;
-                    }
-                    Self::number(value)
+                op => {
+                    let args = stack.split_off(stack.len().checked_sub(op.arity())?);
+                    let args: Vec<Q> = args
+                        .into_iter()
+                        .map(|a| a.constant().then_some(a.offset))
+                        .collect::<Option<_>>()?;
+                    Self::number(exact_value(op, &args)?)
                 }
             };
             // A rational equality cannot stand in for the whole interval
@@ -378,6 +381,11 @@ fn interval_of(written: &Exact, bounds: impl Fn(usize) -> Option<[f64; 2]>) -> O
     Some(ends)
 }
 
+/// Whether the row is a sum of numbers and columns with exact factors.
+pub fn is_exact_affine(ops: &[Step]) -> bool {
+    Exact::rebuild(ops).is_some()
+}
+
 /// A discarded column is arbitrary. It is safe to remove it only if
 /// its coefficient cancels over exact rationals in the original row.
 #[cfg(feature = "native")]
@@ -424,8 +432,8 @@ fn outward_pair(exact: &Q) -> Option<[f64; 2]> {
 }
 
 /// A dropped column may still occur below a nonlinear operator in the
-/// original expression. Track its signed multiplicity through additions
-/// and negations. Only substitute zero if it cancels *before* every other
+/// original expression. Track its exact multiple through sums and through
+/// products with constants. Only substitute zero if it cancels *before* every other
 /// operation, independent of all remaining variables. Other expressions
 /// retain Absent markers and cannot certify a point by substitution.
 pub fn remove_additive_cancellations(steps: &mut [Step]) {
@@ -445,53 +453,127 @@ pub fn remove_additive_cancellations(steps: &mut [Step]) {
             _ => (),
         }
     }
-    let mut stack: Vec<BTreeMap<usize, i64>> = Vec::new();
+    // The multiple of each omitted column, and the value of a constant.
+    // With a rate r fixed at 1, r*w - w is 0 for any w.
+    type Part = (BTreeMap<usize, Q>, Option<Q>);
+    let kept = |x: Q| small(&x).then_some(x);
+    let mut stack: Vec<Part> = Vec::new();
+    // Columns with the power 0, which is 1. As 0 they would give 0**0.
+    let mut ones = std::collections::BTreeSet::new();
     for &step in steps.iter() {
         let value = match step {
-            Step::Number(_) | Step::Column(_) => BTreeMap::new(),
-            Step::Absent(j) => BTreeMap::from([(j, 1)]),
+            Step::Number(x) => (BTreeMap::new(), rational(x).and_then(kept)),
+            Step::Column(_) => (BTreeMap::new(), None),
+            Step::Absent(j) => (BTreeMap::from([(j, Q::one())]), None),
             Step::Neg => {
-                let Some(mut a) = stack.pop() else {
+                let Some((mut a, v)) = stack.pop() else {
                     return;
                 };
-                for v in a.values_mut() {
-                    *v = -*v;
+                for c in a.values_mut() {
+                    *c = -&*c;
                 }
-                a
+                (a, v.map(|v| -v))
             }
             Step::Binary(op @ (Op::Add | Op::Sub)) => {
-                let (Some(b), Some(mut a)) = (stack.pop(), stack.pop()) else {
+                let (Some((b, w)), Some((mut a, v))) = (stack.pop(), stack.pop()) else {
                     return;
                 };
-                for (j, v) in b {
+                for (j, c) in b {
                     let slot = a.entry(j).or_default();
-                    *slot += if op == Op::Add { v } else { -v };
-                    if *slot == 0 {
+                    *slot += if op == Op::Add { c } else { -c };
+                    if slot.is_zero() {
                         a.remove(&j);
-                    }
-                }
-                a
-            }
-            other => {
-                let count = match other {
-                    Step::Function(_) => 1,
-                    Step::SmoothMin(_) => 3,
-                    _ => 2,
-                };
-                for _ in 0..count {
-                    if !stack.pop().is_some_and(|a| a.is_empty()) {
+                    } else if !small(slot) {
                         return;
                     }
                 }
-                BTreeMap::new()
+                let sum = v
+                    .zip(w)
+                    .and_then(|(v, w)| kept(if op == Op::Add { v + w } else { v - w }));
+                (a, sum)
+            }
+            Step::Binary(op @ (Op::Mul | Op::Div)) => {
+                let (Some((b, w)), Some((a, v))) = (stack.pop(), stack.pop()) else {
+                    return;
+                };
+                let by = |parts: BTreeMap<usize, Q>, factor: Option<&Q>| {
+                    if parts.is_empty() {
+                        return Some(parts);
+                    }
+                    let factor = factor?;
+                    if factor.is_zero() {
+                        return Some(BTreeMap::new());
+                    }
+                    let scaled = parts.into_iter().map(|(j, c)| (j, c * factor));
+                    let scaled: BTreeMap<_, _> = scaled.collect();
+                    scaled.values().all(small).then_some(scaled)
+                };
+                if !a.is_empty() && !b.is_empty() || op == Op::Div && !b.is_empty() {
+                    return;
+                }
+                let w = if op == Op::Div {
+                    w.filter(|w| !w.is_zero()).map(|w| w.recip())
+                } else {
+                    w
+                };
+                let (Some(mut a), Some(b)) = (by(a, w.as_ref()), by(b, v.as_ref())) else {
+                    return;
+                };
+                a.extend(b);
+                // Every finite value times 0 is 0. No operation is taken
+                // out, so 0*log(-1) and 0*(1/0) stay undefined.
+                let zero = [&v, &w].iter().any(|v| v.as_ref().is_some_and(Q::is_zero));
+                let product = if zero {
+                    Some(Q::zero())
+                } else {
+                    v.zip(w).and_then(|(v, w)| kept(v * w))
+                };
+                (a, product)
+            }
+            Step::Binary(Op::Pow) => {
+                let (Some((b, w)), Some((a, v))) = (stack.pop(), stack.pop()) else {
+                    return;
+                };
+                if !b.is_empty() {
+                    return;
+                }
+                let zero = |v: &Option<Q>| v.as_ref().is_some_and(Q::is_zero);
+                if zero(&w) {
+                    ones.extend(a.into_keys());
+                    (BTreeMap::new(), Some(Q::one()))
+                } else if !a.is_empty() {
+                    return;
+                } else {
+                    // 1**w is 1, also where w itself is not known exactly.
+                    let value = match (v, w) {
+                        (Some(v), _) if v.is_one() => Some(v),
+                        (Some(v), Some(w)) => exact_value(step, &[v, w]),
+                        _ => None,
+                    };
+                    (BTreeMap::new(), value)
+                }
+            }
+            other => {
+                let Some(first) = stack.len().checked_sub(other.arity()) else {
+                    return;
+                };
+                let args = stack.split_off(first);
+                if args.iter().any(|(a, _)| !a.is_empty()) {
+                    return;
+                }
+                let args: Option<Vec<Q>> = args.into_iter().map(|(_, v)| v).collect();
+                (
+                    BTreeMap::new(),
+                    args.and_then(|args| exact_value(other, &args)),
+                )
             }
         };
         stack.push(value);
     }
-    if stack.len() == 1 && stack[0].is_empty() {
+    if stack.len() == 1 && stack[0].0.is_empty() {
         for step in steps {
-            if matches!(step, Step::Absent(_)) {
-                *step = Step::Number(0.);
+            if let Step::Absent(j) = step {
+                *step = Step::Number(if ones.contains(j) { 1. } else { 0. });
             }
         }
     }
@@ -871,6 +953,60 @@ mod tests {
         let mut square = [Absent(0), Function("sqr"), Absent(0), Binary(Op::Sub)];
         remove_additive_cancellations(&mut square);
         assert!(matches!(square[0], Absent(_)));
+    }
+    #[test]
+    fn elimination_counts_exact_multiples() {
+        let (mul, sub) = (Binary(Op::Mul), Binary(Op::Sub));
+        let row = |rate: f64, w: f64| {
+            let mut row = [Number(rate), Absent(0), mul, Number(w), Absent(0), mul, sub];
+            remove_additive_cancellations(&mut row);
+            row[1] == Number(0.)
+        };
+        assert!(row(1., 1.) && row(0.3, 0.3));
+        // Rounding must not hide a coefficient.
+        assert!(!row(0.1 + 0.2, 0.3) && !row(1., 1. + f64::EPSILON));
+        let mut half = [
+            Absent(0),
+            Number(4.),
+            Binary(Op::Div),
+            Number(0.25),
+            Absent(0),
+            mul,
+            sub,
+        ];
+        remove_additive_cancellations(&mut half);
+        assert_eq!(half[0], Number(0.));
+        // A factor that is a column says nothing, nor does a square.
+        for (first, second) in [(Column(0), Column(0)), (Absent(0), Absent(0))] {
+            let mut row = [first, Absent(0), mul, second, Absent(0), mul, sub];
+            remove_additive_cancellations(&mut row);
+            assert_eq!(row[1], Absent(0));
+        }
+    }
+    #[test]
+    fn a_factor_that_is_zero_through_a_function_removes_a_column() {
+        let gone = |factor: &[Step]| {
+            let mut row = factor.to_vec();
+            row.extend([Absent(0), Binary(Op::Mul)]);
+            remove_additive_cancellations(&mut row);
+            row[factor.len()] == Number(0.)
+        };
+        for name in ["sqr", "abs", "sign", "sqrt", "sin", "tanh"] {
+            assert!(gone(&[Number(0.), Function(name)]), "{name}");
+        }
+        assert!(gone(&[Number(1.), Function("log")]));
+        assert!(gone(&[Number(0.), Number(3.), Extremum(true)]));
+        assert!(gone(&[Number(0.), Number(-3.), Extremum(false)]));
+        assert!(!gone(&[Number(0.), Number(3.), Extremum(false)]));
+        assert!(gone(&[Number(0.), Number(1.5), Binary(Op::SignPow)]));
+        assert!(!gone(&[Number(1.5), Number(0.), Binary(Op::SignPow)]));
+        // Rounded to 0, but not 0.
+        assert!(!gone(&[Number(1e-200), Function("sqr")]));
+        assert!(!gone(&[Number(std::f64::consts::PI), Function("sin")]));
+        // Not known, or without a value.
+        assert!(!gone(&[Column(0), Function("abs")]));
+        assert!(!gone(&[Number(0.), Function("log")]));
+        assert!(!gone(&[Number(0.), Function("cos")]));
     }
     #[cfg(feature = "native")]
     #[test]

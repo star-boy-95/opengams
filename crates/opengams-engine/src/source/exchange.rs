@@ -105,7 +105,9 @@ impl DataFiles {
             }
             let bytes = gdx::encode(&dataset, compress)
                 .map_err(|why| Diagnostic::lex(line, 1, naming(why, &filename)))?;
-            files::atomic_write(path, &bytes).map_err(write_error)?;
+            opts.undo
+                .write(path, &bytes, crate::source::undo::Mode::Replace)
+                .map_err(write_error)?;
         }
         Ok(())
     }
@@ -289,7 +291,7 @@ impl DataFiles {
             load.read(&mut runtime, Records::File(input), &items)?;
             batch.labels = labels.spelling.split_off(batch.base);
         }
-        source.log.extend(messages);
+        messages.into_iter().for_each(|text| source.say(text));
         source.batches.push(batch);
         Ok(tail)
     }
@@ -359,7 +361,7 @@ pub(super) fn embedded(ctx: &Directive<'_>, source: &mut Source, block: &Block) 
         &items,
     )?;
     batch.labels = labels.spelling.split_off(batch.base);
-    source.log.extend(messages);
+    messages.into_iter().for_each(|text| source.say(text));
     source.env.extend(data.env);
     if !batch.entries.is_empty() {
         source.batches.push(batch);

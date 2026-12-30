@@ -1,0 +1,16 @@
+[package]
+name = "opengams-fast"
+version = "0.7.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+name = "opengams_fast"
+crate-type = ["cdylib"]
+
+[dependencies]
+opengams-engine = { path = "../../crates/opengams-engine" }
+opengams-native = { path = "../../crates/opengams-native" }
+pyo3 = { version = "0.27", features = ["abi3-py310", "extension-module"] }
+serde_json = "1"

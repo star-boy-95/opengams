@@ -13,6 +13,8 @@ use crate::proof::quadratic::Coefficient;
 const MAX_BASIS: usize = 800;
 /// A pivot this small beside its scaled row suggests a dependent column.
 const DEPENDENT: f64 = 1e-9;
+/// Passes over all rows. A chain of rows in order needs only one.
+const PASSES: usize = 20;
 
 /// All numbers within a distance of a float.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -191,9 +193,99 @@ impl Row {
         }
     }
 
+    /// Tighten the bounds of the columns to what the row allows. None
+    /// means that no point within the bounds satisfies the row.
+    fn tighten(&self, bounds: &mut [Limits]) -> Option<bool> {
+        let mut changed = false;
+        for (sign, applies) in [
+            (1., self.sense == "e" || self.sense == "l"),
+            (-1., self.sense == "e" || self.sense == "g"),
+        ] {
+            if !applies {
+                continue;
+            }
+            let entry = |a: Ball| Ball {
+                mid: sign * a.mid,
+                ..a
+            };
+            // The least activity, and the terms without a least value.
+            let mut sum = Sum::default();
+            sum.add(entry(self.offset), Ball::exact(1.));
+            let mut open = 0;
+            for &(j, a) in &self.terms {
+                match least(entry(a), bounds[j]) {
+                    Some(v) => sum.add(v, Ball::exact(1.)),
+                    None => open += 1,
+                }
+            }
+            if open == 0 && sum.ball().lower() > 0. {
+                return None;
+            }
+            if open > 1 {
+                continue;
+            }
+            for &(j, a) in &self.terms {
+                let a = entry(a);
+                let own = least(a, bounds[j]);
+                if open == 1 && own.is_some() {
+                    continue;
+                }
+                // The rest of the row leaves this much to a*x.
+                let mut rest = sum;
+                rest.add(own.unwrap_or_default(), Ball::exact(-1.));
+                let most = -rest.ball().lower();
+                let (lo, up) = (a.lower(), a.upper());
+                if !most.is_finite() || lo <= 0. && up >= 0. {
+                    continue;
+                }
+                let ends = [most / lo, most / up];
+                let [lower, upper] = &mut bounds[j];
+                if lo > 0. {
+                    let end = ends[0].max(ends[1]).next_up();
+                    if end.is_finite() && upper.is_none_or(|v| end < v) {
+                        *upper = Some(end);
+                        changed = true;
+                    }
+                } else {
+                    let end = ends[0].min(ends[1]).next_down();
+                    if end.is_finite() && lower.is_none_or(|v| end > v) {
+                        *lower = Some(end);
+                        changed = true;
+                    }
+                }
+                if let [Some(lo), Some(up)] = bounds[j]
+                    && lo > up
+                {
+                    return None;
+                }
+            }
+        }
+        Some(changed)
+    }
+
     fn scale(&self) -> f64 {
         self.terms.iter().fold(0., |m, (_, a)| a.mid.abs().max(m))
     }
+}
+
+/// The least value of slope*x within the bounds, or None if some slope in
+/// the ball leads to minus infinity.
+fn least(slope: Ball, [lower, upper]: Limits) -> Option<Ball> {
+    if slope == Ball::default() {
+        return Some(slope);
+    }
+    let (a, b) = (slope.lower(), slope.upper());
+    let mut least = f64::INFINITY;
+    // A lower slope is worst at the upper end, and the other way round.
+    for (needed, end) in [(b > 0., lower), (a < 0., upper)] {
+        if needed {
+            let x = end?;
+            for s in [a, b] {
+                least = least.min((s * x).next_down());
+            }
+        }
+    }
+    least.is_finite().then_some(Ball::exact(least))
 }
 
 /// The ends of a column, rounded outward. None is an open side.
@@ -256,25 +348,59 @@ impl Program {
         sum.ball()
     }
 
-    /// The least value of slope*x over the bounds of column j, or None if
-    /// some slope in the ball leads to minus infinity.
-    fn minimum(&self, slope: Ball, j: usize) -> Option<Ball> {
-        if slope == Ball::default() {
-            return Some(slope);
+    /// A proven lower bound of sign*z, but at most the given cutoff, from
+    /// the prices as they are. Only points up to the cutoff can refute it,
+    /// and the rows confine these to a smaller box. There a rounded price
+    /// costs little even in a column that is otherwise unlimited.
+    pub(crate) fn bound_below(&self, duals: &[f64], cutoff: f64) -> Option<f64> {
+        let prices = self.prices(duals)?;
+        let mut bounds = self.bounds.clone();
+        let side = usize::from(self.sign > 0.);
+        let end = self.sign * cutoff;
+        let own = &mut bounds.first_mut()?[side];
+        if own.is_none_or(|v| self.sign * v > cutoff) {
+            *own = Some(end);
         }
-        let [lower, upper] = self.bounds[j];
-        let (a, b) = (slope.lower(), slope.upper());
-        let mut least = f64::INFINITY;
-        // A lower slope is worst at the upper end, and the other way round.
-        for (needed, end) in [(b > 0., lower), (a < 0., upper)] {
-            if needed {
-                let x = end?;
-                for s in [a, b] {
-                    least = least.min((s * x).next_down());
-                }
+        let mut last = usize::MAX;
+        for _ in 0..PASSES {
+            let mut changed = false;
+            for row in &self.rows {
+                let Some(moved) = row.tighten(&mut bounds) else {
+                    return Some(cutoff);
+                };
+                changed |= moved;
             }
+            let open = bounds.iter().flatten().filter(|v| v.is_none()).count();
+            if !changed || open == last {
+                break;
+            }
+            last = open;
         }
-        least.is_finite().then_some(Ball::exact(least))
+        let mut total = Sum::default();
+        for (j, &limits) in bounds.iter().enumerate() {
+            total.add(least(self.slope(&prices, j), limits)?, Ball::exact(1.));
+        }
+        for (row, &w) in self.rows.iter().zip(&prices) {
+            total.add(row.offset, w);
+        }
+        let bound = total.ball().lower();
+        bound.is_finite().then_some(bound.min(cutoff))
+    }
+
+    /// The multipliers of the rows. A price of the wrong sign counts zero.
+    fn prices(&self, duals: &[f64]) -> Option<Vec<Ball>> {
+        if duals.len() != self.rows.len() || duals.iter().any(|d| !d.is_finite()) {
+            return None;
+        }
+        let price = |(row, d): (&Row, &f64)| {
+            let price = Ball::exact(-self.sign * d);
+            if row.accepts(price) {
+                price
+            } else {
+                Ball::default()
+            }
+        };
+        Some(self.rows.iter().zip(duals).map(price).collect())
     }
 
     /// A proven lower bound of sign*z on the box, for all coefficients
@@ -289,21 +415,13 @@ impl Program {
     }
 
     fn shifted_bound(&self, duals: &[f64], shift: f64) -> Option<f64> {
-        if duals.len() != self.rows.len() || duals.iter().any(|d| !d.is_finite()) {
-            return None;
-        }
-        let mut base: Vec<f64> = duals.iter().map(|d| -self.sign * d).collect();
-        for (w, row) in base.iter_mut().zip(&self.rows) {
-            if !row.accepts(Ball::exact(*w)) {
-                *w = 0.;
-            }
-        }
+        let mut prices = self.prices(duals)?;
+        let mut base: Vec<f64> = prices.iter().map(|w| w.mid).collect();
         let mut usable: Vec<bool> = base
             .iter()
             .zip(&self.rows)
             .map(|(w, row)| row.sense == "e" || *w != 0.)
             .collect();
-        let mut prices: Vec<Ball> = base.iter().map(|&w| Ball::exact(w)).collect();
         // The largest price in the units of its row.
         let largest = self.largest(&base);
         let mut wanted = Vec::<usize>::new();
@@ -318,7 +436,7 @@ impl Program {
                 } else {
                     self.slope(&prices, j)
                 };
-                if let Some(least) = self.minimum(slope, j) {
+                if let Some(least) = least(slope, self.bounds[j]) {
                     total.add(least, Ball::exact(1.));
                 } else {
                     open.push(j);
@@ -330,6 +448,9 @@ impl Program {
                 }
                 let bound = total.ball().lower();
                 return bound.is_finite().then_some(bound);
+            }
+            if open.len() > MAX_BASIS {
+                return None;
             }
             let before = wanted.len();
             for &j in &open {
@@ -662,5 +783,81 @@ mod tests {
             let found = program.lower_bound(&[1., 1.]);
             assert_eq!(found.map(f64::round), bound);
         }
+    }
+
+    #[test]
+    fn a_cutoff_bounds_columns_without_a_limit() {
+        // min z = x + y with 3*x + y >= 3 and x + 3*y >= 3.
+        let rows = || {
+            vec![
+                row("e", 0., &[(0, 1.), (1, -1.), (2, -1.)], 0.),
+                row("g", -3., &[(1, 3.), (2, 1.)], 0.),
+                row("g", -3., &[(1, 1.), (2, 3.)], 0.),
+            ]
+        };
+        let open = [Some(0.), None];
+        let program = Program::new(rows(), vec![[None; 2], open, open], false).unwrap();
+        // Prices a little too large leave both slopes below zero.
+        let duals = [1., 0.25 + 1e-9, 0.25 + 1e-9];
+        let bound = program.bound_below(&duals, 2.).unwrap();
+        assert!(bound <= 1.5 && bound > 1.5 - 1e-7);
+        // No point is as good as this.
+        assert_eq!(program.bound_below(&duals, 1.), Some(1.));
+        assert_eq!(program.bound_below(&duals[1..], 2.), None);
+        // Nothing keeps x - y from growing without the second row.
+        let mut rows = rows();
+        rows.pop();
+        rows[0].terms[2].1.mid = 1.;
+        let program = Program::new(rows, vec![[None; 2], open, open], false).unwrap();
+        assert_eq!(program.bound_below(&[1., 0.5], 2.), None);
+    }
+
+    #[test]
+    fn no_prices_give_a_bound_above_a_feasible_point() {
+        let mut seed = 1u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        let mut proven = 0;
+        for _ in 0..2000 {
+            let n = 4;
+            let x: Vec<f64> = (0..n).map(|_| next(9) as f64 - 4.).collect();
+            let rows: Vec<Row> = (0..4)
+                .map(|i| {
+                    let mut terms: Vec<(usize, f64)> = (0..n)
+                        .map(|j| (j, (next(7) as f64 - 3.) / 4.))
+                        .filter(|t| t.1 != 0.)
+                        .collect();
+                    if i == 0 {
+                        terms.retain(|t| t.0 != 0);
+                        terms.push((0, 1.));
+                    }
+                    let level: f64 = terms.iter().map(|&(j, a)| a * x[j]).sum();
+                    let slack = next(3) as f64;
+                    match next(3) {
+                        _ if i == 0 => row("e", -level, &terms, 0.),
+                        0 => row("e", -level, &terms, 1e-16),
+                        1 => row("l", -level - slack, &terms, 1e-16),
+                        _ => row("g", -level + slack, &terms, 0.),
+                    }
+                })
+                .collect();
+            let bounds: Vec<Limits> = x
+                .iter()
+                .map(|v| [-1., 1.].map(|side| (next(3) > 0).then(|| v + side * next(3) as f64)))
+                .collect();
+            let maximize = next(2) == 0;
+            let z = if maximize { -x[0] } else { x[0] };
+            let duals: Vec<f64> = (0..4).map(|_| (next(9) as f64 - 4.) / 3.).collect();
+            let program = Program::new(rows, bounds, maximize).unwrap();
+            for above in [0., 0.5, 100.] {
+                if let Some(bound) = program.bound_below(&duals, z + above) {
+                    assert!(bound <= z, "{bound} {z}");
+                    proven += 1;
+                }
+            }
+        }
+        assert!(proven > 1000, "{proven}");
     }
 }

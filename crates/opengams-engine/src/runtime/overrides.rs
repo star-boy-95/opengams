@@ -191,7 +191,20 @@ impl Runtime<'_> {
         for stmt in &self.program.statements {
             if let Statement::Declare(items) = stmt {
                 for d in items.iter().filter(|d| d.kind == SymbolKind::Param) {
-                    declared.insert(d.name.as_str(), d);
+                    // A bare declaration keeps what an earlier program computed.
+                    let loaded = || {
+                        self.source
+                            .batches
+                            .iter()
+                            .any(|b| b.entries.iter().any(|e| e.name == d.name))
+                    };
+                    let done = self.options.context.as_ref();
+                    if d.data.is_some()
+                        || done.is_none_or(|c| !c.overridden.contains(&d.name))
+                        || loaded()
+                    {
+                        declared.insert(d.name.as_str(), d);
+                    }
                 }
             }
         }
