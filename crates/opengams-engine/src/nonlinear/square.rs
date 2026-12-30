@@ -168,6 +168,7 @@ pub(super) fn finish(
     }
     let mut result = Solution {
         solver: "ipopt".into(),
+        message: format!("IPOPT: {}", super::status_text(c.status)),
         model_status,
         solve_status,
         iterations,

@@ -175,6 +175,22 @@ fn message(r: &Solution) -> String {
             scientific(check.kkt),
             scientific(check.complementarity)
         ),
+        ("auglag", 3, 1) => "Model appears unbounded along a verified feasible ray".into(),
+        ("auglag", 5, 1) => "NLP did not reach feasibility".into(),
+        ("auglag", 6, 2) => "Iteration limit reached (infeasible)".into(),
+        ("auglag", 6, 3) => "Time limit reached (infeasible)".into(),
+        ("auglag", 7, 2) => "Iteration limit reached (feasible)".into(),
+        ("auglag", 7, 3) => "Time limit reached (feasible)".into(),
+        ("auglag", 7, _) => "Feasible NLP point found but optimality not reached".into(),
+        ("auglag", 12, 5) => "Nonlinear function evaluation error during solve".into(),
+        ("mcp", 1 | 16, 1) => "Solution found".into(),
+        ("mcp", 5 | 6, 1) => "No solution found from any starting point".into(),
+        ("mcp", 6, 2) => "Iteration interrupt".into(),
+        ("mcp", 6, 3) => "Resource interrupt".into(),
+        ("mcp", 6 | 12, 5) => "The equations are undefined at every starting point".into(),
+        ("mcp", 7, 4) => {
+            "The solution cannot be checked: constants cancel or are rounded away".into()
+        }
         _ => String::new(),
     }
 }
@@ -322,6 +338,52 @@ impl Runtime<'_> {
                 [var.lo, level, var.up, reduced],
                 acronyms,
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Job, run};
+    #[test]
+    fn a_nonlinear_solve_states_its_reason() {
+        for (solver, model, expected) in [
+            (
+                "auglag",
+                "e.. z =e= sqr(x) + 1;",
+                "Locally optimal NLP solution found",
+            ),
+            (
+                "ipopt",
+                "e.. z =e= sqr(x) + 1;",
+                "IPOPT: Algorithm terminated successfully",
+            ),
+            (
+                "ipopt",
+                "e.. z =e= sqr(x) + 1; x.lo = 1e9; x.up = 1;",
+                "Conflicting variable bounds on x",
+            ),
+            (
+                "ipopt",
+                "e.. z =e= sqr(x) + 1; equation g; g.. sqr(x) =l= -1;",
+                "IPOPT: Algorithm converged to a point of local infeasibility",
+            ),
+        ] {
+            if solver == "ipopt" && !opengams_native::nonlinear::available() {
+                continue;
+            }
+            let out = run(&Job {
+                source: format!(
+                    "variables x, z; equation e; {model} model m /all/; option nlp = {solver}; solve m using nlp min z;"
+                ),
+                options: crate::Options {
+                    listing: true,
+                    ..Default::default()
+                },
+            });
+            let listing = out["listing"].as_str().unwrap_or_default();
+            let line = listing.lines().find(|v| v.contains("SOLVER MESSAGE"));
+            assert!(line.is_some_and(|v| v.contains(expected)), "{line:?} {out}");
         }
     }
 }
