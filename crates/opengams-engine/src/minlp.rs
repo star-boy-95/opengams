@@ -10,7 +10,7 @@ mod point;
 
 use crate::algebra::Step;
 use crate::ast::Solve;
-use crate::error::{Diagnostic, Result};
+use crate::error::{Diagnostic, Result, decided};
 use crate::generate::Problem;
 use crate::generate::residual::ulp;
 use crate::proof::form::Form;
@@ -153,13 +153,16 @@ pub(crate) fn solve(p: &Problem, stmt: &Solve) -> Result<Solution> {
         });
     }
     if !opengams_native::precise::available() {
-        return Err(Diagnostic::gap(
+        return Err(Diagnostic::missing(
             stmt.line,
             "MINLP verification needs system MPFR",
         ));
     }
     if !opengams_native::nonlinear::available() {
-        return Err(Diagnostic::gap(stmt.line, "MINLP relaxations need IPOPT"));
+        return Err(Diagnostic::missing(
+            stmt.line,
+            "MINLP relaxations need IPOPT",
+        ));
     }
     let graph = crate::nonlinear::compile(
         p.cols.len(),
@@ -599,7 +602,12 @@ impl Search<'_> {
                 continue;
             }
             self.nodes += 1;
-            self.process(node)?;
+            let bound = node.bound;
+            if decided(self.process(node))?.is_none() {
+                // This box stays open, with the bound of its parent.
+                self.floor = self.floor.min(bound);
+                self.unresolved = Some(Local::Unknown);
+            }
             // Until the first incumbent, descend into the most recently
             // pushed child. Then search all open boxes by best bound.
             if self.best.is_some() && !self.stack.is_empty() {
@@ -684,20 +692,11 @@ impl Search<'_> {
         }
         // Bounds and empty boxes are proved exactly on the rows as written.
         // Only an infeasible local solution rests on the compiled rows.
-        if matches!(out.model_status, 1 | 2 | 4 | 5 | 8 | 10) {
-            match self.confirmed(&out.primal, out.model_status != 5) {
-                Some(true) => {}
-                Some(false) => {
-                    out.model_status = 7;
-                    out.solve_status = 4;
-                }
-                None => {
-                    return Err(Diagnostic::gap(
-                        self.stmt.line,
-                        "cannot confirm original MINLP coefficients",
-                    ));
-                }
-            }
+        if matches!(out.model_status, 1 | 2 | 4 | 5 | 8 | 10)
+            && self.confirmed(&out.primal, out.model_status != 5) != Some(true)
+        {
+            out.model_status = 7;
+            out.solve_status = 4;
         }
         Ok(out)
     }
