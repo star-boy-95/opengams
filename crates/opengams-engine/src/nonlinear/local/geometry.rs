@@ -234,8 +234,7 @@ impl System {
                 *v /= norm;
             }
         }
-        let basis =
-            dense::right_singular(a, m, n).map_err(|why| Diagnostic::gap(self.line, why))?;
+        let basis = dense::right_singular(a, m, n).map_err(|why| self.dense(why))?;
         let cutoff = eps.sqrt() * basis.values[0];
         let rank = basis.values.iter().filter(|&&s| s > cutoff).count();
         Ok((rank, basis.vectors[rank * n..].to_vec()))
@@ -305,7 +304,7 @@ impl System {
         let dim = tangent.len() / n;
         let reduced = project(&h, n, &tangent);
         self.time_left()?;
-        let eig = dense::symmetric(reduced, dim).map_err(|why| Diagnostic::gap(self.line, why))?;
+        let eig = dense::symmetric(reduced, dim).map_err(|why| self.dense(why))?;
         let mut gradient = vec![0.; x.len()];
         if let Some((j, s)) = self.problem.objective {
             gradient[j] = s;
