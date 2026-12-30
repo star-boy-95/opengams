@@ -11,6 +11,7 @@ mod put;
 mod table;
 use crate::arithmetic::{self, Op};
 use crate::ast::*;
+use crate::context::Context;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::lexer::{Kind, Token, lex};
 use crate::source::Mode;
@@ -32,7 +33,16 @@ fn reserved(name: &str) -> bool {
 }
 
 pub fn parse(source: &Source) -> Result<Program> {
-    parse_program(source, false)
+    parse_after(source, None)
+}
+
+/// Parse a program that starts from the state of earlier ones.
+pub(crate) fn parse_after(source: &Source, context: Option<&Context>) -> Result<Program> {
+    let mut program = parse_program(source, false)?;
+    if let Some(context) = context {
+        program.start_from(context)?;
+    }
+    Ok(program)
 }
 
 /// During preprocessing a condition can occur inside an open execution
@@ -53,7 +63,11 @@ fn parse_program(source: &Source, partial: bool) -> Result<Program> {
         next_batch: 0,
         statement: 0,
         trial: false,
-        program: Program::default(),
+        program: Program {
+            labels: source.labels.clone(),
+            acronyms: source.acronyms.clone(),
+            ..Program::default()
+        },
     };
     // The line-oriented declaration scanner can still be in a declaration
     // after the parser has started a new statement. Keep any extra spellings
@@ -278,8 +292,13 @@ impl Parser<'_> {
                     Expr::Binary(Op::Add | Op::Sub | Op::Lag | Op::Lead, base, _) => base,
                     _ => id,
                 };
-                matches!(&exprs[base].expr, Expr::Ref(r) if !self.program.names.contains_key(&r.name))
+                matches!(&exprs[base].expr, Expr::Ref(r) if !self.symbol(&r.name))
             })
+    }
+
+    /// Whether this program or an earlier one declares the name.
+    fn symbol(&self, name: &str) -> bool {
+        self.program.names.contains_key(name) || self.source.earlier.contains(name)
     }
 
     fn declare_name(&mut self) -> Result<String> {
@@ -1061,7 +1080,7 @@ impl Parser<'_> {
             Kind::Text => Expr::Text(token.text),
             Kind::Name => {
                 let name = token.text.to_ascii_lowercase();
-                let declared = self.program.names.contains_key(&name);
+                let declared = self.symbol(&name);
                 if reserved(&name) {
                     if name == "undf"
                         && self.compile_time.is_none()
@@ -1139,7 +1158,7 @@ impl Parser<'_> {
         } else {
             // An unknown name with parentheses reads as a function, whose
             // arguments are no labels.
-            let symbol = !attr.is_empty() || self.program.names.contains_key(&name);
+            let symbol = !attr.is_empty() || self.symbol(&name);
             self.index_arguments(depth, symbol)?
         };
         if attr.is_empty() && self.peek().line == self.prev().line && self.take(".") {

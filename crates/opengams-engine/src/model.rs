@@ -41,16 +41,18 @@ pub struct Model {
     pub defined: bool,
 }
 impl Model {
+    /// Measured times, which are not part of the results.
+    pub(crate) fn hidden(result: &str) -> bool {
+        matches!(
+            result,
+            "resusd" | "resgen" | "etsolver" | "etsolve" | "etalg"
+        )
+    }
     pub fn snapshot(&self) -> Value {
         let results: BTreeMap<_, _> = self
             .results
             .iter()
-            .filter(|(k, _)| {
-                !matches!(
-                    k.as_str(),
-                    "resusd" | "resgen" | "etsolver" | "etsolve" | "etalg"
-                )
-            })
+            .filter(|(k, _)| !Self::hidden(k))
             .map(|(k, &v)| (k, number(v)))
             .collect();
         let pairs = self

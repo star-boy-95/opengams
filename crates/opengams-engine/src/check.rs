@@ -45,6 +45,7 @@ pub fn check(
             .flat_map(|b| b.entries.iter().map(|e| e.name.clone()))
             .collect(),
         models: Default::default(),
+        earlier: HashSet::new(),
         implicit_off: false,
     };
     // Attribute data, including later initializers, are installed before
@@ -63,8 +64,9 @@ pub fn check(
     }
     c.given.extend(provided);
     c.populated.clone_from(&c.given);
+    c.start(&program.start)?;
     c.body(&program.statements)?;
-    Ok(c.labels)
+    Ok(c.labels.with_given(c.given))
 }
 
 struct Checker<'a> {
@@ -84,10 +86,56 @@ struct Checker<'a> {
     controls: Vec<Vec<String>>,
     given: HashSet<String>,
     models: Models<'a>,
+    /// Models of earlier programs, of which the runtime knows more.
+    earlier: HashSet<String>,
     implicit_off: bool,
 }
 
 impl<'a> Checker<'a> {
+    /// What earlier programs of the same caller left.
+    fn start(&mut self, start: &'a crate::context::Start) -> Result<()> {
+        self.aliases.extend(start.aliases.iter().cloned());
+        self.files.extend(start.files.iter().cloned());
+        self.acronyms.extend(self.source.acronyms.iter().cloned());
+        self.given.extend(start.given.iter().cloned());
+        self.populated.extend(start.populated.iter().cloned());
+        for item in &start.declarations {
+            let scalar = start.scalars.contains(&item.name);
+            let domain = if scalar {
+                Some(Vec::new())
+            } else {
+                self.declared_domain(item)?
+            };
+            self.symbols.insert(
+                item.name.clone(),
+                Symbol {
+                    kind: item.kind,
+                    comma: false,
+                    domain,
+                    assigned_dim: None,
+                    has_records: false,
+                },
+            );
+            if !item.implicit.is_empty() {
+                let fills = item.implicit.iter().filter_map(|&n| item.domain.get(n));
+                let fills = fills.map(|d| self.root(d).to_owned()).collect();
+                self.fills.insert(item.name.clone(), fills);
+            }
+            if item.kind == SymbolKind::Eq {
+                self.models.order.push(item.name.clone());
+            }
+            self.declared.push(item);
+        }
+        for e in &start.equations {
+            self.models.definitions.insert(e.head.name.clone(), e);
+        }
+        for name in &start.models {
+            let model = crate::model::Model::default();
+            self.models.list.insert(name.clone(), model);
+            self.earlier.insert(name.clone());
+        }
+        Ok(())
+    }
     fn body(&mut self, statements: &'a [Statement]) -> Result<()> {
         let top = std::ptr::eq(statements, self.program.statements.as_slice());
         for (i, stmt) in statements.iter().enumerate() {
@@ -174,7 +222,8 @@ impl<'a> Checker<'a> {
                             if self.source.modes(e.line).has(Mode::IdcProtect)
                                 && self.declared.iter().any(|d| {
                                     d.name == name
-                                        && self.source.modes(d.line).has(Mode::ExternalInput)
+                                        && (self.source.modes(d.line).has(Mode::ExternalInput)
+                                            || self.program.start.external.contains(&name))
                                 })
                             {
                                 return Err(Diagnostic::eval(
@@ -212,6 +261,13 @@ impl<'a> Checker<'a> {
                         self.free(&item.name, "model", item.line)?;
                         self.check_matches(item)?;
                         self.models.declare(item, crate::model::Phase::Check)?;
+                        if let Some(entries) = &item.data {
+                            if entries.iter().any(|e| self.earlier.contains(&e.symbol)) {
+                                self.earlier.insert(item.name.clone());
+                            } else {
+                                self.earlier.remove(&item.name);
+                            }
+                        }
                     }
                 }
                 Statement::Options(line, items) => {
@@ -676,6 +732,9 @@ impl<'a> Checker<'a> {
             return Ok(());
         };
         self.given.insert(s.objective.clone());
+        if self.earlier.contains(name) {
+            return Ok(());
+        }
         for eq in &model.equations {
             if !self
                 .symbols

@@ -3,7 +3,7 @@
 use crate::error::{Diagnostic, Result};
 use std::f64::consts::LN_10;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Smoothing {
     LinearLog,
     QuadraticLog,
