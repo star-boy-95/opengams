@@ -112,7 +112,7 @@ With `OPENGAMS_BACKEND=rust`, any unsupported feature stops with an error (and u
 - **Other local points:** from a poor starting value, a nonlinear model can also stop at another local point.
 - **Solver messages and iteration counts:** the text below `SOLVER` in the listing and `iterusd` can differ.
 - **Messages in the terminal:** what embedded Python prints appears when its block ends, not line by line.
-- **Solvers:** HiGHS is part of `opengams-fast`. `--solver scipy` calls the same HiGHS with the settings of SciPy, and results name it `HIGHS`. Clarabel is part of `opengams-fast` too: `option lp = clarabel;` and `option qcp = clarabel;` need no other package. GLPK, SCIP and Bonmin work only with the Python engine: `auto` switches to Python if you name an installed one, with `--solver` or in the program (`option lp = glpk;`).
+- **Solvers:** HiGHS is part of `opengams-fast`. `--solver scipy` calls the same HiGHS with the settings of SciPy, and results name it `HIGHS`. Clarabel is part of `opengams-fast` too: `option lp = clarabel;` and `option qcp = clarabel;` need no other package. GLPK, SCIP and Bonmin work only with the Python engine: `auto` switches to Python if you name an installed one, with `--solver` or in the program (`option lp = glpk;`). If the program also runs commands, `auto` switches before the first one. Only after a `$call` it cannot, if just an included file names the solver: OpenGAMS then stops and tells you to set `OPENGAMS_BACKEND=python`.
 - **GDX files byte by byte:** the contents are the same, the bytes need not be.
 - **Solve times and process numbers:** these vary between runs.
 

@@ -433,6 +433,7 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, talk=False, **opti
         "scratch": scratch_dir() if rt.allow_file_io else None,
         "solver": rt.forced_solver,
         "host_solvers": host_solvers,
+        "host_can_run": mode == "auto",
         "max_passes": None if math.isinf(rt.max_passes) else int(rt.max_passes),
         "gams_args": dict(rt.gams_args or {}),
         "ipopt_tolerances": manage_targets or {},

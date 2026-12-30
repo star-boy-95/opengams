@@ -128,6 +128,9 @@ pub struct Options {
     /// Lower-case names of solvers that only the host has installed. A solve
     /// that asks for one is unsupported here, so the host can run the program.
     pub host_solvers: Vec<String>,
+    /// The host can run the program itself. A program that names one of
+    /// its solvers and also runs commands then ends before the first one.
+    pub host_can_run: bool,
     /// Keys are lower-case model names. A star supplies the default.
     pub ipopt_tolerances: std::collections::BTreeMap<String, IpoptTolerances>,
     pub ipopt_options: IpoptOptions,
@@ -171,6 +174,7 @@ impl Default for Options {
             gams_args: None,
             solver: None,
             host_solvers: Vec::new(),
+            host_can_run: false,
             ipopt_tolerances: Default::default(),
             ipopt_options: Vec::new(),
             annual_retry: false,
@@ -213,6 +217,9 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
         Ok(x) => x,
         Err(e) => return failure(job, source.locate(e), None),
     };
+    if let Err(e) = host::needed(&program.statements, &job.options) {
+        return failure(job, source.locate(e), None);
+    }
     let mut rt = runtime::Runtime::new(&program, source, &job.options);
     // An export needs results only if a statement can depend on them.
     rt.check_only |= job.options.export.is_some() && !export::needs_solves(&program.statements);

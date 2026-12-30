@@ -330,6 +330,11 @@ impl Undo {
         self.0.take().is_some()
     }
 
+    /// Whether the changes so far can still be undone.
+    pub(crate) fn possible(&self) -> bool {
+        self.0.borrow().is_some()
+    }
+
     /// Whether the folder is as before the job, so that it may run again.
     pub(crate) fn restore(&self) -> Result<bool> {
         match self.0.take() {

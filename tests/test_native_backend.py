@@ -510,6 +510,47 @@ class Native(unittest.TestCase):
             with backend("rust"):
                 self.assertEqual(len(opengams.run_gams(LP).solves), 1)
 
+    def test_a_solver_of_python_beside_a_command(self):
+        # The command runs once: Python starts before it, also if only an included file names the solver.
+        command = "execute 'echo ran >> ran.txt';"
+        for main, included in ((f"{command} option lp = scip; {LP}", ""), (f"{command}\n$include part.inc\n{LP}", "option lp = scip;"),
+                               (f"{LP} if (z.l < 0,\n$include part.inc\n);", f"{command} option lp = scip;")):
+            with self.subTest(main), tempfile.TemporaryDirectory() as folder, backend("auto"), patch.object(
+                _backend, "_host_solvers", return_value=["scip"]
+            ), contextlib.redirect_stderr(io.StringIO()) as err:
+                Path(folder, "part.inc").write_text(included)
+                try:  # Python has the last word, also if the solver is not really there
+                    opengams.run_gams(main, base_dir=folder, allow_exec=True)
+                except OpenGAMSError as exc:
+                    self.assertNotIn("already", str(exc))
+                self.assertRegex(err.getvalue(), "^OpenGAMS: using Python.*solver '?scip'? works only with the Python engine")
+                ran = Path(folder, "ran.txt")
+                self.assertEqual(ran.read_text().split() if ran.exists() else [], ["ran"] * main.startswith(command))
+        # A command of the compiler comes first. Then the error says what to do.
+        with tempfile.TemporaryDirectory() as folder, backend("auto"), patch.object(_backend, "_host_solvers", return_value=["scip"]):
+            Path(folder, "part.inc").write_text("option lp = scip;")
+            with self.assertRaisesRegex(NotSupportedError, "Set OPENGAMS_BACKEND=python to run the program in Python"):
+                opengams.run_gams(f"$call echo ran >> ran.txt\n$include part.inc\n{LP}", base_dir=folder, allow_exec=True)
+            self.assertEqual(Path(folder, "ran.txt").read_text().split(), ["ran"])
+
+    def test_a_solver_in_the_place_of_a_built_in_one(self):
+        from opengams.solvers.registry import DEFAULT_REGISTRY
+        from opengams.solvers.simplex import SimplexLPSolver
+
+        used = []
+
+        class Mine(SimplexLPSolver):
+            name = "highs"
+
+            def solve(self, *args, **kwargs):
+                used.append(True)
+                return super().solve(*args, **kwargs)
+
+        with patch.dict(DEFAULT_REGISTRY._solvers, highs=Mine()), backend("auto"), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(opengams.run_gams(LP).solves[0].result.objective_value, 3)
+        self.assertTrue(used)
+        self.assertIn("solver highs works only with the Python engine", err.getvalue())
+
     def test_clarabel_is_part_of_the_engine(self):
         qcp = ("variables x, y, z; equations f, g; f.. z =e= sqr(x-1) + sqr(y-2) + x*y; g.. x + y =l= 2; "
                "model m /all/; solve m using qcp min z;")

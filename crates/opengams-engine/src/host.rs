@@ -4,8 +4,8 @@
 mod dimensions;
 mod jobs;
 use crate::arithmetic::{number, read_number};
-use crate::ast::{Labels, LoadItem};
-use crate::error::{Diagnostic, Result};
+use crate::ast::{Control, Labels, LoadItem, Setting, Statement};
+use crate::error::{Diagnostic, Result, quoted};
 use crate::gdx::{self, Kind, Symbol, Value as Record};
 use crate::runtime::Runtime;
 use crate::source::Mode;
@@ -489,6 +489,65 @@ impl Reply {
             replace: write.replace,
             strict: write.strict,
         })
+    }
+}
+
+/// Refuse a program that names a solver of the host beside a command. Once
+/// the command has run, the host could not start the program again.
+pub(crate) fn needed(statements: &[Statement], options: &crate::Options) -> Result<()> {
+    struct Seen<'a> {
+        solvers: &'a [String],
+        command: bool,
+        solver: Option<(usize, &'a str)>,
+    }
+    fn walk<'a>(statements: &'a [Statement], seen: &mut Seen<'a>) {
+        for s in statements {
+            match s {
+                Statement::Command { .. } | Statement::Tool { .. } | Statement::Embedded(_) => {
+                    seen.command = true;
+                }
+                Statement::Put(put) => seen.command |= put.utility.is_some(),
+                Statement::Options(line, settings) => {
+                    for (_, value) in settings {
+                        if let Setting::Text(name) = value
+                            && seen.solvers.iter().any(|n| n.eq_ignore_ascii_case(name))
+                        {
+                            seen.solver.get_or_insert((*line, name));
+                        }
+                    }
+                }
+                Statement::Control(_, Control::Iterate(_, body)) => walk(body, seen),
+                Statement::Control(
+                    _,
+                    Control::If {
+                        branches,
+                        otherwise,
+                    },
+                ) => {
+                    for (_, body) in branches {
+                        walk(body, seen);
+                    }
+                    walk(otherwise, seen);
+                }
+                _ => (),
+            }
+        }
+    }
+    if !options.host_can_run || options.host_solvers.is_empty() || !options.undo.possible() {
+        return Ok(());
+    }
+    let mut seen = Seen {
+        solvers: &options.host_solvers,
+        command: false,
+        solver: None,
+    };
+    walk(statements, &mut seen);
+    match seen.solver.filter(|_| seen.command) {
+        Some((line, name)) => Err(Diagnostic::missing(
+            line,
+            format!("solver {}", quoted(name)),
+        )),
+        None => Ok(()),
     }
 }
 
