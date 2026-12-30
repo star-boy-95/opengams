@@ -831,6 +831,80 @@ class WrittenSlopeTests(unittest.TestCase):
                 self.assertAlmostEqual(result.primal[0], 0.6, delta=1e-6)
                 self.assertGreater(written_gradient(ctx.solves[-1].problem.equations[0], [0.6])[0], 1)
 
+    def test_variable_that_drops_out_beside_a_fixed_one(self):
+        # With holdfixed, w leaves the model where its factor is fixed at 0. The row keeps its other slopes.
+        for term, declare in (
+            ("- w(i)*u(i)", "u.fx(i) = 0;"),
+            ("- w(i)*u(i)", "u.fx(i) = 0.3; w.fx(i) = 2;"),
+            ("- sum(j, ord(j)*w(j)*u(j))", "u.fx(i) = 0;"),
+            ("+ exp(y(i)/3 - w(i)*u(i))", "u.fx(i) = 0;"),
+            ("+ (1.1 + w(i)*u(i))**1.3", "u.fx(i) = 0;"),
+            ("- (w(i)*u(i))$(ord(i) > 1)", "u.fx(i) = 0;"),
+        ):
+            for solver, (kind, pairs) in itertools.product(SOLVERS, (("CNS", "e, f"), ("MCP", "e.x, f.y"))):
+                with self.subTest(term=term, declare=declare, solver=solver, kind=kind):
+                    solve = run(f"""
+                        Set i / 1*5 /; Alias (i, j); Variables x(i), y(i), u(i), w(i); Equations e(i), f(i);
+                        x.l(i) = 1; y.l(i) = 1; {declare}
+                        e(i).. 2*x(i) =e= sqrt(2)*sqr(y(i)) + 0.7*y(i--1) {term};
+                        f(i).. sqr(y(i)) =e= 2 + ord(i)/7;
+                        Model m / {pairs} /; m.holdfixed = 1; Solve m using {kind};
+                    """, solver).solves[-1]
+                    self.assertTrue(solve.result.is_optimal, solve.result.message)
+                    level = dict(zip((v.full_name for v in solve.problem.variables), solve.result.primal))
+                    self.assertAlmostEqual(level["y(1)"], math.sqrt(2 + 1/7), delta=1e-6)
+
+    def test_dropped_variable_that_cancels(self):
+        # With EXR fixed at 1, w drops out of the row. w - w is 0 for any w, also in the check of the slopes.
+        for term in ("EXR*w - w", "Y*(w - w)", "sqrt(Y + EXR*w - w) - sqrt(Y)"):
+            for solver, (kind, pairs) in itertools.product(SOLVERS, (("CNS", "inc, sv"), ("MCP", "inc.Y, sv.S"))):
+                with self.subTest(term=term, solver=solver, kind=kind):
+                    solve = run(f"""
+                        Variables Y, EXR, w, S; Equations inc, sv; EXR.fx = 1; Y.l = 1; S.l = 1;
+                        inc.. sqr(Y) =e= 2; sv.. 0.2*S*Y =e= 0.2*Y + {term};
+                        Model m / {pairs} /; m.holdfixed = 1; Solve m using {kind};
+                    """, solver).solves[-1]
+                    self.assertTrue(solve.result.is_optimal, solve.result.message)
+                    level = dict(zip((v.full_name for v in solve.problem.variables), solve.result.primal))
+                    self.assertAlmostEqual(level["y"], math.sqrt(2), delta=1e-6)
+                    self.assertAlmostEqual(level["s"], 1.0, delta=1e-6)
+
+    def test_undefined_slope_beside_dropped_variables(self):
+        # At q = 0 the root has no slope. The dropped w1 to w3 are no columns of the model.
+        for solver in SOLVERS:
+            with self.subTest(solver=solver):
+                result = outcome(run("""
+                    Variables x, w1, w2, w3, u; Positive Variable q; Equations a, b; u.fx = 0; x.l = 1;
+                    a.. sqrt(2)*sqr(x) + sqrt(q + u*w1 + u*w2 + u*w3) =e= 3; b.. q =e= 0*x;
+                    Model m / a.x, b.q /; m.holdfixed = 1; Solve m using MCP;
+                """, solver))
+                self.assertTrue(result.is_optimal, result.message)
+
+    def test_open_slopes_are_seen_in_the_row(self):
+        # At a kink the graph has no single slope. A step shows whether the row follows the variable.
+        for body, point, slope in (
+            ("3*min(x, 1.7) =e= 3*1.7", 1.7, 3),
+            ("3*max(x, 1.7) =e= 3*1.7", 1.7, 3),
+            ("5*abs(x) =e= 0", 0.0, None),
+            ("min(x, 1.7)*(1e16 + 1 - 1e16 - 1) =e= 0", 1.7, 0),
+        ):
+            with self.subTest(body=body):
+                eq = generate(f"Variable x; Equation e; e.. {body}; Model m / e.x /; Solve m using MCP;").equations[0]
+                found = (written_gradient(eq, [point]) or {}).get(0, 0.0)
+                seen = eq.eval_residual([point])[1].get(0, 0.0)
+                self.assertIn(found, (0.0, seen))
+                if slope is not None:
+                    self.assertEqual(abs(found), slope if seen else 0.0)
+        for row, solver in itertools.product(("3*min(x, 1.7) =e= 3*1.7", "u*y + 0.1 + 0.2 =e= 0.3 + 0*x"), SOLVERS):
+            # The second row holds no variable that can move, so rounding of its constants is accepted.
+            with self.subTest(row=row, solver=solver):
+                solve = run(f"""
+                    Variables x, y, u; Equations e, f; x.l = 1.3; y.l = 0.4; u.fx = 0;
+                    e.. {row}; f.. sqr(y) + x$({int("0*x" in row)}) =e= 2 + 1/7;
+                    Model m / e, f /; Solve m using CNS;
+                """, solver).solves[-1]
+                self.assertNotEqual(solve.result.model_status, 7, solve.result.message)
+
     def test_smoothed_minimum_and_idle_factor(self):
         # An unknown derivative must override even a separate linear occurrence of y.
         # At a minimum tie the partial is bounded by [0, 1], so y still contributes 1.
