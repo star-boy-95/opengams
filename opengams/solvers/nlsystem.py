@@ -685,7 +685,7 @@ class CompiledNLSystem:
                 self._grad_steps.append((target[perm][starts], starts, factor[perm], source[perm]))
         self._adj_steps = [tuple(map(_ints, adj_edges[lvl])) for lvl in sorted(adj_edges, reverse=True)]
 
-        self._quadratic = max(degree, default=0) <= 2
+        self.is_quadratic = max(degree, default=0) <= 2
         self.jac_rows = _ints([i for i, r in enumerate(self._roots) for _ in slots[r]])
         self.jac_cols = _ints([c for r in self._roots for c in slots[r]])
         self._jac_slots = _ints([s for r in self._roots for s in slots[r].values()])
@@ -705,7 +705,7 @@ class CompiledNLSystem:
         Uses diagonal dominance, or nonnegative weights on squared affine terms (then all zeros).
         A KKT point of such a problem is a global minimum.
         """
-        if not self._quadratic:
+        if not self.is_quadratic:
             return None
         vals = self.raw_hessian(x, lam)
         if not np.all(np.isfinite(vals)):
