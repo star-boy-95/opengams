@@ -10,6 +10,13 @@ pub(super) const ROWS: usize = 400;
 /// A residual far below any tolerance, relative to the row.
 const CLOSE: f64 = 1e-14;
 
+/// One that costs nothing at any price. A cell of 1e9 joined to another by
+/// one of 1e-3 needs more digits than a number has.
+const DONE: f64 = 1e-24;
+
+/// The share of its row that holds a price back in one step.
+const SOFT: f64 = 1e-28;
+
 fn values(x: &[Twice]) -> Vec<f64> {
     x.iter().map(|x| x.high).collect()
 }
@@ -26,7 +33,7 @@ impl Rows {
         let terms = self.columns[j].iter();
         terms.fold(start, |s, &(i, a)| s + y[i] * a.into())
     }
-    fn residual(&self, x: &[Twice]) -> Vec<Twice> {
+    pub fn residual(&self, x: &[Twice]) -> Vec<Twice> {
         let mut r = self
             .rhs
             .iter()
@@ -57,6 +64,9 @@ struct Close {
     size: f64,
     x: Vec<Twice>,
     y: Vec<Twice>,
+    r: Vec<Twice>,
+    /// The Newton step from here.
+    step: Vec<Twice>,
 }
 
 pub(super) struct Model<'a> {
@@ -93,28 +103,44 @@ impl Model<'_> {
         r.iter().zip(sizes).map(share).fold(0., f64::max)
     }
 
+    /// Rows that contradict each other in the last digit push the prices
+    /// along a line that changes no slope: the last step. Take off as much
+    /// as the residuals cost there.
+    fn without_drift(&self, last: &Close, y: &mut [Twice]) {
+        let sum = |a: &[Twice], b: &[Twice]| {
+            let terms = a.iter().zip(b);
+            terms.fold(Twice::default(), |s, (&a, &b)| s + a * b)
+        };
+        y.copy_from_slice(&last.y);
+        let step = &last.step;
+        let size = step.iter().fold(0f64, |s, d| s.max(d.high.abs()));
+        let slopes = (0..self.center.len()).map(|j| self.rows.slope(j, 0., step).high.abs());
+        let whole = sum(step, &last.r);
+        if whole.high > 0. && slopes.fold(0., f64::max) <= 1e-9 * size {
+            let share = sum(y, &last.r).over(whole);
+            for (y, &d) in y.iter_mut().zip(step) {
+                *y = *y - d * share;
+            }
+        }
+    }
+
     /// The minimum, and prices y that prove it. None if the rows have no
     /// solution within the bounds, or none was found in time.
     pub fn solve(&self, y: &mut [Twice], until: Instant) -> Option<Vec<f64>> {
         let m = y.len();
-        // Rows that contradict each other in the last digit would drive the
-        // prices to infinity. This gives them a limit out of reach otherwise.
+        // Dependent rows leave the prices open along a line, and drive them
+        // to infinity if they contradict each other in the last digit. This
+        // holds each step back, but not where the search ends: a price must
+        // never count as a residual of its row.
         let mut soft = vec![0f64; m];
         for (terms, h) in self.rows.columns.iter().zip(self.curvature) {
             for &(i, c) in terms {
-                soft[i] += 1e-24 * c * c / h;
+                soft[i] += SOFT * c * c / h;
             }
         }
-        let residual = |x: &[Twice], y: &[Twice]| {
-            let mut r = self.rows.residual(x);
-            for ((r, &y), &s) in r.iter_mut().zip(y).zip(&soft) {
-                *r = *r - y * s.into();
-            }
-            r
-        };
         let start = self.rows.sizes(self.center);
         let mut x = self.point(y);
-        let mut r = residual(&x, y);
+        let mut r = self.rows.residual(&x);
         let mut last: Option<Close> = None;
         for _ in 0..100 {
             if r.iter().any(|v| !v.high.is_finite()) || Instant::now() >= until {
@@ -127,10 +153,10 @@ impl Model<'_> {
             if let Some(last) = &last
                 && (error > 0.1 * last.error || last.size > 0. && size > 1e3 * last.size)
             {
-                y.copy_from_slice(&last.y);
+                self.without_drift(last, y);
                 return Some(values(&last.x));
             }
-            if error <= 1e-17 {
+            if error <= DONE {
                 return Some(values(&x));
             }
             // Dependent rows can contradict each other in the last digit of
@@ -141,6 +167,8 @@ impl Model<'_> {
                     size,
                     x: x.clone(),
                     y: y.to_vec(),
+                    r: r.clone(),
+                    step: Vec::new(),
                 });
             }
             let mut a = vec![Twice::default(); m * m];
@@ -160,13 +188,24 @@ impl Model<'_> {
                 a[i * m + i] = a[i * m + i] + s.max(f64::MIN_POSITIVE).into();
             }
             let step = factored(a, m, &r, until)?;
+            if error <= CLOSE
+                && let Some(last) = &mut last
+            {
+                last.step.clone_from(&step);
+            }
             let along = |t: f64| {
                 let to = y.iter().zip(&step).map(|(&y, &d)| y + d * t.into());
                 let to = to.collect::<Vec<_>>();
                 let x = self.point(&to);
-                let r = residual(&x, &to);
+                let r = self.rows.residual(&x);
                 let zero = Twice::default();
-                let slope = step.iter().zip(&r).fold(zero, |s, (&d, &r)| s + d * r).high;
+                let held = step.iter().zip(&soft).map(|(&d, &s)| d * (t * s).into());
+                let left = r.iter().zip(held).map(|(&r, held)| r - held);
+                let slope = step
+                    .iter()
+                    .zip(left)
+                    .fold(zero, |s, (&d, r)| s + d * r)
+                    .high;
                 (to, x, r, slope)
             };
             let zero = Twice::default();
