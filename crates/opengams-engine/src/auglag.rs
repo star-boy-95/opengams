@@ -44,6 +44,14 @@ impl Clock {
     fn expired(&self) -> bool {
         self.started.elapsed().as_secs_f64() >= self.seconds
     }
+
+    /// Give an auxiliary solve what is left, or None after the deadline.
+    fn limit(&self, p: &mut Problem, steps: i32) -> Option<()> {
+        let seconds = self.seconds - self.started.elapsed().as_secs_f64();
+        p.options.insert("iterlim".into(), f64::from(steps));
+        p.options.insert("reslim".into(), seconds);
+        (steps > 0 && seconds > 0.).then_some(())
+    }
 }
 
 struct Bounds<'a> {
@@ -528,31 +536,30 @@ impl Model<'_> {
     }
 }
 
-/// Correct a local optimum of another solver in the original units, or
-/// withhold it: a small residual in the optimality equations can hide a
-/// real gain along a nearly flat, unbounded direction. Every point that
-/// replaces the first one has passed all checks of this solver.
-pub(crate) fn refined(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Result<Solution> {
-    if first.primal.len() != p.cols.len() || p.cols.is_empty() || seconds <= 0. {
-        return Ok(first);
+/// Refine what another solver found in the original units, with the
+/// budget its search has left. An inconclusive check leaves its verdict,
+/// unless a feasible point refutes it: a small residual in the optimality
+/// equations can hide a real gain along a nearly flat direction. A point
+/// that replaces the first one has passed all checks of this solver.
+pub(crate) fn refined(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
+    let limit = p.options.get("iterlim").copied().unwrap_or(100000.) as i32;
+    if first.primal.len() != p.cols.len() || first.iterations >= limit || seconds <= 0. {
+        return first;
     }
     let clock = Clock {
         started: Instant::now(),
         seconds,
     };
-    let limit = p.options.get("iterlim").copied().unwrap_or(100000.) as i32;
     let m = Model::new(p, s.maximize);
     if m.obj.row.is_none() {
-        return Ok(first);
+        return first;
     }
-    let solver = first.solver.clone();
-    let mut out = m.refine(first, &clock, limit, s)?;
-    out.solver = solver;
+    let mut out = m.refine(first.clone(), &clock, limit, s).unwrap_or(first);
     if out.model_status == 2 && m.improving_direction(&out, &clock) {
         out.model_status = 7;
         out.solve_status = 4;
     }
-    Ok(out)
+    out
 }
 
 impl Model<'_> {
