@@ -1,7 +1,9 @@
 //! Local minimum checks for points without a convex dual bound.
 //! Curvature tests and nearby starts can disprove a minimum, but do
 //! not establish a global bound for a nonconvex objective.
+mod curvature;
 mod geometry;
+mod inertia;
 mod restore;
 mod search;
 
@@ -10,6 +12,7 @@ use std::f64::consts::SQRT_2;
 
 const DENSE: usize = 2000;
 pub(super) const SMALL: usize = 500;
+const FEW: usize = 50;
 
 // A negative result of a completed descent check is distinct from a
 // missing derivative or an unsupported numerical operation.
@@ -189,7 +192,14 @@ impl System {
         let x = &c.primal;
         let target = sign * x[j];
         let face = self.face(c, at);
-        let modes = self.modes(p, c, at, &face)?;
+        // The sparse proof covers every tangent direction at once. Small
+        // models keep the dense check, which also searches them.
+        let strict = x.len() > FEW && self.is_strict(c, at, &face);
+        let modes = if strict {
+            geometry::Modes::default()
+        } else {
+            self.modes(p, c, at, &face)?
+        };
         self.time_left()?;
         if modes.flat.iter().flatten().any(|v| !v.is_finite())
             || modes
@@ -273,9 +283,7 @@ mod tests {
     use super::*;
     #[test]
     fn nonconvex_minimum_counts_the_two_restarts() {
-        if !opengams_native::precise::available()
-            || opengams_native::dense::symmetric(vec![1.], 1).is_err()
-        {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
             return;
         }
         let run = |initial: &str| {
