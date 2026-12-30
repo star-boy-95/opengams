@@ -430,12 +430,16 @@ def _check_engine() -> CheckResult:
     install = f"pip install opengams-fast=={__version__}"
     python = f"Engine: Python {__version__}"
     if mode == "python":
-        detail = f"The Rust engine cannot be used: {reason}"
+        detail = f"Optional Rust engine is not active ({reason})"
         if engine:
             detail = f"Rust {engine.__version__} is installed. Set OPENGAMS_BACKEND=auto to use it"
         return CheckResult("engine", "ok", python, detail)
     if engine is None and mode == "auto":
-        return CheckResult("engine", "warn", python, f"The Rust engine cannot be used: {reason}", install)
+        return CheckResult(
+            "engine", "warn", python,
+            f"OPENGAMS_BACKEND=auto, but the Rust engine cannot be used: {reason}",
+            f"{install}, or set OPENGAMS_BACKEND=python",
+        )
     if engine is None:
         return CheckResult(
             "engine", "fail", "OPENGAMS_BACKEND=rust, but the Rust engine cannot be used",

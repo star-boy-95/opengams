@@ -30,10 +30,10 @@ def load():
     version = getattr(engine, "__version__", None)
     if version != __version__:
         raise ImportError(
-            f"opengams-fast {version} does not fit OpenGAMS {__version__}"
+            f"opengams-fast {version} does not match OpenGAMS {__version__}"
         )
     if getattr(engine, "ABI_VERSION", None) != ABI:
-        raise ImportError("opengams-fast was built for another OpenGAMS")
+        raise ImportError("opengams-fast was built for another version of OpenGAMS")
     return engine
 
 
@@ -46,7 +46,7 @@ def select():
     except (ImportError, OSError) as exc:
         if mode == "rust":
             raise OpenGAMSError(
-                f"Rust engine unavailable. Install opengams-fast=={__version__} ({exc})"
+                f"Rust engine unavailable ({exc}). Install opengams-fast=={__version__} with pip, or set OPENGAMS_BACKEND=python"
             ) from exc
         fallback(f"Rust engine unavailable: {exc}")
         return mode, None
@@ -63,7 +63,7 @@ def fallback(reason, line=0, filename=None):
 def verification_limit(engine):
     if engine.HAS_MPFR:
         return ""
-    return "Bundled MPFR/GMP unavailable. Reinstall opengams-fast or use OPENGAMS_BACKEND=python."
+    return "The math library (MPFR/GMP) in opengams-fast could not be loaded. Reinstall opengams-fast or set OPENGAMS_BACKEND=python"
 
 
 def _decode(raw):
@@ -71,7 +71,7 @@ def _decode(raw):
     if not isinstance(reply, dict) or not any(
         k in reply for k in ("error", "unsupported", "state", "log")
     ):
-        raise OpenGAMSError("Invalid Rust worker reply")
+        raise OpenGAMSError("Unexpected reply from the Rust engine")
     return reply
 
 
@@ -88,7 +88,7 @@ def invoke(engine, payload, host=None):
             host,
         )
     except (OSError, ValueError) as exc:
-        raise OpenGAMSError(f"Rust worker failed: {exc}") from exc
+        raise OpenGAMSError(f"The Rust engine failed: {exc}") from exc
 
 
 def run(rt, source, *, manage_targets=None, on_report=None):
@@ -116,14 +116,14 @@ def run(rt, source, *, manage_targets=None, on_report=None):
         )
     ):
         reason = (
-            "a Python callback takes part in the solves"
+            "a Python callback is used during solves"
             if callbacks
-            else "the program continues an earlier one"
+            else "the program continues an earlier run"
         )
         if mode == "auto":
             fallback(reason, filename=rt.filename)
             return None
-        raise NotSupportedError(f"Rust engine unsupported: {reason}")
+        raise NotSupportedError(f"Not supported by the Rust engine: {reason}")
     opts = {
         "filename": os.fspath(rt.filename) if rt.filename else None,
         "check_only": rt.check_only,
@@ -157,7 +157,7 @@ def run(rt, source, *, manage_targets=None, on_report=None):
         if mode == "auto":
             fallback(f"unsupported input: {exc}", filename=rt.filename)
             return None
-        raise NotSupportedError(f"Rust engine unsupported input: {exc}") from exc
+        raise NotSupportedError(f"Input not supported by the Rust engine: {exc}") from exc
     from opengams._native_results import context, diagnostic
 
     host = None
@@ -178,7 +178,7 @@ def run(rt, source, *, manage_targets=None, on_report=None):
         if mode == "auto":
             gap["message"] += (
                 ". The program has already changed files or run commands, so OpenGAMS did not start it "
-                "again in Python. Set OPENGAMS_BACKEND=python to run it there"
+                "again in Python. Set OPENGAMS_BACKEND=python to run the program in Python."
             )
         raise diagnostic(gap, unsupported=True)
     if on_report:

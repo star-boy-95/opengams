@@ -49,7 +49,7 @@ class Selection(unittest.TestCase):
                 opengams.run_gams("")
 
     def test_auto_unavailable_reports_import_reason(self):
-        for module, reason in ((None, "opengams_fast"), (object(), "does not fit")):
+        for module, reason in ((None, "opengams_fast"), (object(), "does not match")):
             with backend("auto"), patch.dict(sys.modules, opengams_fast=module), patch(
                 "sys.stderr", new_callable=io.StringIO
             ) as log:
@@ -95,7 +95,7 @@ class Selection(unittest.TestCase):
             fake = SimpleNamespace(ABI_VERSION=abi, __version__=version)
             with patch.dict(sys.modules, opengams_fast=fake), backend("auto"):
                 self.assertEqual(_backend.select(), ("auto", None))
-                with backend("rust"), self.assertRaisesRegex(OpenGAMSError, "does not fit|another OpenGAMS"):
+                with backend("rust"), self.assertRaisesRegex(OpenGAMSError, "does not match|another version of OpenGAMS"):
                     _backend.select()
 
     def test_platform_verification_limits(self):
@@ -129,11 +129,11 @@ class Selection(unittest.TestCase):
                 opengams.run_gams(source)
         with patch.object(_backend, "select", return_value=("rust", object())), patch.object(
             _backend, "invoke", return_value={"unsupported": DIAGNOSTIC}
-        ), self.assertRaisesRegex(NotSupportedError, "Rust engine unsupported"):
+        ), self.assertRaisesRegex(NotSupportedError, "Not supported by the Rust engine"):
             opengams.run_gams(source)
 
     def test_malformed_worker_reply(self):
-        with self.assertRaisesRegex(OpenGAMSError, "Invalid Rust worker reply"):
+        with self.assertRaisesRegex(OpenGAMSError, "Unexpected reply from the Rust engine"):
             _backend._decode("{}")
 
     @unittest.skipUnless(os.name == "posix", "uses a POSIX interval timer")

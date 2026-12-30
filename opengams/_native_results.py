@@ -40,7 +40,7 @@ _SPECIAL = {"EPS": EPS, "NA": NA, "UNDF": UNDF, "INF": float("inf"), "-INF": flo
 
 def diagnostic(d, unsupported=False):
     kind = errors.NotSupportedError if unsupported else getattr(errors, d["kind"], errors.OpenGAMSError)
-    message = ("Rust engine unsupported: " if unsupported else "") + d["message"]
+    message = ("Not supported by the Rust engine: " if unsupported else "") + d["message"]
     if not issubclass(kind, errors.SourceError):
         return kind(message)
     exc = kind(message, d["line"])
@@ -75,7 +75,7 @@ def expression(steps):
             else:
                 stack.append(NLBinOp(arg, left, right))
         else:
-            raise errors.NotSupportedError(f"Rust engine unsupported expression step {kind}")
+            raise errors.NotSupportedError(f"Not supported by the Rust engine: expression step {kind}")
     node, = stack
     return node
 

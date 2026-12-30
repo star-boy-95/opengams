@@ -36,15 +36,7 @@ Repeat the second line, which activates the environment, in every new terminal. 
 
 ### Try the optional Rust engine
 
-Python stays the default. For a development build, install the matching
-`opengams-fast` wheel alongside OpenGAMS. Set `OPENGAMS_BACKEND=rust`
-before starting the CLI, Studio or Python. Run `opengams doctor` to see
-the selected engine and version. Rust reports features it cannot handle.
-Use `auto` to try Rust first. If Rust cannot run a program, OpenGAMS
-undoes its file changes, runs it in Python and says why. Once a program has run
-an external command, or if the changes cannot be undone safely, it stops
-with an error instead. Set `python` to switch back.
-See [native installation and limits](docs/NATIVE_ABI.md).
+OpenGAMS has a new, optional engine written in Rust that can run large models faster. Python remains the default in 0.7.0. Install `opengams-fast` in the same virtual environment (`pip install opengams-fast`), set `OPENGAMS_BACKEND=auto`, and check with `opengams doctor`. See the [Rust engine guide](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md) for platforms, details and how to switch back.
 
 ## Run a model
 
@@ -159,11 +151,12 @@ A GAMS model can start programs on your computer (`$call`, `execute`, embedded P
 ## Documentation
 
 - [Getting Started](https://github.com/star-boy-95/opengams/blob/main/docs/GETTING_STARTED.md): installation, commands, data files, choice of solver
+- [Rust engine guide](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md): optional faster engine, installation, limits and switching back
 - [MANAGE guide](https://github.com/star-boy-95/opengams/blob/main/docs/MANAGE_GUIDE.md): run MANAGE-WB, step by step
 - [Tutorials](https://github.com/star-boy-95/opengams/blob/main/docs/tutorials/README.md): five complete examples
 - [Feature list](https://github.com/star-boy-95/opengams/blob/main/docs/FEATURE_SUPPORT.md): what is supported, and how it differs from GAMS
 - [Roadmap](https://github.com/star-boy-95/opengams/blob/main/docs/ROADMAP.md) and [changelog](https://github.com/star-boy-95/opengams/blob/main/CHANGELOG.md)
-- For developers: [contributing](https://github.com/star-boy-95/opengams/blob/main/CONTRIBUTING.md), [architecture](https://github.com/star-boy-95/opengams/blob/main/docs/ARCHITECTURE.md), [profiling](https://github.com/star-boy-95/opengams/blob/main/docs/PROFILING.md), [code of conduct](https://github.com/star-boy-95/opengams/blob/main/CODE_OF_CONDUCT.md)
+- For developers: [contributing](https://github.com/star-boy-95/opengams/blob/main/CONTRIBUTING.md), [architecture](https://github.com/star-boy-95/opengams/blob/main/docs/ARCHITECTURE.md), [native ABI](https://github.com/star-boy-95/opengams/blob/main/docs/NATIVE_ABI.md), [profiling](https://github.com/star-boy-95/opengams/blob/main/docs/PROFILING.md), [code of conduct](https://github.com/star-boy-95/opengams/blob/main/CODE_OF_CONDUCT.md)
 
 ## License
 

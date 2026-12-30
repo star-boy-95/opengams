@@ -1,0 +1,124 @@
+# The Optional Rust Engine
+
+OpenGAMS 0.7.0 adds a new, optional engine written in Rust (`opengams-fast`). It runs `.gms` programs in place of the Python engine while keeping the same commands, listings, GDX files and Python API.
+
+**Python remains the default in 0.7.0**, even after you install `opengams-fast`. The Rust engine is new, and you turn it on yourself to test it on your models. Later releases plan to make Rust the default once enough models have been tested (see [issue #184](https://github.com/star-boy-95/opengams/issues/184)).
+
+## Whom it helps
+
+The Rust engine helps most on **large models with many assignments, loops and solves**, such as multi-year CGE models, where it is about @@SPEED@@ faster than the Python engine.
+
+On a single small model you will see little difference, because starting the Rust engine takes a fraction of a second.
+
+## 1. Install
+
+Activate the virtual environment where OpenGAMS is installed (see [Installation](GETTING_STARTED.md#1-installation)), then run:
+
+```bash
+pip install opengams-fast
+```
+
+Both packages must have the same version; when you update OpenGAMS, update `opengams-fast` too (or run `pip install "opengams[fast]"`). You do not need Rust. For nonlinear models such as CGE models, keep `pip install "opengams[ipopt]"` installed as before.
+
+**Supported computers:** Python 3.10 or newer on Windows (64-bit Intel/AMD), macOS 14 or newer on Apple processors, and Linux with glibc 2.28 or newer (64-bit Intel/AMD and ARM). Other systems keep using Python.
+
+## 2. Switch it on
+
+Choose the engine with the environment variable `OPENGAMS_BACKEND`:
+
+| Setting | What OpenGAMS does |
+| --- | --- |
+| `auto` | Tries Rust first. If Rust cannot run something, switches to Python and says why. Best choice for trying the engine. |
+| `rust` | Runs in Rust only; stops with an error if Rust cannot run something. Useful for testing. |
+| `python` | Uses the Python engine (the default). |
+
+Set it in your terminal before starting `opengams` (or Python). It stays active until you close that terminal.
+
+On macOS and Linux:
+
+```bash
+export OPENGAMS_BACKEND=auto
+opengams run trnsport.gms
+```
+
+On Windows (Command Prompt):
+
+```bat
+set OPENGAMS_BACKEND=auto
+opengams run trnsport.gms
+```
+
+On Windows (PowerShell):
+
+```powershell
+$env:OPENGAMS_BACKEND = "auto"
+opengams run trnsport.gms
+```
+
+This applies to `opengams run`, `check`, `export --format json`, `studio`, `manage` and `run_gams` in Python. On macOS and Linux you can also set it for one command: `OPENGAMS_BACKEND=auto opengams run trnsport.gms`.
+
+## 3. See which engine ran
+
+Run `opengams doctor` in the same terminal:
+
+```bash
+opengams doctor
+```
+
+Look at the `engine` line: `Engine: Rust ...` means Rust is active (the `Detail:` line shows `auto` or `rust`); `Engine: Python ...` means Python is active.
+
+With `OPENGAMS_BACKEND=auto`, OpenGAMS prints nothing extra when Rust runs the whole program. If it switches to Python, it prints one line on stderr:
+
+```text
+OpenGAMS: using Python for model.gms line 12 (...)
+```
+
+## 4. When Rust cannot run something
+
+With `OPENGAMS_BACKEND=auto`:
+
+- **Before any external command** (`$call`, `execute`, embedded Python or GAMS Connect): OpenGAMS undoes Rust's file changes, runs the program from the start in Python, and prints one line saying why.
+- **After an external command has started**, or if file changes cannot be undone safely: OpenGAMS stops with an error so external commands never run twice. Set `OPENGAMS_BACKEND=python` to run the program in Python.
+- **Model errors** (syntax errors, division by zero, `abort`, missing files): reported directly; OpenGAMS never restarts a broken program in Python.
+- **Programs that continue an earlier Python run**, or use a Python solve callback: run in Python from the start, with one line saying why.
+
+With `OPENGAMS_BACKEND=rust`, any unsupported feature stops with an error (and undoes file changes if no external command has run yet).
+
+On Windows, `jnow`, `timeexec` and `heapsize` are not yet in the Rust engine; under `auto`, programs using them switch to Python (or stop with an error after a command).
+
+## 5. What stays the same and what may differ
+
+**Stays the same:** your `.gms` files, options, listings, GDX files, `--allow-exec` and Studio safety rules, and the solution checks — every solution is checked against the model's equations before OpenGAMS reports it as solved.
+
+**May differ:**
+
+- **Last digits:** numbers after a solve can differ in the last digits because of rounding order or a different solver path.
+- **One of several equally good solutions:** where a model has several optimal points with the same objective value, Rust and Python can return different points.
+- **Status `7 Intermediate Nonoptimal`:** for a nonlinear model where optimality cannot be proven, one engine may report status `7` where the other reports `2 Locally Optimal` (or stop at another local point from a poor starting value).
+- **Solve times and process numbers:** these vary between runs.
+
+## 6. How files are treated
+
+Rust runs directly in your model's folder, just like Python:
+
+- Before the first external command, it saves copies of files it is about to overwrite (up to 256 MB total) and tracks new files and folders so `auto` can put everything back if needed.
+- If another program changes or deletes one of those files, or if the disk fills up or the copies exceed 256 MB, OpenGAMS leaves every file untouched and does not restart in Python.
+- If you stop a run (Ctrl+C or killing the process), Rust stops at once; files stay as far as written, as in Python.
+- Text files (`put`, `$echo`) keep links and access rights, and read-only text files are refused; GDX files replace the target file, as in Python.
+
+## 7. Report a difference
+
+If a model gives a different result in Rust than in Python, or stops with an unexpected error:
+
+1. Run it with `OPENGAMS_BACKEND=python` and with `OPENGAMS_BACKEND=rust` (or `auto`) to confirm the difference.
+2. Open an issue on [GitHub](https://github.com/star-boy-95/opengams/issues) with the output of `opengams doctor`, the smallest `.gms` example that shows the problem (without private data), and what Python and Rust each produced.
+
+## 8. Go back to Python
+
+Set `OPENGAMS_BACKEND=python` or clear it in your terminal (`export OPENGAMS_BACKEND=python` or `unset OPENGAMS_BACKEND` on macOS/Linux; `set OPENGAMS_BACKEND=python` in Command Prompt; `$env:OPENGAMS_BACKEND = "python"` in PowerShell), or open a new terminal.
+
+To remove the package completely:
+
+```bash
+pip uninstall opengams-fast
+```
