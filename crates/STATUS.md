@@ -8,7 +8,7 @@ package in this branch is older and unchanged.
 Current counts are in [PARITY.md](PARITY.md), written by complete replays
 only. The remaining differences and their verdicts are listed there under
 Remaining differences. Progress by date stays in the git history.
-The present counts come from the engine at ddda1de.
+The present counts come from the engine at 45b7575.
 The test `solution_checks` holds reviewed models with a known answer. A wrong
 verdict on one of them fails the build.
 
@@ -442,9 +442,17 @@ The scope of 0.7.0 was frozen on 30 December 2026. Not in it:
 - Which of two errors comes first, and files written before an error.
 - `mutate.47`: withhold the verdict on a square system instead of stopping.
 - Find out why `f784e3ca` (public) ends at another point with one thread too.
-- Branch rust/swarm-public, f033fc9: long fractions are reduced with Lehmer's
-  algorithm. One Benders model takes 3.1 instead of 9.4 s of CPU time. It has
-  not had a complete replay.
+- In a linear model with data near 1e200 or 1e-200, Rust can withhold an
+  optimum that Python confirms (about 12 of 15,000 random programs, all with such
+  data).
+- A symbol that never gets a value: Rust reports it at the first statement that
+  reads it, Python sometimes at a later one or not at all.
+- `-x(i)` with `x = NA` gives `NA` instead of `UNDF`. When a sum ends in INF, NA
+  or UNDF, Python walks it a second time and draws its random numbers twice.
+- A build without HiGHS can end at a worse point for an objective near 1e-9.
+  It then reports 8 with a true bound.
+- Two functions evaluate expressions with infinite parts in nearly the same way
+  (`proof/constants.rs`, `generate/infinite.rs`). Keep one.
 - The OptKnock programs (public) take about twice Python's recorded time.
 - The 12 public programs without a Python result: compare with the output that
   their authors published.

@@ -2,13 +2,14 @@
 
 | Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| tests | 14870 | 14296 | 574 | 0 | 14722 | 1 | 1/14870 | 6520/6520 |
+| tests | 14870 | 14295 | 575 | 0 | 14722 | 1 | 1/14870 | 6520/6520 |
 | library | 7 | 7 | 0 | 0 | 7 | 0 | 0/7 | 7/7 |
 | tutorials | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
 | public | 304 | 276 | 16 | 12 | 285 | 0 | 0/292 | 146/146 |
 | random | 5000 | 5000 | 0 | 0 | 5000 | 0 | 0/5000 | 5000/5000 |
 | random-review | 5000 | 4852 | 148 | 0 | 4852 | 0 | 0/5000 | 1250/1250 |
 | models | 7323 | 6989 | 330 | 4 | 6998 | 0 | 1/7320 | 1279/1313 |
+| ordinary | 800 | 635 | 165 | 0 | 677 | 0 | 0/800 | 800/800 |
 | listings | 256 | 256 | 0 | 0 | 256 | 0 | 0/256 | 64/64 |
 | steel | 1 | 1 | 0 | 0 | 1 | 0 | 0/1 | 1/1 |
 | manage | 4 | 4 | 0 | 0 | 4 | 0 | 0/4 | 4/4 |
@@ -60,12 +61,17 @@ corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
 The models group holds programs of an economist, small programs for single
 faults, statements without a semicolon and random variations with typing
 mistakes. Most of its programs with an error were written to be refused.
+The ordinary group holds generated models with computed data, such as shares
+and changes of units. No check may cost one of them its verdict.
 The separate random-review series covers changing domains, $onUni,
 tuple filters, text, control flow, cancellation, circular shifts and
 computed subscripts. For the cancellation cases the exact maximum
 is known from the sign of a perturbation. The independent check
 found 122 incorrect Python and 0 incorrect Rust verdicts in 625 cases.
 Withholding a Python verdict still counts as a comparison difference.
+In 118 ordinary programs only Rust states a verdict. Python confirms
+each of them once the conditions of the model are computed beforehand
+as data, or without a gap. These are not flagged as claims.
 Of 175 published steel percentages, 58 are within half a unit of the last
 printed digit and 0 are missing. The largest absolute deviation is
 2.509196 percentage points. Both engines produced identical results CSV files.
@@ -202,6 +208,10 @@ These verdicts are written by hand and kept by the report.
   reported in `mutate.245` and `mutate.847`.
 - **models, 3 without a comparison.** Python stops with an internal error or at
   the time limit.
+- **ordinary, 118: Rust states a verdict, Python withholds.** Python doubts a
+  condition such as `$(sin(a(i)) > 0)` even where the sine of 0 is exact, and an
+  `or` whose certain side settles it. The other 5 programs name another solver
+  (2) or differ in last digits within the tolerance (3).
 - **public, 7 different.** `39920a78` and `055a7d74` depend on the number of
   processor cores, which HiGHS uses to choose its path. With equal numbers
   both engines agree. `fffe814f`, `f7d329e1` and `fbfbf34d` end at a time
