@@ -7,6 +7,7 @@ pub mod ast;
 mod auglag;
 mod callback;
 mod check;
+mod context;
 mod data;
 #[cfg(feature = "native")]
 mod decimal;
@@ -47,6 +48,7 @@ mod symbols;
 pub mod tape;
 
 pub use callback::Callbacks;
+pub use context::Context;
 pub use export::Format as ExportFormat;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -115,6 +117,8 @@ pub struct Options {
     /// Keys are lower-case model names. A star supplies the default.
     pub ipopt_tolerances: std::collections::BTreeMap<String, IpoptTolerances>,
     pub param_overrides: Option<Value>,
+    /// The state that the program starts from.
+    pub context: Option<Context>,
     /// Optional ordered measurements of time and process memory for deterministic replay.
     pub system_inputs: Option<Vec<(String, f64)>>,
     /// Optional generation and solver clock readings, one pair per solve.
@@ -142,6 +146,7 @@ impl Default for Options {
             host_solvers: Vec::new(),
             ipopt_tolerances: Default::default(),
             param_overrides: None,
+            context: None,
             system_inputs: None,
             solve_times: None,
         }
@@ -160,7 +165,7 @@ pub fn run(job: &Job) -> Value {
         Ok(x) => x,
         Err(e) => return failure(job, e, None),
     };
-    let program = match parser::parse(&source) {
+    let program = match parser::parse_after(&source, job.options.context.as_ref()) {
         Ok(x) => x,
         Err(e) => return failure(job, source.locate(e), None),
     };
@@ -213,6 +218,7 @@ pub fn run(job: &Job) -> Value {
 fn detail(out: &mut Value, rt: &mut runtime::Runtime<'_>, source: &source::Source) {
     out["initial_params"] = rt.initial_params.take();
     out["source"] = json!(source.text);
+    out["carry"] = rt.carry();
     out["values_read"] = json!(source.values_read);
 }
 

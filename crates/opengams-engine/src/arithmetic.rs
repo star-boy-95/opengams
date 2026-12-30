@@ -142,7 +142,7 @@ pub use smoothing::Smoothing;
 
 /// Binary data functions which must survive until the written-row
 /// check, even though no variable enters either argument.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DataFunction {
     Remainder,
     RoundDigits,
@@ -181,7 +181,7 @@ impl DataFunction {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Op {
     Add,
     Sub,

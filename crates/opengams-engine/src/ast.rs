@@ -63,7 +63,7 @@ impl Labels {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Reference {
     pub line: usize,
     pub name: String,
@@ -86,13 +86,13 @@ impl Reference {
 /// One left-associative run of operators of the same precedence.
 /// Each operand still belongs to the ordinary expression arena. Retain
 /// the line of every operator so a late arithmetic error can locate it.
-#[derive(Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Chain {
     pub first: Id,
     pub links: Vec<Link>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Link {
     pub op: Op,
     pub right: Id,
@@ -116,9 +116,9 @@ impl Chain {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Expr {
-    Number(f64),
+    Number(#[serde(with = "plain")] f64),
     Text(String),
     Ref(Reference),
     Call(String, Vec<Id>),
@@ -128,6 +128,18 @@ pub enum Expr {
     Binary(Op, Id, Id),
     Chain(Chain),
 }
+/// JSON has no EPS, NA, UNDF and infinity of its own.
+mod plain {
+    use crate::context::Number;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(x: &f64, out: S) -> Result<S::Ok, S::Error> {
+        Number(*x).serialize(out)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<f64, D::Error> {
+        Number::deserialize(input).map(|x| x.0)
+    }
+}
+
 #[derive(Debug)]
 pub struct Node {
     pub line: usize,
@@ -461,6 +473,8 @@ impl Statement {
 
 #[derive(Debug, Default)]
 pub struct Program {
+    /// What earlier programs of the same caller left.
+    pub start: crate::context::Start,
     pub labels: Labels,
     pub acronyms: Vec<String>,
     pub names: BTreeMap<String, String>,

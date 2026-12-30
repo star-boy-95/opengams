@@ -23,7 +23,7 @@ mod replacement;
 mod system;
 mod text;
 use control::Transfer;
-pub(crate) use system::System;
+pub(crate) use system::{System, SystemNote};
 
 pub(crate) const MAX_ASSIGNMENT_RECORDS: usize = 50_000_000;
 
@@ -51,15 +51,17 @@ pub struct Runtime<'a> {
     pub models: crate::model::Models<'a>,
     pub(crate) symbolic_orders: crate::generate::Orders,
     pub settings: BTreeMap<String, f64>,
-    formats: BTreeMap<String, Vec<u32>>,
+    pub(crate) formats: BTreeMap<String, Vec<u32>>,
     pub solver_names: BTreeMap<String, String>,
     pub sets: Table<Set>,
+    /// Names that have data or a value somewhere in the programs so far.
+    pub(crate) given: std::collections::BTreeSet<String>,
     pub implicit: HashMap<String, Vec<usize>>,
     pub aliases: Table<String>,
     pub params: Table<Parameter>,
     pub displays: Vec<Value>,
     pub log: Vec<String>,
-    notices: std::collections::HashSet<String>,
+    pub(crate) notices: std::collections::HashSet<String>,
     pub(crate) env: BTreeMap<String, Option<String>>,
     pub(crate) system: System,
     pub(crate) grid: std::cell::RefCell<crate::grid::Grid>,
@@ -78,7 +80,7 @@ pub struct Runtime<'a> {
     pub(crate) checked: std::cell::RefCell<Vec<bool>>,
     pub(crate) put: crate::put::Books,
     pub(crate) told: crate::callback::Told,
-    passes: usize,
+    pub(crate) passes: usize,
     transfer: Option<Transfer>,
 }
 
@@ -105,6 +107,7 @@ impl<'a> Runtime<'a> {
             formats: BTreeMap::new(),
             solver_names: BTreeMap::new(),
             sets: Table::default(),
+            given: Default::default(),
             implicit: HashMap::new(),
             aliases: Table::default(),
             params: Table::default(),
@@ -255,6 +258,10 @@ impl<'a> Runtime<'a> {
                 .flat_map(|m| m.keys())
                 .map(|n| n.to_ascii_lowercase()),
         )?;
+        self.given = checks.given();
+        if let Some(context) = &self.options.context {
+            self.resume(context)?;
+        }
         // First definitions take effect at compile time. Replacements
         // and model lists must wait for their own position in the run.
         self.install_checked_declarations(Some(&checks))?;

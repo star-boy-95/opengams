@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import importlib.util
 import io
 import json
@@ -22,6 +23,8 @@ import opengams
 from opengams import _backend, _native_client
 from opengams.doctor import _check_engine
 from opengams.errors import EvaluationError, NotSupportedError, OpenGAMSError
+from opengams.gdx.ogdx import export_symbol_csv
+from opengams.lang.storage import ParamSymbol
 from opengams.studio.server import handle_run_request
 
 WHEEL = importlib.util.find_spec("opengams_fast") is not None
@@ -220,7 +223,7 @@ class Native(unittest.TestCase):
                 self.assertIn("fresh", ctx.params)
                 self.assertNotIn("stale", ctx.params)
 
-    def test_a_program_after_one_in_rust_is_refused(self):
+    def test_a_later_program_repeats_nothing_of_the_first(self):
         with tempfile.TemporaryDirectory() as root:
             log = Path(root, "log.txt")
             programs = [
@@ -236,10 +239,9 @@ class Native(unittest.TestCase):
                             rt = opengams.GAMSRuntime(base_dir=root, allow_exec=True)
                             with backend(mode), contextlib.suppress(EvaluationError):
                                 rt.run_source(program)
-                            with backend(later), self.assertRaisesRegex(
-                                NotSupportedError, "OPENGAMS_BACKEND=python before the first"
-                            ):
-                                rt.run_source("scalar a /1/;")
+                            refused = self.assertRaisesRegex(NotSupportedError, "OPENGAMS_BACKEND=python before the first")
+                            with backend(later), refused if later == "python" else contextlib.nullcontext():
+                                self.assertEqual(rt.run_source("scalar a /1/;").params["a"].get(()), 1)
                             if "once" in program:
                                 self.assertEqual(log.read_text().split(), ["once"])
 
@@ -934,6 +936,72 @@ loop(i, d(i) = d(i) + 1; solve m using lp minimizing z;); scalar q; q = z.l;"""
             "own", opengams.SolveStatus.NORMAL_COMPLETION, opengams.ModelStatus.OPTIMAL, primal=[1.0] * 9))
         with self.assertRaisesRegex(OpenGAMSError, "returned 9 primal for 1"):
             rt.run_source(LP)
+
+    def test_a_function_cannot_change_the_program(self):
+        def look(rec):
+            for name in ("x", "e"):
+                export_symbol_csv(rt.ctx, name)
+
+        source = "set i /a, b/; variable x(i), z; equation e; x.lo(i) = 1; x.up(i) = 5; e.. z =e= sum(i, x(i)); " \
+                 "model m /all/; solve m using lp minimizing z;"
+        rt = opengams.GAMSRuntime(record_solve=look)
+        rt.run_source(source)
+
+        def change(rec):
+            rt.ctx.params["p"].set((), 7.0)
+
+        rt = opengams.GAMSRuntime(record_solve=change)
+        with self.assertRaisesRegex(NotSupportedError, "changed the symbols"):
+            rt.run_source("scalar p; p = 2; " + source)
+
+    def test_programs_go_on_with_the_context(self):
+        first = """set i /b, a/; alias (i, j); parameter d(i) /a 1, b 2/; positive variable x(i); variable z;
+equation o, c(i); o.. z =e= sum(i, d(i)*x(i)); c(i).. x(i) =g= d(i); model m /all/;
+file f /out.txt/; f.pw = 90; scalar r; r = uniform(0, 1); option optcr = 0.25; solve m using lp minimizing z;"""
+        second = "d(j) = d(j) + r; r = normal(0, 1); solve m using lp minimizing z; file f /out.txt/; put f, z.l; scalar w; w = f.pw; display d;"
+
+        def run(folder):
+            rt = opengams.GAMSRuntime(base_dir=folder)
+            ctx = rt.run_source(first)
+            ctx.params["d"].set(("a",), 4.0)  # the caller's change counts
+            copies = [copy.deepcopy(rt) for _ in range(2)]
+            copies[1].ctx.params["d"].set(("b",), 9.0)
+            out = []
+            for each in (rt, *copies):
+                self.assertIs(each.run_source(second), each.ctx)
+                state = each.ctx
+                out.append((
+                    [rec.result.objective_value for rec in state.solves], dict(state.params["r"].values), dict(state.params["w"].values),
+                    dict(state.vars["x"].level), state.options["optcr"], len(state.displays), sorted(state.initial_params),
+                    Path(folder, "out.txt").read_text(),
+                ))
+            self.assertIs(rt.ctx, ctx)
+            with self.assertRaisesRegex(EvaluationError, "already defined"):
+                rt.run_source("o.. z =e= 1;")
+            with self.assertRaisesRegex(EvaluationError, "Domain violation"):
+                rt.run_source("d('c') = 1;")
+            out.append(rt.run_source("$onMultiR\no.. z =e= 1; r = z.l; solve m using lp minimizing z;").solves[-1].result.objective_value)
+            return out
+
+        with tempfile.TemporaryDirectory() as folder:
+            with backend("python"):
+                expected = run(folder)
+            self.assertEqual(run(folder), expected)
+
+    def test_a_program_goes_on_only_in_the_engine_of_the_first(self):
+        rt = opengams.GAMSRuntime()
+        rt.run_source("scalar a /1/;")
+        for mode in ("python", "auto"):
+            with backend(mode), self.assertRaisesRegex(NotSupportedError, "ran in the Rust engine"):
+                rt.run_source("a = 2;" if mode == "python" else "execseed = 1e21;")
+        self.assertEqual(rt.run_source("a = a + 1;").params["a"].get(()), 2)
+
+    def test_options_and_symbols_set_before_the_first_program(self):
+        rt = opengams.GAMSRuntime()
+        rt.ctx.options["decimals"] = 7
+        rt.ctx.params["p"] = ParamSymbol("p", [], values={(): 3.0})
+        ctx = rt.run_source("scalar q; q = p + 1; display q;")
+        self.assertEqual((ctx.params["q"].get(()), ctx.displays[0].decimals), (4, 7))
 
     def test_trusted_host_and_disabled_exec(self):
         with tempfile.TemporaryDirectory() as folder:

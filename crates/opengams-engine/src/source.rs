@@ -53,6 +53,10 @@ pub struct Source {
     inputs: Vec<Input>,
     locations: Vec<(usize, usize)>,
     current: (usize, usize),
+    /// Of the earlier programs: they come before those of the text.
+    pub(crate) labels: crate::ast::Labels,
+    pub(crate) acronyms: Vec<String>,
+    pub(crate) earlier: std::collections::BTreeSet<String>,
 }
 
 impl Source {
@@ -696,6 +700,13 @@ impl Frame {
 
 pub fn preprocess(job: &Job) -> Result<Source> {
     let mut result = Source::default();
+    if let Some(context) = &job.options.context {
+        for label in &context.labels {
+            result.labels.intern(label);
+        }
+        result.acronyms.clone_from(&context.acronyms);
+        result.earlier = context.names();
+    }
     result.inputs.push(Input {
         name: job.options.filename.clone(),
         parent: None,
