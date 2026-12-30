@@ -134,6 +134,16 @@ class BuiltinStoppingTests(unittest.TestCase):
             self.assertAlmostEqual(r.objective_value, -1.0 if is_saddle else 0.0, places=6, msg=r.message)
             self.assertTrue(r.is_optimal, r.message)
 
+    def test_unbounded_needs_a_feasible_point(self):
+        """x**2 <= -5e-7 has no solution, although x = 0 is within the tolerance."""
+        for constant, status in (("+ 5e-7", None), ("- 1", ModelStatus.UNBOUNDED), ("- 0", ModelStatus.UNBOUNDED)):
+            for solver in ("auglag", None):
+                _, r = solve(f"Variables x, y, z; Equations o, c; o.. z =e= y; c.. sqr(x) {constant} =l= 0; Model m /all/; "
+                             "Solve m using nlp min z;", solver)
+                if status:
+                    self.assertEqual(r.model_status, status, r.message)
+                else:
+                    self.assertNotEqual(r.model_status, ModelStatus.UNBOUNDED, r.message)
 
     def test_local_minimum_before_a_barrier(self):
         for sign in (1, -1):

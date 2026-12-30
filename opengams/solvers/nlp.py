@@ -516,7 +516,7 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 bv1, bv2 = compute_violations(base_x)
             except (EvaluationError, OverflowError, ValueError):
                 return False
-            if bv1 > 1e-6 or bv2 > 1e-6:
+            if bv1 > 1e-6 or bv2 > 1e-9:  # a point that needs the tolerance does not show that there is a feasible one
                 return False
             for eq in eq_constraints:
                 if eq.is_linear:
