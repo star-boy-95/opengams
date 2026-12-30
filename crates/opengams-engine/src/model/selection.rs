@@ -141,6 +141,11 @@ impl Runtime<'_> {
 }
 
 impl Solver {
+    /// The solver that the program or the caller asks for.
+    pub(super) fn requested(&self) -> Option<&str> {
+        (self.name != "auto").then_some(self.name.as_str())
+    }
+
     /// Both synchronous and queued jobs price only the incumbent that
     /// survives the original model's constant-row decisions.
     pub(crate) fn solve(

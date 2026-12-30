@@ -427,6 +427,7 @@ impl Runtime<'_> {
             ));
         }
         self.solve_notices(&stmt.name, &p);
+        let ask = self.options.callbacks.solve && !self.check_only;
         let link = p.options.get("solvelink").copied().unwrap_or(2.) as u8;
         let solver = self.select_solver(stmt);
         let sequence = self
@@ -439,6 +440,10 @@ impl Runtime<'_> {
             + 1.;
         let generated = ready - start;
         if !self.check_only && crate::grid::asynchronous(link) {
+            if ask {
+                let why = "a solve callback together with asynchronous solves";
+                return Err(Diagnostic::gap(stmt.line, why));
+            }
             let task = crate::grid::Task {
                 s: stmt.clone(),
                 p,
@@ -449,12 +454,19 @@ impl Runtime<'_> {
             };
             return self.submit(task, link);
         }
-        let result = if self.check_only {
+        let mut observed = [generated, 0.];
+        let result = if ask {
+            let (result, time) = self.ask_solution(stmt, &p, solver.requested())?;
+            observed[1] = time;
+            result
+        } else if self.check_only {
             crate::results::Solution::checked_model()
         } else {
             solver.solve(stmt, &mut p, &constants)?
         };
-        let observed = [generated, self.system.elapsed() - ready];
+        if !ask {
+            observed[1] = self.system.elapsed() - ready;
+        }
         self.submitted(stmt, 0., sequence)?;
         self.accept(stmt, &p, &result, observed, true, sequence)
     }

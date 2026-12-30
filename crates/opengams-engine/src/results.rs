@@ -1,7 +1,7 @@
 //! Model result attributes and output records. Check-only runs leave all
 //! solution fields untouched while recording the generated model.
 mod point;
-mod report;
+pub(crate) mod report;
 use crate::arithmetic::{NA, number};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
@@ -234,7 +234,7 @@ impl Solution {
         out
     }
 
-    fn record(&self, s: &Solve, p: &Problem, labels: &Labels) -> Value {
+    pub(crate) fn record(&self, s: &Solve, p: &Problem, labels: &Labels) -> Value {
         let values = |x: &[f64]| x.iter().copied().map(number).collect::<Vec<_>>();
         let columns = p
             .cols
@@ -298,6 +298,23 @@ impl Runtime<'_> {
             Ok(observed)
         }
     }
+    fn solve_record(&self, s: &Solve, p: &Problem, result: &Solution, elapsed: f64) -> Value {
+        use crate::Output;
+        match self.options.output {
+            Output::Full => result.record(s, p, &self.labels),
+            Output::Summary => result.report(s, p, &self.labels, elapsed),
+            Output::Detailed | Output::Replay => {
+                let mut record = result.record(s, p, &self.labels);
+                if self.options.output == Output::Detailed {
+                    record["problem"] = report::problem(self, s, p);
+                    record["nodes"] = json!(result.nodes);
+                }
+                record["report"] = result.report(s, p, &self.labels, elapsed);
+                record
+            }
+        }
+    }
+
     pub fn accept(
         &mut self,
         s: &Solve,
@@ -309,6 +326,23 @@ impl Runtime<'_> {
     ) -> Result<()> {
         let times = self.solve_times(self.loads, observed, s.line)?;
         self.loads += 1;
+        let model = |rt: &mut Self| -> Result<()> {
+            let m = rt
+                .models
+                .list
+                .get_mut(&s.name)
+                .ok_or_else(|| Diagnostic::gap(s.line, "unknown result model"))?;
+            m.results = result.attributes(s, p, m, times);
+            Ok(())
+        };
+        let record = if record && self.options.callbacks.record {
+            // As in the reference, the levels are still those of before.
+            model(self)?;
+            self.tell_solve(s.line, self.solve_record(s, p, result, times[1]))?;
+            false
+        } else {
+            record
+        };
         if !self.check_only {
             for (j, col) in p.cols.iter().enumerate() {
                 let v = self
@@ -341,12 +375,7 @@ impl Runtime<'_> {
                 e.keep(UPPER, row.key.clone(), up - row.level_shift);
             }
         }
-        let m = self
-            .models
-            .list
-            .get_mut(&s.name)
-            .ok_or_else(|| Diagnostic::gap(s.line, "unknown result model"))?;
-        m.results = result.attributes(s, p, m, times);
+        model(self)?;
         if !record {
             return self.save_point(s, p, sequence);
         }
@@ -354,20 +383,7 @@ impl Runtime<'_> {
         if self.options.listing {
             self.list_solve(s, p, result, elapsed);
         }
-        use crate::Output;
-        let record = match self.options.output {
-            Output::Full => result.record(s, p, &self.labels),
-            Output::Summary => result.report(s, p, &self.labels, elapsed),
-            Output::Detailed | Output::Replay => {
-                let mut record = result.record(s, p, &self.labels);
-                if self.options.output == Output::Detailed {
-                    record["problem"] = report::problem(self, s, p);
-                    record["nodes"] = json!(result.nodes);
-                }
-                record["report"] = result.report(s, p, &self.labels, elapsed);
-                record
-            }
-        };
+        let record = self.solve_record(s, p, result, elapsed);
         self.solves.push(record);
         self.save_point(s, p, sequence)
     }

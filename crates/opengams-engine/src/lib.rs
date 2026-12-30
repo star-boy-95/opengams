@@ -5,6 +5,7 @@ pub mod arithmetic;
 pub mod ast;
 #[cfg(feature = "native")]
 mod auglag;
+mod callback;
 mod check;
 mod data;
 #[cfg(feature = "native")]
@@ -45,6 +46,7 @@ pub mod store;
 mod symbols;
 pub mod tape;
 
+pub use callback::Callbacks;
 pub use export::Format as ExportFormat;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -101,6 +103,10 @@ pub struct Options {
     pub allow_exec: bool,
     #[serde(skip)]
     pub host: Option<std::rc::Rc<dyn host::Host>>,
+    /// Functions of the caller that take part in solves, and the way to them.
+    pub callbacks: Callbacks,
+    #[serde(skip)]
+    pub caller: Option<std::rc::Rc<dyn host::Host>>,
     pub gams_args: Option<std::collections::BTreeMap<String, String>>,
     pub solver: Option<String>,
     /// Lower-case names of solvers that only the host has installed. A solve
@@ -129,6 +135,8 @@ impl Default for Options {
             undo: Default::default(),
             allow_exec: false,
             host: None,
+            callbacks: Callbacks::default(),
+            caller: None,
             gams_args: None,
             solver: None,
             host_solvers: Vec::new(),
