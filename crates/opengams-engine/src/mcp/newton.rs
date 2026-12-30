@@ -196,6 +196,13 @@ impl<'a> Newton<'a> {
                 for &(j, g) in slopes {
                     append(j, g)?;
                 }
+            } else if self.exact
+                && row.affine.is_none()
+                && let Some(grad) = super::gradient::written(row, &full)
+            {
+                for (j, g) in grad {
+                    append(j, g)?;
+                }
             } else if let Some(a) = &row.affine {
                 for (j, g) in a.ordered() {
                     append(j, g)?;

@@ -1,5 +1,6 @@
 //! Complementarity is a property of the original rows. A small merit
 //! on a scaled or folded system is never a certificate.
+use super::gradient::Slopes;
 use crate::generate::{Column, Problem, Row, residual::ulp};
 use crate::proof::uncertainty;
 use std::collections::BTreeMap;
@@ -37,16 +38,29 @@ fn step(v: &Column) -> f64 {
 /// on a different variable between its bounds excuses a residual that is
 /// small against the terms of the equation at this point, not another.
 pub(crate) fn zero_tolerance(p: &Problem, r: &Row, grad: &BTreeMap<usize, f64>, x: &[f64]) -> f64 {
+    tolerance(p, r, grad, x).0
+}
+
+/// The same, after settling every slope that decides it.
+fn settled_tolerance(p: &Problem, r: &Row, slopes: &mut Slopes, x: &[f64]) -> f64 {
+    loop {
+        let (allowed, by) = tolerance(p, r, &slopes.terms, x);
+        let mut deciding = by.into_iter().chain(r.pair);
+        let Some(j) = deciding.find(|j| slopes.unsure.contains(j)) else {
+            return allowed;
+        };
+        slopes.settle(r, x, j);
+    }
+}
+
+/// The tolerance, and the column whose slope decides it.
+fn tolerance(p: &Problem, r: &Row, grad: &BTreeMap<usize, f64>, x: &[f64]) -> (f64, Option<usize>) {
     let own = r.pair;
-    if own.is_none()
-        && r.affine
-            .as_ref()
-            .is_some_and(|a| a.terms.keys().all(|&j| p.cols[j].lo == p.cols[j].up))
-    {
-        return TOL;
+    if own.is_none() && r.affine.is_some() && grad.keys().all(|&j| p.cols[j].lo == p.cols[j].up) {
+        return (TOL, None);
     }
     let limit = own.map_or(TOL, |j| step(&p.cols[j]));
-    let (mut inside, mut any) = (0f64, 0f64);
+    let (mut inside, mut any) = ((0f64, None), (0f64, None));
     let mut change_own = 0f64;
     for (&j, &g) in grad {
         let v = &p.cols[j];
@@ -54,24 +68,27 @@ pub(crate) fn zero_tolerance(p: &Problem, r: &Row, grad: &BTreeMap<usize, f64>, 
             continue;
         }
         let change = g.abs() * step(v).min(limit);
-        any = any.max(change);
+        if change > any.0 {
+            any = (change, Some(j));
+        }
         if own == Some(j) {
             change_own = change;
         }
-        if own == Some(j) || v.lo < x[j] && x[j] < v.up {
-            inside = inside.max(change);
+        if (own == Some(j) || v.lo < x[j] && x[j] < v.up) && change > inside.0 {
+            inside = (change, Some(j));
         }
     }
-    let allowed = TOL.min(if inside == 0. { any } else { inside });
+    let (change, by) = if inside.0 == 0. { any } else { inside };
+    let allowed = TOL.min(change);
     if own.is_none() || allowed <= change_own {
-        return allowed;
+        return (allowed, by);
     }
     let terms = grad
         .iter()
         .map(|(&j, &g)| (g * x[j]).abs())
         .fold(r.rhs.abs(), f64::max)
         .max(uncertainty::peak(r, x).unwrap_or(f64::INFINITY));
-    allowed.min(change_own.max(TOL * terms).max(1e-3 * TOL))
+    (allowed.min(change_own.max(TOL * terms).max(1e-3 * TOL)), by)
 }
 
 fn allowance(dist: f64, near: f64, tol: f64) -> f64 {
@@ -107,14 +124,24 @@ fn check(p: &Problem, x: &[f64], last_digit: bool, first: bool) -> Option<Failur
         if lo == 0. && hi == 0. {
             continue;
         }
-        let eval = r.evaluate(x)?;
-        let grad = &eval.gradient;
-        if !grad.values().all(|v| v.is_finite()) {
-            return None;
-        }
-        let mut tol = zero_tolerance(p, r, grad, x);
+        // Away from zero only the bound sign can settle the row. Avoid
+        // differentiating there during the search.
+        let need = last_digit || lo <= TOL && hi >= -TOL;
+        let grad = if need {
+            super::gradient::slopes(r, x)
+        } else {
+            Some(Slopes::default())
+        };
+        let unknown = grad.is_none();
+        let mut grad = grad.unwrap_or_default();
+        let mut tol = if unknown {
+            0.
+        } else {
+            settled_tolerance(p, r, &mut grad, x)
+        };
         if last_digit {
             tol += grad
+                .terms
                 .iter()
                 .filter(|(j, _)| p.cols[**j].lo != p.cols[**j].up)
                 .map(|(&j, &g)| g.abs() * ulp(x[j]))
@@ -141,7 +168,7 @@ fn check(p: &Problem, x: &[f64], last_digit: bool, first: bool) -> Option<Failur
                 }
             }
         } else {
-            let gap = if hi >= low && lo <= high {
+            let gap = if unknown || hi >= low && lo <= high {
                 0.
             } else if let Some(j) = r.pair {
                 let v = &p.cols[j];
@@ -228,6 +255,38 @@ mod tests {
         assert!(solved(&p, &[0.]));
         p.rows[0].expression = vec![Variable(0), Number(-0.5), Binary(Op::Pow)];
         assert!(!solved(&p, &[1e-14]));
+    }
+
+    #[test]
+    fn cancelled_slopes_do_not_certify_the_start() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for term in [
+            "1e-8*(p-1)+(1e16+1-1e16-1)*p",
+            "(1e16+1-1e16-1+1e-8)*p-1e-8",
+            "1e-8*(p-1)+(sum(i,c(i))-1)*p",
+            "1e-8*(p-1)+(a*a+1-a*a-1)*sqr(p)",
+            "1e-8*(p-1)+(1e16+1-1e16-1)",
+            "1e-7*1e7*p-1",
+        ] {
+            for (kind, rows, status) in [("mcp", "e.p", 1), ("cns", "e", 16)] {
+                let out = crate::run(&crate::Job {
+                    source: format!(
+                        "set i /1*3/; parameter c(i) /1 1e16, 2 1, 3 -1e16/;
+                         scalar a /1e8/; positive variable p; equation e; p.l=0.5; p.up=2;
+                         e.. {term}=e=0; model m /{rows}/; option {kind}=mcp; solve m using {kind};"
+                    ),
+                    ..Default::default()
+                });
+                let result = &out["solves"][0];
+                assert_eq!(result["model_status"], status, "{term} {out}");
+                assert!(
+                    (result["primal"][0].as_f64().unwrap() - 1.).abs() <= 1e-6,
+                    "{term} {out}"
+                );
+            }
+        }
     }
 
     #[test]

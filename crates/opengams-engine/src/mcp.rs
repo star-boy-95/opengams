@@ -1,6 +1,7 @@
 //! Mixed complementarity problems. Solver candidates and the exact
 //! complementarity certificate use separate representations of each row.
 pub(crate) mod certificate;
+pub(crate) mod gradient;
 mod newton;
 mod sparse;
 use crate::ast::Solve;
@@ -93,7 +94,7 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
     let verified = certificate::solved(p, &x);
     let (model_status, solve_status) = if verified {
         (1, 1)
-    } else if certificate::undecided(p, &x) {
+    } else if certificate::undecided(p, &x) || status == 1 && gradient::misled(p, &x) {
         (7, 4)
     } else if status == 1 {
         (5, 1)
