@@ -10,6 +10,7 @@ import gzip
 import hashlib
 import json
 import math
+import multiprocessing
 import os
 import re
 import shutil
@@ -20,6 +21,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import equivalence
@@ -653,7 +655,10 @@ def report(work):
         else:
             row = [group] + ["—"] * 8
         rows.append("| " + " | ".join(map(str, row)) + " |")
-    (ROOT / "crates/PARITY.md").write_text(
+    # The verdicts on remaining differences are written by hand.
+    table = ROOT / "crates/PARITY.md"
+    _, heading, verdicts = table.read_text().partition("\n## Remaining differences\n")
+    table.write_text(
         f"""# Engine parity against OpenGAMS {REFERENCE.version}
 
 | Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
@@ -719,7 +724,131 @@ corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
         + "earlier results. The list also flags stronger claims and new incumbents.\n\n"
         + ("\n".join(issues) if issues else "No flags in the audited observations.")
         + "\n"
+        + heading
+        + verdicts
     )
+
+
+def measure(group, args, item):
+    """Replay and compare one input. Returns None when it is not selected."""
+    name, job, folder = item
+    private = group == "manage"
+    search = name if private else name + "\n" + job["source"]
+    if args.only and not re.search(args.only, search):
+        return None
+    key = cache_key(job, name)
+    if private:
+        if args.refresh:
+            raise SystemExit("Use manage_capture.py to refresh private inputs")
+        out, et = (
+            ({"unsupported": {}}, 0)
+            if args.oracle_only
+            else attempt(job, "rust", args, folder)
+        )
+        ref, rt = private_reference(folder, out)
+    else:
+        ref, rt = reference(job, name, args, folder)
+    if args.oracle_only:
+        return {
+            "oracle": "failures" if "failure" in ref else "reference",
+            "reference": rt,
+        }
+    published = {} if group == "steel" else None
+    if not private and args.skip_uncaptured and "failure" in ref:
+        out, et = {}, 0
+    elif not private:
+        for inputs in ("system_inputs", "solve_times"):
+            if inputs in ref:
+                job = dict(job, **{inputs: ref.pop(inputs)})
+        out, et = attempt(job, "rust", args, folder, published)
+    status, why = classify(ref, out)
+    entry = {
+        "name": name,
+        "key": key,
+        "status": status,
+        "reason": why,
+        "reference": rt,
+        "engine": et,
+        "reference_error": ref.get("error", {}).get("kind"),
+        "oracle_failure": ref.get("failure"),
+    }
+    metrics(ref, out, entry, args.work)
+    if group == "random-review" and (analytic := check_cancellation(name, ref, out)):
+        entry["analytic"] = analytic
+        if (
+            analytic["rust"] == "wrong"
+            and entry["claims"] is not None
+            and 1 not in entry["claims"]["wrong"]
+        ):
+            entry["claims"]["wrong"].append(1)
+    if not private and entry["user_reason"] == "output bytes unavailable":
+        # Legacy caches store just hashes. Replay without
+        # replacing the original observation or timings.
+        attempt(job, "python", args, folder)
+        metrics(ref, out, entry, args.work)
+    if not private and entry["user"] == "different":
+        candidate = equivalence.alternate_candidate(
+            ref, out, entry["before_difference"]
+        )
+        if candidate and verify_other_optimum(job, folder, args, ref, candidate):
+            entry["user"] = "alternate"
+    if published:
+        entry["published"] = published
+        entry["same_csv"] = (
+            ref.get("files", {}).get("gams/results.csv")
+            == out["files"]["gams/results.csv"]
+        )
+    if private:
+        entry = {
+            k: entry[k]
+            for k in (
+                "name",
+                "status",
+                "reference",
+                "engine",
+                "before_difference",
+                "claims",
+                "user",
+            )
+        }
+        if entry["before_difference"]:
+            entry["before_difference"] = "different"
+        why = ""
+    claims = entry["claims"]
+    if private and claims is not None:
+        entry["claims"] = {k: len(v) for k, v in claims.items()}
+    if claims and any(claims.values()):
+        print(name, "check claims", entry["claims"], flush=True)
+    if args.verbose and (status != "equal" or args.verbose > 1):
+        print(name, status, why, flush=True)
+    if args.verbose and not private and entry["user"] == "different":
+        print(name, "user difference", entry["user_reason"], flush=True)
+    if args.verbose > 1 and not private:
+        print(job["source"], "\nPython", ref, "\nRust", out)
+    return entry
+
+
+def measure_selected(n):
+    return measure(*selection[:2], selection[2][n])
+
+
+def select(*chosen):
+    global selection
+    selection = chosen
+
+
+def measurements(group, args, items):
+    """Keep the input order, so reports do not depend on the worker count."""
+    if args.jobs == 1:
+        for item in items:
+            yield measure(group, args, item)
+        return
+    # Forked workers share the inputs. Each owns one engine process and
+    # its own watchdog, and every job has a directory of its own.
+    with ProcessPoolExecutor(
+        args.jobs, multiprocessing.get_context("fork"), select, (group, args, items)
+    ) as pool:
+        yield from pool.map(measure_selected, range(len(items)))
 
 
 def main():
@@ -757,11 +886,19 @@ def main():
     parser.add_argument(
         "--only", help="regex on the case name or source, no report update"
     )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=1,
+        help="inputs replayed at the same time, use 1 to measure times",
+    )
     parser.add_argument("--report", action="store_true")
     parser.add_argument("--verbose", "-v", action="count", default=0)
     args = parser.parse_args()
     args.bin = args.bin.resolve()
     args.work = args.work.resolve()
+    if args.jobs < 1:
+        parser.error("--jobs needs at least one worker")
     if args.public_recheck is not None:
         if "public" not in args.groups:
             parser.error("--public-recheck requires the public group")
@@ -796,111 +933,20 @@ def main():
         with tempfile.NamedTemporaryFile(
             mode="w", dir=args.work, prefix=group + "-", delete=not save
         ) as log:
-            for name, job, folder in items:
-                private = group == "manage"
-                search = name if private else name + "\n" + job["source"]
-                if args.only and not re.search(args.only, search):
+            for entry in measurements(group, args, items):
+                if entry is None:
                     continue
-                key = cache_key(job, name)
-                if private:
-                    if args.refresh:
-                        parser.error("Use manage_capture.py to refresh private inputs")
-                    out, et = (
-                        ({"unsupported": {}}, 0)
-                        if args.oracle_only
-                        else attempt(job, "rust", args, folder)
-                    )
-                    ref, rt = private_reference(folder, out)
-                else:
-                    ref, rt = reference(job, name, args, folder)
-                seconds[0] += rt
+                seconds[0] += entry["reference"]
                 if args.oracle_only:
-                    stats["failures" if "failure" in ref else "reference"] += 1
+                    stats[entry["oracle"]] += 1
                     continue
-                published = {} if group == "steel" else None
-                if not private and args.skip_uncaptured and "failure" in ref:
-                    out, et = {}, 0
-                elif not private:
-                    for inputs in ("system_inputs", "solve_times"):
-                        if inputs in ref:
-                            job = dict(job, **{inputs: ref.pop(inputs)})
-                    out, et = attempt(job, "rust", args, folder, published)
-                seconds[1] += et
-                status, why = classify(ref, out)
-                stats[status] += 1
-                entry = {
-                    "name": name,
-                    "key": key,
-                    "status": status,
-                    "reason": why,
-                    "reference": rt,
-                    "engine": et,
-                    "reference_error": ref.get("error", {}).get("kind"),
-                    "oracle_failure": ref.get("failure"),
-                }
-                metrics(ref, out, entry, args.work)
-                if group == "random-review" and (
-                    analytic := check_cancellation(name, ref, out)
-                ):
-                    entry["analytic"] = analytic
-                    if (
-                        analytic["rust"] == "wrong"
-                        and entry["claims"] is not None
-                        and 1 not in entry["claims"]["wrong"]
-                    ):
-                        entry["claims"]["wrong"].append(1)
-                if not private and entry["user_reason"] == "output bytes unavailable":
-                    # Legacy caches store just hashes. Replay without
-                    # replacing the original observation or timings.
-                    attempt(job, "python", args, folder)
-                    metrics(ref, out, entry, args.work)
-                if not private and entry["user"] == "different":
-                    candidate = equivalence.alternate_candidate(
-                        ref, out, entry["before_difference"]
-                    )
-                    if candidate and verify_other_optimum(
-                        job, folder, args, ref, candidate
-                    ):
-                        entry["user"] = "alternate"
-                if published:
-                    entry["published"] = published
-                    entry["same_csv"] = (
-                        ref.get("files", {}).get("gams/results.csv")
-                        == out["files"]["gams/results.csv"]
-                    )
-                if private:
-                    entry = {
-                        k: entry[k]
-                        for k in (
-                            "name",
-                            "status",
-                            "reference",
-                            "engine",
-                            "before_difference",
-                            "claims",
-                            "user",
-                        )
-                    }
-                    if entry["before_difference"]:
-                        entry["before_difference"] = "different"
-                    why = ""
-                claims = entry["claims"]
+                seconds[1] += entry["engine"]
+                stats[entry["status"]] += 1
                 users[entry["user"]] += 1
-                if claims is not None:
+                if entry["claims"] is not None:
                     audited += 1
-                    wrong += bool(claims["wrong"])
-                if private and claims is not None:
-                    entry["claims"] = {k: len(v) for k, v in claims.items()}
-                if claims and any(claims.values()):
-                    print(name, "check claims", entry["claims"], flush=True)
+                    wrong += bool(entry["claims"]["wrong"])
                 print(json.dumps(entry), file=log, flush=True)
-                if args.verbose and (status != "equal" or args.verbose > 1):
-                    print(name, status, why, flush=True)
-                if args.verbose and not private and entry["user"] == "different":
-                    print(name, "user difference", entry["user_reason"], flush=True)
-                if args.verbose > 1 and not private:
-                    print(job["source"], "\nPython", ref, "\nRust", out)
-                del ref, out
         if users:
             print(
                 group,
