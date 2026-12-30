@@ -502,10 +502,7 @@ pub fn solve(
     {
         let seconds =
             p.options.get("reslim").copied().unwrap_or(60.) - started.elapsed().as_secs_f64();
-        if crate::auglag::improving_direction(p, s, &result, seconds) {
-            result.model_status = 7;
-            result.solve_status = 4;
-        }
+        result = crate::auglag::refined(p, s, result, seconds)?;
     }
     Ok(result)
 }

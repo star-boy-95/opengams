@@ -526,37 +526,49 @@ impl Model<'_> {
     }
 }
 
-/// A small residual in the optimality equations can hide a real gain
-/// along a nearly flat, unbounded direction. A feasible witness refutes
-/// the proposed optimum even if the second search itself will not finish.
-pub(crate) fn improving_direction(
-    p: &Problem,
-    stmt: &Solve,
-    solution: &Solution,
-    seconds: f64,
-) -> bool {
-    if solution.primal.len() != p.cols.len() || p.cols.is_empty() || seconds <= 0. {
-        return false;
+/// Correct a local optimum of another solver in the original units, or
+/// withhold it: a small residual in the optimality equations can hide a
+/// real gain along a nearly flat, unbounded direction. Every point that
+/// replaces the first one has passed all checks of this solver.
+pub(crate) fn refined(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Result<Solution> {
+    if first.primal.len() != p.cols.len() || p.cols.is_empty() || seconds <= 0. {
+        return Ok(first);
     }
     let clock = Clock {
         started: Instant::now(),
         seconds,
     };
-    let m = Model::new(p, stmt.maximize);
-    let x = &solution.primal;
+    let limit = p.options.get("iterlim").copied().unwrap_or(100000.) as i32;
+    let m = Model::new(p, s.maximize);
     if m.obj.row.is_none() {
-        return false;
+        return Ok(first);
     }
-    if let Some(error) = m.balance_error(x, &solution.duals)
-        && error > 0.
-    {
-        return m
-            .centered_value(x)
-            .is_some_and(|value| error > TOL * value.abs().max(1.));
+    let solver = first.solver.clone();
+    let mut out = m.refine(first, &clock, limit, s)?;
+    out.solver = solver;
+    if out.model_status == 2 && m.improving_direction(&out, &clock) {
+        out.model_status = 7;
+        out.solve_status = 4;
     }
-    m.nearby(x, &clock).is_some_and(|trial| {
-        m.improves(x, &trial, TOL) == Some(true) && verify::supports(p, &trial)
-    })
+    Ok(out)
+}
+
+impl Model<'_> {
+    /// A feasible witness refutes the proposed optimum even if the
+    /// second search itself will not finish.
+    fn improving_direction(&self, solution: &Solution, clock: &Clock) -> bool {
+        let x = &solution.primal;
+        if let Some(error) = self.balance_error(x, &solution.duals)
+            && error > 0.
+        {
+            return self
+                .centered_value(x)
+                .is_some_and(|value| error > TOL * value.abs().max(1.));
+        }
+        self.nearby(x, clock).is_some_and(|trial| {
+            self.improves(x, &trial, TOL) == Some(true) && verify::supports(self.p, &trial)
+        })
+    }
 }
 
 pub(crate) fn supported(p: &Problem, x: &[f64]) -> bool {
