@@ -343,6 +343,36 @@ impl System {
         Ok((wanted.iter().all(Option::is_none) && point != x).then_some(point))
     }
 
+    /// If only the equation of a free objective is nonlinear, a linear
+    /// program decides whether the others have a solution.
+    fn linear_feasibility(&mut self, p: &Problem, s: &Solve) -> Option<Vec<f64>> {
+        let (objective, _) = self.problem.objective?;
+        let v = &p.cols[objective];
+        let mut own = p.rows.iter().filter(|r| r.sense != "n");
+        if v.lo.is_finite()
+            || v.up.is_finite()
+            || own.clone().filter(|r| r.affine.is_none()).count() != 1
+            || own.any(|r| {
+                let affine = r.affine.as_ref();
+                r.affine.is_none() && r.sense != "e"
+                    || affine.is_some_and(|a| a.terms.contains_key(&objective))
+            })
+        {
+            return None;
+        }
+        let mut linear = p.clone();
+        linear.rows.retain(|r| r.affine.is_some() && r.sense != "n");
+        (linear.cols[objective].lo, linear.cols[objective].up) = (0., 0.);
+        let seconds = 0.5 * self.remaining();
+        linear.options.insert("reslim".into(), seconds);
+        let stmt = Solve {
+            kind: "lp".into(),
+            ..s.clone()
+        };
+        let found = crate::linear::solve(&linear, &stmt, "highs").ok()?;
+        (found.model_status == 1 && found.primal.len() == p.cols.len()).then_some(found.primal)
+    }
+
     /// A local infeasibility verdict makes no claim to a neighborhood
     /// with a verified solution. Check rounding over the full bounds.
     fn infeasibility(&mut self, p: &Problem, x: &[f64]) -> Result<(u8, u8)> {
@@ -561,14 +591,13 @@ pub fn solve(
             result = search.retry(result)?;
         }
     }
+    let left = || p.options.get("reslim").copied().unwrap_or(60.) - started.elapsed().as_secs_f64();
     if s.kind != "cns"
         && p.cols.len() <= 16
         && p.rows.len() <= local::SMALL
         && crate::proof::constant_objective(p).is_none()
     {
-        let seconds =
-            p.options.get("reslim").copied().unwrap_or(60.) - started.elapsed().as_secs_f64();
-        result = crate::auglag::refined(p, s, result, seconds);
+        result = crate::auglag::refined(p, s, result, left());
     }
     if s.kind != "cns" && !quadratic::supports(p, &result) {
         result.model_status = 7;
@@ -708,6 +737,18 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
     {
         c = system.polished(p, &point)?;
     }
+    let mut feasible = false;
+    if c.status == 2
+        && system.remaining() > 0.
+        && let Some(point) = system.linear_feasibility(p, s)
+    {
+        // The rows have a solution, which IPOPT did not find.
+        feasible = true;
+        let next = system.polished(p, &point)?;
+        if matches!(next.status, 0 | 1 | 6) {
+            c = next;
+        }
+    }
     let found = system.minimum_in_units(p, s, &mut c)?;
     let undefined = c.status == 0 && undefined_free_row(p, &c.primal);
     let (model_status, solve_status, levels) = if let Some(levels) = found {
@@ -729,6 +770,7 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
             // final iterate without treating it as a stationary point.
             -2 | 3 | 4 | 6 => (12, 4),
             2 if system.repaired(&c.primal)?.is_some() => (7, 4),
+            2 if feasible => (6, 4),
             2 => system.infeasibility(p, &c.primal)?,
             status => {
                 return Err(Diagnostic::gap(
@@ -750,12 +792,31 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
         let levels = primal::levels(p, &c.primal);
         (ms, ss, levels)
     };
+    solution(
+        p,
+        s,
+        c,
+        (model_status, solve_status),
+        levels,
+        system.iterations,
+    )
+}
+
+/// Marginals are derivatives of the objective in the model's own sense.
+fn solution(
+    p: &Problem,
+    s: &Solve,
+    c: Candidate,
+    (model_status, solve_status): (u8, u8),
+    levels: Vec<f64>,
+    iterations: i32,
+) -> Result<Solution> {
     let mut solution = Solution {
         solver: "ipopt".into(),
         model_status,
         solve_status,
         levels,
-        iterations: system.iterations,
+        iterations,
         ..Default::default()
     };
     let sign = if s.maximize { -1. } else { 1. };
@@ -785,6 +846,46 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
 mod tests {
     use super::*;
     use crate::{Job, run};
+
+    /// A table as close as possible to `cells` whose row and column sums
+    /// agree, and the model status and objective of that solve.
+    pub(crate) fn balanced(n: usize, cells: &str, term: &str, more: &str) -> (u64, f64) {
+        let out = run(&Job {
+            source: format!(
+                "set i /s0*s{n}/; alias(i,j); parameter t(i,j) /{cells}/;
+                positive variable x(i,j); variable z; equations o,b(i);
+                o.. z=e=sum((i,j)$t(i,j),{term});
+                b(i).. sum(j$t(i,j),x(i,j))=e=sum(j$t(j,i),x(j,i));
+                {more} x.l(i,j)=t(i,j); model m/all/; option nlp=ipopt;
+                solve m using nlp min z;"
+            ),
+            ..Default::default()
+        });
+        let result = &out["solves"][0];
+        let status = result["model_status"].as_u64();
+        (
+            status.unwrap_or_else(|| panic!("{out}")),
+            result["objective"].as_f64().unwrap_or(f64::NAN),
+        )
+    }
+
+    #[test]
+    fn linear_rows_with_a_solution_are_not_called_infeasible() {
+        if !ipopt::available() {
+            return;
+        }
+        let cells = "s0.s1 2.91981e+06, s0.s3 6.60607e+06, s1.s1 2.87209e+07,
+                s1.s2 5.07725e+06, s1.s3 3.42812e+06, s2.s1 5.11051e+06,
+                s2.s2 4.06429e+08, s2.s3 236.077, s3.s0 9.4703e+06,
+                s3.s1 547117";
+        let (status, _) = balanced(3, cells, "sqr(x(i,j)-t(i,j))", "");
+        assert!(!matches!(status, 4 | 5), "{status}");
+        // The total cannot be above 5e8 and below 4e8.
+        let more = "equations u,v; u.. sum((i,j)$t(i,j),x(i,j))=g=5e8;
+            v.. sum((i,j)$t(i,j),x(i,j))=l=4e8;";
+        let (status, _) = balanced(3, cells, "sqr(x(i,j)-t(i,j))", more);
+        assert_eq!(status, 5);
+    }
     #[test]
     fn vanishing_step_in_an_ill_scaled_valley_keeps_the_iterate_without_approval() {
         if !ipopt::available() {
