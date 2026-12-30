@@ -28,6 +28,7 @@ import equivalence
 import gaps
 import listings
 import output_files
+import snapshots
 import steel
 from claims import audit
 from controlled import scratch
@@ -143,6 +144,8 @@ def cases(group, args):
 
 def diff(a, b, relaxed=False, path=""):
     """First differing observation. Never compare JSON numbers with Python's == alone."""
+    if a is b:
+        return
     if (
         isinstance(a, (int, float))
         and not isinstance(a, bool)
@@ -264,9 +267,12 @@ class Runner:
             # Once the final reply has arrived, a large recording need
             # not keep the worker's heap while decoding both snapshots.
             # Host requests are objects and must keep the worker alive.
+            line = line.replace(self.root, b"<work>")
             if self.release_on_reply:
                 self.close()
-            line = line.replace(self.root, b"<work>")
+                text = line.decode()
+                del line
+                return snapshots.loads(text)
         return json.loads(line)
 
     def hosted(self, result, managed_io=False):
@@ -498,7 +504,9 @@ def private_reference(folder, out):
         timing.write_text(str(seconds))
         return {}, seconds
     with gzip.open(cache, "rt") as stream:
-        return json.load(stream)
+        text = stream.read()
+    ref, seconds = snapshots.loads(text, [out, None])
+    return ref, seconds
 
 
 def metrics(ref, out, observed, work):
