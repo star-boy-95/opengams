@@ -15,7 +15,7 @@ from typing import Any, Callable, Container, Iterable, Iterator, Mapping, Option
 from opengams.errors import ModelError, OpenGAMSError
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, additive_constant, remap_columns
 from opengams.lang.limits import has_limit
-from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_interval
+from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_gradient, precise_interval, precise_row, seen_slopes
 
 
 INF = float("inf")
@@ -1031,6 +1031,42 @@ def _bulk_checks(problem: OptimizationProblem, x: Sequence[float], checks: _Chec
     return unresolved(checks, x)
 
 
+def written_gradient(eq: EquationIR, x: Sequence[float]) -> Optional[dict[int, float]]:
+    """Slopes of the graph used to enclose the residual. Keep callback-only rows on their own evaluator."""
+    node = eq.exact() if eq.exact is not None else eq.nl_node
+    if node is None:
+        return eq.eval_residual(x)[1]  # type: ignore[arg-type]
+    return _with_seen_slopes(eq, node, x, precise_gradient(node, x))
+
+
+def _with_seen_slopes(
+    eq: EquationIR, node: NLNode, x: Sequence[float], grad: Optional[dict[int, float]]
+) -> Optional[dict[int, float]]:
+    """Fill in slopes that the graph leaves open: all of them if grad is None, else those that are 0, as at a kink."""
+    if grad is not None and all(grad.values()):
+        return grad
+    if grad is None and eq.nl_node is None and eq.nl_eval is None:
+        row = affine_intervals(node, {})
+        if row is not None:
+            return {j: lo if lo > 0 else hi for j, (lo, hi) in row[1].items() if j >= 0 and (lo > 0 or hi < 0)}
+    try:
+        solver = eq.eval_residual(x)[1]  # type: ignore[arg-type]
+    except (OpenGAMSError, ArithmeticError, ValueError):
+        return grad
+    seen = seen_slopes(node, x, {col: g for col, g in solver.items() if grad is None or grad.get(col) == 0.0})
+    return grad if seen is None else {**(grad or {}), **seen}
+
+
+def _unit_slope(eq: EquationIR) -> Optional[int]:
+    """A variable alone on one side and absent from the other has slope of magnitude one."""
+    node = eq.exact() if eq.exact is not None else None
+    if type(node) is NLBinOp and node.op in ("+", "-"):
+        for var, other in ((node.left, node.right), (node.right, node.left)):
+            if type(var) is NLVar and var.col not in other.referenced_vars():
+                return var.col
+    return None
+
+
 def _square_limits(problem: OptimizationProblem, x: Sequence[float], last_digit: bool) -> _Checks:
     for eq in problem.equations:
         if not is_defined(eq, x):
@@ -1038,11 +1074,31 @@ def _square_limits(problem: OptimizationProblem, x: Sequence[float], last_digit:
             continue
         if eq.sense == EqSense.FREE:
             continue
-        grad = eq.eval_residual(x)[1]  # type: ignore[arg-type]
-        allowed = min(STRICT_TOLERANCE, _float_slack(eq, grad, x))
-        if last_digit:
-            allowed += sum(abs(g) * math.ulp(x[col]) for col, g in grad.items()
-                           if problem.variables[col].lower < problem.variables[col].upper)
+        if not last_digit and _unit_slope(eq) is not None:
+            allowed = STRICT_TOLERANCE
+        else:
+            grad = written_gradient(eq, x)
+            if grad is None:
+                allowed = 0.0
+            elif not grad:
+                # A genuinely constant original row keeps its absolute
+                # tolerance. A variable term cancelled to zero cannot
+                # borrow a spurious nonzero slope from the solver.
+                node = eq.exact() if eq.exact is not None else eq.nl_node
+                folded = eq.eval_residual(x)[1]  # type: ignore[arg-type]
+                spurious = any(g and problem.variables[col].lower < problem.variables[col].upper for col, g in folded.items())
+                allowed = 0.0 if spurious and node is not None and node.referenced_vars() else STRICT_TOLERANCE
+                if last_digit and allowed:
+                    grad = folded
+            elif not any(grad.values()):
+                allowed = 0.0
+            else:
+                # A zero slope must not inflate the scale through a large level.
+                nonzero = {col: g for col, g in grad.items() if g}
+                allowed = min(STRICT_TOLERANCE, _float_slack(eq, nonzero, x))
+            if last_digit and grad:
+                allowed += sum(abs(g) * math.ulp(x[col]) for col, g in grad.items()
+                               if problem.variables[col].lower < problem.variables[col].upper)
         limits = (-INF if eq.sense == EqSense.LE else -allowed, INF if eq.sense == EqSense.GE else allowed)
         yield eq, limits
 
@@ -1113,7 +1169,7 @@ def zero_tolerance(
     own = variables[eq.pair_col] if eq.pair_col >= 0 else None
     if own is not None and own.lower == own.upper:
         own = None
-    if own is None and _is_constant(eq, variables):
+    if own is None and not any(variables[j].lower < variables[j].upper for j in grad) and _is_constant(eq, variables):
         return tol
     unfixed = [(abs(g), variables[col]) for col, g in grad.items() if variables[col].lower < variables[col].upper]
     limit = step(own) if own is not None else tol
@@ -1122,7 +1178,16 @@ def zero_tolerance(
         move = max(move, abs(grad.get(own.col, 0.0)) * limit)
     if move == 0.0:
         move = max((g * min(step(v), limit) for g, v in unfixed), default=0.0)
-    return min(tol, move)
+    allowed = min(tol, move)
+    if own is not None:
+        # A different free variable can excuse only a residual small
+        # compared with terms actually present at this point.
+        change = abs(grad.get(own.col, 0.0)) * limit
+        if allowed > change:
+            # Intermediate terms may cancel entirely in the written row.
+            largest = max([abs(eq.rhs), *(abs(g * x[col]) for col, g in grad.items())])
+            allowed = min(allowed, max(change, tol * largest, 1e-3 * tol))
+    return allowed
 
 
 def complementarity_failures(
@@ -1176,13 +1241,35 @@ def _failures(
         var = problem.variables[eq.pair_col] if eq.pair_col >= 0 else None
         if var is not None and var.lower == var.upper:
             continue
-        low, high = residual_interval(eq, x)
+        # If one term alone earns the absolute limit, no other partial can raise it.
+        allowed = 0.0
+        col = _unit_slope(eq) if not last_digit else None
+        if col is not None:
+            v = problem.variables[col]
+            if (var is None or var.upper - var.lower >= 1000 * tol) and v.upper - v.lower >= 1000 * tol and (
+                v is var or v.lower < x[col] < v.upper and (var is None or abs(x[col]) >= 1)
+            ):
+                allowed = tol
+        written: Optional[dict[int, float]] = {}
+        node = eq.exact() if not allowed and eq.nl_node is not None and eq.exact is not None else None
+        if node is not None:
+            (low, high), written = precise_row(node, x, None if last_digit else tol)
+            if not allowed and (last_digit or low <= tol and high >= -tol) and not low == high == 0.0:
+                known = 0.0 if written is None or last_digit else zero_tolerance(eq, written, x, problem.variables, tol)
+                if not -known <= low <= high <= known:  # each slope that is looked up costs an evaluation of the row
+                    written = _with_seen_slopes(eq, node, x, written)
+        else:
+            low, high = residual_interval(eq, x)
         if low == high == 0.0:  # floats may have no value or slope there
             rows.append((eq, {}))
             continue
-        grad = eq.eval_residual(x)[1]  # type: ignore[arg-type]
+        if not allowed and (last_digit or low <= tol and high >= -tol):
+            if node is None:
+                written = written_gradient(eq, x)
+            if written is not None:
+                allowed = zero_tolerance(eq, written, x, problem.variables, tol)
+        grad = written or {}
         rows.append((eq, grad))
-        allowed = zero_tolerance(eq, grad, x, problem.variables, tol)
         if last_digit:
             allowed += sum(abs(g) * math.ulp(x[col]) for col, g in grad.items()
                            if problem.variables[col].lower < problem.variables[col].upper)
@@ -1200,6 +1287,9 @@ def _failures(
                 bound = var.lower if high > allowed else var.upper
                 if x[var.col] != bound:
                     held[var.col] = bound, max(low, -high)
+            continue
+        if written is None:
+            yield 0.0, f"Cannot enclose the slope of {eq.full_name}"
             continue
         if verdict is None:
             yield 0.0, f"{eq.full_name} is between {low:.3e} and {high:.3e}, too uncertain to check it"

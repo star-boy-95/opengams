@@ -74,6 +74,10 @@ _SMALL = 500
 # Iteration cap of a local solve
 _LOCAL_ITERS = 200
 
+# Iterations before the own search has a turn on a model that it can solve
+_FIRST_ITERS = 500
+_OWN = "solved through its dual instead, where a duality gap proves the optimum"
+
 _DENSE = 2000
 
 
@@ -253,6 +257,7 @@ class _Session:
         import numpy as np
 
         from opengams.solvers.nlsystem import CompiledNLSystem
+        from opengams.solvers.separable import Separable
 
         self.problem = problem
         self.deadline = deadline
@@ -274,6 +279,7 @@ class _Session:
         self.ub = np.array([v.upper for v in problem.variables])
         self.cl = np.array([-math.inf if s == EqSense.LE else 0.0 for s in senses])
         self.cu = np.array([math.inf if s == EqSense.GE else 0.0 for s in senses])
+        self.separable = Separable.of(self.system, (self.lb, self.ub, self.cl, self.cu))
 
     def _run(self, x0: Any, bound_relax: float, local: bool) -> _Run:
         system = self.system
@@ -420,6 +426,141 @@ class _Session:
                     yield point
                     break
 
+    def _slopes(self, run: _Run) -> Any:
+        """Slopes of the Lagrangian. The largest terms come first, so that they cancel before a small one is rounded away."""
+        import numpy as np
+
+        t = self.system
+        terms = run.info["mult_g"][t.jac_rows] * t.raw_jacobian(run.x)
+        order = np.argsort(-np.abs(terms), kind="stable")
+        total = np.zeros(t.n)
+        with np.errstate(all="ignore"):
+            np.add.at(total, t.jac_cols[order], terms[order])
+            return total + (t.gradient(run.x) - run.info["mult_x_L"] + run.info["mult_x_U"])
+
+    def _allowance(self, x: Any) -> float:
+        import numpy as np
+
+        size = abs(self.system.objective(x))
+        if self.separable is not None:  # a constant in the objective does not count
+            size = min(size, float(np.abs(self.separable.slope(x)) @ np.maximum(1.0, np.abs(x))))
+        return max(_OBJ_TOL, 1e-9 * size)
+
+    def _is_noise(self, run: _Run) -> bool:
+        """Whether the multipliers are so large that rounding hides slopes of the objective that matter."""
+        import numpy as np
+
+        t = self.system
+        prices = np.abs(run.info["mult_g"])
+        prices[t.jac_rows[t.jac_cols == t.obj_col]] = 0.0  # that is the slope of the objective itself
+        with np.errstate(all="ignore"):
+            size = np.bincount(t.jac_cols, weights=prices[t.jac_rows] * np.abs(t.raw_jacobian(run.x)), minlength=t.n)
+            return not np.all(np.finfo(float).eps * size * np.abs(run.x) <= self._allowance(run.x))
+
+    def _with_prices(self, run: _Run, prices: Any, at_lower: Any, at_upper: Any) -> _Run:
+        """The same point with these multipliers of the rows. Those of the bounds that it is at follow from the slopes."""
+        import numpy as np
+
+        none = np.zeros(self.system.n)
+        new = replace(run, info={**run.info, "mult_g": prices, "mult_x_L": none, "mult_x_U": none})
+        slopes = self._slopes(new)
+        new.info["mult_x_L"] = np.where(at_lower, np.maximum(slopes, 0.0), 0.0)
+        new.info["mult_x_U"] = np.where(at_upper, np.maximum(-slopes, 0.0), 0.0)
+        return new
+
+    def _with_small_prices(self, run: _Run) -> Optional[_Run]:
+        """The same point with the smallest multipliers that fit its slopes, or None if they show that it is no optimum."""
+        import numpy as np
+
+        t, x = self.system, run.x
+        if max(t.m, t.n) > _DENSE or t.m * t.n > _DENSE**2 // 4:
+            return None
+        goal = np.flatnonzero(t.jac_cols == t.obj_col)
+        if len(goal) != 1:
+            return None
+        a = np.zeros((t.m, t.n))
+        a[t.jac_rows, t.jac_cols] = t.raw_jacobian(x)
+        row = t.jac_rows[goal[0]]
+        price = -t.obj_sign / a[row, t.obj_col]
+        lam, size = run.info["mult_g"], np.maximum(1.0, np.abs(x))
+        used = (self.cl == self.cu) | (lam != 0) & (np.abs(lam * t.constraints(x)) <= _OBJ_TOL)
+        used[row] = False
+        at_lower, at_upper = x - self.lb <= 1e-7 * size, self.ub - x <= 1e-7 * size
+        free = ~at_lower & ~at_upper
+        free[t.obj_col] = False
+        with _one_thread():
+            try:
+                fit = np.linalg.lstsq((a * size)[np.ix_(used, free)].T, -(price * a[row] * size)[free], rcond=1e-13)[0]
+            except np.linalg.LinAlgError:
+                return None
+        prices = np.zeros(t.m)
+        prices[used], prices[row] = fit, price
+        if np.any(prices[np.isinf(self.cu)] > 0) or np.any(prices[np.isinf(self.cl)] < 0):
+            return None
+        small = self._with_prices(run, prices, at_lower, at_upper)
+        left = float((np.abs(self._slopes(small)) * size).max())
+        flat = left <= 1e-6 * max(1.0, abs(t.objective(x))) or self._dual_bound(small, size) <= self._allowance(x)
+        return small if flat and not self._is_noise(small) else None
+
+    def own_optimum(self, x: Any) -> Optional[_Run]:
+        """The optimum of a separable convex model with linear rows, if a duality gap proves it. Searched from x, then from the start."""
+        import numpy as np
+
+        start = np.array([v.initial for v in self.problem.variables])
+        return self._own_optimum(x) or (None if np.array_equal(x, start) else self._own_optimum(start))
+
+    def _own_optimum(self, x: Any) -> Optional[_Run]:
+        import numpy as np
+
+        if self.separable is None or not np.all(np.isfinite(x)):
+            return None
+        with _one_thread(), np.errstate(all="ignore"):
+            found = self.separable.search(x, self.deadline)
+        if found is None:
+            return None
+        point, prices = found
+        run = _Run(point, {"status": _SOLVED, "status_msg": _OWN}, 0, 0.0)
+        run = self._with_prices(run, prices, point <= self.lb, point >= self.ub)
+        return run if self._is_proven(run) else None
+
+    def _is_proven(self, run: _Run) -> bool:
+        """Whether the duality gap closes at this very point, and the rows hold so exactly that they cannot contradict each other."""
+        import numpy as np
+
+        with np.errstate(all="ignore"):
+            closed = self._dual_bound(run, np.maximum(1.0, np.abs(run.x))) <= self._allowance(run.x)
+        return closed and is_solution(self.problem, run.x.tolist(), 1e-9, 1e-14) and self._remainders_are_small(run.x)
+
+    def _remainders_are_small(self, x: Any) -> bool:
+        """Whether no cell can change the objective noticeably by taking up what its rows miss. 1e-3 is nothing in a
+        row of 1e11, but everything for a cell of 1e-3 in it."""
+        own, values, allowance = self.separable, x.tolist(), self._allowance(x)
+        curvature = own.curvature(x) if own is not None else None
+        if own is None or curvature is None:
+            return False
+        slope = abs(own.slope(x))
+        for i, eq in enumerate(self.system.rows):
+            excess = _excess(eq, values)[0] if i != own.row else 0.0
+            if excess > 0:
+                for j, a in eq.linear_coeffs.items():
+                    step = excess / abs(a) if a and self.lb[j] < self.ub[j] else 0.0
+                    if not step * (slope[j] + 0.5 * curvature[j] * step) <= allowance:
+                        return False
+        return True
+
+    def fill(self, result: SolveResult, run: _Run) -> None:
+        problem = self.problem
+        result.primal = x = run.x.tolist()
+        result.equation_levels = [_equation_level(eq, x) for eq in problem.equations]
+        if problem.problem_type != ProblemType.CNS:
+            result.objective_value = x[problem.objective_col]
+            # GAMS marginals are d(objective)/d(rhs) in the model's own sense
+            sign = 1.0 if problem.sense == ObjSense.MIN else -1.0
+            result.duals = [0.0] * problem.num_eqs
+            for eq, lam in zip(self.system.rows, run.info["mult_g"].tolist()):
+                result.duals[eq.row] = -sign * lam
+            result.reduced_costs = (sign * (run.info["mult_x_L"] - run.info["mult_x_U"])).tolist()
+
     def _dual_bound(self, run: _Run, scale: Any) -> float:
         """Bound improvement within 1000 times the scale by convexity and weak duality."""
         import numpy as np
@@ -430,16 +571,22 @@ class _Session:
                 or np.any(lo < 0) or np.any(up < 0)):
             return math.inf
         curvature = t.convex_curvature(x, lam)
+        if curvature is None and self.separable is not None:
+            curvature = self.separable.curvature(x)
         if curvature is None:
             return math.inf
         gap = np.abs(lam * t.constraints(x)).sum()
         for mult, bound in ((lo, self.lb), (up, self.ub)):
             used = mult != 0
             gap += np.dot(mult[used], np.abs(x[used] - bound[used]))
-        residual = t.gradient(x) - lo + up
-        np.add.at(residual, t.jac_cols, lam[t.jac_rows] * t.raw_jacobian(x))
+        residual = self._slopes(run)
         reach = np.minimum(1e3 * scale, np.maximum(x - self.lb, self.ub - x))
         slope = np.abs(residual)
+        # Curvature at a point says nothing about an optimum far away, as of exp(-x), nor does a trace of it at an inflection
+        own = self.separable
+        if own is not None and not t.is_quadratic and (np.any((slope > 1e-6 * curvature * scale)[t.hess_rows]) or any(
+                own.curvature(np.clip(x + step * scale, self.lb, self.ub)) is None for step in (-1.0, -0.01, 0.01, 1.0))):
+            return math.inf
         # r*d + c*d**2/2 is never below -r**2/(2*c), however far d goes
         with np.errstate(all="ignore"):
             floor = np.where(curvature >= np.finfo(float).tiny, 0.5 * slope * (slope / curvature), math.inf)
@@ -752,6 +899,15 @@ class _Session:
         return result
 
     def confirm_minimum(self, run: _Run, found_elsewhere: bool = False) -> tuple[_Run, bool, str]:
+        """The point if it is confirmed, or a better one, or an own optimum that is proven and as good."""
+        self.spare: Optional[_Run] = None
+        best, confirmed, doubt = self._confirm_minimum(run, found_elsewhere)
+        own, value = self.spare, self.system.objective
+        if not confirmed and own is not None and value(own.x) <= value(best.x) + self._allowance(own.x):
+            return own, True, ""
+        return best, confirmed, doubt
+
+    def _confirm_minimum(self, run: _Run, found_elsewhere: bool) -> tuple[_Run, bool, str]:
         """No feasible point with an objective lower by more than _OBJ_TOL was found
         along a continuous descent path from here.
 
@@ -771,6 +927,25 @@ class _Session:
             self.weak = False
             if self._dual_bound(run, scale) <= _OBJ_TOL:
                 return run, True, ""
+            own = self.own_optimum(run.x)
+            if own is not None:
+                lower, allowance = system.objective(own.x) - system.objective(run.x), self._allowance(own.x)
+                if lower < -allowance:
+                    self.found_descent = True
+                    return own, True, ""
+                noise = self._is_noise(run)
+                same = self._with_prices(run, own.info["mult_g"], run.x - self.lb <= 1e-7 * scale, self.ub - run.x <= 1e-7 * scale)
+                if self._is_proven(same):
+                    return same if noise else run, True, ""
+                # A convex quadratic model has no better optimum elsewhere: what is lower only misses its rows or bounds
+                if system.is_quadratic if lower > allowance else noise:
+                    return own, True, ""
+                self.spare = own
+            if self._is_noise(run):
+                small = self._with_small_prices(run)
+                if small is None:
+                    return run, False, "the multipliers are so large that rounding hides the slope of the objective"
+                run = small
             if self.iterations >= self.iterlim or time.perf_counter() >= self.deadline:
                 return run, False, "limit reached before checking for descent"
             try:
@@ -1051,6 +1226,42 @@ def recheck_minimum(
     return confirmed and best is run, session.found_descent and moved
 
 
+def _excess(eq: EquationIR, x: list[float]) -> tuple[float, list[float]]:
+    """By how much a linear row is missed, and its terms."""
+    terms = [-eq.rhs, *(a * x[j] for j, a in eq.linear_coeffs.items())]
+    excess = math.fsum(terms)
+    return abs(excess) if eq.sense == EqSense.EQ else excess if eq.sense == EqSense.LE else -excess, terms
+
+
+def is_solution(problem: OptimizationProblem, x: list[float], floor: float = 1e-7, share: float = 1e-12) -> bool:
+    """Whether the linear rows hold up to rounding. Their ordinary tolerance could hide that they contradict each other."""
+    for eq in problem.equations:
+        if eq.is_linear and eq.sense != EqSense.FREE:
+            excess, terms = _excess(eq, x)
+            # A cell that shrank to 0 still carries the rounding of what it was
+            size = max([*map(abs, terms), *(abs(a * problem.variables[j].initial) for j, a in eq.linear_coeffs.items())])
+            if excess > max(floor, share * size):
+                return False
+    return verify_primal_feasibility(problem, x, feas_tol=1e-6)[0]
+
+
+def own_optimum(problem: OptimizationProblem, first: SolveResult, x: list[float]) -> Optional[SolveResult]:
+    """The proven optimum of a separable convex model with linear rows, for what another solver did not settle."""
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    started = time.perf_counter()
+    session = _Session(problem, started + float(problem.options.get("reslim", 60.0)))  # type: ignore[arg-type]
+    run = session.own_optimum(np.array(x))
+    if run is None:
+        return None
+    result = replace(first, solve_status=SolveStatus.NORMAL_COMPLETION, model_status=ModelStatus.LOCALLY_OPTIMAL, rejected=False,
+                     message=f"{first.message}; {_OWN}")
+    session.fill(result, run)
+    return result
+
+
 def strict_retry_options(problem: OptimizationProblem) -> dict[str, object]:
     # Discourage steps away from bounds that worsen the equations, except during restoration.
     own = problem.options.get("ipopt_options")
@@ -1212,16 +1423,26 @@ class IPOPTSolver(SolverBackend):
         session = _Session(problem, math.inf)
         # Compiling the equations is model generation, which reslim does not limit in GAMS either
         deadline = session.deadline = time.perf_counter() + float(problem.options.get("reslim", 60.0))  # type: ignore[arg-type]
-        run = session.solve(np.array([v.initial for v in problem.variables]))
+        start, limit = np.array([v.initial for v in problem.variables]), session.iterlim
+        if session.separable is not None:
+            session.iterlim = min(limit, _FIRST_ITERS)
+        run = session.solve(start)
+        capped = run.status == _MAX_ITERATIONS and limit > session.iterlim == session.iterations
+        own = session.own_optimum(run.x) if capped or run.status not in (_SOLVED, _MAX_ITERATIONS) else None
+        session.iterlim = limit
+        if own is None and capped:
+            run = session.solve(start)
         # "Acceptable", or only feasible in a square model, can still be polished to full convergence. Never certify those.
-        if not is_cns and run.status in (_ACCEPTABLE, _SQUARE_FEASIBLE) and session.iterations < session.iterlim and time.perf_counter() < deadline:
+        if own is None and not is_cns and run.status in (_ACCEPTABLE, _SQUARE_FEASIBLE) and session.iterations < session.iterlim and time.perf_counter() < deadline:
             polished = session.solve(run.x.copy(), local=True)
             if polished.status == _SOLVED:
                 run = polished
         tiny_steps = run.status == _TINY_STEP
         certified = run.status in ((_SOLVED, _ACCEPTABLE, _SQUARE_FEASIBLE) if is_cns else (_SOLVED,))
         doubt = ""
-        if certified and not is_cns:
+        if own is not None:
+            run, tiny_steps, certified = own, False, True
+        elif certified and not is_cns:
             run, certified, doubt = session.confirm_minimum(run)
 
         x = run.x.tolist()
@@ -1233,6 +1454,8 @@ class IPOPTSolver(SolverBackend):
             feasible, max_viol, why = verify_primal_feasibility(problem, x, feas_tol=1e-6)
             if not feasible:
                 certified = False
+                if is_cns and 0.0 < max_viol <= 1e-6:
+                    doubt = why
                 message += f"; original-equation check failed (max violation={max_viol:.3e}): {why}"
 
         if certified:
@@ -1261,16 +1484,7 @@ class IPOPTSolver(SolverBackend):
         )
         # On an initial evaluation error IPOPT echoes the input buffers, including any previous objective.
         if all(map(math.isfinite, x)) and not (solve_status == SolveStatus.EVALUATION_ERROR and not session.iterations):
-            result.primal = x
-            result.equation_levels = [_equation_level(eq, x) for eq in problem.equations]
-            if not is_cns:
-                result.objective_value = x[problem.objective_col]
-                # GAMS marginals are d(objective)/d(rhs) in the model's own sense
-                sign = 1.0 if problem.sense == ObjSense.MIN else -1.0
-                result.duals = [0.0] * problem.num_eqs
-                for eq, lam in zip(session.system.rows, run.info["mult_g"].tolist()):
-                    result.duals[eq.row] = -sign * lam
-                result.reduced_costs = (sign * (run.info["mult_x_L"] - run.info["mult_x_U"])).tolist()
+            session.fill(result, run)
         result.solve_time = time.perf_counter() - t0
         if tiny_steps:
             result.message += "; the values differ by many orders of magnitude: state the model in other units"

@@ -45,7 +45,8 @@ from opengams.solvers.confirm import confirm_result, confirmation_budget
 from opengams.solvers.duality import _Claim, is_small, is_unproven
 from opengams.solvers.external import GLPKCliSolver, HiGHSSolver, SciPySolver
 from opengams.solvers.ipopt import (
-    IPOPTSolver, SolveTimer, _equation_level, _in_units, _restore_objective, _scaled_objective, _Session, _variable_sizes, recheck_minimum,
+    IPOPTSolver, SolveTimer, _equation_level, _in_units, _restore_objective, _scaled_objective, _Session, _variable_sizes, is_solution,
+    own_optimum, recheck_minimum,
 )
 from opengams.solvers.mcp import SemismoothMCPSolver
 from opengams.solvers.minlp import BranchAndBoundMINLPSolver
@@ -1332,6 +1333,8 @@ class SolverRegistry:
         ):  # IPOPT only knows floats, while the built-in solver evaluates the equations as written
             exact = again("mcp")
             result = exact if exact and exact.is_optimal else result
+        elif not impossible:
+            result = self._settle_linear_rows(problem, result, timer)
         if impossible and not result.has_feasible_solution and "the model has no solution" not in result.message:
             result.message += f"; the model has no solution: {impossible} cannot hold within the bounds of its variables"
         result.solve_time = time.perf_counter() - timer.started
@@ -1386,6 +1389,49 @@ class SolverRegistry:
                 left = replace(problem, options={**problem.options, "iterlim": limit})
                 result = self._confirm(left, result, time.perf_counter() - timer.started)
         return result
+
+    def _settle_linear_rows(self, problem: OptimizationProblem, result: SolveResult, timer: SolveTimer) -> SolveResult:
+        """With only linear rows beside a free objective, a nonlinear solver is not believed that there is no solution."""
+        infeasible = result.model_status in (ModelStatus.INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE)
+        if (
+            problem.problem_type not in NONLINEAR_TYPES or problem.problem_type == ProblemType.CNS
+            or not infeasible and (result.solver_name == "ipopt" or result.model_status not in _UNSETTLED)
+        ):
+            return result
+        row, coef, _ = _find_eliminable_obj_eq(problem)
+        rows = [replace(eq, row=n) for n, eq in enumerate(eq for eq in problem.equations if eq.row != row)]
+        if row is None or problem.is_linear or not all(eq.is_linear for eq in rows):
+            return result
+        left = timer.remaining(problem, result.iterations)
+        if left is None:
+            if not infeasible and float(problem.options.get("reslim", 60.0)) < 1.0:  # type: ignore[arg-type]
+                return result  # the search would take longer than the user allows for the whole solve
+            left = replace(problem, options={**problem.options, "reslim": 1.0})
+        start = result.primal or [v.initial for v in problem.variables]
+        own = own_optimum(left, result, start) if result.solver_name != "ipopt" else None
+        if own is not None or not infeasible:
+            return own or result
+        goal = problem.objective_col
+        linear = replace(left, problem_type=ProblemType.LP, equations=rows, variables=[
+            replace(v, lower=0.0, upper=0.0) if v.col == goal else v for v in problem.variables])
+        highs = self._solvers["highs"]
+        found = (highs if highs.is_available() else SimplexLPSolver()).solve(linear)
+        if found.model_status in (ModelStatus.INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE):
+            return result
+        try:
+            x = found.primal[:]
+            x[goal] = -problem.equations[row].eval_residual(x)[0] / coef
+            if not is_solution(problem, x):  # only within wider tolerances
+                return result
+        except (EvaluationError, ArithmeticError, ValueError, IndexError):
+            return replace(
+                result, solve_status=SolveStatus.TERMINATED_BY_SOLVER, model_status=ModelStatus.INTERMEDIATE_NONOPTIMAL,
+                message=f"{result.message}; but a linear program did not confirm that the equations have no solution")
+        own = own_optimum(left, result, x)
+        return own or replace(
+            result, solve_status=SolveStatus.TERMINATED_BY_SOLVER, model_status=ModelStatus.INTERMEDIATE_NONOPTIMAL, primal=x,
+            objective_value=x[goal], equation_levels=[_equation_level(eq, x) for eq in problem.equations],
+            message=f"{result.message}; but a linear program found a solution of the equations, which is returned")
 
     def _confirm(self, problem: OptimizationProblem, result: SolveResult, elapsed: float) -> SolveResult:
         """What IPOPT found, but could not confirm, is accepted with a proof only. All other results stay as they are."""

@@ -283,6 +283,8 @@ class Native(unittest.TestCase):
             (signal.SIGINT, True), (signal.SIGTERM, True), (signal.SIGHUP, True),
         ]
         for stop, group in stops:
+            if stop is not None and signal.getsignal(stop) == signal.SIG_IGN:
+                continue  # inherited by the run, for example from nohup
             with self.subTest(stop, group=group), tempfile.TemporaryDirectory() as root:
                 work, temporary = Path(root, "work"), Path(root, "temporary")
                 work.mkdir()
@@ -297,7 +299,7 @@ class Native(unittest.TestCase):
                     self.assertTrue([p for p in temporary.rglob("*") if p.is_file()])
                 finally:
                     run.kill() if stop is None else os.killpg(run.pid, stop) if group else run.send_signal(stop)
-                    run.wait()
+                    run.wait(60)
                 # Without its caller the worker cleans up by itself.
                 limit = time.monotonic() + 10
                 while list(temporary.iterdir()) and time.monotonic() < limit:
