@@ -146,7 +146,7 @@ impl Model<'_> {
         s: &Solve,
     ) -> Option<Solution> {
         let x = &candidate.primal;
-        let mut sizes = large_units(self.p, x);
+        let mut sizes = large_units(self.p, x, 1);
         let independent_available = opengams_native::nonlinear::available();
         let starts = if independent_available {
             vec![x.clone()]

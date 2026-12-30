@@ -32,7 +32,7 @@ pub(crate) use refine::escape_plateau;
 use stationarity::Movement;
 use std::time::Instant;
 use units::{Coordinates, Point};
-pub(crate) use units::{ObjectiveScale, ObjectiveUnits};
+pub(crate) use units::{ObjectiveScale, ObjectiveUnits, Sizes, change_units, large_units};
 
 struct Clock {
     started: Instant,
