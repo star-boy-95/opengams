@@ -293,8 +293,8 @@ impl Search<'_> {
             });
         }
         use crate::proof::quadratic::{Claim, unchanged};
-        // An integer bound is a claim over every open box. Only a
-        // locally optimal continuous point can use neighborhood bounds.
+        // Lost terms count over the whole box. Ordinary rounding of the
+        // compiled coefficients matters there only if they are the proof.
         let claim = if local {
             Claim::Minimum(&tolerances)
         } else {
