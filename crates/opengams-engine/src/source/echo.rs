@@ -1,10 +1,9 @@
 //! Echo directives write during preprocessing, so an immediately following
 //! include sees the new contents. Outputs are confined to work or scratch.
-use super::undo::Undo;
+use super::undo::{Mode, Undo};
 use super::{unquote, word};
 use crate::Options;
 use crate::error::{Diagnostic, Result, quoted};
-use std::io::Write;
 use std::path::PathBuf;
 
 pub(super) struct Target<'a> {
@@ -106,15 +105,12 @@ impl<'a> Target<'a> {
         match self.parent_error {
             Some(why) => Err(why),
             None => {
-                // Echo follows a link to the file behind it.
-                undo.keep(&self.path.canonicalize().unwrap_or(self.path.clone()));
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(!self.append)
-                    .append(self.append)
-                    .open(&self.path)
-                    .and_then(|mut f| f.write_all(text.as_bytes()))
+                let mode = if self.append {
+                    Mode::Append
+                } else {
+                    Mode::Truncate
+                };
+                undo.write(&self.path, text.as_bytes(), mode)
             }
         }
         .map_err(|why| {

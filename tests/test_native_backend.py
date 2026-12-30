@@ -6,8 +6,10 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -304,6 +306,85 @@ execute_unload 'result.gdx', a, b, c, z;
                     base_dir=folder, allow_exec=True)
                 self.assertEqual(ctx.params["b"].get(()), 42)
                 self.assertTrue((root / "child.lst").is_file())
+
+    # Writes a.txt and b.gdx, waits a second and then needs Python.
+    WAITS = (
+        "$onecho > a.txt\nnew\n$offecho\nscalar a /1/, t; execute_unload 'b.gdx', a; t = jnow;"
+        "repeat(t = t; until (jnow - t) * 86400 > 1); execseed=1e21;"
+    )
+
+    def test_auto_keeps_what_another_program_wrote(self):
+        from threading import Thread
+
+        with tempfile.TemporaryDirectory() as root:
+            old, new = Path(root, "a.txt"), Path(root, "b.gdx")
+            old.write_text("old")
+
+            def change():
+                while not new.exists():
+                    time.sleep(0.01)
+                time.sleep(0.2)
+                old.write_text("foreign")
+
+            other = Thread(target=change)
+            other.start()
+            with backend("auto"), self.assertRaisesRegex(
+                NotSupportedError, "(?s)could not be undone: another program has changed .*a.txt.*did not start it again"
+            ):
+                opengams.run_gams(self.WAITS, base_dir=root, allow_file_io=True)
+            other.join()
+            self.assertEqual(old.read_text(), "foreign")
+            self.assertTrue(new.exists())
+
+    def test_two_runs_in_one_folder(self):
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "a.txt").write_text("old")
+            Path(root, "m.gms").write_text(self.WAITS)
+            run = [sys.executable, "-m", "opengams.cli", "run", "m.gms"]
+            runs = [
+                subprocess.Popen(run, cwd=root, env={**os.environ, "OPENGAMS_BACKEND": "auto"},
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                for _ in range(2)
+            ]
+            said = [r.communicate(timeout=60)[0] for r in runs]
+            # Each run ends in Python or with an error, never with a lost or half file.
+            self.assertTrue(all("using Python" in s or "did not start it again" in s for s in said), said)
+            self.assertEqual(Path(root, "a.txt").read_text(), "new\n", said)
+            self.assertEqual(sorted(os.listdir(root)), ["a.txt", "b.gdx", "m.gms"], said)
+
+    def test_a_job_ends_with_its_caller(self):
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "m.gms").write_text(
+                self.WAITS.replace("execseed=1e21;", "file f /late.txt/; put f 'x'; putclose;"))
+            run = subprocess.Popen(
+                [sys.executable, "-m", "opengams.cli", "run", "m.gms"], cwd=root,
+                env={**os.environ, "OPENGAMS_BACKEND": "rust"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            while not Path(root, "b.gdx").exists():
+                self.assertIsNone(run.poll())
+                time.sleep(0.01)
+            run.kill()
+            run.wait()
+            time.sleep(2)
+            self.assertEqual(sorted(os.listdir(root)), ["a.txt", "b.gdx", "m.gms"])
+
+    def test_one_file_through_two_folder_names(self):
+        with tempfile.TemporaryDirectory() as root:
+            real, link = Path(root, "real"), Path(root, "link")
+            real.mkdir()
+            if os.name == "nt":  # a junction needs no special rights
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(real)], check=True, stdout=subprocess.DEVNULL)
+            else:
+                link.symlink_to(real, target_is_directory=True)
+            old = real / "a.txt"
+            old.write_text("old")
+            source = (
+                f"$echo one > '{link / 'a.txt'}'\n$echo two >> '{old}'\n$echo x > '{link / 'b.txt'}'\n"
+                "execseed=1e21;"
+            )
+            with backend("rust"), self.assertRaises(NotSupportedError):
+                opengams.run_gams(source, base_dir=str(real), allow_file_io=True)
+            self.assertEqual((old.read_text(), os.listdir(real)), ("old", ["a.txt"]))
+            self.assertTrue(link.is_dir())
 
     def test_files_outside_the_model_folder(self):
         with tempfile.TemporaryDirectory() as folder:

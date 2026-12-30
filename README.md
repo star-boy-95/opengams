@@ -42,8 +42,8 @@ before starting the CLI, Studio or Python. Run `opengams doctor` to see
 the selected engine and version. Rust reports features it cannot handle.
 Use `auto` to try Rust first. If Rust cannot run a program, OpenGAMS
 undoes its file changes, runs it in Python and says why. Once a program has run
-an external command it is never started twice: it then stops with an
-error. Set `python` to switch back.
+an external command, or if the changes cannot be undone safely, it stops
+with an error instead. Set `python` to switch back.
 See [native installation and limits](docs/NATIVE_ABI.md).
 
 ## Run a model

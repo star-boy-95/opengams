@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
+from queue import SimpleQueue
 
 if __name__ == "__main__":
     # -I and absolute package roots supplied by the parent. Commands and
@@ -25,7 +27,16 @@ def prepare_solver():
             pass  # The engine will decline jobs that require IPOPT.
 
 
+def receive(lines):
+    """Pass on the caller's messages. Without a caller, a job must not go on writing files."""
+    while line := sys.stdin.buffer.readline():
+        lines.put(line)
+    os._exit(1)
+
+
 def main():
+    lines = SimpleQueue()
+    threading.Thread(target=receive, args=[lines], daemon=True).start()
     home = os.getcwd()
     prepared = False
     with os.fdopen(os.dup(1), "wb") as result:
@@ -34,9 +45,10 @@ def main():
         def host(message):
             result.write(b'{"host":' + message.encode() + b"}\n")
             result.flush()
-            return sys.stdin.buffer.readline().decode()
+            return lines.get().decode()
 
-        while line := sys.stdin.buffer.readline():
+        while True:
+            line = lines.get()
             # The binding creates a new Job with its own runtime on every call.
             request = json.loads(line)
             job = request["job"]

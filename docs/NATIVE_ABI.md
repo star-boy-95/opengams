@@ -66,6 +66,22 @@ Jobs pass `undo` to have their file changes taken back. The reply to an
 unsupported job has `restart` set if the folder is as before. Older wheels
 are refused.
 
+Changes are taken back only before the first host request. A file is
+copied to the temporary folder just before it is first overwritten. An
+appended file only needs its old length. The changes become final, and
+the reply has no `restart`, if
+
+- the copies would exceed 256 MB or the disk is full,
+- a GDX file replaces a link, or a file cannot be read,
+- another program has changed or removed one of the files. The engine
+  compares size, time and, except on Windows, file number. It then leaves
+  every file alone.
+
+Text files are written in place, as in Python, so links, access rights and
+write protection count. GDX files are replaced by rename. A failed restore
+is reported and also rules out a restart. The worker ends at once when its
+caller does, and files then stay as a stopped Python run would leave them.
+
 The PyO3 module exposes its package version, ABI_VERSION and capability
 flags. Its run function accepts a JSON Job and an optional synchronous
 exchange function. It calls opengams_engine::run once. Detailed responses

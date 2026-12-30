@@ -300,16 +300,18 @@ pub(crate) fn output(filename: &str, opts: &Options) -> std::io::Result<PathBuf>
     Ok(path)
 }
 
-pub(crate) fn atomic_write(path: &Path, bytes: &[u8], opts: &Options) -> std::io::Result<()> {
-    use std::io::Write;
+/// Fill a new file next to `path`, then give it that name.
+pub(crate) fn replace(
+    path: &Path,
+    fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let id = COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!(".opengams-{}-{id}.tmp", process_id()));
     let mut file = std::fs::File::create_new(&tmp)?;
-    let result = file.write_all(bytes).and_then(|_| {
+    let result = fill(&mut file).and_then(|()| {
         drop(file);
-        opts.undo.keep(path);
         std::fs::rename(&tmp, path)
     });
     if result.is_err() {
