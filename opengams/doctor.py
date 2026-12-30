@@ -422,23 +422,24 @@ def _check_engine() -> CheckResult:
         mode = _backend.choice()
     except OpenGAMSError as exc:
         return CheckResult("engine", "fail", str(exc), fix="Set OPENGAMS_BACKEND=python")
-    try:
-        engine, reason = _backend.load(), ""
-    except (ImportError, OSError) as exc:
-        engine, reason = None, str(exc)
-        if isinstance(exc, ModuleNotFoundError) and exc.name == "opengams_fast":
-            reason = "opengams-fast is not installed"
     install = f"pip install opengams-fast=={__version__}"
+    try:
+        engine, reason, absent = _backend.load(), "", False
+    except (ImportError, OSError) as exc:
+        engine, reason, absent = None, str(exc), _backend.absent(exc)
+        if absent and "no Rust engine" not in reason:
+            reason = f"opengams-fast, the faster Rust engine, is not installed. {install} adds it"
     python = f"Engine: Python {__version__}"
     if mode == "python":
-        detail = f"Optional Rust engine is not active ({reason})"
+        detail = "OPENGAMS_BACKEND=python: every program runs in the Python engine"
         if engine:
-            detail = f"Rust {engine.__version__} is installed. Set OPENGAMS_BACKEND=auto to use it"
+            detail += f". Clear it to use Rust {engine.__version__}, which is installed"
         return CheckResult("engine", "ok", python, detail)
     if engine is None and mode == "auto":
+        if absent and not _backend.chosen():
+            return CheckResult("engine", "ok", python, reason)
         return CheckResult(
-            "engine", "warn", python,
-            f"OPENGAMS_BACKEND=auto, but the Rust engine cannot be used: {reason}",
+            "engine", "warn", python, f"The Rust engine cannot be used: {reason}",
             f"{install}, or set OPENGAMS_BACKEND=python",
         )
     if engine is None:
@@ -449,7 +450,7 @@ def _check_engine() -> CheckResult:
     limit = _backend.verification_limit(engine)
     detail = "OPENGAMS_BACKEND=rust: programs that Rust cannot run stop with an error"
     if mode == "auto":
-        detail = "OPENGAMS_BACKEND=auto: programs that Rust cannot run use Python, and a message says why"
+        detail = "Programs that Rust cannot run use Python, and a message says why"
     return CheckResult("engine", "warn" if limit else "ok", f"Engine: Rust {engine.__version__}", limit or detail)
 
 

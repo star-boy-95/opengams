@@ -1,8 +1,8 @@
-# The Optional Rust Engine
+# The Rust Engine
 
-OpenGAMS 0.7.0 adds a new, optional engine written in Rust (`opengams-fast`). It runs `.gms` programs in place of the Python engine with the same commands, options and Python API.
+**Since 0.8.0, OpenGAMS runs programs in an engine written in Rust.** It comes with `pip install opengams`, as the package `opengams-fast`. The commands, options and Python API are the same as with the Python engine.
 
-**Python remains the default in 0.7**, even after you install `opengams-fast`. The Rust engine is new, and you turn it on yourself to test it on your models. Later releases plan to make Rust the default once enough models have been tested (see [issue #184](https://github.com/star-boy-95/opengams/issues/184)).
+**The Python engine is still there.** It runs programs that need something Rust does not have, and every program on computers without a ready-made package. You can also choose it yourself: set `OPENGAMS_BACKEND=python` (see [section 2](#2-choose-the-engine)).
 
 ## Whom it helps
 
@@ -19,47 +19,49 @@ A single small model gains little too, because starting the Rust engine takes a 
 Activate the virtual environment where OpenGAMS is installed (see [Installation](GETTING_STARTED.md#1-installation)), then run:
 
 ```bash
-pip install --upgrade "opengams[fast]"
+pip install --upgrade opengams
 ```
 
-This also updates an OpenGAMS that is already installed, because both packages must have the same version. Use the same command for later updates. You do not need Rust. For nonlinear models such as CGE models, also run `pip install "opengams[ipopt]"`: **without IPOPT, Rust does not solve nonlinear models with an objective** (`nlp`, `dnlp`, `qcp`, `minlp` and the like). `auto` then runs the program in Python and says that IPOPT is not installed; `rust` stops with that message. This concerns the default choice of the solver: with `--solver auglag`, the built-in solver works in Rust too.
+This installs or updates both packages, `opengams` and `opengams-fast`. They must have the same version. You do not need Rust. For nonlinear models such as CGE models, also run `pip install "opengams[ipopt]"`: **without IPOPT, Rust does not solve nonlinear models with an objective** (`nlp`, `dnlp`, `qcp`, `minlp` and the like). `auto` then runs the program in Python and says that IPOPT is not installed; `rust` stops with that message. This concerns the default choice of the solver: with `--solver auglag`, the built-in solver works in Rust too.
 
-**Supported computers:** Python 3.10 or newer on Windows (64-bit Intel/AMD), macOS 14 or newer on Apple processors, and Linux with glibc 2.28 or newer (64-bit Intel/AMD and ARM). Other systems keep using Python.
+**Supported computers:** Python 3.10 or newer on Windows (64-bit Intel/AMD), macOS 14 or newer on Apple processors, and Linux with glibc 2.28 or newer (64-bit Intel/AMD and ARM). 
 
-## 2. Switch it on
+On other systems, such as Macs with Intel processors, Alpine Linux and 32-bit systems, `pip` installs an `opengams-fast` without an engine, and the Python engine runs every program. The same happens if `pip` is too old to know the packages for your system: run `pip install --upgrade pip`, then `pip install --force-reinstall --no-deps opengams-fast`.
 
-Choose the engine with the environment variable `OPENGAMS_BACKEND`:
+## 2. Choose the engine
+
+You need not set anything. To choose, use the environment variable `OPENGAMS_BACKEND`:
 
 | Setting | What OpenGAMS does |
 | --- | --- |
-| `auto` | Tries Rust first. If Rust cannot run something, switches to Python and says why. Best choice for trying the engine. |
+| `auto` | Tries Rust first. If Rust cannot run something, switches to Python and says why (the default). |
 | `rust` | Runs in Rust only; stops with an error if Rust cannot run something. Useful for testing. |
-| `python` | Uses the Python engine (the default). |
+| `python` | Uses the Python engine only. |
 
 Set it in your terminal before starting `opengams` (or Python). It stays active until you close that terminal.
 
 On macOS and Linux:
 
 ```bash
-export OPENGAMS_BACKEND=auto
+export OPENGAMS_BACKEND=python
 opengams run trnsport.gms
 ```
 
 On Windows (Command Prompt):
 
 ```bat
-set OPENGAMS_BACKEND=auto
+set OPENGAMS_BACKEND=python
 opengams run trnsport.gms
 ```
 
 On Windows (PowerShell):
 
 ```powershell
-$env:OPENGAMS_BACKEND = "auto"
+$env:OPENGAMS_BACKEND = "python"
 opengams run trnsport.gms
 ```
 
-This applies to `opengams run`, `check`, `export`, `studio`, `manage` and `run_gams` in Python. On macOS and Linux you can also set it for one command: `OPENGAMS_BACKEND=auto opengams run trnsport.gms`.
+This applies to `opengams run`, `check`, `export`, `studio`, `manage` and `run_gams` in Python. On macOS and Linux you can also set it for one command: `OPENGAMS_BACKEND=python opengams run trnsport.gms`.
 
 ## 3. See which engine ran
 
@@ -69,9 +71,9 @@ Run `opengams doctor` in the same terminal:
 opengams doctor
 ```
 
-Look at the `engine` line: `Engine: Rust ...` means that programs start in Rust (the `Detail:` line shows `auto` or `rust`); `Engine: Python ...` means that they run in Python. `doctor` shows the engine that is set and installed, not the one that ran an earlier program. `opengams solvers` lists the solvers that this engine offers.
+Look at the `engine` line: `Engine: Rust ...` means that programs start in Rust; `Engine: Python ...` means that they run in Python, and the `Detail:` line says why. `doctor` shows the engine that is set and installed, not the one that ran an earlier program. `opengams solvers` lists the solvers that this engine offers.
 
-With `OPENGAMS_BACKEND=auto`, OpenGAMS prints nothing extra when Rust runs the whole program. If it switches to Python, it prints one line on stderr:
+OpenGAMS prints nothing extra when Rust runs the whole program. If it switches to Python, it prints one line on stderr:
 
 ```text
 OpenGAMS: using Python for model.gms line 12 (...)
@@ -79,12 +81,12 @@ OpenGAMS: using Python for model.gms line 12 (...)
 
 ## 4. When Rust cannot run something
 
-With `OPENGAMS_BACKEND=auto`:
+Without a setting, or with `OPENGAMS_BACKEND=auto`:
 
 - **Before any external command** (`$call`, `execute`, embedded Python or GAMS Connect): OpenGAMS undoes Rust's file changes, runs the program from the start in Python, and prints one line saying why.
 - **After an external command has started**, or if file changes cannot be undone safely: OpenGAMS stops with an error so external commands never run twice. Set `OPENGAMS_BACKEND=python` to run the program in Python.
 - **Model errors** (syntax errors, division by zero, `abort`, missing files): reported directly; OpenGAMS never restarts a broken program in Python. Files that the program has already written stay, as with the Python engine. Rust's file changes are undone only for the change to Python.
-- **Python functions called during solves** (`solve_callback`, `record_solve`): they work in Rust. They can read `rt.ctx`, but a change to it stops the run with an error; change symbols between two programs instead. During a solve in the background (`solveLink` 3, 4, 6 or 7) they cannot read `rt.ctx`. Once such a function has been called, OpenGAMS no longer starts again in Python. With Rust, `solve_callback` is the only way to use a solver of your own: solvers registered in Python are not used.
+- **Python functions called during solves** (`solve_callback`, `record_solve`): they work in Rust. They can read `rt.ctx`, but a change to it stops the run with an error; change symbols between two programs instead. During a solve in the background (`solveLink` 3, 4, 6 or 7) they cannot read `rt.ctx`. Once such a function has been called, OpenGAMS no longer starts again in Python. A solver of your own that you add with `DEFAULT_REGISTRY.register` works only with the Python engine: OpenGAMS switches to Python if a program names it, for example with `option lp = mysolver;`. To use one for every solve in Rust, use `solve_callback`.
 - **Models built in Python** (`opengams.api`, `solve_problem`): Rust solves them. `ipopt_options` reach IPOPT as in Python. If it refuses one, Python runs the solve and gives the error. An equation that is only given as a Python function (`nl_eval`) needs Python.
 - **Several programs on one `GAMSRuntime`** (Python code only): the next program starts from `rt.ctx`, with the changes you made to it. All programs of a runtime run in the engine of the first one. If a later one needs something that Rust lacks, OpenGAMS stops with an error; set `OPENGAMS_BACKEND=python` before the first program. A program that is refused before it starts, for example because of a typing error, leaves `rt.ctx` as it was, and so does one that you stop with Ctrl+C.
 
@@ -124,9 +126,9 @@ If a model gives a different result in Rust than in Python, or stops with an une
 
 ## 8. Go back to Python
 
-Set `OPENGAMS_BACKEND=python` or clear it in your terminal (`export OPENGAMS_BACKEND=python` or `unset OPENGAMS_BACKEND` on macOS/Linux; `set OPENGAMS_BACKEND=python` in Command Prompt; `$env:OPENGAMS_BACKEND = "python"` in PowerShell), or open a new terminal.
+Set `OPENGAMS_BACKEND=python` in your terminal (`export OPENGAMS_BACKEND=python` on macOS/Linux; `set OPENGAMS_BACKEND=python` in Command Prompt; `$env:OPENGAMS_BACKEND = "python"` in PowerShell). It holds until you close the terminal. Please also [report](#7-report-a-difference) why you need it.
 
-To remove the package completely:
+You can also remove the Rust engine. The Python engine then runs every program, until you update OpenGAMS:
 
 ```bash
 pip uninstall opengams-fast

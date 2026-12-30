@@ -1,4 +1,4 @@
-"""Select a whole-program interpreter. Python is always the default."""
+"""Select a whole-program interpreter: Rust where opengams-fast works, otherwise Python."""
 
 from __future__ import annotations
 
@@ -25,10 +25,20 @@ logger = logging.getLogger(__name__)
 
 
 def choice():
-    mode = os.environ.get("OPENGAMS_BACKEND", "").strip().lower() or "python"
+    mode = chosen() or "auto"
     if mode not in ("python", "rust", "auto"):
         raise OpenGAMSError("OPENGAMS_BACKEND must be python, rust or auto")
     return mode
+
+
+def chosen():
+    """The setting of the user, or "" for the default."""
+    return os.environ.get("OPENGAMS_BACKEND", "").strip().lower()
+
+
+def absent(exc):
+    """Whether opengams-fast is not installed, or is the package for computers without an engine."""
+    return isinstance(exc, ModuleNotFoundError) and exc.name == "opengams_fast"
 
 
 def load():
@@ -56,7 +66,9 @@ def select():
             raise OpenGAMSError(
                 f"Rust engine unavailable ({exc}). Install opengams-fast=={__version__} with pip, or set OPENGAMS_BACKEND=python"
             ) from exc
-        fallback(f"Rust engine unavailable: {exc}")
+        # Many computers have no package, so the default says nothing about it.
+        if chosen() or not absent(exc):
+            fallback(f"Rust engine unavailable: {exc}")
         return mode, None
 
 
@@ -102,8 +114,13 @@ def invoke(engine, payload, host=None, say=None):
 
 def _host_solvers():
     """Solvers that are installed here but unknown to the engine. Importing them would slow down every run."""
+    registry = sys.modules.get("opengams.solvers.registry")
     programs = {"bonmin": "bonmin", "glpk": "glpsol"}
-    return ["scip"] * bool(find_spec("pyscipopt")) + [name for name, program in programs.items() if shutil.which(program)]
+    return (
+        ["scip"] * bool(find_spec("pyscipopt"))
+        + [name for name, program in programs.items() if shutil.which(program)]
+        + (registry.DEFAULT_REGISTRY.added() if registry else [])
+    )
 
 
 def _instead(solver):
@@ -137,7 +154,7 @@ def solvers():
         elif not s["builtin"] and s["available"]:
             s["available"] = mode == "auto"
             s["description"] += "; only with the Python engine"
-    return f"Rust {engine.__version__} (OPENGAMS_BACKEND={mode})", listed
+    return f"Rust {engine.__version__}" + f" (OPENGAMS_BACKEND={mode})" * bool(chosen()), listed
 
 
 def check_continuation(rt):
