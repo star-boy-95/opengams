@@ -10,7 +10,7 @@ fn resolved_keys_and_fallbacks_emit_the_same_instructions() {
             parameter p(i,i) /a.a 2, a.c 3, b.a eps, c.a -4/;
             scalar w /2/; variables z,x(i); equation e;
             x.l('b')=2; x.l('d')=1;
-            e.. z=e=sum((j,s), (p(j,s) + p('a',s)*w + p(j-1,s))*sqr(x(j)))
+            e.. z=e=sum((j,s), (p(j,s) + p('a',s)*w + p(j-1,s) + p(j-w,s))*sqr(x(j)))
                 + sum(j$p(j,'a'),w*x(j)) + sum(j$x.l(j),x.l(j)*x(j));
             model m/all/;"
             .into(),
@@ -29,7 +29,7 @@ fn resolved_keys_and_fallbacks_emit_the_same_instructions() {
         // Both paths use the equation's symbolic join order. Disable
         // only the prepared reads when testing the ordinary evaluator.
         b.prepare(&rt, e).unwrap();
-        assert_eq!(b.reads.len(), 7);
+        assert_eq!(b.reads.len(), 9);
         if !resolve {
             b.reads.clear();
         }

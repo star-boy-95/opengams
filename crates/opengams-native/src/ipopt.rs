@@ -1,8 +1,10 @@
 //! Synchronous IPOPT callbacks. Nothing borrowed by C survives IpoptSolve.
 //! Only a candidate is returned, never a feasibility or optimality verdict.
 mod api;
+mod threads;
 
 use self::api::{Api, Ptr, api};
+pub(crate) use self::threads::Session;
 use crate::Result;
 use crate::nonlinear::{Candidate, Evaluate, Options, Problem};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -10,11 +12,22 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 static BUSY: Mutex<()> = Mutex::new(());
-pub(super) fn lapack() -> Result<Option<&'static crate::dense::Lapack>> {
-    Ok(api()?.lapack.as_ref())
+/// The dense routines of the same libraries, and exclusive use of them.
+/// They must not be called from within an IPOPT callback.
+pub(super) fn lapack() -> Result<Option<(&'static crate::dense::Lapack, Session)>> {
+    let api = api()?;
+    let Some(lapack) = api.lapack.as_ref() else {
+        return Ok(None);
+    };
+    Ok(Some((lapack, session(api)?)))
 }
-pub(super) fn available() -> bool {
-    api().is_ok()
+
+fn session(api: &'static Api) -> Result<Session> {
+    let busy = BUSY.lock().map_err(|_| "IPOPT session unavailable")?;
+    Ok(Session::new(&api.runtimes, busy))
+}
+pub(super) fn ready() -> Result<()> {
+    api().map(|_| ())
 }
 
 struct Instance(&'static Api, Ptr);
@@ -277,14 +290,83 @@ impl Instance {
     }
 }
 
+fn input(v: &[f64]) -> *const f64 {
+    if v.is_empty() {
+        std::ptr::null()
+    } else {
+        v.as_ptr()
+    }
+}
+
+/// Rows without any column, evaluated once and then left out.
+struct Constant<'a> {
+    eval: &'a mut dyn Evaluate,
+    rows: usize,
+}
+impl Evaluate for Constant<'_> {
+    fn constraints(&mut self, _: &[f64], _: &mut [f64]) -> bool {
+        true
+    }
+    fn jacobian(&mut self, _: &[f64], _: &mut [f64]) -> bool {
+        true
+    }
+    fn hessian(&mut self, x: &[f64], _: &[f64], values: &mut [f64]) -> bool {
+        self.eval.hessian(x, &vec![0.; self.rows], values)
+    }
+}
+
+/// IPOPT refuses rows with an empty Jacobian. They hold everywhere or
+/// nowhere, so solve for the bounds of the columns alone.
+fn without_rows(
+    p: &Problem,
+    x: &[f64],
+    eval: &mut dyn Evaluate,
+    options: Options,
+) -> Result<Candidate> {
+    let rows = p.row_lower.len();
+    let mut values = vec![0.; rows];
+    if !eval.constraints(x, &mut values) {
+        return Err("IPOPT cannot evaluate a constant row");
+    }
+    let holds = values
+        .iter()
+        .zip(p.row_lower.iter().zip(&p.row_upper))
+        .all(|(v, (l, u))| (l - v).max(v - u) <= options.constr_viol_tol);
+    let mut out = if holds {
+        let free = Problem {
+            lower: p.lower.clone(),
+            upper: p.upper.clone(),
+            objective: p.objective,
+            hessian: p.hessian.clone(),
+            ..Problem::default()
+        };
+        run(&free, x, &mut Constant { eval, rows }, options)?
+    } else {
+        Candidate {
+            status: 2, // converged to a point of local infeasibility
+            primal: x.to_vec(),
+            lower_dual: vec![0.; x.len()],
+            upper_dual: vec![0.; x.len()],
+            multipliers: vec![],
+            iterations: 0,
+            regularization: 0.,
+        }
+    };
+    out.multipliers = vec![0.; rows];
+    Ok(out)
+}
+
 pub(super) fn run(
     p: &Problem,
     x: &[f64],
     eval: &mut dyn Evaluate,
     options: Options,
 ) -> Result<Candidate> {
+    if p.jacobian.is_empty() && !p.row_lower.is_empty() {
+        return without_rows(p, x, eval, options);
+    }
     let api = api()?;
-    let _guard = BUSY.lock().map_err(|_| "IPOPT session unavailable")?;
+    let _session = session(api)?;
     let n = x.len();
     let m = p.row_lower.len();
     // SAFETY: Problem::validate checks each array length, integer conversion,
@@ -295,8 +377,8 @@ pub(super) fn run(
             p.lower.as_ptr(),
             p.upper.as_ptr(),
             m as i32,
-            p.row_lower.as_ptr(),
-            p.row_upper.as_ptr(),
+            input(&p.row_lower),
+            input(&p.row_upper),
             p.jacobian.len() as i32,
             p.hessian.len() as i32,
             0,

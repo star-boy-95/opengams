@@ -107,6 +107,28 @@ pub(super) fn restored(p: &Problem, x: &[f64], infeasible: bool) -> Option<bool>
     Some(infeasible == violation)
 }
 
+/// Whether every row holds without use of the feasibility tolerance.
+/// Leave room for the rounding of its terms only.
+pub(super) fn strictly(p: &Problem, x: &[f64]) -> Option<bool> {
+    for (v, &a) in p.cols.iter().zip(x) {
+        if !(v.lo <= a && a <= v.up) {
+            return Some(false);
+        }
+    }
+    for r in p.rows.iter().filter(|r| r.sense != "n") {
+        let at = r.evaluate(x)?;
+        let terms = maximum(at.gradient.iter().map(|(&j, &g)| g * x[j]));
+        let size = terms.max(r.rhs.abs()).max(uncertainty::peak(r, x)?);
+        let room = 64. * f64::EPSILON * size;
+        for [lo, hi] in [r.interval(x)?, folded(r, x)?] {
+            if r.sense != "g" && hi > room || r.sense != "l" && lo < -room {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
+}
+
 pub(super) fn supports(p: &Problem, x: &[f64]) -> bool {
     let Some(rows) = p
         .rows

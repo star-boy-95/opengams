@@ -108,25 +108,6 @@ fn gap(p: &Problem, x: &[f64], line: usize) -> (Problem, Option<usize>) {
     (q, Some(j))
 }
 
-/// Whether the search demonstrably saw other equations than those that
-/// are written, because constants cancel or are rounded away. A row
-/// without a relation (=n=) makes no such claim on its own.
-pub(crate) fn misjudged(p: &Problem, s: &Solve, x: &[f64]) -> bool {
-    let q = Problem {
-        rows: p
-            .rows
-            .iter()
-            .filter(|r| r.sense != "n")
-            .map(equation)
-            .collect(),
-        ..system(p, x)
-    };
-    if q.rows.is_empty() {
-        return false;
-    }
-    System::new(&q, s).is_ok_and(|mut session| matches!(session.infeasibility(&q, x), Ok((7, 4))))
-}
-
 type Active = Vec<(usize, bool)>;
 
 fn reduced(p: &Problem, x: &[f64]) -> Option<(Problem, Active)> {

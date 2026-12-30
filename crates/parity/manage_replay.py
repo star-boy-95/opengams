@@ -88,7 +88,7 @@ def update_report(work, observations):
         claims = o.get("claims")
         if claims is not None and (
             not isinstance(claims, dict)
-            or claims.keys() != {"wrong", "incumbents", "stronger"}
+            or claims.keys() != {"wrong", "incumbents", "stronger", "negative"}
             or not all(type(count) is int and count >= 0 for count in claims.values())
         ):
             raise ValueError("Only aggregate solve claim counts may be reported")

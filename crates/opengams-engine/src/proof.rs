@@ -179,7 +179,12 @@ impl Exact {
         if let Some(form) = Self::with_numbers(&row.expression, decimal) {
             return Some(form);
         }
-        let a = row.affine.as_ref()?;
+        Self::collected(row.affine.as_ref()?)
+    }
+
+    /// The collected coefficients, each read as its shortest decimal.
+    #[cfg(feature = "native")]
+    fn collected(a: &crate::algebra::Affine) -> Option<Self> {
         Some(Self {
             offset: decimal(a.constant)?,
             coefficients: a
@@ -280,7 +285,6 @@ impl Exact {
         }
         stack.pop()
     }
-    #[cfg(feature = "native")]
     fn value(&self, mut read: impl FnMut(usize) -> Option<Q>) -> Option<Q> {
         let mut value = self.offset.clone();
         for (&j, coeff) in &self.coefficients {
@@ -508,7 +512,6 @@ pub fn exactly_zero(ops: &[Step]) -> bool {
     Exact::rebuild(ops).is_some_and(|x| x.constant() && x.offset.is_zero())
 }
 
-#[cfg(feature = "native")]
 fn violates(sense: &str, v: &Q, tol: &Q) -> bool {
     match sense {
         "l" => v > tol,
@@ -663,6 +666,17 @@ mod linear {
         Ok(false)
     }
 
+    /// Large decimal coefficients that balance as written can miss by
+    /// several units in the last place once each is rounded to binary.
+    /// The program contains the decimals. A row holds if its source does
+    /// for them exactly, without a tolerance. Collecting terms can round
+    /// again, so the collected row is no better witness.
+    pub(crate) fn holds_as_written(row: &crate::generate::Row, x: &[f64]) -> bool {
+        Exact::with_numbers(&row.expression, decimal)
+            .and_then(|f| f.value(|j| decimal(*x.get(j)?)))
+            .is_some_and(|v| !violates(row.sense, &v, &Q::zero()))
+    }
+
     // Test both the original and the generated equation in exact binary
     // arithmetic. Each residual gets only its own directional allowance.
     //
@@ -728,9 +742,9 @@ mod linear {
             let size = RowSlack::new(p, row, &result.primal, integer)
                 .ok_or_else(|| gap("invalid coefficient or point"))?;
             let allowed = |v: &Q| q(size.allowed(1e-7, v.is_positive()));
-            let check = |v: &Q| -> Result<()> {
-                if violates(row.sense, v, &allowed(v)?) {
-                    return Err(gap("original equation"));
+            let check = |v: &Q, equation: &str| -> Result<()> {
+                if violates(row.sense, v, &allowed(v)?) && !holds_as_written(row, &result.primal) {
+                    return Err(gap(equation));
                 }
                 Ok(())
             };
@@ -738,13 +752,13 @@ mod linear {
                 let residual = source
                     .value(|j| x.get(j).cloned())
                     .ok_or_else(|| gap("a dropped column survives in the original equation"))?;
-                check(&residual)?;
+                check(&residual, "original equation")?;
             } else {
                 let bounds = row
                     .interval(&result.primal)
                     .ok_or_else(|| gap("cannot enclose original row"))?;
                 for v in bounds {
-                    check(&q(v)?)?;
+                    check(&q(v)?, "original equation")?;
                 }
             }
             let generated = row.affine.as_ref().ok_or_else(|| gap("nonlinear term"))?;
@@ -752,9 +766,7 @@ mod linear {
             for (&j, &a) in &generated.terms {
                 folded += q(a)? * &x[j];
             }
-            if violates(row.sense, &folded, &allowed(&folded)?) {
-                return Err(gap("generated equation"));
-            }
+            check(&folded, "generated equation")?;
             if integer {
                 continue;
             }
@@ -777,7 +789,7 @@ mod linear {
     }
 }
 #[cfg(feature = "native")]
-pub(crate) use linear::{changed, verify_export};
+pub(crate) use linear::{changed, holds_as_written, verify_export};
 
 #[cfg(test)]
 mod tests {

@@ -457,3 +457,24 @@ fn infinite_priority_relaxes_just_that_column() {
     assert!((sol["primal"][2].as_f64().unwrap() - 0.25).abs() < 1e-6);
     assert!((sol["objective"].as_f64().unwrap() - 0.16).abs() < 1e-6);
 }
+
+#[test]
+fn a_strict_gap_leaves_a_worse_basin_unproven() {
+    if !available() {
+        return;
+    }
+    // At x=0 the first objective has a local minimum, 62 above the best
+    // point. The gap is small only next to the sum of the large terms.
+    for (rest, status) in [
+        ("200*sqr(x)-300*power(x,3)+100*power(x,4)", 8),
+        ("200*sqr(x-1)", 1),
+    ] {
+        let out = run_model(&format!(
+            "binary variable b; variables x,y,w,z; y.lo=0; y.up=1; w.lo=0; w.up=1;
+             x.lo=0; x.up=2; equations c,o; c.. y+w=e=1;
+             o.. z=e=1e9*y+1e9*w+b+{rest}; model m/all/;
+             m.optca=0; m.optcr=0; solve m using minlp min z;"
+        ));
+        assert_eq!(out["solves"][0]["model_status"], status, "{out}");
+    }
+}
