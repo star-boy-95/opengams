@@ -15,7 +15,7 @@ from typing import Any, Callable, Container, Iterable, Iterator, Mapping, Option
 from opengams.errors import ModelError, OpenGAMSError
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, additive_constant, remap_columns
 from opengams.lang.limits import has_limit
-from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_gradient, precise_interval
+from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_gradient, precise_interval, precise_row
 
 
 INF = float("inf")
@@ -1077,8 +1077,12 @@ def _square_limits(problem: OptimizationProblem, x: Sequence[float], last_digit:
                 allowed = 0.0 if folded and node is not None and node.referenced_vars() else STRICT_TOLERANCE
                 if last_digit and allowed:
                     grad = folded
+            elif not any(grad.values()):
+                allowed = 0.0
             else:
-                allowed = min(STRICT_TOLERANCE, _float_slack(eq, grad, x))
+                # A zero slope must not inflate the scale through a large level.
+                nonzero = {col: g for col, g in grad.items() if g}
+                allowed = min(STRICT_TOLERANCE, _float_slack(eq, nonzero, x))
             if last_digit and grad:
                 allowed += sum(abs(g) * math.ulp(x[col]) for col, g in grad.items()
                                if problem.variables[col].lower < problem.variables[col].upper)
@@ -1167,7 +1171,9 @@ def zero_tolerance(
         # compared with terms actually present at this point.
         change = abs(grad.get(own.col, 0.0)) * limit
         if allowed > change:
-            allowed = min(allowed, max(change, tol * _largest_term(eq, grad, x), 1e-3 * tol))
+            # Intermediate terms may cancel entirely in the written row.
+            largest = max([abs(eq.rhs), *(abs(g * x[col]) for col, g in grad.items())])
+            allowed = min(allowed, max(change, tol * largest, 1e-3 * tol))
     return allowed
 
 
@@ -1222,26 +1228,29 @@ def _failures(
         var = problem.variables[eq.pair_col] if eq.pair_col >= 0 else None
         if var is not None and var.lower == var.upper:
             continue
-        low, high = residual_interval(eq, x)
+        # If one term alone earns the absolute limit, no other partial can raise it.
+        allowed = 0.0
+        col = _unit_slope(eq) if not last_digit else None
+        if col is not None:
+            v = problem.variables[col]
+            if (var is None or var.upper - var.lower >= 1000 * tol) and v.upper - v.lower >= 1000 * tol and (
+                v is var or v.lower < x[col] < v.upper and (var is None or abs(x[col]) >= 1)
+            ):
+                allowed = tol
+        written: Optional[dict[int, float]] = {}
+        node = eq.exact() if not allowed and eq.nl_node is not None and eq.exact is not None else None
+        if node is not None:
+            (low, high), written = precise_row(node, x, None if last_digit else tol)
+        else:
+            low, high = residual_interval(eq, x)
         if low == high == 0.0:  # floats may have no value or slope there
             rows.append((eq, {}))
             continue
-        # Outside the absolute tolerance only the bound sign can settle the row.
-        written: Optional[dict[int, float]] = {}
-        allowed = 0.0
-        if last_digit or low <= tol and high >= -tol:
-            # If one term alone earns the absolute limit, no other partial can raise it.
-            col = _unit_slope(eq) if not last_digit else None
-            if col is not None:
-                v = problem.variables[col]
-                if (var is None or var.upper - var.lower >= 1000 * tol) and v.upper - v.lower >= 1000 * tol and (
-                    v is var or v.lower < x[col] < v.upper and (var is None or abs(x[col]) >= 1)
-                ):
-                    allowed = tol
-            if not allowed:
+        if not allowed and (last_digit or low <= tol and high >= -tol):
+            if node is None:
                 written = written_gradient(eq, x)
-                if written is not None:
-                    allowed = zero_tolerance(eq, written, x, problem.variables, tol)
+            if written is not None:
+                allowed = zero_tolerance(eq, written, x, problem.variables, tol)
         grad = written or {}
         rows.append((eq, grad))
         if last_digit:
