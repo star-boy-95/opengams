@@ -815,7 +815,7 @@ execute_unload 'result.gdx', a, b, c, z;
         self.assertEqual(ctx.displays[0].data[("Ä",)], float("inf"))
 
     def test_packed_records(self):
-        source = ("set i /b 'text', a/, ij(i,i) /b.a, a.b 'pair'/, none(i); parameter p(i,i), q(i), s /na/;"
+        source = ("set i /b 'text', a/, ij(i,i) /b.a, a.b 'pair'/, none(i), u /b, a/, uv(i,i) /b.a/; parameter p(i,i), q(i), s /na/;"
                   "p('a','b')=1.5; p('b','a')=eps; p('a','a')=-inf; q('b')=na;\n$onundf\nq('a')=undf;"
                   "variable x(i); x.lo('b')=0; x.up(i)=eps;")
         shown = []

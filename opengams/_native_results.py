@@ -95,11 +95,11 @@ class Tables:
         text, count = data["keys"], data["count"]
         if not text:
             return [()] * count
-        found = self.seen.get(text)
+        found = self.seen.get((count, text))
         if found is None:
             numbers = self._array("I", text)
             names = map(self.labels.__getitem__, numbers)
-            found = self.seen[text] = list(zip(*[names] * (len(numbers) // count)))
+            found = self.seen[count, text] = list(zip(*[names] * (len(numbers) // count)))
         return found
 
     def read(self, data):
