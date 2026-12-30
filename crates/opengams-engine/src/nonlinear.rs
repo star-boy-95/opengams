@@ -8,6 +8,7 @@ mod primal;
 mod restart;
 pub(crate) use restart::solve_with_restarts;
 mod scaling;
+mod sharp;
 pub(crate) mod square;
 mod units;
 use crate::ast::Solve;
@@ -603,7 +604,7 @@ pub fn solve(
         result.model_status = 7;
         result.solve_status = 4;
     }
-    Ok(result)
+    Ok(sharp::prove(p, s, &result, left()).unwrap_or(result))
 }
 
 /// The ordinary verdict of IPOPT on a model in other units, without any
@@ -878,8 +879,10 @@ mod tests {
                 s1.s2 5.07725e+06, s1.s3 3.42812e+06, s2.s1 5.11051e+06,
                 s2.s2 4.06429e+08, s2.s3 236.077, s3.s0 9.4703e+06,
                 s3.s1 547117";
-        let (status, _) = balanced(3, cells, "sqr(x(i,j)-t(i,j))", "");
-        assert!(!matches!(status, 4 | 5), "{status}");
+        // The other cells follow from a linear system once s2.s3 is zero.
+        let (status, z) = balanced(3, cells, "sqr(x(i,j)-t(i,j))", "");
+        assert_eq!(status, 2);
+        assert!((z / 1737116135.724932 - 1.).abs() < 1e-8, "{z}");
         // The total cannot be above 5e8 and below 4e8.
         let more = "equations u,v; u.. sum((i,j)$t(i,j),x(i,j))=g=5e8;
             v.. sum((i,j)$t(i,j),x(i,j))=l=4e8;";
