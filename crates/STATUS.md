@@ -8,7 +8,7 @@ package in this branch is older and unchanged.
 Current counts are in [PARITY.md](PARITY.md), written by complete replays
 only. The remaining differences and their verdicts are listed there under
 Remaining differences. Progress by date stays in the git history.
-The present counts come from the engine at a54d021.
+The present counts come from the engine at ddda1de.
 The test `solution_checks` holds reviewed models with a known answer. A wrong
 verdict on one of them fails the build.
 
@@ -429,4 +429,16 @@ The scope of 0.7.0 was frozen on 30 December 2026. Not in it:
 - Speed: compile `sameas` and `ord`, a cheaper first bound for the interval
   check of square systems, a before and after time on a quiet machine. Very
   small programs take 1 % more instructions than before the speed work.
-- Compare the listing of the `models` group too.
+- Listing: state the reason of a nonlinear solve (SOLVER MESSAGE), then compare
+  the listing of the `models` group too.
+- Refuse `4*not(x)`. Do not record the arguments of an unknown function in code
+  that never runs as labels. Both are finished on a local branch of the helper.
+- Which of two errors comes first, and files written before an error.
+- `mutate.47`: withhold the verdict on a square system instead of stopping.
+- Find out why `f784e3ca` (public) ends at another point with one thread too.
+- Branch rust/swarm-public, f033fc9: long fractions are reduced with Lehmer's
+  algorithm. One Benders model takes 3.1 instead of 9.4 s of CPU time. It has
+  not had a complete replay.
+- The OptKnock programs (public) take about twice Python's recorded time.
+- The 12 public programs without a Python result: compare with the output that
+  their authors published.
