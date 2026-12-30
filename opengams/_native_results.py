@@ -9,7 +9,7 @@ from base64 import b64decode
 from functools import partial
 
 from opengams import errors
-from opengams.gdx.model import EPS, FIELDS, NA, UNDF, fold_label, is_eps, is_na
+from opengams.gdx.model import EPS, FIELDS, NA, UNDF, equation_bounds, fold_label, is_eps, is_na
 from opengams.ir import (
     EqSense,
     EquationIR,
@@ -285,6 +285,8 @@ def context(out, rt):
                 symbol = VarSymbol(name, data["domain"], VarType(data["type"]), data["description"])
             else:
                 symbol = EqSymbol(name, data["domain"], data["description"], loaded_type=data["type"])
+                for field, base in zip((symbol.lower, symbol.upper), equation_bounds(symbol.type_letter), strict=True):
+                    field.rebase(base)
             for attr, field, default in zip(FIELDS, symbol.fields(), data["defaults"], strict=True):
                 field.cover(number(default), ())
                 field.load(*tables.read(data[attr]))

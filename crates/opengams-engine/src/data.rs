@@ -490,7 +490,7 @@ impl<'a> Data<'a> {
         {
             (pos + 1) as f64 * 1e301
         } else {
-            arithmetic::literal(raw, self.line, modes, true)?
+            arithmetic::constant(raw, self.line, self.source, true)?
         };
         if !scalar && x == 0.0 && modes.has(Mode::Eps) {
             Ok(EPS)

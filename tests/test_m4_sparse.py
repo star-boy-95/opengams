@@ -25,6 +25,8 @@ from opengams.gdx.model import EPS, NA, is_eps
 from opengams.lang import evaluator
 from opengams.lang.arith import ARITHMETIC, COMPARISONS, add, function, is_true, mul, neg
 
+RUST = os.environ.get("OPENGAMS_BACKEND") == "rust"
+
 INF = math.inf
 LABELS = {"i": ["i1", "i2", "i3", "i4"], "j": ["j1", "j2", "j3"], "k": ["k1", "k2"]}
 RANK = {label: n for n, label in enumerate(itertools.chain(*LABELS.values()))}
@@ -1092,7 +1094,8 @@ class Regressions(unittest.TestCase):
                 x.l(i) = ord(i);
                 x.l(i) = sum(j, x.l(j)) - x.l(i);
             """)
-        bulk.assert_any_call(ctx.vars["x"].level, [(("a",), 5), (("b",), 4), (("c",), 3)])
+        if not RUST:  # one update of the Python engine for all records
+            bulk.assert_any_call(ctx.vars["x"].level, [(("a",), 5), (("b",), 4), (("c",), 3)])
         self.assertEqual(list(ctx.vars["x"].level.items()), [(("a",), 5), (("b",), 4), (("c",), 3)])
 
         ctx = self.run_source("""

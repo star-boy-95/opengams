@@ -31,9 +31,9 @@ impl Host for Bridge {
 struct Say(Py<PyAny>);
 
 impl Listener for Say {
-    fn say(&self, text: &str) {
+    fn say(&self, text: &str, warning: bool) {
         Python::attach(|py| {
-            if let Err(e) = self.0.call1(py, (text,)) {
+            if let Err(e) = self.0.call1(py, (text, warning)) {
                 e.write_unraisable(py, None);
             }
         });

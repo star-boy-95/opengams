@@ -402,10 +402,10 @@ class StatementTests(Case):
             with self.subTest(body):
                 ctx = GAMSRuntime(check_only=True).run_source(head + body + tail)
                 problem = ctx.solves[0].problem
-                found = {}
+                found, columns = {}, {v.indices: v.col for v in problem.variables if v.symbol == "x"}
                 for eq in problem.equations[1:]:
-                    self.assertEqual(eq.linear_coeffs[ctx.vars["x"].columns[eq.indices]], 1.0)
-                    other, = set(eq.linear_coeffs) - {ctx.vars["x"].columns[eq.indices]}
+                    self.assertEqual(eq.linear_coeffs[columns[eq.indices]], 1.0)
+                    other, = set(eq.linear_coeffs) - {columns[eq.indices]}
                     found[eq.indices[0]] = problem.variables[other].indices[0]
                 self.assertEqual(found, rows)
         self.rejects("give 't2' twice", head + "e(t+lag(t)).. x(t) =g= 0;" + tail)

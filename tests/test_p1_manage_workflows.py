@@ -34,6 +34,8 @@ from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.registry import SolverRegistry
 from opengams.studio.server import handle_run_request
 
+RUST = os.environ.get("OPENGAMS_BACKEND") == "rust"
+
 
 def has(*modules):
     return all(importlib.util.find_spec(module) for module in modules)
@@ -978,9 +980,18 @@ endEmbeddedCode sum1 last again
             for export in (lambda ctx: [r["level"] for r in context_to_ogdx_dict(ctx)["equations"]["e"]["records"]],
                            lambda ctx: [float(line.split(",")[1]) for line in export_symbol_csv(ctx, "e").split()[1:]]):
                 ctx = self.gams("Set i / a, b /; Variable x(i); Equation e(i); e(i).. x(i) =g= 0;\ne.l(i) = 9;\n")
-                self.assertTrue(ctx.eqs["e"].level.blanket)
+                self.assertEqual(ctx.eqs["e"].level.blanket, not RUST)
                 self.assertEqual(export(ctx), [9.0, 9.0])
 
+    def test_later_blocks_see_the_changed_environment(self):
+        block = "embeddedCode Python:\nimport os\n{}\nendEmbeddedCode {}\n"
+        ctx = self.gams("$setEnv OG_PROBE before\nSet i / a /; Parameter v(i), w(i);\n"
+                        + block.format("gams.set('v', [('a', len(os.environ['OG_PROBE']))])\nos.environ['OG_PROBE'] = 'x'", "v")
+                        + block.format("gams.set('w', [('a', len(os.environ['OG_PROBE']))])", "w"), allow_exec=True)
+        self.assertEqual((self.values(ctx, "v"), self.values(ctx, "w")), ({("a",): 6.0}, {("a",): 1.0}))
+        self.assertNotIn("OG_PROBE", os.environ)
+
+    @unittest.skipIf(RUST, "reads the environment inside the Python engine")
     def test_environment_changes_only_if_the_block_succeeds(self):
         for output, message in (("gams.set('v', [('b', 1.0)], domCheck='checked')", "Domain violation"), ("pass", "never stored it"),
                                 ("gams.set('v', [('a', 1.0)])", None)):

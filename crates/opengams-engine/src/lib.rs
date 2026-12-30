@@ -131,6 +131,8 @@ pub struct Options {
     /// Keys are lower-case model names. A star supplies the default.
     pub ipopt_tolerances: std::collections::BTreeMap<String, IpoptTolerances>,
     pub ipopt_options: IpoptOptions,
+    /// Give an annual model that fails twice in a row one more attempt, for MANAGE.
+    pub annual_retry: bool,
     pub param_overrides: Option<Value>,
     /// The state that the program starts from.
     pub context: Option<Context>,
@@ -171,6 +173,7 @@ impl Default for Options {
             host_solvers: Vec::new(),
             ipopt_tolerances: Default::default(),
             ipopt_options: Vec::new(),
+            annual_retry: false,
             param_overrides: None,
             context: None,
             system_inputs: None,
