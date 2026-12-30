@@ -63,6 +63,8 @@ pub(crate) fn load_items(
         nesting: 0,
         peeled: 0,
         next_batch: 0,
+        statement: 0,
+        trial: false,
         program: Program::default(),
     };
     let mut items = Vec::new();

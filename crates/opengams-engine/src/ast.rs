@@ -174,6 +174,15 @@ impl Expressions {
         flags
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Forget the expressions of a text that was only looked at.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.0.truncate(len);
+    }
+
     pub fn add(&mut self, line: usize, expr: Expr) -> Result<Id> {
         let height = 1 + match &expr {
             Expr::Neg(x) | Expr::Not(x) => self[*x].height,
