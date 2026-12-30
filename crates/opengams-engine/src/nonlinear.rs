@@ -847,6 +847,23 @@ mod tests {
     }
 
     #[test]
+    fn a_rounded_constant_near_a_pole_keeps_the_verdict() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "variables x,y,z; x.l=0.5; equation e;
+                    e.. z=e=sqr(log(1-x)-log(5e-4))+sqr(y);
+                    model m/all/; solve m using nlp min z;"
+                .into(),
+            ..Default::default()
+        });
+        let result = &out["solves"][0];
+        assert_eq!(result["model_status"], 2, "{out}");
+        assert!((result["primal"][1].as_f64().unwrap() - 0.9995).abs() < 1e-9);
+    }
+
+    #[test]
     fn a_cancelled_coefficient_with_a_large_marginal_decides_nothing() {
         if !ipopt::available() || !opengams_native::precise::available() {
             return;
