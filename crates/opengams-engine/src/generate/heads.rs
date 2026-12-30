@@ -102,8 +102,17 @@ fn can_restrict(rt: &Runtime<'_>, id: Id, axis: &str, later: &[String]) -> bool 
     }
 }
 
-fn blocks<'a>(rt: &'a Runtime<'_>, eq: &Equation, plan: &Domain) -> Option<Vec<Block<'a>>> {
-    if eq.head.args.len() < 2 || plan.filters.len() <= usize::from(eq.condition.is_some()) {
+fn blocks<'a>(
+    rt: &'a Runtime<'_>,
+    eq: &Equation,
+    condition: Option<Id>,
+    plan: &Domain,
+) -> Option<Vec<Block<'a>>> {
+    // Without its condition in one piece, the row needs the general walk.
+    if condition != eq.condition
+        || eq.head.args.len() < 2
+        || plan.filters.len() <= usize::from(condition.is_some())
+    {
         return None;
     }
     let mut names = HashSet::new();
@@ -118,7 +127,7 @@ fn blocks<'a>(rt: &'a Runtime<'_>, eq: &Equation, plan: &Domain) -> Option<Vec<B
         // prefixes, and tighter plans from the row guard alone.
         match (driver.implied, segments.get(start)?.as_ref()) {
             (false, None) => {
-                if let Some(id) = eq.condition
+                if let Some(id) = condition
                     && can_restrict(rt, id, driver.name, &plan.axes[start + 1..])
                 {
                     return None;
@@ -178,10 +187,11 @@ fn expand(
 pub(super) fn walk(
     rt: &Runtime<'_>,
     eq: &Equation,
+    condition: Option<Id>,
     plan: &Domain,
     visit: &mut dyn FnMut(&Env) -> Result<()>,
 ) -> Result<()> {
-    let Some(groups) = blocks(rt, eq, plan) else {
+    let Some(groups) = blocks(rt, eq, condition, plan) else {
         return plan.walk(rt, &Env::new(), visit);
     };
     let mut frame = Env::new();
@@ -190,11 +200,9 @@ pub(super) fn walk(
             frame.bind(b.name, Vec::with_capacity(b.set.dim), b.implied);
         }
     }
-    let mut guard = eq
-        .condition
-        .and_then(|id| super::reads::Guard::resolve(rt, id));
+    let mut guard = condition.and_then(|id| super::reads::Guard::resolve(rt, id));
     expand(&groups, &mut frame, &mut |env| {
-        if let Some(id) = eq.condition {
+        if let Some(id) = condition {
             let take = match guard.as_mut() {
                 Some(g) => g.test(rt, env)?,
                 None => rt.domain_guard(id, env)?,
@@ -232,7 +240,7 @@ mod tests {
             let mut domain =
                 Domain::build(&rt, &eq.head.args, &Env::new(), false, eq.head.line).unwrap();
             domain.filters.extend(eq.condition);
-            assert!(blocks(&rt, eq, &domain).is_some());
+            assert!(blocks(&rt, eq, eq.condition, &domain).is_some());
             let tuples = |fast| {
                 let mut result = Vec::new();
                 let mut record = |env: &Env| {
@@ -243,7 +251,7 @@ mod tests {
                     Ok(())
                 };
                 if fast {
-                    walk(&rt, eq, &domain, &mut record)
+                    walk(&rt, eq, eq.condition, &domain, &mut record)
                 } else {
                     domain.walk(&rt, &Env::new(), &mut record)
                 }
@@ -279,10 +287,10 @@ mod tests {
             let eq = rt.models.definitions[name];
             let mut domain = Domain::build(&rt, &eq.head.args, &Env::new(), false, eq.head.line)?;
             domain.filters.extend(eq.condition);
-            assert!(blocks(&rt, eq, &domain).is_some());
+            assert!(blocks(&rt, eq, eq.condition, &domain).is_some());
             assert!(super::super::reads::Guard::resolve(&rt, eq.condition.unwrap()).is_some());
             let mut result = Vec::new();
-            walk(&rt, eq, &domain, &mut |env| {
+            walk(&rt, eq, eq.condition, &domain, &mut |env| {
                 result.push(rt.labels.key(env.get("i").unwrap()).join("."));
                 Ok(())
             })?;
@@ -309,9 +317,9 @@ mod tests {
         let mut domain =
             Domain::build(&rt, &eq.head.args, &Env::new(), false, eq.head.line).unwrap();
         domain.filters.extend(eq.condition);
-        assert!(blocks(&rt, eq, &domain).is_none());
+        assert!(blocks(&rt, eq, eq.condition, &domain).is_none());
         let mut n = 0;
-        walk(&rt, eq, &domain, &mut |_| {
+        walk(&rt, eq, eq.condition, &domain, &mut |_| {
             n += 1;
             Ok(())
         })
@@ -337,13 +345,16 @@ mod tests {
         let mut domain =
             Domain::build(&rt, &eq.head.args, &Env::new(), false, eq.head.line).unwrap();
         domain.filters.extend(eq.condition);
-        assert!(blocks(&rt, eq, &domain).is_none());
-        walk(&rt, eq, &domain, &mut |_| panic!("unexpected row")).unwrap();
+        assert!(blocks(&rt, eq, eq.condition, &domain).is_none());
+        walk(&rt, eq, eq.condition, &domain, &mut |_| {
+            panic!("unexpected row")
+        })
+        .unwrap();
         // The condition rejected all rows. Without it the four members
         // of a intersect the ten members of s, crossed with six in t.
         let open = Domain::build(&rt, &eq.head.args, &Env::new(), false, eq.head.line).unwrap();
         let mut count = 0;
-        walk(&rt, eq, &open, &mut |_| {
+        walk(&rt, eq, eq.condition, &open, &mut |_| {
             count += 1;
             Ok(())
         })
