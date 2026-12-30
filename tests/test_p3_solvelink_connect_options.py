@@ -40,7 +40,13 @@ class Case(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.dir = Path(os.path.realpath(temp.name))
         threads = set(threading.enumerate())
-        self.addCleanup(lambda: self.assertEqual(set(threading.enumerate()) - threads, set(), "leaked threads"))
+
+        def ended():
+            for thread in set(threading.enumerate()) - threads:
+                thread.join(1)  # its last step, after the run has seen the end of its work
+            self.assertEqual(set(threading.enumerate()) - threads, set(), "leaked threads")
+
+        self.addCleanup(ended)
 
     def gams(self, source, **options):
         self.runtime = GAMSRuntime(base_dir=str(self.dir), **{"allow_exec": True, **options})
