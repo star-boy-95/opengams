@@ -289,7 +289,7 @@ impl DataFiles {
             load.read(&mut runtime, Records::File(input), &items)?;
             batch.labels = labels.spelling.split_off(batch.base);
         }
-        source.log.extend(messages);
+        messages.into_iter().for_each(|text| source.say(text));
         source.batches.push(batch);
         Ok(tail)
     }
@@ -359,7 +359,7 @@ pub(super) fn embedded(ctx: &Directive<'_>, source: &mut Source, block: &Block) 
         &items,
     )?;
     batch.labels = labels.spelling.split_off(batch.base);
-    source.log.extend(messages);
+    messages.into_iter().for_each(|text| source.say(text));
     source.env.extend(data.env);
     if !batch.entries.is_empty() {
         source.batches.push(batch);
