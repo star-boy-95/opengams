@@ -210,7 +210,7 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
             } else {
                 out["state"] = rt.snapshot();
                 if job.options.output == Output::Detailed {
-                    detail(&mut out, &mut rt, &source);
+                    detail(&mut out, &mut rt, source);
                 }
             }
             if job.options.output != Output::Full {
@@ -227,7 +227,7 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
                     rt.displays = displays;
                 }
                 out["state"] = rt.snapshot();
-                detail(&mut out, &mut rt, &source);
+                detail(&mut out, &mut rt, source);
             }
             out
         }

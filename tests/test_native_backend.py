@@ -376,6 +376,22 @@ class Native(unittest.TestCase):
             self.assertIn(f"OpenGAMS {opengams.__version__} ", done.stdout)
             self.assertIn(f"OpenGAMS {opengams.__version__}".encode(), Path(folder, "a.gdx").read_bytes())
 
+    def test_messages_of_a_program_are_printed_once(self):
+        said = "$log from log\nput_utility 'log' / 'from put'; execute 'echo from command';"
+        gap = f"put_utility 'log' / 'from put'; option lp = glpk; {LP}"
+        for source, expected in ((said, ["from log", "from put", "from command"]),
+                                 (said + " scalar a; a = 1/0;", ["from log", "from put", "from command"]),
+                                 (gap, ["from put"])):
+            for mode in ("python", "auto"):
+                with self.subTest(source, mode=mode), backend(mode), self.assertLogs("opengams", "INFO") as logs, patch.object(
+                    _backend, "_host_solvers", return_value=["glpk"]
+                ), contextlib.redirect_stderr(io.StringIO()):
+                    try:
+                        opengams.run_gams(source, allow_exec=True)
+                    except OpenGAMSError:
+                        pass
+                    self.assertEqual([r.getMessage().strip() for r in logs.records if r.levelname == "INFO"], expected)
+
     def test_solver_that_only_python_has(self):
         with patch.object(_backend, "_host_solvers", return_value=["glpk", "scip"]):
             with backend("rust"), self.assertRaisesRegex(NotSupportedError, "solver GLPK works only with the Python engine"):
