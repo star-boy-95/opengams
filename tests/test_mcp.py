@@ -806,6 +806,41 @@ class OffsetTests(unittest.TestCase):
                     self.assertEqual(found == [], point in solutions, found)
 
 
+class WrittenSlopeTests(unittest.TestCase):
+    def test_cancellation_does_not_certify_the_start(self):
+        for term in (
+            "1e-8*(p-1)+(1e16+1-1e16-1)*p",
+            "(1e16+1-1e16-1+1e-8)*p-1e-8",
+            "1e-8*(p-1)+(sum(i,c(i))-1)*p",
+            "1e-8*(p-1)+(a*a+1-a*a-1)*sqr(p)",
+            "1e-8*(p-1)+(1e16+1-1e16-1)",
+            "1e-7*1e7*p-1",
+        ):
+            for kind, rows in (("mcp", "e.p"), ("cns", "e")):
+                for solver in SOLVERS:
+                    with self.subTest(term=term, kind=kind, solver=solver):
+                        result = outcome(run(f"""
+                            Set i /1*3/; Parameter c(i) /1 1e16, 2 1, 3 -1e16/;
+                            Scalar a /1e8/; Positive Variable p; Equation e; p.l=0.5; p.up=2;
+                            e.. {term}=e=0; Model m /{rows}/; Solve m using {kind};
+                        """, solver))
+                        if solver == "ipopt" and not result.is_optimal:
+                            self.assertEqual((result.model_status, result.solve_status), (7, 4), result.message)
+                        else:
+                            self.assertTrue(result.is_optimal, result.message)
+                            self.assertAlmostEqual(result.primal[0], 1, delta=1e-6)
+
+    def test_other_price_at_zero_does_not_hide_the_wrong_bound(self):
+        for offset, expected in (("5e-7", 1), ("0", 0)):
+            result = outcome(run(f"""
+                Variable y; Positive Variable x; x.up=1; Equations a,b;
+                a.. y=e=0; b.. 1e6*y+1e-8*x-{offset}=e=0;
+                Model m/a.y,b.x/; Solve m using mcp;
+            """, "mcp"))
+            self.assertTrue(result.is_optimal, result.message)
+            self.assertAlmostEqual(result.primal[1], expected, delta=1e-6)
+
+
 class ConstantRowTests(unittest.TestCase):
     """An equation that contains only fixed variables is tested before it leaves the model, or by the solver."""
 

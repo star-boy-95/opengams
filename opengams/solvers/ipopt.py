@@ -1233,6 +1233,8 @@ class IPOPTSolver(SolverBackend):
             feasible, max_viol, why = verify_primal_feasibility(problem, x, feas_tol=1e-6)
             if not feasible:
                 certified = False
+                if is_cns and 0.0 < max_viol <= 1e-6:
+                    doubt = why
                 message += f"; original-equation check failed (max violation={max_viol:.3e}): {why}"
 
         if certified:

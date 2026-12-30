@@ -79,6 +79,51 @@ def precise_interval(root: NLNode, x: Sequence[Union[float, Interval]]) -> Inter
     return UNKNOWN if found is None else (_outward(found[0], -math.inf), _outward(found[1], math.inf))
 
 
+def precise_gradient(root: NLNode, x: Sequence[float]) -> Optional[dict[int, float]]:
+    """Differentiate the written graph, taking the endpoint nearest zero for each slope."""
+    order = _post_order(root)
+    for digits in PRECISIONS:
+        try:
+            rules = _Rules(digits)
+            values: dict[int, _Range] = {}
+            active: set[int] = set()
+            for node in order:
+                if isinstance(node, NLAbsent):
+                    raise _Undecided
+                if isinstance(node, NLVar):
+                    values[id(node)] = (Decimal(x[node.col]),) * 2
+                    active.add(id(node))
+                else:
+                    values[id(node)] = rules.constant(node, values, {})
+                    if any(id(child) in active for child in node.children()):
+                        active.add(id(node))
+            adj = {id(root): (_ONE, _ONE)}
+            grad: dict[int, _Range] = {}
+            for node in reversed(order):
+                if id(node) not in adj:
+                    continue
+                g = adj.pop(id(node))
+                if isinstance(node, NLVar):
+                    grad[node.col] = rules.add(grad[node.col], g) if node.col in grad else g
+                    continue
+                args = [values[id(child)] for child in node.children()]
+                for i, child in enumerate(node.children()):
+                    key = id(child)
+                    if key in active:
+                        term = rules.mul(g, rules.partial(node, args, i))
+                        adj[key] = rules.add(adj[key], term) if key in adj else term
+            result = {}
+            for col, (low, high) in grad.items():
+                if low > 0 or high < 0:
+                    result[col] = _outward(low, -math.inf) if low > 0 else _outward(high, math.inf)
+                elif low != high:
+                    raise _Undecided
+            return result
+        except (_Undecided, ArithmeticError, ValueError):
+            continue
+    return None
+
+
 def precise_value(root: NLNode, x: Sequence[Union[float, Interval]]) -> Optional[float]:
     """The value of the graph at x if it is known, else None."""
     return middle(precise_interval(root, x))
@@ -705,6 +750,55 @@ class _Rules:
                 value = self.constant(node, values, {})
             values[id(node)] = value
         return values[id(order[-1])]
+
+    def smooth_slope(self, name: str, a: _Range) -> _Range:
+        inverse = self.div((_ONE, _ONE), a)
+        return self.div(inverse, self.log((Decimal(10),) * 2)) if "log" in name else self.div(self.neg(inverse), a)
+
+    def partial(self, node: NLNode, args: list[_Range], i: int) -> _Range:
+        one, a = (_ONE, _ONE), args[0]
+        if isinstance(node, NLBinOp):
+            b = args[1]
+            if node.op in ("+", "-"):
+                return self.neg(one) if i and node.op == "-" else one
+            if node.op == "*":
+                return args[1 - i]
+            if node.op == "/":
+                return self.div(self.div(self.neg(a), b), b) if i else self.div(one, b)
+            if node.op == "**":
+                return self.mul(self.power(a, b), self.log(a)) if i else self.mul(b, self.power(a, self.sub(b, one)))
+            if node.op == "arctan2":
+                return self.div(self.neg(a) if i else b, self.add(self.sqr(a), self.sqr(b)))
+        # The original graph retains the smoothing parameter as a second operand.
+        if isinstance(node, NLFunction) and node.name in SMOOTH_UNARY_FUNCS:
+            threshold = args[1][1] if len(args) > 1 else Decimal(str(SMOOTH_UNARY_DEFAULTS[node.name]))
+            if i == 0 and a[0] >= threshold:
+                return self.smooth_slope(node.name, a)
+        if isinstance(node, NLSmoothUnary) and a[0] >= Decimal(node.s):
+            return self.smooth_slope(node.op, a)
+        if isinstance(node, NLUnaryOp):
+            if node.op in ("+", "-"):
+                return one if node.op == "+" else self.neg(one)
+            if node.op == "sqr":
+                return self.add(a, a)
+            if node.op == "sqrt":
+                return self.div((_HALF, _HALF), self.sqrt(a))
+            if node.op == "exp":
+                return self.exp(a)
+            if node.op == "log":
+                return self.div(one, a)
+            if node.op == "sin":
+                return self.function("cos", [a])
+            if node.op == "cos":
+                return self.neg(self.function("sin", [a]))
+            if node.op == "tanh":
+                return self.sub(one, self.sqr(self.tanh(a)))
+            if node.op == "abs" and (a[0] > 0 or a[1] < 0):
+                return one if a[0] > 0 else self.neg(one)
+            if node.op == "loggamma" and a[0] > 1:
+                # Convexity bounds the derivative by adjacent unit secants.
+                return self.log(self.sub(a, one))[0], self.log(a)[1]
+        raise _Undecided
 
     def linear(
         self, node: NLNode, values: dict[int, _Range], forms: dict[int, _Form], reuse: bool = False
