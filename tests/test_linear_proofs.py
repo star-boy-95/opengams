@@ -663,6 +663,27 @@ def random_lp(seed, size):
     return problem, float(sign * sum(c * value for c, value in zip(cost, x)))
 
 
+class ConditionTests(unittest.TestCase):
+    def test_condition_that_rounding_decides(self):
+        """sqrt(2)*sqrt(2) is 2, but 4.4e-16 more in floats: that leaves out a row, or adds one."""
+        base = POSITIVE + "Set i / 1*3 /; Parameter p(i) / 1 1, 2 0.1 /; Equations obj, c(i); x.up = 9; obj.. z =e= x; "
+        for condition, row, expected in (
+            ("sqrt(2)*sqrt(2) - 2 - 1e-16 < 0", "x =l= 1", None), ("sqrt(2)*sqrt(2) - 2 - 1e-16 > 0", "x =g= 10", None),
+            ("sqrt(2)*sqrt(2) > 2", "0*x =g= 1", None), ("p(i)*2 > 1 and sqrt(2)*sqrt(2) = 2", "x =l= 1", None),
+            # Not these: the difference is large, exactly 0, or does not matter
+            ("sqrt(2)*sqrt(2) - 2 - 1e-6 < 0", "x =l= 1", 1), ("1/3 + 1/3 - 2/3", "x =l= 1", 9), ("p(i) and 1/p(i) > 5", "x =l= 1", 1),
+            ("p(i) = 7 and sqrt(2)*sqrt(2) = 2", "x =l= 1", 9), ("sqrt(2)*sqrt(2) = 2 and p(i)*2 > 7", "x =l= 1", 9),
+        ):
+            for kind in ("lp", "mip", "nlp"):
+                with self.subTest(condition=condition, kind=kind):
+                    result = run_gams(f"{base} c(i)$({condition}).. {row}; Model m /all/; Solve m using {kind} max z;").solves[-1].result
+                    if expected is None:
+                        self.assertEqual(result.model_status, UNDECIDED, result.message)
+                    else:
+                        self.assertTrue(result.is_optimal, result.message)
+                        self.assertAlmostEqual(result.objective_value, expected, places=6)
+
+
 class ProofTests(unittest.TestCase):
     def test_a_fixed_variable_is_a_constant(self):
         """The row as written has 3*0.4 for 3*y, which is no difference. A coefficient that almost cancels is one."""

@@ -217,6 +217,7 @@ class Originals:
         self.columns: dict[tuple[str, Key], int] = {}
         self.rows: dict[str, dict[Key, NLNode]] = {}
         self.undecided: list[str] = []  # rows of fixed variables that were left out without knowing if they hold
+        self.doubtful: list[str] = []  # equations with a condition that floats may get wrong
 
     def get(self, equation: str, key: Key) -> Optional[NLNode]:
         """lhs - rhs, with an ``NLAbsent`` for each variable that the model does not have."""
@@ -2871,6 +2872,7 @@ class GAMSRuntime:
             equations=equations_ir,
             options=merged_options,
             undecided=originals.undecided,
+            doubtful=originals.doubtful,
         )
         if ptype == ProblemType.MCP:
             problem.order_mcp_columns(self.ctx.vars, self._labels)
@@ -2895,6 +2897,8 @@ class GAMSRuntime:
 
         constant: dict[Key, EquationIR] = {}  # rows without variables
         try:
+            if edef.cond is not None and self.ev.is_doubtful(edef.indices, edef.cond, edef.line):
+                originals.doubtful.append(esym.name)
             for key, lhs, rhs, vacuous in self.ev.unit(edef, "equation", {}, self._equation_rows(esym), in_equation=True)({}):
                 if vacuous and match is not None:
                     raise EvaluationError("An infinite side is not possible in an equation that is matched with a variable")

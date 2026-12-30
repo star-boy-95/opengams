@@ -46,7 +46,7 @@ from opengams.lang.ad import (
 from opengams.lang.arith import (
     ACRONYM, ARITHMETIC, COMPARISONS, FUNCTIONS, INF, add, function, is_true, mapval, mul, neg
 )
-from opengams.lang.precise import loses_constants, precise_interval
+from opengams.lang.precise import is_nothing, loses_constants, precise_interval
 from opengams.lang.storage import FIELD_NAMES, EqSymbol, Field, ParamSymbol, SetSymbol, VarSymbol, subkey
 
 if TYPE_CHECKING:
@@ -1384,6 +1384,30 @@ class Evaluator:
 
         return constant
 
+    def is_doubtful(self, indices: Sequence[ast.IndexArg], condition: ast.Expr, line: int) -> bool:
+        """Whether a condition on the rows of an equation cancels so that floats, which chose the rows, do not settle it."""
+        parts = conjuncts(condition)
+        computed = [cond for cond in parts if _computes(cond)]
+        if not computed:
+            return False
+        scope = Scope(Unit(), {}, {}, in_equation=True)
+        with self.unfolded(lambda symbol, key: NLConst(symbol.effective_bounds(key)[0])):  # not used: no condition has variables
+            walk = self.domain(indices, [cond for cond in parts if not _computes(cond)], scope, line, strict=False).walk()
+            truths = [self._truth(cond, scope) for cond in computed]
+        frame = scope.unit.start({})
+        for _ in walk(frame):
+            found: list[Optional[bool]] = []
+            for truth in truths:
+                try:
+                    found.append(truth(frame))
+                except EvaluationError:  # which a condition before this one prevents
+                    break
+                if found[-1] is False:
+                    break
+            if None in found and False not in found:
+                return True
+        return False
+
     def _truth(self, cond: ast.Expr, sc: Scope) -> Callable[[Frame], Optional[bool]]:
         """A condition inside an equation as written; None if floats, which built the model, do not settle it."""
         test = self.cond(cond, sc)
@@ -1405,7 +1429,9 @@ class Evaluator:
 
         def truth(f: Frame) -> Optional[bool]:
             a, b = _to_nl(left(f)), _to_nl(right(f))
-            low, high = precise_interval(NLBinOp("-", a, b), ())
+            low, high = precise_interval(gap := NLBinOp("-", a, b), ())
+            if low <= 0.0 <= high and low < high and is_nothing(gap):
+                low = high = 0.0
             if low <= 0.0 <= high and low < high:  # undecided, unless both sides are infinite
                 ends = {*precise_interval(a, ()), *precise_interval(b, ())}
                 if len(ends) > 1 or math.isfinite(low := ends.pop()):

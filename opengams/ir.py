@@ -268,6 +268,7 @@ class OptimizationProblem:
     options: dict[str, object] = field(default_factory=dict)
     # Equations left out because all their variables are fixed, although it is not clear whether they hold
     undecided: list[str] = field(default_factory=list)
+    doubtful: list[str] = field(default_factory=list)  # equations whose rows depend on a condition that floats may get wrong
     # Reporting order only. Solvers can pair the remaining free columns in any order.
     mcp_columns: list[int] = field(default_factory=list)
 

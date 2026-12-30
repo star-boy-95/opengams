@@ -129,6 +129,15 @@ def written_numbers(root: NLNode) -> Optional[tuple[dict[int, Fraction], dict[in
     return known, vague
 
 
+def is_nothing(root: NLNode) -> bool:
+    """Whether a graph without variables is 0, as 1/3 + 1/3 - 2/3 is: all but the last of 128 digits cancel."""
+    try:
+        form = _Rules(PRECISIONS[-1]).affine(_post_order(root), {})
+    except (_Undecided, ArithmeticError, ValueError):
+        return False
+    return form is not None and -_NOTHING <= form[0][0] <= 0 <= form[0][1] <= _NOTHING
+
+
 def absent_bounds(root: NLNode) -> dict[int, Interval]:
     """Bounds of the variables that are written in the equation, but not part of the model, by their negative columns."""
     return {node.col: (node.lower, node.upper) for node in _post_order(root) if isinstance(node, NLAbsent)}

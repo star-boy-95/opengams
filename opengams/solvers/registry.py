@@ -1232,7 +1232,7 @@ class SolverRegistry:
         timer = SolveTimer()
         validate_problem(problem)
         broken, undecided, problem = check_constant_rows(problem)
-        if broken:
+        if broken and not problem.doubtful:
             return SolveResult(
                 solver_name or "auto", SolveStatus.NORMAL_COMPLETION, ModelStatus.INFEASIBLE, message=broken)
         # Options meant for IPOPT itself may let it move even fixed variables
@@ -1345,7 +1345,13 @@ class SolverRegistry:
             result.message += (
                 f"; {', '.join(rows[:5])}: constants cancel or are rounded away, so the solver did not see the equation as "
                 "written: scale the model, or give its variables bounds")
-        if undecided and (result.is_optimal or result.model_status == ModelStatus.INTEGER_SOLUTION):
+        if problem.doubtful and result.model_status in _DEFINITE:
+            result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
+            result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
+            result.message += (
+                f"; terms cancel in the condition of {', '.join(problem.doubtful[:5])}, so rounding may have left out a row or added "
+                "one: compare with a small tolerance instead of 0")
+        if undecided and (result.is_optimal or result.model_status in (ModelStatus.INTEGER_SOLUTION, ModelStatus.UNBOUNDED)):
             result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
             result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
             result.message += (
@@ -1362,7 +1368,7 @@ class SolverRegistry:
             except Exception:  # whatever goes wrong in this additional check must not cost the result
                 pass
             result.solve_time = time.perf_counter() - timer.started
-        if undecided or solver_name and solver_name.lower() in IPOPT_STANDS_IN_FOR - self._solvers.keys():
+        if undecided or problem.doubtful or solver_name and solver_name.lower() in IPOPT_STANDS_IN_FOR - self._solvers.keys():
             return result  # in the second case it was here as "ipopt"
         accepted = result.is_optimal
         result = self._confirm(problem, result, time.perf_counter() - timer.started)
