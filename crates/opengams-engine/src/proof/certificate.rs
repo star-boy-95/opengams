@@ -7,12 +7,14 @@ mod dual;
 mod enclosed;
 mod projection;
 mod source;
+mod tight;
 mod vertex;
 pub(crate) use enclosed::{Program, Row as WrittenRow};
 pub(crate) use source::{
     cancel_copies, confirms as confirms_source, irrational, limits, project, relaxation, target,
     written_rows,
 };
+pub(crate) use tight::agree;
 
 use super::decimal;
 use super::{Exact, Q, rational, small, violates};

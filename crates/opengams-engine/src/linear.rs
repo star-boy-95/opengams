@@ -25,9 +25,12 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let mut out = candidate(p, s, requested)?;
     if matches!(out.model_status, 1 | 4 | 8 | 10) && crate::proof::certificate::irrational(p) {
         confirm_written(p, s, requested, &mut out, start);
-        if matches!(out.model_status, 1 | 8) && beyond_the_data(p, &out.primal) {
-            unproven(&mut out);
-        }
+    }
+    if matches!(out.model_status, 1 | 8)
+        && crate::proof::certificate::agree(p, &out.primal) != Some(true)
+        && !attained(p, s, &out)
+    {
+        unproven(&mut out);
     }
     let open = (out.model_status, out.solve_status) == (7, 4) && out.primal.is_empty();
     if (open || out.model_status == 3)
@@ -58,28 +61,31 @@ fn slow_rate(p: &Problem, s: &Solve, out: &Solution) -> Option<f64> {
     }
 }
 
-/// How far a level can exceed what the numbers of the model explain.
-const FAR: f64 = 1e8;
-
-/// Whether a level is far beyond every bound and every quotient of a
-/// constant and a coefficient. The tolerance of a row grows with its terms:
-/// at 1e16 it hides any contradiction between rows that are nearly
-/// parallel. With rational coefficients the exact proof finds it.
-fn beyond_the_data(p: &Problem, x: &[f64]) -> bool {
-    let bounds = p.cols.iter().flat_map(|v| [v.lo, v.up]);
-    let mut reach = bounds
-        .filter(|b| b.is_finite())
-        .fold(1f64, |a, b| a.max(b.abs()));
-    for row in p.rows.iter().filter(|r| r.sense != "n") {
-        let Some(row) = &row.affine else { continue };
-        // The size of the objective says nothing about its columns.
-        if row.terms.contains_key(&0) {
-            continue;
-        }
-        let sizes = row.terms.values().map(|a| a.abs()).filter(|a| *a > 0.);
-        reach = reach.max(row.constant.abs() / sizes.fold(f64::INFINITY, f64::min));
+/// Whether some point satisfies every row exactly, with the integers and
+/// the objective of the claim. This tells large levels that the rational
+/// coefficients determine from a contradiction. Irrational coefficients
+/// would be rounded here, which can remove a contradiction.
+fn attained(p: &Problem, s: &Solve, out: &Solution) -> bool {
+    use crate::proof::exact_lp::{self, Verdict};
+    if crate::proof::certificate::irrational(p) {
+        return false;
     }
-    x.iter().skip(1).any(|v| v.abs() > FAR * reach)
+    let mut lp = p.clone();
+    for (v, x) in lp.cols.iter_mut().zip(&out.primal) {
+        if v.integer {
+            v.integer = false;
+            v.lo = x.round();
+            v.up = v.lo;
+        }
+    }
+    let Some(z) = out.objective else { return false };
+    let Some(Verdict::Optimal { point, .. }) =
+        exact_lp::solve(&lp, s.maximize, 5.).map(|r| r.verdict)
+    else {
+        return false;
+    };
+    let found = point.first().and_then(ToPrimitive::to_f64);
+    found.is_some_and(|x| (x - z).abs() <= 1e-6 * z.abs().max(1.))
 }
 
 /// Repeat the proof of a claim for the irrational coefficients as written.
@@ -858,29 +864,68 @@ mod tests {
     }
 
     #[test]
-    fn a_level_far_beyond_the_data_is_no_solution() {
+    fn a_large_level_cannot_hide_that_rows_contradict_each_other() {
         if !opengams_native::precise::available() {
             return;
         }
-        // The rows contradict each other. At 1e16 the tolerance hides it.
+        // At 1e16 the tolerance hides the contradiction. A large number in
+        // a row that has nothing to do with it does not explain the level.
         for miss in ["1", "1e-5"] {
-            let source = format!(
-                "variables z,x,y; equations o,e,f; o..z=e=0*x; e..0.7*x-0.3*y=e=0;
-                 f..sqrt(3)*0.7*x-sqrt(3)*0.3*y=g={miss};
-                 model m/all/; solve m using lp min z;"
-            );
-            let status = claims(&source).0;
-            assert!(status != 1 && status != 8, "{source} {status}");
+            for other in ["w=e=1", "w=e=1e9"] {
+                for (kind, integer) in [("lp", ""), ("mip", "+n")] {
+                    let source = format!(
+                        "variables z,w,x,y; integer variable n; equations o,e,f,g;
+                         o..z=e=0*x{integer}; e..0.7*x-0.3*y=e=0; g..{other};
+                         f..sqrt(3)*0.7*x-sqrt(3)*0.3*y=g={miss};
+                         model m/all/; solve m using {kind} min z;"
+                    );
+                    let status = claims(&source).0;
+                    assert!(status != 1 && status != 8, "{source} {status}");
+                }
+            }
         }
-        // Large levels that the data explain keep their verdict.
+        // Bounds of 1e6 are enough for a contradiction of 1e-4.
+        let rational = "variables z,x,y; integer variable n; n.up=1e9; equations o,e,f;
+             x.lo=-1e6; x.up=1e6; y.lo=-1e6; y.up=1e6; o..z=e=n;
+             e..0.7*x-0.3*y+n=e=0; f..0.7*x-0.3*y+n=g=1e-4;
+             model m/all/; solve m using mip min z;";
+        let status = claims(rational).0;
+        assert!(status != 1 && status != 8, "{status}");
+        // The slope of 1.1e-15 that decides is only known to one digit. The
+        // optimum is 1.8e14, not the 8e14 that the tolerance allows.
+        let slope = "variables z,x; positive variable y; equations o,e,f; o..z=e=0.23*x+y;
+             e..-2.78*x-0.4*y=g=11.9;
+             f..(sqrt(3)*(-2.78)-1.1e-15)*x-sqrt(3)*0.4*y=l=sqrt(3)*11.9+0.029;
+             model m/all/; solve m using lp max z;";
+        assert_ne!(claims(slope).0, 1);
+        // Large levels that the coefficients determine keep their verdict.
         for source in [
             "positive variables x,y; variable z; equations o,e; o..z=e=x+2*y;
              e..sqrt(2)*x+y=g=3e12; model m/all/; solve m using lp min z;",
             "positive variables x,y; variable z; equations o,e; o..z=e=x+2*y;
              e..1e-10*sqrt(2)*x+1e-10*y=g=5; model m/all/; solve m using lp min z;",
+            "variables x,y,z; equations o,e,f; o..z=e=x; e..0.7*x-0.3*y=e=0;
+             f..0.7*x-0.29999999999999*y=e=1; model m/all/; solve m using lp min z;",
         ] {
             assert_eq!(claims(source).0, 1, "{source}");
         }
+    }
+
+    #[test]
+    fn balances_of_large_values_keep_the_point_of_highs() {
+        // Rows and columns of a table balance, so one equation repeats the
+        // others. HiGHS can miss its own tolerance here and still call the
+        // point optimal. Then the checks decide, and nothing is lost (12).
+        let source = "set i/1*30/; alias(i,j); parameter q(i,j);
+             q(i,j)=round(7e5*mod(ord(i)*7+ord(j)*3,13)/1.3+ord(i)/7,2);
+             positive variables f(i,j),p(i,j),m(i,j),y(i); variable z;
+             equations o,r(i),c(i),d(i,j);
+             o..z=e=sum((i,j),sqrt(ord(i)+ord(j))*(p(i,j)+m(i,j)));
+             r(i)..y(i)=e=sum(j,f(i,j)); c(i)..y(i)=e=sum(j,f(j,i));
+             d(i,j)..f(i,j)=e=q(i,j)+p(i,j)-m(i,j);
+             model s/all/; solve s using lp min z;";
+        let status = claims(source).0;
+        assert!(status == 1 || status == 7, "{status}");
     }
 
     #[test]

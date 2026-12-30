@@ -260,7 +260,9 @@ impl Loaded {
                 c"primal_solution_status".as_ptr(),
                 &mut feasible,
             ))?;
-            if feasible == 2 {
+            // With values of 1e8, rounding alone can exceed the tolerance of
+            // HiGHS. The checks of an LP then decide about its optimum.
+            if feasible == 2 || !mip && status == 7 && feasible == 1 {
                 ok(Highs_getSolution(
                     ptr,
                     output(&mut primal),

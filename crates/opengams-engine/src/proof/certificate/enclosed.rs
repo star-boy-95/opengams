@@ -18,13 +18,13 @@ const PASSES: usize = 20;
 
 /// All numbers within a distance of a float.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Ball {
-    mid: f64,
-    rad: f64,
+pub(super) struct Ball {
+    pub mid: f64,
+    pub rad: f64,
 }
 
 impl Ball {
-    fn exact(mid: f64) -> Self {
+    pub fn exact(mid: f64) -> Self {
         Self { mid, rad: 0. }
     }
 
@@ -57,7 +57,7 @@ impl Ball {
         .lower()
     }
 
-    fn size(self) -> f64 {
+    pub fn size(self) -> f64 {
         self.lower().abs().max(self.upper().abs())
     }
 }
@@ -106,9 +106,9 @@ impl Sum {
 }
 
 pub(crate) struct Row {
-    sense: &'static str,
-    offset: Ball,
-    terms: Vec<(usize, Ball)>,
+    pub(super) sense: &'static str,
+    pub(super) offset: Ball,
+    pub(super) terms: Vec<(usize, Ball)>,
 }
 
 impl Row {
