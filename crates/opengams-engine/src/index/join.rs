@@ -12,8 +12,13 @@ use crate::store::{Parameter, Set};
 use std::rc::Rc;
 
 /// Tuples that a walk may visit without any record to restrict it. This is
-/// a matter of hours, so that such a statement lacks a condition.
-pub(crate) const MAX_VISITS: usize = 10_000_000_000;
+/// a matter of hours, so that such a statement lacks a condition. In 32
+/// bits the count cannot go that far.
+pub(crate) const MAX_VISITS: usize = if usize::BITS > 32 {
+    10_000_000_000_u64 as usize
+} else {
+    4_000_000_000
+};
 /// A label that no record has, for the element of an empty singleton set.
 const NONE: Label = Label::MAX;
 const MAX_WIDTH: usize = 20;
