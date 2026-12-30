@@ -305,11 +305,7 @@ class ConventionTests(unittest.TestCase):
         """The example of the GAMS documentation: -supply.price is price =g= 10."""
         ctx = one("10 =l= x", model="-e.x", kind="Positive Variable")
         self.assertEqual((ctx.vars["x"].level[()], ctx.eqs["e"].lower[()]), (10.0, 10.0))
-        ctx = one("sqr(x) =l= 9", "x.up = 9; x.lo = 0; x.l = 1;", model="-e.x")
-        self.assertTrue(outcome(ctx).is_optimal, outcome(ctx).message)
-        # x = 0 and x = 3 are both equilibria. Python ends at 0, and an MCP promises no particular one.
-        x = ctx.vars["x"].level[()]
-        self.assertAlmostEqual(min((0.0, 3.0), key=lambda root: abs(x - root)) if RUST else 0.0, x, places=6)
+        self.assertAlmostEqual(one("sqr(x) =l= 9", "x.up = 9; x.lo = 0; x.l = 1;", model="-e.x").vars["x"].level[()], 0.0)
 
     def test_redefined_rows_are_counted(self):
         for body, bounds, count in (("x =e= 5", "x.up = 2;", 1), ("x =e= 1", "x.up = 2;", 0), ("x =n= 5", "x.up = 2;", 0),
@@ -614,7 +610,7 @@ class RefusalTests(unittest.TestCase):
 
     def test_problems_without_a_solution(self):
         # The equations of these come within 1e-6 of holding, so Rust cannot tell them from tiny models that have a solution.
-        # It may say that none is confirmed. Python denies a solution.
+        # It says that none is confirmed. Python denies a solution.
         near = ("sqr(x) =e= -1e-7", "1/(1 + sqr(x)) =e= 0", "-1/(1 + x) =g= 0")
         for body, bounds in (
             ("-1 - 1/(1 + x) =g= 0", "x.lo = 0;"),
@@ -629,7 +625,7 @@ class RefusalTests(unittest.TestCase):
                 for solver in SOLVERS:
                     with self.subTest(solver=solver, source=source):
                         result = outcome(run(source, solver))
-                        self.assertIn(result.model_status, (4, 5, 7) if RUST else (5,), result.message)
+                        self.assertIn(result.model_status, (7,) if RUST else (5,), result.message)
             else:
                 self.assertUnsolved(source)
         self.assertUnsolved("Variables x, y; Equations e, f; e.. x + y =e= 1; f.. x + y =e= 2; Model m / e, f /; Solve m using MCP;")
@@ -919,10 +915,9 @@ class WrittenSlopeTests(unittest.TestCase):
                     e.. {row}; f.. sqr(y) + x$({int("0*x" in row)}) =e= 2 + 1/7;
                     Model m / e, f /; Solve m using CNS;
                 """, solver).solves[-1]
-                if "u*y" in row and solver == "mcp":
-                    # Neither built-in solver accepts it, for a residual of 5.6e-17 as written and 2.8e-17 in floats:
-                    # a slope of 0 leaves a nonlinear row no tolerance. Rust confirms nothing, Python denies a solution.
-                    self.assertEqual(solve.result.model_status, 7 if RUST else 5, solve.result.message)
+                if "u*y" in row and solver == "mcp" and not RUST:
+                    # The built-in solver of Python still denies this solution, for a residual of 2.8e-17
+                    self.assertEqual(solve.result.model_status, 5, solve.result.message)
                 else:
                     self.assertEqual(solve.result.model_status, 16, solve.result.message)
 
