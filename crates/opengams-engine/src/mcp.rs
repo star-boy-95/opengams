@@ -404,6 +404,63 @@ mod tests {
     }
 
     #[test]
+    fn a_tiny_row_that_holds_exactly_at_a_bound_does_not_stop_the_refinement() {
+        // The solution is x2 = 0.2, 0 or 0, 0.7, 1.2 units, and the row of
+        // the column at 0 holds as an equation. Rounding decides its side.
+        for (source, right) in [
+            (
+                "positive variables x1,x2; equations e1,e2; x2.l=2.0019287e-8;
+                 e1.. -1.5*x1-0.6*x2 =n= -1.2e-8; e2.. 0.4*x1-1.9*x2 =n= -3.8e-8;",
+                vec![0., 0.2],
+            ),
+            (
+                "positive variables x1,x2,x3,x4; equations e1,e2,e3,e4;
+                 x1.l=9.188e-11; x2.l=4.627e-11; x3.l=7.0036e-8; x4.l=1.200473e-7;
+                 e1.. 1.4*x1-1.5*x2 =n= 0; e2.. 1.5*x2+0.2*x3-0.5*x4 =n= -4.6e-8;
+                 e3.. -2*x1-0.6*x2+2.5*x3+0.2*x4 =n= 1.99e-7;
+                 e4.. 0.5*x1+0.4*x2+0.6*x3+x4 =n= 1.62e-7;",
+                vec![0., 0., 0.7, 1.2],
+            ),
+        ] {
+            let pairs = (1..=right.len()).map(|i| format!("e{i}.x{i}"));
+            let pairs = pairs.collect::<Vec<_>>().join(",");
+            let out = run(&Job {
+                source: format!("{source} model m/{pairs}/; solve m using mcp;"),
+                ..Default::default()
+            });
+            let s = &out["solves"][0];
+            assert_eq!(s["model_status"], 1, "{out}");
+            for (name, level) in s["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(s["primal"].as_array().unwrap())
+            {
+                let i: usize = name[0].as_str().unwrap()[1..].parse().unwrap();
+                let level = level.as_f64().unwrap_or(0.);
+                assert!((level / 1e-7 - right[i - 1]).abs() < 1e-6, "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tiny_column_beside_a_large_one_still_leaves_its_bound() {
+        // The solution is x = 1e-8. That is no rounding error beside 1e4.
+        let out = run(&Job {
+            source: "positive variables x,y,z; equations e1,e2,e3;
+                     y.l=10000.00000003; z.l=1.1e-8;
+                     e1.. x+y =n= 10000+1e-8; e2.. y =n= 10000; e3.. z =n= 1e-8;
+                     model m/e1.x,e2.y,e3.z/; solve m using mcp;"
+                .into(),
+            ..Default::default()
+        });
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"], 1, "{out}");
+        let x = s["primal"][0].as_f64().unwrap_or(0.);
+        assert!((x / 1e-8 - 1.).abs() < 1e-3, "{out}");
+    }
+
+    #[test]
     fn a_dropped_column_that_cancels_leaves_the_solution() {
         if !opengams_native::precise::available() {
             return;
