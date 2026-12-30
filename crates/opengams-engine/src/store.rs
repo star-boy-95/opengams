@@ -297,7 +297,7 @@ fn base64(bytes: impl Iterator<Item = u8>) -> String {
     if n > 0 {
         out.push(DIGITS[(bits << (6 - n)) as usize & 63] as char);
     }
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push('=');
     }
     out
