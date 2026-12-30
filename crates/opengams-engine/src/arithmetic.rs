@@ -707,6 +707,10 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
         _ => return Err(Diagnostic::gap(line, format!("function {name}()"))),
     };
     if y.is_nan() {
+        // Their sums and products of infinities are undefined, not an error.
+        if matches!(name, "poly" | "binomial") {
+            return Ok(UNDF);
+        }
         return Err(error("math domain error"));
     }
     if y.is_infinite() && args.iter().all(|a| a.is_finite()) {
@@ -741,6 +745,11 @@ mod tests {
     #[test]
     fn numeric_polynomial_distance_and_cross_entropy() {
         assert_eq!(call("poly", &[2., 1., 2., 3.], 7).unwrap(), 17.);
+        // Infinite arguments leave them undefined.
+        for (name, args) in [("poly", &[INF, 0., 1., 1.][..]), ("binomial", &[INF, 2.])] {
+            let value = call(name, args, 7).unwrap();
+            assert_eq!(value.to_bits(), UNDF.to_bits());
+        }
         assert_eq!(call("edist", &[3., 4.], 7).unwrap(), 5.);
         assert_eq!(call("centropy", &[2., 4.], 7).unwrap(), 2. * 0.5f64.ln());
         assert_eq!(call("centropy", &[0., 2., 0.], 7).unwrap(), 0.);
