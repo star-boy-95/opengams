@@ -7,9 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`opengams run` with the Rust engine needs less time and memory**, because the engine writes the listing itself. A model with 16,300 equations takes half the computing time and 40 % of the memory. `--json` and `--ogdx` still transfer all values, which now takes less room.
+- With the Rust engine, text from `$log`, `put_utility 'log'` and external commands appears while the program runs and no longer at its end. What embedded Python prints appears when its block ends.
+- More of the Python API works with the Rust engine: all `ipopt_options`, a `solve_callback` together with solves in the background (`solveLink` 3, 4, 6 and 7), and the fields `degenerate` and `rejected` of a result.
+
 ### Deprecated
 
 - `GAMSRuntime.run_program`, which runs a program that has already been parsed, works only with the Python engine and will be removed together with it. Use `run_source` with the text of the program.
+
+### Fixed
+
+- **The Rust engine ignored the environment of the process** in `%sysenv.NAME%` and `$if setenv NAME`. The text `%sysenv.NAME%` stayed in the program without an error.
 
 ## [0.7.0] - 2026-12-30
 
