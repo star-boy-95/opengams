@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -366,6 +367,41 @@ execute_unload 'result.gdx', a, b, c, z;
             run.wait()
             time.sleep(2)
             self.assertEqual(sorted(os.listdir(root)), ["a.txt", "b.gdx", "m.gms"])
+
+    def test_commands_of_the_guide(self):
+        guide = Path(__file__).resolve().parents[1] / "docs" / "RUST_ENGINE.md"
+        shells = [
+            ("powershell", ".ps1", "powershell -NoProfile -ExecutionPolicy Bypass -File", '$env:OPENGAMS_BACKEND = "python"'),
+            ("bat", ".bat", "cmd /d /c", "set OPENGAMS_BACKEND=python"),
+        ] if os.name == "nt" else [("bash", ".sh", "sh -e", "export OPENGAMS_BACKEND=python")]
+        text = guide.read_text(encoding="utf-8")
+        for language, ending, shell, back in shells:
+            with self.subTest(language), tempfile.TemporaryDirectory() as root:
+                self.assertIn(f"`{back}`", text)
+                example, = [
+                    block for block in re.findall(rf"```{language}\n(.*?)```", text, re.S) if "opengams run" in block
+                ]
+                Path(root, "guide" + ending).write_text(
+                    f"opengams library show trnsport > trnsport.gms\n{example}opengams doctor\n{back}\nopengams doctor\n"
+                )
+                path = os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"]
+                env = {k: v for k, v in os.environ.items() if k != "OPENGAMS_BACKEND"} | {"PATH": path}
+                done = subprocess.run([*shell.split(), "guide" + ending], cwd=root, env=env, capture_output=True, text=True)
+                said = done.stdout + done.stderr
+                self.assertRegex(done.stdout, r"153\.67", said)
+                self.assertRegex(done.stdout, rf"(?s)Engine: Rust {opengams.__version__}.*Engine: Python {opengams.__version__}", said)
+                self.assertNotIn("using Python", said)
+
+    def test_clocks_of_the_system(self):
+        seen = {}
+        for mode in ("python", "rust"):
+            with backend(mode):
+                p = opengams.run_gams("scalar now, cpu, heap; now = jnow; cpu = timeexec; heap = heapsize;").params
+            seen[mode] = [p[name].get(()) for name in ("now", "cpu", "heap")]
+        (now, cpu, heap), (then, _, other) = seen["rust"], seen["python"]
+        self.assertAlmostEqual(now, then, delta=0.01)
+        self.assertTrue(0 <= cpu < 60)
+        self.assertEqual(heap > 0, other > 0)
 
     def test_one_file_through_two_folder_names(self):
         with tempfile.TemporaryDirectory() as root:

@@ -93,17 +93,18 @@ fn load() -> Option<Api> {
     target_pointer_width = "64"
 ))]
 fn load() -> Option<Api> {
+    #[cfg(windows)]
+    // SAFETY: configured by the host before the first MPFR operation.
+    let handle = unsafe { crate::library::open(BUNDLED.get()?) }?;
+    #[cfg(unix)]
     let handle = if let Some(path) = BUNDLED.get() {
-        // SAFETY: configured by the host before the first MPFR operation.
+        // SAFETY: as above.
         unsafe { crate::library::open(path) }?
     } else {
         #[cfg(target_os = "linux")]
         let library = "libmpfr.so.6";
         #[cfg(target_os = "macos")]
         let library = "/opt/homebrew/opt/mpfr/lib/libmpfr.6.dylib";
-        #[cfg(windows)]
-        return None;
-        #[cfg(unix)]
         // SAFETY: fixed system library for standalone engine builds.
         unsafe { libloading::Library::new(library) }.ok()?
     };
@@ -358,6 +359,8 @@ pub fn decimal_function(input: &str, operation: Unary, digits: usize) -> Option<
         }
         let end = buf.iter().position(|&b| b == 0)?;
         let mantissa = std::str::from_utf8(&buf[..end]).ok()?.to_owned();
+        // C long has 32 bits on Windows and 64 elsewhere.
+        #[allow(clippy::useless_conversion)]
         Some((
             mantissa,
             i32::try_from(exponent).ok()?.checked_sub(digits as i32)?,

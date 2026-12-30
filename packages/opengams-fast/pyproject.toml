@@ -9,6 +9,7 @@ requires-python = ">=3.10"
 license = "MIT AND ISC AND Zlib AND LGPL-3.0-or-later"
 license-files = ["LICENSE", "THIRD_PARTY_LICENSES", "licenses/*.txt", "python/opengams_fast/_libs/COPYING*"]
 description = "Optional whole-program engine for OpenGAMS"
+readme = "README.md"
 
 [tool.maturin]
 strip = true

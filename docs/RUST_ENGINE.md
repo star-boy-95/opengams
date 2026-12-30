@@ -84,8 +84,6 @@ With `OPENGAMS_BACKEND=auto`:
 
 With `OPENGAMS_BACKEND=rust`, any unsupported feature stops with an error (and undoes file changes if no external command has run yet).
 
-On Windows, `jnow`, `timeexec` and `heapsize` are not yet in the Rust engine; under `auto`, programs using them switch to Python (or stop with an error after a command).
-
 ## 5. What stays the same and what may differ
 
 **Stays the same:** your `.gms` files, options, listings, GDX files, `--allow-exec` and Studio safety rules, and the solution checks — every solution is checked against the model's equations before OpenGAMS reports it as solved.
@@ -102,7 +100,7 @@ On Windows, `jnow`, `timeexec` and `heapsize` are not yet in the Rust engine; un
 Rust runs directly in your model's folder, just like Python:
 
 - Before the first external command, it saves copies of files it is about to overwrite (up to 256 MB total) and tracks new files and folders so `auto` can put everything back if needed.
-- If another program changes or deletes one of those files, or if the disk fills up or the copies exceed 256 MB, OpenGAMS leaves every file untouched and does not restart in Python.
+- If another program changes or deletes one of those files, or if the disk fills up or the copies exceed 256 MB, OpenGAMS undoes nothing: files stay as the program wrote them. If Rust then cannot run something, OpenGAMS stops with an error instead of restarting in Python.
 - If you stop a run (Ctrl+C or killing the process), Rust stops at once; files stay as far as written, as in Python.
 - Text files (`put`, `$echo`) keep links and access rights, and read-only text files are refused; GDX files replace the target file, as in Python.
 
