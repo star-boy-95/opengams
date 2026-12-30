@@ -155,13 +155,14 @@ fn reduced(p: &Problem, x: &[f64]) -> Option<(Problem, Active)> {
 
 /// All attempts share the model's iteration limit and wall clock. Only
 /// the first IPOPT exit code describes a failed sequence of refinements.
+/// The last value is whether IPOPT found a minimum of the violation.
 pub(crate) fn candidate(
     p: &Problem,
     s: &Solve,
     x: &[f64],
     started: Instant,
     mut iterations: i32,
-) -> Result<(Vec<f64>, u8, i32)> {
+) -> Result<(Vec<f64>, u8, i32, bool)> {
     let mut points = vec![x.to_vec()];
     let mut tried = vec![];
     let mut first = None;
@@ -193,7 +194,7 @@ pub(crate) fn candidate(
         };
         let fixed = q.cols.iter().map(|v| v.initial).collect::<Vec<_>>();
         if certificate::solved(p, &fixed) {
-            return Ok((fixed, 1, iterations));
+            return Ok((fixed, 1, iterations, false));
         }
         points.push(fixed);
         if q.rows.is_empty()
@@ -222,7 +223,7 @@ pub(crate) fn candidate(
         .map(|v| (score(&v), v))
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map_or_else(|| x.to_vec(), |(_, v)| v);
-    Ok((best, status, iterations))
+    Ok((best, status, iterations, first == Some(2)))
 }
 
 #[cfg(test)]
@@ -247,12 +248,12 @@ mod tests {
     }
 
     #[test]
-    fn a_constant_that_ipopt_cannot_see_leaves_no_verdict() {
+    fn a_constant_that_ipopt_cannot_see_does_not_hide_the_solution() {
         if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
             return;
         }
         for (row, solver, status) in [
-            ("x =e= sqr((1e16+1)-1e16)", "ipopt", 7),
+            ("x =e= sqr((1e16+1)-1e16)", "ipopt", 1),
             ("x =e= sqr((1e16+1)-1e16)", "default", 1),
             ("sqr(x)+1 =e= 0", "ipopt", 5),
             ("sqr(x)+1+((1e16+1)-1e16) =e= 0", "default", 5),

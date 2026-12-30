@@ -2,15 +2,15 @@
 
 | Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| tests | 15443 | 14569 | 874 | 0 | 15078 | 1 | 3/15442 | 7086/7086 |
+| tests | 15443 | 14541 | 902 | 0 | 15053 | 1 | 30/15442 | 7086/7086 |
 | library | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
 | tutorials | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
-| public | 304 | 274 | 27 | 3 | 280 | 0 | 8/291 | 145/145 |
+| public | 304 | 275 | 25 | 4 | 281 | 0 | 8/291 | 145/145 |
 | random | 5000 | 4987 | 13 | 0 | 4987 | 0 | 0/5000 | 5000/5000 |
 | random-review | 5000 | 4769 | 231 | 0 | 4769 | 0 | 0/5000 | 1250/1250 |
 | models | 7323 | 6970 | 351 | 2 | 7012 | 0 | 1/7321 | 1282/1315 |
 | ordinary | 800 | 704 | 96 | 0 | 784 | 0 | 0/800 | 800/800 |
-| cge | 540 | 505 | 35 | 0 | 523 | 0 | 1/540 | 539/539 |
+| cge | 540 | 505 | 35 | 0 | 523 | 0 | 10/540 | 539/539 |
 | listings | 256 | 256 | 0 | 0 | 256 | 0 | 0/256 | 64/64 |
 | steel | 1 | 1 | 0 | 0 | 1 | 0 | 0/1 | 1/1 |
 | manage | 4 | 4 | 0 | 0 | 4 | 0 | 0/4 | 4/4 |
@@ -75,7 +75,7 @@ each of them once the conditions of the model are computed beforehand
 as data, or without a gap. These are not flagged as claims.
 The cge group holds calibrated equilibrium models whose base solves the
 first three of four closures, mostly with holdfixed = 1. Python confirms 2000 solves, 1496 of them at the known base and 7 elsewhere.
-Rust confirms 2003 solves, 1498 of them at the known base and 7 elsewhere.
+Rust confirms 2037 solves, 1524 of them at the known base and 7 elsewhere.
 Of 175 published steel percentages, 58 are within half a unit of the last
 printed digit and 0 are missing. The largest absolute deviation is
 2.509196 percentage points. Both engines produced identical results CSV files.
@@ -91,7 +91,7 @@ once. A missing Python observation does not establish a need for fallback.
 A matching refusal is a completed comparison. Ordinary differences and
 engine failures remain separate from this list.
 
-- **Missing Python observation** — 5 (models 2, public 3). Measure separately before attributing a Rust gap.
+- **Missing Python observation** — 6 (models 2, public 4). Measure separately before attributing a Rust gap.
 
 ## Solve claims
 
@@ -101,34 +101,62 @@ confirmation, over jobs with observations on both sides. A timeout can hide
 earlier results. The list also flags stronger claims, new
 incumbents and infeasible or unbounded verdicts that only Rust states.
 
+- tests `03cf5c7976c8` unconfirmed optimal or solved at solve 1
 - tests `06ed74a9e5ee` unconfirmed optimal or solved at solve 1
+- tests `11061e4a951a` unconfirmed optimal or solved at solve 1
+- tests `153898f2d15c` unconfirmed optimal or solved at solve 1
+- tests `19a2075ff261` unconfirmed optimal or solved at solve 1
+- tests `215c02b64f57` unconfirmed optimal or solved at solve 1
+- tests `256e3bdd1d46` unconfirmed optimal or solved at solve 1
 - tests `299ec7192a22` unconfirmed infeasible or unbounded at solve 1
 - tests `2d0e68531a48` unconfirmed infeasible or unbounded at solve 1
+- tests `2f1ff4b333d9` unconfirmed optimal or solved at solve 1
 - tests `30939b48b6db` unconfirmed infeasible or unbounded at solve 1
+- tests `31f1fd280b83` unconfirmed optimal or solved at solve 1
+- tests `3237a3b0c0b2` unconfirmed optimal or solved at solve 1
+- tests `328df70977df` unconfirmed optimal or solved at solve 1
 - tests `32e03d120421` unconfirmed infeasible or unbounded at solve 1
 - tests `35326b6ea0a6` unconfirmed infeasible or unbounded at solve 1
+- tests `358301651967` unconfirmed optimal or solved at solve 1
 - tests `3b089311e6f3` unconfirmed infeasible or unbounded at solve 1
 - tests `40fb99caf2fa` unconfirmed infeasible or unbounded at solve 1
 - tests `436142921756` unconfirmed infeasible or unbounded at solve 1
+- tests `43c3a46b2a66` unconfirmed optimal or solved at solve 1
+- tests `44e3727c7528` unconfirmed optimal or solved at solve 1
 - tests `47c9bcd5908e` unconfirmed optimal or solved at solve 1
 - tests `4a88087f5dc8` unconfirmed infeasible or unbounded at solve 1
 - tests `519c88670770` unconfirmed incumbent at solve 1
+- tests `5881acda1aef` unconfirmed optimal or solved at solve 1
+- tests `5ca66dd7172b` unconfirmed optimal or solved at solve 1
+- tests `5d56cbb48d0e` unconfirmed optimal or solved at solve 1
 - tests `6226b53f0494` unconfirmed infeasible or unbounded at solve 1
+- tests `63ddbc6ac846` unconfirmed optimal or solved at solve 1
 - tests `643043f97e88` unconfirmed infeasible or unbounded at solve 1
+- tests `666e1a47f4aa` unconfirmed optimal or solved at solve 1
 - tests `718ef2731b98` unconfirmed infeasible or unbounded at solve 1
+- tests `730bec74741a` unconfirmed optimal or solved at solve 1
+- tests `83bce8b655dc` unconfirmed optimal or solved at solve 1
 - tests `83fe218c7368` unconfirmed infeasible or unbounded at solve 1
 - tests `85904cf7d0c4` unconfirmed infeasible or unbounded at solve 1
 - tests `87fdac1e3e1c` unconfirmed infeasible or unbounded at solve 1
 - tests `94e32b6fc89d` unconfirmed infeasible or unbounded at solve 1
+- tests `9a81b01685b4` unconfirmed optimal or solved at solve 1
 - tests `a78bb8f68d91` unconfirmed optimal or solved at solve 1
 - tests `a8f4f0d10466` unconfirmed incumbent at solve 1
+- tests `a94b45031910` unconfirmed optimal or solved at solve 1
 - tests `b4057cad0fc0` unconfirmed infeasible or unbounded at solve 1
+- tests `b6df0940c4aa` unconfirmed optimal or solved at solve 1
 - tests `bc9333847ff8` unconfirmed infeasible or unbounded at solve 1
+- tests `c25fffd713d4` unconfirmed optimal or solved at solve 1
 - tests `c351ba332125` unconfirmed infeasible or unbounded at solve 1
+- tests `ce83354397d6` unconfirmed optimal or solved at solve 1
+- tests `d3bb66479ac3` unconfirmed incumbent at solve 1
 - tests `ddc88d87fb61` unconfirmed infeasible or unbounded at solve 1
 - tests `df203ba6edc4` unconfirmed infeasible or unbounded at solve 1
+- tests `e1375692900d` unconfirmed optimal or solved at solve 1
 - tests `e30c8d1f08d0` unconfirmed infeasible or unbounded at solve 1
 - tests `ea1693dc216d` unconfirmed infeasible or unbounded at solve 1
+- tests `eb0c25ff1ae8` unconfirmed optimal or solved at solve 1
 - tests `f0740a4a889f` unconfirmed infeasible or unbounded at solve 1
 - tests `f3760b40e919` unconfirmed infeasible or unbounded at solve 1
 - tests `f761b53980d0` unconfirmed infeasible or unbounded at solve 1
@@ -142,13 +170,16 @@ incumbents and infeasible or unbounded verdicts that only Rust states.
 - public `2ba738fac1ae` unconfirmed optimal or solved at solve 1
 - public `8121d875d54d` unconfirmed optimal or solved at solve 1
 - models `0582eecd3e49` unconfirmed optimal or solved at solve 1
-- cge `ab13a3911e05` unconfirmed infeasible or unbounded at solve 1, 2, 3, 4
-- cge `4f587d93eee0` unconfirmed infeasible or unbounded at solve 1, 3, 4
-- cge `14c6deb8326d` unconfirmed infeasible or unbounded at solve 1, 2, 3, 4
-- cge `6100934ef00f` unconfirmed infeasible or unbounded at solve 1, 2, 3, 4
-- cge `3d3a815956be` unconfirmed infeasible or unbounded at solve 1, 4
-- cge `cb3a782121a1` unconfirmed infeasible or unbounded at solve 1, 2, 3, 4
-- cge `ad8072729e46` unconfirmed optimal or solved at solve 2, 3, 4
+- cge `1889b5ffc5fb` unconfirmed optimal or solved at solve 1, 2, 3, 4
+- cge `ab13a3911e05` unconfirmed optimal or solved at solve 1, 2, 3, 4
+- cge `4f587d93eee0` unconfirmed optimal or solved at solve 1, 2, 3, 4
+- cge `14c6deb8326d` unconfirmed optimal or solved at solve 1, 2, 3, 4
+- cge `6100934ef00f` unconfirmed optimal or solved at solve 1, 2, 3, 4
+- cge `b94e163e8762` unconfirmed optimal or solved at solve 1, 2, 3, 4
+- cge `593386456a8d` unconfirmed optimal or solved at solve 1, 2, 3, 4
+- cge `3d3a815956be` unconfirmed optimal or solved at solve 1, 2, 3, 4
+- cge `cb3a782121a1` unconfirmed optimal or solved at solve 1, 2, 3, 4
+- cge `ad8072729e46` unconfirmed optimal or solved at solve 3
 
 ## Remaining differences
 
@@ -170,11 +201,15 @@ These verdicts are written by hand and kept by the report.
 - **Time limit.** `b833b984cb77` and the two `LimitTests.test_time` stop
   after a fraction of a second. What they have found by then depends on the
   load of the machine.
-- **Python calls a solvable system infeasible.** 7 complementarity programs
-  with `option mcp = ipopt` (`OffsetTests`, `test_smoothing_parameters`), for
-  example `x - y + 1e16 =n= 1` with `y = 1e16`, solved by `x = 1`. IPOPT loses
-  the 1. Rust withholds the verdict, and without the option both engines find
-  the solution.
+- **Rust solves what Python calls infeasible or leaves open (27).**
+  `test_an_offset_in_a_fixed_variable`, `test_smoothing_parameters`,
+  `test_cancellation_does_not_certify_the_start` and the complementarity half of
+  `test_lost_constants` (12), for example `x - y + 1e16 =n= 1` with `y = 1e16`,
+  solved by `x = 1`. IPOPT loses the 1, and the built-in search follows the
+  equation as written. The audit flags them. All 27 points were checked by hand.
+- **No solution, and Rust does not say so (4).** Variants of
+  `test_an_offset_in_a_fixed_variable` that miss by 1e-3 beside terms of 1e16.
+  Python says 5/1, which is right, and Rust 7/4.
 - **Rust's integer solution is exact.** `test_all_routes` (10),
   `test_better_only_by_a_magnified_rounding_error` (4) and
   `test_no_better_point_is_no_contradiction`. With `n =g= 1000 + 5e-7` Python
@@ -245,11 +280,13 @@ These verdicts are written by hand and kept by the report.
 - **ordinary, 16.** Last digits within the tolerance (12), the solver's name (2),
   and two transport models in which Rust proves the optimum and Python leaves
   the permitted gap open.
-- **cge, 17.** No confirmed solution is lost. 6 programs with the built-in solver
-  end 5/1 where Python gives no verdict (7/4), all with values near 1e-8. The
-  models have a solution, so this is a fault of Rust: see the known limits of
-  0.7.0. `large.ipopt.8` is confirmed by Rust in some runs only, at the known
-  base. The other 10 differ in the last digits or in a point without a verdict.
+- **cge, 17.** No confirmed solution is lost. In 9 models with the built-in
+  solver and values near 1e-8 Rust confirms all 4 solves and Python none. Solves
+  1, 2 and 4 end at the known base. Solve 3 starts within the tolerance of 1e-6
+  and is accepted there, although one variable is 1.1 instead of 1. Both engines
+  accept such starts. `large.ipopt.8` is at the edge of the tolerance and is
+  confirmed in some runs only. The other 7 differ in the last digits or in a
+  point without a verdict.
 - **Rust proves less: terms that almost cancel, LP and MIP (42).**
   `test_sign_of_a_coefficient_that_almost_cancels`,
   `test_unbounded_between_rows_that_are_nearly_parallel`,

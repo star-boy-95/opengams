@@ -101,12 +101,55 @@ fn square_root(x: &Q) -> Option<Q> {
 fn special_value(name: &str, x: &Q) -> Option<Q> {
     match name {
         "sqrt" => square_root(x),
-        "sin" | "tan" | "arcsin" | "arctan" | "sinh" | "tanh" if x.is_zero() => Some(Q::zero()),
+        "sin" | "tan" | "arcsin" | "arctan" | "sinh" | "tanh" | "entropy" if x.is_zero() => {
+            Some(Q::zero())
+        }
         "cos" | "cosh" | "exp" if x.is_zero() => Some(Q::one()),
         "errorf" if x.is_zero() => Q::from_float(0.5),
-        "log" | "log2" | "log10" if x.is_one() => Some(Q::zero()),
+        "log" | "log2" | "log10" | "entropy" if x.is_one() => Some(Q::zero()),
         _ => None,
     }
+}
+
+/// The value of an operation on constants, if it is known without rounding.
+fn exact_value(op: Step, args: &[Q]) -> Option<Q> {
+    let value = match (op, args) {
+        (Step::Binary(op), [a, b]) => {
+            let value = Exact::number(a.clone()).operation(op, Exact::number(b.clone()))?;
+            value.offset
+        }
+        (Step::SmoothMin(sine), [a, b, mu]) => {
+            if mu.is_negative() {
+                return None;
+            }
+            let d = a - b;
+            if d.abs() >= *mu {
+                a.min(b).clone()
+            } else if sine {
+                return None;
+            } else {
+                let n = |x: i32| Q::from_integer(x.into());
+                let z2 = (d / mu).pow(2);
+                let h = (n(3) + &z2 * (n(6) - &z2)) / n(8);
+                (a + b - mu * h) / n(2)
+            }
+        }
+        (Step::Extremum(true), [a, b]) => a.min(b).clone(),
+        (Step::Extremum(false), [a, b]) => a.max(b).clone(),
+        (Step::Function(name), [a]) => match name {
+            "abs" => a.abs(),
+            "sign" => a.signum(),
+            "floor" => a.floor(),
+            "ceil" => a.ceil(),
+            "trunc" => a.trunc(),
+            "round" => a.round(),
+            "frac" => a.fract(),
+            "sqr" => a.pow(2),
+            _ => special_value(name, a)?,
+        },
+        _ => return None,
+    };
+    small(&value).then_some(value)
 }
 
 impl Exact {
@@ -183,6 +226,14 @@ impl Exact {
             Op::Pow
                 if b.constant()
                     && self.constant()
+                    && (self.offset.is_one()
+                        || self.offset.is_zero() && b.offset.is_positive()) =>
+            {
+                Some(self)
+            }
+            Op::Pow
+                if b.constant()
+                    && self.constant()
                     && Q::from_float(0.5).as_ref() == Some(&b.offset) =>
             {
                 square_root(&self.offset).map(Self::number)
@@ -241,61 +292,13 @@ impl Exact {
                     let b = stack.pop()?;
                     stack.pop()?.operation(op, b)?
                 }
-                Step::SmoothMin(sine) => {
-                    let mu = stack.pop()?;
-                    let b = stack.pop()?;
-                    let a = stack.pop()?;
-                    if !mu.constant() || !a.constant() || !b.constant() || mu.offset.is_negative() {
-                        return None;
-                    }
-                    let d = &a.offset - &b.offset;
-                    if d.abs() >= mu.offset {
-                        if d.is_negative() { a } else { b }
-                    } else if sine {
-                        return None;
-                    } else {
-                        let n = |x: i32| Q::from_integer(x.into());
-                        let z2 = (d / &mu.offset).pow(2);
-                        let h = (n(3) + &z2 * (n(6) - &z2)) / n(8);
-                        let value = (a.offset + b.offset - mu.offset * h) / n(2);
-                        if !small(&value) {
-                            return None;
-                        }
-                        Self::number(value)
-                    }
-                }
-                Step::Extremum(minimum) => {
-                    let b = stack.pop()?;
-                    let a = stack.pop()?;
-                    if !a.constant() || !b.constant() {
-                        return None;
-                    }
-                    if (a.offset < b.offset) == minimum {
-                        a
-                    } else {
-                        b
-                    }
-                }
-                Step::Function(name) => {
-                    let a = stack.pop()?;
-                    if !a.constant() {
-                        return None;
-                    }
-                    let value = match name {
-                        "abs" => a.offset.abs(),
-                        "sign" => a.offset.signum(),
-                        "floor" => a.offset.floor(),
-                        "ceil" => a.offset.ceil(),
-                        "trunc" => a.offset.trunc(),
-                        "round" => a.offset.round(),
-                        "frac" => a.offset.fract(),
-                        "sqr" => a.offset.pow(2),
-                        _ => special_value(name, &a.offset)?,
-                    };
-                    if !small(&value) {
-                        return None;
-                    }
-                    Self::number(value)
+                op => {
+                    let args = stack.split_off(stack.len().checked_sub(op.arity())?);
+                    let args: Vec<Q> = args
+                        .into_iter()
+                        .map(|a| a.constant().then_some(a.offset))
+                        .collect::<Option<_>>()?;
+                    Self::number(exact_value(op, &args)?)
                 }
             };
             // A rational equality cannot stand in for the whole interval
@@ -428,27 +431,6 @@ fn outward_pair(exact: &Q) -> Option<[f64; 2]> {
     ])
 }
 
-/// The value of a function if it is a fraction, for example sqr(0) or
-/// cos(0). None for all others and outside the domain.
-fn exact_function(step: Step, arguments: &[Q]) -> Option<Q> {
-    match (step, arguments) {
-        (Step::Extremum(true), [a, b]) => Some(a.min(b).clone()),
-        (Step::Extremum(false), [a, b]) => Some(a.max(b).clone()),
-        // The last argument comes first.
-        (Step::Binary(Op::SignPow), [n, x]) if x.is_zero() && n.is_positive() => Some(Q::zero()),
-        (Step::Function(name), [x]) => match name {
-            "sqr" => Some(x * x),
-            "abs" => Some(x.abs()),
-            "sign" => Some(x.signum()),
-            "sqrt" | "sin" | "tan" | "sinh" | "tanh" | "arctan" if x.is_zero() => Some(Q::zero()),
-            "exp" | "cos" | "cosh" if x.is_zero() => Some(Q::one()),
-            "log" if x.is_one() => Some(Q::zero()),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// A dropped column may still occur below a nonlinear operator in the
 /// original expression. Track its exact multiple through sums and through
 /// products with constants. Only substitute zero if it cancels *before* every other
@@ -562,31 +544,28 @@ pub fn remove_additive_cancellations(steps: &mut [Step]) {
                 } else if !a.is_empty() {
                     return;
                 } else {
-                    // Only what is exact: 0**w for a positive w, and 1**w.
-                    let same = zero(&v) && w.is_some_and(|w| w.is_positive())
-                        || v.as_ref().is_some_and(Q::is_one);
-                    (BTreeMap::new(), v.filter(|_| same))
+                    // 1**w is 1, also where w itself is not known exactly.
+                    let value = match (v, w) {
+                        (Some(v), _) if v.is_one() => Some(v),
+                        (Some(v), Some(w)) => exact_value(step, &[v, w]),
+                        _ => None,
+                    };
+                    (BTreeMap::new(), value)
                 }
             }
             other => {
-                let count = match other {
-                    Step::Function(_) => 1,
-                    Step::SmoothMin(_) => 3,
-                    _ => 2,
+                let Some(first) = stack.len().checked_sub(other.arity()) else {
+                    return;
                 };
-                let mut arguments = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let Some((a, v)) = stack.pop() else {
-                        return;
-                    };
-                    if !a.is_empty() {
-                        return;
-                    }
-                    arguments.push(v);
+                let args = stack.split_off(first);
+                if args.iter().any(|(a, _)| !a.is_empty()) {
+                    return;
                 }
-                let arguments: Option<Vec<_>> = arguments.into_iter().collect();
-                let value = arguments.and_then(|v| exact_function(other, &v));
-                (BTreeMap::new(), value.and_then(kept))
+                let args: Option<Vec<Q>> = args.into_iter().map(|(_, v)| v).collect();
+                (
+                    BTreeMap::new(),
+                    args.and_then(|args| exact_value(other, &args)),
+                )
             }
         };
         stack.push(value);

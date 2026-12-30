@@ -1,11 +1,14 @@
 //! Numerical relaxations provide starting points, branching estimates
 //! and marginals. They cannot close a node or establish a global bound.
-use super::{Form, Search, TOL, domain::Span};
+use super::{
+    Form, Search, TOL,
+    domain::{ANY, Span},
+};
 use crate::algebra::{Step, activity};
 use crate::arithmetic::{Op, UNDF};
 use crate::ast::Solve;
 use crate::error::{Result, decided};
-use crate::generate::{Problem, Row};
+use crate::generate::{Column, Problem, Row};
 use crate::nonlinear::System;
 use crate::rational::Q;
 use crate::tape::{Program, enclosure};
@@ -151,8 +154,9 @@ impl Search<'_> {
         p.options.insert("reslim".into(), remaining);
         p.options.insert("iterlim".into(), iterations.into());
         // A subproblem without an answer leaves its box open.
-        let (mut point, finished) = decided(self.interior(&p, &initial, iterations))?
-            .unwrap_or_else(|| (Trial::at(initial.clone()), false));
+        let first = decided(self.interior(&p, &initial, iterations))?.flatten();
+        let missing = first.is_none();
+        let (mut point, finished) = first.unwrap_or_else(|| (Trial::at(initial.clone()), false));
         // IPOPT may be absent, or fail where an augmented Lagrangian does
         // not, as with a Hessian beyond the range of doubles. A point where IPOPT did
         // finish keeps its prices, which are the more accurate ones.
@@ -167,7 +171,9 @@ impl Search<'_> {
             // A refusal of the second solver leaves the first answer.
             if let Ok(second) = crate::auglag::solve(&p, &stmt) {
                 self.iterations = self.iterations.saturating_add(second.iterations);
-                if second.model_status == 2
+                // Without prices that prove a minimum, as where x**2 =l= 0,
+                // its point is still a better candidate than the start.
+                if (missing || second.model_status == 2)
                     && second.primal.len() == p.cols.len()
                     && second.primal.iter().all(|v| v.is_finite())
                 {
@@ -175,7 +181,11 @@ impl Search<'_> {
                         x: second.primal,
                         duals: second.duals,
                         reduced: second.reduced,
-                        local: Local::Minimum,
+                        local: match second.model_status {
+                            2 => Local::Minimum,
+                            5 => Local::Infeasible,
+                            _ => Local::Unknown,
+                        },
                     };
                 }
             }
@@ -198,14 +208,18 @@ impl Search<'_> {
         Ok(point)
     }
 
-    /// One IPOPT solve, and whether it finished with a point of its own.
-    /// Without a usable result, return the start.
-    fn interior(&mut self, p: &Problem, initial: &[f64], iterations: i32) -> Result<(Trial, bool)> {
+    /// One IPOPT solve, and whether it finished. None without a usable point.
+    fn interior(
+        &mut self,
+        p: &Problem,
+        initial: &[f64],
+        iterations: i32,
+    ) -> Result<Option<(Trial, bool)>> {
         let mut system = System::new(p, self.stmt)?;
         let numerical = system.candidate(p, initial, false);
         self.iterations = self.iterations.saturating_add(system.iterations);
         let Ok(mut c) = numerical else {
-            return Ok((Trial::at(initial.to_vec()), false));
+            return Ok(None);
         };
         let used = system.iterations;
         if matches!(c.status, 1 | 6)
@@ -224,7 +238,7 @@ impl Search<'_> {
         };
         self.iterations = self.iterations.saturating_add(system.iterations - used);
         if c.primal.len() != p.cols.len() || !c.primal.iter().all(|v| v.is_finite()) {
-            return Ok((Trial::at(initial.to_vec()), false));
+            return Ok(None);
         }
         let mut multipliers = c.multipliers.into_iter();
         let duals = p
@@ -250,7 +264,7 @@ impl Search<'_> {
             reduced,
             local,
         };
-        Ok((point, status == 0))
+        Ok(Some((point, status == 0)))
     }
 
     pub(super) fn fixed(&mut self, bounds: &[Span], start: &[f64]) -> Result<Trial> {
@@ -304,32 +318,118 @@ impl Search<'_> {
         Ok(point)
     }
 
-    pub(super) fn accept(&mut self, mut point: Trial, gain: f64) -> bool {
-        let x = &mut point.x;
-        if x.len() != self.p.cols.len() || !x.iter().all(|v| v.is_finite()) {
+    /// The box of the integers of a point.
+    fn leaf(&self, x: &[f64]) -> Vec<Span> {
+        let span = |(v, &a): (&Column, &f64)| {
+            if v.integer {
+                Span::point(a)
+            } else {
+                Span { lo: v.lo, hi: v.up }
+            }
+        };
+        self.p.cols.iter().zip(x).map(span).collect()
+    }
+
+    /// Whether no point with these integers that satisfies the rows without
+    /// a tolerance comes near this value. A row such as x*y =e= 0 can yield
+    /// one. If the rows are not satisfied that well anywhere, it can stand.
+    fn too_good(&self, x: &[f64], value: f64) -> bool {
+        let mut bounds = self.leaf(x);
+        if self.narrow(&mut bounds, 0., 5).is_err() {
             return false;
+        }
+        let near = value + TOL * self.scale();
+        let cutoff = if self.sign > 0. {
+            Span { hi: near, ..ANY }
+        } else {
+            Span { lo: -near, ..ANY }
+        };
+        bounds[0].restrict(cutoff, false).is_err()
+            || self.narrow(&mut bounds, 0., 5).is_err()
+            || self
+                .linear_bound(&bounds, x, -f64::INFINITY, 30)
+                .map_or(true, |(bound, _)| bound > near)
+    }
+
+    /// The point moved into what the rows allow without a tolerance. With
+    /// x**2 =l= 0 that is x = 0, while x = 1e-3 is within the tolerance and
+    /// can have an objective beyond the optimum.
+    fn settled(&self, x: &[f64]) -> Option<Vec<f64>> {
+        if x.len() != self.p.cols.len() {
+            return None;
+        }
+        let mut bounds = self.leaf(x);
+        self.narrow(&mut bounds, 0., 5).ok()?;
+        let mut settled = x.to_vec();
+        let first = usize::from(self.definition.is_some());
+        for ((a, b), v) in settled
+            .iter_mut()
+            .zip(&bounds)
+            .zip(&self.p.cols)
+            .skip(first)
+        {
+            let moved = b.clamp(*a);
+            // Bounds that are rounded outward leave 1e-300 or so for 0.
+            let zero = moved != *a && moved.abs() < 1e-30 && v.lo <= 0. && 0. <= v.up;
+            *a = if zero { 0. } else { moved };
+        }
+        (settled != x).then_some(settled)
+    }
+
+    /// The objective, with the level of its column set by its equation.
+    fn value(&self, x: &mut [f64]) -> Option<f64> {
+        if x.len() != self.p.cols.len() || !x.iter().all(|v| v.is_finite()) {
+            return None;
         }
         if let Some(def) = &self.definition {
             let row = &self.p.rows[def.row];
             for _ in 0..3 {
-                let Some(residual) = row.middle(x) else {
-                    return false;
-                };
-                x[0] -= residual / def.factor;
+                x[0] -= row.middle(x)? / def.factor;
             }
         }
         let value = self.sign * x[0];
-        if !value.is_finite()
-            || self
-                .best
-                .as_ref()
-                .is_some_and(|best| value >= best.value - gain)
-        {
+        value.is_finite().then_some(value)
+    }
+
+    /// Make a point the incumbent if it satisfies the model and is better.
+    pub(super) fn accept(&mut self, mut point: Trial, gain: f64) -> bool {
+        let better = |value: f64, best: &Option<Incumbent>| {
+            best.as_ref().is_none_or(|best| value < best.value - gain)
+        };
+        let settled = self.settled(&point.x).and_then(|mut x| {
+            let value = self.value(&mut x)?;
+            // A minimum keeps its prices if the tolerance hardly matters.
+            if point.local == Local::Minimum {
+                let gain = value - self.value(&mut point.x.clone())?;
+                if gain.abs() <= TOL * self.scale() {
+                    return None;
+                }
+            }
+            let levels = verify(self.p, &self.graph, &x)?;
+            Some((value, x, levels))
+        });
+        let (value, levels) = if let Some((value, x, levels)) = settled {
+            if !better(value, &self.best) {
+                return false;
+            }
+            // The prices belong to the other point.
+            point = Trial::at(x);
+            (value, levels)
+        } else {
+            let Some(value) = self.value(&mut point.x) else {
+                return false;
+            };
+            if !better(value, &self.best) {
+                return false;
+            }
+            let Some(levels) = verify(self.p, &self.graph, &point.x) else {
+                return false;
+            };
+            (value, levels)
+        };
+        if point.local != Local::Minimum && self.too_good(&point.x, value) {
             return false;
         }
-        let Some(levels) = verify(self.p, &self.graph, x) else {
-            return false;
-        };
         self.best = Some(Incumbent {
             value,
             point,

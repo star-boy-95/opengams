@@ -46,6 +46,51 @@ fn builtin_solvers_take_nonlinear_models() {
 }
 
 #[test]
+fn an_integer_solution_does_not_rest_on_the_tolerance() {
+    if !opengams_native::precise::available() {
+        return;
+    }
+    // Without y the row leaves only x=0, but x=1e-3 is within the tolerance.
+    for (objective, row, x_up, optimum) in [
+        ("2*y-x", "sqr(x)=l=y", 10., 0.),
+        ("0.5*y-x", "sqr(x)=l=y", 10., -0.5),
+        ("2*y-log(1+x)", "sqr(x)=l=3*y", 10., 0.),
+        ("2*y-x", "sqr(x)=l=0.25+y", 10., -0.5),
+        ("2*y+sqr(x-1)", "power(x,4)=l=y", 10., 1.),
+        ("2*y-x", "x=l=y", 1e-3, 0.),
+        ("sqr(x-0.6)+sqr(w-0.4)+2*y", "x*w=e=y", 5., 0.16),
+    ] {
+        let out = run(&format!(
+            "variables z; binary variable y; positive variables x,w; x.up={x_up};
+             w.up=5; equations o,e; o.. z=e={objective}; e.. {row}; model m/all/;
+             m.optcr=0; solve m using minlp min z;"
+        ));
+        let result = &out["solves"][0];
+        assert_eq!(result["model_status"], 1, "{objective} {row}: {out}");
+        let value = result["objective"].as_f64().unwrap();
+        assert!((value - optimum).abs() < 1e-6, "{objective} {row}: {out}");
+    }
+}
+
+#[test]
+fn a_product_within_the_tolerance_does_not_replace_a_proven_minimum() {
+    if !opengams_native::precise::available() {
+        return;
+    }
+    // At x*w=1e-6 the objective is 1.3e-6 below its optimum, 0.45**2.
+    let out = run(
+        "variables x,w,z; binary variable y; integer variable n; n.up=3;
+         x.lo=-2; w.lo=0; x.up=5; w.up=5; equations o,c,d; c.. x*w=e=1.42*y;
+         o.. z=e=sqr(x-0.62)+sqr(w-0.45)+1.63*y; d.. x*w=l=n; model m/all/;
+         m.optcr=0; solve m using minlp min z;",
+    );
+    let result = &out["solves"][0];
+    assert_eq!(result["model_status"], 1, "{out}");
+    let value = result["objective"].as_f64().unwrap();
+    assert!((value - 0.2025).abs() < 1e-6, "{out}");
+}
+
+#[test]
 fn a_request_for_ipopt_names_the_missing_library() {
     for (solver, text) in [
         ("ipopt", "Solver 'ipopt' is registered but not installed"),
