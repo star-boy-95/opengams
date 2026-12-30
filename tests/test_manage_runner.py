@@ -66,6 +66,8 @@ from opengams.manage.workers import FOLDER, Workers, _is_free, _programs, _remov
 from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.registry import solve_problem
 
+RUST = os.environ.get("OPENGAMS_BACKEND") == "rust"
+
 
 # ---------------------------------------------------------------------------
 # Synthetic miniature multi-step CGE project (zero GTAP/kit files)
@@ -2357,6 +2359,7 @@ class TestProvenance(unittest.TestCase):
         record, = result.steps["baseline"].solves
         self.assertEqual((record["step"], record["model_name"]), ("baseline", "cge"))
 
+    @unittest.skipIf(RUST, "replaces the solver of the Python engine; see test_annual_retry_in_the_records")
     def test_failed_annual_retry_gets_a_separate_ipopt_attempt(self) -> None:
         extra = """
             Variables amount(all_t), dummy; Equations target, obj;
@@ -2392,6 +2395,32 @@ class TestProvenance(unittest.TestCase):
         log = (run.run_dir / "logs/baseline.log").read_text(encoding="utf-8")
         self.assertIn(f"[baseline] probe (2015) {record['ipopt_retry']}", log)
         self.assertIn(record["ipopt_retry"], (run.run_dir / "summary.md").read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(IPOPTSolver().is_available(), "needs IPOPT")
+    def test_annual_retry_in_the_records(self) -> None:
+        """Both engines. No point meets the first two solves of the model, so the second gets another attempt."""
+        extra = """
+            Parameter level /-1/; Variables amount(all_t), dummy; Equations target, obj;
+            target.. sqr(amount('2015')) =e= level;
+            obj.. dummy =e= 0;
+            Model probe /target, obj/;
+            amount.l('2015') = 1; probe.iterlim = 200;
+            solve probe using dnlp maximizing dummy;
+            solve probe using dnlp maximizing dummy;
+            level = 4; amount.l('2015') = 1;
+            solve probe using dnlp maximizing dummy;
+        """
+        with mock.patch(__name__ + ".SYNTHETIC_RUN_GMS", SYNTHETIC_RUN_GMS + extra):
+            project = _build_synthetic_project(self.root / "records")
+        run = run_project(project, country="SYN", to_year=2015, scenarios=(), trust_model=True, skip_preflight=True)
+        first, second, third = load_provenance(run.run_dir)["steps"]["baseline"]["solves"][-3:]
+        self.assertEqual([r["is_optimal"] for r in (first, second, third)], [False, False, True])
+        self.assertNotIn("ipopt_retry", first)
+        self.assertNotIn("ipopt_retry", third)
+        self.assertRegex(second["ipopt_retry"], r"^Additional IPOPT attempt used \d+ iterations \([A-Z_]+\)\.$")
+        self.assertIn(f"[baseline] probe (2015) {second['ipopt_retry']}",
+                      (run.run_dir / "logs/baseline.log").read_text(encoding="utf-8").splitlines())
+        self.assertIn(second["ipopt_retry"], (run.run_dir / "summary.md").read_text(encoding="utf-8"))
 
     def test_one_fresh_summary_per_solve(self) -> None:
         from opengams.manage import provenance
@@ -2431,7 +2460,8 @@ class TestProvenance(unittest.TestCase):
                                  trust_model=True, skip_preflight=True)
         records = result.steps["baseline"].solves
         self.assertEqual([s["objective_value"] for s in records[-5:]], [1, 4, 5, 7, 8])
-        self.assertEqual(len(checked), sum(len(step.solves) for step in result.steps.values()))
+        if not RUST:  # it reports its own residuals
+            self.assertEqual(len(checked), sum(len(step.solves) for step in result.steps.values()))
 
     def test_provenance_json_completeness_including_custom_sam_hash(self) -> None:
         custom_sam = self.root / "custom_syn_sam.gdx"
@@ -2618,6 +2648,7 @@ class TestStoppedRun(unittest.TestCase):
                 message, _ = self.failure(self.project(source + collect))
                 self.assertTrue(message.endswith("SAM from the model data.\nAt least one solve of this model failed."), message)
 
+    @unittest.skipIf(RUST, "replaces the solver of the Python engine")
     def test_limit_options(self) -> None:
         for status, text, option in ((SolveStatus.RESOURCE_INTERRUPT, "time limit", "resLim"),
                                      (SolveStatus.ITERATION_INTERRUPT, "iteration limit", "iterlim")):
@@ -2715,6 +2746,7 @@ class TestSamBalancingAndSensitivity(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
 
+    @unittest.skipIf(RUST, "looks at the calls of the Python engine's solver")
     def test_sam_balancing_injects_tight_ipopt_tolerances_and_single_thread_env(self) -> None:
         proj = _build_synthetic_project(self.root)
         observed: list[dict[str, Any]] = []

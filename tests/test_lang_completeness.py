@@ -867,8 +867,10 @@ $gdxin
         for src, label in cases:
             with self.subTest(kind=label):
                 rt = GAMSRuntime(base_dir=str(self.dir))
+                declarations, statement, data = src.split("\n", 2)
+                rt.run_source(declarations + "\n" + statement)
                 with self.assertRaisesRegex(EvaluationError, "Domain violation"):
-                    rt.run_source(src)
+                    rt.run_source(data)
                 self.assertEqual(rt.ctx.sets["j"].elements, [])
 
 

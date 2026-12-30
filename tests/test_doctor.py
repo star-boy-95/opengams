@@ -33,6 +33,8 @@ from opengams.gdx.binary import write_gdx
 from opengams.gdx.model import GdxSymbol
 from opengams.ir import ModelStatus, SolveResult, SolveStatus
 
+RUST = os.environ.get("OPENGAMS_BACKEND") == "rust"
+
 _DiskUsage = namedtuple("usage", ["total", "used", "free"])
 _HEALTHY_DISK = _DiskUsage(total=100 * 1024**3, used=20 * 1024**3, free=80 * 1024**3)
 _LOW_DISK = _DiskUsage(total=10 * 1024**3, used=9900 * 1024**2, free=100 * 1024**2)
@@ -128,6 +130,7 @@ class TestDoctorDiagnostics(unittest.TestCase):
         # Write probe must leave ZERO stray files behind
         self.assertEqual(list(self.tmp_dir.iterdir()), [])
 
+    @unittest.skipIf(RUST, "replaces the IPOPT of the Python engine")
     def test_smoke_ipopt_passes_and_fails_on_residual(self) -> None:
         from opengams.doctor import _check_smoke_ipopt
         from opengams.solvers.registry import DEFAULT_REGISTRY
