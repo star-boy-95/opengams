@@ -97,6 +97,11 @@ impl Log {
     /// Record a file as it is now. None if it could not be put back.
     fn keep(&mut self, path: &Path, mode: Mode) -> Option<PathBuf> {
         let (path, meta) = real(path, mode)?;
+        // A write through one name changes the file under all its names,
+        // and a replacement takes one of them away.
+        if meta.is_some() && opengams_native::files::links(&path).ok() != Some(1) {
+            return None;
+        }
         if let Some(known) = self.files.iter_mut().find(|c| c.path == path) {
             if stamp(&path).ok() != known.after {
                 return None;
@@ -498,14 +503,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_file_with_several_names_rules_out_a_restart() {
+        for first in MODES {
+            for second in MODES {
+                for through_other in [false, true] {
+                    let (_tmp, path) = folder();
+                    let other = path.with_file_name("other");
+                    std::fs::hard_link(&path, &other).unwrap();
+                    let undo = Undo::from(true);
+                    undo.write(&path, b"new", first).unwrap();
+                    let next = if through_other { &other } else { &path };
+                    undo.write(next, b"end", second).unwrap();
+                    assert!(!undo.restore().unwrap());
+                    assert!(text(next).ends_with("end"));
+                    // As without the log, text reaches every name.
+                    let whole = first != Mode::Replace && second != Mode::Replace;
+                    assert_eq!(text(&path) == text(&other), whole);
+                }
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn text_files_keep_links_and_access_rights() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
         for mode in MODES {
             let (_tmp, path) = folder();
-            let [hard, soft] = ["hard", "soft"].map(|n| path.with_file_name(n));
-            std::fs::hard_link(&path, &hard).unwrap();
+            let soft = path.with_file_name("soft");
             symlink(&path, &soft).unwrap();
             std::fs::set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
             let undo = Undo::from(true);
@@ -514,10 +540,11 @@ mod tests {
                 assert!(!undo.restore().unwrap());
                 continue;
             }
-            assert!(text(&hard).ends_with("changed"));
+            assert!(text(&path).ends_with("changed"));
             assert!(undo.restore().unwrap());
+            assert!(soft.is_symlink());
             let meta = path.metadata().unwrap();
-            assert_eq!((text(&hard).as_str(), meta.nlink()), ("old", 2));
+            assert_eq!(text(&path), "old");
             assert_eq!(meta.mode() & 0o777, 0o640);
             // Read-only text files are refused, as in Python.
             std::fs::set_permissions(&path, Permissions::from_mode(0o440)).unwrap();

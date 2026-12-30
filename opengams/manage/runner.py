@@ -1609,14 +1609,15 @@ def _execute_step(
     try:
         from opengams._backend import run
 
-        ctx = None
         if custom_solve_wrapper is None and os.environ.get("OPENGAMS_BACKEND", "").strip().lower() in ("auto", "rust"):
             targets = ("*",) if step_name == "data" else ("hpd", "sam", "sambal", "sam_balance")
             ctx = run(rt, source, on_report=native_report, manage_targets={
                 name: {"tol": project.sam_tol, "constr_viol_tol": project.sam_constr_viol_tol}
                 for name in targets
             })
-        if ctx is None:
+            if ctx is None:  # the reason has been printed
+                ctx = rt.run_in_python(source)
+        else:
             ctx = rt.run_source(source)
     except BaseException as exc:
         wall = time.perf_counter() - step_started

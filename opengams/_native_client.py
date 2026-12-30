@@ -3,7 +3,9 @@
 import atexit
 import json
 import os
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -29,20 +31,29 @@ class Worker:
         self.owner = os.getpid()
         self.command = command
         self.env = os.environ.copy()
+        # Removed here, because a killed child cannot do it.
+        self.temporary = tempfile.mkdtemp(prefix="opengams-")
         # The child enters the model's folder for each job and leaves it
         # again. Windows cannot delete a folder that a process is in.
-        self.proc = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            env=self.env,
-            cwd=Path(__file__).resolve().parent,
-        )
+        try:
+            self.proc = subprocess.Popen(
+                [*command, self.temporary],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                env=self.env,
+                cwd=Path(__file__).resolve().parent,
+            )
+        except BaseException:
+            shutil.rmtree(self.temporary, ignore_errors=True)
+            raise
 
     def stop(self):
-        with self.proc:
-            self.proc.kill()
-            self.proc.wait()
+        try:
+            with self.proc:
+                self.proc.kill()
+                self.proc.wait()
+        finally:
+            shutil.rmtree(self.temporary, ignore_errors=True)
 
     def exchange(self, request):
         self.proc.stdin.write(request + b"\n")

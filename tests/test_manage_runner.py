@@ -514,6 +514,24 @@ class TestPreflightAndSafety(unittest.TestCase):
         self.assertFalse((self.proj / "runs").exists())
         self.assertFalse((self.proj / TRUST_FILENAME).exists())
 
+    def test_one_notice_for_each_program_that_changes_to_python(self) -> None:
+        from opengams import _backend
+
+        gap = {"unsupported": {"kind": "Unsupported", "message": "a gap", "line": 1}, "restart": True}
+        with (
+            mock.patch.dict(os.environ, OPENGAMS_BACKEND="auto"),
+            mock.patch.object(_backend, "select", return_value=("auto", _backend)),
+            mock.patch.object(_backend, "invoke", return_value=gap) as invoke,
+            mock.patch("sys.stderr", new_callable=io.StringIO) as log,
+        ):
+            result = run_project(
+                self.proj, country="SYN", to_year=2015, scenarios=(), trust_model=True, skip_preflight=True)
+        self.assertEqual(result.status, "completed")
+        notices = [line for line in log.getvalue().splitlines() if "using Python" in line]
+        self.assertEqual(len(notices), invoke.call_count)
+        self.assertEqual(invoke.call_count, len(result.steps))
+        self.assertTrue(all(line.endswith("(a gap)") for line in notices), notices)
+
     def test_unsafe_country_or_scenario_rejected_before_creating_run_dir(self) -> None:
         for bad_country in ("../evil", "GHA\n$call rm", "GHA;bad", ".hidden"):
             with self.subTest(country=bad_country), self.assertRaises(RunnerError):

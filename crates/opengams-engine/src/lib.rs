@@ -130,6 +130,12 @@ impl Default for Options {
     }
 }
 
+/// Keep all temporary files of this process in a folder that the host
+/// removes, even if the process is killed. Only the first call counts.
+pub fn set_temporary_folder(path: std::path::PathBuf) -> bool {
+    source::files::set_temporary_folder(path)
+}
+
 pub fn run(job: &Job) -> Value {
     let system = runtime::System::default();
     let source = match source::preprocess(job) {

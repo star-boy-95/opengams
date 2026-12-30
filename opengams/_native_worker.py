@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import threading
 from queue import SimpleQueue
@@ -31,6 +32,7 @@ def receive(lines):
     """Pass on the caller's messages. Without a caller, a job must not go on writing files."""
     while line := sys.stdin.buffer.readline():
         lines.put(line)
+    shutil.rmtree(sys.argv[3], ignore_errors=True)
     os._exit(1)
 
 
@@ -38,6 +40,7 @@ def main():
     lines = SimpleQueue()
     threading.Thread(target=receive, args=[lines], daemon=True).start()
     home = os.getcwd()
+    opengams_fast.set_temporary_folder(sys.argv[3])
     prepared = False
     with os.fdopen(os.dup(1), "wb") as result:
         os.dup2(2, 1)  # Keep solver output out of the result stream.

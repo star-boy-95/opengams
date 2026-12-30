@@ -14,6 +14,13 @@ fn process_id() -> u32 {
 #[cfg(not(target_os = "wasi"))]
 use std::process::id as process_id;
 
+static TEMPORARY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// See the function of the same name in the crate root.
+pub(crate) fn set_temporary_folder(path: PathBuf) -> bool {
+    TEMPORARY.set(path).is_ok()
+}
+
 /// A run owns its implicit scratch directory from the first expansion
 /// through the last executable statement. An explicit scrdir is always
 /// caller-owned. Never reuse a directory that already existed.
@@ -36,6 +43,7 @@ impl Scratch {
             Diagnostic::lex(line, 1, format!("Cannot create scratch directory: {e}"))
         };
         let base = root
+            .or(TEMPORARY.get().map(PathBuf::as_path))
             .map_or_else(std::env::temp_dir, PathBuf::from)
             .canonicalize()
             .map_err(err)?;

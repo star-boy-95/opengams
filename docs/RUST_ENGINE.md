@@ -80,7 +80,8 @@ With `OPENGAMS_BACKEND=auto`:
 - **Before any external command** (`$call`, `execute`, embedded Python or GAMS Connect): OpenGAMS undoes Rust's file changes, runs the program from the start in Python, and prints one line saying why.
 - **After an external command has started**, or if file changes cannot be undone safely: OpenGAMS stops with an error so external commands never run twice. Set `OPENGAMS_BACKEND=python` to run the program in Python.
 - **Model errors** (syntax errors, division by zero, `abort`, missing files): reported directly; OpenGAMS never restarts a broken program in Python.
-- **Programs that continue an earlier Python run**, or use a Python solve callback: run in Python from the start, with one line saying why.
+- **Python solve callbacks** (`solve_callback`, `record_solve`): the program runs in Python from the start, with one line saying why.
+- **Several programs on one `GAMSRuntime`** (Python code only): once a program has run in Rust, a second `run_source` on the same runtime stops with an error. Put both programs into one, or set `OPENGAMS_BACKEND=python` before the first.
 
 With `OPENGAMS_BACKEND=rust`, any unsupported feature stops with an error (and undoes file changes if no external command has run yet).
 
@@ -100,8 +101,8 @@ With `OPENGAMS_BACKEND=rust`, any unsupported feature stops with an error (and u
 Rust runs directly in your model's folder, just like Python:
 
 - Before the first external command, it saves copies of files it is about to overwrite (up to 256 MB total) and tracks new files and folders so `auto` can put everything back if needed.
-- If another program changes or deletes one of those files, or if the disk fills up or the copies exceed 256 MB, OpenGAMS undoes nothing: files stay as the program wrote them. If Rust then cannot run something, OpenGAMS stops with an error instead of restarting in Python.
-- If you stop a run (Ctrl+C or killing the process), Rust stops at once; files stay as far as written, as in Python.
+- If another program changes or deletes one of those files, if the disk fills up, if the copies exceed 256 MB, or if a file to be written has several names (hard links), OpenGAMS undoes nothing: files stay as the program wrote them. If Rust then cannot run something, OpenGAMS stops with an error instead of restarting in Python.
+- If you stop a run (Ctrl+C or killing the process), Rust stops at once; files stay as far as written, as in Python. The saved copies are removed.
 - Text files (`put`, `$echo`) keep links and access rights, and read-only text files are refused; GDX files replace the target file, as in Python.
 
 ## 7. Report a difference

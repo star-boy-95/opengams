@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -90,6 +92,18 @@ class Selection(unittest.TestCase):
             self.assertEqual(len(lines), 5)
             for reason, line in zip(["continues"] + ["callback"] * 2 + ["unsupported input"] * 2, lines):
                 self.assertRegex(line, rf"using Python \(.*{reason}")
+
+    def test_a_second_program_continues_only_in_python(self):
+        first = "variable x; equation e; e.. x=e=3; model m /all/;"
+        second = "solve m using lp minimizing x;"
+        with backend("python"):
+            rt = opengams.GAMSRuntime()
+            rt.run_source(first)
+        with backend("auto"), patch.object(_backend, "select", return_value=("auto", object())), patch(
+            "sys.stderr", new_callable=io.StringIO
+        ) as log:
+            self.assertEqual(rt.run_source(second).solves[-1].result.objective_value, 3)
+        self.assertEqual(len(log.getvalue().splitlines()), 1)
 
     def test_version_gate(self):
         for abi, version in ((1, opengams.__version__), (_backend.ABI, "wrong")):
@@ -205,6 +219,76 @@ class Native(unittest.TestCase):
                 ctx = opengams.run_gams("scalar fresh;")
                 self.assertIn("fresh", ctx.params)
                 self.assertNotIn("stale", ctx.params)
+
+    def test_a_program_after_one_in_rust_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root, "log.txt")
+            programs = [
+                "variable x; equation e; e.. x=e=3; model m /all/; execute 'echo once >> log.txt';",
+                "execseed=5;",
+                "abort 'stop';",
+            ]
+            for mode in ("auto", "rust"):
+                for program in programs:
+                    for later in ("auto", "rust", "python"):
+                        with self.subTest(mode=mode, program=program, later=later):
+                            log.unlink(missing_ok=True)
+                            rt = opengams.GAMSRuntime(base_dir=root, allow_exec=True)
+                            with backend(mode), contextlib.suppress(EvaluationError):
+                                rt.run_source(program)
+                            with backend(later), self.assertRaisesRegex(
+                                NotSupportedError, "OPENGAMS_BACKEND=python before the first"
+                            ):
+                                rt.run_source("scalar a /1/;")
+                            if "once" in program:
+                                self.assertEqual(log.read_text().split(), ["once"])
+
+    def test_a_second_name_of_a_file_is_never_restored_halfway(self):
+        source = (
+            "$include input.inc\n$echo scalar a /9/; > out.gdx\n"
+            "execute_unload 'out.gdx', a;\nexecseed=1e21;\ndisplay a;"
+        )
+        for mode in ("python", "auto", "rust"):
+            with self.subTest(mode), backend(mode), tempfile.TemporaryDirectory() as root:
+                given = Path(root, "input.inc")
+                given.write_text("scalar a /3/;\n")
+                os.link(given, Path(root, "out.gdx"))
+                if mode == "python":
+                    self.assertEqual(opengams.run_gams(source, base_dir=root).params["a"].get(()), 3)
+                else:
+                    with self.assertRaises(NotSupportedError):
+                        opengams.run_gams(source, base_dir=root)
+                # What the program wrote stays, as in Python.
+                self.assertEqual(given.read_text(), "scalar a /9/;\n")
+
+    def test_a_stopped_run_leaves_no_copies(self):
+        source = "$echo new > old.txt\n$echo x > %gams.scrdir%x\n$echo started > started.txt\nwhile(1, a=1;);"
+        code = (
+            "import sys, opengams; opengams.run_gams('scalar a;\\n' + sys.argv[1], base_dir='.')"
+        )
+        stops = [None] if os.name == "nt" else [signal.SIGINT, signal.SIGTERM, signal.SIGKILL]
+        for stop in stops:
+            with self.subTest(stop), tempfile.TemporaryDirectory() as root:
+                work, temporary = Path(root, "work"), Path(root, "temporary")
+                work.mkdir()
+                temporary.mkdir()
+                (work / "old.txt").write_text("old")
+                env = os.environ | dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(temporary)) | {"OPENGAMS_BACKEND": "auto"}
+                run = subprocess.Popen([sys.executable, "-c", code, source], cwd=work, env=env, stderr=subprocess.DEVNULL)
+                try:
+                    limit = time.monotonic() + 30
+                    while not (work / "started.txt").exists() and time.monotonic() < limit:
+                        time.sleep(0.02)
+                    self.assertTrue([p for p in temporary.rglob("*") if p.is_file()])
+                finally:
+                    run.kill() if stop is None else run.send_signal(stop)
+                    run.wait()
+                # Without its caller the worker cleans up by itself.
+                limit = time.monotonic() + 10
+                while list(temporary.iterdir()) and time.monotonic() < limit:
+                    time.sleep(0.02)
+                self.assertEqual(list(temporary.iterdir()), [])
+                self.assertEqual((work / "old.txt").read_text(), "new\n")
 
     def test_background_calls_use_fresh_processes(self):
         from concurrent.futures import ThreadPoolExecutor

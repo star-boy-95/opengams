@@ -113,11 +113,17 @@ fn _configure(path: std::path::PathBuf) -> bool {
     (unsafe { opengams_native::precise::configure(&path) }) && certified().is_some()
 }
 
+#[pyfunction]
+fn set_temporary_folder(path: std::path::PathBuf) -> bool {
+    opengams_engine::set_temporary_folder(path)
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("ABI_VERSION", 4)?;
+    m.add("ABI_VERSION", 5)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(_configure, m)?)?;
+    m.add_function(wrap_pyfunction!(set_temporary_folder, m)?)?;
     m.add("HAS_HIGHS", opengams_native::HAS_HIGHS)?;
     m.add_function(wrap_pyfunction!(run, m)?)
 }

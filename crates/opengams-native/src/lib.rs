@@ -3,6 +3,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 pub mod clock;
 pub mod dense;
+pub mod files;
 #[cfg(has_highs)]
 mod highs;
 #[cfg(any(unix, windows))]

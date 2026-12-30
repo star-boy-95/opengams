@@ -35,9 +35,13 @@ Commands and embedded code run only with `--allow-exec` or
 the source, in an included file or appear after a substitution.
 
 Python runs the program from the start if the engine is missing or does not fit,
-if a Python callback takes part in the solves, if the program continues an
-earlier one, or if an input cannot be passed on, such as an infinite
+if a Python callback takes part in the solves, if the program continues one
+that ran in Python, or if an input cannot be passed on, such as an infinite
 parameter override. Pass and solver limits apply to each attempt.
+
+A `GAMSRuntime` whose program ran in Rust refuses a further program in every
+mode. Its context has no definitions of equations, no random stream and no
+open files, and running the first program again could repeat commands.
 
 With `OPENGAMS_BACKEND=rust` a gap is always an error. Files are restored
 in the same way if no command has run.
@@ -60,7 +64,13 @@ and propagates the failure. No request is resent. A changed environment
 or package path replaces the cached child. A forked process never uses or
 terminates its parent's worker.
 
-## ABI 4
+The parent creates one private temporary folder for each worker and passes
+it on. The engine keeps its copies and `%gams.scrdir%` there. The parent
+removes the folder after the worker has ended, also after Ctrl+C. The
+worker removes it if the parent is gone. It stays only if both are killed
+at the same moment.
+
+## ABI 5
 
 Jobs pass `undo` to have their file changes taken back. The reply to an
 unsupported job has `restart` set if the folder is as before. Older wheels
@@ -72,7 +82,8 @@ appended file only needs its old length. The changes become final, and
 the reply has no `restart`, if
 
 - the copies would exceed 256 MB or the disk is full,
-- a GDX file replaces a link, or a file cannot be read,
+- a GDX file replaces a symbolic link, or a file cannot be read,
+- a file to be written has several names (hard links),
 - another program has changed or removed one of the files. The engine
   compares size, time and, except on Windows, file number. It then leaves
   every file alone.

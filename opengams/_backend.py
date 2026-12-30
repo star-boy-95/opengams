@@ -13,7 +13,7 @@ from opengams._version import __version__
 from opengams.errors import NotSupportedError, OpenGAMSError
 
 
-ABI = 4
+ABI = 5
 
 
 def choice():
@@ -91,6 +91,16 @@ def invoke(engine, payload, host=None):
         raise OpenGAMSError(f"The Rust engine failed: {exc}") from exc
 
 
+def check_continuation(rt):
+    """The context of a run in Rust lacks the equations' definitions, the
+    random stream and open files, so a later program could go wrong unnoticed."""
+    if rt.ran_in_rust:
+        raise NotSupportedError(
+            "A GAMSRuntime whose earlier program ran in the Rust engine cannot run another one. Put both "
+            "programs into one, or set OPENGAMS_BACKEND=python before the first and start again"
+        )
+
+
 def run(rt, source, *, manage_targets=None, on_report=None):
     """Run the program in Rust, or return None if Python has to run it.
 
@@ -100,6 +110,7 @@ def run(rt, source, *, manage_targets=None, on_report=None):
     not supported before that, ``auto`` starts again in Python. After that,
     a second start would repeat the command, so it is an error.
     """
+    check_continuation(rt)
     mode, engine = select()
     if engine is None:
         return None
@@ -184,6 +195,7 @@ def run(rt, source, *, manage_targets=None, on_report=None):
     if on_report:
         for report in out["solves"]:
             on_report(report)
+    rt.ran_in_rust = "state" in out or "error" not in out
     if "state" in out:  # also after an error, as far as the program got
         rt.ctx = context(out, rt)
     elif "error" not in out:
