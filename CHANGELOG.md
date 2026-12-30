@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- With the Rust engine, Ctrl-C while Python imports a module inside a `solve_callback` could make every later import in another thread wait forever.
 - When either engine corrects a solution to a linear or mixed-integer linear program, it now checks the allowed gap using the corrected objective value. A large starting value could make a worse solution look optimal.
 - In the Rust engine, `%sysenv.NAME%` and `$if setenv NAME` now read environment variables inherited by the process. Restricted runs still block access to the process environment.
 - **MANAGE with the Rust engine** now gives a year that has failed twice one more attempt with a stricter IPOPT setting, as with the Python engine.
