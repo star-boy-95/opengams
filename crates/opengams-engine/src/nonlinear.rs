@@ -531,6 +531,19 @@ fn undefined_free_row(p: &Problem, x: &[f64]) -> bool {
     })
 }
 
+/// The built-in solver, where a program asks for it by name. Its search
+/// cannot tell a table it did not balance from one without a solution.
+pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
+    let started = Instant::now();
+    let limit = p.options.get("reslim").copied().unwrap_or(60.);
+    let first = crate::auglag::solve(p, s)?;
+    if first.model_status != 5 {
+        return Ok(first);
+    }
+    let left = limit - started.elapsed().as_secs_f64();
+    Ok(separable::settle(p, s, first, left))
+}
+
 pub fn solve(
     p: &Problem,
     s: &Solve,
