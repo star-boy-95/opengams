@@ -99,6 +99,7 @@ pub(super) fn rate(p: &Problem, s: &Solve) -> Option<f64> {
     // Start at the allowed point next to zero. Far enough along the
     // direction every row that it changes holds. The others hold here.
     let mut start = Vec::with_capacity(p.cols.len());
+    let mut free = Vec::with_capacity(p.cols.len());
     for v in &p.cols {
         let mut x = 0f64.max(v.lo).min(v.up);
         if v.integer {
@@ -107,15 +108,11 @@ pub(super) fn rate(p: &Problem, s: &Solve) -> Option<f64> {
         if x < v.lo || x > v.up {
             return None;
         }
-        start.push(x);
+        free.push(!v.integer && v.lo < x && x < v.up);
+        // A bound counts as the decimal it is written as, like the rows.
+        start.push(decimal(x)?);
     }
-    let free: Vec<bool> = p
-        .cols
-        .iter()
-        .zip(&start)
-        .map(|(v, &x)| !v.integer && v.lo < x && x < v.up)
-        .collect();
-    let (met, start) = project(p, &start, &free, false, defined)?;
+    let (met, start) = project(p, start, &free, false, defined)?;
     // A column at its limit may leave it in one direction only.
     let free: Vec<bool> = trial
         .cols
@@ -123,7 +120,11 @@ pub(super) fn rate(p: &Problem, s: &Solve) -> Option<f64> {
         .zip(&direction)
         .map(|(v, &d)| (v.lo < 0. || d > 0.) && (v.up > 0. || d < 0.))
         .collect();
-    let (_, direction) = project(p, &direction, &free, true, defined)?;
+    let direction = direction
+        .into_iter()
+        .map(Q::from_float)
+        .collect::<Option<_>>()?;
+    let (_, direction) = project(p, direction, &free, true, defined)?;
     for ((v, x), d) in p.cols.iter().zip(&start).zip(&direction) {
         if v.lo.is_finite() && (*x < decimal(v.lo)? || d.is_negative())
             || v.up.is_finite() && (*x > decimal(v.up)? || d.is_positive())

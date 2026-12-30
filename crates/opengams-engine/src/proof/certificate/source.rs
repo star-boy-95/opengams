@@ -214,12 +214,11 @@ pub(crate) fn written_rows(p: &Problem) -> Option<Vec<enclosed::Row>> {
 /// as zero. The first result tells which rows it satisfies.
 pub(crate) fn project(
     p: &Problem,
-    x: &[f64],
+    mut point: Vec<Q>,
     movable: &[bool],
     slope: bool,
     skip: usize,
 ) -> Option<(Vec<bool>, Vec<Q>)> {
-    let mut point: Vec<Q> = x.iter().map(|&v| rational(v)).collect::<Option<_>>()?;
     let mut rows = Vec::new();
     let mut met = vec![false; p.rows.len()];
     for (i, row) in p.rows.iter().enumerate() {

@@ -884,6 +884,26 @@ mod tests {
     }
 
     #[test]
+    fn a_ray_may_start_at_any_decimal_bound() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The nearest float lies below 0.7 and -0.3, and above 0.1.
+        for start in ["0.5", "0.7", "-0.3", "0.1"] {
+            for bound in ["x.lo(t)", "w.fx"] {
+                // Too many columns for the proof in exact arithmetic.
+                let source = format!(
+                    "set t/1*300/; positive variables x(t),y(t); variables w,z;
+                     equations o,e(t); o..z=e=sum(t,x(t)-0.5*y(t))+w; w.fx=0;
+                     e(t)..y(t)=g=x(t)+w; {bound}={start};
+                     model m/all/; solve m using lp max z;"
+                );
+                assert_eq!(claims(&source).0, 3, "{bound}={start}");
+            }
+        }
+    }
+
+    #[test]
     fn a_failed_simplex_is_followed_by_highs() {
         if !opengams_native::HAS_HIGHS || !opengams_native::precise::available() {
             return;
