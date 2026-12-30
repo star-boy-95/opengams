@@ -266,7 +266,10 @@ impl Runtime<'_> {
             .get_mut(&r.name)
             .ok_or_else(|| Diagnostic::gap(line, "unknown model"))?;
         if !r.args.is_empty() {
-            return Err(Diagnostic::gap(line, "indexed model option"));
+            return Err(Diagnostic::eval(
+                line,
+                format!("Model attribute {}.{} cannot be indexed", r.name, r.attr),
+            ));
         }
         let attr = r.attr.as_str();
         let result = result_attr(attr);
