@@ -956,7 +956,10 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
             1 => (7, 4),
             4 if system.proven_unbounded(p, s)? => (3, 1),
             2 if system.repaired(&c.primal)?.is_some() => (7, 4),
-            2 => system.infeasibility(p, &c.primal)?,
+            2 => match system.infeasibility(p, &c.primal)? {
+                (7, 4) if separable::contradictory(p, s, system.remaining().min(5.)) => (5, 1),
+                verdict => verdict,
+            },
             // A tiny search step (3) or a failed one (-3) is a numerical
             // stop. Keep the final iterate without treating it as a
             // stationary point. Another solver may still go on.
