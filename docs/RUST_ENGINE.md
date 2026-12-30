@@ -6,9 +6,11 @@ OpenGAMS 0.7.0 adds a new, optional engine written in Rust (`opengams-fast`). It
 
 ## Whom it helps
 
-The Rust engine helps most on **large models with many assignments, loops and solves**, such as multi-year CGE models, where it is about @@SPEED@@ faster than the Python engine.
+The Rust engine helps most on **large models with many assignments, loops and solves**, such as multi-year CGE models. On one computer, a multi-year CGE project with 39 solves took 34 seconds in Rust and 194 seconds in Python 0.6.4, so it ran more than five times as fast. On another computer, generated CGE, energy and growth models were mostly 3 to 10 times faster and used at most half the memory.
 
-On a single small model you will see little difference, because starting the Rust engine takes a fraction of a second.
+Programs that spend their time in one long solve, in proving the optimum of small integer models, or in Excel files and Python code gain little.
+
+A single small model gains little too, because starting the Rust engine takes a fraction of a second.
 
 ## 1. Install
 
@@ -18,7 +20,7 @@ Activate the virtual environment where OpenGAMS is installed (see [Installation]
 pip install opengams-fast
 ```
 
-Both packages must have the same version; when you update OpenGAMS, update `opengams-fast` too (or run `pip install "opengams[fast]"`). You do not need Rust. For nonlinear models such as CGE models, keep `pip install "opengams[ipopt]"` installed as before.
+Both packages must have the same version; when you update OpenGAMS, update `opengams-fast` too (or run `pip install "opengams[fast]"`). You do not need Rust. For nonlinear models such as CGE models, also run `pip install "opengams[ipopt]"`: **without IPOPT, Rust does not solve nonlinear models with an objective** (`nlp`, `dnlp`, `qcp`, `minlp` and the like). `auto` then runs the program in Python and says that IPOPT is not installed; `rust` stops with that message.
 
 **Supported computers:** Python 3.10 or newer on Windows (64-bit Intel/AMD), macOS 14 or newer on Apple processors, and Linux with glibc 2.28 or newer (64-bit Intel/AMD and ARM). Other systems keep using Python.
 

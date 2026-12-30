@@ -223,7 +223,8 @@ def run(rt, source, *, manage_targets=None, on_report=None):
         gap = out["unsupported"]
         if gap["message"].startswith("solver "):
             gap["message"] += " works only with the Python engine"
-        if gap["message"].startswith("IPOPT unavailable: set") and engine.HAS_MPFR:
+        no_ipopt = gap["message"].startswith("IPOPT unavailable: set") and engine.HAS_MPFR
+        if no_ipopt or gap["message"] == "MINLP relaxations need IPOPT":
             gap["message"] = 'IPOPT is not installed: pip install "opengams[ipopt]"'
         if mode == "auto" and out.get("restart"):
             fallback(gap["message"], gap.get("line"), gap.get("file") or rt.filename)

@@ -78,8 +78,9 @@ with tempfile.TemporaryDirectory() as folder:
 def minimal_installation():
     """Only the two packages: no IPOPT, highspy, SciPy or NumPy."""
     script = """
-import importlib.util, os, sys
+import contextlib, importlib.util, io, os, sys
 import opengams
+from opengams.errors import NotSupportedError
 from opengams.models import MODELS_DIR
 for name in ("highspy", "scipy", "numpy", "opengams_ipopt", "cyipopt"):
     assert importlib.util.find_spec(name) is None, name
@@ -99,6 +100,17 @@ for solver in (None, "highs", "scipy"):
     assert (result.solver_name, result.objective_value) == ("highs", 3) and result.message
 from opengams.cli import main
 assert main(["solvers"]) == 0
+nonlinear = "variable z; binary variable x; equation e; e.. z=e=sqr(x-2)+1; model m/all/; solve m using %s min z;"
+for kind in ("rmiqcp", "minlp"):
+    try:
+        run(nonlinear % kind, "rust")
+    except NotSupportedError as exc:
+        assert "IPOPT is not installed" in str(exc), exc
+    else:
+        raise AssertionError(kind)
+    with contextlib.redirect_stderr(io.StringIO()) as err:
+        run(nonlinear % kind, "auto")
+    assert "using Python line 1 (IPOPT is not installed" in err.getvalue(), err.getvalue()
 """
     with tempfile.TemporaryDirectory() as folder:
         subprocess.run([sys.executable, "-m", "venv", "--without-pip", folder], check=True)
