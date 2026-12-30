@@ -222,6 +222,14 @@ fixtures, observations or MANAGE data.
   job or `{"code": exit_code}` after exit. The latter sets `errorlevel`.
   Close the session after the job. A recorded `jobpid` is a model-visible
   process number only, never a request to operate on an external process.
+- To execute nested models, pass `Session(ask, launcher=...)` the
+  `Launcher` from `crates/nested.py` and an isolated process command
+  chosen by the caller. The parity host uses `--trusted --engine` with
+  the absolute path of the parent binary. The child serves the same
+  `--batch-host` protocol and renders its own listing. An unavailable
+  engine operation stays unsupported even if the child is asynchronous.
+  The launcher confines child paths to its root. External commands and
+  embedded Python still require trusted inputs.
 - Set `listing: true` to request an additional UTF-8 `listing` string.
   Write it unchanged for a .lst file. This includes the diagnostic on
   a language error. Engine gaps stay explicit and have no listing.
@@ -364,7 +372,8 @@ the original equations, which remain necessary for correctness.
   receives each draw and which diagnostic appears first. Set writes,
   loops and sums still use the written order.
 - `parser.rs` keeps a separate spelling map when an alias or file
-  declaration omits its semicolon. This preserves extra names seen by
+  declaration omits its semicolon. In expanded unquoted file paths,
+  the scanner also reads some directory components as names. This preserves extra names seen by
   the reference's line scanner without letting them shadow built-ins.
   The scanner also reads a leading parameter called `table` as a
   table keyword. The parser keeps its runtime declaration separate
@@ -474,10 +483,11 @@ pairwise matches, until the declarations have been installed in order.
 Compile-time echo writes feed includes. Runtime put blocks preserve raw
 lines. Runtime embedded sections, pause and continue share the job's
 compile-time Python namespace. Host writes stage a read-only domain view
-and append new labels at runtime. Of 1,431 opt-in fixtures, 971 now match,
-124 differ and 336 remain unavailable. Dedicated host startup is visible
-in replay times and should be excluded from a core-only benchmark. Synchronous commands and return codes use the opt-in host.
-Asynchronous commands and nested model execution remain unavailable.
+and append new labels at runtime. Dedicated host startup is visible
+in replay times and should be excluded from a core-only benchmark.
+The explicit opt-in host runs external commands, tracks background jobs
+and starts child models on the same Rust engine in separate directories
+or namespaces. Without a trusted launcher, nested execution is refused.
 Options now support symbol and field clearing, checked numeric values,
 per-symbol display layouts and default solver resets. A reverse index for binary sets and parameters now constrains column
 walks and conjunctions without reordering reductions. Large constant

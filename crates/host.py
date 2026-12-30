@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 
+from crates import nested
 from opengams.errors import NotSupportedError, OpenGAMSError, SourceError
 from opengams.gdx.connect import run_block
 from opengams.gdx.exchange import LoadItem
@@ -72,7 +73,8 @@ def find_file(name):
 class Session:
     """One namespace per program. Symbol data remain in the Rust process."""
 
-    def __init__(self, ask):
+    def __init__(self, ask, *, launcher=None):
+        self.launcher = launcher
         self.ask = ask
         self.shared = PythonGlobals()
         self.runtime = None
@@ -86,6 +88,8 @@ class Session:
         if child is None or action not in ("jobstatus", "jobkill", "jobterminate"):
             return {"unsupported": "unknown job or job operation"}
         code = child.poll()
+        if isinstance(child, nested.Child) and code == nested.UNSUPPORTED:
+            return {"unsupported": "unsupported nested model"}
         if code is not None:
             return {"code": code}
         if action == "jobkill":
@@ -130,19 +134,25 @@ class Session:
                 background = "start" in request
                 command = request["start" if background else "command"]
                 cwd = str(Path.cwd())
-                plain, _ = _redirect(command, cwd)
+                plain, target = _redirect(command, cwd)
                 if _is_program(plain, "gams", "gams.exe"):
-                    # Parse arguments and resolve the input here so even
-                    # an unavailable nested worker reports a missing file.
-                    # Never execute the Python CLI returned by this parser.
-                    _gams_command(plain, cwd, find_file)
-                    return {"unsupported": "nested model execution needs a Rust job"}
-                if background:
+                    parsed = _gams_command(plain, cwd, find_file)
+                    if self.launcher is None:
+                        return {
+                            "unsupported": "nested model execution needs a Rust job"
+                        }
+                    child = self.launcher.start(
+                        parsed, target, request["env"], background
+                    )
+                    if not background:
+                        return child
+                elif background:
                     child = start_command(command, cwd, request["env"], find_file)
-                    self.jobs[child.pid] = child
-                    return {"pid": child.pid}
-                code, output = run_command(command, cwd, request["env"], find_file)
-                return {"code": code, "output": output}
+                else:
+                    code, output = run_command(command, cwd, request["env"], find_file)
+                    return {"code": code, "output": output}
+                self.jobs[child.pid] = child
+                return {"pid": child.pid}
             writes, changes = self._run()
             return {
                 "writes": [write(*item) for item in writes],

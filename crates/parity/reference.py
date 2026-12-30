@@ -243,6 +243,23 @@ def observe(job, *, trusted=False):
     return out, elapsed
 
 
+def worker(job, trusted):
+    # A model may expand the scratch path in an unquoted file
+    # declaration. Both engines have to see the same directory
+    # components because the declaration scan records some as names.
+    if trusted and "%gams.scrdir%" in job["source"].lower():
+        import tempfile
+
+        from opengams.lang.preprocessor import use_scratch_dir
+
+        with (
+            tempfile.TemporaryDirectory(prefix="opengams-", dir=Path.cwd()) as temp,
+            use_scratch_dir(temp),
+        ):
+            return observe(job, trusted=True)
+    return observe(job, trusted=trusted)
+
+
 if __name__ == "__main__":
     # Native solvers can keep a Python signal handler from running. The
     # parent enforces the deadline and owns the temporary run directory.
@@ -251,5 +268,5 @@ if __name__ == "__main__":
 
     with os.fdopen(os.dup(1), "w") as protocol:
         os.dup2(2, 1)
-        result = observe(json.load(sys.stdin), trusted=sys.argv[1:] == ["--trusted"])
+        result = worker(json.load(sys.stdin), trusted=sys.argv[1:] == ["--trusted"])
         json.dump(result, protocol, allow_nan=False)

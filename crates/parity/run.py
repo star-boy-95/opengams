@@ -206,7 +206,8 @@ def hashes(root):
 
 @contextlib.contextmanager
 def isolated(job, folder, work):
-    with tempfile.TemporaryDirectory(dir=work) as temp:
+    # A hyphen keeps the random suffix out of declaration spellings.
+    with tempfile.TemporaryDirectory(prefix="case-", dir=work) as temp:
         dest = Path(temp, "run")
         if folder and work / "private" in folder.parents:
             shutil.copytree(folder, dest)
@@ -276,6 +277,8 @@ class Runner:
                 "-B",
                 ROOT / "crates/parity/trusted.py",
                 "--trusted",
+                "--engine",
+                self.proc.args[0],
                 *(["--managed-io"] if managed_io else []),
             ],
             stdin=subprocess.PIPE,
@@ -441,6 +444,20 @@ def cache_key(job, name):
     return hashlib.sha256(payload).hexdigest()
 
 
+def cache_suffix(job, trusted, work):
+    """Keep distinct host environments separate without changing input IDs."""
+    if not trusted:
+        return ".gz"
+    source = job["source"].lower()
+    if "%gams.scrdir%" in source:
+        # Even individual components can be visible in the spelling map.
+        label = hashlib.sha256(os.fsencode(work.resolve())).hexdigest()[:16]
+        return f".scratch-{label}.trusted.gz"
+    if re.search(r"\bexec(?:ute)?\.async\b", source):
+        return ".pids.trusted.gz"
+    return ".trusted.gz"
+
+
 def reference(job, name, args, folder):
     REFERENCE.check_cache(args.work)
     trusted = (
@@ -449,7 +466,7 @@ def reference(job, name, args, folder):
     cache = (
         args.work
         / "oracle"
-        / (cache_key(job, name) + (".trusted.gz" if trusted else ".gz"))
+        / (cache_key(job, name) + cache_suffix(job, trusted, args.work))
     )
     if args.refresh or not cache.exists():
         if getattr(args, "skip_uncaptured", False):
