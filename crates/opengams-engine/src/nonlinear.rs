@@ -448,10 +448,11 @@ impl System {
                 );
             }
             self.weak = false;
-            if !self
+            let bounded = self
                 .dual_bound(c, &at.values, &at.jac)
-                .is_some_and(|gap| gap <= TOL)
-            {
+                .is_some_and(|gap| gap <= TOL);
+            // The bound knows the rows as floats compute them.
+            if !bounded || separable::rounded_cost(p, c) > TOL {
                 let table = separable::Table::new(p, self);
                 let verdict = table.as_ref().map(|t| t.verdict(p, self, c, &at));
                 match verdict {
@@ -465,7 +466,7 @@ impl System {
                     }
                     _ => {}
                 }
-                let proven = matches!(verdict, Some(separable::Verdict::Proven));
+                let proven = bounded || matches!(verdict, Some(separable::Verdict::Proven));
                 let open =
                     matches!(verdict, Some(separable::Verdict::Open)) && self.graph.quadratic();
                 if !proven && (open || !self.sees_slopes(c, &at)) && !self.is_stationary(c, &at) {
