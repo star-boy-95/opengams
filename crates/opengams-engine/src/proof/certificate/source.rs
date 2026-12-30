@@ -239,10 +239,7 @@ pub(crate) fn relaxation(p: &Problem) -> Option<Problem> {
         let mut terms = affine_terms(p, &row.expression, &mut budget)?;
         for c in terms.iter_mut().filter(|c| c.column.is_some()) {
             // The new rows are read as decimals, like any other model.
-            if c.lo == c.hi {
-                c.lo = decimal(c.lo.to_f64()?)?;
-                c.hi = c.lo.clone();
-            } else {
+            if c.lo != c.hi || decimal(c.lo.to_f64()?)? != c.lo {
                 c.lo = decimal(c.lo.to_f64()?.next_down())?;
                 c.hi = decimal(c.hi.to_f64()?.next_up())?;
             }

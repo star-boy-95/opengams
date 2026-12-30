@@ -25,6 +25,9 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let mut out = candidate(p, s, requested)?;
     if matches!(out.model_status, 1 | 4 | 8 | 10) && crate::proof::certificate::irrational(p) {
         confirm_written(p, s, requested, &mut out, start);
+        if matches!(out.model_status, 1 | 8) && beyond_the_data(p, &out.primal) {
+            unproven(&mut out);
+        }
     }
     if (out.model_status, out.solve_status) == (7, 4)
         && out.primal.is_empty()
@@ -34,6 +37,30 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         out.solve_status = 1;
     }
     Ok(out)
+}
+
+/// How far a level can exceed what the numbers of the model explain.
+const FAR: f64 = 1e8;
+
+/// Whether a level is far beyond every bound and every quotient of a
+/// constant and a coefficient. The tolerance of a row grows with its terms:
+/// at 1e16 it hides any contradiction between rows that are nearly
+/// parallel. With rational coefficients the exact proof finds it.
+fn beyond_the_data(p: &Problem, x: &[f64]) -> bool {
+    let bounds = p.cols.iter().flat_map(|v| [v.lo, v.up]);
+    let mut reach = bounds
+        .filter(|b| b.is_finite())
+        .fold(1f64, |a, b| a.max(b.abs()));
+    for row in p.rows.iter().filter(|r| r.sense != "n") {
+        let Some(row) = &row.affine else { continue };
+        // The size of the objective says nothing about its columns.
+        if row.terms.contains_key(&0) {
+            continue;
+        }
+        let sizes = row.terms.values().map(|a| a.abs()).filter(|a| *a > 0.);
+        reach = reach.max(row.constant.abs() / sizes.fold(f64::INFINITY, f64::min));
+    }
+    x.iter().skip(1).any(|v| v.abs() > FAR * reach)
 }
 
 /// Repeat the proof of a claim for the irrational coefficients as written.
@@ -707,6 +734,73 @@ mod tests {
             assert_eq!(out["solves"][0]["model_status"], status, "{expr} {out}");
         }
     }
+
+    fn claims(source: &str) -> (serde_json::Value, serde_json::Value) {
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let r = &out["solves"][0];
+        (r["model_status"].clone(), r["objective"].clone())
+    }
+
+    #[test]
+    fn a_tie_does_not_depend_on_the_rounding_of_a_literal() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The objective is a multiple of the equality, except for a slope
+        // of -1e-13 along x: unbounded, but far below any tolerance.
+        let slope = "variables w,z; positive variables x,v; equations o,e;
+             o..z=e=1e5*sqrt(3)*(-1.0000001)*w+(1e5*sqrt(3)*(-0.7)-1e-13)*x
+                 +(1e5*sqrt(3)*(-0.1)+1)*v;
+             e..(-1.0000001)*w+(-0.7)*x+(-0.1)*v=e=1/3;
+             model m/all/; solve m using lp min z;";
+        assert_ne!(claims(slope).0, 1);
+        // Feasible for a very large x only, so not infeasible.
+        let row = "variables w,z; positive variable x; equations o,e,f; o..z=e=0*w;
+             e..0.001*w+6*x=e=2; f..log(3)*0.001*w+(log(3)*6+1e-18)*x=g=log(3)*2+1e-2;
+             model m/all/; solve m using lp min z;";
+        assert_ne!(claims(row).0, 4);
+        // Only the constant is irrational. The slopes remain exact.
+        let ray = "variables w,z; positive variable x; equations o,e,f; w.up=1;
+             o..z=e=-1e-9*w; e..-0.7*w-3*x=e=1/3; f..1*(-0.7)*w+1*(-3)*x=l=log(3);
+             model m/all/; solve m using lp max z;";
+        assert_eq!(claims(ray).0, 3);
+        // An exact coefficient need not be a float: a relaxed row has to
+        // contain it. Unbounded along w = 3*x/1000, by 1e-17 per unit of x.
+        let third = "variables z; positive variables w,x; equations o,e,f; w.lo=0.3;
+             o..z=e=w; e..1000*w-3*x=e=1/3; f..1*(1000)*w+(1*(-3)+1e-17)*x=g=sqrt(3);
+             model m/all/; solve m using lp max z;";
+        assert_ne!(claims(third).0, 4);
+    }
+
+    #[test]
+    fn a_level_far_beyond_the_data_is_no_solution() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The rows contradict each other. At 1e16 the tolerance hides it.
+        for miss in ["1", "1e-5"] {
+            let source = format!(
+                "variables z,x,y; equations o,e,f; o..z=e=0*x; e..0.7*x-0.3*y=e=0;
+                 f..sqrt(3)*0.7*x-sqrt(3)*0.3*y=g={miss};
+                 model m/all/; solve m using lp min z;"
+            );
+            let status = claims(&source).0;
+            assert!(status != 1 && status != 8, "{source} {status}");
+        }
+        // Large levels that the data explain keep their verdict.
+        for source in [
+            "positive variables x,y; variable z; equations o,e; o..z=e=x+2*y;
+             e..sqrt(2)*x+y=g=3e12; model m/all/; solve m using lp min z;",
+            "positive variables x,y; variable z; equations o,e; o..z=e=x+2*y;
+             e..1e-10*sqrt(2)*x+1e-10*y=g=5; model m/all/; solve m using lp min z;",
+        ] {
+            assert_eq!(claims(source).0, 1, "{source}");
+        }
+    }
+
     #[test]
     fn a_failed_simplex_is_followed_by_highs() {
         if !opengams_native::HAS_HIGHS || !opengams_native::precise::available() {

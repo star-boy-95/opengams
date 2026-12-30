@@ -52,6 +52,9 @@ struct Atoms {
     used: usize,
     missing: bool,
     elided_power: bool,
+    /// Enclose every number as the decimal that was written, like the
+    /// exact rows do, and not only as its nearest float.
+    decimals: bool,
 }
 impl Atoms {
     fn next(&mut self) -> Option<&Atom> {
@@ -239,6 +242,15 @@ impl Poly {
         }
         Self::scalar(Range::number(x)?)
     }
+    /// A number as its decimal, which the exact rows use as well. A tie
+    /// between two rows must not depend on the rounding of a literal.
+    fn written(x: f64) -> Option<Self> {
+        let exact = super::decimal(x)?;
+        let [n, d] = [exact.numer(), exact.denom()].map(|v| super::Q::from_integer(v.clone()));
+        let ([a, b], [c, e]) = (super::outward_pair(&n)?, super::outward_pair(&d)?);
+        let ends = |lo, hi| Some(Range::number(lo)?.hull(Range::number(hi)?));
+        Self::scalar(ends(a, b)?.binary(B::Div, &ends(c, e)?)?)
+    }
     fn scalar(x: Range) -> Option<Self> {
         let mut a = Self::default();
         a.add(CONSTANT, x)?;
@@ -328,6 +340,7 @@ impl Poly {
         let mut stack: Vec<Self> = Vec::new();
         for (i, &op) in ops.iter().enumerate() {
             let value = match op {
+                Step::Number(x) if atoms.decimals && x != 0. => Self::written(x)?,
                 Step::Number(x) => Self::number(x)?,
                 Step::Column(j) => Self::column(j)?,
                 Step::Absent(j) => Self::column((ONE - 1).checked_sub(j)?)?,
