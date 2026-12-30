@@ -16,15 +16,27 @@ shuts down the listener, reloads and exercises the page. No browser
 download is needed for Chromium. With matching Playwright browser binaries
 installed, use BROWSER=firefox or BROWSER=webkit for the same smoke test.
 WebKit on Linux does not establish Safari compatibility.
+The default Chromium run also exercises interrupted installs, simulated
+storage denial and quota errors, two tabs during an update, offline
+activation, sampled contrast and narrow viewport reflow. Run this part
+alone with `node readiness.mjs`. These checks do not replace testing
+screen readers, real zoom or storage policies on Windows.
 
 The static site is in `dist/`. It requires HTTPS or localhost and the
 application/wasm MIME type. Opening index.html directly cannot install a
-service worker. Use a dedicated origin. Serve worker scripts with the same
-CSP as the page, since the document's meta policy does not propagate to
-external workers. No isolation headers, backend, accounts or external
-assets are required. The build hashes the assets for cache updates. Close
-old tabs before switching versions. Clearing site data or browser storage
-eviction removes the offline copy.
+service worker. Use a dedicated origin. Copy every header value from
+`headers.json` onto every response, including the service worker and
+module workers. Serve .js and .mjs as text/javascript. The loopback
+test server in `server.mjs` applies this configuration, including a
+response-only restriction against embedding. No isolation headers,
+backend, accounts or external assets are required.
+
+Replace the site as one release. The service worker installs a new cache
+only after all assets download. An interrupted update leaves the earlier
+version active. Save work and close all tabs for this page to switch.
+If the first install fails, reload while connected after checking storage.
+The editor is not persisted. Clearing site data or browser storage eviction
+removes the offline copy.
 
 Wait for “Available offline” and “Ready”. Paste a program or load a UTF-8
 file. Supply includes by their base names. For a multi-file project, select
@@ -54,8 +66,13 @@ local-optimum claims in these models.
 The page declines all other unconfirmed solve records, even if an intermediate
 solve failed and a later one succeeded. No host callbacks, Python, IPOPT or
 MPFR are provided. No support for general nonlinear models is implied.
-Displays show up to 500 records. Above 10,000 stored records, the download
-omits the full symbol snapshot. The Rust memory ceiling is 512 MiB on demand. HiGHS, JS and the browser have their
+Displays show up to 500 records. Above 10,000 stored records, the JSON
+omits the full symbol snapshot. Select the GDX checkbox before running
+to download final symbol records, including records beyond the preview.
+This is the state at program end, not a history of displays or solves.
+JSON retains all solve columns. The worker produces both downloads and
+sends the page a bounded preview per table. GDX needs additional memory
+and may cause large jobs to reach the limit. The Rust memory ceiling is 512 MiB on demand. HiGHS, JS and the browser have their
 own allocations. Large jobs can still exhaust memory.
 
 The service worker caches HiGHS for offline use. The worker only loads it
