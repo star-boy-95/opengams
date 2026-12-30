@@ -155,6 +155,7 @@ fn in_coordinates(
         mut first,
         scale,
         limit,
+        brief,
     } = attempt
     else {
         return Ok(Decision::from_attempt(attempt));
@@ -176,7 +177,7 @@ fn in_coordinates(
     let mut second = Decision::from_attempt(second);
     let out = &mut second.result;
     first.iterations = first.iterations.saturating_add(out.iterations);
-    if matches!(out.solve_status, 2 | 3) {
+    if out.solve_status == 3 || out.solve_status == 2 && !brief {
         first.solve_status = out.solve_status;
     }
     if !matches!(out.model_status, 2 | 3) || out.primal.is_empty() {

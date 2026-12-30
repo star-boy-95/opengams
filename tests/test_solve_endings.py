@@ -1,0 +1,113 @@
+"""What the message of a solve says when it gives no solution: the limit that ended it, or the equation to blame."""
+
+import unittest
+
+from opengams import _backend, run_gams
+from opengams.solvers.ipopt import IPOPTSolver
+
+HAS_IPOPT = IPOPTSolver().is_available()
+RUST = _backend.select()[1] is not None  # the engine of run_gams here
+
+KNAPSACK = """Set i / 1*40 /; Binary Variables x(i); Variable z; Equations o, c; o.. z =e= sum(i, (17 + mod(ord(i)*7, 23))*x(i));
+    c.. sum(i, (17.3 + mod(ord(i)*11, 29))*x(i)) =l= 400; Model m / all /; m.optCr = 0; """
+SPLIT = """Set i / 1*4 /, j / 1*30 /; Parameter a(i,j); a(i,j) = floor(uniform(0, 100)); Binary Variables x(j);
+    Positive Variables s(i), t(i); Variable z; Equations o, c(i); o.. z =e= sum(i, s(i) + t(i));
+    c(i).. sum(j, a(i,j)*x(j)) + s(i) - t(i) =e= floor(sum(j, a(i,j))/2); Model m / all /; m.optCr = 0; """
+ROUNDED = """Set i / 1*8 /; Integer Variables x(i); Variable z; Equations o, c; o.. z =e= sum(i, sqr(x(i) - ord(i)*0.37));
+    c.. sum(i, (17.3 + mod(ord(i)*11, 29))*x(i)) =g= 400.5; Model m / all /; m.optCr = 0; """
+
+
+def last(source, solver=None):
+    return run_gams(source, solver=solver).solves[-1].result
+
+
+def status(result):
+    return int(result.solve_status), int(result.model_status)
+
+
+class LimitTests(unittest.TestCase):
+    def ends(self, source, solver, expected, rust, python):
+        result = last(source, solver)
+        self.assertEqual(status(result), expected, result.message)
+        # Each engine has its own words. The built-in solvers of Python do not tell nodes from time.
+        self.assertTrue(result.message.startswith(rust if RUST else python), result.message)
+        return result
+
+    def test_node_limit(self):
+        nodes, both = "Stopped at the node limit", "Node/time limit reached before finding integer solution"
+        self.ends(KNAPSACK + "m.nodLim = 1; Solve m using mip max z;", "bnb", (3, 14), nodes, both)
+        self.ends(SPLIT + "m.nodLim = 1; Solve m using mip min z;", "highs", (4, 8), nodes, "HighsModelStatus.kSolutionLimit")
+        if HAS_IPOPT:
+            self.ends(ROUNDED + "m.nodLim = 1; Solve m using miqcp min z;", None, (3, 8), nodes, "Stopped by a limit")
+
+    def test_time_limit(self):
+        clock, both = "Stopped at the time limit", "Node/time limit reached before finding integer solution"
+        self.ends(KNAPSACK + "m.resLim = 0.05; Solve m using mip max z;", "bnb", (3, 14), clock, both)
+        result = self.ends(SPLIT + "m.resLim = 1; Solve m using mip min z;", "highs", (3, 8), clock, "HighsModelStatus.kTimeLimit")
+        # No time is left for the prices, which must not hide the limit
+        self.assertTrue(result.message.endswith("; fixed-model marginals unavailable"), result.message)
+
+    def test_iteration_limit(self):
+        self.ends(KNAPSACK + "m.iterLim = 5; Solve m using mip max z;", "bnb", (2, 14), "Stopped at the iteration limit",
+                  "Root LP relaxation interrupted: Iteration limit reached")
+
+    def test_both_limits(self):
+        # The nodes of a search that is far from its time limit
+        self.ends(KNAPSACK + "m.nodLim = 3; m.resLim = 1000; Solve m using mip max z;", "bnb", (3, 14),
+                  "Stopped at the node limit", "Node/time limit reached")
+
+
+class BlameTests(unittest.TestCase):
+    LOST = "((1e16 + 1) - 1e16)"
+
+    def test_lost_constants(self):
+        advice = ("e(a): constants cancel or are rounded away, so the solver did not see the equation as written: "
+                  "scale the model, or give its variables bounds")
+        for row, kinds in ((f"x =g= {self.LOST}*(1 - x)", ("lp", "rmip", "mip", "nlp", "qcp")),
+                           (f"x*abs(x) =g= 3 + 3*{self.LOST}*(1 - x)", ("nlp",))):
+            for kind in kinds:
+                with self.subTest(row=row, kind=kind):
+                    result = last(f"Set i / a /; Variable x; x.up = 1.9; Equations e(i), f; e(i).. {row}; f.. x =l= 1.8; "
+                                  f"Model m / all /; Solve m using {kind} min x;")
+                    self.assertEqual(status(result), (4, 7), result.message)
+                    self.assertTrue(result.message.endswith("; " + advice), result.message)  # and f is not named
+
+    def test_ordinary_equations_get_no_blame(self):
+        for row in ("x =g= 0.1*3*(1 - x)", "x =g= 1/3 + (0.1 + 0.2 - 0.3)*x"):
+            result = last(f"Variable x; x.up = 1; Equation e; e.. {row}; Model m / all /; Solve m using lp min x;")
+            self.assertEqual(status(result), (1, 1), result.message)
+            self.assertNotIn("as written", result.message)
+
+    @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
+    def test_equation_out_of_reach(self):
+        text = """Set i / a /; Variables z, t; Positive Variables x(i), y; x.up(i) = 1; y.up = 1; Equations o, e(i);
+            o.. z =e= sum(i, sqr(x(i) - 1)) + exp(y) + sqr(t); e(i).. {}; Model m / all /; Solve m using nlp min z;"""
+        reason = "; the model has no solution: e(a) cannot hold within the bounds of its variables"
+        for row, impossible in (("x(i) + y =e= 3", True), ("x(i) + y =g= 3", True), ("x(i) + y =l= 3", False), ("x(i) + t =e= 3", False)):
+            for solver in (None, "ipopt"):
+                with self.subTest(row=row, solver=solver):
+                    result = last(text.format(row), solver)
+                    self.assertEqual(status(result), (1, 5) if impossible else (1, 2), result.message)
+                    self.assertEqual(reason in result.message, impossible, result.message)
+
+
+@unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
+class SlowDescentTests(unittest.TestCase):
+    def test_objective_that_falls_forever_but_hardly(self):
+        """The largest coefficient for which the objective is convex, and a little more: it falls without end, but so slowly
+        that a search in ever smaller units would only stop at its limits (77,616 iterations and 60 s for 80 variables)."""
+        source = """Set i / i1*i{n} /; Alias (i, j); Variables x(i), z; Equation o;
+            o.. z =e= 0.5*sum(i, sqr(x(i))) - {c:.17g}*sum((i, j)$(ord(i) < ord(j)), x(i)*x(j)); Model m / all /; Solve m using qcp min z;"""
+        for n in (20, 41, 80):
+            for factor, expected in ((1 + 5e-13, (4, 7)), (0.9, (1, 2))):
+                # With 41 variables the Python engine still searches in smaller units until its time limit.
+                endless = not RUST and n == 41 and factor > 1
+                with self.subTest(n=n, factor=factor):
+                    result = last(("option resLim = 3; " if endless else "") + source.format(n=n, c=factor/(n - 1)))
+                    self.assertEqual(status(result), (3, 7) if endless else expected, result.message)
+                    if not endless:
+                        self.assertLess(result.iterations, 10000)
+
+
+if __name__ == "__main__":
+    unittest.main()

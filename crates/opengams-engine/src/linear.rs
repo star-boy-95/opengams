@@ -523,6 +523,8 @@ pub(crate) fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Soluti
             c.iterations
         },
         nodes: if stats { c.nodes.max(0) } else { 0 },
+        // HiGHS calls its limit on nodes kSolutionLimit.
+        node_limit: integer && c.status == 16,
         bound: c.bound.filter(|_| stats).map(|v| sign * v + shift),
         gap: c.gap.filter(|_| stats),
         ..Default::default()

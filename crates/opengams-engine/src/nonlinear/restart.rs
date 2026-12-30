@@ -102,7 +102,7 @@ fn square(
         || !matches!(first.model_status, 5 | 6 | 7 | 12)
         || matches!(first.solve_status, 2 | 3)
         || p.cols.len().max(p.rows.len()) > SMALL
-        || super::unreachable(p)
+        || super::unreachable(p).is_some()
     {
         return Ok(first);
     }

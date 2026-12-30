@@ -276,6 +276,7 @@ impl System {
             let drop = target - (sign * trial.primal[j] + leak);
             if drop > TOL {
                 if self.primal(p, &trial.primal).is_ok() {
+                    self.improved = true;
                     return Ok(Minimum::Better(trial));
                 }
             } else if drop + 64. * ulp(target) > TOL && moved {

@@ -62,8 +62,8 @@ fn schedule<'a>(
 
 /// Keep the first IPOPT attempt within its ordinary iteration budget
 /// when there is a second solver or when a linear row is out of reach.
-/// This test never establishes a solution status.
-fn unreachable(p: &Problem) -> bool {
+/// This test never establishes a solution status, but the row is named.
+pub(crate) fn unreachable(p: &Problem) -> Option<&Row> {
     let widen = |x: f64| 1e-5_f64.max(x.abs() * 1e-8);
     let bounds: Vec<_> = p
         .cols
@@ -99,15 +99,16 @@ fn unreachable(p: &Problem) -> bool {
             _ => continue,
         };
         if gap.is_finite() && gap > tol {
-            return r.expression.len() <= 1000
+            let same = r.expression.len() <= 1000
                 && crate::proof::affine_box(&r.expression, &bounds).is_some_and(|ends| {
                     ends.into_iter()
                         .zip([low, high])
                         .all(|(a, b)| a == b || (a - b).abs() <= 0.1 * tol)
                 });
+            return same.then_some(r);
         }
     }
-    false
+    None
 }
 
 struct Primal {
@@ -127,6 +128,8 @@ pub(crate) struct System {
     disputed: bool,
     weak: bool,
     descent: bool,
+    /// A restart beside the solver's point reached a better one.
+    improved: bool,
     /// The candidate was found in other units. It has no evidence from
     /// its own search here, so every restart has to return to it.
     elsewhere: bool,
@@ -218,6 +221,7 @@ impl System {
             disputed: false,
             weak: false,
             descent: false,
+            improved: false,
             elsewhere: false,
             line: s.line,
         })
@@ -777,8 +781,15 @@ pub(crate) enum Attempt {
         first: Solution,
         scale: crate::auglag::ObjectiveScale,
         limit: i32,
+        /// The limit is lower than the one of the user.
+        brief: bool,
     },
 }
+
+/// The iterations in other units after a restart has left the first point.
+/// The objective may fall without end, but so slowly that only the limits of
+/// the user would end the search.
+const AGAIN: i32 = 1000;
 
 /// An independent confirmation must start at the actual candidate, even
 /// when IPOPT's usual interior push would move it away from a bound.
@@ -811,7 +822,9 @@ pub(crate) fn solve_from(
         && p.rows.len() <= local::SMALL;
     if system.limit.iterations > 3000
         && (second
-            || matches!(s.kind.as_str(), "nlp" | "dnlp") && p.ipopt.is_empty() && unreachable(p))
+            || matches!(s.kind.as_str(), "nlp" | "dnlp")
+                && p.ipopt.is_empty()
+                && unreachable(p).is_some())
     {
         system.limit.iterations = 3000;
     }
@@ -836,10 +849,17 @@ pub(crate) fn solve_from(
         use crate::auglag::ObjectiveUnits;
         match crate::auglag::ObjectiveScale::detect(p, &result.primal) {
             ObjectiveUnits::Small(scale) => {
+                let again = system.iterations.saturating_add(AGAIN);
+                let brief = system.improved && again < system.limit.iterations;
                 return Ok(Attempt::Rescale {
                     first: result,
                     scale,
-                    limit: system.limit.iterations,
+                    limit: if brief {
+                        again
+                    } else {
+                        system.limit.iterations
+                    },
+                    brief,
                 });
             }
             ObjectiveUnits::Plateau => {
@@ -1365,14 +1385,14 @@ mod tests {
             line: 1,
             pair: None,
         });
-        assert!(unreachable(&p));
+        assert!(unreachable(&p).is_some());
         p.rows[0].sense = "g";
-        assert!(!unreachable(&p));
+        assert!(unreachable(&p).is_none());
         p.rows[0].sense = "e";
         p.rows[0].expression.extend([Number(1.), Binary(Op::Sub)]);
-        assert!(!unreachable(&p));
+        assert!(unreachable(&p).is_none());
         p.cols[0].lo = -3.;
-        assert!(!unreachable(&p));
+        assert!(unreachable(&p).is_none());
     }
     #[test]
     fn rounded_square_activity_does_not_replace_the_interval_verdict() {

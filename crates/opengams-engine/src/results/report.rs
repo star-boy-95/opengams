@@ -74,7 +74,7 @@ pub(crate) fn year<'a>(p: &Problem, labels: &'a Labels) -> Option<&'a String> {
 }
 
 impl Solution {
-    fn silent(&self) -> bool {
+    pub(crate) fn silent(&self) -> bool {
         self.message.is_empty() || self.message.ends_with(": ")
     }
 
@@ -135,6 +135,27 @@ impl Solution {
         report
     }
 
+    /// What the statuses say, where the solver has said nothing.
+    pub(crate) fn ending(&self) -> &'static str {
+        match (self.solve_status, self.solver.as_str(), self.model_status) {
+            (2, ..) => "Stopped at the iteration limit",
+            (3 | 4, ..) if self.node_limit => "Stopped at the node limit",
+            (3, ..) => "Stopped at the time limit",
+            (_, "highs" | "scipy", 1) => "HighsModelStatus.kOptimal",
+            (_, "highs" | "scipy", 3) => "HighsModelStatus.kUnbounded",
+            (_, "highs" | "scipy", 4 | 10) => "HighsModelStatus.kInfeasible",
+            (_, "highs" | "scipy", _) => "No solution confirmed",
+            (.., 1) => "Optimal solution found",
+            (.., 2) => "Locally optimal solution found",
+            (.., 3) => "Model is unbounded",
+            (.., 4 | 10) => "Model is infeasible",
+            (.., 5) => "No feasible point found near the start",
+            (.., 8) => "Integer solution found",
+            (.., 16) => "Solution found",
+            _ => "No solution confirmed",
+        }
+    }
+
     /// Name the solver that ran, and say how the solve ended if nothing did yet.
     pub(super) fn finish(&self, report: &mut Value) {
         let mut message = self.message.clone();
@@ -142,22 +163,7 @@ impl Solution {
             message = "Model checked (solve skipped)".into();
         } else if message.is_empty() || [": ", "; ", ". "].iter().any(|end| message.ends_with(end))
         {
-            message += match (self.solve_status, self.solver.as_str(), self.model_status) {
-                (2, ..) => "Stopped at the iteration limit",
-                (3, ..) => "Stopped at the time limit",
-                (_, "highs" | "scipy", 1) => "HighsModelStatus.kOptimal",
-                (_, "highs" | "scipy", 3) => "HighsModelStatus.kUnbounded",
-                (_, "highs" | "scipy", 4 | 10) => "HighsModelStatus.kInfeasible",
-                (_, "highs" | "scipy", _) => "No solution confirmed",
-                (.., 1) => "Optimal solution found",
-                (.., 2) => "Locally optimal solution found",
-                (.., 3) => "Model is unbounded",
-                (.., 4 | 10) => "Model is infeasible",
-                (.., 5) => "No feasible point found near the start",
-                (.., 8) => "Integer solution found",
-                (.., 16) => "Solution found",
-                _ => "No solution confirmed",
-            };
+            message += self.ending();
             let worst = report["max_residual"].as_f64().filter(|x| *x != 0.);
             if let Some(worst) = worst.filter(|_| !matches!(self.model_status, 1 | 2 | 3 | 8 | 16))
             {

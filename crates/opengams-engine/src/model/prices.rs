@@ -44,10 +44,11 @@ pub(super) fn attach(
     // branch solver left multipliers from its last relaxation.
     result.duals = vec![NA; p.rows.len()];
     result.reduced = vec![NA; p.cols.len()];
-    if !result.message.is_empty() && !result.message.ends_with("; ") {
-        result.message.push_str("; ");
+    if result.silent() {
+        // These words must not take the place of a limit that was reached.
+        result.message += result.ending();
     }
-    result.message.push_str("fixed-model marginals unavailable");
+    result.message += "; fixed-model marginals unavailable";
     result
 }
 
@@ -260,7 +261,7 @@ mod tests {
         assert_eq!(r[0]["reduced_costs"][1], -5.);
         assert_eq!(
             r[1]["report"]["message"],
-            "fixed-model marginals unavailable"
+            "Optimal solution found; fixed-model marginals unavailable"
         );
         assert_eq!(r[1]["duals"], json!(["NA", "NA"]));
         assert_eq!(r[1]["reduced_costs"], json!(["NA", "NA", "NA"]));

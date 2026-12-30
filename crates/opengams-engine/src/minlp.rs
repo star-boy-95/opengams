@@ -647,6 +647,7 @@ impl Search<'_> {
             nodes: self.nodes,
             iterations: self.iterations,
             solve_status: 1,
+            node_limit: limit == Some(3) && self.remaining() > 0.,
             ..Solution::default()
         };
         if self.best.is_some() {
