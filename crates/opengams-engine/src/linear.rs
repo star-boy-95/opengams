@@ -169,6 +169,16 @@ fn candidate(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         || requested == "auto" && (scaling::needs_builtin(p) || !opengams_native::HAS_HIGHS)
     {
         let out = decided(builtin())?;
+        // Wide ranges of coefficients can also defeat the simplex method.
+        if s.kind == "lp"
+            && requested == "auto"
+            && opengams_native::HAS_HIGHS
+            && let Some(failed) = &out
+            && (failed.model_status, failed.solve_status) == (6, 4)
+            && let Some(retry) = with_highs(p, s, failed.iterations, start)
+        {
+            return Ok(retry);
+        }
         if out.is_some() || requested != "auto" || !opengams_native::HAS_HIGHS {
             return out.ok_or_else(|| {
                 Diagnostic::gap(s.line, "the built-in linear solver found no answer")
@@ -212,6 +222,30 @@ fn candidate(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         return Ok(second);
     }
     Ok(out)
+}
+
+/// An optimum that HiGHS finds and the checks confirm, within what is left
+/// of the limits.
+fn with_highs(p: &Problem, s: &Solve, used: i32, start: std::time::Instant) -> Option<Solution> {
+    let option = |name, default| p.options.get(name).copied().unwrap_or(default);
+    let seconds = option("reslim", 60.) - start.elapsed().as_secs_f64();
+    let iterations = option("iterlim", 100_000.) - f64::from(used);
+    if seconds <= 0. || iterations < 1. {
+        return None;
+    }
+    let mut rest = p.clone();
+    rest.options.insert("reslim".into(), seconds);
+    rest.options.insert("iterlim".into(), iterations);
+    let mut out = candidate(&rest, s, "highs").ok()?;
+    if out.model_status != 1 {
+        return None;
+    }
+    out.iterations = out.iterations.saturating_add(used);
+    out.message = format!(
+        "Simplex failed feasibility verification. Retried with HiGHS. {}",
+        out.message
+    );
+    Some(out)
 }
 
 fn unproven(out: &mut Solution) {
@@ -656,6 +690,37 @@ mod tests {
             assert_eq!(out["solves"][0]["model_status"], status, "{expr} {out}");
         }
     }
+    #[test]
+    fn a_failed_simplex_is_followed_by_highs() {
+        if !opengams_native::HAS_HIGHS || !opengams_native::precise::available() {
+            return;
+        }
+        // The solver sees x*1e12. Its row holds only for x near 1e-12.
+        let solve = |option: &str| {
+            let out = run(&Job {
+                source: format!(
+                    "variables x,z; x.lo=-2; x.up=2; equations e,o; o.. z=e=x; {option}
+                     e.. ((1e-16+x)-1e-16)/max(1e-12,abs(1)*1e-16)=e=1; model m/all/;
+                     solve m using lp min z;"
+                ),
+                options: crate::Options {
+                    output: crate::Output::Detailed,
+                    ..Default::default()
+                },
+            });
+            out["solves"][0].clone()
+        };
+        let out = solve("");
+        assert_eq!(out["solver"], "highs", "{out}");
+        assert_eq!(out["model_status"], 1, "{out}");
+        assert!((out["objective"].as_f64().unwrap() - 1e-12).abs() < 1e-20);
+        let message = out["report"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("Simplex failed feasibility verification. Retried with HiGHS.")
+        );
+        assert_eq!(solve("option lp=simplex;")["model_status"], 6);
+    }
+
     #[test]
     fn exact_integer_search_can_disprove_a_small_gap_claim() {
         if !opengams_native::HAS_HIGHS {
