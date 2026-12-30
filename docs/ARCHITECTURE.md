@@ -50,7 +50,9 @@ opengams/
 │   ├── arith.py         # Exact extended-range arithmetic (EPS, NA, UNDF, +/-INF)
 │   ├── storage.py       # Sparse symbol storage with hash indexes on key positions
 │   ├── evaluator.py     # Compiled statement/equation closures and sparse joins
-│   ├── runtime.py       # ExecutionContext, GAMSRuntime, statement execution
+│   ├── context.py       # ExecutionContext and solve records, filled by both engines
+│   ├── session.py       # Runtime: settings and context; loads the selected engine for a program
+│   ├── runtime.py       # GAMSRuntime: the Python engine, statement execution
 │   ├── ad.py            # Affine expressions and iterative reverse-mode AD DAG
 │   ├── precise.py       # Outward-rounded interval arithmetic (up to 128 digits)
 │   ├── external.py      # $call/execute dispatch (gdxxrw, lhs.exe, nested gams, shell)
