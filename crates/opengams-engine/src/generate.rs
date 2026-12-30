@@ -220,6 +220,10 @@ struct Builder<'a> {
     lookup: HashMap<String, HashMap<Key, usize>>,
     hold: bool,
     checking_omitted: bool,
+    /// Within a term with the coefficient 0. A fixed variable in it stays a
+    /// variable even with holdfixed: 0*x**(-1) is no part of the equation
+    /// also where x is fixed at 0.
+    zero_term: bool,
     /// Within a maximal operand without variables, or a condition.
     inside_data: bool,
     /// Whether an operand of this row has no provable value.
@@ -258,7 +262,7 @@ impl<'a> Builder<'a> {
             .ok_or_else(|| Diagnostic::gap(line, "undeclared column"))?;
         rt.validate_key(name, &vs.domain, &key, line, true)?;
         let (lo, up) = vs.bounds(&key);
-        if self.hold && !objective && lo == up {
+        if self.hold && !objective && !self.zero_term && lo == up {
             return Ok(Step::Number(lo));
         }
         let mut initial = vs.get(LEVEL, &key);
@@ -309,6 +313,7 @@ impl<'a> Builder<'a> {
         factors.push((Op::Mul, first));
         let start = ops.len();
         let mut omitted = None;
+        let within = self.zero_term;
         for variable in [false, true] {
             let zero = variable
                 && match &ops[start..] {
@@ -318,7 +323,8 @@ impl<'a> Builder<'a> {
                         .collect(ops, start, line)?
                         .is_some_and(|a| a.constant == 0. && a.terms.is_empty()),
                 };
-            if zero && crate::proof::exactly_zero(&ops[start..]) {
+            if zero {
+                self.zero_term = true;
                 // Still evaluate the constant parts of compound factors. They
                 // can contain a domain error or a zero denominator.
                 let cols = self.p.cols.len();
@@ -344,13 +350,14 @@ impl<'a> Builder<'a> {
                         keys.remove(&v.key);
                     }
                 }
-                self.truncate(ops, start);
-                ops.push(Step::Number(0.));
-                return Ok(());
-            }
-            // The solver's coefficient may vanish even when the exact
-            // coefficient does not. In that case build both forms.
-            if zero {
+                if crate::proof::exactly_zero(&ops[start..]) {
+                    self.zero_term = within;
+                    self.truncate(ops, start);
+                    ops.push(Step::Number(0.));
+                    return Ok(());
+                }
+                // The solver's coefficient may vanish even when the exact
+                // coefficient does not. In that case build both forms.
                 omitted = Some(self.p.cols.len());
             }
             for &(op, term) in factors.iter().rev() {
@@ -388,9 +395,8 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        self.zero_term = within;
         if let Some(columns) = omitted {
-            // Validate constant subexpressions even on an omitted term.
-            self.collect(ops, start, line)?;
             self.omit_product(ops, start, columns, line)?;
         }
         Ok(())
@@ -455,6 +461,18 @@ impl<'a> Builder<'a> {
     }
 
     fn expr(&mut self, rt: &Runtime<'_>, id: Id, env: &Env, ops: &mut Vec<Step>) -> Result<()> {
+        let start = ops.len();
+        self.build(rt, id, env, ops)?;
+        // Of an omitted term only the data must have values. log(0*x) or
+        // 1/(x - x) in it is no constant, although it can be folded to one.
+        if self.checking_omitted && !self.inside_data && self.varying[id] {
+            self.truncate(ops, start);
+            ops.push(Step::Column(0));
+        }
+        Ok(())
+    }
+
+    fn build(&mut self, rt: &Runtime<'_>, id: Id, env: &Env, ops: &mut Vec<Step>) -> Result<()> {
         let node = &rt.program.exprs[id];
         let line = node.line;
         if !self.inside_data && !self.varying[id] {
@@ -1423,6 +1441,34 @@ e..{expr};model m/e.x/;solve m using mcp;"
                 json!(expected),
                 "{expr}: {out}"
             );
+        }
+    }
+    #[test]
+    fn a_zero_coefficient_leaves_out_a_fixed_column_but_no_data() {
+        for (term, fails) in [
+            ("t*w**(-1)", false),
+            ("t*x*log(w)", false),
+            ("t*(1/w+x)", false),
+            ("t*log(t*x)", false),
+            ("t*log(x-x)", false),
+            ("t*x/(x$t)", false),
+            ("(1e16+1-1e16)*log(t*x)", false),
+            ("t*log(t)*x", true),
+            ("t*(x+log(t))", true),
+            ("(1e16+1-1e16)*log(t)*x", true),
+            ("t*x/t", true),
+            ("(1+t)*x*w**(-1)", true),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "scalar t/0/;variable x,z,w;w.fx=0;equation e;e..z=e=x+{term};model m/all/;m.holdfixed=1;solve m using nlp min z;"
+                ),
+                options: Options {
+                    check_only: true,
+                    ..Default::default()
+                },
+            });
+            assert_eq!(out["error"].is_object(), fails, "{term}: {out}");
         }
     }
     #[test]
