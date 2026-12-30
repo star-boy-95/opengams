@@ -142,6 +142,15 @@ impl Default for Options {
 }
 
 pub fn run(job: &Job) -> Value {
+    run_with_gdx(job, None)
+}
+
+/// Optionally capture final symbols in memory, independently of display limits.
+/// A failed export leaves the ordinary result available with a diagnostic.
+pub fn run_with_gdx(job: &Job, mut output: Option<&mut Vec<u8>>) -> Value {
+    if let Some(bytes) = output.as_mut() {
+        bytes.clear();
+    }
     let system = runtime::System::default();
     let source = match source::preprocess(job) {
         Ok(x) => x,
@@ -156,6 +165,12 @@ pub fn run(job: &Job) -> Value {
     let mut out = match rt.run() {
         Ok(()) => {
             let mut out = json!({});
+            if let Some(bytes) = output {
+                match rt.export(&[], false, false).and_then(|d| rt.encode_gdx(&d)) {
+                    Ok(data) => *bytes = data,
+                    Err(message) => out["gdx_error"] = Value::String(message),
+                }
+            }
             if job.options.listing {
                 out["listing"] = Value::String(rt.listing_text());
             }
