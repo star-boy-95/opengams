@@ -410,3 +410,23 @@ Python 0.6.4 pending review after 0.7.0.
   display a,b;` both engines retain EPS for both results. A dollar
   condition can observe the distinction. The project's feature notes
   report the same behavior for 55.2. Check that evidence before changing it.
+
+## Left for 0.8.0
+
+The scope of 0.7.0 was frozen on 30 December 2026. Not in it:
+
+- The rounding check of a local optimum (`proof/quadratic/effect.rs`) also
+  accepts very small boxes. Shrink the limit with the box or bound the error
+  of the slope. No wrong verdict is known, see the attacks in the git history.
+- A withheld unbounded model of the built-in solver can report solver status 1
+  instead of 4 (`a0068b3f0b31`).
+- Confirm more models with rounded coefficients, and leave IPOPT more
+  iterations under a low `iterlim`. See Remaining differences in PARITY.md.
+- `m.iterlim = 0` on a linear model stops with an unsupported termination
+  status of HiGHS.
+- `solve ... using lp` on a model made with `/all - f/` can name another solver
+  than Python.
+- Speed: compile `sameas` and `ord`, a cheaper first bound for the interval
+  check of square systems, a before and after time on a quiet machine. Very
+  small programs take 1 % more instructions than before the speed work.
+- Compare the listing of the `models` group too.
