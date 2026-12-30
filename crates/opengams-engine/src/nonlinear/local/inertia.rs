@@ -5,7 +5,76 @@
 //! and the product of the factors, so that the caller can judge it.
 use std::collections::{BTreeMap, BTreeSet};
 
-type Row = BTreeMap<usize, f64>;
+/// The entries of a row in order. A tree suits a long row that few pivots
+/// reach, a list the part of the matrix that fills up.
+enum Row {
+    Tree(BTreeMap<usize, f64>),
+    List(Vec<(usize, f64)>),
+}
+
+/// Entries in order that the walk over a row passes per entry changed.
+const PASSED: usize = 8;
+
+impl Row {
+    fn len(&self) -> usize {
+        match self {
+            Self::Tree(row) => row.len(),
+            Self::List(row) => row.len(),
+        }
+    }
+
+    fn get(&self, j: usize) -> f64 {
+        match self {
+            Self::Tree(row) => row.get(&j).copied(),
+            Self::List(row) => row.binary_search_by_key(&j, |e| e.0).ok().map(|k| row[k].1),
+        }
+        .unwrap_or(0.)
+    }
+
+    fn remove(&mut self, j: usize) -> f64 {
+        match self {
+            Self::Tree(row) => row.remove(&j),
+            Self::List(row) => {
+                let found = row.binary_search_by_key(&j, |e| e.0);
+                found.ok().map(|k| row.remove(k).1)
+            }
+        }
+        .unwrap_or(0.)
+    }
+
+    fn each(&self, mut visit: impl FnMut(usize, f64)) {
+        match self {
+            Self::Tree(row) => row.iter().for_each(|(&j, &v)| visit(j, v)),
+            Self::List(row) => row.iter().for_each(|&(j, v)| visit(j, v)),
+        }
+    }
+
+    /// Give the entries at `places`, which are in order, new values.
+    fn change(&mut self, places: &[(usize, [f64; 2])], mut new: impl FnMut(usize, f64) -> f64) {
+        if let Self::Tree(row) = self {
+            if places.len() * PASSED < row.len() {
+                for (m, (s, _)) in places.iter().enumerate() {
+                    let slot = row.entry(*s).or_insert(0.);
+                    *slot = new(m, *slot);
+                }
+                return;
+            }
+            *self = Self::List(std::mem::take(row).into_iter().collect());
+        }
+        let Self::List(row) = self else { return };
+        let old = std::mem::take(row);
+        row.reserve_exact(old.len() + places.len());
+        let mut old = old.into_iter().peekable();
+        for (m, &(s, _)) in places.iter().enumerate() {
+            while let Some(e) = old.next_if(|e| e.0 < s) {
+                row.push(e);
+            }
+            let v = old.next_if(|e| e.0 == s).map_or(0., |e| e.1);
+            row.push((s, new(m, v)));
+        }
+        row.extend(old);
+    }
+}
 
 /// A pivot within this factor of its column keeps the growth small.
 const THRESHOLD: f64 = 0.01;
@@ -48,21 +117,20 @@ impl Matrix {
     }
 
     fn diagonal(&self, i: usize) -> f64 {
-        self.rows[i].get(&i).copied().unwrap_or(0.)
+        self.rows[i].get(i)
     }
 
     /// The largest entry of a row beside its diagonal and one column. A
     /// long row counts only among its own kind.
     fn largest(&self, i: usize, but: Option<usize>) -> (f64, usize) {
-        let others = self.rows[i].iter();
-        others
-            .filter(|&(&j, _)| j != i && Some(j) != but && (self.long[i] || !self.long[j]))
-            .fold(
-                (0., i),
-                |best, (&j, v)| {
-                    if v.abs() > best.0 { (v.abs(), j) } else { best }
-                },
-            )
+        let mut best = (0., i);
+        self.rows[i].each(|j, v| {
+            let counts = j != i && Some(j) != but && (self.long[i] || !self.long[j]);
+            if counts && v.abs() > best.0 {
+                best = (v.abs(), j);
+            }
+        });
+        best
     }
 
     /// A pivot that starts at row i, its growth, and its fill.
@@ -73,7 +141,7 @@ impl Matrix {
         if single.is_some_and(|(growth, ..)| growth * THRESHOLD <= 1.) || peak == 0. {
             return single;
         }
-        let (a, b, c) = (self.diagonal(i), self.rows[i][&j], self.diagonal(j));
+        let (a, b, c) = (self.diagonal(i), self.rows[i].get(j), self.diagonal(j));
         let det = (a * c - b * b).abs();
         let (u, v) = (self.largest(i, Some(j)).0, self.largest(j, Some(i)).0);
         let growth = ((c.abs() * u + b.abs() * v) / det).max((b.abs() * u + a.abs() * v) / det);
@@ -111,12 +179,14 @@ impl Matrix {
     /// Take a row out, together with its mirror entries.
     fn take(&mut self, i: usize) -> Row {
         self.lengths.remove(&self.key(i));
-        let row = std::mem::take(&mut self.rows[i]);
-        for &j in row.keys().filter(|&&j| j != i) {
-            self.lengths.remove(&self.key(j));
-            self.rows[j].remove(&i);
-            self.lengths.insert(self.key(j));
-        }
+        let row = std::mem::replace(&mut self.rows[i], Row::List(Vec::new()));
+        row.each(|j, _| {
+            if j != i {
+                self.lengths.remove(&self.key(j));
+                self.rows[j].remove(i);
+                self.lengths.insert(self.key(j));
+            }
+        });
         row
     }
 }
@@ -129,7 +199,7 @@ pub(super) fn factor(
     late: impl Fn() -> bool,
 ) -> Option<Factors> {
     const EPS: f64 = f64::EPSILON;
-    let mut rows = vec![Row::new(); size];
+    let mut rows = vec![BTreeMap::new(); size];
     // The sums of the absolute errors in each row.
     let mut error = vec![0.; size];
     for (i, j, v) in entries {
@@ -145,7 +215,7 @@ pub(super) fn factor(
     let limit = 16 + 10 * size.isqrt();
     let long = rows.iter().map(|r| r.len() > limit).collect();
     let mut k = Matrix {
-        rows,
+        rows: rows.into_iter().map(Row::Tree).collect(),
         lengths: BTreeSet::new(),
         long,
     };
@@ -157,14 +227,14 @@ pub(super) fn factor(
         }
         let (i, j) = k.choose()?;
         let mut first = k.take(i);
-        let a = first.remove(&i).unwrap_or(0.);
+        let a = first.remove(i);
         let (second, b, c) = if let Some(j) = j {
             let mut second = k.take(j);
-            let c = second.remove(&j).unwrap_or(0.);
-            (second, first.remove(&j).unwrap_or(0.), c)
+            let c = second.remove(j);
+            (second, first.remove(j), c)
         } else {
             // A unit row takes the place of the missing one.
-            (Row::new(), 0., 1.)
+            (Row::List(Vec::new()), 0., 1.)
         };
         let det = a * c - b * b;
         if !det.is_finite() || det.abs() <= 1e-12 * ((a * c).abs() + b * b) {
@@ -178,9 +248,7 @@ pub(super) fn factor(
         };
         let mut old = BTreeMap::<usize, [f64; 2]>::new();
         for (side, row) in [first, second].into_iter().enumerate() {
-            for (r, v) in row {
-                old.entry(r).or_default()[side] = v;
-            }
+            row.each(|r, v| old.entry(r).or_default()[side] = v);
         }
         // K = L P L' at [r, i] and [r, j] except for a computed error.
         let mut below = Vec::with_capacity(old.len());
@@ -207,20 +275,22 @@ pub(super) fn factor(
         work += old.len() * old.len();
         let old = old.into_values().collect::<Vec<_>>();
         for (n, &(r, l)) in below.iter().enumerate() {
-            for (m, &(s, _)) in below[..=n].iter().enumerate() {
-                let (p, q) = (l[0] * old[m][0], l[1] * old[m][1]);
-                let slot = k.rows[r].entry(s).or_insert(0.);
-                *slot -= p + q;
-                let new = *slot;
-                let lost = 4. * EPS * (p.abs() + q.abs() + new.abs())
-                    + 2. * (l[0].abs() * missed[m][0] + l[1].abs() * missed[m][1]);
-                error[r] += lost;
-                if r != s {
-                    error[s] += lost;
-                    // One value for both triangles keeps the symmetry.
-                    k.rows[s].insert(r, new);
-                }
-            }
+            let mut sum = error[r];
+            k.rows[r].change(&below, |m, before| {
+                // The entries at (r, s) and (s, r) come from the same
+                // numbers, so that the matrix stays symmetric.
+                let (l, old, missed) = if m <= n {
+                    (l, old[m], missed[m])
+                } else {
+                    (below[m].1, old[n], missed[n])
+                };
+                let (p, q) = (l[0] * old[0], l[1] * old[1]);
+                let new = before - (p + q);
+                sum += 4. * EPS * (p.abs() + q.abs() + new.abs())
+                    + 2. * (l[0].abs() * missed[0] + l[1].abs() * missed[1]);
+                new
+            });
+            error[r] = sum;
         }
         for &(r, _) in &below {
             k.lengths.insert(k.key(r));
