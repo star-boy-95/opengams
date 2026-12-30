@@ -26,7 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **The Rust engine ignored the environment of the process** in `%sysenv.NAME%` and `$if setenv NAME`. The text `%sysenv.NAME%` stayed in the program without an error.
+- When either engine corrects a solution to a linear or mixed-integer linear program, it now checks the allowed gap using the corrected objective value. A large starting value could make a worse solution look optimal.
+- In the Rust engine, `%sysenv.NAME%` and `$if setenv NAME` now read environment variables inherited by the process. Restricted runs still block access to the process environment.
 
 ## [0.7.2] - 2026-12-30
 

@@ -311,8 +311,6 @@ pub struct Certificate {
 impl Certificate {
     pub fn new(p: &Problem, maximize: bool, objective: f64) -> Option<Self> {
         let mut rows = Vec::with_capacity(p.rows.len());
-        let mut offset = None;
-        let mut obj_rows = 0;
         for row in &p.rows {
             if row.sense == "n" {
                 // Retain the dual coordinate, but a free row supplies
@@ -326,12 +324,6 @@ impl Certificate {
             let form = Exact::written(row)?;
             if form.coefficients.keys().any(|&j| j >= p.cols.len()) {
                 return None;
-            }
-            if let Some(coef) = row.affine.as_ref()?.terms.get(&0) {
-                obj_rows += 1;
-                if row.sense == "e" {
-                    offset = Some(row.rhs / coef);
-                }
             }
             rows.push(Cut {
                 sense: row.sense,
@@ -356,6 +348,29 @@ impl Certificate {
             }
             bounds.push(r);
         }
+        let (tolerance, excess) = Self::gaps(p, objective)?;
+        Some(Self {
+            rows,
+            bounds,
+            sign: if maximize { -Q::one() } else { Q::one() },
+            strict: strict_gap(p),
+            tolerance,
+            excess,
+            small_problem: small_problem(p),
+        })
+    }
+
+    fn gaps(p: &Problem, objective: f64) -> Option<(Q, Q)> {
+        let mut offset = None;
+        let mut obj_rows = 0;
+        for row in p.rows.iter().filter(|row| row.sense != "n") {
+            if let Some(coef) = row.affine.as_ref()?.terms.get(&0) {
+                obj_rows += 1;
+                if row.sense == "e" {
+                    offset = Some(row.rhs / coef);
+                }
+            }
+        }
         let abs = p.options.get("optca").copied().unwrap_or(1e-9);
         let rel = p.options.get("optcr").copied().unwrap_or(1e-6);
         let adjusted = if obj_rows == 1 {
@@ -368,15 +383,7 @@ impl Certificate {
             .min(1e-6 * adjusted.abs().max(1.0));
         let cost = objective - offset.unwrap_or(0.0);
         let excess = 1e-6 * cost.abs().max(objective.abs()).max(1.0);
-        Some(Self {
-            rows,
-            bounds,
-            sign: if maximize { -Q::one() } else { Q::one() },
-            strict: strict_gap(p),
-            tolerance: rational(tol)?,
-            excess: rational(excess)?,
-            small_problem: small_problem(p),
-        })
+        Some((rational(tol)?, rational(excess)?))
     }
 
     /// The least signed objective that a proven optimum still allows.
@@ -705,15 +712,25 @@ impl Certificate {
         Some(&self.sign * q)
     }
 
+    // A MIP point may move before propagation (strict gaps and recovered
+    // costs) or later, just before comparison with the relaxation.
+    fn update_gap(&mut self, p: &Problem, out: &Solution, x: &[Q]) -> Option<()> {
+        let z = x.first()?.to_f64()?;
+        if Some(z) != out.objective {
+            (self.tolerance, self.excess) = Self::gaps(p, z)?;
+        }
+        Some(())
+    }
+
     /// Confirm the claim or lower it to an open bound. False leaves it as
     /// it is, but its value is not what its integers cost. `prove` tells
     /// whether no point is below a value, or None if it cannot find out.
     pub fn mip(
-        &self,
+        mut self,
         p: &Problem,
         out: &mut Solution,
         mut relaxation: impl FnMut(Option<&[Q]>) -> Option<Q>,
-        prove: impl FnOnce(&Q) -> Option<bool>,
+        prove: impl FnOnce(&Self, &Q) -> Option<bool>,
         search: impl FnOnce(bool, f64) -> Option<Solution>,
     ) -> Option<bool> {
         // With a strict gap, even a contradictory objective cutoff is
@@ -727,7 +744,10 @@ impl Certificate {
         };
         let recovered = affected.is_some();
         let value = match &point {
-            Some(x) => &self.sign * x.first()?,
+            Some(x) => {
+                self.update_gap(p, out, x)?;
+                &self.sign * x.first()?
+            }
             None => &self.sign * rational(out.objective?)?,
         };
         let mut bounds = self.bounds.clone();
@@ -776,6 +796,9 @@ impl Certificate {
         } else {
             if point.is_none() {
                 point = self.snap(&out.primal, &[]);
+                if let Some(x) = &point {
+                    self.update_gap(p, out, x)?;
+                }
             }
             let raw;
             let x = if let Some(x) = &point {
@@ -828,7 +851,7 @@ impl Certificate {
         (x, bounds): (&[Q], &[Range]),
         recovered: bool,
         mut relaxation: impl FnMut(Option<&[Q]>) -> Option<Q>,
-        prove: impl FnOnce(&Q) -> Option<bool>,
+        prove: impl FnOnce(&Self, &Q) -> Option<bool>,
         search: impl FnOnce(bool, f64) -> Option<Solution>,
     ) -> Option<IntegerVerdict> {
         let value = &self.sign * x.first()?;
@@ -844,7 +867,7 @@ impl Certificate {
             return Some(IntegerVerdict::Optimal);
         }
         if (self.strict || recovered) && !p.options.contains_key("nodlim") {
-            match prove(&target) {
+            match prove(self, &target) {
                 Some(true) => return Some(IntegerVerdict::Optimal),
                 // The searches below stop after a time, so their success
                 // would depend on the computer.
@@ -907,6 +930,92 @@ mod tests {
     fn q(n: i64) -> Q {
         Q::from_integer(n.into())
     }
+    fn large_offset() -> Problem {
+        use crate::algebra::{Step::*, fold};
+        use crate::arithmetic::Op;
+        // Maximize z = 1e16*x + y - 1e16. Moving x onto its upper
+        // bound changes the objective by ten million.
+        let expression = vec![
+            Column(0),
+            Number(1e16),
+            Column(1),
+            Binary(Op::Mul),
+            Column(2),
+            Binary(Op::Add),
+            Number(1e16),
+            Binary(Op::Sub),
+            Binary(Op::Sub),
+        ];
+        let (affine, folded) = fold(&expression, 1).unwrap();
+        Problem {
+            cols: ["z", "x", "y"]
+                .into_iter()
+                .map(|name| crate::generate::Column {
+                    name: name.into(),
+                    key: vec![],
+                    integer: false,
+                    initial: 0.,
+                    lo: if name == "z" { f64::NEG_INFINITY } else { 0. },
+                    up: if name == "z" { f64::INFINITY } else { 1. },
+                })
+                .collect(),
+            rows: vec![crate::generate::Row {
+                name: "f".into(),
+                key: vec![],
+                sense: "e",
+                expression,
+                folded,
+                affine,
+                rhs: -1e16,
+                level_shift: 0.,
+                line: 1,
+                pair: None,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_reconstructed_lp_point_needs_its_own_gap() {
+        let p = large_offset();
+        for y in [0.5, 1.] {
+            let z = -1e7 + y;
+            let mut out = Solution {
+                objective: Some(z),
+                primal: vec![z, 1. - 1e-9, y],
+                duals: vec![1.],
+                ..Default::default()
+            };
+            let cert = Certificate::new(&p, true, z).unwrap();
+            assert_eq!(cert.lp(&p, &mut out).is_some(), y == 1., "{:?}", out.primal);
+            assert_eq!(out.objective, Some(if y == 1. { 1. } else { z }));
+        }
+    }
+
+    #[test]
+    fn a_reconstructed_integer_point_needs_its_own_gap() {
+        let mut p = large_offset();
+        p.cols[2].integer = true;
+        for rel in [5e-7, 0.] {
+            p.options.insert("optcr".into(), rel);
+            for y in [0., 1.] {
+                let z = -1e7 + y;
+                let mut out = Solution {
+                    objective: Some(z),
+                    primal: vec![z, 1. - 1e-9, y],
+                    model_status: 1,
+                    ..Solution::default()
+                };
+                let cert = Certificate::new(&p, true, z).unwrap();
+                let verdict = cert.mip(&p, &mut out, |_| Some(q(-1)), |_, _| None, |_, _| None);
+                assert_eq!(verdict == Some(true) && out.model_status == 1, y == 1.);
+                if y == 1. {
+                    assert_eq!(out.objective, Some(1.));
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_price_cannot_hide_a_tolerated_violation() {
         // x=0 violates x >= 5e-10 within the tolerance of the solver.

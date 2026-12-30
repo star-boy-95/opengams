@@ -19,6 +19,28 @@ pub use modes::Modes;
 const DIRECTIVES: &str = "set setlocal setglobal drop droplocal dropglobal eval evallocal evalglobal setddlist setenv dropenv setargs shift macro include batinclude libinclude if ifi ife ifthen ifthene iftheni elseif elseifi elseife else endif stop error exit abort label goto ontext offtext title stitle hidden double single eject lines stars remark show showfiles showmacros showvariables use999 maxgoto comment log funclibin eolcom inlinecom onecho onechos onechov offecho echo echon onput onputs onputv offput clear gdxin gdxout gdxload declareandload load loaddc loaddcm loaddcr loadm loadr unload call onembeddedcode onembeddedcodes onembeddedcodev offembeddedcode";
 const REFUSED: &str = "calltool clearerror clearerrors compress decompress dollar encrypt escape expose gdxloadall gdxunload hiddencall hiddencalltool hide kill loadfiltered loadfilteredm loadfilteredr loadidx maxcol mincol offexpand offnestcom onexpand onnestcom phantom prefixpath protect purge save scratchfilename setcomps setnames slice splitoption sysinclude terminate use205 use225 version xsave";
 
+// The native worker calls this before solver setup adds its own variables.
+// Keep the original order for the case-insensitive fallback.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn inherited_environment() -> &'static [(String, String)] {
+    static ENV: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| {
+        std::env::vars_os()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect()
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn inherited_environment() -> &'static [(String, String)] {
+    &[]
+}
+
 fn listed(list: &str, key: &str) -> bool {
     list.split_ascii_whitespace().any(|k| k == key)
 }
@@ -177,18 +199,28 @@ impl Variables {
                 format!("%sysenv.{name}% is disabled in restricted/Studio mode"),
             ));
         }
-        let text = |value: std::ffi::OsString| value.to_string_lossy().into_owned();
-        if let Some(value) = std::env::var_os(name) {
-            return Ok(Some(text(value)));
+        let inherited = inherited_environment();
+        // Python's os.environ uppercases Windows keys. A process match there
+        // precedes a differently spelled program variable.
+        #[cfg(windows)]
+        let process_name = name.to_uppercase();
+        #[cfg(windows)]
+        let matched = inherited
+            .iter()
+            .find(|(key, _)| key.to_uppercase() == process_name);
+        #[cfg(not(windows))]
+        let matched = inherited.iter().find(|(key, _)| key == name);
+        if let Some((_, value)) = matched {
+            return Ok(Some(value.clone()));
         }
         let folded = name.to_lowercase();
         if let Some(value) = self.env_folded.get(&folded) {
             return Ok(value.clone());
         }
-        Ok(std::env::vars_os()
-            .filter(|(key, _)| key.to_string_lossy().to_lowercase() == folded)
-            .last()
-            .map(|(_, value)| text(value)))
+        Ok(inherited
+            .iter()
+            .rfind(|(key, _)| key.to_lowercase() == folded)
+            .map(|(_, value)| value.clone()))
     }
 
     fn expand(&self, text: &str, line: usize, flat: usize) -> Result<String> {
@@ -279,7 +311,7 @@ impl Variables {
                                 format!("Unsupported system variable %{key}%"),
                             ));
                         }
-                        ("sysenv", k) => {
+                        ("sysenv", k) if !k.is_empty() && !k.contains('.') => {
                             let original = name.split_once('.').map_or(k, |(_, key)| key);
                             self.environment(original, line)?
                                 .unwrap_or_else(|| format!("%{name}%"))
@@ -1876,6 +1908,17 @@ abort$(not rel_ne(17,NA) or not rel_eq(NA,NA) or rel_ne(NA,NA)) 'missing value';
     }
 
     #[test]
+    fn dotted_environment_names_are_left_alone() {
+        let p = preprocess(&Job {
+            source: "$setenv A.B changed\n$log %sysenv.A.B%".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(p.log, ["%sysenv.A.B%"]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn the_process_environment_comes_after_the_program_and_exact_names_first() {
         let path = std::env::var("PATH").unwrap();
         let source =
@@ -1888,9 +1931,10 @@ $log %sysenv.PAth%\n$dropenv PATH\n$if not setenv PATH $log %sysenv.PATH%";
         })
         .unwrap();
         let (gone, dropped) = ("%sysenv.OgNone%", "%sysenv.PATH%");
+        let mixed = if cfg!(windows) { path.as_str() } else { "mine" };
         assert_eq!(
             p.log,
-            [&path, &path, gone, &path, "mine", "ours", "mine", dropped]
+            [&path, &path, gone, &path, mixed, "ours", "mine", dropped]
         );
     }
 }

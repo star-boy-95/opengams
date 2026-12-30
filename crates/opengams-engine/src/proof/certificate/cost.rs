@@ -259,7 +259,7 @@ mod tests {
             (&x, &c.bounds),
             true,
             |_| Some(q(67)),
-            |_| None,
+            |_, _| None,
             |_, _| None,
         );
         assert!(matches!(verdict, Some(IntegerVerdict::Open(Some(v))) if v == q(67)));
@@ -279,7 +279,7 @@ mod tests {
                 &Problem::default(),
                 &mut out,
                 |_| Some(q(62)),
-                |_| None,
+                |_, _| None,
                 |_, _| Some(better)
             )
             .is_none()

@@ -182,6 +182,7 @@ impl Default for Options {
 /// Keep all temporary files of this process in a folder that the host
 /// removes, even if the process is killed. Only the first call counts.
 pub fn set_temporary_folder(path: std::path::PathBuf) -> bool {
+    source::inherited_environment();
     source::files::set_temporary_folder(path)
 }
 

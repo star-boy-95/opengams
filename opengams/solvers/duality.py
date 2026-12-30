@@ -444,9 +444,8 @@ class _Claim:
         tighten(rows, box, 5, lambda: time.perf_counter() >= self.deadline)
         return box
 
-    def tolerance(self) -> float:
+    def tolerance(self, value: float) -> float:
         """What optCa and optCr allow, but at most 1e-6 of the objective, not counting a constant in its defining row."""
-        value = self.result.primal[self.goal]
         allowed = max(self.optca, self.optcr * abs(value))
         rows = [eq for eq in self.used if eq.linear_coeffs.get(self.goal)]
         if len(rows) == 1 and rows[0].sense == EqSense.EQ:
@@ -539,7 +538,7 @@ class _Claim:
     def is_best(self) -> bool:
         """Whether nothing is better than ``self.x``."""
         duals = self.result.duals
-        tolerance = self.tolerance()
+        tolerance = self.tolerance(float(self.x[self.goal]))
         weights = valid_weights(self.cuts, [duals[eq.row] for eq in self.used], self.sign)
         slopes = slopes_of(self.cuts, weights, self.goal, self.sign)
         box = Box(self.low, self.high)
@@ -612,7 +611,7 @@ class _Claim:
             value, self.x, self.is_snapped = self.value_at(primal)
             if not self.is_snapped:
                 return ModelStatus.INTERMEDIATE_NONOPTIMAL  # its objective is not one that an exact point has
-        tolerance = self.tolerance()
+        tolerance = self.tolerance(self.sign * float(value))
         try:
             box = self.narrowed(self.sign * (float(value) + tolerance))
         except Infeasible:
@@ -621,6 +620,8 @@ class _Claim:
             if self.is_near(box):
                 return ModelStatus.OPTIMAL
             value, self.x, self.is_snapped = self.value_at(primal)
+            if self.is_snapped:
+                tolerance = self.tolerance(float(self.x[self.goal]))
         bound = self.bound = self.lp_bound({})
         if bound is not None and value - bound <= tolerance:
             return ModelStatus.OPTIMAL

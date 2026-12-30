@@ -376,7 +376,7 @@ mod tests {
             assert!((out["primal"][0].as_f64().unwrap() - 5.2).abs() < 1e-6);
             let message = format!(
                 "Requested solver '{solver}' is not available; starting with 'ipopt' under \
-                 automatic selection; ipopt did not confirm a solution; using 'auglag' instead; "
+                 automatic selection; ipopt did not confirm a solution; using 'auglag' instead; Locally optimal solution found"
             );
             assert_eq!(out["report"]["message"], message);
         }

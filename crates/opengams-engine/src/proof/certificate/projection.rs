@@ -362,7 +362,7 @@ mod tests {
                 (x, &cert.bounds),
                 false,
                 |_| Some(relaxation.clone()),
-                |_| None,
+                |_, _| None,
                 |_, _| None,
             )
         };

@@ -343,7 +343,7 @@ fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<(Solution, b
                 }
                 Certificate::new(&lp, s.maximize, candidate.objective?)?.lp(&lp, &mut candidate)
             },
-            |goal| {
+            |proof, goal| {
                 let goal = proof
                     .next_below(goal)
                     .map_or_else(|| tree::Goal::Reach(goal.clone()), tree::Goal::Exceed);
