@@ -69,7 +69,7 @@ impl System {
             if rows.iter().all(|&i| values[i] == 0.) {
                 return finish(x);
             }
-            if rows.len() > super::DENSE
+            if rows.len().max(n) > super::DENSE
                 || rows.len().saturating_mul(n) > super::DENSE * super::DENSE
             {
                 return Ok(None);
@@ -166,6 +166,26 @@ impl System {
 #[cfg(test)]
 mod tests {
     use crate::{Job, run};
+
+    #[test]
+    fn a_wide_model_keeps_its_solve_and_the_program_goes_on() {
+        if !opengams_native::precise::available()
+            || opengams_native::dense::symmetric(vec![1.], 1).is_err()
+        {
+            return;
+        }
+        // More columns than the dense projection takes, but few rows.
+        let result = run(&Job {
+            source: "set i/1*2100/; positive variables x(i); variable z;
+                 equations o,b,s(i); scalar after;
+                 o.. z=e=sum(i,log(x(i)+1)/ord(i)); b.. sum(i,x(i))=l=500;
+                 s(i)$(ord(i)<=200).. x(i)+x(i+200)=l=3;
+                 model m/all/; solve m using nlp max z; after=1;"
+                .into(),
+            options: Default::default(),
+        });
+        assert!(result["solves"][0].is_object(), "{}", result["unsupported"]);
+    }
 
     #[test]
     fn constrained_maximum_and_curved_valley_are_escaped() {
