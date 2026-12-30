@@ -116,15 +116,29 @@ pub(super) fn decide(
     targets: Option<IpoptTolerances>,
     near_bound: bool,
 ) -> Result<Decision> {
+    let started = Instant::now();
     if s.kind != "cns"
         && let Some(offsets) = Offsets::new(p)?
         && crate::proof::constant_objective(p).is_none()
     {
         let mut decision = in_coordinates(&offsets.p, s, automatic, targets, near_bound)?;
         let before = decision.result.model_status;
-        offsets.restore(p, &mut decision.result, s.line)?;
-        decision.disputed |= before != decision.result.model_status;
-        return Ok(decision);
+        let steps = decision.result.iterations;
+        if offsets.restore(p, &mut decision.result, s.line).is_ok() {
+            decision.disputed |= before != decision.result.model_status;
+            return Ok(decision);
+        }
+        // What this check cannot decide is no reason to lose the solve.
+        let mut rest = p.clone();
+        let left = |name: &str, used: f64, default: f64| {
+            let limit = p.options.get(name).copied().unwrap_or(default);
+            (limit - used).max(1.)
+        };
+        let steps = left("iterlim", f64::from(steps), 100_000.);
+        let seconds = left("reslim", started.elapsed().as_secs_f64(), 60.);
+        rest.options.insert("iterlim".into(), steps);
+        rest.options.insert("reslim".into(), seconds);
+        return in_coordinates(&rest, s, automatic, targets, near_bound);
     }
     in_coordinates(p, s, automatic, targets, near_bound)
 }
