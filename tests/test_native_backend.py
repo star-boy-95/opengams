@@ -309,8 +309,8 @@ execute_unload 'result.gdx', a, b, c, z;
 
     # Writes a.txt and b.gdx, waits a second and then needs Python.
     WAITS = (
-        "$onecho > a.txt\nnew\n$offecho\nscalar a /1/, t; execute_unload 'b.gdx', a; t = jnow;"
-        "repeat(t = t; until (jnow - t) * 86400 > 1); execseed=1e21;"
+        "$onecho > a.txt\nnew\n$offecho\nscalar a /1/, t; execute_unload 'b.gdx', a; t = timeelapsed;"
+        "repeat(a = a; until timeelapsed - t > 1); execseed=1e21;"
     )
 
     def test_auto_keeps_what_another_program_wrote(self):
