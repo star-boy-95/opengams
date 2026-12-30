@@ -157,9 +157,14 @@ impl Default for Q {
     }
 }
 
+impl fmt::Display for Q {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.big().fmt(f)
+    }
+}
 impl fmt::Debug for Q {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.big(), f)
+        fmt::Display::fmt(self, f)
     }
 }
 
