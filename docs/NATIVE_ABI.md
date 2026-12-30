@@ -7,64 +7,62 @@ also install `opengams-ipopt` or configure your own IPOPT library.
 Use `OPENGAMS_BACKEND=rust` for explicit native execution. Python remains
 the default even if the extension is installed.
 
-## Choosing once and falling back safely
+## How `auto` chooses
 
-In `auto`, obvious commands, terminal input, embedded code and custom
-callbacks go straight to Python. The command scan skips lines starting
-with an asterisk and literal put utility commands for logging and GDX
-file selection. Other comments and strings may still trigger the check. The engine already parses the whole program
-before running statements. Preprocessing itself can write files, so we
-start isolation before preprocessing and never run a separate dry pass.
-Loops and solves can run natively.
+A program starts in Rust, in the model's own folder, with the same file and
+command permissions as in Python. The engine first parses the whole
+program. Until it runs the first command or embedded code, it keeps what
+it needs to take back its own file changes: a copy of each file it is
+about to replace, and the names of new files and folders.
 
-A speculative worker has no command host. Indirect commands introduced
-by includes or substitutions cannot escape through a missed keyword.
-For file programs it gets a private copy of the model directory as its
-working directory and I/O root. Echo, put and GDX writes are immediately
-visible to later reads there. Absolute paths under the model directory map to the copy
-after expansion, including paths built with `$set` and `%system.fp%`.
-The engine checks each resolved destination against the physical root. Links, special files, more than 10,000 entries or more than 512 MiB
-select Python before execution in auto. Studio retains its I/O restrictions.
+What happens next depends on where Rust meets something it does not support:
 
-Success or a real program error publishes completed file changes. We
-prepare whole files alongside their destinations, check for changed
-outputs, and roll back earlier replacements if a later one fails.
-Replacement is atomic per file. A crash or concurrent writer during
-publication can still interrupt a multi-file update. The CLI writes a
-listing only after backend selection has finished. Explicit Rust runs
-never retry and normally use the same staging. Trusted explicit runs
-with external commands or possible indirect commands use the original
-directory because arbitrary external effects cannot be rolled back.
+- Before the first command: the engine restores the files, and the program
+  starts again in Python. One line on stderr says why, with file and line.
+- After a command or embedded code has started: nothing is repeated. The
+  run stops with an error that names the gap and `OPENGAMS_BACKEND=python`.
+- A real error of the program, or a failed worker, is reported as it is.
+  It never causes a second run, and files written before it stay, as in Python.
 
-Only an explicit unsupported reply discards speculative files, reports
-and displays and restarts in Python. Errors and worker failures propagate.
-The stderr line gives the reason and source location when available.
-Pass and solver limits apply separately to each attempt. A late refusal
-can cost the elapsed time of the native attempt plus the Python run.
-Use an explicit backend when a single attempt is required.
+A gap found while parsing therefore always leads to Python, except where
+`$call` or compile-time Python ran before the text was complete. A file
+that cannot be put back, such as a link that a GDX file replaces, counts
+like a command. A nested `gams child.gms` is a separate run, and chooses
+its engine by the same rule.
+
+Commands and embedded code run only with `--allow-exec` or
+`allow_exec=True`. The engine refuses them otherwise, whether they stand in
+the source, in an included file or appear after a substitution.
+
+Python runs the program from the start if the engine is missing or does not fit,
+if a Python callback takes part in the solves, if the program continues an
+earlier one, or if an input cannot be passed on, such as an infinite
+parameter override. Pass and solver limits apply to each attempt.
+
+With `OPENGAMS_BACKEND=rust` a gap is always an error. Files are restored
+in the same way if no command has run.
 
 ## Worker lifetime
 
-The isolated Python interpreter loads the extension directly. Only a
-trusted host exchange needs to import the Python interpreter for GAMS.
-Main-thread calls can reuse one child when both file and command access
-are off. Solves, preprocessor and substitution markers, and reads of peak
-process memory always get a fresh child. These conservative checks can
-also match comments. The reusable child rejects I/O permissions, has no
-host, and never preloads IPOPT. Each request creates a new engine job,
-runtime, clock and random generator.
+A separate Python process loads the extension. It imports the Python
+interpreter for GAMS only for the first command or embedded code. Calls on the
+main thread reuse one idle process. It ends after a run that used commands or
+took more than a second. Each request creates a new engine job, runtime,
+clock and random generator. The process enters the model's folder for the
+job and leaves it afterwards.
 
 The parent takes the child out of circulation until it receives and
 decodes one complete newline-delimited JSON response. An interrupt,
 broken pipe, incomplete response or decode failure discards the child
-and propagates the failure. No request is resent. A changed environment,
-package path or current directory invalidates the cached child. A forked
-process never uses or terminates its parent's worker.
+and propagates the failure. No request is resent. A changed environment
+or package path replaces the cached child. A forked process never uses or
+terminates its parent's worker.
 
-## ABI 3
+## ABI 4
 
-Staged jobs pass the original directory as `original_root` and the
-private copy as `io_root`. Older wheels reject this additional field.
+Jobs pass `undo` to have their file changes taken back. The reply to an
+unsupported job has `restart` set if the folder is as before. Older wheels
+are refused.
 
 The PyO3 module exposes its package version, ABI_VERSION and capability
 flags. Its run function accepts a JSON Job and an optional synchronous

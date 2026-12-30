@@ -93,7 +93,7 @@ impl Runtime<'_> {
                 self.encode_gdx(&dataset).map_err(err)?
             };
             files::output(&file, self.options)
-                .and_then(|path| files::atomic_write(&path, &bytes))
+                .and_then(|path| files::atomic_write(&path, &bytes, self.options))
                 .map_err(|why| err(format!("cannot write GDX file {file}: {why}")))
         } else {
             let Some(path) = files::input(&file, self.options) else {

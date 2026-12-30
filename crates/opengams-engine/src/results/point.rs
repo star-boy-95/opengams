@@ -86,7 +86,7 @@ impl Runtime<'_> {
             .encode_gdx(&data)
             .map_err(|why| Diagnostic::eval(stmt.line, why))?;
         files::output(&destination, self.options)
-            .and_then(|path| files::atomic_write(&path, &bytes))
+            .and_then(|path| files::atomic_write(&path, &bytes, self.options))
             .map_err(|why| {
                 Diagnostic::eval(
                     stmt.line,

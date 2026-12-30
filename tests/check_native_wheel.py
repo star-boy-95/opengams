@@ -75,34 +75,14 @@ with tempfile.TemporaryDirectory() as folder:
     assert "using Python" in probe.stderr and "MPFR" in probe.stderr, probe.stderr
 
 
-def previous_invoke(engine, payload, directory, **kwargs):
-    # Reproduce 4638776's isolated package import and eager solver setup
-    # using the same installed wheels, interpreter and machine.
-    roots = [str(Path(p).resolve().parents[1]) for p in (_backend.__file__, engine.__file__)]
-    command = (
-        "import sys; sys.path[:0] = sys.argv[1:]; "
-        "from opengams._native_worker import main; main()"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-I", "-c", command, *roots],
-        cwd=directory, input=payload.encode(), capture_output=True, check=True,
-    )
-    return _backend._decode(proc.stdout)
-
-
 def measure_startup():
     from opengams import _native_client
 
-    for label, mode, invoke in (
-        ("python", "python", _backend.invoke),
-        ("before", "auto", previous_invoke),
-        ("cold", "auto", _backend.invoke),
-        ("warm", "auto", _backend.invoke),
-    ):
+    for label, mode in (("python", "python"), ("cold", "auto"), ("warm", "auto")):
         samples = []
         with patch.dict(os.environ, OPENGAMS_BACKEND=mode), patch.object(
-            _backend, "invoke", invoke
-        ), patch.object(_backend, "fallback", side_effect=AssertionError):
+            _backend, "fallback", side_effect=AssertionError
+        ):
             for _ in range(41):
                 if label == "cold":
                     _native_client.close()
@@ -175,31 +155,18 @@ for seed in (1, 2, 3, 4, 8, 14, 15, 18, 19, 20, 21, 22):
     model = "$echoN once >> trace.txt\n" + program(seed)
     for route, suffix in (
         ("native", ""),
-        ("before", "\nexecute 'echo once >> trace.txt';"),
-        ("during", "\nexecseed=1e21;"),
+        ("command", "\nexecute 'echo once >> trace.txt';"),
+        ("restart", "\nexecseed=1e21;"),
     ):
         source = model + suffix
         expected, files = staged(source, "python")
-        with (
-            patch.object(_backend, "invoke", wraps=_backend.invoke) as attempt,
-            patch.object(_backend, "fallback", wraps=_backend.fallback) as fallback,
-        ):
+        with patch.object(_backend, "fallback", wraps=_backend.fallback) as fallback:
             actual, outputs = staged(source, "auto")
-        observed = (
-            "before"
-            if not attempt.called
-            else "during"
-            if fallback.called
-            else "native"
-        )
         # Seed 4 raises division by zero before reaching the late probe.
         # A real native error must win and must never trigger a retry.
-        if seed == 4 and route == "during":
-            assert "Division by zero" in expected["error"]
-            route = "native"
-        assert observed == route, (seed, route, observed)
+        assert fallback.called == (route == "restart" and seed != 4), (seed, route)
         assert files == outputs, (seed, files, outputs)
         why = diff(expected, actual, bool(expected.get("solves")))
-        assert not why, (seed, observed, why)
-        counts[observed] += 1
+        assert not why, (seed, route, why)
+        counts[route] += 1
 print("Auto parity models with I/O probes", dict(counts))

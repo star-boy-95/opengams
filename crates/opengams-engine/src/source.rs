@@ -13,6 +13,7 @@ pub(crate) mod files;
 mod macros;
 
 mod modes;
+pub mod undo;
 pub(crate) use modes::Mode;
 pub use modes::Modes;
 const DIRECTIVES: &str = "set setlocal setglobal drop droplocal dropglobal eval evallocal evalglobal setddlist setenv dropenv setargs shift macro include batinclude libinclude if ifi ife ifthen ifthene iftheni elseif elseifi elseife else endif stop error exit abort label goto ontext offtext title stitle hidden double single eject lines stars remark show showfiles showmacros showvariables use999 maxgoto comment log funclibin eolcom inlinecom onecho onechos onechov offecho echo echon onput onputs onputv offput clear gdxin gdxout gdxload declareandload load loaddc loaddcm loaddcr loadm loadr unload call onembeddedcode onembeddedcodes onembeddedcodev offembeddedcode";
@@ -1031,16 +1032,16 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     if !lines.is_empty() {
                         text.push('\n');
                     }
-                    target.write(&text, frame.pos)?;
+                    target.write(&text, frame.pos, &job.options.undo)?;
                     continue 'input;
                 }
                 "echo" | "echon" => {
                     let (target, body) =
                         echo::Target::parse(kind, line, rest, &job.options, vars.scratch.path())?;
                     if kind == "echo" {
-                        target.write(&format!("{body}\n"), line)?;
+                        target.write(&format!("{body}\n"), line, &job.options.undo)?;
                     } else {
-                        target.write(body, line)?;
+                        target.write(body, line, &job.options.undo)?;
                     }
                 }
                 _ if matches!(kind, "onput" | "onputs" | "onputv") => {

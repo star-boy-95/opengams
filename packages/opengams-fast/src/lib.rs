@@ -32,9 +32,6 @@ fn run(py: Python<'_>, payload: String, exchange: Option<Py<PyAny>>) -> PyResult
     py.detach(move || {
         let mut job: Job =
             serde_json::from_str(&payload).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        if let Some(root) = &mut job.options.io_root {
-            *root = root.canonicalize()?;
-        }
         if job.options.allow_exec && job.options.allow_file_io {
             job.options.host = exchange.map(|x| std::rc::Rc::new(Bridge(x)) as _);
         }
@@ -118,7 +115,7 @@ fn _configure(path: std::path::PathBuf) -> bool {
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("ABI_VERSION", 3)?;
+    m.add("ABI_VERSION", 4)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(_configure, m)?)?;
     m.add("HAS_HIGHS", opengams_native::HAS_HIGHS)?;

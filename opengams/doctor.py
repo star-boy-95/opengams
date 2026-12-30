@@ -414,15 +414,38 @@ def _check_python() -> CheckResult:
 
 
 def _check_engine() -> CheckResult:
-    from opengams._backend import select, verification_limit
+    """Which engine runs a program, and why it is Python if it is."""
+    from opengams import _backend
 
     try:
-        mode, engine = select()
+        mode = _backend.choice()
     except OpenGAMSError as exc:
-        return CheckResult("engine", "fail", str(exc), "", "Set OPENGAMS_BACKEND=python")
-    name = f"Rust {engine.__version__}" if engine else f"Python {__version__}"
-    detail = verification_limit(engine) if engine else ""
-    return CheckResult("engine", "warn" if detail else "ok", f"Engine {name} ({mode})", detail, "")
+        return CheckResult("engine", "fail", str(exc), fix="Set OPENGAMS_BACKEND=python")
+    try:
+        engine, reason = _backend.load(), ""
+    except (ImportError, OSError) as exc:
+        engine, reason = None, str(exc)
+        if isinstance(exc, ModuleNotFoundError) and exc.name == "opengams_fast":
+            reason = "opengams-fast is not installed"
+    install = f"pip install opengams-fast=={__version__}"
+    python = f"Engine: Python {__version__}"
+    if mode == "python":
+        detail = f"The Rust engine cannot be used: {reason}"
+        if engine:
+            detail = f"Rust {engine.__version__} is installed. Set OPENGAMS_BACKEND=auto to use it"
+        return CheckResult("engine", "ok", python, detail)
+    if engine is None and mode == "auto":
+        return CheckResult("engine", "warn", python, f"The Rust engine cannot be used: {reason}", install)
+    if engine is None:
+        return CheckResult(
+            "engine", "fail", "OPENGAMS_BACKEND=rust, but the Rust engine cannot be used",
+            reason, f"{install}, or set OPENGAMS_BACKEND=python",
+        )
+    limit = _backend.verification_limit(engine)
+    detail = "OPENGAMS_BACKEND=rust: programs that Rust cannot run stop with an error"
+    if mode == "auto":
+        detail = "OPENGAMS_BACKEND=auto: programs that Rust cannot run use Python, and a message says why"
+    return CheckResult("engine", "warn" if limit else "ok", f"Engine: Rust {engine.__version__}", limit or detail)
 
 
 def _check_opengams() -> CheckResult:

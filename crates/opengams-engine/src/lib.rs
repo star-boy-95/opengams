@@ -88,8 +88,9 @@ pub struct Options {
     pub max_passes: Option<usize>,
     pub allow_file_io: bool,
     pub io_root: Option<std::path::PathBuf>,
-    /// Model directory represented by a private copy in io_root.
-    pub original_root: Option<std::path::PathBuf>,
+    /// Take back the job's own file changes if it proves unsupported before
+    /// its first host request. The reply then has `restart` set.
+    pub undo: source::undo::Undo,
     pub allow_exec: bool,
     #[serde(skip)]
     pub host: Option<std::rc::Rc<dyn host::Host>>,
@@ -114,7 +115,7 @@ impl Default for Options {
             max_passes: None,
             allow_file_io: true,
             io_root: None,
-            original_root: None,
+            undo: Default::default(),
             allow_exec: false,
             host: None,
             gams_args: None,
@@ -169,6 +170,13 @@ pub fn run(job: &Job) -> Value {
 }
 
 fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&mut runtime::Runtime<'_>>) -> Value {
+    let mut restart = false;
+    if err.kind == "Unsupported" {
+        match job.options.undo.restore() {
+            Ok(clean) => restart = clean,
+            Err(why) => err.message += &format!("; its file changes could not be undone: {why}"),
+        }
+    }
     if err.file.is_none() && err.line != 0 {
         err.file = job.options.filename.clone();
     }
@@ -179,6 +187,9 @@ fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&mut runtime::Runti
     };
     if job.options.listing && err.kind != "Unsupported" {
         out["listing"] = Value::String(format!("**** {}\n", listing::diagnostic(&err)));
+    }
+    if restart {
+        out["restart"] = json!(true);
     }
     // Keep completed solves and displays when a later statement is
     // unsupported. The harness still classifies the entire job as a gap.

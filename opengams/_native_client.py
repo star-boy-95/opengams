@@ -1,8 +1,12 @@
-"""One idle child for file-free calls on the interpreter's main thread."""
+"""One idle child process for calls on the interpreter's main thread."""
 
 import atexit
 import os
 import subprocess
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
 
 from opengams.errors import OpenGAMSError
 
@@ -23,14 +27,15 @@ class Worker:
     def __init__(self, command):
         self.owner = os.getpid()
         self.command = command
-        self.cwd = os.getcwd()
         self.env = os.environ.copy()
+        # The child enters the model's folder for each job and leaves it
+        # again. Windows cannot delete a folder that a process is in.
         self.proc = subprocess.Popen(
-            [*command, "--stream"],
+            command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
             env=self.env,
+            cwd=Path(__file__).resolve().parent,
         )
 
     def stop(self):
@@ -43,45 +48,65 @@ class Worker:
         self.proc.stdin.flush()
         return self.proc.stdout.readline()
 
+    def request(self, payload):
+        if os.name != "nt":
+            return self.exchange(payload)
+        # A synchronous Windows pipe read cannot be interrupted by Ctrl-C.
+        from concurrent.futures import ThreadPoolExecutor, wait
+
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            future = pool.submit(self.exchange, payload)
+            while not wait([future], timeout=0.05).done:
+                pass
+            return future.result()
+        finally:
+            pool.shutdown(wait=False)
+
+
+@contextmanager
+def _borrow(command):
+    """A child that nobody else uses. It returns to idle only after success."""
+    global _idle
+    main = threading.current_thread() is threading.main_thread()
+    worker = None
+    if main:
+        # Take the idle child out of circulation until its reply is decoded.
+        # A fork must never signal its parent's child or consume its replies.
+        worker, _idle = _idle, None
+        if worker is not None and worker.owner != os.getpid():
+            worker = None
+        if worker is not None and (
+            worker.command != command
+            or worker.env != os.environ
+            or worker.proc.poll() is not None
+        ):
+            worker.stop()
+            worker = None
+    worker = worker or Worker(command)
+    keep = False
+    try:
+        yield worker
+        keep = main
+    finally:
+        if keep and worker.proc.poll() is None:
+            close()
+            _idle = worker
+        else:
+            worker.stop()
+
 
 def request(command, payload, decode):
-    # Take the child out of circulation until a complete reply is decoded.
-    # A fork must never signal its parent's worker or consume its replies.
-    global _idle
-    worker, _idle = _idle, None
-    if worker is not None and worker.owner != os.getpid():
-        worker = None
-    if worker is not None and (
-        worker.command != command
-        or worker.cwd != os.getcwd()
-        or worker.env != os.environ
-        or worker.proc.poll() is not None
-    ):
-        worker.stop()
-        worker = None
-    if worker is None:
-        worker = Worker(command)
-    try:
-        if os.name == "nt":
-            # A synchronous Windows pipe read cannot be interrupted by Ctrl-C.
-            from concurrent.futures import ThreadPoolExecutor, wait
-
-            pool = ThreadPoolExecutor(max_workers=1)
-            try:
-                future = pool.submit(worker.exchange, payload)
-                while not wait([future], timeout=0.05).done:
-                    pass
-                raw = future.result()
-            finally:
-                pool.shutdown(wait=False)
-        else:
-            raw = worker.exchange(payload)
+    start = time.monotonic()
+    with _borrow(command) as worker:
+        raw = worker.request(payload)
         if not raw.endswith(b"\n"):
-            raise OpenGAMSError("Rust worker exited without a complete reply")
+            raise OpenGAMSError(
+                f"Rust worker stopped without a complete reply (exit code {worker.proc.wait()})"
+            )
         reply = decode(raw)
-    except BaseException:
-        worker.stop()
-        raise
-    close()
-    _idle = worker
+    # A long run may have used much memory, and a new child costs little.
+    # Code that ran in the child may have changed its Python interpreter.
+    if reply.pop("hosted", False) or time.monotonic() - start > 1:
+        close()
     return reply

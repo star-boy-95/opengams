@@ -1,5 +1,6 @@
 //! Echo directives write during preprocessing, so an immediately following
 //! include sees the new contents. Outputs are confined to work or scratch.
+use super::undo::Undo;
 use super::{unquote, word};
 use crate::Options;
 use crate::error::{Diagnostic, Result, quoted};
@@ -50,7 +51,7 @@ impl<'a> Target<'a> {
             return Err(bad());
         }
         let cwd = super::files::working_directory().map_err(|why| fail(why.to_string()))?;
-        let path = super::files::staged(cwd.join(name.replace('\\', "/")), opts);
+        let path = cwd.join(name.replace('\\', "/"));
         let denied = || {
             fail(format!(
                 "${kind} may only write below the working or scratch directory, not {name}"
@@ -97,20 +98,24 @@ impl<'a> Target<'a> {
             body,
         ))
     }
-    pub fn write(self, text: &str, line: usize) -> Result<()> {
+    pub fn write(self, text: &str, line: usize, undo: &Undo) -> Result<()> {
         // Python opens echo output in text mode with platform newlines.
         // Put output has its own newline policy.
         #[cfg(windows)]
         let text = text.replace('\n', "\r\n");
         match self.parent_error {
             Some(why) => Err(why),
-            None => std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(!self.append)
-                .append(self.append)
-                .open(&self.path)
-                .and_then(|mut f| f.write_all(text.as_bytes())),
+            None => {
+                // Echo follows a link to the file behind it.
+                undo.keep(&self.path.canonicalize().unwrap_or(self.path.clone()));
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(!self.append)
+                    .append(self.append)
+                    .open(&self.path)
+                    .and_then(|mut f| f.write_all(text.as_bytes()))
+            }
         }
         .map_err(|why| {
             let mut reason = why.to_string();

@@ -23,7 +23,7 @@ impl Runtime<'_> {
         } else {
             files::working_directory().map_err(|why| Diagnostic::eval(line, why.to_string()))?
         };
-        let path = files::staged(files::absolute(&base, name), self.options);
+        let path = files::absolute(&base, name);
         self.check_target(name, &path, line)
     }
 
@@ -103,9 +103,9 @@ impl Runtime<'_> {
             if append && existing {
                 let mut bytes = read_bounded(&path, MAX_TEXT.saturating_sub(content.len()))?;
                 bytes.extend_from_slice(content.as_bytes());
-                files::atomic_write(&path, &bytes)
+                files::atomic_write(&path, &bytes, self.options)
             } else {
-                files::atomic_write(&path, content.as_bytes())
+                files::atomic_write(&path, content.as_bytes(), self.options)
             }
         };
         write().map_err(|why| {

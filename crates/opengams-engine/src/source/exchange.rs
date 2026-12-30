@@ -105,7 +105,7 @@ impl DataFiles {
             }
             let bytes = gdx::encode(&dataset, compress)
                 .map_err(|why| Diagnostic::lex(line, 1, naming(why, &filename)))?;
-            files::atomic_write(path, &bytes).map_err(write_error)?;
+            files::atomic_write(path, &bytes, opts).map_err(write_error)?;
         }
         Ok(())
     }

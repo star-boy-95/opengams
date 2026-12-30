@@ -40,10 +40,10 @@ Python stays the default. For a development build, install the matching
 `opengams-fast` wheel alongside OpenGAMS. Set `OPENGAMS_BACKEND=rust`
 before starting the CLI, Studio or Python. Run `opengams doctor` to see
 the selected engine and version. Rust reports features it cannot handle.
-Use `auto` to try Rust for solves, loops and model files. If Rust cannot
-finish, OpenGAMS discards staged writes and reports why it switched to
-Python. Programs with external commands start in Python. Set `python`
-to switch back.
+Use `auto` to try Rust first. If Rust cannot run a program, OpenGAMS
+undoes its file changes, runs it in Python and says why. Once a program has run
+an external command it is never started twice: it then stops with an
+error. Set `python` to switch back.
 See [native installation and limits](docs/NATIVE_ABI.md).
 
 ## Run a model
