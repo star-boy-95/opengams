@@ -28,6 +28,7 @@ import equivalence
 import gaps
 import listings
 import output_files
+import snapshots
 import steel
 from claims import audit
 from controlled import scratch
@@ -143,6 +144,8 @@ def cases(group, args):
 
 def diff(a, b, relaxed=False, path=""):
     """First differing observation. Never compare JSON numbers with Python's == alone."""
+    if a is b:
+        return
     if (
         isinstance(a, (int, float))
         and not isinstance(a, bool)
@@ -264,9 +267,12 @@ class Runner:
             # Once the final reply has arrived, a large recording need
             # not keep the worker's heap while decoding both snapshots.
             # Host requests are objects and must keep the worker alive.
+            line = line.replace(self.root, b"<work>")
             if self.release_on_reply:
                 self.close()
-            line = line.replace(self.root, b"<work>")
+                text = line.decode()
+                del line
+                return snapshots.loads(text)
         return json.loads(line)
 
     def hosted(self, result, managed_io=False):
@@ -498,7 +504,9 @@ def private_reference(folder, out):
         timing.write_text(str(seconds))
         return {}, seconds
     with gzip.open(cache, "rt") as stream:
-        return json.load(stream)
+        text = stream.read()
+    ref, seconds = snapshots.loads(text, [out, None])
+    return ref, seconds
 
 
 def metrics(ref, out, observed, work):
@@ -655,7 +663,10 @@ def report(work):
         else:
             row = [group] + ["—"] * 8
         rows.append("| " + " | ".join(map(str, row)) + " |")
-    (ROOT / "crates/PARITY.md").write_text(
+    # The verdicts on remaining differences are written by hand.
+    table = ROOT / "crates/PARITY.md"
+    _, heading, verdicts = table.read_text().partition("\n## Remaining differences\n")
+    table.write_text(
         f"""# Engine parity against OpenGAMS {REFERENCE.version}
 
 | Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
@@ -721,6 +732,8 @@ corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
         + "earlier results. The list also flags stronger claims and new incumbents.\n\n"
         + ("\n".join(issues) if issues else "No flags in the audited observations.")
         + "\n"
+        + heading
+        + verdicts
     )
 
 
