@@ -40,6 +40,7 @@ pub mod source;
 mod sparse;
 mod special;
 pub mod store;
+mod symbols;
 pub mod tape;
 
 use serde::Deserialize;

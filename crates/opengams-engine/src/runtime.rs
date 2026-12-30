@@ -7,6 +7,8 @@ use crate::fields::Fields;
 use crate::index::Domain;
 use crate::source::Source;
 use crate::store::{Parameter, Set};
+pub use crate::symbols::Env;
+use crate::symbols::Table;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -24,62 +26,23 @@ pub(crate) use system::System;
 
 pub(crate) const MAX_ASSIGNMENT_RECORDS: usize = 5_000_000;
 
-/// A relation filter R(i,j) also binds R to the pair (i,j). A nested
-/// reduction may control R afresh. A loop-body assignment inherits it.
-#[derive(Clone, Default)]
-pub struct Env {
-    values: HashMap<String, Key>,
-    implied: Vec<String>,
-}
-impl Env {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn controls(&self, name: &str) -> bool {
-        self.values.contains_key(name) && !self.implied.iter().any(|a| a == name)
-    }
-    pub fn bind(&mut self, name: &str, key: Key, implied: bool) {
-        if implied {
-            if !self.implied.iter().any(|a| a == name) {
-                self.implied.push(name.into());
-            }
-        } else {
-            self.implied.retain(|a| a != name);
-        }
-        if let Some(slot) = self.values.get_mut(name) {
-            *slot = key;
-        } else {
-            self.values.insert(name.into(), key);
-        }
-    }
-    pub fn get(&self, name: &str) -> Option<&Key> {
-        self.values.get(name)
-    }
-    pub fn get_mut(&mut self, name: &str) -> Option<&mut Key> {
-        self.values.get_mut(name)
-    }
-    pub fn contains_key(&self, name: &str) -> bool {
-        self.values.contains_key(name)
-    }
-}
-
 pub struct Runtime<'a> {
     pub program: &'a Program,
     pub labels: std::borrow::Cow<'a, Labels>,
     pub source: &'a Source,
     pub options: &'a Options,
     pub universe: std::cell::OnceCell<Set>,
-    pub vars: BTreeMap<String, Fields>,
-    pub eqs: BTreeMap<String, Fields>,
+    pub vars: Table<Fields>,
+    pub eqs: Table<Fields>,
     pub models: crate::model::Models<'a>,
     pub(crate) symbolic_orders: crate::generate::Orders,
     pub settings: BTreeMap<String, f64>,
     formats: BTreeMap<String, Vec<u32>>,
     pub solver_names: BTreeMap<String, String>,
-    pub sets: BTreeMap<String, Set>,
+    pub sets: Table<Set>,
     pub implicit: HashMap<String, Vec<usize>>,
-    pub aliases: BTreeMap<String, String>,
-    pub params: BTreeMap<String, Parameter>,
+    pub aliases: Table<String>,
+    pub params: Table<Parameter>,
     pub displays: Vec<Value>,
     pub log: Vec<String>,
     notices: std::collections::HashSet<String>,
@@ -108,8 +71,8 @@ impl<'a> Runtime<'a> {
             options,
             universe: std::cell::OnceCell::new(),
             labels: std::borrow::Cow::Borrowed(&program.labels),
-            vars: BTreeMap::new(),
-            eqs: BTreeMap::new(),
+            vars: Table::default(),
+            eqs: Table::default(),
             models: Default::default(),
             symbolic_orders: Default::default(),
             settings: BTreeMap::from([
@@ -121,10 +84,10 @@ impl<'a> Runtime<'a> {
             ]),
             formats: BTreeMap::new(),
             solver_names: BTreeMap::new(),
-            sets: BTreeMap::new(),
+            sets: Table::default(),
             implicit: HashMap::new(),
-            aliases: BTreeMap::new(),
-            params: BTreeMap::new(),
+            aliases: Table::default(),
+            params: Table::default(),
             displays: Vec::new(),
             log: Vec::new(),
             notices: Default::default(),
