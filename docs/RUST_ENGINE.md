@@ -82,8 +82,8 @@ With `OPENGAMS_BACKEND=auto`:
 - **Before any external command** (`$call`, `execute`, embedded Python or GAMS Connect): OpenGAMS undoes Rust's file changes, runs the program from the start in Python, and prints one line saying why.
 - **After an external command has started**, or if file changes cannot be undone safely: OpenGAMS stops with an error so external commands never run twice. Set `OPENGAMS_BACKEND=python` to run the program in Python.
 - **Model errors** (syntax errors, division by zero, `abort`, missing files): reported directly; OpenGAMS never restarts a broken program in Python.
-- **Python solve callbacks** (`solve_callback`, `record_solve`): the program runs in Python from the start, with one line saying why.
-- **Several programs on one `GAMSRuntime`** (Python code only): once a program has run in Rust, a second `run_source` on the same runtime stops with an error. Put both programs into one, or set `OPENGAMS_BACKEND=python` before the first.
+- **Python functions called during solves** (`solve_callback`, `record_solve`): they work in Rust. They can read `rt.ctx`, but a change to it stops the run with an error; change symbols between two programs instead. Once such a function has been called, OpenGAMS no longer starts again in Python. A `solve_callback` together with solves in the background (`solveLink` 3, 4, 6 or 7) needs Python.
+- **Several programs on one `GAMSRuntime`** (Python code only): the next program starts from `rt.ctx`, with the changes you made to it. All programs of a runtime run in the engine of the first one. If a later one needs something that Rust lacks, OpenGAMS stops with an error; set `OPENGAMS_BACKEND=python` before the first program. A program that is refused before it starts, for example because of a typing error, leaves `rt.ctx` as it was.
 
 With `OPENGAMS_BACKEND=rust`, any unsupported feature stops with an error (and undoes file changes if no external command has run yet).
 

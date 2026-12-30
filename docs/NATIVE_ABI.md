@@ -35,13 +35,13 @@ Commands and embedded code run only with `--allow-exec` or
 the source, in an included file or appear after a substitution.
 
 Python runs the program from the start if the engine is missing or does not fit,
-if a Python callback takes part in the solves, if the program continues one
-that ran in Python, or if an input cannot be passed on, such as an infinite
+if the program continues one that ran in Python, or if an input cannot be passed on, such as an infinite
 parameter override. Pass and solver limits apply to each attempt.
 
-A `GAMSRuntime` whose program ran in Rust refuses a further program in every
-mode. Its context has no definitions of equations, no random stream and no
-open files, and running the first program again could repeat commands.
+A `GAMSRuntime` whose program ran in Rust stays with Rust, in every mode.
+Python would lack the definitions of the equations and the random stream,
+and running the first program again could repeat commands. A gap in a later
+program is therefore an error.
 
 With `OPENGAMS_BACKEND=rust` a gap is always an error. Files are restored
 in the same way if no command has run.
@@ -70,7 +70,33 @@ removes the folder after the worker has ended, also after Ctrl+C. The
 worker removes it if the parent is gone. It stays only if both are killed
 at the same moment.
 
-## ABI 5
+## Programs that go on from a context
+
+The engine keeps nothing between two programs. The option `context` holds
+the symbols, options and models of `rt.ctx`, so changes made in Python and
+copies of a runtime need no special care. Its field `carry` is a block that
+the engine returned with the earlier program and that only the engine
+reads: definitions of equations, random stream, put file settings, counters
+and what a snapshot does not show about a symbol. The new reply describes
+the whole state; displays, solves and log lines are those of the new
+program, and Python appends them.
+
+The text of a later program is read as if it followed the earlier ones.
+Its labels come after theirs, in the order of the text.
+
+## Functions of the caller
+
+With the option `callbacks`, the engine sends each generated model
+(`solve`) and each finished solve (`record`) to the host and waits. These
+requests do not need `allow_exec`: the program cannot name or trigger
+them. While the host serves one, it can ask for the state with
+`{"get":"*"}`. An error of the function ends the program, and Python raises
+the original exception. The first call makes the file changes final.
+
+## ABI 6
+
+ABI 6 adds `export`, `callbacks` and `context` to the options, and `export`
+and `carry` to the reply.
 
 Jobs pass `undo` to have their file changes taken back. The reply to an
 unsupported job has `restart` set if the folder is as before. Older wheels
@@ -99,14 +125,12 @@ exchange function. It calls opengams_engine::run once. Detailed responses
 include ordered records, special numbers, original locations, generated
 columns, linear terms and flat nonlinear instructions per solve. Python
 rebuilds ExecutionContext and uses its ordinary listing and export code.
-No solver callback or borrowed pointer crosses the ABI. A trusted host
+No borrowed pointer crosses the ABI. A trusted host
 can request symbols while servicing an embedded block. The worker owns
 the current directory, IPOPT environment and stdout redirection. MANAGE
 passes SAM convergence settings and delivers progress when the step
-returns. Custom solve callbacks and continuing runtimes require Python.
-CLI LP/MPS export uses Python's parsed program to determine whether it
-must solve first. It executes that same program to avoid repeating any
-preprocessor commands. CLI run, check and JSON export use the dispatcher.
+returns. LP/MPS export solves only if a later statement can depend on a
+result. CLI run, check and every export use the dispatcher.
 
 ## Building and verification
 
