@@ -11,7 +11,7 @@ from fractions import Fraction
 from dataclasses import replace
 import math
 import time
-from typing import Callable, Optional
+from typing import Callable, Mapping, Optional, Sequence
 
 from opengams.errors import EvaluationError
 from opengams.ir import (
@@ -516,7 +516,12 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 bv1, bv2 = compute_violations(base_x)
             except (EvaluationError, OverflowError, ValueError):
                 return False
-            if bv1 > 1e-6 or bv2 > 1e-9:  # a point that needs the tolerance does not show that there is a feasible one
+            # A point that needs the tolerance does not show that there is a feasible one, whatever the size of a row
+            if bv1 > 1e-6 or bv2 > 1e-9 or any(
+                abs(gap) > max(1e-9, 1e-12 * max((abs(g * base_x[col]) for col, g in slopes.items()), default=0.0))
+                for eq, sgn in [(eq, 0.0) for eq in eq_constraints] + ineq_constraints
+                for gap, slopes in [eq.eval_residual(base_x)] if not sgn or sgn * gap > 0.0
+            ):
                 return False
             for eq in eq_constraints:
                 if eq.is_linear:
@@ -1069,16 +1074,25 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
         )
 
         def is_saddle() -> bool:
-            """Whether the solution is left along a falling direction, even if leaving the constraints costs far more."""
-            direction = searched[1] if searched[0] == x else _falling_direction(
-                x, lo, up, free_mask, lambda xv: eval_aug_lag(xv, rho), deadline)
+            """Whether the solution is left along a falling direction that stays on the constraints."""
+            def func(v: list[float]) -> tuple[float, list[float]]:
+                return eval_aug_lag(v, rho)
+
+            direction = searched[1] if searched[0] == x else _falling_direction(x, lo, up, free_mask, func, deadline)
+            active = [eq_grads[eq.row] for eq in eq_constraints]
+            active += [eq_grads[eq.row] for eq, _ in ineq_constraints if duals[eq.row] or abs(eq.eval_residual(x)[0]) <= 1e-6]
+            if direction is not None and active:  # without them, the penalty hides the falling directions that leave them
+                direction = _falling_direction(x, lo, up, free_mask, func, deadline, active)
             if direction is None:
                 return False
+            ends = [[xj + step * d for xj, d in zip(x, direction)] for step in (1e-3, -1e-3)]
+            if any(not low <= v <= high for v, low, high in zip(ends[1], lo, up)):
+                ends[1] = x
             try:
-                ahead, behind = (eval_aug_lag([xj + step * d for xj, d in zip(x, direction)], 1e3 * rho)[1] for step in (1e-3, -1e-3))
+                ahead, behind = (func(end)[1] for end in ends)
             except (EvaluationError, OverflowError, ValueError):
                 return False
-            return sum(d * (a - b) for d, a, b in zip(direction, ahead, behind)) < 0.0
+            return sum(d * (a - b) for d, a, b in zip(direction, ahead, behind)) < -1e-12 * max(1.0, obj_grad_norm)
 
         elapsed = time.perf_counter() - t0
         if sublinear_unbounded:
@@ -1415,7 +1429,9 @@ def _try_escape_saddle(
     if direction is not None:
         for step in (0.05, 1e-3):
             for sgn in (step, -step):
-                _test([xj + sgn * d for xj, d in zip(x, direction)])
+                cand = [xj + sgn * d for xj, d in zip(x, direction)]
+                if all(low <= v <= high for v, low, high in zip(cand, lo, up)):
+                    _test(cand)
             if best_cand is not None:
                 break
         return best_cand
@@ -1513,49 +1529,84 @@ def _try_escape_saddle(
 def _falling_direction(
     x: list[float], lo: list[float], up: list[float], free_mask: list[bool],
     func: Callable[[list[float]], tuple[float, list[float]]], deadline: Optional[float] = None,
+    rows: Sequence[Mapping[int, float]] = (),
 ) -> Optional[list[float]]:
     """A direction with negative curvature at a stationary point, or None if none is found.
 
     Conjugate gradients meet one if there is any, after as many steps as there are variables at most, and mostly after a
-    few. Variables at a bound stay there. A step of 1 along the direction, either way, remains within the bounds.
+    few. Variables at a bound stay there at first. If nothing is found, those whose slope is 0 may leave it. A step of 1
+    along the direction, either way or away from the bounds, remains within them. ``rows`` are gradients of constraints
+    that the direction must not leave.
     """
     room = [min(1.0, xj - low, high - xj) if free else 0.0 for xj, low, high, free in zip(x, lo, up, free_mask)]
-    units = [min(max(1.0, abs(xj)), r) if r > 1e-6 * max(1.0, abs(xj)) else 0.0 for xj, r in zip(x, room)]
+    units = [r if r > 1e-6 * max(1.0, abs(xj)) else 0.0 for xj, r in zip(x, room)]
+    try:
+        if (found := _negative_curvature(x, units, {}, func, deadline, rows)) is not None:
+            return found
+    except (EvaluationError, OverflowError, ValueError):
+        pass
+    at_bound = [j for j, unit in enumerate(units) if free_mask[j] and not unit and lo[j] < up[j]]
+    try:
+        slopes = func(x)[1] if at_bound else []
+        away = {j: 1.0 if x[j] - lo[j] <= up[j] - x[j] else -1.0 for j in at_bound if abs(slopes[j]) <= 1e-7}
+        for j, sign in away.items():
+            units[j] = min(1.0, up[j] - x[j] if sign > 0.0 else x[j] - lo[j])
+        return _negative_curvature(x, units, away, func, deadline, rows) if away else None
+    except (EvaluationError, OverflowError, ValueError):
+        return None
+
+
+def _negative_curvature(
+    x: list[float], units: list[float], away: Mapping[int, float], func: Callable[[list[float]], tuple[float, list[float]]],
+    deadline: Optional[float], rows: Sequence[Mapping[int, float]],
+) -> Optional[list[float]]:
+    """See ``_falling_direction``: units are the steps of the variables, and those in ``away`` may only move to that side."""
     count = sum(unit > 0.0 for unit in units)
     if count < 2:
         return None  # the axes have been tried
     step = math.ulp(1.0) ** (1 / 3)
+    normals = [{j: a * units[j] for j, a in row.items() if a and units[j]} for row in rows]
+    normals = [{j: a / top for j, a in row.items()} for row in normals if (top := max(map(abs, row.values()), default=0.0))]
+
+    def along_rows(p: list[float]) -> list[float]:
+        return _least_squares(p, normals)[0] if normals else p
 
     def curvature(p: list[float]) -> list[float]:
         size = step / max(map(abs, p))
         ahead = func([xj + size * unit * d for xj, unit, d in zip(x, units, p)])[1]
         behind = func([xj - size * unit * d for xj, unit, d in zip(x, units, p)])[1]
-        return [unit * (a - b) / (2.0 * size) for unit, a, b in zip(units, ahead, behind)]
+        return along_rows([unit * (a - b) / (2.0 * size) for unit, a, b in zip(units, ahead, behind)])
 
-    residual = [0.5 + 0.618 * j % 1.0 if unit else 0.0 for j, unit in enumerate(units)]  # uneven, to miss no direction
-    p, square = residual, sum(r * r for r in residual)
+    p = along_rows([0.5 + 0.618 * j % 1.0 if unit else 0.0 for j, unit in enumerate(units)])  # uneven, to miss no direction
+    residual, square = p, sum(r * r for r in p)
     start, steepest = square, 0.0
-    try:
-        for _ in range(min(count, CURVATURE_STEPS)):
-            if deadline is not None and time.perf_counter() >= deadline:
-                return None
-            bent = curvature(p)
-            norm = sum(d * d for d in p)
-            along = sum(d * b for d, b in zip(p, bent)) / norm
-            steepest = max(steepest, math.sqrt(sum(b * b for b in bent) / norm))
-            if not math.isfinite(along) or abs(along) <= 1e-6 * steepest:  # rounding, or flat
-                return None
-            if along < 0.0:
-                top = max(map(abs, p))
-                return [unit * d / top for unit, d in zip(units, p)]
-            length = square / (along * norm)
-            residual = [r - length * b for r, b in zip(residual, bent)]
-            last, square = square, sum(r * r for r in residual)
-            if square <= 1e-16 * start:
-                return None
-            p = [r + square / last * d for r, d in zip(residual, p)]
-    except (EvaluationError, OverflowError, ValueError):
-        pass
+    if start <= 1e-12 * count:
+        return None
+    for _ in range(min(count, CURVATURE_STEPS)):
+        if deadline is not None and time.perf_counter() >= deadline:
+            return None
+        bent = curvature(p)
+        norm, top = sum(d * d for d in p), max(map(abs, p))
+        along = sum(d * b for d, b in zip(p, bent)) / norm
+        steepest = max(steepest, math.sqrt(sum(b * b for b in bent) / norm))
+        if not math.isfinite(along):
+            return None
+        if abs(along) <= 1e-6 * steepest:  # rounding, or flat: among the flat variables, less than that counts
+            flat = [unit if abs(d) > 1e-3 * top else 0.0 for unit, d in zip(units, p)]
+            return None if flat == units else _negative_curvature(x, flat, away, func, deadline, rows)
+        if along < 0.0:
+            for sign in (1.0, -1.0) if away else (1.0,):
+                turned = [0.0 if sign * d * away.get(j, 0.0) < 0.0 else sign * d for j, d in enumerate(p)]
+                if turned == p or any(turned) and sum(d * b for d, b in zip(turned, curvature(turned))) < 0.0:
+                    top = max(map(abs, turned))
+                    return [unit * d / top for unit, d in zip(units, turned)]
+            return None
+        length = square / (along * norm)
+        residual = [r - length * b for r, b in zip(residual, bent)]
+        last, square = square, sum(r * r for r in residual)
+        if square <= 1e-16 * start:
+            return None
+        p = [r + square / last * d for r, d in zip(residual, p)]
     return None
 
 

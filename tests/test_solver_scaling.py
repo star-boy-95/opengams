@@ -117,10 +117,13 @@ class BuiltinStoppingTests(unittest.TestCase):
             (17, "3*x('i1')*x('i2')", "", True), (40, "3*x('i33')*x('i34')", "", True), (17, "2*x('i1')*x('i2')", "", False),
             (17, "1.5*(x('i1')*x('i2') + x('i2')*x('i3') + x('i1')*x('i3'))", "", True), (64, "x('i1')*x('i2')", "", False),
             (20, "3*x('i1')*x('i2')", "g.. sum(i, x(i)) =e= 0;", True), (20, "x('i1')*x('i2')", "g.. sum(i, x(i)) =e= 0;", False),
+            # The row keeps x1 + x2 at 0, so that it does not fall. At their bound 0, both can still rise together
+            (17, "1e6*sqr(x('i1') + x('i2'))", "g.. x('i1') + x('i2') =e= 0;", False),
+            (17, "3*x('i1')*x('i2')", "x.lo(i) = 0;", True), (17, "x('i1')*x('i2')", "x.lo(i) = 0;", False), (17, "-3*x('i1')*x('i2')", "x.lo(i) = 0;", False),
         ):
             with self.subTest(n=n, term=term, row=row):
-                _, r = solve(f"Set i /i1*i{n}/; Variables x(i), z; Equations f{', g' if row else ''}; f.. z =e= sum(i, sqr(x(i))) - {term}; "
-                             f"{row} x.lo(i) = -1; x.up(i) = 1; Model m /all/; Solve m using nlp min z;", "auglag")
+                _, r = solve(f"Set i /i1*i{n}/; Variables x(i), z; Equations f{', g' if 'g..' in row else ''}; x.lo(i) = -1; x.up(i) = 1; f.. z =e= sum(i, sqr(x(i))) - {term}; "
+                             f"{row} Model m /all/; Solve m using nlp min z;", "auglag")
                 if is_saddle:
                     self.assertFalse(r.is_optimal and r.objective_value > -0.1, r.message)
                 else:
@@ -128,8 +131,9 @@ class BuiltinStoppingTests(unittest.TestCase):
 
     def test_saddle_that_is_flat(self):
         """All second derivatives are 0. Along x1 = x2 the objective still falls, unless the last factor is small."""
-        for factor, is_saddle in ((3, True), (1, False)):
-            _, r = solve("Set i /i1*i17/; Variables x(i), z; Equations f; f.. z =e= sum(i, power(x(i), 4)) - "
+        for factor, is_saddle, rest in ((3, True, ""), (1, False, ""), (3, True, "sum(i$(ord(i) > 2), sqr(x(i))) + "),
+                                        (1, False, "sum(i$(ord(i) > 2), sqr(x(i))) + ")):  # beside others that are not flat
+            _, r = solve(f"Set i /i1*i17/; Variables x(i), z; Equations f; f.. z =e= {rest}sum(i, power(x(i), 4)) - "
                          f"{factor}*sqr(x('i1'))*sqr(x('i2')); x.lo(i) = -1; x.up(i) = 1; Model m /all/; Solve m using nlp min z;", "auglag")
             self.assertAlmostEqual(r.objective_value, -1.0 if is_saddle else 0.0, places=6, msg=r.message)
             self.assertTrue(r.is_optimal, r.message)
@@ -149,9 +153,20 @@ class BuiltinStoppingTests(unittest.TestCase):
                             if r.is_optimal:
                                 self.assertAlmostEqual(level(context, r, "x"), 1.0, places=5, msg=r.message)
 
+    def test_constant_that_almost_cancels(self):
+        """The right side is 1e-10, not 4.4e-10 as in floats, which lets x be 4.4 instead of 1. A constant in z is no size."""
+        for row, offset, upper in (("1e-10*x + y =l= 1e6*(sqrt(2)*sqrt(2) - 2 + 1e-16)", "", 10), ("x + y =l= 1", "1e10 + ", 10),
+                                   ("1e6*(sqrt(2)*sqrt(2) - 2 + 1e-16)*x + y =l= 1e-10", "1e10 + ", 1)):
+            _, r = solve(f"Positive Variables x, y; Variable z; x.up = {upper}; Equations f, g; f.. z =e= {offset}x + 0.01*sqr(x); g.. {row}; "
+                         "Model m /all/; Solve m using qcp max z;", "ipopt" if HAS_IPOPT else "auglag")
+            if row == "x + y =l= 1":
+                self.assertTrue(r.is_optimal, r.message)
+            # x = 10 is within the tolerance of the first row, as in any solver, and 4.4 only within that of floats
+            self.assertFalse(r.is_optimal and min(abs(r.objective_value - float(offset[:-3] or 0) - z) for z in (1.01, 11)) > 1e-3, r.message)
+
     def test_unbounded_needs_a_feasible_point(self):
         """x**2 <= -5e-7 has no solution, although x = 0 is within the tolerance."""
-        for constant, status in (("+ 5e-7", None), ("- 1", ModelStatus.UNBOUNDED), ("- 0", ModelStatus.UNBOUNDED)):
+        for constant, status in (("+ 5e-7", None), ("- 1", ModelStatus.UNBOUNDED), ("- 0", ModelStatus.UNBOUNDED), ("+ 9999*sqr(x) + 5e-7", None)):
             for solver in ("auglag", None):
                 _, r = solve(f"Variables x, y, z; Equations o, c; o.. z =e= y; c.. sqr(x) {constant} =l= 0; Model m /all/; "
                              "Solve m using nlp min z;", solver)
