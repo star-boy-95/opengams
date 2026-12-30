@@ -155,7 +155,7 @@ pub(crate) fn refined(p: &Problem, x: &[f64], line: usize) -> Option<(Vec<f64>, 
     // All the choices together get the time of one attempt.
     let started = std::time::Instant::now();
     let seconds = p.options.get("reslim").copied().unwrap_or(60.) / 4.;
-    for _ in 0..CHOICES {
+    for choice in 0..CHOICES {
         if started.elapsed().as_secs_f64() > seconds {
             return None;
         }
@@ -163,7 +163,10 @@ pub(crate) fn refined(p: &Problem, x: &[f64], line: usize) -> Option<(Vec<f64>, 
         let mut rows = Vec::with_capacity(p.rows.len());
         for r in p.rows.iter().filter(|r| r.pair.is_none_or(free)) {
             let values = r.evaluate(&at)?;
-            match at_bound(&p.cols, r, &at, &values).or_else(|| kept(r, &at, &values, &places)) {
+            let bound = at_bound(&p.cols, r, &at, &values);
+            // A free choice comes first: a kept column can stand in its way.
+            let late = choice >= CHOICES / 2;
+            match bound.or_else(|| kept(r, &at, &values, &places).filter(|_| late)) {
                 Some(bound) => held.push(bound),
                 None => rows.push(r),
             }

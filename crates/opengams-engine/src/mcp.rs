@@ -405,8 +405,8 @@ mod tests {
 
     #[test]
     fn a_tiny_row_that_holds_exactly_at_a_bound_does_not_stop_the_refinement() {
-        // The solution is x2 = 0.2, 0 or 0, 0.7, 1.2 units, and the row of
-        // the column at 0 holds as an equation. Rounding decides its side.
+        // The row of a column at its bound holds as an equation. Rounding
+        // decides on which side it is.
         for (source, right) in [
             (
                 "positive variables x1,x2; equations e1,e2; x2.l=2.0019287e-8;
@@ -420,6 +420,18 @@ mod tests {
                  e3.. -2*x1-0.6*x2+2.5*x3+0.2*x4 =n= 1.99e-7;
                  e4.. 0.5*x1+0.4*x2+0.6*x3+x4 =n= 1.62e-7;",
                 vec![0., 0., 0.7, 1.2],
+            ),
+            // Here a column that is kept at its bound too early is in the way.
+            (
+                "positive variables x1,x2,x3,x4; equations e1,e2,e3,e4;
+                 x1.up=3e-7; x2.up=1e-7; x1.l=2.5003819387656474e-7;
+                 x2.l=9.124787241409349e-9; x3.l=1.2802113364052238e-7;
+                 x4.l=5.61166075593018e-8;
+                 e1.. x1-1.9*x2-1.2*x3-2*x4 =n= -8e-9;
+                 e2.. 1.9*x2-0.3*x3+1.3*x4 =n= 2.34e-7;
+                 e3.. 1.3*x2+x3+1.4*x4 =n= 3.66e-7;
+                 e4.. (1.1*x3+2.2*x4-3.96e-7)*(1+sqr(x4/1e-7)) =n= 0;",
+                vec![3., 0.6, 1.2, 1.2],
             ),
         ] {
             let pairs = (1..=right.len()).map(|i| format!("e{i}.x{i}"));
