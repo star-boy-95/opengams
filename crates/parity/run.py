@@ -22,6 +22,7 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
+import cge_models
 import economic_models
 import equivalence
 import gaps
@@ -51,6 +52,7 @@ GROUPS = (
     "random-review",
     "models",
     "ordinary",
+    "cge",
     "listings",
     "steel",
     "manage",
@@ -139,6 +141,8 @@ def cases(group, args):
         yield from ordinary_models.cases()
         for name, source in ordinary_linear.cases():
             yield name, {"source": source}, None
+    elif group == "cge":
+        yield from cge_models.cases()
     elif group == "random-review":
         for seed in range(args.start, args.start + args.count):
             name, job = review(seed)
@@ -600,6 +604,7 @@ def report(work):
     public_note = ""
     review_note = ""
     ordinary_note = ""
+    cge_note = ""
     for group in groups:
         path = work / (group.replace(" ", "-") + ".jsonl")
         if path.exists():
@@ -623,6 +628,8 @@ def report(work):
                         "each of them once the conditions of the model are computed beforehand\n"
                         "as data, or without a gap. These are not flagged as claims.\n"
                     )
+                if group == "cge":
+                    cge_note = cge_models.note(data)
                 if group == "public":
                     public_run = data
                 if group == "public recheck":
@@ -728,6 +735,7 @@ and changes of units. No check may cost one of them its verdict.
         + public_note
         + review_note
         + ordinary_note
+        + cge_note
         + comparison
         + manage_note
         + gaps.note(fallback)
@@ -787,6 +795,11 @@ def measure(group, args, item):
         "reference_error": ref.get("error", {}).get("kind"),
         "oracle_failure": ref.get("failure"),
     }
+    if group == "cge":
+        entry["known"] = {
+            "python": cge_models.outcome(ref),
+            "rust": cge_models.outcome(out),
+        }
     metrics(ref, out, entry, args.work)
     if group == "random-review" and (analytic := check_cancellation(name, ref, out)):
         entry["analytic"] = analytic

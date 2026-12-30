@@ -60,7 +60,9 @@ class ReferenceTests(unittest.TestCase):
 
 
 class CacheTests(unittest.TestCase):
-    old, new = (Reference(ROOT, pin, version) for pin, (version, _) in PINS.items())
+    old, *_, new = (
+        Reference(ROOT, pin, version) for pin, (version, _) in PINS.items()
+    )
 
     def test_pin_survives_reopen_and_mismatch(self):
         for first, other in [(self.old, self.new), (self.new, self.old)]:
