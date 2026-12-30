@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When `<`, `<=`, `>` or `>=` encounters `NA` or `UNDF`, the error now explains how to check for missing or undefined data first. Equality and inequality still work as before.
 - A `$macro` definition can continue on the next line with a backslash immediately after the closing parenthesis.
 - `execute_unload` accepts fields such as `z.l` and `e.m` and writes the whole variable or equation, including its other fields. Repeated field selections write the symbol once.
+- When Python automatically selects simplex for a poorly scaled linear program and the solution fails its feasibility check, it now tries HiGHS if available. Both attempts share the time and iteration limits.
 
 ## [0.7.1] - 2026-12-30
 

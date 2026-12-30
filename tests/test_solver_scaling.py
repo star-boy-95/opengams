@@ -82,6 +82,47 @@ def level(context, result, name):
     return next(result.primal[v.col] for v in context.solves[-1].problem.variables if v.full_name == name)
 
 
+class ScaledLPTests(unittest.TestCase):
+    # Capacity planning with a large penalty for unmet demand.
+    source = """Set s / 1*5 /;  Set t / 1*2 /;  Set p / b, m, o /;
+Parameters pw(s) / 1 0.1, 2 0.2, 3 0.4, 4 0.2, 5 0.1 /, d(s) / 1 700, 2 850, 3 1000, 4 1150, 5 1400 /,
+  ic(p) / b 150000, m 98000, o 54000 /, vc(p) / b 39, m 46, o 68 /, h(t), l(t);
+h(t) = 8760/card(t);  l(t) = 1.1 - ord(t)/card(t)*0.6;
+Positive Variables cap(p), g(p,s,t), sh(s,t), u(s);  Variables cost(s), v, z;
+Equations o, c(s), b(s,t), k(p,s,t), e(s);
+o.. z =e= 0.5*sum(s, pw(s)*cost(s)) + (1.0001 - 0.5)*(v + 10*sum(s, pw(s)*u(s)));
+c(s).. cost(s) =e= sum(p, ic(p)*cap(p)) + sum((p,t), vc(p)*h(t)*g(p,s,t)) + sum(t, 12240*h(t)*sh(s,t));
+b(s,t).. sum(p, g(p,s,t)) + sh(s,t) =e= d(s)*l(t);
+k(p,s,t).. g(p,s,t) =l= cap(p);
+e(s).. u(s) =g= cost(s) - v;
+Model m / all /;
+solve m using lp minimizing z;"""
+
+    def test_retry_after_failed_simplex_check(self):
+        record = run_gams(self.source, solver="simplex").solves[0]
+        self.assertEqual(record.result.model_status, ModelStatus.INTERMEDIATE_INFEASIBLE)
+        solvers = registry.SolverRegistry()
+        highs = solvers._solvers["highs"]
+        if not highs.is_available():
+            self.assertEqual(solvers.solve(record.problem).solver_name, "simplex")
+            return
+        with patch.object(highs, "solve", wraps=highs.solve) as retry:
+            result = solvers.solve(record.problem)
+        self.assertEqual(result.model_status, ModelStatus.OPTIMAL)
+        self.assertAlmostEqual(result.objective_value, 421225499.36, places=2)
+        left = retry.call_args.args[0].options
+        self.assertLess(left["reslim"], record.problem.options.get("reslim", 60))
+        self.assertEqual(left["iterlim"], record.problem.options.get("iterlim", 100000) - record.result.iterations)
+
+    def test_retry_needs_remaining_budget(self):
+        record = run_gams(self.source, solver="simplex").solves[0]
+        solvers = registry.SolverRegistry()
+        with patch.object(registry.HiGHSSolver, "is_available", return_value=True), \
+                patch.object(registry.HiGHSSolver, "solve", side_effect=AssertionError), \
+                patch.object(ipopt.SolveTimer, "remaining", return_value=None):
+            self.assertEqual(solvers.solve(record.problem).solver_name, "simplex")
+
+
 class BuiltinStoppingTests(unittest.TestCase):
     def test_rounding_to_an_asymptote_is_not_a_finite_optimum(self):
         for sense, sign in (("min", "-"), ("max", "")):
