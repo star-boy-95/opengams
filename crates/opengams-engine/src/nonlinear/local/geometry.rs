@@ -113,9 +113,17 @@ fn reduce(
 }
 
 impl System {
-    pub(super) fn hessian(&mut self, x: &[f64], weights: &[f64]) -> Result<Vec<f64>> {
+    /// Second derivatives where the point can move. A pinned column has no
+    /// part in any direction, and x**1.8 has none at a lower bound of 0.
+    pub(super) fn hessian(&mut self, x: &[f64], weights: &[f64], face: &Face) -> Result<Vec<f64>> {
         let mut h = vec![0.; self.problem.hessian.len()];
-        if !self.graph.hessian(x, weights, &mut h) || !finite(&h) {
+        let defined = self.graph.hessian(x, weights, &mut h);
+        for (v, &[i, j]) in h.iter_mut().zip(&self.problem.hessian) {
+            if face.pinned[i as usize] || face.pinned[j as usize] {
+                *v = 0.;
+            }
+        }
+        if !defined || !finite(&h) {
             return Err(Diagnostic::gap(
                 self.line,
                 "undefined Hessian during tangent check",
@@ -171,7 +179,7 @@ impl System {
                 }
             }
         };
-        let active = self.hessian(&c.primal, &weights)?;
+        let active = self.hessian(&c.primal, &weights, face)?;
         insert(&self.problem.hessian, &active, true);
         weights.fill(0.);
         for (i, r) in p.rows.iter().filter(|r| r.sense != "n").enumerate() {
@@ -180,7 +188,7 @@ impl System {
             }
             self.time_left()?;
             weights[i] = c.multipliers[i];
-            let one = self.hessian(&c.primal, &weights)?;
+            let one = self.hessian(&c.primal, &weights, face)?;
             insert(&self.problem.hessian, &one, false);
             weights[i] = 0.;
         }
@@ -253,7 +261,7 @@ impl System {
             .filter(|&j| !face.pinned[j])
             .collect::<Vec<_>>();
         if size > DENSE || x.len() > super::SMALL && face.active.iter().all(|&active| active) {
-            let h = self.hessian(x, &c.multipliers)?;
+            let h = self.hessian(x, &c.multipliers, face)?;
             if let Some(modes) = reduce(&self.problem, &h, &at.jac, face, &mut free) {
                 return Ok(modes);
             }
@@ -339,7 +347,7 @@ impl System {
                     && (a - self.problem.lower[i]).min(self.problem.upper[i] - a) <= 1e-7
             })
         {
-            let h = self.hessian(x, &c.multipliers)?;
+            let h = self.hessian(x, &c.multipliers, face)?;
             modes.negative = self.curvature(&h, &directions[0].vector) < -floor;
         }
         // Positive curvature at a single point can hide a nearby
@@ -348,7 +356,19 @@ impl System {
             let mut y = x.clone();
             add_to(&mut y, &delta, -4.);
             self.clip(&mut y);
-            Some(self.hessian(&y, &c.multipliers)?)
+            // At a bound the curvature can be infinite, as of x**1.8 at 0.
+            // Go back towards the point, where it is known to be finite.
+            let mut h = self.hessian(&y, &c.multipliers, face);
+            for _ in 0..4 {
+                if h.is_ok() {
+                    break;
+                }
+                for (y, x) in y.iter_mut().zip(x) {
+                    *y = (*y + x) / 2.;
+                }
+                h = self.hessian(&y, &c.multipliers, face);
+            }
+            Some(h?)
         } else {
             None
         };

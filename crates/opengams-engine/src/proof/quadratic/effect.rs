@@ -215,9 +215,12 @@ impl Domain<'_> {
         }
         let error = match k {
             Mul => x.product_error(y.as_ref()?),
-            Div if dy == 0. => {
-                let reciprocal = Range::number(1.)?.binary(B::Div, b?)?;
-                times(dx, magnitude(&reciprocal)?)
+            // |x/y - u/v| <= |x-u|/|y| + |u/v| |y-v|/|y|. Without a finite
+            // reciprocal the divisor can reach a pole in the box.
+            Div => {
+                let reciprocal = magnitude(&Range::number(1.)?.binary(B::Div, b?)?)?;
+                let moved = times(size(span.as_ref()), times(dy, reciprocal));
+                plus(times(dx, reciprocal), moved)
             }
             Min | Max => dx.max(dy),
             Abs | Sin | Cos | Atan | Tanh | Sigmoid => dx,

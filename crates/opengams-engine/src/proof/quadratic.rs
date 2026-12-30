@@ -124,11 +124,6 @@ impl Atoms {
             (Some(b), Some(j)) => b.identical(self.inputs.get(&j)?),
             _ => return None,
         };
-        // A variable divisor can approach a pole. Its expression must
-        // agree exactly, including nested operations (checked in effect).
-        if !same_right && k == Kernel::Div {
-            return None;
-        }
         if !same_right || exponent.is_some() || !a.identical(self.inputs.get(&op.left)?) {
             self.changes.insert(
                 op.result,
@@ -754,7 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn nonlinear_operands_require_exact_agreement_even_at_a_flat_point() {
+    fn nonlinear_operands_require_agreement_even_at_a_flat_point() {
         use Step::*;
         if !opengams_native::precise::available() {
             return;
@@ -794,15 +789,21 @@ mod tests {
             line: 1,
             pair: None,
         });
-        let mut check = |p: &Problem| unchanged(p, &mut graph, &[0., 1.], Claim::Minimum(&[1e-6]));
+        let mut claim = |p: &Problem, claim| unchanged(p, &mut graph, &[0., 1.], claim);
+        let mut check = |p: &Problem| claim(p, Claim::Minimum(&[1e-6]));
         assert_eq!(check(&p), Some(true));
         // All three expressions have the same residual and gradient here.
-        // Even a single ulp in the denominator cannot be propagated safely.
-        p.rows[0].expression[3] = Number(1f64.next_up());
-        assert_ne!(check(&p), Some(true));
-        p.rows[0].expression[3] = Number(1.);
         p.rows[0].folded[3] = Number(0.);
         assert_ne!(check(&p), Some(true));
+        p.rows[0].folded[3] = Number(1.);
+        // An ulp in the denominator is harmless, except beside its pole.
+        p.rows[0].expression[3] = Number(1f64.next_up());
+        assert_eq!(check(&p), Some(true));
+        assert_eq!(claim(&p, Claim::Infeasible), Some(true));
+        for lower in [-1., f64::NEG_INFINITY] {
+            p.cols[1].lo = lower;
+            assert_ne!(claim(&p, Claim::Infeasible), Some(true));
+        }
     }
 
     #[test]

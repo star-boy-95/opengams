@@ -227,7 +227,10 @@ impl Solver {
                 )));
             }
         }
-        let result = match self.backend(problem_kind, p, requested) {
+        // Another local solver by name leaves the choice of a second one
+        // to OpenGAMS, as `ipopt` itself does not.
+        let stand_in = substitute == Some("ipopt");
+        let mut result = match self.backend(problem_kind, p, requested, stand_in) {
             // What a solver or its checks cannot decide is the outcome of
             // this solve. The program goes on.
             Err(e) if e.kind == "Unsupported" && !e.missing => Solution {
@@ -240,14 +243,25 @@ impl Solver {
             result => result?,
         };
         if substitute.is_some() {
-            // The reference logs this warning separately from the model's
-            // output and reports the real solver in its solve record.
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "Requested solver {} is not available; using '{}' instead",
-                quoted(name),
-                result.solver
+            let instead = if stand_in {
+                "starting with 'ipopt' under automatic selection".to_string()
+            } else {
+                format!("using '{}' instead", result.solver)
+            };
+            let notice = format!(
+                "Requested solver {} is not available; {instead}",
+                quoted(name)
             );
+            // The reference also logs this apart from the model's output.
+            let _ = writeln!(std::io::stderr().lock(), "{notice}");
+            let second =
+                if stand_in && result.solver == "auglag" && matches!(result.model_status, 2 | 3) {
+                    "ipopt did not confirm a solution; using 'auglag' instead; "
+                } else {
+                    ""
+                };
+            // An open end asks the host for the usual words on the outcome.
+            result.message = format!("{notice}; {second}{}", result.message);
         }
         Ok(result)
     }
@@ -282,6 +296,39 @@ mod tests {
             assert_eq!(out["error"]["line"], 0);
             assert!(out["error"]["message"].as_str().unwrap().starts_with(text));
         }
+    }
+    #[cfg(feature = "native")]
+    #[test]
+    fn another_local_solver_leaves_the_second_attempt_to_the_search() {
+        if !opengams_native::nonlinear::available() {
+            return;
+        }
+        // IPOPT does not solve this: every term has a kink in the domain.
+        let median = |solver: &str| {
+            let out = run(&Job {
+                source: format!(
+                    "set i/1*4/; parameter a(i)/1 0.3,2 1.7,3 2.2,4 5/; variables x,z; equation e;
+                     e.. z=e=sum(i,sqrt(sqr(x-a(i)))); model m/all/; option nlp={solver};
+                     solve m using nlp min z;"
+                ),
+                options: crate::Options {
+                    output: crate::Output::Detailed,
+                    ..Default::default()
+                },
+            });
+            out["solves"][0].clone()
+        };
+        for solver in ["conopt", "minos"] {
+            let out = median(solver);
+            assert_eq!(out["model_status"], 2, "{out}");
+            assert!((out["primal"][0].as_f64().unwrap() - 5.2).abs() < 1e-6);
+            let message = format!(
+                "Requested solver '{solver}' is not available; starting with 'ipopt' under \
+                 automatic selection; ipopt did not confirm a solution; using 'auglag' instead; "
+            );
+            assert_eq!(out["report"]["message"], message);
+        }
+        assert_ne!(median("ipopt")["model_status"], 2);
     }
     #[cfg(feature = "native")]
     #[test]
