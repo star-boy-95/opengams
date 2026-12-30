@@ -7,7 +7,7 @@ import re
 
 from opengams import _native_results as results
 from opengams.errors import NotSupportedError
-from opengams.ir import VarType
+from opengams.ir import ProblemType, VarType
 from opengams.lang.ad import NLAbsent, NLBinOp, NLConst, NLFunction, NLSmoothMin, NLSmoothUnary, NLUnaryOp, NLVar
 from opengams.lang.session import Runtime
 from opengams.lang.storage import VarSymbol
@@ -88,7 +88,10 @@ def program(problem, rt, written):
             for node in root._post_order():
                 if isinstance(node, NLAbsent) and node.col not in names:  # it cancels out, but not in the equation as written
                     names[node.col] = f"a{-node.col}"
-                    declare(names[node.col], VarType.FREE, node.lower, node.upper, 0.0)
+                    low, high = node.lower, node.upper
+                    if problem.problem_type is ProblemType.MCP:  # bounds would need an equation; any value will do
+                        low = high = min(max(0.0, low), high)
+                    declare(names[node.col], VarType.FREE, low, high, 0.0)
         left, right = _equation(eq, root, names)
         lines.append(f"r{eq.row}.. {left} {eq.sense.value} {right};")
     pairs = ", ".join(f"r{eq.row}" + (f".v{eq.pair_col}" if eq.pair_col >= 0 else "") for eq in problem.equations)

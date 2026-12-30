@@ -65,7 +65,7 @@ or package path replaces the cached child. A forked process never uses or
 terminates its parent's worker.
 
 The parent creates one private temporary folder for each worker and passes
-it on. The engine keeps its copies and `%gams.scrdir%` there. The parent
+it on. The engine keeps its copies there. The parent
 removes the folder after the worker has ended, also after Ctrl+C. The
 worker removes it if the parent is gone. It stays only if both are killed
 at the same moment.
@@ -107,6 +107,9 @@ engine checks the result on those; `solve_problem` has only the finished ones.
 ABI 6 adds `export`, `callbacks` and `context` to the options, and `export`
 and `carry` to the reply. With an error, `results_read` lists the models whose
 results the failed statement read. MANAGE needs it to explain an `abort`.
+`messages` holds what the program says to the user (`$log`, `put_utility`,
+records left out); Python logs it after the run. The option `scratch` names
+the caller's folder for `%gams.scrdir%`, which later programs can still read.
 
 Jobs pass `undo` to have their file changes taken back. The reply to an
 unsupported job has `restart` set if the folder is as before. Older wheels

@@ -1068,6 +1068,13 @@ class PythonModels(unittest.TestCase):
         self.assertAlmostEqual(
             self.both(lambda: opengams.Model(self.c, "m", problem="lp", objective=self.z).solve()).objective_value, 1005)
 
+    def test_a_bounded_variable_that_cancels_out_of_a_complementarity_model(self):
+        gone = opengams.Variable(self.c, "gone")
+        gone.lo[()], gone.up[()] = 1, 5
+        self.need.define(lambda i: gone - gone + self.x[i]**2 >= 4)
+        self.both(lambda: opengams.Model(self.c, "m", problem="mcp", matches={self.need: self.x}).solve())
+        self.assertAlmostEqual(self.x.l["a"], 2)
+
     def test_nonlinear_model_from_its_level(self):
         self.goal.define(self.z == (self.x["a"] - 4)**2 + opengams.exp(self.x["b c"] - 3) - self.x["b c"] / (1 + self.x["a"]))
         self.x.l["a"] = 5
