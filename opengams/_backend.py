@@ -154,7 +154,7 @@ def _start(rt):
 def run(rt, source, *, manage_targets=None, on_report=None):
     """Run the program in Rust, or return None if Python has to run it."""
     callbacks = None
-    if (rt.solve_callback or rt.record_solve) and manage_targets is None:
+    if (rt.solve_callback is not None or rt.record_solve is not None) and manage_targets is None:
         from opengams._native_callbacks import Callbacks
 
         callbacks = Callbacks(rt)
@@ -227,7 +227,7 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, **options):
     if rt.ran_in_rust:
         mode = "rust"  # Python could not go on
     host_solvers = _host_solvers()
-    if callbacks and rt.solve_callback:
+    if callbacks and rt.solve_callback is not None:
         host_solvers = []  # its choice is the caller's
         options["callbacks"] = {"solve": True, "record": rt.record_solve is not None}
     elif callbacks:

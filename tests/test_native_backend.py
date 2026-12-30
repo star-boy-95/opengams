@@ -954,6 +954,14 @@ loop(i, d(i) = d(i) + 1; solve m using lp minimizing z;); scalar q; q = z.l;"""
         with self.assertRaisesRegex(NotSupportedError, "changed the symbols"):
             rt.run_source("scalar p; p = 2; " + source)
 
+    def test_an_empty_recorder_is_used(self):
+        class Records(list):
+            __call__ = list.append
+
+        records = Records()
+        self.assertEqual(opengams.GAMSRuntime(record_solve=records).run_source(LP).solves, [])
+        self.assertEqual([rec.result.objective_value for rec in records], [3])
+
     def test_programs_go_on_with_the_context(self):
         first = """set i /b, a/; alias (i, j); parameter d(i) /a 1, b 2/; positive variable x(i); variable z;
 equation o, c(i); o.. z =e= sum(i, d(i)*x(i)); c(i).. x(i) =g= d(i); model m /all/;
