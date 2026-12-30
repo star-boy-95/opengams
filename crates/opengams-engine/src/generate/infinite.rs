@@ -1,6 +1,7 @@
 //! Data operands that are finite although some of their parts are not,
 //! such as 1/(INF + 1) or min(cap, 5) without a cap.
 use super::{Builder, Op, Step};
+use crate::proof::sign;
 
 fn infinite(ops: &[Step]) -> Option<f64> {
     match ops {
@@ -43,6 +44,19 @@ fn limits(ops: &[Step]) -> Option<Vec<Step>> {
             }
             (Step::Binary(op @ (Op::Add | Op::Sub)), [None, Some(x)]) if !unbounded(&args[0]) => {
                 Some(vec![Step::Number(if op == Op::Sub { -x } else { *x })])
+            }
+            (Step::Binary(op @ (Op::Add | Op::Sub)), [Some(x), Some(y)])
+                if (x == y) == (op == Op::Add) =>
+            {
+                Some(vec![Step::Number(*x)])
+            }
+            (Step::Binary(Op::Mul), [Some(x), Some(y)]) => Some(vec![Step::Number(x * y)]),
+            // The sign of the finite operand has to be certain. Zero has none.
+            (Step::Binary(Op::Mul | Op::Div), [Some(x), None]) if !unbounded(&args[1]) => {
+                sign(&args[1]).map(|s| vec![Step::Number(x * s)])
+            }
+            (Step::Binary(Op::Mul), [None, Some(x)]) if !unbounded(&args[0]) => {
+                sign(&args[0]).map(|s| vec![Step::Number(x * s)])
             }
             (Step::Binary(Op::Div), [None, Some(_)]) if !unbounded(&args[0]) => {
                 Some(vec![Step::Number(0.)])
@@ -106,6 +120,40 @@ mod tests {
             });
             assert_eq!(out["solves"][0]["model_status"], status, "{row}: {out}");
             assert_eq!(out["solves"][0]["objective"], 1., "{row}: {out}");
+        }
+    }
+
+    #[test]
+    fn an_infinite_cap_keeps_its_verdict_under_a_factor_of_certain_sign() {
+        for (operand, status) in [
+            ("min(cap,5)", 1),
+            ("min(2*cap,5)", 1),
+            ("min(cap*eff,5)", 1),
+            ("min(cap/2,5)", 1),
+            ("min(cap+cap,5)", 1),
+            ("min(cap*cap,5)", 1),
+            ("max(-cap-cap,5)", 1),
+            ("max(-3*cap,5)", 1),
+            ("max(cap/(eff-1),5)", 1),
+            ("5+1/(2*cap)", 1),
+            ("min(cap*((1e16+1)-1e16+2),5)", 1),
+            // Rounding makes these factors negative. They are 0 and 0.5.
+            ("max(cap*((1e16+1)-1e16-1),5)", 7),
+            ("max(cap*((1e16+1)-1e16-0.5),5)", 7),
+            ("max(cap/((1e16+1)-1e16-1),5)", 7),
+            ("exp(-cap)+5", 7),
+            ("5+(cap-cap)", 7),
+            ("5+(2*cap-cap)", 7),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "scalars cap/inf/, eff/0.5/; variable x; equation e;
+                     e..x=g={operand}; model m/all/; solve m using lp min x;"
+                ),
+                ..Job::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"], status, "{operand}: {out}");
+            assert_eq!(out["solves"][0]["objective"], 5., "{operand}: {out}");
         }
     }
 

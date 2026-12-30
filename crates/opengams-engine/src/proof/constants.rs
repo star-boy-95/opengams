@@ -89,6 +89,15 @@ fn bounds(ops: &[Step], cols: &[Column]) -> Option<[f64; 2]> {
     })
 }
 
+/// The provable sign of an operand without variables, 1 or -1.
+pub(crate) fn sign(ops: &[Step]) -> Option<f64> {
+    match bounds(ops, &[])? {
+        [lo, _] if lo > 0. => Some(1.),
+        [_, hi] if hi < 0. => Some(-1.),
+        _ => None,
+    }
+}
+
 fn gap_text(gap: f64) -> String {
     let sci = format!("{gap:.5e}");
     let Some((m, e)) = sci.split_once('e') else {
