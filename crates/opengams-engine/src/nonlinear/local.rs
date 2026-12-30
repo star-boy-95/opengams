@@ -4,6 +4,7 @@
 mod curvature;
 mod geometry;
 mod inertia;
+mod isolated;
 mod restore;
 mod search;
 
@@ -185,6 +186,10 @@ impl System {
         at: &Primal,
     ) -> Result<Minimum> {
         match self.descends(p, c, at) {
+            // With enough equations the verdict rests on their slopes.
+            Ok(Minimum::Confirmed) if self.may_meet(c, at) => Ok(Minimum::Rejected(
+                "the slopes of the equations vanish, so other solutions can meet",
+            )),
             // The solve ends with its limit and the program goes on.
             Err(_) if self.remaining() == 0. => Ok(Minimum::Rejected(
                 "time limit reached while checking for descent",
