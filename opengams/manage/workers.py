@@ -31,6 +31,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
+from opengams import _native_client
 from opengams.errors import Terminated
 from opengams.lang import external
 from opengams.manage import runner
@@ -524,6 +525,7 @@ def _main(lock_path: str) -> None:
     logging.getLogger("opengams").setLevel(level)
     try:
         copy_scratch(parent_scratch, scratch)
+        _native_client.folder = scratch.parent  # the parent process removes it, however this one ends
         with external.use_scratch_dir(str(scratch)):
             value = function(*args, on_event=lambda event: send("event", event))
     except Exception as exc:

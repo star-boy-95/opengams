@@ -14,6 +14,7 @@ from pathlib import Path
 from opengams.errors import OpenGAMSError
 
 _idle = None
+folder = None  # for the temporary folders of the children; None for that of the system
 
 
 def close():
@@ -32,7 +33,7 @@ class Worker:
         self.command = command
         self.env = os.environ.copy()
         # Removed here, because a killed child cannot do it.
-        self.temporary = tempfile.mkdtemp(prefix="opengams-")
+        self.temporary = tempfile.mkdtemp(prefix="opengams-", dir=folder)
         # The child enters the model's folder for each job and leaves it
         # again. Windows cannot delete a folder that a process is in.
         try:

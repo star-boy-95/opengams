@@ -1571,6 +1571,8 @@ def _execute_step(
         # Keep the engine's residuals measured against the original rows.
         model, year = summary["model_name"], summary["year"]
         _started(model, year)
+        if summary.pop("background", False):
+            background.add(model)
         gap = summary.pop("equation_gap", None)
         model_status, solve_status = ModelStatus(summary["model_status_code"]), SolveStatus(summary["solve_status_code"])
         summary.update(

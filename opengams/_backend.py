@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -16,6 +17,7 @@ from opengams.errors import NotSupportedError, OpenGAMSError
 
 
 ABI = 6
+logger = logging.getLogger(__name__)
 
 
 def choice():
@@ -165,6 +167,8 @@ def run(rt, source, *, manage_targets=None, on_report=None):
         return None
     from opengams._native_results import context, diagnostic, named
 
+    for text in out["messages"]:
+        logger.info("%s", text)
     if on_report:
         for report in out["solves"]:
             on_report(named(report))
@@ -255,6 +259,8 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, **options):
     mode, engine = select()
     if engine is None:
         return None
+    from opengams.lang.external import scratch_dir
+
     start = _start(rt)
     if rt.ran_in_rust:
         mode = "rust"  # Python could not go on
@@ -282,6 +288,7 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, **options):
         "allow_file_io": rt.allow_file_io,
         "allow_exec": rt.allow_exec,
         "undo": True,
+        "scratch": scratch_dir() if rt.allow_file_io else None,
         "solver": rt.forced_solver,
         "host_solvers": host_solvers,
         "max_passes": None if math.isinf(rt.max_passes) else int(rt.max_passes),
