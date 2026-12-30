@@ -882,7 +882,9 @@ impl Parser<'_> {
             } else {
                 x
             }
-        } else if self.take("not") {
+        } else if min <= 3 && self.take("not") {
+            // An operand of a comparison or of arithmetic takes "not"
+            // only in parentheses. Without them it is a name there.
             let x = self.expr(3, depth + 1)?;
             self.program.exprs.add(line, Expr::Not(x))?
         } else {
@@ -1135,7 +1137,10 @@ impl Parser<'_> {
         let args = if matches!(attr.as_str(), "ts" | "tl") {
             Vec::new()
         } else {
-            self.index_arguments(depth, true)?
+            // An unknown name with parentheses reads as a function, whose
+            // arguments are no labels.
+            let symbol = !attr.is_empty() || self.program.names.contains_key(&name);
+            self.index_arguments(depth, symbol)?
         };
         if attr.is_empty() && self.peek().line == self.prev().line && self.take(".") {
             attr = self.suffix()?.text.to_ascii_lowercase();
@@ -1360,6 +1365,8 @@ mod tests {
             ("s$0 = (3,1);", "expected ')' but found ','"),
             ("s$0 = s ++ 1;", ""),
             ("s$-s = 1;", "Unexpected '-' in expression"),
+            ("s = 4*not s;", "expected '=' but found ';'"),
+            ("s = 0 < not s;", "expected '=' but found ';'"),
             (
                 "s = x.\nl;",
                 "expected a name but found the end of the line",
@@ -1377,6 +1384,21 @@ mod tests {
             if !message.is_empty() {
                 assert_eq!(out["error"]["message"], message, "{text}: {out}");
             }
+        }
+    }
+
+    #[test]
+    fn arguments_of_an_unknown_name_are_no_labels() {
+        for (value, labels) in [
+            ("nope('q')", serde_json::json!(["a"])),
+            ("4*not(8.5)", serde_json::json!(["a"])),
+            ("nope.l('q')", serde_json::json!(["a", "q"])),
+        ] {
+            let out = crate::run(&Job {
+                source: format!("set i/a/; scalar s; if(0, s = {value};);"),
+                ..Default::default()
+            });
+            assert_eq!(out["state"]["labels"], labels, "{value}: {out}");
         }
     }
 
