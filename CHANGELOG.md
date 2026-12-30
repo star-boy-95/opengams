@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-30
+
+This version corrects wrong results in rare models: a solution could be called optimal, or a model infeasible or unbounded, because rounding had changed a coefficient or a condition. **Models are concerned only if numbers in an equation or its condition cancel almost completely, if they use `minlp` with a very large objective, or if `auglag` or `bnb` is chosen or no other solver is installed.** The results of the 304 public models tested are unchanged, and in a MANAGE run for Ghana to 2050 all 114 solves are the same as in 0.6.4. The solver library `opengams-ipopt` is the same as in 0.6.1.
+
 ### Changed
 
 - Checking the linear equations of large models takes less time where coefficients are plain numbers times 1 or -1.
