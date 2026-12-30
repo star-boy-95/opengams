@@ -41,18 +41,18 @@ assert f"-cp310-abi3-{sys.argv[1]}" in wheel.name, wheel
 with zipfile.ZipFile(wheel) as archive:
     (metadata,) = [p for p in archive.namelist() if p.endswith(".dist-info/METADATA")]
     fields = email.message_from_bytes(archive.read(metadata))
-    expression = "MIT AND ISC AND Zlib AND LGPL-3.0-or-later"
+    expression = "MIT AND ISC AND Zlib AND LGPL-3.0-or-later AND Apache-2.0 AND BSD-3-Clause"
     if sys.platform == "win32":
-        expression += " AND BSD-3-Clause AND (GPL-3.0-or-later WITH GCC-exception-3.1)"
+        expression += " AND (GPL-3.0-or-later WITH GCC-exception-3.1)"
     assert fields["License-Expression"] == expression
     assert fields.get_all("Requires-Dist") == [f"opengams=={opengams.__version__}"]
     folder = metadata.removesuffix("METADATA") + "licenses/"
     texts = {Path(p).name: archive.read(folder + p) for p in fields.get_all("License-File")}
-    for name in ("LICENSE", "THIRD_PARTY_LICENSES", "GCC-EXCEPTION.txt", "winpthreads.txt"):
+    for name in ("LICENSE", "THIRD_PARTY_LICENSES", "GCC-EXCEPTION.txt", "winpthreads.txt", "Apache-2.0.txt"):
         assert texts[name]
     for name in ("COPYING", "COPYING.LESSER"):
         assert texts[name] == (libs / name).read_bytes()
-    for crate in (b"cfg-if", b"portable-atomic", b"windows-link"):
+    for crate in (b"cfg-if", b"portable-atomic", b"windows-link", b"Clarabel", b"Timothy A. Davis"):
         assert crate in texts["THIRD_PARTY_LICENSES"]
 print(wheel.name, wheel.stat().st_size, "bytes", flush=True)
 
@@ -79,9 +79,8 @@ with tempfile.TemporaryDirectory() as folder:
 def minimal_installation():
     """Only the two packages: no IPOPT, highspy, SciPy or NumPy."""
     script = """
-import contextlib, importlib.util, io, os, sys
+import importlib.util, os, sys
 import opengams
-from opengams.errors import NotSupportedError
 from opengams.models import MODELS_DIR
 for name in ("highspy", "scipy", "numpy", "opengams_ipopt", "cyipopt"):
     assert importlib.util.find_spec(name) is None, name
@@ -102,16 +101,12 @@ for solver in (None, "highs", "scipy"):
 from opengams.cli import main
 assert main(["solvers"]) == 0
 nonlinear = "variable z; binary variable x; equation e; e.. z=e=sqr(x-2)+1; model m/all/; solve m using %s min z;"
-for kind in ("rmiqcp", "minlp"):
-    try:
-        run(nonlinear % kind, "rust")
-    except NotSupportedError as exc:
-        assert "IPOPT is not installed" in str(exc), exc
-    else:
-        raise AssertionError(kind)
-    with contextlib.redirect_stderr(io.StringIO()) as err:
-        run(nonlinear % kind, "auto")
-    assert "using Python line 1 (IPOPT is not installed" in err.getvalue(), err.getvalue()
+for kind in ("rmiqcp", "minlp"):  # the engine's own search does without IPOPT
+    ((python, _),), ((status, value),) = (run(nonlinear % kind, mode)[0] for mode in ("python", "rust"))
+    assert status == python and abs(value - 2) < 1e-6, (kind, python, status, value)
+qcp = "variables x, z; equation e; e.. z=e=sqr(x-2)+1; model m/all/; solve m using qcp min z;"
+result = run(qcp, "rust", solver="clarabel")[1].solves[0].result
+assert (result.solver_name, result.model_status) == ("clarabel", 2) and abs(result.objective_value - 1) < 1e-6, result
 """
     with tempfile.TemporaryDirectory() as folder:
         subprocess.run([sys.executable, "-m", "venv", "--without-pip", folder], check=True)

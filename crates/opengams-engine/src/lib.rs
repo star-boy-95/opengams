@@ -7,6 +7,8 @@ pub mod ast;
 mod auglag;
 mod callback;
 mod check;
+#[cfg(feature = "native")]
+mod conic;
 mod context;
 mod data;
 #[cfg(feature = "native")]

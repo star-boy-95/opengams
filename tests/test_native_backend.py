@@ -24,7 +24,7 @@ from unittest.mock import patch
 import opengams
 from opengams import _backend, _native_client
 from opengams.doctor import _check_engine
-from opengams.errors import EvaluationError, NotSupportedError, OpenGAMSError
+from opengams.errors import EvaluationError, NotSupportedError, OpenGAMSError, SolverError
 from opengams.gdx.model import is_na
 from opengams.gdx.ogdx import export_symbol_csv
 from opengams.lang.storage import ParamSymbol
@@ -419,6 +419,30 @@ class Native(unittest.TestCase):
                 self.assertRegex(err.getvalue(), rf"using Python line 1 .*solver '{name}'")
             with backend("rust"):
                 self.assertEqual(len(opengams.run_gams(LP).solves), 1)
+
+    def test_clarabel_is_part_of_the_engine(self):
+        qcp = ("variables x, y, z; equations f, g; f.. z =e= sqr(x-1) + sqr(y-2) + x*y; g.. x + y =l= 2; "
+               "model m /all/; solve m using qcp min z;")
+        with backend("rust"):
+            name, listed = _backend.solvers()
+            self.assertTrue(name)
+            self.assertTrue(next(s for s in listed if s["name"] == "clarabel")["available"])
+            for source, status in ((LP, 1), (qcp, 2)):
+                result = opengams.run_gams(source, solver="clarabel").solves[-1].result
+                self.assertEqual((result.solver_name, int(result.model_status)), ("clarabel", status), result.message)
+                self.assertEqual(result.message, "Clarabel status: Solved")
+            with self.assertRaisesRegex(SolverError, "Clarabel requires convex quadratic forms; objective equation f"):
+                opengams.run_gams(qcp.replace("sqr(x-1)", "-sqr(x-1)"), solver="clarabel")
+            with self.assertRaisesRegex(SolverError, "Solver 'clarabel' does not support NLP models"):
+                opengams.run_gams(qcp.replace("using qcp", "using nlp"), solver="clarabel")
+
+    def test_solvers_that_the_engine_leaves_out(self):
+        with backend("rust"), patch.object(_backend, "_host_solvers", return_value=[]):
+            with self.assertRaisesRegex(SolverError, "'glpk' is not part of the Rust engine. Choose 'highs' for this LP"):
+                opengams.run_gams(f"option lp = glpk; {LP}")
+        with backend("rust"), patch.object(_backend, "_host_solvers", return_value=["glpk"]):
+            with self.assertRaisesRegex(NotSupportedError, "choose 'highs' instead"):
+                opengams.run_gams(f"option lp = glpk; {LP}")
 
     @unittest.skipUnless(os.name == "posix", "signals")
     def test_interrupt_of_an_idle_worker_is_silent(self):

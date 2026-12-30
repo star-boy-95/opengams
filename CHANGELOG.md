@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Optional Rust engine (`opengams-fast`).** A new engine written in Rust can run large models faster, while Python remains the default. Install it with `pip install --upgrade "opengams[fast]"`, turn it on with `OPENGAMS_BACKEND=auto` (or `rust`), and check which engine is active with `opengams doctor`. With `auto`, programs that use a feature Rust does not yet support switch back to Python with a message, unless an external command has already run or file changes cannot be undone safely. Ready-made packages cover 64-bit Windows, macOS 14+ on Apple processors, and Linux (x86-64 and ARM64, glibc 2.28+). See the [Rust engine guide](docs/RUST_ENGINE.md).
 
+- **Clarabel in the Rust engine.** `option lp = clarabel;`, `option qcp = clarabel;` and `--solver clarabel` work in the Rust engine without installing another package, for `LP`, `RMIP` and convex `QCP`. GLPK, SCIP and Bonmin stay with the Python engine; with `OPENGAMS_BACKEND=rust`, the message names a solver to choose instead.
+
 ### Deprecated
 
 - `GAMSRuntime.run_program`, which runs a program that has already been parsed, works only with the Python engine and will be removed together with it. Use `run_source` with the text of the program.

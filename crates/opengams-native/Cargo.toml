@@ -5,6 +5,11 @@ license = "MIT"
 edition = "2024"
 publish = false
 
+[dependencies]
+# The crate does not compile without its "serde" feature. Its other sparse
+# factorization ("faer") would triple the size.
+clarabel = { version = "0.11.1", default-features = false, features = ["serde"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

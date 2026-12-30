@@ -101,7 +101,7 @@ With `OPENGAMS_BACKEND=rust`, any unsupported feature stops with an error (and u
 - **How much is proven:** one engine may confirm a result that the other leaves open. For example, Rust can report `7 Intermediate Nonoptimal` where Python reports `1 Optimal` or `2 Locally Optimal`, if rounding could decide a condition or a coefficient. With `optCr = 0`, Rust can report `8 Integer Solution` where Python reports `1 Optimal` for an integer nonlinear model. The solution itself is often the same. From a poor starting value, a nonlinear model can also stop at another local point.
 - **Solver messages and iteration counts:** the text below `SOLVER` in the listing and `iterusd` can differ.
 - **Messages in the terminal:** text from `$log` and `put_utility 'log'`, and what commands and embedded Python print, appears at the end of a Rust run and not while it runs.
-- **Solvers:** HiGHS is part of `opengams-fast`. `--solver scipy` calls the same HiGHS with the settings of SciPy, and results name it `HIGHS`. GLPK, SCIP, Clarabel and Bonmin work only with the Python engine: `auto` switches to Python if you name an installed one, with `--solver` or in the program (`option lp = glpk;`).
+- **Solvers:** HiGHS is part of `opengams-fast`. `--solver scipy` calls the same HiGHS with the settings of SciPy, and results name it `HIGHS`. Clarabel is part of `opengams-fast` too: `option lp = clarabel;` and `option qcp = clarabel;` need no other package. GLPK, SCIP and Bonmin work only with the Python engine: `auto` switches to Python if you name an installed one, with `--solver` or in the program (`option lp = glpk;`).
 - **GDX files byte by byte:** the contents are the same, the bytes need not be.
 - **Solve times and process numbers:** these vary between runs.
 

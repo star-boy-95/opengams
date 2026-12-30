@@ -127,14 +127,14 @@ def wheel_metadata():
         return
     project = HERE / "pyproject.toml"
     original = project.read_bytes()
-    marker = b'LGPL-3.0-or-later"'
+    marker = b'BSD-3-Clause"'
     if original.count(marker) != 1:
         raise ValueError("Missing common wheel license expression")
     try:
         project.write_bytes(
             original.replace(
                 marker,
-                b'LGPL-3.0-or-later AND BSD-3-Clause AND (GPL-3.0-or-later WITH GCC-exception-3.1)"',
+                b'BSD-3-Clause AND (GPL-3.0-or-later WITH GCC-exception-3.1)"',
             )
         )
         yield

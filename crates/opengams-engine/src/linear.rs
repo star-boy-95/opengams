@@ -175,10 +175,10 @@ fn candidate(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
             });
         }
     }
-    let interface = if requested == "scipy" {
-        Interface::Scipy
-    } else {
-        Interface::Highs
+    let interface = match requested {
+        "scipy" => Interface::Scipy,
+        "clarabel" => Interface::Clarabel,
+        _ => Interface::Highs,
     };
     let (mut out, settled) = external(p, s, interface)?;
     let discrete = p.cols.iter().any(|v| v.integer);
@@ -215,6 +215,9 @@ fn candidate(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
 }
 
 fn unproven(out: &mut Solution) {
+    if out.solver == Interface::Clarabel.name() {
+        crate::conic::doubt(&mut out.message, out.model_status);
+    }
     out.model_status = 7;
     out.solve_status = 4;
     out.bound = None;
@@ -400,6 +403,13 @@ fn scaled(
 }
 
 pub(crate) fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
+    if interface == Interface::Clarabel {
+        let mut out = crate::conic::linear(p, s)?;
+        if !out.primal.is_empty() {
+            activity(p, s, &mut out)?;
+        }
+        return Ok(out);
+    }
     let gap = |why: &str| Diagnostic::gap(s.line, why);
     let integer = p.cols.iter().any(|v| v.integer);
     if p.cols.is_empty() {
@@ -501,6 +511,13 @@ pub(crate) fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Soluti
             }
         }
     }
+    activity(p, s, &mut out)?;
+    Ok(out)
+}
+
+/// Add the levels of the rows, and doubt a claim about another model.
+fn activity(p: &Problem, s: &Solve, out: &mut Solution) -> Result<()> {
+    let gap = |why: &str| Diagnostic::gap(s.line, why);
     for r in &p.rows {
         let a = r
             .affine
@@ -518,10 +535,10 @@ pub(crate) fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Soluti
         }
         out.levels.push(clean(sum, 1e-14 * largest) + 0.0);
     }
-    if matches!(model_status, 1 | 8) && crate::proof::changed(p, &out.primal)? {
-        unproven(&mut out);
+    if matches!(out.model_status, 1 | 8) && crate::proof::changed(p, &out.primal)? {
+        unproven(out);
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]

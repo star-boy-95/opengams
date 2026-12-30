@@ -235,12 +235,6 @@ impl Solver {
                     REGISTERED.join(", ")
                 )));
             }
-            if matches!(requested, "scip" | "clarabel" | "glpk" | "bonmin") {
-                return Err(error(format!(
-                    "Solver {} is registered but not installed/available on this machine.",
-                    quoted(name)
-                )));
-            }
             #[cfg(feature = "native")]
             if requested == "ipopt"
                 && supports(requested, kind)
@@ -261,6 +255,18 @@ impl Solver {
             if !supports(requested, &problem_kind.kind) {
                 return Err(error(format!(
                     "Solver '{requested}' does not support {} models",
+                    kind.to_ascii_uppercase()
+                )));
+            }
+            if matches!(requested, "scip" | "glpk" | "bonmin") {
+                let other = match problem_kind.kind.as_str() {
+                    "lp" | "rmip" | "mip" => "highs",
+                    "minlp" | "miqcp" => "minlp",
+                    _ => "ipopt",
+                };
+                return Err(error(format!(
+                    "Solver {} is not part of the Rust engine. Choose '{other}' for this {} model, or leave the choice to OpenGAMS",
+                    quoted(name),
                     kind.to_ascii_uppercase()
                 )));
             }
@@ -319,6 +325,27 @@ mod tests {
             assert_eq!(out["error"]["kind"], "SolverError", "{out}");
             assert_eq!(out["error"]["line"], 0);
             assert!(out["error"]["message"].as_str().unwrap().starts_with(text));
+        }
+    }
+    #[cfg(feature = "native")]
+    #[test]
+    fn solvers_left_out_of_the_engine_name_a_replacement() {
+        for (kind, solver, text) in [
+            (
+                "lp",
+                "glpk",
+                "Solver 'glpk' is not part of the Rust engine. Choose 'highs' for this LP model",
+            ),
+            ("nlp", "glpk", "Solver 'glpk' does not support NLP models"),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "option {kind}={solver}; variable z;equation a;a..z=e=1;model m/all/; solve m using {kind} min z;"
+                ),
+                ..Default::default()
+            });
+            let message = out["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.starts_with(text), "{out}");
         }
     }
     #[cfg(feature = "native")]

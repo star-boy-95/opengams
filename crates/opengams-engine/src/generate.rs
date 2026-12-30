@@ -20,7 +20,7 @@ use crate::index::Domain;
 use crate::runtime::{Env, Runtime};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Column {
     pub name: String,
     pub key: Key,
