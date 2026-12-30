@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import importlib.util
 import io
 import json
 import logging
@@ -37,7 +36,7 @@ from opengams.gdx.ogdx import export_symbol_csv
 from opengams.lang.storage import ParamSymbol
 from opengams.studio.server import handle_run_request
 
-WHEEL = importlib.util.find_spec("opengams_fast") is not None
+WHEEL = _backend.installed()
 DIAGNOSTIC = {"kind": "EvaluationError", "message": "original", "line": 3, "col": 0, "file": "inner.inc", "chain": [["main.gms", 2]]}
 LP = "variable z; equation e; e.. z=g=3; model m/all/; solve m using lp min z;"
 
@@ -47,6 +46,14 @@ def backend(mode):
 
 
 class Selection(unittest.TestCase):
+    def test_only_a_missing_engine_counts_as_not_installed(self):
+        missing = ModuleNotFoundError("There is no Rust engine for this computer", name="opengams_fast")
+        with patch.object(_backend, "load", side_effect=missing):
+            self.assertFalse(_backend.installed())
+        for broken in (ModuleNotFoundError("x", name="numpy"), ImportError("does not match"), OSError("damaged")):
+            with patch.object(_backend, "load", side_effect=broken), self.assertRaises(type(broken)):
+                _backend.installed()
+
     def test_default_and_configuration(self):
         with patch.dict(os.environ), patch.dict(sys.modules, opengams_fast=None):
             os.environ.pop("OPENGAMS_BACKEND", None)

@@ -55,6 +55,16 @@ def load():
     return engine
 
 
+def installed():
+    """Whether there is an engine here. One that is damaged or does not fit is an error."""
+    try:
+        return bool(load())
+    except ModuleNotFoundError as exc:
+        if absent(exc):
+            return False
+        raise
+
+
 def select():
     mode = choice()
     if mode == "python":

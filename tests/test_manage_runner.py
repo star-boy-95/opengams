@@ -7,7 +7,6 @@ fast with zero third-party dependencies.
 
 from __future__ import annotations
 
-import importlib.util
 import _thread
 import atexit
 import contextlib
@@ -28,6 +27,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from unittest import mock
 
+from opengams import _backend
 from opengams._version import __version__
 from opengams.cli import main
 from opengams.errors import EvaluationError, OpenGAMSError, SourceOrigin
@@ -518,8 +518,6 @@ class TestPreflightAndSafety(unittest.TestCase):
         self.assertFalse((self.proj / TRUST_FILENAME).exists())
 
     def test_one_notice_for_each_program_that_changes_to_python(self) -> None:
-        from opengams import _backend
-
         gap = {"unsupported": {"kind": "Unsupported", "message": "a gap", "line": 1}, "restart": True}
         with (
             mock.patch.dict(os.environ, OPENGAMS_BACKEND="auto"),
@@ -535,7 +533,7 @@ class TestPreflightAndSafety(unittest.TestCase):
         self.assertEqual(invoke.call_count, len(result.steps))
         self.assertTrue(all(line.endswith("(a gap)") for line in notices), notices)
 
-    @unittest.skipUnless(importlib.util.find_spec("opengams_fast"), "needs opengams-fast")
+    @unittest.skipUnless(_backend.installed(), "needs the engine of opengams-fast")
     def test_rust_runs_every_step_and_check_without_the_python_engine(self) -> None:
         from opengams.lang.session import Runtime
 
