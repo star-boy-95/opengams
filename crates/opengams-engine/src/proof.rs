@@ -428,6 +428,27 @@ fn outward_pair(exact: &Q) -> Option<[f64; 2]> {
     ])
 }
 
+/// The value of a function if it is a fraction, for example sqr(0) or
+/// cos(0). None for all others and outside the domain.
+fn exact_function(step: Step, arguments: &[Q]) -> Option<Q> {
+    match (step, arguments) {
+        (Step::Extremum(true), [a, b]) => Some(a.min(b).clone()),
+        (Step::Extremum(false), [a, b]) => Some(a.max(b).clone()),
+        // The last argument comes first.
+        (Step::Binary(Op::SignPow), [n, x]) if x.is_zero() && n.is_positive() => Some(Q::zero()),
+        (Step::Function(name), [x]) => match name {
+            "sqr" => Some(x * x),
+            "abs" => Some(x.abs()),
+            "sign" => Some(x.signum()),
+            "sqrt" | "sin" | "tan" | "sinh" | "tanh" | "arctan" if x.is_zero() => Some(Q::zero()),
+            "exp" | "cos" | "cosh" if x.is_zero() => Some(Q::one()),
+            "log" if x.is_one() => Some(Q::zero()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// A dropped column may still occur below a nonlinear operator in the
 /// original expression. Track its exact multiple through sums and through
 /// products with constants. Only substitute zero if it cancels *before* every other
@@ -553,12 +574,19 @@ pub fn remove_additive_cancellations(steps: &mut [Step]) {
                     Step::SmoothMin(_) => 3,
                     _ => 2,
                 };
+                let mut arguments = Vec::with_capacity(count);
                 for _ in 0..count {
-                    if !stack.pop().is_some_and(|(a, _)| a.is_empty()) {
+                    let Some((a, v)) = stack.pop() else {
+                        return;
+                    };
+                    if !a.is_empty() {
                         return;
                     }
+                    arguments.push(v);
                 }
-                (BTreeMap::new(), None)
+                let arguments: Option<Vec<_>> = arguments.into_iter().collect();
+                let value = arguments.and_then(|v| exact_function(other, &v));
+                (BTreeMap::new(), value.and_then(kept))
             }
         };
         stack.push(value);
@@ -975,6 +1003,31 @@ mod tests {
             remove_additive_cancellations(&mut row);
             assert_eq!(row[1], Absent(0));
         }
+    }
+    #[test]
+    fn a_factor_that_is_zero_through_a_function_removes_a_column() {
+        let gone = |factor: &[Step]| {
+            let mut row = factor.to_vec();
+            row.extend([Absent(0), Binary(Op::Mul)]);
+            remove_additive_cancellations(&mut row);
+            row[factor.len()] == Number(0.)
+        };
+        for name in ["sqr", "abs", "sign", "sqrt", "sin", "tanh"] {
+            assert!(gone(&[Number(0.), Function(name)]), "{name}");
+        }
+        assert!(gone(&[Number(1.), Function("log")]));
+        assert!(gone(&[Number(0.), Number(3.), Extremum(true)]));
+        assert!(gone(&[Number(0.), Number(-3.), Extremum(false)]));
+        assert!(!gone(&[Number(0.), Number(3.), Extremum(false)]));
+        assert!(gone(&[Number(0.), Number(1.5), Binary(Op::SignPow)]));
+        assert!(!gone(&[Number(1.5), Number(0.), Binary(Op::SignPow)]));
+        // Rounded to 0, but not 0.
+        assert!(!gone(&[Number(1e-200), Function("sqr")]));
+        assert!(!gone(&[Number(std::f64::consts::PI), Function("sin")]));
+        // Not known, or without a value.
+        assert!(!gone(&[Column(0), Function("abs")]));
+        assert!(!gone(&[Number(0.), Function("log")]));
+        assert!(!gone(&[Number(0.), Function("cos")]));
     }
     #[cfg(feature = "native")]
     #[test]
