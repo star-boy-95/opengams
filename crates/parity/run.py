@@ -28,6 +28,7 @@ import economic_models
 import equivalence
 import gaps
 import listings
+import ordinary_linear
 import ordinary_models
 import output_files
 import snapshots
@@ -137,6 +138,8 @@ def cases(group, args):
         yield from economic_models.cases()
     elif group == "ordinary":
         yield from ordinary_models.cases()
+        for name, source in ordinary_linear.cases():
+            yield name, {"source": source}, None
     elif group == "random-review":
         for seed in range(args.start, args.start + args.count):
             name, job = review(seed)

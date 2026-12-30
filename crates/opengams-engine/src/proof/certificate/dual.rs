@@ -1,7 +1,7 @@
 //! Correct candidate prices on the original decimal rows. Rounding
 //! thresholds only select a basis for exact elimination. A finite bound
 //! always comes from valid signed multipliers over the entire box.
-use super::{Certificate, Cut, Exact, Line, Q, Range, eliminate, rational, small};
+use super::{Certificate, Cut, Exact, Line, Q, Range, eliminate, enclosed, rational, small};
 use num_traits::{Signed, ToPrimitive, Zero};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -250,6 +250,24 @@ impl<'a> System<'a> {
 }
 
 impl Certificate {
+    pub(super) fn program(&self, rows: Vec<enclosed::Row>) -> Option<enclosed::Program> {
+        let bounds = self
+            .bounds
+            .iter()
+            .map(enclosed::limits)
+            .collect::<Option<_>>()?;
+        enclosed::Program::new(rows, bounds, self.sign.is_negative())
+    }
+
+    fn enclosed(&self, duals: &[f64]) -> Option<Q> {
+        let rows = self
+            .rows
+            .iter()
+            .map(enclosed::Row::cut)
+            .collect::<Option<_>>()?;
+        rational(self.program(rows)?.lower_bound(duals)?)
+    }
+
     pub(super) fn lower_bound(&self, point: &[Q], duals: &[f64]) -> Option<Q> {
         let system = System::new(self);
         let y = self.weights(duals)?;
@@ -258,6 +276,14 @@ impl Certificate {
         let mut best = minimum(&form, &self.bounds);
         if best.as_ref().is_some_and(|b| *b >= target) {
             return best;
+        }
+        // The same correction in floats is much faster and does not suffer
+        // from the growth of exact fractions. It leaves a rounding error,
+        // so a gap of zero still needs the exact prices.
+        if let Some(bound) = self.enclosed(duals)
+            && bound >= target
+        {
+            return Some(bound);
         }
         for (_, corrected) in system.candidates(&y) {
             best = best.max(minimum(&corrected, &self.bounds));

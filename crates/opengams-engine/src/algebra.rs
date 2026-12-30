@@ -129,7 +129,7 @@ impl Affine {
         }
         self
     }
-    fn append(&self, out: &mut Vec<Step>) {
+    pub(crate) fn append(&self, out: &mut Vec<Step>) {
         let mut have = self.constant != 0. || self.terms.is_empty();
         if have {
             out.push(Step::Number(self.constant));
