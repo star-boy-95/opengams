@@ -13,49 +13,66 @@ function show(tag, text, parent = results) {
 function download(name, data) {
   const link = show('a', name);
   link.download = name;
-  link.href = URL.createObjectURL(new Blob([data]));
+  link.href = URL.createObjectURL(data instanceof Blob ? data : new Blob([data]));
   urls.push(link.href);
 }
-function report(result, files) {
+function report({result, files, json, gdx}) {
   const error = result.error || result.unsupported;
   if (error) {
     status.textContent = 'Declined';
     const where = [error.file, error.line && 'Line ' + error.line].filter(Boolean).join(' ');
-    show('p', [where, error.message].filter(Boolean).join(' — '));
+    const diagnostic = show('p', [where, error.message].filter(Boolean).join(' — '));
+    diagnostic.tabIndex = -1;
+    diagnostic.focus();
     return;
   }
   status.textContent = 'Done';
-  download('results.json', JSON.stringify(result, null, 2));
+  download('results.json', json);
+  if (gdx) download('results.gdx', gdx);
+  if (result.gdx_error) show('p','GDX export failed. ' + result.gdx_error);
   for (const [name, data] of files) download(name, data);
-  for (const s of result.solves) {
+  for (const [i,s] of result.solves.entries()) {
     show('h2', s.model + (s.model_status === 2 ? ' · Locally optimal' : s.type === 'cns' || s.type === 'mcp' ? ' · Solved' : ' · Optimal'));
     show('p', (s.objective == null ? '' : 'Objective ' + s.objective + ' · ') + 'Solve status ' + s.solve_status + ' · Model status ' + s.model_status);
-    const table = show('table', '');
+    const region = show('div','');
+    region.className = 'table-scroll';
+    region.tabIndex = 0;
+    region.setAttribute('role','region');
+    const label = s.model + ' · Solve ' + (i+1);
+    region.setAttribute('aria-label',label);
+    const table = show('table', '', region);
+    table.setAttribute('aria-label',label);
     const head = show('tr', '', table);
-    for (const label of ['Variable','Level','Reduced cost']) show('th', label, head);
+    for (const label of ['Variable','Level','Reduced cost']) show('th', label, head).scope = 'col';
     s.columns.slice(0,500).forEach(([name, keys],i) => {
       const row = show('tr','',table);
       show('td', keys.length ? name+'('+keys.join(', ')+')' : name, row);
       show('td', s.primal[i], row);
       show('td', s.reduced_costs[i] ?? '', row);
     });
-    if (s.columns.length > 500) show('p','First 500 rows shown. Download for all rows.');
+    if (s.total > 500) show('p','First 500 rows shown. Download for all rows.');
   }
   if (result.state.symbols_omitted || result.before?.symbols_omitted)
-    show('p','Large symbol tables omitted from the download.');
+    show('p','Large symbol tables omitted from JSON.');
   for (const d of result.state.displays) {
-    if (d.total_rows) show('p', 'Showing ' + d.data.length + ' of ' + d.total_rows + ' rows. The download has the same limit.');
+    if (d.total_rows) show('p', 'Showing ' + d.data.length + ' of ' + d.total_rows + ' rows. JSON has the same limit.');
     show('h2', d.label || 'Display');
-    show('pre', JSON.stringify(d.data, null, 2));
+    show('pre', JSON.stringify(d.data, null, 2)).tabIndex = 0;
   }
 }
+let includeNumber = 0;
 byId('add').onclick = () => {
   const block = show('div', '', byId('pasted'));
   const name = show('input', '', show('label', 'File name', block));
+  const number = ++includeNumber;
+  name.setAttribute('aria-label','File name for include '+number);
   name.placeholder = 'data.inc';
   const text = show('textarea', '', show('label', 'Contents', block));
   text.spellcheck = false;
-  show('button', 'Remove', block).onclick = () => block.remove();
+  text.setAttribute('aria-label','Contents for include '+number);
+  const remove = show('button', 'Remove', block);
+  remove.setAttribute('aria-label','Remove include '+number);
+  remove.onclick = () => { block.remove(); byId('add').focus(); };
   name.focus();
 };
 function finish(message) {
@@ -64,8 +81,10 @@ function finish(message) {
   worker = null;
   run.disabled = !modules;
   stop.disabled = true;
-  for (const field of document.querySelectorAll('input,select,textarea')) field.disabled = false;
+  for (const field of document.querySelectorAll('input,select,textarea,#add,#pasted button')) field.disabled = false;
   status.textContent = message;
+  if (message.startsWith('Stopped')) run.focus();
+  else if (message && message !== 'Ready') status.focus();
 }
 stop.onclick = () => finish('Stopped');
 const main = byId('main');
@@ -100,8 +119,9 @@ run.onclick = async () => {
   urls.splice(0).forEach(url => URL.revokeObjectURL(url));
   run.disabled = true;
   stop.disabled = false;
-  for (const field of document.querySelectorAll('input,select,textarea')) field.disabled = true;
+  for (const field of document.querySelectorAll('input,select,textarea,#add,#pasted button')) field.disabled = true;
   status.textContent = 'Running…';
+  stop.focus();
   let current;
   try {
     current = worker = new Worker('./worker.js', {type:'module'});
@@ -111,7 +131,7 @@ run.onclick = async () => {
     current.onmessage = ({data}) => {
       if (current !== worker) return;
       finish('');
-      report(data.result, data.files);
+      report(data);
     };
     const program = source.value, entry = main.value;
     const selected = [...byId('includes').files];
@@ -126,7 +146,7 @@ run.onclick = async () => {
       if (current !== worker) return;
       files.push([relative(f),await f.arrayBuffer()]);
     }
-    if (current === worker) current.postMessage({source:program, files, modules, seconds, main:entry},
+    if (current === worker) current.postMessage({source:program, files, modules, seconds, main:entry, preview:true, gdx:byId("gdx").checked},
       files.map(([,buffer]) => buffer));
   } catch (e) { if (!current || current === worker) finish(e.message); }
 };
@@ -146,11 +166,26 @@ async function prepare() {
         check();
       });
     }
-    offline.textContent = 'Available offline';
-  } catch { offline.textContent = 'Offline storage unavailable'; }
+    const notice = () => {
+      offline.textContent = registration.waiting
+        ? 'Update ready. Save your work and close all tabs for this page.'
+        : 'Available offline';
+    };
+    function watchUpdate() {
+      const update = registration.installing;
+      update?.addEventListener('statechange', () => {
+        if (update.state === 'installed') notice();
+        if (update.state === 'redundant' && registration.active)
+          offline.textContent = 'Update failed. The saved version still works.';
+      });
+    }
+    registration.addEventListener('updatefound', watchUpdate);
+    watchUpdate();
+    notice();
+  } catch { offline.textContent = 'Offline copy unavailable. Check storage and reload while connected.'; }
 }
 await prepare();
 try {
   modules = [await WebAssembly.compileStreaming(fetch('engine.wasm'))];
   finish('Ready');
-} catch { finish('Cannot load engine'); }
+} catch { finish('Cannot load engine. Reconnect and reload.'); }

@@ -36,8 +36,9 @@ display units.l;</textarea>
 <option value="60">1 minute</option>
 <option value="300">5 minutes</option>
 </select></label>
+<label><input id="gdx" type="checkbox"> Include full final symbols in results.gdx (uses more memory)</label>
 <section><button id="run" disabled>Run</button><button id="stop" disabled>Stop</button>
-<span id="status" role="status">Loading engine…</span></section>
+<span id="status" role="status" aria-atomic="true" tabindex="-1">Loading engine…</span></section>
 <div id="results"></div>
 <footer><a href="licenses.txt">Licences</a></footer>
 </main>

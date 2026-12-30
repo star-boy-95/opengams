@@ -1,25 +1,11 @@
 import {cge} from './cge.mjs';
 import {chromium,firefox,webkit} from 'playwright-core';
 import assert from 'node:assert/strict';
-import {createServer} from 'node:http';
-import {readFileSync, existsSync} from 'node:fs';
-import {extname} from 'node:path';
+import {origin,headers} from './server.mjs';
+import {readFileSync} from 'node:fs';
 
 const requests = [];
-const types = {'.html':'text/html','.css':'text/css','.js':'text/javascript',
-  '.mjs':'text/javascript','.wasm':'application/wasm'};
-const server = createServer((req,res) => {
-  requests.push(req.url);
-  const name = req.url === '/' ? 'index.html' : req.url.slice(1);
-  const file = 'dist/' + name;
-  if (!types[extname(name)] && name !== 'licenses.txt' || name.includes('..') || !existsSync(file)) {
-    res.writeHead(404).end();
-    return;
-  }
-  res.setHeader('Content-Type',types[extname(name)] || 'text/plain');
-  res.end(readFileSync(file));
-});
-await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+const server = await origin(name => { requests.push(name); });
 let browser;
 try {
   const engine = {chromium,firefox,webkit}[process.env.BROWSER || 'chromium'];
@@ -43,7 +29,9 @@ try {
     await page.waitForFunction(()=>!document.querySelector('#run').disabled);
     return page.evaluate(()=>performance.now());
   };
-  await page.goto('http://127.0.0.1:'+server.address().port+'/');
+  const response = await page.goto('http://127.0.0.1:'+server.address().port+'/');
+  for (const [key,value] of Object.entries(headers))
+    assert.equal(response.headers()[key.toLowerCase()],value);
   console.log('Cold ready ms', await ready());
   await page.getByText('Available offline').waitFor();
   // WebKit emulation aborts navigation before service worker dispatch.
@@ -70,6 +58,11 @@ try {
     return text;
   }
   assert.match(await solve(), /Objective 40/);
+  assert.equal(await page.locator('#status').getAttribute('role'),'status');
+  const table = page.getByRole('region',{name:'factory · Solve 1'});
+  await table.focus();
+  assert.ok(await table.evaluate(el=>el === document.activeElement));
+  assert.equal(await table.getByRole('columnheader').count(),3);
   const input = (name, body) => ({name, mimeType:'text/plain',buffer:Buffer.from(body)});
   await page.setInputFiles('#program',input('test.gms',
     '$include cost.inc\ninteger variable x; equation cap; cap.. x =l= limit; model m/all/; solve m using mip max x;'));
@@ -80,10 +73,15 @@ try {
   assert.equal(JSON.parse(readFileSync(await (await download).path())).solves[0].objective,3);
   await page.getByText('Paste include files').click();
   await page.click('#add');
+  await page.click('#add');
+  await page.getByRole('textbox',{name:'File name for include 2'}).waitFor();
+  await page.getByRole('button',{name:'Remove include 2'}).click();
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'add');
   await page.fill('#pasted input','cost.inc');
   await page.fill('#pasted textarea','scalar limit /8.5/;');
   await page.click('#run');
   await page.getByText('Duplicate file name').waitFor();
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'status');
   await page.setInputFiles('#includes',[]);
   assert.match(await solve(), /Objective 8/);
   await page.getByText('Remove').click();
@@ -92,6 +90,7 @@ try {
   await page.fill('#source','scalar a;\na = ;');
   await page.click('#run');
   await page.getByText(/Line 2/).waitFor();
+  assert.match(await page.evaluate(()=>document.activeElement.textContent),/Line 2/);
   await page.fill('#source','variable x; equation e; e.. sqr(x)=e=4; x.l=1; model m/all/; solve m using cns;');
   assert.match(await solve(), /Model status 16/);
   assert.throws(() => cge(2,1),RangeError);
@@ -102,6 +101,10 @@ try {
   await page.getByText('results.json').click();
   const {columns,primal} = JSON.parse(readFileSync(await (await trade).path())).solves[0];
   assert.equal(columns.length,2010);
+  const rows = page.locator('.table-scroll').first();
+  await rows.focus();
+  await page.keyboard.press('ArrowDown');
+  await page.waitForFunction(()=>document.querySelector('.table-scroll').scrollTop > 0);
   const prices = new Map(columns.map(([name,key],i)=>[name+key,primal[i]]));
   for (const [name,key] of columns) {
     if (name === 'q') assert.ok(Math.abs(prices.get('p'+key)*prices.get('q'+key)-1) < 1e-8);
@@ -152,14 +155,25 @@ try {
   const stopStart = Date.now();
   await page.click('#stop');
   await page.getByText('Stopped').waitFor();
+  assert.equal(await page.evaluate(()=>document.activeElement.id),'run');
   console.log('Stop ms',Date.now()-stopStart);
   await page.selectOption('#seconds','60');
   await page.fill('#source','scalar y /12/; display y;');
   assert.match(await solve(),/12/);
   await page.fill('#source','set i /i1*i10500/; parameter p(i); p(i)=ord(i); display p,i;');
+  await page.check('#gdx');
   const large = await solve();
   assert.match(large, /Showing 500 of 10500/);
   assert.match(large, /Large symbol tables omitted/);
+  const full = page.waitForEvent('download');
+  await page.getByRole('link',{name:'results.gdx'}).click();
+  const bytesGdx = readFileSync(await (await full).path());
+  await page.uncheck('#gdx');
+  await page.setInputFiles('#includes',input('full.gdx',bytesGdx));
+  await page.fill('#source',"set i; parameter p(i);\n$gdxin full.gdx\n$load i p\n$gdxin\nscalar last; last=p('i10500'); display last;");
+  assert.match(await solve(), /10500/);
+  await page.setInputFiles('#includes',[]);
+  assert.equal(await page.getByRole('link',{name:'results.gdx'}).count(),0);
   // 50,000 records in a potential 2.5 billion cells.
   await page.fill('#source','set i /i1*i50000/; parameter sparse(i,i); loop(i,sparse(i,i)=1;); scalar n; n=card(sparse); display n;');
   page.setDefaultTimeout(60000);

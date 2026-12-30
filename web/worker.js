@@ -36,7 +36,7 @@ function project(files, cwd) {
   return root;
 }
 
-async function run({source, files, modules, seconds = 60, main = ''}, solver) {
+async function run({source, files, modules, seconds = 60, gdx = false, preview = false, main = ''}, solver) {
   const path = main.split('/');
   const filename = path.pop();
   const cwd = path.join('/');
@@ -57,8 +57,9 @@ async function run({source, files, modules, seconds = 60, main = ''}, solver) {
   const data = new TextEncoder().encode(JSON.stringify({source, options:{filename:filename || null}}));
   const start = e.reserve(data.length);
   new Uint8Array(e.memory.buffer, start, data.length).set(data);
-  const ptr = e.execute(seconds);
-  const result = JSON.parse(new TextDecoder().decode(new Uint8Array(e.memory.buffer, ptr, e.length())));
+  const ptr = e.execute(seconds,gdx);
+  const bytes = new Uint8Array(e.memory.buffer, ptr, e.length());
+  const result = JSON.parse(new TextDecoder().decode(bytes));
   if (result.error || result.unsupported) {
     const error = result.error || result.unsupported;
     if (error.message.includes('IPOPT unavailable')) error.message = 'This model needs a nonlinear solver.';
@@ -87,7 +88,23 @@ async function run({source, files, modules, seconds = 60, main = ''}, solver) {
   for (const [name, file] of dir.contents) {
     if (file instanceof File && !inputs.has(cwd ? cwd+'/'+name : name)) outputs.push([name,file.data]);
   }
-  return {result, files:outputs, engineBytes:e.memory.buffer.byteLength};
+  const reply = {result, files:outputs, engineBytes:e.memory.buffer.byteLength};
+  if (gdx && e.gdx_length()) {
+    reply.gdx = new Blob([new Uint8Array(e.memory.buffer,e.gdx_data(),e.gdx_length())]);
+  }
+  if (preview) {
+    // Snapshot the original JSON in the worker. Only clone the visible rows.
+    reply.json = new Blob([bytes],{type:'application/json'});
+    const {state,before,solves,gdx_error} = result;
+    reply.result = {gdx_error, state:{displays:state.displays,
+      symbols_omitted:state.symbols_omitted || before?.symbols_omitted},
+      solves:solves.map(s => ({
+        model:s.model, type:s.type, model_status:s.model_status, solve_status:s.solve_status,
+        objective:s.objective, total:s.columns.length, columns:s.columns.slice(0,500),
+        primal:s.primal.slice(0,500), reduced_costs:s.reduced_costs.slice(0,500)
+      }))};
+  }
+  return reply;
 }
 
 async function execute(job) {
