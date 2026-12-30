@@ -15,7 +15,7 @@ from opengams._version import __version__
 from opengams.errors import NotSupportedError, OpenGAMSError
 
 
-ABI = 5
+ABI = 6
 
 
 def choice():
@@ -136,7 +136,59 @@ def check_continuation(rt):
 
 
 def run(rt, source, *, manage_targets=None, on_report=None):
-    """Run the program in Rust, or return None if Python has to run it.
+    """Run the program in Rust, or return None if Python has to run it."""
+    out = _attempt(
+        rt, source, manage_targets, output="summary" if on_report else "detailed"
+    )
+    if out is None:
+        return None
+    from opengams._native_results import context, diagnostic, named
+
+    if on_report:
+        for report in out["solves"]:
+            on_report(named(report))
+    rt.ran_in_rust = "state" in out or "error" not in out
+    if "state" in out:  # also after an error, as far as the program got
+        rt.ctx = context(out, rt)
+    elif "error" not in out:
+        rt.ctx.log = out["log"]
+        rt.ctx.values_read = out["values_read"]
+    if "error" in out:
+        raise diagnostic(out["error"])
+    return rt.ctx
+
+
+def export(rt, source, form):
+    """The last model of the program as LP or MPS text, or None if it has no Solve statement, and the
+    names of the program's parameters. Nothing is solved unless a later statement can depend on it."""
+    out = _attempt(rt, source, output="full", export=form)
+    if out is not None:
+        rt.ran_in_rust = True
+        if "error" in out:
+            from opengams._native_results import diagnostic
+
+            raise diagnostic(out["error"])
+        return out.get("export"), out["state"]["params"].keys()
+    from opengams.lang.parser import parse_gams
+    from opengams.solvers.external import export_cplex_lp, export_mps
+    from opengams.studio.server import _program_needs_full_execution
+
+    # The same parsed program is inspected and executed. Never preprocess
+    # twice, as directives can already have performed writes.
+    program = parse_gams(
+        source, base_dir=rt.base_dir, allow_file_io=rt.allow_file_io, filename=rt.filename,
+        allow_exec=rt.allow_exec, gams_args=rt.gams_args,
+    )
+    rt.check_only = not _program_needs_full_execution(program)
+    ctx = rt.run_program(program)
+    if not ctx.solves:
+        return None, ctx.params.keys()
+    write = export_cplex_lp if form == "lp" else export_mps
+    return write(ctx.solves[-1].problem, ctx.full_names), ctx.params.keys()
+
+
+def _attempt(rt, source, manage_targets=None, **options):
+    """The engine's reply, or None if Python has to run the program.
 
     The engine works in the model's own folder. It parses the whole program
     before the first statement, and it can take back its own file changes
@@ -186,7 +238,6 @@ def run(rt, source, *, manage_targets=None, on_report=None):
         "host_solvers": host_solvers,
         "max_passes": None if math.isinf(rt.max_passes) else int(rt.max_passes),
         "gams_args": dict(rt.gams_args or {}),
-        "output": "summary" if on_report else "detailed",
         "ipopt_tolerances": manage_targets or {},
         "param_overrides": {
             k: [
@@ -197,6 +248,7 @@ def run(rt, source, *, manage_targets=None, on_report=None):
             else v
             for k, v in rt.param_overrides.items()
         },
+        **options,
     }
     request = {
         "job": {"source": source, "options": opts},
@@ -211,8 +263,6 @@ def run(rt, source, *, manage_targets=None, on_report=None):
             fallback(f"unsupported input: {exc}", filename=rt.filename)
             return None
         raise NotSupportedError(f"Input not supported by the Rust engine: {exc}") from exc
-    from opengams._native_results import context, diagnostic, named
-
     host = None
     if rt.allow_exec and rt.allow_file_io:
         from opengams._native_host import Session
@@ -238,16 +288,7 @@ def run(rt, source, *, manage_targets=None, on_report=None):
                 ". The program has already changed files or run commands, so OpenGAMS did not start it "
                 "again in Python. Set OPENGAMS_BACKEND=python to run the program in Python."
             )
+        from opengams._native_results import diagnostic
+
         raise diagnostic(gap, unsupported=True)
-    if on_report:
-        for report in out["solves"]:
-            on_report(named(report))
-    rt.ran_in_rust = "state" in out or "error" not in out
-    if "state" in out:  # also after an error, as far as the program got
-        rt.ctx = context(out, rt)
-    elif "error" not in out:
-        rt.ctx.log = out["log"]
-        rt.ctx.values_read = out["values_read"]
-    if "error" in out:
-        raise diagnostic(out["error"])
-    return rt.ctx
+    return out

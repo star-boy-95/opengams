@@ -57,7 +57,7 @@ $env:OPENGAMS_BACKEND = "auto"
 opengams run trnsport.gms
 ```
 
-This applies to `opengams run`, `check`, `export --format json`, `studio`, `manage` and `run_gams` in Python. `export --format lp` and `mps` always use Python. On macOS and Linux you can also set it for one command: `OPENGAMS_BACKEND=auto opengams run trnsport.gms`.
+This applies to `opengams run`, `check`, `export`, `studio`, `manage` and `run_gams` in Python. On macOS and Linux you can also set it for one command: `OPENGAMS_BACKEND=auto opengams run trnsport.gms`.
 
 ## 3. See which engine ran
 

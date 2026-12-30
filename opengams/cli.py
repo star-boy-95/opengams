@@ -16,7 +16,7 @@ import subprocess
 import sys
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Collection, Iterator, Optional
 
 from opengams._version import __version__
 from opengams.errors import OpenGAMSError, Terminated, naming
@@ -24,12 +24,9 @@ from opengams.gdx.context import unload
 from opengams.gdx.model import fold_label
 from opengams.gdx.ogdx import context_to_ogdx_dict, save_ogdx
 from opengams.lang.external import read_source
-from opengams.lang.parser import parse_gams
-from opengams.lang.runtime import ExecutionContext, GAMSRuntime
+from opengams.lang.runtime import GAMSRuntime
 from opengams.models import get_library_model_source, list_library_models
 from opengams.reporting.listing import context_to_dict, generate_listing
-from opengams.solvers.external import export_cplex_lp, export_mps
-from opengams.studio.server import _program_needs_full_execution
 
 
 class _OutputClosed(Exception):
@@ -110,12 +107,12 @@ def _source_options(args: argparse.Namespace, path: Path) -> dict[str, Any]:
     }
 
 
-def _validate_param_overrides(overrides: dict[str, Any], ctx: ExecutionContext) -> None:
+def _validate_param_overrides(overrides: dict[str, Any], params: Collection[str]) -> None:
     if not overrides:
         return
-    unknown = [name for name in overrides if name not in ctx.params]
+    unknown = [name for name in overrides if name not in params]
     if unknown:
-        available = ", ".join(sorted(ctx.params.keys())) or "(none)"
+        available = ", ".join(sorted(params)) or "(none)"
         names_str = ", ".join(repr(n) for n in unknown)
         raise OpenGAMSError(
             f"Unknown parameter(s) in --param: {names_str}. Available parameters: {available}"
@@ -154,7 +151,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
     try:
         ctx = rt.run_source(read_source(str(path)))
-        _validate_param_overrides(overrides, ctx)
+        _validate_param_overrides(overrides, ctx.params)
     except OpenGAMSError as exc:
         if args.lst:  # a background run has no other place for its error
             Path(args.lst).write_text(f"**** {exc}\n", encoding="utf-8")
@@ -210,31 +207,25 @@ def _cmd_export(args: argparse.Namespace) -> int:
     if args.format == "json" and str(args.output).lower().endswith(".gdx"):
         raise OpenGAMSError("export writes OGDX JSON, not binary GDX: use `opengams run --ogdx file.gdx`, or a .json name")
     overrides = _parse_param_overrides(args.param or [])
-    options = _source_options(args, path)
     source = read_source(str(path))
     fmt = args.format.lower()
-    # LP/MPS export inspects and executes the same parsed program. Never
-    # preprocess twice, as directives can already have performed writes.
-    program = None if fmt == "json" else parse_gams(source, **options)
-    check_only = program is not None and not _program_needs_full_execution(program)
-
     rt = GAMSRuntime(
         forced_solver=getattr(args, "solver", None),
         param_overrides=overrides,
-        check_only=check_only,
-        **options,
+        **_source_options(args, path),
     )
-    ctx = rt.run_source(source) if program is None else rt.run_program(program)
-    _validate_param_overrides(overrides, ctx)
-
     if fmt == "json":
+        ctx = rt.run_source(source)
+        _validate_param_overrides(overrides, ctx.params)
         out_text = json.dumps(context_to_ogdx_dict(ctx), indent=2)
     else:
-        if not ctx.solves:
+        from opengams._backend import export
+
+        out_text, params = export(rt, source, fmt)
+        _validate_param_overrides(overrides, params)
+        if out_text is None:
             print("Error: model file contains no Solve statement to export", file=sys.stderr)
             return 1
-        prob = ctx.solves[-1].problem
-        out_text = export_cplex_lp(prob, ctx.full_names) if fmt == "lp" else export_mps(prob, ctx.full_names)
 
     if args.output:
         Path(args.output).write_text(out_text, encoding="utf-8")

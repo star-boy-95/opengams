@@ -808,10 +808,48 @@ execute_unload 'result.gdx', a, b, c, z;
             root = Path(folder)
             model = root / "example.gms"
             model.write_text("$echo once >> calls.txt\nscalar a /2/;")
-            with patch("opengams.cli.parse_gams", side_effect=AssertionError):
+            with patch("opengams.lang.runtime.parse_gams", side_effect=AssertionError):
                 self.assertEqual(main(["export", str(model), "--format", "json", "-o", str(root / "out.json")]), 0)
             self.assertEqual((root / "calls.txt").read_text().splitlines(), ["once"])
             self.assertTrue(json.loads((root / "out.json").read_text()))
+
+    def test_model_text_is_the_same_as_in_python(self):
+        from opengams.cli import main
+        from opengams.studio.server import handle_export_request
+
+        source = ("set i /a, 'b c'/; positive variable x(i); integer variable n; free variable z; parameter p /2/; n.up = 9; "
+                  "equations obj, c(i); obj.. z =e= p*sum(i, x(i)) + n; c(i).. x(i) + n =g= 1; model m /all/; solve m using mip min z;")
+        again = " p = x.l('a') + 3; solve m using mip min z;"
+        with tempfile.TemporaryDirectory() as directory:
+            for text in (source, source + again):
+                Path(directory, "m.gms").write_text(text)
+                for form in ("lp", "mps"):
+                    results = []
+                    for mode in ("python", "rust"):
+                        out = Path(directory, f"{mode}.{form}")
+                        with backend(mode), contextlib.redirect_stdout(io.StringIO()):
+                            self.assertEqual(main(["export", f"{directory}/m.gms", "--format", form, "--param", "p=4", "-o", str(out)]), 0)
+                            status, reply = handle_export_request({"source": text, "format": form, "param_overrides": {"p": 4}})
+                        self.assertEqual((status, reply["content"]), (200, out.read_text()))
+                        results.append(out.read_text())
+                    self.assertEqual(*results)
+
+    def test_model_text_that_cannot_be_written(self):
+        from opengams.cli import main
+
+        with tempfile.TemporaryDirectory() as directory, backend("rust"):
+            model = Path(directory, "m.gms")
+            for source, options, said in (
+                ("parameter p /1/;", (), "contains no Solve statement"),
+                (LP, ("--param", "nosuch=1"), "Unknown parameter"),
+                (LP.replace("z=g=3", "z=g=sqr(z)").replace("lp", "qcp"), (), "Cannot export nonlinear problem to CPLEX LP format"),
+                ("scalar x; x = 1/0;", (), "division by zero"),
+            ):
+                model.write_text(source)
+                error = io.StringIO()
+                with contextlib.redirect_stderr(error):
+                    self.assertNotEqual(main(["export", str(model), "--format", "lp", *options]), 0)
+                self.assertIn(said.lower(), error.getvalue().lower())
 
     def test_doctor_and_studio(self):
         self.assertEqual(_check_engine().summary, f"Engine: Rust {opengams.__version__}")

@@ -120,7 +120,7 @@ fn set_temporary_folder(path: std::path::PathBuf) -> bool {
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("ABI_VERSION", 5)?;
+    m.add("ABI_VERSION", 6)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(_configure, m)?)?;
     m.add_function(wrap_pyfunction!(set_temporary_folder, m)?)?;
