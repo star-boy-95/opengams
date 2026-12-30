@@ -51,7 +51,7 @@ fn number(value: f64, digits: usize, width: usize, acronyms: &[String]) -> Strin
 impl Runtime<'_> {
     pub(crate) fn listing_text(&self) -> String {
         let mut output =
-            format!("{RULE}\nOpenGAMS 0.7.1   Open-Source General Algebraic Modeling System\n");
+            format!("{RULE}\nOpenGAMS 0.7.2   Open-Source General Algebraic Modeling System\n");
         if !self.source.title.is_empty() {
             let _ = writeln!(output, "Title: {}", self.source.title);
         }
