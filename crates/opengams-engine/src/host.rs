@@ -218,7 +218,7 @@ impl Runtime<'_> {
                 format!("executeTool: {message}"),
             ));
         }
-        if self.options.check_only {
+        if self.check_only {
             return Ok(());
         }
         self.errorlevel.set(1);
@@ -241,11 +241,7 @@ impl Runtime<'_> {
         check: bool,
         wait: bool,
     ) -> Result<()> {
-        if !wait
-            && self.options.allow_exec
-            && self.options.allow_file_io
-            && !self.options.check_only
-        {
+        if !wait && self.options.allow_exec && self.options.allow_file_io && !self.check_only {
             return self.start_command(line, command);
         }
         let check = check

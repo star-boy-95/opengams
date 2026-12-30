@@ -57,9 +57,7 @@ impl Runtime<'_> {
                 message,
                 items,
             } => {
-                if self.options.check_only && !self.solves.is_empty()
-                    || !self.all(conditions, env)?
-                {
+                if self.check_only && !self.solves.is_empty() || !self.all(conditions, env)? {
                     return Ok(());
                 }
                 let mut words = Vec::new();

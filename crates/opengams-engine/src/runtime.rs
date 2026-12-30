@@ -43,6 +43,8 @@ pub struct Runtime<'a> {
     pub labels: std::borrow::Cow<'a, Labels>,
     pub source: &'a Source,
     pub options: &'a Options,
+    /// Generate models, but solve none and write no files.
+    pub(crate) check_only: bool,
     pub universe: std::cell::OnceCell<Set>,
     pub vars: Table<Fields>,
     pub eqs: Table<Fields>,
@@ -85,6 +87,7 @@ impl<'a> Runtime<'a> {
             program,
             source,
             options,
+            check_only: options.check_only,
             universe: std::cell::OnceCell::new(),
             labels: std::borrow::Cow::Borrowed(&program.labels),
             vars: Table::default(),

@@ -58,7 +58,7 @@ impl Runtime<'_> {
             .or_else(|| self.settings.get("savepoint"))
             .copied()
             .unwrap_or_default() as u8;
-        if mode == 0 || self.options.check_only {
+        if mode == 0 || self.check_only {
             return Ok(());
         }
         let suffix = if matches!(mode, 2 | 4) {

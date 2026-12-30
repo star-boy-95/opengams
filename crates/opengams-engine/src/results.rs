@@ -292,7 +292,7 @@ impl Runtime<'_> {
                 .copied()
                 .filter(|pair| pair.iter().all(|x| x.is_finite() && *x >= 0.))
                 .ok_or_else(|| Diagnostic::gap(line, "missing or invalid solve clock reading"))
-        } else if self.options.check_only {
+        } else if self.check_only {
             Ok([observed[0], 0.])
         } else {
             Ok(observed)
@@ -309,7 +309,7 @@ impl Runtime<'_> {
     ) -> Result<()> {
         let times = self.solve_times(self.loads, observed, s.line)?;
         self.loads += 1;
-        if !self.options.check_only {
+        if !self.check_only {
             for (j, col) in p.cols.iter().enumerate() {
                 let v = self
                     .vars

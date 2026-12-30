@@ -81,7 +81,7 @@ pub enum Output {
     Summary,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
     pub output: Output,
@@ -156,17 +156,9 @@ pub fn run(job: &Job) -> Value {
         Ok(x) => x,
         Err(e) => return failure(job, source.locate(e), None),
     };
-    let generate_only;
-    let options = if job.options.export.is_some() && !export::needs_solves(&program.statements) {
-        generate_only = Options {
-            check_only: true,
-            ..job.options.clone()
-        };
-        &generate_only
-    } else {
-        &job.options
-    };
-    let mut rt = runtime::Runtime::new(&program, &source, options);
+    let mut rt = runtime::Runtime::new(&program, &source, &job.options);
+    // An export needs results only if a statement can depend on them.
+    rt.check_only |= job.options.export.is_some() && !export::needs_solves(&program.statements);
     rt.system = system;
     let mut out = match rt.run().and_then(|()| rt.exported.take().transpose()) {
         Ok(exported) => {

@@ -1105,7 +1105,7 @@ pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<(Problem, crate::proof::D
     }
     b.restore_columns(s.line)?;
     let objective = !s.objective.is_empty();
-    if s.kind != "mcp" && !rt.options.check_only {
+    if s.kind != "mcp" && !rt.check_only {
         b.constants.check(&b.p, objective);
     }
     b.p.drop_unused(objective);
@@ -1133,7 +1133,7 @@ pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<(Problem, crate::proof::D
                 &cols[j].key,
             )
         });
-        if !rt.options.check_only {
+        if !rt.check_only {
             b.constants.check(&b.p, false);
         }
     }
