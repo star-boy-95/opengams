@@ -156,6 +156,12 @@ def source(kind, seed):
     )
 
 
+def cases():
+    for kind in KINDS:
+        for seed in range(COUNT):
+            yield f"{kind}.{seed}", {"source": source(kind, seed)}, None
+
+
 def reference(program):
     import reference_pin
 

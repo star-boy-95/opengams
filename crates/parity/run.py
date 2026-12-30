@@ -28,6 +28,7 @@ import economic_models
 import equivalence
 import gaps
 import listings
+import ordinary_models
 import output_files
 import snapshots
 import steel
@@ -49,6 +50,7 @@ GROUPS = (
     "random",
     "random-review",
     "models",
+    "ordinary",
     "listings",
     "steel",
     "manage",
@@ -133,6 +135,8 @@ def cases(group, args):
         yield from listings.cases()
     elif group == "models":
         yield from economic_models.cases()
+    elif group == "ordinary":
+        yield from ordinary_models.cases()
     elif group == "random-review":
         for seed in range(args.start, args.start + args.count):
             name, job = review(seed)
@@ -747,6 +751,8 @@ corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
 The models group holds programs of an economist, small programs for single
 faults, statements without a semicolon and random variations with typing
 mistakes. Most of its programs with an error were written to be refused.
+The ordinary group holds generated models with computed data, such as shares
+and changes of units. No check may cost one of them its verdict.
 """
         + public_note
         + review_note
