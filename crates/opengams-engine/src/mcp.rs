@@ -134,18 +134,25 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
 }
 
 pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
-    let result = search(p, s, requested)?;
-    // The verdict stays. Only the numbers get closer to the solution.
-    if result.model_status == 1
-        && let Some((root, steps)) = complementarity::refined(p, &result.primal, s.line)
+    let mut result = search(p, s, requested)?;
+    if result.model_status != 1 {
+        return Ok(result);
+    }
+    // The verdict stays if there is a solution next to the point. Only the
+    // numbers get closer to it.
+    if let Some((root, steps)) = complementarity::refined(p, &result.primal, s.line)
         && certificate::solved(p, &root)
     {
         let steps = result.iterations.saturating_add(steps);
-        return Ok(Solution {
+        result = Solution {
             solver: result.solver,
             message: result.message,
             ..finish(p, s, root, 1, steps)?
-        });
+        };
+    }
+    if result.model_status == 1 && complementarity::rough(p, &result.primal) {
+        (result.model_status, result.solve_status) = (7, 4);
+        result.message = crate::nonlinear::newton::ROUGH.into();
     }
     Ok(result)
 }
@@ -400,6 +407,33 @@ mod tests {
                 let level = s["primal"][j].as_f64().unwrap();
                 assert!((level / u - 0.5).abs() < 1e-6, "{unit}: {out}");
             }
+        }
+    }
+
+    #[test]
+    fn a_tiny_point_far_from_its_equations_is_no_solution() {
+        if !opengams_native::nonlinear::available() {
+            return;
+        }
+        // Newton's method cannot improve q, because both rows have the same
+        // slopes there. Its right value is 1e-8.
+        let rows = "a.. q =e= 1e-8*p; b.. q =e= 1e-8*(p + sqr(p-1)); p.l=1; q.l=1.1e-8;";
+        for rest in [
+            "model m/a.q,b.p/; solve m using mcp;",
+            "model m/all/; option cns=mcp; solve m using cns;",
+            "model m/all/; solve m using cns;",
+            "variable z; equation o; o.. z =e= 0; model m/all/; option nlp=ipopt;
+             solve m using nlp min z;",
+        ] {
+            let out = run(&Job {
+                source: format!("positive variables p,q; equations a,b; {rows} {rest}"),
+                ..Default::default()
+            });
+            let s = &out["solves"][0];
+            let columns = s["columns"].as_array().unwrap();
+            let q = columns.iter().position(|c| c[0] == "q").unwrap();
+            let right = (s["primal"][q].as_f64().unwrap() / 1e-8 - 1.).abs() < 5e-3;
+            assert!(right || s["model_status"] == 7, "{rest}: {out}");
         }
     }
 

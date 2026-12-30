@@ -393,6 +393,24 @@ pub(crate) fn coarse(p: &Problem, x: &[f64]) -> bool {
     each.any(|(v, x)| v.lo != v.up && *x != 0. && x.abs() < TINY)
 }
 
+/// What the report says about a point that is too rough to count.
+pub(crate) const ROUGH: &str = "The point passes the absolute check, but the values are so small that \
+     an equation misses by more than a thousandth of its own terms. Give the model units in which its \
+     values are near 1.";
+
+/// Whether an accepted point with tiny values misses one of its equations
+/// by more than a thousandth of the equation's own terms. The refinement
+/// has then found no solution beside it, and there may be none.
+pub(crate) fn rough<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &'a Row>) -> bool {
+    coarse(p, x)
+        && rows.into_iter().any(|r| {
+            r.evaluate(x).is_some_and(|at| {
+                let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
+                r.accurate(x, &at).abs() > 1e-3 * terms.sum::<f64>()
+            })
+        })
+}
+
 /// The root from a start next to an accepted point, and the steps to it,
 /// if they differ. The caller checks the root like any other point.
 pub(crate) fn beside<'a>(
@@ -464,7 +482,7 @@ pub(super) fn attempt(p: &Problem, s: &Solve) -> Attempt {
                 .filter(|m| quadratic::supports(p, m))
         };
         if result.solution.is_none() {
-            result.misfit = system.misfit(&root, equalities);
+            result.misfit = system.misfit(&root, equalities.clone());
         }
     }
     // The check allows an absolute error, which can be large in small
@@ -477,6 +495,10 @@ pub(super) fn attempt(p: &Problem, s: &Solve) -> Attempt {
     {
         result.solution = Some(root_of_system(p, start, 0));
     }
+    // The general solvers may still find a better point than a rough one.
+    let square = cns || crate::proof::constant_objective(p).is_some();
+    let rough = |found: &mut Solution| rough(p, &found.primal, equalities);
+    result.solution = result.solution.take_if(|found| !(square && rough(found)));
     result
 }
 

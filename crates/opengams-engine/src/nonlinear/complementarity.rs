@@ -129,6 +129,18 @@ fn at_bound(cols: &[Column], r: &Row, x: &[f64], at: &Evaluation) -> Option<(usi
     (goal <= v.lo || goal >= v.up).then_some((j, goal <= v.lo))
 }
 
+/// Whether a solution is too rough to count in the units of the model.
+/// The rows of the columns at a bound need not be zero.
+pub(crate) fn rough(p: &Problem, x: &[f64]) -> bool {
+    let free = |j: usize| p.cols[j].lo != p.cols[j].up;
+    let zero = |r: &&Row| {
+        r.pair.is_none_or(free)
+            && r.evaluate(x)
+                .is_none_or(|at| at_bound(&p.cols, r, x, &at).is_none())
+    };
+    newton::rough(p, x, p.rows.iter().filter(zero))
+}
+
 /// The solution next to a point that passes the check, if the check is
 /// too coarse for the units of the model and they differ. The columns
 /// at a bound stay there. The caller checks the point again.

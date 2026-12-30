@@ -120,22 +120,27 @@ fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
     Ok(verdict)
 }
 
-/// The verdict stays. Only the numbers get closer to the solution, if the
-/// check is too coarse for the units of the model.
-fn refine(p: &Problem, line: usize, x: &mut Vec<f64>, iterations: &mut i32) {
+/// Move a solution closer to the exact one, if the check is too coarse for
+/// the units of the model. Without one the verdict is withheld.
+fn refine(p: &Problem, line: usize, result: &mut Solution) {
+    let x = &result.primal;
     if !newton::coarse(p, x) {
         return;
     }
-    let rows = p.rows.iter().filter(|r| r.sense == "e");
+    let rows = || p.rows.iter().filter(|r| r.sense == "e");
     let mut start = x.clone();
     for (x, v) in start.iter_mut().zip(&p.cols) {
         *x = x.max(v.lo).min(v.up);
     }
-    if let Some((root, steps)) = newton::beside(p, rows, line, start, x)
+    if let Some((root, steps)) = newton::beside(p, rows(), line, start, x)
         && solved(p, &root).unwrap_or(false)
     {
-        *x = root;
-        *iterations = iterations.saturating_add(steps);
+        result.primal = root;
+        result.iterations = result.iterations.saturating_add(steps);
+    }
+    if newton::rough(p, &result.primal, rows()) {
+        (result.model_status, result.solve_status) = (7, 4);
+        result.message = newton::ROUGH.into();
     }
 }
 
@@ -186,7 +191,7 @@ pub(crate) fn builtin(p: &Problem, s: &Solve, remaining: Option<(i32, f64)>) -> 
             Verdict::Undefined => (12, 5),
         };
         if result.model_status == 16 {
-            refine(p, s.line, &mut result.primal, &mut result.iterations);
+            refine(p, s.line, &mut result);
         }
     }
     if !result.primal.is_empty() {
@@ -246,7 +251,7 @@ pub(super) fn finish(
     if (solve_status != 5 || session.iterations != 0) && c.primal.iter().all(|v| v.is_finite()) {
         result.primal = c.primal;
         if model_status == 16 {
-            refine(p, s.line, &mut result.primal, &mut result.iterations);
+            refine(p, s.line, &mut result);
         }
         result.levels = levels(p, &result.primal);
     }
