@@ -24,7 +24,7 @@ Install OpenGAMS in a virtual environment, as shown in the [README](../README.md
 
 Two more solvers are used if their programs are installed on your computer and found on the `PATH`: GLPK (`glpsol`) for linear and integer models, and Bonmin (`bonmin`) for `MINLP` and `MIQCP`.
 
-**Optional Rust engine:** `pip install opengams-fast` installs a new, optional engine written in Rust that can run large models faster. Python remains the default in 0.7.0 until you set `OPENGAMS_BACKEND=auto` or `rust`. See the [Rust engine guide](RUST_ENGINE.md).
+**Optional Rust engine:** `pip install --upgrade "opengams[fast]"` installs a new, optional engine written in Rust that can run large models faster. Python remains the default in 0.7.0 until you set `OPENGAMS_BACKEND=auto` or `rust`. See the [Rust engine guide](RUST_ENGINE.md).
 
 **Where IPOPT installs without extra work:** Windows (64-bit Intel/AMD), macOS 14 or newer on Apple processors, and Linux with glibc 2.28 or newer (64-bit Intel/AMD and ARM). On a Mac with an Intel processor, `pip` installs `cyipopt` instead, which needs the IPOPT library of the system. On older macOS on Apple processors, on older Linux systems and on Alpine Linux the extra cannot be installed: install the IPOPT library (3.12 or newer), then `pip install opengams "cyipopt>=1.4" numpy`.
 

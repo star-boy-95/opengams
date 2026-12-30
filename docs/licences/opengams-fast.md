@@ -15,11 +15,16 @@ replaces config.guess, and builds shared GMP and MPFR. Include that script,
 the patches and the wheel repair configuration with corresponding source.
 Use the build flags for the target in that release.
 
+[sources.py](../../packages/opengams-fast/sources.py) downloads the archives
+of GMP, MPFR and gmpy2 below and checks their hashes. They are attached to
+each release on GitHub. The build script of gmpy2 takes MPFR as .tar.gz,
+which has the same contents as the .tar.xz here.
+
 | Input | SHA-256 |
 | --- | --- |
 | [GMP 6.3.0](https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz) | `a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898` |
-| [MPFR 4.2.2](https://ftp.gnu.org/gnu/mpfr/mpfr-4.2.2.tar.gz) | `826cbb24610bd193f36fde172233fb8c009f3f5c2ad99f644d0dea2e16a20e42` |
-| [gmpy2 v2.3.2 build scripts and patches](https://codeload.github.com/gmpy2/gmpy2/tar.gz/refs/tags/v2.3.2) | `16ec641166edcbbe8b72039ba1d401474256205c91450b44e2fb5fc129fab33b` |
+| [MPFR 4.2.2](https://www.mpfr.org/mpfr-4.2.2/mpfr-4.2.2.tar.xz) | `b67ba0383ef7e8a8563734e2e889ef5ec3c3b898a01d00fa0a6869ad81c6ce01` |
+| [gmpy2 2.3.2, with the build scripts and patches](https://files.pythonhosted.org/packages/0b/3d/1c648af871024438207d5a017fb3f0ebc6da6b59bb9ff6f5047464a3192d/gmpy2-2.3.2.tar.gz) | `f20b7e2f8fd16f8d6846bb5b73359c3cc5aa41ec5cf266321d362f547c8fd097` |
 | [MSYS2 GCC 16.2.0-4 source](https://repo.msys2.org/mingw/sources/mingw-w64-gcc-16.2.0-4.src.tar.zst) | `a1792a44764405bc365746e0e60f0daa122076cec0dddd35a781d141f94273cf` |
 | [MSYS2 winpthreads 14.0.0.r426.g4564ee4b5-1 source](https://repo.msys2.org/mingw/sources/mingw-w64-winpthreads-14.0.0.r426.g4564ee4b5-1.src.tar.zst) | `5493832de1b7e24f09edb556ed409091b0844f9677212c4865618d6f93c508be` |
 

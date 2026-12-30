@@ -328,6 +328,13 @@ pub(crate) fn replace(
     result
 }
 
+/// Whether files in the folder can be replaced, created and removed.
+pub(crate) fn replaceable(folder: &Path) -> std::io::Result<()> {
+    let tmp = folder.join(format!(".opengams-{}.tmp", process_id()));
+    std::fs::File::create_new(&tmp)?;
+    std::fs::remove_file(tmp)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

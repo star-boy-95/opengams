@@ -13,6 +13,7 @@ import stat
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
@@ -561,6 +562,11 @@ def _check_linear_solvers() -> CheckResult:
             detail=detail,
             fix="",
         )
+    from opengams import _backend
+
+    with suppress(OpenGAMSError, ImportError, OSError):
+        if _backend.choice() != "python" and _backend.load().HAS_HIGHS:
+            return CheckResult("linear_solvers", "ok", "HiGHS, part of the Rust engine", "Not installed for the Python engine: " + ", ".join(missing))
     return CheckResult(
         name="linear_solvers",
         status="warn",

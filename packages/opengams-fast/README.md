@@ -3,7 +3,7 @@
 An optional engine for [OpenGAMS](https://github.com/star-boy-95/opengams), written in Rust. It runs `.gms` programs in place of the Python engine and keeps the same commands, listings, GDX files and Python API.
 
 ```bash
-pip install opengams-fast
+pip install --upgrade "opengams[fast]"
 ```
 
 Both packages must have the same version. Python remains the default: set `OPENGAMS_BACKEND=auto` to use Rust, and run `opengams doctor` to see which engine is active.
