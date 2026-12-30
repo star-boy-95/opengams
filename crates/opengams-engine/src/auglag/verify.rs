@@ -2,7 +2,7 @@
 //! the distinction between an infeasible iterate, a disagreement between
 //! representations, and a residual that could not be enclosed.
 use super::{Problem, Row, TOL, maximum, uncertainty};
-use crate::error::{Diagnostic, Result, decided};
+use crate::error::{Diagnostic, Result};
 use crate::generate::residual::Evaluation;
 use crate::proof;
 use crate::tape::enclosure::{self, Range};
@@ -28,14 +28,6 @@ pub(super) struct Evidence {
 }
 
 pub(super) fn primal(p: &Problem, x: &[f64], values: &[Evaluation<'_>]) -> Result<Evidence> {
-    // Where rows cannot be enclosed, no verdict stands.
-    Ok(decided(enclosed(p, x, values))?.unwrap_or(Evidence {
-        feasible: false,
-        agrees: false,
-    }))
-}
-
-fn enclosed(p: &Problem, x: &[f64], values: &[Evaluation<'_>]) -> Result<Evidence> {
     let mut feasible = true;
     let mut verified = true;
     let mut violation = false;

@@ -241,6 +241,20 @@ mod tests {
         assert_eq!(out["state"]["params"]["after"]["records"][0][1], 7.);
     }
     #[test]
+    fn a_failed_step_leaves_the_model_to_the_next_solver() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "variables x,y,z; x.lo=-2;x.up=2;x.l=1.264;y.lo=0;y.l=1.302; equations e,o;
+                e..max(y,x)=l=0.3; o..z=e=sqrt(y)+y/y; model m/all/; solve m using dnlp min z; scalar after; after=1;"
+                .into(),
+            ..Default::default()
+        });
+        assert!(out["unsupported"].is_null(), "{out}");
+        assert_eq!(out["state"]["params"]["after"]["records"][0][1], 1.);
+    }
+    #[test]
     fn both_solvers_share_the_iteration_budget() {
         if !opengams_native::nonlinear::available() {
             return;

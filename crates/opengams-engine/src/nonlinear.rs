@@ -731,17 +731,12 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
             -13 => (12, 5),
             1 => (7, 4),
             4 if system.proven_unbounded(p, s)? => (3, 1),
-            // A tiny search step (3) is a numerical stop. Keep the
-            // final iterate without treating it as a stationary point.
-            -2 | 3 | 4 | 6 => (12, 4),
             2 if system.repaired(&c.primal)?.is_some() => (7, 4),
             2 => system.infeasibility(p, &c.primal)?,
-            status => {
-                return Err(Diagnostic::gap(
-                    s.line,
-                    format!("unconfirmed IPOPT status {status}"),
-                ));
-            }
+            // A tiny search step (3) or a failed one (-3) is a numerical
+            // stop. Keep the final iterate without treating it as a
+            // stationary point. Another solver may still go on.
+            _ => (12, 4),
         };
         // IPOPT echoes the input buffers if the first evaluation failed.
         if (ss == 5 && system.iterations == 0) || !c.primal.iter().all(|x| x.is_finite()) {

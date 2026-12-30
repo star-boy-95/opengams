@@ -470,7 +470,13 @@ impl Model<'_> {
         {
             return Ok(failed());
         }
-        let evidence = verify::primal(self.p, x, &rows)?;
+        // Where rows cannot be enclosed, no verdict stands.
+        let evidence = decided(verify::primal(self.p, x, &rows))?;
+        let enclosed = evidence.is_some();
+        let evidence = evidence.unwrap_or(verify::Evidence {
+            feasible: false,
+            agrees: false,
+        });
         let movement = if evidence.feasible
             && evidence.agrees
             && out.interrupt.is_none()
@@ -488,6 +494,8 @@ impl Model<'_> {
             stopped(3)
         } else if out.interrupt == Some(Stop::Limit) {
             stopped(2)
+        } else if !enclosed {
+            stopped(4)
         } else if movement == Some(Movement::Unbounded) {
             (3, 1)
         } else if movement == Some(Movement::Descent) {
