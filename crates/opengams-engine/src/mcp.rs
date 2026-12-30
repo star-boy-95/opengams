@@ -93,22 +93,8 @@ fn same_system(p: &Problem, x: &[f64], line: usize) -> bool {
     })
 }
 
-fn finish(
-    p: &Problem,
-    s: &Solve,
-    mut x: Vec<f64>,
-    status: u8,
-    mut iterations: i32,
-) -> Result<Solution> {
+fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> Result<Solution> {
     let verified = certificate::solved(p, &x);
-    // The verdict stays. Only the numbers get closer to the solution.
-    if verified
-        && let Some((root, steps)) = complementarity::refined(p, &x, s.line)
-        && certificate::solved(p, &root)
-    {
-        x = root;
-        iterations = iterations.saturating_add(steps);
-    }
     let (model_status, solve_status) = if verified {
         (1, 1)
     } else if certificate::unproven(p, &x)
@@ -148,6 +134,24 @@ fn finish(
 }
 
 pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
+    let result = search(p, s, requested)?;
+    // The verdict stays. Only the numbers get closer to the solution.
+    if result.model_status == 1
+        && let Some((root, steps)) = complementarity::refined(p, &result.primal, s.line)
+        && certificate::solved(p, &root)
+    {
+        let steps = result.iterations.saturating_add(steps);
+        return Ok(Solution {
+            solver: result.solver,
+            message: result.message,
+            ..finish(p, s, root, 1, steps)?
+        });
+    }
+    Ok(result)
+}
+
+/// The solution as the solvers leave it.
+pub(crate) fn search(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let started = std::time::Instant::now();
     let fallback = requested == "auto" && opengams_native::nonlinear::available();
     let direct = requested == "ipopt" || fallback && p.rows.len() > 500;
@@ -323,6 +327,33 @@ mod tests {
     fn a_point_that_passes_in_tiny_units_moves_to_the_solution() {
         // Every start passes the absolute check. The solution is q = u and
         // p = 1; the last row holds w at its bound.
+        for (option, solve) in [
+            ("cns=ipopt", "using cns"),
+            ("cns=mcp", "using cns"),
+            ("nlp=ipopt", "using nlp min z"),
+        ] {
+            let source = format!(
+                "variables z,q,p; equations s,d,o; s.. q =e= 1e-8*p**0.8; d.. q =e= 1e-8*p**(-0.7);
+                 o.. z =e= 1; p.lo=0.001; q.l=1.1e-8; p.l=1.1; model m/all/; option {option}; solve m {solve};"
+            );
+            let out = run(&Job {
+                source,
+                ..Default::default()
+            });
+            let s = &out["solves"][0];
+            if s.is_null() {
+                continue; // not installed
+            }
+            assert!(
+                [2, 16].contains(&s["model_status"].as_i64().unwrap()),
+                "{out}"
+            );
+            let columns = s["columns"].as_array().unwrap();
+            let at = |name: &str| columns.iter().position(|c| c[0] == name).unwrap();
+            let level = |name: &str| s["primal"][at(name)].as_f64().unwrap();
+            assert!((level("p") - 1.).abs() < 1e-6, "{option}: {out}");
+            assert!((level("q") * 1e8 - 1.).abs() < 1e-6, "{option}: {out}");
+        }
         for unit in ["1e-9", "1e-7", "1e-4"] {
             for (off, solver) in [("1.1", "default"), ("1.1", "ipopt"), ("1", "default")] {
                 let source = format!(

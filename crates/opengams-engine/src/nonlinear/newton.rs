@@ -363,6 +363,39 @@ pub(crate) fn root<'a>(
     Some((found.then_some(root.x), root.steps))
 }
 
+/// A quantity below this size may miss its solution by more than one
+/// part in ten thousand and still pass a check, which is absolute.
+const TINY: f64 = 1e-2;
+
+/// Whether the units of a free column are too small for the checks.
+pub(crate) fn coarse(p: &Problem, x: &[f64]) -> bool {
+    let mut each = p.cols.iter().zip(x);
+    each.any(|(v, x)| v.lo != v.up && *x != 0. && x.abs() < TINY)
+}
+
+/// The root from a start next to an accepted point, and the steps to it,
+/// if they differ. The caller checks the root like any other point.
+pub(crate) fn beside<'a>(
+    p: &'a Problem,
+    rows: impl IntoIterator<Item = &'a Row>,
+    line: usize,
+    start: Vec<f64>,
+    accepted: &[f64],
+) -> Option<(Vec<f64>, i32)> {
+    let mut rows = rows.into_iter().peekable();
+    let (root, steps) = if rows.peek().is_some() {
+        root(p, rows, line, start)?
+    } else {
+        (Some(start), 0) // every column is held at a bound
+    };
+    let root = root?;
+    let moved = |(new, old): (&f64, &f64)| (new - old).abs() > 1e-6 * new.abs().max(old.abs());
+    root.iter()
+        .zip(accepted)
+        .any(moved)
+        .then_some((root, steps))
+}
+
 /// What the report says about a solution from here.
 pub(crate) fn message(steps: i32) -> String {
     match steps {

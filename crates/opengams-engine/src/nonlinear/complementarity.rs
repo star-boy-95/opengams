@@ -2,7 +2,7 @@
 //! Minimize distance-to-bound times slack, then solve the implied
 //! square system with active variables fixed exactly at their bounds.
 //! Neither auxiliary problem is used to certify the original model.
-use super::{Instant, System};
+use super::{Instant, System, newton};
 use crate::algebra::{Affine, Step};
 use crate::arithmetic::Op;
 use crate::ast::Solve;
@@ -126,18 +126,14 @@ fn at_bound(cols: &[Column], r: &Row, x: &[f64], at: &Evaluation) -> Option<(usi
     (goal <= v.lo || goal >= v.up).then_some((j, goal <= v.lo))
 }
 
-/// A quantity below this size may miss its solution by more than one
-/// part in ten thousand and still pass the check, which is absolute.
-const TINY: f64 = 1e-2;
-
 /// The solution next to a point that passes the check, if the check is
 /// too coarse for the units of the model and they differ. The columns
 /// at a bound stay there. The caller checks the point again.
 pub(crate) fn refined(p: &Problem, x: &[f64], line: usize) -> Option<(Vec<f64>, i32)> {
-    let free = |j: usize| p.cols[j].lo != p.cols[j].up;
-    if !(0..x.len()).any(|j| free(j) && x[j] != 0. && x[j].abs() < TINY) {
+    if !newton::coarse(p, x) {
         return None;
     }
+    let free = |j: usize| p.cols[j].lo != p.cols[j].up;
     let mut q = Problem {
         cols: p.cols.clone(),
         options: p.options.clone(),
@@ -154,10 +150,7 @@ pub(crate) fn refined(p: &Problem, x: &[f64], line: usize) -> Option<(Vec<f64>, 
             rows.push(r);
         }
     }
-    let (root, steps) = super::newton::root(&q, rows, line, start)?;
-    let root = root?;
-    let moved = |(new, old): (&f64, &f64)| (new - old).abs() > 1e-6 * new.abs().max(old.abs());
-    root.iter().zip(x).any(moved).then_some((root, steps))
+    newton::beside(&q, rows, line, start, x)
 }
 
 fn reduced(p: &Problem, x: &[f64]) -> Option<(Problem, Active)> {
