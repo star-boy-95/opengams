@@ -26,14 +26,33 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     if matches!(out.model_status, 1 | 4 | 8 | 10) && crate::proof::certificate::irrational(p) {
         confirm_written(p, s, requested, &mut out, start);
     }
-    if (out.model_status, out.solve_status) == (7, 4)
-        && out.primal.is_empty()
-        && ray::unbounded(p, s)
+    let open = (out.model_status, out.solve_status) == (7, 4) && out.primal.is_empty();
+    if (open || out.model_status == 3)
+        && let Some(rate) = ray::rate(p, s).or_else(|| slow_rate(p, s, &out))
     {
         out.model_status = 3;
         out.solve_status = 1;
+        out.message = format!(
+            "Model is unbounded: the objective improves by {} for each unit of the variable that \
+             moves most, without end. If that is only rounding in the coefficients, give the \
+             variables bounds",
+            crate::arithmetic::general(rate)
+        );
     }
     Ok(out)
+}
+
+/// The rate from the exact proof of an unbounded model. It also finds a
+/// direction in which the objective hardly improves.
+fn slow_rate(p: &Problem, s: &Solve, out: &Solution) -> Option<f64> {
+    use crate::proof::exact_lp::{self, Verdict};
+    if out.model_status != 3 || !small_problem(p) {
+        return None;
+    }
+    match exact_lp::solve(p, s.maximize, 1.)?.verdict {
+        Verdict::Unbounded { rate, .. } => rate.to_f64(),
+        _ => None,
+    }
 }
 
 /// Repeat the proof of a claim for the irrational coefficients as written.
@@ -281,7 +300,7 @@ fn confirm_negative(p: &Problem, s: &Solve, claim: u8) -> bool {
     if let Some(result) = exact_lp::solve(p, s.maximize, seconds) {
         match result.verdict {
             Verdict::Infeasible => return claim != 3,
-            Verdict::Unbounded { base } => {
+            Verdict::Unbounded { base, .. } => {
                 if base.len() == p.cols.len()
                     && p.cols
                         .iter()
@@ -734,6 +753,25 @@ mod tests {
         assert!(objective.as_f64().is_some_and(|z| z.abs() < 1e-9));
     }
 
+    #[test]
+    fn an_unbounded_model_says_how_fast_it_improves() {
+        for (cost, rate) in [("1000*x-1000.0000000001*y", "1e-10"), ("(x+y)/4", "0.5")] {
+            let source = format!(
+                "variables x,y,z; equations o,e; o..z=e={cost}; e..x=e=y; model m/all/;
+                 solve m using lp min z;"
+            );
+            let out = run(&Job {
+                source,
+                options: crate::Options {
+                    output: crate::Output::Detailed,
+                    ..Default::default()
+                },
+            });
+            let message = out["solves"][0]["report"]["message"].as_str().unwrap();
+            let start = format!("Model is unbounded: the objective improves by {rate} for each");
+            assert!(message.starts_with(&start), "{message}");
+        }
+    }
     #[test]
     fn a_ray_may_change_an_equality_with_rational_coefficients() {
         if !opengams_native::precise::available() {

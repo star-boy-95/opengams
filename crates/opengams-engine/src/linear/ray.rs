@@ -15,10 +15,12 @@ use num_traits::Signed;
 /// Whether the objective certainly improves without limit. False only
 /// means that this simple argument does not apply.
 pub(super) fn unbounded(p: &Problem, s: &Solve) -> bool {
-    improves(p, s).is_some()
+    rate(p, s).is_some()
 }
 
-fn improves(p: &Problem, s: &Solve) -> Option<()> {
+/// How much the objective improves for each unit of the column that moves
+/// most along a direction without a limit.
+pub(super) fn rate(p: &Problem, s: &Solve) -> Option<f64> {
     let objective = p.cols.first()?;
     if objective.integer || objective.lo.is_finite() || objective.up.is_finite() {
         return None;
@@ -131,12 +133,14 @@ fn improves(p: &Problem, s: &Solve) -> Option<()> {
     }
     let ends = |x: &[Q]| x.iter().map(outward_pair).collect::<Option<Vec<_>>>();
     let (start, direction) = (ends(&start)?, ends(&direction)?);
+    let mut gain = 0.;
     for (i, (row, written)) in p.rows.iter().zip(written_rows(p)?).enumerate() {
         if row.sense == "n" || met[i] {
             continue;
         }
         let [low, high] = written.activity(&direction, false)?;
         let holds = if i == defined {
+            gain = low.abs().min(high.abs()) / slope.abs();
             if upward { low > 0. } else { high < 0. }
         } else if written.moves(&direction) {
             match row.sense {
@@ -156,5 +160,6 @@ fn improves(p: &Problem, s: &Solve) -> Option<()> {
             return None;
         }
     }
-    Some(())
+    let most = direction.iter().flatten().fold(0f64, |m, d| m.max(d.abs()));
+    Some(gain / most)
 }

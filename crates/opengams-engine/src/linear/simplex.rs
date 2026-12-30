@@ -302,7 +302,7 @@ fn settle(p: &Problem, s: &Solve, out: &Solution, seconds: f64) -> Option<Soluti
     let mut result = match exact.verdict {
         Verdict::Infeasible if out.model_status == 4 => exit(Stop::Infeasible, true, 0),
         Verdict::Infeasible => return None,
-        Verdict::Unbounded { base } => {
+        Verdict::Unbounded { base, .. } => {
             if base.len() != p.cols.len() {
                 return None;
             }
