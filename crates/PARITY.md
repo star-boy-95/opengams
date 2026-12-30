@@ -2,7 +2,7 @@
 
 | Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| tests | 14870 | 14280 | 590 | 0 | 14720 | 1 | 2/14870 | 6520/6520 |
+| tests | 14870 | 14274 | 596 | 0 | 14714 | 1 | 2/14870 | 6520/6520 |
 | library | 7 | 7 | 0 | 0 | 7 | 0 | 0/7 | 7/7 |
 | tutorials | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
 | public | 304 | 276 | 16 | 12 | 285 | 0 | 0/292 | 146/146 |
@@ -170,6 +170,11 @@ These verdicts are written by hand and kept by the report.
   `HugeConstantTests` (2) and `ExtremeScaleTests.test_unbounded_is_not_optimal`
   (2) Python's point is right and Rust cannot confirm one, because numbers near
   1e16 or 1e-200 meet in one equation. Choosing smaller units helps.
+- **A point within the tolerance is no proof.** In
+  `test_problems_without_a_solution` (6), for example `sqr(x) =e= -1e-7`, the
+  search ends where every equation holds to 1e-6. Python calls these models
+  infeasible, which is right. Rust gives no verdict, because models with very
+  small numbers that do have a solution end in the same way.
 - **Iteration limits.** `test_all_attempts_share_the_limits` (6) and
   `test_a_refinement_leaves_the_proof_its_iterations` set very low limits. Rust
   uses its iterations up on the way and reports the limit or no verdict. In 2 of
