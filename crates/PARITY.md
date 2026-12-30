@@ -2,7 +2,7 @@
 
 | Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| tests | 14870 | 14152 | 703 | 15 | 14627 | 1 | 0/14870 | 6520/6520 |
+| tests | 14870 | 14178 | 692 | 0 | 14655 | 1 | 0/14870 | 6520/6520 |
 | library | 7 | 7 | 0 | 0 | 7 | 0 | 0/7 | 7/7 |
 | tutorials | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
 | public | 304 | 252 | 39 | 13 | 267 | 0 | 0/289 | 143/143 |
@@ -31,6 +31,12 @@ It never counts toward either equality total.
 The listings group also compares the entire rendered text, including
 spaces, page breaks, equation previews, solve summaries and diagnostics.
 Both listings receive the same solver clock readings.
+
+For parallel solves the harness also records when each worker's completion
+first became visible to the model. Rust still solves every submitted
+problem and checks the result itself. The recorded schedule can delay a
+poll or make it wait, never mark a job successful. Host process numbers
+are recorded separately. Only trusted fixtures can launch processes.
 
 The last column counts identical states immediately before the first
 solve, over jobs where both runs supplied that snapshot. It includes
@@ -77,11 +83,7 @@ A matching refusal is a completed comparison. Ordinary differences and
 engine failures remain separate from this list.
 
 - **Missing Python observation** — 12 (public 12). Measure separately before attributing a Rust gap.
-- **Host input replay** — 8 (public 1, tests 7). Reconcile the order of clock and memory reads.
-- **Host job management** — 5 (tests 5). Implement only through an explicitly enabled host.
-- **IPOPT termination** — 1 (tests 1). Return the verified status and retain the last iterate.
-- **Nonlinear feasibility or coefficient evidence** — 1 (tests 1). Keep both checks and report a failed verification when it is conclusive.
-- **Objective units** — 1 (tests 1). Retry in scaled units and verify after restoring the original model.
+- **Host input replay** — 1 (public 1). Reconcile the order of clock and memory reads.
 
 ## Solve claims
 
@@ -93,3 +95,11 @@ earlier results. The list also flags stronger claims and new incumbents.
 - tests `519c88670770` unconfirmed incumbent at solve 1
 - public recheck `6958bcef882b` unconfirmed incumbent at solve 2
 - public recheck `39920a787aa5` unconfirmed incumbent at solve 1
+
+## Remaining differences
+
+These verdicts are written by hand and kept by the report.
+
+- **random-review, 148.** Intended. In 122 cancellation models Python
+  confirms a false optimum and Rust withholds it. In the other 26 neither
+  engine confirms an optimum and the unconfirmed point or bound differs.

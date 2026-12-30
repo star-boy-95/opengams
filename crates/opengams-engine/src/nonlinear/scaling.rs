@@ -238,13 +238,29 @@ mod tests {
     }
 
     #[test]
-    fn an_extreme_plateau_still_requires_a_descent_check() {
+    fn a_rounded_plateau_is_left_along_its_slope_in_one_variable() {
         if !available() {
             return;
         }
         let out = solve(
             "1e-6*(1-exp(-sqr((x-10)/5)))",
             "x.l=100; x.lo=1e-5; x.up=200;",
+        );
+        let solve = &out["solves"][0];
+        assert_eq!(solve["model_status"], 2, "{out}");
+        assert_eq!(solve["solve_status"], 1);
+        let x = solve["primal"][1].as_f64().unwrap();
+        assert!((x - 10.).abs() < 1e-6, "{x}");
+    }
+
+    #[test]
+    fn a_rounded_plateau_in_two_variables_is_not_called_a_minimum() {
+        if !available() {
+            return;
+        }
+        let out = solve(
+            "1e-6*(1-exp(-sqr((x-10)/5)-sqr((y-10)/5)))",
+            "x.l=100; x.lo=1e-5; x.up=200; y.l=100; y.lo=1e-5; y.up=200;",
         );
         assert!(
             out["unsupported"]["message"]

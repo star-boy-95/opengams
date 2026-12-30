@@ -91,6 +91,8 @@ class CompareTests(unittest.TestCase):
         with TemporaryDirectory() as tmp, patch("run.ROOT", Path(tmp)):
             root = Path(tmp)
             (root / "crates").mkdir()
+            verdicts = "\n## Remaining differences\n\nWritten by hand.\n"
+            (root / "crates/PARITY.md").write_text("old counts\n" + verdicts)
             for name, entries in [
                 ("public", [gap, old]),
                 ("public-recheck", [new, gap]),
@@ -104,6 +106,8 @@ class CompareTests(unittest.TestCase):
             self.assertIn("| public recheck | 2 | 1 | 0 | 1 | 1 |", text)
             self.assertIn("1 (public 1)", text)
             self.assertIn("same 2 inputs", text)
+            self.assertNotIn("old counts", text)
+            self.assertTrue(text.endswith("\n" + verdicts))
 
     def test_pending_capture_is_unmeasured_without_a_cached_failure(self):
         from types import SimpleNamespace
