@@ -253,6 +253,10 @@ Solvers work with tolerances. `1000*x - 1000.0000000001*y` with `x =e= y` falls 
 
 **Feasibility tolerance.** A solution satisfies rows, bounds and integrality within the usual tolerances, 1e-6 or less, and is still called optimal. The equation `e.. 0 =e= 5e-7;` therefore counts as satisfied, and `x.lo = 5e-10; x.up = 0.5;` still admits 0 for an integer variable `x`. This holds for a row whose variables are all fixed, too. If such differences matter, state the model in other units (here, `e.. 0 =e= 5;` with everything in millionths is infeasible).
 
+**Very small quantities.** The tolerances are absolute, so quantities near 1e-4 or smaller can be several percent off although the status is right. An optimum (`2 Locally Optimal`) promises an *objective* within 1e-6, not precise variables: `min sqr(x - 9e-8)` can end at `x = 6e-8`, where the objective differs by 1e-15. For `MCP`, `CNS` and `NLP` with a dummy objective, the Rust engine moves an accepted point to the solution next to it. If a model has another objective, choose units in which the quantities are near 1.
+
+**Zero times an undefined value.** A literal 0, or a parameter that is 0, removes its term, even where the rest is not defined: `x + 0*log(x-9) =e= 2` has the solution 2. If the domain of a function matters, add it as a bound or an equation (`x.lo = 9.001;`).
+
 If `optCa` or `optCr` is below its default, optimality is judged at the exact point next to it, which is then returned. Small models have up to 250 rows and columns, or 1000 rows and 50 columns.
 
 `simplex`, `bnb` and the automatic choice settle a disputed `LP` with up to 250 rows and columns by a simplex method in rational arithmetic, for at most 10 seconds. A named external solver reports status 7. A proof takes at most 20 seconds, which is enough for sparse models of any usual kind; models with thousands of free variables that all depend on each other may need more, and then get status 7.
