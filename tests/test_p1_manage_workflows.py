@@ -18,6 +18,7 @@ from pathlib import Path
 from statistics import NormalDist, fmean, median
 from unittest import mock
 
+from opengams import _backend
 from opengams.errors import EvaluationError, LexError, NotSupportedError, OpenGAMSError, ParseError
 from opengams.gdx.binary import GdxFile, write_gdx
 from opengams.gdx.connect import parse_yaml, run_block
@@ -34,7 +35,7 @@ from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.registry import SolverRegistry
 from opengams.studio.server import handle_run_request
 
-RUST = os.environ.get("OPENGAMS_BACKEND") == "rust"
+RUST = _backend.select()[1] is not None  # the engine of run_gams and GAMSRuntime here
 
 
 def has(*modules):
@@ -991,7 +992,6 @@ endEmbeddedCode sum1 last again
         self.assertEqual((self.values(ctx, "v"), self.values(ctx, "w")), ({("a",): 6.0}, {("a",): 1.0}))
         self.assertNotIn("OG_PROBE", os.environ)
 
-    @unittest.skipIf(RUST, "reads the environment inside the Python engine")
     def test_environment_changes_only_if_the_block_succeeds(self):
         for output, message in (("gams.set('v', [('b', 1.0)], domCheck='checked')", "Domain violation"), ("pass", "never stored it"),
                                 ("gams.set('v', [('a', 1.0)])", None)):
@@ -1001,16 +1001,18 @@ endEmbeddedCode sum1 last again
             pre = Preprocessor(str(self.dir), allow_exec=True, env=before)
             runtime = GAMSRuntime(base_dir=str(self.dir), allow_exec=True)
             set_env = "$setEnv OG_PROBE before\n$setEnv OG_OLD x\n"
+            # The Rust engine shows its environment only to later blocks, see test_later_blocks_see_the_changed_environment
             for run, env in ((lambda: pre.run(f"{head}$onEmbeddedCode Python:\n{code}$offEmbeddedCode v\n"), lambda: pre.env),
                              (lambda: runtime.run_source(f"{set_env}{head}embeddedCode Python:\n{code}endEmbeddedCode v\n"),
-                              lambda: runtime._env)):
+                              None if RUST else lambda: runtime._env)):
                 with self.subTest(output=output):
                     if message:
                         with self.assertRaisesRegex(OpenGAMSError, message):
                             run()
                     else:
                         run()
-                    self.assertEqual({name: env().get(name) for name in before}, before if message else after)
+                    if env:
+                        self.assertEqual({name: env().get(name) for name in before}, before if message else after)
 
     def test_dry_run_knows_what_is_unknown(self):
         pre = preprocess_gams(
