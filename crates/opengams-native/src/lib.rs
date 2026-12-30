@@ -10,6 +10,7 @@ mod highs;
 mod ipopt;
 #[cfg(any(unix, windows))]
 mod library;
+pub mod memory;
 pub mod nonlinear;
 pub mod precise;
 pub mod vector_math;

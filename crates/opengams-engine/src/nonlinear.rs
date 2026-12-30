@@ -28,18 +28,33 @@ pub(crate) fn compile<'a>(
     rows: impl IntoIterator<Item = &'a Row>,
     line: usize,
 ) -> Result<Program> {
+    schedule(n, rows, line, true)
+}
+
+/// A program for the rows. Equations are solved without the Hessian.
+fn schedule<'a>(
+    n: usize,
+    rows: impl IntoIterator<Item = &'a Row>,
+    line: usize,
+    second: bool,
+) -> Result<Program> {
     let mut b =
         Builder::new(n).ok_or_else(|| Diagnostic::missing(line, "nonlinear column count limit"))?;
+    let refused = |b: &mut Builder, line: usize, other: &str| {
+        Diagnostic::missing(line, b.refusal().unwrap_or_else(|| other.into()))
+    };
     for r in rows {
-        if let Some(a) = &r.affine {
+        let row = if let Some(a) = &r.affine {
             b.affine(a.constant, a.ordered())
         } else {
             b.expression(&r.folded)
+        };
+        if row.is_none() {
+            return Err(refused(&mut b, r.line, "cannot compile nonlinear residual"));
         }
-        .ok_or_else(|| Diagnostic::missing(r.line, "cannot compile nonlinear residual"))?;
     }
-    b.finish()
-        .ok_or_else(|| Diagnostic::missing(line, "nonlinear derivative schedule limit"))
+    let program = b.plan(second);
+    program.ok_or_else(|| refused(&mut b, line, "nonlinear derivative schedule limit"))
 }
 
 /// Keep the first IPOPT attempt within its ordinary iteration budget
