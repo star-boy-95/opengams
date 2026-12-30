@@ -32,9 +32,11 @@ fn run(py: Python<'_>, payload: String, exchange: Option<Py<PyAny>>) -> PyResult
     py.detach(move || {
         let mut job: Job =
             serde_json::from_str(&payload).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let bridge = exchange.map(|x| std::rc::Rc::new(Bridge(x)));
         if job.options.allow_exec && job.options.allow_file_io {
-            job.options.host = exchange.map(|x| std::rc::Rc::new(Bridge(x)) as _);
+            job.options.host = bridge.clone().map(|x| x as _);
         }
+        job.options.caller = bridge.map(|x| x as _);
         let mut out = opengams_engine::run(&job);
         out.as_object_mut().unwrap().remove("before");
         Ok(out.to_string())
