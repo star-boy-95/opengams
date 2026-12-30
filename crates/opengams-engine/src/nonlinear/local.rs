@@ -176,9 +176,10 @@ impl System {
     ) -> Result<Minimum> {
         match self.descends(p, c, at) {
             // The solve ends with its limit and the program goes on.
-            Err(e) if self.remaining() == 0. || !e.missing => Ok(Minimum::Rejected(
+            Err(_) if self.remaining() == 0. => Ok(Minimum::Rejected(
                 "time limit reached while checking for descent",
             )),
+            Err(e) if !e.missing => Ok(Minimum::Rejected("the check for descent failed")),
             found => found,
         }
     }
