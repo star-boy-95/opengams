@@ -274,6 +274,18 @@ mod tests {
             ("w**r-1", 0., true),
             ("r**1.5*w-w", 1., true),
             ("sqrt(3)*y-sqrt(3)*y+r*w", 0., true),
+            // The factor is a function that is 0 at the fixed value.
+            ("sqr(r)*w", 0., true),
+            ("w*abs(r)*y", 0., true),
+            ("min(r,0)*w", 0., true),
+            ("max(r,-1)*w", 0., true),
+            ("signpower(r,1.5)*w", 0., true),
+            ("(sqr(r)-4)*y*w", 2., true),
+            ("log(r)*w", 1., true),
+            ("entropy(r)*w", 1., true),
+            ("sqr(1e-200*r)*w", 1., false),
+            ("(exp(1e-17*r)-1)*w", 1., false),
+            ("(sqrt(r)-1.4142135623730951)*w", 2., false),
             ("(1e16+1-1e16)*w", 1., false),
         ] {
             for (kind, pairs, done) in [("mcp", "e.y,f.s", 1), ("cns", "e,f", 16)] {
@@ -297,7 +309,13 @@ mod tests {
     #[test]
     fn a_zero_factor_does_not_hide_an_undefined_one() {
         // With q = -1 and o = 0 neither factor has a value.
-        for term in ["r*log(q)*w", "(r/o)*w", "(r*(1/o))*w", "w*(r*q**0.5)"] {
+        for term in [
+            "r*log(q)*w",
+            "(r/o)*w",
+            "(r*(1/o))*w",
+            "w*(r*q**0.5)",
+            "abs(r)*log(q)*w",
+        ] {
             let out = run(&Job {
                 source: format!(
                     "variables y,r,w,q,o; r.fx=0; q.fx=-1; o.fx=0; y.l=1; equation e;

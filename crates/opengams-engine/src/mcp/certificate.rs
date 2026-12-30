@@ -5,7 +5,7 @@ use crate::algebra::Step;
 use crate::generate::{Column, Problem, Row, residual::ulp};
 use std::collections::BTreeMap;
 
-const TOL: f64 = 1e-6;
+pub(super) const TOL: f64 = 1e-6;
 
 #[derive(Default, Debug)]
 pub(crate) struct Failures {
