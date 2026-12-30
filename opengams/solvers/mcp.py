@@ -34,6 +34,7 @@ from opengams.ir import (
     misjudged_rows,
     is_undecided,
     solves_mcp,
+    written_gradient,
 )
 from opengams.lang.precise import middle
 from opengams.solvers.base import SolverBackend
@@ -245,6 +246,10 @@ class _Newton:
                 value, grad = accurate_residual(eq, x)
                 grad = self.slopes.get(n, grad)
                 if self.exact:
+                    if eq.nl_node is not None:
+                        written = written_gradient(eq, x)
+                        if written is not None:
+                            grad = written
                     exact = exact_residual(eq, x)
                     value = value if exact is None else exact
                 if not (math.isfinite(value) and all(map(math.isfinite, grad.values()))):
