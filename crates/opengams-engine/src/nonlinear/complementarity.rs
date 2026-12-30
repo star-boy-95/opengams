@@ -108,18 +108,6 @@ fn gap(p: &Problem, x: &[f64], line: usize) -> (Problem, Option<usize>) {
     (q, Some(j))
 }
 
-/// Whether IPOPT demonstrably saw another equation than the written one
-/// at this point, because a constant cancels or is rounded away. Its
-/// failure then says nothing about the model. The built-in solver reads
-/// such a row as written, so its verdict does not need this.
-pub(crate) fn misjudged(p: &Problem, x: &[f64]) -> bool {
-    p.rows.iter().filter(|r| r.sense != "n").any(|r| {
-        let seen = r.evaluate(x).map(|at| r.accurate(x, &at));
-        let written = r.middle(x);
-        seen.zip(written).is_some_and(|(a, b)| (a - b).abs() > 1e-9)
-    })
-}
-
 type Active = Vec<(usize, bool)>;
 
 fn reduced(p: &Problem, x: &[f64]) -> Option<(Problem, Active)> {

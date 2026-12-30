@@ -175,11 +175,7 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         Ok(result)
     };
     if direct {
-        let mut result = attempt(0)?;
-        if result.model_status == 5 && complementarity::misjudged(p, &result.primal) {
-            (result.model_status, result.solve_status) = (7, 4);
-        }
-        return Ok(result);
+        return attempt(0);
     }
     if p.rows.len() > SEARCH {
         return Err(Diagnostic::gap(s.line, "built-in MCP search size limit"));
