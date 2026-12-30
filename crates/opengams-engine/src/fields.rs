@@ -179,7 +179,8 @@ impl Runtime<'_> {
         }
         &r.attr
     }
-    pub fn field_value(&self, r: &Reference, f: &Fields, env: &Env) -> Result<f64> {
+    /// Whether a number can be read from the field that a reference names.
+    pub(crate) fn readable(&self, r: &Reference, f: &Fields) -> Result<Option<usize>> {
         let name = &r.name;
         let attr = self.attr(r);
         let line = r.line;
@@ -193,6 +194,19 @@ impl Runtime<'_> {
             ));
         }
         let which = f.which(name, attr, line)?;
+        if which.is_none() && !matches!(attr, "range" | "slacklo" | "slackup" | "slack" | "infeas")
+        {
+            let kind = if f.equation { "equation" } else { "variable" };
+            return Err(Diagnostic::eval(
+                line,
+                format!("Unknown attribute '.{attr}' on {kind} '{name}'"),
+            ));
+        }
+        Ok(which)
+    }
+    pub fn field_value(&self, r: &Reference, f: &Fields, env: &Env) -> Result<f64> {
+        let (name, line) = (&r.name, r.line);
+        let which = self.readable(r, f)?;
         let Some(k) = self.key(&r.args, env)? else {
             return Ok(if which == Some(SCALE) { 1.0 } else { 0.0 });
         };
@@ -266,6 +280,7 @@ impl Runtime<'_> {
                 format!("Unknown {kind} attribute '.{attr}' on '{name}'"),
             ));
         }
+        self.check_assignment(r, cond, value, env)?;
         let mut plan = Domain::build(self, &r.args, env, false, r.line)?;
         plan.filters.extend(cond);
         if let Some(bulk) = bulk::prepare(self, &plan, r, which, value) {

@@ -8,7 +8,7 @@ package in this branch is older and unchanged.
 Current counts are in [PARITY.md](PARITY.md), written by complete replays
 only. The remaining differences and their verdicts are listed there under
 Remaining differences. Progress by date stays in the git history.
-The present counts come from the engine at a54d021.
+The present counts come from the engine at ddda1de.
 The test `solution_checks` holds reviewed models with a known answer. A wrong
 verdict on one of them fails the build.
 
@@ -410,3 +410,35 @@ Python 0.6.4 pending review after 0.7.0.
   display a,b;` both engines retain EPS for both results. A dollar
   condition can observe the distinction. The project's feature notes
   report the same behavior for 55.2. Check that evidence before changing it.
+
+## Left for 0.8.0
+
+The scope of 0.7.0 was frozen on 30 December 2026. Not in it:
+
+- The rounding check of a local optimum (`proof/quadratic/effect.rs`) also
+  accepts very small boxes. Shrink the limit with the box or bound the error
+  of the slope. No wrong verdict is known, see the attacks in the git history.
+- A withheld unbounded model of the built-in solver can report solver status 1
+  instead of 4 (`a0068b3f0b31`).
+- Confirm more models with rounded coefficients, and leave IPOPT more
+  iterations under a low `iterlim`. See Remaining differences in PARITY.md.
+- `m.iterlim = 0` on a linear model stops with an unsupported termination
+  status of HiGHS.
+- `solve ... using lp` on a model made with `/all - f/` can name another solver
+  than Python.
+- Speed: compile `sameas` and `ord`, a cheaper first bound for the interval
+  check of square systems, a before and after time on a quiet machine. Very
+  small programs take 1 % more instructions than before the speed work.
+- Listing: state the reason of a nonlinear solve (SOLVER MESSAGE), then compare
+  the listing of the `models` group too.
+- Refuse `4*not(x)`. Do not record the arguments of an unknown function in code
+  that never runs as labels. Both are finished on a local branch of the helper.
+- Which of two errors comes first, and files written before an error.
+- `mutate.47`: withhold the verdict on a square system instead of stopping.
+- Find out why `f784e3ca` (public) ends at another point with one thread too.
+- Branch rust/swarm-public, f033fc9: long fractions are reduced with Lehmer's
+  algorithm. One Benders model takes 3.1 instead of 9.4 s of CPU time. It has
+  not had a complete replay.
+- The OptKnock programs (public) take about twice Python's recorded time.
+- The 12 public programs without a Python result: compare with the output that
+  their authors published.

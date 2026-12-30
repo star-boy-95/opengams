@@ -337,13 +337,15 @@ mod tests {
     #[test]
     fn a_nested_plan_fails_at_the_first_tuple_that_needs_it() {
         // The first two targets are written by neither form, and the
-        // diagnostic is the one of the ordinary aggregate.
-        for (term, message) in [
+        // diagnostic is the one of the ordinary aggregate. A name that is
+        // already controlled is refused before any target is looked at.
+        for (term, message, always) in [
             (
                 "sum(i,p(i))",
                 "Duplicate controlling index 'i' (already controlled in outer scope)",
+                true,
             ),
-            ("sum(j$p(j),1/(p(j)-7))", "Division by zero"),
+            ("sum(j$p(j),1/(p(j)-7))", "Division by zero", false),
         ] {
             let source = |guard| {
                 format!(
@@ -360,7 +362,7 @@ mod tests {
             let out = sample("2");
             assert_eq!(out["error"]["message"], message, "{out}");
             assert_eq!(out["error"]["line"], 2, "{out}");
-            assert!(sample("3")["error"].is_null(), "{term}");
+            assert_eq!(sample("3")["error"].is_null(), !always, "{term}");
         }
     }
 

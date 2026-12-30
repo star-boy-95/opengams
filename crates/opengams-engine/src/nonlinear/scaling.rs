@@ -114,18 +114,19 @@ pub(super) fn decide(
     s: &Solve,
     automatic: bool,
     targets: Option<IpoptTolerances>,
+    near_bound: bool,
 ) -> Result<Decision> {
     if s.kind != "cns"
         && let Some(offsets) = Offsets::new(p)?
         && crate::proof::constant_objective(p).is_none()
     {
-        let mut decision = in_coordinates(&offsets.p, s, automatic, targets)?;
+        let mut decision = in_coordinates(&offsets.p, s, automatic, targets, near_bound)?;
         let before = decision.result.model_status;
         offsets.restore(p, &mut decision.result, s.line)?;
         decision.disputed |= before != decision.result.model_status;
         return Ok(decision);
     }
-    in_coordinates(p, s, automatic, targets)
+    in_coordinates(p, s, automatic, targets, near_bound)
 }
 
 fn in_coordinates(
@@ -133,9 +134,10 @@ fn in_coordinates(
     s: &Solve,
     automatic: bool,
     targets: Option<IpoptTolerances>,
+    near_bound: bool,
 ) -> Result<Decision> {
     let started = Instant::now();
-    let attempt = super::solve_from(p, s, automatic, targets, false)?;
+    let attempt = super::solve_from(p, s, automatic, targets, near_bound)?;
     let Attempt::Rescale {
         mut first,
         scale,
@@ -153,7 +155,8 @@ fn in_coordinates(
     let mut next = in_units(p, &first.primal, scale)?;
     next.options.insert("iterlim".into(), f64::from(steps));
     next.options.insert("reslim".into(), seconds);
-    let mut second = Decision::from_attempt(super::solve_from(&next, s, false, targets, false)?);
+    let mut second =
+        Decision::from_attempt(super::solve_from(&next, s, false, targets, near_bound)?);
     let out = &mut second.result;
     first.iterations = first.iterations.saturating_add(out.iterations);
     if matches!(out.solve_status, 2 | 3) {

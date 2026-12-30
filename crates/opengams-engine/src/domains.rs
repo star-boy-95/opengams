@@ -331,7 +331,15 @@ impl Runtime<'_> {
                         continue;
                     }
                     if rec.key.len() != s.dim {
-                        return Err(Diagnostic::gap(rec.line, "mixed dimensions in set data"));
+                        return Err(Diagnostic::eval(
+                            rec.line,
+                            format!(
+                                "The elements of set '{}' differ in their number of labels: {} and {}",
+                                item.name,
+                                s.dim,
+                                rec.key.len()
+                            ),
+                        ));
                     }
                     if let Some((last, _)) = s.elements.last_key_value()
                         && &rec.key < last

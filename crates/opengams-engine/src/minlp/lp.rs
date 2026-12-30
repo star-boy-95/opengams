@@ -10,7 +10,7 @@ use crate::ast::Solve;
 use crate::generate::{Column, Problem, Row};
 use crate::linear::{self, interface::Interface};
 use crate::proof::form::{Line, Terms, small};
-use num_rational::BigRational as Q;
+use crate::rational::Q;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::BTreeSet;
 

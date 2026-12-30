@@ -1,6 +1,6 @@
 //! The handle functions are evaluated in ordinary expression order.
 //! readyCollect takes a whole parameter, without an implicit domain loop.
-use crate::ast::{Expr, Id};
+use crate::ast::{Expr, Id, Reference};
 use crate::error::{Diagnostic, Result};
 use crate::runtime::{Env, Runtime};
 
@@ -36,6 +36,23 @@ fn signature(name: &str, arity: usize, line: usize) -> Diagnostic {
     }
 }
 
+/// readyCollect reads all handles of a parameter, or that of a model.
+pub(crate) fn ready_operand<'r>(
+    rt: &'r Runtime<'_>,
+    args: &[Id],
+    line: usize,
+) -> Result<&'r Reference> {
+    if let [first] | [first, _] = args
+        && let Expr::Ref(r) = &rt.program.exprs[*first].expr
+        && r.args.is_empty()
+        && (r.attr.is_empty() && rt.params.contains_key(&r.name)
+            || r.attr == "handle" && rt.models.list.contains_key(&r.name))
+    {
+        return Ok(r);
+    }
+    Err(signature("readycollect", args.len(), line))
+}
+
 pub(crate) fn in_equation(name: &str, arity: usize, line: usize) -> Diagnostic {
     if arity != 1 && !(name == "readycollect" && arity == 2) {
         return signature(name, arity, line);
@@ -50,31 +67,18 @@ pub(crate) fn in_equation(name: &str, arity: usize, line: usize) -> Diagnostic {
 
 impl Runtime<'_> {
     fn ready_collect(&self, args: &[Id], line: usize, env: &Env) -> Result<f64> {
-        let invalid = || signature("readycollect", args.len(), line);
-        let [first, rest @ ..] = args else {
-            return Err(invalid());
-        };
-        let Expr::Ref(r) = &self.program.exprs[*first].expr else {
-            return Err(invalid());
-        };
-        if rest.len() > 1 || !r.args.is_empty() {
-            return Err(invalid());
-        }
+        let r = ready_operand(self, args, line)?;
         let mut handles = Vec::new();
-        if r.attr.is_empty()
-            && let Some(p) = self.params.get(&r.name)
-        {
+        if let Some(p) = self.params.get(&r.name) {
             handles.extend(p.values.values().copied());
-        } else if r.attr == "handle" && self.models.list.contains_key(&r.name) {
+        } else {
             let handle = self.model_value(r)?;
             if handle != 0. {
                 handles.push(handle);
             }
-        } else {
-            return Err(invalid());
         }
-        let wait = match rest {
-            [seconds] => self.eval(*seconds, env)?,
+        let wait = match args {
+            [_, seconds] => self.eval(*seconds, env)?,
             _ => f64::INFINITY,
         };
         self.grid.borrow_mut().ready(self, &handles, wait, line)

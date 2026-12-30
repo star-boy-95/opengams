@@ -255,7 +255,7 @@ impl Model<'_> {
         for (&[a, b], value) in graph.hessian_pattern().iter().zip(values) {
             let (j, k) = (a as usize, b as usize);
             if value != 0. && *free.get(j)? && *free.get(k)? {
-                entries.push(([j, k], num_rational::BigRational::from_float(value)?));
+                entries.push(([j, k], crate::rational::Q::from_float(value)?));
             }
         }
         Some(crate::proof::curvature::box_nonnegative(

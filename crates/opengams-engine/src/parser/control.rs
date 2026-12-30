@@ -141,9 +141,6 @@ impl Parser<'_> {
             if self.take(";") {
                 continue;
             }
-            if self.take(",") {
-                continue;
-            }
             let line = self.peek().line;
             let stmt = self.statement()?;
             if matches!(
@@ -226,7 +223,6 @@ impl Parser<'_> {
                 self.expect("until")?;
                 let condition = self.expr(0, 0)?;
                 if enclosed {
-                    self.take(";");
                     self.expect(")")?;
                 }
                 Control::Iterate(Loop::Repeat(condition), body)
@@ -364,7 +360,7 @@ impl Parser<'_> {
     fn abort(&mut self, open: &Token) -> Result<Control> {
         let normal = self.take(".");
         if normal {
-            let suffix = self.name()?;
+            let suffix = self.suffix()?;
             if !suffix.is("noerror") {
                 return Err(suffix.error(format!(
                     "Unsupported abort suffix '.{}' (expected '.noError')",
@@ -390,6 +386,10 @@ impl Parser<'_> {
             let comma = self.take(",");
             if self.end() || self.at(";") || self.at(")") || !comma && self.keyword() {
                 break;
+            }
+            if !comma {
+                // "s = 2" would pass for a comparison.
+                self.refuse_statement(self.pos, false)?;
             }
             items.push(self.expr(0, 0)?);
         }
