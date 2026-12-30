@@ -249,6 +249,20 @@ impl Form {
                 "signpower() needs a constant exponent above 0 inside an equation",
             ));
         }
+        // Finite factors can overflow before they meet a variable.
+        if op == Op::Mul
+            && self.constant().is_some() != other.constant().is_some()
+            && let Some(x) = self.constant().or(other.constant())
+            && !x.is_finite()
+        {
+            return Err(Diagnostic::eval(
+                line,
+                format!(
+                    "Non-finite numeric value ({}) in expression",
+                    arithmetic::repr(x)
+                ),
+            ));
+        }
         Ok(match (self, other) {
             (Linear(a), Linear(b)) if matches!(op, Op::Add | Op::Sub) => {
                 Linear(a.add(b, op == Op::Sub))

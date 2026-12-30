@@ -104,7 +104,7 @@ impl Model<'_> {
         s: &Solve,
     ) -> Option<Solution> {
         let x = &candidate.primal;
-        let mut sizes = large_units(self.p, x);
+        let mut sizes = large_units(self.p, x, 1);
         // The built-in solver is the second opinion on IPOPT and is
         // always there. The reverse needs the library.
         let builtin = candidate.solver == "ipopt";

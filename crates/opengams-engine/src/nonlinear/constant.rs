@@ -64,7 +64,7 @@ impl System {
             } else {
                 limit.iterations
             };
-            let c = self.candidate(p, start, false)?;
+            let c = self.root(p, s, start)?;
             if round == 0 {
                 resume = self.iterations >= 50;
             }

@@ -6,26 +6,6 @@ use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::residual::ulp;
 
-/// Refine what IPOPT found, with the budget its search has left. A small
-/// model keeps its verdict unless a check in the original units
-/// contradicts it. A refused point needs a second solver to agree.
-pub(crate) fn refine(
-    p: &crate::generate::Problem,
-    solve: &Solve,
-    first: Solution,
-    seconds: f64,
-) -> Result<Solution> {
-    let clock = Clock {
-        started: std::time::Instant::now(),
-        seconds,
-    };
-    let limit = p.options.get("iterlim").copied().unwrap_or(100_000.) as i32;
-    if first.iterations >= limit || clock.expired() {
-        return Ok(first);
-    }
-    Model::new(p, solve.maximize).refine(first, &clock, limit, solve)
-}
-
 struct Refinement<'a> {
     model: &'a Model<'a>,
     clock: &'a Clock,
@@ -202,7 +182,7 @@ impl Refinement<'_> {
         let m = self.model;
         let linear = !self.ipopt && m.p.rows.iter().all(|r| r.affine.is_some());
         if !linear && sizes.is_empty() {
-            sizes = large_units(m.p, start);
+            sizes = large_units(m.p, start, 1);
         }
         let mut retry = Retry::new(m, start, sizes, Scale::Start)?;
         let solution = if linear {

@@ -13,8 +13,9 @@ mod prices;
 mod ray;
 mod refine;
 mod rounding;
+mod saddle;
 mod stationarity;
-use crate::proof::uncertainty;
+use crate::proof::{self, uncertainty};
 mod units;
 mod verify;
 
@@ -28,11 +29,11 @@ use box_search::Stop;
 pub(crate) use confirm::smooth;
 use objective::Objective;
 pub(crate) use offsets::Offsets;
-pub(crate) use refine::{escape_plateau, refine};
+pub(crate) use refine::escape_plateau;
 use stationarity::Movement;
 use std::time::Instant;
 use units::{Coordinates, Point};
-pub(crate) use units::{ObjectiveScale, ObjectiveUnits};
+pub(crate) use units::{ObjectiveScale, ObjectiveUnits, Sizes, change_units, large_units};
 
 struct Clock {
     started: Instant,
@@ -351,7 +352,7 @@ impl<'a> Model<'a> {
             if v.raw < 1e-3
                 && v.scaled < 1e-3
                 && (inner == Stop::Diverging || x.iter().any(|a| a.abs() > 1e9))
-                && self.blowup(&x, &objective, initial.f, inner)
+                && self.blowup(&x, &objective, initial.f, inner, clock)
             {
                 unbounded = true;
                 break;
@@ -535,6 +536,50 @@ impl Model<'_> {
     }
 }
 
+/// Refine what another solver found in the original units, with the
+/// budget its search has left. An inconclusive check leaves its verdict,
+/// unless a feasible point refutes it: a small residual in the optimality
+/// equations can hide a real gain along a nearly flat direction. A point
+/// that replaces the first one has passed all checks of this solver.
+pub(crate) fn refined(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
+    let limit = p.options.get("iterlim").copied().unwrap_or(100000.) as i32;
+    if first.primal.len() != p.cols.len() || first.iterations >= limit || seconds <= 0. {
+        return first;
+    }
+    let clock = Clock {
+        started: Instant::now(),
+        seconds,
+    };
+    let m = Model::new(p, s.maximize);
+    if m.obj.row.is_none() {
+        return first;
+    }
+    let mut out = m.refine(first.clone(), &clock, limit, s).unwrap_or(first);
+    if out.model_status == 2 && m.improving_direction(&out, &clock) {
+        out.model_status = 7;
+        out.solve_status = 4;
+    }
+    out
+}
+
+impl Model<'_> {
+    /// A feasible witness refutes the proposed optimum even if the
+    /// second search itself will not finish.
+    fn improving_direction(&self, solution: &Solution, clock: &Clock) -> bool {
+        let x = &solution.primal;
+        if let Some(error) = self.balance_error(x, &solution.duals)
+            && error > 0.
+        {
+            return self
+                .centered_value(x)
+                .is_some_and(|value| error > TOL * value.abs().max(1.));
+        }
+        self.nearby(x, clock).is_some_and(|trial| {
+            self.improves(x, &trial, TOL) == Some(true) && verify::supports(self.p, &trial)
+        })
+    }
+}
+
 pub(crate) fn supported(p: &Problem, x: &[f64]) -> bool {
     x.len() == p.cols.len() && verify::supports(p, x)
 }
@@ -599,8 +644,9 @@ fn solve_inner(p: &Problem, s: &Solve, refine: bool) -> Result<Solution> {
     }
     // Refined and rescaled candidates need the same final check in
     // original units. First-order stationarity alone also holds at saddles.
-    if solution.model_status == 2
-        && Model::new(p, s.maximize).box_curvature(&solution.primal, &clock, s.line) != Some(true)
+    if !proof::quadratic::supports(p, &solution)
+        || solution.model_status == 2
+            && Model::new(p, s.maximize).minimum(&solution, &clock, s.line) != Some(true)
     {
         solution.model_status = 7;
         solution.solve_status = if clock.expired() { 3 } else { 4 };

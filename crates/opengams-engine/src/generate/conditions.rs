@@ -140,13 +140,18 @@ impl Builder<'_> {
         if !computes(rt, a) && b.is_none_or(|b| !computes(rt, b)) {
             return Ok(found);
         }
+        // Its sides may be infinite, unlike operands of the equation.
         let start = ops.len();
-        self.expr(rt, a, env, ops)?;
-        if let Some(b) = b {
-            self.expr(rt, b, env, ops)?;
-        } else {
-            ops.push(Step::Number(0.));
-        }
+        let outer = std::mem::replace(&mut self.inside_data, true);
+        let built = self.expr(rt, a, env, ops).and_then(|()| match b {
+            Some(b) => self.expr(rt, b, env, ops),
+            None => {
+                ops.push(Step::Number(0.));
+                Ok(())
+            }
+        });
+        self.inside_data = outer;
+        built?;
         ops.push(Step::Binary(Op::Sub));
         self.constants.check_condition(&ops[start..], op, found);
         self.truncate(ops, start);
@@ -250,6 +255,10 @@ mod tests {
             "ifthen(0.5+0.5=1,0,1)",
             "sum(i$(ord(i)+1<1),1)",
             "1$(1.25-1.25)",
+            "1$(x.up-1 < inf)",
+            "1$(x.up+1 = inf)-1",
+            "1$(x.up-x.lo > 3)-1",
+            "1$(x.up/2 < 3)",
         ] {
             let v = solve(expr);
             assert_eq!(v["solves"][0]["model_status"], 1, "{expr}: {v}");

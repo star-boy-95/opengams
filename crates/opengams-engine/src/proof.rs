@@ -29,7 +29,9 @@ pub(crate) use feasibility::{RowLimits, RowSlack};
 pub(crate) mod uncertainty;
 
 mod constants;
-pub(crate) use constants::Decisions;
+#[cfg(feature = "native")]
+pub(crate) use constants::without_constant_rows;
+pub(crate) use constants::{Decisions, sign};
 
 /// Find an affine equality that still fixes the objective after fixing
 /// columns and reconstructing all coefficients of the original equation.

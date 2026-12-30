@@ -2,8 +2,9 @@
 //! available. A zero *collected* coefficient need not be zero as written.
 //! Repeated uses of the same column have the same value throughout.
 use super::{Exact, Step, interval_of};
+use crate::arithmetic::Op;
 use crate::error::{Diagnostic, Result};
-use crate::generate::{Column, Problem};
+use crate::generate::{Column, Problem, Row};
 use crate::results::Solution;
 use num_traits::{Signed, ToPrimitive, Zero};
 
@@ -12,6 +13,9 @@ pub(crate) struct Decisions {
     pub infeasible: bool,
     /// A dropped row that could not be decided. It can only remove points.
     uncertain: bool,
+    /// A coefficient or constant is a convention such as INF - INF = 0.
+    /// No statement about the model can then be proved.
+    undefined: bool,
     /// The sign of a written condition is unknown, so rows or terms may
     /// be missing from the generated model or wrongly included in it.
     condition: bool,
@@ -91,6 +95,108 @@ fn bounds(ops: &[Step], cols: &[Column]) -> Option<[f64; 2]> {
     })
 }
 
+/// The provable sign of an operand without variables, 1 or -1.
+pub(crate) fn sign(ops: &[Step]) -> Option<f64> {
+    match bounds(ops, &[])? {
+        [lo, _] if lo > 0. => Some(1.),
+        [_, hi] if hi < 0. => Some(-1.),
+        _ => None,
+    }
+}
+
+/// Remove data infinities from a comparison `a - b` before the finite
+/// checks. An infinity as written absorbs any finite operand, however it
+/// was rounded. Return None where the result is undefined or depends on
+/// the sign of an operand that cannot be settled.
+fn extended_difference(ops: &[Step]) -> Option<[f64; 2]> {
+    enum Part {
+        // The operations of a finite operand start here in the output.
+        Finite(usize),
+        Infinite(f64),
+    }
+    use Part::{Finite, Infinite};
+    let (&Step::Binary(Op::Sub), ops) = ops.split_last()? else {
+        return None;
+    };
+    let mut out: Vec<Step> = Vec::with_capacity(ops.len());
+    let mut stack: Vec<Part> = Vec::new();
+    for &step in ops {
+        if let Step::Number(v) = step {
+            if v.is_nan() {
+                return None;
+            }
+            stack.push(if v.is_infinite() {
+                Infinite(v)
+            } else {
+                out.push(step);
+                Finite(out.len() - 1)
+            });
+            continue;
+        }
+        let args = stack.split_off(stack.len().checked_sub(step.arity())?);
+        if let Some(start) = args.iter().try_fold(out.len(), |first, a| match a {
+            Finite(i) => Some(first.min(*i)),
+            Infinite(_) => None,
+        }) {
+            out.push(step);
+            stack.push(Finite(start));
+            continue;
+        }
+        let part = match (step, args.as_slice()) {
+            (Step::Neg, [Infinite(a)]) => Infinite(-a),
+            (Step::Function("abs" | "sqr"), [Infinite(_)]) => Infinite(f64::INFINITY),
+            (Step::Binary(op), [a, b]) => {
+                // The finite operand must have a value as written.
+                let mut finite = |i: usize| {
+                    let ends = bounds(&out[i..], &[])?;
+                    out.truncate(i);
+                    ends.iter().all(|v| v.is_finite()).then_some(ends)
+                };
+                match (op, a, b) {
+                    (Op::Add, Infinite(a), Infinite(b)) if a == b => Infinite(*a),
+                    (Op::Sub, Infinite(a), Infinite(b)) if a != b => Infinite(*a),
+                    (Op::Mul, Infinite(a), Infinite(b)) => Infinite(a * b),
+                    (Op::Add | Op::Sub, Infinite(v), &Finite(i)) => {
+                        finite(i)?;
+                        Infinite(*v)
+                    }
+                    (Op::Add | Op::Sub, &Finite(i), Infinite(v)) => {
+                        finite(i)?;
+                        Infinite(if op == Op::Add { *v } else { -v })
+                    }
+                    (Op::Mul | Op::Div, Infinite(v), &Finite(i))
+                    | (Op::Mul, &Finite(i), Infinite(v)) => {
+                        let [lo, hi] = finite(i)?;
+                        if lo <= 0. && hi >= 0. {
+                            return None;
+                        }
+                        Infinite(v * lo.signum())
+                    }
+                    (Op::Div, &Finite(i), Infinite(_)) => {
+                        finite(i)?;
+                        out.push(Step::Number(0.));
+                        Finite(i)
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        stack.push(part);
+    }
+    match stack.as_slice() {
+        [Infinite(a), Infinite(b)] if a == b => Some([0.; 2]),
+        [Infinite(a), Infinite(_)] => Some([*a; 2]),
+        [Infinite(a), Finite(i)] => bounds(&out[*i..], &[]).map(|_| [*a; 2]),
+        [Finite(i), Infinite(b)] => bounds(&out[*i..], &[]).map(|_| [-b; 2]),
+        [Finite(_), Finite(_)] => {
+            out.push(Step::Binary(Op::Sub));
+            bounds(&out, &[])
+        }
+        _ => None,
+    }
+}
+
 /// Rounding the decimals of a program can unbalance a constant row that
 /// holds exactly as written. Decide it for the decimals, without a
 /// tolerance. A column that is not fixed must cancel completely.
@@ -102,6 +208,44 @@ fn holds_as_written(sense: &str, ops: &[Step], cols: &[Column]) -> bool {
         })
     });
     value.is_some_and(|v| !super::violates(sense, &v, &super::Q::zero()))
+}
+
+/// Only fixed columns are left in the collected row.
+fn constant(p: &Problem, row: &Row) -> bool {
+    let fixed = |j: usize| p.cols[j].lo == p.cols[j].up;
+    if let Some(a) = &row.affine {
+        a.terms.keys().all(|&j| fixed(j))
+    } else {
+        row.folded.iter().all(|step| match *step {
+            Step::Column(j) => fixed(j),
+            Step::Absent(_) => false,
+            _ => true,
+        })
+    }
+}
+
+/// IPOPT counts an equation without a free column against the degrees
+/// of freedom. Leave out those that hold as written for every value
+/// within the bounds. The result has no such row and none is lost
+/// silently: a free row still has its level and needs a value.
+#[cfg(feature = "native")]
+pub(crate) fn without_constant_rows(p: &Problem) -> Option<Problem> {
+    let mut rest = p.clone();
+    let mut changed = false;
+    for (row, new) in p.rows.iter().zip(&mut rest.rows) {
+        if row.sense == "e"
+            && row.pair.is_none()
+            && constant(p, row)
+            && matches!(
+                holds(row.sense, bounds(&row.expression, &p.cols)),
+                Verdict::Holds(_)
+            )
+        {
+            new.sense = "n";
+            changed = true;
+        }
+    }
+    changed.then_some(rest)
 }
 
 fn gap_text(gap: f64) -> String {
@@ -125,7 +269,15 @@ impl Decisions {
     /// Sign of the difference in the original comparison. An interval
     /// containing zero cannot decide a branch unless it is a singleton.
     pub(crate) fn check_condition(&mut self, ops: &[Step], op: crate::arithmetic::Op, found: bool) {
-        let settled = bounds(ops, &[]).is_some_and(|[lo, hi]| {
+        let difference = if ops
+            .iter()
+            .any(|s| matches!(s, Step::Number(v) if v.is_infinite()))
+        {
+            extended_difference(ops)
+        } else {
+            bounds(ops, &[])
+        };
+        let settled = difference.is_some_and(|[lo, hi]| {
             if lo <= 0. && hi >= 0. && lo < hi {
                 return false;
             }
@@ -145,6 +297,10 @@ impl Decisions {
             })
         };
         self.condition |= !settled && !written();
+    }
+
+    pub fn undefined(&mut self) {
+        self.undefined = true;
     }
 
     pub fn eliminated(
@@ -180,17 +336,7 @@ impl Decisions {
             if row.sense == "n" || row.pair.is_some() {
                 continue;
             }
-            let fixed_column = |j: usize| p.cols[j].lo == p.cols[j].up;
-            let constant = if let Some(a) = &row.affine {
-                a.terms.keys().all(|&j| fixed_column(j))
-            } else {
-                row.folded.iter().all(|step| match *step {
-                    Step::Column(j) => fixed_column(j),
-                    Step::Absent(_) => false,
-                    _ => true,
-                })
-            };
-            if !constant {
+            if !constant(p, row) {
                 continue;
             }
             match holds(row.sense, bounds(&row.expression, &p.cols)) {
@@ -237,8 +383,9 @@ impl Decisions {
         }
         let mut out = candidate?;
         let unknown = match out.model_status {
-            1 | 2 | 3 | 8 | 16 => self.uncertain || self.condition,
-            4 | 5 | 10 => self.condition,
+            1 | 2 | 3 | 8 | 16 => self.uncertain || self.condition || self.undefined,
+            4 | 5 | 10 => self.condition || self.undefined,
+            17..=19 => self.undefined,
             _ => false,
         };
         if unknown {
@@ -256,7 +403,6 @@ impl Decisions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::arithmetic::Op;
     use Step::{Binary, Function, Number};
 
     #[test]
@@ -301,6 +447,27 @@ mod tests {
         let sub = Binary(Op::Sub);
         assert_eq!(bounds(&[x, x, sub, sqrt], &cols), Some([0., 0.]));
         assert!(bounds(&[x, sqrt, x, sqrt, sub], &cols).is_none());
+    }
+    #[test]
+    fn written_infinities_settle_a_comparison() {
+        let inf = Number(f64::INFINITY);
+        let (add, sub) = (Binary(Op::Add), Binary(Op::Sub));
+        let (mul, div) = (Binary(Op::Mul), Binary(Op::Div));
+        let one = Number(1.);
+        let check = |ops: &[Step]| extended_difference(ops);
+        assert_eq!(check(&[inf, one, add, inf, sub]), Some([0., 0.]));
+        assert_eq!(
+            check(&[inf, one, sub, Number(3.), sub]),
+            Some([f64::INFINITY; 2])
+        );
+        assert_eq!(
+            check(&[one, inf, Number(-2.), mul, sub]),
+            Some([f64::INFINITY; 2])
+        );
+        assert_eq!(check(&[one, inf, div, one, sub]), Some([-1., -1.]));
+        // Undefined, or the sign of a cancelled factor is unknown.
+        assert!(check(&[inf, inf, sub, one, sub]).is_none());
+        assert!(check(&[inf, one, one, sub, mul, one, sub]).is_none());
     }
     #[test]
     fn lost_units_do_not_cross_discontinuities() {

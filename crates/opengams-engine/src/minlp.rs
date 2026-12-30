@@ -241,18 +241,36 @@ impl Search<'_> {
         if !value.is_finite() {
             return 1.;
         }
-        let rounding = 1e-13 * value + 4. * ulp(best.value);
-        value.max(1.).min(width).max(rounding / TOL)
+        value
+            .max(1.)
+            .min(width)
+            .max(self.rounding(best.value) / TOL)
+    }
+
+    /// Rounding of an objective value, without its constant.
+    fn rounding(&self, best: f64) -> f64 {
+        let offset = self.definition.as_ref().map_or(0., |d| d.offset);
+        1e-13 * (self.sign * best - offset).abs() + 4. * ulp(best)
+    }
+
+    /// The gap that the user allows, and no less than the bounds resolve.
+    fn allowance(&self, best: f64) -> f64 {
+        self.optca
+            .max(self.optcr * best.abs())
+            .max(1e-9 * self.scale())
     }
 
     fn enough(&self, bound: f64) -> bool {
         self.best.as_ref().is_some_and(|best| {
-            let allowance = self
-                .optca
-                .max(self.optcr * best.value.abs())
-                .max(1e-9 * self.scale());
-            bound.is_finite() && bound >= best.value - allowance
+            bound.is_finite() && bound >= best.value - self.allowance(best.value)
         })
+    }
+
+    /// The largest gap of a proven optimum. A generous optcr ends the
+    /// search, but proves nothing. A strict one also binds the proof.
+    fn proven(&self, best: f64) -> f64 {
+        let user = self.allowance(best).max(self.rounding(best));
+        user.min(TOL * self.scale())
     }
 
     fn is_fixed(&self, bounds: &[Span]) -> bool {
@@ -603,6 +621,7 @@ impl Search<'_> {
         };
         if self.best.is_some() {
             let tolerance = TOL * self.scale();
+            let proven = self.best.as_ref().map_or(0., |b| self.proven(b.value));
             let best = self
                 .best
                 .take()
@@ -620,7 +639,7 @@ impl Search<'_> {
             if conflict {
                 out.model_status = 7;
                 out.solve_status = 4;
-            } else if !open && gap.is_finite() && gap <= tolerance {
+            } else if !open && gap.is_finite() && gap <= proven {
                 out.model_status = 1;
             } else if let Some(interrupt) = limit {
                 out.model_status = 8;

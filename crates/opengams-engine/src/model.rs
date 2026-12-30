@@ -95,7 +95,7 @@ impl Model {
 }
 #[derive(Default)]
 pub struct Models<'a> {
-    pub list: BTreeMap<String, Model>,
+    pub list: crate::symbols::Table<Model>,
     pub order: Vec<String>,
     pub definitions: BTreeMap<String, &'a Equation>,
 }
@@ -266,7 +266,10 @@ impl Runtime<'_> {
             .get_mut(&r.name)
             .ok_or_else(|| Diagnostic::gap(line, "unknown model"))?;
         if !r.args.is_empty() {
-            return Err(Diagnostic::gap(line, "indexed model option"));
+            return Err(Diagnostic::eval(
+                line,
+                format!("Model attribute {}.{} cannot be indexed", r.name, r.attr),
+            ));
         }
         let attr = r.attr.as_str();
         let result = result_attr(attr);
@@ -497,7 +500,12 @@ impl Solver {
             "nlp" | "dnlp" | "qcp" | "cns" | "rminlp" | "rmiqcp"
         ) && matches!(requested, "ipopt" | "auto")
         {
-            return crate::nonlinear::solve(p, stmt, requested == "auto", self.targets);
+            return crate::nonlinear::solve_with_restarts(
+                p,
+                stmt,
+                requested == "auto",
+                self.targets,
+            );
         }
         #[cfg(feature = "native")]
         if matches!(stmt.kind.as_str(), "minlp" | "miqcp") && matches!(requested, "minlp" | "auto")

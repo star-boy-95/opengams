@@ -2,6 +2,7 @@
 //! use. The objective, when present, is column zero.
 mod conditions;
 mod heads;
+mod infinite;
 mod matching;
 mod order;
 use crate::index::reads;
@@ -34,13 +35,7 @@ impl Column {
     // Infinite endpoints are valid only on their open side. Finite
     // contradictory bounds are passed to the chosen solver for a verdict.
     fn invalid(&self) -> Option<String> {
-        let show = |v: f64| {
-            if v.is_nan() {
-                "nan".to_owned()
-            } else {
-                crate::arithmetic::repr(v)
-            }
-        };
+        let show = crate::arithmetic::repr;
         if self.lo.is_nan() || self.up.is_nan() {
             Some(format!(
                 "NaN bound ([{}, {}])",
@@ -208,6 +203,10 @@ struct Builder<'a> {
     lookup: HashMap<String, HashMap<Key, usize>>,
     hold: bool,
     checking_omitted: bool,
+    /// Within a maximal operand without variables, or a condition.
+    inside_data: bool,
+    /// Whether an operand of this row has no provable value.
+    undefined_row: bool,
     instructions: usize,
     varying: Vec<bool>,
     planner: order::Planner,
@@ -434,18 +433,35 @@ impl<'a> Builder<'a> {
     fn expr(&mut self, rt: &Runtime<'_>, id: Id, env: &Env, ops: &mut Vec<Step>) -> Result<()> {
         let node = &rt.program.exprs[id];
         let line = node.line;
-        if self.checking_omitted && !self.varying[id] {
-            // Validate each maximal data operand under its own guards.
-            // Extended arithmetic can turn an infinite intermediate
-            // into a finite result, for example INF - INF. This operand
-            // will never be part of a candidate or its verification.
+        if !self.inside_data && !self.varying[id] {
+            // Validate each maximal data operand under its own guards
+            // and before the operands after it. Extended arithmetic can
+            // turn an infinite intermediate into a finite result, for
+            // example INF - INF.
             let start = ops.len();
-            self.checking_omitted = false;
-            self.expr(rt, id, env, ops)?;
-            self.checking_omitted = true;
-            let value = algebra::activity::constant(&ops[start..], line)?;
-            self.truncate(ops, start);
-            ops.push(Step::Number(value));
+            self.inside_data = true;
+            let built = self.expr(rt, id, env, ops);
+            self.inside_data = false;
+            built.map_err(|why| data_error(rt, id, env, line).unwrap_or(why))?;
+            let value = match ops[start..] {
+                [Step::Number(x)] if x.is_finite() => x,
+                _ => match algebra::activity::constant(&ops[start..], line) {
+                    Ok(x) => x,
+                    Err(why) => match data_error(rt, id, env, line) {
+                        Some(first) => return Err(first),
+                        None if self.checking_omitted => return Err(why),
+                        None => return Ok(()),
+                    },
+                },
+            };
+            if self.checking_omitted {
+                // An operand of an omitted term will never be part of a
+                // candidate or its verification.
+                self.truncate(ops, start);
+                ops.push(Step::Number(value));
+            } else {
+                self.settle_infinite(ops, start, value);
+            }
             return Ok(());
         }
         self.instructions += match &node.expr {
@@ -830,6 +846,7 @@ impl<'a> Builder<'a> {
             }
             let mut expression = Vec::new();
             self.reductions.clear();
+            self.undefined_row = false;
             // Drop only the infinite side of a bound. Keep the finite
             // expression for the reported activity and its domain checks.
             let mut sense = eq.relation;
@@ -896,7 +913,7 @@ impl<'a> Builder<'a> {
                     ));
                 }
                 if a.terms.is_empty() && self.hold && !matched {
-                    if sense == "n" {
+                    if sense == "n" || self.undefined_row {
                         return Ok(());
                     }
                     return self.eliminated(expression, sense, line, &full(&rt.labels, name, &key));
@@ -929,6 +946,15 @@ impl<'a> Builder<'a> {
             });
             Ok(())
         })
+    }
+}
+/// The first error of a data operand, in the order of data statements.
+/// Its value itself is an error unless it is finite.
+fn data_error(rt: &Runtime<'_>, id: Id, env: &Env, line: usize) -> Option<Diagnostic> {
+    match rt.eval(id, env) {
+        Ok(x) if x.is_finite() => None,
+        Ok(x) => Some(algebra::activity::nonfinite(x, line)),
+        Err(why) => Some(why),
     }
 }
 fn unary(name: &str) -> Option<&'static str> {

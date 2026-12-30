@@ -28,18 +28,25 @@ type BinaryFn = unsafe extern "C" fn(*mut Raw, *const Raw, *const Raw, c_int) ->
 type SetStr = unsafe extern "C" fn(*mut Raw, *const c_char, c_int, c_int) -> c_int;
 type GetStr =
     unsafe extern "C" fn(*mut c_char, *mut c_long, c_int, usize, *const Raw, c_int) -> *mut c_char;
+type Init = unsafe extern "C" fn(*mut Raw, c_long);
+type Clear = unsafe extern "C" fn(*mut Raw);
+type Get = unsafe extern "C" fn(*const Raw, c_int) -> f64;
+type Set = unsafe extern "C" fn(*mut Raw, f64, c_int) -> c_int;
 type Pred = unsafe extern "C" fn(*const Raw) -> c_int;
 
 struct Api {
-    init: unsafe extern "C" fn(*mut Raw, c_long),
-    clear: unsafe extern "C" fn(*mut Raw),
-    get: unsafe extern "C" fn(*const Raw, c_int) -> f64,
-    set: unsafe extern "C" fn(*mut Raw, f64, c_int) -> c_int,
+    init: Init,
+    clear: Clear,
+    get: Get,
+    set: Set,
+    free_cache: unsafe extern "C" fn(),
     read_decimal: SetStr,
     write_decimal: GetStr,
     number: Pred,
     integer: Pred,
     cmp: unsafe extern "C" fn(*const Raw, *const Raw) -> c_int,
+    copy: UnaryFn,
+    next_above: unsafe extern "C" fn(*mut Raw),
     unary: [UnaryFn; Unary::COUNT],
     binary: [BinaryFn; Binary::COUNT],
 }
@@ -109,6 +116,40 @@ fn load() -> Option<Api> {
             }
         }};
     }
+    let version = function!(c"mpfr_get_version", unsafe extern "C" fn() -> *const c_char);
+    let threads = function!(c"mpfr_buildopt_tls_p", unsafe extern "C" fn() -> c_int);
+    let precision = function!(c"mpfr_get_prec", unsafe extern "C" fn(*const Raw) -> c_long);
+    let init = function!(c"mpfr_init2", Init);
+    let clear = function!(c"mpfr_clear", Clear);
+    let set = function!(c"mpfr_set_d", Set);
+    // SAFETY: the version is a static string. The number is written only
+    // through the library and compared with the layout assumed above. The
+    // spare words keep a larger object within the same allocation.
+    let supported = unsafe {
+        let text = version();
+        let mut raw = [const { MaybeUninit::<Raw>::zeroed() }; 2];
+        let number = raw.as_mut_ptr().cast::<Raw>();
+        init(number, 64);
+        set(number, -6., 0);
+        let layout = (*number).precision == 64
+            && precision(number) == 64
+            && (*number).sign == -1
+            && (*number).exponent == 3
+            && !(*number).limbs.is_null()
+            && *(*number).limbs == 3 << 62;
+        clear(number);
+        // Worker threads evaluate at the same time, each with flags and
+        // caches of its own.
+        layout
+            && !text.is_null()
+            && std::ffi::CStr::from_ptr(text).to_bytes().starts_with(b"4.")
+            && threads() != 0
+    };
+    if !supported {
+        // SAFETY: no function pointer of this library is kept.
+        unsafe { libc::dlclose(handle) };
+        return None;
+    }
     let mut unary = [function!(Unary::NAMES[0], UnaryFn); Unary::COUNT];
     let mut binary = [function!(Binary::NAMES[0], BinaryFn); Binary::COUNT];
     for (f, name) in unary.iter_mut().zip(Unary::NAMES) {
@@ -118,16 +159,11 @@ fn load() -> Option<Api> {
         *f = function!(name, BinaryFn);
     }
     Some(Api {
-        init: function!(c"mpfr_init2", unsafe extern "C" fn(*mut Raw, c_long)),
-        clear: function!(c"mpfr_clear", unsafe extern "C" fn(*mut Raw)),
-        set: function!(
-            c"mpfr_set_d",
-            unsafe extern "C" fn(*mut Raw, f64, c_int) -> c_int
-        ),
-        get: function!(
-            c"mpfr_get_d",
-            unsafe extern "C" fn(*const Raw, c_int) -> f64
-        ),
+        init,
+        clear,
+        set,
+        get: function!(c"mpfr_get_d", Get),
+        free_cache: function!(c"mpfr_free_cache", unsafe extern "C" fn()),
         read_decimal: function!(c"mpfr_set_str", SetStr),
         write_decimal: function!(c"mpfr_get_str", GetStr),
         number: function!(c"mpfr_number_p", Pred),
@@ -136,6 +172,8 @@ fn load() -> Option<Api> {
             c"mpfr_cmp",
             unsafe extern "C" fn(*const Raw, *const Raw) -> c_int
         ),
+        copy: function!(c"mpfr_set", UnaryFn),
+        next_above: function!(c"mpfr_nextabove", unsafe extern "C" fn(*mut Raw)),
         unary,
         binary,
     })
@@ -144,6 +182,19 @@ fn load() -> Option<Api> {
 static LIBRARY: OnceLock<Option<Api>> = OnceLock::new();
 pub fn available() -> bool {
     LIBRARY.get_or_init(load).is_some()
+}
+
+/// MPFR keeps constants such as log(2) for each thread until asked to
+/// release them.
+struct Cache(&'static Api);
+impl Drop for Cache {
+    fn drop(&mut self) {
+        // SAFETY: the library stays loaded. Later calls refill the cache.
+        unsafe { (self.0.free_cache)() }
+    }
+}
+thread_local! {
+    static CACHE: std::cell::OnceCell<Cache> = const { std::cell::OnceCell::new() };
 }
 
 pub struct Real {
@@ -160,6 +211,10 @@ impl Drop for Real {
 
 impl Real {
     fn init(api: &'static Api, precision: c_long) -> Self {
+        // During the exit of a thread there is nothing left to register.
+        let _ = CACHE.try_with(|c| {
+            c.get_or_init(|| Cache(api));
+        });
         let mut raw = MaybeUninit::uninit();
         // SAFETY: raw has the correct size and alignment. The precision
         // was checked in new. init2 initializes the object, including its
@@ -199,27 +254,58 @@ impl Real {
         // SAFETY: self is live. Both enum values denote MPFR rounding modes.
         unsafe { (self.api.get)(&self.value, direction as c_int) }
     }
-    pub fn unary(&self, op: Unary, direction: Direction) -> Option<Self> {
+    fn apply_unary(&self, op: Unary, direction: Direction) -> (Self, c_int) {
         let mut out = Self::init(self.api, self.value.precision);
         // SAFETY: operands are initialized, with a distinct exclusive output.
-        unsafe {
-            (self.api.unary[op as usize])(&mut out.value, &self.value, direction as c_int);
-        }
-        out.finite()
+        let inexact = unsafe {
+            (self.api.unary[op as usize])(&mut out.value, &self.value, direction as c_int)
+        };
+        (out, inexact)
     }
-    pub fn binary(&self, op: Binary, rhs: &Self, direction: Direction) -> Option<Self> {
+    fn apply_binary(&self, op: Binary, rhs: &Self, direction: Direction) -> (Self, c_int) {
         let mut out = Self::init(self.api, self.value.precision);
         // SAFETY: initialized input references are read-only and can alias one
         // another. Only the newly allocated result is writable.
-        unsafe {
+        let inexact = unsafe {
             (self.api.binary[op as usize])(
                 &mut out.value,
                 &self.value,
                 &rhs.value,
                 direction as c_int,
-            );
+            )
+        };
+        (out, inexact)
+    }
+    /// Every operation rounds correctly and reports whether it was exact.
+    /// An inexact value lies strictly between the result rounded down and
+    /// the next number, which is therefore the result rounded up.
+    fn both((lo, inexact): (Self, c_int)) -> Option<[Self; 2]> {
+        let lo = lo.finite()?;
+        let mut hi = Self::init(lo.api, lo.value.precision);
+        // SAFETY: both values are initialized and hi is exclusively owned.
+        // The precisions agree, so the copy is exact.
+        unsafe {
+            (lo.api.copy)(&mut hi.value, &lo.value, 0);
+            if inexact != 0 {
+                (lo.api.next_above)(&mut hi.value);
+            }
         }
-        out.finite()
+        Some([lo, hi.finite()?])
+    }
+    pub fn unary(&self, op: Unary, direction: Direction) -> Option<Self> {
+        self.apply_unary(op, direction).0.finite()
+    }
+    pub fn binary(&self, op: Binary, rhs: &Self, direction: Direction) -> Option<Self> {
+        self.apply_binary(op, rhs, direction).0.finite()
+    }
+    /// The results rounded down and up, for the cost of one evaluation.
+    pub fn unary_bounds(&self, op: Unary) -> Option<[Self; 2]> {
+        Self::both(self.apply_unary(op, Direction::Down))
+    }
+    /// The results rounded down and up. An exact zero has the sign of
+    /// the first, which can differ from rounding a sum or difference up.
+    pub fn binary_bounds(&self, op: Binary, rhs: &Self) -> Option<[Self; 2]> {
+        Self::both(self.apply_binary(op, rhs, Direction::Down))
     }
 }
 
@@ -235,16 +321,15 @@ pub fn decimal_function(input: &str, operation: Unary, digits: usize) -> Option<
         return None;
     }
     let input = CString::new(input).ok()?;
-    let eval = |direction: Direction| {
+    let read = |direction: Direction| {
         let mut a = Real::new(0., 1024)?;
         // SAFETY: CString supplies a live, terminated input. The output
         // belongs exclusively to a and is initialized for this precision.
-        if unsafe { (a.api.read_decimal)(&mut a.value, input.as_ptr(), 10, direction as c_int) }
-            != 0
-        {
-            return None;
-        }
-        let y = a.finite()?.unary(operation, direction)?;
+        let status =
+            unsafe { (a.api.read_decimal)(&mut a.value, input.as_ptr(), 10, direction as c_int) };
+        if status != 0 { None } else { a.finite() }
+    };
+    let write = |y: &Real| {
         let mut exponent = 0;
         // mpfr_get_str needs space for n digits, a sign and a trailing
         // NUL. The rounding constant zero is nearest, with ties to even.
@@ -271,8 +356,17 @@ pub fn decimal_function(input: &str, operation: Unary, digits: usize) -> Option<
             i32::try_from(exponent).ok()?.checked_sub(digits as i32)?,
         ))
     };
-    let rounded = eval(Direction::Down)?;
-    (rounded == eval(Direction::Up)?).then_some(rounded)
+    let (a, b) = (read(Direction::Down)?, read(Direction::Up)?);
+    let [lo, hi] = if a.compare(&b).is_eq() {
+        a.unary_bounds(operation)?
+    } else {
+        [
+            a.unary(operation, Direction::Down)?,
+            b.unary(operation, Direction::Up)?,
+        ]
+    };
+    let rounded = write(&lo)?;
+    (rounded == write(&hi)?).then_some(rounded)
 }
 
 #[cfg(test)]
@@ -298,6 +392,55 @@ mod tests {
 
     use super::*;
     use Direction::*;
+    #[test]
+    fn paired_bounds_equal_two_directed_evaluations() {
+        if !available() {
+            return;
+        }
+        // Exact and inexact results of either sign, powers of two, and
+        // results outside the domain or the range of finite numbers.
+        let inputs = [
+            0., -0., 1., -1., 2., -2., 0.5, 3., -3., 0.1, -0.7, 1e-300, 1e300, 709.5, -745.,
+        ];
+        let same = |pair: Option<[Real; 2]>, lo: Option<Real>, hi: Option<Real>| {
+            let bits = |x: &Real, y: &Real| x.compare(y).is_eq();
+            match (pair, lo.zip(hi)) {
+                (Some([a, b]), Some((c, d))) => bits(&a, &c) && bits(&b, &d),
+                (None, None) => true,
+                _ => false,
+            }
+        };
+        for x in inputs.map(|x| Real::new(x, 160).unwrap()) {
+            use Unary::*;
+            for op in [
+                Neg, Abs, Sqrt, Exp, Log, Log10, Log2, Sin, Cos, Tan, Asin, Acos, Atan, Sinh, Cosh,
+                Tanh, Floor, Ceil, Round, Trunc, Erf, Erfc, Gamma, LogGamma, Digamma,
+            ] {
+                assert!(
+                    same(x.unary_bounds(op), x.unary(op, Down), x.unary(op, Up)),
+                    "{} {}",
+                    op as usize,
+                    x.double(Down)
+                );
+            }
+            for y in inputs.map(|y| Real::new(y, 160).unwrap()) {
+                use Binary::*;
+                for op in [Add, Sub, Mul, Div, Atan2, Pow, Min, Max] {
+                    assert!(
+                        same(
+                            x.binary_bounds(op, &y),
+                            x.binary(op, &y, Down),
+                            x.binary(op, &y, Up)
+                        ),
+                        "{} {} {}",
+                        op as usize,
+                        x.double(Down),
+                        y.double(Down)
+                    );
+                }
+            }
+        }
+    }
     #[test]
     fn exact_inputs_and_outward_endpoints() {
         assert!(Real::new(1.0, 52).is_none());

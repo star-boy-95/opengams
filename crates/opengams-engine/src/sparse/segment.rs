@@ -68,9 +68,7 @@ pub(super) fn compatible(rt: &Runtime<'_>, arg: &str, domain: &str, env: &Env) -
     if let Some(key) = env.get(arg) {
         return parent.contains(key);
     }
-    rt.set(arg).is_some_and(|s| {
-        s.elements.len() <= parent.elements.len() && s.elements.keys().all(|k| parent.contains(k))
-    })
+    rt.set(arg).is_some_and(|s| s.within(parent))
 }
 
 impl Domain {
