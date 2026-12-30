@@ -147,7 +147,7 @@ impl Runtime<'_> {
         })
     }
     pub(super) fn put_statement(&mut self, p: &Put, env: &Env) -> Result<()> {
-        if self.options.check_only {
+        if self.check_only {
             return Ok(());
         }
         if let Some(lines) = self.source.put_blocks.get(&p.line) {

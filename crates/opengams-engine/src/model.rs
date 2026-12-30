@@ -438,7 +438,7 @@ impl Runtime<'_> {
             .unwrap_or_default()
             + 1.;
         let generated = ready - start;
-        if !self.options.check_only && crate::grid::asynchronous(link) {
+        if !self.check_only && crate::grid::asynchronous(link) {
             let task = crate::grid::Task {
                 s: stmt.clone(),
                 p,
@@ -449,7 +449,7 @@ impl Runtime<'_> {
             };
             return self.submit(task, link);
         }
-        let result = if self.options.check_only {
+        let result = if self.check_only {
             crate::results::Solution::checked_model()
         } else {
             solver.solve(stmt, &mut p, &constants)?
