@@ -111,9 +111,12 @@ class Separable:
             shift = max(shift * 0.1, 1e-8)
             if moved.max() <= 1e-10 or t.is_quadratic and not near.any():
                 break
-        # The prices are only as exact as the largest cells. A smallest step onto the rows removes what is left.
-        for _ in range(3):
-            size = np.maximum(1.0, np.abs(x))
+        # The prices are only as exact as the largest cells. The step onto the rows that costs least removes the rest.
+        h = self.curvature(x)
+        if h is None:
+            return None
+        size = np.where(h > 0, 1.0 / np.sqrt(np.where(h > 0, h, 1.0)), np.maximum(1.0, np.abs(x)))
+        for _ in range(5):
             miss = t.constraints(x)[self.others]
             miss = np.where(miss > 0, np.where(np.isinf(cu), 0.0, miss), np.where(np.isinf(cl), 0.0, miss))
             free, off = (x > self.lb) & (x < self.ub), miss != 0
@@ -147,6 +150,7 @@ def _step(a: Any, miss: Any, cl: Any, cu: Any, g: Any, h: Any, lo: Any, up: Any,
     full = (width**2) @ inverse
     full[full == 0] = 1.0
     damping, best, idle = 1e-12, math.inf, 0
+    close: Any = None
     for _ in range(200):
         if time.perf_counter() >= deadline:
             return None
@@ -155,6 +159,12 @@ def _step(a: Any, miss: Any, cl: Any, cu: Any, g: Any, h: Any, lo: Any, up: Any,
         worst = float(np.max(np.abs(error) / (np.abs(miss) + width @ np.abs(d) + np.finfo(float).tiny), initial=0.0))
         idle = 0 if worst < 0.5 * best else idle + 1
         best = min(best, worst)
+        largest = float(np.abs(y).max(initial=0.0))
+        # Rows can contradict each other in the last digit of their constants. More steps only let the prices grow.
+        if close and (worst > 0.1 * close[0] or largest > 1e3 * close[1] > 0):
+            return close[2:]
+        if worst <= 1e-14:
+            close = worst, largest, d, y
         if worst <= 16 * np.finfo(float).eps or worst <= 1e-9 and idle >= 5:
             return d, y
         part = a[~held]

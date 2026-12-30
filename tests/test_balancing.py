@@ -43,6 +43,7 @@ class BalancingTests(unittest.TestCase):
 
     def test_far_from_the_optimum_every_point_looked_stationary(self):
         self.check(table(FAR, "relative"), 0.1996237026)
+        self.check(table({**FAR, (11, 11): 5.0}, "relative"), 0.1996237026)  # account 10 is empty
         if HAS_IPOPT:  # auglag takes seconds for each
             self.check(table(FAR, "relative", "$(ord(i) > 1)"), 0.1996237026)
             self.check(table(FAR, "relative", sense="max"), -0.1996237026)
@@ -79,6 +80,42 @@ class BalancingTests(unittest.TestCase):
         for kind in OBJECTIVES:
             result = run_gams(table(cells, kind, extra="x.up('0','1') = 9; x.lo('1',j) = 6; x.up('2','1') = 1;")).solves[-1].result
             self.assertIn(result.model_status, (INFEASIBLE, ModelStatus.INTERMEDIATE_INFEASIBLE)[:1 if HAS_IPOPT else 2], result.message)
+
+    @staticmethod
+    def with_totals(total: float, error: float, goal: str) -> str:
+        """The columns add up to more than the rows, by ``error``."""
+        half, more = total / 2, total + error
+        data = ", ".join(f"{pair} {half!r}" for pair in ("a.b", "a.c", "b.a", "b.d", "c.a", "c.d", "d.b", "d.c"))
+        return (f"Set i / a, b, c, d /; Alias (i, j); Parameter t(i,j) / {data} /, c(j) / a {more!r}, (b, c, d) {total!r} /; "
+                f"Positive Variable x(i,j); Variable z; Equations o, r(i), k(j); o.. z =e= sum((i,j)$t(i,j), {goal}); "
+                f"r(i).. sum(j$t(i,j), x(i,j)) =e= {total!r}; k(j).. sum(i$t(i,j), x(i,j)) =e= c(j); x.l(i,j) = t(i,j); "
+                "Model m / all /; option reslim = 10; Solve m using qcp min z;")
+
+    def test_totals_that_contradict_each_other_have_no_optimum(self):
+        """The ordinary check allows 1e-9 of a row, 0.1 for 1e8. That must not turn a contradiction into a proof."""
+        cases = ((1e4, 1e-3), (1e6, 1e-4), (1e8, 1e-3), (1e8, 5e-5)) if HAS_IPOPT else ((1e6, 1e-3),)
+        for goal in (OBJECTIVES["squares"], OBJECTIVES["relative"]):
+            for total, error in cases:
+                with self.subTest(goal=goal, total=total, error=error):
+                    source = self.with_totals(total, error, goal)
+                    result = run_gams("option qcp = ipopt;" * HAS_IPOPT + source).solves[-1].result
+                    self.assertFalse(result.is_optimal, result.message)
+        # As small as the tolerance of IPOPT, or as the last digits of a sum: solved as in every version
+        if HAS_IPOPT:
+            for total in (1e4, 1e6, 1e8):
+                for error in (0.0, 1e-7):
+                    with self.subTest(total=total, error=error):
+                        self.check(self.with_totals(total, error, OBJECTIVES["relative"]), 0.0)
+
+    def test_a_remainder_in_the_rows_counts_with_its_price(self):
+        """Two blocks of 1e8 are joined by two flows of 1e-3 only. These must be equal, but 3e-5 is nothing in the rows."""
+        r = random.Random(62)
+        cells = {(i + k, j + k): round(10 ** r.uniform(7, 8.4)) for k in (0, 3) for i in range(3) for j in range(3) if i != j}
+        cells.update({(0, 3): 0.001, (4, 1): 0.006})
+        solve = run_gams(table(cells, "relative").replace("option reslim", "option nlp = ipopt, reslim" if HAS_IPOPT else "option reslim")).solves[-1]
+        if solve.result.is_optimal:
+            x = {v.full_name: value for v, value in zip(solve.problem.variables, solve.result.primal)}
+            self.assertLess(abs(x["x(0,3)"] - x["x(4,1)"]), 1e-7)
 
     def test_infeasible_is_not_believed_without_a_linear_program(self):
         """Whatever a nonlinear solver says, a solution of the rows refutes it."""

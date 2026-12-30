@@ -516,10 +516,9 @@ class _Session:
         slopes = self._slopes(run)
         run.info["mult_x_L"] = np.where(point <= self.lb, np.maximum(slopes, 0.0), 0.0)
         run.info["mult_x_U"] = np.where(point >= self.ub, np.maximum(-slopes, 0.0), 0.0)
-        off = np.abs(prices[self.separable.others]).max(initial=0.0) * 1e-6  # what a row may be off by
         with np.errstate(all="ignore"):
-            proven = self._dual_bound(run, np.maximum(1.0, np.abs(point))) <= self._allowance(point) + off
-        return run if proven and is_solution(self.problem, point.tolist()) else None
+            proven = self._dual_bound(run, np.maximum(1.0, np.abs(point))) <= self._allowance(point)
+        return run if proven and is_solution(self.problem, point.tolist(), 1e-9, 1e-14) else None
 
     def fill(self, result: SolveResult, run: _Run) -> None:
         problem = self.problem
@@ -1184,14 +1183,16 @@ def recheck_minimum(
     return confirmed and best is run, session.found_descent and moved
 
 
-def is_solution(problem: OptimizationProblem, x: list[float]) -> bool:
-    """Whether x refutes that the model has no solution: large linear rows may be off by rounding only, not by 1e-9."""
+def is_solution(problem: OptimizationProblem, x: list[float], floor: float = 1e-7, share: float = 1e-12) -> bool:
+    """Whether the linear rows hold up to rounding. Their ordinary tolerance could hide that they contradict each other."""
     for eq in problem.equations:
         if eq.is_linear and eq.sense != EqSense.FREE:
             terms = [-eq.rhs, *(a * x[j] for j, a in eq.linear_coeffs.items())]
             excess = math.fsum(terms)
             excess = abs(excess) if eq.sense == EqSense.EQ else excess if eq.sense == EqSense.LE else -excess
-            if excess > max(1e-6, 1e-11 * max(map(abs, terms))):
+            # A cell that shrank to 0 still carries the rounding of what it was
+            size = max([*map(abs, terms), *(abs(a * problem.variables[j].initial) for j, a in eq.linear_coeffs.items())])
+            if excess > max(floor, share * size):
                 return False
     return verify_primal_feasibility(problem, x, feas_tol=1e-6)[0]
 

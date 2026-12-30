@@ -1421,7 +1421,7 @@ class SolverRegistry:
                 return result
         except (EvaluationError, ArithmeticError, ValueError, IndexError):
             return replace(
-                result, solve_status=SolveStatus.TERMINATED_BY_SOLVER, model_status=ModelStatus.INTERMEDIATE_INFEASIBLE,
+                result, solve_status=SolveStatus.TERMINATED_BY_SOLVER, model_status=ModelStatus.INTERMEDIATE_NONOPTIMAL,
                 message=f"{result.message}; but a linear program did not confirm that the equations have no solution")
         own = own_optimum(left, result, x)
         return own or replace(
