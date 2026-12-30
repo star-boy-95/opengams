@@ -229,7 +229,7 @@ class Native(unittest.TestCase):
             self.assertEqual(ours, python)
         notice = "Requested solver 'conopt' is not available; starting with 'ipopt' under automatic selection; "
         for value, ending in (
-            (4, "Locally optimal solution found"),
+            (4, "solved by 6 steps of Newton's method"),
             (-1, "No feasible point found near the start (largest violation = 1.000e+00)"),
         ):  # after the notice, Python repeats what IPOPT says
             ours, python = message(
