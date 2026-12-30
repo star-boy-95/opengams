@@ -728,13 +728,15 @@ impl<'a> Checker<'a> {
         let name = &s.name;
         self.visible(name, s.line)?;
         self.visible(&s.objective, s.line)?;
-        let Some(model) = self.models.list.get(name) else {
+        // The runtime knows more about these models, or refuses them.
+        let known = |_: &&_| !self.earlier.contains(name);
+        let Some(model) = self.models.list.get(name).filter(known) else {
+            let fields = self.symbols.iter();
+            let fields = fields.filter(|(_, s)| matches!(s.kind, SymbolKind::Var | SymbolKind::Eq));
+            self.given.extend(fields.map(|(n, _)| n.clone()));
             return Ok(());
         };
         self.given.insert(s.objective.clone());
-        if self.earlier.contains(name) {
-            return Ok(());
-        }
         for eq in &model.equations {
             if !self
                 .symbols
@@ -1062,5 +1064,12 @@ mod tests {
             });
             assert!(result["error"]["message"].as_str().unwrap().contains(code));
         }
+        // A solve of an unknown model is an error only when it runs.
+        let out = run(&Job {
+            source: "variable z; scalar r; solve m using lp min z; r = z.l;".into(),
+            ..Job::default()
+        });
+        let message = out["error"]["message"].as_str().unwrap();
+        assert!(!message.contains("141"), "{out}");
     }
 }
