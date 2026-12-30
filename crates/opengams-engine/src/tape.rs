@@ -7,9 +7,12 @@ pub(crate) mod compile;
 pub mod enclosure;
 mod execute;
 pub(crate) mod kernel;
+mod room;
 pub use crate::algebra::Step;
 pub use compile::Builder;
 pub use execute::Program;
+use room::Part;
+pub use room::Room;
 
 pub enum Node {
     Constant,
@@ -40,14 +43,25 @@ pub struct Schedule {
     pub pairs: Vec<[usize; 6]>,
 }
 
-// Decline large schedules before allocating unbounded outer products.
+// A list of this length is accepted on every machine.
 const LIMIT: usize = 4_000_000;
 
-pub fn schedule(n: usize, nodes: &[Node], level: &[usize], roots: &[usize]) -> Option<Schedule> {
+/// Without `second` the schedule has no Hessian. A solver of equations
+/// does not need it, and it can be the largest part. Nothing is allocated
+/// that `room` does not have.
+pub fn schedule(
+    n: usize,
+    nodes: &[Node],
+    level: &[usize],
+    roots: &[usize],
+    second: bool,
+    room: &mut Room,
+) -> Option<Schedule> {
     let size = nodes.len();
-    if size != level.len() || n > size || size > LIMIT {
+    if size != level.len() || n > size {
         return None;
     }
+    room.take(Part::Nodes, size)?;
     let mut result = Schedule {
         slots: n,
         quadratic: true,
@@ -69,9 +83,7 @@ pub fn schedule(n: usize, nodes: &[Node], level: &[usize], roots: &[usize]) -> O
             }
             let source = &previous[child];
             edges += source.len();
-            if edges > LIMIT {
-                return None;
-            }
+            room.take(Part::Edges, edges)?;
             let forward = result.forward.entry(level[i]).or_default();
             for &(col, slot) in source {
                 if latest[col] < first {
@@ -123,9 +135,7 @@ pub fn schedule(n: usize, nodes: &[Node], level: &[usize], roots: &[usize]) -> O
     }
     for (row, &root) in roots.iter().enumerate() {
         let entries = slots.get(root)?;
-        if result.jacobian.len() + entries.len() > LIMIT {
-            return None;
-        }
+        room.take(Part::Jacobian, result.jacobian.len() + entries.len())?;
         result
             .jacobian
             .extend(entries.iter().map(|&(col, slot)| [row, col, slot]));
@@ -136,14 +146,14 @@ pub fn schedule(n: usize, nodes: &[Node], level: &[usize], roots: &[usize]) -> O
     // order, independently of the order used to allocate gradient slots.
     let mut seen = vec![false; size];
     let mut stack = Vec::new();
-    for &root in roots {
+    for &root in roots.iter().filter(|_| second) {
         stack.push((root, false));
         while let Some((i, expanded)) = stack.pop() {
             if expanded {
                 let Node::Op {
                     left: a,
                     right,
-                    second,
+                    second: partials,
                     ..
                 } = nodes[i]
                 else {
@@ -151,7 +161,7 @@ pub fn schedule(n: usize, nodes: &[Node], level: &[usize], roots: &[usize]) -> O
                 };
                 let b = right.unwrap_or(a);
                 for (k, (u, v)) in [(a, a), (a, b), (b, b)].into_iter().enumerate() {
-                    if second & (1 << k) == 0 {
+                    if partials & (1 << k) == 0 {
                         continue;
                     }
                     for &(ci, si) in &slots[u] {
@@ -159,9 +169,8 @@ pub fn schedule(n: usize, nodes: &[Node], level: &[usize], roots: &[usize]) -> O
                             if k != 1 && ci < cj {
                                 continue;
                             }
-                            if result.pairs.len() + 1 + usize::from(k == 1 && ci == cj) > LIMIT {
-                                return None;
-                            }
+                            let count = result.pairs.len() + 1 + usize::from(k == 1 && ci == cj);
+                            room.take(Part::Pairs, count)?;
                             let pair = [i, k * size + i, si, sj, ci.max(cj), ci.min(cj)];
                             result.pairs.push(pair);
                             if k == 1 && ci == cj {
@@ -212,13 +221,18 @@ mod tests {
                 degree: Degree::Product,
             },
         ];
-        let s = schedule(2, &nodes, &[0, 0, 1, 2], &[3, 3]).unwrap();
+        let mut room = Room::default();
+        let s = schedule(2, &nodes, &[0, 0, 1, 2], &[3, 3], true, &mut room).unwrap();
         assert_eq!(s.jacobian, [[0, 1, 4], [0, 0, 5], [1, 1, 4], [1, 0, 5]]);
         assert_eq!(s.pairs.len(), 3);
         assert_eq!(s.pairs[1], s.pairs[2]);
         assert!(s.quadratic);
         assert_eq!(s.reverse[&2], [[3, 3, 2]]);
-        assert!(schedule(2, &nodes, &[0, 0, 1, 1], &[3]).is_none());
-        assert!(schedule(2, &nodes, &[0, 0, 1, 2], &[4]).is_none());
+        // The Jacobian is the same without the Hessian.
+        let first = schedule(2, &nodes, &[0, 0, 1, 2], &[3, 3], false, &mut room).unwrap();
+        assert_eq!(first.jacobian, s.jacobian);
+        assert!(first.pairs.is_empty());
+        assert!(schedule(2, &nodes, &[0, 0, 1, 1], &[3], true, &mut room).is_none());
+        assert!(schedule(2, &nodes, &[0, 0, 1, 2], &[4], true, &mut room).is_none());
     }
 }

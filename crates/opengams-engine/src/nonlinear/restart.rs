@@ -31,7 +31,49 @@ fn bound(p: &Problem, maximize: bool) -> Option<(usize, f64)> {
 
 /// Everything the solvers do from the start of the model comes first.
 /// Only a model that is still open afterwards gets another form or start.
+/// Newton's method precedes them unless the program names its solver.
 pub(crate) fn solve_with_restarts(
+    p: &Problem,
+    s: &Solve,
+    second: super::Second,
+    named: bool,
+    targets: Option<IpoptTolerances>,
+) -> Result<Solution> {
+    if named {
+        return general(p, s, second, targets);
+    }
+    let started = Instant::now();
+    let newton = super::newton::attempt(p, s);
+    if let Some(solution) = newton.solution {
+        return Ok(solution);
+    }
+    // The attempt shares the limits of the model.
+    let seconds = p.options.get("reslim").copied().unwrap_or(60.);
+    let used = started.elapsed().as_secs_f64();
+    let mut result = if newton.steps > 0 || used > 0.01 * seconds {
+        let steps = p.options.get("iterlim").copied().unwrap_or(100_000.);
+        let mut rest = p.clone();
+        rest.options
+            .insert("reslim".into(), (seconds - used).max(0.));
+        rest.options
+            .insert("iterlim".into(), (steps - f64::from(newton.steps)).max(0.));
+        general(&rest, s, second, targets)
+    } else {
+        general(p, s, second, targets)
+    }?;
+    result.iterations = result.iterations.saturating_add(newton.steps);
+    if !matches!(result.model_status, 1 | 2 | 16)
+        && let Some(why) = newton.misfit
+    {
+        if !result.message.is_empty() {
+            result.message.push(' ');
+        }
+        result.message.push_str(&why);
+    }
+    Ok(result)
+}
+
+fn general(
     p: &Problem,
     s: &Solve,
     second: super::Second,

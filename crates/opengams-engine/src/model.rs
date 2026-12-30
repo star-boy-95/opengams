@@ -539,6 +539,8 @@ impl Solver {
                 } else {
                     crate::nonlinear::Second::Never
                 },
+                self.requested()
+                    .is_some_and(|n| n.eq_ignore_ascii_case("ipopt")),
                 self.targets,
             );
         }

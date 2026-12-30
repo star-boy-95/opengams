@@ -3,7 +3,7 @@
 pub(crate) mod certificate;
 pub(crate) mod gradient;
 mod newton;
-mod sparse;
+pub(crate) mod sparse;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result, decided};
 use crate::generate::Problem;
@@ -15,20 +15,20 @@ use crate::results::Solution;
 const SEARCH: usize = 2000;
 
 #[derive(Debug)]
-enum Stop {
+pub(crate) enum Stop {
     Iterations = 2,
     Time = 3,
     Precision = 4,
 }
 
-struct Budget {
+pub(crate) struct Budget {
     started: std::time::Instant,
     seconds: f64,
     limit: i32,
-    iterations: i32,
+    pub(crate) iterations: i32,
 }
 impl Budget {
-    fn new(seconds: f64, limit: i32) -> Self {
+    pub(crate) fn new(seconds: f64, limit: i32) -> Self {
         Self {
             started: std::time::Instant::now(),
             seconds,
@@ -36,14 +36,17 @@ impl Budget {
             iterations: 0,
         }
     }
-    fn time(&self) -> std::result::Result<(), Stop> {
+    pub(crate) fn left(&self) -> f64 {
+        (self.seconds - self.started.elapsed().as_secs_f64()).max(0.)
+    }
+    pub(crate) fn time(&self) -> std::result::Result<(), Stop> {
         if self.started.elapsed().as_secs_f64() > self.seconds {
             Err(Stop::Time)
         } else {
             Ok(())
         }
     }
-    fn count(&mut self) -> std::result::Result<(), Stop> {
+    pub(crate) fn count(&mut self) -> std::result::Result<(), Stop> {
         if self.iterations >= self.limit {
             return Err(Stop::Iterations);
         }
@@ -136,7 +139,7 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let direct = requested == "ipopt" || fallback && p.rows.len() > 500;
     let seconds = p.options.get("reslim").copied().unwrap_or(60.);
     let limit = p.options.get("iterlim").copied().unwrap_or(100000.) as i32;
-    let budget = Budget::new(if fallback { 0.5 * seconds } else { seconds }, limit);
+    let mut budget = Budget::new(if fallback { 0.5 * seconds } else { seconds }, limit);
     if p.cols.iter().any(|v| v.lo > v.up) {
         return Ok(Solution {
             solver: if direct { "ipopt" } else { "mcp" }.into(),
@@ -157,6 +160,36 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         }
         return Ok(result);
     }
+    if requested == "auto" {
+        // Between its bounds a column meets its row as an equation.
+        let open = |r: &&crate::generate::Row| r.pair.is_none_or(|j| p.cols[j].lo != p.cols[j].up);
+        let rows = p.rows.iter().filter(open);
+        if let Some((root, steps)) = crate::nonlinear::newton::root(p, rows, s.line, x.clone()) {
+            budget.iterations = steps;
+            if let Some(root) = root.filter(|x| certificate::solved(p, x)) {
+                let mut result = finish(p, s, root, 1, steps)?;
+                result.message = crate::nonlinear::newton::message(steps);
+                if direct {
+                    result.solver = "ipopt".into();
+                }
+                return Ok(result);
+            }
+        }
+    }
+    general(p, s, x, started, budget, (direct, fallback))
+}
+
+/// The search for a solution where some columns are at a bound.
+fn general(
+    p: &Problem,
+    s: &Solve,
+    x: Vec<f64>,
+    started: std::time::Instant,
+    budget: Budget,
+    (direct, fallback): (bool, bool),
+) -> Result<Solution> {
+    let seconds = p.options.get("reslim").copied().unwrap_or(60.);
+    let limit = budget.limit;
     let attempt = |used: i32| -> Result<_> {
         let (point, stop, total, infeasible) = complementarity::candidate(p, s, &x, started, used)?;
         let mut result = finish(p, s, point, stop, total)?;
@@ -191,7 +224,7 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         Ok(result)
     };
     if direct {
-        return attempt(0);
+        return attempt(budget.iterations);
     }
     if p.rows.len() > SEARCH {
         return Err(Diagnostic::missing(

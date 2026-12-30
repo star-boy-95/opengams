@@ -1,6 +1,6 @@
 //! Compile postfix rows to a flat graph. Collapse linear combinations
 //! before scheduling so the gradient storage of a long sum is linear.
-use super::{LIMIT, Node, Program, Step, kernel::Kernel, schedule};
+use super::{LIMIT, Node, Part as Kind, Program, Room, Step, kernel::Kernel, schedule};
 use crate::arithmetic::Op;
 use std::collections::HashMap;
 
@@ -39,12 +39,12 @@ pub struct Builder {
     terms: Vec<(usize, f64)>,
     roots: Vec<usize>,
     linear: Vec<Linear>,
+    room: Room,
 }
 impl Builder {
     pub fn new(columns: usize) -> Option<Self> {
-        if columns > LIMIT {
-            return None;
-        }
+        let mut room = Room::default();
+        room.take(Kind::Nodes, columns)?;
         Some(Self {
             n: columns,
             nodes: (0..columns).map(|_| Node::Constant).collect(),
@@ -53,13 +53,12 @@ impl Builder {
             terms: vec![],
             roots: vec![],
             linear: vec![],
+            room,
         })
     }
     fn push(&mut self, level: usize, node: Node, action: Action) -> Option<usize> {
         let id = self.nodes.len();
-        if id == LIMIT {
-            return None;
-        }
+        self.room.take(Kind::Nodes, id + 1)?;
         self.nodes.push(node);
         self.actions.push(action);
         self.level.push(level);
@@ -135,9 +134,7 @@ impl Builder {
         }
         let start = self.terms.len();
         let end = start.checked_add(terms.len())?;
-        if end > LIMIT {
-            return None;
-        }
+        self.room.take(Kind::Terms, end)?;
         self.terms.extend_from_slice(&terms);
         let level = 1 + terms.iter().map(|(i, _)| self.level[*i]).max().unwrap_or(0);
         self.push(
@@ -266,21 +263,38 @@ impl Builder {
         constant: f64,
         terms: impl IntoIterator<Item = (usize, f64)>,
     ) -> Option<()> {
-        let terms = terms.into_iter().take(LIMIT + 1).collect::<Vec<_>>();
-        if terms.len() > LIMIT || terms.iter().any(|(i, _)| *i >= self.n) {
+        let terms = terms.into_iter().collect::<Vec<_>>();
+        if terms.iter().any(|(i, _)| *i >= self.n) {
             return None;
         }
         let root = self.sum(constant, terms)?;
         self.roots.push(root);
         Some(())
     }
-    pub fn finish(self) -> Option<Program> {
-        let plan = schedule(self.n, &self.nodes, &self.level, &self.roots)?;
+    /// Why the last call failed, if the size of the model is the reason.
+    pub(crate) fn refusal(&mut self) -> Option<String> {
+        self.room.refusal()
+    }
+    pub fn finish(mut self) -> Option<Program> {
+        self.plan(true)
+    }
+    /// The program, without a Hessian unless `second` asks for it.
+    pub(crate) fn plan(&mut self, second: bool) -> Option<Program> {
+        let plan = schedule(
+            self.n,
+            &self.nodes,
+            &self.level,
+            &self.roots,
+            second,
+            &mut self.room,
+        )?;
+        self.nodes.clear();
+        self.level.clear();
         Some(Program::new(
             self.n,
-            self.actions,
-            self.terms,
-            self.roots,
+            std::mem::take(&mut self.actions),
+            std::mem::take(&mut self.terms),
+            std::mem::take(&mut self.roots),
             plan,
         ))
     }

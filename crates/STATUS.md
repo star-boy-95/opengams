@@ -208,6 +208,19 @@ Things that are easy to break and not obvious from one file:
   units or with another solver only proposes a point. Every test runs
   again in the original units. A verdict reached on different
   coefficients cannot be reversed by a retry (`Attempt::Disputed`).
+- `nonlinear/newton.rs` comes before IPOPT and the search for an MCP. It
+  takes systems with at least as many equations as free columns and only
+  proposes points. The length of the next simplified step, not the
+  residual, judges a trial point. Do not give up on short steps early:
+  three steps below 1e-3 in a row are normal far from the root. It gets at
+  most a quarter of `reslim` and `iterlim`, and the solvers after it get
+  the rest. Below 100 iterations only the start is checked. A program that
+  names `ipopt` or `mcp` skips all of it.
+- The check of a CNS lets a row with zero slopes pass by its absolute
+  value. Before a start or a Newton point goes there, its residuals must be
+  small relative to the slopes. Otherwise `sqr(x) =e= -1e-8` is solved at 0.
+- `mcp/sparse.rs` must keep its pivot order and every rounding, because
+  the reference has the same elimination.
 - Small objective units: `ObjectiveScale` rescales objective bounds, the
   start and the multipliers too. A plateau below 1e-100 per relative step
   is left only by a line search in one variable. Otherwise the engine
