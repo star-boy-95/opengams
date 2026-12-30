@@ -95,7 +95,7 @@ impl Model {
 }
 #[derive(Default)]
 pub struct Models<'a> {
-    pub list: BTreeMap<String, Model>,
+    pub list: crate::symbols::Table<Model>,
     pub order: Vec<String>,
     pub definitions: BTreeMap<String, &'a Equation>,
 }

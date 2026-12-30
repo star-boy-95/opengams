@@ -1,0 +1,32 @@
+$title Multi-sector growth with putty-clay capital and changing active sectors
+option decimals = 4;
+Set t /1*8/, i /food,cloth,steel,power,rail/, act(i), done(t), hist(t,i) 'active in t', cap(i) /steel,power,rail/;
+Alias (i,j,ii), (t,tau);
+Parameter a(i,j), y(i,t), kap(i,t), inv(i,t), sh(i), cumi(i), first(i), need(i,t) 'intermediate need';
+a(i,j)$(ord(i) <> ord(j) and mod(ord(i)*ord(j),4) <> 3) = 0.03*ord(i) + 0.01*ord(j);
+a(i,i) = 0.1;
+act(i) = yes; act(cap) = no; done(t) = no;
+kap(i,'1')$act(i) = 10; cumi(i) = 0; inv(i,t) = 0; first(i) = inf;
+sh(i) = 1/card(i);
+loop(t$(ord(t) <= 7),
+   done(t) = yes;
+   if(ord(t) = 3, act('steel') = yes);
+   act('power')$(ord(t) ge 4) = yes;
+   act('cloth')$(ord(t) = 5) = no;
+   if(ord(t) = 6, act(i) = not act(i); act('rail') = yes);
+   hist(t,act) = yes;
+   first(act)$(first(act) = inf) = ord(t);
+   y(act(i),t) = 1.1*max(kap(i,t), 1)*(1 - sum(act(j), a(j,i)));
+   need(i,t) = sum(j$act(j), a(i,j)*y(j,t));
+   inv(act,t) = sh(act)*sum(ii, y(ii,t))*0.2;
+   cumi(i) = cumi(i) + inv(i,t);
+   kap(i,t+1) = 0.9*kap(i,t) + inv(i,t);
+   sh(act(i))$(sum(act(j), y(j,t)) > 0) = y(i,t)/sum(act(j), y(j,t));
+   sh(i)$(not act(i)) = 0;
+);
+display act, done, hist, first, cumi, sh;
+option y:3:1:1; display y, need, kap;
+Parameter ngr(i); ngr(i) = (y(i,'7')/y(i,'1'))$(y(i,'1')) + na$(not y(i,'1')); display ngr;
+Parameter last(i); loop((t,i)$hist(t,i), last(i) = ord(t)); display last;
+Scalar gdp, ngdp /0/; loop(done(t), gdp = sum(i, y(i,t)); if(gdp < 5, ngdp = ngdp + 1)); 
+display gdp, ngdp;

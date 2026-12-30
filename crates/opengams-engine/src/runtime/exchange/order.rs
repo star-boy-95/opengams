@@ -133,7 +133,7 @@ mod tests {
     fn collectors_precede_all_dependents() {
         let (p, s, o) = (Program::default(), Source::default(), Options::default());
         let mut rt = Runtime::new(&p, &s, &o);
-        rt.params.entry("dependent".into()).or_default().domain = vec!["s".into()];
+        rt.params.slot("dependent", Default::default).domain = vec!["s".into()];
         let items = ["dependent", "first", "second"].map(|name| {
             let mut item = LoadItem::same(name);
             if name != "dependent" {

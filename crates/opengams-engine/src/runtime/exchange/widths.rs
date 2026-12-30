@@ -25,7 +25,7 @@ impl Widths {
             return Ok(());
         }
         if self.changed.is_empty() {
-            for (child, set) in &rt.sets {
+            for (child, set) in rt.sets.iter() {
                 // A nonempty set has the width of its first element.
                 if set.elements.is_empty() {
                     for parent in &set.domain {
