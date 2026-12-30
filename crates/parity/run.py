@@ -383,6 +383,8 @@ def replay(job, run, args, folder=None, published=None):
             managed = trusted and job.get("managed_io", False)
             with scratch(root) if managed else contextlib.nullcontext():
                 obs, seconds = runner.run(args, data, trusted or fixture, managed)
+            # Tells the package what to explain, says nothing about the run.
+            obs.pop("results_read", None)
         after = hashes(root)
         outputs = {
             k: after.get(k)
