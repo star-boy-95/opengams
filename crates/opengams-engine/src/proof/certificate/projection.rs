@@ -359,10 +359,10 @@ mod tests {
         let check = |cert: &Certificate, p: &Problem, x: &[Q]| {
             cert.integer_verdict(
                 p,
-                x,
-                &cert.bounds,
+                (x, &cert.bounds),
                 false,
                 |_| Some(relaxation.clone()),
+                |_| None,
                 |_, _| None,
             )
         };

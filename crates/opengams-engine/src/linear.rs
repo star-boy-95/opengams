@@ -48,8 +48,20 @@ fn confirm_written(
     let limit = p.options.get("reslim").copied().unwrap_or(60.).min(60.);
     let left = || limit - start.elapsed().as_secs_f64();
     let tree = |claim: &Solution, nodes, seconds: f64| {
+        let goal = if matches!(claim.model_status, 4 | 10) {
+            tree::Goal::Empty
+        } else if let Some(goal) = crate::proof::certificate::target(p, s.maximize, claim) {
+            tree::Goal::Reach(goal)
+        } else {
+            return false;
+        };
         let time = std::time::Duration::from_secs_f64(left().clamp(0., seconds));
-        tree::confirms(p, s, claim, nodes, std::time::Instant::now() + time).is_some()
+        let limit = tree::Limit {
+            nodes,
+            work: f64::INFINITY,
+            until: Some(std::time::Instant::now() + time),
+        };
+        tree::search(p, s, &goal, &limit) == tree::Outcome::Proven
     };
     let integer = p.cols.iter().any(|v| v.integer);
     let infeasible = matches!(out.model_status, 4 | 10);
@@ -88,6 +100,18 @@ fn confirm_written(
             out.model_status = 8;
             out.solve_status = 1;
         }
+    }
+}
+
+/// The same limits on every computer, unless the time of the user ends.
+fn deadline(p: &Problem, start: std::time::Instant) -> tree::Limit {
+    let seconds = p.options.get("reslim").copied().unwrap_or(1e6);
+    tree::Limit {
+        nodes: 5000,
+        work: 2e8,
+        until: std::time::Duration::try_from_secs_f64(seconds)
+            .ok()
+            .and_then(|d| start.checked_add(d)),
     }
 }
 
@@ -242,6 +266,7 @@ fn confirm_negative(p: &Problem, s: &Solve, claim: u8) -> bool {
 /// A verified candidate, and whether its value is settled. If not, it may
 /// stand only if a recheck finds another point.
 fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<(Solution, bool)> {
+    let start = std::time::Instant::now();
     let mut out = raw(p, s, interface)?;
     if matches!(out.model_status, 3 | 4 | 10)
         && (crate::proof::changed(p, &[])? || !confirm_negative(p, s, out.model_status))
@@ -277,6 +302,16 @@ fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<(Solution, b
                 }
                 Certificate::new(&lp, s.maximize, candidate.objective?)?.lp(&lp, &mut candidate)
             },
+            |goal| {
+                let goal = proof
+                    .next_below(goal)
+                    .map_or_else(|| tree::Goal::Reach(goal.clone()), tree::Goal::Exceed);
+                match tree::search(p, s, &goal, &deadline(p, start)) {
+                    tree::Outcome::Proven => Some(true),
+                    tree::Outcome::Open => Some(false),
+                    tree::Outcome::Failed => None,
+                }
+            },
             |exact, seconds| {
                 let mut check = p.clone();
                 if exact {
@@ -309,6 +344,55 @@ fn restore_primal(values: &[f64], scales: &scaling::Scales) -> Vec<f64> {
         *z += scales.shift.map_or(0.0, |(_, shift)| shift);
     }
     x
+}
+
+/// The model in the units of the solver.
+fn scaled(
+    p: &Problem,
+    s: &Solve,
+    interface: Interface,
+    bounds: &[(f64, f64)],
+    scales: &scaling::Scales,
+    rows: &[(usize, f64)],
+) -> Result<Linear> {
+    let gap = |why: &str| Diagnostic::gap(s.line, why);
+    let sign = interface.objective_sign(s.maximize);
+    let mut lp = Linear {
+        maximize: s.maximize && interface == Interface::Highs,
+        starts: vec![0],
+        ..Linear::default()
+    };
+    for (j, v) in p.cols.iter().enumerate() {
+        let cs = scales.cols[j];
+        lp.cost.push(if j == 0 { sign / cs } else { 0.0 });
+        lp.lower.push(bounds[j].0 * cs);
+        lp.upper.push(bounds[j].1 * cs);
+        lp.integer.push(i32::from(v.integer));
+    }
+    for &(i, direction) in rows {
+        let row = &p.rows[i];
+        let rs = scales.rows[i];
+        let (lo, up) = if scales.shift.is_some_and(|(r, _)| i == r) {
+            (0.0, 0.0)
+        } else {
+            row.bounds()
+        };
+        let (lo, up) = if direction < 0. { (-up, -lo) } else { (lo, up) };
+        lp.row_lower.push(lo / rs);
+        lp.row_upper.push(up / rs);
+        let a = row
+            .affine
+            .as_ref()
+            .ok_or_else(|| gap("nonlinear equation in a linear model"))?;
+        for (&j, &x) in &a.terms {
+            let value = direction * x / (rs * scales.cols[j]);
+            lp.indices.push(j as i32);
+            lp.values.push(value);
+        }
+        lp.starts
+            .push(i32::try_from(lp.indices.len()).map_err(|_| gap("too many LP coefficients"))?);
+    }
+    Ok(lp)
 }
 
 pub(crate) fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
@@ -347,42 +431,8 @@ pub(crate) fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Soluti
         });
     };
     let sign = interface.objective_sign(s.maximize);
-    let mut lp = Linear {
-        maximize: s.maximize && interface == Interface::Highs,
-        starts: vec![0],
-        ..Linear::default()
-    };
-    for (j, v) in p.cols.iter().enumerate() {
-        let cs = scales.cols[j];
-        lp.cost.push(if j == 0 { sign / cs } else { 0.0 });
-        lp.lower.push(bounds[j].0 * cs);
-        lp.upper.push(bounds[j].1 * cs);
-        lp.integer.push(i32::from(v.integer));
-    }
     let rows = interface.rows(p, integer);
-    for &(i, direction) in &rows {
-        let row = &p.rows[i];
-        let rs = scales.rows[i];
-        let (lo, up) = if scales.shift.is_some_and(|(r, _)| i == r) {
-            (0.0, 0.0)
-        } else {
-            row.bounds()
-        };
-        let (lo, up) = if direction < 0. { (-up, -lo) } else { (lo, up) };
-        lp.row_lower.push(lo / rs);
-        lp.row_upper.push(up / rs);
-        let a = row
-            .affine
-            .as_ref()
-            .ok_or_else(|| gap("nonlinear equation in a linear model"))?;
-        for (&j, &x) in &a.terms {
-            let value = direction * x / (rs * scales.cols[j]);
-            lp.indices.push(j as i32);
-            lp.values.push(value);
-        }
-        lp.starts
-            .push(i32::try_from(lp.indices.len()).map_err(|_| gap("too many LP coefficients"))?);
-    }
+    let lp = scaled(p, s, interface, &bounds, &scales, &rows)?;
     let c = interface.run(p, integer, &lp, &scales).map_err(gap)?;
     let (model_status, solve_status) =
         interface.status(c.status, integer, !c.primal.is_empty(), c.gap);
@@ -763,28 +813,36 @@ mod tests {
         if !opengams_native::HAS_HIGHS {
             return;
         }
-        // Too large for the independent integer search. Neither LP
-        // optimum is representable, and rounding to nearest is inward.
+        // A limit on the nodes also stops the search for a proof. Neither
+        // LP optimum is representable, and rounding to nearest is inward.
         for (sense, limit, objective, bound) in [
             ("min", "g=1", 1., 0.1f64.next_down()),
             ("max", "l=3", 0., 0.3f64.next_up()),
         ] {
             let sign = if sense == "min" { "+" } else { "-" };
-            let source = format!(
+            let solve = |limit_nodes: &str| {
+                let source = format!(
                 "set i /1*251/; positive variable w(i); integer variable n; variable z;
                  equations o,c; o..z=e=n{sign}sum(i,w(i)); c..10*n={limit};
-                 model m/all/; m.optca=0; m.optcr=0; option mip=highs; solve m using mip {sense} z;"
+                 model m/all/; m.optca=0; m.optcr=0; {limit_nodes} option mip=highs; solve m using mip {sense} z;"
             );
-            let out = run(&Job {
-                source,
-                ..Job::default()
-            });
-            let r = &out["solves"][0];
+                run(&Job {
+                    source,
+                    ..Job::default()
+                })["solves"][0]
+                    .clone()
+            };
+            let r = solve("m.nodlim=1000;");
             assert_eq!(r["model_status"], 8, "{r}");
             assert_eq!(r["solve_status"], 1);
             assert_eq!(r["objective"], objective);
             assert_eq!(r["best_bound"], bound);
             assert_eq!(r["mip_gap"], (objective - bound).abs());
+            let r = solve("");
+            assert_eq!(
+                (&r["model_status"], &r["objective"]),
+                (&1.into(), &objective.into())
+            );
         }
     }
 

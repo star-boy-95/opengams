@@ -1,84 +1,252 @@
-//! Prove a claim for the rows as written, with irrational coefficients in
-//! intervals. HiGHS solves the linear relaxations, and only the bounds and
-//! contradictions that follow from its prices for every coefficient count.
-use super::{Interface, raw};
+//! Prove a claim about an integer model, or about rows with irrational
+//! coefficients. HiGHS solves the linear relaxations of a plain search, and
+//! only the bounds and contradictions that follow from its prices for every
+//! coefficient within its rounding count.
+use super::{Interface, clean, restore_primal, scaled};
 use crate::algebra::Affine;
 use crate::ast::Solve;
 use crate::generate::{Column, Problem};
-use crate::proof::certificate::{Program, WrittenRow, limits, target, written_rows};
+use crate::proof::certificate::{
+    Certificate, Program, WrittenRow, irrational, limits, written_rows,
+};
+use crate::rational::Q;
 use crate::results::Solution;
+use crate::scaling::Scales;
 use num_traits::ToPrimitive;
+use opengams_native::Session;
 use std::time::Instant;
 
-/// Whether no feasible point is better than claimed, or none exists at
-/// all. None if the search does not settle this within the limits.
-pub(super) fn confirms(
-    p: &Problem,
-    s: &Solve,
-    claim: &Solution,
-    nodes: usize,
-    until: Instant,
-) -> Option<()> {
-    let goal = if matches!(claim.model_status, 4 | 10) {
-        None
-    } else {
-        Some(target(p, s.maximize, claim)?.to_f64()?.next_up())
-    };
-    let mut node = p.clone();
-    for v in &mut node.cols {
-        v.integer = false;
-    }
-    let mut program = Program::new(written_rows(p)?, limits(&p.cols)?, s.maximize)?;
-    let lp = Solve {
-        kind: "lp".into(),
-        ..s.clone()
-    };
-    let mut open = vec![node.cols.clone()];
-    for _ in 0..nodes {
-        let Some(cols) = open.pop() else {
-            return Some(());
-        };
-        if Instant::now() >= until {
-            return None;
+/// What the signed objective of every point has to satisfy.
+pub(super) enum Goal {
+    Reach(Q),
+    Exceed(Q),
+    /// There is no point at all.
+    Empty,
+}
+
+impl Goal {
+    fn met(&self, bound: &Q) -> bool {
+        match self {
+            Self::Reach(goal) => bound >= goal,
+            Self::Exceed(goal) => bound > goal,
+            Self::Empty => false,
         }
-        node.cols = cols;
-        let out = raw(&node, &lp, Interface::Highs).ok()?;
-        match out.model_status {
-            4 => {
-                infeasible(&node, s)?;
+    }
+
+    /// Whether exact prices could still reach the goal.
+    fn close(&self, bound: f64) -> bool {
+        match self {
+            Self::Reach(goal) | Self::Exceed(goal) => goal
+                .to_f64()
+                .is_some_and(|goal| bound >= goal - 1e-9 * goal.abs().max(1.)),
+            Self::Empty => false,
+        }
+    }
+}
+
+pub(super) struct Limit {
+    pub nodes: usize,
+    /// Simplex iterations times the nonzeros of the model. Unlike a time,
+    /// it gives the same answer on every computer.
+    pub work: f64,
+    pub until: Option<Instant>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum Outcome {
+    Proven,
+    /// The limits were reached first.
+    Open,
+    /// The goal is wrong, or the prices of a relaxation prove nothing.
+    Failed,
+}
+
+/// Search the whole model for a point that misses the goal.
+pub(super) fn search(p: &Problem, s: &Solve, goal: &Goal, limit: &Limit) -> Outcome {
+    Search::new(p, s).map_or(Outcome::Failed, |mut search| search.run(p, goal, limit))
+}
+
+/// A linear relaxation with its coefficients enclosed.
+struct Relaxation {
+    p: Problem,
+    s: Solve,
+    program: Program,
+    scales: Scales,
+    session: Session,
+}
+
+/// Bounds of all columns at one node of the search.
+type Bounds = Vec<(f64, f64)>;
+
+impl Relaxation {
+    fn new(p: Problem, s: Solve, rows: Vec<WrittenRow>) -> Option<Self> {
+        let bounds: Bounds = p.cols.iter().map(|v| (v.lo, v.up)).collect();
+        let scales = Interface::Highs.scales(&p, &bounds, false)?;
+        let rows_in_order = Interface::Highs.rows(&p, false);
+        let lp = scaled(&p, &s, Interface::Highs, &bounds, &scales, &rows_in_order).ok()?;
+        // Presolve would discard the last basis.
+        let mut limits_of_solver = Interface::Highs.limits(&p, false);
+        limits_of_solver.disable_presolve = true;
+        limits_of_solver.iterations = None;
+        Some(Self {
+            program: Program::new(rows, limits(&p.cols)?, s.maximize)?,
+            session: Session::new(&lp, &limits_of_solver).ok()?,
+            p,
+            s,
+            scales,
+        })
+    }
+
+    /// A candidate in the units of the model. Its status and its numbers
+    /// have not been verified.
+    fn solve(&mut self, bounds: &[(f64, f64)]) -> Option<Solution> {
+        for (v, &(lo, up)) in self.p.cols.iter_mut().zip(bounds) {
+            v.lo = lo;
+            v.up = up;
+        }
+        let scaled = |end: fn(&Column) -> f64| -> Vec<f64> {
+            let cols = self.p.cols.iter().zip(&self.scales.cols);
+            cols.map(|(v, k)| end(v) * k).collect()
+        };
+        let (lower, upper) = (scaled(|v| v.lo), scaled(|v| v.up));
+        let found = self.session.solve(&lower, &upper).ok()?;
+        let mut out = Solution {
+            model_status: Interface::Highs.status(found.status, false, true, None).0,
+            iterations: found.iterations,
+            ..Solution::default()
+        };
+        if out.model_status == 1 {
+            let sign = Interface::Highs.objective_sign(self.s.maximize);
+            out.primal = restore_primal(&found.primal, &self.scales);
+            out.objective = Some(*out.primal.first()?);
+            let duals = found.duals.iter().zip(&self.scales.rows);
+            out.duals = duals.map(|(d, k)| clean(sign * d, 1e-11) / k).collect();
+            self.program.limit(limits(&self.p.cols)?);
+        }
+        Some(out)
+    }
+}
+
+struct Search {
+    lp: Relaxation,
+    violations: Option<Relaxation>,
+    exact: bool,
+}
+
+impl Search {
+    fn new(p: &Problem, s: &Solve) -> Option<Self> {
+        let mut lp = p.clone();
+        for v in &mut lp.cols {
+            v.integer = false;
+        }
+        Some(Self {
+            lp: Relaxation::new(
+                lp,
+                Solve {
+                    kind: "lp".into(),
+                    ..s.clone()
+                },
+                written_rows(p)?,
+            )?,
+            violations: None,
+            exact: !irrational(p),
+        })
+    }
+
+    fn run(&mut self, p: &Problem, goal: &Goal, limit: &Limit) -> Outcome {
+        let size = p.nonzeros() as f64;
+        let mut work = 0.;
+        let mut open: Vec<Bounds> = vec![p.cols.iter().map(|v| (v.lo, v.up)).collect()];
+        for _ in 0..limit.nodes {
+            let Some(bounds) = open.pop() else {
+                return Outcome::Proven;
+            };
+            if work > limit.work || limit.until.is_some_and(|t| Instant::now() >= t) {
+                return Outcome::Open;
+            }
+            let Some(out) = self.lp.solve(&bounds) else {
+                return Outcome::Failed;
+            };
+            work += size * f64::from(out.iterations.max(10));
+            match out.model_status {
+                1 => (),
+                4 if self.contradicts(&bounds).is_some() => continue,
+                _ => return Outcome::Failed,
+            }
+            if self.reaches(goal, &out).is_some() {
                 continue;
             }
-            1 => (),
-            _ => return None,
+            let distance = |x: f64| (x - x.round()).abs();
+            let Some((j, x)) = p
+                .cols
+                .iter()
+                .zip(&out.primal)
+                .enumerate()
+                .filter(|(_, (v, x))| v.integer && distance(**x) > 1e-6)
+                .map(|(j, (_, &x))| (j, x))
+                .max_by(|(_, a), (_, b)| distance(*a).total_cmp(&distance(*b)))
+            else {
+                return Outcome::Failed;
+            };
+            let mut above = bounds.clone();
+            above[j].0 = x.ceil();
+            let mut below = bounds;
+            below[j].1 = x.floor();
+            open.extend([above, below]);
         }
-        let goal = goal?;
-        program.limit(limits(&node.cols)?);
-        if program.lower_bound(&out.duals).is_some_and(|b| b >= goal) {
-            continue;
+        if open.is_empty() {
+            Outcome::Proven
+        } else {
+            Outcome::Open
         }
-        let (j, x) = p
-            .cols
-            .iter()
-            .zip(&out.primal)
-            .enumerate()
-            .filter(|(_, (v, x))| v.integer && (*x - x.round()).abs() > 1e-6)
-            .map(|(j, (_, &x))| (j, x))
-            .max_by(|(_, a), (_, b)| {
-                let distance = |x: &f64| (x - x.round()).abs();
-                distance(a).total_cmp(&distance(b))
-            })?;
-        let mut above = node.cols.clone();
-        above[j].lo = x.ceil();
-        let mut below = node.cols.clone();
-        below[j].up = x.floor();
-        open.extend([above, below]);
     }
-    open.is_empty().then_some(())
+
+    fn reaches(&self, goal: &Goal, out: &Solution) -> Option<()> {
+        let bound = self.lp.program.lower_bound(&out.duals);
+        if bound.and_then(Q::from_float).is_some_and(|b| goal.met(&b)) {
+            return Some(());
+        }
+        // A gap of zero needs the exact prices.
+        let z = if self.lp.s.maximize {
+            -out.objective?
+        } else {
+            out.objective?
+        };
+        if !self.exact || !goal.close(z) {
+            return None;
+        }
+        let cert = Certificate::new(&self.lp.p, self.lp.s.maximize, out.objective?)?;
+        goal.met(&cert.bound(out)?).then_some(())
+    }
+
+    fn contradicts(&mut self, bounds: &[(f64, f64)]) -> Option<()> {
+        if self.violations.is_none() {
+            self.violations = Some(violations(&self.lp.p, &self.lp.s)?);
+        }
+        let trial = self.violations.as_mut()?;
+        let mut all: Bounds = trial.p.cols.iter().map(|v| (v.lo, v.up)).collect();
+        all[1..=bounds.len()].copy_from_slice(bounds);
+        trial.positive(&all)
+    }
 }
 
 /// Every point violates some row: the least sum of all violations is
 /// certainly positive.
 pub(super) fn infeasible(p: &Problem, s: &Solve) -> Option<()> {
+    let mut trial = violations(p, s)?;
+    let bounds: Bounds = trial.p.cols.iter().map(|v| (v.lo, v.up)).collect();
+    trial.positive(&bounds)
+}
+
+impl Relaxation {
+    fn positive(&mut self, bounds: &[(f64, f64)]) -> Option<()> {
+        let out = self.solve(bounds)?;
+        (out.model_status == 1 && self.program.lower_bound(&out.duals)? > 0.).then_some(())
+    }
+}
+
+/// Minimize the sum of all violations.
+fn violations(p: &Problem, s: &Solve) -> Option<Relaxation> {
     let n = p.cols.len();
     let column = |lo: f64| Column {
         name: String::new(),
@@ -125,12 +293,7 @@ pub(super) fn infeasible(p: &Problem, s: &Solve) -> Option<()> {
         maximize: false,
         ..s.clone()
     };
-    let out = raw(&trial, &search, Interface::Highs).ok()?;
-    if out.model_status != 1 {
-        return None;
-    }
-    let program = Program::new(written, limits(&trial.cols)?, false)?;
-    (program.lower_bound(&out.duals)? > 0.).then_some(())
+    Relaxation::new(trial, search, written)
 }
 
 #[cfg(all(test, feature = "native"))]

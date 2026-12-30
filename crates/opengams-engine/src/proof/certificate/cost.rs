@@ -256,10 +256,10 @@ mod tests {
         let (x, _) = c.defined_cost(&initial).unwrap();
         let verdict = c.integer_verdict(
             &Problem::default(),
-            &x,
-            &c.bounds,
+            (&x, &c.bounds),
             true,
             |_| Some(q(67)),
+            |_| None,
             |_, _| None,
         );
         assert!(matches!(verdict, Some(IntegerVerdict::Open(Some(v))) if v == q(67)));
@@ -279,6 +279,7 @@ mod tests {
                 &Problem::default(),
                 &mut out,
                 |_| Some(q(62)),
+                |_| None,
                 |_, _| Some(better)
             )
             .is_none()
