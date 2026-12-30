@@ -1,7 +1,6 @@
 //! Expand equation domains into ordered rows and assign columns at first
 //! use. The objective, when present, is column zero.
 mod conditions;
-mod heads;
 mod infinite;
 mod matching;
 mod order;
@@ -580,7 +579,7 @@ impl<'a> Builder<'a> {
                 };
                 let checks = conditions::deferred(rt, &mut domain);
                 if sum && checks.is_empty() {
-                    domain.filter_sum(rt, body, env, true);
+                    domain.filter_sum(rt, body, env);
                 }
                 let start = ops.len();
                 let mut original = self.planner.arrange(id, &mut domain);
@@ -836,10 +835,9 @@ impl<'a> Builder<'a> {
         // A row that a rounded condition adds or removes makes another
         // model, so its sign needs the same proof as one in a sum.
         let checks = conditions::deferred(rt, &mut plan);
-        let condition = eq.condition.filter(|_| checks.is_empty());
         let validate = rt.key_check(name, &f.domain, line, true);
         let mut seen = HashSet::new();
-        heads::walk(rt, eq, condition, &plan, &mut |env| {
+        plan.walk(rt, &Env::new(), &mut |env| {
             for &check in &checks {
                 if !self.decision(rt, check, env, &mut Vec::new())? {
                     return Ok(());

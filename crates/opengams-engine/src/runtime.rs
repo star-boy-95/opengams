@@ -5,6 +5,7 @@ use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::fields::Fields;
 use crate::index::Domain;
+use crate::index::join::{Drivers, erases};
 use crate::source::Source;
 use crate::store::{Parameter, Set};
 pub use crate::symbols::Env;
@@ -24,7 +25,18 @@ mod text;
 use control::Transfer;
 pub(crate) use system::System;
 
-pub(crate) const MAX_ASSIGNMENT_RECORDS: usize = 5_000_000;
+pub(crate) const MAX_ASSIGNMENT_RECORDS: usize = 50_000_000;
+
+/// Refuse an assignment before its records use up the memory.
+pub(crate) fn check_records(count: usize, line: usize) -> Result<()> {
+    if count >= MAX_ASSIGNMENT_RECORDS {
+        return Err(Diagnostic::gap(
+            line,
+            format!("the assignment stores more than {MAX_ASSIGNMENT_RECORDS} records"),
+        ));
+    }
+    Ok(())
+}
 
 pub struct Runtime<'a> {
     pub program: &'a Program,
@@ -443,10 +455,25 @@ impl<'a> Runtime<'a> {
         if guard.is_none() {
             plan.filters.extend(cond);
         }
-        let replacement = plan.replacement(self, target, value, env);
-        if let Some(update) = &replacement {
-            plan.filters.push(update.filter);
-        }
+        plan.unordered = !is_set;
+        let erase = erases(self, value);
+        // The assignment to a singleton set removes its element in any case.
+        let single = is_set && self.set(name).is_some_and(|s| s.singleton);
+        let drivers = if target.args.is_empty() || single || guard.is_some() {
+            Drivers::None
+        } else if erase {
+            Drivers::Erase(target)
+        } else if is_set {
+            Drivers::Members(value, target)
+        } else {
+            Drivers::Value(value, target)
+        };
+        let one_to_one = plan.one_to_one(self, &target.args);
+        let present = |key: &Key| match self.params.get(name) {
+            Some(p) => p.values.contains_key(key),
+            None => self.set(name).is_some_and(|s| s.contains(key)),
+        };
+        let mut walk = crate::index::Walk::default();
         let mut staged = Vec::new();
         let mut reduction = None;
         let validate = if is_set {
@@ -459,7 +486,7 @@ impl<'a> Runtime<'a> {
             .then(|| self.tuple_factor(value))
             .flatten();
         let mut rhs = crate::index::AssignmentValue::prepare(self, &plan, value);
-        plan.walk_assignment(self, env, is_set, &mut |scope| {
+        plan.walk_assignment(self, env, drivers, &mut walk, &mut |scope| {
             let Some(key) = self.key(&target.args, scope)? else {
                 return Ok(());
             };
@@ -473,23 +500,48 @@ impl<'a> Runtime<'a> {
             } else {
                 self.set_key(target, &key)?;
             }
-            if staged.len() >= MAX_ASSIGNMENT_RECORDS {
-                return Err(Diagnostic::gap(line, "assignment record limit"));
-            }
-            if let Some(filter) = relation
+            let x = if let Some(filter) = relation
                 && !self.domain_guard(filter, scope)?
             {
-                staged.push((key, 0.));
+                0.
+            } else {
+                let sum =
+                    reduction.get_or_insert_with(|| plan.prepare_sum(self, target, value, scope));
+                match sum {
+                    Some(sum) => sum.evaluate(&key)?,
+                    None => rhs.evaluate(self, scope)?,
+                }
+            };
+            // Nothing to store for a zero without a record.
+            if one_to_one && !truth(x) && !present(&key) {
                 return Ok(());
             }
-            let sum = reduction.get_or_insert_with(|| plan.prepare_sum(self, target, value, scope));
-            let x = match sum {
-                Some(sum) => sum.evaluate(&key)?,
-                None => rhs.evaluate(self, scope)?,
-            };
+            check_records(staged.len(), line)?;
             staged.push((key, x));
             Ok(())
         })?;
+        // A tuple that the value's factors left out becomes zero or false.
+        let mut gone = Vec::new();
+        let stored = match self.params.get(name) {
+            Some(p) => p.values.len(),
+            None => self.set(name).map_or(0, |s| s.elements.len()),
+        };
+        if walk.driven() && !erase && stored > 0 {
+            let mut known: Vec<&Key> = staged.iter().map(|(key, _)| key).collect();
+            if !known.is_sorted() {
+                known.sort_unstable();
+            }
+            if let Some(mut old) = plan.join(self, env, Drivers::Records(target), false) {
+                old.walk(self, env, &mut |scope| {
+                    if let Some(key) = self.key(&target.args, scope)?
+                        && known.binary_search(&&key).is_err()
+                    {
+                        gone.push(key);
+                    }
+                    Ok(())
+                })?;
+            }
+        }
         drop(validate);
         if is_set {
             let root = self.root(name).to_owned();
@@ -505,20 +557,18 @@ impl<'a> Runtime<'a> {
                 .sets
                 .get_mut(&root)
                 .ok_or_else(|| Diagnostic::gap(line, "assignment to universe"))?;
-            set.invalidate();
+            for key in gone {
+                set.put(key, false);
+            }
             for (key, x) in staged {
-                if truth(x) {
-                    set.elements.entry(key).or_default();
-                } else {
-                    set.elements.remove(&key);
-                }
+                set.put(key, truth(x));
             }
             if set.elements.is_empty() {
                 self.size_for_keys(&root, None, line)?;
             }
         } else if let Some(p) = self.params.get_mut(name) {
-            if let Some(outside) = replacement.and_then(|update| update.outside) {
-                p.replace(outside);
+            for key in gone {
+                p.set(key, 0.);
             }
             for (key, x) in staged {
                 p.set(key, x);

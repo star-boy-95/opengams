@@ -7,7 +7,7 @@ use crate::ast::{Expr, Id, Key, Reference};
 use crate::error::Result;
 use crate::fields::LEVEL;
 use crate::index::Domain;
-use crate::runtime::{Env, MAX_ASSIGNMENT_RECORDS, Runtime};
+use crate::runtime::{Env, Runtime};
 use std::collections::BTreeMap;
 
 impl Domain {
@@ -51,12 +51,10 @@ impl Domain {
         {
             return None;
         }
-        let size = self.visits(rt, &[]);
+        let size = self.visits(rt);
         let levels = &field.values[LEVEL];
-        // Do not change the dense assignment's record limit or scan a
-        // large table for an update over a small subset.
-        if !(17..=MAX_ASSIGNMENT_RECORDS).contains(&size) || levels.len().saturating_mul(2) >= size
-        {
+        // Do not scan a large table for an update over a small subset.
+        if size <= 16 || levels.len().saturating_mul(2) >= size {
             return None;
         }
         for (slot, axis) in self.axes.iter().enumerate() {
@@ -86,7 +84,7 @@ impl Domain {
         visit: &mut dyn FnMut(&Env) -> Result<()>,
     ) -> Result<()> {
         let Some(levels) = self.scaled_levels(rt, target, value) else {
-            return self.walk_assignment(rt, env, false, visit);
+            return self.walk(rt, env, visit);
         };
         // Only direct reads are eligible. No guard or computed index can
         // collect another solve and introduce records during this walk.
@@ -239,10 +237,8 @@ mod tests {
     }
 
     #[test]
-    fn skipping_implicit_rows_requires_a_valid_key_and_an_admissible_size() {
+    fn skipping_implicit_rows_requires_a_valid_key() {
         for source in [
-            "set i /n1*n2300/; alias(i,j); variable x(i,j); scalar f /2/;
-             x.l(i,j)=x.l(i,j)*f;",
             "set i /n1*n24/; alias(i,j); variable x(i,j); scalar f /2/;
              x.l(i)=x.l(i)*f;",
             "set i /n1*n24/, a(i) /n1*n8/; alias(i,j); variable x(a,j); scalar f /2/;
