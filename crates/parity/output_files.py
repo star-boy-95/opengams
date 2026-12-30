@@ -10,12 +10,17 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import zipfile
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 MAX_FILE = 256 << 20
 TOKEN = re.compile(
     r"""(?<![\w.'"])([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)(?![\w.'"])"""
+)
+
+WRITTEN = re.compile(
+    rb"(<dcterms:(?:created|modified)\b[^<>]*>)\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z"
 )
 
 
@@ -101,6 +106,23 @@ def _gdx(path):
         return [stream.uels, acronyms, symbols]
 
 
+def _workbook(path):
+    """Every part of a workbook in order. Only the time of writing is ignored."""
+    with zipfile.ZipFile(path) as archive:
+        parts = archive.infolist()
+        if sum(part.file_size for part in parts) > MAX_FILE:
+            raise ValueError("Workbook too large to compare")
+        return [
+            (
+                part.filename,
+                WRITTEN.sub(rb"\1", archive.read(part))
+                if part.filename == "docProps/core.xml"
+                else archive.read(part),
+            )
+            for part in parts
+        ]
+
+
 def _parameter_records(a, b, compare, close):
     """Match the ordered union at implicit zero, without losing explicit zeros."""
     x, y = ({tuple(k): v for k, v in rows} for rows in (a, b))
@@ -153,6 +175,9 @@ def difference(left, right, work, *, after, compare, close):
         try:
             if name.lower().endswith(".gdx"):
                 if _same_gdx(_gdx(a), _gdx(b), after, compare, close):
+                    continue
+            elif name.lower().endswith((".xlsx", ".xlsm")):
+                if _workbook(a) == _workbook(b):
                     continue
             elif after and _text(
                 a.read_bytes().decode("utf-8"), b.read_bytes().decode("utf-8"), close

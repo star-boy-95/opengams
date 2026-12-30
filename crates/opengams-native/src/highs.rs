@@ -56,7 +56,29 @@ fn ok(status: i32) -> Result<()> {
     }
 }
 
+/// Rust's pointer to an empty slice is dangling. Pass C a null instead.
+fn input<T>(values: &[T]) -> *const T {
+    if values.is_empty() {
+        std::ptr::null()
+    } else {
+        values.as_ptr()
+    }
+}
+fn output<T>(values: &mut [T]) -> *mut T {
+    if values.is_empty() {
+        std::ptr::null_mut()
+    } else {
+        values.as_mut_ptr()
+    }
+}
+
+/// Before 1.16 all instances share one scheduler, so they take turns.
+#[cfg(not(has_highs_thread_scheduler))]
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(super) fn run(p: &Linear, limits: &Limits) -> Result<Candidate> {
+    #[cfg(not(has_highs_thread_scheduler))]
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: constructor takes no pointers. A null result is never passed on.
     let h =
         Instance(NonNull::new(unsafe { Highs_create() }).ok_or("cannot create HiGHS instance")?);
@@ -130,15 +152,15 @@ pub(super) fn run(p: &Linear, limits: &Limits) -> Result<Candidate> {
             2,
             if p.maximize { -1 } else { 1 },
             0.0,
-            p.cost.as_ptr(),
-            p.lower.as_ptr(),
-            p.upper.as_ptr(),
-            p.row_lower.as_ptr(),
-            p.row_upper.as_ptr(),
-            p.starts.as_ptr(),
-            p.indices.as_ptr(),
-            p.values.as_ptr(),
-            p.integer.as_ptr(),
+            input(&p.cost),
+            input(&p.lower),
+            input(&p.upper),
+            input(&p.row_lower),
+            input(&p.row_upper),
+            input(&p.starts),
+            input(&p.indices),
+            input(&p.values),
+            input(&p.integer),
         ))?;
         let status = Highs_run(ptr);
         // SAFETY: Highs_run is synchronous. We are still on its calling
@@ -177,10 +199,10 @@ pub(super) fn run(p: &Linear, limits: &Limits) -> Result<Candidate> {
         if feasible == 2 {
             ok(Highs_getSolution(
                 ptr,
-                primal.as_mut_ptr(),
-                reduced.as_mut_ptr(),
-                levels.as_mut_ptr(),
-                duals.as_mut_ptr(),
+                output(&mut primal),
+                output(&mut reduced),
+                output(&mut levels),
+                output(&mut duals),
             ))?;
         } else {
             primal.clear();

@@ -25,7 +25,7 @@ pub(crate) fn constant(steps: &[Step], line: usize) -> Result<f64> {
     Ok(value)
 }
 
-pub(super) fn nonfinite(value: f64, line: usize) -> Diagnostic {
+pub(crate) fn nonfinite(value: f64, line: usize) -> Diagnostic {
     let what = if value.is_nan() {
         "nan"
     } else if value > 0. {

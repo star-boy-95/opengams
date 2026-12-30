@@ -243,7 +243,9 @@ Solvers work with tolerances. `1000*x - 1000.0000000001*y` with `x =e= y` falls 
 | 4 Infeasible, 10 Integer Infeasible | Multipliers of the rows, or the bounds, prove it | The same for the LP relaxation, or proven by `bnb` (small models). If all variables stay within 1e4, trusted unless `bnb` finds a solution within 1 second |
 | 7 Intermediate Nonoptimal, with solver status 4 | The claim is not confirmed. Bounds on the variables help | The same, or `bnb` contradicts it |
 
-A solution satisfies rows and bounds within the usual tolerances. If `optCa` or `optCr` is below its default, optimality is judged at the exact point next to it, which is then returned. Small models have up to 250 rows and columns, or 1000 rows and 50 columns.
+**Feasibility tolerance.** A solution satisfies rows, bounds and integrality within the usual tolerances, 1e-6 or less, and is still called optimal. The equation `e.. 0 =e= 5e-7;` therefore counts as satisfied, and `x.lo = 5e-10; x.up = 0.5;` still admits 0 for an integer variable `x`. This holds for a row whose variables are all fixed, too. If such differences matter, state the model in other units (here, `e.. 0 =e= 5;` with everything in millionths is infeasible).
+
+If `optCa` or `optCr` is below its default, optimality is judged at the exact point next to it, which is then returned. Small models have up to 250 rows and columns, or 1000 rows and 50 columns.
 
 `simplex`, `bnb` and the automatic choice settle a disputed `LP` with up to 250 rows and columns by a simplex method in rational arithmetic, for at most 10 seconds. A named external solver reports status 7. A proof takes at most 20 seconds, which is enough for sparse models of any usual kind; models with thousands of free variables that all depend on each other may need more, and then get status 7.
 

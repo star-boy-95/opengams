@@ -52,7 +52,7 @@ impl Dimensions {
         let mut ordered = HashSet::new();
         let mut whole = HashSet::new();
         let mut refs: Vec<&Reference> = Vec::new();
-        for (name, s) in &rt.sets {
+        for (name, s) in rt.sets.iter() {
             if let Some(dim) = s.stated_dim {
                 stated.insert(name.clone(), dim);
             }

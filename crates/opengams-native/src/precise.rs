@@ -45,6 +45,8 @@ struct Api {
     number: Pred,
     integer: Pred,
     cmp: unsafe extern "C" fn(*const Raw, *const Raw) -> c_int,
+    copy: UnaryFn,
+    next_above: unsafe extern "C" fn(*mut Raw),
     unary: [UnaryFn; Unary::COUNT],
     binary: [BinaryFn; Binary::COUNT],
 }
@@ -170,6 +172,8 @@ fn load() -> Option<Api> {
             c"mpfr_cmp",
             unsafe extern "C" fn(*const Raw, *const Raw) -> c_int
         ),
+        copy: function!(c"mpfr_set", UnaryFn),
+        next_above: function!(c"mpfr_nextabove", unsafe extern "C" fn(*mut Raw)),
         unary,
         binary,
     })
@@ -250,27 +254,58 @@ impl Real {
         // SAFETY: self is live. Both enum values denote MPFR rounding modes.
         unsafe { (self.api.get)(&self.value, direction as c_int) }
     }
-    pub fn unary(&self, op: Unary, direction: Direction) -> Option<Self> {
+    fn apply_unary(&self, op: Unary, direction: Direction) -> (Self, c_int) {
         let mut out = Self::init(self.api, self.value.precision);
         // SAFETY: operands are initialized, with a distinct exclusive output.
-        unsafe {
-            (self.api.unary[op as usize])(&mut out.value, &self.value, direction as c_int);
-        }
-        out.finite()
+        let inexact = unsafe {
+            (self.api.unary[op as usize])(&mut out.value, &self.value, direction as c_int)
+        };
+        (out, inexact)
     }
-    pub fn binary(&self, op: Binary, rhs: &Self, direction: Direction) -> Option<Self> {
+    fn apply_binary(&self, op: Binary, rhs: &Self, direction: Direction) -> (Self, c_int) {
         let mut out = Self::init(self.api, self.value.precision);
         // SAFETY: initialized input references are read-only and can alias one
         // another. Only the newly allocated result is writable.
-        unsafe {
+        let inexact = unsafe {
             (self.api.binary[op as usize])(
                 &mut out.value,
                 &self.value,
                 &rhs.value,
                 direction as c_int,
-            );
+            )
+        };
+        (out, inexact)
+    }
+    /// Every operation rounds correctly and reports whether it was exact.
+    /// An inexact value lies strictly between the result rounded down and
+    /// the next number, which is therefore the result rounded up.
+    fn both((lo, inexact): (Self, c_int)) -> Option<[Self; 2]> {
+        let lo = lo.finite()?;
+        let mut hi = Self::init(lo.api, lo.value.precision);
+        // SAFETY: both values are initialized and hi is exclusively owned.
+        // The precisions agree, so the copy is exact.
+        unsafe {
+            (lo.api.copy)(&mut hi.value, &lo.value, 0);
+            if inexact != 0 {
+                (lo.api.next_above)(&mut hi.value);
+            }
         }
-        out.finite()
+        Some([lo, hi.finite()?])
+    }
+    pub fn unary(&self, op: Unary, direction: Direction) -> Option<Self> {
+        self.apply_unary(op, direction).0.finite()
+    }
+    pub fn binary(&self, op: Binary, rhs: &Self, direction: Direction) -> Option<Self> {
+        self.apply_binary(op, rhs, direction).0.finite()
+    }
+    /// The results rounded down and up, for the cost of one evaluation.
+    pub fn unary_bounds(&self, op: Unary) -> Option<[Self; 2]> {
+        Self::both(self.apply_unary(op, Direction::Down))
+    }
+    /// The results rounded down and up. An exact zero has the sign of
+    /// the first, which can differ from rounding a sum or difference up.
+    pub fn binary_bounds(&self, op: Binary, rhs: &Self) -> Option<[Self; 2]> {
+        Self::both(self.apply_binary(op, rhs, Direction::Down))
     }
 }
 
@@ -286,16 +321,15 @@ pub fn decimal_function(input: &str, operation: Unary, digits: usize) -> Option<
         return None;
     }
     let input = CString::new(input).ok()?;
-    let eval = |direction: Direction| {
+    let read = |direction: Direction| {
         let mut a = Real::new(0., 1024)?;
         // SAFETY: CString supplies a live, terminated input. The output
         // belongs exclusively to a and is initialized for this precision.
-        if unsafe { (a.api.read_decimal)(&mut a.value, input.as_ptr(), 10, direction as c_int) }
-            != 0
-        {
-            return None;
-        }
-        let y = a.finite()?.unary(operation, direction)?;
+        let status =
+            unsafe { (a.api.read_decimal)(&mut a.value, input.as_ptr(), 10, direction as c_int) };
+        if status != 0 { None } else { a.finite() }
+    };
+    let write = |y: &Real| {
         let mut exponent = 0;
         // mpfr_get_str needs space for n digits, a sign and a trailing
         // NUL. The rounding constant zero is nearest, with ties to even.
@@ -322,8 +356,17 @@ pub fn decimal_function(input: &str, operation: Unary, digits: usize) -> Option<
             i32::try_from(exponent).ok()?.checked_sub(digits as i32)?,
         ))
     };
-    let rounded = eval(Direction::Down)?;
-    (rounded == eval(Direction::Up)?).then_some(rounded)
+    let (a, b) = (read(Direction::Down)?, read(Direction::Up)?);
+    let [lo, hi] = if a.compare(&b).is_eq() {
+        a.unary_bounds(operation)?
+    } else {
+        [
+            a.unary(operation, Direction::Down)?,
+            b.unary(operation, Direction::Up)?,
+        ]
+    };
+    let rounded = write(&lo)?;
+    (rounded == write(&hi)?).then_some(rounded)
 }
 
 #[cfg(test)]
@@ -349,6 +392,55 @@ mod tests {
 
     use super::*;
     use Direction::*;
+    #[test]
+    fn paired_bounds_equal_two_directed_evaluations() {
+        if !available() {
+            return;
+        }
+        // Exact and inexact results of either sign, powers of two, and
+        // results outside the domain or the range of finite numbers.
+        let inputs = [
+            0., -0., 1., -1., 2., -2., 0.5, 3., -3., 0.1, -0.7, 1e-300, 1e300, 709.5, -745.,
+        ];
+        let same = |pair: Option<[Real; 2]>, lo: Option<Real>, hi: Option<Real>| {
+            let bits = |x: &Real, y: &Real| x.compare(y).is_eq();
+            match (pair, lo.zip(hi)) {
+                (Some([a, b]), Some((c, d))) => bits(&a, &c) && bits(&b, &d),
+                (None, None) => true,
+                _ => false,
+            }
+        };
+        for x in inputs.map(|x| Real::new(x, 160).unwrap()) {
+            use Unary::*;
+            for op in [
+                Neg, Abs, Sqrt, Exp, Log, Log10, Log2, Sin, Cos, Tan, Asin, Acos, Atan, Sinh, Cosh,
+                Tanh, Floor, Ceil, Round, Trunc, Erf, Erfc, Gamma, LogGamma, Digamma,
+            ] {
+                assert!(
+                    same(x.unary_bounds(op), x.unary(op, Down), x.unary(op, Up)),
+                    "{} {}",
+                    op as usize,
+                    x.double(Down)
+                );
+            }
+            for y in inputs.map(|y| Real::new(y, 160).unwrap()) {
+                use Binary::*;
+                for op in [Add, Sub, Mul, Div, Atan2, Pow, Min, Max] {
+                    assert!(
+                        same(
+                            x.binary_bounds(op, &y),
+                            x.binary(op, &y, Down),
+                            x.binary(op, &y, Up)
+                        ),
+                        "{} {} {}",
+                        op as usize,
+                        x.double(Down),
+                        y.double(Down)
+                    );
+                }
+            }
+        }
+    }
     #[test]
     fn exact_inputs_and_outward_endpoints() {
         assert!(Real::new(1.0, 52).is_none());

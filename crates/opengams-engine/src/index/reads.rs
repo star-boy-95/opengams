@@ -3,7 +3,8 @@
 //! Unsupported keys and failed membership checks go back through eval so the
 //! original diagnostic, source mode and singleton handling stay in force.
 use super::{Domain, Env, Expr, Id, Key, Label, Op, Reference, Result, Runtime};
-use crate::fields::Fields;
+use crate::fields::{Fields, SCALE};
+use crate::source::Mode;
 use crate::store::{Parameter, Set};
 use std::collections::HashMap;
 
@@ -21,9 +22,48 @@ pub(crate) struct Read<'a> {
     key: Key,
 }
 
-enum Part<'a> {
+pub(super) enum Part<'a> {
     Literal(Label),
     Index(&'a str, Option<&'a Set>),
+    /// A constant lag or lead on an index of the given set.
+    Shift(&'a str, &'a Set, Shift, Option<&'a Set>),
+}
+
+pub(super) struct Shift {
+    step: i64,
+    circular: bool,
+}
+
+impl Shift {
+    /// Computed offsets, and sets that cannot be shifted here, are left
+    /// to the ordinary subscript with its diagnostics.
+    fn resolve(rt: &Runtime<'_>, set: &Set, op: Op, offset: Id, line: usize) -> Option<Self> {
+        let Expr::Number(n) = rt.program.exprs[offset].expr else {
+            return None;
+        };
+        if set.dim != 1
+            || set.unordered && rt.source.modes(line).has(Mode::Order)
+            || n.fract() != 0.
+            || n.abs() > 1e9
+        {
+            return None;
+        }
+        let back = matches!(op, Op::Sub | Op::Lag);
+        Some(Self {
+            step: if back { -n as i64 } else { n as i64 },
+            circular: matches!(op, Op::Lead | Op::Lag),
+        })
+    }
+    /// None if the label does not belong to the set or leaves it.
+    fn apply(&self, set: &Set, label: Label) -> Option<Label> {
+        let at = i64::try_from(set.position(&[label])?).ok()? + self.step;
+        let at = if self.circular {
+            at.rem_euclid(set.elements.len() as i64)
+        } else {
+            at
+        };
+        set.at(usize::try_from(at).ok()?)?.first().copied()
+    }
 }
 
 impl<'a> Read<'a> {
@@ -85,6 +125,15 @@ impl<'a> Read<'a> {
                 Expr::Ref(index) if index.args.is_empty() && index.attr.is_empty() => {
                     Part::Index(&index.name, domain)
                 }
+                &Expr::Binary(op @ (Op::Add | Op::Sub | Op::Lead | Op::Lag), base, offset)
+                    if let Expr::Ref(index) = &rt.program.exprs[base].expr
+                        && index.args.is_empty()
+                        && index.attr.is_empty() =>
+                {
+                    let set = rt.set(&index.name)?;
+                    let shift = Shift::resolve(rt, set, op, offset, rt.program.exprs[id].line)?;
+                    Part::Shift(&index.name, set, shift, domain)
+                }
                 _ => return None,
             })
         }
@@ -101,7 +150,24 @@ impl<'a> Read<'a> {
 
     pub(crate) fn value(&mut self, rt: &Runtime<'_>, env: &Env) -> Option<f64> {
         for (slot, part) in self.key.iter_mut().zip(&self.parts) {
-            *slot = part.bound(env)?;
+            *slot = match part {
+                Part::Shift(name, set, shift, domain) => {
+                    let &[label] = env.get(name)?.as_slice() else {
+                        return None;
+                    };
+                    let Some(label) = shift.apply(set, label) else {
+                        // A subscript beyond either end reads the default
+                        // without looking at the subscripts after it.
+                        let scale = matches!(self.source, Source::Field(_, _, Some(SCALE)));
+                        return Some(if scale { 1. } else { 0. });
+                    };
+                    if domain.is_some_and(|s| !s.contains(&[label])) {
+                        return None;
+                    }
+                    label
+                }
+                _ => part.bound(env)?,
+            };
         }
         let key = &self.key;
         Some(match self.source {
@@ -170,10 +236,7 @@ pub(crate) fn records(
             }
             // Every rejected label must also be a valid lookup. A dynamic
             // subset need not still be contained in the declared parent.
-            if let Some(set) = parent
-                && !std::ptr::eq(set, members)
-                && !members.elements.keys().all(|k| set.contains(k))
-            {
+            if parent.is_some_and(|set| !members.within(set)) {
                 return None;
             }
         } else {
@@ -325,8 +388,9 @@ impl Selection<'_> {
 }
 
 impl Part<'_> {
-    fn bound(&self, env: &Env) -> Option<Label> {
+    pub(super) fn bound(&self, env: &Env) -> Option<Label> {
         match *self {
+            Part::Shift(..) => None,
             Part::Literal(label) => Some(label),
             Part::Index(name, domain) => {
                 let &[label] = env.get(name)?.as_slice() else {

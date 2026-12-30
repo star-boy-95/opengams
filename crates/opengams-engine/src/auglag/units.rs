@@ -10,7 +10,7 @@ use crate::generate::residual::{Evaluation, ulp};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-pub(super) type Sizes = BTreeMap<usize, f64>;
+pub(crate) type Sizes = BTreeMap<usize, f64>;
 
 /// Reporting may collect offsets through multiplication and division.
 /// The solver only centers direct addends, exactly as centered() does.
@@ -225,11 +225,43 @@ fn scale_columns(ops: &[Step], units: &Sizes) -> Vec<Step> {
     result
 }
 
-pub(super) fn large_units(p: &Problem, x: &[f64]) -> Sizes {
+/// Write every column as its unit times a new one, starting at `start`.
+/// The rows keep their values and therefore their marginals.
+pub(crate) fn change_units(p: &mut Problem, start: &[f64], units: &Sizes) -> Option<()> {
+    for (j, v) in p.cols.iter_mut().enumerate() {
+        let unit = units.get(&j).copied().unwrap_or(1.);
+        v.initial = start[j] / unit;
+        v.lo /= unit;
+        v.up /= unit;
+        if !v.initial.is_finite() || !(unit > 0. && unit.is_finite()) {
+            return None;
+        }
+    }
+    if units.is_empty() {
+        return Some(());
+    }
+    for r in &mut p.rows {
+        r.expression = scale_columns(&r.expression, units);
+        if let Some(a) = &mut r.affine {
+            for (j, g) in &mut a.terms {
+                if let Some(v) = units.get(j) {
+                    *g *= v;
+                }
+            }
+        } else {
+            r.folded = scale_columns(&r.folded, units);
+        }
+    }
+    Some(())
+}
+
+/// The first `skip` columns keep their unit. That is one for a model
+/// with an objective and none for a square system.
+pub(crate) fn large_units(p: &Problem, x: &[f64], skip: usize) -> Sizes {
     p.cols
         .iter()
         .enumerate()
-        .skip(1)
+        .skip(skip)
         .filter_map(|(j, v)| {
             let size = x[j].abs().max(v.initial.abs());
             (size > 100. && size.is_finite()).then_some((j, size))
@@ -372,29 +404,7 @@ impl Retry {
         let mut p = model.p.clone();
         let row = model.obj.row?;
         let coef = model.obj.coefficient;
-        for (j, v) in p.cols.iter_mut().enumerate() {
-            let unit = units.get(&j).copied().unwrap_or(1.);
-            v.initial = start[j] / unit;
-            v.lo /= unit;
-            v.up /= unit;
-            if !v.initial.is_finite() || !(unit > 0. && unit.is_finite()) {
-                return None;
-            }
-        }
-        if !units.is_empty() {
-            for r in &mut p.rows {
-                r.expression = scale_columns(&r.expression, &units);
-                if let Some(a) = &mut r.affine {
-                    for (j, g) in &mut a.terms {
-                        if let Some(v) = units.get(j) {
-                            *g *= v;
-                        }
-                    }
-                } else {
-                    r.folded = scale_columns(&r.folded, &units);
-                }
-            }
-        }
+        change_units(&mut p, start, &units)?;
         let factor = match scale {
             Scale::Original => 1.,
             Scale::Start => objective_factor(&p, row, coef, None),

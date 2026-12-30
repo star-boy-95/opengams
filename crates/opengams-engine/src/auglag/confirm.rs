@@ -32,12 +32,7 @@ fn independent(
     near_bound: bool,
 ) -> Option<(Vec<f64>, i32)> {
     let run = |p: &mut Problem, left: i32| {
-        let seconds = clock.seconds - clock.started.elapsed().as_secs_f64();
-        if left <= 0 || seconds <= 0. {
-            return None;
-        }
-        p.options.insert("iterlim".into(), f64::from(left));
-        p.options.insert("reslim".into(), seconds);
+        clock.limit(p, left)?;
         use crate::nonlinear::Attempt;
         match crate::nonlinear::solve_from(p, s, false, None, near_bound).ok()? {
             Attempt::Final(result) | Attempt::Flat(result) => {
@@ -146,8 +141,11 @@ impl Model<'_> {
         s: &Solve,
     ) -> Option<Solution> {
         let x = &candidate.primal;
-        let mut sizes = large_units(self.p, x);
-        let independent_available = opengams_native::nonlinear::available();
+        let mut sizes = large_units(self.p, x, 1);
+        // The built-in solver is the second opinion on IPOPT and is
+        // always there. The reverse needs the library.
+        let builtin = candidate.solver == "ipopt";
+        let independent_available = builtin || opengams_native::nonlinear::available();
         let starts = if independent_available {
             vec![x.clone()]
         } else {
@@ -164,7 +162,11 @@ impl Model<'_> {
                 Scale::Start
             };
             let mut check = Retry::new(self, &start, sizes.clone(), scale)?;
-            let (other, used) = if independent_available {
+            let (other, used) = if builtin {
+                clock.limit(&mut check.p, left)?;
+                let result = super::probe(&check.p, s).ok()?;
+                verdict(result, x.len(), left, clock)?
+            } else if independent_available {
                 // Match the registry's independent confirmation step.
                 // No automatic solver selection, recursion or fallback.
                 let near_bound = check

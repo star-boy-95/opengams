@@ -24,6 +24,7 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
+import economic_models
 import equivalence
 import gaps
 import listings
@@ -47,6 +48,7 @@ GROUPS = (
     "public",
     "random",
     "random-review",
+    "models",
     "listings",
     "steel",
     "manage",
@@ -129,6 +131,8 @@ def cases(group, args):
             yield f"step-{n:03}", job, folder / "inputs"
     elif group == "listings":
         yield from listings.cases()
+    elif group == "models":
+        yield from economic_models.cases()
     elif group == "random-review":
         for seed in range(args.start, args.start + args.count):
             name, job = review(seed)
@@ -517,6 +521,26 @@ def metrics(ref, out, observed, work):
     )
 
 
+def with_files(ref, again):
+    """Take the files of a repeated reference run whose bytes cannot recur.
+
+    A workbook contains the time of writing. Everything else that the two
+    runs observed has to be identical, including all other files.
+    """
+    old, new = ref.get("files", {}), again.get("files", {})
+    fixed = [{k: v for k, v in run.items() if k != "files"} for run in (ref, again)]
+    if (
+        diff(*fixed)
+        or old.keys() != new.keys()
+        or any(
+            old[name] != new[name] and not name.lower().endswith((".xlsx", ".xlsm"))
+            for name in old
+        )
+    ):
+        return ref
+    return {**ref, "files": new}
+
+
 def verify_other_optimum(job, folder, args, ref, candidate):
     if job.get("options", {}).get("allow_exec"):
         return False
@@ -652,6 +676,7 @@ def report(work):
                         ("wrong", "unconfirmed optimal or solved"),
                         ("incumbents", "unconfirmed incumbent"),
                         ("stronger", "global vs local"),
+                        ("negative", "unconfirmed infeasible or unbounded"),
                     ]:
                         if claims.get(k):
                             detail = (
@@ -719,6 +744,9 @@ blank and returns 1. Python 0.6.4 returns 0.
 Tests are distinct source jobs recorded during discovery. Tutorials count
 runnable GAMS blocks. The steel row repeats one program from the public
 corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
+The models group holds programs of an economist, small programs for single
+faults, statements without a semicolon and random variations with typing
+mistakes. Most of its programs with an error were written to be refused.
 """
         + public_note
         + review_note
@@ -729,7 +757,8 @@ corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
         + "The audit includes completed solves before a later failure. The table counts\n"
         + "programs claiming an optimum or solved system without corresponding reference\n"
         + "confirmation, over jobs with observations on both sides. A timeout can hide\n"
-        + "earlier results. The list also flags stronger claims and new incumbents.\n\n"
+        + "earlier results. The list also flags stronger claims, new\n"
+        + "incumbents and infeasible or unbounded verdicts that only Rust states.\n\n"
         + ("\n".join(issues) if issues else "No flags in the audited observations.")
         + "\n"
         + heading
@@ -792,8 +821,8 @@ def measure(group, args, item):
     if not private and entry["user_reason"] == "output bytes unavailable":
         # Legacy caches store just hashes. Replay without
         # replacing the original observation or timings.
-        attempt(job, "python", args, folder)
-        metrics(ref, out, entry, args.work)
+        again, _ = attempt(job, "python", args, folder)
+        metrics(with_files(ref, again), out, entry, args.work)
     if not private and entry["user"] == "different":
         candidate = equivalence.alternate_candidate(
             ref, out, entry["before_difference"]
@@ -907,6 +936,8 @@ def main():
     args.work = args.work.resolve()
     if args.jobs < 1:
         parser.error("--jobs needs at least one worker")
+    if not args.oracle_only and not os.access(args.bin, os.X_OK):
+        parser.error(f"build the engine first, or name it with --bin: {args.bin}")
     if args.public_recheck is not None:
         if "public" not in args.groups:
             parser.error("--public-recheck requires the public group")

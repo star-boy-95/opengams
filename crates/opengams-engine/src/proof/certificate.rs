@@ -285,6 +285,9 @@ pub struct Certificate {
     sign: Q,
     strict: bool,
     tolerance: Q,
+    /// How far a point within the feasibility tolerance may undercut the
+    /// proven bound, relative to the size of the objective.
+    excess: Q,
     small_problem: bool,
 }
 impl Certificate {
@@ -345,12 +348,15 @@ impl Certificate {
         let tol = abs
             .max(rel * objective.abs())
             .min(1e-6 * adjusted.abs().max(1.0));
+        let cost = objective - offset.unwrap_or(0.0);
+        let excess = 1e-6 * cost.abs().max(objective.abs()).max(1.0);
         Some(Self {
             rows,
             bounds,
             sign: if maximize { -Q::one() } else { Q::one() },
             strict: strict_gap(p),
             tolerance: rational(tol)?,
+            excess: rational(excess)?,
             small_problem: small_problem(p),
         })
     }
@@ -596,6 +602,13 @@ impl Certificate {
         Some(())
     }
 
+    /// A small violation times a large price can move the objective far
+    /// beyond its true optimum, so the gap counts on both sides.
+    fn closes(&self, value: &Q, bound: &Q) -> bool {
+        let gap = value - bound;
+        gap <= self.tolerance && gap >= -&self.excess
+    }
+
     pub fn lp(&self, p: &Problem, out: &mut Solution) -> Option<Q> {
         let point: Vec<Q> = out
             .primal
@@ -604,13 +617,13 @@ impl Certificate {
             .collect::<Option<_>>()?;
         if !self.strict
             && let Some(bound) = self.lower_bound(&point, &out.duals)
-            && &self.sign * point.first()? - &bound <= self.tolerance
+            && self.closes(&(&self.sign * point.first()?), &bound)
         {
             return Some(bound);
         }
         let x = self.vertex_point(&point, &out.duals)?;
         let bound = self.lower_bound(&x, &out.duals)?;
-        if &self.sign * x.first()? - &bound > self.tolerance {
+        if !self.closes(&(&self.sign * x.first()?), &bound) {
             return None;
         }
         self.apply(p, out, &x, false, None)?;
@@ -628,13 +641,15 @@ impl Certificate {
         Some(&self.sign * q)
     }
 
+    /// Confirm the claim or lower it to an open bound. False leaves it as
+    /// it is, but its value is not what its integers cost.
     pub fn mip(
         &self,
         p: &Problem,
         out: &mut Solution,
-        relaxation: impl FnMut(Option<&[Q]>) -> Option<Q>,
+        mut relaxation: impl FnMut(Option<&[Q]>) -> Option<Q>,
         search: impl FnOnce(bool, f64) -> Option<Solution>,
-    ) -> Option<()> {
+    ) -> Option<bool> {
         // With a strict gap, even a contradictory objective cutoff is
         // meaningful only at a value attained by an exact integer point.
         let (mut point, affected) = if self.strict {
@@ -668,7 +683,20 @@ impl Certificate {
             self.apply(p, out, &x, false, None)?;
             out.bound = Some(endpoint);
             out.gap = Some(0.);
-            return Some(());
+            return Some(true);
+        }
+        // That no exact point is as good proves the bound, not this point.
+        // The caller tests its rows within the ordinary tolerance, but a
+        // price can turn what is left into a cost its integers do not have.
+        if impossible && !self.strict {
+            let x: Vec<Q> = out
+                .primal
+                .iter()
+                .map(|&v| rational(v))
+                .collect::<Option<_>>()?;
+            if relaxation(Some(&x)).is_some_and(|bound| !self.closes(&value, &bound)) {
+                return Some(false);
+            }
         }
         let settled = !recovered
             && (impossible
@@ -724,7 +752,7 @@ impl Certificate {
                 .zip(out.objective)
                 .map(|(b, x)| (b - x).abs() / x.abs().max(1.));
         }
-        Some(())
+        Some(true)
     }
 
     fn integer_verdict(
@@ -804,6 +832,41 @@ mod tests {
         Q::from_integer(n.into())
     }
     #[test]
+    fn a_price_cannot_hide_a_tolerated_violation() {
+        // x=0 violates x >= 5e-10 within the tolerance of the solver.
+        // Its price is 1e12, so the true optimum is 500 and not 0.
+        let cert = |price: f64| Certificate {
+            rows: vec![
+                Cut {
+                    sense: "e",
+                    form: Exact {
+                        offset: q(0),
+                        coefficients: Line::from([(0, q(1)), (1, -rational(price).unwrap())]),
+                    },
+                },
+                Cut {
+                    sense: "g",
+                    form: Exact {
+                        offset: -decimal(5e-10).unwrap(),
+                        coefficients: Line::from([(1, q(1))]),
+                    },
+                },
+            ],
+            bounds: vec![Range::default(); 2],
+            sign: q(1),
+            strict: false,
+            tolerance: decimal(1e-9).unwrap(),
+            excess: decimal(1e-6).unwrap(),
+            small_problem: true,
+        };
+        for (price, valid) in [(1e12, false), (1., true)] {
+            let cert = cert(price);
+            let bound = cert.lower_bound(&[q(0), q(0)], &[1., price]).unwrap();
+            assert_eq!(cert.closes(&q(0), &bound), valid, "{bound}");
+        }
+    }
+
+    #[test]
     fn decimals_follow_the_printed_value() {
         assert_eq!(
             decimal(0.1).unwrap() + decimal(0.2).unwrap(),
@@ -879,6 +942,7 @@ mod tests {
             sign: q(1),
             strict: true,
             tolerance: q(0),
+            excess: q(0),
             small_problem: true,
         };
         let mut dense = cert.bounds.clone();
@@ -912,6 +976,7 @@ mod tests {
                 sign,
                 strict: true,
                 tolerance: Q::zero(),
+                excess: q(0),
                 small_problem: true,
             };
             let prior =
@@ -943,6 +1008,7 @@ mod tests {
             sign: Q::one(),
             strict: false,
             tolerance: q(1),
+            excess: q(0),
             small_problem: true,
         };
         let cost = q(1_000_000) + q(3) / q(10);
@@ -984,6 +1050,7 @@ mod tests {
             sign: -Q::one(),
             strict: true,
             tolerance: Q::zero(),
+            excess: q(0),
             small_problem: true,
         };
         let v = [0.3999999999999999, 3.999999999999999e-10];
@@ -1022,6 +1089,7 @@ mod tests {
             sign: Q::one(),
             strict: true,
             tolerance: Q::zero(),
+            excess: q(0),
             small_problem: true,
         };
         let point = cert.snap(&[0.4999999999999999, 0.5], &[]).unwrap();

@@ -4,13 +4,21 @@
 use super::{Exact, Step, interval_of};
 use crate::arithmetic::Op;
 use crate::error::{Diagnostic, Result};
-use crate::generate::{Column, Problem};
+use crate::generate::{Column, Problem, Row};
 use crate::results::Solution;
+use num_traits::{Signed, ToPrimitive, Zero};
 
 #[derive(Clone, Default)]
 pub(crate) struct Decisions {
     pub infeasible: bool,
+    /// A dropped row that could not be decided. It can only remove points.
     uncertain: bool,
+    /// A coefficient or constant is a convention such as INF - INF = 0.
+    /// No statement about the model can then be proved.
+    undefined: bool,
+    /// The sign of a written condition is unknown, so rows or terms may
+    /// be missing from the generated model or wrongly included in it.
+    condition: bool,
     free: Vec<(usize, &'static str)>,
 }
 
@@ -85,6 +93,15 @@ fn bounds(ops: &[Step], cols: &[Column]) -> Option<[f64; 2]> {
         let c = cols.get(j)?;
         Some([c.lo, c.up])
     })
+}
+
+/// The provable sign of an operand without variables, 1 or -1.
+pub(crate) fn sign(ops: &[Step]) -> Option<f64> {
+    match bounds(ops, &[])? {
+        [lo, _] if lo > 0. => Some(1.),
+        [_, hi] if hi < 0. => Some(-1.),
+        _ => None,
+    }
 }
 
 /// Remove data infinities from a comparison `a - b` before the finite
@@ -180,6 +197,57 @@ fn extended_difference(ops: &[Step]) -> Option<[f64; 2]> {
     }
 }
 
+/// Rounding the decimals of a program can unbalance a constant row that
+/// holds exactly as written. Decide it for the decimals, without a
+/// tolerance. A column that is not fixed must cancel completely.
+fn holds_as_written(sense: &str, ops: &[Step], cols: &[Column]) -> bool {
+    let value = Exact::with_numbers(ops, super::decimal).and_then(|form| {
+        form.value(|j| {
+            let c = cols.get(j)?;
+            (c.lo == c.up).then(|| super::decimal(c.lo)).flatten()
+        })
+    });
+    value.is_some_and(|v| !super::violates(sense, &v, &super::Q::zero()))
+}
+
+/// Only fixed columns are left in the collected row.
+fn constant(p: &Problem, row: &Row) -> bool {
+    let fixed = |j: usize| p.cols[j].lo == p.cols[j].up;
+    if let Some(a) = &row.affine {
+        a.terms.keys().all(|&j| fixed(j))
+    } else {
+        row.folded.iter().all(|step| match *step {
+            Step::Column(j) => fixed(j),
+            Step::Absent(_) => false,
+            _ => true,
+        })
+    }
+}
+
+/// IPOPT counts an equation without a free column against the degrees
+/// of freedom. Leave out those that hold as written for every value
+/// within the bounds. The result has no such row and none is lost
+/// silently: a free row still has its level and needs a value.
+#[cfg(feature = "native")]
+pub(crate) fn without_constant_rows(p: &Problem) -> Option<Problem> {
+    let mut rest = p.clone();
+    let mut changed = false;
+    for (row, new) in p.rows.iter().zip(&mut rest.rows) {
+        if row.sense == "e"
+            && row.pair.is_none()
+            && constant(p, row)
+            && matches!(
+                holds(row.sense, bounds(&row.expression, &p.cols)),
+                Verdict::Holds(_)
+            )
+        {
+            new.sense = "n";
+            changed = true;
+        }
+    }
+    changed.then_some(rest)
+}
+
 fn gap_text(gap: f64) -> String {
     let sci = format!("{gap:.5e}");
     let Some((m, e)) = sci.split_once('e') else {
@@ -216,7 +284,23 @@ impl Decisions {
             crate::arithmetic::binary(op, lo, 0., 0)
                 .is_ok_and(|v| crate::arithmetic::truth(v) == found)
         });
-        self.uncertain |= !settled;
+        // The program compares decimals. If they agree with the branch
+        // taken, their rounding to binary does not matter.
+        let written = || {
+            Exact::with_numbers(ops, super::decimal).is_some_and(|form| {
+                let sign = form.offset.signum().to_f64();
+                form.constant()
+                    && sign.is_some_and(|v| {
+                        crate::arithmetic::binary(op, v, 0., 0)
+                            .is_ok_and(|v| crate::arithmetic::truth(v) == found)
+                    })
+            })
+        };
+        self.condition |= !settled && !written();
+    }
+
+    pub fn undefined(&mut self) {
+        self.undefined = true;
     }
 
     pub fn eliminated(
@@ -229,6 +313,9 @@ impl Decisions {
     ) -> Result<()> {
         match holds(sense, bounds(ops, cols)) {
             Verdict::Holds(_) => (),
+            _ if holds_as_written(sense, ops, cols) => (),
+            // The row itself may be absent. The verdict is withheld later.
+            Verdict::Violated(_) if self.condition => (),
             Verdict::Violated(gap) => {
                 return Err(Diagnostic::eval(
                     line,
@@ -249,20 +336,12 @@ impl Decisions {
             if row.sense == "n" || row.pair.is_some() {
                 continue;
             }
-            let fixed_column = |j: usize| p.cols[j].lo == p.cols[j].up;
-            let constant = if let Some(a) = &row.affine {
-                a.terms.keys().all(|&j| fixed_column(j))
-            } else {
-                row.folded.iter().all(|step| match *step {
-                    Step::Column(j) => fixed_column(j),
-                    Step::Absent(_) => false,
-                    _ => true,
-                })
-            };
-            if !constant {
+            if !constant(p, row) {
                 continue;
             }
             match holds(row.sense, bounds(&row.expression, &p.cols)) {
+                Verdict::Violated(_) | Verdict::Unknown
+                    if holds_as_written(row.sense, &row.expression, &p.cols) => {}
                 Verdict::Violated(_) => {
                     self.infeasible = true;
                     return;
@@ -303,9 +382,19 @@ impl Decisions {
             p.rows[i].sense = sense;
         }
         let mut out = candidate?;
-        if self.uncertain && matches!(out.model_status, 1 | 2 | 8 | 16) {
+        let unknown = match out.model_status {
+            1 | 2 | 3 | 8 | 16 => self.uncertain || self.condition || self.undefined,
+            4 | 5 | 10 => self.condition || self.undefined,
+            17..=19 => self.undefined,
+            _ => false,
+        };
+        if unknown {
             out.model_status = 7;
             out.solve_status = 4;
+            if self.condition {
+                out.bound = None;
+                out.gap = None;
+            }
         }
         Ok(out)
     }
