@@ -253,6 +253,7 @@ def start_command(
         raise OpenGAMSError(f"could not run {command!r}: {exc}") from exc
 
 
+_scratch_owner = 0
 _scratch_override: ContextVar[Optional[str]] = ContextVar("_scratch_override", default=None)
 
 
@@ -272,6 +273,14 @@ def scratch_dir() -> str:
 
 @functools.lru_cache(maxsize=None)
 def _process_scratch_dir() -> str:
+    global _scratch_owner
     path = tempfile.mkdtemp(prefix="opengams-")
     atexit.register(shutil.rmtree, path, ignore_errors=True)
+    _scratch_owner = os.getpid()
     return path
+
+
+def own_scratch_dir() -> Optional[str]:
+    """The scratch directory, if only this process can remove it. A fork shares that of its parent."""
+    path = scratch_dir()
+    return path if _scratch_override.get() is None and _scratch_owner == os.getpid() else None

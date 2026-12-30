@@ -167,7 +167,7 @@ def run(rt, source, *, manage_targets=None, on_report=None):
         return None
     from opengams._native_results import context, diagnostic, named
 
-    for text in out["messages"]:
+    for text in out.get("messages", ()):
         logger.info("%s", text)
     if on_report:
         for report in out["solves"]:
@@ -259,7 +259,7 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, **options):
     mode, engine = select()
     if engine is None:
         return None
-    from opengams.lang.external import scratch_dir
+    from opengams.lang.external import own_scratch_dir, scratch_dir
 
     start = _start(rt)
     if rt.ran_in_rust:
@@ -309,6 +309,7 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, **options):
     request = {
         "job": {"source": source, "options": opts},
         "directory": str(Path(rt.base_dir).resolve()),
+        "scratch": own_scratch_dir() if rt.allow_file_io else None,
         # Loading IPOPT takes time. An included file may contain a solve.
         "solver": re.search(r"solve|[$%]", source, re.IGNORECASE) is not None,
     }

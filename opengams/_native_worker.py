@@ -30,11 +30,12 @@ def prepare_solver():
             pass  # The engine will decline jobs that require IPOPT.
 
 
-def receive(lines):
+def receive(lines, folders):
     """Pass on the caller's messages. Without a caller, a job must not go on writing files."""
     while line := sys.stdin.buffer.readline():
         lines.put(line)
-    shutil.rmtree(sys.argv[3], ignore_errors=True)
+    for folder in folders:
+        shutil.rmtree(folder, ignore_errors=True)
     os._exit(1)
 
 
@@ -53,7 +54,8 @@ def attempt(job, directory, host):
 
 def main():
     lines = SimpleQueue()
-    threading.Thread(target=receive, args=[lines], daemon=True).start()
+    folders = {sys.argv[3]: None}  # a caller that is killed cannot remove them
+    threading.Thread(target=receive, args=[lines, folders], daemon=True).start()
     home = os.getcwd()
     opengams_fast.set_temporary_folder(sys.argv[3])
     prepared = False
@@ -70,6 +72,8 @@ def main():
             # The binding creates a new Job with its own runtime on every call.
             request = json.loads(line)
             job = request["job"]
+            if request["scratch"]:
+                folders[request["scratch"]] = None
             if request["solver"] and not prepared:
                 prepare_solver()
                 prepared = True
