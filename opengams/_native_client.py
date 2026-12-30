@@ -112,7 +112,7 @@ def request(command, payload, decode, host=None):
             raw = worker.request(json.dumps(reply, allow_nan=False).encode())
         if not raw.endswith(b"\n"):
             raise OpenGAMSError(
-                f"Rust worker stopped without a complete reply (exit code {worker.proc.wait()})"
+                f"The Rust engine stopped unexpectedly (exit code {worker.proc.wait()}). Set OPENGAMS_BACKEND=python to run in Python."
             )
         reply = decode(raw)
     # A long run may have used much memory, and a new child costs little.
