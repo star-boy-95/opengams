@@ -1,13 +1,13 @@
 # Rust engine handoff
 
 The Rust engine runs a GAMS program from source text to results. It has been
-optional since 0.7.0, with Python as the default and the reference. The
-reference is pinned at 0e34ef86, the Python engine of OpenGAMS 0.7.2.
+the default since 0.8.0 and was optional in 0.7. The Python engine stays the
+reference and takes over where Rust cannot run a program. The reference is
+pinned at a0c8d555, the Python engine of OpenGAMS 0.7.3.
 
 Current counts are in [PARITY.md](PARITY.md), written by complete replays
 only. The remaining differences and their verdicts are listed there under
 Remaining differences. Progress by date stays in the git history.
-The present counts come from the engine at fd13b78.
 The test `solution_checks` holds reviewed models with a known answer. A wrong
 verdict on one of them fails the build.
 
@@ -33,7 +33,7 @@ alone before blaming a change.
 
 On the development host use `WORK=/data/workspace/engine`,
 `CACHE=/data/workspace/zcode/corpus-cache`, activate `$WORK/venv`,
-source `$WORK/ref072/pin.env` for the verified 0.7.2 archive,
+source the pin of the verified 0.7.3 archive as `$WORK/ref073b/half.sh` does,
 and set `TMPDIR=$WORK/tmp`, `PYTHONDONTWRITEBYTECODE=1`,
 `PYTHONHASHSEED=0`, `OMP_NUM_THREADS=1` and `OPENBLAS_NUM_THREADS=1`.
 For native HiGHS testing export
@@ -341,14 +341,37 @@ The table therefore shows 4,852 matches and 148 differences, including
 and Rust agree. Reproduce one case with `--only '(?m)^cancellation[.]69$'`
 and the `random-review` group.
 
+## Verdicts added in 0.8.0
+
+Each of these can only take a verdict back or send the search on. The Python
+engine does not have them.
+
+- **Solutions that meet** (`nonlinear/local/isolated.rs`). At the origin of
+  `x*y =e= 0` two branches of solutions meet, and a better point can lie on
+  either. The slopes cannot see that. An optimum there needs a proof that the
+  equations leave no other point in a small box. If a step of 1e-2 fails, no
+  shorter one is tried: over a short step a cubic term is too small to see, and
+  a wrong point would pass. An optimum whose product row is written twice in
+  units near 1e-3 can therefore end as 7/4.
+- **Tiny values** (`newton::rough`). An MCP, CNS or NLP without an objective
+  is refined after the solver stops. If an equation is still wrong by more than
+  1e-3 of its own terms, there is no verdict. A larger term in the same row can
+  hide the error. An NLP with an objective is not covered. Users are told in
+  `docs/FEATURE_SUPPORT.md`.
+- **Integer models** (`integer_verdict` in `certificate.rs`). If the own proof
+  of a small model fails with the default gap, the result is an integer
+  solution (8) and no longer the word of HiGHS. Above 250 rows or columns, or
+  if a limit stops the proof, HiGHS counts, as in Python.
+- **Saddle points with `auglag`.** A search over the free directions replaces the
+  sample. Above 2,000 columns, or if the time runs out, the old check decides.
+
 ## Path to a single engine
 
 The [transition plan](https://github.com/star-boy-95/opengams/issues/184)
-keeps Rust optional in 0.7.0. Before switching the default, account for
-every public difference, maintain zero wrong solve claims and keep all
-four integrated MANAGE invocations equal. An independent review and
-feedback from users running the optional engine are separate release
-conditions. No default changes here. New features wait until after 0.7.0.
+made Rust the default in 0.8.0. Python still runs a program that names SCIP,
+GLPK, Bonmin or a solver added in Python, and any program on a computer
+without a Rust package. Before Python can go, account for every public
+difference and keep zero wrong solve claims.
 
 [Fallback causes](PARITY.md#fallback-causes) counts the first obstacle in
 each replay and gives a recommendation. Prioritize a correct solver
@@ -435,9 +458,9 @@ Python 0.6.4 pending review after 0.7.0.
   condition can observe the distinction. The project's feature notes
   report the same behavior for 55.2. Check that evidence before changing it.
 
-## Left for 0.8.0
+## Left for a later release
 
-The scope of 0.7.0 was frozen on 30 December 2026. Not in it:
+New features and speed are frozen for 0.8.0. Not in it:
 
 - The rounding check of a local optimum (`proof/quadratic/effect.rs`) also
   accepts very small boxes. Shrink the limit with the box or bound the error
