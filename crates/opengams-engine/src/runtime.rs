@@ -66,6 +66,8 @@ pub struct Runtime<'a> {
     pub(crate) jobs: crate::host::Jobs,
     pub solves: Vec<Value>,
     pub(crate) solve_listings: String,
+    /// Text of the last model, or why it has none.
+    pub(crate) exported: Option<Result<String>>,
     pub before: Option<Value>,
     pub initial_params: Value,
     pub(crate) card_expansions: std::cell::RefCell<BTreeMap<String, usize>>,
@@ -113,6 +115,7 @@ impl<'a> Runtime<'a> {
             loads: 0,
             solves: Vec::new(),
             solve_listings: String::new(),
+            exported: None,
             before: None,
             initial_params: Value::Null,
             card_expansions: Default::default(),

@@ -11,6 +11,7 @@ mod data;
 mod decimal;
 mod domains;
 pub mod error;
+mod export;
 mod fields;
 pub mod gdx;
 mod generate;
@@ -44,6 +45,7 @@ pub mod store;
 mod symbols;
 pub mod tape;
 
+pub use export::Format as ExportFormat;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -79,7 +81,7 @@ pub enum Output {
     Summary,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
     pub output: Output,
@@ -87,6 +89,9 @@ pub struct Options {
     pub listing: bool,
     pub filename: Option<String>,
     pub check_only: bool,
+    /// Return the last generated linear model as text for other solvers.
+    /// Nothing is solved unless the model can depend on it.
+    pub export: Option<ExportFormat>,
     pub max_passes: Option<usize>,
     pub allow_file_io: bool,
     pub io_root: Option<std::path::PathBuf>,
@@ -116,6 +121,7 @@ impl Default for Options {
             listing: false,
             filename: None,
             check_only: false,
+            export: None,
             max_passes: None,
             allow_file_io: true,
             io_root: None,
@@ -143,11 +149,24 @@ pub fn run(job: &Job) -> Value {
         Ok(x) => x,
         Err(e) => return failure(job, source.locate(e), None),
     };
-    let mut rt = runtime::Runtime::new(&program, &source, &job.options);
+    let generate_only;
+    let options = if job.options.export.is_some() && !export::needs_solves(&program.statements) {
+        generate_only = Options {
+            check_only: true,
+            ..job.options.clone()
+        };
+        &generate_only
+    } else {
+        &job.options
+    };
+    let mut rt = runtime::Runtime::new(&program, &source, options);
     rt.system = system;
-    let mut out = match rt.run() {
-        Ok(()) => {
+    let mut out = match rt.run().and_then(|()| rt.exported.take().transpose()) {
+        Ok(exported) => {
             let mut out = json!({});
+            if let Some(text) = exported {
+                out["export"] = json!(text);
+            }
             if job.options.listing {
                 out["listing"] = Value::String(rt.listing_text());
             }
