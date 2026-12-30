@@ -444,6 +444,8 @@ mod tests {
             "positive variables p,y; equations e,f; p.l=0.5; p.up=8; y.l=0.001;
              e.. 1e-8*(p-1) + (y-0.001) + (1e16+1-1e16-1)*sqr(p) =e= 0;
              f.. y =e= 0.001; model m/e.p,f.y/;",
+            // Ends some 1e-143 beside 0.
+            "variable x; equation e; e.. x/3 =e= 0; x.lo=-2; x.up=2; x.l=0.48; model m/e.x/;",
         ] {
             let out = run(&Job {
                 source: format!("{source} solve m using mcp;"),

@@ -393,6 +393,10 @@ pub(crate) fn coarse(p: &Problem, x: &[f64]) -> bool {
     each.any(|(v, x)| v.lo != v.up && *x != 0. && x.abs() < TINY)
 }
 
+/// A step this short makes no difference. A solver ends that near to 0
+/// where 0 is the solution.
+const SPECK: f64 = 1e-13;
+
 /// What the report says about a point that is too rough to count.
 pub(crate) const ROUGH: &str = "The point passes the absolute check, but the values are so small that \
      an equation misses by more than a thousandth of its own terms. Give the model units in which its \
@@ -410,8 +414,10 @@ pub(crate) fn rough<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &
                 return false;
             };
             r.evaluate(x).is_some_and(|at| {
+                let misfit = hi.max(-lo) - r.hidden(x, [lo, hi]);
                 let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
-                hi.max(-lo) - r.hidden(x, [lo, hi]) > 1e-3 * terms.sum::<f64>()
+                let steepest = at.gradient.values().fold(0f64, |a, g| a.max(g.abs()));
+                misfit > 1e-3 * terms.sum::<f64>() && misfit > SPECK * steepest
             })
         })
 }
