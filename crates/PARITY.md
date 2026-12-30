@@ -2,14 +2,14 @@
 
 | Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| tests | 14870 | 14281 | 589 | 0 | 14722 | 1 | 1/14870 | 6520/6520 |
+| tests | 14870 | 14280 | 590 | 0 | 14720 | 1 | 2/14870 | 6520/6520 |
 | library | 7 | 7 | 0 | 0 | 7 | 0 | 0/7 | 7/7 |
 | tutorials | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
 | public | 304 | 276 | 16 | 12 | 285 | 0 | 0/292 | 146/146 |
 | random | 5000 | 5000 | 0 | 0 | 5000 | 0 | 0/5000 | 5000/5000 |
 | random-review | 5000 | 4852 | 148 | 0 | 4852 | 0 | 0/5000 | 1250/1250 |
-| models | 7323 | 6978 | 341 | 4 | 6994 | 0 | 1/7320 | 1279/1313 |
-| ordinary | 800 | 612 | 188 | 0 | 655 | 0 | 0/800 | 800/800 |
+| models | 7323 | 6978 | 342 | 3 | 6994 | 0 | 1/7320 | 1279/1313 |
+| ordinary | 800 | 612 | 188 | 0 | 654 | 0 | 0/800 | 800/800 |
 | listings | 256 | 256 | 0 | 0 | 256 | 0 | 0/256 | 64/64 |
 | steel | 1 | 1 | 0 | 0 | 1 | 0 | 0/1 | 1/1 |
 | manage | 4 | 4 | 0 | 0 | 4 | 0 | 0/4 | 4/4 |
@@ -88,7 +88,6 @@ A matching refusal is a completed comparison. Ordinary differences and
 engine failures remain separate from this list.
 
 - **Missing Python observation** — 15 (models 3, public 12). Measure separately before attributing a Rust gap.
-- **Other engine gaps** — 1 (models 1). Review the first unsupported operation in each replay.
 
 ## Solve claims
 
@@ -98,6 +97,7 @@ confirmation, over jobs with observations on both sides. A timeout can hide
 earlier results. The list also flags stronger claims, new
 incumbents and infeasible or unbounded verdicts that only Rust states.
 
+- tests `06ed74a9e5ee` unconfirmed optimal or solved at solve 1
 - tests `2d0e68531a48` unconfirmed infeasible or unbounded at solve 1
 - tests `30939b48b6db` unconfirmed infeasible or unbounded at solve 1
 - tests `32e03d120421` unconfirmed infeasible or unbounded at solve 1
@@ -107,6 +107,7 @@ incumbents and infeasible or unbounded verdicts that only Rust states.
 - tests `436142921756` unconfirmed infeasible or unbounded at solve 1
 - tests `47c9bcd5908e` unconfirmed optimal or solved at solve 1
 - tests `4a88087f5dc8` unconfirmed infeasible or unbounded at solve 1
+- tests `519c88670770` unconfirmed incumbent at solve 1
 - tests `643043f97e88` unconfirmed infeasible or unbounded at solve 1
 - tests `718ef2731b98` unconfirmed infeasible or unbounded at solve 1
 - tests `83fe218c7368` unconfirmed infeasible or unbounded at solve 1
@@ -140,8 +141,10 @@ These verdicts are written by hand and kept by the report.
 - **Rust finds the better answer.** `47c9bcd5908e` (`TestIPOPT`,
   shifted variables) ends in the exact endpoint of the interval, a true
   optimum of `1e14 - sqr(x-1e6)`. The audit flags it because Python withholds
-  its verdict. `a8f4f0d10466` stops at the node limit with a valid integer
-  solution, where Python keeps an infeasible point.
+  its verdict. So it does for `06ed74a9e5ee`, `min 1e9*x + sqr(x)` with
+  `1e-5*x =g= 0`, where Rust proves the optimum `x = 0`. `a8f4f0d10466`
+  stops at the node limit with a valid integer solution, where Python keeps
+  an infeasible point.
 - **Other solver, both withhold.** `c6bf023c3b8a` and `8eca2a3a8dc4` are
   unbounded. Python names IPOPT and Rust the built-in solver.
 - **Error line.** `6329fb59894b` names line 1 and Python line 0.
