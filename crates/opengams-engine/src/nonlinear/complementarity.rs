@@ -141,6 +141,17 @@ pub(crate) fn rough(p: &Problem, x: &[f64]) -> bool {
     newton::rough(p, x, p.rows.iter().filter(zero))
 }
 
+/// The bound at which the last choice held the column of this row, if only
+/// rounding speaks for leaving it. Without this a column whose row holds
+/// exactly at the bound can leave it and come back without an end.
+fn kept(r: &Row, x: &[f64], at: &Evaluation, places: &[Option<bool>]) -> Option<(usize, bool)> {
+    let j = r.pair?;
+    let lower = places[j]?;
+    let terms = at.gradient.iter().map(|(&k, g)| (g * x[k]).abs());
+    let size = terms.fold(0., f64::max);
+    (r.accurate(x, at).abs() <= 32. * f64::EPSILON * size).then_some((j, lower))
+}
+
 /// The solution next to a point that passes the check, if the check is
 /// too coarse for the units of the model and they differ. The columns
 /// at a bound stay there. The caller checks the point again.
@@ -152,16 +163,31 @@ pub(crate) fn refined(p: &Problem, x: &[f64], line: usize) -> Option<(Vec<f64>, 
     // The columns at a bound are chosen anew at every point, until the
     // choice agrees with the solution that it leads to.
     let (mut at, mut steps, mut last) = (x.to_vec(), 0, None);
-    for _ in 0..CHOICES {
+    let mut places = vec![None; p.cols.len()];
+    // All the choices together get the time of one attempt.
+    let started = std::time::Instant::now();
+    let seconds = p.options.get("reslim").copied().unwrap_or(60.) / 4.;
+    for choice in 0..CHOICES {
+        if started.elapsed().as_secs_f64() > seconds {
+            return None;
+        }
         let mut held = Vec::new();
         let mut rows = Vec::with_capacity(p.rows.len());
         for r in p.rows.iter().filter(|r| r.pair.is_none_or(free)) {
-            match at_bound(&p.cols, r, &at, &r.evaluate(&at)?) {
+            let values = r.evaluate(&at)?;
+            let bound = at_bound(&p.cols, r, &at, &values);
+            // A free choice comes first: a kept column can stand in its way.
+            let late = choice >= CHOICES / 2;
+            match bound.or_else(|| kept(r, &at, &values, &places).filter(|_| late)) {
                 Some(bound) => held.push(bound),
                 None => rows.push(r),
             }
         }
         if last.as_ref() == Some(&held) {
+            // Rounding can leave a column just outside its range.
+            for (x, v) in at.iter_mut().zip(&p.cols) {
+                *x = x.max(v.lo).min(v.up);
+            }
             return newton::moved(&at, x).then_some((at, steps));
         }
         let mut q = Problem {
@@ -169,7 +195,9 @@ pub(crate) fn refined(p: &Problem, x: &[f64], line: usize) -> Option<(Vec<f64>, 
             options: p.options.clone(),
             ..Problem::default()
         };
+        places.fill(None);
         for &(j, lower) in &held {
+            places[j] = Some(lower);
             let v = &mut q.cols[j];
             at[j] = if lower { v.lo } else { v.up };
             (v.lo, v.up) = (at[j], at[j]);
