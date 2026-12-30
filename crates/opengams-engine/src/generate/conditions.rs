@@ -120,6 +120,13 @@ impl Builder<'_> {
             Some(Predicate::Compare(op, a, b)) => (op, a, Some(b)),
             None => (Op::Ne, id, None),
         };
+        if let Some(part) = [Some(a), b]
+            .into_iter()
+            .flatten()
+            .find(|&i| self.varying[i])
+        {
+            return Err(self.endogenous(rt, part));
+        }
         let found = if let Some(b) = b {
             truth(binary(
                 op,
@@ -220,6 +227,15 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(v["solves"][0]["model_status"], 7);
+    }
+
+    #[test]
+    fn a_condition_on_a_variable_names_the_way_out() {
+        for expr in ["ifthen(x>0,x,-x)", "ifthen(x,1,2)", "1$(1<x)"] {
+            let v = solve(expr);
+            let text = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(text.contains("use min, max or abs"), "{expr}: {v}");
+        }
     }
 
     #[test]
