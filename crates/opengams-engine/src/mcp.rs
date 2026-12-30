@@ -253,6 +253,39 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_column_that_cancels_leaves_the_solution() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The solution is y = sqrt(2) and s = 1 for any w. In the last row
+        // only rounding drops w, so nothing is proven, not even status 5.
+        for (term, fixed, solved) in [
+            ("r*w-w", 1., true),
+            ("2*w-r*w", 2., true),
+            ("w*r/4-w/2", 2., true),
+            ("y*(r*w-w)", 1., true),
+            ("sqrt(y+r*w-w)-sqrt(y)", 1., true),
+            ("(1e16+1-1e16)*w", 1., false),
+        ] {
+            for (kind, pairs, done) in [("mcp", "e.y,f.s", 1), ("cns", "e,f", 16)] {
+                let out = run(&Job {
+                    source: format!(
+                        "variables y,r,w,s; r.fx={fixed}; y.l=1; s.l=1; equations e,f;
+                         e.. sqr(y)=e=2; f.. 0.2*s*y=e=0.2*y+{term};
+                         model m/{pairs}/; m.holdfixed=1; solve m using {kind};"
+                    ),
+                    ..Default::default()
+                });
+                let status = out["solves"][0]["model_status"].as_i64().unwrap();
+                assert!(
+                    status == done || !solved && matches!(status, 7 | 12),
+                    "{term}: {out}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn search_limit_does_not_certify_an_unsolved_equation() {
         let src =
             "variable x; equation e; e..x=e=7; model m/e.x/; option iterlim=0; solve m using mcp;";
