@@ -15,7 +15,7 @@ from typing import Any, Callable, Container, Iterable, Iterator, Mapping, Option
 from opengams.errors import ModelError, OpenGAMSError
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, additive_constant, remap_columns
 from opengams.lang.limits import has_limit
-from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_gradient, precise_interval, precise_row
+from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_gradient, precise_interval, precise_row, seen_slopes
 
 
 INF = float("inf")
@@ -1042,11 +1042,7 @@ def written_gradient(eq: EquationIR, x: Sequence[float]) -> Optional[dict[int, f
 def _with_seen_slopes(
     eq: EquationIR, node: NLNode, x: Sequence[float], grad: Optional[dict[int, float]]
 ) -> Optional[dict[int, float]]:
-    """Fill in slopes that the graph leaves open: all of them if grad is None, else those that are 0 (a kink, for instance).
-
-    The solver's slope counts if a small step along the variable shows it in the exact value of the row. If the
-    terms cancel, the row does not follow, and the slope stays out.
-    """
+    """Fill in slopes that the graph leaves open: all of them if grad is None, else those that are 0, as at a kink."""
     if grad is not None and all(grad.values()):
         return grad
     if grad is None and eq.nl_node is None and eq.nl_eval is None:
@@ -1054,25 +1050,11 @@ def _with_seen_slopes(
         if row is not None:
             return {j: lo if lo > 0 else hi for j, (lo, hi) in row[1].items() if j >= 0 and (lo > 0 or hi < 0)}
     try:
-        seen = eq.eval_residual(x)[1]  # type: ignore[arg-type]
+        solver = eq.eval_residual(x)[1]  # type: ignore[arg-type]
     except (OpenGAMSError, ArithmeticError, ValueError):
         return grad
-    low, high = precise_interval(node, x)
-    if not (math.isfinite(low) and math.isfinite(high)):
-        return grad
-    found, point = dict(grad or {}), list(x)
-    for col, g in seen.items():
-        if not g or not math.isfinite(g) or grad is not None and grad.get(col) != 0.0:
-            continue
-        found[col] = 0.0
-        for step in (1e-9, -1e-9):  # at a kink or the end of a domain one side is enough
-            point[col] = x[col] + step * max(1.0, abs(x[col]))
-            a, b = precise_interval(node, point)
-            if max(a - high, low - b) >= 0.5 * abs(g * (point[col] - x[col])):
-                found[col] = g
-                break
-        point[col] = x[col]
-    return found
+    seen = seen_slopes(node, x, {col: g for col, g in solver.items() if grad is None or grad.get(col) == 0.0})
+    return grad if seen is None else {**(grad or {}), **seen}
 
 
 def _unit_slope(eq: EquationIR) -> Optional[int]:

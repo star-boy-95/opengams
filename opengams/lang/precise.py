@@ -150,6 +150,29 @@ def precise_row(
     return precise_interval(root, x), None
 
 
+def seen_slopes(root: NLNode, x: Sequence[float], slopes: Mapping[int, float]) -> Optional[dict[int, float]]:
+    """The given slopes if a small step along the variable shows them in the exact value of the graph, else 0.
+
+    If terms cancel, the value does not follow the variable, whatever slope floats give. None if x has no value.
+    """
+    open_slopes = {col: g for col, g in slopes.items() if g and math.isfinite(g)}
+    if not open_slopes:
+        return {}
+    low, high = precise_interval(root, x)
+    if not (math.isfinite(low) and math.isfinite(high)):
+        return None
+    found, point = dict.fromkeys(open_slopes, 0.0), list(x)
+    for col, g in open_slopes.items():
+        for step in (1e-9, -1e-9):  # at a kink or the end of a domain one side is enough
+            point[col] = x[col] + step * max(1.0, abs(x[col]))
+            a, b = precise_interval(root, point)
+            if max(a - high, low - b) >= 0.5 * abs(g * (point[col] - x[col])):
+                found[col] = g
+                break
+        point[col] = x[col]
+    return found
+
+
 def precise_value(root: NLNode, x: Sequence[Union[float, Interval]]) -> Optional[float]:
     """The value of the graph at x if it is known, else None."""
     return middle(precise_interval(root, x))
