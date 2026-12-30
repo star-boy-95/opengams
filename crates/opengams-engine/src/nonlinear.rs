@@ -137,6 +137,13 @@ pub(crate) fn check_options(p: &Problem, line: usize) -> Result<()> {
     Ok(())
 }
 
+/// Who limits the iterations of IPOPT itself wants its result as it is,
+/// not that of a further search.
+fn stops_early(p: &Problem) -> bool {
+    let limit = |(name, _): &(String, _)| name.eq_ignore_ascii_case("max_iter");
+    p.ipopt.iter().any(limit)
+}
+
 /// The options in the form of IPOPT. None if it has none for a value.
 fn settings(options: &[(String, serde_json::Value)]) -> Option<Vec<(CString, ipopt::Setting)>> {
     use serde_json::Value;
@@ -645,7 +652,7 @@ pub fn solve(
     {
         result = crate::auglag::refined(p, s, result, left());
     }
-    if matches!(result.model_status, 1 | 2 | 5) {
+    if matches!(result.model_status, 1 | 2 | 5) && !stops_early(p) {
         result = separable::settle(p, s, result, left());
     }
     if s.kind != "cns" && !quadratic::supports(p, &result) {
@@ -777,7 +784,9 @@ pub(crate) fn solve_from(
 }
 
 fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Result<Solution> {
-    let table = separable::Table::new(p, system);
+    let table = (!stops_early(p))
+        .then(|| separable::Table::new(p, system))
+        .flatten();
     let whole = system.limit;
     if table.is_some() && system.graph.quadratic() {
         // Leave time for the search that suits a table.
