@@ -2,13 +2,14 @@
 
 import math
 import random
+import time
 import unittest
 from unittest.mock import patch
 
 from opengams import run_gams
 from opengams.ir import ModelStatus, SolveStatus
 from opengams.solvers import registry
-from opengams.solvers.ipopt import ipopt_backend_info
+from opengams.solvers.ipopt import _Run, _Session, ipopt_backend_info
 
 LOCAL, INFEASIBLE, WITHHELD = ModelStatus.LOCALLY_OPTIMAL, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.INTERMEDIATE_NONOPTIMAL
 HAS_IPOPT = bool(ipopt_backend_info()["available"])
@@ -116,6 +117,33 @@ class BalancingTests(unittest.TestCase):
         if solve.result.is_optimal:
             x = {v.full_name: value for v, value in zip(solve.problem.variables, solve.result.primal)}
             self.assertLess(abs(x["x(0,3)"] - x["x(4,1)"]), 1e-7)
+
+    @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
+    def test_an_optimum_elsewhere_proves_nothing_about_a_point(self):
+        """The own search ends at (0, 0). The saddle at (-6, -2.4) is lower, but y falls on from there, to 0 or to -6."""
+        import numpy as np
+
+        def confirm(goal, row, x, y, z, price):
+            problem = run_gams(f"Variables z, x, y; Equations o, r; o.. z =e= {goal}; r.. x + y {row}; x.l = 0.1; y.l = 0.1; "
+                               "Model m / all /; Solve m using nlp min z;").solves[-1].problem
+            session, at = _Session(problem, time.perf_counter() + 30), {"z": z, "x": x, "y": y}
+            prices = session.separable.prices(price)
+            none = np.zeros(3)
+            run = _Run(np.array([at[v.full_name] for v in problem.variables]),
+                       {"status": 0, "mult_g": prices, "mult_x_L": none, "mult_x_U": none}, 0, 0.0)
+            run, confirmed, _ = session.confirm_minimum(run)
+            return confirmed, session.system.objective(run.x)
+
+        def quartic(v):
+            return f"(0.25*power({v},4) + 2.8*power({v},3) + 7.2*sqr({v}))"
+
+        confirmed, z = confirm(f"10*{quartic('x')} + {quartic('y')}", "=l= 10", -6.0, -2.4, -204.9408, 0.0)
+        self.assertTrue(confirmed)
+        self.assertLess(min(abs(z + 216.0), abs(z + 237.6)), 1e-5, z)
+        # Lower than the optimum only because the row is missed by 2e-4
+        confirmed, z = confirm("sqr(x) + sqr(y)", "=e= 2000", 999.9999, 999.9999, 2 * 999.9999**2, -2000.0)
+        self.assertTrue(confirmed)
+        self.assertAlmostEqual(z, 2e6, delta=1e-3)
 
     def test_infeasible_is_not_believed_without_a_linear_program(self):
         """Whatever a nonlinear solver says, a solution of the rows refutes it."""

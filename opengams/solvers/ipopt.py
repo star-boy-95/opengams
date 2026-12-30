@@ -457,6 +457,17 @@ class _Session:
             size = np.bincount(t.jac_cols, weights=prices[t.jac_rows] * np.abs(t.raw_jacobian(run.x)), minlength=t.n)
             return not np.all(np.finfo(float).eps * size * np.abs(run.x) <= self._allowance(run.x))
 
+    def _with_prices(self, run: _Run, prices: Any, at_lower: Any, at_upper: Any) -> _Run:
+        """The same point with these multipliers of the rows. Those of the bounds that it is at follow from the slopes."""
+        import numpy as np
+
+        none = np.zeros(self.system.n)
+        new = replace(run, info={**run.info, "mult_g": prices, "mult_x_L": none, "mult_x_U": none})
+        slopes = self._slopes(new)
+        new.info["mult_x_L"] = np.where(at_lower, np.maximum(slopes, 0.0), 0.0)
+        new.info["mult_x_U"] = np.where(at_upper, np.maximum(-slopes, 0.0), 0.0)
+        return new
+
     def _with_small_prices(self, run: _Run) -> Optional[_Run]:
         """The same point with the smallest multipliers that fit its slopes, or None if they show that it is no optimum."""
         import numpy as np
@@ -486,10 +497,7 @@ class _Session:
         prices[used], prices[row] = fit, price
         if np.any(prices[np.isinf(self.cu)] > 0) or np.any(prices[np.isinf(self.cl)] < 0):
             return None
-        small = replace(run, info={**run.info, "mult_g": prices, "mult_x_L": np.zeros(t.n), "mult_x_U": np.zeros(t.n)})
-        slopes = self._slopes(small)
-        small.info["mult_x_L"] = np.where(at_lower, np.maximum(slopes, 0.0), 0.0)
-        small.info["mult_x_U"] = np.where(at_upper, np.maximum(-slopes, 0.0), 0.0)
+        small = self._with_prices(run, prices, at_lower, at_upper)
         left = float((np.abs(self._slopes(small)) * size).max())
         flat = left <= 1e-6 * max(1.0, abs(t.objective(x))) or self._dual_bound(small, size) <= self._allowance(x)
         return small if flat and not self._is_noise(small) else None
@@ -511,14 +519,17 @@ class _Session:
         if found is None:
             return None
         point, prices = found
-        run = _Run(point, {"status": _SOLVED, "status_msg": _OWN, "mult_g": prices,
-                           "mult_x_L": np.zeros(len(point)), "mult_x_U": np.zeros(len(point))}, 0, 0.0)
-        slopes = self._slopes(run)
-        run.info["mult_x_L"] = np.where(point <= self.lb, np.maximum(slopes, 0.0), 0.0)
-        run.info["mult_x_U"] = np.where(point >= self.ub, np.maximum(-slopes, 0.0), 0.0)
+        run = _Run(point, {"status": _SOLVED, "status_msg": _OWN}, 0, 0.0)
+        run = self._with_prices(run, prices, point <= self.lb, point >= self.ub)
+        return run if self._is_proven(run) else None
+
+    def _is_proven(self, run: _Run) -> bool:
+        """Whether the duality gap closes at this very point, and the rows hold so exactly that they cannot contradict each other."""
+        import numpy as np
+
         with np.errstate(all="ignore"):
-            proven = self._dual_bound(run, np.maximum(1.0, np.abs(point))) <= self._allowance(point)
-        return run if proven and is_solution(self.problem, point.tolist(), 1e-9, 1e-14) else None
+            closed = self._dual_bound(run, np.maximum(1.0, np.abs(run.x))) <= self._allowance(run.x)
+        return closed and is_solution(self.problem, run.x.tolist(), 1e-9, 1e-14)
 
     def fill(self, result: SolveResult, run: _Run) -> None:
         problem = self.problem
@@ -871,6 +882,15 @@ class _Session:
         return result
 
     def confirm_minimum(self, run: _Run, found_elsewhere: bool = False) -> tuple[_Run, bool, str]:
+        """The point if it is confirmed, or a better one, or an own optimum that is proven and as good."""
+        self.spare: Optional[_Run] = None
+        best, confirmed, doubt = self._confirm_minimum(run, found_elsewhere)
+        own, value = self.spare, self.system.objective
+        if not confirmed and own is not None and value(own.x) <= value(best.x) + self._allowance(own.x):
+            return own, True, ""
+        return best, confirmed, doubt
+
+    def _confirm_minimum(self, run: _Run, found_elsewhere: bool) -> tuple[_Run, bool, str]:
         """No feasible point with an objective lower by more than _OBJ_TOL was found
         along a continuous descent path from here.
 
@@ -892,12 +912,18 @@ class _Session:
                 return run, True, ""
             own = self.own_optimum(run.x)
             if own is not None:
-                if system.objective(run.x) > system.objective(own.x) + self._allowance(own.x):
+                lower, allowance = system.objective(own.x) - system.objective(run.x), self._allowance(own.x)
+                if lower < -allowance:
                     self.found_descent = True
                     return own, True, ""
-                if self._is_noise(run):
-                    run.info.update({k: own.info[k] for k in ("mult_g", "mult_x_L", "mult_x_U")})
-                return run, True, ""
+                noise = self._is_noise(run)
+                same = self._with_prices(run, own.info["mult_g"], run.x - self.lb <= 1e-7 * scale, self.ub - run.x <= 1e-7 * scale)
+                if self._is_proven(same):
+                    return same if noise else run, True, ""
+                # A convex quadratic model has no better optimum elsewhere: what is lower only misses its rows or bounds
+                if system.is_quadratic if lower > allowance else noise:
+                    return own, True, ""
+                self.spare = own
             if self._is_noise(run):
                 small = self._with_small_prices(run)
                 if small is None:
