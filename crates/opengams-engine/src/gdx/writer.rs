@@ -138,8 +138,8 @@ pub fn encode(dataset: &Dataset, compress: bool) -> FileResult<Vec<u8>> {
     out.extend_from_slice(MAGIC);
     int(&mut out, 7);
     int(&mut out, i32::from(compress));
-    put(&mut out, "GDX Library V7 OpenGAMS 0.6.4", "header")?;
-    put(&mut out, "OpenGAMS 0.6.4", "header")?;
+    put(&mut out, "GDX Library V7 OpenGAMS 0.6.5", "header")?;
+    put(&mut out, "OpenGAMS 0.6.5", "header")?;
     let index = out.len();
     out.resize(index + 80, 0);
     let mut texts = Pool::default();
@@ -404,7 +404,7 @@ mod tests {
         for packed in [false, true] {
             let bytes = encode(&sample(), packed).unwrap();
             let mut reader = Reader::new(Cursor::new(&bytes)).unwrap();
-            assert_eq!(reader.producer, "OpenGAMS 0.6.4");
+            assert_eq!(reader.producer, "OpenGAMS 0.6.5");
             assert_eq!(reader.labels, ["Aa", "B"]);
             assert_eq!(reader.symbol("J").unwrap().alias_of.as_deref(), Some("i"));
             assert_eq!(reader.symbol("p").unwrap().domain, ["i", "j"]);
