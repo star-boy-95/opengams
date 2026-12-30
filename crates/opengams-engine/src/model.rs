@@ -30,7 +30,7 @@ impl Pair {
     }
 }
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Model {
     pub description: String,
     pub equations: Vec<String>,

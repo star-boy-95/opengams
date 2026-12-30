@@ -631,6 +631,19 @@ mod tests {
         })
     }
 
+    #[test]
+    fn a_failed_model_statement_declares_none_of_its_models() {
+        let first = after(
+            "variable z; equations e, f; e.. z =e= 1; f.. z =g= 0; model m /e/;",
+            None,
+        );
+        let out = after("models n /f/, m /f/;", Some(context(&first)));
+        assert!(out["error"].is_object(), "{out}");
+        let models = out["state"]["models"].as_object().unwrap();
+        assert_eq!(models.keys().collect::<Vec<_>>(), ["m"]);
+        assert_eq!(models["m"]["equations"], json!(["e"]));
+    }
+
     fn both(first: &str, second: &str) -> [Value; 2] {
         let one = after(first, None);
         let lines = "\n".repeat(first.lines().count());
