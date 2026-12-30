@@ -107,8 +107,6 @@ pub(crate) struct System {
     disputed: bool,
     weak: bool,
     descent: bool,
-    /// Why a point that IPOPT calls optimal was not accepted.
-    doubt: &'static str,
     /// The candidate was found in other units. It has no evidence from
     /// its own search here, so every restart has to return to it.
     elsewhere: bool,
@@ -152,7 +150,6 @@ impl System {
             disputed: false,
             weak: false,
             descent: false,
-            doubt: "",
             elsewhere: false,
             line: s.line,
         })
@@ -341,9 +338,8 @@ impl System {
         p: &Problem,
         solver: Option<&Solve>,
         levels: Vec<f64>,
-        why: &'static str,
+        why: &str,
     ) -> Result<(u8, u8, Vec<f64>)> {
-        self.doubt = why;
         // A branch candidate is only being tested for a local minimum.
         // An auxiliary proof must never be attributed to the whole tree.
         let s = solver.ok_or_else(|| Diagnostic::gap(self.line, why))?;
@@ -379,14 +375,12 @@ impl System {
         // A better point reached from a nearby start must pass every
         // feasibility and coefficient check again in the original units.
         for _ in 0..5 {
-            self.doubt = "";
             let Some(primal::Inspection {
                 at,
                 written,
                 collected,
             }) = self.inspect(p, &c.primal)?
             else {
-                self.doubt = VIOLATED;
                 return Ok((12, 4, primal::levels(p, &c.primal)));
             };
             if self.leak(c)? > self.allowed_leak(c) {
@@ -445,11 +439,6 @@ impl System {
             // verification. A point satisfying them but obtained on
             // different coefficients carries no optimality claim.
             self.disputed = !unchanged;
-            if !unchanged {
-                self.doubt = "constants cancel or are rounded away: scale the model";
-            } else if !matches!(written, Ok(true)) || !collected {
-                self.doubt = VIOLATED;
-            }
             let (ms, ss) = match written {
                 Ok(false) if !collected => (12, 4),
                 _ if !unchanged => (7, 4),
@@ -465,32 +454,6 @@ impl System {
             primal::levels(p, &c.primal),
             "continued descent near successive stationary points",
         )
-    }
-}
-
-const VIOLATED: &str = "original-equation check failed";
-
-/// What IPOPT says about its return status.
-fn status_text(status: i32) -> &'static str {
-    match status {
-        0 => {
-            "Algorithm terminated successfully at a locally optimal point, satisfying the convergence tolerances (can be specified by options)."
-        }
-        1 => {
-            "Algorithm stopped at a point that was converged, not to 'desired' tolerances, but to 'acceptable' tolerances (see the acceptable-... options)."
-        }
-        2 => "Algorithm converged to a point of local infeasibility. Problem may be infeasible.",
-        3 => "Search direction becomes too small.",
-        4 => "Iterates diverging; problem might be unbounded.",
-        5 => "Stopping optimization at current point as requested by user.",
-        6 => "Feasible point for square problem found.",
-        -1 => "Maximum number of iterations exceeded (can be specified by an option).",
-        -2 => "Restoration phase failed, algorithm doesn't know how to proceed.",
-        -4 => "Maximum CPU time exceeded.",
-        -5 => "Maximum wallclock time exceeded.",
-        -10 => "Problem has too few degrees of freedom.",
-        -13 => "Invalid number detected.",
-        _ => "The solver stopped without a solution.",
     }
 }
 
@@ -694,7 +657,6 @@ pub(crate) fn solve_from(
 fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Result<Solution> {
     let mut c = system.polished(p, start)?;
     let found = system.minimum_in_units(p, s, &mut c)?;
-    system.doubt = "";
     let undefined = c.status == 0 && undefined_free_row(p, &c.primal);
     let (model_status, solve_status, levels) = if let Some(levels) = found {
         (2, 1, levels)
@@ -729,27 +691,14 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
                 model_status: ms,
                 solve_status: ss,
                 iterations: system.iterations,
-                message: format!("IPOPT: {}", status_text(c.status)),
                 ..Default::default()
             });
         }
         let levels = primal::levels(p, &c.primal);
         (ms, ss, levels)
     };
-    let mut message = format!("IPOPT: {}", status_text(c.status));
-    if undefined {
-        system.doubt = "an equation is undefined at this point";
-    }
-    if !system.doubt.is_empty() {
-        message.push_str("; ");
-        message.push_str(system.doubt);
-    }
-    if model_status == 3 {
-        message.push_str("; unboundedness proven by auglag");
-    }
     let mut solution = Solution {
         solver: "ipopt".into(),
-        message,
         model_status,
         solve_status,
         levels,
