@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 /// the two copies of a coefficient independently can otherwise lose every
 /// bound on a free column. Require matching operations and literal bits,
 /// even if two unrelated enclosures happen to have identical endpoints.
-fn cancel_copies(
+pub(crate) fn cancel_copies(
     ops: &[Step],
     equal: &BTreeSet<(usize, usize)>,
     budget: &mut usize,

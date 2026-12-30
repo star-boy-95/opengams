@@ -546,24 +546,37 @@ pub(crate) fn unchanged(p: &Problem, t: &mut Program, x: &[f64], claim: Claim<'_
         for ops in std::iter::once(&r.expression)
             .chain((!r.folded.is_empty() && r.expression != r.folded).then_some(&r.folded))
         {
-            atoms.used = 0;
-            atoms.elided_power = false;
-            atoms.changes.clear();
-            let Some(original) = Poly::original(ops, p, &mut budget, &mut atoms) else {
-                return tol
-                    .refuted_at_bound(p, r, x, atoms.missing)
-                    .then_some(false);
+            let mut same = |ops: &[Step], budget: &mut usize| {
+                atoms.used = 0;
+                atoms.elided_power = false;
+                atoms.changes.clear();
+                let Some(original) = Poly::original(ops, p, budget, &mut atoms) else {
+                    return tol
+                        .refuted_at_bound(p, r, x, atoms.missing)
+                        .then_some(false);
+                };
+                if atoms.used != atoms.pending.len() {
+                    return None;
+                }
+                let graph = atoms.inputs.get(&root)?;
+                if atoms.repeated.is_none()
+                    && (!atoms.changes.is_empty() || !original.identical(graph))
+                {
+                    atoms.repeated = atoms.repeats(t, budget)?;
+                }
+                let graph = atoms.inputs.get(&root)?;
+                atoms.agrees(&original, graph, p, x, tol, budget)
             };
-            if atoms.used != atoms.pending.len() {
-                return None;
+            let first = same(ops, &mut budget);
+            if first == Some(true) {
+                continue;
             }
-            let graph = atoms.inputs.get(&root)?;
-            if atoms.repeated.is_none() && (!atoms.changes.is_empty() || !original.identical(graph))
-            {
-                atoms.repeated = atoms.repeats(t, &mut budget)?;
-            }
-            if !atoms.agrees(&original, graph, p, x, tol, &mut budget)? {
-                return Some(false);
+            // In a + y/3 - y/3 the two enclosures of 1/3 do not cancel,
+            // but equal expressions do.
+            let equal = BTreeSet::new();
+            let reduced = crate::proof::certificate::cancel_copies(ops, &equal, &mut budget);
+            if reduced.is_none_or(|ops| same(&ops, &mut budget) != Some(true)) {
+                return first;
             }
         }
     }
