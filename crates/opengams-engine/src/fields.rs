@@ -8,7 +8,7 @@ use crate::ast::*;
 use crate::error::{Diagnostic, Result};
 use crate::index::Domain;
 use crate::runtime::{Env, Runtime};
-use crate::store::records;
+use crate::store::table;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -249,10 +249,10 @@ impl Fields {
     pub fn keys(&self) -> BTreeSet<&Key> {
         self.values.iter().flat_map(|x| x.keys()).collect()
     }
-    pub fn snapshot(&self, labels: &Labels) -> Value {
+    pub fn snapshot(&self, labels: &Labels, packed: bool) -> Value {
         let mut obj = json!({"domain":self.domain,"description":self.description,"type":self.kind,"defaults":self.defaults.map(number)});
         for (i, name) in NAMES.iter().enumerate() {
-            obj[*name] = Value::Array(records(labels, &self.values[i]));
+            obj[*name] = table(labels, &self.values[i], packed);
         }
         obj
     }

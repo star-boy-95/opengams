@@ -6,6 +6,7 @@ use crate::ast::Solve;
 use crate::error::{Result, decided};
 use crate::generate::{Problem, residual::ulp};
 use crate::results::Solution;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Verdict {
@@ -68,7 +69,16 @@ fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
         let Some(mut grad) = crate::mcp::gradient::slopes(r, x) else {
             return Ok(Verdict::UnverifiedSlope);
         };
-        let (mut norm, mut unit, mut last) = (0f64, TOL, 0f64);
+        let allowed = |terms: &BTreeMap<usize, f64>| {
+            let norm = terms.values().fold(0f64, |m, g| m.max(g.abs()));
+            let unit = terms.keys().fold(TOL, |m, &j| m.max(1e-9 * x[j].abs()));
+            if norm > 0. && norm < 1. {
+                TOL.min(norm * unit)
+            } else {
+                TOL
+            }
+        };
+        let seen = allowed(&at.gradient);
         // Only a slope of the written row widens the tolerance. From one
         // on, a larger slope changes nothing.
         let sure = grad.terms.iter().filter(|(j, _)| !grad.unsure.contains(j));
@@ -79,26 +89,25 @@ fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
                 most = most.max(grad.terms[&j].abs());
             }
         }
-        for (&j, &g) in &grad.terms {
-            norm = norm.max(g.abs());
-            unit = unit.max(1e-9 * x[j].abs());
-            if p.cols[j].lo != p.cols[j].up {
-                last += g.abs() * ulp(x[j]);
-            }
-        }
+        let last: f64 = grad
+            .terms
+            .iter()
+            .filter(|(j, _)| p.cols[**j].lo != p.cols[**j].up)
+            .map(|(&j, g)| g.abs() * ulp(x[j]))
+            .sum::<f64>()
+            + r.hidden(x, [lo, hi]);
         // Preserve the absolute check for genuine constants and flat
         // points. A spurious nonzero solver slope cannot invoke it.
-        let allowed = if norm == 0. && !at.gradient.is_empty() {
+        let flat = grad.terms.values().all(|g| *g == 0.);
+        let allowed = if flat && !at.gradient.is_empty() {
             0.
-        } else if norm > 0. && norm < 1. {
-            TOL.min(norm * unit)
         } else {
-            TOL
+            allowed(&grad.terms)
         };
         if !holds(allowed) {
-            // A solver may report convergence inside the absolute
-            // tolerance even when the written slope rules it out.
-            if holds(TOL) {
+            // The solver converged on a slope that the row as written does
+            // not have.
+            if holds(seen) || holds(TOL) && crate::mcp::gradient::misled_by(p, r, x) {
                 return Ok(Verdict::UnverifiedSlope);
             }
             let disjoint = (r.sense != "l" && hi < -allowed) || (r.sense != "g" && lo > allowed);
