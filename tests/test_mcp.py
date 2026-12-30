@@ -854,6 +854,32 @@ class WrittenSlopeTests(unittest.TestCase):
                     level = dict(zip((v.full_name for v in solve.problem.variables), solve.result.primal))
                     self.assertAlmostEqual(level["y(1)"], math.sqrt(2 + 1/7), delta=1e-6)
 
+    def test_dropped_variable_that_cancels(self):
+        # With EXR fixed at 1, w drops out of the row. w - w is 0 for any w, also in the check of the slopes.
+        for term in ("EXR*w - w", "Y*(w - w)", "sqrt(Y + EXR*w - w) - sqrt(Y)"):
+            for solver, (kind, pairs) in itertools.product(SOLVERS, (("CNS", "inc, sv"), ("MCP", "inc.Y, sv.S"))):
+                with self.subTest(term=term, solver=solver, kind=kind):
+                    solve = run(f"""
+                        Variables Y, EXR, w, S; Equations inc, sv; EXR.fx = 1; Y.l = 1; S.l = 1;
+                        inc.. sqr(Y) =e= 2; sv.. 0.2*S*Y =e= 0.2*Y + {term};
+                        Model m / {pairs} /; m.holdfixed = 1; Solve m using {kind};
+                    """, solver).solves[-1]
+                    self.assertTrue(solve.result.is_optimal, solve.result.message)
+                    level = dict(zip((v.full_name for v in solve.problem.variables), solve.result.primal))
+                    self.assertAlmostEqual(level["y"], math.sqrt(2), delta=1e-6)
+                    self.assertAlmostEqual(level["s"], 1.0, delta=1e-6)
+
+    def test_undefined_slope_beside_dropped_variables(self):
+        # At q = 0 the root has no slope. The dropped w1 to w3 are no columns of the model.
+        for solver in SOLVERS:
+            with self.subTest(solver=solver):
+                result = outcome(run("""
+                    Variables x, w1, w2, w3, u; Positive Variable q; Equations a, b; u.fx = 0; x.l = 1;
+                    a.. sqrt(2)*sqr(x) + sqrt(q + u*w1 + u*w2 + u*w3) =e= 3; b.. q =e= 0*x;
+                    Model m / a.x, b.q /; m.holdfixed = 1; Solve m using MCP;
+                """, solver))
+                self.assertTrue(result.is_optimal, result.message)
+
     def test_open_slopes_are_seen_in_the_row(self):
         # At a kink the graph has no single slope. A step shows whether the row follows the variable.
         for body, point, slope in (

@@ -93,15 +93,25 @@ def precise_row(
         try:
             rules = _Rules(digits)
             values: dict[int, _Range] = {}
+            forms: dict[int, _Form] = {}
+            domains: dict[int, _Range] = {}
             active: set[int] = set()
             for node in order:
                 if isinstance(node, NLAbsent):  # any of its values, as in the residual; it has no slope of its own
-                    values[id(node)] = Decimal(node.lower), Decimal(node.upper)
+                    values[id(node)] = domains[node.col] = Decimal(node.lower), Decimal(node.upper)
+                    forms[id(node)] = (_ZERO, _ZERO), {node.col: (_ONE, _ONE)}
                 elif isinstance(node, NLVar):
                     values[id(node)] = (Decimal(x[node.col]),) * 2
                     active.add(id(node))
                 else:
-                    values[id(node)] = rules.constant(node, values, {})
+                    form = rules.linear(node, values, forms) if forms else None
+                    if form is None:
+                        values[id(node)] = rules.constant(node, values, {})
+                    else:  # w - w is 0 here too
+                        forms[id(node)], value = form, form[0]
+                        for col, factor in form[1].items():
+                            value = rules.add(value, rules.mul(factor, domains[col]))
+                        values[id(node)] = value
                     if any(id(child) in active for child in node.children()):
                         active.add(id(node))
             low, high = values[id(root)]
@@ -117,6 +127,8 @@ def precise_row(
                 if id(node) not in adj:
                     continue
                 g = adj.pop(id(node))
+                if not (g[0] or g[1]):  # nothing below it counts
+                    continue
                 if isinstance(node, NLVar):
                     grad[node.col] = rules.add(grad[node.col], g) if node.col in grad else g
                     continue
@@ -131,7 +143,7 @@ def precise_row(
                                 raise
                             # An undefined partial (e.g. sqrt at zero) invalidates every
                             # path to these columns, including other occurrences of them.
-                            unknown.update(child.referenced_vars())
+                            unknown.update(col for col in child.referenced_vars() if col >= 0)
                             continue
                         adj[key] = rules.add(adj[key], term) if key in adj else term
             result = {}

@@ -1255,7 +1255,9 @@ def _failures(
         if node is not None:
             (low, high), written = precise_row(node, x, None if last_digit else tol)
             if not allowed and (last_digit or low <= tol and high >= -tol) and not low == high == 0.0:
-                written = _with_seen_slopes(eq, node, x, written)
+                known = 0.0 if written is None or last_digit else zero_tolerance(eq, written, x, problem.variables, tol)
+                if not -known <= low <= high <= known:  # each slope that is looked up costs an evaluation of the row
+                    written = _with_seen_slopes(eq, node, x, written)
         else:
             low, high = residual_interval(eq, x)
         if low == high == 0.0:  # floats may have no value or slope there
