@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- When the Rust engine moves an LP solution to a vertex, it now checks the allowed gap using the new objective value. A large starting value could make a worse solution look optimal.
+- In the Rust engine, `%sysenv.NAME%` and `$if setenv NAME` now read environment variables inherited by the process. Restricted runs still block access to the process environment.
+
 ## [0.7.2] - 2026-12-30
 
 This version corrects faults that we found by running models that other people have published. The most important one: IFPRI's standard CGE model now runs in the Rust engine. **You need not run any model again, except linear programs (`lp`) in the Python engine that ended with model status 6 or solve status 4:** some of them now find their solution. The solver library `opengams-ipopt` stays at 0.6.5.

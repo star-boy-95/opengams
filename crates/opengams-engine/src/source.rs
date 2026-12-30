@@ -121,6 +121,7 @@ struct Variables {
     scoped: Vars,
     global: Vars,
     env: HashMap<String, Option<String>>,
+    env_folded: HashMap<String, Option<String>>,
     macros: HashMap<String, macros::Macro>,
     parents: Vec<Vars>,
     args: Option<Vec<String>>,
@@ -149,26 +150,39 @@ impl Variables {
             }
         }
     }
-    fn env_key(&self, name: &str) -> String {
-        if self.io {
-            name.to_lowercase()
-        } else {
-            name.to_owned()
+    fn set_environment(&mut self, name: &str, value: Option<String>) {
+        if self.env.get(name) != Some(&value) {
+            self.env_folded.insert(name.to_lowercase(), value.clone());
+            self.env.insert(name.into(), value);
         }
     }
 
-    /// An exact local definition or removal is authoritative. Restricted
-    /// jobs must reject a lookup that would require the process environment.
-    fn environment(&self, name: &str, line: usize) -> Result<Option<&str>> {
-        match self.env.get(&self.env_key(name)) {
-            Some(value) => Ok(value.as_deref()),
-            None if self.io => Ok(None),
-            None => Err(Diagnostic::lex(
+    /// The exact name comes first, in the program and then in the process.
+    /// Otherwise case is ignored as on Windows, and the last one set counts.
+    /// Restricted jobs must not read the process environment.
+    fn environment(&self, name: &str, line: usize) -> Result<Option<String>> {
+        if let Some(value) = self.env.get(name) {
+            return Ok(value.clone());
+        }
+        if !self.io {
+            return Err(Diagnostic::lex(
                 line,
                 1,
                 format!("%sysenv.{name}% is disabled in restricted/Studio mode"),
-            )),
+            ));
         }
+        let text = |value: std::ffi::OsString| value.to_string_lossy().into_owned();
+        if let Some(value) = std::env::var_os(name) {
+            return Ok(Some(text(value)));
+        }
+        let folded = name.to_lowercase();
+        if let Some(value) = self.env_folded.get(&folded) {
+            return Ok(value.clone());
+        }
+        Ok(std::env::vars_os()
+            .filter(|(key, _)| key.to_string_lossy().to_lowercase() == folded)
+            .last()
+            .map(|(_, value)| text(value)))
     }
 
     fn expand(&self, text: &str, line: usize, flat: usize) -> Result<String> {
@@ -262,7 +276,7 @@ impl Variables {
                         ("sysenv", k) => {
                             let original = name.split_once('.').map_or(k, |(_, key)| key);
                             self.environment(original, line)?
-                                .map_or_else(|| format!("%{name}%"), String::from)
+                                .unwrap_or_else(|| format!("%{name}%"))
                         }
                         ("gams", "wdir" | "workdir" | "scrdir" | "optdir") => {
                             let k = if k == "workdir" { "wdir" } else { k };
@@ -1020,7 +1034,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     };
                     exchange::embedded(&ctx, result, &block)?;
                     for (key, value) in &result.env {
-                        vars.env.insert(vars.env_key(key), value.clone());
+                        vars.set_environment(key, value.clone());
                     }
                     continue 'input;
                 }
@@ -1289,7 +1303,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     }
                     let local = (name == "setenv").then(|| unquote(value).to_owned());
                     result.env.insert(key.into(), local.clone());
-                    vars.env.insert(vars.env_key(key), local);
+                    vars.set_environment(key, local);
                     if name == "dropenv" {
                         tail = value;
                     }
@@ -1828,5 +1842,24 @@ abort$(not rel_ne(17,NA) or not rel_eq(NA,NA) or rel_ne(NA,NA)) 'missing value';
         );
         let p=restricted("$setenv JobVar local\n$if setenv JobVar $log %sysenv.JobVar%\n$dropenv JobVar\n$if not setenv JobVar $log gone").unwrap();
         assert_eq!(p.log, ["local", "gone"]);
+    }
+
+    #[test]
+    fn the_process_environment_comes_after_the_program_and_exact_names_first() {
+        let path = std::env::var("PATH").unwrap();
+        let source =
+            "$log %sysenv.PATH%\n$log %sysenv.PaTh%\n$if not setenv OgNone $log %sysenv.OgNone%
+$setenv PAth mine\n$log %sysenv.PATH%\n$log %sysenv.paTH%\n$setenv PATH ours\n$log %sysenv.PATH%
+$log %sysenv.PAth%\n$dropenv PATH\n$if not setenv PATH $log %sysenv.PATH%";
+        let p = preprocess(&Job {
+            source: source.into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let (gone, dropped) = ("%sysenv.OgNone%", "%sysenv.PATH%");
+        assert_eq!(
+            p.log,
+            [&path, &path, gone, &path, "mine", "ours", "mine", dropped]
+        );
     }
 }
