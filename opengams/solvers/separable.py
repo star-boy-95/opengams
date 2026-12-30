@@ -111,8 +111,22 @@ class Separable:
             shift = max(shift * 0.1, 1e-8)
             if moved.max() <= 1e-10 or t.is_quadratic and not near.any():
                 break
+        # The prices are only as exact as the largest cells. A smallest step onto the rows removes what is left.
+        for _ in range(3):
+            size = np.maximum(1.0, np.abs(x))
+            miss = t.constraints(x)[self.others]
+            miss = np.where(miss > 0, np.where(np.isinf(cu), 0.0, miss), np.where(np.isinf(cl), 0.0, miss))
+            free, off = (x > self.lb) & (x < self.ub), miss != 0
+            free[self.goal] = False
+            if not off.any() or not free.any():
+                break
+            try:
+                x[free] -= np.linalg.lstsq((a * size)[np.ix_(off, free)], miss[off], rcond=1e-13)[0] * size[free]
+            except np.linalg.LinAlgError:
+                return None
+            x = np.clip(x, self.lb, self.ub)
         point = x.copy()
-        point[self.goal] = t.obj_sign * value
+        point[self.goal] = t.obj_sign * self.value(x)
         return point, self.prices(y)
 
 
