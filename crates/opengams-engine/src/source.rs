@@ -1088,6 +1088,16 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         let part = comments.strip(next, frame.pos, modes);
                         let part = vars.expand(&part, frame.pos, result.locations.len() + 1)?;
                         definition.pop();
+                        // Separate a continued header from its body. A continuation
+                        // inside the body still concatenates the two fragments.
+                        if count == 2
+                            && definition.split_once('(').is_some_and(|(key, args)| {
+                                !key.contains(char::is_whitespace)
+                                    && args.strip_suffix(')').is_some_and(|a| !a.contains(')'))
+                            })
+                        {
+                            definition.push(' ');
+                        }
                         definition.push_str(part.trim());
                         if definition.len() > 320_000 {
                             return Err(too_long(line));
@@ -1699,6 +1709,35 @@ mod tests {
     #[test]
     fn code_after_ife_stays_in_its_original_column() {
         assert_eq!(pp("$ife 2+3=5 x=1;").unwrap().text, "           x=1;");
+    }
+
+    #[test]
+    fn continuation_immediately_after_macro_arguments() {
+        let v = crate::run(&Job {
+            source: r"scalar a /3/, b;
+$macro Twice(v, out)\
+    out = v + v;
+Twice(a,b)
+abort$(b <> 6) 'wrong expansion';"
+                .into(),
+            ..Job::default()
+        });
+        assert!(v["state"].is_object(), "{v}");
+    }
+
+    #[test]
+    fn stored_specials_and_comparisons() {
+        let v = crate::run(&Job {
+            source: r"$onundf
+scalar a /na/, u /undf/;
+abort$(not a or not u or not eps or not inf or not (-inf)) 'missing record';
+abort$(eps <> 0 or inf <= 5 or -inf >= 5) 'numeric comparison';
+abort$(a > 5 or a = a or 5 <> a or rel_lt(a,5) or a >= a or 5 <= a) 'NA comparison';
+abort$(u < 5 or u = u or u <> a or 5 >= u or u <= 5 or 5 > u) 'UNDF comparison';"
+                .into(),
+            ..Job::default()
+        });
+        assert!(v["state"].is_object(), "{v}");
     }
 
     #[test]

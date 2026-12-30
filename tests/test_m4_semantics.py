@@ -117,6 +117,15 @@ class SpecialValueTables(Case):
                     wrong.append(f"{a} {op} {b}: expected {want}, got {got}")
         self.assertEqual(wrong, [], "\n" + "\n".join(wrong))
 
+    def test_stored_specials_and_comparisons(self):
+        run("""$onundf
+            Scalar a /na/, u /undf/;
+            abort$(not a or not u or not eps or not inf or not (-inf)) 'missing record';
+            abort$(eps <> 0 or inf <= 5 or -inf >= 5) 'numeric comparison';
+            abort$(a > 5 or a = a or 5 <> a or rel_lt(a,5) or a >= a or 5 <= a) 'NA comparison';
+            abort$(u < 5 or u = u or u <> a or 5 >= u or u <= 5 or 5 > u) 'UNDF comparison';
+        """)
+
     def test_parameter_data(self):
         self.check(TABLES, lambda op, la, lb, *_: (
             f"Scalar a / {la.strip('()')} /, b / {lb.strip('()')} /, r;\nr = a {op} b;"))

@@ -830,7 +830,7 @@ class Evaluator:
             if expr.op in LOGICAL_OPS:
                 return self._logical(expr, sc)
             if expr.op in COMPARISONS:
-                return self._comparison(expr.op, expr.left, expr.right, expr.line, sc)
+                return self._comparison(expr.op, expr.left, expr.right, sc)
         if isinstance(expr, ast.DollarCond):
             guard, value = self.cond(expr.cond, sc), self.cond(expr.expr, sc)
             return lambda f: guard(f) and value(f)
@@ -840,7 +840,7 @@ class Evaluator:
                 return lambda f: one(f) == two(f)
             kind, _, name = expr.name.partition("_")
             if kind == "rel" and len(expr.args) == 2:
-                return self._comparison(RELATIONS[name], expr.args[0], expr.args[1], expr.line, sc)
+                return self._comparison(RELATIONS[name], expr.args[0], expr.args[1], sc)
             if kind == "bool" and len(expr.args) == (1 if name == "not" else 2):
                 if name == "not":
                     return self.cond(ast.UnaryOp(expr.line, "not", expr.args[0]), sc)
@@ -918,14 +918,10 @@ class Evaluator:
 
         return run
 
-    def _comparison(self, op: str, left: ast.Expr, right: ast.Expr, line: int, sc: Scope) -> Test:
+    def _comparison(self, op: str, left: ast.Expr, right: ast.Expr, sc: Scope) -> Test:
         a_of, b_of = self.num(left, sc), self.num(right, sc)
-        exact = _located(COMPARISONS[op], line)
-        if op == "<":
-            return lambda f: a < b if (a := a_of(f)) == a and (b := b_of(f)) == b else exact(a, b_of(f))
-        if op == ">":
-            return lambda f: a > b if (a := a_of(f)) == a and (b := b_of(f)) == b else exact(a, b_of(f))
-        return lambda f: exact(a_of(f), b_of(f))
+        compare = COMPARISONS[op]
+        return lambda f: compare(a_of(f), b_of(f))
 
     # -- sparse domains -------------------------------------------------
 

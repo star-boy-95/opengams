@@ -361,7 +361,7 @@ class RuntimeLoadTests(DataCase):
         self.assertEqual(s["g"].subtype, "g")
         ctx = self.run_gams(
             "Set i, t, known / Seattle, Topeka, 2020, 2021 /; Parameter d(i,t), big, low, miss; Positive Variable x(i);\n"
-            "execute_load 'out.gdx', i, t, d, big low miss, x;\nScalar isna / 0 /; isna$(miss = na) = 1;\n"
+            "execute_load 'out.gdx', i, t, d, big low miss, x;\nScalar isna / 0 /; isna$(mapval(miss) = 5) = 1;\n"
         )
         self.assertEqual(ctx.params["d"].values[("seattle", "2020")], 0.1)
         self.assertEqual(ctx.params["d"].eps_keys, {("topeka", "2021")})
@@ -435,17 +435,33 @@ class RuntimeLoadTests(DataCase):
             with self.assertRaisesRegex(OpenGAMSError, "error 141"):
                 self.run_gams(f"Scalar s,r; {load} 'data.gdx'; r=s;")
 
+    def test_unload_suffix_writes_all_fields(self):
+        for suffix in ("l", "M", "lo", "up", "scale"):
+            self.run_gams(f"""
+                Variable z; Equation e;
+                z.l=3; z.up=8; e.l=4; e.m=7;
+                execute_unload 'fields.gdx', z.{suffix}, e.{suffix};
+            """)
+            with GdxFile(self.path("fields.gdx")) as gdx:
+                self.assertEqual(gdx.load("z").records[()][:4], (3, 0, -math.inf, 8))
+                self.assertEqual(gdx.load("e").records[()][:2], (4, 7))
+        with self.assertRaisesRegex(OpenGAMSError, "branching priority"):
+            self.run_gams("Variable z; execute_unload 'fields.gdx', z.prior;")
+        for bad in ("z.bad", "p.l"):
+            with self.assertRaisesRegex(OpenGAMSError, "not a field"):
+                self.run_gams(f"Variable z; Scalar p /1/; execute_unload 'fields.gdx', {bad};")
+
     def test_na_and_undf(self):
         write_gdx(self.path("n.gdx"), [GdxSymbol("p", "par", 1, records={("a",): NA, ("b",): UNDF, ("c",): 1.0})])
         head = "Parameter p(*); Scalar n / 0 /;\n$gdxin n.gdx\n$load p\n$gdxin\n"
         ctx = self.run_gams(head + "n$p('a') = n + 1; n$p('b') = n + 1; n$(p('a') <> 1) = n + 1; p('c') = p('a') + 1;"
                                    "execute_unload 'o.gdx', p;")
-        self.assertEqual(ctx.params["n"].get(()), 3)
+        self.assertEqual(ctx.params["n"].get(()), 2)
         with GdxFile(self.path("o.gdx")) as gdx:
             records = gdx.load("p").records
         self.assertTrue(is_na(records[("a",)]) and math.isnan(records[("b",)]) and not is_na(records[("b",)]))
-        with self.assertRaisesRegex(EvaluationError, "Cannot order NA"):
-            self.run_gams(head + "n$(p('a') > 1) = 1;")
+        ctx = self.run_gams(head + "n$(p('a') > 1) = 1;")
+        self.assertEqual(ctx.params["n"].get(()), 0)
 
 
 def snapshot(ctx):

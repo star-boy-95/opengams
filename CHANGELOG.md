@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- In both engines, a runtime comparison with `NA` or `UNDF` is now false, even for `<>`. A value used directly as a condition still counts as true for `NA`, `UNDF`, `EPS` and either infinity. Use `mapVal` to identify missing or undefined data.
+- A `$macro` definition can continue on the next line with a backslash immediately after the closing parenthesis.
+- `execute_unload` accepts fields such as `z.l` and `e.m` and writes the whole variable or equation, including its other fields.
+
 ## [0.7.1] - 2026-12-30
 
 This version makes the Python engine faster for large square systems (`cns`), such as the baseline of a CGE model. Results do not change. The solver library `opengams-ipopt` stays at 0.6.5.

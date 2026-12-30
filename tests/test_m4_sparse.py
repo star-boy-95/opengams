@@ -607,7 +607,7 @@ def check_failure(test, seed, directory):
     gen.data()
     gen.infinite = True
     oracle = gen.oracle
-    # not NA, on which a comparison raises: a false first condition hides that, see FEATURE_SUPPORT.md
+    # Exercise infinite data only. Missing data have separate comparison rules.
     oracle.params["r"] = {k: v if v == v else INF for k, v in oracle.params["r"].items()}
     stmt = gen.statement([])
     text = show_statement(stmt)
