@@ -7,6 +7,8 @@ use crate::fields::Fields;
 use crate::index::Domain;
 use crate::source::Source;
 use crate::store::{Parameter, Set};
+pub use crate::symbols::Env;
+use crate::symbols::Table;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -24,62 +26,23 @@ pub(crate) use system::System;
 
 pub(crate) const MAX_ASSIGNMENT_RECORDS: usize = 5_000_000;
 
-/// A relation filter R(i,j) also binds R to the pair (i,j). A nested
-/// reduction may control R afresh. A loop-body assignment inherits it.
-#[derive(Clone, Default)]
-pub struct Env {
-    values: HashMap<String, Key>,
-    implied: Vec<String>,
-}
-impl Env {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn controls(&self, name: &str) -> bool {
-        self.values.contains_key(name) && !self.implied.iter().any(|a| a == name)
-    }
-    pub fn bind(&mut self, name: &str, key: Key, implied: bool) {
-        if implied {
-            if !self.implied.iter().any(|a| a == name) {
-                self.implied.push(name.into());
-            }
-        } else {
-            self.implied.retain(|a| a != name);
-        }
-        if let Some(slot) = self.values.get_mut(name) {
-            *slot = key;
-        } else {
-            self.values.insert(name.into(), key);
-        }
-    }
-    pub fn get(&self, name: &str) -> Option<&Key> {
-        self.values.get(name)
-    }
-    pub fn get_mut(&mut self, name: &str) -> Option<&mut Key> {
-        self.values.get_mut(name)
-    }
-    pub fn contains_key(&self, name: &str) -> bool {
-        self.values.contains_key(name)
-    }
-}
-
 pub struct Runtime<'a> {
     pub program: &'a Program,
     pub labels: std::borrow::Cow<'a, Labels>,
     pub source: &'a Source,
     pub options: &'a Options,
     pub universe: std::cell::OnceCell<Set>,
-    pub vars: BTreeMap<String, Fields>,
-    pub eqs: BTreeMap<String, Fields>,
+    pub vars: Table<Fields>,
+    pub eqs: Table<Fields>,
     pub models: crate::model::Models<'a>,
     pub(crate) symbolic_orders: crate::generate::Orders,
     pub settings: BTreeMap<String, f64>,
     formats: BTreeMap<String, Vec<u32>>,
     pub solver_names: BTreeMap<String, String>,
-    pub sets: BTreeMap<String, Set>,
+    pub sets: Table<Set>,
     pub implicit: HashMap<String, Vec<usize>>,
-    pub aliases: BTreeMap<String, String>,
-    pub params: BTreeMap<String, Parameter>,
+    pub aliases: Table<String>,
+    pub params: Table<Parameter>,
     pub displays: Vec<Value>,
     pub log: Vec<String>,
     notices: std::collections::HashSet<String>,
@@ -108,8 +71,8 @@ impl<'a> Runtime<'a> {
             options,
             universe: std::cell::OnceCell::new(),
             labels: std::borrow::Cow::Borrowed(&program.labels),
-            vars: BTreeMap::new(),
-            eqs: BTreeMap::new(),
+            vars: Table::default(),
+            eqs: Table::default(),
             models: Default::default(),
             symbolic_orders: Default::default(),
             settings: BTreeMap::from([
@@ -121,10 +84,10 @@ impl<'a> Runtime<'a> {
             ]),
             formats: BTreeMap::new(),
             solver_names: BTreeMap::new(),
-            sets: BTreeMap::new(),
+            sets: Table::default(),
             implicit: HashMap::new(),
-            aliases: BTreeMap::new(),
-            params: BTreeMap::new(),
+            aliases: Table::default(),
+            params: Table::default(),
             displays: Vec::new(),
             log: Vec::new(),
             notices: Default::default(),
@@ -559,7 +522,8 @@ impl<'a> Runtime<'a> {
 
     fn parameter(&self, r: &Reference) -> Result<&Parameter> {
         let name = &r.name;
-        let Some(p) = self.params.get(name) else {
+        // Only sets, variables, equations, models and files have attributes.
+        let Some(p) = self.params.get(name).filter(|_| r.attr.is_empty()) else {
             return Err(Diagnostic::eval(
                 r.line,
                 format!("Undeclared symbol {}", quoted(name)),
@@ -590,9 +554,6 @@ impl<'a> Runtime<'a> {
         }
         if self.set(&r.name).is_some() {
             return self.set_value(r, env);
-        }
-        if !r.attr.is_empty() {
-            return Err(Diagnostic::gap(r.line, "symbol attribute"));
         }
         let p = self.parameter(r)?;
         let Some(k) = self.key(&r.args, env)? else {
@@ -629,7 +590,11 @@ impl<'a> Runtime<'a> {
                 }),
             Expr::Call(name, args) => self.function(name, args, env, line),
             Expr::Ref(r) => self.read(r, env),
-            Expr::Tuple(_) | Expr::Text(_) => Err(Diagnostic::gap(line, "non-numeric expression")),
+            Expr::Text(s) => Err(Diagnostic::eval(
+                line,
+                format!("Text {} cannot be used as a number", quoted(s)),
+            )),
+            Expr::Tuple(_) => Err(Diagnostic::gap(line, "non-numeric expression")),
         }
     }
     fn function(&self, name: &str, args: &[Id], env: &Env, line: usize) -> Result<f64> {
@@ -733,6 +698,40 @@ mod tests {
         assert_eq!(p["matched"]["records"], json!([[["n2"], 7.]]), "{out}");
         assert_eq!(p["padded"]["records"], json!([]), "{out}");
         assert_eq!(p["copies"]["records"], json!([[[], 2.]]), "{out}");
+    }
+
+    #[test]
+    fn misused_symbols_report_the_error_and_not_a_gap() {
+        for (statement, message) in [
+            ("s = nope.val;", "Undeclared symbol 'nope'"),
+            ("s = s.val;", "Undeclared symbol 's'"),
+            ("s = p.l('a');", "Undeclared symbol 'p'"),
+            ("s = 'a';", "Text 'a' cannot be used as a number"),
+            ("s = i.te;", "Set 'i' has no numeric attribute '.te'"),
+            ("p(i) = i.tl;", "Set 'i' has no numeric attribute '.tl'"),
+            (
+                "m.modelstat('a') = 1;",
+                "Model attribute m.modelstat cannot be indexed",
+            ),
+            (
+                "for(i = 1 to 2, p(i) = 1);",
+                "for-loop control variable 'i' must be a scalar parameter",
+            ),
+            (
+                "for(m = 1 to 2, p(i) = 1);",
+                "'m' is already declared as model, so it cannot be declared as parameter",
+            ),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "set i/a/; parameter p(i); scalar s; variable y;\n\
+                     equation e; e..y=e=1; model m/e/;\n{statement}"
+                ),
+                ..Job::default()
+            });
+            assert_eq!(out["error"]["message"], message, "{statement}: {out}");
+            assert_eq!(out["error"]["line"], 3, "{statement}: {out}");
+        }
     }
 
     #[test]

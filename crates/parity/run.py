@@ -476,6 +476,26 @@ def metrics(ref, out, observed, work):
     )
 
 
+def with_files(ref, again):
+    """Take the files of a repeated reference run whose bytes cannot recur.
+
+    A workbook contains the time of writing. Everything else that the two
+    runs observed has to be identical, including all other files.
+    """
+    old, new = ref.get("files", {}), again.get("files", {})
+    fixed = [{k: v for k, v in run.items() if k != "files"} for run in (ref, again)]
+    if (
+        diff(*fixed)
+        or old.keys() != new.keys()
+        or any(
+            old[name] != new[name] and not name.lower().endswith((".xlsx", ".xlsm"))
+            for name in old
+        )
+    ):
+        return ref
+    return {**ref, "files": new}
+
+
 def verify_other_optimum(job, folder, args, ref, candidate):
     if job.get("options", {}).get("allow_exec"):
         return False
@@ -751,8 +771,8 @@ def measure(group, args, item):
     if not private and entry["user_reason"] == "output bytes unavailable":
         # Legacy caches store just hashes. Replay without
         # replacing the original observation or timings.
-        attempt(job, "python", args, folder)
-        metrics(ref, out, entry, args.work)
+        again, _ = attempt(job, "python", args, folder)
+        metrics(with_files(ref, again), out, entry, args.work)
     if not private and entry["user"] == "different":
         candidate = equivalence.alternate_candidate(
             ref, out, entry["before_difference"]

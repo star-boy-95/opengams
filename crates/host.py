@@ -7,6 +7,7 @@ and supplies a lazy, read-only view of its data for each one.
 
 from __future__ import annotations
 
+import functools
 import math
 import os
 from pathlib import Path
@@ -53,6 +54,7 @@ def record(kind, value, convert):
 def write(target, symbol, mode, check):
     return {
         "target": target,
+        "source": symbol.name,
         "kind": symbol.kind,
         "dim": symbol.dim,
         "subtype": symbol.subtype,
@@ -65,8 +67,11 @@ def write(target, symbol, mode, check):
     }
 
 
-def find_file(name):
-    path = ignore_case(os.path.abspath(name.replace("\\", os.sep)))
+def find_file(name, *, compile=False):
+    # At execution time tools report a file as the program wrote it.
+    path = name.replace("\\", os.sep)
+    path = os.path.abspath(path) if compile else os.path.join(os.curdir, path)
+    path = ignore_case(path)
     return path if path and os.path.isfile(path) else None
 
 
@@ -125,6 +130,9 @@ class Session:
 
     def handle(self, request):
         self.request = request
+        self.find_file = functools.partial(
+            find_file, compile=request.get("compile", False)
+        )
         self.log = []
         self.labels = set(request.get("labels") or ())
         try:
@@ -136,7 +144,7 @@ class Session:
                 cwd = str(Path.cwd())
                 plain, target = _redirect(command, cwd)
                 if _is_program(plain, "gams", "gams.exe"):
-                    parsed = _gams_command(plain, cwd, find_file)
+                    parsed = _gams_command(plain, cwd, self.find_file)
                     if self.launcher is None:
                         return {
                             "unsupported": "nested model execution needs a Rust job"
@@ -147,9 +155,9 @@ class Session:
                     if not background:
                         return child
                 elif background:
-                    child = start_command(command, cwd, request["env"], find_file)
+                    child = start_command(command, cwd, request["env"], self.find_file)
                 else:
-                    code, output = run_command(command, cwd, request["env"], find_file)
+                    code, output = run_command(command, cwd, request["env"], self.find_file)
                     return {"code": code, "output": output}
                 self.jobs[child.pid] = child
                 return {"pid": child.pid}
@@ -177,7 +185,7 @@ class Session:
         cwd = str(Path.cwd())
         if lang == "connect":
             writes = run_block(
-                r["body"], self, cwd, find_file, self.log.append, r["env"]
+                r["body"], self, cwd, self.find_file, self.log.append, r["env"]
             )
             names = {self.root(x[0]) for x in writes}
             for item in outputs:
@@ -204,7 +212,7 @@ class Session:
                 cwd,
                 scratch_dir(),
                 log=self.log.append,
-                find_file=find_file,
+                find_file=self.find_file,
                 default_merge=r["default_merge"] or None,
                 shared=self.shared if r["compile"] else self.runtime,
                 is_label=None

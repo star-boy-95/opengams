@@ -581,8 +581,9 @@ impl<'a> Checker<'a> {
                         step,
                         ..
                     } => {
-                        self.free(name, "parameter", line)?;
-                        if !self.symbols.contains_key(name) {
+                        // Any other symbol is refused when the loop runs.
+                        if self.aliases.contains_key(name) || !self.symbols.contains_key(name) {
+                            self.free(name, "parameter", line)?;
                             return Err(Diagnostic::eval(
                                 line,
                                 format!(

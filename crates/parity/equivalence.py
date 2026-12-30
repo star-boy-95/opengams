@@ -21,6 +21,10 @@ def _meaning(message):
     if message == "Division by zero in equation expression":
         return "Division by zero"
     message = re.sub(r"^<work>/[^,]+\.gdx, (?=symbol \S+: acronym )", "", message)
+    # Each run draws a new name for its scratch directory.
+    message = re.sub(
+        r"<work>/opengams-(?:[a-z0-9_]{8}|\d+-\d+)/", "<work>/<scratch>/", message
+    )
     # Embedded Python sometimes prints an object with its process address.
     return re.sub(
         r"(<opengams\.[\w.]+ object at )0x[0-9a-f]+>", r"\1<address>>", message

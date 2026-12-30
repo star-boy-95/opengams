@@ -670,6 +670,7 @@ mod tests {
         p.records.push((vec![1, 1], Value::Number(2.)));
         let write = |name: &str, symbol| Write {
             name: name.into(),
+            source: name.into(),
             symbol,
             replace: None,
             strict: None,

@@ -55,6 +55,8 @@ pub(crate) struct Reply {
 }
 pub(crate) struct Write {
     pub name: String,
+    /// The symbol before a Connect writer gave it a new name.
+    pub source: String,
     pub symbol: Symbol,
     pub replace: Option<bool>,
     pub strict: Option<bool>,
@@ -107,8 +109,13 @@ fn decode(value: Value) -> Option<Reply> {
         }
         let replace = write.get("replace").and_then(Value::as_bool);
         let strict = write.get("strict").and_then(Value::as_bool);
+        let source = match write.get("source") {
+            Some(source) => source.as_str()?.to_owned(),
+            None => name.clone(),
+        };
         writes.push(Write {
             name,
+            source,
             symbol,
             replace,
             strict,
@@ -464,7 +471,7 @@ impl Reply {
                 "'{}' is a {}, but the loaded '{}' is a {}",
                 item.target,
                 kind.name(),
-                write.name,
+                write.source,
                 write.symbol.kind.name()
             ));
         }
@@ -474,13 +481,14 @@ impl Reply {
             return Err(format!(
                 "'{}' has {dim} dimension(s), but the loaded '{}' has {}",
                 item.target,
-                write.name,
+                write.source,
                 write.symbol.domain.len()
             ));
         }
         let symbol = std::mem::replace(&mut write.symbol, Symbol::new("", kind, vec![]));
         Ok(Write {
             name: write.name.clone(),
+            source: write.source.clone(),
             symbol,
             replace: write.replace,
             strict: write.strict,
