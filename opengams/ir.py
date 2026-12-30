@@ -995,9 +995,10 @@ def _square_failures(
         outside = max(v.lower - x[v.col], x[v.col] - v.upper)
         if outside > STRICT_TOLERANCE:
             yield outside, f"{v.full_name} = {x[v.col]} is outside its bounds [{v.lower}, {v.upper}]"
-    checks = _square_limits(problem, x, last_digit)
+    rows = iter(problem.equations)
     if batch and problem.num_eqs >= 1000 and _cns_decimal_context():
-        checks = _bulk_checks(problem, x, checks)
+        rows = _bulk_checks(problem, x, rows)
+    checks = _square_limits(problem, x, last_digit, rows)
     for eq, limits in checks:
         if limits is None:
             yield INF, f"Equation {eq.full_name} is undefined at the solution of the others"
@@ -1011,7 +1012,7 @@ def _square_failures(
             yield gap, f"Equation {eq.full_name} is violated by {gap:.3e}"
 
 
-def _bulk_checks(problem: OptimizationProblem, x: Sequence[float], checks: _Checks) -> _Checks:
+def _bulk_checks(problem: OptimizationProblem, x: Sequence[float], rows: Iterator[EquationIR]) -> Iterator[EquationIR]:
     # Only the runtime's original rows are stable across a batch. User
     # callbacks may change x or the graph on the very next call.
     from functools import partial
@@ -1023,12 +1024,12 @@ def _bulk_checks(problem: OptimizationProblem, x: Sequence[float], checks: _Chec
         and (e.nl_eval is None or getattr(e.nl_eval, "__func__", None) is NLNode.eval_and_grad)
         for e in problem.equations
     ):
-        return checks
+        return rows
     try:
         from opengams.lang.enclosure import unresolved
     except ImportError:
-        return checks
-    return unresolved(checks, x)
+        return rows
+    return unresolved(rows, x, STRICT_TOLERANCE)
 
 
 def written_gradient(eq: EquationIR, x: Sequence[float]) -> Optional[dict[int, float]]:
@@ -1067,8 +1068,10 @@ def _unit_slope(eq: EquationIR) -> Optional[int]:
     return None
 
 
-def _square_limits(problem: OptimizationProblem, x: Sequence[float], last_digit: bool) -> _Checks:
-    for eq in problem.equations:
+def _square_limits(
+    problem: OptimizationProblem, x: Sequence[float], last_digit: bool, rows: Iterator[EquationIR]
+) -> _Checks:
+    for eq in rows:
         if not is_defined(eq, x):
             yield eq, None
             continue

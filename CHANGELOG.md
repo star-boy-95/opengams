@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The Python engine checks solutions of large square systems (CNS) faster with NumPy. On a generated model with 9,999 equations, checking the solution took 86% less CPU time and the full solve took 28% less.
+
 ## [0.7.0] - 2026-12-30
 
 This version adds an optional engine written in Rust that runs large models faster. Python stays the default. With `opengams run`, generated large models and a loop of 500 solves were 1.6 to 4 times faster than in Python 0.6.5, with about as much memory. Small models, one long solve and large tables without a solve gain little or take longer. It also corrects two faults in both engines. **Please run models again that balance a social accounting matrix with one balance equation for every account, or that returned an unexpected "infeasible" for such a table, and equilibrium models in which terms cancel almost completely.** In a complete MANAGE test for Ghana, all 114 solves in the Rust engine have the same status and values as in 0.6.5. The solver library `opengams-ipopt` stays at 0.6.5.
