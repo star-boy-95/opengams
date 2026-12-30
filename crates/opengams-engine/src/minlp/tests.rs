@@ -478,3 +478,28 @@ fn a_strict_gap_leaves_a_worse_basin_unproven() {
         assert_eq!(out["solves"][0]["model_status"], status, "{out}");
     }
 }
+
+#[test]
+fn rounding_of_expanded_factors_on_free_columns_keeps_the_proof() {
+    if !available() {
+        return;
+    }
+    let solve = |more: &str, rows: &str| {
+        run_model(&format!(
+            "binary variable b; variables x, y, z; variable w; w.lo=0; w.up=1; equations o, e;
+             o.. z=e=2.7*(sqr(b-0.3)+sqr(x-1.1)+0.7*sqr(y))+0.9*b{more};
+             e.. {rows}; model m/all/; solve m using minlp min z;"
+        ))["solves"][0]
+            .clone()
+    };
+    let sol = solve("+w", "x+y=g=7.3+3*b");
+    assert_eq!(sol["model_status"], 1, "{sol}");
+    // At b=0 the shares of 6.2 are 0.7 and 1 to 1.7.
+    let best = 2.7 * (0.09 + 0.7 / 1.7 * 6.2 * 6.2);
+    assert!((sol["objective"].as_f64().unwrap() - best).abs() < 1e-6);
+    let sol = solve("+w", "sqr(2.7*x-1.1)+0.7*sqr(y)=l=-3*b-0.1");
+    assert_eq!(sol["model_status"], 10, "{sol}");
+    // The slope of w is lost in the compiled row, and with it its marginal.
+    let sol = solve("+w*(1+1e16)-w*1e16", "x+y=g=7.3+3*b");
+    assert_eq!(sol["model_status"], 7, "{sol}");
+}
