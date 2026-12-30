@@ -6,7 +6,7 @@ OpenGAMS 0.7.0 adds a new, optional engine written in Rust (`opengams-fast`). It
 
 ## Whom it helps
 
-The Rust engine helps most on **large models with many assignments, loops and solves**, such as multi-year CGE models. On one computer, a multi-year CGE project with 39 solves took 34 seconds in Rust and 194 seconds in Python 0.6.4, so it ran more than five times as fast. On another computer, generated CGE, energy and growth models were mostly 3 to 10 times faster and used at most half the memory.
+The Rust engine helps most on **large models with many assignments, loops and solves**, such as multi-year CGE models. On one server, a multi-year CGE project with 39 solves took 36 seconds in Rust and 169 seconds in Python 0.6.5, so Rust was more than four times as fast. The Python engine of 0.7.0 took about 225 seconds, because it checks each equation more exactly. With `opengams run`, generated CGE, energy and growth models and a loop of 500 solves were 1.6 to 4 times faster than Python 0.6.5 on a busy server. They needed about as much memory as in Python, because all results are handed over to Python at the end.
 
 Programs that spend their time in one long solve, in proving the optimum of small integer models, or in Excel files and Python code gain little.
 
@@ -88,7 +88,7 @@ With `OPENGAMS_BACKEND=auto`:
 - **Models built in Python** (`opengams.api`, `solve_problem`): Rust solves them. `ipopt_options` reach IPOPT as in Python. If it refuses one, Python runs the solve and gives the error. An equation that is only given as a Python function (`nl_eval`) needs Python.
 - **Several programs on one `GAMSRuntime`** (Python code only): the next program starts from `rt.ctx`, with the changes you made to it. All programs of a runtime run in the engine of the first one. If a later one needs something that Rust lacks, OpenGAMS stops with an error; set `OPENGAMS_BACKEND=python` before the first program. A program that is refused before it starts, for example because of a typing error, leaves `rt.ctx` as it was.
 
-With `OPENGAMS_BACKEND=rust`, any unsupported feature stops with an error (and undoes its file changes if no external command has run yet).
+With `OPENGAMS_BACKEND=rust`, any unsupported feature stops with an error (and undoes its file changes if no external command has run yet, within the limits of [section 6](#6-how-files-are-treated)).
 
 ## 5. What stays the same and what may differ
 
@@ -111,7 +111,7 @@ Rust runs directly in your model's folder, just like Python:
 
 - Before the first external command, it saves copies of files it is about to overwrite (up to 256 MB total) and tracks new files and folders so `auto` can put everything back if needed.
 - If another program changes or deletes one of those files, if the disk fills up, if the copies exceed 256 MB, if a file is first appended to and then overwritten, if a file to be written has several names (hard links), if `execute_unload` replaces a symbolic link, or if one of the files cannot be written any more, OpenGAMS undoes nothing: files stay as the program wrote them. If Rust then cannot run something, OpenGAMS stops with an error instead of restarting in Python.
-- If you stop a run (Ctrl+C or killing the process), Rust stops at once; files stay as far as written, as in Python. The saved copies in the temporary folder are removed. Only a hard kill of all processes at once (such as `timeout -s KILL`, or a power cut) leaves them there, in a folder whose name starts with `opengams-`. You can delete it when OpenGAMS is not running.
+- If you stop a run (Ctrl+C or killing the process), Rust stops at once; files stay as far as written, as in Python. OpenGAMS then normally removes the saved copies from the temporary folder. They can stay there after a hard kill (such as `timeout -s KILL`), a crash or a power cut, in a folder whose name starts with `opengams-`. You can delete it when OpenGAMS is not running.
 - Text files (`put`, `$echo`) keep links and access rights, and read-only text files are refused; GDX files replace the target file, as in Python.
 
 ## 7. Report a difference

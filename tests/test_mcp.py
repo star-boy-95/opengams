@@ -30,9 +30,11 @@ from opengams.ir import (
     SolveStatus,
     VariableIR,
     complementarity_failures,
+    written_gradient,
 )
-from opengams.lang.ad import NLAbsent, NLBinOp, NLConst, NLSmoothMin, NLUnaryOp, NLVar
+from opengams.lang.ad import NLAbsent, NLBinOp, NLConst, NLSmoothMin, NLSmoothUnary, NLUnaryOp, NLVar
 from opengams.lang.arith import FUNCTIONS
+from opengams.lang.evaluator import SYMBOLIC_ARGS
 from opengams.lang.precise import PRECISIONS, _Rules, _Undecided, precise_interval, precise_value
 from opengams.lang.runtime import GAMSRuntime, Match
 from opengams.reporting.listing import generate_listing
@@ -804,6 +806,228 @@ class OffsetTests(unittest.TestCase):
             for point, found in itertools.chain(failures(body, bounds, *solutions), failures(body, bounds, *wrong)):
                 with self.subTest(body=body, point=point):
                     self.assertEqual(found == [], point in solutions, found)
+
+
+class WrittenSlopeTests(unittest.TestCase):
+    def test_equilibrium_for_each_symbolic_function(self):
+        # Keep this list tied to the evaluator, including calls expanded before AD.
+        args = {name: "p" for name, (_, high) in SYMBOLIC_ARGS.items() if high == 1}
+        args.update(dict.fromkeys(("power", "rpower", "vcpower", "signpower", "arctan2", "min"), "p,2"))
+        args.update(max="p,0", binomial="3,p", ncpvusin="p,1,1", ncpvupow="p,1,1",
+                    sllog10="p,1", sqlog10="p,1", slrec="p,1", sqrec="p,1",
+                    centropy="p,2", edist="p,2", poly="p,1,2,3", div="p,2", div0="p,2", ifthen="1,p,0")
+        self.assertEqual(set(args), set(SYMBOLIC_ARGS) | {"centropy", "edist", "poly", "div", "div0", "ifthen"})
+        for name, operands in args.items():
+            with self.subTest(name=name):
+                # No binary64 p is the exact fraction 3/5. A missing rule would
+                # invalidate the only column, even with its linear contribution.
+                ctx = run(f"""
+                    Positive Variable p; Equation e; p.lo=0.4; p.up=0.9; p.l=0.55;
+                    e.. 10*p+{name}({operands}) =e= 6+{name}({operands.replace("p", "0.6")});
+                    Model m /e.p/; Solve m using MCP;
+                """, "mcp")
+                result = outcome(ctx)
+                self.assertTrue(result.is_optimal, result.message)
+                self.assertAlmostEqual(result.primal[0], 0.6, delta=1e-6)
+                self.assertGreater(written_gradient(ctx.solves[-1].problem.equations[0], [0.6])[0], 1)
+
+    def test_variable_that_drops_out_beside_a_fixed_one(self):
+        # With holdfixed, w leaves the model where its factor is fixed at 0. The row keeps its other slopes.
+        for term, declare in (
+            ("- w(i)*u(i)", "u.fx(i) = 0;"),
+            ("- w(i)*u(i)", "u.fx(i) = 0.3; w.fx(i) = 2;"),
+            ("- sum(j, ord(j)*w(j)*u(j))", "u.fx(i) = 0;"),
+            ("+ exp(y(i)/3 - w(i)*u(i))", "u.fx(i) = 0;"),
+            ("+ (1.1 + w(i)*u(i))**1.3", "u.fx(i) = 0;"),
+            ("- (w(i)*u(i))$(ord(i) > 1)", "u.fx(i) = 0;"),
+        ):
+            for solver, (kind, pairs) in itertools.product(SOLVERS, (("CNS", "e, f"), ("MCP", "e.x, f.y"))):
+                with self.subTest(term=term, declare=declare, solver=solver, kind=kind):
+                    solve = run(f"""
+                        Set i / 1*5 /; Alias (i, j); Variables x(i), y(i), u(i), w(i); Equations e(i), f(i);
+                        x.l(i) = 1; y.l(i) = 1; {declare}
+                        e(i).. 2*x(i) =e= sqrt(2)*sqr(y(i)) + 0.7*y(i--1) {term};
+                        f(i).. sqr(y(i)) =e= 2 + ord(i)/7;
+                        Model m / {pairs} /; m.holdfixed = 1; Solve m using {kind};
+                    """, solver).solves[-1]
+                    self.assertTrue(solve.result.is_optimal, solve.result.message)
+                    level = dict(zip((v.full_name for v in solve.problem.variables), solve.result.primal))
+                    self.assertAlmostEqual(level["y(1)"], math.sqrt(2 + 1/7), delta=1e-6)
+
+    def test_dropped_variable_that_cancels(self):
+        # With EXR fixed at 1, w drops out of the row. w - w is 0 for any w, also in the check of the slopes.
+        for term in ("EXR*w - w", "Y*(w - w)", "sqrt(Y + EXR*w - w) - sqrt(Y)"):
+            for solver, (kind, pairs) in itertools.product(SOLVERS, (("CNS", "inc, sv"), ("MCP", "inc.Y, sv.S"))):
+                with self.subTest(term=term, solver=solver, kind=kind):
+                    solve = run(f"""
+                        Variables Y, EXR, w, S; Equations inc, sv; EXR.fx = 1; Y.l = 1; S.l = 1;
+                        inc.. sqr(Y) =e= 2; sv.. 0.2*S*Y =e= 0.2*Y + {term};
+                        Model m / {pairs} /; m.holdfixed = 1; Solve m using {kind};
+                    """, solver).solves[-1]
+                    self.assertTrue(solve.result.is_optimal, solve.result.message)
+                    level = dict(zip((v.full_name for v in solve.problem.variables), solve.result.primal))
+                    self.assertAlmostEqual(level["y"], math.sqrt(2), delta=1e-6)
+                    self.assertAlmostEqual(level["s"], 1.0, delta=1e-6)
+
+    def test_undefined_slope_beside_dropped_variables(self):
+        # At q = 0 the root has no slope. The dropped w1 to w3 are no columns of the model.
+        for solver in SOLVERS:
+            with self.subTest(solver=solver):
+                result = outcome(run("""
+                    Variables x, w1, w2, w3, u; Positive Variable q; Equations a, b; u.fx = 0; x.l = 1;
+                    a.. sqrt(2)*sqr(x) + sqrt(q + u*w1 + u*w2 + u*w3) =e= 3; b.. q =e= 0*x;
+                    Model m / a.x, b.q /; m.holdfixed = 1; Solve m using MCP;
+                """, solver))
+                self.assertTrue(result.is_optimal, result.message)
+
+    def test_open_slopes_are_seen_in_the_row(self):
+        # At a kink the graph has no single slope. A step shows whether the row follows the variable.
+        for body, point, slope in (
+            ("3*min(x, 1.7) =e= 3*1.7", 1.7, 3),
+            ("3*max(x, 1.7) =e= 3*1.7", 1.7, 3),
+            ("5*abs(x) =e= 0", 0.0, None),
+            ("min(x, 1.7)*(1e16 + 1 - 1e16 - 1) =e= 0", 1.7, 0),
+        ):
+            with self.subTest(body=body):
+                eq = generate(f"Variable x; Equation e; e.. {body}; Model m / e.x /; Solve m using MCP;").equations[0]
+                found = (written_gradient(eq, [point]) or {}).get(0, 0.0)
+                seen = eq.eval_residual([point])[1].get(0, 0.0)
+                self.assertIn(found, (0.0, seen))
+                if slope is not None:
+                    self.assertEqual(abs(found), slope if seen else 0.0)
+        for row, solver in itertools.product(("3*min(x, 1.7) =e= 3*1.7", "u*y + 0.1 + 0.2 =e= 0.3 + 0*x"), SOLVERS):
+            # The second row holds no variable that can move, so rounding of its constants is accepted.
+            with self.subTest(row=row, solver=solver):
+                solve = run(f"""
+                    Variables x, y, u; Equations e, f; x.l = 1.3; y.l = 0.4; u.fx = 0;
+                    e.. {row}; f.. sqr(y) + x$({int("0*x" in row)}) =e= 2 + 1/7;
+                    Model m / e, f /; Solve m using CNS;
+                """, solver).solves[-1]
+                self.assertNotEqual(solve.result.model_status, 7, solve.result.message)
+
+    def test_smoothed_minimum_and_idle_factor(self):
+        # An unknown derivative must override even a separate linear occurrence of y.
+        # At a minimum tie the partial is bounded by [0, 1], so y still contributes 1.
+        for term, slope in (("sqrt(y)", 0), ("ncpvusin(y,0)", 1), ("ncpvupow(y,0,0)", 1)):
+            problem = generate(f"""
+                Positive Variables p,y; Equations a,b;
+                a.. p*p+y+{term} =e= 3.3; b.. y =g= p-7;
+                Model m /a.p,b.y/; Solve m using MCP;
+            """)
+            self.assertEqual(written_gradient(problem.equations[0], [1, 0]), {0: 2, 1: slope})
+        for solver in SOLVERS:
+            for op, root in (("ncpvusin", 1.881735), ("ncpvupow", 1.885404)):
+                result = outcome(one(f"{op}(x,2,1)*x =e= 3.3", "x.lo=0.01; x.up=9; x.l=1;", solver))
+                self.assertTrue(result.is_optimal, result.message)
+                self.assertAlmostEqual(result.primal[0], root, delta=1e-6)
+            for term in ("y**0.3*w**0.7", "sqrt(y)", "entropy(y)"):
+                result = outcome(run(f"""
+                    Positive Variables p,y,w; Equations e1,e2; p.lo=0.01; p.up=9; p.l=1; w.fx=2;
+                    e1.. p*p+p*{term} =e= 3.3; e2.. y =g= p-7;
+                    Model m /e1.p,e2.y/; Solve m using MCP;
+                """, solver))
+                self.assertTrue(result.is_optimal, result.message)
+                self.assertAlmostEqual(result.primal[0], math.sqrt(3.3), delta=1e-5)
+                self.assertAlmostEqual(result.primal[1], 0, delta=1e-6)
+
+    def test_ordinary_functions_and_zero_partials(self):
+        for body, pairs, expected in (
+            ("""Positive Variable p; Equation e; p.lo=0.01; p.l=1;
+                e.. 2*log10(1+p) =e= 1/p;""", "e.p", 1.34848214),
+            ("""Positive Variables p,y,w; Equations e1,e2,e3; p.l=1; y.l=1; w.l=1; w.lo=0.001;
+                e1.. p*p+y*log(w) =e= 3.3; e2.. y =e= 2; e3.. w =e= 1;""", "e1.p,e2.y,e3.w", math.sqrt(3.3)),
+            ("""Positive Variables p,y,w,q; Equations e1,e2,e3,e4;
+                p.lo=0.001; w.lo=0.001; q.lo=0.001; p.l=1; y.l=1; w.l=1; q.l=1;
+                e1.. p+y*(w**0.5*q**0.5-w) =e= 2.1; e2.. y =e= 3/p; e3.. w =e= 2; e4.. q =e= 2;""",
+             "e1.p,e2.y,e3.w,e4.q", 2.1),
+        ):
+            for kind, solver in itertools.product(("mcp", "cns"), SOLVERS):
+                with self.subTest(pairs=pairs, kind=kind, solver=solver):
+                    rows = pairs if kind == "mcp" else re.sub(r"\.\w+", "", pairs)
+                    result = outcome(run(f"{body} Model m /{rows}/; Solve m using {kind};", solver))
+                    self.assertEqual((result.model_status, result.solve_status), (1 if kind == "mcp" else 16, 1),
+                                     result.message)
+                    self.assertAlmostEqual(result.primal[0], expected, delta=1e-6)
+
+    def test_cancelled_terms_cannot_raise_the_other_variables_allowance(self):
+        def model(extra):
+            return f"""
+                Positive Variables p,y; Equations e1,e2; p.l=0.5; p.up=8; y.l=0.001;
+                e1.. 1e-8*(p-1)+(y-0.001)+{extra} =e= 0; e2.. y =e= 0.001;
+                Model m /e1.p,e2.y/; Solve m using MCP;
+            """
+
+        source = model("(1e16+1-1e16-1)*sqr(p)")
+        for variant in (source, model("1e6*exp(p)-1e6*exp(p)"), model("1e6*sqr(p)-1e6*sqr(p)")):
+            self.assertTrue(complementarity_failures(generate(variant), [0.5, 0.001]))
+        result = outcome(run(source, "mcp"))
+        self.assertTrue(result.is_optimal, result.message)
+        self.assertAlmostEqual(result.primal[0], 1, delta=1e-6)
+
+    def test_underflowed_slope_earns_no_cns_tolerance(self):
+        problem = generate("""
+            Positive Variable p; Equation e; p.l=0.5; p.up=8;
+            e.. sqr(1e-170*p) =e= sqr(1e-170);
+            Model m /e/; Solve m using CNS;
+        """)
+        self.assertTrue(complementarity_failures(problem, [0.5]))
+
+    def test_partial_enclosures_against_central_differences(self):
+        x, y = NLVar(0), NLVar(1)
+        unary = "log10 log2 tan arctan arcsin arccos sigmoid sinh cosh errorf gamma loggamma entropy"
+        cases = [(NLUnaryOp(op, x), [0.6]) for op in unary.split()]
+        cases.extend((NLSmoothUnary(op, x, 0.5), [a])
+                     for op in ("sllog10", "sqlog10", "slrec", "sqrec") for a in (0.2, 0.8))
+        cases.extend((NLBinOp(op, x, y), [3.2, 1.1]) for op in ("min", "max", "binomial", "**"))
+        cases.append((NLBinOp("signpower", x, NLConst(1.5)), [-0.7]))
+        cases.extend((NLSmoothMin(op, x, y, 1.0), [a, 1.0])
+                     for op in ("ncpvupow", "ncpvusin") for a in (-1.0, 0.6, 2.5))
+        h = 1e-5
+        for node, point in cases:
+            args = [(Decimal(child.value_at(point)),) * 2 for child in node.children()]
+            for i in range(len(point)):
+                with self.subTest(op=node.op, point=point, i=i):
+                    plus, minus = point.copy(), point.copy()
+                    plus[i] += h
+                    minus[i] -= h
+                    diff = (node.value_at(plus) - node.value_at(minus)) / (2 * h)
+                    low, high = _Rules(40).partial(node, args, i)
+                    self.assertLessEqual(float(low) - 1e-7, diff)
+                    self.assertGreaterEqual(float(high) + 1e-7, diff)
+                    self.assertLess(float(high - low), 0.2)
+
+    def test_cancellation_does_not_certify_the_start(self):
+        for term in (
+            "1e-8*(p-1)+(1e16+1-1e16-1)*p",
+            "(1e16+1-1e16-1+1e-8)*p-1e-8",
+            "1e-8*(p-1)+(sum(i,c(i))-1)*p",
+            "1e-8*(p-1)+(a*a+1-a*a-1)*sqr(p)",
+            "1e-8*(p-1)+(1e16+1-1e16-1)",
+            "1e-7*1e7*p-1",
+        ):
+            for kind, rows in (("mcp", "e.p"), ("cns", "e")):
+                for solver in SOLVERS:
+                    with self.subTest(term=term, kind=kind, solver=solver):
+                        result = outcome(run(f"""
+                            Set i /1*3/; Parameter c(i) /1 1e16, 2 1, 3 -1e16/;
+                            Scalar a /1e8/; Positive Variable p; Equation e; p.l=0.5; p.up=2;
+                            e.. {term}=e=0; Model m /{rows}/; Solve m using {kind};
+                        """, solver))
+                        if solver == "ipopt" and not result.is_optimal:
+                            self.assertEqual((result.model_status, result.solve_status), (7, 4), result.message)
+                        else:
+                            self.assertTrue(result.is_optimal, result.message)
+                            self.assertAlmostEqual(result.primal[0], 1, delta=1e-6)
+
+    def test_other_price_at_zero_does_not_hide_the_wrong_bound(self):
+        for offset, expected in (("5e-7", 1), ("0", 0)):
+            result = outcome(run(f"""
+                Variable y; Positive Variable x; x.up=1; Equations a,b;
+                a.. y=e=0; b.. 1e6*y+1e-8*x-{offset}=e=0;
+                Model m/a.y,b.x/; Solve m using mcp;
+            """, "mcp"))
+            self.assertTrue(result.is_optimal, result.message)
+            self.assertAlmostEqual(result.primal[1], expected, delta=1e-6)
 
 
 class ConstantRowTests(unittest.TestCase):

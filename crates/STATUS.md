@@ -1,14 +1,13 @@
 # Rust engine handoff
 
-The Rust engine runs a GAMS program from source text to results. It is
-meant to ship as an optional engine in 0.7.0. Python stays the default
-and the reference, pinned at e1f53d87 (OpenGAMS 0.6.4). The Python
-package in this branch is older and unchanged.
+The Rust engine runs a GAMS program from source text to results. It has been
+optional since 0.7.0, with Python as the default and the reference. The
+reference is pinned at 3f6d6862, the Python engine of OpenGAMS 0.7.0.
 
 Current counts are in [PARITY.md](PARITY.md), written by complete replays
 only. The remaining differences and their verdicts are listed there under
 Remaining differences. Progress by date stays in the git history.
-The present counts come from the engine at eb5c183.
+The present counts come from the engine at 98d5a78.
 The test `solution_checks` holds reviewed models with a known answer. A wrong
 verdict on one of them fails the build.
 
@@ -24,7 +23,7 @@ with the solver extras. Run from the repository root.
 ```sh
 cargo build --locked --release
 sh crates/check.sh
-python crates/parity/run.py --work "$WORK/current" --cache "$CACHE" library tutorials tests random random-review models ordinary listings public steel --public-recheck crates/parity/public-recheck.txt --trust-fixtures --timeout 180 --jobs 4 --report
+python crates/parity/run.py --work "$WORK/current" --cache "$CACHE" library tutorials tests random random-review models ordinary cge listings public steel --public-recheck crates/parity/public-recheck.txt --trust-fixtures --timeout 180 --jobs 4 --report
 ```
 
 `--jobs` replays several inputs at once and keeps the input order. Use
@@ -34,7 +33,7 @@ alone before blaming a change.
 
 On the development host use `WORK=/data/workspace/engine`,
 `CACHE=/data/workspace/zcode/corpus-cache`, activate `$WORK/venv`,
-source `$WORK/team/reference/pin.env` for the verified 0.6.4 archive,
+source `$WORK/ref070/pin.env` for the verified 0.7.0 archive,
 and set `TMPDIR=$WORK/tmp`, `PYTHONDONTWRITEBYTECODE=1`,
 `PYTHONHASHSEED=0`, `OMP_NUM_THREADS=1` and `OPENBLAS_NUM_THREADS=1`.
 For native HiGHS testing export
@@ -59,7 +58,7 @@ To start elsewhere, make a private
 work directory, run the library, tutorial and random groups without a
 cache, and use the pinned cache of scripts/corpus_sweep.py for public and
 steel. To record tests, export the absolute path of this checkout as
-`ENGINE`, extract `git archive e1f53d87` into an empty directory outside
+`ENGINE`, extract `git archive 3f6d6862` into an empty directory outside
 the checkout, and set the pin variables above. From the archive run
 `python "$ENGINE/crates/parity/capture.py" "$WORK/current/cases"`
 with a dedicated empty temporary directory. Replays use the package

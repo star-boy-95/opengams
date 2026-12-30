@@ -23,6 +23,10 @@ PINS = {
         "0.6.4",
         "0eb5435c7cfc31ede03292544b8b408892eb46eea5bb61f214219288ab620b6b",
     ),
+    "3f6d686272aa240392e94033d2ea30a40b5c6b1d": (
+        "0.7.0",
+        "727877093956fe797cfc45a88d2e34f97f30b245269b9b210f99286f183acc6d",
+    ),
 }
 
 
@@ -49,6 +53,8 @@ class Reference:
 
     def load(self):
         sys.path.insert(0, str(self.root))
+        # Since 0.7.0 the package can run the Rust engine as well.
+        os.environ.pop("OPENGAMS_BACKEND", None)
         import opengams
 
         if (
