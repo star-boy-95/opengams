@@ -133,14 +133,14 @@ impl<'a> Runtime<'a> {
         if let Some(limit) = self.options.display_limit {
             let count = self
                 .params
-                .values()
-                .map(|p| p.values.len())
-                .chain(self.sets.values().map(|s| s.elements.len()))
+                .iter()
+                .map(|(_, p)| p.values.len())
+                .chain(self.sets.iter().map(|(_, s)| s.elements.len()))
                 .chain(
                     self.vars
-                        .values()
-                        .chain(self.eqs.values())
-                        .flat_map(|f| f.values.iter().map(|v| v.len())),
+                        .iter()
+                        .chain(self.eqs.iter())
+                        .flat_map(|(_, f)| f.values.iter().map(|v| v.len())),
                 )
                 .fold(0usize, usize::saturating_add);
             if count > limit.saturating_mul(20) {
