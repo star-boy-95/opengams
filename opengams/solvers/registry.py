@@ -1232,7 +1232,7 @@ class SolverRegistry:
         timer = SolveTimer()
         validate_problem(problem)
         broken, undecided, problem = check_constant_rows(problem)
-        if broken:
+        if broken and not problem.doubtful:
             return SolveResult(
                 solver_name or "auto", SolveStatus.NORMAL_COMPLETION, ModelStatus.INFEASIBLE, message=broken)
         # Options meant for IPOPT itself may let it move even fixed variables
@@ -1338,21 +1338,27 @@ class SolverRegistry:
         # The verdict on an MCP or CNS solution already rests on the equations as written
         certified = result.is_optimal and problem.problem_type in NO_OBJECTIVE_TYPES
         if result.model_status in _DEFINITE and not certified and (
-            rows := misjudged_rows(problem, result.primal, local=result.model_status == ModelStatus.LOCALLY_OPTIMAL)
+            rows := misjudged_rows(problem, result.primal, local=result.model_status == ModelStatus.LOCALLY_OPTIMAL, result=result)
         ):
             result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
             result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
             result.message += (
                 f"; {', '.join(rows[:5])}: constants cancel or are rounded away, so the solver did not see the equation as "
                 "written: scale the model, or give its variables bounds")
-        if undecided and (result.is_optimal or result.model_status == ModelStatus.INTEGER_SOLUTION):
+        if problem.doubtful and result.model_status in _DEFINITE:
+            result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
+            result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
+            result.message += (
+                f"; terms cancel in the condition of {', '.join(problem.doubtful[:5])}, so rounding may have left out a row or added "
+                "one: compare with a small tolerance instead of 0")
+        if undecided and (result.is_optimal or result.model_status in (ModelStatus.INTEGER_SOLUTION, ModelStatus.UNBOUNDED)):
             result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
             result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
             result.message += (
                 f"; {', '.join(undecided[:5])} with only fixed variables or terms that cancel cannot be checked to 1e-6, because terms are too "
                 "large or cancel, or a function jumps: scale the model")
         if (result.model_status == ModelStatus.OPTIMAL and problem.problem_type in (ProblemType.MIP, ProblemType.MINLP, ProblemType.MIQCP)
-                and problem.is_linear and problem.has_discrete_vars and result.primal and (is_auto or result.solver_name != "bnb")):
+                and problem.is_linear and problem.has_discrete_vars and result.primal):
             mip = replace(problem, problem_type=ProblemType.MIP)
             highs = HiGHSSolver(prove=False)
             result.solve_time = time.perf_counter() - timer.started
@@ -1362,7 +1368,7 @@ class SolverRegistry:
             except Exception:  # whatever goes wrong in this additional check must not cost the result
                 pass
             result.solve_time = time.perf_counter() - timer.started
-        if undecided or solver_name and solver_name.lower() in IPOPT_STANDS_IN_FOR - self._solvers.keys():
+        if undecided or problem.doubtful or solver_name and solver_name.lower() in IPOPT_STANDS_IN_FOR - self._solvers.keys():
             return result  # in the second case it was here as "ipopt"
         accepted = result.is_optimal
         result = self._confirm(problem, result, time.perf_counter() - timer.started)
@@ -1396,7 +1402,7 @@ class SolverRegistry:
             proven = confirm_result(problem, result, elapsed)
             if (
                 proven is None or not verify_primal_feasibility(problem, proven.primal, feas_tol=1e-6)[0]
-                or misjudged_rows(problem, proven.primal, local=True)
+                or misjudged_rows(problem, proven.primal, local=True, result=proven)
             ):
                 return result
             proven.solve_time = elapsed + (time.perf_counter() - started)
@@ -1465,7 +1471,7 @@ class SolverRegistry:
                 if result.reduced_costs:
                     result.reduced_costs[j] /= size
             if (not verify_primal_feasibility(problem, result.primal, feas_tol=1e-6)[0]
-                    or misjudged_rows(problem, result.primal, local=result.model_status == ModelStatus.LOCALLY_OPTIMAL)):
+                    or misjudged_rows(problem, result.primal, local=result.model_status == ModelStatus.LOCALLY_OPTIMAL, result=result)):
                 return None
             if _improves(problem, result.primal, candidate.primal, STRICT_TOLERANCE):
                 return None  # A restart at a substantially worse objective does not corroborate the candidate.
@@ -1606,7 +1612,7 @@ class SolverRegistry:
                 candidate = replace(attempt, primal=x, objective_value=x[problem.objective_col], iterations=used, rejected=False)
                 if not (verify_primal_feasibility(problem, x, feas_tol=1e-6)[0]
                         and _stationary(problem, candidate, None if first.is_optimal else timer.deadline(problem))
-                        and not misjudged_rows(problem, x, local=True)
+                        and not misjudged_rows(problem, x, local=True, result=candidate)
                         and not _optimality_failure(problem, candidate, timer.deadline(problem))):
                     continue
                 if any(r.rejected and not _improves(problem, r.primal, x) for r in (first, attempt)):
@@ -1783,6 +1789,9 @@ class SolverRegistry:
                 result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
                 result.model_status = (ModelStatus.INTERMEDIATE_INFEASIBLE if result.primal and problem.problem_type in DISCRETE_TYPES
                                        else ModelStatus.ERROR_UNKNOWN)
+                if rows := misjudged_rows(problem, result.primal):  # the solution may be right, which floats cannot tell
+                    result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
+                    result.message += f"; {', '.join(rows[:5])}: constants cancel or are rounded away: scale the model"
                 prefix = f"{result.message}; " if result.message else ""
                 result.message = (
                     f"{prefix}Post-solve feasibility gate failed "
