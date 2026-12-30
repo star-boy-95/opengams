@@ -121,6 +121,10 @@ impl<'a> Runtime<'a> {
             out["options"] = json!(self.settings);
             out["formats"] = json!(self.formats);
             out["solvers"] = json!(self.solver_names);
+            // The tables below are objects sorted by name.
+            out["order"] = json!({"sets":self.sets.declared(),"aliases":self.aliases.declared(),
+                "params":self.params.declared(),"vars":self.vars.declared(),
+                "eqs":self.eqs.declared(),"models":self.models.list.declared()});
         }
         out["params"] = self
             .params
@@ -675,6 +679,25 @@ mod tests {
         assert_eq!(v["state"]["params"]["b"]["records"], json!([]));
         assert_eq!(v["state"]["displays"][1]["data"], -1.0);
         assert_eq!(v["state"]["names"]["x"], "X");
+    }
+    #[test]
+    fn a_detailed_reply_gives_the_order_of_declaration() {
+        let source = "set z/1/; alias(z,y); scalar q/1/, b; set a/2/; parameter p(z); b=q; p(z)=b;
+            variables v,o; equations f,e; e..o=e=1; f..v=e=o; model n/e/, m/all/;";
+        let run = |output| {
+            run(&Job {
+                source: source.into(),
+                options: crate::Options {
+                    output,
+                    ..Default::default()
+                },
+            })
+        };
+        let out = run(crate::Output::Detailed);
+        let expected = json!({"sets":["z","a"],"aliases":["y"],"params":["q","b","p"],
+            "vars":["v","o"],"eqs":["f","e"],"models":["n","m"]});
+        assert_eq!(out["state"]["order"], expected, "{out}");
+        assert!(run(crate::Output::Full)["state"].get("order").is_none());
     }
     #[test]
     fn sameas_ignores_only_trailing_blanks_and_diag_retains_raw_text() {

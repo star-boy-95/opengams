@@ -160,7 +160,9 @@ recorded inputs. It does not test the handoff of files between steps.
   and `values_read`. `detailed` also includes preprocessed `source`,
   `initial_params`, the effective options, formats and solver names, and
   each solve's generated `problem` and `nodes`. Row expressions use flat
-  postfix instructions. `summary` omits symbol tables and returns reports,
+  postfix instructions. Its `state.order` lists the names of each table
+  in the order of declaration, since the tables themselves are sorted by
+  name. `summary` omits symbol tables and returns reports,
   `log` and `values_read`. Files remain in the job directory.
 - Reports may include a nonempty `message`. When requested discrete
   prices are unavailable, the discrete incumbent and status stand.
