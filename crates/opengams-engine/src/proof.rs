@@ -31,7 +31,7 @@ pub(crate) mod uncertainty;
 mod constants;
 #[cfg(feature = "native")]
 pub(crate) use constants::without_constant_rows;
-pub(crate) use constants::{Decisions, settles, sign};
+pub(crate) use constants::{Decisions, ordinary, settles, sign};
 
 /// Find an affine equality that still fixes the objective after fixing
 /// columns and reconstructing all coefficients of the original equation.

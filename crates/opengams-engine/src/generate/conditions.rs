@@ -222,17 +222,23 @@ impl Builder<'_> {
         // Its sides may be infinite, unlike operands of the equation.
         let start = ops.len();
         let outer = std::mem::replace(&mut self.inside_data, true);
-        let built = self.expr(rt, a, env, ops).and_then(|()| match b {
-            Some(b) => self.expr(rt, b, env, ops),
-            None => {
-                ops.push(Step::Number(0.));
-                Ok(())
+        let mut middle = start;
+        let built = self.expr(rt, a, env, ops).and_then(|()| {
+            middle = ops.len();
+            match b {
+                Some(b) => self.expr(rt, b, env, ops),
+                None => {
+                    ops.push(Step::Number(0.));
+                    Ok(())
+                }
             }
         });
         self.inside_data = outer;
         built?;
+        let ordinary =
+            crate::proof::ordinary(&ops[start..middle]) && crate::proof::ordinary(&ops[middle..]);
         ops.push(Step::Binary(Op::Sub));
-        let certain = crate::proof::settles(&ops[start..], op, value);
+        let certain = ordinary || crate::proof::settles(&ops[start..], op, value);
         self.truncate(ops, start);
         Ok(Judged { value, certain })
     }
@@ -255,7 +261,7 @@ mod tests {
     fn status(condition: &str) -> Value {
         let v = run(&Job {
             source: format!(
-                "Set i /1*3/; Parameter a(i) /2 0.5, 3 1/; Positive Variable x(i); Variable z; x.up(i) = 5;
+                "Set i /1*3/; Alias(i,j); Parameter a(i) /2 0.5, 3 1/; Positive Variable x(i); Variable z; x.up(i) = 5;
                  Equations o, l(i); o.. z =e= sum(i, x(i)); l(i)$({condition}).. x(i) =l= 1;
                  Model m /all/; Solve m using lp max z;"
             ),
@@ -284,6 +290,31 @@ mod tests {
             assert_eq!(status(condition), 1, "{condition}");
         }
         assert_eq!(status("exp(log(3)) = 3"), 7);
+    }
+
+    #[test]
+    fn floats_decide_ordinary_arithmetic_on_data() {
+        for condition in [
+            "1/7 + 2/7 + 4/7 >= 1",
+            "1/3 + 1/3 + 1/3 = 1",
+            "sum(j, 1/3) >= 1",
+            "(1/49)*49 < 1",
+            "0.1*3 > 0.3",
+            "0.1*3 - 0.2 > 0.1",
+        ] {
+            assert_eq!(status(condition), 1, "{condition}");
+            assert_eq!(status(&format!("not ({condition})")), 1, "{condition}");
+        }
+        // Terms cancel, one is lost, or a function is rounded.
+        for condition in [
+            "(1/49)*49 - 1 < 0",
+            "(1e16 + 1) - 1e16 = 0",
+            "1e16 + 1 = 1e16",
+            "sqrt(2)*sqrt(2) = 2",
+            "2**0.5*2**0.5 = 2",
+        ] {
+            assert_eq!(status(condition), 7, "{condition}");
+        }
     }
 
     #[test]
