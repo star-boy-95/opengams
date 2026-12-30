@@ -213,8 +213,8 @@ Things that are easy to break and not obvious from one file:
   steps often end at another one (7 % of random systems), and a program
   must not get another equilibrium with a new version. Do not use its
   digits either: 1e-10 in the start of the next solve can lead to another
-  solution there (19 of 1,700 solves of the CGE models). It takes systems with at least as many equations as free columns and only
-  proposes points. The length of the next simplified step, not the
+  solution there (19 of 1,700 solves of the CGE models). It takes systems
+  with at least as many equations as free columns and only proposes points. The length of the next simplified step, not the
   residual, judges a trial point. Do not give up on short steps early:
   three steps below 1e-3 in a row are normal far from the root. It gets at
   most a quarter of `reslim` and `iterlim`. The solvers after it get the
@@ -354,10 +354,12 @@ engine does not have them.
 - **Solutions that meet** (`nonlinear/local/isolated.rs`). At the origin of
   `x*y =e= 0` two branches of solutions meet, and a better point can lie on
   either. The slopes cannot see that. An optimum there needs a proof that the
-  equations leave no other point in a small box. If a step of 1e-2 fails, no
-  shorter one is tried: over a short step a cubic term is too small to see, and
-  a wrong point would pass. An optimum whose product row is written twice in
-  units near 1e-3 can therefore end as 7/4.
+  equations leave no other point in a small box, or a step along the slopes that
+  a correction can take back to the equations. The step grows from 1e-2 to 1e6
+  times a column until the rows leave their slopes: over a short step a cubic
+  term, or `x*y/1e6` in a model in thousands, is too small to see, and a wrong
+  point would pass. A step of 1e-4 alone therefore proves nothing. Some right
+  optima where a product is written twice still end as 7/4.
 - **Tiny values** (`newton::rough`). An MCP, CNS or NLP without an objective
   is refined after the solver stops. If an equation is still wrong by more than
   1e-3 of its own terms, there is no verdict. A larger term in the same row can
@@ -368,7 +370,9 @@ engine does not have them.
   solution (8) and no longer the word of HiGHS. Above 250 rows or columns, or
   if a limit stops the proof, HiGHS counts, as in Python.
 - **Saddle points with `auglag`.** A search over the free directions replaces the
-  sample. Above 2,000 columns, or if the time runs out, the old check decides.
+  sample. It also tries each pair of columns that share a term, in units of
+  their ranges. Above 2,000 columns, or if the time runs out, the old check
+  decides and the message says so.
 
 ## Path to a single engine
 
