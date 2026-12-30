@@ -164,6 +164,10 @@ recorded inputs. It does not test the handoff of files between steps.
   in the order of declaration, since the tables themselves are sorted by
   name. `summary` omits symbol tables and returns reports,
   `log` and `values_read`. Files remain in the job directory.
+- `host_solvers` names solvers that only the host has installed, such as
+  `["scip", "glpk"]`. A solve that asks for one is `unsupported`, so the
+  host can run the program. Without it, the engine substitutes or refuses
+  them like the reference without these packages.
 - Reports may include a nonempty `message`. When requested discrete
   prices are unavailable, the discrete incumbent and status stand.
   Dual and reduced cost vectors contain `NA` and the report explains

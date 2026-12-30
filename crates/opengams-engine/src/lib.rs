@@ -98,6 +98,9 @@ pub struct Options {
     pub host: Option<std::rc::Rc<dyn host::Host>>,
     pub gams_args: Option<std::collections::BTreeMap<String, String>>,
     pub solver: Option<String>,
+    /// Lower-case names of solvers that only the host has installed. A solve
+    /// that asks for one is unsupported here, so the host can run the program.
+    pub host_solvers: Vec<String>,
     /// Keys are lower-case model names. A star supplies the default.
     pub ipopt_tolerances: std::collections::BTreeMap<String, IpoptTolerances>,
     pub param_overrides: Option<Value>,
@@ -122,6 +125,7 @@ impl Default for Options {
             host: None,
             gams_args: None,
             solver: None,
+            host_solvers: Vec::new(),
             ipopt_tolerances: Default::default(),
             param_overrides: None,
             system_inputs: None,
