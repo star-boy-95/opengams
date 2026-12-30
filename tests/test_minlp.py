@@ -588,7 +588,7 @@ class LanguageTests(Case):
         with (
             mock.patch("shutil.which", return_value=None),
             mock.patch("opengams.solvers.scip.SCIPSolver.is_available", return_value=False),
-            self.assertLogs("opengams.solvers.registry", "WARNING") as log,
+            self.assertLogs("opengams", "WARNING") as log,
         ):
             for name in names:
                 for kind in ("minlp", "miqcp"):

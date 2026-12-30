@@ -17,6 +17,7 @@ from contextlib import nullcontext, suppress
 from pathlib import Path
 from unittest import mock
 
+from opengams import _backend
 from opengams.ir import ObjSense, OptimizationProblem, ProblemType, VariableIR, VarType
 from opengams.lang.grid import SolveGrid
 from opengams.lang.runtime import GAMSRuntime
@@ -25,8 +26,7 @@ from opengams.solvers._ipopt_capi import load_ipopt_library
 from opengams.solvers.registry import DEFAULT_REGISTRY, solve_problem
 
 ROOT = Path(__file__).resolve().parents[1]
-RUST = os.environ.get("OPENGAMS_BACKEND") == "rust"
-inside = unittest.skipIf(RUST, "looks inside the solvers of the Python engine; see ProgramTests")
+RUST = _backend.select()[1] is not None  # the engine of run_gams and GAMSRuntime here
 HAS_IPOPT = load_ipopt_library(required=False) is not None
 SOLVERS = {solver["name"] for solver in DEFAULT_REGISTRY.list_solvers() if solver["available"]}
 if "scipy" in SOLVERS and not importlib.util.find_spec("scipy.optimize._highspy"):
@@ -115,7 +115,6 @@ class CtrlCTests(unittest.TestCase):
         if stderr is not None:
             self.assertEqual(printed, stderr)
 
-    @inside
     @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
     def test_an_exception_in_any_callback_stops_ipopt(self):
         self.child("""
@@ -141,7 +140,6 @@ class CtrlCTests(unittest.TestCase):
                         assert len(calls) == last, f"{name} was called {len(calls)} times, not {last}"
         """, source=NLP.format(options="option nlp = ipopt;"))
 
-    @inside
     @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
     def test_ipopt_at_many_moments(self):
         self.child("""
@@ -149,7 +147,6 @@ class CtrlCTests(unittest.TestCase):
                 interrupted(source, 0.01 * n, later)
         """, source=NLP.format(options="option nlp = ipopt;"), later=SMALL_NLP.format(options="option nlp = ipopt;"))
 
-    @inside
     def test_compiled_and_built_in_solvers(self):
         for solver in ("highs", "scipy", "scip", "glpk", "bnb"):
             with self.subTest(solver):
@@ -165,7 +162,6 @@ class CtrlCTests(unittest.TestCase):
                 """, solver=solver, source=MIP.format(options=f"option mip = {solver};"),
                     later=SMALL.format(options=f"option mip = {solver};"))
 
-    @inside
     @unittest.skipUnless("clarabel" in SOLVERS, "needs Clarabel")
     def test_clarabel(self):
         self.child("""
@@ -190,7 +186,6 @@ class CtrlCTests(unittest.TestCase):
                 interrupted(slow, seconds, later)
         """, later=LP.format(options="x.lo = 1; option lp = clarabel;"))
 
-    @inside
     def test_asynchronous_solves(self):
         wait = "Scalar ready; ready = readyCollect(m.handle);"  # the end of the program would give up what has not started
         for solver in SOLVERS & {"highs", "bnb"}:
@@ -205,7 +200,6 @@ class CtrlCTests(unittest.TestCase):
                 """, solver=solver, source=MIP.format(options=options + "Solve m using mip minimizing z;") + wait,
                     later=SMALL.format(options=f"option mip = {solver};"))
 
-    @inside
     def test_interrupt_while_the_program_waits_for_its_asynchronous_solves(self):
         # Python 3.10-3.12: an interrupted Thread.join takes the thread for ended
         self.child("""
@@ -241,7 +235,6 @@ class CtrlCTests(unittest.TestCase):
             assert run_gams(later).solves[-1].result.is_optimal
         """, source=MIP.format(options="option mip = bnb; m.solveLink = 6;"), later=SMALL.format(options="option mip = bnb;"))
 
-    @inside
     @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
     def test_ipopt_in_a_callback_of_ipopt(self):
         self.child("""
@@ -266,7 +259,6 @@ class CtrlCTests(unittest.TestCase):
         """, source=NLP.format(options="option nlp = ipopt;"), nested=SMALL_NLP.format(options="option nlp = ipopt;"),
             later=SMALL_NLP.format(options="option nlp = ipopt;"))
 
-    @inside
     @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
     def test_an_interrupt_leaves_no_ipopt_problem(self):
         self.child("""
@@ -301,7 +293,6 @@ class CtrlCTests(unittest.TestCase):
                         raise AssertionError("the interrupt was lost")
         """, source=SMALL_NLP.format(options="option nlp = ipopt;"))
 
-    @inside
     @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
     def test_asynchronous_ipopt(self):
         options = "option nlp = ipopt, threadsAsync = 2; m.solveLink = 6;"
@@ -309,7 +300,6 @@ class CtrlCTests(unittest.TestCase):
         self.child("interrupted(source, 0.1, later)", source=NLP.format(options=options) + wait,
                    later=SMALL_NLP.format(options="option nlp = ipopt;"))
 
-    @inside
     def test_a_program_that_ends_during_a_solve_in_a_thread(self):
         models = {solver: MIP.format(options=f"option mip = {solver};") for solver in ("highs", "scipy", "scip")}
         models["ipopt"] = NLP.format(options="option nlp = ipopt;")
@@ -427,6 +417,37 @@ logging.getLogger("opengams").setLevel(logging.INFO)
         if HAS_IPOPT:
             yield "ipopt", NLP.format(options=f"option nlp = ipopt; {self.READY}")
 
+    @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
+    def test_ipopt_at_many_moments(self):
+        source = NLP.format(options=f"option nlp = ipopt; {self.READY}")
+        for n in range(15):
+            with self.subTest(n):
+                self.child("""
+                    try:
+                        run_gams(source)
+                    except KeyboardInterrupt:
+                        pass
+                    else:
+                        raise AssertionError("the interrupt was lost")
+                    assert run_gams(later).solves[-1].result.is_optimal
+                """, 0.01 * n, source=source, later=SMALL_NLP.format(options="option nlp = ipopt;"))
+
+    def test_asynchronous_solves(self):
+        solves = {name: ("mip", MIP) for name in SOLVERS & {"highs"}} | {name: ("nlp", NLP) for name in SOLVERS & {"ipopt"}}
+        for solver, (kind, model) in solves.items():
+            with self.subTest(solver):
+                options = f"option {kind} = {solver}, threadsAsync = 2; m.solveLink = 6;"
+                source = model.format(options=options + (self.READY if kind == "nlp" else "")) + (self.READY if kind == "mip" else "")
+                self.child("""
+                    try:
+                        run_gams(source)
+                    except KeyboardInterrupt:
+                        pass
+                    else:
+                        raise AssertionError("the interrupt was lost")
+                    assert run_gams(later).solves[-1].result.is_optimal
+                """, 0.1, source=source + "Scalar ready; ready = readyCollect(m.handle);", later=SMALL.format(options="option mip = bnb;"))
+
     def test_interrupt(self):
         for name, source in self.programs():
             for seconds in (0, 0.3):
@@ -467,7 +488,6 @@ class InterruptibleTests(unittest.TestCase):
             base.interruptible(call, bool)
         self.assertEqual(calls, [False] * 3)
 
-    @inside
     @unittest.skipUnless("highs" in SOLVERS, "needs HiGHS")
     def test_highs_uses_the_threads_of_this_solve(self):
         import highspy
@@ -493,7 +513,6 @@ class InterruptibleTests(unittest.TestCase):
             self.assertEqual(base.interruptible(lambda: (variable.get(), variable.set(9))[0], bool), value)
             self.assertEqual(variable.get(), value)
 
-    @inside
     @unittest.skipUnless(importlib.util.find_spec("scipy"), "needs SciPy")
     def test_scipy_has_the_numpy_error_settings_of_the_caller(self):
         import numpy as np
@@ -557,7 +576,6 @@ run_gams(source)
                 done = subprocess.run([sys.executable, "-c", f"source = {source!r}\n{code}"], cwd=ROOT, capture_output=True, text=True)
                 self.assertEqual(done.returncode, 0, done.stderr[-2000:])
 
-    @inside
     def test_an_import_lock_left_by_an_interrupt(self):
         def solve(problem, _):
             _imp.acquire_lock()  # as after an interrupt in the import system
@@ -788,7 +806,6 @@ assert left == [False] * 3000
                 thread.join()
         self.assertEqual((set(seen), size), ({16 << 20}, [256 * 1024]))
 
-    @inside
     def test_no_interrupt_arrives_in_the_start_of_a_worker(self):
         real, starts = threading.Thread.start, []
         start = lambda thread: (starts.append(threading.current_thread() is threading.main_thread()), real(thread))  # noqa: E731
@@ -796,7 +813,6 @@ assert left == [False] * 3000
             GAMSRuntime().run_source(LP.format(options="x.lo = 1; option lp = simplex; m.solveLink = 7;"))
         self.assertEqual(starts, [False])
 
-    @inside
     def test_a_runtime_after_an_interrupt(self):
         def interrupt(problem, *_):
             if threading.current_thread() is threading.main_thread():
@@ -811,15 +827,19 @@ assert left == [False] * 3000
                 raise KeyboardInterrupt
             real(grid)
 
-        cases = ("Solve m using lp min z;", interrupt), ("m.solveLink = 6; Solve m using lp min z; m.solveLink = 2; Solve m using lp min z;", interrupt)
-        for solves, callback in (*cases, ("m.solveLink = 6; Solve m using lp min z;", None)):  # the last one at the end
+        cases = [("Solve m using lp min z;", interrupt), ("m.solveLink = 6; Solve m using lp min z; m.solveLink = 2; Solve m using lp min z;", interrupt)]
+        if not RUST:  # at the end of the program, in the background solves of the Python engine
+            cases.append(("m.solveLink = 6; Solve m using lp min z;", None))
+        for solves, callback in cases:
             with self.subTest(solves=solves):
                 runtime = GAMSRuntime(solve_callback=callback)
                 patch = nullcontext() if callback else mock.patch.object(SolveGrid, "_end", end)
                 with patch, self.assertRaises(KeyboardInterrupt):
                     runtime.run_source(LP.replace("Solve m using lp minimizing z;", solves).format(options="option lp = simplex;"))
                 runtime.solve_callback = None
-                ctx = runtime.run_source("m.solveLink = 7; Solve m using lp min z;")
+                # The Rust engine leaves the context as it was before the program, which docs/RUST_ENGINE.md says
+                self.assertEqual("m" in runtime.ctx.models, not RUST)
+                ctx = runtime.run_source(LP.format(options="").split("Solve")[0] * RUST + "m.solveLink = 7; Solve m using lp min z;")
                 self.assertTrue(ctx.solves[-1].result.is_optimal)
 
 

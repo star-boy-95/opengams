@@ -1,0 +1,62 @@
+# Tests that only the Python engine can pass, because they look inside it: they replace one of its solvers or
+# functions, or count its calls. The job "Test suite with Rust as the default" leaves them out, all others run them.
+# One test per line, with its reason. A test that checks what a user can see does not belong here.
+
+# Rows of square systems, as the Python engine keeps them
+test_bulk_cns.BulkCNSTests.test_batch_proves_one_partial_or_retries_the_written_row  # calls instantiate_model and complementarity_failures
+test_bulk_cns.BulkCNSTests.test_batch_uses_this_years_rows_and_values  # calls instantiate_model and watches enclosure.unresolved
+test_bulk_cns.BulkCNSTests.test_node_that_changes_the_point_leaves_all_rows_to_the_scalar_check  # puts a node of its own into a row
+test_cns_enclosure.CNSEnclosureTests.test_original_compilation_rechecks_literal_membership  # reads original_rows of GAMSRuntime
+test_cns_enclosure.CNSEnclosureTests.test_original_join_replans_after_set_sizes_change  # reads original_rows of GAMSRuntime
+test_cns_enclosure.CNSEnclosureTests.test_original_rows_recheck_domain_mode_from_new_source  # reads original_rows of GAMSRuntime
+test_cns_enclosure.CNSEnclosureTests.test_original_rows_see_dimension_changed_by_gdx_load  # reads original_rows of GAMSRuntime
+test_cns_enclosure.CNSEnclosureTests.test_original_rows_see_title_from_new_source  # reads original_rows of GAMSRuntime
+test_cns_enclosure.CNSEnclosureTests.test_original_rows_use_current_solve_values  # reads original_rows of GAMSRuntime
+
+# Ctrl-C. ProgramTests in the same file interrupts the same solvers in both engines
+test_ctrl_c.CtrlCTests.test_a_program_that_ends_during_a_solve_in_a_thread  # waits for base.running, the solver calls of Python
+test_ctrl_c.CtrlCTests.test_an_exception_in_any_callback_stops_ipopt  # raises in the Python functions that IPOPT calls
+test_ctrl_c.CtrlCTests.test_an_interrupt_leaves_no_ipopt_problem  # interrupts the start of a Python thread
+test_ctrl_c.CtrlCTests.test_asynchronous_ipopt  # interrupts when base.running shows a solver call of Python
+test_ctrl_c.CtrlCTests.test_asynchronous_solves  # interrupts when base.running shows a solver call of Python
+test_ctrl_c.CtrlCTests.test_clarabel  # replaces the solver of the Python package clarabel
+test_ctrl_c.CtrlCTests.test_compiled_and_built_in_solvers  # interrupts when base.running shows a solver call of Python
+test_ctrl_c.CtrlCTests.test_interrupt_while_the_program_waits_for_its_asynchronous_solves  # replaces functions of SolveGrid
+test_ctrl_c.CtrlCTests.test_ipopt_at_many_moments  # interrupts when base.running shows a solver call of Python
+test_ctrl_c.CtrlCTests.test_ipopt_in_a_callback_of_ipopt  # starts a program in a Python function that IPOPT calls
+test_ctrl_c.InterruptibleTests.test_highs_uses_the_threads_of_this_solve  # replaces highspy.Highs.run
+test_ctrl_c.InterruptibleTests.test_no_interrupt_arrives_in_the_start_of_a_worker  # replaces the start of a thread of SolveGrid
+test_ctrl_c.InterruptibleTests.test_scipy_has_the_numpy_error_settings_of_the_caller  # replaces scipy.optimize.linprog
+
+# Solvers of the Python engine that lie, fail or are watched
+test_doctor.TestDoctorDiagnostics.test_smoke_ipopt_passes_and_fails_on_residual  # replaces IPOPT to give a wrong point
+test_linear_proofs.IntegerSolutionTests.test_an_almost_integral_solution_stays  # replaces HiGHS to give 0.9999999
+test_linear_proofs.IntegerSolutionTests.test_challenger_limits_and_interrupt  # replaces HiGHS to look at the limits of its second run
+test_linear_proofs.IntegerSolutionTests.test_integer_rows_are_exact_even_on_large_models  # replaces HiGHS to give a wrong optimum
+test_linear_proofs.IntegerSolutionTests.test_lost_incumbent_at_node_limit  # replaces HiGHS to give a point that fails later
+test_linear_proofs.IntegerSolutionTests.test_only_a_strict_improvement_counts  # replaces HiGHS to give chosen second answers
+test_linear_proofs.ProofTests.test_automatic_choice_settles_what_an_external_solver_claims  # replaces HiGHS by one that lies
+test_linear_proofs.ProofTests.test_false_integer_infeasible  # replaces HiGHS by one that lies
+test_linear_proofs.ProofTests.test_integer_solution_has_the_objective_of_its_exact_point  # replaces HiGHS to give a rounded objective
+test_linear_proofs.ProofTests.test_large_strict_mip  # replaces HiGHS to give an unproven point
+test_linear_proofs.ProofTests.test_mip_objective_that_no_exact_point_has  # replaces HiGHS to give an impossible point
+test_linear_proofs.ProofTests.test_too_large_to_settle  # lowers EXACT_SIZE of the Python simplex
+test_manage_runner.TestProvenance.test_failed_annual_retry_gets_a_separate_ipopt_attempt  # replaces the solves of the runner
+test_manage_runner.TestSamBalancingAndSensitivity.test_sam_balancing_injects_tight_ipopt_tolerances_and_single_thread_env  # watches the solves of the runner
+test_manage_runner.TestStoppedRun.test_limit_options  # replaces the solves of the runner; test_limits_of_a_program is for both engines
+test_reference_results.FailedSolves.test_infeasible_returned_mip_point  # replaces a solver to give an infeasible point
+test_scip_clarabel.TestSCIPUnit.test_nonlinear_soundness_contract_statuses  # replaces SCIP, which only Python calls
+test_scip_clarabel.TestSCIPUnit.test_soundness_gate_rejects_misjudged_1e16_cancellation  # replaces SCIP and the Python Clarabel
+test_solver_scaling.IPOPTUnitTests.test_derivative_allocation_failure  # makes a Python function of IPOPT fail
+test_solver_scaling.IPOPTUnitTests.test_results_without_a_point  # replaces the attempts of the Python IPOPT
+test_solver_scaling.IPOPTUnitTests.test_scaled_retry_preserves_interrupt_status  # replaces the attempts of the Python IPOPT
+test_solver_scaling.IPOPTUnitTests.test_the_attempts_at_a_constant_objective_share_the_limit  # replaces the attempts of the Python IPOPT
+test_solver_scaling.IPOPTUnitTests.test_the_time_limit_starts_after_the_equations_are_compiled  # delays the Python compilation of rows
+test_solver_scaling.IPOPTUnitTests.test_verdicts_after_a_better_point  # replaces the attempts of the Python IPOPT
+
+# The finished problem and its expression tree, which the Rust engine does not hand over
+test_mcp.OffsetTests.test_certificate  # calls complementarity_failures on the problem
+test_p2_corpus_coverage.FunctionTests.test_first_derivatives  # reads the derivatives in the problem
+test_p2_corpus_coverage.FunctionTests.test_second_derivatives  # reads the derivatives in the problem
+test_smooth_and_special_ad.DerivativeVerificationTests.test_binary_first_and_second_derivatives_finite_difference  # reads the derivatives in the problem
+test_smooth_and_special_ad.DerivativeVerificationTests.test_unary_first_and_second_derivatives_finite_difference  # reads the derivatives in the problem

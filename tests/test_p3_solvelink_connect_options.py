@@ -17,6 +17,7 @@ from unittest import mock
 
 import opengams.cli
 import opengams.studio.server
+from opengams import _backend
 from opengams.errors import EvaluationError, NotSupportedError, OpenGAMSError, SolverError
 from opengams.gdx.binary import GdxFile
 from opengams.gdx.connect import parse_yaml
@@ -27,7 +28,7 @@ from opengams.solvers import duality
 from opengams.solvers.registry import DEFAULT_REGISTRY, solve_problem
 from opengams.studio.server import handle_export_request, handle_run_request
 
-RUST = os.environ.get("OPENGAMS_BACKEND") == "rust"
+RUST = _backend.select()[1] is not None  # the engine of run_gams and GAMSRuntime here
 
 HAS_OPENPYXL = importlib.util.find_spec("openpyxl") is not None
 
@@ -185,7 +186,7 @@ d1 = handleDelete(h1);  d2 = handleDelete(h1);  s3 = handleStatus(h1);  r3 = rea
                 gate.gams(self, source.format(limit, 6))
                 self.assertEqual(gate.most, expected)
         with mock.patch.object(os, "cpu_count", lambda: 3):  # the Rust engine counts for itself
-            for limit, expected in ((-10**6, 1),) if RUST else ((0, 3), (-1, 2), (-2, 1), (-9, 1)):
+            for limit, expected in ((-10**6, 1), *(() if RUST else ((0, 3), (-1, 2), (-2, 1), (-9, 1)))):
                 with self.subTest(limit=limit):
                     gate = Gate()
                     gate.gams(self, source.format(limit, 6))

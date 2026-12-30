@@ -922,7 +922,9 @@ class SolverMapping(Case):
                 yield kind, name, self.MODEL.format(kind=kind, name=name, goal="" if kind == "cns" else " min z")
 
     def test_without_ipopt_it_is_an_explicit_error(self):
-        with mock.patch.object(DEFAULT_REGISTRY._solvers["ipopt"], "is_available", lambda: False):
+        # Each engine looks for IPOPT in its own way
+        with mock.patch.object(DEFAULT_REGISTRY._solvers["ipopt"], "is_available", lambda: False), \
+                mock.patch.dict(os.environ, OPENGAMS_IPOPT_LIB="missing/libipopt.so"):
             for kind, name, source in self.sources():
                 with self.subTest(kind=kind, name=name), self.assertRaisesRegex(
                         OpenGAMSError, rf"{name}.*opengams\[ipopt\]"):
@@ -934,7 +936,7 @@ class SolverMapping(Case):
         for kind, name, source in self.sources():
             with self.subTest(kind=kind, name=name), mock.patch.object(ipopt, "is_available", lambda: True), \
                     mock.patch.object(ipopt, "solve", fake), \
-                    self.assertLogs("opengams.solvers.registry", "WARNING") as log:
+                    self.assertLogs("opengams", "WARNING") as log:
                 try:
                     ctx = run(source)
                 except OpenGAMSError as exc:  # auglag, standing in for ipopt, does not solve CNS

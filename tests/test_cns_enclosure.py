@@ -5,11 +5,13 @@ from decimal import Decimal, localcontext
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from opengams import ir
+from opengams import _backend, ir
 from opengams.errors import EvaluationError
 from opengams.lang.ad import NLBinOp, NLConst, NLUnaryOp, NLVar
 from opengams.lang.precise import PRECISIONS, _post_order, _Rules, precise_interval
 from opengams.lang.runtime import GAMSRuntime
+
+RUST = _backend.select()[1] is not None  # the engine of run_gams and GAMSRuntime here
 
 
 class CNSEnclosureTests(unittest.TestCase):
@@ -48,9 +50,10 @@ class CNSEnclosureTests(unittest.TestCase):
                     self.assertEqual(len(records), 2)
                     for record, expected in zip(records, (22, 22 + delta)):
                         self.assertEqual(record.result.model_status, ir.ModelStatus.SOLVED)
-                        row, = record.problem.equations
-                        self.assertIsNotNone(row.exact())
-                        self.assertEqual(ir.residual_interval(row, [0.0]), (-expected, -expected))
+                        if not RUST:  # the rows as the proofs of the Python engine see them
+                            row, = record.problem.equations
+                            self.assertIsNotNone(row.exact())
+                            self.assertEqual(ir.residual_interval(row, [0.0]), (-expected, -expected))
                         self.assertAlmostEqual(record.result.primal[0], expected)
 
     def test_solve_records_follow_replaced_context_list(self):

@@ -195,6 +195,11 @@ def run(rt, source, *, manage_targets=None, on_report=None, annual_retry=False):
             rt, source, manage_targets, callbacks, talk=True, output="summary" if on_report else "detailed", packed=True,
             annual_retry=annual_retry,
         )
+    except KeyboardInterrupt:
+        from opengams.solvers.base import give_back_import_lock
+
+        give_back_import_lock()  # the interrupt may have come during an import in a callback
+        raise
     finally:
         if callbacks:
             callbacks.close()

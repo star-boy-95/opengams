@@ -23,6 +23,8 @@ python3 -m unittest discover -s tests -v
 
 Tests requiring external MANAGE-WB fixtures (`OPENGAMS_MANAGE_KIT_DIR`, `OPENGAMS_MANAGE_WB_DIR`) skip cleanly when those environment variables are unset.
 
+The tests run in the engine that OpenGAMS would choose, which is Rust if `opengams-fast` is installed. Run them in both: once as above and once with `OPENGAMS_BACKEND=python`. Some tests look inside the Python engine and fail with Rust; `tests/python_engine.txt` lists them, each with its reason. A test that checks what a user can see must pass in both engines and does not belong in that list.
+
 The tests also run the documentation: `tests/test_doc_examples.py` checks links and commands on all pages and runs the examples of the README, Getting Started and Tutorial 1; `tests/test_tutorials.py` runs the code of all tutorials. In a page that is run, put output that the reader should see into a `text` block after the example.
 
 ## Branching & Pull Request Workflow

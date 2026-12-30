@@ -19,13 +19,13 @@ import time
 import unittest
 from unittest import mock
 
-from opengams import run_gams
+from opengams import _backend, run_gams
 from opengams.errors import EvaluationError, OpenGAMSError
 from opengams.gdx.model import EPS, NA, is_eps
 from opengams.lang import evaluator
 from opengams.lang.arith import ARITHMETIC, COMPARISONS, add, function, is_true, mul, neg
 
-RUST = os.environ.get("OPENGAMS_BACKEND") == "rust"
+RUST = _backend.select()[1] is not None  # the engine of run_gams and GAMSRuntime here
 
 INF = math.inf
 LABELS = {"i": ["i1", "i2", "i3", "i4"], "j": ["j1", "j2", "j3"], "k": ["k1", "k2"]}
