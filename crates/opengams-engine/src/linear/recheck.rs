@@ -494,8 +494,11 @@ mod tests {
                 });
                 let r = &out["solves"][0];
                 assert_eq!(r["model_status"], 1, "{solver} {text} {r}");
-                assert_eq!(r["objective"], best);
-                assert_eq!(r["best_bound"], best);
+                // The objective column keeps the last bit of the simplex.
+                for value in ["objective", "best_bound"] {
+                    let error = (r[value].as_f64().unwrap() - best).abs();
+                    assert!(error <= 1e-12, "{solver} {text} {r}");
+                }
             }
         }
     }

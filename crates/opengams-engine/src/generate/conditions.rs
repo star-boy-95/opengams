@@ -198,10 +198,14 @@ mod tests {
         let far = "sqrt(2)*sqrt(2)-2+1e-9>0";
         let mut kinds = vec!["rmip", "mip"];
         if opengams_native::nonlinear::available() {
-            kinds.push("nlp");
+            kinds.push("rminlp");
         }
         for kind in kinds {
-            let body = if kind == "nlp" { "sqr(x)=g=2" } else { "x=g=2" };
+            let body = if kind == "rminlp" {
+                "sqr(x)=g=2"
+            } else {
+                "x=g=2"
+            };
             assert_eq!(status(near, body, kind, 0), 7, "{kind}");
             let sure = status(far, body, kind, 0);
             assert!(matches!(sure, 4 | 5 | 10), "{kind} {sure}");
