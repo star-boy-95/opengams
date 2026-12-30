@@ -71,6 +71,9 @@ fn parse_program(source: &Source, partial: bool) -> Result<Program> {
         let start = p.pos;
         match p.statement() {
             Ok(stmt) => {
+                if let Statement::Files(_, files) = &stmt {
+                    p.file_spellings(start, files, &mut extra_names);
+                }
                 let mut remember = |token: &Token| {
                     let name = token.text.to_ascii_lowercase();
                     if !p.program.names.contains_key(&name) {
