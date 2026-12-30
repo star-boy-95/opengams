@@ -49,7 +49,10 @@ impl Log {
                 if std::fs::copy(path, &copy).is_err() {
                     return false;
                 }
-                if let (Ok(time), Ok(file)) = (meta.modified(), std::fs::File::open(&copy)) {
+                if let (Ok(time), Ok(file)) = (
+                    meta.modified(),
+                    std::fs::File::options().write(true).open(&copy),
+                ) {
                     let _ = file.set_modified(time);
                 }
                 Change::Content {
@@ -80,7 +83,7 @@ impl Log {
                     std::fs::copy(copy, path)?;
                     if let (Ok(time), Ok(file)) = (
                         copy.metadata().and_then(|m| m.modified()),
-                        std::fs::File::open(path),
+                        std::fs::File::options().write(true).open(path),
                     ) {
                         let _ = file.set_modified(time);
                     }
