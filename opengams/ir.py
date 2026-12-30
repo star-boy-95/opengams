@@ -15,7 +15,7 @@ from typing import Any, Callable, Container, Iterable, Iterator, Mapping, Option
 from opengams.errors import ModelError, OpenGAMSError
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, additive_constant, remap_columns
 from opengams.lang.limits import has_limit
-from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_gradient, precise_interval, precise_row
+from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_gradient, precise_interval, precise_row, seen_slopes
 
 
 INF = float("inf")
@@ -1036,13 +1036,25 @@ def written_gradient(eq: EquationIR, x: Sequence[float]) -> Optional[dict[int, f
     node = eq.exact() if eq.exact is not None else eq.nl_node
     if node is None:
         return eq.eval_residual(x)[1]  # type: ignore[arg-type]
-    grad = precise_gradient(node, x)
+    return _with_seen_slopes(eq, node, x, precise_gradient(node, x))
+
+
+def _with_seen_slopes(
+    eq: EquationIR, node: NLNode, x: Sequence[float], grad: Optional[dict[int, float]]
+) -> Optional[dict[int, float]]:
+    """Fill in slopes that the graph leaves open: all of them if grad is None, else those that are 0, as at a kink."""
+    if grad is not None and all(grad.values()):
+        return grad
     if grad is None and eq.nl_node is None and eq.nl_eval is None:
-        # A removed column can still occur in the written graph.
         row = affine_intervals(node, {})
         if row is not None:
             return {j: lo if lo > 0 else hi for j, (lo, hi) in row[1].items() if j >= 0 and (lo > 0 or hi < 0)}
-    return grad
+    try:
+        solver = eq.eval_residual(x)[1]  # type: ignore[arg-type]
+    except (OpenGAMSError, ArithmeticError, ValueError):
+        return grad
+    seen = seen_slopes(node, x, {col: g for col, g in solver.items() if grad is None or grad.get(col) == 0.0})
+    return grad if seen is None else {**(grad or {}), **seen}
 
 
 def _unit_slope(eq: EquationIR) -> Optional[int]:
@@ -1074,7 +1086,8 @@ def _square_limits(problem: OptimizationProblem, x: Sequence[float], last_digit:
                 # borrow a spurious nonzero slope from the solver.
                 node = eq.exact() if eq.exact is not None else eq.nl_node
                 folded = eq.eval_residual(x)[1]  # type: ignore[arg-type]
-                allowed = 0.0 if folded and node is not None and node.referenced_vars() else STRICT_TOLERANCE
+                spurious = any(g and problem.variables[col].lower < problem.variables[col].upper for col, g in folded.items())
+                allowed = 0.0 if spurious and node is not None and node.referenced_vars() else STRICT_TOLERANCE
                 if last_digit and allowed:
                     grad = folded
             elif not any(grad.values()):
@@ -1241,6 +1254,10 @@ def _failures(
         node = eq.exact() if not allowed and eq.nl_node is not None and eq.exact is not None else None
         if node is not None:
             (low, high), written = precise_row(node, x, None if last_digit else tol)
+            if not allowed and (last_digit or low <= tol and high >= -tol) and not low == high == 0.0:
+                known = 0.0 if written is None or last_digit else zero_tolerance(eq, written, x, problem.variables, tol)
+                if not -known <= low <= high <= known:  # each slope that is looked up costs an evaluation of the row
+                    written = _with_seen_slopes(eq, node, x, written)
         else:
             low, high = residual_interval(eq, x)
         if low == high == 0.0:  # floats may have no value or slope there

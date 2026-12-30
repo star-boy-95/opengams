@@ -93,15 +93,25 @@ def precise_row(
         try:
             rules = _Rules(digits)
             values: dict[int, _Range] = {}
+            forms: dict[int, _Form] = {}
+            domains: dict[int, _Range] = {}
             active: set[int] = set()
             for node in order:
-                if isinstance(node, NLAbsent):
-                    raise _Undecided
-                if isinstance(node, NLVar):
+                if isinstance(node, NLAbsent):  # any of its values, as in the residual; it has no slope of its own
+                    values[id(node)] = domains[node.col] = Decimal(node.lower), Decimal(node.upper)
+                    forms[id(node)] = (_ZERO, _ZERO), {node.col: (_ONE, _ONE)}
+                elif isinstance(node, NLVar):
                     values[id(node)] = (Decimal(x[node.col]),) * 2
                     active.add(id(node))
                 else:
-                    values[id(node)] = rules.constant(node, values, {})
+                    form = rules.linear(node, values, forms) if forms else None
+                    if form is None:
+                        values[id(node)] = rules.constant(node, values, {})
+                    else:  # w - w is 0 here too
+                        forms[id(node)], value = form, form[0]
+                        for col, factor in form[1].items():
+                            value = rules.add(value, rules.mul(factor, domains[col]))
+                        values[id(node)] = value
                     if any(id(child) in active for child in node.children()):
                         active.add(id(node))
             low, high = values[id(root)]
@@ -117,6 +127,8 @@ def precise_row(
                 if id(node) not in adj:
                     continue
                 g = adj.pop(id(node))
+                if not (g[0] or g[1]):  # nothing below it counts
+                    continue
                 if isinstance(node, NLVar):
                     grad[node.col] = rules.add(grad[node.col], g) if node.col in grad else g
                     continue
@@ -131,7 +143,7 @@ def precise_row(
                                 raise
                             # An undefined partial (e.g. sqrt at zero) invalidates every
                             # path to these columns, including other occurrences of them.
-                            unknown.update(child.referenced_vars())
+                            unknown.update(col for col in child.referenced_vars() if col >= 0)
                             continue
                         adj[key] = rules.add(adj[key], term) if key in adj else term
             result = {}
@@ -148,6 +160,29 @@ def precise_row(
         except (_Undecided, ArithmeticError, ValueError):
             continue
     return precise_interval(root, x), None
+
+
+def seen_slopes(root: NLNode, x: Sequence[float], slopes: Mapping[int, float]) -> Optional[dict[int, float]]:
+    """The given slopes if a small step along the variable shows them in the exact value of the graph, else 0.
+
+    If terms cancel, the value does not follow the variable, whatever slope floats give. None if x has no value.
+    """
+    open_slopes = {col: g for col, g in slopes.items() if g and math.isfinite(g)}
+    if not open_slopes:
+        return {}
+    low, high = precise_interval(root, x)
+    if not (math.isfinite(low) and math.isfinite(high)):
+        return None
+    found, point = dict.fromkeys(open_slopes, 0.0), list(x)
+    for col, g in open_slopes.items():
+        for step in (1e-9, -1e-9):  # at a kink or the end of a domain one side is enough
+            point[col] = x[col] + step * max(1.0, abs(x[col]))
+            a, b = precise_interval(root, point)
+            if max(a - high, low - b) >= 0.5 * abs(g * (point[col] - x[col])):
+                found[col] = g
+                break
+        point[col] = x[col]
+    return found
 
 
 def precise_value(root: NLNode, x: Sequence[Union[float, Interval]]) -> Optional[float]:
