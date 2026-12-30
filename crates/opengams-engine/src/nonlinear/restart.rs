@@ -379,9 +379,13 @@ mod tests {
 
     #[test]
     fn rounded_constants_leave_no_verdict_on_complementarity() {
-        for (constant, status) in [("1", 5), ("((1e16+1)-1e16)", 7)] {
+        for (constant, relation, status) in [
+            ("1", "=e=", 5),
+            ("((1e16+1)-1e16)", "=e=", 7),
+            ("((1e16+1)-1e16)", "=n=", 5),
+        ] {
             let source = format!(
-                "variable x; equation e; e.. sqr(x)+1+{constant} =e= 0;
+                "variable x; equation e; e.. sqr(x)+1+{constant} {relation} 0;
                  model m/e.x/; solve m using mcp;"
             );
             let Some(out) = solve(&source) else { return };

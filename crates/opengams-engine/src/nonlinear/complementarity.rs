@@ -108,14 +108,23 @@ fn gap(p: &Problem, x: &[f64], line: usize) -> (Problem, Option<usize>) {
     (q, Some(j))
 }
 
-/// Whether the search saw the equations as written around this point.
-/// Constants that cancel or are rounded away leave no verdict on them.
-pub(crate) fn as_written(p: &Problem, s: &Solve, x: &[f64]) -> bool {
+/// Whether the search demonstrably saw other equations than those that
+/// are written, because constants cancel or are rounded away. A row
+/// without a relation (=n=) makes no such claim on its own.
+pub(crate) fn misjudged(p: &Problem, s: &Solve, x: &[f64]) -> bool {
     let q = Problem {
-        rows: p.rows.iter().map(equation).collect(),
+        rows: p
+            .rows
+            .iter()
+            .filter(|r| r.sense != "n")
+            .map(equation)
+            .collect(),
         ..system(p, x)
     };
-    System::new(&q, s).is_ok_and(|mut session| matches!(session.infeasibility(&q, x), Ok((5, 1))))
+    if q.rows.is_empty() {
+        return false;
+    }
+    System::new(&q, s).is_ok_and(|mut session| matches!(session.infeasibility(&q, x), Ok((7, 4))))
 }
 
 type Active = Vec<(usize, bool)>;
