@@ -110,6 +110,7 @@ def precise_row(
             interval = _outward(low, -math.inf), _outward(high, math.inf)
             if tol is not None and (low == high == 0 or interval[0] > tol or interval[1] < -tol):
                 return interval, {}
+            unknown: set[int] = set()
             adj = {id(root): (_ONE, _ONE)}
             grad: dict[int, _Range] = {}
             for node in reversed(order):
@@ -123,7 +124,15 @@ def precise_row(
                 for i, child in enumerate(node.children()):
                     key = id(child)
                     if key in active:
-                        term = rules.mul(g, rules.partial(node, args, i, values[id(node)]))
+                        try:
+                            term = rules.mul(g, rules.partial(node, args, i, values[id(node)]))
+                        except (_Undecided, ArithmeticError, ValueError):
+                            if digits != PRECISIONS[-1]:
+                                raise
+                            # An undefined partial (e.g. sqrt at zero) invalidates every
+                            # path to these columns, including other occurrences of them.
+                            unknown.update(child.referenced_vars())
+                            continue
                         adj[key] = rules.add(adj[key], term) if key in adj else term
             result = {}
             for col, (low, high) in grad.items():
@@ -133,6 +142,8 @@ def precise_row(
                     if digits != PRECISIONS[-1]:
                         raise _Undecided
                     result[col] = 0.0  # its size is unknown: it earns nothing
+            for col in unknown:
+                result[col] = 0.0
             return interval, result
         except (_Undecided, ArithmeticError, ValueError):
             continue
@@ -819,6 +830,21 @@ class _Rules:
                 return self.mul(value or self.binomial(a, b), self.sub(common, own) if i else self.sub(own, common))
             if node.op == "arctan2":
                 return self.div(self.neg(a) if i else b, self.add(self.sqr(a), self.sqr(b)))
+        smooth = isinstance(node, NLSmoothMin) or isinstance(node, NLFunction) and node.name in SMOOTH_MIN_FUNCS
+        if smooth and i < 2:
+            mu = (Decimal(node.mu),) * 2 if isinstance(node, NLSmoothMin) else args[2] if len(args) > 2 else (_ZERO, _ZERO)
+            t = self.sub(a, args[1])
+            if t[0] > mu[1] or t[1] < mu[1].copy_negate():
+                return one if (t[1] < 0) == (i == 0) else (_ZERO, _ZERO)
+            if mu[0] <= 0:  # includes the kink of the unsmoothed minimum
+                return _ZERO, _ONE
+            # The derivative is constant beyond either join, even if t straddles it.
+            z = self.binary("min", one, self.binary("max", self.neg(one), self.div(t, mu)))
+            if (node.op if isinstance(node, NLSmoothMin) else node.name) == "ncpvupow":
+                h = self.div(self.mul(z, self.sub((Decimal(3),) * 2, self.sqr(z))), (_TWO, _TWO))
+            else:
+                h = self.sine(math.sin, self.mul(self.div(_PI, (_TWO, _TWO)), z))
+            return self.div(self.add(one, h) if i else self.sub(one, h), (_TWO, _TWO))
         # The original graph retains the smoothing parameter as a second operand.
         if isinstance(node, NLFunction) and node.name in SMOOTH_UNARY_FUNCS and i == 0:
             threshold = args[1] if len(args) > 1 else (Decimal(str(SMOOTH_UNARY_DEFAULTS[node.name])),) * 2

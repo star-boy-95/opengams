@@ -30,9 +30,11 @@ from opengams.ir import (
     SolveStatus,
     VariableIR,
     complementarity_failures,
+    written_gradient,
 )
 from opengams.lang.ad import NLAbsent, NLBinOp, NLConst, NLSmoothMin, NLSmoothUnary, NLUnaryOp, NLVar
 from opengams.lang.arith import FUNCTIONS
+from opengams.lang.evaluator import SYMBOLIC_ARGS
 from opengams.lang.precise import PRECISIONS, _Rules, _Undecided, precise_interval, precise_value
 from opengams.lang.runtime import GAMSRuntime, Match
 from opengams.reporting.listing import generate_listing
@@ -807,6 +809,53 @@ class OffsetTests(unittest.TestCase):
 
 
 class WrittenSlopeTests(unittest.TestCase):
+    def test_equilibrium_for_each_symbolic_function(self):
+        # Keep this list tied to the evaluator, including calls expanded before AD.
+        args = {name: "p" for name, (_, high) in SYMBOLIC_ARGS.items() if high == 1}
+        args.update(dict.fromkeys(("power", "rpower", "vcpower", "signpower", "arctan2", "min"), "p,2"))
+        args.update(max="p,0", binomial="3,p", ncpvusin="p,1,1", ncpvupow="p,1,1",
+                    sllog10="p,1", sqlog10="p,1", slrec="p,1", sqrec="p,1",
+                    centropy="p,2", edist="p,2", poly="p,1,2,3", div="p,2", div0="p,2", ifthen="1,p,0")
+        self.assertEqual(set(args), set(SYMBOLIC_ARGS) | {"centropy", "edist", "poly", "div", "div0", "ifthen"})
+        for name, operands in args.items():
+            with self.subTest(name=name):
+                # No binary64 p is the exact fraction 3/5. A missing rule would
+                # invalidate the only column, even with its linear contribution.
+                ctx = run(f"""
+                    Positive Variable p; Equation e; p.lo=0.4; p.up=0.9; p.l=0.55;
+                    e.. 10*p+{name}({operands}) =e= 6+{name}({operands.replace("p", "0.6")});
+                    Model m /e.p/; Solve m using MCP;
+                """, "mcp")
+                result = outcome(ctx)
+                self.assertTrue(result.is_optimal, result.message)
+                self.assertAlmostEqual(result.primal[0], 0.6, delta=1e-6)
+                self.assertGreater(written_gradient(ctx.solves[-1].problem.equations[0], [0.6])[0], 1)
+
+    def test_smoothed_minimum_and_idle_factor(self):
+        # An unknown derivative must override even a separate linear occurrence of y.
+        # At a minimum tie the partial is bounded by [0, 1], so y still contributes 1.
+        for term, slope in (("sqrt(y)", 0), ("ncpvusin(y,0)", 1), ("ncpvupow(y,0,0)", 1)):
+            problem = generate(f"""
+                Positive Variables p,y; Equations a,b;
+                a.. p*p+y+{term} =e= 3.3; b.. y =g= p-7;
+                Model m /a.p,b.y/; Solve m using MCP;
+            """)
+            self.assertEqual(written_gradient(problem.equations[0], [1, 0]), {0: 2, 1: slope})
+        for solver in SOLVERS:
+            for op, root in (("ncpvusin", 1.881735), ("ncpvupow", 1.885404)):
+                result = outcome(one(f"{op}(x,2,1)*x =e= 3.3", "x.lo=0.01; x.up=9; x.l=1;", solver))
+                self.assertTrue(result.is_optimal, result.message)
+                self.assertAlmostEqual(result.primal[0], root, delta=1e-6)
+            for term in ("y**0.3*w**0.7", "sqrt(y)", "entropy(y)"):
+                result = outcome(run(f"""
+                    Positive Variables p,y,w; Equations e1,e2; p.lo=0.01; p.up=9; p.l=1; w.fx=2;
+                    e1.. p*p+p*{term} =e= 3.3; e2.. y =g= p-7;
+                    Model m /e1.p,e2.y/; Solve m using MCP;
+                """, solver))
+                self.assertTrue(result.is_optimal, result.message)
+                self.assertAlmostEqual(result.primal[0], math.sqrt(3.3), delta=1e-5)
+                self.assertAlmostEqual(result.primal[1], 0, delta=1e-6)
+
     def test_ordinary_functions_and_zero_partials(self):
         for body, pairs, expected in (
             ("""Positive Variable p; Equation e; p.lo=0.01; p.l=1;
@@ -857,6 +906,8 @@ class WrittenSlopeTests(unittest.TestCase):
                      for op in ("sllog10", "sqlog10", "slrec", "sqrec") for a in (0.2, 0.8))
         cases.extend((NLBinOp(op, x, y), [3.2, 1.1]) for op in ("min", "max", "binomial", "**"))
         cases.append((NLBinOp("signpower", x, NLConst(1.5)), [-0.7]))
+        cases.extend((NLSmoothMin(op, x, y, 1.0), [a, 1.0])
+                     for op in ("ncpvupow", "ncpvusin") for a in (-1.0, 0.6, 2.5))
         h = 1e-5
         for node, point in cases:
             args = [(Decimal(child.value_at(point)),) * 2 for child in node.children()]
