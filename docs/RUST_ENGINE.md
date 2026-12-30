@@ -95,7 +95,7 @@ With `OPENGAMS_BACKEND=rust`, any unsupported feature stops with an error (and u
 - **One of several equally good solutions:** where a model has several optimal points with the same objective value, Rust and Python can return different points.
 - **Status `7 Intermediate Nonoptimal`:** for a nonlinear model where optimality cannot be proven, one engine may report status `7` where the other reports `2 Locally Optimal` (or stop at another local point from a poor starting value).
 - **Solver messages and iteration counts:** the text below `SOLVER` in the listing and `iterusd` can differ.
-- **Solvers:** HiGHS is part of `opengams-fast`. `--solver scipy` calls the same HiGHS with the settings of SciPy, and results name it `HIGHS`. GLPK, SCIP, Clarabel and Bonmin work only with the Python engine: `auto` switches to Python if you name an installed one with `--solver`. If the program itself names one (`option lp = glpk;`), set `OPENGAMS_BACKEND=python`.
+- **Solvers:** HiGHS is part of `opengams-fast`. `--solver scipy` calls the same HiGHS with the settings of SciPy, and results name it `HIGHS`. GLPK, SCIP, Clarabel and Bonmin work only with the Python engine: `auto` switches to Python if you name an installed one, with `--solver` or in the program (`option lp = glpk;`).
 - **GDX files byte by byte:** the contents are the same, the bytes need not be.
 - **Solve times and process numbers:** these vary between runs.
 

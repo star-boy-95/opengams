@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sys
 from importlib.util import find_spec
 from pathlib import Path
@@ -92,14 +93,13 @@ def invoke(engine, payload, host=None):
         raise OpenGAMSError(f"The Rust engine failed: {exc}") from exc
 
 
-def _only_in_python(name):
-    """Whether the user names a solver that is installed here but unknown to the engine."""
-    from opengams.solvers.registry import DEFAULT_REGISTRY
-
-    name = str(name or "").lower()
-    return name in ("bonmin", "clarabel", "glpk", "scip") and any(
-        s["available"] for s in DEFAULT_REGISTRY.list_solvers() if s["name"] == name
-    )
+def _host_solvers():
+    """Solvers that are installed here but unknown to the engine. Importing them would slow down every run."""
+    modules = {"clarabel": ("clarabel", "numpy", "scipy"), "scip": ("pyscipopt",)}
+    programs = {"bonmin": "bonmin", "glpk": "glpsol"}
+    return [name for name, needed in modules.items() if all(map(find_spec, needed))] + [
+        name for name, program in programs.items() if shutil.which(program)
+    ]
 
 
 def solvers():
@@ -148,7 +148,8 @@ def run(rt, source, *, manage_targets=None, on_report=None):
     mode, engine = select()
     if engine is None:
         return None
-    if _only_in_python(rt.forced_solver):
+    host_solvers = _host_solvers()
+    if str(rt.forced_solver or "").lower() in host_solvers:
         reason = f"solver {rt.forced_solver} works only with the Python engine"
         if mode == "auto":
             fallback(reason, filename=rt.filename)
@@ -182,6 +183,7 @@ def run(rt, source, *, manage_targets=None, on_report=None):
         "allow_exec": rt.allow_exec,
         "undo": True,
         "solver": rt.forced_solver,
+        "host_solvers": host_solvers,
         "max_passes": None if math.isinf(rt.max_passes) else int(rt.max_passes),
         "gams_args": dict(rt.gams_args or {}),
         "output": "summary" if on_report else "detailed",
@@ -219,6 +221,8 @@ def run(rt, source, *, manage_targets=None, on_report=None):
     out = invoke(engine, payload, host)
     if "unsupported" in out and "error" not in out:
         gap = out["unsupported"]
+        if gap["message"].startswith("solver "):
+            gap["message"] += " works only with the Python engine"
         if gap["message"].startswith("IPOPT unavailable: set") and engine.HAS_MPFR:
             gap["message"] = 'IPOPT is not installed: pip install "opengams[ipopt]"'
         if mode == "auto" and out.get("restart"):

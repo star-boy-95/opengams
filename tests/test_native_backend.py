@@ -115,7 +115,9 @@ class Selection(unittest.TestCase):
 
     def test_platform_verification_limits(self):
         engine = SimpleNamespace(HAS_MPFR=False, __version__=opengams.__version__)
-        with backend("rust"), patch.object(_backend, "load", return_value=engine):
+        with backend("rust"), patch.object(_backend, "load", return_value=engine), patch.object(
+            _backend, "_host_solvers", return_value=[]  # looks for programs with the real system's functions
+        ):
             for system, missing in (("darwin", "MPFR/GMP"), ("win32", "MPFR/GMP"),
                                     ("linux", "MPFR/GMP")):
                 with patch.object(sys, "platform", system):
@@ -362,9 +364,21 @@ class Native(unittest.TestCase):
                     self.assertRegex(text, r"ipopt +not installed")
 
     def test_solver_that_only_python_has(self):
-        with patch.object(_backend, "_only_in_python", return_value=True), backend("rust"):
-            with self.assertRaisesRegex(NotSupportedError, "glpk works only with the Python engine"):
-                opengams.run_gams(LP, solver="glpk")
+        with patch.object(_backend, "_host_solvers", return_value=["glpk", "scip"]):
+            with backend("rust"), self.assertRaisesRegex(NotSupportedError, "solver GLPK works only with the Python engine"):
+                opengams.run_gams(LP, solver="GLPK")
+            for name in ("glpk", "scip"):
+                source = f"option lp = {name}; {LP}"
+                with backend("rust"), self.assertRaisesRegex(NotSupportedError, f"solver '{name}' works only with"):
+                    opengams.run_gams(source)
+                with backend("auto"), contextlib.redirect_stderr(io.StringIO()) as err:
+                    try:  # Python has the last word, also if the solver is not really there
+                        opengams.run_gams(source)
+                    except OpenGAMSError:
+                        pass
+                self.assertRegex(err.getvalue(), rf"using Python line 1 .*solver '{name}'")
+            with backend("rust"):
+                self.assertEqual(len(opengams.run_gams(LP).solves), 1)
 
     @unittest.skipUnless(os.name == "posix", "signals")
     def test_interrupt_of_an_idle_worker_is_silent(self):
