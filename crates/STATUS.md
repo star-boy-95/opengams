@@ -157,7 +157,7 @@ with the solver extras. The native IPOPT library is unchanged between the two re
 ```sh
 cargo build --locked --release
 sh crates/check.sh
-python crates/parity/run.py --work "$WORK/current" --cache "$CACHE" library tutorials tests random random-review listings public steel --public-recheck crates/parity/public-recheck.txt --trust-fixtures --timeout 180 --report
+python crates/parity/run.py --work "$WORK/current" --cache "$CACHE" library tutorials tests random random-review listings public steel --public-recheck crates/parity/public-recheck.txt --trust-fixtures --timeout 180 --jobs 4 --report
 ```
 
 On the development host use `WORK=/data/workspace/engine`,

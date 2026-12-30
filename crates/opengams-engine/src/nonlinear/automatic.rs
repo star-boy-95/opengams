@@ -144,7 +144,11 @@ impl Search<'_> {
         // A downhill direction can disappear in the original units.
         // Never promote the alternate result without a scaled check.
         let scaled;
-        let left = if let Some(unit) = crate::auglag::ObjectiveScale::detect(left, &c.primal)? {
+        let units = auglag::ObjectiveScale::detect(left, &c.primal);
+        if matches!(units, auglag::ObjectiveUnits::Plateau) {
+            return Ok(Recheck::Unconfirmed);
+        }
+        let left = if let auglag::ObjectiveUnits::Small(unit) = units {
             if budget.is_none() {
                 return Ok(Recheck::Unconfirmed);
             }

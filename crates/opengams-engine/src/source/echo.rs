@@ -50,7 +50,7 @@ impl<'a> Target<'a> {
             return Err(bad());
         }
         let cwd = super::files::working_directory().map_err(|why| fail(why.to_string()))?;
-        let path = cwd.join(name.replace('\\', "/"));
+        let path = super::files::staged(cwd.join(name.replace('\\', "/")), opts);
         let denied = || {
             fail(format!(
                 "${kind} may only write below the working or scratch directory, not {name}"

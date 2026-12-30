@@ -20,7 +20,7 @@ pub(super) fn destination(
         )
     };
     let cwd = std::env::current_dir().map_err(|_| denied())?;
-    let path = files::absolute(&cwd, name);
+    let path = files::staged(files::absolute(&cwd, name), opts);
     let allowed = |real: &std::path::Path| {
         if let Some(root) = &opts.io_root {
             return real.starts_with(root);
