@@ -79,6 +79,77 @@ def precise_interval(root: NLNode, x: Sequence[Union[float, Interval]]) -> Inter
     return UNKNOWN if found is None else (_outward(found[0], -math.inf), _outward(found[1], math.inf))
 
 
+def precise_gradient(root: NLNode, x: Sequence[float]) -> Optional[dict[int, float]]:
+    """Differentiate the written graph, taking the endpoint nearest zero for each slope."""
+    return precise_row(root, x)[1]
+
+
+def precise_row(
+    root: NLNode, x: Sequence[float], tol: Optional[float] = None,
+) -> tuple[Interval, Optional[dict[int, float]]]:
+    """Reuse the directed forward pass. With tol, only differentiate if the zero test needs it."""
+    order = _post_order(root)
+    for digits in PRECISIONS:
+        try:
+            rules = _Rules(digits)
+            values: dict[int, _Range] = {}
+            active: set[int] = set()
+            for node in order:
+                if isinstance(node, NLAbsent):
+                    raise _Undecided
+                if isinstance(node, NLVar):
+                    values[id(node)] = (Decimal(x[node.col]),) * 2
+                    active.add(id(node))
+                else:
+                    values[id(node)] = rules.constant(node, values, {})
+                    if any(id(child) in active for child in node.children()):
+                        active.add(id(node))
+            low, high = values[id(root)]
+            if digits != PRECISIONS[-1] and high - low > _SHARP:
+                continue
+            interval = _outward(low, -math.inf), _outward(high, math.inf)
+            if tol is not None and (low == high == 0 or interval[0] > tol or interval[1] < -tol):
+                return interval, {}
+            unknown: set[int] = set()
+            adj = {id(root): (_ONE, _ONE)}
+            grad: dict[int, _Range] = {}
+            for node in reversed(order):
+                if id(node) not in adj:
+                    continue
+                g = adj.pop(id(node))
+                if isinstance(node, NLVar):
+                    grad[node.col] = rules.add(grad[node.col], g) if node.col in grad else g
+                    continue
+                args = [values[id(child)] for child in node.children()]
+                for i, child in enumerate(node.children()):
+                    key = id(child)
+                    if key in active:
+                        try:
+                            term = rules.mul(g, rules.partial(node, args, i, values[id(node)]))
+                        except (_Undecided, ArithmeticError, ValueError):
+                            if digits != PRECISIONS[-1]:
+                                raise
+                            # An undefined partial (e.g. sqrt at zero) invalidates every
+                            # path to these columns, including other occurrences of them.
+                            unknown.update(child.referenced_vars())
+                            continue
+                        adj[key] = rules.add(adj[key], term) if key in adj else term
+            result = {}
+            for col, (low, high) in grad.items():
+                if low > 0 or high < 0:
+                    result[col] = _outward(low, -math.inf) if low > 0 else _outward(high, math.inf)
+                elif low != high:
+                    if digits != PRECISIONS[-1]:
+                        raise _Undecided
+                    result[col] = 0.0  # its size is unknown: it earns nothing
+            for col in unknown:
+                result[col] = 0.0
+            return interval, result
+        except (_Undecided, ArithmeticError, ValueError):
+            continue
+    return precise_interval(root, x), None
+
+
 def precise_value(root: NLNode, x: Sequence[Union[float, Interval]]) -> Optional[float]:
     """The value of the graph at x if it is known, else None."""
     return middle(precise_interval(root, x))
@@ -705,6 +776,126 @@ class _Rules:
                 value = self.constant(node, values, {})
             values[id(node)] = value
         return values[id(order[-1])]
+
+    def smooth_slope(self, name: str, a: _Range, threshold: _Range) -> _Range:
+        # The continuation matches the first derivative at the join.
+        one = (_ONE, _ONE)
+        base = self.binary("max", a, threshold)
+        inverse = self.div(one, base)
+        if "log" in name:
+            slope = self.div(inverse, self.log((Decimal(10),) * 2))
+        else:
+            slope = self.div(self.neg(inverse), base)
+        if name.startswith("sq") and a[0] < threshold[1]:
+            delta = self.div(self.sub(base, a), threshold)
+            slope = self.mul(slope, self.add(one, delta if "log" in name else self.add(delta, delta)))
+        return slope
+
+    def digamma(self, a: _Range) -> _Range:
+        # psi(a) = psi(a + n) - sum 1/(a + k); log(v) - 1/v < psi(v) < log(v) - 1/(2v)
+        one, total = (_ONE, _ONE), (_ZERO, _ZERO)
+        if a[0] <= 0:
+            raise _Undecided("digamma outside the positive axis")
+        while a[0] < 30:
+            total, a = self.add(total, self.div(one, a)), self.add(a, one)
+        log, inverse = self.log(a), self.div(one, a)
+        return self.sub(self.sub(log, inverse), total)[0], self.sub(self.sub(log, self.mul((_HALF, _HALF), inverse)), total)[1]
+
+    def partial(self, node: NLNode, args: list[_Range], i: int, value: Optional[_Range] = None) -> _Range:
+        one, a = (_ONE, _ONE), args[0]
+        if isinstance(node, NLBinOp):
+            b = args[1]
+            if node.op in ("+", "-"):
+                return self.neg(one) if i and node.op == "-" else one
+            if node.op == "*":
+                return args[1 - i]
+            if node.op == "/":
+                return self.div(self.div(self.neg(a), b), b) if i else self.div(one, b)
+            if node.op == "**":
+                if i:
+                    return self.mul(value or self.power(a, b), self.log(a))
+                if value is not None and a[0] > 0:
+                    return self.div(self.mul(b, value), a)
+                return self.mul(b, self.power(a, self.sub(b, one)))
+            if node.op in ("min", "max"):
+                other = args[1 - i]
+                if args[i][0] > other[1] or args[i][1] < other[0]:
+                    return one if (args[i][0] > other[1]) == (node.op == "max") else (_ZERO, _ZERO)
+                return _ZERO, _ONE
+            if node.op == "signpower" and i == 0 and b[0] > 0:
+                return self.mul(b, self.power(self.abs(a), self.sub(b, one)))
+            if node.op == "binomial":
+                common = self.digamma(self.add(self.sub(a, b), one))
+                own = self.digamma(self.add(args[i], one))
+                return self.mul(value or self.binomial(a, b), self.sub(common, own) if i else self.sub(own, common))
+            if node.op == "arctan2":
+                return self.div(self.neg(a) if i else b, self.add(self.sqr(a), self.sqr(b)))
+        smooth = isinstance(node, NLSmoothMin) or isinstance(node, NLFunction) and node.name in SMOOTH_MIN_FUNCS
+        if smooth and i < 2:
+            mu = (Decimal(node.mu),) * 2 if isinstance(node, NLSmoothMin) else args[2] if len(args) > 2 else (_ZERO, _ZERO)
+            t = self.sub(a, args[1])
+            if t[0] > mu[1] or t[1] < mu[1].copy_negate():
+                return one if (t[1] < 0) == (i == 0) else (_ZERO, _ZERO)
+            if mu[0] <= 0:  # includes the kink of the unsmoothed minimum
+                return _ZERO, _ONE
+            # The derivative is constant beyond either join, even if t straddles it.
+            z = self.binary("min", one, self.binary("max", self.neg(one), self.div(t, mu)))
+            if (node.op if isinstance(node, NLSmoothMin) else node.name) == "ncpvupow":
+                h = self.div(self.mul(z, self.sub((Decimal(3),) * 2, self.sqr(z))), (_TWO, _TWO))
+            else:
+                h = self.sine(math.sin, self.mul(self.div(_PI, (_TWO, _TWO)), z))
+            return self.div(self.add(one, h) if i else self.sub(one, h), (_TWO, _TWO))
+        # The original graph retains the smoothing parameter as a second operand.
+        if isinstance(node, NLFunction) and node.name in SMOOTH_UNARY_FUNCS and i == 0:
+            threshold = args[1] if len(args) > 1 else (Decimal(str(SMOOTH_UNARY_DEFAULTS[node.name])),) * 2
+            return self.smooth_slope(node.name, a, threshold)
+        if isinstance(node, NLSmoothUnary):
+            return self.smooth_slope(node.op, a, (Decimal(node.s),) * 2)
+        if isinstance(node, NLUnaryOp):
+            if node.op in ("+", "-"):
+                return one if node.op == "+" else self.neg(one)
+            if node.op == "sqr":
+                return self.add(a, a)
+            if node.op == "sqrt":
+                return self.div((_HALF, _HALF), self.sqrt(a))
+            if node.op == "exp":
+                return value or self.exp(a)
+            if node.op == "log":
+                return self.div(one, a)
+            if node.op == "sin":
+                return self.function("cos", [a])
+            if node.op == "cos":
+                return self.neg(self.function("sin", [a]))
+            if node.op == "tanh":
+                return self.sub(one, self.sqr(self.tanh(a)))
+            if node.op == "abs" and (a[0] > 0 or a[1] < 0):
+                return one if a[0] > 0 else self.neg(one)
+            if node.op == "abs":
+                return -_ONE, _ONE
+            if node.op in ("log2", "log10"):
+                return self.div(self.div(one, a), self.log((_TWO if node.op == "log2" else Decimal(10),) * 2))
+            if node.op == "tan":
+                return self.add(one, self.sqr(self.function("tan", [a])))
+            if node.op == "arctan":
+                return self.div(one, self.add(one, self.sqr(a)))
+            if node.op in ("arcsin", "arccos"):
+                slope = self.div(one, self.sqrt(self.sub(one, self.sqr(a))))
+                return slope if node.op == "arcsin" else self.neg(slope)
+            if node.op == "sigmoid":
+                sigmoid = value or self.sigmoid(a)
+                return self.mul(sigmoid, self.sub(one, sigmoid))
+            if node.op in ("sinh", "cosh"):
+                return self.cosh(a) if node.op == "sinh" else self.sinh(a)
+            if node.op == "errorf":
+                bell = self.exp(self.neg(self.div(self.sqr(a), (_TWO, _TWO))))
+                return self.div(bell, self.sqrt(self.mul((_TWO, _TWO), _PI)))
+            if node.op == "entropy":
+                return self.neg(self.add(self.log(a), one))
+            if node.op == "gamma" and a[0] > 0:
+                return self.mul(value or self.gamma(a), self.digamma(a))
+            if node.op == "loggamma" and a[0] > 0:
+                return self.digamma(a)
+        raise _Undecided
 
     def linear(
         self, node: NLNode, values: dict[int, _Range], forms: dict[int, _Form], reuse: bool = False
