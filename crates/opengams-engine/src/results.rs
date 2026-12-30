@@ -302,7 +302,14 @@ impl Runtime<'_> {
         use crate::Output;
         match self.options.output {
             Output::Full => result.record(s, p, &self.labels),
-            Output::Summary => result.report(s, p, &self.labels, elapsed),
+            Output::Summary => {
+                let mut report = result.report(s, p, &self.labels, elapsed);
+                let link = p.options.get("solvelink").copied().unwrap_or(2.);
+                if [3., 4., 6., 7.].contains(&link) {
+                    report["background"] = json!(true);
+                }
+                report
+            }
             Output::Detailed | Output::Replay => {
                 let mut record = result.record(s, p, &self.labels);
                 if self.options.output == Output::Detailed {

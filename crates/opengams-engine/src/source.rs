@@ -49,6 +49,8 @@ pub struct Source {
     pub(crate) env: BTreeMap<String, Option<String>>,
     pub text: String,
     pub log: Vec<String>,
+    /// What the user should see of the log: not what commands print.
+    pub(crate) messages: Vec<String>,
     modes: Vec<Modes>,
     inputs: Vec<Input>,
     locations: Vec<(usize, usize)>,
@@ -698,8 +700,27 @@ impl Frame {
     }
 }
 
+impl Source {
+    fn say(&mut self, text: String) {
+        self.log.push(text.clone());
+        self.messages.push(text);
+    }
+}
+
 pub fn preprocess(job: &Job) -> Result<Source> {
     let mut result = Source::default();
+    read(job, &mut result)?;
+    Ok(result)
+}
+
+/// After an error, `result` holds what came before it.
+pub(crate) fn read(job: &Job, result: &mut Source) -> Result<()> {
+    if let Some(dir) = &job.options.scratch {
+        let dir = dir.canonicalize().map_err(|why| {
+            Diagnostic::lex(0, 0, format!("The scratch directory cannot be used: {why}"))
+        })?;
+        result.scratch = files::Scratch::kept(dir).into();
+    }
     if let Some(context) = &job.options.context {
         for label in &context.labels {
             result.labels.intern(label);
@@ -711,8 +732,7 @@ pub fn preprocess(job: &Job) -> Result<Source> {
         name: job.options.filename.clone(),
         parent: None,
     });
-    process(job, &mut result).map_err(|e| result.location(e, result.current.0))?;
-    Ok(result)
+    process(job, result).map_err(|e| result.location(e, result.current.0))
 }
 
 fn process(job: &Job, result: &mut Source) -> Result<()> {
@@ -1086,7 +1106,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 }
                 _ if kind == "offecho" => return Err(fail("$offecho without matching $onecho")),
                 _ if kind == "offput" => return Err(fail("$offput without matching $onput")),
-                "log" => result.log.push(unquote(rest).into()),
+                "log" => result.say(unquote(rest).into()),
                 "macro" => {
                     let mut definition = rest.trim().to_owned();
                     let mut count = 1;
@@ -1250,7 +1270,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 "abort.noerror" => {
                     let msg = unquote(rest);
                     if !msg.is_empty() {
-                        result.log.push(msg.into());
+                        result.say(msg.into());
                     }
                     result.aborted_no_error = true;
                     result.emit("", modes);

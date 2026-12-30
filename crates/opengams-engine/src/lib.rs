@@ -103,6 +103,8 @@ pub struct Options {
     /// its first host request. The reply then has `restart` set.
     pub undo: source::undo::Undo,
     pub allow_exec: bool,
+    /// Scratch directory of the caller, for files that a later program reads.
+    pub scratch: Option<std::path::PathBuf>,
     #[serde(skip)]
     pub host: Option<std::rc::Rc<dyn host::Host>>,
     /// Functions of the caller that take part in solves, and the way to them.
@@ -125,6 +127,13 @@ pub struct Options {
     pub solve_times: Option<Vec<[f64; 2]>>,
 }
 
+impl Options {
+    /// Whether the output is for a host that runs programs.
+    fn reports(&self) -> bool {
+        matches!(self.output, Output::Detailed | Output::Summary)
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -138,6 +147,7 @@ impl Default for Options {
             io_root: None,
             undo: Default::default(),
             allow_exec: false,
+            scratch: None,
             host: None,
             callbacks: Callbacks::default(),
             caller: None,
@@ -161,15 +171,28 @@ pub fn set_temporary_folder(path: std::path::PathBuf) -> bool {
 
 pub fn run(job: &Job) -> Value {
     let system = runtime::System::default();
-    let source = match source::preprocess(job) {
-        Ok(x) => x,
-        Err(e) => return failure(job, e, None),
+    let mut source = source::Source::default();
+    let mut out = match source::read(job, &mut source) {
+        Ok(()) => execute(job, &source, system),
+        Err(e) => failure(job, e, None),
     };
-    let program = match parser::parse_after(&source, job.options.context.as_ref()) {
+    if job.options.reports() {
+        let run = out["messages"].take();
+        let mut messages = json!(source.messages);
+        if let (Value::Array(all), Value::Array(run)) = (&mut messages, run) {
+            all.extend(run);
+        }
+        out["messages"] = messages;
+    }
+    out
+}
+
+fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value {
+    let program = match parser::parse_after(source, job.options.context.as_ref()) {
         Ok(x) => x,
         Err(e) => return failure(job, source.locate(e), None),
     };
-    let mut rt = runtime::Runtime::new(&program, &source, &job.options);
+    let mut rt = runtime::Runtime::new(&program, source, &job.options);
     // An export needs results only if a statement can depend on them.
     rt.check_only |= job.options.export.is_some() && !export::needs_solves(&program.statements);
     rt.system = system;
@@ -209,6 +232,10 @@ pub fn run(job: &Job) -> Value {
             out
         }
     };
+    // After a compile-time abort, the log is that of the source.
+    if job.options.reports() && !source.aborted_no_error {
+        out["messages"] = json!(rt.log);
+    }
     if let Some(before) = rt.before {
         out["before"] = before;
     }
@@ -306,6 +333,51 @@ mod tests {
             assert_eq!(out["error"]["message"], "Aborted: a", "{out}");
             assert_eq!(out["results_read"], read, "{end}");
         }
+    }
+    #[test]
+    fn a_host_gets_the_messages_and_keeps_its_scratch_directory() {
+        let folder = std::env::temp_dir().join(format!("og-kept-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let run = |source: &str, output| {
+            run(&Job {
+                source: source.into(),
+                options: Options {
+                    output,
+                    scratch: Some(folder.clone()),
+                    ..Default::default()
+                },
+            })
+        };
+        let first =
+            "$log one\n$onEcho > %gams.scrdir%x.inc\nscalar a /4/;\n$offEcho\nabort.noError 'two';";
+        assert_eq!(
+            run(first, Output::Summary)["messages"],
+            json!(["one", "abort.noError: two"])
+        );
+        assert!(run(first, Output::Replay)["messages"].is_null());
+        let next = "$include %gams.scrdir%x.inc\n$log one\nabort$(a = 4) 'x';";
+        let out = run(next, Output::Detailed);
+        assert_eq!(out["error"]["message"], "Aborted: x", "{out}");
+        assert_eq!(out["messages"], json!(["one"]));
+        let out = run("$log one\n$abort.noError 'two'", Output::Summary);
+        assert_eq!(out["messages"], json!(["one", "two"]));
+        let out = run("$log one\n$abort 'two'", Output::Summary);
+        assert_eq!(out["messages"], json!(["one"]), "{out}");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+    #[test]
+    fn a_summary_tells_background_solves() {
+        let source = "variable z; equation e; e.. z=g=1; model m/all/; scalar h; solve m using lp min z;
+            m.solvelink=3; solve m using lp min z; h = m.handle; h = readycollect(h); h = handlecollect(m.handle);";
+        let out = run(&Job {
+            source: source.into(),
+            options: Options {
+                output: Output::Summary,
+                ..Default::default()
+            },
+        });
+        assert_eq!(out["solves"][0]["background"], Value::Null, "{out}");
+        assert_eq!(out["solves"][1]["background"], true, "{out}");
     }
     #[test]
     fn refuses_invalid_collect() {
