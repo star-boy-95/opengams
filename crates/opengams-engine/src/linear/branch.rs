@@ -194,17 +194,15 @@ impl<'a> Search<'a> {
         }
         best
     }
-    fn split(&mut self, bounds: &Bounds, i: usize, x: f64, priority: f64) -> Result<()> {
+    fn split(&mut self, bounds: &Bounds, i: usize, x: f64, priority: f64) {
+        // Too many open nodes to store count as a limit of the solve.
+        if self.open.len().saturating_mul(bounds.len()) >= 8_000_000 {
+            return self.interrupt(3, priority);
+        }
         let (lo, up) = bounds[i];
-        let mut child = |l: f64, u: f64| -> Result<()> {
+        let mut child = |l: f64, u: f64| {
             if l > u || (l, u) == (lo, up) {
-                return Ok(());
-            }
-            if self.open.len().saturating_mul(bounds.len()) >= 8_000_000 {
-                return Err(Diagnostic::gap(
-                    self.solve.line,
-                    "branch-and-bound queue limit",
-                ));
+                return;
             }
             let mut range = bounds.clone();
             range[i] = (l, u);
@@ -214,17 +212,15 @@ impl<'a> Search<'a> {
                 bounds: range,
             });
             self.next_id += 1;
-            Ok(())
         };
         if x.fract() == 0. {
-            child(lo, x - 1.)?;
-            child(x, x)?;
-            child(x + 1., up)?;
+            child(lo, x - 1.);
+            child(x, x);
+            child(x + 1., up);
         } else {
-            child(lo, up.min(x.floor()))?;
-            child(lo.max(x.ceil()), up)?;
+            child(lo, up.min(x.floor()));
+            child(lo.max(x.ceil()), up);
         }
-        Ok(())
     }
     fn keep(&mut self, out: Solution) {
         if let Some(z) = out.objective {
@@ -238,7 +234,8 @@ impl<'a> Search<'a> {
 
     fn visit(&mut self, bounds: &Bounds, mut lp: Solution, value: f64) -> Result<()> {
         if let Some((i, x)) = self.fractional(&lp.primal, bounds, 1e-6) {
-            return self.split(bounds, i, x, value);
+            self.split(bounds, i, x, value);
+            return Ok(());
         }
         let mut fixed = bounds.clone();
         let mut point = lp.primal.clone();
@@ -286,7 +283,7 @@ impl<'a> Search<'a> {
             Some((i, lp.primal[self.integers[i]].round_ties_even()))
         });
         if let Some((i, x)) = branch {
-            self.split(bounds, i, x, value)?;
+            self.split(bounds, i, x, value);
         } else if !verified {
             self.interrupt(4, value);
         }

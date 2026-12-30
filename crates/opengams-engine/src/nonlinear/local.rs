@@ -166,6 +166,16 @@ impl System {
         c: &Candidate,
         at: &Primal,
     ) -> Result<Minimum> {
+        match self.descends(p, c, at) {
+            // The solve ends with its limit and the program goes on.
+            Err(_) if self.remaining() == 0. => Ok(Minimum::Rejected(
+                "time limit reached while checking for descent",
+            )),
+            found => found,
+        }
+    }
+
+    fn descends(&mut self, p: &Problem, c: &Candidate, at: &Primal) -> Result<Minimum> {
         self.time_left()?;
         if self.iterations >= self.limit.iterations {
             return Ok(Minimum::Rejected(

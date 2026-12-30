@@ -5,6 +5,7 @@
 use super::{Atoms, LIMIT, Poly};
 use crate::generate::{Problem, Row};
 use crate::results::Solution;
+use std::collections::BTreeMap;
 
 const TOL: f64 = 1e-6;
 
@@ -20,6 +21,64 @@ fn violation(p: &Problem, x: &[f64]) -> Option<f64> {
         });
     }
     Some(worst)
+}
+
+/// How many equations may define an objective one after the other.
+const DEPTH: usize = 10;
+
+/// The sizes of columns without the constants in them. A constant says
+/// nothing about what a point may lose, be it written beside the terms
+/// of the objective or in the equation of a column that it consists of.
+struct Sizes<'a> {
+    p: &'a Problem,
+    x: &'a [f64],
+    gradients: Vec<BTreeMap<usize, f64>>,
+    rows: BTreeMap<usize, Vec<usize>>,
+    used: Vec<bool>,
+}
+
+impl<'a> Sizes<'a> {
+    fn new(p: &'a Problem, x: &'a [f64]) -> Option<Self> {
+        let mut gradients = Vec::new();
+        let mut rows = BTreeMap::<usize, Vec<usize>>::new();
+        for r in p.rows.iter().filter(|r| r.sense == "e") {
+            let gradient = r.evaluate(x)?.gradient;
+            for (&j, _) in gradient.iter().filter(|(_, g)| **g != 0.) {
+                rows.entry(j).or_default().push(gradients.len());
+            }
+            gradients.push(gradient.into_owned());
+        }
+        Some(Self {
+            p,
+            x,
+            used: vec![false; gradients.len()],
+            gradients,
+            rows,
+        })
+    }
+
+    fn of(&mut self, j: usize, depth: usize) -> f64 {
+        let (col, mut size) = (&self.p.cols[j], self.x[j].abs());
+        if col.lo == col.up {
+            return 0.;
+        }
+        if depth == 0 || size == 0. {
+            return size;
+        }
+        for i in self.rows.get(&j).cloned().unwrap_or_default() {
+            if std::mem::replace(&mut self.used[i], true) {
+                continue;
+            }
+            let gradient = std::mem::take(&mut self.gradients[i]);
+            let own = gradient[&j];
+            let terms = gradient.iter().filter(|&(&k, _)| k != j);
+            let sum = terms
+                .map(|(&k, g)| (g / own).abs() * self.of(k, depth - 1))
+                .sum::<f64>();
+            size = size.min(sum);
+        }
+        size
+    }
 }
 
 /// Whether the written coefficients support a local claim. A minimum may
@@ -40,7 +99,12 @@ fn check(p: &Problem, out: &Solution) -> Option<bool> {
         return Some(true);
     }
     let gap = if local {
-        TOL * out.objective.unwrap_or(0.).abs().max(1.)
+        // The objective is column zero.
+        let size = match out.objective {
+            Some(z) if z.abs() > 1. => Sizes::new(p, x)?.of(0, DEPTH),
+            _ => 1.,
+        };
+        TOL * size.max(1.)
     } else {
         TOL.min(0.5 * violation(p, x)?)
     };
