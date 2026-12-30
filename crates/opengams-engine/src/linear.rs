@@ -578,7 +578,7 @@ fn activity(p: &Problem, s: &Solve, out: &mut Solution) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use crate::{Job, run};
-    use serde_json::json;
+    use serde_json::{Value, json};
     #[test]
     fn a_tiny_offset_can_decide_a_whole_unit_of_objective() {
         if !opengams_native::precise::available() {
@@ -707,6 +707,57 @@ mod tests {
             assert_eq!(out["solves"][0]["model_status"], status, "{expr} {out}");
         }
     }
+    fn claims(source: &str) -> (Value, Value) {
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let r = &out["solves"][0];
+        (r["model_status"].clone(), r["objective"].clone())
+    }
+
+    #[test]
+    fn rounding_in_a_long_sum_does_not_open_a_proof() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The terms add up to 1e4 and cancel at the optimum, x(i)=i.
+        let row = "10*x(i)+sum(j,sqrt(ord(i)+ord(j))/10*x(j))";
+        let rest = "10*ord(i)+sum(j,sqrt(ord(i)+ord(j))/10*ord(j))";
+        let source = format!(
+            "set i/1*30/; alias(i,j); variables x(i),z; equations o,e(i);
+             e(i)..{row}=g={rest}; o..z=e=sum(i,{row})-sum(i,{rest});
+             model m/all/; option lp=simplex; solve m using lp min z;"
+        );
+        let (status, objective) = claims(&source);
+        assert_eq!(status, 1);
+        assert!(objective.as_f64().is_some_and(|z| z.abs() < 1e-9));
+    }
+
+    #[test]
+    fn a_ray_may_change_an_equality_with_rational_coefficients() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for (cost, limit, status) in [
+            ("c(t)=e=3*x(t)-2*x(t-1)", "", 3),
+            ("c(t)=e=0.1*x(t)+7/3", "", 3),
+            ("c(t)=e=0.1*x(t)+7/3", "c.up(t)=9;", 1),
+            ("c(t)=e=0.1*x(t)+7/3", "x.up(t)=9;", 1),
+            // Without a point that meets the equalities there is no ray.
+            ("c(t)=e=x(t)-1/3", "c.lo(t)=1; c.up(t)=0.5;", 4),
+            ("c(t)=e=sqrt(2)*x(t)", "", 7),
+        ] {
+            let source = format!(
+                "set t/1*4/; positive variable x(t); variables z,c(t);
+                 equations o,e(t),f(t); o..z=e=sum(t,exp(-0.05*ord(t))*c(t));
+                 e(t)..{cost}; f(t)..x(t)=g=ord(t)/3; {limit}
+                 model m/all/; option lp=simplex; solve m using lp max z;"
+            );
+            assert_eq!(claims(&source).0, status, "{cost} {limit}");
+        }
+    }
+
     #[test]
     fn a_failed_simplex_is_followed_by_highs() {
         if !opengams_native::HAS_HIGHS || !opengams_native::precise::available() {

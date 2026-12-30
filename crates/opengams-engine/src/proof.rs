@@ -422,7 +422,7 @@ pub(crate) fn written_range(
         }
     })
 }
-fn outward_pair(exact: &Q) -> Option<[f64; 2]> {
+pub(crate) fn outward_pair(exact: &Q) -> Option<[f64; 2]> {
     let v = exact.to_f64()?;
     let rounded = rational(v)?;
     Some([

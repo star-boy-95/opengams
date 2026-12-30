@@ -1,11 +1,16 @@
 //! Prove a model unbounded without solving its face exactly. A direction
 //! that increases every row it changes by a clear margin needs no exact
 //! arithmetic: the rounding of a coefficient cannot reverse its effect.
+//! An equality that it changes has to hold exactly, so the direction is
+//! moved onto the equalities with rational coefficients.
 use super::{Interface, raw};
 use crate::algebra::{Affine, Step};
 use crate::ast::Solve;
 use crate::generate::Problem;
-use crate::proof::certificate::written_rows;
+use crate::proof::certificate::{project, written_rows};
+use crate::proof::{decimal, outward_pair};
+use crate::rational::Q;
+use num_traits::Signed;
 
 /// Whether the objective certainly improves without limit. False only
 /// means that this simple argument does not apply.
@@ -63,7 +68,10 @@ fn improves(p: &Problem, s: &Solve) -> Option<()> {
             _ if i == defined => upward,
             "g" => true,
             "l" => false,
-            _ => return None,
+            _ => {
+                trial.rows.push(row.replaced("e", effect));
+                continue;
+            }
         };
         let margin = if greater { -largest } else { largest };
         let effect = effect.add(Affine::column(0).scaled(margin), false);
@@ -99,8 +107,32 @@ fn improves(p: &Problem, s: &Solve) -> Option<()> {
         }
         start.push(x);
     }
+    let free: Vec<bool> = p
+        .cols
+        .iter()
+        .zip(&start)
+        .map(|(v, &x)| !v.integer && v.lo < x && x < v.up)
+        .collect();
+    let (met, start) = project(p, &start, &free, false, defined)?;
+    // A column at its limit may leave it in one direction only.
+    let free: Vec<bool> = trial
+        .cols
+        .iter()
+        .zip(&direction)
+        .map(|(v, &d)| (v.lo < 0. || d > 0.) && (v.up > 0. || d < 0.))
+        .collect();
+    let (_, direction) = project(p, &direction, &free, true, defined)?;
+    for ((v, x), d) in p.cols.iter().zip(&start).zip(&direction) {
+        if v.lo.is_finite() && (*x < decimal(v.lo)? || d.is_negative())
+            || v.up.is_finite() && (*x > decimal(v.up)? || d.is_positive())
+        {
+            return None;
+        }
+    }
+    let ends = |x: &[Q]| x.iter().map(outward_pair).collect::<Option<Vec<_>>>();
+    let (start, direction) = (ends(&start)?, ends(&direction)?);
     for (i, (row, written)) in p.rows.iter().zip(written_rows(p)?).enumerate() {
-        if row.sense == "n" {
+        if row.sense == "n" || met[i] {
             continue;
         }
         let [low, high] = written.activity(&direction, false)?;
