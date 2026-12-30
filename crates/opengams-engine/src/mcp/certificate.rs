@@ -1,6 +1,7 @@
 //! Complementarity is a property of the original rows. A small merit
 //! on a scaled or folded system is never a certificate.
 use super::gradient::Slopes;
+use crate::algebra::Step;
 use crate::generate::{Column, Problem, Row, residual::ulp};
 use std::collections::BTreeMap;
 
@@ -236,7 +237,11 @@ pub fn undecided(p: &Problem, x: &[f64]) -> bool {
 }
 /// Whether the point where it ended proves nothing.
 pub fn unproven(p: &Problem, x: &[f64]) -> bool {
-    open(p, x, Slack::Unseen)
+    open(p, x, Slack::Unseen) || p.rows.iter().any(|r| depends_on_omitted(r, x))
+}
+/// Whether a column that is not in the model leaves the row without a value.
+fn depends_on_omitted(r: &Row, x: &[f64]) -> bool {
+    r.expression.iter().any(|op| matches!(op, Step::Absent(_))) && r.interval(x).is_none()
 }
 
 #[cfg(test)]

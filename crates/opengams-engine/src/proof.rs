@@ -424,8 +424,8 @@ fn outward_pair(exact: &Q) -> Option<[f64; 2]> {
 }
 
 /// A dropped column may still occur below a nonlinear operator in the
-/// original expression. Track its signed multiplicity through additions
-/// and negations. Only substitute zero if it cancels *before* every other
+/// original expression. Track its exact multiple through sums and through
+/// products with constants. Only substitute zero if it cancels *before* every other
 /// operation, independent of all remaining variables. Other expressions
 /// retain Absent markers and cannot certify a point by substitution.
 pub fn remove_additive_cancellations(steps: &mut [Step]) {
@@ -445,32 +445,69 @@ pub fn remove_additive_cancellations(steps: &mut [Step]) {
             _ => (),
         }
     }
-    let mut stack: Vec<BTreeMap<usize, i64>> = Vec::new();
+    // The multiple of each omitted column, and the value of a constant.
+    // With a rate r fixed at 1, r*w - w is 0 for any w.
+    type Part = (BTreeMap<usize, Q>, Option<Q>);
+    let kept = |x: Q| small(&x).then_some(x);
+    let mut stack: Vec<Part> = Vec::new();
     for &step in steps.iter() {
         let value = match step {
-            Step::Number(_) | Step::Column(_) => BTreeMap::new(),
-            Step::Absent(j) => BTreeMap::from([(j, 1)]),
+            Step::Number(x) => (BTreeMap::new(), rational(x).and_then(kept)),
+            Step::Column(_) => (BTreeMap::new(), None),
+            Step::Absent(j) => (BTreeMap::from([(j, Q::one())]), None),
             Step::Neg => {
-                let Some(mut a) = stack.pop() else {
+                let Some((mut a, v)) = stack.pop() else {
                     return;
                 };
-                for v in a.values_mut() {
-                    *v = -*v;
+                for c in a.values_mut() {
+                    *c = -&*c;
                 }
-                a
+                (a, v.map(|v| -v))
             }
             Step::Binary(op @ (Op::Add | Op::Sub)) => {
-                let (Some(b), Some(mut a)) = (stack.pop(), stack.pop()) else {
+                let (Some((b, w)), Some((mut a, v))) = (stack.pop(), stack.pop()) else {
                     return;
                 };
-                for (j, v) in b {
+                for (j, c) in b {
                     let slot = a.entry(j).or_default();
-                    *slot += if op == Op::Add { v } else { -v };
-                    if *slot == 0 {
+                    *slot += if op == Op::Add { c } else { -c };
+                    if slot.is_zero() {
                         a.remove(&j);
+                    } else if !small(slot) {
+                        return;
                     }
                 }
-                a
+                let sum = v
+                    .zip(w)
+                    .and_then(|(v, w)| kept(if op == Op::Add { v + w } else { v - w }));
+                (a, sum)
+            }
+            Step::Binary(op @ (Op::Mul | Op::Div)) => {
+                let (Some((b, w)), Some((a, v))) = (stack.pop(), stack.pop()) else {
+                    return;
+                };
+                let by = |parts: BTreeMap<usize, Q>, factor: Option<&Q>| {
+                    if parts.is_empty() {
+                        return Some(parts);
+                    }
+                    let factor = factor.filter(|f| !f.is_zero())?;
+                    let scaled = parts.into_iter().map(|(j, c)| (j, c * factor));
+                    let scaled: BTreeMap<_, _> = scaled.collect();
+                    scaled.values().all(small).then_some(scaled)
+                };
+                if !a.is_empty() && !b.is_empty() || op == Op::Div && !b.is_empty() {
+                    return;
+                }
+                let w = if op == Op::Div {
+                    w.filter(|w| !w.is_zero()).map(|w| w.recip())
+                } else {
+                    w
+                };
+                let (Some(mut a), Some(b)) = (by(a, w.as_ref()), by(b, v.as_ref())) else {
+                    return;
+                };
+                a.extend(b);
+                (a, v.zip(w).and_then(|(v, w)| kept(v * w)))
             }
             other => {
                 let count = match other {
@@ -479,16 +516,16 @@ pub fn remove_additive_cancellations(steps: &mut [Step]) {
                     _ => 2,
                 };
                 for _ in 0..count {
-                    if !stack.pop().is_some_and(|a| a.is_empty()) {
+                    if !stack.pop().is_some_and(|(a, _)| a.is_empty()) {
                         return;
                     }
                 }
-                BTreeMap::new()
+                (BTreeMap::new(), None)
             }
         };
         stack.push(value);
     }
-    if stack.len() == 1 && stack[0].is_empty() {
+    if stack.len() == 1 && stack[0].0.is_empty() {
         for step in steps {
             if matches!(step, Step::Absent(_)) {
                 *step = Step::Number(0.);
@@ -871,6 +908,35 @@ mod tests {
         let mut square = [Absent(0), Function("sqr"), Absent(0), Binary(Op::Sub)];
         remove_additive_cancellations(&mut square);
         assert!(matches!(square[0], Absent(_)));
+    }
+    #[test]
+    fn elimination_counts_exact_multiples() {
+        let (mul, sub) = (Binary(Op::Mul), Binary(Op::Sub));
+        let row = |rate: f64, w: f64| {
+            let mut row = [Number(rate), Absent(0), mul, Number(w), Absent(0), mul, sub];
+            remove_additive_cancellations(&mut row);
+            row[1] == Number(0.)
+        };
+        assert!(row(1., 1.) && row(0.3, 0.3));
+        // Rounding must not hide a coefficient.
+        assert!(!row(0.1 + 0.2, 0.3) && !row(1., 1. + f64::EPSILON));
+        let mut half = [
+            Absent(0),
+            Number(4.),
+            Binary(Op::Div),
+            Number(0.25),
+            Absent(0),
+            mul,
+            sub,
+        ];
+        remove_additive_cancellations(&mut half);
+        assert_eq!(half[0], Number(0.));
+        // A factor that is a column says nothing, nor does a square.
+        for (first, second) in [(Column(0), Column(0)), (Absent(0), Absent(0))] {
+            let mut row = [first, Absent(0), mul, second, Absent(0), mul, sub];
+            remove_additive_cancellations(&mut row);
+            assert_eq!(row[1], Absent(0));
+        }
     }
     #[cfg(feature = "native")]
     #[test]
