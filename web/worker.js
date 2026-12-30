@@ -73,9 +73,10 @@ async function run({source, files, modules, seconds = 60, main = ''}, solver) {
         s.reduced_costs.slice(1).some(v => !Number.isFinite(v) || Math.abs(v) > 1e-6)) {
       return {result:{unsupported:{line:s.line, message:'Cannot confirm this bound-dependent nonlinear optimum.'}}, files:[]};
     }
+    const mixed = ['minlp','miqcp'].includes(s.type) && s.solver === 'minlp';
     const confirmed = nonlinear
       ? s.solver === 'auglag' && s.model_status === 2
-      : ['lp','mip','rmip','mcp','cns'].includes(s.type) && s.model_status === (s.type === 'cns' ? 16 : 1);
+      : (mixed || ['lp','mip','rmip','mcp','cns'].includes(s.type)) && s.model_status === (s.type === 'cns' ? 16 : 1);
     if (!confirmed || s.solve_status !== 1) {
       return {result:{unsupported: {line:s.line, message:'Could not confirm ' + s.type.toUpperCase() + ' solution (model ' + s.model_status + ', solve ' + s.solve_status + ').'}}, files:[]};
     }
@@ -104,7 +105,7 @@ self.onmessage = async event => {
   try { postMessage(await execute(event.data)); }
   catch (error) {
     const message = error instanceof WebAssembly.RuntimeError || error instanceof RangeError
-      ? 'The engine stopped unexpectedly. The model may exceed browser memory. No results were accepted.'
+      ? 'The engine stopped unexpectedly. Its memory limit is 512 MiB. The browser may have less available. No results were accepted.'
       : 'Could not run this model. ' + error.message;
     postMessage({result:{error:{message}},files:[]});
   }

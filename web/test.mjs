@@ -46,7 +46,9 @@ try {
   await page.goto('http://127.0.0.1:'+server.address().port+'/');
   console.log('Cold ready ms', await ready());
   await page.getByText('Available offline').waitFor();
-  await page.context().setOffline(true);
+  // WebKit emulation aborts navigation before service worker dispatch.
+  // All three engines reload with the origin shut down below.
+  if (engine !== webkit) await page.context().setOffline(true);
   // Browser-managed service worker updates can bypass context emulation.
   // Shut down the origin before reload so no network fallback can succeed.
   if (server.listening) server.close();
@@ -128,6 +130,14 @@ try {
   await page.getByText('Declined').waitFor();
   await page.fill('#source','option nlp=conopt; positive variable x; equation e; e.. sqr(x)=l=4; x.l=1; model m/all/; solve m using nlp max x;');
   assert.match(await solve(), /Locally optimal/);
+  for (const kind of ['minlp','miqcp']) {
+    await page.fill('#source',`integer variable n; variable z; positive variable x; n.lo=1.5; n.up=2.7;
+      equation o; o.. z=e=sqr(n-1)+sqr(x-0.5); model m/all/; solve m using ${kind} min z;`);
+    assert.match(await solve(), /Objective 1(?:\.0+)?\b/);
+  }
+  await page.fill('#source','integer variable n; variable z; n.lo=1.5; n.up=1.7; equation e; e.. z=e=sqr(n); model m/all/; solve m using minlp min z;');
+  await page.click('#run');
+  await page.getByText('Declined').waitFor();
   const limits = 'variable x; equation e; e.. x=e=1; model m/all/; scalar seconds; seconds=m.reslim; display seconds;';
   await page.fill('#source',limits);
   assert.match(await solve(), /\b60\b/);
@@ -186,7 +196,7 @@ try {
       });
     } finally { worker.terminate(); }
   });
-  assert.match(trap, /No results were accepted/);
+  assert.match(trap, /512 MiB.*No results were accepted/);
   assert.deepEqual(requests.slice(count),[]);
   console.log('Offline run, include, download, output, error, refusal, cancellation and restart passed');
 } finally {

@@ -12,7 +12,10 @@ npm test
 
 The test uses /usr/bin/chromium or the executable in CHROMIUM and a temporary
 loopback HTTP listener. It loads the site once, takes the context offline,
-reloads and exercises the page. No browser download is needed.
+shuts down the listener, reloads and exercises the page. No browser
+download is needed for Chromium. With matching Playwright browser binaries
+installed, use BROWSER=firefox or BROWSER=webkit for the same smoke test.
+WebKit on Linux does not establish Safari compatibility.
 
 The static site is in `dist/`. It requires HTTPS or localhost and the
 application/wasm MIME type. Opening index.html directly cannot install a
@@ -42,6 +45,9 @@ of edits and results before refreshing.
 The page accepts successful LP, MIP, relaxed MIP and MCP solves with both status
 codes equal to 1, CNS with model status 16 and solve status 1, and NLP or
 QCP when the built-in Auglag solver confirms a local optimum (2, 1).
+For MINLP and MIQCP the built-in integer search can use Auglag to propose
+points. Only a verified optimum from that search (1, 1) is accepted.
+A feasible integer solution without a proof is declined.
 One-row nonlinear models are declined when a non-objective reduced
 cost exceeds 1e-6 in magnitude. Different search paths can yield conflicting
 local-optimum claims in these models.
