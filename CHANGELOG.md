@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Newton's method for equation systems (Rust engine).** Models whose equations determine every variable, such as most CGE models (`CNS`, `MCP`, and `NLP` with a dummy objective), are now first solved with Newton's method. If that fails, the usual solvers go on as before. This solves large models that were left open until now, among them systems with 236,000 equations, and models with more equations than free variables, such as a CGE model that keeps the redundant equation of Walras' law. These ended with `14 No Solution Returned`. The steps can lead to another solution than before if a model has several. To keep the previous search, name the solver: `option nlp = ipopt;`. Every solution still has to pass the same checks.
+
+### Changed
+
+- **The size limit for nonlinear models follows the free memory (Rust engine).** Models with more than 4 million derivative entries were refused on every computer. They now may use half of the free memory. If that is not enough, the message says how much memory is free.
+- If redundant equations of a model contradict each other, for example because of rounded data, the message now says by how much and in which equation.
+
 ### Deprecated
 
 - `GAMSRuntime.run_program`, which runs a program that has already been parsed, works only with the Python engine and will be removed together with it. Use `run_source` with the text of the program.
