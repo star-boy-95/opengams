@@ -28,10 +28,11 @@ use box_search::Stop;
 pub(crate) use confirm::smooth;
 use objective::Objective;
 pub(crate) use offsets::Offsets;
+pub(crate) use refine::escape_plateau;
 use stationarity::Movement;
 use std::time::Instant;
-pub(crate) use units::ObjectiveScale;
 use units::{Coordinates, Point};
+pub(crate) use units::{ObjectiveScale, ObjectiveUnits};
 
 struct Clock {
     started: Instant,
