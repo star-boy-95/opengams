@@ -36,7 +36,7 @@ from claims import audit
 from controlled import scratch
 from random_models import check_cancellation, program, review
 from reference import REFERENCE, ROOT, observe
-from observations import diff
+from observations import diff, without_notes
 
 from scripts import corpus_sweep as corpus
 
@@ -387,8 +387,7 @@ def replay(job, run, args, folder=None, published=None):
             managed = trusted and job.get("managed_io", False)
             with scratch(root) if managed else contextlib.nullcontext():
                 obs, seconds = runner.run(args, data, trusted or fixture, managed)
-            # Tells the package what to explain, says nothing about the run.
-            obs.pop("results_read", None)
+            without_notes(obs)
         after = hashes(root)
         outputs = {
             k: after.get(k)

@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Equilibrium models in very small units (Rust engine).** The check of a solution allows an absolute error of 1e-6. If quantities are about 1e-8, a start that was 10 % off could pass and was returned unchanged. The Rust engine now moves such a point to the solution next to it. The status and the check stay the same. The Python engine still returns the start, so the two can differ here.
 - When either engine corrects a solution to a linear or mixed-integer linear program, it now checks the allowed gap using the corrected objective value. A large starting value could make a worse solution look optimal.
 - In the Rust engine, `%sysenv.NAME%` and `$if setenv NAME` now read environment variables inherited by the process. Restricted runs still block access to the process environment.
 

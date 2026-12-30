@@ -93,8 +93,22 @@ fn same_system(p: &Problem, x: &[f64], line: usize) -> bool {
     })
 }
 
-fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> Result<Solution> {
+fn finish(
+    p: &Problem,
+    s: &Solve,
+    mut x: Vec<f64>,
+    status: u8,
+    mut iterations: i32,
+) -> Result<Solution> {
     let verified = certificate::solved(p, &x);
+    // The verdict stays. Only the numbers get closer to the solution.
+    if verified
+        && let Some((root, steps)) = complementarity::refined(p, &x, s.line)
+        && certificate::solved(p, &root)
+    {
+        x = root;
+        iterations = iterations.saturating_add(steps);
+    }
     let (model_status, solve_status) = if verified {
         (1, 1)
     } else if certificate::unproven(p, &x)
@@ -302,6 +316,37 @@ mod tests {
                 ..Default::default()
             });
             assert_eq!(out["solves"][0]["model_status"], status, "{out}");
+        }
+    }
+
+    #[test]
+    fn a_point_that_passes_in_tiny_units_moves_to_the_solution() {
+        // Every start passes the absolute check. The solution is q = u and
+        // p = 1; the last row holds w at its bound.
+        for unit in ["1e-9", "1e-7", "1e-4"] {
+            for (off, solver) in [("1.1", "default"), ("1.1", "ipopt"), ("1", "default")] {
+                let source = format!(
+                    "scalar u /{unit}/; variables q,p; positive variable w; equations s,d,b;
+                     s.. q =e= u*p**0.8; d.. q =e= u*p**(-0.7); b.. w =g= -1; p.lo=0.001;
+                     q.l=u*{off}; p.l=1; model m/s.q,d.p,b.w/; option mcp={solver}; solve m using mcp;"
+                );
+                let out = run(&Job {
+                    source,
+                    ..Default::default()
+                });
+                let s = &out["solves"][0];
+                if solver == "ipopt" && s.is_null() {
+                    continue; // not installed
+                }
+                assert_eq!(s["model_status"], 1, "{out}");
+                let level = |j: usize| s["primal"][j].as_f64().unwrap();
+                let u: f64 = unit.parse().unwrap();
+                assert!(
+                    (level(0) / u - 1.).abs() < 1e-6,
+                    "{unit} {off} {solver}: {out}"
+                );
+                assert!((level(1) - 1.).abs() < 1e-6 && level(2) == 0., "{out}");
+            }
         }
     }
 
