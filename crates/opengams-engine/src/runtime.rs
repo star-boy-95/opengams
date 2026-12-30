@@ -72,6 +72,8 @@ pub struct Runtime<'a> {
     pub(crate) solve_listings: String,
     /// Text of the last model, or why it has none.
     pub(crate) exported: Option<Result<String>>,
+    /// Models whose results the current statement has read, also in the test around an abort.
+    pub(crate) results_read: std::cell::RefCell<std::collections::BTreeSet<String>>,
     pub before: Option<Value>,
     pub initial_params: Value,
     pub(crate) card_expansions: std::cell::RefCell<BTreeMap<String, usize>>,
@@ -123,6 +125,7 @@ impl<'a> Runtime<'a> {
             solves: Vec::new(),
             solve_listings: String::new(),
             exported: None,
+            results_read: Default::default(),
             before: None,
             initial_params: Value::Null,
             card_expansions: Default::default(),
@@ -338,6 +341,10 @@ impl<'a> Runtime<'a> {
         self.flush_grid()?;
         self.finish_set_reads(stmt.line())?;
         self.flush_expansions(stmt.line())?;
+        if !matches!(stmt, Statement::Control(_, Control::Abort { conditions, .. }) if conditions.is_empty())
+        {
+            self.results_read.get_mut().clear();
+        }
         match stmt {
             Statement::Files(_, _) | Statement::Acronyms(_, _) | Statement::Functions(_) => {}
             Statement::Command {
@@ -385,6 +392,7 @@ impl<'a> Runtime<'a> {
                 }
             }
         }
+        self.results_read.get_mut().clear();
         self.flush_grid()?;
         self.finish_set_reads(stmt.line())?;
         self.flush_expansions(stmt.line())
