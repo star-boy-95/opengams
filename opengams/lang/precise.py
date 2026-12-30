@@ -134,7 +134,10 @@ def written_numbers(root: NLNode) -> Optional[tuple[dict[int, Fraction], dict[in
 
 
 def rounded(node: NLNode) -> tuple[float, float]:
-    """The value of a graph of numbers and basic arithmetic in floats, and a bound on its error: infinity for anything else."""
+    """The value of a graph of numbers and basic arithmetic in floats, and a bound on its error.
+
+    That is infinity for anything else, and where a term is lost beside a much larger one.
+    """
     if type(node) is NLConst:
         return node.value, 0.0
     if type(node) is not NLBinOp or node.op not in ("+", "-", "*", "/"):
@@ -142,6 +145,8 @@ def rounded(node: NLNode) -> tuple[float, float]:
     (a, error), (b, other) = rounded(node.left), rounded(node.right)
     if node.op in ("+", "-"):
         value, error = a + b if node.op == "+" else a - b, error + other
+        if a and b and 2.3e-16 * abs(value) > 1e-6 * min(abs(a), abs(b)):  # as in 1e16 + 1, where the 1 is lost
+            return value, math.inf
     elif node.op == "*":
         value, error = a * b, abs(a) * other + (abs(b) + other) * error
     elif abs(b) > 2.0 * other:
