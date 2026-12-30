@@ -359,9 +359,7 @@ fn a_mixed_saddle_above_the_pair_search_limit_is_not_a_minimum() {
 
 #[test]
 fn curvature_rules_out_saddles_and_unpriced_flat_axes() {
-    if !opengams_native::precise::available()
-        || opengams_native::dense::symmetric(vec![1.], 1).is_err()
-    {
+    if !opengams_native::precise::available() {
         return;
     }
     for (factor, pass) in [(1., true), (-1., false), (0., false)] {
@@ -661,9 +659,7 @@ fn statuses(source: &str) -> [u64; 2] {
 
 #[test]
 fn constraints_and_flat_hessians_do_not_hide_a_saddle() {
-    if !opengams_native::precise::available()
-        || opengams_native::dense::symmetric(vec![1.], 1).is_err()
-    {
+    if !opengams_native::precise::available() {
         return;
     }
     let model = |objective: &str, row: &str| {

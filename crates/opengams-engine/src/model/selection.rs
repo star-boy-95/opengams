@@ -66,7 +66,7 @@ fn proxy(name: &str, kind: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-fn supports(name: &str, kind: &str) -> bool {
+pub(super) fn supports(name: &str, kind: &str) -> bool {
     match name {
         "simplex" => matches!(kind, "lp" | "rmip"),
         "highs" | "glpk" | "scipy" => matches!(kind, "lp" | "rmip" | "mip"),
@@ -105,6 +105,8 @@ pub(crate) struct Solver {
     name: String,
     /// Installed only for the host, which then has to run the program.
     foreign: bool,
+    /// The host has an IPOPT that this library cannot load.
+    host_ipopt: bool,
     pub(super) targets: Option<crate::IpoptTolerances>,
 }
 
@@ -125,13 +127,18 @@ impl Runtime<'_> {
             })
             .unwrap_or("auto");
         let settings = &self.options.ipopt_tolerances;
+        let host = |name: &str| {
+            let mut solvers = self.options.host_solvers.iter();
+            solvers.any(|n| n.eq_ignore_ascii_case(name))
+        };
+        #[cfg(feature = "native")]
+        let missing = !opengams_native::nonlinear::available();
+        #[cfg(not(feature = "native"))]
+        let missing = false;
         Solver {
             name: name.into(),
-            foreign: self
-                .options
-                .host_solvers
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(name)),
+            foreign: host(name),
+            host_ipopt: missing && host("ipopt"),
             targets: settings
                 .get(&stmt.name)
                 .or_else(|| settings.get("*"))
@@ -159,6 +166,7 @@ impl Solver {
             Self {
                 name: "auto".into(),
                 foreign: false,
+                host_ipopt: self.host_ipopt,
                 targets: self.targets,
             }
             .candidate(s, model, bad)
@@ -184,6 +192,14 @@ impl Solver {
             ));
         }
         let lower = name.to_ascii_lowercase();
+        // It is the better choice for these models, except by name.
+        if self.host_ipopt
+            && !matches!(lower.as_str(), "auglag" | "mcp")
+            && (supports("ipopt", kind)
+                || supports("minlp", kind) && p.rows.iter().any(|r| r.affine.is_none()))
+        {
+            return Err(Diagnostic::gap(stmt.line, "solver 'ipopt'"));
+        }
         // An explicit request for PATH also covers square systems. A
         // general `option solver = path` still concerns MCP models only.
         let substitute = proxy(&lower, kind).or_else(|| {
@@ -219,6 +235,23 @@ impl Solver {
                     "Solver {} is registered but not installed/available on this machine.",
                     quoted(name)
                 )));
+            }
+            #[cfg(feature = "native")]
+            if requested == "ipopt"
+                && supports(requested, kind)
+                && !opengams_native::nonlinear::available()
+            {
+                return Err(error(if substitute.is_some() {
+                    format!(
+                        "Requested solver {} is a commercial solver that OpenGAMS does not provide, and its substitute IPOPT is not installed. Run: pip install 'opengams[ipopt]' (or 'opengams[manage]')",
+                        quoted(name)
+                    )
+                } else {
+                    format!(
+                        "Solver {} is registered but not installed/available on this machine.",
+                        quoted(name)
+                    )
+                }));
             }
             if !supports(requested, &problem_kind.kind) {
                 return Err(error(format!(
