@@ -461,6 +461,9 @@ impl Equations<'_> {
         }
         let mut at = self.at(root.x.clone())?;
         let (matrix, row_scale) = self.slopes(&mut at)?;
+        if !self.isolated(&at) {
+            return None;
+        }
         let linear = self.linear(&at, matrix, row_scale).ok()??;
         let sign = if s.maximize { -1. } else { 1. };
         let mut gradient = vec![0.; self.free.len()];
@@ -503,7 +506,9 @@ impl Equations<'_> {
             return None;
         };
         // Such points get further searches, which belong to the solvers.
+        // A better point nearby shows that the root was not the only one.
         if system.weak
+            || c.primal != root.x
             || !matches!(
                 crate::auglag::ObjectiveScale::detect(p, &c.primal),
                 crate::auglag::ObjectiveUnits::Ordinary
@@ -515,6 +520,33 @@ impl Equations<'_> {
         let mut answer = super::solution(p, s, c, (2, 1), levels, steps).ok()?;
         answer.message = message(root.steps);
         Some(answer)
+    }
+
+    /// Do the slopes of every row at a root describe the row around it?
+    /// Where all of them vanish, as in x*y =e= 0 at the origin, only
+    /// rounding makes the matrix regular, and other solutions can meet.
+    fn isolated(&mut self, at: &Point) -> bool {
+        [1e-4, -1e-4].into_iter().any(|size| {
+            let mut x = at.x.clone();
+            for (k, &j) in self.free.iter().enumerate() {
+                let part = 0.5 + 0.5 * (0.618 * (k + 1) as f64).fract();
+                x[j] += size * part * x[j].abs().max(1e-3);
+            }
+            let Some(near) = self.at(x) else {
+                return false;
+            };
+            let mut change = vec![0.; self.rows.len()];
+            let mut terms = vec![0.; self.rows.len()];
+            for (&[i, j], &g) in self.graph.jacobian_pattern().iter().zip(&at.slopes) {
+                if let Some(i) = self.own[i as usize] {
+                    let part = g * (near.x[j as usize] - at.x[j as usize]);
+                    change[i] += part;
+                    terms[i] += part.abs();
+                }
+            }
+            (0..change.len())
+                .all(|i| (near.values[i] - at.values[i] - change[i]).abs() <= 0.5 * terms[i])
+        })
     }
 
     /// Redundant equations can contradict each other by rounded data. The
@@ -619,6 +651,51 @@ mod tests {
             why.contains("1 more equations") && why.contains("equation "),
             "{out}"
         );
+    }
+
+    #[test]
+    fn a_root_where_other_solutions_meet_is_no_optimum() {
+        // Any one of the variables can leave zero alone, at a lower cost.
+        for (start, rows, more) in [
+            ("1", "a.. x*y=e=0; b.. x*w=e=0; c.. y*w=e=0;", ""),
+            (
+                "0.8",
+                "a.. u=e=x*y; b.. v=e=x*w; c.. t=e=y*w; d.. u+v=e=0; e.. v+t=e=0; f.. u-t+v=e=0;",
+                "variables u,v,t; equations d,e,f;",
+            ),
+            (
+                "1.2",
+                "a.. sqr(x)*y=e=0; b.. x*power(w,3)=e=0; c.. sqr(y*w)=e=0;",
+                "",
+            ),
+            // Three factors, and sums that vanish together.
+            (
+                "1.1",
+                "a.. x*y*w+x*y=e=0; b.. sqr(x+w)-sqr(x)-sqr(w)=e=0; c.. y*(w+x*w)=e=0;",
+                "",
+            ),
+            // Complementarity written as products.
+            (
+                "0.9",
+                "a.. x*(y+w)=e=0; b.. y*(x+w)=e=0; c.. w*(x+y)=e=0;",
+                "x.lo=0; y.lo=0; w.lo=0;",
+            ),
+            (
+                "1",
+                "a.. exp(x*y)=e=1; b.. log(1+x*w)=e=0; c.. (y+1)*(w+1)-y-w=e=1;",
+                "",
+            ),
+        ] {
+            let Some(out) = solve(&format!(
+                "variables x,y,w,z; equations a,b,c,o; {more} x.l=1; y.l={start}; w.l=0.7; {rows}
+                 o.. z=e=sqr(x-1)+sqr(y-2)+sqr(w-3);
+                 model m/all/; option nlp=conopt; solve m using nlp min z;"
+            )) else {
+                return;
+            };
+            let cost = out["objective"].as_f64().unwrap_or(0.);
+            assert!(out["model_status"] != 2 || cost < 13., "{out}");
+        }
     }
 
     #[test]
