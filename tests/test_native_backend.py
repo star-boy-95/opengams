@@ -864,6 +864,17 @@ execute_unload 'result.gdx', a, b, c, z;
         self.assertEqual(seen[:2], ["one", "two"])
         self.assertEqual(seen.count("one"), 1)
 
+    def test_the_process_environment(self):
+        source = ("$log %sysenv.OgOne% %sysenv.ogone% %sysenv.OGTWO% %sysenv.OgNone%\n$if setenv OgOne $log set\n"
+                  "$setenv ogTwo mine\n$log %sysenv.OgTwo% %sysenv.ogTWO%\nscalar a /%sysenv.OgOne%/;")
+        seen = []
+        for mode in ("python", "rust"):
+            with backend(mode), patch.dict(os.environ, OgOne="1", OgTwo="two"), self.assertLogs("opengams", "INFO") as log:
+                value = opengams.run_gams(source).params["a"].get(())
+            seen.append(([r.getMessage() for r in log.records], value))
+        self.assertEqual(*seen)
+        self.assertEqual(seen[1], (["1 1 two %sysenv.OgNone%", "set", "two mine"], 1))
+
     def test_packed_records(self):
         source = ("set i /b 'text', a/, ij(i,i) /b.a, a.b 'pair'/, none(i), u /b, a/, uv(i,i) /b.a/; parameter p(i,i), q(i), s /na/;"
                   "p('a','b')=1.5; p('b','a')=eps; p('a','a')=-inf; q('b')=na;\n$onundf\nq('a')=undf;"
