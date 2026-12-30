@@ -816,8 +816,9 @@ class _Claim:
                 if lp.is_optimal:
                     best = self.verified(lp, strict=disputed)
                 # Without a point only a proof counts: a limit or the tolerance of the solver can also leave nothing.
+                # So can a point that only the tolerance allows, where no exact one is near.
                 fake = (abs(best[goal] - value) > material if best else
-                        not lp.is_optimal and _Claim(fixed, lp, self.solve).is_infeasible())
+                        (disputed or not lp.is_optimal) and _Claim(fixed, lp, self.solve).is_infeasible())
             except (ArithmeticError, SolverError, ValueError):
                 fake = False
         if large and highs.is_available() and time.perf_counter() < self.stop:
