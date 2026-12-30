@@ -88,8 +88,10 @@ impl Claim<'_> {
                     slack = slack.min(norm * TOL.max(1e-9 * size));
                 }
                 // Away from a solution the residual itself may be large.
-                // This allowance is for comparing activities only.
-                let allowed = slack.max(1e-15 * at.value.abs());
+                // This allowance is for comparing activities only. A sum
+                // collects one rounding error for each of its terms.
+                let rounding = (at.gradient.len() as f64 * f64::EPSILON).max(1e-15);
+                let allowed = slack.max(rounding * at.value.abs());
                 if !values[i].is_finite() || !slack.is_finite() {
                     return None;
                 }

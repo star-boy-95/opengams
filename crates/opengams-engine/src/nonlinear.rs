@@ -8,6 +8,7 @@ mod primal;
 mod restart;
 pub(crate) use restart::solve_with_restarts;
 mod scaling;
+mod separable;
 pub(crate) mod square;
 mod units;
 use crate::ast::Solve;
@@ -253,8 +254,6 @@ impl System {
         let problem = &self.problem;
         let (objective, sign) = problem.objective?;
         let curvature = self.graph.convex_curvature(x, &c.multipliers)?;
-        let mut residual = vec![0.; x.len()];
-        residual[objective] = sign;
         let mut gap = 0.;
         for (i, &m) in c.multipliers.iter().enumerate() {
             if !m.is_finite()
@@ -276,11 +275,8 @@ impl System {
             if up != 0. {
                 gap += up * (v - problem.upper[j]).abs();
             }
-            residual[j] = residual[j] - lo + up;
         }
-        for (&[i, j], &v) in problem.jacobian.iter().zip(jac) {
-            residual[j as usize] += c.multipliers[i as usize] * v;
-        }
+        let residual = separable::slopes(problem, c, jac, objective, sign);
         for (j, &v) in x.iter().enumerate() {
             let reach = (v - problem.lower[j])
                 .max(problem.upper[j] - v)
@@ -429,7 +425,7 @@ impl System {
                     "nonlinear feasibility tolerance changes the objective",
                 );
             }
-            let unchanged = if p.rows.iter().all(|r| r.sense == "n" || r.affine.is_some()) {
+            let mut unchanged = if p.rows.iter().all(|r| r.sense == "n" || r.affine.is_some()) {
                 Some(!crate::proof::changed(p, &c.primal)?)
             } else {
                 quadratic::unchanged(
@@ -456,7 +452,36 @@ impl System {
                 .dual_bound(c, &at.values, &at.jac)
                 .is_some_and(|gap| gap <= TOL)
             {
-                match self.local_minimum(p, c, &at)? {
+                let table = separable::Table::new(p, self);
+                let verdict = table.as_ref().map(|t| t.verdict(p, self, c, &at));
+                match verdict {
+                    Some(separable::Verdict::Proven) => unchanged = Some(true),
+                    Some(separable::Verdict::Better(better, levels)) => {
+                        *c = better;
+                        return Ok((2, 1, levels));
+                    }
+                    Some(separable::Verdict::Refuted) => {
+                        return self.rejected(p, solver, at.levels, "a dual bound shows a gap");
+                    }
+                    _ => {}
+                }
+                let proven = matches!(verdict, Some(separable::Verdict::Proven));
+                let open =
+                    matches!(verdict, Some(separable::Verdict::Open)) && self.graph.quadratic();
+                if !proven && (open || !self.sees_slopes(c, &at)) && !self.is_stationary(c, &at) {
+                    return self.rejected(
+                        p,
+                        solver,
+                        at.levels,
+                        "large prices hide the slopes of the objective",
+                    );
+                }
+                let minimum = if proven {
+                    local::Minimum::Confirmed
+                } else {
+                    self.local_minimum(p, c, &at)?
+                };
+                match minimum {
                     local::Minimum::Confirmed => {}
                     local::Minimum::Rejected(why) => {
                         return self.rejected(p, solver, at.levels, why);
@@ -528,6 +553,7 @@ pub fn solve(
         });
     }
     let started = Instant::now();
+    let limit = p.options.get("reslim").copied().unwrap_or(60.);
     let scaling::Decision {
         mut result,
         flat,
@@ -536,6 +562,7 @@ pub fn solve(
     if disputed {
         return Ok(result);
     }
+    let left = || limit - started.elapsed().as_secs_f64();
     if automatic
         && s.kind != "cns"
         && result.solver == "ipopt"
@@ -559,9 +586,10 @@ pub fn solve(
         && p.rows.len() <= local::SMALL
         && crate::proof::constant_objective(p).is_none()
     {
-        let seconds =
-            p.options.get("reslim").copied().unwrap_or(60.) - started.elapsed().as_secs_f64();
-        result = crate::auglag::refined(p, s, result, seconds);
+        result = crate::auglag::refined(p, s, result, left());
+    }
+    if matches!(result.model_status, 1 | 2 | 5) {
+        result = separable::settle(p, s, result, left());
     }
     if s.kind != "cns" && !quadratic::supports(p, &result) {
         result.model_status = 7;
@@ -691,6 +719,13 @@ pub(crate) fn solve_from(
 }
 
 fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Result<Solution> {
+    let table = separable::Table::new(p, system);
+    let whole = system.limit;
+    if table.is_some() && system.graph.quadratic() {
+        // Leave time for the search that suits a table.
+        system.limit.iterations = system.limit.iterations.min(3000);
+        system.limit.seconds *= 0.8;
+    }
     let mut c = system.polished(p, start)?;
     // IPOPT can stop at an infeasible point only because a large offset
     // of the objective row was not yet matched.
@@ -701,12 +736,31 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
     {
         c = system.polished(p, &point)?;
     }
-    let found = system.minimum_in_units(p, s, &mut c)?;
+    system.limit = whole;
+    let mut found = None;
+    if c.status != 0
+        && let Some(table) = &table
+    {
+        // What IPOPT calls infeasible has to hold up to rounding.
+        let strict = c.status == 2;
+        if let Some((better, levels)) = table.minimum(p, system, &[&c.primal, start])
+            && (!strict || separable::hold(p, &better.primal))
+        {
+            c = better;
+            found = Some(levels);
+        } else if c.status == -1 && system.iterations < system.limit.iterations {
+            let start = c.primal;
+            c = system.polished(p, &start)?;
+        }
+    }
+    if found.is_none() {
+        found = system.minimum_in_units(p, s, &mut c)?;
+    }
     let undefined = c.status == 0 && undefined_free_row(p, &c.primal);
     let (model_status, solve_status, levels) = if let Some(levels) = found {
         (2, 1, levels)
     } else if c.status == 0 && !undefined {
-        match decided(system.verify(p, &mut c, Some(s)))? {
+        let verdict = match decided(system.verify(p, &mut c, Some(s)))? {
             Some(verdict) => verdict,
             // The equations cannot even be evaluated safely at the point.
             None => {
@@ -719,6 +773,16 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
                 };
                 (12, why, primal::levels(p, &c.primal))
             }
+        };
+        // The point of the solver can fail for other reasons as well.
+        let other = table
+            .filter(|_| verdict.0 != 2 && !system.descent && !system.disputed)
+            .and_then(|table| table.minimum(p, system, &[&c.primal, start]));
+        if let Some((better, levels)) = other {
+            c = better;
+            (2, 1, levels)
+        } else {
+            verdict
         }
     } else {
         // Iteration, resource and evaluation failures still carry the
@@ -751,12 +815,31 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
         let levels = primal::levels(p, &c.primal);
         (ms, ss, levels)
     };
+    solution(
+        p,
+        s,
+        c,
+        (model_status, solve_status),
+        levels,
+        system.iterations,
+    )
+}
+
+/// Marginals are derivatives of the objective in the model's own sense.
+fn solution(
+    p: &Problem,
+    s: &Solve,
+    c: Candidate,
+    (model_status, solve_status): (u8, u8),
+    levels: Vec<f64>,
+    iterations: i32,
+) -> Result<Solution> {
     let mut solution = Solution {
         solver: "ipopt".into(),
         model_status,
         solve_status,
         levels,
-        iterations: system.iterations,
+        iterations,
         ..Default::default()
     };
     let sign = if s.maximize { -1. } else { 1. };
