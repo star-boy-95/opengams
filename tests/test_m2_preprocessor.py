@@ -623,6 +623,10 @@ class MacroTests(TreeCase):
         pre = pp("$macro ratio(x,y) x/y\nz = ratio(x1,x2);\n")
         self.assertEqual(code(pre), ["z = x1/x2;"])
 
+    def test_macro_continuation_after_arguments(self):
+        ctx = run_gams("Scalar a /3/, b;\n$macro Twice(v, out)\\\n   out = v + v;\nTwice(a,b)")
+        self.assertEqual(ctx.params["b"].get(()), 6)
+
     def test_doc_myxor_continuations(self):
         for definition, expected in (
             ("$macro myxor(a,b)  (a or b) \\ \n               and (not a or not b)", "(1or0)and(not1ornot0)"),

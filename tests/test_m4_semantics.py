@@ -117,6 +117,29 @@ class SpecialValueTables(Case):
                     wrong.append(f"{a} {op} {b}: expected {want}, got {got}")
         self.assertEqual(wrong, [], "\n" + "\n".join(wrong))
 
+    def test_stored_specials_and_comparisons(self):
+        run("""$onundf
+            Scalar a /na/, u /undf/;
+            abort$(not a or not u or not eps or not inf or not (-inf)) 'missing record';
+            abort$(eps <> 0 or inf <= 5 or -inf >= 5) 'numeric comparison';
+            abort$(not (a = na) or not (u = undf) or a = u) 'special equality';
+        """)
+
+    def test_report_only_available_node_counts(self):
+        run("""
+            Set i /first, second/;
+            Parameter nodes(i) /first 17, second NA/, report(i);
+            report(i)$(nodes(i) <> NA) = nodes(i);
+            abort$(report('first') <> 17 or report('second') <> 0) 'unexpected report';
+            abort$(not rel_ne(17,NA) or not rel_eq(NA,NA) or rel_ne(NA,NA)) 'missing value';
+        """)
+
+    def test_ordering_missing_values(self):
+        for op in ("<", "<=", ">", ">="):
+            for expr in (f"na {op} 5", f"5 {op} undf"):
+                with self.assertRaisesRegex(EvaluationError, f"Cannot order NA or UNDF with '{op}'.*mapVal"):
+                    run(f"$onundf\nScalar r; r = 1$({expr});")
+
     def test_parameter_data(self):
         self.check(TABLES, lambda op, la, lb, *_: (
             f"Scalar a / {la.strip('()')} /, b / {lb.strip('()')} /, r;\nr = a {op} b;"))

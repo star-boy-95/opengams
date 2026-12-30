@@ -1262,6 +1262,24 @@ class SolverRegistry:
             other.iterations = result.iterations = result.iterations + other.iterations
             return other
 
+        # Wide coefficient ranges can defeat simplex's feasibility check.
+        # An explicit backend on the retry prevents a loop back to simplex.
+        if (
+            is_auto and problem.problem_type == ProblemType.LP and result.solver_name == "simplex"
+            and result.solve_status == SolveStatus.TERMINATED_BY_SOLVER
+            and result.model_status == ModelStatus.INTERMEDIATE_INFEASIBLE
+            and (highs := self._solvers.get("highs")) and highs.is_available()
+            and self._needs_high_precision_builtin(problem)
+        ):
+            try:
+                retry = again("highs")
+            except SolverError:
+                logger.debug("HiGHS retry failed", exc_info=True)
+            else:
+                if retry and retry.is_optimal:
+                    retry.message = f"Simplex failed feasibility verification. Retried with HiGHS. {retry.message}"
+                    result = retry
+
         if (
             second_chance and result.solver_name == "ipopt"
             and result.model_status in (*_UNSETTLED, ModelStatus.NO_SOLUTION)  # more equations than free variables

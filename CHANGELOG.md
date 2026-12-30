@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rust engine: a term with the coefficient 0 is left out before it is evaluated, as in Python. With `holdfixed = 1`, a model such as IFPRI's standard CGE model stopped with "Division by zero in 0 ** -0.25".
 - Rust engine: if a model asks for CONOPT, KNITRO or another solver that is not there, a small model that IPOPT cannot solve gets a second attempt with the solver of OpenGAMS, and the message names the replacement, both as in Python.
 - Rust engine: optimal solutions of DICE and similar models are confirmed. They were rejected if a denominator held a constant without an exact binary value, such as `0.0133/9`, or if a power such as `x**1.8` had no second derivative at a bound of 0.
+- When `<`, `<=`, `>` or `>=` encounters `NA` or `UNDF`, the error now explains how to check for missing or undefined data first. Equality and inequality still work as before.
+- A `$macro` definition can continue on the next line with a backslash immediately after the closing parenthesis.
+- `execute_unload` accepts fields such as `z.l` and `e.m` and writes the whole variable or equation, including its other fields. Repeated field selections write the symbol once.
+- If a program aborts or encounters a runtime error, the screen and `--lst` file now show completed solves and displays before the error.
+- When Python automatically selects simplex for a poorly scaled linear program and the solution fails its feasibility check, it now tries HiGHS if available. Both attempts share the time and iteration limits.
 
 ## [0.7.1] - 2026-12-30
 

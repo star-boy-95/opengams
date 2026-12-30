@@ -51,6 +51,7 @@ impl Runtime<'_> {
         if self.options.check_only && (unload || e.filename.is_empty()) {
             return Ok(());
         }
+        let mut items = Vec::new();
         if unload {
             if e.items.is_empty() {
                 let names: Vec<_> = self.vars.keys().chain(self.eqs.keys()).cloned().collect();
@@ -58,8 +59,30 @@ impl Runtime<'_> {
                     self.expand_fields(&name, e.line)?;
                 }
             } else {
+                let mut fields = HashSet::new();
                 for item in &e.items {
-                    self.expand_fields(&item.target.to_ascii_lowercase(), e.line)?;
+                    let key = item.target.to_ascii_lowercase();
+                    // A field on execute_unload still writes the entire symbol.
+                    if !item.suffix.is_empty() {
+                        let field = match self.field(&key) {
+                            Some(f) => f.which(&key, &item.suffix, e.line)?,
+                            None => None,
+                        };
+                        if field.is_none() {
+                            return Err(Diagnostic::eval(
+                                e.line,
+                                format!(
+                                    "{}.{} is not a field of a variable or equation",
+                                    item.target, item.suffix
+                                ),
+                            ));
+                        }
+                        if !fields.insert((key.clone(), item.source.to_ascii_lowercase())) {
+                            continue;
+                        }
+                    }
+                    items.push(item.clone());
+                    self.expand_fields(&key, e.line)?;
                 }
             }
         }
@@ -87,9 +110,9 @@ impl Runtime<'_> {
         if unload {
             let eps_to_zero = self.source.modes(e.line).has(Mode::EpsToZero);
             let bytes = if file.to_ascii_lowercase().ends_with(".json") {
-                self.ogdx(&e.items, eps_to_zero).map_err(err)?
+                self.ogdx(&items, eps_to_zero).map_err(err)?
             } else {
-                let dataset = self.export(&e.items, eps_to_zero, false).map_err(err)?;
+                let dataset = self.export(&items, eps_to_zero, false).map_err(err)?;
                 self.encode_gdx(&dataset).map_err(err)?
             };
             files::output(&file, self.options)
@@ -813,6 +836,41 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn unload_suffix_writes_all_fields() {
+        let tmp = crate::source::files::Scratch::default();
+        let root = tmp.directory(None, 1).unwrap();
+        let file = root.join("fields.gdx");
+        let execute = |src: &str| {
+            run(&Job {
+                source: src.replace("FILE", &file.to_string_lossy()),
+                options: Options {
+                    io_root: Some(root.clone()),
+                    ..Default::default()
+                },
+            })
+        };
+        let v = execute(
+            "variable z; equation e; z.l=3; z.up=8; e.l=4; e.m=7; execute_unload 'FILE',z.L,e.m,Z.l,z.up;",
+        );
+        assert!(v["state"].is_object(), "{v}");
+        let v = execute(
+            "scalar a,b,c,d; execute_load 'FILE',a=z.l,b=z.up,c=e.l,d=e.m; abort$(a<>3 or b<>8 or c<>4 or d<>7) 'missing fields';",
+        );
+        assert!(v["state"].is_object(), "{v}");
+        for bad in ["z.bad", "p.l"] {
+            let v = execute(&format!(
+                "variable z; scalar p /1/; execute_unload 'FILE',{bad};"
+            ));
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("not a field")),
+                "{v}"
+            );
+        }
+    }
+
     #[test]
     fn subsets_and_point_preserve_program_labels_and_bounds() {
         let folder = std::env::temp_dir().join(format!("og-io-{}", std::process::id()));
