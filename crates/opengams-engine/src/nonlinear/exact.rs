@@ -16,6 +16,8 @@ const ROUNDS: usize = 200;
 const SAME: f64 = 1e-6;
 /// Iterations of the second search in balanced units.
 const AGAIN: i32 = 300;
+/// Seconds for more digits of a point that is accepted already.
+const LONGER: f64 = 10.;
 /// Digits of its levels that any row may miss.
 const DIGITS: f64 = 2.;
 /// Keeps dependent rows and flat directions from stopping the search.
@@ -436,10 +438,12 @@ impl Search<'_> {
                 each.all(|((d, v), n)| d.abs() <= (8. * n).max(part * v.max(d.abs())))
             };
             let mut done = settled(SETTLED, &noise);
-            if done || length <= NEAR {
+            // Where rows depend on each other their prices can shift
+            // together, and there even rounding makes a long step.
+            let stalled = length > last / 2.;
+            if done || stalled || length <= NEAR {
                 noise = self.noise(&at, &k, &factors)?;
                 let most = noise.iter().fold(0f64, |a, v| a.max(*v));
-                let stalled = length > last / 2.;
                 done |= settled(SETTLED, &noise)
                     || stalled && (length <= 8. * most || settled(SAME / 10., &noise));
             }
@@ -944,7 +948,12 @@ fn withheld(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
 /// The solution at a point of the search, if every check agrees.
 fn confirmed(p: &Problem, s: &Solve, found: Found, seconds: f64) -> Option<Solution> {
     let iterations = found.iterations;
-    let (c, levels) = checked(p, s, found.candidate, false, seconds)?;
+    let started = std::time::Instant::now();
+    let quick = checked(p, s, copy(&found.candidate), true, seconds);
+    let (c, levels) = quick.or_else(|| {
+        let left = seconds - started.elapsed().as_secs_f64();
+        checked(p, s, found.candidate, false, left)
+    })?;
     let better = super::solution(p, s, c, (2, 1), levels, iterations).ok()?;
     super::quadratic::supports(p, &better).then_some(better)
 }
@@ -1034,7 +1043,7 @@ fn nearest(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> (Solution, 
     if !as_good(s, &found.candidate.primal, &first.primal) {
         return (first, false);
     }
-    let Some(mut better) = confirmed(p, s, found, seconds) else {
+    let Some(mut better) = confirmed(p, s, found, seconds.min(LONGER)) else {
         return (first, false);
     };
     better.solver = first.solver.clone();
