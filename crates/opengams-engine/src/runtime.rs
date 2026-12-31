@@ -255,11 +255,7 @@ impl<'a> Runtime<'a> {
 
     pub fn run(&mut self) -> Result<()> {
         for name in self.options.cli_options.iter().flatten() {
-            if !self
-                .source
-                .values_read
-                .contains_key(&format!("gams.{name}"))
-            {
+            if !crate::source::call::was_read(&self.source.values_read, name) {
                 return Err(Diagnostic::new(
                     "CallOptionError",
                     0,

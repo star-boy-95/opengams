@@ -24,6 +24,7 @@ from unittest import mock
 from opengams.cli import main
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import is_gdx
+from opengams.lang.external import _ONE_NAME
 from opengams.manage import custom_sam, trust, web
 from opengams.manage import setup as setup_mod
 from opengams.models import get_library_model_source
@@ -186,6 +187,25 @@ class OutputTests(TempDirTest):
         code, err = run_cli("run", str(self.model), "--gams-arg=cdir=absent", f"--gams-arg=wdir={self.root}/tax")
         self.assertEqual(code, 2)
         self.assertIn("Invalid curdir", err)
+
+    def test_every_documented_synonym(self):
+        """Both engines know the same pairs, and a value is found by either name."""
+        self.assertEqual(len(_ONE_NAME), 60 - 1 + 5)  # user1 to user5 are one entry in the list of the guide
+        source = Path(__file__).resolve().parents[1] / "crates/opengams-engine/src/source/call.rs"
+        if source.exists():
+            table = source.read_text().partition("const SYNONYMS")[2].partition("];")[0]
+            self.assertEqual(dict(re.findall(r'\["(\w+)", "(\w+)"\]', table)), _ONE_NAME)
+        out = self.root / "test.lst"
+        for one, two in (("al", "appendLog"), ("pc", "pageContr"), ("er", "errorLog"), ("jt", "jobTrace"), ("iDir", "inputDir"), ("a", "action")):
+            for given, other in ((one, two), (two, one)):
+                for asked in (one, two):
+                    self.model.write_text(f"scalar x /%gams.{asked}%/; display x;")
+                    for options in ([f"{given}=2"], [f"{other}=1", f"/{given}=2"]):
+                        with self.subTest(asked=asked, options=options):
+                            code, err = run_cli("run", str(self.model), "--lst", str(out), *("--gams-arg=" + x for x in options))
+                            self.assertEqual(code, 0, err)
+                            self.assertLessEqual(err.count("no effect"), 1)
+                            self.assertRegex(out.read_text(), r"PARAMETER x\s+=\s+2\.000")
 
     def test_the_program_counts_more_than_the_call(self):
         self.model.write_text("option decimals = 1; scalar a /3.14159/; display a; option decimals = 4; display a;")

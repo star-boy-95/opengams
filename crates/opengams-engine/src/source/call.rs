@@ -116,26 +116,82 @@ const KNOWN: &[&str] = &[
 /// Other names of an option, with the one used here: "We can either use the
 /// short or long name on the command line and in the compile-time variable."
 const SYNONYMS: &[[&str; 2]] = &[
+    ["a", "action"],
+    ["ae", "appendexpand"],
+    ["ao", "appendout"],
+    ["appendlog", "al"],
     ["cdir", "curdir"],
+    ["cp", "compilerpreview"],
+    ["df", "dformat"],
+    ["dp", "dumpparms"],
+    ["dplp", "dumpparmslogprefix"],
+    ["ef", "expand"],
+    ["er", "errorlog"],
+    ["etl", "etlim"],
+    ["ey", "eolonly"],
+    ["fw", "forcework"],
+    ["gdir", "griddir"],
+    ["gscript", "gridscript"],
+    ["hl", "heaplimit"],
+    ["i", "input"],
+    ["idir", "inputdir"],
     ["jobtrace", "jt"],
     ["ldir", "libincdir"],
-    ["logoption", "lo"],
+    ["ll", "logline"],
     ["logfile", "lf"],
+    ["logoption", "lo"],
+    ["maxexecerror", "execerr"],
+    ["mp", "multipass"],
+    ["nosolveskip", "sys12"],
+    ["o", "output"],
+    ["pagecontr", "pc"],
     ["pagesize", "ps"],
     ["pagewidth", "pw"],
+    ["pdir", "putdir"],
+    ["pf", "parmfile"],
+    ["pfile", "profilefile"],
+    ["ptol", "profiletol"],
+    ["r", "restart"],
+    ["rf", "reference"],
+    ["rfln", "referencelineno"],
+    ["rn", "restartnamed"],
+    ["s", "save"],
+    ["scntr", "solvercntr"],
     ["sd", "scrdir"],
+    ["sdict", "solverdict"],
+    ["sdir", "sysincdir"],
+    ["se", "scrext"],
+    ["sf", "scriptfrst"],
+    ["sinst", "solverinst"],
+    ["sl", "solvelink"],
+    ["smatr", "solvermatr"],
+    ["sn", "scrnam"],
+    ["so", "saveobfuscate"],
+    ["sp", "savepoint"],
+    ["ssolu", "solversolu"],
+    ["sstat", "solverstat"],
+    ["tf", "tformat"],
+    ["tl", "tracelevel"],
     ["u1", "user1"],
     ["u2", "user2"],
     ["u3", "user3"],
     ["u4", "user4"],
     ["u5", "user5"],
     ["workdir", "wdir"],
+    ["xs", "xsave"],
+    ["xso", "xsaveobfuscate"],
 ];
 
 /// One name for both that an option may have.
 pub(super) fn canonical(name: &str) -> &str {
     let pair = SYNONYMS.iter().find(|pair| pair[0] == name);
     pair.map_or(name, |pair| pair[1])
+}
+
+/// Whether the program has read `%gams.name%`, by either name.
+pub(crate) fn was_read(values: &BTreeMap<String, Vec<String>>, name: &str) -> bool {
+    let mut read = values.keys().filter_map(|key| key.strip_prefix("gams."));
+    read.any(|key| canonical(key) == canonical(name))
 }
 
 /// The name of an option, which may follow a dash or a slash; none for a
@@ -227,7 +283,7 @@ pub(super) fn notice(name: &str, value: &str) -> Result<Option<String>> {
         return Ok(None);
     };
     let key = canonical(&key).to_owned();
-    if ["s", "save", "fsave", "r", "restart"].contains(&key.as_str()) {
+    if ["save", "fsave", "restart"].contains(&key.as_str()) {
         return Err(Diagnostic::gap(
             0,
             format!(
@@ -243,7 +299,7 @@ pub(super) fn notice(name: &str, value: &str) -> Result<Option<String>> {
     }
     let instead = match key.as_str() {
         "gdx" => format!("; use --ogdx {value}"),
-        "o" | "output" => format!("; use --lst {value}"),
+        "output" => format!("; use --lst {value}"),
         "optfile" => format!("; write m.optFile = {value}; for the model m"),
         _ => String::new(),
     };

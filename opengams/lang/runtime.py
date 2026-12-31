@@ -60,7 +60,7 @@ from opengams.lang.evaluator import (
 from opengams.lang.parser import MATCH_EXPR, SET_REFERENCE, _split_label_tuple, parse_gams
 from opengams.lang.dimensions import Dimensions
 from opengams.lang.embedded import EmbeddedPython, PythonGlobals
-from opengams.lang.external import ignore_case, run_command, scratch_dir, start_command
+from opengams.lang.external import ignore_case, option_name, run_command, scratch_dir, start_command
 from opengams.lang.grid import ASYNC_LINKS, GRID_TEST, THREADS_TEST, SolveGrid, SolveJob
 from opengams.lang.precise import precise_interval
 from opengams.lang.preprocessor import CompileLoad, ModeLog
@@ -336,8 +336,9 @@ class GAMSRuntime(Runtime, Loader):
         self._modes = program.modes
         self._env = dict(program.env)
         self.ctx.values_read = program.values_read
+        read = {option_name(name[5:]) for name in program.values_read if name.startswith("gams.")}
         for name in self.cli_options or ():
-            if f"gams.{name}" not in program.values_read:
+            if name not in read:
                 raise CallOptionError(f"Unsupported --gams-arg {name!r}. This run did not read "
                                       f"%gams.{name}%. Check the spelling or omit this option for this scenario.")
         self.ctx.names = program.names()

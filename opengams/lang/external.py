@@ -114,9 +114,18 @@ _STATEMENTS = frozenset((
 _KNOWN = _NO_EFFECT - {"limrow", "limcol", "optfile"} | _PASSED | frozenset(_SHORT) - {"o"} | {"digit", "forlim", "jt"}
 
 
-# Other names of GAMS call options, with the one used here (the Rust engine has the same table in source/call.rs)
-_ONE_NAME = {"cdir": "curdir", "workdir": "wdir", "sd": "scrdir", "ldir": "libincdir", "pagewidth": "pw", "pagesize": "ps",
-             "logoption": "lo", "logfile": "lf", "jobtrace": "jt", **{f"u{n}": f"user{n}" for n in range(1, 6)}}
+# Every "Synonym" in https://www.gams.com/latest/docs/UG_GamsCall.html, before the name used here (the Rust engine has the
+# same table in source/call.rs)
+_ONE_NAME = dict(pair.split(":") for pair in (
+    "a:action ae:appendexpand ao:appendout appendlog:al cdir:curdir cp:compilerpreview df:dformat dp:dumpparms "
+    "dplp:dumpparmslogprefix ef:expand er:errorlog etl:etlim ey:eolonly fw:forcework gdir:griddir "
+    "gscript:gridscript hl:heaplimit i:input idir:inputdir jobtrace:jt ldir:libincdir ll:logline logfile:lf "
+    "logoption:lo maxexecerror:execerr mp:multipass nosolveskip:sys12 o:output pagecontr:pc pagesize:ps "
+    "pagewidth:pw pdir:putdir pf:parmfile pfile:profilefile ptol:profiletol r:restart rf:reference "
+    "rfln:referencelineno rn:restartnamed s:save scntr:solvercntr sd:scrdir sdict:solverdict sdir:sysincdir "
+    "se:scrext sf:scriptfrst sinst:solverinst sl:solvelink smatr:solvermatr sn:scrnam so:saveobfuscate "
+    "sp:savepoint ssolu:solversolu sstat:solverstat tf:tformat tl:tracelevel u1:user1 u2:user2 u3:user3 u4:user4 "
+    "u5:user5 workdir:wdir xs:xsave xso:xsaveobfuscate").split())
 
 
 def option_name(name: str) -> str:
@@ -143,7 +152,7 @@ def call_option_notice(name: str, value: str, applied: Optional[Collection[str]]
 
     ``applied`` names those that the ``opengams`` command has set by itself. It has also checked the others."""
     key = option_name(name)
-    if key in ("s", "save", "fsave", "r", "restart"):
+    if key in ("save", "fsave", "restart"):
         raise NotSupportedError(
             f"Save and restart ({key}={value}) is not supported. "
             "Write the data to a GDX file with execute_unload and read it with $load")
@@ -154,7 +163,7 @@ def call_option_notice(name: str, value: str, applied: Optional[Collection[str]]
         first = f" and ${'off' if value.lower() in ('0', 'off') else 'on'}{switch} in its first line" if switch else ""
         return f"The GAMS option {key}={value} has no effect with the Python engine; write option {key} = {value}; in the program{first}"
     instead = {
-        "gdx": f"; use --ogdx {value}", "o": f"; use --lst {value}", "output": f"; use --lst {value}",
+        "gdx": f"; use --ogdx {value}", "output": f"; use --lst {value}",
         "optfile": f"; write m.optFile = {value}; for the model m"}.get(key, "")
     return f"The GAMS option {key}={value} has no effect in OpenGAMS{instead}"
 

@@ -372,8 +372,8 @@ impl Variables {
                         }
                         ("gams", k)
                             if listed(
-                                "docfile gdx jobtrace jt restart save user1 user2 user3 user4 user5 lp mip rmip nlp dnlp cns mcp qcp miqcp rmiqcp minlp rminlp mpec rmpec emp",
-                                k,
+                                "docfile gdx jt restart save user1 user2 user3 user4 user5 lp mip rmip nlp dnlp cns mcp qcp miqcp rmiqcp minlp rminlp mpec rmpec emp",
+                                call::canonical(k),
                             ) =>
                         {
                             String::new()

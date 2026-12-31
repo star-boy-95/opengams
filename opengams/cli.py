@@ -135,7 +135,7 @@ def _call_option(options: dict[str, Any], name: str, value: str) -> str | None:
         if value.lower() not in ("on", "off"):
             raise OpenGAMSError("--gams-arg digit expects on or off")
         return
-    if name in {"s", "save", "fsave", "r", "restart"}:
+    if name in {"save", "fsave", "restart"}:
         raise OpenGAMSError(f"--gams-arg {name} is unsupported. Use option savepoint=1 and execute_loadpoint "
                             "for solution levels, or execute_unload and execute_load for data.")
     if name == "solver" or name in set(ProblemType):
@@ -159,7 +159,7 @@ def _call_option(options: dict[str, Any], name: str, value: str) -> str | None:
         return
     if name in _STATEMENTS:
         return  # the engine checks it, or says that it has no effect
-    if name in ("gdx", "o", "output"):
+    if name in ("gdx", "output"):
         alternative = "--ogdx results.gdx" if name == "gdx" else "--lst results.lst"
         raise OpenGAMSError(f"Unsupported --gams-arg {name!r}. Use {alternative}.")
     # A custom name is valid if the program or a file it includes reads %gams.name%.
