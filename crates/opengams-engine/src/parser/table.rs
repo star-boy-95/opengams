@@ -231,6 +231,9 @@ impl Parser<'_> {
             return Ok(false);
         }
         let next = &self.tokens[self.pos + 1];
+        if next.kind == Kind::End {
+            return Ok(true);
+        }
         if next.line == word.line {
             return Ok(!self.cell(next)
                 || word.is("abort") && next.is(".") && self.tokens[self.pos + 2].is("noerror"));

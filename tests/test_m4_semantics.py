@@ -1469,6 +1469,14 @@ class MissingSemicolons(unittest.TestCase):
                                        base_dir=folder)
                         self.assertEqual(ctx.params["x"].values, {("d",): 42.0})
 
+    def test_a_program_that_ends_after_the_keyword(self):
+        for word in ("if", "loop", "abort", "set", "scalar", "putclose", "execute", "function"):
+            for end in ("", "\n", " ", "\n\n"):
+                for table in ("table m(*,*)\n    a\na   1\n", "table m(*,*)\n    a\n", "table m(*,*)\n"):
+                    with self.subTest(word=word, end=end, table=table), self.assertRaises(OpenGAMSError) as caught:
+                        run_gams(table + word + end)
+                    self.assertNotIn("panic", str(caught.exception))
+
 
 class CommandLineOptions(unittest.TestCase):
     """Options of the GAMS call, by the User's Guide ("The GAMS Call"): the option statement takes precedence."""
