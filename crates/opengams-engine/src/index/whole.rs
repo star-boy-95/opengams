@@ -38,6 +38,8 @@ fn count(name: &str, expected: &str, got: usize, line: usize) -> Diagnostic {
     )
 }
 
+mod program;
+
 impl Runtime<'_> {
     /// True only once for every expression that a statement starts with.
     /// The indices under control there never change.
@@ -69,6 +71,7 @@ impl Runtime<'_> {
             rt: self,
             scope: env.clone(),
             equation,
+            early: false,
         }
     }
 
@@ -128,6 +131,9 @@ struct Whole<'a> {
     /// The names under control. Their labels are not known yet.
     scope: Env,
     equation: bool,
+    /// Before the first statement runs. Models do not exist yet, and what an
+    /// equation permits depends on the type of the model that contains it.
+    early: bool,
 }
 
 impl Whole<'_> {
@@ -365,6 +371,9 @@ impl Whole<'_> {
         if attr.is_empty() && rt.params.contains_key(name) {
             return self.key(args, false).map(|_| ());
         }
+        if self.early && rt.program.names.contains_key(name) {
+            return Ok(());
+        }
         let model = !attr.is_empty() && rt.models.list.contains_key(name);
         if model && !args.is_empty() {
             return Err(Diagnostic::eval(
@@ -386,7 +395,10 @@ impl Whole<'_> {
     }
 
     fn field(&mut self, r: &Reference, fields: &Fields) -> Result<()> {
-        if self.equation && r.attr.is_empty() {
+        if self.early && self.equation && r.attr.is_empty() && !fields.equation {
+            return self.key(&r.args, false).map(|_| ());
+        }
+        if self.equation && r.attr.is_empty() && !self.early {
             return Err(crate::generate::endogenous(r));
         }
         self.rt.readable(r, fields)?;
@@ -416,6 +428,9 @@ impl Whole<'_> {
             ("mapval", _) if args.len() != 1 => {
                 return Err(Diagnostic::eval(line, "mapval() expects 1 argument(s)"));
             }
+            _ if self.early && (crate::grid::function(name) || name == "readycollect") => {
+                return Ok(());
+            }
             ("readycollect", _) => {
                 crate::grid::ready_operand(self.rt, args, line)?;
                 if self.equation {
@@ -444,7 +459,7 @@ impl Whole<'_> {
             if args.len() != n {
                 return Err(count(name, &n.to_string(), args.len(), line));
             }
-            if self.equation {
+            if self.equation && !self.early {
                 return Err(Diagnostic::eval(
                     line,
                     format!("{name}() cannot be used in an equation"),

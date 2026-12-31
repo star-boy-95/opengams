@@ -1231,5 +1231,64 @@ class WhatToWriteInstead(unittest.TestCase):
         self.assertEqual([round(ctx.params[n].get(()), 6) for n in "abc"], [1.0, 2.0, 5.0])
 
 
+@unittest.skipUnless(RUST, "the Python engine finds these mistakes only when a statement runs or a model is solved")
+class CompileTimeChecks(unittest.TestCase):
+    """GAMS compiles the whole program first. Error 149, "Uncontrolled set entered as constant", and error 140,
+    "Unknown symbol", are in the example of the option multiPass:
+    https://www.gams.com/latest/docs/UG_GamsCall.html#GAMSAOmultipass"""
+
+    HEAD = ("Set i / a, b /, j / c, d /, k(i) / a /; Alias (i,ii); Singleton Set one(i) / a /;\n"
+            "Parameter p(i) / a 1, b 2 /, q(j) / c 1 /; Scalar s / 1 /;\n"
+            "Variables x(i), z; Equations e(i), o;\n")
+
+    WRONG = (
+        ("e(i).. x(i) =e= p(ii);", "Uncontrolled set/index 'ii'"),
+        ("e(i).. x(i) =e= p(i+1) + p(ii-1);", "'ii'"),
+        ("e(i).. x(i) =e= sum(i, p(i));", "Duplicate controlling index 'i'"),
+        ("e(i).. x(i) =e= nn(i);", "Undeclared symbol 'nn'"),
+        ("e(i)$(ord(ii) > 1).. x(i) =e= 1;", "ord(ii)"),
+        ("o.. z =e= x('a')$sameas(i,'a');", "Uncontrolled set/index 'i'"),
+        ("o.. z =e= power(2);", "power() expects 2"),
+        ("o.. z =e= x.zz('a');", "'.zz'"),
+        ("o.. z =e= i.val;", "not currently controlled"),
+        ("o.. z =e= e(i);", "without an attribute"),
+        ("if(0, s = p(i));", "Uncontrolled set/index 'i'"),
+        ("loop(i$0, s = q(j));", "Uncontrolled set/index 'j'"),
+        ("loop(i$0, loop(i, s = 1));", "Duplicate controlling index 'i'"),
+        ("while(0, p(i) = p(ii));", "Uncontrolled set/index 'ii'"),
+        ("o.. z =e= 1; Model m / o /; if(0, solve m using lp minimizing s);", "Objective variable 's'"),
+        ("o.. z =e= 1; Model m / o /; if(0, solve m using lp minimizing x);", "scalar variable"),
+        ("Model m / o, qq /;", "lists 'qq'"),
+        ("Model m / o, p /;", "lists 'p'"),
+    )
+
+    def test_mistakes_in_what_never_runs(self):
+        for source, message in self.WRONG:
+            for check_only in (False, True):
+                with self.subTest(source=source, check_only=check_only), self.assertRaises(OpenGAMSError) as caught:
+                    run_gams(self.HEAD + source, check_only=check_only)
+                self.assertIn(message, str(caught.exception))
+                self.assertIn("line 4", str(caught.exception))
+
+    def test_nothing_runs_before(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(EvaluationError):
+                run_gams(self.HEAD + "execute_unload 'a.gdx', p;\ne(i).. x(i) =e= p(ii);", base_dir=folder)
+            self.assertEqual(os.listdir(folder), [])
+
+    def test_valid_programs(self):
+        for source in (
+            "e(i).. x(i) =e= sum(k(ii), p(ii)) + p(one) + sum(i.local, p(i));",
+            "e(k(i)).. x(i) =e= p(k) + sum((ii,j)$q(j), p(ii)*q(j));",
+            "e(i)$p(i).. x(i) =e= ifthen(sameas(i,'a'), 1, i.ord + card(j));",
+            "o.. z =e= sign(z) + floor(z);",  # refused at a solve, not before
+            "Set u, w(*,*); loop(i$0, u(i) = yes; w(i,'z') = yes); o.. z =e= sum(u, 1) + sum(w(i,ii), 1);",
+            "Model m / o /; o.. z =e= 1; loop(j$0, solve m using lp minimizing z; s = m.modelStat; abort$(m.numEqu > 7) 'x');",
+            "Model m / all, late /; Equation late; late.. z =e= 1;",
+        ):
+            with self.subTest(source=source):
+                run_gams(self.HEAD + source)
+
+
 if __name__ == "__main__":
     unittest.main()

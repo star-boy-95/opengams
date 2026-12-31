@@ -287,6 +287,7 @@ impl<'a> Runtime<'a> {
                 .map(|(k, v)| (k.clone(), v.snapshot(&self.labels, self.options.packed)))
                 .collect();
         }
+        self.check_program()?;
         let execution = self.execute_statements();
         // Keep output explaining a runtime error, without replacing the
         // original error if a deferred write itself fails. An engine gap
