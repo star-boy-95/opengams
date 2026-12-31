@@ -12,20 +12,18 @@ Seconds for the whole command `opengams run`, on one Linux server:
 
 | Model | Solves | 0.7.3, Python (default then) | 0.7.3, Rust | 0.8.0, Rust (default now) |
 | --- | ---: | ---: | ---: | ---: |
-| CGE model, 14 sectors (`MCP`) | 4 | 2.8 | 1.2 | 0.9 |
-| CGE model over 10 years (`MCP`) | 20 | 2.2 | 1.1 | 0.7 |
-| CGE model over 30 years (`CNS`) | 60 | 2.7 | 1.0 | 1.2 |
-| Input-output model, 60 sectors (`LP`) | 64 | 3.4 | 1.1 | 0.7 |
-| Trade between 20 regions, gravity (`MCP`) | 2 | 3.4 | 0.6 | 0.3 |
-| Balancing an accounting matrix, cross entropy (`NLP`) | 3 | 0.7 | 0.6 | 0.3 |
-| Growth model, 300 periods (`NLP`) | 1 | 1.0 | 1.0 | 0.3 |
-| DICE 2013 (`NLP`) | 3 | 3.8 | 3.3 | 2.1 |
-| DICE 2016 (`NLP`) | 4 | 4.0 | 2.0 | 4.7 |
-| PyDICE 2023 (`NLP`) | 4 | 7.1 | 3.3 | 7.2 |
+| CGE model, 14 sectors (`MCP`) | 4 | 2.3 | 0.8 | 0.8 |
+| CGE model over 10 years (`MCP`) | 20 | 1.8 | 0.7 | 0.7 |
+| CGE model over 30 years (`CNS`) | 60 | 2.4 | 0.7 | 1.2 |
+| Input-output model, 60 sectors (`LP`) | 64 | 2.9 | 0.8 | 0.7 |
+| Trade between 20 regions, gravity (`MCP`) | 2 | 3.1 | 0.4 | 0.3 |
+| Balancing an accounting matrix, cross entropy (`NLP`) | 3 | 0.5 | 0.3 | 0.3 |
+| Growth model, 300 periods (`NLP`) | 1 | 0.7 | 0.7 | 0.3 |
+| DICE 2013 (`NLP`) | 3 | 3.4 | 2.9 | 2.1 |
+| DICE 2016 (`NLP`) | 4 | 3.4 | 1.6 | 4.4 |
+| PyDICE 2023 (`NLP`) | 4 | 6.4 | 2.8 | 6.9 |
 
-On this server, every run now starts about 0.3 seconds sooner. In our test, that alone made most small programs faster.
-
-**If you used the Rust engine of 0.7.3 before, solves can take longer**, because 0.8.0 checks more and tries to improve the optimum. Often this is a fraction of a second, but DICE 2016 and PyDICE take more than twice as long. Models that stay without a confirmed answer can also take longer. Times depend on the model, the output, the computer and the solver.
+**If you used the Rust engine of 0.7.3 before, some models now take longer**, because 0.8.0 checks more and tries to improve the optimum. Most small programs of our tests took a little less time than before. DICE 2016 and PyDICE take more than twice as long. Models that stay without a confirmed answer can also take longer. Times depend on the model, the output, the computer and the solver.
 
 ### Memory
 
@@ -157,7 +155,7 @@ With `OPENGAMS_BACKEND=rust`, any unsupported feature stops with an error (and u
 - **Very large market models.** Linear complementarity models (`MCP`) with more than 2,000 pairs and many variables at bounds may not be solved. The public coal market model COALMOD-World, with 10,311 pairs, ended with status 6 after a minute. Set initial levels from a smaller version of the model or a nearby scenario, and check the solve and model statuses before you use the results.
 - **Very large units.** Levels above about 1e9 are often solved, but not always, and can take until the time limit: for example growth models over 300 periods, or large accounting tables with every cell filled. Climate models in single dollars often end with status 7. Count money in millions.
 - **No fixed price in a large model.** An economy with 250 sectors, a welfare objective and no fixed price ended with status 7 after a minute. Fix one price, the [numeraire](GETTING_STARTED.md#if-a-nonlinear-model-does-not-solve).
-- **A last period without a limit.** In a model over time, an equation such as `r(t+1) =e= r(t) - q(t)` does not limit `q` in the last period. If the objective rewards `q`, it can grow without end there. Two resource models over 250 periods then ended with status 7 and a last `q` above 1e20, after 2 to 3 seconds instead of the 1.4 of the Rust engine of 0.7.3. With an upper bound on `q`, or with `q` fixed in the last period, both were solved at once. If you see such a level, look for the missing limit.
+- **A last period without a limit.** In a model over time, an equation such as `r(t+1) =e= r(t) - q(t)` does not limit `q` in the last period. If the objective rewards `q`, it can grow without end there. Two resource models over 250 periods then ended with status 7 and a last `q` above 1e20, after 2 to 3 seconds instead of the 1.1 of the Rust engine of 0.7.3. With an upper bound on `q`, or with `q` fixed in the last period, both were solved at once. If you see such a level, look for the missing limit.
 - **Scenarios that are impossible.** If a scenario has no solution, the engine searches longer than the Rust engine of 0.7.3 before it gives up. A small CGE model with a spending target that cannot be reached took 10 seconds instead of 2 for three solves. [Start every scenario from the base solution](GETTING_STARTED.md#if-a-nonlinear-model-does-not-solve), so that the next one is not lost too.
 - **Switches with a "big M".** Debt or tax rules written with binary variables and a very large constant can end without a confirmed solution. Count in millions and leave `optCr` at its default. A debt rule over 40 years stayed open in single dollars and with `option optcr = 0;`, and was solved at once in millions with the default. Keep the constant as small as the model allows, but not smaller: a constant that is too small forbids right solutions, and the model can become infeasible.
 - **Accounting tables whose totals do not agree.** If row and column totals differ by a small amount, the search can run until the time limit. Compare the sums of the totals before you balance the table.
