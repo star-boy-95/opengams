@@ -133,6 +133,10 @@ pub(crate) struct System {
     /// took since.
     before: f64,
     searched: f64,
+    /// Seconds after `started` at which the check of the last point began.
+    checked: f64,
+    /// Seconds that its factorizations took.
+    factored: std::cell::Cell<f64>,
     limit: Options,
     pub(crate) iterations: i32,
     disputed: bool,
@@ -246,6 +250,8 @@ impl System {
             started: Instant::now(),
             before: 0.,
             searched: 0.,
+            checked: 0.,
+            factored: Default::default(),
             limit,
             iterations: 0,
             disputed: false,
