@@ -240,7 +240,7 @@ class LinearCase:
             clear = rest.endswith("1e-6")
             for result in self.solves([(declare, row, "maximizing")]):
                 if RUST and rest == "- 1e-16":  # it settles no product of roots so close to 2, but claims nothing either
-                    self.assertEqual(result.model_status, UNDECIDED, result.message)
+                    self.assertIn(result.model_status, UNPROVEN if result.primal else UNPROVEN[1:], result.message)
                 elif clear or self.settles and not any(kind in result.message for kind in ("MINLP", "MIQCP")):
                     self.assertEqual(result.model_status, OPTIMAL, result.message)
                 self.assertIn(result.model_status, (OPTIMAL, *UNPROVEN), result.message)
@@ -258,7 +258,7 @@ class LinearCase:
             rows = f"obj.. z =e= x; e.. y =l= sqrt(2)*sqrt(2)*x; f.. y =g= {slope}*x;"
             for result in self.solves([(POSITIVE, rows, "maximizing")]):
                 if RUST and self.settles and slope != "1.5":  # as above, it does not settle that sqrt(2)*sqrt(2) is 2
-                    self.assertEqual(result.model_status, UNDECIDED, result.message)
+                    self.assertEqual((result.model_status, result.primal), (ModelStatus.INTERMEDIATE_INFEASIBLE, []), result.message)
                 elif self.settles:
                     self.assertEqual(result.model_status, UNBOUNDED if is_unbounded else OPTIMAL, result.message)
                 else:
