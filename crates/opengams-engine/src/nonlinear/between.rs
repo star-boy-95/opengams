@@ -207,6 +207,18 @@ pub(crate) fn settled(
     if holds(p, x) {
         return Some(Between::plain(x.to_vec()));
     }
+    hidden(p, x, line, near, room, holds)
+}
+
+/// The solution beside a point that is none itself.
+pub(crate) fn hidden(
+    p: &Problem,
+    x: &[f64],
+    line: usize,
+    near: f64,
+    room: f64,
+    holds: impl Fn(&Problem, &[f64]) -> bool,
+) -> Option<Between> {
     let rows: Vec<_> = p.rows.iter().filter(|r| r.sense == "e").collect();
     let at = beside(p, &rows, line, x, near)?;
     (at.inside(p, room) && holds(&at.model(p), &at.x)).then_some(at)

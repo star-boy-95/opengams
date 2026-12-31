@@ -46,6 +46,10 @@ pub(super) fn settled(p: &Problem, x: &[f64], line: usize, near: f64) -> Option<
     between::settled(p, x, line, near, TOL, |p, x| solved(p, x).unwrap_or(false))
 }
 
+fn hidden(p: &Problem, x: &[f64], line: usize, near: f64) -> Option<Between> {
+    between::hidden(p, x, line, near, TOL, |p, x| solved(p, x).unwrap_or(false))
+}
+
 fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
     check_rows(p, x, None)
 }
@@ -265,7 +269,7 @@ pub(crate) fn builtin(p: &Problem, s: &Solve, remaining: Option<(i32, f64)>) -> 
             Verdict::Undefined => (12, 5),
         };
         let at = (result.model_status != 16)
-            .then(|| settled(p, &result.primal, s.line, newton::NEAR))
+            .then(|| hidden(p, &result.primal, s.line, newton::NEAR))
             .flatten();
         if let Some(at) = at {
             (result.model_status, result.solve_status) = (16, 1);
@@ -293,8 +297,11 @@ pub(super) fn finish(
 ) -> Result<Solution> {
     // Where rounding hides a solution, the search can end there with any
     // code: too small a step, a limit, or no way to a smaller residual.
+    // The check of a large system takes a while, so it runs only once.
+    let checked = check(p, &c.primal);
     if c.primal.len() == p.cols.len()
-        && let Some(at) = settled(p, &c.primal, s.line, newton::NEAR).filter(Between::refined)
+        && !matches!(checked, Ok(Verdict::Solved))
+        && let Some(at) = hidden(p, &c.primal, s.line, newton::NEAR).filter(Between::refined)
     {
         return Ok(Solution {
             solver: "ipopt".into(),
@@ -308,7 +315,7 @@ pub(super) fn finish(
         });
     }
     let (model_status, solve_status) = match c.status {
-        0 | 1 | 6 => match check(p, &c.primal)? {
+        0 | 1 | 6 => match checked? {
             Verdict::Solved => (16, 1),
             Verdict::UnverifiedSlope => (7, 4),
             _ if c.status == 1 => (7, 4),
