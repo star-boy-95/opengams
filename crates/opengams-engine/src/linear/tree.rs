@@ -15,7 +15,7 @@ use crate::results::Solution;
 use crate::scaling::Scales;
 use num_traits::{ToPrimitive, Zero};
 use opengams_native::Session;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// What the signed objective of every point has to satisfy.
 pub(super) enum Goal {
@@ -44,6 +44,9 @@ impl Goal {
         }
     }
 }
+
+/// The longest search for exact prices that prove a node infeasible.
+const EXACT: Duration = Duration::from_secs(5);
 
 pub(super) struct Limit {
     pub nodes: usize,
@@ -171,7 +174,7 @@ impl Search {
             work += size * f64::from(out.iterations.max(10));
             match out.model_status {
                 1 => (),
-                4 if self.contradicts(&bounds).is_some() => continue,
+                4 if self.contradicts(&bounds, limit.until).is_some() => continue,
                 _ => return Outcome::Failed,
             }
             if self.reaches(goal, &out).is_some() {
@@ -220,14 +223,14 @@ impl Search {
         goal.met(&cert.bound(out)?).then_some(())
     }
 
-    fn contradicts(&mut self, bounds: &[(f64, f64)]) -> Option<()> {
+    fn contradicts(&mut self, bounds: &[(f64, f64)], until: Option<Instant>) -> Option<()> {
         if self.violations.is_none() {
             self.violations = Some(violations(&self.lp.p, &self.lp.s)?);
         }
         let trial = self.violations.as_mut()?;
         let mut all: Bounds = trial.p.cols.iter().map(|v| (v.lo, v.up)).collect();
         all[1..=bounds.len()].copy_from_slice(bounds);
-        if trial.positive(&all, self.exact).is_some() {
+        if trial.positive(&all, self.exact, until).is_some() {
             return Some(());
         }
         // Rounded prices prove nothing beside a column without a bound.
@@ -238,15 +241,20 @@ impl Search {
 }
 
 /// Every point violates some row: the least sum of all violations is
-/// certainly positive.
-pub(super) fn infeasible(p: &Problem, s: &Solve) -> Option<()> {
+/// certainly positive. After the time the question stays open.
+pub(super) fn infeasible(p: &Problem, s: &Solve, until: Option<Instant>) -> Option<()> {
     let mut trial = violations(p, s)?;
     let bounds: Bounds = trial.p.cols.iter().map(|v| (v.lo, v.up)).collect();
-    trial.positive(&bounds, !irrational(p))
+    trial.positive(&bounds, !irrational(p), until)
 }
 
 impl Relaxation {
-    fn positive(&mut self, bounds: &[(f64, f64)], exact: bool) -> Option<()> {
+    fn positive(
+        &mut self,
+        bounds: &[(f64, f64)],
+        exact: bool,
+        until: Option<Instant>,
+    ) -> Option<()> {
         let out = self.solve(bounds).filter(|out| out.model_status == 1)?;
         let bound = self.program.lower_bound(&out.duals);
         if bound.is_some_and(|b| b > 0.) {
@@ -256,7 +264,10 @@ impl Relaxation {
         // cycle such as u1 < u2 < u1 only exact ones cancel.
         let least = out.objective.filter(|z| exact && *z > 0.)?;
         let cert = Certificate::new(&self.p, false, least)?;
-        (cert.bound(&out)? > Q::zero()).then_some(())
+        // Exact fractions can grow long in a general matrix.
+        let most = Instant::now() + EXACT;
+        let until = Some(until.map_or(most, |t| t.min(most)));
+        (cert.bound_until(&out, until)? > Q::zero()).then_some(())
     }
 }
 

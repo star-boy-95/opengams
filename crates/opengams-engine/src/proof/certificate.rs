@@ -24,17 +24,23 @@ use crate::results::Solution;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::time::Instant;
 
 type Line = BTreeMap<usize, Q>;
+
+fn late(until: Option<Instant>) -> bool {
+    until.is_some_and(|t| Instant::now() >= t)
+}
 
 /// Find one exact solution using sparse elimination. Missing unknowns are
 /// zero. A fill or precision budget stops proof attempts on pathological
 /// matrices. No partial result may be used as a certificate.
 pub(crate) fn solve(equations: Vec<(Line, Q)>) -> Option<Line> {
-    eliminate(equations, false)
+    eliminate(equations, false, None)
 }
 
-fn eliminate(mut equations: Vec<(Line, Q)>, first: bool) -> Option<Line> {
+/// Nothing found after `until`. A single elimination can take long.
+fn eliminate(mut equations: Vec<(Line, Q)>, first: bool, until: Option<Instant>) -> Option<Line> {
     let mut users = BTreeMap::<usize, BTreeSet<usize>>::new();
     let mut queue = BinaryHeap::new();
     let mut work = 0usize;
@@ -49,6 +55,9 @@ fn eliminate(mut equations: Vec<(Line, Q)>, first: bool) -> Option<Line> {
     while let Some(Reverse((count, i))) = queue.pop() {
         if used[i] || count != equations[i].0.len() {
             continue;
+        }
+        if late(until) {
+            return None;
         }
         used[i] = true;
         let (mut row, mut rhs) = std::mem::take(&mut equations[i]);
@@ -396,12 +405,17 @@ impl Certificate {
 
     /// The exact lower bound on the signed objective from a solver's prices.
     pub(crate) fn bound(&self, out: &Solution) -> Option<Q> {
+        self.bound_until(out, None)
+    }
+
+    /// The same, or a weaker bound or none after the time.
+    pub(crate) fn bound_until(&self, out: &Solution, until: Option<Instant>) -> Option<Q> {
         let point: Vec<Q> = out
             .primal
             .iter()
             .map(|&v| rational(v))
             .collect::<Option<_>>()?;
-        self.lower_bound(&point, &out.duals)
+        self.lower_bound(&point, &out.duals, until)
     }
 
     /// The largest signed objective below a value that the model can have,
@@ -687,7 +701,7 @@ impl Certificate {
             .map(|&v| rational(v))
             .collect::<Option<_>>()?;
         if !self.strict
-            && let Some(bound) = self.lower_bound(&point, &out.duals)
+            && let Some(bound) = self.lower_bound(&point, &out.duals, None)
             && self.closes(&(&self.sign * point.first()?), &bound)
         {
             return Some(bound);
@@ -696,7 +710,7 @@ impl Certificate {
         // Another point has another value. The gap that the first one may
         // have can be far too wide for it.
         let moved = Self::new(p, self.sign.is_negative(), x.first()?.to_f64()?)?;
-        let bound = moved.lower_bound(&x, &out.duals)?;
+        let bound = moved.lower_bound(&x, &out.duals, None)?;
         if !moved.closes(&(&self.sign * x.first()?), &bound) {
             return None;
         }
@@ -1072,7 +1086,7 @@ mod tests {
         };
         for (price, valid) in [(1e12, false), (1., true)] {
             let cert = cert(price);
-            let bound = cert.lower_bound(&[q(0), q(0)], &[1., price]).unwrap();
+            let bound = cert.lower_bound(&[q(0), q(0)], &[1., price], None).unwrap();
             assert_eq!(cert.closes(&q(0), &bound), valid, "{bound}");
         }
     }

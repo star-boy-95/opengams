@@ -132,7 +132,7 @@ impl Certificate {
             fixed: Some(one),
             loose,
         };
-        for (mut found, _) in system.candidates(&steps) {
+        for (mut found, _) in system.candidates(&steps, None) {
             if found.get(&one).is_some_and(One::is_one) {
                 let mut x = ends.clone();
                 for (j, end) in x.iter_mut().enumerate() {

@@ -117,7 +117,7 @@ fn confirm_written(
     };
     let integer = p.cols.iter().any(|v| v.integer);
     let infeasible = matches!(out.model_status, 4 | 10);
-    let mut confirmed = infeasible && tree::infeasible(p, s).is_some()
+    let mut confirmed = infeasible && tree::infeasible(p, s, deadline(p, start).until).is_some()
         || crate::proof::certificate::confirms_source(p, s.maximize, out).is_some()
         // One relaxation settles a claim without an integrality gap. For
         // the others repeat the whole proof on a weaker model, which has
@@ -314,7 +314,7 @@ fn unproven(out: &mut Solution) {
 /// operates on the continuous relaxation. Its infeasibility rules out
 /// integer points too. A rational ray can take integral steps after
 /// multiplying by a common denominator, provided its base is integral.
-fn confirm_negative(p: &Problem, s: &Solve, claim: u8) -> bool {
+fn confirm_negative(p: &Problem, s: &Solve, claim: u8, start: std::time::Instant) -> bool {
     use crate::proof::exact_lp::{self, Verdict};
     if claim == 3 && ray::unbounded(p, s) {
         return true;
@@ -322,7 +322,9 @@ fn confirm_negative(p: &Problem, s: &Solve, claim: u8) -> bool {
     let Some(certificate) = Certificate::new(p, s.maximize, 0.) else {
         return false;
     };
-    if claim != 3 && (tree::infeasible(p, s).is_some() || certificate.infeasible()) {
+    if claim != 3
+        && (tree::infeasible(p, s, deadline(p, start).until).is_some() || certificate.infeasible())
+    {
         return true;
     }
     if !small_problem(p) {
@@ -362,7 +364,7 @@ fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<(Solution, b
     let start = std::time::Instant::now();
     let mut out = raw(p, s, interface)?;
     if matches!(out.model_status, 3 | 4 | 10)
-        && (crate::proof::changed(p, &[])? || !confirm_negative(p, s, out.model_status))
+        && (crate::proof::changed(p, &[])? || !confirm_negative(p, s, out.model_status, start))
     {
         unproven(&mut out);
     }

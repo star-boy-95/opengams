@@ -419,7 +419,7 @@ pub(crate) fn confirms(p: &Problem, maximize: bool, out: &Solution) -> Option<()
             .map(|&x| rational(x))
             .collect::<Option<Vec<_>>>()
             && cert
-                .lower_bound(&point, &prices)
+                .lower_bound(&point, &prices, None)
                 .is_some_and(|lower| lower >= *target)
         {
             return Some(());
