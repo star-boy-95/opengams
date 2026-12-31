@@ -17,7 +17,7 @@ const WORK: usize = 400_000_000;
 const DIGITS: f64 = 1e6;
 
 /// A row without its fixed columns.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Line {
     terms: Vec<(usize, Ball)>,
     value: Ball,
@@ -198,19 +198,39 @@ pub(crate) fn agree(p: &Problem, x: &[f64]) -> Option<bool> {
             users.entry(j).or_default().push(i);
         }
     }
-    let mut order = BTreeSet::new();
+    let mut matter = BTreeSet::new();
     while let Some(i) = open.pop() {
-        if order.insert((lines[i].0 != "e", lines[i].1.terms.len(), i)) {
+        if matter.insert(i) {
             for j in lines[i].1.terms.iter().map(|(j, _)| j) {
                 open.extend(users.get_mut(j).map(std::mem::take).unwrap_or_default());
             }
         }
     }
+    let mut lines: Vec<_> = matter
+        .into_iter()
+        .map(|i| std::mem::take(&mut lines[i]))
+        .collect();
+    // An inequality may have some slack, so the equations come first. But
+    // along a chain that grows, a short row can keep the digits which a
+    // long one loses. Either order is a complete check.
+    lines.sort_by_key(|(sense, line)| (*sense != "e", line.terms.len()));
+    let first = consistent(&lines, x, movable);
+    if first == Some(true) {
+        return first;
+    }
+    lines.sort_by_key(|(_, line)| line.terms.len());
+    consistent(&lines, x, movable)
+}
+
+/// Whether the rows, taken in this order, agree at the point.
+fn consistent(
+    lines: &[(&'static str, Line)],
+    x: &[f64],
+    movable: impl Fn(usize) -> bool,
+) -> Option<bool> {
     let mut count: HashMap<usize, usize> = HashMap::new();
-    for &(.., i) in &order {
-        for &j in lines[i].1.terms.iter().map(|(j, _)| j) {
-            *count.entry(j).or_default() += 1;
-        }
+    for (j, _) in lines.iter().flat_map(|(_, line)| &line.terms) {
+        *count.entry(*j).or_default() += 1;
     }
     let mut solved = Solved {
         rows: Vec::new(),
@@ -218,8 +238,8 @@ pub(crate) fn agree(p: &Problem, x: &[f64]) -> Option<bool> {
         slopes: vec![Ball::default(); x.len()],
         work: 0,
     };
-    for (.., i) in order {
-        let (sense, mut line) = std::mem::take(&mut lines[i]);
+    for (sense, line) in lines {
+        let mut line = line.clone();
         solved.reduce(&mut line, x)?;
         let free = || line.terms.iter().filter(|(j, _)| movable(*j));
         let largest = free().fold(0f64, |m, (_, a)| m.max(a.mid.abs()));
@@ -239,7 +259,7 @@ pub(crate) fn agree(p: &Problem, x: &[f64]) -> Option<bool> {
                 line.allowed += 1e-9 * (a.mid * x[j]).abs();
             }
         }
-        let miss = match sense {
+        let miss = match *sense {
             "l" => line.value.mid,
             "g" => -line.value.mid,
             _ => line.value.mid.abs(),
