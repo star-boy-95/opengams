@@ -259,7 +259,7 @@ impl Search<'_> {
         {
             first = third;
         }
-        if second.model_status == 7 && matches!(first.model_status, 5 | 6 | 12 | 14) {
+        if says_more(self.s, &second, &first) {
             second.iterations = first.iterations;
             return Ok(second);
         }
@@ -317,9 +317,50 @@ impl Search<'_> {
     }
 }
 
+/// Whether the unconfirmed point of the other solver says more than the
+/// result of the first one. That may be not feasible, or a limit may have
+/// ended its search at a point that is not better.
+fn says_more(s: &Solve, second: &Solution, first: &Solution) -> bool {
+    let sign = if s.maximize { -1. } else { 1. };
+    let not_worse = || match (second.objective, first.objective) {
+        (Some(second), Some(first)) => sign * second <= sign * first,
+        _ => false,
+    };
+    second.model_status == 7
+        && match (first.model_status, first.solve_status) {
+            (5 | 6 | 12 | 14, _) => true,
+            (7, 2) => second.solve_status == 1 && not_worse(),
+            _ => false,
+        }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{Job, run};
+
+    #[test]
+    fn a_limit_does_not_hide_the_better_point_of_the_other_solver() {
+        let end = |model_status, solve_status, objective| super::Solution {
+            model_status,
+            solve_status,
+            objective: Some(objective),
+            ..Default::default()
+        };
+        let s = |maximize| super::Solve {
+            name: "m".into(),
+            line: 1,
+            kind: "nlp".into(),
+            objective: "z".into(),
+            maximize,
+        };
+        let (limit, normal) = (end(7, 2, -4e-10), end(7, 1, 3e-3));
+        assert!(super::says_more(&s(true), &normal, &limit));
+        assert!(!super::says_more(&s(false), &normal, &limit));
+        assert!(!super::says_more(&s(true), &normal, &end(7, 4, -4e-10)));
+        assert!(!super::says_more(&s(true), &end(7, 4, 3e-3), &limit));
+        assert!(super::says_more(&s(false), &normal, &end(12, 2, -1.)));
+        assert!(!super::says_more(&s(true), &end(12, 2, 1.), &end(5, 1, 0.)));
+    }
 
     #[test]
     fn convex_quadratic_on_a_simplex_has_a_confirmed_minimum() {
