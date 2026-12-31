@@ -18,6 +18,8 @@ const SAME: f64 = 1e-6;
 const AGAIN: i32 = 300;
 /// The part of its own size by which rounding may move a price.
 const LOST: f64 = 0.1;
+/// The part of the terms of a slope that is no price of a bound.
+const IDLE: f64 = 1e-9;
 /// Seconds for more digits of a point that is accepted already.
 const LONGER: f64 = 10.;
 /// Digits of its levels that any row may miss.
@@ -289,6 +291,9 @@ pub(super) struct Found {
     pub noise: Vec<f64>,
     /// What counts as large for a level of 0.
     pub room: Vec<f64>,
+    /// Columns without a price at a bound or in any row. Another level may
+    /// be as good.
+    idle: Vec<bool>,
     pub iterations: i32,
 }
 
@@ -777,6 +782,16 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
     let pattern = &search.system.problem.jacobian;
     let size = terms(pattern, &at.jacobian, &at.x, at.values.len());
     let room = room(pattern, &at.jacobian, &size, n);
+    let mut priced = vec![0f64; n];
+    for (&[i, j], g) in pattern.iter().zip(&at.jacobian) {
+        priced[j as usize] += (g * at.prices[i as usize]).abs();
+    }
+    let idle = (0..n)
+        .map(|j| {
+            let free = priced[j] * search.unit[j] <= IDLE;
+            free || search.held[j].is_some() && at.slopes[j].abs() <= IDLE * priced[j]
+        })
+        .collect();
     let multipliers = at.prices.iter().map(|m| zero(m, -sign * 0.)).collect();
     Some(Found {
         candidate: Candidate {
@@ -790,6 +805,7 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
         },
         noise,
         room,
+        idle,
         iterations: system.iterations,
     })
 }
@@ -1199,9 +1215,23 @@ fn as_good(s: &Solve, new: &[f64], old: &[f64]) -> bool {
 
 /// The second value says whether the search confirms the point.
 fn nearest(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> (Solution, bool) {
-    let Some(found) = beside(p, s, &first, seconds) else {
+    let Some(mut found) = beside(p, s, &first, seconds) else {
         return (first, false);
     };
+    // Of several equally good solutions the first one stays: these columns
+    // keep their levels, and the others are searched again.
+    let same = |j: usize| {
+        let (new, old) = (found.candidate.primal[j], first.primal[j]);
+        (new - old).abs() <= SAME * new.abs().max(old.abs())
+    };
+    let mut kept = None;
+    for j in (1..p.cols.len()).filter(|&j| found.idle[j] && !same(j)) {
+        let q: &mut Problem = kept.get_or_insert_with(|| p.clone());
+        (q.cols[j].lo, q.cols[j].up) = (first.primal[j], first.primal[j]);
+    }
+    if let Some(other) = kept.and_then(|q| beside(&q, s, &first, seconds)) {
+        found = other;
+    }
     let size = first
         .primal
         .iter()
@@ -1255,6 +1285,25 @@ mod tests {
     fn levels(solve: &Value) -> Vec<f64> {
         let each = solve["primal"].as_array().unwrap().iter();
         each.map(|v| v.as_f64().unwrap_or(0.)).collect()
+    }
+
+    /// Stocks above what is needed cost nothing, so the start may stay.
+    #[test]
+    fn of_equally_good_solutions_the_first_one_stays() {
+        let source = "Set i/1*2/; Parameter a(i)/1 3e6,2 9e6/;
+             Positive Variables q(i), s(i); Variable z; Equations o,c,h(i);
+             o.. z =e= sum(i, q(i)*log(q(i)/a(i))); c.. sum(i, q(i)) =e= 1.8e7;
+             h(i).. s(i) =g= 0.1*q(i); q.lo(i) = 1; q.l(i) = a(i); s.l(i) = a(i);
+             s.up(i) = 1e3*a(i); Model m/all/; option nlp=ipopt;";
+        let once = format!("{source} Solve m using nlp minimizing z;");
+        // Without a search IPOPT's own levels are not known here, but no
+        // level may end on the row without a price.
+        let Some(s) = solve(&once) else { return };
+        let x = levels(&s);
+        assert_eq!(s["model_status"], 2, "{s}");
+        assert!((x[1] / 4.5e6 - 1.).abs() < 1e-6, "{x:?}");
+        assert!((x[2] / 13.5e6 - 1.).abs() < 1e-6, "{x:?}");
+        assert!(x[3] > 1.001 * 0.45e6 && x[4] > 1.001 * 1.35e6, "{x:?}");
     }
 
     /// The objective is right far earlier than the quantities.
