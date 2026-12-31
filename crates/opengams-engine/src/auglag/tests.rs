@@ -165,7 +165,7 @@ fn a_lost_linear_coefficient_blocks_both_verdicts() {
             "variable x; x.up=1; equation e; e..x=g={rhs}; model m/all/; solve m using nlp min x;"
         ));
         let r = &out["solves"][0];
-        assert_eq!(r["model_status"], 7, "{out}");
+        assert_eq!(r["model_status"], 6, "{out}");
         assert_eq!(r["solve_status"], 4);
     }
 }

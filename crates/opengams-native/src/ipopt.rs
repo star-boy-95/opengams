@@ -24,7 +24,7 @@ pub(super) fn lapack() -> Result<Option<(&'static crate::dense::Lapack, Session)
 }
 
 fn session(api: &'static Api) -> Result<Session> {
-    let busy = BUSY.lock().map_err(|_| "IPOPT session unavailable")?;
+    let busy = crate::turn::wait(|| BUSY.lock()).map_err(|_| "IPOPT session unavailable")?;
     Ok(Session::new(&api.runtimes, busy))
 }
 pub(super) fn ready() -> Result<()> {

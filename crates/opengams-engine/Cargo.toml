@@ -6,6 +6,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+amd = { version = "0.2.2", optional = true }
 miniz_oxide = "0.8"
 num-bigint = "0.4"
 num-integer = { version = "0.1", optional = true }
@@ -20,7 +21,7 @@ path = "src/main.rs"
 
 [features]
 default = ["native"]
-native = ["dep:opengams-native", "dep:num-integer"]
+native = ["dep:amd", "dep:opengams-native", "dep:num-integer"]
 
 [dependencies.opengams-native]
 path = "../opengams-native"

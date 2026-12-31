@@ -156,8 +156,13 @@ impl Matrix {
     fn choose(&self) -> Option<(usize, Option<usize>)> {
         let mut best: Option<Choice> = None;
         for (tried, &(_, i)) in self.lengths.iter().enumerate() {
-            let settled = best.is_some_and(|b| !b.0);
-            if tried >= if settled { 8 } else { 400 } {
+            // Several short rows can all need the same long partner.
+            // Taking that pair connects its entire neighbourhood. Keep
+            // looking if even the best stable pair is much wider than
+            // the next two rows. Small fronts cost little either way.
+            let width = (2 * self.rows[i].len()).max(32);
+            let settled = best.is_some_and(|b| !b.0 && b.2 <= width * width);
+            if tried >= 400 || tried >= 8 && settled {
                 break;
             }
             let Some((growth, fill, j)) = self.candidate(i) else {
@@ -343,6 +348,21 @@ mod tests {
             .enumerate()
             .flat_map(|(i, r)| (0..=i).map(move |j| (i, j, r[j])))
             .filter(|e| e.2 != 0.)
+    }
+
+    #[test]
+    fn short_rows_need_not_force_a_long_partner() {
+        // The first forty rows want to pivot with the central row.
+        // The next two can pivot on their own and create no fill.
+        let mut entries = vec![(42, 42, 1.)];
+        for i in 0..42 {
+            entries.push((i, i, if i < 40 { 1e-5 } else { 1. }));
+            entries.push((i, 42, 1.));
+        }
+        let f = factor(43, entries.into_iter(), || false).unwrap();
+        assert_eq!(f.negative, 1);
+        assert_eq!(f.pivots[0].at, (40, None));
+        assert_eq!(f.pivots[1].at, (41, None));
     }
 
     #[test]

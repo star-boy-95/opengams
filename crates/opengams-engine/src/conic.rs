@@ -6,6 +6,7 @@ mod cuts;
 mod proof;
 mod quadratic;
 use crate::ast::Solve;
+use crate::clock::Instant;
 use crate::error::{Diagnostic, Result, decided};
 use crate::generate::Problem;
 use crate::rational::Q;
@@ -14,7 +15,7 @@ use num_traits::{ToPrimitive, Zero};
 use opengams_native::Limits;
 use opengams_native::conic::{Cone, Conic, End, Point};
 use quadratic::{Poly, Reading};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn refused(message: String) -> Diagnostic {
     // As for every solver, this error has no place in the source.

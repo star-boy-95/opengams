@@ -183,7 +183,8 @@ class HandoffTests(WorkDir):
             with self.subTest(load=load):
                 ctx = self.run_gams(reader.format("blue, Green, red", load))
                 self.assertEqual(ctx.params["ok"].get(()), 4.0)
-                with self.assertRaisesRegex(OpenGAMSError, "acronym red is not declared"):
+                # At execution time the program itself names the missing acronym first
+                with self.assertRaisesRegex(OpenGAMSError, "acronym red is not declared|Undeclared symbol 'red'"):
                     self.run_gams(reader.format("green", load))
 
     def test_loaded_zero_replaces_the_data_of_a_scalar(self):

@@ -8,8 +8,8 @@ Prebuilt native [IPOPT](https://github.com/coin-or/Ipopt) shared libraries
 
 `opengams-ipopt` ships pure-Python discovery code alongside relocated native
 shared libraries in `opengams_ipopt/_libs/`. Wheels are tagged
-`py3-none-<platform>` (`macosx_14_0_arm64`, `manylinux_2_28_x86_64`,
-`manylinux_2_28_aarch64`, `win_amd64`), so a single platform wheel works across
+`py3-none-<platform>` (`macosx_14_0_arm64`, `macosx_11_0_x86_64`,
+`manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`, `win_amd64`), so a single platform wheel works across
 Python 3.10 through 3.15+ with zero C-API ABI coupling and zero runtime Python
 dependencies.
 

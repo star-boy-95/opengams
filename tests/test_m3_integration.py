@@ -20,7 +20,7 @@ import time
 import unittest
 from pathlib import Path
 
-from opengams import run_gams
+from opengams import _backend, run_gams
 from opengams.cli import main as cli_main
 from opengams.errors import EvaluationError, LexError, NotSupportedError, OpenGAMSError, ParseError
 from opengams.gdx.binary import GdxFile, write_gdx
@@ -31,6 +31,8 @@ from opengams.lang.external import fix_case, ignore_case
 from opengams.lang.parser import parse_gams
 from opengams.lang.preprocessor import preprocess_gams
 from opengams.studio.server import handle_export_request, handle_run_request
+
+RUST = _backend.select()[1] is not None  # the engine of run_gams here
 
 HAS_OPENPYXL = importlib.util.find_spec("openpyxl") is not None
 posix = unittest.skipIf(os.name == "nt", "POSIX shell commands")
@@ -434,6 +436,19 @@ class RuntimeLoadTests(DataCase):
             self.assertIn("nothing loaded", ctx.log[0])
             with self.assertRaisesRegex(OpenGAMSError, "error 141"):
                 self.run_gams(f"Scalar s,r; {load} 'data.gdx'; r=s;")
+
+    @unittest.skipUnless(RUST, "new features are only in the Rust engine")
+    def test_unload_lists_a_symbol_twice(self):
+        # PEP w-1 (https://www.pep-net.org) lists FishPMX twice. The file is the same with either meaning.
+        with tempfile.TemporaryDirectory() as folder:
+            ctx = run_gams("Scalar a / 1 /, b / 2 /; Variable x; x.l = 3;\nexecute_unload 'o.gdx', a, b, A, x, x.l;\n"
+                           "a = 0; x.l = 0; execute_load 'o.gdx', a, x;", base_dir=folder, allow_file_io=True)
+            self.assertEqual((ctx.params["a"].values[()], ctx.vars["x"].level[()]), (1.0, 3.0))
+            self.assertEqual([m for m in ctx.log if "twice" in m],
+                             ["Line 2: execute_unload lists A twice; the file contains it once"])
+            with self.assertRaises(OpenGAMSError) as caught:
+                run_gams("Scalar a / 1 /, b / 2 /;\nexecute_unload 'o.gdx', a, b=a;", base_dir=folder, allow_file_io=True)
+            self.assertEqual(caught.exception.line, 2)
 
     def test_unload_suffix_writes_all_fields(self):
         for suffix in ("l", "M", "lo", "up", "scale"):
@@ -930,7 +945,7 @@ class ExecuteTests(DataCase):
     @unittest.skipIf(HAS_OPENPYXL, "openpyxl is installed")
     def test_missing_openpyxl_is_named(self):
         Path(self.path("p.xlsx")).write_bytes(b"")
-        with self.assertRaisesRegex(LexError, r"pip install opengams\[excel\]"):
+        with self.assertRaisesRegex(LexError, r'pip install "opengams\[excel\]"'):
             self.pp("$call gdxxrw i=p.xlsx o=p.gdx par=p rng=A1\n", allow_exec=True)
 
 
@@ -1154,6 +1169,8 @@ class EmbeddedCodeTests(DataCase):
         ctx = self.run_gams(self.python("Set s; Parameter q(*);\n", (
             "x", "gams.set('s', ['fresh'])\ngams.set('q', [('new', 7)])")), allow_exec=True)  # as before
         self.assertEqual((ctx.sets["s"].elements, ctx.params["q"].values), ([("fresh",)], {("new",): 7}))
+        if RUST:  # new in the Rust engine; UG_EmbeddedCode, gams.set: "The attempt will result in an execution error"
+            self.assertRegex("\n".join(ctx.log), "did not have: 'fresh', 'new'. GAMS adds none at execution time")
 
 
 class CaseFallbackTests(DataCase):
@@ -1237,6 +1254,31 @@ class ManageWBCompileGate(unittest.TestCase):
         self.assertGreater(len(loads["is"]), 200)
         self.assertNotIn(" TOFP", {label for records in loads.values() for key in records for label in key})
         self.assertRegex(pre.text, r"(?i)kill=e_\w+")  # written by embedded code from gams.db
+
+
+@unittest.skipUnless(RUST, "new features are only in the Rust engine")
+class InvertTests(unittest.TestCase):
+    """The tool of GAMS for the inverse of a matrix. The first case is the example of its documentation."""
+
+    def test_both_commands(self):
+        data = ("Set i / i1*i3 /; Alias (i,j); Table a(i,j)\n    i1 i2 i3\ni1  1  2  3\ni2  1  3  4\ni3  1  4  3;\n"
+                "Parameter inva(i,j) / i1.i1 7 /, unit(i,j); execute_unload 'a.gdx', i, a;\n")
+        for command in ("executeTool.checkErrorLevel 'linalg.invert i a inva -gdxIn=a.gdx -gdxOut=b.gdx'; execute_load 'b.gdx', inva;",
+                        "executeTool 'linalg.invert i a inva';", "execute 'invert a.gdx i a b.gdx inva'; execute_load 'b.gdx', inva;",
+                        "execute '=invert a.gdx i a b.gdx inva'; execute_load 'b.gdx', inva;"):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as folder:
+                ctx = run_gams(data + command + " Alias (i,k); unit(i,j) = round(sum(k, a(i,k)*inva(k,j)), 12);", base_dir=folder, allow_exec=True)
+                self.assertEqual(ctx.params["unit"].values, {(x, x): 1.0 for x in ("i1", "i2", "i3")})
+                self.assertAlmostEqual(ctx.params["inva"].get(("i1", "i1")), 3.5, places=12)
+
+    def test_refusals(self):
+        data = "Set i / a, b /, k / c /; Parameter a(i,i) / a.a 1, a.b 2, b.a 2, b.b 4 /, b(i,i) / a.a 1 /, c(k,k) / c.c 1 /, v(i) / a 1 /;\n"
+        for command, message in (("linalg.invert i a b", "has no inverse"), ("linalg.invert k a b", "outside the set"),
+                                 ("invert i v b", "two dimensions"), ("invert i b", "write 'linalg.invert"),
+                                 ("invert k c b", "not in the domain"), ("linalg.eigenvalue i a v", "numpy")):
+            with self.subTest(command=command), self.assertRaises((EvaluationError, NotSupportedError)) as caught:
+                run_gams(data + f"executeTool '{command}';")
+            self.assertIn(message, str(caught.exception))
 
 
 if __name__ == "__main__":

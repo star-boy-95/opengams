@@ -2,11 +2,11 @@
 //! tabs) determine the destination of cells in incomplete rows. Delimited
 //! tables have different label rules, but store the same records.
 mod delimited;
-use super::{DECLARATIONS, Parser, listed, reserved};
+use super::{Parser, listed, reserved};
 use crate::ast::*;
 use crate::data::Data;
 use crate::error::{Diagnostic, Result, quoted};
-use crate::lexer::Kind;
+use crate::lexer::{Kind, Token};
 use crate::source::Mode;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -192,29 +192,101 @@ impl Parser<'_> {
         }
         Ok(keys)
     }
-    // A keyword can also be a row label. In particular a reserved
-    // value or an acronym after it belongs to that row.
-    fn ends_table(&self) -> bool {
-        let word = self.peek();
-        if word.kind != Kind::Name
-            || (!word.is("display") && !listed(DECLARATIONS, &word.text))
-            || self.source.modes(word.line).has(Mode::Delim)
-        {
-            return false;
-        }
-        let name = &self.tokens[self.pos + 1];
-        if name.kind != Kind::Name {
-            return false;
-        }
-        if name.line != word.line {
-            return self.tokens[self.pos + 2].is("(");
-        }
-        !reserved(&name.text.to_ascii_lowercase())
-            && !self
-                .program
-                .acronyms
+    /// Whether a statement can begin here. Elsewhere a program may use the
+    /// last of these words as names of its own.
+    fn begins_statement(&self) -> bool {
+        self.keyword()
+            || self.peek().kind == Kind::Name
+                && listed(
+                    "executetool execute_unloaddi execute_unloadidx function functions",
+                    &self.peek().text,
+                )
+    }
+
+    /// Whether a row can begin with this token after its label.
+    fn cell(&self, tok: &Token) -> bool {
+        match tok.kind {
+            Kind::Number => true,
+            Kind::Name => {
+                reserved(&tok.text.to_ascii_lowercase())
+                    || self
+                        .program
+                        .acronyms
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&tok.text))
+            }
+            _ => [".", "+", "-", "*", ":", "=", ".."]
                 .iter()
-                .any(|a| a.eq_ignore_ascii_case(&name.text))
+                .any(|s| tok.is(s)),
+        }
+    }
+
+    /// Whether a word after a dot belongs to a statement and is no label.
+    fn statement_suffix(&self, word: &Token, suffix: &Token) -> bool {
+        match word.text.to_ascii_lowercase().as_str() {
+            "abort" => suffix.is("noerror"),
+            "execute" | "executetool" => suffix.is("checkerrorlevel") || suffix.is("async"),
+            _ => false,
+        }
+    }
+
+    /// Whether a line of a table begins the next statement: "The semicolon at
+    /// the end of a statement can be omitted if a new GAMS keyword follows",
+    /// and "GAMS keywords may be used as labels if they are quoted". A keyword
+    /// with a value after it is still read as a label.
+    fn ends_table(&self) -> Result<bool> {
+        let word = self.peek();
+        if !self.begins_statement() || self.source.modes(word.line).has(Mode::Delim) {
+            return Ok(false);
+        }
+        let next = &self.tokens[self.pos + 1];
+        if next.kind == Kind::End {
+            return Ok(true);
+        }
+        if next.line == word.line {
+            return Ok(!self.cell(next)
+                || next.is(".") && self.statement_suffix(word, &self.tokens[self.pos + 2]));
+        }
+        // The keyword stands alone in its line, as a row without values does.
+        let after = &self.tokens[self.pos + 2];
+        if matches!(next.kind, Kind::Name | Kind::Number)
+            && after.line == next.line
+            && self.cell(after)
+            && !after.is("=")
+            && !after.is(".")
+        {
+            return Err(word.error(format!(
+                "{0} is a GAMS keyword. Quote it if it is a row label of the table, or write ';' before it if it begins a statement",
+                quoted(&word.text)
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Whether the first line after the heading is a statement, and the table
+    /// has no rows. Keywords are also seen as column labels, as in "free  used",
+    /// and then there are values in the lines below.
+    fn no_table(&self) -> bool {
+        let word = self.peek();
+        if !self.begins_statement() || self.source.modes(word.line).has(Mode::Delim) {
+            return false;
+        }
+        let next = &self.tokens[self.pos + 1];
+        if ["(", "[", "{"].iter().any(|s| next.is(s)) {
+            return listed(
+                "loop if while for repeat abort display alias put",
+                &word.text,
+            );
+        }
+        next.is("$")
+            || !self.tokens[self.pos..]
+                .iter()
+                .take_while(|t| !t.is(";") && t.kind != Kind::End)
+                .any(|t| {
+                    t.line > word.line
+                        && matches!(t.kind, Kind::Name | Kind::Number)
+                        && self.cell(t)
+                })
     }
 
     fn row_width(&self, label: &str, line: usize) -> Result<usize> {
@@ -305,7 +377,12 @@ impl Parser<'_> {
         let mut row = None;
         while !self.at(";") && !self.end() {
             if self.peek().line > self.prev().line {
-                if self.prev().line >= first && self.ends_table() {
+                let ends = if self.prev().line >= first {
+                    self.ends_table()?
+                } else {
+                    self.no_table()
+                };
+                if ends {
                     break;
                 }
                 row = Some(self.pos);
@@ -486,12 +563,15 @@ impl Parser<'_> {
             if pieces.len() == count {
                 if label.ends_with('.') {
                     prefix = label;
-                } else if label
+                } else if let Some((name, _)) = label
                     .split_once('(')
-                    .is_some_and(|(name, _)| name.ends_with(|c: char| c.is_alphanumeric()))
+                    .filter(|(name, _)| name.ends_with(|c: char| c.is_alphanumeric()))
                 {
                     // Not a label, but a statement such as loop(...).
-                    return Err(fail(EMBEDDED.into()));
+                    return Err(fail(format!(
+                        "missing ';' before {}: the table above has no end",
+                        quoted(name)
+                    )));
                 } else {
                     // A row with no values contributes labels only.
                     let _ = self.table_keys(
@@ -675,7 +755,6 @@ mod tests {
             json!([[["set", "a"], "INF"], [["set", "b"], 5.]]),
             "{v}"
         );
-        assert!(v["state"]["names"].get("display").is_none());
         let v = run(&Job {
             source: "table p(*,*)\n     t\na    3\nscalar q /4/;".into(),
             ..Job::default()

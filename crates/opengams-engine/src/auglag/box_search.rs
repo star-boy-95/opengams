@@ -322,8 +322,8 @@ impl<F: Fn(&[f64]) -> Option<Value>> Line<'_, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::Instant;
     use crate::generate::Column;
-    use std::time::Instant;
 
     fn col(lo: f64, up: f64) -> Column {
         Column {

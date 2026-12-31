@@ -635,7 +635,7 @@ class TestSCIPUnit(unittest.TestCase):
             mock.patch.object(backend, "_solve_raw", return_value=fake_inf),
         ):
             checked = run_gams(cancel_src, solver="scip").solves[-1].result
-        self.assertEqual(checked.model_status, UNDECIDED)
+        self.assertEqual(checked.model_status, ModelStatus.INTERMEDIATE_INFEASIBLE)  # no point
         self.assertIn("constants cancel", checked.message)
 
     def test_soundness_gate_rejects_false_optimal_lp(self):
@@ -710,7 +710,7 @@ class TestSCIPUnit(unittest.TestCase):
                 mock.patch.object(backend, "_solve_raw", return_value=fake_res),
             ):
                 checked = run_gams(src, solver=name).solves[-1].result
-            self.assertEqual(checked.model_status, UNDECIDED, name)
+            self.assertEqual(checked.model_status, ModelStatus.INTERMEDIATE_INFEASIBLE, name)  # x = 0
             self.assertEqual(checked.solve_status, SolveStatus.TERMINATED_BY_SOLVER, name)
             self.assertIn("constants cancel", checked.message)
 

@@ -5,8 +5,10 @@ pub mod arithmetic;
 pub mod ast;
 #[cfg(feature = "native")]
 mod auglag;
+mod calendar;
 mod callback;
 mod check;
+mod clock;
 #[cfg(feature = "native")]
 mod conic;
 mod context;
@@ -20,8 +22,10 @@ mod fields;
 pub mod gdx;
 mod generate;
 mod grid;
+mod guard;
 pub mod host;
 mod index;
+mod journal;
 pub mod lexer;
 #[cfg(feature = "native")]
 mod linear;
@@ -100,6 +104,9 @@ pub struct Options {
     pub listing: bool,
     /// Give the records of all symbols as packed arrays instead of nested lists.
     pub packed: bool,
+    /// Whether the caller wants the records of the solves and displays, and
+    /// not only the listing or the symbols.
+    pub keep_solves: bool,
     pub filename: Option<String>,
     pub check_only: bool,
     /// Return the last generated linear model as text for other solvers.
@@ -123,6 +130,11 @@ pub struct Options {
     /// Shows messages at once. The result then has no `messages`.
     #[serde(skip)]
     pub listener: Option<std::rc::Rc<dyn log::Listener>>,
+    /// Takes the detailed records of the solves, one by one.
+    #[serde(skip)]
+    pub recorder: Option<std::rc::Rc<dyn log::Recorder>>,
+    /// The last of two that set the same option counts.
+    #[serde(deserialize_with = "source::call::read")]
     pub gams_args: Option<std::collections::BTreeMap<String, String>>,
     pub solver: Option<String>,
     /// Lower-case names of solvers that only the host has installed. A solve
@@ -137,6 +149,8 @@ pub struct Options {
     /// Give an annual model that fails twice in a row one more attempt, for MANAGE.
     pub annual_retry: bool,
     pub param_overrides: Option<Value>,
+    /// None for API callers. The CLI also requires these custom %gams.name% inputs to be read.
+    pub cli_options: Option<Vec<String>>,
     /// The state that the program starts from.
     pub context: Option<Context>,
     /// Optional ordered measurements of time and process memory for deterministic replay.
@@ -158,6 +172,7 @@ impl Default for Options {
             output: Output::Full,
             listing: false,
             packed: false,
+            keep_solves: true,
             filename: None,
             check_only: false,
             export: None,
@@ -171,6 +186,7 @@ impl Default for Options {
             callbacks: Callbacks::default(),
             caller: None,
             listener: None,
+            recorder: None,
             gams_args: None,
             solver: None,
             host_solvers: Vec::new(),
@@ -179,6 +195,7 @@ impl Default for Options {
             ipopt_options: Vec::new(),
             annual_retry: false,
             param_overrides: None,
+            cli_options: None,
             context: None,
             system_inputs: None,
             solve_times: None,
@@ -224,15 +241,22 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
     // An export needs results only if a statement can depend on them.
     rt.check_only |= job.options.export.is_some() && !export::needs_solves(&program.statements);
     rt.system = system;
+    if job.options.reports() && !rt.check_only {
+        rt.journal = journal::Journal::new();
+    }
     rt.log.listener.clone_from(&job.options.listener);
-    let mut out = match rt.run().and_then(|()| rt.exported.take().transpose()) {
+    let mut out = match rt
+        .call_options()
+        .and_then(|()| rt.run())
+        .and_then(|()| rt.exported.take().transpose())
+    {
         Ok(exported) => {
             let mut out = json!({});
             if let Some(text) = exported {
                 out["export"] = json!(text);
             }
             if job.options.listing {
-                out["listing"] = Value::String(rt.listing_text());
+                out["listing"] = rt.whole_listing("");
             }
             if job.options.output == Output::Summary {
                 out["log"] = json!(rt.log);
@@ -248,7 +272,7 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
             if job.options.output != Output::Full {
                 out["values_read"] = json!(source.values_read);
             }
-            out["solves"] = Value::Array(std::mem::take(&mut rt.solves));
+            out["solves"] = Value::Array(rt.kept_solves());
             out
         }
         Err(e) => {
@@ -276,6 +300,17 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
 }
 
 fn detail(out: &mut Value, rt: &mut runtime::Runtime<'_>, source: &source::Source) {
+    // Only lines used in reports need to cross the Python boundary.
+    let mut origins = std::collections::BTreeMap::new();
+    let mut lines = std::mem::take(&mut rt.taken);
+    let kept = rt.solves.iter().chain(&rt.displays);
+    lines.extend(kept.filter_map(|item| item["line"].as_u64()));
+    for line in lines {
+        if let Some(origin) = source.origin(line as usize) {
+            origins.insert(line, origin);
+        }
+    }
+    out["origins"] = json!(origins);
     out["initial_params"] = rt.initial_params.take();
     out["source"] = json!(source.text);
     out["carry"] = rt.carry();
@@ -299,12 +334,11 @@ fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&mut runtime::Runti
         json!({"error":err})
     };
     if job.options.listing && err.kind != "Unsupported" {
-        let prefix = rt
-            .as_deref()
-            .filter(|r| !r.solves.is_empty() || !r.displays.is_empty())
-            .map(|r| r.listing_text())
-            .unwrap_or_default();
-        out["listing"] = Value::String(format!("{prefix}**** {}\n", listing::diagnostic(&err)));
+        let end = format!("**** {}\n", listing::diagnostic(&err));
+        out["listing"] = match rt.as_deref() {
+            Some(r) if r.solved > 0 || !r.displays.is_empty() => r.whole_listing(&end),
+            _ => Value::String(end),
+        };
     }
     if restart {
         out["restart"] = json!(true);
@@ -317,10 +351,7 @@ fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&mut runtime::Runti
             if !read.is_empty() {
                 out["results_read"] = json!(read);
             }
-            (
-                std::mem::take(&mut r.displays),
-                std::mem::take(&mut r.solves),
-            )
+            (std::mem::take(&mut r.displays), r.kept_solves())
         })
         .unwrap_or_default();
     out["displays"] = Value::Array(displays);

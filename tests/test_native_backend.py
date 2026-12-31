@@ -229,9 +229,10 @@ class Selection(unittest.TestCase):
 @unittest.skipUnless(WHEEL, "install opengams-fast for integration tests")
 class Native(unittest.TestCase):
     def setUp(self):
-        mode = backend("rust")
-        mode.start()
-        self.addCleanup(mode.stop)
+        # The first start can take a second on a slow computer.
+        for change in (backend("rust"), patch.object(_native_client, "LONG", float("inf"))):
+            change.start()
+            self.addCleanup(change.stop)
         self.addCleanup(_native_client.close)
 
     def test_reuse_resets_job_and_random_state(self):
@@ -253,6 +254,11 @@ class Native(unittest.TestCase):
             worker = _native_client._idle
             opengams.run_gams(LP)
             self.assertIs(worker, _native_client._idle)
+
+    def test_a_long_run_leaves_no_worker(self):
+        with patch.object(_native_client, "LONG", 0):
+            opengams.run_gams("scalar a;")
+        self.assertIsNone(_native_client._idle)
 
     def test_a_solver_that_is_not_there_is_reported_as_in_python(self):
         def message(src):
@@ -581,7 +587,7 @@ class Native(unittest.TestCase):
     def test_interrupt_of_an_idle_worker_is_silent(self):
         # A notebook interrupts the whole process group when its kernel ends.
         code = (
-            "import opengams, os, signal, time; from opengams import _native_client as c\n"
+            "import opengams, os, signal, time; from opengams import _native_client as c; c.LONG = 1e9\n"
             "opengams.run_gams('scalar a;'); p = c._idle.proc; os.kill(p.pid, signal.SIGINT); time.sleep(.3)\n"
             "assert p.poll() is None; opengams.run_gams('scalar a;'); assert c._idle.proc is p"
         )
@@ -1023,7 +1029,7 @@ $if setenv OPENGAMS_IPOPT_LIB visible=1;"""
                     if name == "listing":
                         with patch("opengams._native_results.context", side_effect=AssertionError):
                             self.assertEqual(main(["run", str(model), "--lst", f"{folder}/x.lst", "--param", "q=2"]), 0)
-                            # The listing comes before the error about the name.
+                            # Reject the name before the first solve.
                             wrong = io.StringIO()
                             with contextlib.redirect_stdout(wrong), self.assertRaisesRegex(OpenGAMSError, "nosuch"):
                                 main.__globals__["_cmd_run"](main.__globals__["build_parser"]().parse_args(
@@ -1034,7 +1040,7 @@ $if setenv OPENGAMS_IPOPT_LIB visible=1;"""
             expected = json.loads(shown["json"])["listing"]
             clean = lambda text: re.sub(r"LIMIT .*", "", text)
             self.assertEqual(clean(shown["listing"]), clean(expected) + "\n")
-            self.assertIn("MODEL STATISTICS", wrong.getvalue())
+            self.assertEqual(wrong.getvalue(), "")
             self.assertEqual(Path(folder, "x.lst").read_text() + "\n", shown["listing"])
 
     def test_messages_appear_while_the_program_runs(self):
@@ -1308,10 +1314,10 @@ loop(i, d(i) = d(i) + 1; solve m using lp minimizing z;); scalar q; q = z.l;"""
 
         for link in (0, 7):
             result = opengams.GAMSRuntime(solve_callback=keep).run_source(source % ("(big + 1) - big", link)).solves[0].result
-            self.assertEqual(result.model_status.value, 7, link)
+            self.assertEqual(result.model_status.value, 6, link)
         problems.append(opengams.run_gams(source % ("(big + 1) - big", 0)).solves[0].problem)
         for problem in problems:  # also after the program
-            self.assertEqual(opengams.solve_problem(copy.deepcopy(problem)).model_status.value, 7)
+            self.assertEqual(opengams.solve_problem(copy.deepcopy(problem)).model_status.value, 6)
         # Whoever changes a row means the changed one
         problem = opengams.run_gams(source % ("1 + 1e-6 - 1", 0)).solves[0].problem
         row = problem.equations[1]
@@ -1538,6 +1544,21 @@ class PythonModels(unittest.TestCase):
             with self.subTest(mode=mode), backend(mode):
                 result = opengams.solve_problem(replace(problem, options={**problem.options, "ipopt_options": {"dependency_detector": "none"}}))
                 self.assertAlmostEqual(result.objective_value, 0)
+
+    def test_an_ipopt_opt_in_the_current_folder_is_not_read(self):
+        source = "option nlp = ipopt; Variable x, z; Equation e; e.. z =e= exp(x) - 2*x; Model m /e/; Solve m using nlp min z;"
+        before = os.getcwd()
+        with tempfile.TemporaryDirectory() as folder:
+            try:
+                os.chdir(folder)
+                for text in ("max_iter 0\n", "nosuch 1\n"):
+                    Path("ipopt.opt").write_text(text, encoding="utf-8")
+                    for mode in ("python", "rust"):
+                        with self.subTest(text=text, mode=mode), backend(mode):
+                            result = opengams.run_gams(source).solves[0].result
+                            self.assertEqual((result.solve_status, result.model_status), (1, 2))
+            finally:
+                os.chdir(before)
 
     def test_a_flat_point_is_marked(self):
         for power, flat in ((2, False), (4, True)):

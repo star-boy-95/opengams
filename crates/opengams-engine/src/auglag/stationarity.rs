@@ -407,7 +407,7 @@ mod tests {
     #[test]
     fn least_squares_leaves_only_the_tangent() {
         let clock = Clock {
-            started: std::time::Instant::now(),
+            started: crate::clock::Instant::now(),
             seconds: 10.,
         };
         let (r, f) = least_squares(

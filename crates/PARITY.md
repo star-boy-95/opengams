@@ -56,6 +56,24 @@ comparator. Rust reports the origin of malformed embedded values where
 Python can return line 0. Rust's `sameas('a','a ')` ignores the trailing
 blank and returns 1. Python returns 0.
 
+Since 0.8.0 new language features are only in the Rust engine, which
+follows the public GAMS documentation where Python 0.7.3 does not. A
+comparison with Python 0.7.3 therefore shows these intended differences:
+
+- Equations in which every variable cancels are left out of the model. One
+  that its constants do not meet exactly stays if it is off by more than
+  1e-6 or `tolInfeas`; a smaller difference gives a warning.
+- Equations, assignments, names and solves are checked before the first
+  statement runs, so many mistakes are found earlier and also in a branch
+  that never runs. Names in `display`, `put` and `execute_unload` are still
+  checked only when the statement runs.
+- Fixed variables end at their fixed value, now in both engines.
+- `.scale` of a discrete variable is an error, and so is `not` of NA or UNDF
+  where the result depends on it.
+- Error messages that say what to write instead, and more notices.
+- Functions, solver names, call options and `ifthen` with variables in its
+  condition that Python refuses or ignores.
+
 Tests are distinct source jobs recorded during discovery. Tutorials count
 runnable GAMS blocks. The steel row repeats one program from the public
 corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
@@ -255,8 +273,8 @@ These verdicts are written by hand and kept by the report.
 - **models, 8: Rust runs what Python refuses.** 7 with `4*not(x)`, which Rust
   accepts. `fault.24` is a Python fault: it reports a singular derivative at 0
   for a model that has a solution. It is the wrong claim of this group.
-- **models, 2: a statement after a table without a semicolon.** Python drops
-  `alias(i,j);` or `loop(...);` without a word. Rust refuses the program.
+- **models, 2: a statement after a table without a semicolon.** Python 0.7.3
+  drops `alias(i,j);` or `loop(...);` without a word. Now both engines run it.
 - **models and ordinary, 6: balancing.** The search for tables gives sharper
   values. In `units.22`, `units.25`, `units.30`, `units.37` and `qcp.71` levels or
   marginals that are 0 differ by rounding, in `units.35` the solver's name.

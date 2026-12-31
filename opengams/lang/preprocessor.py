@@ -37,7 +37,7 @@ from opengams.gdx.exchange import (
 from opengams.gdx.model import EPS, GdxSymbol, Key, fold_label, is_eps
 from opengams.lang.ctexpr import CTExpr, CTExprError, format_number
 from opengams.lang.embedded import EmbeddedPython, PythonGlobals
-from opengams.lang.external import ignore_case, read_source, run_command, scratch_dir
+from opengams.lang.external import call_option_notice, call_options, ignore_case, option_name, read_source, run_command, scratch_dir
 from opengams.lang.symbols import APOSTROPHE, SymbolScanner
 
 if TYPE_CHECKING:
@@ -346,14 +346,16 @@ class Preprocessor:
         dry_run: bool = False,
         gams_args: Optional[Mapping[str, str]] = None,
         env: Optional[Mapping[str, str]] = None,
+        applied: Optional[Collection[str]] = None,
     ) -> None:
         self.work_dir = os.path.abspath(base_dir or os.getcwd())
         self.allow_file_io = allow_file_io
         self.allow_exec = allow_exec
         self.dry_run = dry_run
         self.env: dict[str, Optional[str]] = {_env_name(k): v for k, v in (env or {}).items()}  # None marks a dropped variable
-        self.gams_args = {k.lower(): str(v) for k, v in (gams_args or {}).items() if not k.startswith("--")}
-        self.double_dash = {k[2:].lower(): str(v) for k, v in (gams_args or {}).items() if k.startswith("--")}
+        given = call_options(gams_args)
+        self.gams_args = {k: str(v) for k, v in given.items() if not k.startswith("--")}
+        self.double_dash = {k[2:]: str(v) for k, v in given.items() if k.startswith("--")}
 
         self._dd_pending: set[str] = set()
         self._dd_read: set[str] = set()
@@ -371,6 +373,10 @@ class Preprocessor:
         self.result = PreprocessedSource("", "", None, self.out, env=self.env, global_vars=self.global_vars)
         if self.gams_args.get("digit", "").lower() == "on":
             self._switch("digit", True)
+        for key, value in self.gams_args.items():
+            if (text := call_option_notice(key, value, applied)) is not None:
+                self.result.log.append(text)
+                logger.warning("%s", text)
         self._scanner = SymbolScanner(self.result.modes)
         self._unscanned: list[tuple[str, int]] = []  # code and its line in the output
         self.virtual_files: dict[str, str] = {}
@@ -690,7 +696,8 @@ class Preprocessor:
             if family == "system":
                 return self._system_variable(key)
             if family == "gams":
-                return self._gams_option(key)
+                value = self._gams_option(key)
+                return self._note(name, value) if option_name(key) in self.gams_args else value
             if family in _CONSTANTS:
                 if key not in _CONSTANTS[family]:
                     self._fail(f"Unknown constant {match[0]}")
@@ -743,7 +750,7 @@ class Preprocessor:
         self._fail(f"Unsupported system variable %system.{key}%")
 
     def _gams_option(self, key: str) -> str:
-        key = "wdir" if key == "workdir" else key
+        key = option_name(key)
         if key in self.gams_args:
             value = self.gams_args[key]
             is_dir = key in ("scrdir", "wdir", "optdir")
@@ -1175,7 +1182,8 @@ class Preprocessor:
                 self._assume(f"{name!r} is taken to be empty: it is written by code that has not been run")
                 self._emit("")
                 return
-            self._fail(f"${directive} file not found: {name}")
+            hint = '. Put filenames with spaces in double quotes, e.g. "tax rates.inc".' if directive == "include" else ""
+            self._fail(f"${directive} file not found: {name}{hint}")
         if not self.modes.get("recurse") and any(f.path == path for f in self.frames):
             self._fail(f"Circular ${directive} detected: {name}")
         if len(self.frames) >= MAX_INCLUDE_DEPTH:
@@ -1187,7 +1195,9 @@ class Preprocessor:
                 source = read_source(path)
             except OSError as exc:
                 self._fail(f"Cannot read {name}: {exc}")
-        shown = os.path.relpath(path, self.work_dir)
+        if "curdir" in self.gams_args and not self.dry_run:
+            self._print(f"${directive} {name}: using {path}")
+        shown = os.path.relpath(path, self.work_dir) if os.path.splitdrive(path)[0] == os.path.splitdrive(self.work_dir)[0] else path
         if shown.startswith(".."):
             shown = path
         chain = self.frame.chain + ((self.frame.name, self.frame.line),)
@@ -2109,6 +2119,7 @@ def preprocess_gams(
     dry_run: bool = False,
     gams_args: Optional[Mapping[str, str]] = None,
     env: Optional[Mapping[str, str]] = None,
+    applied: Optional[Collection[str]] = None,
 ) -> PreprocessedSource:
     """Preprocess GAMS source text.
 
@@ -2117,6 +2128,7 @@ def preprocess_gams(
     for a scoped %n%). ``env`` overrides the process environment for %sysenv.x%.
     ``dry_run`` records $call without running it and keeps $onecho output in memory;
     it still needs ``allow_exec`` for sources that contain $call or embedded code.
+    ``applied`` names the call options that the ``opengams`` command has set; see ``call_option_notice``.
     """
-    preprocessor = Preprocessor(base_dir, allow_file_io, allow_exec, dry_run, gams_args, env)
+    preprocessor = Preprocessor(base_dir, allow_file_io, allow_exec, dry_run, gams_args, env, applied)
     return preprocessor.run(source, filename)

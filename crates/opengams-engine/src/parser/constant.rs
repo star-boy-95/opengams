@@ -285,6 +285,7 @@ impl Context<'_, '_> {
             "min" | "max" => 2..=999,
             "round" => 1..=2,
             "mod" | "power" | "uniform" => 2..=2,
+            _ if let Some(n) = crate::calendar::arguments(name) => n..=n,
             "ifthen" => 3..=3,
             "abs" | "ceil" | "cos" | "exp" | "fact" | "floor" | "frac" | "log" | "log10"
             | "log2" | "logit" | "sign" | "sin" | "sqr" | "sqrt" | "tan" | "trunc" => 1..=1,
@@ -370,6 +371,9 @@ impl Context<'_, '_> {
                 )));
             }
             "fact" => factorial(a as u32),
+            _ if crate::calendar::arguments(name).is_some() => {
+                return crate::calendar::evaluate(name, args, self.line);
+            }
             _ => unreachable!(),
         };
         if args.contains(&0.) {

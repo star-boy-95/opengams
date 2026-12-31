@@ -1,11 +1,13 @@
 //! Generate a solver problem and check its candidate in the model's own
 //! units. The solver sees a flat constraint graph, never the source tape.
 mod automatic;
+pub(crate) mod between;
 mod closest;
 pub(crate) mod complementarity;
 mod constant;
 mod dependent;
 mod exact;
+pub(crate) mod level;
 mod local;
 pub(crate) mod newton;
 mod primal;
@@ -17,6 +19,7 @@ mod separable;
 pub(crate) mod square;
 mod units;
 use crate::ast::Solve;
+use crate::clock::Instant;
 use crate::error::{Diagnostic, Result, decided};
 use crate::generate::{Problem, Row};
 use crate::proof::quadratic::{self, Claim};
@@ -24,9 +27,9 @@ use crate::results::Solution;
 use crate::tape::{Builder, Program};
 use opengams_native::nonlinear::{self as ipopt, Candidate, Options};
 use std::ffi::CString;
-use std::time::Instant;
 
 const TOL: f64 = 1e-6;
+const LOCAL_STEPS: i32 = 200;
 const TOO_FEW: &str = "IPOPT: Problem has too few degrees of freedom.";
 
 pub(crate) fn compile<'a>(
@@ -128,6 +131,10 @@ pub(crate) struct System {
     /// What IPOPT sees instead if it does without some rows.
     part: Option<dependent::Part>,
     started: Instant,
+    /// Seconds that the solve took before, and that searches without a claim
+    /// took since.
+    before: f64,
+    searched: f64,
     limit: Options,
     pub(crate) iterations: i32,
     disputed: bool,
@@ -176,7 +183,6 @@ fn stops_early(p: &Problem) -> bool {
     p.ipopt.iter().any(limit)
 }
 
-/// The options in the form of IPOPT. None if it has none for a value.
 /// IPOPT 3.14 writes outside its memory with this option.
 fn crashes((name, value): &(String, serde_json::Value)) -> bool {
     let name = name.rsplit('.').next().unwrap_or_default();
@@ -186,6 +192,7 @@ fn crashes((name, value): &(String, serde_json::Value)) -> bool {
             .is_some_and(|v| v.eq_ignore_ascii_case("none"))
 }
 
+/// The options in the form of IPOPT. None if it has none for a value.
 fn settings(options: &[(String, serde_json::Value)]) -> Option<Vec<(CString, ipopt::Setting)>> {
     use serde_json::Value;
     let convert = |(name, value): &(String, Value)| {
@@ -244,6 +251,8 @@ impl System {
             problem,
             part,
             started: Instant::now(),
+            before: 0.,
+            searched: 0.,
             limit,
             iterations: 0,
             disputed: false,
@@ -273,7 +282,7 @@ impl System {
         loop {
             options.iterations = self.limit.iterations.saturating_sub(self.iterations).max(0);
             if local {
-                options.iterations = options.iterations.min(200);
+                options.iterations = options.iterations.min(LOCAL_STEPS);
             }
             options.seconds = self.remaining();
             let c = match &self.part {
@@ -695,7 +704,8 @@ pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
         };
         let mut unchecked = None;
         let better = better.or_else(|| {
-            let found = local::descent(p, s, &found, left());
+            let spent = started.elapsed().as_secs_f64();
+            let found = local::descent(p, s, &found, spent, left());
             found
                 .map_err(|why| unchecked = Some(why))
                 .ok()?
@@ -931,7 +941,8 @@ pub(crate) fn solve_from(
             .equations(p, s, &start, row, price)
             .map(Attempt::Final);
     }
-    let result = optimize(&mut system, p, s, &start)?;
+    let warm = automatic && s.kind == "dnlp" && p.ipopt.is_empty() && penalty_start(p, s);
+    let result = optimize(&mut system, p, s, &start, warm)?;
     if system.disputed {
         return Ok(Attempt::Disputed(result));
     }
@@ -993,10 +1004,49 @@ pub(crate) fn solve_from(
     })
 }
 
+// An equality defines the loss as a sum of nonnegative deviations.
+// A large initial barrier pushes them off their bounds and can take
+// the search across a kink into a different branch of the equations.
+fn penalty_start(p: &Problem, s: &Solve) -> bool {
+    !s.maximize
+        && p.rows.iter().all(|r| r.sense == "e")
+        && p.rows.iter().any(|r| {
+            let Some(a) = &r.affine else {
+                return false;
+            };
+            let Some(&cost) = a.terms.get(&0) else {
+                return false;
+            };
+            let mut active = false;
+            for (&j, &g) in &a.terms {
+                if j == 0 {
+                    continue;
+                }
+                let col = &p.cols[j];
+                if col.lo != 0. || g.signum() == cost.signum() {
+                    return false;
+                }
+                active |= col.initial <= 1e-6;
+            }
+            active
+        })
+}
+
 /// Iterations of the first search before another one has its turn.
 const PAUSE: i32 = 3000;
 
-fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Result<Solution> {
+fn optimize(
+    system: &mut System,
+    p: &Problem,
+    s: &Solve,
+    start: &[f64],
+    warm: bool,
+) -> Result<Solution> {
+    if let Some((c, levels)) = dependent::separate(p, s, system, start) {
+        let mut result = solution(p, s, c, (2, 1), levels, system.iterations)?;
+        result.degenerate = system.weak;
+        return Ok(result);
+    }
     let table = (!stops_early(p))
         .then(|| separable::Table::new(p, system))
         .flatten();
@@ -1011,7 +1061,16 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
         system.limit.seconds *= 0.8;
     }
     system.hand_over = !stops_early(p);
-    let mut c = system.polished(p, start)?;
+    let mut c = if warm && system.limit.iterations > LOCAL_STEPS {
+        let trial = system.candidate(p, start, true)?;
+        if trial.status == 0 || system.remaining() == 0. {
+            trial
+        } else {
+            system.polished(p, start)?
+        }
+    } else {
+        system.polished(p, start)?
+    };
     system.hand_over = false;
     let mut found = None;
     if c.status == ipopt::AT_ROUNDING {
@@ -1199,6 +1258,31 @@ fn solution(
 mod tests {
     use super::*;
     use crate::{Job, run};
+    #[test]
+    fn small_deviations_start_on_the_supplied_side_of_a_kink() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        // There is a second local minimum at x=-1 with loss 0.0008.
+        // On the supplied branch both deviations can vanish at x=5/49.
+        let out = run(&Job {
+            source: "variables x,z; positive variables a,b; equations e,f;
+                x.lo=-1; x.l=0.1;
+                e.. max(0,x)-0.02*x=e=0.1+a-b;
+                f.. z=e=a+0.01*b;
+                option dnlp=conopt; model m /all/; solve m using dnlp min z;"
+                .into(),
+            ..Default::default()
+        });
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"], 2, "{s}");
+        assert_eq!(s["solve_status"], 1, "{s}");
+        assert!(
+            (s["primal"][1].as_f64().unwrap() - 5. / 49.).abs() < 1e-7,
+            "{s}"
+        );
+    }
+
     #[test]
     fn too_many_equations_are_the_reason_of_a_refusal() {
         if !ipopt::available() {
@@ -1767,8 +1851,8 @@ mod tests {
         }
         for (rhs, ms, ss) in [
             ("2", 5, 1),
-            ("2 - (10 + 1e-16 - 10)*sqr(y)", 7, 4),
-            ("2 - (1e16 + 1 - 1e16)*10*sqr(max(0, 0.5 - x))", 7, 4),
+            ("2 - (10 + 1e-16 - 10)*sqr(y)", 6, 4),
+            ("2 - (1e16 + 1 - 1e16)*10*sqr(max(0, 0.5 - x))", 6, 4),
         ] {
             let out = run(&Job {
                 source: format!(

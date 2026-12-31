@@ -5,6 +5,7 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(has_highs)");
     println!("cargo:rustc-check-cfg=cfg(has_highs_thread_scheduler)");
+    println!("cargo:rustc-check-cfg=cfg(has_highs_corrections)");
     println!("cargo:rustc-check-cfg=cfg(has_svml)");
     println!("cargo:rerun-if-env-changed=OPENGAMS_SVML_DIR");
     println!("cargo:rerun-if-env-changed=OPENGAMS_HIGHS_DIR");
@@ -78,6 +79,13 @@ fn main() {
         });
         if minor.is_some_and(|version| version >= 16) {
             println!("cargo:rustc-cfg=has_highs_thread_scheduler");
+        }
+        // Only the library of packages/opengams-fast/build.py has them.
+        if header
+            .lines()
+            .any(|line| line.trim() == "#define OPENGAMS_CORRECTIONS 1")
+        {
+            println!("cargo:rustc-cfg=has_highs_corrections");
         }
         println!("cargo:rustc-cfg=has_highs");
     }

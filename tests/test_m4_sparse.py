@@ -39,6 +39,10 @@ ORDERED = ("i", "ii", "s", "j", "k")  # static sets: lags and ord are allowed
 ERRORS = (EvaluationError, OverflowError)
 
 
+class Undecided(EvaluationError):
+    """`not` of NA or UNDF: an error only where its truth value matters."""
+
+
 def rank(key):
     return [RANK[label] for label in key]
 
@@ -200,25 +204,48 @@ class Oracle:
         if kind == "mem":
             return self.key(x[2], env) in self.sets[x[1]]
         if kind == "not":
+            if RUST and x[1][0] in ("ref", "bin", "neg") and math.isnan(self.eval(x[1], env)):
+                raise Undecided("'not' of a missing value", 0)
             return not self.truth(x[1], env)
         if kind == "dollar":
-            return self.truth(x[2], env) and self.truth(x[1], env)
+            holds = self.known(x[2], env)
+            if holds is False:
+                return False
+            if not self.truth(x[1], env):
+                return False
+            if holds is None:
+                raise Undecided("'not' of a missing value", 0)
+            return True
         if kind == "and":
-            if self.truth(x[1], env):
+            left = self.known(x[1], env)
+            if left:
                 return self.truth(x[2], env)
+            if left is None:
+                if self.truth(x[2], env):
+                    raise Undecided("'not' of a missing value", 0)
+                return False
             try:
-                self.truth(x[2], env)
+                self.known(x[2], env)
             except ERRORS:  # an error after a false condition may go unnoticed, see FEATURE_SUPPORT.md
                 raise EvaluationError("order-dependent", 0) from None
             return False
         if kind == "or":
-            a, b = self.truth(x[1], env), self.truth(x[2], env)
-            return a or b
+            sides = self.known(x[1], env), self.known(x[2], env)
+            if True not in sides and None in sides:
+                raise Undecided("'not' of a missing value", 0)
+            return True in sides
         if kind == "sameas":
             return self.label(x[1], env) == self.label(x[2], env)
         if kind == "cmp":
             return COMPARISONS[x[1]](self.eval(x[2], env), self.eval(x[3], env))
         return is_true(self.eval(x, env))
+
+    def known(self, x, env):
+        """The truth value, or None if it hangs on `not` of a missing value."""
+        try:
+            return bool(self.truth(x, env))
+        except Undecided:
+            return None
 
     def eval(self, x, env):
         kind = x[0]
@@ -233,7 +260,15 @@ class Oracle:
         if kind == "neg":
             return neg(self.eval(x[1], env))
         if kind == "dollar":
-            return self.eval(x[1], env) if self.truth(x[2], env) else 0.0
+            holds = self.known(x[2], env)
+            if holds is False:
+                return 0.0
+            value = self.eval(x[1], env)
+            if holds is None:
+                if is_true(value):
+                    raise Undecided("'not' of a missing value", 0)
+                return 0.0
+            return value
         if kind == "val":
             raise EvaluationError("the labels are no numbers", 0)
         if kind == "ord":
@@ -788,10 +823,11 @@ class Equations(Generator):
                 diff = padd(left, {} if always == "rhs" else self.poly(rhs, env, hold), -1.0)
                 terms = {t: c for t, c in diff.items() if t and c != 0.0}
                 const = diff.get((), 0.0)
-                if hold and not terms:
-                    if not always and infeasible(sense, -const):
+                if not terms and (hold or RUST):  # the Rust engine leaves them out without holdFixed, too
+                    if always or not infeasible(sense, -const):
+                        continue
+                    if hold:
                         raise EvaluationError("infeasible row without variables", 0)
-                    continue
                 out.append((name, tuple(env[n] for n in names), "=n=" if always else sense, terms, const))
         return out
 

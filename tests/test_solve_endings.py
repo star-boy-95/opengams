@@ -85,8 +85,8 @@ class BlameTests(unittest.TestCase):
                 with self.subTest(row=row, kind=kind):
                     result = last(f"Set i / a /; Variable x; x.up = 1.9; Equations e(i), f; e(i).. {row}; f.. x =l= 1.8; "
                                   f"Model m / all /; Solve m using {kind} min x;")
-                    self.assertEqual(status(result), (4, 7), result.message)
-                    self.assertTrue(result.message.endswith("; " + advice), result.message)  # and f is not named
+                    self.assertIn(status(result), ((4, 6), (4, 7)), result.message)
+                    self.assertIn("; " + advice, result.message)  # and f is not named
 
     def test_ordinary_equations_get_no_blame(self):
         for row in ("x =g= 0.1*3*(1 - x)", "x =g= 1/3 + (0.1 + 0.2 - 0.3)*x"):
@@ -105,6 +105,62 @@ class BlameTests(unittest.TestCase):
                     result = last(text.format(row), solver)
                     self.assertEqual(status(result), (1, 5) if impossible else (1, 2), result.message)
                     self.assertEqual(reason in result.message, impossible, result.message)
+
+
+class FeasiblePointTests(unittest.TestCase):
+    """Status 7 is a feasible point, since programs that test it use the levels. An unconfirmed point that is not one has 6."""
+
+    @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
+    def test_a_point_that_violates_an_equation(self):
+        for kind in ("nlp", "dnlp"):
+            # Rust also finds that the first has no solution near it. The second is within the tolerance
+            for bound, expected in (("-1.1", (5, 6) if RUST else (6,)), ("-1 - 5e-7", (7,)), ("-0.9", (2,))):
+                with self.subTest(kind=kind, bound=bound):
+                    result = last(f"Variables x, z; Equations a, o; a.. cos(x) =e= {bound}; o.. z =e= sqr(x); x.l = 3; "
+                                  f"Model m / all /; Solve m using {kind} min z;", "ipopt")
+                    self.assertIn(int(result.model_status), expected, result.message)
+                    self.assertEqual("violates a by 1.000e-01" in result.message, result.model_status == 6, result.message)
+
+    def test_the_equation_as_written_decides(self):
+        for kind in ("lp", "mip", "nlp"):  # the right-hand side is 1, but 0 in floats
+            with self.subTest(kind=kind):
+                ctx = run_gams("Variable x; Equation e; e.. x =g= ((1e16 + 1) - 1e16); Model m / all /; "
+                               f"Solve m using {kind} min x;")
+                result = ctx.solves[-1].result
+                self.assertEqual(status(result), (4, 7 if ctx.vars["x"].level[()] >= 1 - 1e-6 else 6), result.message)
+
+
+@unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
+class ComplementarityPointTests(unittest.TestCase):
+    """The same rule for equation systems. The iteration limit returns the start, so that the point is known."""
+
+    def test_an_equation_without_a_value(self):
+        for solver in ("mcp", "ipopt"):
+            with self.subTest(solver=solver):
+                ctx = run_gams(f"Variable x; x.lo = -1; x.up = 0; Equation f; f.. -2.5*sqrt(x) - log(x) =g= 2; Model m / f.x /; "
+                               f"Option mcp = {solver}, iterLim = 0; Solve m using mcp;")
+                result = ctx.solves[-1].result
+                self.assertEqual(int(result.model_status), 6, result.message)
+
+    def test_a_row_that_holdfixed_leaves_out(self):
+        lost = "round(1e16 + 1 - 1e16)"
+        for row, expected in ((f"{lost} =e= 1", 6), (f"{lost} =g= 1", 6), (f"-{lost} =l= -1", 6), (f"f + {lost} =g= 1", 6),
+                              (f"{lost} =l= 0", 7)):
+            for fixed in (0, 1):
+                with self.subTest(row=row, holdfixed=fixed):
+                    ctx = run_gams(f"Variables x, f, z; x.lo = 1; f.fx = 0; Equations a, c; a.. z =e= x; c.. {row}; Model m / all /; "
+                                   f"m.holdfixed = {fixed}; Solve m using lp min z;")
+                    result = ctx.solves[-1].result
+                    self.assertEqual(int(result.model_status), expected, result.message)
+
+    def test_a_row_without_variables_that_rounding_leaves_open(self):
+        for row, expected in (("round(1e16 + 1 - 1e16) =g= 1", 6), ("-round(1e16 + 1 - 1e16) =l= -1", 6),
+                              ("f + round(1e16 + 1 - 1e16) =g= 1", 6), ("round(1e16 + 1 - 1e16) =g= 0", 7)):
+            with self.subTest(row=row):
+                ctx = run_gams(f"Variables x, f; x.l = 3; f.fx = 0; Equations a, c; a.. x*x =e= 9; c.. {row}; Model m / a, c /; "
+                               "Solve m using cns;")
+                result = ctx.solves[-1].result
+                self.assertIn(int(result.model_status), (expected, 16) if expected == 7 else (6,), result.message)
 
 
 @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")

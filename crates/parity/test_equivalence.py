@@ -266,3 +266,15 @@ class AlternateOptimaTests(unittest.TestCase):
             ],
         )
         self.assertEqual(row, ["cases", 4, 1, 2, 1, 1, 1, "1/3", "—"])
+
+    def test_a_known_answer_decides_what_a_confirmation_alone_does_not(self):
+        from run import contradicts
+
+        only_here = {"claims": {"wrong": [1]}}
+        for entry in ({}, {"analytic": None}, {"known": {"rust": {"base": 3}}}):
+            self.assertFalse(contradicts({**only_here, **entry}))
+        for entry in (
+            {"analytic": {"rust": "wrong"}},
+            {"known": {"rust": {"elsewhere": 1}}},
+        ):
+            self.assertTrue(contradicts({**only_here, **entry}))

@@ -109,7 +109,9 @@ fn declarations<'a>(
         let name = s.name.to_ascii_lowercase();
         for d in domain(s) {
             let key = d.to_ascii_lowercase();
-            if key != "*" && !roots.contains_key(&key) && rt.set(&key).is_none() {
+            let universe = rt.root(&key) == "*";
+            let known = universe || roots.contains_key(&key) || rt.set(&key).is_some();
+            if !known && !(s.kind == Kind::Set && s.domain.len() == 1 && key == name) {
                 return Err(ctx.fail(format!(
                     "$declareAndLoad: unknown or circular domain {} of {}",
                     quoted(d),
@@ -150,6 +152,76 @@ fn declarations<'a>(
     Ok(emit)
 }
 
+/// The declared symbols that a file has too, for $gdxLoadAll: "it compares
+/// the list of previous declared symbols with the symbols in the specified
+/// GDX file and loads all symbols that match". A set of the file may have the
+/// name of an alias here, as for $load. Sets are loaded before the symbols
+/// over them.
+pub(super) fn known(
+    src: &mut Source,
+    ctx: &Directive<'_>,
+    file: &mut gdx::Reader<std::fs::File>,
+) -> Result<Vec<LoadItem>> {
+    let program = parser::prefix(src)?;
+    let mut rt = Runtime::new(&program, src, ctx.opts);
+    rt.install_declarations()?;
+    let root = |item: &LoadItem| rt.root(&item.target.to_ascii_lowercase()).to_owned();
+    let alias = |item: &LoadItem| rt.aliases.contains_key(&item.target.to_ascii_lowercase());
+    let find = |name: &str| {
+        file.symbols
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
+    };
+    let mut items = rt.symbols_in_order(true);
+    // Another name of the set of all labels cannot be loaded; $load says so.
+    let mut all: Vec<_> = rt.aliases.iter().filter(|(_, root)| *root == "*").collect();
+    all.sort();
+    items.extend(all.into_iter().map(|(name, _)| LoadItem::same(name)));
+    let places: HashMap<_, _> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| (item.target.to_ascii_lowercase(), i))
+        .collect();
+    items.retain(|item| {
+        // An alias in the file has no records of its own.
+        find(&item.target).is_some_and(|s| !alias(item) || s.kind != Kind::Alias)
+    });
+    // The set under its own name counts more than one under an alias.
+    items.sort_by_key(alias);
+    let mut filled = HashMap::new();
+    let mut twice = Vec::new();
+    items.retain(|item| {
+        let first = filled
+            .entry(root(item))
+            .or_insert_with(|| item.target.clone());
+        // Something else than a set stays: loading it ends with the reason,
+        // since after a type conflict GAMS gives an error too.
+        if *first == item.target || find(&item.target).is_some_and(|s| s.kind != Kind::Set) {
+            return true;
+        }
+        twice.push((first.clone(), item.target.clone(), root(item)));
+        false
+    });
+    items.sort_by_key(|item| places.get(&root(item)).copied());
+    for (first, name, root) in twice {
+        let mut labels = |name: &str| {
+            let set = file.load(name, &[]).map_err(|why| ctx.fail(why))?;
+            Result::Ok(
+                set.records
+                    .into_iter()
+                    .map(|(key, _)| key)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        if labels(&first)? != labels(&name)? {
+            src.tell(format!(
+                "$gdxLoadAll: the set {name} of the file is left out, since it is an alias of {root} here, which is loaded from {first}"
+            ));
+        }
+    }
+    Ok(items)
+}
+
 pub(super) fn from_file(
     src: &mut Source,
     ctx: &Directive<'_>,
@@ -173,7 +245,9 @@ pub(super) fn from_file(
             let indices = if s.domain.is_empty() {
                 String::new()
             } else {
-                format!("({})", s.domain.join(","))
+                // A set that is its own domain has any label.
+                let own = s.kind == Kind::Set && s.domain[0].eq_ignore_ascii_case(name);
+                format!("({})", if own { "*".into() } else { s.domain.join(",") })
             };
             let description = s
                 .description
@@ -263,6 +337,53 @@ mod tests {
         }
         let result = execute("scalar p;\n$declareAndLoad 'FOLDER/test$data'");
         assert_eq!(result["error"]["line"], 2, "{result}");
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_set_over_itself_and_aliases_of_the_universe() {
+        let folder = std::env::temp_dir().join(format!("og-declare-own-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let mut i = Symbol::new("i", Kind::Set, vec!["i".into()]);
+        i.records = vec![(vec![0], Value::Text(String::new()))];
+        let mut u = Symbol::new("u", Kind::Alias, vec![]);
+        u.alias_of = Some("*".into());
+        let mut p = Symbol::new("p", Kind::Parameter, vec!["i".into(), "u".into()]);
+        p.records = vec![(vec![0, 1], Value::Number(2.))];
+        let execute = |symbols, head: &str| {
+            let dataset = Dataset {
+                labels: vec!["a".into(), "b".into()],
+                symbols,
+                acronyms: vec![],
+            };
+            fs::write(
+                folder.join("own.gdx"),
+                gdx::encode(&dataset, false).unwrap(),
+            )
+            .unwrap();
+            run(&Job {
+                source: format!(
+                    "{head}\n$declareAndLoad '{}'\nscalar r; r=sum((i,u),p(i,u));",
+                    folder.join("own.gdx").to_string_lossy()
+                ),
+                options: Options {
+                    io_root: Some(folder.canonicalize().unwrap()),
+                    ..Default::default()
+                },
+            })
+        };
+        for (symbols, head) in [
+            (vec![p.clone(), i.clone(), u.clone()], ""),
+            (vec![p.clone(), i.clone()], "alias (*,u);"),
+            (vec![p, i, u], "set i; alias (*,u);"),
+        ] {
+            let out = execute(symbols, head);
+            assert_eq!(
+                out["state"]["params"]["r"]["records"][0][1],
+                json!(2.),
+                "{head}: {out}"
+            );
+        }
         fs::remove_dir_all(folder).unwrap();
     }
 

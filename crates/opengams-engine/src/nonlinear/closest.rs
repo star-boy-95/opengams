@@ -197,6 +197,7 @@ pub(super) fn refined(
     }
     let mut better = first.clone();
     better.primal = x;
+    better.refined = false;
     better.objective = better.primal.first().copied();
     let checked = system.fixed_objective(p, s, &mut better, row, price);
     if checked.is_err() || better.model_status != 2 {

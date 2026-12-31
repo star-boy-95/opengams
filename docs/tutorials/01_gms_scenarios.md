@@ -155,6 +155,8 @@ corridor_cut       4.000       1.000
 
 **Why is `corridor_cut` infeasible (`modelstat` 4)?** It allows only distances up to 2.4, but New York is 2.5 away from both plants. No route is left to meet its demand. The loop continues after an infeasible solve, as in GAMS, so always check `modelstat`.
 
+**Start each scenario from a good point.** After a solve, `.l` holds its last point, also if the scenario has no solution, and the next solve starts from there, as in GAMS. An LP does not mind. A nonlinear or an equilibrium model (`NLP`, `MCP`, `CNS`) can fail for this reason alone, so store the levels after the base solve, as in `x0(i) = x.l(i);`, and write `x.l(i) = x0(i);` for each variable at the start of the loop.
+
 ---
 
 ## 2. Change data from outside the model

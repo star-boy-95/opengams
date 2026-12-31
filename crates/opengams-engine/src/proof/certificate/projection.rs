@@ -3,10 +3,10 @@
 //! variables by Fourier–Motzkin, then test the finite integer slices. Only
 //! exhaustion of every slice certifies the incumbent.
 use super::{Certificate, Line, Q, Range};
+use crate::clock::Instant;
 use num_bigint::BigInt;
 use num_integer::Integer;
 use num_traits::{One, Signed, ToPrimitive, Zero};
-use std::time::Instant;
 
 const MAX_ROWS: usize = 256;
 const MAX_SLICES: usize = 10_000;

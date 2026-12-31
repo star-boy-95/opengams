@@ -52,7 +52,11 @@ impl Row {
     /// misses. A residual above the tolerance is a violation in any case.
     #[cfg(feature = "native")]
     pub(crate) fn hidden(&self, x: &[f64], [lo, hi]: [f64; 2]) -> f64 {
-        let seen = self.residual(x).unwrap_or(f64::NAN);
+        Self::hidden_at(self.residual(x).unwrap_or(f64::NAN), [lo, hi])
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn hidden_at(seen: f64, [lo, hi]: [f64; 2]) -> f64 {
         let missed = (lo - seen).max(seen - hi);
         if missed > 0. && missed.is_finite() && lo.max(-hi) <= 1e-6 {
             missed.next_up()

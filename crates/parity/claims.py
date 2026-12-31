@@ -1,7 +1,9 @@
 """Audit each success, even when execution fails after a solve.
 
 The reference's SolveResult.is_optimal covers global and local optima
-and a solved CNS. An interrupted integer incumbent is a weaker claim.
+and a solved CNS. A solve in the list "wrong" is confirmed only here: the
+reference left it open. That says nothing about the point, which can be
+right. An interrupted integer incumbent is a weaker claim.
 Keep that audit separate and never discard a preceding successful solve
 when a later statement is unsupported.
 """

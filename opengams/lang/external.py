@@ -14,7 +14,7 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Callable, Iterator, Mapping, Optional
+from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, Optional, Union
 
 from opengams.errors import NotSupportedError, OpenGAMSError
 from opengams.gdx import excel
@@ -98,10 +98,74 @@ def _is_program(command: str, *names: str) -> bool:
 
 # GAMS options about the log, the listing and process folders, which have no meaning here
 _NO_EFFECT = frozenset("lo logoption lf logfile al appendlog ide errmsg errorlog pw pagewidth ps pagesize pc pagecontr "
-                       "execerr maxprocdir lsttitleleftaligned license".split())
-_SHORT = {"o": "output", "wdir": "curdir", "workdir": "curdir", "sd": "scrdir", "ldir": "libincdir",
+                       "execerr maxprocdir lsttitleleftaligned license limrow limcol optfile".split())
+_SHORT = {"o": "output", "cdir": "curdir", "wdir": "curdir", "workdir": "curdir", "sd": "scrdir", "ldir": "libincdir",
           **{f"u{n}": f"user{n}" for n in range(1, 6)}}
 _PASSED = frozenset(["curdir", "scrdir", "optdir", "libincdir", *(f"user{n}" for n in range(1, 6))])
+
+
+# Options of the command line that the option statement knows too, and those that are read or mean nothing here
+_STATEMENTS = frozenset((
+    "asyncsollst bratio checkerrorlevel cns decimals dispwidth dnlp domlim ecimplicitload emp fddelta fdopt holdfixed holdfixedasync "
+    "integer1 integer2 integer3 integer4 integer5 intvarup iterlim limcol limrow lp maxgenericfiles mcp "
+    "mcprholdfx minlp mip miqcp mpec nlp nodlim optca optcr profile profiletol qcp requestmarginals "
+    "reslim rminlp rmip rmiqcp rmpec savepoint seed solprint solvelink solver strictsingleton sysout "
+    "threads threadsasync workfactor workspace").split())
+_KNOWN = _NO_EFFECT - {"limrow", "limcol", "optfile"} | _PASSED | frozenset(_SHORT) - {"o"} | {"digit", "forlim", "jt"}
+
+
+# Every "Synonym" in https://www.gams.com/latest/docs/UG_GamsCall.html, before the name used here (the Rust engine has the
+# same table in source/call.rs)
+_ONE_NAME = dict(pair.split(":") for pair in (
+    "a:action ae:appendexpand ao:appendout appendlog:al cdir:curdir cp:compilerpreview df:dformat dp:dumpparms "
+    "dplp:dumpparmslogprefix ef:expand er:errorlog etl:etlim ey:eolonly fw:forcework gdir:griddir "
+    "gscript:gridscript hl:heaplimit i:input idir:inputdir jobtrace:jt ldir:libincdir ll:logline logfile:lf "
+    "logoption:lo maxexecerror:execerr mp:multipass nosolveskip:sys12 o:output pagecontr:pc pagesize:ps "
+    "pagewidth:pw pdir:putdir pf:parmfile pfile:profilefile ptol:profiletol r:restart rf:reference "
+    "rfln:referencelineno rn:restartnamed s:save scntr:solvercntr sd:scrdir sdict:solverdict sdir:sysincdir "
+    "se:scrext sf:scriptfrst sinst:solverinst sl:solvelink smatr:solvermatr sn:scrnam so:saveobfuscate "
+    "sp:savepoint ssolu:solversolu sstat:solverstat tf:tformat tl:tracelevel u1:user1 u2:user2 u3:user3 u4:user4 "
+    "u5:user5 workdir:wdir xs:xsave xso:xsaveobfuscate").split())
+
+
+def option_name(name: str) -> str:
+    """The name of a call option as used here: ``-pageWidth``, ``/PW`` and ``pw`` are the same one; ``--name`` keeps its dashes."""
+    name = name.strip().lower()
+    if name.startswith("--"):
+        return name
+    name = name[1:].strip() if name[:1] in ("-", "/") else name
+    return _ONE_NAME.get(name, name)
+
+
+def call_options(gams_args: Union[Mapping[str, Any], Iterable[tuple[str, Any]], None]) -> dict[str, Any]:
+    """The options of the call for both engines: each under one name, with its last value."""
+    out: dict[str, Any] = {}
+    for given, value in gams_args.items() if isinstance(gams_args, Mapping) else gams_args or ():
+        name = option_name(given)
+        out.pop(name, None)  # an option counts where it was given last
+        out[name] = value
+    return out
+
+
+def call_option_notice(name: str, value: str, applied: Optional[Collection[str]] = None) -> Optional[str]:
+    """What to tell about an option of the GAMS command line that does nothing in this engine.
+
+    ``applied`` names those that the ``opengams`` command has set by itself. It has also checked the others."""
+    key = option_name(name)
+    if key in ("save", "fsave", "restart"):
+        raise NotSupportedError(
+            f"Save and restart ({key}={value}) is not supported. "
+            "Write the data to a GDX file with execute_unload and read it with $load")
+    if key in _KNOWN or applied is not None and (key in applied or key in _NO_EFFECT or key not in _STATEMENTS):
+        return None
+    if key in _STATEMENTS:
+        switch = {"checkerrorlevel": "CheckErrorLevel", "ecimplicitload": "ECImplicitLoad", "strictsingleton": "StrictSingleton"}.get(key)
+        first = f" and ${'off' if value.lower() in ('0', 'off') else 'on'}{switch} in its first line" if switch else ""
+        return f"The GAMS option {key}={value} has no effect with the Python engine; write option {key} = {value}; in the program{first}"
+    instead = {
+        "gdx": f"; use --ogdx {value}", "output": f"; use --lst {value}",
+        "optfile": f"; write m.optFile = {value}; for the model m"}.get(key, "")
+    return f"The GAMS option {key}={value} has no effect in OpenGAMS{instead}"
 
 
 def _gams_command(command: str, work_dir: str, find_file: FindFile) -> list[str]:
@@ -125,7 +189,9 @@ def _gams_command(command: str, work_dir: str, find_file: FindFile) -> list[str]
         name = _SHORT.get(name, name)
         if name in _PASSED or name == "output":
             options[name] = value.replace("\\", "/") if os.sep == "/" else value
-        elif name not in _NO_EFFECT:
+        elif name in _NO_EFFECT:
+            logger.warning("gams: option %s has no effect in OpenGAMS", name)
+        else:
             raise NotSupportedError(f"gams: option {name} is not supported when a model runs another one")
     options["curdir"] = folder = os.path.join(work_dir, options["curdir"])
     listing = options.pop("output", os.path.splitext(os.path.basename(model))[0] + ".lst")

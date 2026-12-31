@@ -52,6 +52,7 @@ class DisplayRecord:
     layout: tuple[int, ...] = ()  # index positions in the rows and in the columns, from "option x:d:r:c"
     width: int = 10  # of the labels in column headings: option dispWidth
     follows: bool = False  # another item of the same statement
+    origin: tuple[str | None, int, bool] | None = None  # file, original line, inside an include
 
 
 @dataclass
@@ -60,6 +61,26 @@ class SolveRecord:
     model_name: str
     problem: OptimizationProblem
     result: SolveResult
+    origin: tuple[str | None, int, bool] | None = None
+
+    @classmethod
+    def later(cls, line: int, model_name: str, load: Callable[[], OptimizationProblem], result: SolveResult) -> SolveRecord:
+        """A record whose problem is built when somebody asks for it, as those of many solves need much memory."""
+        record = cls.__new__(cls)
+        record.line, record.model_name, record.result = line, model_name, result
+        record.__dict__["_load"] = load
+        return record
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "problem" and "_load" in self.__dict__:
+            self.problem = self.__dict__.pop("_load")()  # kept, because the caller may change it
+            return self.problem
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def look(self) -> OptimizationProblem:
+        """The problem for reading only. One that nobody has asked for before is not kept."""
+        load = self.__dict__.get("_load")
+        return self.problem if load is None or "problem" in self.__dict__ else load()
 
 
 @dataclass

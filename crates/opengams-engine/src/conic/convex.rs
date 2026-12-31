@@ -3,12 +3,12 @@
 //! doubles, so that tiny coefficients keep all their digits.
 use super::quadratic::{Pairs, hessian};
 use super::refused;
+use crate::clock::Instant;
 use crate::error::{Diagnostic, Result};
 use crate::proof::curvature;
 use crate::rational::Q;
 use num_traits::{One, Signed, ToPrimitive};
 use std::collections::BTreeMap;
-use std::time::Instant;
 
 type Factor = Vec<(usize, f64)>;
 

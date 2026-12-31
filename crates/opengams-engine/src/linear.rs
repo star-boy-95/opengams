@@ -15,14 +15,16 @@ use crate::scaling;
 use interface::Interface;
 use num_traits::ToPrimitive;
 use opengams_native::Linear;
+use std::cell::OnceCell;
 
 fn clean(x: f64, tol: f64) -> f64 {
     if x.abs() < tol { 0.0 } else { x }
 }
 
 pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
-    let start = std::time::Instant::now();
-    let mut out = candidate(p, s, requested)?;
+    let start = crate::clock::Instant::now();
+    let rate = OnceCell::new();
+    let mut out = candidate(p, s, requested, &rate)?;
     if matches!(out.model_status, 1 | 4 | 8 | 10) && crate::proof::certificate::irrational(p) {
         confirm_written(p, s, requested, &mut out, start);
     }
@@ -36,7 +38,9 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let open =
         matches!((out.model_status, out.solve_status), (7, 4) | (12, 1)) && out.primal.is_empty();
     if (open || out.model_status == 3)
-        && let Some(rate) = ray::rate(p, s).or_else(|| slow_rate(p, s, &out))
+        && let Some(rate) = rate
+            .get_or_init(|| ray::rate(p, s))
+            .or_else(|| slow_rate(p, s, &out))
     {
         out.model_status = 3;
         out.solve_status = 1;
@@ -97,7 +101,7 @@ fn confirm_written(
     s: &Solve,
     requested: &str,
     out: &mut Solution,
-    start: std::time::Instant,
+    start: crate::clock::Instant,
 ) {
     let limit = p.options.get("reslim").copied().unwrap_or(60.).min(60.);
     let left = || limit - start.elapsed().as_secs_f64();
@@ -113,7 +117,7 @@ fn confirm_written(
         let limit = tree::Limit {
             nodes,
             work: f64::INFINITY,
-            until: Some(std::time::Instant::now() + time),
+            until: Some(crate::clock::Instant::now() + time),
         };
         tree::search(p, s, &goal, &limit) == tree::Outcome::Proven
     };
@@ -158,7 +162,7 @@ fn confirm_written(
 }
 
 /// The same limits on every computer, unless the time of the user ends.
-fn deadline(p: &Problem, start: std::time::Instant) -> tree::Limit {
+fn deadline(p: &Problem, start: crate::clock::Instant) -> tree::Limit {
     let seconds = p.options.get("reslim").copied().unwrap_or(1e6);
     tree::Limit {
         nodes: 5000,
@@ -183,7 +187,7 @@ fn confirms_weaker(
         return None;
     }
     weak.options.insert("reslim".into(), left);
-    let found = candidate(&weak, s, requested).ok()?;
+    let found = candidate(&weak, s, requested, &OnceCell::new()).ok()?;
     if matches!(claim.model_status, 4 | 10) {
         return matches!(found.model_status, 4 | 10).then_some(());
     }
@@ -199,8 +203,12 @@ fn signed(s: &Solve, x: f64) -> Option<crate::rational::Q> {
     crate::rational::Q::from_float(if s.maximize { -x } else { x })
 }
 
-fn candidate(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
-    let start = std::time::Instant::now();
+/// How fast a model improves without end, once somebody asked for the proof.
+/// It can take seconds, and a second try would end the same way.
+type Rate = OnceCell<Option<f64>>;
+
+fn candidate(p: &Problem, s: &Solve, requested: &str, rate: &Rate) -> Result<Solution> {
+    let start = crate::clock::Instant::now();
     let integer = s.kind == "mip";
     if requested == "simplex" && integer || requested == "bnb" && !integer {
         return Err(Diagnostic::missing(
@@ -244,7 +252,7 @@ fn candidate(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         "clarabel" => Interface::Clarabel,
         _ => Interface::Highs,
     };
-    let (mut out, settled) = external(p, s, interface)?;
+    let (mut out, settled) = external(p, s, interface, rate)?;
     let discrete = p.cols.iter().any(|v| v.integer);
     if out.model_status == 1 && discrete {
         // The provisional point may have a nearly closed switch carrying
@@ -280,7 +288,7 @@ fn candidate(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
 
 /// An optimum that HiGHS finds and the checks confirm, within what is left
 /// of the limits.
-fn with_highs(p: &Problem, s: &Solve, used: i32, start: std::time::Instant) -> Option<Solution> {
+fn with_highs(p: &Problem, s: &Solve, used: i32, start: crate::clock::Instant) -> Option<Solution> {
     let option = |name, default| p.options.get(name).copied().unwrap_or(default);
     let seconds = option("reslim", 60.) - start.elapsed().as_secs_f64();
     let iterations = option("iterlim", 100_000.) - f64::from(used);
@@ -290,7 +298,7 @@ fn with_highs(p: &Problem, s: &Solve, used: i32, start: std::time::Instant) -> O
     let mut rest = p.clone();
     rest.options.insert("reslim".into(), seconds);
     rest.options.insert("iterlim".into(), iterations);
-    let mut out = candidate(&rest, s, "highs").ok()?;
+    let mut out = candidate(&rest, s, "highs", &OnceCell::new()).ok()?;
     if out.model_status != 1 {
         return None;
     }
@@ -316,9 +324,15 @@ fn unproven(out: &mut Solution) {
 /// operates on the continuous relaxation. Its infeasibility rules out
 /// integer points too. A rational ray can take integral steps after
 /// multiplying by a common denominator, provided its base is integral.
-fn confirm_negative(p: &Problem, s: &Solve, claim: u8, start: std::time::Instant) -> bool {
+fn confirm_negative(
+    p: &Problem,
+    s: &Solve,
+    claim: u8,
+    start: crate::clock::Instant,
+    rate: &Rate,
+) -> bool {
     use crate::proof::exact_lp::{self, Verdict};
-    if claim == 3 && ray::unbounded(p, s) {
+    if claim == 3 && rate.get_or_init(|| ray::rate(p, s)).is_some() {
         return true;
     }
     let Some(certificate) = Certificate::new(p, s.maximize, 0.) else {
@@ -332,7 +346,7 @@ fn confirm_negative(p: &Problem, s: &Solve, claim: u8, start: std::time::Instant
     if !small_problem(p) {
         return false;
     }
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let seconds = p.options.get("reslim").copied().unwrap_or(60.).min(20.);
     if let Some(result) = exact_lp::solve(p, s.maximize, seconds) {
         match result.verdict {
@@ -362,11 +376,12 @@ fn confirm_negative(p: &Problem, s: &Solve, claim: u8, start: std::time::Instant
 
 /// A verified candidate, and whether its value is settled. If not, it may
 /// stand only if a recheck finds another point.
-fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<(Solution, bool)> {
-    let start = std::time::Instant::now();
+fn external(p: &Problem, s: &Solve, interface: Interface, rate: &Rate) -> Result<(Solution, bool)> {
+    let start = crate::clock::Instant::now();
     let mut out = raw(p, s, interface)?;
     if matches!(out.model_status, 3 | 4 | 10)
-        && (crate::proof::changed(p, &[])? || !confirm_negative(p, s, out.model_status, start))
+        && (crate::proof::changed(p, &[])?
+            || !confirm_negative(p, s, out.model_status, start, rate))
     {
         unproven(&mut out);
     }
@@ -740,7 +755,7 @@ mod tests {
             // A solver able to settle the tiny slope must use the far bound.
             assert!(r["objective"].as_f64().is_some_and(|v| v < -99.), "{r}");
         } else {
-            assert_eq!(r["model_status"], 7, "{r}");
+            assert_eq!(r["model_status"], 6, "{r}");
             assert_eq!(r["solve_status"], 4, "{r}");
         }
     }
@@ -752,7 +767,7 @@ mod tests {
         for (expr, status) in [
             ("sqrt(2)*x-sqrt(2)*y", 1),
             ("arctan2(-1,-1)", 1),
-            ("tanh((1e16+1)-1e16)", 7),
+            ("tanh((1e16+1)-1e16)", 6),
             ("sin((1e16+1)-1e16)*x", 7),
         ] {
             let source = format!(
@@ -824,7 +839,7 @@ mod tests {
             ("c(t)=e=0.1*x(t)+7/3", "x.up(t)=9;", 1),
             // Without a point that meets the equalities there is no ray.
             ("c(t)=e=x(t)-1/3", "c.lo(t)=1; c.up(t)=0.5;", 4),
-            ("c(t)=e=sqrt(2)*x(t)", "", 7),
+            ("c(t)=e=sqrt(2)*x(t)", "", 6),
         ] {
             let source = format!(
                 "set t/1*4/; positive variable x(t); variables z,c(t);
@@ -833,6 +848,22 @@ mod tests {
                  model m/all/; option lp=simplex; solve m using lp max z;"
             );
             assert_eq!(claims(&source).0, status, "{cost} {limit}");
+        }
+    }
+
+    #[test]
+    fn an_integer_ray_needs_a_base_even_when_no_slack_is_possible() {
+        if !opengams_native::HAS_HIGHS || !opengams_native::precise::available() {
+            return;
+        }
+        for (rhs, feasible) in [(6, true), (7, false)] {
+            let source = format!(
+                "set i /1*260/; positive variable x(i); integer variable k; variable z;
+                 equations e,f,o; e..2*k=g={rhs}; f..2*k=l={rhs};
+                 o..z=e=sum(i,x(i)); model m/all/; solve m using mip max z;"
+            );
+            let status = claims(&source).0;
+            assert_eq!(status == 3, feasible, "{source} {status}");
         }
     }
 
@@ -869,6 +900,22 @@ mod tests {
                 if kind == "mip" { "integer" } else { "positive" }
             );
             assert_eq!(claims(&source).0, status, "{rows}");
+        }
+    }
+
+    #[test]
+    fn a_small_clear_margin_is_not_taken_for_rounding() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // With x3 rising, the second row can improve by 1e-8 only.
+        for (last, open) in [("0.9999999", true), ("1", false)] {
+            let source = format!(
+                "variables x1,x2,x3,z; equations a,b,o; a..-x1-x2=l=5;
+                 b..sqrt(2)*(3*x1+2*x2+x3)=g=-5*sqrt(2); o..z=e=3*x1+2*x2+{last}*x3;
+                 model m/all/; solve m using lp min z;"
+            );
+            assert_eq!(claims(&source).0 == 3, open, "{last}");
         }
     }
 
@@ -1147,7 +1194,7 @@ mod tests {
             return;
         }
         for (restriction, expected) in [
-            ("e..x=e=y; f..1000*x-1000.0000000001*y=e=-1;", (7, 4)),
+            ("e..x=e=y; f..1000*x-1000.0000000001*y=e=-1;", (6, 4)),
             ("e..x=e=y; f..x=g=y+1;", (4, 1)),
             ("e..x=e=y; f..x=g=1;", (3, 1)),
         ] {
@@ -1320,14 +1367,14 @@ mod tests {
         let v=run(&Job{source:"variable x; equation e; e..x=e=(1e16+1)-1e16; model m/all/; solve m using lp min x;".into(),..Job::default()});
         if opengams_native::HAS_HIGHS {
             assert_eq!(v["solves"][0]["solve_status"], 4, "{v}");
-            assert_eq!(v["solves"][0]["model_status"], 7);
+            assert_eq!(v["solves"][0]["model_status"], 6);
         }
     }
     #[test]
     fn infeasibility_also_requires_the_written_row() {
         let v=run(&Job{source:"integer variable x; x.lo=-2;x.up=2; equation e;e..x/(1e16+1.9-1e16)=e=1.9;model m/all/;solve m using mip min x;".into(),..Job::default()});
         if opengams_native::HAS_HIGHS {
-            assert_eq!(v["solves"][0]["model_status"], 7, "{v}");
+            assert_eq!(v["solves"][0]["model_status"], 6, "{v}");
         }
     }
     #[test]

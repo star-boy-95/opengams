@@ -37,11 +37,14 @@ source the pin of the verified 0.7.3 archive as `$WORK/ref073b/half.sh` does,
 and set `TMPDIR=$WORK/tmp`, `PYTHONDONTWRITEBYTECODE=1`,
 `PYTHONHASHSEED=0`, `OMP_NUM_THREADS=1` and `OPENBLAS_NUM_THREADS=1`.
 For native HiGHS testing export
-`OPENGAMS_HIGHS_DIR=$WORK/highs` before building. It holds the unmodified
-library from the upstream 1.16.1 x86_64 Linux static MIT archive (SHA256
+`OPENGAMS_HIGHS_DIR=$WORK/highs-corrected` before building. It holds
+HiGHS 1.16.1 built from source with the two corrections that
+`packages/opengams-fast/build.py` applies, as in the released packages.
+`$WORK/highs` holds the unmodified library from the upstream 1.16.1 x86_64
+Linux static MIT archive (SHA256
 `c642f5d8115eed942be9a94f625eef05469a36a7bb93aeb7fb428a55bd906f5f`,
-unpacked with one leading directory removed). This is the same ae2dc9e
-revision as the reference highspy. It uses 32-bit HighsInt, libstdc++
+unpacked with one leading directory removed); an engine built with it still
+has both faults. This is the same ae2dc9e revision as the reference highspy. It uses 32-bit HighsInt, libstdc++
 and zlib. Omitting the variable builds a solver-unavailable adapter.
 To enable the native IPOPT tests on this host also export
 `OPENGAMS_IPOPT_LIB=$WORK/venv/lib/python3.12/site-packages/opengams_ipopt/_libs/libipopt.so.3`.
