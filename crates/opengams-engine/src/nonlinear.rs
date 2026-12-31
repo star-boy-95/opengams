@@ -1204,8 +1204,23 @@ fn optimize(
 
 /// Whether a point with tiny values misses an equation by a part of its own
 /// terms. It can be far from every solution, so the usual search goes on.
+///
+/// A product that has to be zero always misses by all of its terms, as in
+/// mu*(1 - leisure) with 4e-11 for a mu that its bound holds at 0. There
+/// the point with such columns at their bounds has to meet the equations.
 fn blurred(p: &Problem, x: &[f64]) -> bool {
-    newton::rough(p, x, p.rows.iter().filter(|r| r.sense == "e"))
+    let rows = || p.rows.iter().filter(|r| r.sense == "e");
+    let rough = |x: &[f64]| newton::rough(p, x, rows());
+    if !rough(x) {
+        return false;
+    }
+    let held = p.cols.iter().zip(x).map(|(v, &x)| {
+        let near = |b: &f64| b.is_finite() && (x - b).abs() <= BESIDE * b.abs().max(1.);
+        [v.lo, v.up].into_iter().find(near).unwrap_or(x)
+    });
+    let held: Vec<_> = held.collect();
+    // An equation without a value there would not count as rough.
+    held == x || rough(&held) || rows().any(|r| r.evaluate(&held).is_none())
 }
 
 /// Whether the objective is fixed, so that it is the same at every feasible
@@ -1358,6 +1373,33 @@ mod tests {
         // Passing the absolute check alone, the last level was 265,000.
         let last = s["primal"][15].as_f64().unwrap();
         assert!((last / 7.0614415872e-9 - 1.).abs() < 1e-6, "{last}");
+    }
+
+    #[test]
+    fn a_product_that_has_to_be_zero_is_not_rough() {
+        let (p, _) = generated(
+            "variables x,mu,z; equations a,b,o; a.. mu*(1-x)=e=0; b.. x+mu=e=0.4; o.. z=e=0*x;
+             mu.lo=0;",
+        );
+        let at = |x: f64, mu: f64| {
+            let values = p.cols.iter().map(|v| match v.name.as_ref() {
+                "x" => x,
+                "mu" => mu,
+                _ => 0.,
+            });
+            blurred(&p, &values.collect::<Vec<_>>())
+        };
+        assert!(!at(0.4, 4e-11));
+        assert!(!at(0.4, -4e-11));
+        // No bound explains this one.
+        assert!(at(0.4, 1e-5));
+        // Tiny levels that a constant determines do not vanish.
+        let (p, _) = generated(
+            "variables x,y,z; equations a,b,o; a.. x=e=9e-9; b.. y*x=e=2e-16; o.. z=e=0*x;
+             x.lo=0; y.lo=0;",
+        );
+        let values = p.cols.iter().map(|v| if v.name == "x" { 1e-8 } else { 0. });
+        assert!(blurred(&p, &values.collect::<Vec<_>>()));
     }
 
     #[test]
