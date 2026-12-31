@@ -132,9 +132,9 @@ pub struct Problem {
     pub ipopt: crate::IpoptOptions,
     /// Rows that IPOPT does not see in a second search. Every check does.
     pub left_out: Vec<usize>,
-    /// Whether the last solve has looked in vain for a solution in which
-    /// every `=e=` row holds, and this one starts from its result.
-    pub searched: bool,
+    /// The `=e=` rows that did not hold after the last solve, which looked in
+    /// vain for a solution in which all do, if this one starts from there.
+    pub known: Vec<usize>,
 }
 impl Problem {
     pub fn nonzeros(&self) -> usize {

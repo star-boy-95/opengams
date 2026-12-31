@@ -435,7 +435,7 @@ impl Runtime<'_> {
             ));
         }
         self.solve_notices(&stmt.name, &p);
-        p.searched = self.searched(stmt, &p);
+        p.known = self.known(stmt, &p);
         let ask = self.options.callbacks.solve && !self.check_only;
         let link = p.options.get("solvelink").copied().unwrap_or(2.) as u8;
         let solver = self.select_solver(stmt);
@@ -484,21 +484,26 @@ impl Runtime<'_> {
         self.accept(stmt, &p, &result, observed, true, sequence)
     }
 
-    /// Whether the last solve of this complementarity problem ended with an
-    /// equation that did not hold, and its column still starts at the bound.
-    fn searched(&self, stmt: &Solve, p: &crate::generate::Problem) -> bool {
+    /// The equations that did not hold after the last solve of this
+    /// complementarity problem, and whose columns still start at the bound.
+    fn known(&self, stmt: &Solve, p: &crate::generate::Problem) -> Vec<usize> {
         let model = self.models.list.get(&stmt.name);
         let count = model.and_then(|m| m.results.get("numredef"));
-        stmt.kind == "mcp"
-            && count.is_some_and(|&n| n > 0.)
-            && p.rows.iter().filter(|r| r.sense == "e").any(|r| {
-                r.pair.is_some_and(|j| {
-                    let v = &p.cols[j];
-                    let bound = v.initial == v.lo || v.initial == v.up;
-                    let slack = || self.vars.get(&v.name).map(|f| f.get(MARGINAL, &v.key));
-                    v.lo != v.up && bound && slack().is_some_and(|m| m.abs() > 1e-6)
-                })
+        if stmt.kind != "mcp" || count.is_none_or(|&n| n == 0.) {
+            return Vec::new();
+        }
+        let open = |r: &crate::generate::Row| {
+            r.pair.is_some_and(|j| {
+                let v = &p.cols[j];
+                let bound = v.initial == v.lo || v.initial == v.up;
+                let slack = || self.vars.get(&v.name).map(|f| f.get(MARGINAL, &v.key));
+                v.lo != v.up && bound && slack().is_some_and(|m| m.abs() > 1e-6)
             })
+        };
+        let rows = p.rows.iter().enumerate();
+        rows.filter(|(_, r)| r.sense == "e" && open(r))
+            .map(|(i, _)| i)
+            .collect()
     }
 
     pub(crate) fn submitted(&mut self, stmt: &Solve, handle: f64, sequence: f64) -> Result<()> {

@@ -6,7 +6,8 @@
 //! equation misses by any amount. Such an answer is right, and a floor can
 //! be meant. So the search only looks once more, from the start, and the
 //! first solution stays unless the second one exists and passes all checks.
-//! A loop over years does not look again where the last year found none.
+//! A loop over years does not look again if only rows are open for which the
+//! last year found none.
 use super::{complementarity, level, newton};
 use crate::ast::Solve;
 use crate::generate::{Problem, Row};
@@ -19,13 +20,14 @@ const ITERATIONS: f64 = 300.;
 
 type Point = (Vec<f64>, i32);
 
-/// Whether an `=e=` row does not hold and its column could have moved.
-fn open(p: &Problem, reduced: &[f64]) -> bool {
-    let mut rows = p.rows.iter();
-    rows.any(|r| {
-        let free = |j: &usize| p.cols[*j].lo != p.cols[*j].up;
-        r.sense == "e" && r.pair.is_some_and(|j| free(&j)) && r.redefined(reduced)
+/// The `=e=` rows that do not hold although their column could have moved.
+fn open(p: &Problem, reduced: &[f64]) -> impl Iterator<Item = usize> {
+    let rows = p.rows.iter().enumerate();
+    rows.filter(|(_, r)| {
+        let free = |j: usize| p.cols[j].lo != p.cols[j].up;
+        r.sense == "e" && r.pair.is_some_and(free) && r.redefined(reduced)
     })
+    .map(|(i, _)| i)
 }
 
 /// The solution of the usual search with these rows as plain equations.
@@ -57,9 +59,8 @@ pub(crate) fn settled(
     rest: &dyn Fn(&Problem) -> Option<Problem>,
 ) -> Solution {
     if s.kind != "mcp"
-        || p.searched
         || (first.model_status, first.solve_status) != (1, 1)
-        || !open(p, &first.reduced)
+        || open(p, &first.reduced).all(|i| p.known.contains(&i))
         || !opengams_native::precise::available()
     {
         return first;
@@ -72,7 +73,7 @@ pub(crate) fn settled(
             && !complementarity::rough(p, &x)
             && !level::low(p, s, &start, &x);
         let found = passes.then(|| mcp::finish(p, s, x, 1, steps).ok())??;
-        (found.model_status == 1 && !open(p, &found.reduced)).then(|| Solution {
+        (found.model_status == 1 && open(p, &found.reduced).next().is_none()).then(|| Solution {
             solver: first.solver.clone(),
             message: format!(
                 "{}, after a first solution with an equation that is not satisfied",
@@ -245,6 +246,29 @@ mod tests {
         }
         let out = run(&Job {
             source: source.into(),
+            ..Job::default()
+        });
+        assert!(out["error"].is_null(), "{}", out["error"]);
+    }
+
+    #[test]
+    fn a_floor_of_the_last_year_does_not_hide_another_open_row() {
+        // The floor of w binds only in the first year. The start of the
+        // economy next to it leads to a price at its bound.
+        let economy = "variables p0,p1,p2,x0,x1,x2,e1,e2,e3,oo; equations q_x0,q_x1,q_x2,q_p0,q_p1,q_p2,q_e1,q_e2,q_e3; q_x0.. x0 =e= 0.24139102964993214; q_x1.. p1 =e= 1.200747855943922*p0**0.3541806994722049*p1**0.3234749281756878*p2**0.3223443723521074; q_x2.. p2 =e= 0.26115500430255506*p0**0.40144480244254777*p1**0.3025613897750216*p2**0.29599380778243056; q_p0.. p0*x0 =e= 0.26884540662189793*p0*x0+0.3541806994722049*p1*x1+0.40144480244254777*p2*x2; q_p1.. p1*x1 =e= 0.35126693570830053*p0*x0+0.3234749281756878*p1*x1+0.3025613897750216*p2*x2; q_p2.. p2*x2 =e= 0.37988765766980165*p0*x0+0.3223443723521074*p1*x1+0.29599380778243056*p2*x2; q_e1.. e1*1.0176338141395607 =e= e2*2.4367261435508145; q_e2.. e1*e2 =e= e3*(e1+e2); q_e3.. e3*3.454359957690375 =e= 1.0176338141395607*e1; p0.lo=1e-6; p1.lo=1e-6; p2.lo=1e-6; x0.lo=1e-6; x1.lo=1e-6; x2.lo=1e-6; e1.lo=1e-6; e2.lo=1e-6; e3.lo=1e-6;";
+        let start = "p0.l=2.3359286210831294; p1.l=0.09346972471084196; p2.l=0.17518344009611792; x0.l=0.1648274610696448; x1.l=0.008114160285307427; x2.l=0.08217709840787038; e1.l=0.9071158398334581; e2.l=0.038471658295688216; e3.l=0.01866590416304612;";
+        let floor = "scalar sup/0.06/; variables w,l,y; equations foc,pr,mk; foc.. w*l =e= 0.5*y;
+            pr.. y =e= 0.6324555320336758*l**0.5; mk.. sup =e= l; w.lo=2; w.l=2.5; l.l=0.02; y.l=0.08;";
+        let source = format!(
+            "{economy} {floor} {start} model m/q_x0.x0,q_x1.x1,q_x2.x2,q_p0.p0,q_p1.p1,q_p2.p2,q_e1.e1,q_e2.e2,q_e3.e3,
+             foc.l,pr.y,mk.w/; solve m using mcp; abort$(m.numredef=0) 'no floor'; sup=0.02; {start}
+             solve m using mcp; abort$(m.modelstat<>1 or m.numredef>0) 'an open row', m.modelstat, m.numredef;"
+        );
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source,
             ..Job::default()
         });
         assert!(out["error"].is_null(), "{}", out["error"]);

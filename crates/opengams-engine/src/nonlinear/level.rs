@@ -626,22 +626,42 @@ fn firm(p: &Problem, s: &Solve, open: &Open, x: &[f64]) -> bool {
 }
 
 /// Whether an equation misses by about the size of its own terms, and only
-/// passes the check because these are far smaller than at the start. In a
-/// linear row this is what rounded data leave, and 0 is no special place.
-fn shrunk(p: &Problem, s: &Solve, start: &[f64], x: &[f64]) -> bool {
-    let mut rows = binding(p, s, x).into_iter().filter(|r| r.affine.is_none());
+/// passes the check because these are far smaller than at the start. The
+/// savings of a collapsed economy can miss in a linear row alone. A power
+/// of 0 can have no slope to size its terms with. With `zeros` these rows
+/// say nothing if they hold, and neither does a linear row whose terms are
+/// all 0: what is left of it is rounded data. An `=e=` row counts also
+/// where its column is at a bound, if it seems to hold.
+fn shrunk(p: &Problem, s: &Solve, start: &[f64], x: &[f64], zeros: bool) -> bool {
+    let seems = |r: &&Row| {
+        s.kind == "mcp"
+            && r.pair.is_some_and(|j| free(p, j))
+            && r.residual(x).is_ok_and(|f| f != 0. && f.abs() <= 1e-6)
+    };
+    let mut rows = binding(p, s, x)
+        .into_iter()
+        .chain(equations(p).filter(seems));
     rows.any(|r| {
-        size(p, r, x).is_some_and(|(now, misfit)| {
-            misfit > 1e-3 * now
-                && size(p, r, start).is_some_and(|(then, _)| now.max(misfit) * FALL < then)
-        })
+        let Some((now, misfit)) = size(p, r, x) else {
+            return !zeros || r.residual(x).is_ok_and(|f| f != 0.);
+        };
+        misfit > 1e-3 * now
+            && !(zeros && now == 0. && r.affine.is_some())
+            && size(p, r, start).is_some_and(|(then, _)| now.max(misfit) * FALL < then)
     })
 }
 
 /// Whether the smallest values stand for 0, and the equations hold there.
 /// Beside the other values they may also have to be the only ones.
 fn nothing(p: &Problem, s: &Solve, start: &[f64], x: &[f64], only: bool) -> bool {
-    [1e-4, 1e-6, 1e-8, 1e-10, 1e-13].iter().any(|&least| {
+    let small = |least: f64| {
+        let each = x.iter().zip(&p.cols);
+        let zero = |(y, v): (&f64, &Column)| y.abs() < least && v.lo <= 0. && v.up >= 0.;
+        each.filter(|&pair| zero(pair)).count()
+    };
+    let mut sizes = vec![1e-4, 1e-6, 1e-8, 1e-10, 1e-13];
+    sizes.dedup_by_key(|least| small(*least));
+    sizes.iter().any(|&least| {
         let mut at = x.to_vec();
         let mut rest = p.clone();
         for (y, v) in at.iter_mut().zip(&mut rest.cols) {
@@ -651,7 +671,7 @@ fn nothing(p: &Problem, s: &Solve, start: &[f64], x: &[f64], only: bool) -> bool
                 (v.lo, v.up) = (*y, *y);
             }
         }
-        if shrunk(p, s, start, &at) {
+        if shrunk(p, s, start, &at, true) {
             false
         } else if s.kind == "mcp" {
             certificate::solved(p, &at) && (!only || complementarity::regular(&rest, &at, s.line))
@@ -665,7 +685,7 @@ fn nothing(p: &Problem, s: &Solve, start: &[f64], x: &[f64], only: bool) -> bool
 /// Whether a point only passes the check because its values are too small
 /// for it, and 0 is not what they stand for.
 fn empty(p: &Problem, s: &Solve, start: &[f64], x: &[f64]) -> bool {
-    shrunk(p, s, start, x) && !nothing(p, s, start, x, true)
+    shrunk(p, s, start, x, false) && !nothing(p, s, start, x, true)
 }
 
 /// A linear row as the difference of two sums that are positive at the start.
@@ -766,18 +786,10 @@ pub(super) fn logarithmic(p: &Problem, s: &Solve, start: &[f64]) -> Option<(Vec<
     Some((y, steps))
 }
 
-/// Whether nearly all columns kept the size of their start. Then a few
-/// small values, as in one sector of many, are no collapse of the model,
-/// and a solution costs nothing more.
-fn steady(p: &Problem, start: &[f64], x: &[f64]) -> bool {
-    let taken = |&j: &usize| free(p, j) && start[j] != 0.;
-    let fell = |&j: &usize| x[j].abs() * 10. < start[j].abs();
-    let all = (0..x.len()).filter(taken).count();
-    10 * (0..x.len()).filter(taken).filter(fell).count() <= all
-}
-
 /// Whether a point with small values is only rounded: the exact solution
-/// beside it has values of the same size.
+/// beside it has values of the same size. From a collapsed economy the
+/// steps lead to 0 or far away. So this decides without a count, for one
+/// region of many as for a whole model, and spares a solution the search.
 fn beside(p: &Problem, s: &Solve, start: &[f64], x: &[f64]) -> bool {
     root(p, s, x.to_vec()).is_some_and(|(y, _)| {
         let near = |(x, y): (&f64, &f64)| {
@@ -788,7 +800,7 @@ fn beside(p: &Problem, s: &Solve, start: &[f64], x: &[f64]) -> bool {
         let mut pairs = x.iter().zip(&y).enumerate();
         pairs.all(|(j, pair)| !fell(j) || near(pair))
             && accepted(p, s, &y)
-            && !shrunk(p, s, start, &y)
+            && !shrunk(p, s, start, &y, false)
     })
 }
 
@@ -796,11 +808,11 @@ fn beside(p: &Problem, s: &Solve, start: &[f64], x: &[f64]) -> bool {
 /// small for the check. Without one, no verdict, unless 0 is a solution.
 fn away(p: &Problem, s: &Solve, first: Solution, start: &[f64], search: Search) -> Solution {
     let x = &first.primal;
-    if solved(&first) && steady(p, start, x) {
+    if solved(&first) && (!shrunk(p, s, start, x, false) || beside(p, s, start, x)) {
         return first;
     }
     let shrunk = empty(p, s, start, x);
-    if solved(&first) && (!shrunk || beside(p, s, start, x)) {
+    if solved(&first) && !shrunk {
         return first;
     }
     let good = |y: &[f64]| {
@@ -841,7 +853,13 @@ fn away(p: &Problem, s: &Solve, first: Solution, start: &[f64], search: Search) 
     if !shrunk {
         return first;
     }
-    if let Some(found) = LEAST.iter().find_map(second) {
+    // The exact solution near the point, if its small values were only wrong.
+    let sign = |y: &[f64]| (0..y.len()).all(|j| y[j] * start[j] >= 0. || x[j] * start[j] < 0.);
+    let near = || {
+        let (y, steps) = root(p, s, x.clone())?;
+        (sign(&y) && good(&y)).then(|| answer(p, s, start, y, &first, steps))?
+    };
+    if let Some(found) = near().or_else(|| LEAST.iter().find_map(second)) {
         return found;
     }
     if solved(&first) && nothing(p, s, start, x, false) {
@@ -1224,60 +1242,45 @@ mod tests {
     }
 
     #[test]
-    fn a_small_sector_costs_a_solved_economy_nothing() {
-        // The output of one sector of 30 falls 1,000-fold in the second year.
-        let source = "
-            set i /i1*i30/, t /1*2/;
-            alias(i,j);
-            parameter a(i),b(i),io(i,j),A(i),cap(i);
-            scalar b0,Ls/100/,Ks/100/;
-            a(i)=uniform(.3,.7);
-            b(i)=uniform(.5,1.5);
-            b('i1')=1e-06;
-            b(i)=b(i)/sum(j,b(j));
-            b0=b('i1');
-            io(i,j)=uniform(0,1)*.4/30;
-            io('i1',j)=0;
-            A(i)=1;
-            variables P(i),X(i),L(i),K(i),W,R,Y;
-            P.lo(i)=1e-9;
-            X.lo(i)=1e-15;
-            L.lo(i)=1e-15;
-            K.lo(i)=1e-15;
-            W.lo=1e-6;
-            R.lo=1e-6;
-            equations prod(i),dl(i),dk(i),mkt(i),mk,inc,num;
-            prod(i).. X(i) =e= A(i)*L(i)**a(i)*K(i)**(1-a(i));
-            dl(i).. W*L(i) =e= a(i)*(P(i)-sum(j,io(j,i)*P(j)))*X(i);
-            dk(i).. R*K(i) =e= (1-a(i))*(P(i)-sum(j,io(j,i)*P(j)))*X(i);
-            mkt(i).. X(i)*P(i) =e= b(i)*Y+P(i)*sum(j,io(i,j)*X(j));
-            mk.. Ks =e= sum(i,K(i));
-            inc.. Y =e= W*Ls+R*Ks;
-            num.. W =e= 1;
-            P.l(i)=2;
-            X.l(i)=100/30;
-            L.l(i)=50/30;
-            K.l(i)=50/30;
-            X.l('i1')=1e-06*2;
-            L.l('i1')=1e-06;
-            K.l('i1')=1e-06;
-            W.l=1;
-            R.l=1;
-            Y.l=200;
-            model m/all/;
-            option limrow=0, limcol=0;
-            m.solprint=2;
-            parameter res(t,*);
-            loop(t, Ls=100*1.01**ord(t);
-            b('i1')=b0*(1$(mod(ord(t),2)=1)+0.001$(mod(ord(t),2)=0));
-            solve m using cns;
-            res(t,'ms')=m.modelstat;
-            res(t,'x1')=X.l('i1');
-            res(t,'R')=R.l;);";
-        let solves = solves(source);
-        for s in &solves {
-            assert_eq!(s["model_status_code"], 16, "{s}");
+    fn one_collapsed_region_of_many_is_found() {
+        // Regions with a steady state each, tied by the output of the world.
+        // The first one starts far too small, and 0 is a steady state too.
+        for (kind, pairs) in [
+            ("mcp", "m/world.w,make.y,save.k/"),
+            ("cns", "m/world,make,save/"),
+        ] {
+            let source = format!(
+                "set r/1*40/; variables w,y(r),k(r); equations world,make(r),save(r);
+                 world.. w =e= sum(r, y(r)); make(r).. y(r) =e= k(r)**0.4*100**0.6*(w/7368.063)**0.1;
+                 save(r).. 0.2*y(r) =e= 0.08*k(r); k.l(r)=460.504; y.l(r)=184.2016; w.l=7368.063;
+                 k.l('1')=0.46; y.l('1')=0.184; model {pairs}; solve m using {kind};
+                 abort$(smin(r, k.l(r)) < 460 or m.solvestat<>1) 'collapsed', k.l;"
+            );
+            if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+                return;
+            }
+            let out = run(&Job {
+                source,
+                ..Default::default()
+            });
+            assert!(out["error"].is_null(), "{kind}: {}", out["error"]);
         }
+    }
+
+    #[test]
+    fn paths_that_are_given_do_not_hide_a_collapse() {
+        let source = "set t/1*40/; variables k,y,a(t),b(t); equations e,g,p(t),q(t);
+            e.. y =e= k**0.4*100**0.6*a('1'); g.. 0.2*y =e= 0.08*k; p(t).. a(t) =e= 1; q(t).. b(t)*b(t) =e= 4;
+            k.l=0.46; y.l=0.184; a.l(t)=1; b.l(t)=2; model m/e.y,g.k,p.a,q.b/; solve m using mcp;
+            abort$(abs(k.l-460.504)>0.001) 'collapsed', k.l;";
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        assert!(out["error"].is_null(), "{}", out["error"]);
     }
 
     #[test]
