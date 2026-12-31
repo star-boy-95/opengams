@@ -188,10 +188,10 @@ CMake, a C++ compiler and maturin 1.x. The script checks the highspy source
 digest and builds static MIT HiGHS 1.16.1 with 32-bit indices and no zlib
 dependency. The wheel contains license notices and a dependency inventory.
 The CI targets are glibc 2.28 on x86-64 and AArch64, macOS 14 on ARM64,
-and Windows x64 with MSVC. A single cp310-abi3 wheel serves standard
+macOS 11 on x86-64 and Windows x64 with MSVC. A single cp310-abi3 wheel serves standard
 CPython 3.10 and later on each target.
 
-All four wheels ship GMP 6.3.0 and MPFR 4.2.2 from digest-pinned
+All five wheels ship GMP 6.3.0 and MPFR 4.2.2 from digest-pinned
 gmpy2 2.3.2 wheels. The libraries stay separate in opengams_fast/_libs.
 Replace them with ABI-compatible files of the same names to use a
 modified version. The binding requires 64-bit limbs and C long for

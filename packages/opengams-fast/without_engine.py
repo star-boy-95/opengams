@@ -1,7 +1,7 @@
 """Write the wheel for computers without a built engine: python without_engine.py FOLDER
 
-pip chooses it only if no wheel with the engine fits, for example on a Mac with
-an Intel processor, on Alpine Linux or in the browser. OpenGAMS depends on
+pip chooses it only if no wheel with the engine fits, for example on Alpine
+Linux, on a 32-bit system or in the browser. OpenGAMS depends on
 opengams-fast, so without this wheel it could not be installed there. The
 package has no code: importing it says that there is no engine, and OpenGAMS
 uses its Python engine.

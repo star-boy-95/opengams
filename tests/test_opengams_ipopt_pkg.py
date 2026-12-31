@@ -467,6 +467,7 @@ class TestWheelTagsAndBundler(unittest.TestCase):
     def test_wheel_tag_and_filename_generation(self) -> None:
         for plat in (
             "macosx_14_0_arm64",
+            "macosx_11_0_x86_64",
             "manylinux_2_28_x86_64",
             "manylinux_2_28_aarch64",
             "win_amd64",
@@ -1036,8 +1037,8 @@ class TestIpoptExtraMarkers(unittest.TestCase):
         fallbacks = re.findall(r'"cyipopt>=1\.4; (.+)",', text)
         self.assertEqual((len(wheels), len(fallbacks)), (3, 3))
         version = (REPO_ROOT / "packages" / "opengams-ipopt" / "opengams_ipopt" / "_version.py").read_text(encoding="utf-8")
-        with_wheel = {("darwin", "arm64"), ("linux", "x86_64"), ("linux", "aarch64"), ("win32", "AMD64")}
-        others = {("darwin", "x86_64"), ("linux", "ppc64le"), ("win32", "ARM64"), ("freebsd14", "amd64")}
+        with_wheel = {("darwin", "arm64"), ("darwin", "x86_64"), ("linux", "x86_64"), ("linux", "aarch64"), ("win32", "AMD64")}
+        others = {("darwin", "ppc64"), ("linux", "ppc64le"), ("win32", "ARM64"), ("freebsd14", "amd64")}
         for (floor, wheel), fallback in zip(wheels, fallbacks):
             self.assertIn(f'__version__ = "{floor}"', version)
             for system, machine in with_wheel | others:

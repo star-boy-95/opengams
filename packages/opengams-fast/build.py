@@ -78,6 +78,10 @@ def highs(work):
 
 # Only shared libraries and notices are extracted. No CPython code is used.
 MATH = {
+    ("darwin", "x86_64"): (
+        "https://files.pythonhosted.org/packages/39/d5/078a64abd6fdf8266456d3f4c9f86d7ac3376bd6ffcb2eaff907523e2f5c/gmpy2-2.3.2-cp312-cp312-macosx_10_13_x86_64.whl",
+        "32140d926db9b220154cf75bc1257c7f124022128ea45f5d1af8b13540414d1b",
+    ),
     ("darwin", "arm64"): (
         "https://files.pythonhosted.org/packages/b4/a9/f5fd0102385b1e8b757bd7a7685c2dcbebfa539aa43384407afd5fc40f19/gmpy2-2.3.2-cp312-cp312-macosx_11_0_arm64.whl",
         "063ec72b67018710e95e573f39d2175d139685d88a527b48765f9fb3f9e10a93",
