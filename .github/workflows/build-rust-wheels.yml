@@ -155,7 +155,7 @@ jobs:
             cd /tmp
             opengams doctor > doctor.txt || { cat doctor.txt; exit 1; }
             grep "Engine: Python" doctor.txt
-            grep "no Rust engine for this computer" doctor.txt
+            grep "No Rust engine is installed" doctor.txt
             opengams library run trnsport > run.txt 2> err.txt
             grep "153.675" run.txt
             if [ -s err.txt ]; then cat err.txt; exit 1; fi
