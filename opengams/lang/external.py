@@ -14,7 +14,7 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Callable, Collection, Iterator, Mapping, Optional
+from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, Optional, Union
 
 from opengams.errors import NotSupportedError, OpenGAMSError
 from opengams.gdx import excel
@@ -111,14 +111,38 @@ _STATEMENTS = frozenset((
     "mcprholdfx minlp mip miqcp mpec nlp nodlim optca optcr profile profiletol qcp requestmarginals "
     "reslim rminlp rmip rmiqcp rmpec savepoint seed solprint solvelink solver strictsingleton sysout "
     "threads threadsasync workfactor workspace").split())
-_KNOWN = _NO_EFFECT - {"limrow", "limcol", "optfile"} | _PASSED | frozenset(_SHORT) - {"o"} | {"digit", "forlim"}
+_KNOWN = _NO_EFFECT - {"limrow", "limcol", "optfile"} | _PASSED | frozenset(_SHORT) - {"o"} | {"digit", "forlim", "jt"}
+
+
+# Other names of GAMS call options, with the one used here (the Rust engine has the same table in source/call.rs)
+_ONE_NAME = {"cdir": "curdir", "workdir": "wdir", "sd": "scrdir", "ldir": "libincdir", "pagewidth": "pw", "pagesize": "ps",
+             "logoption": "lo", "logfile": "lf", "jobtrace": "jt", **{f"u{n}": f"user{n}" for n in range(1, 6)}}
+
+
+def option_name(name: str) -> str:
+    """The name of a call option as used here: ``-pageWidth``, ``/PW`` and ``pw`` are the same one; ``--name`` keeps its dashes."""
+    name = name.strip().lower()
+    if name.startswith("--"):
+        return name
+    name = name[1:].strip() if name[:1] in ("-", "/") else name
+    return _ONE_NAME.get(name, name)
+
+
+def call_options(gams_args: Union[Mapping[str, Any], Iterable[tuple[str, Any]], None]) -> dict[str, Any]:
+    """The options of the call for both engines: each under one name, with its last value."""
+    out: dict[str, Any] = {}
+    for given, value in gams_args.items() if isinstance(gams_args, Mapping) else gams_args or ():
+        name = option_name(given)
+        out.pop(name, None)  # an option counts where it was given last
+        out[name] = value
+    return out
 
 
 def call_option_notice(name: str, value: str, applied: Optional[Collection[str]] = None) -> Optional[str]:
     """What to tell about an option of the GAMS command line that does nothing in this engine.
 
     ``applied`` names those that the ``opengams`` command has set by itself. It has also checked the others."""
-    key = name.removeprefix("-").strip().lower()
+    key = option_name(name)
     if key in ("s", "save", "fsave", "r", "restart"):
         raise NotSupportedError(
             f"Save and restart ({key}={value}) is not supported. "

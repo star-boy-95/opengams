@@ -25,7 +25,7 @@ from opengams.errors import CallOptionError, OpenGAMSError, Terminated, naming
 from opengams.gdx.context import unload
 from opengams.gdx.model import fold_label
 from opengams.gdx.ogdx import context_to_ogdx_dict, save_ogdx
-from opengams.lang.external import _NO_EFFECT, _SHORT, _STATEMENTS, read_source
+from opengams.lang.external import _NO_EFFECT, _STATEMENTS, call_options, read_source
 from opengams.lang.session import Runtime, given_folders
 from opengams.models import get_library_model_source, list_library_models
 from opengams.reporting.listing import context_to_dict, generate_listing
@@ -110,20 +110,13 @@ def _parse_param_overrides(raw_params: list[str]) -> dict[str, Any]:
 
 
 def _parse_gams_args(raw_args: Optional[list[str]]) -> dict[str, str]:
-    args: dict[str, str] = {}
+    args: list[tuple[str, str]] = []
     for item in raw_args or []:
         name, sep, value = item.partition("=")
-        if not sep or not name.lstrip("-").strip():
+        if not sep or not name.lstrip("-/").strip():
             raise OpenGAMSError(f"Invalid --gams-arg format {item!r}; expected option=value or --name=value")
-        args.pop(name.strip(), None)  # the last of several counts, also among the names of one option
-        args[name.strip()] = value
-    return args
-
-
-def _option_name(name: str) -> str:
-    """One name for both that a call option may have; it may follow a dash or a slash."""
-    name = (name[1:] if name[0] in "-/" else name).strip().lower()
-    return {"pw": "pagewidth", "s": "save", "fsave": "save", "r": "restart"}.get(name) or _SHORT.get(name, name)
+        args.append((name, value))
+    return call_options(args)
 
 
 def _call_option(options: dict[str, Any], name: str, value: str) -> str | None:
@@ -134,7 +127,7 @@ def _call_option(options: dict[str, Any], name: str, value: str) -> str | None:
 
     if name in {"user1", "user2", "user3", "user4", "user5"}:
         return  # read as %gams.user1% etc.
-    if name in {"curdir", "libincdir", "optdir", "scrdir"}:
+    if name in {"curdir", "wdir", "libincdir", "optdir", "scrdir"}:
         if not value.strip():
             raise OpenGAMSError(f"--gams-arg {name} needs a folder name")
         return
@@ -142,32 +135,31 @@ def _call_option(options: dict[str, Any], name: str, value: str) -> str | None:
         if value.lower() not in ("on", "off"):
             raise OpenGAMSError("--gams-arg digit expects on or off")
         return
-    if name in {"save", "restart"}:
+    if name in {"s", "save", "fsave", "r", "restart"}:
         raise OpenGAMSError(f"--gams-arg {name} is unsupported. Use option savepoint=1 and execute_loadpoint "
                             "for solution levels, or execute_unload and execute_load for data.")
     if name == "solver" or name in set(ProblemType):
         if not value.strip():
             raise OpenGAMSError(f"--gams-arg {name} expects a solver name. Run opengams solvers.")
-        if value.lower() != "default":
-            options[name] = value.lower()
+        options[name] = None if value.strip().lower() == "default" else value.strip().lower()
         return
     if name in {"iterlim", "reslim", "optcr", "optca", "nodlim", "threads", "holdfixed", "savepoint",
-                "decimals", "dispwidth", "forlim", "pagewidth"}:
+                "decimals", "dispwidth", "forlim", "pw"}:
         try:
             number = float(value)
         except ValueError:
             raise OpenGAMSError(f"--gams-arg {name} expects a number. Use a decimal point, for example 1.25.") from None
-        limits = (True, 72, 32767) if name == "pagewidth" else OPTION_NUMBERS[name]
-        checked = check_number(name, number, limits, f"--gams-arg {name}", 0)
-        if name != "pagewidth":
+        limits = (True, 72, 32767) if name == "pw" else OPTION_NUMBERS[name]
+        checked = check_number(name, number, limits, f"--gams-arg {'pagewidth' if name == 'pw' else name}", 0)
+        if name != "pw":
             options[name] = checked
         return
     if name in _NO_EFFECT:
-        print(f"Notice: --gams-arg {name} has no effect in OpenGAMS.", file=sys.stderr)
+        print(f"Notice: --gams-arg {'pagesize' if name == 'ps' else name} has no effect in OpenGAMS.", file=sys.stderr)
         return
     if name in _STATEMENTS:
         return  # the engine checks it, or says that it has no effect
-    if name in ("gdx", "output"):
+    if name in ("gdx", "o", "output"):
         alternative = "--ogdx results.gdx" if name == "gdx" else "--lst results.lst"
         raise OpenGAMSError(f"Unsupported --gams-arg {name!r}. Use {alternative}.")
     # A custom name is valid if the program or a file it includes reads %gams.name%.
@@ -180,6 +172,8 @@ def _source_options(args: argparse.Namespace, path: Path) -> dict[str, Any]:
     given = given_folders(gams_args)
     current = Path(given["curdir"][1] if "curdir" in given else path.parent).resolve()
     base_dir = current
+    if not current.is_dir():
+        raise OpenGAMSError(f"Invalid curdir {current}: choose an existing working folder")
     if "workdir" in given:
         name, folder = given["workdir"]
         base_dir = (current / folder).resolve()
@@ -188,12 +182,11 @@ def _source_options(args: argparse.Namespace, path: Path) -> dict[str, Any]:
             logging.getLogger("opengams").warning(
                 "%s=%s: OpenGAMS also runs the commands of $call and execute there; GAMS runs them in curDir", name, folder)
     if not base_dir.is_dir():
-        option = "workdir" if "workdir" in given else "curdir"
-        raise OpenGAMSError(f"Invalid {option} {base_dir}: choose an existing working folder")
+        raise OpenGAMSError(f"Invalid workdir {base_dir}: choose an existing working folder")
     model = path.parent.resolve() / path.name  # a link keeps its own name
     options: dict[str, Any] = {}
-    custom = [key for name, value in gams_args.items() if not name.startswith("--")
-              and _call_option(options, key := _option_name(name), value)]
+    custom = [name for name, value in gams_args.items() if not name.startswith("--")
+              and _call_option(options, name, value)]
     return {
         "first_options": options,
         "cli_options": custom,

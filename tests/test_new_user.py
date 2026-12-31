@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -149,6 +150,42 @@ class OutputTests(TempDirTest):
         self.assertIn("Invalid workdir", run_cli(*run, "--gams-arg=wdir=missing")[1])
         for option in ("holdfixed=1", "decimals=5", "dispwidth=12", "optcr=0.5"):
             self.assertEqual(run_cli(*run, "--gams-arg=" + option), (0, ""))
+
+    def test_every_spelling_is_the_same_option(self):
+        """"The GAMS Call" writes options plain, with a dash or a slash, in any case; the last one counts."""
+        out = self.root / "test.lst"
+        for folder, demand, factor in (("tax", 3, 3), ("tax/base", 4, 12), ("base", 5, 6)):
+            (self.root / folder).mkdir(parents=True, exist_ok=True)
+            (self.root / folder / "d.inc").write_text(f"scalar demand /{demand}/;")
+            (self.root / folder / "f.inc").write_text(f"scalar factor /{factor}/;")
+
+        def shown(source, *options):
+            self.model.write_text(source)
+            code, err = run_cli("run", str(self.model), "--lst", str(out), *("--gams-arg=" + x for x in options))
+            self.assertEqual(code, 0, err)
+            return [float(x) for x in re.findall(r"PARAMETER \w+\s+=\s+(\S+)", out.read_text())], err
+
+        folders = "$include d.inc\n$include %gams.wdir%f.inc\ndisplay demand, factor;"
+        solve = ("scalar cr /%gams.optcr%/, actual; variable z; equation e; e.. z=e=2; model m/all/;"
+                 "solve m using lp min z; actual=m.optcr; display cr, actual;")
+        for first, last in (("", "/"), ("/", "-"), ("-", "/"), ("/", "")):
+            with self.subTest(first=first, last=last):
+                self.assertEqual(shown(folders, f"{first}wdir={self.root}/base", f"{last}workDir={self.root}/tax")[0], [3, 3])
+                self.assertEqual(shown("scalar r /%gams.user1%/; display r;", f"{first}u1=7", f"{last}USER1=12")[0], [12])
+                self.assertEqual(shown("scalar r /%gams.foo%/; display r;", f"{first}foo=7", f"{last}Foo=15")[0], [15])
+                self.assertEqual(shown(solve, f"{first}optcr=0.9", f"{last}OptCR=0.02")[0], [0.02, 0.02])
+                shown(solve.replace("%gams.optcr%", "0"), f"{first}lp=simplex", f"{last}LP=default")
+                chosen = re.search(r"SOLVER  \w+", out.read_text()).group()
+                shown(solve.replace("%gams.optcr%", "0"))
+                self.assertIn(chosen, out.read_text())
+                shown(solve.replace("%gams.optcr%", "0"), f"{first}LP=nosuch", f"{last}lp=default")
+                plain, said = shown("scalar draw; draw=uniform(0,1); display draw;", "seed=5")
+                self.assertEqual(shown("scalar draw; draw=uniform(0,1); display draw;", f"{first}Seed=7", f"{last}SEED=5"), (plain, said))
+                for one, two, name in (("limrow=1", "LimRow=2", "limrow"), ("ps=77", "pageSize=99", "pagesize"), ("lo=2", "logOption=3", "lo")):
+                    self.assertEqual(shown("scalar x;", first + one, last + two)[1].count(f"{name} has no effect"), 1)
+        code, err = run_cli("run", str(self.model), "--gams-arg=cdir=absent", f"--gams-arg=wdir={self.root}/tax")
+        self.assertEqual(code, 2)
+        self.assertIn("Invalid curdir", err)
 
     def test_the_program_counts_more_than_the_call(self):
         self.model.write_text("option decimals = 1; scalar a /3.14159/; display a; option decimals = 4; display a;")

@@ -37,7 +37,7 @@ from opengams.gdx.exchange import (
 from opengams.gdx.model import EPS, GdxSymbol, Key, fold_label, is_eps
 from opengams.lang.ctexpr import CTExpr, CTExprError, format_number
 from opengams.lang.embedded import EmbeddedPython, PythonGlobals
-from opengams.lang.external import call_option_notice, ignore_case, read_source, run_command, scratch_dir
+from opengams.lang.external import call_option_notice, call_options, ignore_case, option_name, read_source, run_command, scratch_dir
 from opengams.lang.symbols import APOSTROPHE, SymbolScanner
 
 if TYPE_CHECKING:
@@ -73,9 +73,6 @@ _UNSUPPORTED = frozenset(
     "slice splitoption sysinclude terminate use205 use225 "
     "version xsave".split()
 )
-# Other names of GAMS call options, with the one used here.
-_LONG_NAMES = {"cdir": "curdir", "workdir": "wdir", "sd": "scrdir", "ldir": "libincdir", "pagewidth": "pw", "pagesize": "ps",
-               "logoption": "lo", "logfile": "lf", **{f"u{n}": f"user{n}" for n in range(1, 6)}}
 # GAMS call options that are empty unless given; any other unset %gams.x% is an error.
 _EMPTY_GAMS_OPTIONS = frozenset(
     "docfile gdx restart save user1 user2 user3 user4 user5 lp mip rmip nlp dnlp cns mcp qcp miqcp "
@@ -356,9 +353,9 @@ class Preprocessor:
         self.allow_exec = allow_exec
         self.dry_run = dry_run
         self.env: dict[str, Optional[str]] = {_env_name(k): v for k, v in (env or {}).items()}  # None marks a dropped variable
-        self.gams_args = {_LONG_NAMES.get(name := k.lower().removeprefix("-"), name): str(v)
-                          for k, v in (gams_args or {}).items() if not k.startswith("--")}
-        self.double_dash = {k[2:].lower(): str(v) for k, v in (gams_args or {}).items() if k.startswith("--")}
+        given = call_options(gams_args)
+        self.gams_args = {k: str(v) for k, v in given.items() if not k.startswith("--")}
+        self.double_dash = {k[2:]: str(v) for k, v in given.items() if k.startswith("--")}
 
         self._dd_pending: set[str] = set()
         self._dd_read: set[str] = set()
@@ -753,7 +750,7 @@ class Preprocessor:
         self._fail(f"Unsupported system variable %system.{key}%")
 
     def _gams_option(self, key: str) -> str:
-        key = _LONG_NAMES.get(key, key)
+        key = option_name(key)
         if key in self.gams_args:
             value = self.gams_args[key]
             is_dir = key in ("scrdir", "wdir", "optdir")

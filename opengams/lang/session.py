@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Mapping, 
 
 from opengams.ir import OptimizationProblem, SolveResult
 from opengams.lang.context import ExecutionContext, SolveRecord
+from opengams.lang.external import call_options, option_name
 
 if TYPE_CHECKING:
     from opengams.lang.runtime import GAMSRuntime
@@ -15,13 +16,13 @@ if TYPE_CHECKING:
 
 # "curDir (Synonym: CDir) sets the current working directory"; workDir (WDir) is "the directory where GAMS creates and
 # reads files from by default. If it is not specified, the working directory will be set to the directory curDir."
-_FOLDERS = {"curdir": "curdir", "cdir": "curdir", "workdir": "workdir", "wdir": "workdir"}
+_FOLDERS = {"curdir": "curdir", "wdir": "workdir"}
 
 
 def given_folders(gams_args: Mapping[str, str]) -> dict[str, tuple[str, str]]:
     """The option and its value for ``curdir`` and ``workdir``, if the call gives them; the last setting counts."""
     return {_FOLDERS[key]: (name, value) for name, value in gams_args.items()
-            if not name.startswith("--") and (key := name.lstrip("-/").lower()) in _FOLDERS}
+            if (key := option_name(name)) in _FOLDERS}
 
 
 class Runtime:
@@ -50,11 +51,12 @@ class Runtime:
         self.param_overrides = {k.lower(): v for k, v in (param_overrides or {}).items()}
         self.cli_options = cli_options  # None for API callers, otherwise custom %gams.name% inputs
         # The options of the command line for the Python engine, checked. The Rust engine takes them from gams_args.
+        # None says that there is nothing to set, as for lp=default.
         self.first_options = first_options
         self.check_only = check_only
         self.allow_file_io = allow_file_io
         self.allow_exec = allow_exec
-        self.gams_args = gams_args
+        self.gams_args = call_options(gams_args)
         self.max_passes = max_passes  # of all loop statements together, whatever forLim says
         self.filename = filename
         self.ctx = ExecutionContext(base_dir=base_dir) if ctx is None else ctx
@@ -104,7 +106,7 @@ class Runtime:
                 self.allow_exec, self.gams_args, self.filename, self.record_solve, self.max_passes, self.ctx, self.cli_options,
                 self.first_options,
             )
-            self.ctx.options.update(self.first_options or {})
+            self.ctx.options.update((k, v) for k, v in (self.first_options or {}).items() if v is not None)
         self._interpreter.ran_in_rust = self.ran_in_rust
         return self._interpreter
 
@@ -114,8 +116,8 @@ class Runtime:
 
     def _call_option(self, default: float, least: float, most: float, *names: str) -> float:
         """A number given on the command line (GAMS call options); outside its range, the default counts."""
-        for key, value in reversed(list((self.gams_args or {}).items())):  # the last one counts
-            if not key.startswith("--") and key.lstrip("-").lower() in names:
+        for key, value in self.gams_args.items():
+            if key in names:
                 with suppress(ValueError):
                     if least <= float(value) <= most:
                         return float(value)
