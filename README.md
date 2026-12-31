@@ -36,7 +36,7 @@ This installs IPOPT for nonlinear models, openpyxl for modern Excel files and xl
 
 ### The Rust engine
 
-Since 0.8.0, OpenGAMS runs programs in an engine written in Rust, which is faster for large models. `pip install opengams` brings it along. On computers without a ready-made package, and for the few features that Rust does not have, OpenGAMS uses its Python engine. `opengams doctor` shows which one is active, and `OPENGAMS_BACKEND=python` goes back to Python. See the [Rust engine guide](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md).
+Since 0.8.0, OpenGAMS runs programs in an engine written in Rust, which is [faster for most models](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md#whom-it-helps). `pip install opengams` brings it along. On computers without a ready-made package, and for the few features that Rust does not have, OpenGAMS uses its Python engine. `opengams doctor` shows which one is active, and `OPENGAMS_BACKEND=python` goes back to Python. See the [Rust engine guide](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md).
 
 ## Run a model
 
@@ -140,7 +140,7 @@ Not supported, among others: `MPEC` and MPSGE models, `SOS1`, `SOS2`, `SemiCont`
 
 ## Can I trust the results?
 
-- **Every solution is checked** against the equations of the model before OpenGAMS reports it as solved. For linear models, "optimal", "infeasible" and "unbounded" are proven. For nonlinear models, "locally optimal" rests on a numerical test, which [can fail in rare cases](https://github.com/star-boy-95/opengams/blob/main/docs/FEATURE_SUPPORT.md#ipopt-local-minima).
+- **Every solution is checked** against the equations of the model before OpenGAMS reports it as solved. For linear models, "optimal", "infeasible" and "unbounded" are proven. For nonlinear models, "locally optimal" rests on a numerical test, which can fail in rare cases, for example with extremely small numbers: see the [known limits](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md#known-limits).
 - **MANAGE-WB** for Ghana, 2015–2050, agrees with GAMS 55.2: real GDP, nominal GDP and the exchange rate within 0.0001 (relative), sector output within 0.001. The run started from the balanced data of the GAMS run. For 110 of the 140 countries and regions of the model, OpenGAMS solves [all steps through 2016](https://github.com/star-boy-95/opengams/blob/main/docs/MANAGE_GUIDE.md#which-countries-run); these results have not been compared with GAMS. See the [comparison](https://github.com/star-boy-95/opengams/blob/main/docs/ROADMAP.md#m5-results-december-2026).
 - **Public models:** OpenGAMS accepted 155 of 304 public GAMS programs without changes, with a limit of 5 seconds each. Most of the others lack data files, need external commands or are parts of larger programs. This test does not compare results with GAMS. See the [corpus sweep](https://github.com/star-boy-95/opengams/blob/main/docs/CORPUS_SWEEP.md).
 

@@ -126,6 +126,13 @@ impl Solution {
         {
             report["equation_gap"] = gap;
         }
+        let redefined = self.redefined(&s.kind, p);
+        let names: Vec<_> = redefined
+            .map(|r| crate::generate::full(labels, &r.name, &r.key))
+            .collect();
+        if !names.is_empty() {
+            report["redefined"] = json!(names);
+        }
         if let Some(retry) = self.retry {
             report["ipopt_retry"] = json!(retry);
         }

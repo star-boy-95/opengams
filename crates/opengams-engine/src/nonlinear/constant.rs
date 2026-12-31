@@ -51,7 +51,7 @@ impl System {
         p: &Problem,
         s: &Solve,
         answer: &mut Solution,
-        row: usize,
+        row: Option<usize>,
         price: f64,
     ) -> Result<()> {
         // Primal verifies both the original and the generated
@@ -65,22 +65,24 @@ impl System {
                 &answer.primal,
                 super::Claim::Minimum(&at.tolerances),
             ) == Some(true);
-        answer.levels = at.levels;
+        // A solution between two numbers has its row levels already. At the
+        // rounded point they can be far off in large units.
+        if !answer.refined {
+            answer.levels = at.levels;
+        }
         answer.duals = vec![0.; p.rows.len()];
-        answer.duals[row] = price;
-        let definition = p.rows[row]
-            .affine
-            .as_ref()
-            .ok_or_else(|| crate::error::Diagnostic::gap(s.line, "missing objective definition"))?;
-        answer.reduced = (0..p.cols.len())
-            .map(|j| {
-                if j == 0 {
-                    0.
-                } else {
-                    -price * definition.terms.get(&j).copied().unwrap_or(0.)
-                }
-            })
-            .collect();
+        answer.reduced = vec![0.; p.cols.len()];
+        if let Some(row) = row {
+            answer.duals[row] = price;
+            let definition = p.rows[row].affine.as_ref().ok_or_else(|| {
+                crate::error::Diagnostic::gap(s.line, "missing objective definition")
+            })?;
+            for (j, reduced) in answer.reduced.iter_mut().enumerate().skip(1) {
+                *reduced = -price * definition.terms.get(&j).copied().unwrap_or(0.);
+            }
+        } else {
+            answer.reduced[0] = price;
+        }
         (answer.model_status, answer.solve_status) = if verified { (2, 1) } else { (7, 4) };
         Ok(())
     }
@@ -90,7 +92,7 @@ impl System {
         p: &Problem,
         s: &Solve,
         start: &[f64],
-        row: usize,
+        row: Option<usize>,
         price: f64,
     ) -> Result<Solution> {
         let limit = self.limit;
@@ -138,6 +140,28 @@ impl System {
 #[cfg(test)]
 mod tests {
     use crate::{Job, run};
+    #[test]
+    fn rows_are_listed_at_the_solution_and_not_at_its_rounded_levels() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        // The last digit of x moves its square by 1e6 and more.
+        for solver in ["default", "ipopt"] {
+            for square in [3e22, 5e22, 7e22] {
+                let out = run(&Job {
+                    source: format!(
+                        "variables x,z; equations o,e; o.. z=e=1; e.. x*x=e={square:e};
+                         x.l=1e11; model m/all/; option nlp={solver}; solve m using nlp min z;"
+                    ),
+                    ..Default::default()
+                });
+                let s = &out["solves"][0];
+                assert_eq!(s["model_status"], 2, "{solver}: {out}");
+                let level = s["equation_levels"][1].as_f64().unwrap();
+                assert_eq!(level, square, "{solver}");
+            }
+        }
+    }
     #[test]
     fn a_lost_variable_in_a_live_row_must_not_be_set_to_zero() {
         if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {

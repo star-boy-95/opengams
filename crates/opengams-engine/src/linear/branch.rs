@@ -3,13 +3,13 @@
 //! unless all its original rows and bounds survive the change.
 use super::simplex;
 use crate::ast::Solve;
+use crate::clock::Instant;
 use crate::error::{Diagnostic, Result};
 use crate::generate::Problem;
 use crate::proof::certificate::{Certificate, strict_gap};
 use crate::results::Solution;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::time::Instant;
 
 type Bounds = Vec<(f64, f64)>;
 struct Node {

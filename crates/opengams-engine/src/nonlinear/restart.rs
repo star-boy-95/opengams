@@ -2,7 +2,9 @@
 //! it has a solution. After everything else has failed, try starts with
 //! all variables near a few sizes. A new start can only add a solution.
 //! Without one the first result stands.
-use super::{Claim, Instant, Problem, Solve, System, local::SMALL, quadratic, solve_from};
+use super::{
+    Claim, Instant, Problem, Solve, System, dependent, local::SMALL, quadratic, solve_from,
+};
 use crate::IpoptTolerances;
 use crate::algebra::Step;
 use crate::error::Result;
@@ -47,20 +49,44 @@ pub(crate) fn solve_with_restarts(
     named: bool,
     targets: Option<IpoptTolerances>,
 ) -> Result<Solution> {
-    if named {
-        return general(p, s, second, targets, true);
-    }
+    let found = searched(p, s, second, named, targets)?;
+    Ok(super::at_bounds(p, s, found))
+}
+
+fn searched(
+    p: &Problem,
+    s: &Solve,
+    second: super::Second,
+    named: bool,
+    targets: Option<IpoptTolerances>,
+) -> Result<Solution> {
     let started = Instant::now();
+    if named {
+        let first = general(p, s, second, targets, true)?;
+        let first = super::sharp(p, s, first, || super::newton::attempt(p, s).solution);
+        if dependent::overfull(p, s, &first) {
+            return dependent::reduced(p, s, second, targets, first, started);
+        }
+        return Ok(first);
+    }
     let newton = super::newton::attempt(p, s);
     let seconds = p.options.get("reslim").copied().unwrap_or(60.);
     let used = started.elapsed().as_secs_f64();
     // A restart of a large system must not displace a root already
     // found by Newton on the original start.
     let restart = newton.solution.is_none() || p.cols.len().max(p.rows.len()) <= SMALL;
-    let result = if used > 0.01 * seconds {
+    let steps = p.options.get("iterlim").copied().unwrap_or(100_000.);
+    let enough = newton.solution.as_ref();
+    let enough = enough.map(|found| super::newton::enough(found.refined));
+    let result = if enough.is_some() || used > 0.01 * seconds {
         let mut rest = p.clone();
-        rest.options
-            .insert("reslim".into(), (seconds - used).max(0.));
+        let mut left = (seconds - used).max(0.);
+        if let Some((most, share)) = enough {
+            left = left.min(share * seconds);
+            let steps = steps.min(f64::from(most));
+            rest.options.insert("iterlim".into(), steps);
+        }
+        rest.options.insert("reslim".into(), left);
         general(&rest, s, second, targets, restart)
     } else {
         general(p, s, second, targets, restart)
@@ -68,11 +94,16 @@ pub(crate) fn solve_with_restarts(
     if let Some(root) = newton.solution {
         return match result {
             // Unbounded is an answer, too.
-            Ok(first) if matches!(first.model_status, 1..=3 | 16) => Ok(first),
+            Ok(first) if matches!(first.model_status, 1..=3 | 16) => {
+                Ok(super::sharp(p, s, first, || Some(root)))
+            }
             _ => Ok(root),
         };
     }
-    let mut result = result?;
+    let mut result = super::sharp(p, s, result?, || None);
+    if dependent::overfull(p, s, &result) {
+        result = dependent::reduced(p, s, second, targets, result, started)?;
+    }
     if !matches!(result.model_status, 1 | 2 | 16)
         && let Some(why) = newton.misfit
     {
@@ -179,7 +210,8 @@ fn square(
         system.options.insert("iterlim".into(), steps);
         system.options.insert("reslim".into(), seconds);
         // What a trial cannot decide is no reason to lose the first result.
-        let Ok(super::Attempt::Final(mut trial)) = solve_from(&system, &cns, false, targets, false)
+        let Ok(super::Attempt::Final(mut trial)) =
+            solve_from(&system, &cns, false, targets, false, None)
         else {
             continue;
         };

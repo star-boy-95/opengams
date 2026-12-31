@@ -2,10 +2,10 @@
 //! thresholds only select a basis for exact elimination. A finite bound
 //! always comes from valid signed multipliers over the entire box.
 use super::{Certificate, Cut, Exact, Line, Q, Range, eliminate, enclosed, late, rational, small};
+use crate::clock::Instant;
 use num_traits::{Signed, ToPrimitive, Zero};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
 
 impl Cut {
     pub(super) fn accepts(&self, weight: &Q) -> bool {

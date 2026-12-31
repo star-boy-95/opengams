@@ -297,7 +297,7 @@ pub(crate) fn escape_plateau(
     limit: i32,
 ) -> Option<Solution> {
     let clock = Clock {
-        started: std::time::Instant::now(),
+        started: crate::clock::Instant::now(),
         seconds,
     };
     let model = Model::new(p, solve.maximize);

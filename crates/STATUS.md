@@ -243,6 +243,81 @@ Things that are easy to break and not obvious from one file:
   hides that those of `x*y` vanish. So a step that all slopes together
   leave free must change the rows as the slopes tell. If it does not, only
   the proof that the point is isolated keeps the verdict.
+- `nonlinear/exact.rs` ends every NLP with an objective: Newton's method on
+  slopes, prices and active bounds from the point of the solver, in units
+  that balance the matrix. The unit of a column or price is its size over the
+  root of its weight in the objective. One factor for all would hide the
+  curvature of late periods. If that finds nothing, IPOPT searches in these
+  units (`again`). A point of its own passes `verify` in the units of the
+  model, or in own units (`own`: powers of two, so it is the same model to
+  the last bit) and then `stated`, which checks the rows and coefficients of
+  the model as written. Four rules there each stand for tests that failed
+  without them:
+  - A row counts by its own terms. Otherwise `x*y =e= 0` holds at 1e-9.
+  - If no solver has accepted the point, one flat direction is one too many.
+  - Prices that still move and yet carry a slope belong to no optimum
+    (`runs_off`): solutions meet there.
+  - A verdict in the units of the model does not count if the objective is
+    tiny there. All its slopes are below the tolerances.
+  These keep the search itself honest:
+  - It does not end while the levels still move and a step helps, however
+    short: in a curved valley every step is as short as rounding.
+  - What rounding can hide in the objective must be below 1e-6. Only the
+    levels count there. Prices of dependent rows drift without end, so the
+    first point at which the search could have ended is the one that stays.
+  - What is below 1e-16 of the largest quantity in balanced units is 0.
+    Without this, costs that vanish at the optimum are never settled.
+  - Of several equally good points the first one stays (`Found::idle`). A
+    level is kept only if its slope at the new point is 0 beside the terms
+    of the slope. In balanced units a small slope looks like none.
+  - Quantities that only a report asks for (`Report`) stay out and are
+    computed at the end. The prices of their rows are 0, solvers leave 1e-15
+    there, and units made of that stop the search in climate models. The
+    slope of the column must be a number: one that vanishes at the optimum
+    says nothing about the price. To tell constant slopes, every column moves
+    by its own factor. A ratio of prices is constant if both grow alike.
+  - A search that shrinks its full steps only by a constant factor ends
+    after 40 of them (`ENDLESS`), and no second one starts.
+  - A point that no solver has accepted is not confirmed if the start of
+    the user is feasible and better (`falls_short`).
+  - A search from the start of the user comes last. In a curve fit it can
+    lead to a much worse optimum than the other solvers find. It counts
+    early only if it ends beside the start (`beside_start`), like an economy
+    that starts in its base year.
+  - If the exact point fails the check, but only defined quantities without
+    curvature differ from the accepted point, and by less than 1e-9, the
+    verdict stays with the exact point, provided `stated` holds there. A
+    cost that ends at 0 is such a quantity.
+  - `own` divides every row by its size, large ones too, so that the verdict
+    is the same whatever the unit. Only the row with the objective keeps its
+    scale. A level that rounding leaves instead of 0, below 64 units in the
+    last place of the other terms of its rows, gets their unit, if the column
+    is linear everywhere. Under a root 1e-13 may be wrong for 4e-10.
+    Otherwise it would be a quantity of its own with a missed equation.
+- `newton::unmet` withdraws status 2 where a row is off by a thousandth of
+  its own terms. How far the point leaves its bounds shows the noise of the
+  solver. Levels within 10 times that noise of a bound count as on it, and
+  a row must be missed there as well. Otherwise empty flows of a pooling
+  model at -1e-8 cost a right verdict. At a bound other than 0 the level must
+  also agree with it to a thousandth, or the noise of a large flow excuses a
+  small quantity.
+- With a fixed objective `exact::refined` withdraws nothing. `sharp` has the
+  last word after every route that calls it: `searched` in `restart.rs`,
+  `solve_auglag`, and the attempts of `dependent.rs` with a check of their own.
+- A model with several optima can end at another one than in 0.7.3, better or
+  worse. An exact point beside the first one of IPOPT is confirmed at once,
+  where the check used to refuse it and a further search went elsewhere.
+- The order of the searches in `optimize`: IPOPT stops after 3000 iterations
+  or 80 % of the time for `exact::proven` and the table search, and then
+  repeats its path from the start. Going on from the interrupted point loses
+  its proof that a table is infeasible. The iterations of the first path
+  do not count twice. Only quadratic models go on from
+  there: a repeated path uses up their iterations. IPOPT also stops with
+  `AT_ROUNDING` where levels of 1e10 have no more digits to meet a tolerance
+  of 1e-9.
+- The sparse proof in own units comes before the dense search for descent,
+  which takes 20 s for 300 periods. Above 2000 rows or columns no dense
+  search follows a regular end of the solver, so there is nothing to put off.
 - The check of a CNS lets a row with zero slopes pass by its absolute
   value. Before a start or a Newton point goes there, its residuals must be
   small relative to the slopes. Otherwise `sqr(x) =e= -1e-8` is solved at 0.
@@ -378,8 +453,9 @@ engine does not have them.
 - **Tiny values** (`newton::rough`). An MCP, CNS or NLP without an objective
   is refined after the solver stops. If an equation is still wrong by more than
   1e-3 of its own terms, there is no verdict. A larger term in the same row can
-  hide the error. An NLP with an objective is not covered. Users are told in
-  `docs/FEATURE_SUPPORT.md`.
+  hide the error. An NLP with an objective is covered as well, including its
+  inequalities (`newton::unmet`), unless `exact.rs` confirms the point.
+  Users are told in `docs/FEATURE_SUPPORT.md`.
 - **Integer models** (`integer_verdict` in `certificate.rs`). If the own proof
   of a small model fails with the default gap, the result is an integer
   solution (8) and no longer the word of HiGHS. Above 250 rows or columns, or

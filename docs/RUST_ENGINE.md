@@ -6,11 +6,26 @@
 
 ## Whom it helps
 
-The Rust engine helps most on **large models with many assignments, loops and solves**, such as multi-year CGE models. Programs that spend their time in one long solve, in proving the optimum of small integer models, or in Excel files and Python code gain little. A single small model gains little too.
+Most models finish sooner than with the Python engine, which was the default until 0.7.3. Large models with many assignments, loops and solves gain most. Programs that spend their time in one long solve, in proving the optimum of small integer models, or in Excel files and Python code can gain little or nothing.
 
-**TIMES** (gap: the table of running times, measured on the released build, goes here)
+Seconds for the whole command `opengams run`, on one Linux server:
 
-Times depend on the model, the output, the computer and the solver. Some models take longer in Rust, because it searches or proves more.
+| Model | Solves | 0.7.3, Python (default then) | 0.7.3, Rust | 0.8.0, Rust (default now) |
+| --- | ---: | ---: | ---: | ---: |
+| CGE model, 14 sectors (`MCP`) | 4 | 2.8 | 1.2 | 0.9 |
+| CGE model over 10 years (`MCP`) | 20 | 2.2 | 1.1 | 0.7 |
+| CGE model over 30 years (`CNS`) | 60 | 2.7 | 1.0 | 1.2 |
+| Input-output model, 60 sectors (`LP`) | 64 | 3.4 | 1.1 | 0.7 |
+| Trade between 20 regions, gravity (`MCP`) | 2 | 3.4 | 0.6 | 0.3 |
+| Balancing an accounting matrix, cross entropy (`NLP`) | 3 | 0.7 | 0.6 | 0.3 |
+| Growth model, 300 periods (`NLP`) | 1 | 1.0 | 1.0 | 0.3 |
+| DICE 2013 (`NLP`) | 3 | 3.8 | 3.3 | 2.1 |
+| DICE 2016 (`NLP`) | 4 | 4.0 | 2.0 | 4.7 |
+| PyDICE 2023 (`NLP`) | 4 | 7.1 | 3.3 | 7.2 |
+
+Every run now starts about 0.3 seconds sooner. In our test, that alone made most small programs faster.
+
+**If you used the Rust engine of 0.7.3 before, solves can take longer**, because 0.8.0 checks more and searches on for a more exact optimum. Often this is a fraction of a second, but DICE 2016 and PyDICE take more than twice as long. Models that stay without a confirmed answer can also take longer. Times depend on the model, the output, the computer and the solver.
 
 ### Memory
 
@@ -106,10 +121,12 @@ With `OPENGAMS_BACKEND=rust`, any unsupported feature stops with an error (and u
 
 **May differ:**
 
-- **Last digits:** numbers after a solve can differ in the last digits because of rounding order or a different solver path.
+- **Last digits:** numbers after a solve can differ in the last digits because of rounding order or a different solver path. With IPOPT they can also depend on the processor.
 - **One of several equally good solutions:** where a model has several optimal points with the same objective value, Rust and Python can return different points.
 - **Equation systems:** where the equations determine every variable (most CGE models), Rust also tries Newton's method and uses its solution if the solvers that Python uses find none. So it can solve models that Python leaves open. `option cns = ipopt;` (or `nlp`, `mcp`) skips this step.
 - **Equation systems in very small units** (`MCP`, `CNS`, `NLP` with a dummy objective): where quantities are about 1e-4 or smaller, a point can pass the check although it is several percent off. Rust then moves it to the solution next to it, and Python returns it as it is. If a model has such quantities, its other levels can differ from Python as well, by about 1e-9.
+- **Optima in small or large units** (`NLP`, `DNLP`, `QCP` with an objective): Rust also solves the conditions of the optimum exactly. Python stops where the objective no longer changes by 1e-6. There, late periods of a growth model or quantities near 1e-6 can still be several percent off, and models with values above 1e6 often end with status 7. See [what an optimum promises](FEATURE_SUPPORT.md#lp-and-mip-results).
+- **Equation systems in large units** (`MCP`, `CNS`, `NLP` with a dummy objective): with levels of 1e10 or more, rounding alone can miss the tolerance of 1e-6, even at the right solution. Rust then computes the solution to more digits and checks it there. Python leaves such a model open.
 - **What is accepted:** some programs run in only one engine. Rust stops at `.scale` of an integer variable and at some uses of `not` with a missing value, where Python goes on. Rust takes `ifthen` with a variable in its condition, which Python refuses. Rust also leaves out more equations without variables, so `m.numEqu` can differ.
 - **How much is proven:** one engine may confirm a result that the other leaves open, with status 6 or 7 ([what they mean](GETTING_STARTED.md#what-the-model-status-means)). The solution itself is often the same. These cases are known:
   - An equation that holds almost, but not exactly. With `sqr(x) =e= -1e-7`, `option mcp = mcp;` and `x.l = 2`, Rust reports 7 and Python 5. The two sides come very close, although no number solves the equation. The start and the limits matter.
@@ -126,12 +143,32 @@ With `OPENGAMS_BACKEND=rust`, any unsupported feature stops with an error (and u
 
 ### Known limits
 
-- **Large market models.** In OpenGAMS 0.8.0, linear complementarity models (`MCP`) with more than 2,000 pairs and many variables at bounds may finish without a verified solution. Try setting initial levels from a smaller solved instance or a nearby scenario, and check the solve and model statuses before using the results.
-- **Saddle points.** Where the objective is flat, only several variables together may lead to a better point. Rust looks for such a way before it reports `2 Locally Optimal`, but finding none is no proof. A start further away, or `option nlp = ipopt;`, helps. It can miss a better point:
-  - in models with more than 50 variables, where the search stops after about the time of the solve itself, at most 1 second, so on a busy computer more often than on an idle one. Above 2,000 variables there is no search;
-  - if repeated equations, or chains of equations, tie these variables to others and the start is very close to the saddle point.
-- **Models without a unique solution.** If the equations leave variables open, other solutions may exist, and the engines can return different ones. For some of these models the solver message says how many variables are open. Fix them, or add the equation that is missing.
+**Results that can be wrong although the status is good**
+
+- **Extremely small units.** If the objective is below about 1e-6, a confirmed answer can still be wrong. An example is a policy model over 25 periods that minimizes squared gaps: with interest rates near 0.0001, the result was off by 12 % of the largest rate, with status `2 Locally Optimal`. In percent, the same model was right. Choose units in which typical values are near 1, and multiply a very small objective by a constant. To test a result, solve the model in two different units and compare.
+- **Saddle points.** Where the objective is flat, only several variables together may lead to a better point. Rust looks for such a way before it reports `2 Locally Optimal`, but finding none is no proof. If it could not finish, the message in the log and the listing ends with "It may be a saddle point: that check was not finished" and the reason, for example more than 2,000 variables. The status is still 2, and a program cannot read this sentence. Start from other values and compare the objectives, or try `option nlp = ipopt;`. Without this sentence, Rust can miss a better point:
+  - in models with more than 50 variables, where the search stops after about the time of the solve itself, at most 1 second;
+  - if repeated equations, or chains of equations, tie these variables to others and the start is very close to the saddle point;
+  - with `option nlp = auglag;`, if the start has levels of exactly 0 and the model is in large units. Use the default solver instead.
+- **Several solutions.** A model with several optima, such as a curve fit, ends at one of them, and 0.8.0 can choose another one than 0.7.3. Try several starts and compare the objectives. If the equations of a model with a dummy objective leave variables open, any solution of the equations can come out, also one far from the start. For some of these models the solver message says how many variables are open. Fix them, or add the equation that is missing. This happens, for example, if a condition drops the equation of a good whose share is 0, but not its variable.
+
+**Models that can end without an answer (status 6, 7 or 14)**
+
+- **Very large market models.** Linear complementarity models (`MCP`) with more than 2,000 pairs and many variables at bounds may not be solved. The public coal market model COALMOD-World, with 10,311 pairs, ended with status 6 after a minute. Set initial levels from a smaller version of the model or a nearby scenario, and check the solve and model statuses before you use the results.
+- **Very large units.** Levels above about 1e9 are often solved, but not always, and can take until the time limit: for example growth models over 300 periods, or large accounting tables with every cell filled. Climate models in single dollars often end with status 7. Count money in millions.
+- **No fixed price in a large model.** An economy with 250 sectors, a welfare objective and no fixed price ended with status 7 after a minute. Fix one price, the [numeraire](GETTING_STARTED.md#if-a-nonlinear-model-does-not-solve).
+- **Optimal control.** Models whose control jumps between its bounds, with some hundred periods, can stay open, and 0.8.0 searches longer than the Rust engine of 0.7.3 before it says so: 2.2 to 2.8 instead of 0.9 seconds in two examples with 250 periods.
+- **Scenarios that are impossible.** If a scenario has no solution, the engine searches longer than the Rust engine of 0.7.3 before it gives up. A small CGE model with a spending target that cannot be reached took 10 seconds instead of 2 for three solves. [Start every scenario from the base solution](GETTING_STARTED.md#if-a-nonlinear-model-does-not-solve), so that the next one is not lost too.
+- **Switches with a "big M".** Debt or tax rules written with binary variables and a very large constant can end without a confirmed solution. Count in millions and leave `optCr` at its default. A debt rule over 40 years stayed open in single dollars and with `option optcr = 0;`, and was solved at once in millions with the default. Keep the constant as small as the model allows, but not smaller: a constant that is too small forbids right solutions, and the model can become infeasible.
+- **Accounting tables whose totals do not agree.** If row and column totals differ by a small amount, the search can run until the time limit. Compare the sums of the totals before you balance the table.
+- **One very long equation.** The variance of 1,200 assets with a complete covariance matrix, written as one double sum, needs 17 GB of free memory; 1,000 assets need 12 GB. With less, the solve ends with status 7. Use one variable and one equation per asset instead, `d(i).. v(i) =e= sum(j, q(i,j)*x(j));` with `sum(i, x(i)*v(i))` in the objective.
+- **Data that do not balance.** An economy that keeps all its markets has an equation that repeats the others, but only up to the rounding of its data. Rust allows for this rounding. If the data miss the balance by more, the model stays open: correct the data, leave this equation out, or add a variable that takes up the difference.
 - **`beta` and `logBeta`** with decision variables above about 100,000 lose digits, so that a solution may not be confirmed.
+- **A short `resLim` on a very large model** can end with status 14, because the checks after a solve need time too. Raise it.
+
+**Other limits**
+
+- **Intel version of Python on a Mac with an Apple processor.** In our tests the engine crashed once in this combination, which runs through Apple's translator Rosetta. It did not happen again in 172 repeated test runs, and we do not know the cause. Use the Apple version of Python: `python -c "import platform; print(platform.machine())"` should print `arm64`.
 - **Random numbers.** `uniform` and `normal` give the same numbers in every run, but not those of GAMS.
 - **The Python engine** does not have the corrections that the [changelog](../CHANGELOG.md) marks with "Rust engine".
 

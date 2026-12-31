@@ -19,7 +19,7 @@
 //! x*y =e= 0 at the origin, the slopes vanish only at the origin itself,
 //! and a box that misses it looks regular. So a few Newton steps from
 //! the point have to end well inside a box.
-use super::{Candidate, Face, Primal, System, TOL, inertia, signs};
+use super::{Candidate, Face, LARGE, Primal, System, TIME, TOL, signs};
 
 /// Half the width of the box relative to the columns. Beside a column of
 /// thousands, or one of 1e-6, the slopes change too much over a wide one.
@@ -70,8 +70,44 @@ fn power_of_two(v: f64) -> f64 {
     v.log2().floor().exp2()
 }
 
-fn unit(v: f64) -> f64 {
-    power_of_two(v.abs().max(UNIT))
+fn unit(v: f64, least: f64) -> f64 {
+    let size = v.abs().max(least);
+    power_of_two(if size > 0. { size } else { UNIT })
+}
+
+/// The last answer of `is_isolated`.
+#[derive(Clone)]
+pub(crate) struct Held {
+    point: Vec<f64>,
+    /// The first column that has to agree.
+    first: usize,
+    /// Half the width of the box of the proof. Zero if there is none.
+    reach: f64,
+    /// The least unit in that box.
+    least: f64,
+    /// The slopes at the point leave no direction either.
+    determined: bool,
+}
+
+impl Held {
+    pub(in crate::nonlinear) fn proves(&self) -> bool {
+        self.reach > 0.
+    }
+
+    /// The proof for the same equations with the objective in other units.
+    /// Those change only if one equation alone sets the first column, and
+    /// linearly. Then the other columns decide.
+    pub(in crate::nonlinear) fn in_other_units(self) -> Option<Self> {
+        self.proves().then_some(Self { first: 1, ..self })
+    }
+
+    /// None if the answer says nothing about this point. A proof covers the
+    /// points close to its own one.
+    fn answer(&self, x: &[f64]) -> Option<bool> {
+        let mut pairs = self.point.iter().zip(x).skip(self.first);
+        let same = pairs.all(|(a, b)| (a - b).abs() <= NEAR * self.reach * unit(*a, self.least));
+        same.then_some(self.proves())
+    }
 }
 
 impl System {
@@ -81,18 +117,32 @@ impl System {
         let face = self.face(c, at);
         let equations = face.equal.iter().filter(|&&e| e).count();
         let columns = face.fixed.iter().filter(|&&f| !f).count();
+        // With a proof there is no need to ask what the slopes tell.
+        let proven = self.held.as_ref().and_then(|h| h.answer(&c.primal));
         equations >= columns
+            && proven != Some(true)
             && !(self.slopes_describe(&c.primal, at, &face)
-                && self.slopes_determine(&c.primal, at, &face))
+                && self.slopes_decide(&c.primal, at, &face))
             && !self.is_isolated(c, &face)
+    }
+
+    /// Without an answer the earlier checks decide, and the solve says so.
+    fn slopes_decide(&mut self, x: &[f64], at: &Primal, face: &Face) -> bool {
+        let answer = self.slopes_determine(x, at, face);
+        if answer.is_none() {
+            let late = self.remaining() <= 0.;
+            self.unchecked = Some(if late { TIME } else { LARGE });
+        }
+        answer.unwrap_or(true)
     }
 
     /// Do the slopes at the point tell every joint step that the equations
     /// allow? The name s in s =e= x*y hides from its row that the slopes of
     /// x*y vanish. After a step that they leave free, the rows must change
     /// as the slopes tell, up to a correction in the other columns. Where
-    /// solutions meet, no correction takes the product back.
-    fn slopes_determine(&mut self, x: &[f64], at: &Primal, face: &Face) -> bool {
+    /// solutions meet, no correction takes the product back. None if a matrix
+    /// is too large to decompose, or the time is over.
+    fn slopes_determine(&mut self, x: &[f64], at: &Primal, face: &Face) -> Option<bool> {
         let mut free = Vec::new();
         let mut columns = vec![None; x.len()];
         for (j, column) in columns.iter_mut().enumerate() {
@@ -123,18 +173,12 @@ impl System {
         let factor = |own: f64| {
             let diagonal = (0..n + m).map(move |i| (i, i, if i < n { WEAK * WEAK } else { own }));
             let slopes = slopes.iter().map(|&(i, k, g)| (n + i, k, g));
-            inertia::factor(n + m, slopes.chain(diagonal), || self.remaining() == 0.)
+            self.factor(n + m, slopes.chain(diagonal))
         };
-        // Without an answer the earlier checks decide.
-        let Some(strong) = factor(1.).map(|f| f.negative == n) else {
-            return true;
-        };
-        if strong {
-            return true;
+        if factor(1.)?.negative == n {
+            return Some(true);
         }
-        let Some(back) = factor(-1.) else {
-            return true;
-        };
+        let back = factor(-1.)?;
         // The columns that take a change of the rows back, as far as the
         // slopes are not weak.
         let back = |rows: &[f64]| {
@@ -208,24 +252,34 @@ impl System {
         for length in ALONG {
             let ways = both(length);
             if ways.contains(&Way::Open) || ways.contains(&Way::Steep) {
-                return true;
+                return Some(true);
             }
             if ways.contains(&Way::Closed) || ways == [Way::Undefined; 2] {
                 if length > ALONG[0] {
-                    return ways == [Way::Undefined; 2];
+                    return Some(ways == [Way::Undefined; 2]);
                 }
                 let short = both(SHORT);
-                return short.contains(&Way::Open)
-                    || ways == [Way::Undefined; 2] && short.contains(&Way::Straight);
+                return Some(
+                    short.contains(&Way::Open)
+                        || ways == [Way::Undefined; 2] && short.contains(&Way::Straight),
+                );
             }
         }
-        true
+        Some(true)
     }
 
     /// Whether the equations alone hold the candidate in place, so that it
     /// has no tangent direction. False only means that this is not proven.
-    pub(super) fn is_determined(&self, c: &Candidate, at: &Primal, face: &Face) -> bool {
-        self.leaves_no_direction(at, face) && self.is_isolated(c, face)
+    pub(super) fn is_determined(&mut self, c: &Candidate, at: &Primal, face: &Face) -> bool {
+        let held = self.held.as_ref();
+        if held.is_some_and(|h| h.determined && h.answer(&c.primal) == Some(true)) {
+            return true;
+        }
+        let determined = self.leaves_no_direction(at, face) && self.is_isolated(c, face);
+        if let Some(held) = self.held.as_mut().filter(|_| determined) {
+            held.determined = true;
+        }
+        determined
     }
 
     /// The question of the dense check, whether the slopes have full rank
@@ -267,7 +321,7 @@ impl System {
             let diagonal = (0..n + m).map(|i| (i, i, if i < n { margin } else { 1. }));
             let slopes = slopes.iter().map(|&(i, k, g)| (n + i, k, g));
             let entries = slopes.chain(diagonal);
-            let Some(f) = inertia::factor(n + m, entries, || self.remaining() == 0.) else {
+            let Some(f) = self.factor(n + m, entries) else {
                 return false;
             };
             let error = most(&f.error);
@@ -284,23 +338,50 @@ impl System {
 
     /// Whether the equations leave no other point near the candidate.
     /// False only means that this proof does not apply.
-    fn is_isolated(&self, c: &Candidate, face: &Face) -> bool {
-        REACH.iter().any(|&reach| self.isolated(c, face, reach))
+    pub(super) fn is_isolated(&mut self, c: &Candidate, face: &Face) -> bool {
+        if let Some(answer) = self.held.as_ref().and_then(|h| h.answer(&c.primal)) {
+            return answer;
+        }
+        // The proof holds for a box of any shape. Where all quantities are
+        // tiny, only one in their own units is narrow enough.
+        let tiny = c.primal.iter().any(|x| x.abs() < UNIT && *x != 0.);
+        let units = [Some(UNIT), tiny.then_some(0.)];
+        let mut found = (0., UNIT);
+        'units: for least in units.into_iter().flatten() {
+            for reach in REACH {
+                self.stopped.set(false);
+                if self.isolated(c, face, reach, least) {
+                    found = (reach, least);
+                }
+                // The matrix of a smaller box fills up in the same way.
+                if found.0 > 0. || self.stopped.get() {
+                    break 'units;
+                }
+            }
+        }
+        self.held = Some(Held {
+            point: c.primal.clone(),
+            first: 0,
+            reach: found.0,
+            least: found.1,
+            determined: false,
+        });
+        found.0 > 0.
     }
 
-    fn isolated(&self, c: &Candidate, face: &Face, reach: f64) -> bool {
+    fn isolated(&self, c: &Candidate, face: &Face, reach: f64, least: f64) -> bool {
         let mut x = c.primal.clone();
         // A solver can stop a little before the solution. Beside a place
         // where solutions meet, these steps never become short enough.
         for _ in 0..8 {
-            let Some(step) = self.last_step(&x, face, reach) else {
+            let Some(step) = self.last_step(&x, face, reach, least) else {
                 return false;
             };
             if step.iter().all(|d| d.abs() <= NEAR * reach) {
                 return true;
             }
             for (j, d) in step.into_iter().enumerate() {
-                x[j] -= d * unit(x[j]);
+                x[j] -= d * unit(x[j], least);
                 if (x[j] - c.primal[j]).abs() > 10. * TOL * c.primal[j].abs().max(1.) {
                     return false;
                 }
@@ -341,9 +422,9 @@ impl System {
 
     /// The Newton step from the point, relative to the units, if no two
     /// points of the box around it solve the equations.
-    fn last_step(&self, x: &[f64], face: &Face, reach: f64) -> Option<Vec<f64>> {
+    fn last_step(&self, x: &[f64], face: &Face, reach: f64, least: f64) -> Option<Vec<f64>> {
         let p = &self.problem;
-        let units: Vec<_> = x.iter().map(|&v| unit(v)).collect();
+        let units: Vec<_> = x.iter().map(|&v| unit(v, least)).collect();
         let end = |side: f64| -> Vec<f64> {
             (0..x.len())
                 .map(|j| {
@@ -426,7 +507,7 @@ impl System {
         for _ in 0..2 {
             let diagonal = (0..n + m).map(|i| (i, i, if i < n { margin } else { 1. }));
             let entries = matrix.iter().copied().chain(diagonal);
-            let f = inertia::factor(n + m, entries, || self.remaining() == 0.)?;
+            let f = self.factor(n + m, entries)?;
             if f.negative != n {
                 return None;
             }
@@ -460,7 +541,7 @@ mod tests {
     /// The answer of a check at the levels that the source gives.
     fn at_levels(
         source: &str,
-        check: impl Fn(&System, &Candidate, &Primal, &Face) -> bool,
+        check: impl Fn(&mut System, &Candidate, &Primal, &Face) -> bool,
     ) -> Option<bool> {
         if !opengams_native::precise::available() {
             return None;
@@ -494,7 +575,7 @@ mod tests {
             regularization: 0.,
         };
         let face = system.face(&c, &at);
-        Some(check(&system, &c, &at, &face))
+        Some(check(&mut system, &c, &at, &face))
     }
 
     #[test]
@@ -510,6 +591,59 @@ mod tests {
             let source = format!("scalar none/0/; {two} {rest}");
             assert_ne!(proven(&source), Some(false), "{rest}");
         }
+    }
+
+    #[test]
+    fn a_proof_holds_for_the_points_beside_its_own() {
+        // Without time no matrix is factored, so only the proof can answer.
+        let source = "variables z,x,y; z.l=1; x.l=1; y.l=2; equations o,a,b;
+                      o.. z=e=x; a.. x+y=e=3; b.. x*y=e=2";
+        for (away, column, units, holds) in [
+            (0., 1, false, true),
+            (1e-9, 1, false, true),
+            (1e-3, 1, false, false),
+            (1e-3, 1, true, false),
+            (1e3, 0, false, false),
+            (1e3, 0, true, true),
+        ] {
+            let kept = at_levels(source, |system, c, at, face| {
+                assert!(system.is_determined(c, at, face));
+                system.limit.seconds = 0.;
+                if units {
+                    system.held = system.held.take().and_then(Held::in_other_units);
+                }
+                let mut primal = c.primal.clone();
+                primal[column] += away;
+                let c = Candidate {
+                    primal,
+                    lower_dual: Vec::new(),
+                    upper_dual: Vec::new(),
+                    multipliers: Vec::new(),
+                    ..*c
+                };
+                system.is_determined(&c, at, face)
+            });
+            assert_ne!(kept, Some(!holds), "{away} {column} {units}");
+        }
+    }
+
+    #[test]
+    fn a_proof_says_nothing_about_another_objective_value() {
+        // z=0, x=2 is isolated. Through z=1, x=2 leads the line z=3-x.
+        let source = "variables z,x; z.l=0; x.l=2; equations a,b;
+                      a.. (z+x-3)*z=e=0; b.. (z+x-3)*(x-2)=e=0";
+        let found = at_levels(source, |system, c, at, face| {
+            assert!(system.is_determined(c, at, face));
+            let c = Candidate {
+                primal: vec![1., 2.],
+                lower_dual: vec![0.; 2],
+                upper_dual: vec![0.; 2],
+                multipliers: vec![0.; 2],
+                ..*c
+            };
+            system.is_determined(&c, at, face)
+        });
+        assert_ne!(found, Some(true));
     }
 
     #[test]
@@ -538,6 +672,32 @@ mod tests {
                 system.is_determined(c, at, face)
             });
             assert_eq!(found.unwrap_or(determined), determined, "{rest}");
+        }
+    }
+
+    #[test]
+    fn a_check_of_the_slopes_without_an_answer_is_named() {
+        for (seconds, slope, expected) in [
+            (60., 1., None),
+            (0., 1., Some(TIME)),
+            // No matrix with such an entry has factors.
+            (60., f64::NAN, Some(LARGE)),
+        ] {
+            let source = "set i/1*40/; alias(i,j); variables z,x(i); equations o,a(i);
+                 x.l(i)=1; o.. z=e=0;
+                 a(i).. sum(j,(1+mod(ord(i)*ord(j),7))*(x(j)-1))+400*(x(i)-1)=e=0";
+            let same = at_levels(source, |system, c, at, face| {
+                system.limit.seconds = seconds;
+                let at = Primal {
+                    levels: at.levels.clone(),
+                    tolerances: at.tolerances.clone(),
+                    values: at.values.clone(),
+                    jac: at.jac.iter().map(|g| g * slope).collect(),
+                    norms: at.norms.clone(),
+                };
+                system.slopes_decide(&c.primal, &at, face) && system.unchecked == expected
+            });
+            assert_ne!(same, Some(false), "{seconds} {slope}");
         }
     }
 

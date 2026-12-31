@@ -9,6 +9,7 @@ pub(crate) mod selection;
 use crate::arithmetic::number;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
+use crate::fields::MARGINAL;
 use crate::guard;
 use crate::runtime::Runtime;
 use crate::source::Mode;
@@ -438,10 +439,11 @@ impl Runtime<'_> {
         }
         self.system.check(stmt.line)?;
         let start = self.system.elapsed();
-        let (p, constants, branches) =
+        let (mut p, constants, branches) =
             crate::generate::generate_at(self, stmt, Default::default())?;
         self.check_call(&p, stmt.line)?;
-        let ready = self.system.elapsed();
+        let generated = self.system.elapsed() - start;
+        let started = crate::clock::Instant::now();
         if let Some(format) = self.options.export {
             self.exported = Some(self.model_text(format, stmt, &p));
         }
@@ -452,6 +454,7 @@ impl Runtime<'_> {
             ));
         }
         self.solve_notices(&stmt.name, &p);
+        p.known = self.known(stmt, &p);
         let ask = self.options.callbacks.solve && !self.check_only;
         let link = p.options.get("solvelink").copied().unwrap_or(2.) as u8;
         let solver = self.select_solver(stmt);
@@ -470,7 +473,6 @@ impl Runtime<'_> {
             .copied()
             .unwrap_or_default()
             + 1.;
-        let generated = ready - start;
         if asynchronous {
             let task = crate::grid::Task {
                 s: stmt.clone(),
@@ -494,18 +496,40 @@ impl Runtime<'_> {
         } else if self.check_only {
             (crate::results::Solution::checked_model(), p)
         } else {
-            let solved = self.solve_here(stmt, p, constants, branches, &solver, ready);
+            let solved = self.solve_here(stmt, p, constants, branches, &solver, started);
             self.note_end();
             solved?
         };
         if !ask {
-            observed[1] = self.system.elapsed() - ready;
+            observed[1] = started.elapsed().as_secs_f64();
         }
         self.submitted(stmt, 0., sequence)?;
         self.accept(stmt, &p, &result, observed, true, sequence)
     }
 
-    /// Solve while the program waits. `ready` is when the model was.
+    /// The equations that did not hold after the last solve of this
+    /// complementarity problem, and whose columns still start at the bound.
+    fn known(&self, stmt: &Solve, p: &crate::generate::Problem) -> Vec<usize> {
+        let model = self.models.list.get(&stmt.name);
+        let count = model.and_then(|m| m.results.get("numredef"));
+        if stmt.kind != "mcp" || count.is_none_or(|&n| n == 0.) {
+            return Vec::new();
+        }
+        let open = |r: &crate::generate::Row| {
+            r.pair.is_some_and(|j| {
+                let v = &p.cols[j];
+                let bound = v.initial == v.lo || v.initial == v.up;
+                let slack = || self.vars.get(&v.name).map(|f| f.get(MARGINAL, &v.key));
+                v.lo != v.up && bound && slack().is_some_and(|m| m.abs() > 1e-6)
+            })
+        };
+        let rows = p.rows.iter().enumerate();
+        rows.filter(|(_, r)| r.sense == "e" && open(r))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Solve while the program waits. It `started` when the model was ready.
     fn solve_here(
         &self,
         stmt: &Solve,
@@ -513,7 +537,7 @@ impl Runtime<'_> {
         constants: crate::proof::Decisions,
         branches: crate::generate::branches::Branches,
         solver: &Solver,
-        ready: f64,
+        started: crate::clock::Instant,
     ) -> Result<(crate::results::Solution, crate::generate::Problem)> {
         let Some((result, p, constants)) = guard::solve(solver, stmt, p, constants) else {
             // The other thread keeps its model. This is the same one.
@@ -523,13 +547,13 @@ impl Runtime<'_> {
         let result = result?;
         #[cfg(feature = "native")]
         let result = if self.options.annual_retry {
-            let spent = self.system.elapsed() - ready;
+            let spent = started.elapsed().as_secs_f64();
             self.last_attempt(stmt, &p, solver, &constants, result, spent)?
         } else {
             result
         };
         #[cfg(not(feature = "native"))]
-        let _ = (constants, ready);
+        let _ = (constants, started);
         if p.branches.is_empty() {
             Ok((result, p))
         } else {
@@ -558,13 +582,15 @@ impl Solver {
         stand_in: bool,
     ) -> Result<crate::results::Solution> {
         #[cfg(feature = "native")]
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let result = self.search(stmt, p, requested, stand_in)?;
         #[cfg(feature = "native")]
         let result = {
             let first = f64::from(result.iterations);
+            // A stand-in for a solver that is not there is our own choice.
+            let named = requested != "auto" && !stand_in;
             // A second search gets what the first left of the limits.
-            let again = |q: &crate::generate::Problem| {
+            let rest = |q: &crate::generate::Problem| {
                 let mut q = q.clone();
                 let used = [
                     ("reslim", started.elapsed().as_secs_f64()),
@@ -578,9 +604,13 @@ impl Solver {
                         }
                     }
                 }
-                self.search(stmt, &q, requested, stand_in).ok()
+                Some(q)
             };
-            crate::nonlinear::level::settled(p, stmt, result, &again)
+            let again = |q: &crate::generate::Problem| {
+                self.search(stmt, &rest(q)?, requested, stand_in).ok()
+            };
+            let result = crate::nonlinear::level::settled(p, stmt, result, named, &again);
+            crate::nonlinear::redefined::settled(p, stmt, result, &rest)
         };
         Ok(result)
     }

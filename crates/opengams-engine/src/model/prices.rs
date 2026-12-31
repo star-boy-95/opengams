@@ -3,11 +3,11 @@
 use crate::algebra::activity;
 use crate::arithmetic::NA;
 use crate::ast::Solve;
+use crate::clock::Instant;
 use crate::error::Result;
 use crate::generate::Problem;
 use crate::proof::Decisions;
 use crate::results::Solution;
-use std::time::Instant;
 
 pub(super) fn attach(
     stmt: &Solve,

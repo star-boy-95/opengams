@@ -19,7 +19,12 @@ import time
 import unittest
 from unittest import mock
 
-from opengams import _backend, run_gams
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None
+
+from opengams import _backend, _native_client, run_gams
 from opengams.errors import EvaluationError, OpenGAMSError
 from opengams.gdx.model import EPS, NA, is_eps
 from opengams.lang import evaluator
@@ -1248,15 +1253,27 @@ class Speed(unittest.TestCase):
             "loop((i,j,k)$m(i,j,k), c = c + 1; m(i,j,k) = no;); loop((i,j)$n(i,j,s), e = e + 1;);", limit=10.0)
         self.assertEqual([ctx.params[n].values[()] for n in "ce"], [2000.0, 400.0])
 
-    def growth(self, program, n=1500):
-        """Time for four times as many loop iterations, over the time for n: 4 when linear, 16 when quadratic."""
+    def used(self):
+        """The processor time so far. The Rust engine works in a child process, whose time counts once it has ended.
+        Windows does not tell it, so the clock has to do there."""
+        _native_client.close()
+        if resource is None:
+            return time.perf_counter()
+        children = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return time.process_time() + children.ru_utime + children.ru_stime
+
+    def growth(self, program, n=3000):
+        """Time for four times as many loop iterations, over the time for n: 4 when linear, 16 when quadratic.
+
+        Only the processor time counts, as other programs on the machine lengthen the rest.
+        The start of the Rust engine is part of it, so that n must not be small."""
         times = []
         for size in (n, 4 * n):
             best = INF
             for _ in range(3):
-                started = time.perf_counter()
+                started = self.used()
                 run_gams(program.format(n=size))
-                best = min(best, time.perf_counter() - started)
+                best = min(best, self.used() - started)
             times.append(best)
         return times[1] / times[0]
 
@@ -1264,6 +1281,11 @@ class Speed(unittest.TestCase):
         self.assertLess(self.growth(
             "Set t /t1*t{n}/; Alias (t,tt); Parameter x(t,t), y(t);\n"
             "loop(t, x(t,t) = 1; y(t) = sum(tt$x(tt,t), 1); x(t,t)$y(t) = 2;);"), 10.0)
+
+    def test_growth_shows_a_quadratic_loop(self):  # or the tests beside it would say nothing
+        self.assertGreater(self.growth(
+            "Set t /t1*t{n}/; Alias (t,tt); Parameter y(t);\n"
+            "loop(t, y(t) = sum(tt$(ord(tt) > 0), 1););", 1000 if RUST else 300), 8.0)
 
     def test_growing_a_set_one_element_at_a_time(self):
         self.assertLess(self.growth("Set t /t1*t{n}/, d(t); loop(t, d(t) = yes;);"), 10.0)

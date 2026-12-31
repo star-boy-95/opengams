@@ -430,8 +430,9 @@ Usually you need not choose. OpenGAMS takes the first solver in this table that 
 ### If a nonlinear model does not solve
 
 - **Give starting values** (`x.l = ...`) near the solution, and bounds that keep `log(x)` or `1/x` away from zero.
-- **Use suitable units.** Choose units that keep typical quantities near one: state large ones in thousands or millions. OpenGAMS stores `.scale` but does not pass it to the solver. The built-in `auglag` often stops without a solution on models in large units; IPOPT handles more of them.
-- **Fix one price in an equilibrium model** (`w.fx = 1;`), if only relative prices matter. Without this numeraire every price level is a solution, and OpenGAMS sometimes reports `7 Intermediate Nonoptimal` for a right one. In an `MCP`, the equation paired with the fixed price is then not used. In a `CNS`, or an `NLP` with a dummy objective, set `m.holdfixed = 1;` (`m` is the model) and leave out the equation of one market: by Walras' law it holds by itself. [Tutorial 4](tutorials/04_mcp_equilibrium.md#2-general-equilibrium-with-a-tax) shows an example.
+- **Use suitable units.** Choose units that keep typical quantities near one: state large ones in thousands or millions, and interest rates in percent. In extremely small units [a wrong answer can be confirmed](RUST_ENGINE.md#known-limits). OpenGAMS stores `.scale` but does not pass it to the solver. The built-in `auglag` often stops without a solution on models in large units; IPOPT handles more of them.
+- **Fix one price in an equilibrium model** (`w.fx = 1;`), if only relative prices matter. Without this numeraire every price level is a solution, and OpenGAMS sometimes reports `7 Intermediate Nonoptimal` for a right one. In an `MCP`, the equation paired with the fixed price is then not used. In a `CNS`, or an `NLP` with a dummy objective, set `m.holdfixed = 1;` (`m` is the model) and leave out the equation of one market, if the other equations imply it (Walras' law). Check after the solve that this market clears. [Tutorial 4](tutorials/04_mcp_equilibrium.md#2-general-equilibrium-with-a-tax) shows an example.
+- **Start every scenario from the base solution.** After a scenario without a solution, the next solve starts from its bad levels and can fail too. Solve the base once with `m.savepoint = 1;`, set it back to 0, and write `execute_loadpoint 'm_p.gdx';` before each scenario (`m` is the model).
 - **Raise the limits** (`option iterlim`, `option reslim`) if the solver status is 2 or 3.
 
 How IPOPT and `auglag` work together, and how OpenGAMS checks an optimum, is described in the [feature list](FEATURE_SUPPORT.md#how-the-automatic-choice-solves-nonlinear-models).
@@ -443,10 +444,10 @@ A zero exit code alone does not certify a solution. **Read `modelStat` first, th
 | Status | Meaning |
 | --- | --- |
 | `1 Optimal` | Proven for `LP`, and for `MIP` solved with `bnb`. With another `MIP` solver it is checked, but [not always proven](FEATURE_SUPPORT.md#lp-and-mip-results). For `MCP`: the conditions hold. |
-| `2 Locally Optimal` | No better point was found nearby. A better one can exist elsewhere, and in rare cases also nearby. |
+| `2 Locally Optimal` | No better point was found nearby. A better one can exist elsewhere, and in rare cases also nearby. If the message says "It may be a saddle point", this check was not finished: try another start. |
 | `8 Integer Solution` | An integer solution, perhaps not the best one. Check the bound or gap if there is one. |
 | `16 Solved` | The solution of a `CNS` model: the equations hold. |
-| `7 Intermediate Nonoptimal` | The levels satisfy the equations and bounds within the tolerances, but OpenGAMS could not confirm the result. |
+| `7 Intermediate Nonoptimal` | The levels satisfy the equations and bounds within the tolerances, but OpenGAMS could not confirm the result. It may be right or far from the optimum. In very small units an equation can be too rough to count: the message then asks for other units. |
 | `6 Intermediate Infeasible` | The search ended without an answer, and the point violates the model or there is no point. **Never use these levels as a solution.** The message gives the largest violation if there is one to measure. |
 | `4 Infeasible`, `10 Integer Infeasible` | The constraints cannot hold together. Check the data and bounds. |
 | `5 Locally Infeasible` | The search found no point that satisfies the model. That is no proof: another start may help. |

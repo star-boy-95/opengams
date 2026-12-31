@@ -6,6 +6,7 @@ use super::{Interface, clean, restore_primal, scaled};
 use crate::algebra::{Affine, Step};
 use crate::arithmetic::Op;
 use crate::ast::Solve;
+use crate::clock::Instant;
 use crate::generate::{Column, Problem};
 use crate::proof::certificate::{
     Certificate, Program, WrittenRow, irrational, limits, written_rows,
@@ -15,7 +16,7 @@ use crate::results::Solution;
 use crate::scaling::Scales;
 use num_traits::{ToPrimitive, Zero};
 use opengams_native::Session;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// What the signed objective of every point has to satisfy.
 pub(super) enum Goal {
@@ -225,7 +226,7 @@ impl Search {
 
     fn contradicts(&mut self, bounds: &[(f64, f64)], until: Option<Instant>) -> Option<()> {
         if self.violations.is_none() {
-            self.violations = Some(violations(&self.lp.p, &self.lp.s)?);
+            self.violations = Some(violations(&self.lp.p, &self.lp.s, 0.)?);
         }
         let trial = self.violations.as_mut()?;
         let mut all: Bounds = trial.p.cols.iter().map(|v| (v.lo, v.up)).collect();
@@ -243,10 +244,45 @@ impl Search {
 /// Every point violates some row: the least sum of all violations is
 /// certainly positive. After the time the question stays open.
 pub(super) fn infeasible(p: &Problem, s: &Solve, until: Option<Instant>) -> Option<()> {
-    let mut trial = violations(p, s)?;
+    let mut trial = violations(p, s, 0.)?;
     let bounds: Bounds = trial.p.cols.iter().map(|v| (v.lo, v.up)).collect();
-    trial.positive(&bounds, !irrational(p), until)
+    if !irrational(p) {
+        return trial.positive(&bounds, true, until);
+    }
+    if trial.positive(&bounds, false, until).is_some() {
+        return Some(());
+    }
+    // With enclosed coefficients no price can cancel exactly on a column
+    // without a bound, and there can be too many of them to correct. Prices
+    // that leave a margin on each such column need no correction.
+    let least = trial.solve(&bounds).filter(|out| out.model_status == 1)?;
+    let largest = least.primal.iter().fold(1f64, |m, x| m.max(x.abs()));
+    // A column that can grow for ever must not make the search unbounded.
+    let mut capped = bounds.clone();
+    for (lo, up) in &mut capped[1..=p.cols.len()] {
+        match (lo.is_finite(), up.is_finite()) {
+            (true, false) => *up = *lo + FAR * largest,
+            (false, true) => *lo = *up - FAR * largest,
+            _ => (),
+        }
+    }
+    MARGINS.into_iter().find_map(|margin| {
+        if until.is_some_and(|t| Instant::now() >= t) {
+            return None;
+        }
+        let mut firm = violations(p, s, margin)?;
+        let out = firm.solve(&capped).filter(|out| out.model_status == 1)?;
+        // Only the prices count. The bound holds without margin and caps.
+        let bound = trial.program.lower_bound(&out.duals)?;
+        (bound > 0.).then_some(())
+    })
 }
+
+/// Margins relative to the largest term of a column, all above the tolerance
+/// of the solver.
+const MARGINS: [f64; 2] = [1e-5, 1e-3];
+/// How far a column can go in that search, relative to the largest level.
+const FAR: f64 = 1e3;
 
 impl Relaxation {
     fn positive(
@@ -271,8 +307,10 @@ impl Relaxation {
     }
 }
 
-/// Minimize the sum of all violations.
-fn violations(p: &Problem, s: &Solve) -> Option<Relaxation> {
+/// Minimize the sum of all violations. With a margin, every column without a
+/// bound on one side earns something on the way there. Its price must then
+/// stay clear of zero.
+fn violations(p: &Problem, s: &Solve, margin: f64) -> Option<Relaxation> {
     let n = p.cols.len();
     let column = |lo: f64| Column {
         name: String::new(),
@@ -288,12 +326,19 @@ fn violations(p: &Problem, s: &Solve) -> Option<Relaxation> {
         v.integer = false;
     }
     let place: Vec<_> = (1..=n).map(Some).collect();
+    let mut sizes = vec![0f64; n + 1];
     let mut written = Vec::with_capacity(p.rows.len() + 1);
     for (row, exact) in trial.rows.iter_mut().zip(written_rows(p)?) {
         let mut slacks = Vec::new();
         let mut affine = row.affine.take()?;
         affine.remap(&place);
         let scale = affine.terms.values().fold(0f64, |m, a| m.max(a.abs()));
+        if row.sense != "n" && scale > 0. {
+            for (&j, a) in &affine.terms {
+                let size = &mut sizes[j];
+                *size = size.max(a.abs() / scale);
+            }
+        }
         for (sense, sign) in [("g", 1.), ("l", -1.)] {
             if row.sense == "e" || row.sense == sense {
                 let j = trial.cols.len();
@@ -327,6 +372,16 @@ fn violations(p: &Problem, s: &Solve) -> Option<Relaxation> {
     let mut total = Affine::column(0);
     for j in n + 1..trial.cols.len() {
         total = total.add(Affine::column(j), true);
+    }
+    if margin > 0. {
+        for (j, v) in trial.cols.iter().enumerate().take(n + 1).skip(1) {
+            let earns = match (v.lo.is_finite(), v.up.is_finite()) {
+                (true, false) => margin * sizes[j],
+                (false, true) => -margin * sizes[j],
+                _ => continue,
+            };
+            total = total.add(Affine::column(j).scaled(earns), false);
+        }
     }
     let sum = trial.rows.first()?.replaced("e", total);
     trial.rows.push(sum);
@@ -435,6 +490,31 @@ mod tests {
         let source = "variables x,y,z; equations o,e,f; o..z=e=0*x; e..(0.1+0.2)*x-y=e=0;
              f..0.30000000000000004*x-y=e=1; model m/all/; solve m using lp min z;";
         assert_ne!(statuses(source), [4]);
+    }
+
+    #[test]
+    fn a_large_transport_model_with_irrational_data_is_infeasible() {
+        // Every flow costs nothing in the proof, up to the rounding of the
+        // written factor, and none has an upper bound.
+        for (demand, more, expected) in [
+            ("10.1", "", 4),
+            ("10.1e8", "", 4),
+            // A column that can grow for ever.
+            ("10.1", "g.. w =g= 0.5*sqrt(2)*x('1','1');", 4),
+            ("10", "", 1),
+            ("9.99999", "", 1),
+        ] {
+            let unit = if demand.contains("e8") { "1e8" } else { "1" };
+            let name = if more.is_empty() { "" } else { ",g" };
+            let source = format!(
+                "set i/1*30/; alias(i,j); parameter c(i,j); option seed=3; c(i,j)=uniform(1,9);
+                 positive variables x(i,j),w; variable z; equations o,s(i),d(j){name};
+                 o..z=e=sum((i,j),c(i,j)*x(i,j))+0*w; s(i)..sum(j,x(i,j))=l=10*{unit};
+                 d(j)..exp(-0.07)*sum(i,x(i,j))=g=exp(-0.07)*{demand}; {more}
+                 model m/all/; solve m using lp min z;"
+            );
+            assert_eq!(statuses(&source), [expected], "{demand} {more}");
+        }
     }
 
     #[test]

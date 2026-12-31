@@ -14,6 +14,7 @@ import re
 import time
 import unittest
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 from opengams import _backend, run_gams
@@ -312,6 +313,23 @@ class ConventionTests(unittest.TestCase):
                                     ("x =g= 5", "x.lo = 0; x.up = 2;", 1), ("x =l= -5", "x.lo = 0; x.up = 2;", 1)):
             ctx = run(f"Variable x; Equation e; e.. {body}; {bounds} Model m / e.x /; Solve m using MCP; Scalar n; n = m.numredef;")
             self.assertEqual(ctx.params["n"].get(()), count, body)
+
+    def test_redefined_rows_are_shown(self):
+        source = ("Set i / a, b /; Variable x(i), y; Equation e(i), f; e(i).. x(i) =e= 5; f.. y =e= x('a'); {} "
+                  "Model m / e.x, f.y /; Solve m using MCP;")
+        ctx = run(source.format("x.up('a') = 2;"))
+        note = "1 equation is not satisfied, because its variable is at its bound (REDEF): e(a) with x(a)"
+        self.assertEqual(outcome(ctx).redefined, [0])
+        self.assertIn(note, outcome(ctx).message)
+        listing = generate_listing(ctx)
+        self.assertEqual([line.split()[0] for line in listing.splitlines() if line.endswith(" REDEF")], ["e(a)"])
+        self.assertIn("REPORT SUMMARY :        1  REDEFINED", listing)
+        # a fixed variable is meant to drop its equation: it counts, without a sentence
+        ctx = run(source.format("x.fx('a') = 2;"))
+        self.assertEqual((outcome(ctx).redefined, "REDEF" in outcome(ctx).message), ([0], False))
+        ctx = run(source.format(""))
+        self.assertEqual((outcome(ctx).redefined, "REDEF" in outcome(ctx).message), ([], False))
+        self.assertIn("REPORT SUMMARY :        0  REDEFINED", generate_listing(ctx))
 
     def test_levels_and_marginals_of_a_transport_model(self):
         for solver in SOLVERS:
@@ -783,10 +801,20 @@ class OffsetTests(unittest.TestCase):
             self.assertTrue(outcome(ctx).is_optimal, (rhs, outcome(ctx).message))
 
     def test_a_solution_between_two_numbers(self):
-        """3*x = 1e14 + 1 holds for no float x within 1e-6. That is said, and not called a solution."""
-        for _, _, result in self.solve("Positive Variable x; Equation e; e.. 3*x =n= 1e14 + 1; x.l = 1e13;"):
+        """3*x = 1e14 + 1 holds for no float x within 1e-6. Python says that. Rust computes the solution to more digits,
+        checks the equation there and returns the number next to it. Equations that contradict each other stay open."""
+        for _, x, result in self.solve("Positive Variable x; Equation e; e.. 3*x =n= 1e14 + 1; x.l = 1e13;"):
+            if RUST:
+                self.assertEqual((result.model_status, x), (ModelStatus.OPTIMAL, float(Fraction(10**14 + 1, 3))), result.message)
+                continue
             self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
             self.assertIn("scale the model", result.message)
+        for gap, solver in itertools.product((1, 0.25), (*SOLVERS, None)):
+            with self.subTest(gap=gap, solver=solver):
+                result = outcome(run(f"Variables x, y; Equations e, f; e.. x + y =n= 1e14 + 1; f.. x + y =n= 1e14 + 1 + {gap}; "
+                                     "x.l = 1e13; Model m / e.x, f.y /; Solve m using MCP;", solver))
+                self.assertIn(result.model_status, (ModelStatus.INTERMEDIATE_INFEASIBLE, ModelStatus.INTERMEDIATE_NONOPTIMAL,
+                                                    ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.INFEASIBLE), result.message)
 
     def test_an_offset_in_the_bounds(self):
         for body, solution in (("x =n= 1e14 + 0.75", 1e14 + 0.75), ("1e9*x =n= 1e9*1e14 + 5e8", 1e14 + 0.5),

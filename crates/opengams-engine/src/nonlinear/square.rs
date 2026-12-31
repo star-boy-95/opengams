@@ -1,6 +1,7 @@
 //! Constrained nonlinear systems. The built-in solver works in the
 //! space of free variables and equality rows. A root of that system
 //! still has to satisfy the bounds and all inequalities of the model.
+use super::between::{self, Between};
 use super::{Candidate, System, TOL, newton};
 use crate::algebra::Step;
 use crate::ast::Solve;
@@ -37,6 +38,16 @@ pub(crate) fn last_digit(
         .map(|(&j, g)| g.abs() * ulp(x[j]))
         .sum::<f64>()
         + r.hidden(x, range)
+}
+
+/// The point if it is a solution, or the solution beside it that only
+/// rounding keeps it from.
+pub(super) fn settled(p: &Problem, x: &[f64], line: usize, near: f64) -> Option<Between> {
+    between::settled(p, x, line, near, TOL, |p, x| solved(p, x).unwrap_or(false))
+}
+
+fn hidden(p: &Problem, x: &[f64], line: usize, near: f64) -> Option<Between> {
+    between::hidden(p, x, line, near, TOL, |p, x| solved(p, x).unwrap_or(false))
 }
 
 fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
@@ -225,6 +236,7 @@ pub(crate) fn builtin(p: &Problem, s: &Solve, remaining: Option<(i32, f64)>) -> 
         options: p.options.clone(),
         ipopt: p.ipopt.clone(),
         left_out: Vec::new(),
+        known: Vec::new(),
         off: None,
     };
     if let Some((iterations, seconds)) = remaining {
@@ -257,6 +269,16 @@ pub(crate) fn builtin(p: &Problem, s: &Solve, remaining: Option<(i32, f64)>) -> 
             Verdict::Violated => (5, 1),
             Verdict::Undefined => (12, 5),
         };
+        let at = (result.model_status != 16)
+            .then(|| hidden(p, &result.primal, s.line, newton::NEAR))
+            .flatten();
+        if let Some(at) = at {
+            (result.model_status, result.solve_status) = (16, 1);
+            result.levels = at.levels(p);
+            result.refined = at.refined();
+            result.primal = at.x;
+            return Ok(result);
+        }
         if result.model_status == 16 {
             refine(p, s.line, &mut result);
         }
@@ -274,8 +296,27 @@ pub(super) fn finish(
     c: Candidate,
     automatic: bool,
 ) -> Result<Solution> {
+    // Where rounding hides a solution, the search can end there with any
+    // code: too small a step, a limit, or no way to a smaller residual.
+    // The check of a large system takes a while, so it runs only once.
+    let checked = check(p, &c.primal);
+    if c.primal.len() == p.cols.len()
+        && !matches!(checked, Ok(Verdict::Solved))
+        && let Some(at) = hidden(p, &c.primal, s.line, newton::NEAR).filter(Between::refined)
+    {
+        return Ok(Solution {
+            solver: "ipopt".into(),
+            model_status: 16,
+            solve_status: 1,
+            iterations: session.iterations,
+            levels: at.levels(p),
+            refined: at.refined(),
+            primal: at.x,
+            ..Default::default()
+        });
+    }
     let (model_status, solve_status) = match c.status {
-        0 | 1 | 6 => match check(p, &c.primal)? {
+        0 | 1 | 6 => match checked? {
             Verdict::Solved => (16, 1),
             Verdict::UnverifiedSlope => (7, 4),
             _ if c.status == 1 => (7, 4),

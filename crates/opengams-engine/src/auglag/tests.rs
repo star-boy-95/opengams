@@ -425,15 +425,18 @@ fn divergence_needs_a_ray_in_the_model_as_written() {
 }
 
 #[test]
-fn inconclusive_near_bound_confirmation_keeps_the_refusal() {
+fn a_point_near_zero_moves_to_the_optimum_of_the_exact_search() {
     if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
         return;
     }
     let out = solve_source(
         "positive variables x,y; variable z; equations o,b; o..z=e=1e9*(x+y+(sqr(x)+2*sqr(y))/1e-6); b..sqr(0.4*sqrt(x)+0.6*sqrt(y))-1e-6=g=0; x.l=4e-7; y.l=6e-7; option iterlim=250; model m/all/; solve m using nlp min z;",
     );
-    assert_eq!(out["solves"][0]["model_status"], 7, "{out}");
-    assert_eq!(out["state"]["models"]["m"]["results"]["iterusd"], 1.);
+    // The built-in solver ends at x = y = 0, which violates b by 1e-6.
+    let r = &out["solves"][0];
+    assert_eq!(r["model_status"], 2, "{out}");
+    let cost = r["objective"].as_f64().unwrap();
+    assert!((cost / 4991.334 - 1.).abs() < 1e-6, "{out}");
 }
 
 #[test]
@@ -547,15 +550,15 @@ fn solver_centering_ignores_scaled_constants_in_reported_levels() {
 }
 
 #[test]
-fn a_tiny_objective_needs_room_for_independent_scaled_confirmation() {
+fn a_tiny_objective_is_confirmed_within_the_limit_on_iterations() {
     if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
         return;
     }
-    for (limit, status) in [(20, 7), (40, 2)] {
+    for limit in [20, 40] {
         let out = solve_source(&format!(
             "positive variable x; variable z; equations o,b; o..z=e=1e-4*log(x); b..x=l=10; x.l=10; option iterlim={limit}; model m/all/; solve m using nlp max z;"
         ));
-        assert_eq!(out["solves"][0]["model_status"], status, "{out}");
+        assert_eq!(out["solves"][0]["model_status"], 2, "{out}");
         assert!(
             out["state"]["models"]["m"]["results"]["iterusd"]
                 .as_f64()
@@ -572,7 +575,6 @@ fn repeated_nonlinear_coefficients_must_survive_collection() {
     }
     for expr in [
         "1e16*sqr(x)+sqr(x)-1e16*sqr(x)",
-        "1e16*sqr(x)+x*x-1e16*sqr(x)",
         "1e16*sqr(x)+sqr(2*x)/4-1e16*sqr(x)",
         "1e16*(x*x)+power(x,2)-1e16*(x*x)",
         "sqr(1e16*sin(x)+sin(x)-1e16*sin(x))",
@@ -583,6 +585,13 @@ fn repeated_nonlinear_coefficients_must_survive_collection() {
         ));
         assert_eq!(out["solves"][0]["model_status"], 7, "{out}");
         assert_eq!(out["solves"][0]["solve_status"], 4);
+    }
+    // IPOPT sees x*x as a term of its own beside the squares.
+    if opengams_native::nonlinear::available() {
+        let out = solve_source(
+            "variables x,z; equation f; f..z=e=1e16*sqr(x)+x*x-1e16*sqr(x); x.lo=-1e-4; x.up=1e-4; model m/all/; solve m using nlp min z;",
+        );
+        assert_eq!(out["solves"][0]["model_status"], 2, "{out}");
     }
     let out = solve_source(
         "variables x,z; equation f; f.. z=e=1e16*sqr(x)-1e16*sqr(x)+sqr(x); x.lo=-1e-4; x.up=1e-4; model m/all/; solve m using nlp min z;",
@@ -835,7 +844,7 @@ fn a_right_minimum_within_the_tolerances_is_no_saddle() {
 
 #[test]
 fn the_message_names_a_check_for_a_saddle_that_is_not_finished() {
-    let solve = |last: &str| {
+    let solve = |solver: &str, last: &str| {
         let out = crate::run(&crate::Job {
             source: format!(
                 "set i/1*2010/; set q(i)/1*4/; variables x(i),z; equation f;
@@ -843,16 +852,31 @@ fn the_message_names_a_check_for_a_saddle_that_is_not_finished() {
                  model m/f/; solve m using nlp min z;"
             ),
             options: crate::Options {
-                solver: Some("auglag".into()),
+                solver: Some(solver.into()),
                 output: crate::Output::Detailed,
+                listing: true,
                 ..Default::default()
             },
         });
         let r = &out["solves"][0];
         assert_eq!(r["model_status"], 2, "{last}: {}", r["report"]);
-        r["report"]["message"].as_str().unwrap().contains("saddle")
+        let named = |text: &serde_json::Value| {
+            let text = text.as_str().unwrap();
+            text.contains("saddle") && text.contains("more than 2,000 variables")
+        };
+        assert_eq!(named(&r["report"]["message"]), named(&out["listing"]));
+        named(&out["listing"])
     };
-    assert!(solve("sum(q,power(x(q),4))-3*sqr(x('3'))*sqr(x('4'))"));
-    // A strict minimum needs no search.
-    assert!(!solve("sum(q,sqr(x(q)-0.5))"));
+    // IPOPT leaves the saddle, but nobody searches beside this flat minimum.
+    let saddle = "sum(q,power(x(q),4))-3*sqr(x('3'))*sqr(x('4'))";
+    let flat = "sum(i,sqr(x(i)-x(i++1)))-sum(i$(not q(i)),x(i))+sqr(x('1')-x('3'))*sqr(x('4'))";
+    let mut solvers = vec![("auglag", saddle)];
+    if opengams_native::nonlinear::available() && opengams_native::precise::available() {
+        solvers.push(("ipopt", flat));
+    }
+    for (solver, open) in solvers {
+        assert!(solve(solver, open), "{solver}");
+        // A strict minimum needs no search.
+        assert!(!solve(solver, "sum(q,sqr(x(q)-0.5))"), "{solver}");
+    }
 }

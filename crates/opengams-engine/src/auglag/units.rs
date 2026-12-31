@@ -346,6 +346,23 @@ impl ObjectiveScale {
         }
     }
 
+    /// The objective divided by a power of two near `size`, if its row can
+    /// be scaled alone.
+    pub fn divided(p: &Problem, size: f64) -> Option<Self> {
+        let objective = super::Objective::eliminate(p, false)?;
+        let factor = (-size.log2().ceil()).exp2();
+        Some(Self {
+            row: objective.row?,
+            coef: objective.coefficient,
+            factor: Some(factor).filter(|f| f.is_normal())?,
+        })
+    }
+
+    /// The coefficient of the objective in its row.
+    pub fn coef(&self) -> f64 {
+        self.coef
+    }
+
     pub fn apply(self, p: &mut Problem) {
         let Self { row, coef, factor } = self;
         let r = &mut p.rows[row];

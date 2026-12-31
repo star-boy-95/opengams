@@ -1,29 +1,35 @@
 //! Generate a solver problem and check its candidate in the model's own
 //! units. The solver sees a flat constraint graph, never the source tape.
 mod automatic;
+pub(crate) mod between;
+mod closest;
 pub(crate) mod complementarity;
 mod constant;
 mod dependent;
+mod exact;
 pub(crate) mod level;
 mod local;
 pub(crate) mod newton;
 mod primal;
+pub(crate) mod redefined;
 mod restart;
 pub(crate) use primal::levels;
 pub(crate) use restart::solve_with_restarts;
 mod scaling;
 mod separable;
+mod shape;
 pub(crate) mod square;
 mod units;
 use crate::ast::Solve;
+use crate::clock::Instant;
 use crate::error::{Diagnostic, Result, decided};
 use crate::generate::{Problem, Row};
 use crate::proof::quadratic::{self, Claim};
 use crate::results::Solution;
 use crate::tape::{Builder, Program};
 use opengams_native::nonlinear::{self as ipopt, Candidate, Options};
+use std::collections::BTreeMap;
 use std::ffi::CString;
-use std::time::Instant;
 
 const TOL: f64 = 1e-6;
 const LOCAL_STEPS: i32 = 200;
@@ -132,9 +138,19 @@ pub(crate) struct System {
     /// took since.
     before: f64,
     searched: f64,
+    /// Seconds after `started` at which the check of the last point began.
+    checked: f64,
+    /// Seconds that its factorizations took.
+    factored: std::cell::Cell<f64>,
+    /// Whether the last one had to stop.
+    stopped: std::cell::Cell<bool>,
+    /// Whether the equations hold the last point in place.
+    held: Option<local::Held>,
     limit: Options,
     pub(crate) iterations: i32,
     disputed: bool,
+    /// Why the check for a saddle point is not finished at a confirmed point.
+    unchecked: Option<&'static str>,
     weak: bool,
     descent: bool,
     /// A restart beside the solver's point reached a better one.
@@ -142,6 +158,13 @@ pub(crate) struct System {
     /// The candidate was found in other units. It has no evidence from
     /// its own search here, so every restart has to return to it.
     elsewhere: bool,
+    /// Do without the dense search for descent, and note where it is due.
+    brief: bool,
+    postponed: bool,
+    /// The search may end where only rounding is left.
+    hand_over: bool,
+    /// The place among the equations of an objective in a tiny unit.
+    tiny: Option<usize>,
     line: usize,
 }
 
@@ -243,13 +266,22 @@ impl System {
             started: Instant::now(),
             before: 0.,
             searched: 0.,
+            checked: 0.,
+            factored: Default::default(),
+            stopped: Default::default(),
+            held: None,
             limit,
             iterations: 0,
             disputed: false,
+            unchecked: None,
             weak: false,
             descent: false,
             improved: false,
             elsewhere: false,
+            brief: false,
+            postponed: false,
+            hand_over: false,
+            tiny: None,
             line: s.line,
         })
     }
@@ -264,17 +296,26 @@ impl System {
     ) -> Result<Candidate> {
         let mut options = self.limit;
         options.local = local;
+        options.hand_over = self.hand_over && !local;
         loop {
             options.iterations = self.limit.iterations.saturating_sub(self.iterations).max(0);
             if local {
                 options.iterations = options.iterations.min(LOCAL_STEPS);
             }
             options.seconds = self.remaining();
-            let c = match &self.part {
+            let mut c = match &self.part {
                 Some(part) => part.solve(initial, &mut self.graph, options),
                 None => self.problem.solve(initial, &mut self.graph, options),
             }
             .map_err(|why| Diagnostic::gap(self.line, why))?;
+            // With more equations than free columns IPOPT moves the fixed ones
+            // by 1e-11 or so, to where a contradiction beside 1e12 is gone.
+            // Every check has to see the levels that the program gets.
+            for (x, v) in c.primal.iter_mut().zip(&p.cols) {
+                if v.lo == v.up {
+                    *x = v.lo;
+                }
+            }
             self.iterations = self.iterations.saturating_add(c.iterations);
             if c.status != 0
                 || options.bound_relax == 0.
@@ -345,14 +386,23 @@ impl System {
         }
         Ok(cost)
     }
-    /// A convex quadratic Lagrangian bounds the improvement on a box
+    /// A convex Lagrangian bounds the improvement on a box
     /// extending at most 1000 variable scales. Include the price of
     /// complementarity and any nonzero stationarity residual.
-    fn dual_bound(&mut self, c: &Candidate, values: &[f64], jac: &[f64]) -> Option<f64> {
+    fn dual_bound(
+        &mut self,
+        p: &Problem,
+        c: &Candidate,
+        values: &[f64],
+        jac: &[f64],
+    ) -> Option<f64> {
         let x = &c.primal;
         let problem = &self.problem;
         let (objective, sign) = problem.objective?;
-        let curvature = self.graph.convex_curvature(x, &c.multipliers)?;
+        let curvature = self.graph.convex_curvature(x, &c.multipliers);
+        // Without prices every model is convex, also one that is not solved.
+        let flat = || (!blurred(p, x) && shape::convex(p, c)).then(|| vec![0.; x.len()]);
+        let curvature = curvature.or_else(flat)?;
         let mut gap = 0.;
         for (i, &m) in c.multipliers.iter().enumerate() {
             if !m.is_finite()
@@ -444,7 +494,9 @@ impl System {
         let same = if p.rows.iter().all(|r| r.sense == "n" || r.affine.is_some()) {
             !crate::proof::changed(p, x)?
         } else {
-            quadratic::unchanged(p, &mut self.graph, x, Claim::Infeasible) == Some(true)
+            let left = self.remaining();
+            quadratic::unchanged_within(p, &mut self.graph, x, Claim::Infeasible, left)
+                == Some(true)
         };
         Ok(if same { (5, 1) } else { (7, 4) })
     }
@@ -527,11 +579,16 @@ impl System {
             let mut unchanged = if p.rows.iter().all(|r| r.sense == "n" || r.affine.is_some()) {
                 Some(!crate::proof::changed(p, &c.primal)?)
             } else {
-                quadratic::unchanged(
+                let left = self.remaining();
+                quadratic::unchanged_within(
                     p,
                     &mut self.graph,
                     &c.primal,
-                    Claim::Minimum(&at.tolerances),
+                    match self.tiny {
+                        Some(row) => Claim::Scaled(&at.tolerances, row),
+                        None => Claim::Minimum(&at.tolerances),
+                    },
+                    left,
                 )
             };
             // A disagreement on feasibility survives an inconclusive
@@ -547,9 +604,11 @@ impl System {
                 );
             }
             self.weak = false;
-            let bounded = self
-                .dual_bound(c, &at.values, &at.jac)
-                .is_some_and(|gap| gap <= TOL);
+            self.unchecked = None;
+            let bounded = any_point_will_do(p, &c.primal)
+                || self
+                    .dual_bound(p, c, &at.values, &at.jac)
+                    .is_some_and(|gap| gap <= TOL);
             // The bound knows the rows as floats compute them.
             if !bounded || separable::rounded_cost(p, c) > TOL {
                 let table = separable::Table::new(p, self);
@@ -578,6 +637,21 @@ impl System {
                 }
                 let minimum = if proven {
                     local::Minimum::Confirmed
+                } else if let Some(s) = solver {
+                    // The dense search takes long. The sparse proof often
+                    // only fails in the units of the model.
+                    self.postponed = false;
+                    let before = std::mem::replace(&mut self.brief, true);
+                    let first = self.local_minimum(p, c, &at);
+                    self.brief = before;
+                    if !self.postponed {
+                        first?
+                    } else if let Some((better, levels)) = exact::proven(p, s, self, c) {
+                        *c = better;
+                        return Ok((2, 1, levels));
+                    } else {
+                        self.local_minimum(p, c, &at)?
+                    }
                 } else {
                     self.local_minimum(p, c, &at)?
                 };
@@ -621,18 +695,191 @@ impl System {
 /// Whether a point of another solver satisfies the equations, both as they
 /// are written and with the coefficients that a solver sees.
 pub(crate) fn as_written(p: &Problem, s: &Solve, x: &[f64]) -> Result<bool> {
-    let mut system = System::new(p, s)?;
-    let Some(check) = system.inspect(p, x)? else {
-        return Ok(false);
+    Ok(System::new(p, s)?.holds(p, x)?.is_some())
+}
+
+/// The part of a column by which IPOPT may end beside a bound that holds it.
+const BESIDE: f64 = 1e-7;
+/// A price this many times the distance to the bound says that it holds.
+const HELD: f64 = 1e3;
+
+impl System {
+    /// The values at a point that satisfies all rows, as written and with
+    /// the coefficients that a solver sees.
+    fn holds(&mut self, p: &Problem, x: &[f64]) -> Result<Option<Primal>> {
+        let Some(check) = self.inspect(p, x)? else {
+            return Ok(None);
+        };
+        if !check.collected || !check.written? {
+            return Ok(None);
+        }
+        let same = if p.rows.iter().all(|r| r.sense == "n" || r.affine.is_some()) {
+            !crate::proof::changed(p, x)?
+        } else {
+            let claim = Claim::Minimum(&check.at.tolerances);
+            quadratic::unchanged(p, &mut self.graph, x, claim) == Some(true)
+        };
+        Ok(same.then_some(check.at))
+    }
+}
+
+/// IPOPT ends at 4e-9 or -5e-11 where a bound of zero holds a column. A
+/// program that goes on with these levels, as in a share or in $x.l(i),
+/// needs the bound itself.
+///
+/// The tolerance of 1e-6 cannot tell such a level from a quantity of 4e-9
+/// that a row determines. So the equations decide by their own terms, and
+/// the prices have to fit at the bound as well. Beside zero in x*log(x)
+/// they do not.
+fn at_bounds(p: &Problem, s: &Solve, mut found: Solution) -> Solution {
+    if found.model_status != 2
+        || (found.primal.len(), found.reduced.len()) != (p.cols.len(), p.cols.len())
+        || found.duals.len() != p.rows.len()
+    {
+        return found;
+    }
+    let c = local::reported(p, s, &found);
+    // No price tells which bounds hold if the objective is fixed.
+    let blind = is_fixed(p) && is_rough(p, &c.primal);
+    let mut held = beside_bounds(p, &c.primal);
+    held.retain(|&j, &mut bound| {
+        let price = if bound == p.cols[j].lo {
+            c.lower_dual[j]
+        } else {
+            c.upper_dual[j]
+        };
+        blind || price > HELD * (c.primal[j] - bound).abs()
+    });
+    if held.is_empty() {
+        return found;
+    }
+    let small = p.cols.len().max(p.rows.len()) <= local::SMALL;
+    let direct = without_change(p, &c.primal, held.clone(), newton::NOTHING);
+    let all = direct.len() == held.len();
+    let moved = (!all && small).then(|| with_change(p, s, &c.primal, &held));
+    let direct = || (!direct.is_empty()).then(|| placed(&c.primal, &direct));
+    if let Some(x) = moved.flatten().or_else(direct)
+        && let Ok(mut system) = System::new(p, s)
+        && let Some(levels) = system.levels_with(p, &c, &x)
+    {
+        found.objective = found.objective.map(|_| x[0]);
+        (found.primal, found.levels) = (x, levels);
+    }
+    found
+}
+
+fn is_beside(x: f64, bound: f64) -> bool {
+    bound.is_finite() && (x - bound).abs() <= BESIDE * bound.abs().max(1.)
+}
+
+fn placed(x: &[f64], held: &BTreeMap<usize, f64>) -> Vec<f64> {
+    let mut x = x.to_vec();
+    for (&j, &bound) in held {
+        x[j] = bound;
+    }
+    x
+}
+
+/// Those of the columns that can go to their bounds while all others stay:
+/// every row that they are in still holds up to this part of its terms.
+fn without_change(
+    p: &Problem,
+    x: &[f64],
+    mut held: BTreeMap<usize, f64>,
+    part: f64,
+) -> BTreeMap<usize, f64> {
+    let columns = |r: &Row| -> Vec<usize> {
+        let steps = r.expression.iter().filter_map(|&step| match step {
+            crate::algebra::Step::Column(j) => Some(j),
+            _ => None,
+        });
+        steps.filter(|j| held.contains_key(j)).collect()
     };
-    if !check.collected || !check.written? {
-        return Ok(false);
+    let rows = p.rows.iter().filter(|r| r.sense != "n");
+    let mut rows: Vec<_> = rows.map(|r| (r, columns(r))).collect();
+    rows.retain(|(_, columns)| !columns.is_empty());
+    loop {
+        let to = placed(x, &held);
+        let before = held.len();
+        rows.retain(|(r, columns)| {
+            let agrees = holds_on_the_way(r, x, &to, |j| held.contains_key(&j), part);
+            if !agrees {
+                for j in columns {
+                    held.remove(j);
+                }
+            }
+            agrees
+        });
+        if held.len() == before {
+            return held;
+        }
     }
-    if p.rows.iter().all(|r| r.sense == "n" || r.affine.is_some()) {
-        return Ok(!crate::proof::changed(p, x)?);
+}
+
+/// Whether a row lets these columns go from x to their bounds. It holds
+/// there by its own terms, and it cannot also hold at x with other values
+/// of them, which are then a solution of their own. An inequality that does
+/// not bind there has to notice nothing: in 1 =g= c*k the level 1/c counts.
+fn holds_on_the_way(
+    r: &Row,
+    x: &[f64],
+    to: &[f64],
+    moves: impl Fn(usize) -> bool,
+    part: f64,
+) -> bool {
+    r.evaluate(to).is_some_and(|at| {
+        let value = r.accurate(to, &at);
+        let inside = r.sense == "l" && value <= 0. || r.sense == "g" && value >= 0.;
+        let same = || {
+            r.evaluate(x)
+                .is_some_and(|before| (r.accurate(x, &before) - value).abs() <= 1e-3 * value.abs())
+        };
+        inside && same()
+            || newton::is_zero(r, to, &at, part) && complementarity::straight(r, x, to, moves)
+    })
+}
+
+/// The solution beside x with these columns at their bounds. The others may
+/// only follow in their last digits. If a row determines one of the columns,
+/// there is no such solution.
+fn with_change(p: &Problem, s: &Solve, x: &[f64], held: &BTreeMap<usize, f64>) -> Option<Vec<f64>> {
+    let start = placed(x, held);
+    let mut rest = p.clone();
+    for (&j, &bound) in held {
+        (rest.cols[j].lo, rest.cols[j].up) = (bound, bound);
     }
-    let claim = Claim::Minimum(&check.at.tolerances);
-    Ok(quadratic::unchanged(p, &mut system.graph, x, claim) == Some(true))
+    let moves = |j: usize| held.contains_key(&j);
+    let agrees = |r: &&Row, to: &[f64]| holds_on_the_way(r, x, to, moves, newton::NOTHING);
+    let equations = p
+        .rows
+        .iter()
+        .filter(|r| r.sense == "e" || r.sense != "n" && !agrees(r, &start));
+    let at = newton::closest(&rest, equations, s.line, start.clone())?;
+    let near =
+        |(j, (a, b)): (usize, (&f64, &f64))| moves(j) || j == 0 || (a - b).abs() <= TOL * b.abs();
+    let mut rows = p.rows.iter().filter(|r| r.sense != "n");
+    (at.iter().zip(x).enumerate().all(near) && rows.all(|r| agrees(&r, &at))).then_some(at)
+}
+
+impl System {
+    /// The levels of the rows if they and the prices of a candidate also
+    /// hold at x, a point beside it.
+    fn levels_with(&mut self, p: &Problem, c: &Candidate, x: &[f64]) -> Option<Vec<f64>> {
+        let mut before = vec![0.; self.problem.jacobian.len()];
+        if !self.graph.jacobian(&c.primal, &mut before) {
+            return None;
+        }
+        let at = self.holds(p, x).ok()??;
+        let mut change = vec![0.; x.len()];
+        let mut size = vec![1f64; x.len()];
+        for ((&[i, j], new), old) in self.problem.jacobian.iter().zip(&at.jac).zip(before) {
+            let (price, j) = (c.multipliers[i as usize], j as usize);
+            change[j] += price * (new - old);
+            size[j] = size[j].max((price * old).abs());
+        }
+        let fits = change.iter().zip(size).all(|(d, s)| d.abs() <= TOL * s);
+        fits.then_some(at.levels)
+    }
 }
 
 // A free row contributes no constraint to IPOPT. An undefined value at
@@ -711,9 +958,70 @@ pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
     }
     separable::refute(p, s, &mut found, left());
     if found.model_status != 5 {
-        return Ok(found);
+        let found = exact::refined(p, s, found, left());
+        let found = sharp(p, s, found, || newton::attempt(p, s).solution);
+        return Ok(if is_fixed(p) {
+            at_bounds(p, s, found)
+        } else {
+            found
+        });
     }
     Ok(separable::settle(p, s, found, left()))
+}
+
+/// Whether a row misses its limit by more than the tolerance, however large
+/// its terms are.
+fn misses(p: &Problem, x: &[f64]) -> bool {
+    let rows = p.rows.iter().filter(|r| r.sense != "n");
+    rows.filter_map(|r| Some((r, crate::proof::written_range(p, r, x)?)))
+        .any(|(r, [lo, hi])| r.sense != "g" && lo > TOL || r.sense != "l" && hi < -TOL)
+}
+
+/// With a fixed objective nothing but the equations confirms a point, and a
+/// solver stops where they hold to 1e-6. In tiny units that can be far from
+/// every solution. Then Newton's root counts, or there is no answer.
+/// In large units the solvers also accept a small part of the terms, which
+/// can hide a contradiction. There the solution beside the point counts.
+fn sharp(
+    p: &Problem,
+    s: &Solve,
+    mut found: Solution,
+    root: impl FnOnce() -> Option<Solution>,
+) -> Solution {
+    if found.model_status != 2 || !is_fixed(p) {
+        return found;
+    }
+    // The levels are reported within the bounds. A solver can end a small
+    // part of the bound outside, which hides a contradiction, too.
+    let reported = found.primal.iter().zip(&p.cols);
+    let reported: Vec<_> = reported.map(|(x, v)| x.max(v.lo).min(v.up)).collect();
+    if !found.refined && misses(p, &reported) {
+        if let Some(mut beside) = newton::root_beside(p, s, &reported)
+            && (beside.refined || !blurred(p, &beside.primal))
+        {
+            beside.iterations = found.iterations;
+            return beside;
+        }
+        if let Some(mut root) = root() {
+            root.iterations = root.iterations.saturating_add(found.iterations);
+            return root;
+        }
+        (found.model_status, found.solve_status) = (7, 4);
+        found.message = "The equations hold only to a small part of their terms, \
+                         and no solution was found beside this point"
+            .into();
+        return found;
+    }
+    if found.refined || !blurred(p, &found.primal) {
+        return found;
+    }
+    if let Some(mut root) = root() {
+        root.iterations = root.iterations.saturating_add(found.iterations);
+        return root;
+    }
+    (found.model_status, found.solve_status) = (7, 4);
+    found.message = newton::ROUGH.into();
+    found
 }
 
 /// Whether the built-in solver may follow IPOPT on a small model.
@@ -757,10 +1065,15 @@ pub fn solve(
         flat,
         disputed,
     } = scaling::decide(p, s, automatic, targets, false)?;
-    if disputed {
-        return Ok(result);
-    }
     let left = || limit - started.elapsed().as_secs_f64();
+    if disputed {
+        return Ok(exact::early(p, s, result, true, left()));
+    }
+    if s.kind != "cns" && !stops_early(p) {
+        // Often only the units of the model are in the way. This is much
+        // shorter than the further searches.
+        result = exact::early(p, s, result, false, 0.25 * left());
+    }
     let apart = s.kind != "cns" && dependent::wanted(p, &result);
     let early = apart && dependent::affordable(p, &result);
     let mut spare = None;
@@ -773,6 +1086,7 @@ pub fn solve(
             result = spare.take().unwrap_or(result);
         }
     }
+    let mut fit_pending = false;
     if automatic
         && s.kind != "cns"
         && result.solver == "ipopt"
@@ -790,7 +1104,16 @@ pub fn solve(
                 result = search.check_flat(result, flat)?;
             }
         } else if matches!(result.model_status, 5 | 6 | 7 | 12 | 14) && result.solve_status != 3 {
-            result = search.retry(result)?;
+            // A confirmed spare already takes precedence over a new start.
+            fit_pending = spare.is_none()
+                && s.kind == "nlp"
+                && !s.maximize
+                && p.ipopt.is_empty()
+                && matches!(
+                    (result.model_status, result.solve_status),
+                    (12, 2 | 4) | (7, 4)
+                );
+            result = search.retry(result, &mut fit_pending)?;
         }
     }
     let small = s.kind != "cns"
@@ -812,6 +1135,13 @@ pub fn solve(
             result = found;
         }
     }
+    // Let refinement and the saved solution settle feasible points first.
+    if fit_pending && !matches!(result.model_status, 1..=4) {
+        dependent::fit::retry(p, s, targets, started, &mut result);
+        if small && result.model_status == 2 {
+            result = crate::auglag::refined(p, s, result, left());
+        }
+    }
     if !stops_early(p) {
         separable::refute(p, s, &mut result, left());
     }
@@ -821,6 +1151,9 @@ pub fn solve(
     if s.kind != "cns" && !quadratic::supports(p, &result) {
         result.model_status = 7;
         result.solve_status = 4;
+    }
+    if s.kind != "cns" && !stops_early(p) {
+        result = exact::refined(p, s, result, left());
     }
     Ok(result)
 }
@@ -842,6 +1175,7 @@ pub(crate) enum Attempt {
     Rescale {
         first: Solution,
         scale: crate::auglag::ObjectiveScale,
+        held: Option<local::Held>,
         limit: i32,
         /// The limit is lower than the one of the user.
         brief: bool,
@@ -855,12 +1189,14 @@ const AGAIN: i32 = 1000;
 
 /// An independent confirmation must start at the actual candidate, even
 /// when IPOPT's usual interior push would move it away from a bound.
+/// `held` is a proof about the same equations in other units.
 pub(crate) fn solve_from(
     p: &Problem,
     s: &Solve,
     automatic: bool,
     targets: Option<crate::IpoptTolerances>,
     near_bound: bool,
+    held: Option<local::Held>,
 ) -> Result<Attempt> {
     ipopt::ready().map_err(|why| Diagnostic::missing(s.line, why))?;
     if !opengams_native::precise::available() {
@@ -870,6 +1206,7 @@ pub(crate) fn solve_from(
         ));
     }
     let mut system = System::new(p, s)?;
+    system.held = held;
     if near_bound {
         system.limit.near_bound = true;
         system.limit.bound_relax = 0.;
@@ -917,6 +1254,7 @@ pub(crate) fn solve_from(
                 return Ok(Attempt::Rescale {
                     first: result,
                     scale,
+                    held: system.held.and_then(local::Held::in_other_units),
                     limit: if brief {
                         again
                     } else {
@@ -991,6 +1329,9 @@ fn penalty_start(p: &Problem, s: &Solve) -> bool {
         })
 }
 
+/// Iterations of the first search before another one has its turn.
+const PAUSE: i32 = 3000;
+
 fn optimize(
     system: &mut System,
     p: &Problem,
@@ -1001,17 +1342,23 @@ fn optimize(
     if let Some((c, levels)) = dependent::separate(p, s, system, start) {
         let mut result = solution(p, s, c, (2, 1), levels, system.iterations)?;
         result.degenerate = system.weak;
+        result.unchecked = system.unchecked;
         return Ok(result);
     }
     let table = (!stops_early(p))
         .then(|| separable::Table::new(p, system))
         .flatten();
     let whole = system.limit;
-    if table.is_some() && system.graph.quadratic() {
-        // Leave time for the search that suits a table.
-        system.limit.iterations = system.limit.iterations.min(3000);
+    let paused = !stops_early(p);
+    if paused {
+        // Leave time for the search that suits a table, or for one in the
+        // units of the quantities.
+        if whole.iterations > 10 * PAUSE {
+            system.limit.iterations = PAUSE;
+        }
         system.limit.seconds *= 0.8;
     }
+    system.hand_over = !stops_early(p);
     let mut c = if warm && system.limit.iterations > LOCAL_STEPS {
         let trial = system.candidate(p, start, true)?;
         if trial.status == 0 || system.remaining() == 0. {
@@ -1022,6 +1369,52 @@ fn optimize(
     } else {
         system.polished(p, start)?
     };
+    system.hand_over = false;
+    let mut found = None;
+    if c.status == ipopt::AT_ROUNDING {
+        if let Some((better, levels)) = exact::proven(p, s, system, &c) {
+            (c, found) = (better, Some(levels));
+        } else {
+            c = system.polished(p, start)?;
+        }
+    }
+    let part = system.limit;
+    let longer = Options {
+        iterations: whole.iterations,
+        ..part
+    };
+    // Every search has its turn before IPOPT uses the rest of the limits.
+    for (next, again) in [(longer, !system.graph.quadratic()), (whole, false)] {
+        if !paused || !matches!(c.status, 5 | -1 | -4 | -5) {
+            break;
+        }
+        system.limit = whole;
+        if let Some((better, levels)) = exact::proven(p, s, system, &c) {
+            (c, found) = (better, Some(levels));
+            break;
+        }
+        if let Some(table) = &table
+            && let Some((better, levels)) = table.minimum(p, system, &[&c.primal, start])
+        {
+            (c, found) = (better, Some(levels));
+            break;
+        }
+        system.limit = next;
+        if system.remaining() > 0. && system.iterations < next.iterations {
+            // Whether IPOPT finds an answer in the end depends on its whole
+            // path, so the second turn repeats the first and goes on. On a
+            // quadratic model it is quicker from here.
+            let from = if again {
+                // What is done twice counts once, so the path ends where it
+                // would have ended without a pause.
+                system.iterations = 0;
+                start.to_vec()
+            } else {
+                c.primal
+            };
+            c = system.polished(p, &from)?;
+        }
+    }
     // IPOPT can stop at an infeasible point only because a large offset
     // of the objective row was not yet matched.
     if c.status == 2
@@ -1032,7 +1425,6 @@ fn optimize(
         c = system.polished(p, &point)?;
     }
     system.limit = whole;
-    let mut found = None;
     if c.status != 0
         && let Some(table) = &table
     {
@@ -1043,13 +1435,16 @@ fn optimize(
         {
             c = better;
             found = Some(levels);
-        } else if c.status == -1 && system.iterations < system.limit.iterations {
-            let start = c.primal;
-            c = system.polished(p, &start)?;
         }
     }
     if found.is_none() {
         found = system.minimum_in_units(p, s, &mut c)?;
+    }
+    if c.status == 1
+        && any_point_will_do(p, &c.primal)
+        && decided(as_written(p, s, &c.primal))? == Some(true)
+    {
+        forget_prices(&mut c, s);
     }
     let undefined = c.status == 0 && undefined_free_row(p, &c.primal);
     let (model_status, solve_status, levels) = if let Some(levels) = found {
@@ -1075,6 +1470,7 @@ fn optimize(
             .and_then(|table| table.minimum(p, system, &[&c.primal, start]));
         if let Some((better, levels)) = other {
             c = better;
+            system.unchecked = None;
             (2, 1, levels)
         } else {
             verdict
@@ -1116,8 +1512,63 @@ fn optimize(
     let verdict = (model_status, solve_status);
     let mut result = solution(p, s, c, verdict, levels, system.iterations)?;
     result.degenerate = system.weak && model_status == 2;
+    result.unchecked = system.unchecked;
     result.rejected = system.descent && model_status != 2;
     Ok(result)
+}
+
+/// Whether a point with tiny values misses an equation by a part of its own
+/// terms. It can be far from every solution.
+fn is_rough(p: &Problem, x: &[f64]) -> bool {
+    newton::rough(p, x, p.rows.iter().filter(|r| r.sense == "e"))
+}
+
+/// Whether nothing says that a rough point stands for a solution, so that
+/// the usual search has to go on.
+///
+/// A product that has to be zero always misses by all of its terms, as in
+/// mu*(1 - leisure) with 4e-11 for a mu that its bound holds at 0. There
+/// the point with such columns at their bounds has to meet the equations.
+fn blurred(p: &Problem, x: &[f64]) -> bool {
+    if !is_rough(p, x) {
+        return false;
+    }
+    let held = without_change(p, x, beside_bounds(p, x), newton::ROUGHLY);
+    held.is_empty() || is_rough(p, &placed(x, &held))
+}
+
+/// The columns beside a bound, with this bound.
+fn beside_bounds(p: &Problem, x: &[f64]) -> BTreeMap<usize, f64> {
+    let each = p.cols.iter().zip(x).enumerate().skip(1);
+    let bound = |(j, (v, &x)): (usize, (&crate::generate::Column, &f64))| {
+        let near = |b: &f64| x != *b && is_beside(x, *b);
+        Some((j, [v.lo, v.up].into_iter().find(near)?))
+    };
+    each.filter_map(bound).collect()
+}
+
+/// Whether the objective is the same at every feasible point.
+fn is_fixed(p: &Problem) -> bool {
+    p.cols[0].lo == p.cols[0].up || crate::proof::constant_objective(p).is_some()
+}
+
+fn any_point_will_do(p: &Problem, x: &[f64]) -> bool {
+    p.cols[0].lo == p.cols[0].up && !blurred(p, x)
+}
+
+/// Every feasible point of a fixed objective is as good, which prices of
+/// zero show. So it does not matter that the solver ended with rough ones.
+fn forget_prices(c: &mut Candidate, s: &Solve) {
+    c.multipliers.fill(0.);
+    c.lower_dual.fill(0.);
+    c.upper_dual.fill(0.);
+    let objective = if s.maximize {
+        &mut c.upper_dual
+    } else {
+        &mut c.lower_dual
+    };
+    objective[0] = 1.;
+    c.status = 0;
 }
 
 /// Marginals are derivatives of the objective in the model's own sense.
@@ -1209,6 +1660,269 @@ mod tests {
         assert_eq!(out["solves"][0]["solve_status_code"], 6, "{out}");
         assert_eq!(out["solves"][0]["message"], TOO_FEW);
     }
+    /// A model from its source, to be minimized over z.
+    pub(super) fn generated(source: &str) -> (Problem, Solve) {
+        let job = Job {
+            source: format!("{source} model m/all/;"),
+            ..Default::default()
+        };
+        let input = crate::source::preprocess(&job).unwrap();
+        let program = crate::parser::parse(&input).unwrap();
+        let mut rt = crate::runtime::Runtime::new(&program, &input, &job.options);
+        rt.run().unwrap();
+        let s = Solve {
+            name: "m".into(),
+            line: 1,
+            kind: "nlp".into(),
+            objective: "z".into(),
+            maximize: false,
+        };
+        (crate::generate::generate(&rt, &s).unwrap().0, s)
+    }
+
+    #[test]
+    fn the_search_in_own_units_leaves_the_last_word_to_the_equations() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // It corrects v, a fifth off, in both models. Twice the equation of x
+        // misses the last one by 0 or by 10 of 1e15.
+        for (right, status) in [("1220148669186048", 2), ("1220148669186058", 7)] {
+            let (p, s) = generated(&format!(
+                "Variables z,v,y,x; Equations o,a,b,c,d; v.lo=1e-12; y.lo=1e-9; o.. z =e= 1;
+                 a.. v =e= 4e-9*y**0.6; b.. v*y =e= 4e-9;
+                 c.. 19*x =e= 610074334593024; d.. -38*x =e= -{right};"
+            ));
+            let level = |name: &str| match name {
+                "z" => 1.,
+                "v" => 5e-9,
+                "y" => 1.2,
+                _ => 32109175504896.,
+            };
+            let first = Solution {
+                model_status: 2,
+                solve_status: 1,
+                primal: p.cols.iter().map(|v| level(&v.name)).collect(),
+                duals: vec![0.; p.rows.len()],
+                reduced: vec![0.; p.cols.len()],
+                objective: Some(1.),
+                ..Default::default()
+            };
+            let v = p.cols.iter().position(|v| v.name == "v").unwrap();
+            let found = exact::refined(&p, &s, first, 10.);
+            assert!((found.primal[v] / 4e-9 - 1.).abs() < 1e-9, "{found:?}");
+            let found = sharp(&p, &s, found, || None);
+            assert_eq!(found.model_status, status, "{right}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_fixed_objective_does_not_excuse_a_point_that_is_rough_in_tiny_units() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "set i /1*15/; parameter g(i),b(i); g(i)=0.5+mod(ord(i)*7,11)/10;
+                b('1')=9e-9; loop(i, b(i+1)=b(i)*g(i)); variables h(i),obj; equations o,a,r(i);
+                o.. obj=e=1; a.. h('1')=e=b('1');
+                r(i)$(ord(i)>1).. h(i)=e=g(i-1)*h(i-1)*(h(i-1)/b(i-1))**0.5;
+                h.lo(i)=1e-15; h.l(i)=b(i)*(1+0.3*power(-1,ord(i))); model m/all/;
+                option nlp=ipopt; solve m using nlp min obj;"
+                .into(),
+            ..Default::default()
+        });
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"], 2, "{s}");
+        // Passing the absolute check alone, the last level was 265,000.
+        let last = s["primal"][15].as_f64().unwrap();
+        assert!((last / 7.0614415872e-9 - 1.).abs() < 1e-6, "{last}");
+    }
+
+    #[test]
+    fn a_product_that_has_to_be_zero_is_not_rough() {
+        let (p, _) = generated(
+            "variables x,mu,z; equations a,b,o; a.. mu*(1-x)=e=0; b.. x+mu=e=0.4; o.. z=e=0*x;
+             mu.lo=0;",
+        );
+        let at = |x: f64, mu: f64| {
+            let values = p.cols.iter().map(|v| match v.name.as_ref() {
+                "x" => x,
+                "mu" => mu,
+                _ => 0.,
+            });
+            blurred(&p, &values.collect::<Vec<_>>())
+        };
+        assert!(!at(0.4, 4e-11));
+        assert!(!at(0.4, -4e-11));
+        // No bound explains this one.
+        assert!(at(0.4, 1e-5));
+        // Tiny levels that a constant determines do not vanish.
+        let (p, _) = generated(
+            "variables x,y,z; equations a,b,o; a.. x=e=9e-9; b.. y*x=e=2e-16; o.. z=e=0*x;
+             x.lo=0; y.lo=0;",
+        );
+        let values = p.cols.iter().map(|v| if v.name == "x" { 1e-8 } else { 0. });
+        assert!(blurred(&p, &values.collect::<Vec<_>>()));
+    }
+
+    #[test]
+    fn a_column_that_a_bound_holds_ends_at_the_bound() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source:
+                "set i /1*5/; parameter a(i) /1 -1, 2 0.4, 3 0.5, 4 -0.2, 5 9/; variables x(i),z;
+                x.lo(i)=0; x.up('5')=0.3; x.l(i)=0.2; equations s,o; s.. sum(i,x(i))=e=1;
+                o.. z=e=sum(i,sqr(x(i)-a(i)))+exp(x('2'))/10; model m/all/; option nlp=ipopt;
+                solve m using nlp min z;"
+                    .into(),
+            ..Default::default()
+        });
+        let x = &out["solves"][0]["primal"];
+        assert_eq!(out["solves"][0]["model_status"], 2, "{out}");
+        assert_eq!([&x[1], &x[4], &x[5]], [0., 0., 0.3], "{x}");
+    }
+
+    #[test]
+    fn a_tiny_quantity_beside_its_bound_stays_if_a_row_asks_for_it() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        // The last ones also hold at 0, which is another solution.
+        for (rows, c) in [
+            ("a.. c=e=2.6e-9*p; b.. d=e=1.3;", 2.6e-9),
+            ("a.. c*p=e=2.6e-9; b.. d=e=1.3;", 2.6e-9),
+            ("a.. c=g=2.6e-9*p; b.. d=e=1.3;", 2.6e-9),
+            ("a.. p=e=1+c-2.6e-9; b.. p=e=1;", 2.6e-9),
+            ("a.. c=e=1e9**0.5*c**1.5; b.. d=e=1.3;", 1e-9),
+            ("a.. c=e=1e12**0.5*c**1.5; b.. d=e=1.3;", 1e-12),
+            ("a.. c=e=0.5*d; b.. d=e=2*1e9**0.5*c**1.5;", 1e-9),
+            ("a.. c=e=0.5*d; b.. d=e=2*1e12**0.5*c**1.5;", 1e-12),
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "variables z,c,d,p; equations a,b,o; c.lo=0; d.lo=0; c.l={c:e}; d.l=2*{c:e};
+                     p.l=1; {rows} o.. z=e=sqr(p-1)+c; model m/all/; option nlp=ipopt;
+                     solve m using nlp min z;"
+                ),
+                ..Default::default()
+            });
+            let s = &out["solves"][0];
+            assert_eq!(s["model_status"], 2, "{rows} {s}");
+            let columns = s["columns"].as_array().unwrap();
+            let at = columns.iter().position(|name| name[0] == "c").unwrap();
+            let level = s["primal"][at].as_f64().unwrap();
+            // IPOPT need not reach an inequality itself in these units.
+            assert!((level / c - 1.).abs() < 0.1, "{rows} {level}");
+        }
+    }
+
+    #[test]
+    fn a_column_goes_to_its_bound_if_the_others_only_follow_in_their_last_digits() {
+        let (p, s) =
+            generated("variables z,a,b,c; equations r,o; c.lo=0; r.. a+b+c=e=0.75; o.. z=e=0*a;");
+        let at = |c: f64| {
+            let values = p.cols.iter().map(|v| match v.name.as_ref() {
+                "a" => 0.5,
+                "b" => 0.25 - c,
+                "c" => c,
+                _ => 0.,
+            });
+            values.collect::<Vec<_>>()
+        };
+        let c = p.cols.iter().position(|v| v.name == "c").unwrap();
+        let held = BTreeMap::from([(c, 0.)]);
+        let moved = |x: &[f64]| with_change(&p, &s, x, &held);
+        assert!(without_change(&p, &at(2e-9), held.clone(), newton::NOTHING).is_empty());
+        let x = moved(&at(2e-9)).unwrap();
+        assert!(
+            x[c] == 0. && (x.iter().sum::<f64>() - 0.75).abs() < 1e-15,
+            "{x:?}"
+        );
+        // The others would have to change by more than their last digits.
+        assert!(moved(&at(1e-3)).is_none());
+    }
+
+    #[test]
+    fn auglag_does_not_confirm_a_rough_point_because_the_objective_is_fixed() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let chain = |share: f64| {
+            format!(
+                "set i /1*15/; parameter g(i),b(i); g(i)=0.5+mod(ord(i)*7,11)/10; b('1')=9e-9;
+                 loop(i, b(i+1)=b(i)*g(i)); variables obj,h(i); equations o,a,r(i); o.. obj=e=1;
+                 a.. h('1')=e=b('1'); h.lo(i)=1e-15;
+                 r(i)$(ord(i)>1).. h(i)=e=g(i-1)*h(i-1)*(h(i-1)/b(i-1))**0.5;
+                 h.l(i)=b(i)*(1+{share}*power(-1,ord(i)));"
+            )
+        };
+        let power = "variables obj,k,b,d; k.lo=0; k.l=2.4e-12; b.lo=1; b.l=1100; d.l=1000;
+            equations o,ek,eb,ed; o.. obj=e=1; ek.. k=e=912870.929175*k**1.5;
+            eb.. b*sqrt(b)=e=1000**1.5; ed.. d=e=2*b;"
+            .to_string();
+        for (model, last) in [
+            (chain(0.001), 7.0614415872e-9),
+            (chain(0.3), 7.0614415872e-9),
+        ] {
+            for solver in ["auglag", "auto"] {
+                let out = run(&Job {
+                    source: format!(
+                        "{model} model m/all/; option nlp={solver}; solve m using nlp min obj;"
+                    ),
+                    ..Default::default()
+                });
+                let s = &out["solves"][0];
+                assert_eq!(s["model_status"], 2, "{solver} {s}");
+                let level = s["primal"][15].as_f64().unwrap();
+                assert!((level / last - 1.).abs() < 1e-3, "{solver} {level}");
+            }
+        }
+        for solver in ["auglag", "auto"] {
+            let out = run(&Job {
+                source: format!(
+                    "{power} model m/all/; option nlp={solver}; solve m using nlp min obj;"
+                ),
+                ..Default::default()
+            });
+            let s = &out["solves"][0];
+            let k = s["primal"][1].as_f64().unwrap();
+            // Zero is a solution, too.
+            let right = k.abs() < 1e-20 || (k / 1.2e-12 - 1.).abs() < 1e-3;
+            assert!(s["model_status"] != 2 || right, "{solver} {k}");
+        }
+    }
+
+    #[test]
+    fn a_feasible_point_of_a_fixed_objective_needs_no_prices() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for (level, want) in [(3., true), (3.01, false)] {
+            let (p, mut s) = generated(&format!(
+                "variables z,x,y; equations o,a,b; z.fx=0; x.l=2; y.l={level};
+                 o.. z=e=0*x; a.. x*y=e=6; b.. sqr(x)*y=e=6*x;"
+            ));
+            for maximize in [false, true] {
+                s.maximize = maximize;
+                let mut system = System::new(&p, &s).unwrap();
+                let mut c = Candidate {
+                    status: 1,
+                    primal: p.cols.iter().map(|v| v.initial).collect(),
+                    lower_dual: vec![7.; p.cols.len()],
+                    upper_dual: vec![0.; p.cols.len()],
+                    multipliers: vec![5.; p.rows.len()],
+                    iterations: 1,
+                    regularization: 0.,
+                };
+                forget_prices(&mut c, &s);
+                let verdict = system.verify(&p, &mut c, None);
+                assert_eq!(matches!(verdict, Ok((2, 1, _))), want, "{level}");
+            }
+        }
+    }
+
     #[test]
     fn dependent_balances_do_not_leave_the_optimum_to_rounding() {
         if !ipopt::available() || !opengams_native::precise::available() {
