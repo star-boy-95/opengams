@@ -1001,7 +1001,7 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
         .then(|| separable::Table::new(p, system))
         .flatten();
     let whole = system.limit;
-    let paused = !stops_early(p) && (table.is_none() || system.graph.quadratic());
+    let paused = !stops_early(p);
     if paused {
         // Leave time for the search that suits a table, or for one in the
         // units of the quantities.
@@ -1020,16 +1020,23 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
         }
     }
     let part = system.limit;
-    let longer = ipopt::Options {
+    let longer = Options {
         iterations: whole.iterations,
         ..part
     };
+    // Every search has its turn before IPOPT uses the rest of the limits.
     for next in [longer, whole] {
-        if !paused || table.is_some() || !matches!(c.status, -1 | -4 | -5) {
+        if !paused || !matches!(c.status, 5 | -1 | -4 | -5) {
             break;
         }
         system.limit = whole;
         if let Some((better, levels)) = exact::proven(p, s, system, &c) {
+            (c, found) = (better, Some(levels));
+            break;
+        }
+        if let Some(table) = &table
+            && let Some((better, levels)) = table.minimum(p, system, &[&c.primal, start])
+        {
             (c, found) = (better, Some(levels));
             break;
         }
@@ -1059,9 +1066,6 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
         {
             c = better;
             found = Some(levels);
-        } else if c.status == -1 && system.iterations < system.limit.iterations {
-            let start = c.primal;
-            c = system.polished(p, &start)?;
         }
     }
     if found.is_none() {
