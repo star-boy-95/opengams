@@ -213,7 +213,8 @@ pub(crate) fn written_rows(p: &Problem) -> Option<Vec<enclosed::Row>> {
 /// An exact solution next to the point of the equalities with rational
 /// coefficients, and of the inequalities in `tight`, which then hold as
 /// equations. It changes only the given columns. With `slope` the constants
-/// count as zero. The first result tells which rows it satisfies.
+/// count as zero. The first result tells which rows it satisfies. Nothing
+/// is found after `until`.
 pub(crate) fn project(
     p: &Problem,
     mut point: Vec<Q>,
@@ -221,6 +222,7 @@ pub(crate) fn project(
     slope: bool,
     skip: usize,
     tight: &[bool],
+    until: Option<Instant>,
 ) -> Option<(Vec<bool>, Vec<Q>)> {
     let mut rows = Vec::new();
     let mut met = vec![false; p.rows.len()];
@@ -245,7 +247,7 @@ pub(crate) fn project(
             Some((line, -value(form, &point)?))
         })
         .collect::<Option<_>>()?;
-    for (j, step) in super::solve(equations)? {
+    for (j, step) in super::eliminate(equations, false, until)? {
         *point.get_mut(j)? += step;
     }
     rows.iter()

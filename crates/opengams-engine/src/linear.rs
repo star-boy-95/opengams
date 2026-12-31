@@ -951,6 +951,23 @@ mod tests {
     }
 
     #[test]
+    fn an_input_output_model_without_a_limit_is_unbounded_in_good_time() {
+        // A direction with most net outputs at zero leaves a dense system,
+        // and exact fractions took twice the time limit for it.
+        let started = std::time::Instant::now();
+        let source = "set i/1*150/; alias(i,j); parameter a(i,j); option seed=5, reslim=30;
+             a(i,j)=uniform(0,0.9/card(i)); positive variables x(i),y(i); variable z;
+             equations o,b(i),l; o.. z=e=sum(i,y(i)); l.. sum(i,x(i))=g=1;
+             b(i).. x(i)-sum(j,a(i,j)*x(j))=e=y(i); model m/all/; solve m using lp max z;";
+        let out = crate::run(&crate::Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        assert_eq!(out["solves"][0]["model_status"], 3, "{out}");
+        assert!(started.elapsed().as_secs() < 25);
+    }
+
+    #[test]
     fn a_large_level_cannot_hide_that_rows_contradict_each_other() {
         if !opengams_native::precise::available() {
             return;
