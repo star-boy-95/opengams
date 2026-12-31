@@ -14,11 +14,17 @@ use crate::proof::{decimal, outward_pair};
 use crate::rational::Q;
 use crate::results::Solution;
 use num_traits::Signed;
+use std::cell::Cell;
+use std::time::Duration;
 
 /// Part of its largest term below which the change of a row is rounding.
 const STILL: f64 = 1e-6;
 /// The search for a direction and a point ends after so many seconds.
 const SECONDS: f64 = 10.;
+/// The first direction gets only a part of that, if its fractions grow.
+const BRIEF: f64 = 1.;
+/// How far from its limit a column has to go for the inner direction.
+const INNER: f64 = 0.01;
 
 /// How much the objective improves for each unit of the column that moves
 /// most along a direction without a limit.
@@ -29,16 +35,43 @@ pub(super) fn rate(p: &Problem, s: &Solve) -> Option<f64> {
     // changes no row in vain, comes first.
     // A clear margin can be small, so such rows are moved onto zero only
     // if the direction does not hold without that.
-    [true, false].into_iter().find_map(|clear| {
-        let direction = search.direction(clear)?;
-        let plain = clear.then(|| search.exact(&direction, false)).flatten();
-        let way = plain.or_else(|| search.exact(&direction, true))?;
+    // It can also leave most columns at zero. The equations between the
+    // others are then dense, and exact fractions take too long for them.
+    // With every net output of an input-output model above zero, each of its
+    // equations has a column of its own.
+    let cut = Cell::new(false);
+    let attempt = |kind: Kind, most: f64| {
+        let direction = search.direction(kind)?;
+        let until = Instant::now() + Duration::from_secs_f64(most.min(search.left()?));
+        let exact = |settle| search.exact(&direction, settle, Some(until));
+        let plain = (kind != Kind::Gain).then(|| exact(false)).flatten();
+        let way = plain.or_else(|| exact(true));
+        cut.set(cut.get() || way.is_none() && Instant::now() >= until);
+        let way = way?;
         let near_zero = search.near_zero();
         near_zero
             .and_then(|start| search.allows(start, &way))
             .or_else(|| search.allowed(&way))
             .map(|()| way.gain)
-    })
+    };
+    let found = attempt(Kind::Clear, BRIEF)
+        .or_else(|| attempt(Kind::Inner, SECONDS))
+        .or_else(|| attempt(Kind::Gain, SECONDS));
+    if found.is_none() && cut.get() {
+        return attempt(Kind::Clear, SECONDS);
+    }
+    found
+}
+
+/// What a direction has to do beside improving the objective.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Improve every row that it changes by a margin.
+    Clear,
+    /// The same, with as many columns as possible away from their limits.
+    Inner,
+    /// Nothing.
+    Gain,
 }
 
 /// A direction that certainly improves the objective.
@@ -135,8 +168,13 @@ impl<'a> Search<'a> {
 
     /// The direction with the largest gain. If it has to be clear, every
     /// other row that it can change improves by the same margin.
-    fn direction(&self, clear: bool) -> Option<Vec<f64>> {
+    fn direction(&self, kind: Kind) -> Option<Vec<f64>> {
+        let clear = kind != Kind::Gain;
         let mut trial = self.ways.clone();
+        // The margin is column 0, which is also what the search maximizes.
+        // The inner direction gets a margin of its own.
+        let n = trial.cols.len();
+        let margin_at = if kind == Kind::Inner { n } else { 0 };
         for (i, row) in self.p.rows.iter().enumerate() {
             if row.sense == "n" {
                 continue;
@@ -166,13 +204,24 @@ impl<'a> Search<'a> {
             };
             if clear || i == self.defined {
                 let margin = if greater { -largest } else { largest };
-                effect = effect.add(Affine::column(0).scaled(margin), false);
+                effect = effect.add(Affine::column(margin_at).scaled(margin), false);
             }
             trial
                 .rows
                 .push(row.replaced(if greater { "g" } else { "l" }, effect));
         }
-        let mut direction = self.point(self.solve(trial, false)?)?;
+        if kind == Kind::Inner {
+            self.inner(&mut trial)?;
+        }
+        let found = self.solve(trial, false)?;
+        if !matches!(found.model_status, 1 | 8) || found.primal.len() < n {
+            return None;
+        }
+        let mut direction = found.primal;
+        if kind == Kind::Inner && *direction.get(n)? <= STILL {
+            return None;
+        }
+        direction.truncate(n);
         // Without a movement the objective cannot improve, and the largest
         // gain of a bounded model is rounding. The exact point below can
         // take long, and would be of no use.
@@ -184,6 +233,36 @@ impl<'a> Search<'a> {
             *x = x.clamp(v.lo, v.up);
         }
         Some(direction)
+    }
+
+    /// Reward every column that leaves its only limit, up to a small level.
+    fn inner(&self, trial: &mut Problem) -> Option<()> {
+        let row = self.p.rows.get(self.defined)?;
+        let n = trial.cols.len();
+        let away: Vec<usize> = (1..n)
+            .filter(|&j| (trial.cols[j].lo, trial.cols[j].up) == (0., 1.))
+            .chain((1..n).filter(|&j| (trial.cols[j].lo, trial.cols[j].up) == (-1., 0.)))
+            .collect();
+        // The margin, and the part of each column that counts.
+        let mut column = trial.cols.first()?.clone();
+        (column.lo, column.up) = (0., 1.);
+        trial.cols.push(column.clone());
+        trial.cols[0].up = 2.;
+        let mut total = Affine::column(0).add(Affine::column(n), true);
+        column.up = INNER;
+        for (k, &j) in away.iter().enumerate() {
+            let own = n + 1 + k;
+            trial.cols.push(column.clone());
+            let sign = if trial.cols[j].up > 0. { 1. } else { -1. };
+            let rest = Affine::column(j).scaled(sign);
+            trial
+                .rows
+                .push(row.replaced("g", rest.add(Affine::column(own), true)));
+            let share = 1. / (INNER * away.len() as f64);
+            total = total.add(Affine::column(own).scaled(share), true);
+        }
+        trial.rows.push(row.replaced("e", total));
+        Some(())
     }
 
     /// The inequalities that a direction changes by rounding only.
@@ -217,7 +296,7 @@ impl<'a> Search<'a> {
     /// The exact direction next to the given one, if every row that it
     /// changes certainly improves. With `settle`, rows that it changes by
     /// rounding only are moved onto zero first.
-    fn exact(&self, direction: &[f64], settle: bool) -> Option<Way> {
+    fn exact(&self, direction: &[f64], settle: bool, until: Option<Instant>) -> Option<Way> {
         let still = if settle {
             self.still(direction)
         } else {
@@ -235,7 +314,8 @@ impl<'a> Search<'a> {
             .iter()
             .map(|&d| Q::from_float(d))
             .collect::<Option<_>>()?;
-        let (met, direction) = project(self.p, direction, &free, true, self.defined, &still)?;
+        let (met, direction) =
+            project(self.p, direction, &free, true, self.defined, &still, until)?;
         for (v, d) in self.p.cols.iter().zip(&direction) {
             if v.lo.is_finite() && d.is_negative() || v.up.is_finite() && d.is_positive() {
                 return None;
@@ -338,7 +418,7 @@ impl<'a> Search<'a> {
     /// other rows hold as well.
     fn allows(&self, start: Vec<f64>, way: &Way) -> Option<()> {
         let p = self.p;
-        self.left()?;
+        let until = Some(Instant::now() + Duration::from_secs_f64(self.left()?));
         let free: Vec<_> = p
             .cols
             .iter()
@@ -360,7 +440,7 @@ impl<'a> Search<'a> {
             .collect();
         // A bound counts as the decimal it is written as, like the rows.
         let start = start.into_iter().map(decimal).collect::<Option<_>>()?;
-        let (met, start) = project(p, start, &free, false, self.defined, &full)?;
+        let (met, start) = project(p, start, &free, false, self.defined, &full, until)?;
         for (v, x) in p.cols.iter().zip(&start) {
             if v.lo.is_finite() && *x < decimal(v.lo)? || v.up.is_finite() && *x > decimal(v.up)? {
                 return None;
