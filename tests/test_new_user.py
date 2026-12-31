@@ -41,6 +41,17 @@ class TempDirTest(unittest.TestCase):
         self.root = Path(tmp.name)
 
 
+class StudioTests(unittest.TestCase):
+    def test_solvers_match_the_active_engine(self):
+        from opengams._backend import solvers
+        from opengams.studio.server import StudioRequestHandler
+
+        request = mock.Mock(path="/api/solvers")
+        StudioRequestHandler.do_GET(request)
+        engine, available = solvers()
+        request._send_json.assert_called_once_with(200, {"engine": engine or "Python", "solvers": available})
+
+
 class OutputTests(TempDirTest):
     def setUp(self) -> None:
         super().setUp()

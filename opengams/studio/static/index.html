@@ -228,7 +228,7 @@
     <div class="brand">
       <div class="logo" aria-hidden="true">OG</div>
       <h1 class="brand-title">OpenGAMS Studio</h1>
-      <span class="tag">MIT Open Source</span>
+      <span class="tag" id="engine"></span>
       <span class="tag">MIRO Scenarios</span>
     </div>
     <div class="toolbar" role="group" aria-label="Studio actions">
@@ -332,6 +332,7 @@ async function init() {
     fetch("/api/solvers").then(r => r.json()),
   ]);
 
+  document.getElementById("engine").textContent = sRes.engine;
   const sel = document.getElementById("solverSelect");
   for (const s of sRes.solvers) {
     const opt = document.createElement("option");
