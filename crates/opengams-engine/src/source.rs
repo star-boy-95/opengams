@@ -1848,7 +1848,7 @@ abort$(b <> 6) 'wrong expansion';"
         let v = crate::run(&Job {
             source: r"$onundf
 scalar a /na/, u /undf/;
-abort$(not a or not u or not eps or not inf or not (-inf)) 'missing record';
+abort$(1$a <> 1 or 1$u <> 1 or not eps or not inf or not (-inf)) 'missing record';
 abort$(eps <> 0 or inf <= 5 or -inf >= 5) 'numeric comparison';
 abort$(not (a = na) or not (u = undf) or a = u) 'special equality';"
                 .into(),
