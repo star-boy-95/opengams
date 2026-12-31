@@ -840,25 +840,41 @@ fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, asked: Asked, seconds: f6
 /// count: a large term that cancels in the row excuses nothing.
 fn own(p: &Problem, s: &Solve, x: &[f64], small: bool) -> Option<(Problem, Vec<f64>, Sizes)> {
     let power = |v: f64| v.log2().round().exp2();
-    let sizes: Sizes = x
-        .iter()
-        .enumerate()
-        .skip(1)
-        .map(|(j, x)| (j, power(x.abs())))
-        .filter(|(_, u)| u.is_normal() && (small || *u > 1.))
-        .collect();
-    let mut q = p.clone();
-    change_units(&mut q, x, &sizes)?;
-    let own = ObjectiveScale::divided(p, 1.).map(|scale| scale.row);
     let mut system = System::new(p, s).ok()?;
     let mut slopes = vec![0.; system.problem.jacobian.len()];
     if !system.graph.jacobian(x, &mut slopes) {
         return None;
     }
+    let slopes = || system.problem.jacobian.iter().zip(&slopes);
     let mut size = vec![0f64; system.problem.row_lower.len()];
-    for (&[i, j], v) in system.problem.jacobian.iter().zip(&slopes) {
+    for (&[i, j], v) in slopes() {
         size[i as usize] += (v * x[j as usize]).abs();
     }
+    // A level of 0 has no size. A change of it counts where it is as large
+    // as the other terms of its rows.
+    let mut unit: Vec<_> = x.iter().map(|x| x.abs()).collect();
+    if small {
+        let mut room = vec![f64::INFINITY; x.len()];
+        for (&[i, j], v) in slopes() {
+            let (size, j) = (size[i as usize], j as usize);
+            if *v != 0. && size > 0. {
+                room[j] = room[j].min(size / v.abs());
+            }
+        }
+        for (u, room) in unit.iter_mut().zip(room) {
+            if *u == 0. {
+                *u = room;
+            }
+        }
+    }
+    let units = unit.into_iter().enumerate().skip(1);
+    let units = units.map(|(j, u)| (j, power(u)));
+    let sizes: Sizes = units
+        .filter(|(_, u)| u.is_normal() && (small || *u > 1.))
+        .collect();
+    let mut q = p.clone();
+    change_units(&mut q, x, &sizes)?;
+    let own = ObjectiveScale::divided(p, 1.).map(|scale| scale.row);
     let mut factors = vec![1.; size.len()];
     let rows = q
         .rows
