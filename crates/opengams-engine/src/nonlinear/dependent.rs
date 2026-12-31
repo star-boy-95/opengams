@@ -12,6 +12,8 @@ use opengams_native::dense;
 use opengams_native::nonlinear::Evaluate;
 use std::collections::BTreeMap;
 
+/// Steps from the point to the start in the test of the objective.
+const LINE: i32 = 16;
 /// Larger dense decompositions would cost more than the solve.
 const ROWS: usize = 500;
 /// The sparse elimination passes over every pair of equations.
@@ -64,12 +66,33 @@ pub(super) fn bowl(p: &Problem, s: &Solve, x: &[f64]) -> bool {
     let mut values = vec![0.; graph.hessian_pattern().len()];
     let start = p.cols.iter().map(|c| c.initial.max(c.lo).min(c.up));
     let start = start.collect::<Vec<_>>();
-    [0., 0.1, 0.5, 1.].into_iter().all(|t| {
-        let at = x.iter().zip(&start).map(|(a, b)| a + t * (b - a));
+    // The slope of a convex function never falls. That also shows a kink or
+    // a narrow dip between two points, where the curvature shows nothing.
+    // Beyond the two points a function need not be defined.
+    let mut last: Option<(Vec<f64>, BTreeMap<usize, f64>)> = None;
+    (-LINE..=2 * LINE).all(|k| {
+        let t = f64::from(k) / f64::from(LINE);
+        let at = x.iter().zip(&start).zip(&p.cols);
+        let at = at.map(|((a, b), c)| (a + t * (b - a)).max(c.lo).min(c.up));
         let at = at.collect::<Vec<_>>();
-        graph.hessian(&at, &[weight], &mut values)
-            && (graph.hessian_pattern().iter().zip(&values))
-                .all(|(&[i, j], &v)| if i == j { v >= 0. } else { v == 0. })
+        let defined = graph.hessian(&at, &[weight], &mut values);
+        let slopes = row.evaluate(&at).filter(|_| defined);
+        let Some(slopes) = slopes.map(|v| v.gradient.into_owned()) else {
+            last = None;
+            return !(0..=LINE).contains(&k);
+        };
+        let convex = (graph.hessian_pattern().iter().zip(&values))
+            .all(|(&[i, j], &v)| if i == j { v >= 0. } else { v == 0. });
+        let rising = last.as_ref().is_none_or(|(from, old)| {
+            slopes.iter().all(|(&j, v)| {
+                let (v, w) = (weight * v, weight * old.get(&j).unwrap_or(&0.));
+                let step = at[j] - from[j];
+                step.abs() <= 1e-9 * at[j].abs().max(from[j].abs())
+                    || (v - w) * step.signum() >= -1e-9 * v.abs().max(w.abs()).max(1e-9)
+            })
+        });
+        last = Some((at, slopes));
+        convex && rising
     })
 }
 
@@ -267,8 +290,8 @@ fn following(p: &Problem, s: &Solve, seconds: f64) -> Result<Vec<usize>> {
 }
 
 /// Search again from the same start without the dependent equations. The
-/// point passes the same checks of all equations as any other one. Without a confirmed minimum the first result stands, with
-/// the iterations of both.
+/// point passes the same checks of all equations as any other one. Without a
+/// confirmed minimum the first result stands, with the iterations of both.
 pub(super) fn again(
     p: &Problem,
     s: &Solve,
