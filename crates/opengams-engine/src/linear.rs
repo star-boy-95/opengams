@@ -32,7 +32,9 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     {
         unproven(&mut out);
     }
-    let open = (out.model_status, out.solve_status) == (7, 4) && out.primal.is_empty();
+    // HiGHS may only know that a model is unbounded or infeasible (12).
+    let open =
+        matches!((out.model_status, out.solve_status), (7, 4) | (12, 1)) && out.primal.is_empty();
     if (open || out.model_status == 3)
         && let Some(rate) = ray::rate(p, s).or_else(|| slow_rate(p, s, &out))
     {
@@ -831,6 +833,42 @@ mod tests {
                  model m/all/; option lp=simplex; solve m using lp max z;"
             );
             assert_eq!(claims(&source).0, status, "{cost} {limit}");
+        }
+    }
+
+    #[test]
+    fn a_large_model_is_unbounded_if_a_direction_and_a_point_are_proven() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // Above 250 columns only the direction can prove it.
+        for (rows, status) in [
+            // The equations do not hold at 0.
+            ("b(t)..x(t)=e=5+s(t); c..k=l=9", 3),
+            // One row cannot improve, but others are not limited.
+            ("b(t)..s(t)=g=x(t)-7/3; c..sum(t,x(t))=l=5", 3),
+            // Two rows stand still, without room for the point.
+            ("b(t)..x(t)-s(t)=l=1/3; c..sum(t,x(t)-s(t))=g=100", 3),
+            // The integers need a point of their own.
+            ("b(t)..x(t)+k=e=2.5+s(t); c..k=g=1.5", 3),
+            // Each has the same direction, but no point.
+            ("b(t)..x(t)-s(t)=l=1/3; c..sum(t,x(t)-s(t))=g=100.001", 4),
+            ("b(t)..x(t)=e=5+s(t); c..sum(t,x(t)-s(t))=l=1499", 4),
+            // The largest gain is 0.
+            ("b(t)..x(t)+s(t)=l=5; c..k=l=9", 1),
+        ] {
+            let kind = if rows.contains("k=g=1.5") {
+                "mip"
+            } else {
+                "lp"
+            };
+            let source = format!(
+                "set t/1*300/; positive variables x(t),s(t); variable z; {} variable k; k.up=20;
+                 equations b(t),c,o; {rows}; o..z=e=sum(t,x(t)+s(t));
+                 model m/all/; solve m using {kind} max z;",
+                if kind == "mip" { "integer" } else { "positive" }
+            );
+            assert_eq!(claims(&source).0, status, "{rows}");
         }
     }
 
