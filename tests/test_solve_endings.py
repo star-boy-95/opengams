@@ -131,6 +131,19 @@ class FeasiblePointTests(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
+class ComplementarityPointTests(unittest.TestCase):
+    """The same rule for equation systems. The iteration limit returns the start, so that the point is known."""
+
+    def test_an_equation_without_a_value(self):
+        for solver in ("mcp", "ipopt"):
+            with self.subTest(solver=solver):
+                ctx = run_gams(f"Variable x; x.lo = -1; x.up = 0; Equation f; f.. -2.5*sqrt(x) - log(x) =g= 2; Model m / f.x /; "
+                               f"Option mcp = {solver}, iterLim = 0; Solve m using mcp;")
+                result = ctx.solves[-1].result
+                self.assertEqual(int(result.model_status), 6, result.message)
+
+
+@unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
 class SlowDescentTests(unittest.TestCase):
     def test_objective_that_falls_forever_but_hardly(self):
         """The largest coefficient for which the objective is convex, and a little more: it falls without end, but so slowly

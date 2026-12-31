@@ -1381,10 +1381,14 @@ def unmet(problem: OptimizationProblem, x: Sequence[float]) -> Optional[str]:
     if len(x) != problem.num_vars or not all(map(math.isfinite, x)):
         return "the solver returned no point"
     if problem.problem_type in NO_OBJECTIVE_TYPES:
+        # A row that a fixed variable obviates needs no value.
+        rows = (eq for eq in problem.equations if eq.pair_col < 0
+                or problem.variables[eq.pair_col].lower != problem.variables[eq.pair_col].upper)
+        if missing := next((eq for eq in rows if not is_defined(eq, x)), None):
+            return f"{missing.full_name} is not defined at the point"
         failures = complementarity_failures(problem, x)
         if failures is None:
-            missing = next((eq for eq in problem.equations if not is_defined(eq, x)), None)
-            return f"{missing.full_name} is not defined at the point" if missing else None
+            return None
         amount, text = max(failures, default=(0.0, ""))
         if amount <= STRICT_TOLERANCE or solves_mcp(problem, x, last_digit=True):
             return None
