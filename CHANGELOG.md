@@ -77,6 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Options of the GAMS call (Rust engine).** `checkErrorLevel`, `strictSingleton` and `ECImplicitLoad` also set the dollar control option for the start of the program. Both names of an option, with or without a dash, give the same in `%gams.x%`, also for the working and the scratch directory (these in both engines). `intVarUp` and `solveOpt` with an unsupported value stop only a solve that they concern.
 - **beta, logBeta and the calendar functions (Rust engine).** `beta` and `logBeta` keep their digits for large arguments, and a time shortly before midnight belongs to the day that ends.
 - `$gdxLoadAll` also loads a set of the file that has the name of an alias in the program, as `$load` does. It was left out without a message. Notices of the Rust engine about data and options of the call are now warnings in the Python log, no longer only information.
+- The check before the first statement (Rust engine) no longer refuses `io.ts` of a model, or functions without support such as `betaReg` in a branch that never runs. It now finds assignments to undeclared names and the scale of a discrete variable there, and a model that lists what is declared later as something else than an equation.
 
 ## [0.7.3] - 2026-12-30
 

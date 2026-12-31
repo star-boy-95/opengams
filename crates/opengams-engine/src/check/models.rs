@@ -1,6 +1,6 @@
 //! Visibility of explicit model matches and diagnostics for equation names.
 use super::{Checker, Symbol};
-use crate::ast::{ModelSpec, Solve, SymbolKind};
+use crate::ast::{ModelSpec, Solve, Statement, SymbolKind};
 use crate::error::{Diagnostic, Result};
 
 impl Checker<'_> {
@@ -25,8 +25,8 @@ impl Checker<'_> {
         ))
     }
 
-    /// The names in a model list are equations or models. An equation that
-    /// is declared later is accepted, as it was before.
+    /// The names in a model list are equations or models. One that is
+    /// declared later is accepted, as it was before.
     pub(super) fn check_list(&self, item: &ModelSpec) -> Result<()> {
         for entry in item.data.iter().flatten() {
             let name = &entry.symbol;
@@ -34,7 +34,12 @@ impl Checker<'_> {
                 .symbols
                 .get(name)
                 .is_some_and(|s| s.kind == SymbolKind::Eq);
-            let later = !self.symbols.contains_key(name) && self.program.names.contains_key(name);
+            let later = !self.symbols.contains_key(name)
+                && self.program.names.contains_key(name)
+                && !self.program.statements.iter().any(|stmt| {
+                    matches!(stmt, Statement::Declare(items)
+                        if items.iter().any(|x| x.name == *name && x.kind != SymbolKind::Eq))
+                });
             if name == "all" || equation || later || self.models.list.contains_key(name) {
                 continue;
             }

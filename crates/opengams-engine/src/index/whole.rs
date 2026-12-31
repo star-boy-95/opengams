@@ -148,8 +148,8 @@ impl Whole<'_> {
         Err(Diagnostic::eval(
             line,
             format!(
-                "Uncontrolled set/index '{}' (quote literal labels like '{}')",
-                r.name, r.name
+                "Uncontrolled set/index '{0}' (quote literal labels like '{0}'; the set {0} needs its own sum or loop here, unless an index of the left side is meant)",
+                r.name
             ),
         ))
     }
@@ -173,6 +173,7 @@ impl Whole<'_> {
     }
 
     fn head(&mut self, target: &Reference, condition: Option<Id>) -> Result<()> {
+        self.target(target)?;
         let plan = Domain::build(self.rt, &target.args, &self.scope, false, target.line)?;
         for cond in self.control(&plan)? {
             self.value(cond)?;
@@ -181,6 +182,27 @@ impl Whole<'_> {
             self.value(cond)?;
         }
         self.key(&target.args, true).map(|_| ())
+    }
+
+    /// What an assignment or a definition is for. The rest of the program
+    /// declares models, files and acronyms.
+    fn target(&self, r: &Reference) -> Result<()> {
+        let (rt, name) = (self.rt, r.name.as_str());
+        if let Some(fields) = rt.field(name) {
+            return fields.which(name, &r.attr, r.line).map(|_| ());
+        }
+        let known = rt.set(name).is_some()
+            || rt.params.contains_key(name)
+            || rt.program.names.contains_key(name)
+            || rt.models.list.contains_key(name)
+            || rt.put.is_file(name);
+        if known || matches!(name, "system" | "execerror" | "execseed") {
+            return Ok(());
+        }
+        Err(Diagnostic::eval(
+            r.line,
+            format!("Cannot assign to undeclared symbol {}", quoted(name)),
+        ))
     }
 
     /// Put the indices of a domain under control and check the relations
@@ -466,7 +488,7 @@ impl Whole<'_> {
             if !args.is_empty() {
                 return Err(count(name, "0", args.len(), line));
             }
-        } else if name != "ifthen" {
+        } else if name != "ifthen" && !(self.early && arithmetic::without_support(name)) {
             arithmetic::check_arguments(name, args.len(), line)?;
         }
         Ok(())
@@ -480,6 +502,7 @@ impl Whole<'_> {
         if attr == "ts" {
             return match self.rt.symbol_text(name) {
                 Some(_) => Ok(()),
+                None if self.early && self.rt.program.names.contains_key(name) => Ok(()),
                 None => Err(Diagnostic::eval(
                     line,
                     format!("Undeclared symbol '{name}'"),

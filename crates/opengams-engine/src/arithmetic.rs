@@ -47,7 +47,7 @@ pub fn not(x: f64, line: usize) -> Result<f64> {
         return Err(Diagnostic::eval(
             line,
             format!(
-                "'not' of {what} is not supported: the GAMS documentation and published results of GAMS contradict each other. Check mapVal(x) first: it is 5 for NA and 4 for UNDF"
+                "'not' of {what} is not supported: it is not certain what GAMS gives. Check mapVal(x) first: it is 5 for NA and 4 for UNDF"
             ),
         ));
     }
@@ -492,6 +492,14 @@ pub(crate) fn smooth_min(sine: bool, a: f64, b: f64, mu: f64) -> (f64, [f64; 2],
         0.5 * a + 0.5 * b - 0.5 * mu * h,
         [0.5 * (1. - d), 0.5 * (1. + d)],
         0.5 * dd / mu,
+    )
+}
+
+/// Functions of GAMS that are an error here, but only where they are called.
+pub fn without_support(name: &str) -> bool {
+    matches!(
+        name,
+        "gdow" | "betareg" | "gammareg" | "heapfree" | "heaplimit"
     )
 }
 

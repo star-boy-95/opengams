@@ -1320,6 +1320,10 @@ class CompileTimeChecks(unittest.TestCase):
         ("o.. z =e= 1; Model m / o /; if(0, solve m using lp minimizing x);", "scalar variable"),
         ("Model m / o, qq /;", "lists 'qq'"),
         ("Model m / o, p /;", "lists 'p'"),
+        ("Model m / o, late /; Scalar late;", "lists 'late'"),
+        ("if(0, loose = 1);", "undeclared symbol 'loose'"),
+        ("loop(i$0, loose(i) = 1);", "undeclared symbol 'loose'"),
+        ("Binary Variable y; if(0, y.scale = 2);", "Use .prior"),
     )
 
     def test_mistakes_in_what_never_runs(self):
@@ -1345,6 +1349,9 @@ class CompileTimeChecks(unittest.TestCase):
             "Set u, w(*,*); loop(i$0, u(i) = yes; w(i,'z') = yes); o.. z =e= sum(u, 1) + sum(w(i,ii), 1);",
             "Model m / o /; o.. z =e= 1; loop(j$0, solve m using lp minimizing z; s = m.modelStat; abort$(m.numEqu > 7) 'x');",
             "Model m / all, late /; Equation late; late.. z =e= 1;",
+            "Model m \"SAM\" / o /; o.. z =e= 1; s = card(m.ts); if(s <> 3, abort 'ts');",
+            "if(0, s = betaReg(0.5,2,2) + gdow(1) + gammaReg(1,2) + heapFree + heapLimit);",
+            "Model m; File f; if(0, m.optCr = 0; f.nd = 2; execError = 0; execSeed = 1);",
         ):
             with self.subTest(source=source):
                 run_gams(self.HEAD + source)
