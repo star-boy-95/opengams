@@ -56,6 +56,19 @@ comparator. Rust reports the origin of malformed embedded values where
 Python can return line 0. Rust's `sameas('a','a ')` ignores the trailing
 blank and returns 1. Python returns 0.
 
+Since 0.8.0 new language features are only in the Rust engine, which
+follows the public GAMS documentation where Python 0.7.3 does not. A
+comparison with Python 0.7.3 therefore shows these intended differences:
+
+- Equations in which every variable cancels are left out of the model.
+- The whole program is checked before its first statement runs, so a mistake
+  in a branch that never runs is an error, and an error can come earlier.
+- Fixed variables end at their fixed value, now in both engines.
+- `.scale` of a discrete variable is an error, and so is `not` of NA or UNDF.
+- Error messages that say what to write instead, and more notices.
+- Functions, solver names, call options and `ifthen` with variables in its
+  condition that Python refuses or ignores.
+
 Tests are distinct source jobs recorded during discovery. Tutorials count
 runnable GAMS blocks. The steel row repeats one program from the public
 corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
