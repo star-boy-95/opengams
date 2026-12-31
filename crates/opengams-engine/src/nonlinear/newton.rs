@@ -545,6 +545,17 @@ pub(crate) fn root<'a>(
     }
 }
 
+/// The point where Newton's steps converge, solution or not.
+pub(crate) fn nearest<'a>(
+    p: &'a Problem,
+    rows: impl IntoIterator<Item = &'a Row>,
+    line: usize,
+    start: Vec<f64>,
+) -> Option<(Vec<f64>, i32)> {
+    let root = equations(p, rows, line)?.search(start)?;
+    (root.residual <= super::TOL || root.step <= RESIDUAL).then_some((root.x, root.steps))
+}
+
 /// The root in tiny units, in which a residual of 1e-15 can be an error.
 /// Without a fixed price level one equation of an economy repeats the
 /// others. Then a full step does not exist, or leads far away along the

@@ -310,6 +310,54 @@ pub(crate) fn settled(p: &Problem, x: &[f64], line: usize, near: f64) -> Option<
     None
 }
 
+/// The solution that Newton's steps reach if they choose the columns at a
+/// bound anew at every root, until the choice agrees with the root that it
+/// leads to. None if that takes many choices or one of them has no root.
+pub(crate) fn chosen(p: &Problem, start: &[f64], line: usize) -> Option<(Vec<f64>, i32)> {
+    let free = |j: usize| p.cols[j].lo != p.cols[j].up;
+    let started = Instant::now();
+    let seconds = 0.15 * p.options.get("reslim").copied().unwrap_or(60.);
+    let (mut at, mut steps, mut last) = (start.to_vec(), 0, None);
+    for _ in 0..CHOICES {
+        let mut held = Vec::new();
+        let mut rows = Vec::with_capacity(p.rows.len());
+        for r in p.rows.iter().filter(|r| r.pair.is_none_or(free)) {
+            match self::held(&p.cols, r, &at, &r.evaluate(&at)?) {
+                Some(bound) => held.push(bound),
+                None => rows.push(r),
+            }
+        }
+        if last.as_ref() == Some(&held) {
+            return settled(p, &at, line, newton::NEAR).map(|at| (at.x, steps));
+        }
+        let left = seconds - started.elapsed().as_secs_f64();
+        if rows.is_empty() || left <= 0. {
+            return None;
+        }
+        let mut q = Problem {
+            cols: p.cols.clone(),
+            options: p.options.clone(),
+            ..Problem::default()
+        };
+        // Newton's method takes a part of this limit.
+        let limit = f64::from(newton::SHARE) * left;
+        q.options.insert("reslim".into(), limit);
+        // A column that leaves its range belongs at the bound next time.
+        for j in rows.iter().filter_map(|r| r.pair) {
+            (q.cols[j].lo, q.cols[j].up) = (f64::NEG_INFINITY, f64::INFINITY);
+        }
+        for &(j, lower) in &held {
+            at[j] = if lower { p.cols[j].lo } else { p.cols[j].up };
+            (q.cols[j].lo, q.cols[j].up) = (at[j], at[j]);
+        }
+        last = Some(held);
+        let (root, more) = newton::nearest(&q, rows, line, at)?;
+        at = root;
+        steps += more;
+    }
+    None
+}
+
 fn reduced(p: &Problem, x: &[f64]) -> Option<(Problem, Active)> {
     let mut q = system(p, x);
     let mut active = vec![];
@@ -513,6 +561,37 @@ mod tests {
             // No solution lies beside a point with another price.
             let wrong: Vec<_> = x.iter().map(|v| v * (1. + 1e-5)).collect();
             assert!(super::settled(&p, &wrong, 1, 1e-6).is_none());
+        }
+    }
+
+    #[test]
+    fn a_long_model_with_a_binding_lower_bound_takes_a_few_choices() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The interest rate is zero at first. Where the rule holds instead
+        // from the start, the root of the equations is far away.
+        for unit in ["1e-3", "1", "1e6"] {
+            let p = crate::nonlinear::newton::tests::problem(
+                &format!(
+                    "set t /1*200/; variables x(t),p(t),i(t); equations is(t),pc(t),rule(t);
+                     i.lo(t)=0; i.l(t)=0.01*{unit};
+                     is(t).. x(t) =e= x(t+1)-(i(t)-p(t+1)-{unit}*(0.01-0.035*0.8**(ord(t)-1)))/1.5;
+                     pc(t).. p(t) =e= 0.99*p(t+1)+0.12*x(t);
+                     rule(t).. i(t) =g= 0.01*{unit}+1.6*p(t)+0.125*x(t);
+                     model test /is.x,pc.p,rule.i/;"
+                ),
+                "mcp",
+            );
+            let start: Vec<_> = p.cols.iter().map(|v| v.initial).collect();
+            let (x, _) = super::chosen(&p, &start, 1).unwrap();
+            assert!(crate::mcp::certificate::solved(&p, &x));
+            let zeros = p
+                .cols
+                .iter()
+                .zip(&x)
+                .filter(|(v, x)| v.lo == 0. && **x == 0.);
+            assert!((1..30).contains(&zeros.count()));
         }
     }
 }

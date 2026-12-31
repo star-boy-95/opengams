@@ -228,7 +228,7 @@ pub(crate) fn search(p: &Problem, s: &Solve, requested: &str) -> Result<Solution
         return Ok(result);
     }
     let root = (requested == "auto")
-        .then(|| newton_root(p, s.line, &x))
+        .then(|| newton_root(p, s.line, &x).or_else(|| complementarity::chosen(p, &x, s.line)))
         .flatten();
     // The searches before this one do not take from its time.
     let budget = Budget::new(if fallback { 0.5 * seconds } else { seconds }, limit);
