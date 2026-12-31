@@ -736,7 +736,7 @@ impl Runtime<'_> {
                     if name == "sum" && why.message.starts_with("Division by zero") =>
                 {
                     why.message.push_str(
-                        ". A $ condition on one factor does not leave out the term. Move it to the index: sum(i$x(i), ...)",
+                        ". A $ condition on one factor does not leave out the term. If the zero is where the condition is false, move the condition to the index: sum(i$x(i), ...)",
                     );
                     break;
                 }

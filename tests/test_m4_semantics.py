@@ -290,7 +290,7 @@ class SpecialValueTables(Case):
                     run_gams(head + f"z = sum(i, {body});")
                 self.assertEqual(caught.exception.line, 2)
                 if RUST:
-                    self.assertIn("Move it to the index: sum(i$x(i), ...)", caught.exception.message)
+                    self.assertIn("move the condition to the index: sum(i$x(i), ...)", caught.exception.message)
             self.expect(run_gams(head + "z = sum(i$q(i), q(i)**(-0.5));"), z=0.5)
 
     def test_zero_factor_does_not_hide_a_failing_lag_or_label(self):
@@ -1530,7 +1530,7 @@ class CommandLineOptions(unittest.TestCase):
         self.assertEqual(len(run_gams(single, gams_args={"strictSingleton": "0"}).sets["t"].elements), 1)
         with self.assertRaisesRegex(OpenGAMSError, "ECImplicitLoad"):
             run_gams(embedded, gams_args={"ECImplicitLoad": "off"}, allow_exec=True)
-        with self.assertRaisesRegex(OpenGAMSError, "(?i)errorlevel|returned"):
+        with self.assertRaisesRegex(OpenGAMSError, "return code 1"):
             run_gams("$call false\nscalar used /1/;", gams_args={"-checkErrorLevel": "1"}, allow_exec=True)
         self.assertIn("used", run_gams("$call false\nscalar used /1/;", allow_exec=True).params)
 
@@ -1622,6 +1622,15 @@ class LevelsOfFixedVariables(unittest.TestCase):
         problem = mock.Mock(variables=[variable(0, 1.0, 2.0), variable(1, 3.0, 3.0), variable(2, 5e-6, 1.0)])
         result = SolveResult("ipopt", SolveStatus.NORMAL_COMPLETION, ModelStatus.OPTIMAL, primal=[1 - 1e-9, 3 + 1e-9, 5e-6 - 1e-12])
         self.assertEqual(_at_fixed_values(problem, result).primal, [1 - 1e-9, 3.0, 5e-6 - 1e-12])
+
+    def test_the_equations_hold_at_the_levels(self):
+        """Balancing with weights 1/a: small cells end at a small lower bound, where the objective is steep."""
+        ctx = run_gams(
+            "option qcp = ipopt; set i /1*60/; parameter a(i); a(i) = 10**(-mod(ord(i),6)); variables x(i), z; equations o, b;"
+            "x.lo(i) = 5e-6; x.l(i) = a(i); o.. z =e= sum(i, sqr(x(i) - a(i))/sqr(a(i)));"
+            "b.. sum(i, x(i)) =e= 0.7*sum(i, a(i)); model m /all/; solve m using qcp min z;"
+            "scalar gap; gap = abs(z.l - sum(i, sqr(x.l(i) - a(i))/sqr(a(i))));")
+        self.assertLess(ctx.params["gap"].get(()), 1e-9)
 
     def test_background_solve(self):
         self.assertEqual(self.levels(

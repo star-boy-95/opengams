@@ -159,7 +159,7 @@ impl Runtime<'_> {
         let n = labels.len();
         let inverse = invert(&a, n).ok_or_else(|| {
             fail(format!(
-                "the matrix {} has no inverse: its rows depend on each other",
+                "the matrix {} has no inverse that can be computed reliably. Either its rows depend on each other, or its numbers differ too much in size, which other units can change",
                 quoted(&call.matrix)
             ))
         })?;
