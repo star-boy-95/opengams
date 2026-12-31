@@ -12,13 +12,21 @@ use crate::arithmetic::compensated as sum;
 const ROUNDS: usize = 200;
 /// A relative move below this one changes no digit that a user reads.
 const SAME: f64 = 1e-6;
+/// Iterations of the second search in balanced units.
+const AGAIN: i32 = 300;
 /// Digits of a large objective that its definition may miss.
 const LAST: f64 = 8.;
 /// Keeps dependent rows and flat directions from stopping the search.
 const DAMPING: f64 = 1e-11;
-
 /// A step that changes a level or price by less than this is no step.
 const SETTLED: f64 = 1e-10;
+/// The steps are measured in units in which the matrix is balanced. After
+/// one this short what is held no longer changes by chance.
+const NEAR: f64 = 1e-3;
+/// The shortest part of a step.
+const SHORTEST: f64 = 1e-6;
+/// A price of the wrong sign that is more than rounding, in those units.
+const WRONG: f64 = 1e-8;
 
 /// The conditions of an optimum at one point.
 struct Point {
@@ -37,7 +45,18 @@ struct Search<'a> {
     held: Vec<Option<bool>>,
     /// Rows that hold as equations.
     tight: Vec<bool>,
+    /// Units of all columns, then of all rows, in which the matrix is
+    /// balanced at the start.
+    unit: Vec<f64>,
+    /// How often a column, then a row, was in the way of a step.
+    blocked: Vec<u8>,
 }
+
+/// A bound that was in the way so often is held from then on.
+const HELD: u8 = 3;
+/// One that was let go. It is held again if in the way, but not let go
+/// a second time.
+const FREED: u8 = 9;
 
 /// The matrix of one step, in units in which its largest entries are 1.
 struct Matrix {
@@ -61,7 +80,13 @@ fn sizes(known: &[f64], entries: &[(usize, usize, f64)]) -> Vec<f64> {
     }
     let each = known.iter().zip(&weight);
     let mut scale: Vec<_> = each
-        .map(|(v, w)| if w.is_normal() { v.abs() / w.sqrt() } else { 0. })
+        .map(|(v, w)| {
+            if w.is_normal() {
+                v.abs() / w.sqrt()
+            } else {
+                0.
+            }
+        })
         .collect();
     // A level or price of 0 takes its unit from its neighbours.
     for _ in 0..3 {
@@ -133,10 +158,7 @@ impl Search<'_> {
     fn matrix(&mut self, at: &Point) -> Option<Matrix> {
         let n = at.x.len();
         let mut curvature = vec![0.; self.system.problem.hessian.len()];
-        if !self
-            .system
-            .graph
-            .hessian(&at.x, &at.prices, &mut curvature)
+        if !self.system.graph.hessian(&at.x, &at.prices, &mut curvature)
             || curvature.iter().any(|v| !v.is_finite())
         {
             return None;
@@ -167,7 +189,6 @@ impl Search<'_> {
         let known = columns.iter().map(|&j| at.x[j]);
         let known: Vec<_> = known.chain(rows.iter().map(|&i| at.prices[i])).collect();
         let scale = balance(sizes(&known, &entries), &entries);
-        if std::env::var("OG_M").is_ok() { eprintln!("scale {:?}\nentries {:?}", scale.iter().map(|v| format!("{v:.1e}")).collect::<Vec<_>>(), entries.iter().map(|(i, j, v)| format!("{i},{j}:{v:.1e}={:.1e}", v * scale[*i] * scale[*j])).collect::<Vec<_>>()); }
         for (i, j, v) in &mut entries {
             *v *= scale[*i] * scale[*j];
         }
@@ -204,12 +225,15 @@ impl Search<'_> {
         let mut noise = vec![0f64; size.len()];
         let mut bits = 0x9e37_79b9_7f4a_7c15u64;
         for _ in 0..3 {
-            let rhs: Vec<_> = size.iter().map(|v| {
-                bits ^= bits << 13;
-                bits ^= bits >> 7;
-                bits ^= bits << 17;
-                if bits & 1024 == 0 { *v } else { -v }
-            }).collect();
+            let rhs: Vec<_> = size
+                .iter()
+                .map(|v| {
+                    bits ^= bits << 13;
+                    bits ^= bits >> 7;
+                    bits ^= bits << 17;
+                    if bits & 1024 == 0 { *v } else { -v }
+                })
+                .collect();
             for (n, v) in noise.iter_mut().zip(k.solve(factors, &rhs)?) {
                 *n = n.max(v.abs());
             }
@@ -262,9 +286,12 @@ impl Search<'_> {
     /// makes a price and a distance comparable in any units.
     fn choose(&mut self, at: &Point, reduced: &[f64]) -> Option<()> {
         let k = self.matrix(at)?;
-        let mut unit = vec![0f64; at.x.len()];
+        let n = at.x.len();
         for (&j, s) in k.columns.iter().zip(&k.scale) {
-            unit[j] = s * s;
+            self.unit[j] = *s;
+        }
+        for (&i, s) in k.rows.iter().zip(&k.scale[k.columns.len()..]) {
+            self.unit[n + i] = *s;
         }
         let problem = &self.system.problem;
         for (j, &z) in reduced.iter().enumerate().skip(1) {
@@ -272,188 +299,182 @@ impl Search<'_> {
             if self.held[j].is_some() {
                 continue;
             }
-            if z > 0. && z * unit[j] > at.x[j] - lo {
+            let push = z.abs() * self.unit[j].powi(2);
+            if z > 0. && push > at.x[j] - lo {
                 self.held[j] = Some(true);
-            } else if z < 0. && -z * unit[j] > up - at.x[j] {
+            } else if z < 0. && push > up - at.x[j] {
                 self.held[j] = Some(false);
             }
         }
-        for (&i, s) in k.rows.iter().zip(&k.scale[k.columns.len()..]) {
+        for i in 0..self.tight.len() {
             if problem.row_lower[i] != problem.row_upper[i] {
-                self.tight[i] = at.prices[i].abs() / (s * s) > at.values[i].abs()
+                let push = at.prices[i].abs() / self.unit[n + i].powi(2);
+                self.tight[i] = push > at.values[i].abs()
                     && (at.prices[i] > 0.) == problem.row_lower[i].is_infinite();
             }
         }
         Some(())
     }
 
-    fn follow(&mut self, x: Vec<f64>, mut prices: Vec<f64>) -> Option<(Point, Vec<f64>, usize)> {
-        let snap = |held: &[Option<bool>], x: &mut [f64], p: &opengams_native::nonlinear::Problem| {
-            for (j, side) in held.iter().enumerate() {
-                match side {
-                    Some(true) => x[j] = p.lower[j],
-                    Some(false) => x[j] = p.upper[j],
-                    None => {}
-                }
-            }
-        };
-        let mut x = x;
-        snap(&self.held, &mut x, &self.system.problem);
-        for (m, tight) in prices.iter_mut().zip(&self.tight) {
-            if !tight {
-                *m = 0.;
+    /// The point with every held column on its bound.
+    fn on_bounds(&mut self, mut x: Vec<f64>, prices: Vec<f64>) -> Option<Point> {
+        let problem = &self.system.problem;
+        for (j, side) in self.held.iter().enumerate() {
+            match side {
+                Some(true) => x[j] = problem.lower[j],
+                Some(false) => x[j] = problem.upper[j],
+                None => {}
             }
         }
-        let mut at = self.at(x, prices)?;
-        let mut last = f64::INFINITY;
-        let mut blocked = vec![0u8; self.held.len() + self.tight.len()];
+        let tight = prices.into_iter().zip(&self.tight);
+        let prices = tight
+            .map(|(m, tight)| if *tight { m } else { 0. })
+            .collect();
+        self.at(x, prices)
+    }
+
+    /// Let go what a price of the wrong sign speaks against. None if one
+    /// that was let go before is held against its price again.
+    fn release(&mut self, at: &Point) -> Option<bool> {
         let n = self.held.len();
+        let problem = &self.system.problem;
+        let mut changed = false;
+        for j in (1..n).filter(|&j| problem.lower[j] != problem.upper[j]) {
+            let wrong = match self.held[j] {
+                Some(true) => -at.slopes[j],
+                Some(false) => at.slopes[j],
+                None => 0.,
+            };
+            if wrong > 0. && self.blocked[j] < FREED {
+                self.held[j] = None;
+                self.blocked[j] = FREED;
+                changed = true;
+            } else if wrong * self.unit[j] > WRONG {
+                return None;
+            }
+        }
+        for i in 0..self.tight.len() {
+            if !self.tight[i] || problem.row_lower[i] == problem.row_upper[i] {
+                continue;
+            }
+            let upper = problem.row_lower[i].is_infinite();
+            let wrong = if upper { -at.prices[i] } else { at.prices[i] };
+            if wrong > 0. && self.blocked[n + i] < FREED {
+                self.tight[i] = false;
+                self.blocked[n + i] = FREED;
+                changed = true;
+            } else if wrong / self.unit[n + i] > WRONG {
+                return None;
+            }
+        }
+        Some(changed)
+    }
+
+    /// How much of a step fits before a bound or a row is in the way, and
+    /// whether one of them is held from now on.
+    fn room(&mut self, at: &Point, step: &[f64], near: bool) -> (f64, bool) {
+        let n = self.held.len();
+        let problem = &self.system.problem;
+        let mut change = vec![0.; self.tight.len()];
+        for (&[i, j], g) in problem.jacobian.iter().zip(&at.jacobian) {
+            change[i as usize] += g * step[j as usize];
+        }
+        let columns = (0..n).map(|j| (j, step[j], at.x[j], problem.lower[j], problem.upper[j]));
+        let rows = (0..self.tight.len()).filter(|&i| !self.tight[i]);
+        let rows = rows.map(|i| {
+            let (lo, up) = (problem.row_lower[i], problem.row_upper[i]);
+            (n + i, change[i], at.values[i], lo, up)
+        });
+        let mut part = 1f64;
+        let mut held = Vec::new();
+        for (k, d, v, lo, up) in columns.chain(rows).filter(|(_, d, ..)| *d != 0.) {
+            let room = if d < 0. { v - lo } else { up - v }.max(0.);
+            if d.abs() <= room {
+                continue;
+            }
+            part = part.min(0.9 * room / d.abs());
+            self.blocked[k] = self.blocked[k].saturating_add(1);
+            if near || self.blocked[k] >= HELD || room < 1e-2 * d.abs() {
+                held.push((k, d < 0.));
+            }
+        }
+        for &(k, lower) in &held {
+            if k < n {
+                self.held[k] = Some(lower);
+            } else {
+                self.tight[k - n] = true;
+            }
+        }
+        (part, !held.is_empty())
+    }
+
+    /// Newton's method from the point, with a change of what is held when
+    /// a bound is in the way or a price has the wrong sign.
+    fn follow(&mut self, x: Vec<f64>, prices: Vec<f64>) -> Option<(Point, Vec<f64>, usize)> {
+        let mut at = self.on_bounds(x, prices)?;
+        let mut last = f64::INFINITY;
         for round in 0..ROUNDS {
             if self.system.remaining() == 0. {
                 return None;
             }
             let k = self.matrix(&at)?;
             let factors = k.factor(|| self.system.remaining() == 0.)?;
-            let scaled = k.solve(&factors, &self.misfit(&at, &k))?;
-            let length = norm(&scaled);
-            let mut dx = vec![0.; n];
-            let mut dm = vec![0.; self.tight.len()];
-            for (v, (&j, s)) in scaled.iter().zip(k.columns.iter().zip(&k.scale)) {
-                dx[j] = v * s;
-            }
-            for (v, (&i, s)) in scaled[k.columns.len()..]
-                .iter()
-                .zip(k.rows.iter().zip(&k.scale[k.columns.len()..]))
-            {
-                dm[i] = v * s;
-            }
+            let step = k.solve(&factors, &self.misfit(&at, &k))?;
+            let length = norm(&step);
             let known = k.columns.iter().map(|&j| at.x[j]);
             let known = known.chain(k.rows.iter().map(|&i| at.prices[i]));
-            let sizes: Vec<_> = known.zip(&k.scale).map(|(v, s)| (v / s).abs()).collect();
-            let moves = |least: f64, noise: &[f64]| {
-                let each = scaled.iter().zip(&sizes).enumerate();
-                each.map(|(q, (d, v))| {
-                    if d.abs() <= noise.get(q).map_or(0., |n| 8. * n) { 0. } else { d.abs() / v.max(d.abs()) }
-                }).fold(0f64, f64::max) <= least
+            let known: Vec<_> = known.zip(&k.scale).map(|(v, s)| (v / s).abs()).collect();
+            let mut noise = vec![0.; step.len()];
+            let settled = |part: f64, noise: &[f64]| {
+                let mut each = step.iter().zip(&known).zip(noise);
+                each.all(|((d, v), n)| d.abs() <= (8. * n).max(part * v.max(d.abs())))
             };
-            let mut noise = Vec::new();
-            let mut done = moves(SETTLED, &noise);
-            if !done && length <= 1e-3 {
+            let mut done = settled(SETTLED, &noise);
+            if done || length <= NEAR {
                 noise = self.noise(&at, &k, &factors)?;
                 let most = noise.iter().fold(0f64, |a, v| a.max(*v));
-                done = moves(SETTLED, &noise)
-                    || length > last / 2. && (length <= 8. * most || moves(SAME / 10., &noise));
-            }
-            let trace = std::env::var("OG_X").is_ok();
-            if trace {
-                eprintln!("  round {round}: length {length:.2e} done {done} noise {:.1e} negative {} rows {} held {}", noise.iter().copied().fold(0., f64::max), factors.negative, k.rows.len(), self.held.iter().flatten().count());
+                let stalled = length > last / 2.;
+                done |= settled(SETTLED, &noise)
+                    || stalled && (length <= 8. * most || settled(SAME / 10., &noise));
             }
             if done {
-                // Prices of the wrong sign speak against what is held.
-                let problem = &self.system.problem;
-                let mut changed = false;
-                for j in 1..n {
-                    let wrong = match self.held[j] {
-                        Some(true) => at.slopes[j] < 0.,
-                        Some(false) => at.slopes[j] > 0.,
-                        None => false,
-                    };
-                    if wrong && problem.lower[j] != problem.upper[j] && blocked[j] < 9 {
-                        self.held[j] = None;
-                        blocked[j] = 9;
-                        changed = true;
-                    }
+                if self.release(&at)? {
+                    last = f64::INFINITY;
+                    at = self.on_bounds(at.x, at.prices)?;
+                    continue;
                 }
-                for i in 0..self.tight.len() {
-                    if self.tight[i] && problem.row_lower[i] != problem.row_upper[i] {
-                        let upper = problem.row_lower[i].is_infinite();
-                        if (at.prices[i] < 0.) == upper && at.prices[i] != 0. && blocked[n + i] < 9 {
-                            self.tight[i] = false;
-                            at.prices[i] = 0.;
-                            blocked[n + i] = 9;
-                            changed = true;
-                        }
-                    }
+                if factors.negative != k.rows.len() {
+                    return None;
                 }
-                if !changed {
-                    if factors.negative != k.rows.len() {
-                        return None;
-                    }
-                    if noise.is_empty() {
-                        noise = self.noise(&at, &k, &factors)?;
-                    }
-                    for (v, (&j, s)) in noise.iter().zip(k.columns.iter().zip(&k.scale)) {
-                        dx[j] = dx[j].abs().max(v * s);
-                    }
-                    return Some((at, dx, round));
+                let mut left = vec![0.; at.x.len()];
+                for (q, &j) in k.columns.iter().enumerate() {
+                    left[j] = step[q].abs().max(noise[q]) * k.scale[q];
                 }
+                return Some((at, left, round));
+            }
+            let mut dx = vec![0.; at.x.len()];
+            let mut dm = vec![0.; at.prices.len()];
+            for (q, d) in step.iter().zip(&k.scale).map(|(d, s)| d * s).enumerate() {
+                match k.columns.get(q) {
+                    Some(&j) => dx[j] = d,
+                    None => dm[k.rows[q - k.columns.len()]] = d,
+                }
+            }
+            let (mut part, held) = self.room(&at, &dx, length <= NEAR);
+            if held {
                 last = f64::INFINITY;
-                let (x, prices) = (at.x, at.prices);
-                at = self.at(x, prices)?;
+                at = self.on_bounds(at.x, at.prices)?;
                 continue;
             }
-            // How far the step can go before a column or a row is in the way.
-            let mut part = 1f64;
-            let mut stops = Vec::new();
-            {
-                let problem = &self.system.problem;
-                for (j, &d) in dx.iter().enumerate().filter(|(_, d)| **d != 0.) {
-                    let room = if d < 0. { at.x[j] - problem.lower[j] } else { problem.upper[j] - at.x[j] };
-                    if d.abs() > room {
-                        stops.push(j);
-                        if room < 1e-2 * d.abs() { blocked[j] = blocked[j].saturating_add(3); }
-                        part = part.min(0.9 * room / d.abs());
-                    }
-                }
-                let mut change = vec![0.; self.tight.len()];
-                for (&[i, j], g) in problem.jacobian.iter().zip(&at.jacobian) {
-                    change[i as usize] += g * dx[j as usize];
-                }
-                for (i, d) in change.iter().enumerate().filter(|(i, _)| !self.tight[*i]) {
-                    let room = if *d < 0. { at.values[i] - problem.row_lower[i] } else { problem.row_upper[i] - at.values[i] };
-                    if d.abs() > room.max(0.) {
-                        stops.push(n + i);
-                        if room < 1e-2 * d.abs() { blocked[n + i] = blocked[n + i].saturating_add(3); }
-                        part = part.min(0.9 * room.max(0.) / d.abs());
-                    }
-                }
-            }
-            let mut change = false;
-            for (k, b) in blocked.iter_mut().enumerate() {
-                if stops.contains(&k) {
-                    *b = b.saturating_add(1);
-                    if *b >= 3 || length < 1e-3 {
-                        change = true;
-                        if k < n {
-                            self.held[k] = Some(dx[k] < 0.);
-                        } else {
-                            self.tight[k - n] = true;
-                        }
-                    }
-                }
-            }
-            if change {
-                last = f64::INFINITY;
-                let mut x = at.x.clone();
-                snap(&self.held, &mut x, &self.system.problem);
-                at = self.at(x, at.prices.clone())?;
-                continue;
-            }
+            // The length of the next step in the same units has to fall.
             let next = loop {
-                if part < 1e-6 {
+                if part < SHORTEST {
                     break None;
                 }
-                let x = at.x.iter().zip(&dx).map(|(x, d)| x + part * d);
-                let prices = at.prices.iter().zip(&dm).map(|(m, d)| m + part * d);
-                let (x, prices): (Vec<f64>, Vec<f64>) = (x.collect(), prices.collect());
-                if trace {
-                    let t = self.at(x.clone(), prices.clone());
-                    let r = t.and_then(|t| k.solve(&factors, &self.misfit(&t, &k)));
-                    let worst = r.as_ref().map(|r| r.iter().enumerate().fold((0, 0f64), |a, (i, v)| if v.abs() > a.1.abs() { (i, *v) } else { a }));
-                    let first = scaled.iter().enumerate().fold((0, 0f64), |a, (i, v)| if v.abs() > a.1.abs() { (i, *v) } else { a });
-                    eprintln!("    part {part:.1e} rest {:?} worst {worst:?} step {first:?} stops {}", r.map(|r| norm(&r)), stops.len());
-                }
-                if let Some(trial) = self.at(x, prices)
+                let along = |v: &[f64], d: &[f64]| -> Vec<f64> {
+                    v.iter().zip(d).map(|(v, d)| v + part * d).collect()
+                };
+                if let Some(trial) = self.at(along(&at.x, &dx), along(&at.prices, &dm))
                     && let Some(rest) = k.solve(&factors, &self.misfit(&trial, &k))
                     && norm(&rest) <= (1. - part / 10.) * length
                 {
@@ -466,7 +487,7 @@ impl Search<'_> {
                 Some(next) => at = next,
                 // Nothing better in double precision: the next round says
                 // whether this is near enough.
-                None if moves(SAME / 10., &noise) => last = 0.,
+                None if settled(SAME / 10., &noise) => last = 0.,
                 None => return None,
             }
         }
@@ -499,7 +520,9 @@ impl opengams_native::nonlinear::Evaluate for Scaled<'_> {
     fn jacobian(&mut self, y: &[f64], out: &mut [f64]) -> bool {
         let x = self.plain(y);
         let defined = self.graph.jacobian(&x, out);
-        out.iter_mut().zip(&self.jacobian).for_each(|(v, s)| *v *= s);
+        out.iter_mut()
+            .zip(&self.jacobian)
+            .for_each(|(v, s)| *v *= s);
         defined
     }
     fn hessian(&mut self, y: &[f64], prices: &[f64], out: &mut [f64]) -> bool {
@@ -514,60 +537,102 @@ impl opengams_native::nonlinear::Evaluate for Scaled<'_> {
 /// Search again from an accepted point in units in which slopes,
 /// curvature and most quantities are near 1. In these the tolerances of
 /// the solver are relative ones.
-fn again(system: &mut System, from: &Candidate, scale: &[f64], tight: usize) -> Option<Candidate> {
-    let n = from.primal.len();
-    let mut size: Vec<_> = (1..n)
-        .filter(|&j| from.primal[j] != 0. && scale[j] > 0.)
-        .map(|j| scale[j] / from.primal[j].abs())
-        .collect();
-    size.sort_by(f64::total_cmp);
-    let root = *size.get(size.len() / 2)?;
-    let _ = tight;
-    let mut unit: Vec<_> = scale[..n].iter().map(|s| if *s > 0. { s / root } else { 1. }).collect();
-    unit[0] = 1. / (root * root);
-    let row: Vec<_> = scale[n..].iter().map(|s| if *s > 0. { s * root } else { 1. }).collect();
+fn again(system: &mut System, from: &[f64], units: &[f64]) -> Option<Candidate> {
+    let own = &system.problem;
+    let n = from.len();
+    let sizes = from.iter().zip(units).skip(1);
+    let sizes = sizes.filter(|(x, u)| **x != 0. && **u > 0.);
+    let mut sizes: Vec<_> = sizes.map(|(x, u)| u / x.abs()).collect();
+    sizes.sort_by(f64::total_cmp);
+    let usual = *sizes.get(sizes.len() / 2)?;
+    // The objective counts in its own unit, and so do all prices.
+    let price = usual * usual;
+    let scaled = |v: &f64, by: f64| if *v > 0. { v * by } else { 1. };
+    let mut unit: Vec<_> = units[..n].iter().map(|u| scaled(u, 1. / usual)).collect();
+    unit[0] = 1. / price;
+    let row: Vec<_> = units[n..].iter().map(|u| scaled(u, usual)).collect();
+    let divided = |v: &[f64]| -> Vec<f64> { v.iter().zip(&unit).map(|(v, u)| v / u).collect() };
     let problem = opengams_native::nonlinear::Problem {
-        lower: system.problem.lower.iter().zip(&unit).map(|(b, u)| b / u).collect(),
-        upper: system.problem.upper.iter().zip(&unit).map(|(b, u)| b / u).collect(),
-        row_lower: system.problem.row_lower.clone(),
-        row_upper: system.problem.row_upper.clone(),
-        objective: system.problem.objective,
-        jacobian: system.problem.jacobian.clone(),
-        hessian: system.problem.hessian.clone(),
-        settings: system.problem.settings.clone(),
+        lower: divided(&own.lower),
+        upper: divided(&own.upper),
+        row_lower: own.row_lower.clone(),
+        row_upper: own.row_upper.clone(),
+        objective: own.objective,
+        jacobian: own.jacobian.clone(),
+        hessian: own.hessian.clone(),
+        settings: own.settings.clone(),
     };
-    let start: Vec<_> = from.primal.iter().zip(&unit).zip(problem.lower.iter().zip(&problem.upper))
-        .map(|((x, u), (lo, up))| (x / u).max(*lo).min(*up)).collect();
-    if unit.iter().chain(&row).chain(&start).any(|v| !v.is_finite() || *v == 0. && false) {
+    let mut start = divided(from);
+    for (x, (lo, up)) in start
+        .iter_mut()
+        .zip(problem.lower.iter().zip(&problem.upper))
+    {
+        *x = x.max(*lo).min(*up);
+    }
+    if unit
+        .iter()
+        .chain(&row)
+        .chain(&start)
+        .any(|v| !v.is_finite())
+    {
         return None;
     }
     let mut options = system.limit;
-    options.iterations = 300;
+    options.iterations = AGAIN.min(options.iterations);
     options.seconds = system.remaining();
     options.bound_relax = 0.;
+    let slopes = own.jacobian.iter();
+    let bends = own.hessian.iter();
     let mut scaled = Scaled {
-        jacobian: problem.jacobian.iter().map(|&[i, j]| row[i as usize] * unit[j as usize]).collect(),
-        hessian: problem.hessian.iter().map(|&[i, j]| unit[i as usize] * unit[j as usize]).collect(),
+        jacobian: slopes
+            .map(|&[i, j]| row[i as usize] * unit[j as usize])
+            .collect(),
+        hessian: bends
+            .map(|&[i, j]| unit[i as usize] * unit[j as usize])
+            .collect(),
         graph: &mut system.graph,
         unit: &unit,
         row: &row,
     };
     let mut c = problem.solve(&start, &mut scaled, options).ok()?;
-    if std::env::var("OG_X").is_ok() { eprintln!("  again: status {} in {}", c.status, c.iterations); }
-    if !matches!(c.status, 0 | 1) { return None; }
-    let sigma = root * root;
-    for j in 0..n {
-        c.primal[j] = (c.primal[j] * unit[j]).max(system.problem.lower[j]).min(system.problem.upper[j]);
-        c.lower_dual[j] /= unit[j] * sigma;
-        c.upper_dual[j] /= unit[j] * sigma;
+    if !matches!(c.status, 0 | 1) {
+        return None;
     }
+    for (j, u) in unit.iter().enumerate() {
+        c.primal[j] *= u;
+        c.lower_dual[j] /= u * price;
+        c.upper_dual[j] /= u * price;
+    }
+    system.clip(&mut c.primal);
     for (m, r) in c.multipliers.iter_mut().zip(&row) {
-        *m *= r / sigma;
+        *m *= r / price;
     }
     Some(c)
 }
 
-/// The optimum next to an accepted one.
+impl Search<'_> {
+    /// The optimum that Newton's method finds from the candidate.
+    fn from(&mut self, c: &Candidate) -> Option<(Point, Vec<f64>, usize)> {
+        let problem = &self.system.problem;
+        let fixed = |(lo, up): (&f64, &f64)| (lo == up).then_some(true);
+        self.held = problem
+            .lower
+            .iter()
+            .zip(&problem.upper)
+            .map(fixed)
+            .collect();
+        self.tight = vec![true; problem.row_lower.len()];
+        self.unit = vec![0.; self.held.len() + self.tight.len()];
+        self.blocked = vec![0; self.unit.len()];
+        let at = self.at(c.primal.clone(), c.multipliers.clone())?;
+        let reduced = c.lower_dual.iter().zip(&c.upper_dual);
+        let reduced: Vec<_> = reduced.map(|(l, u)| l - u).collect();
+        self.choose(&at, &reduced)?;
+        self.follow(at.x, at.prices)
+    }
+}
+
+/// The optimum next to a point that a solver reports.
 fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Found> {
     let n = p.cols.len();
     if claim.primal.len() != n || claim.primal.iter().any(|x| !x.is_finite()) {
@@ -576,52 +641,42 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
     let mut system = System::new(p, s).ok()?;
     system.limit.seconds = seconds;
     let mut from = local::reported(p, s, claim);
-    let priced = claim.reduced.len() == n && claim.duals.len() == p.rows.len();
-    let prices = from.lower_dual.iter().chain(&from.upper_dual).chain(&from.multipliers);
-    if !priced || prices.into_iter().any(|v| !v.is_finite()) {
+    let given = (claim.reduced.len(), claim.duals.len()) == (n, p.rows.len());
+    let mut prices = claim.reduced.iter().chain(&claim.duals);
+    if !given || prices.any(|v| !v.is_finite()) {
         from.lower_dual = vec![0.; n];
         from.upper_dual = vec![0.; n];
         from.multipliers = vec![0.; system.problem.row_lower.len()];
     }
-    let fixed = |(lo, up): (&f64, &f64)| (lo == up).then_some(true);
-    let bounds = system.problem.lower.iter().zip(&system.problem.upper);
-    let held = bounds.map(fixed).collect();
-    let tight = vec![true; system.problem.row_lower.len()];
     let mut search = Search {
         system: &mut system,
-        held,
-        tight,
+        held: Vec::new(),
+        tight: Vec::new(),
+        unit: Vec::new(),
+        blocked: Vec::new(),
     };
-    let start = (search.held.clone(), search.tight.clone());
-    let at = search.at(from.primal.clone(), from.multipliers.clone())?;
-    let whole = search.matrix(&at)?;
-    let slopes = |c: &Candidate| -> Vec<f64> { c.lower_dual.iter().zip(&c.upper_dual).map(|(l, u)| l - u).collect() };
-    search.choose(&at, &slopes(&from))?;
-    let mut end = search.follow(at.x, at.prices);
-    if end.is_none() {
-        let mut scale = vec![0.; n + search.tight.len()];
-        for (k, &j) in whole.columns.iter().enumerate() { scale[j] = whole.scale[k]; }
-        for (k, &i) in whole.rows.iter().enumerate() { scale[n + i] = whole.scale[whole.columns.len() + k]; }
-        let c = again(search.system, &from, &scale, 0)?;
-        (search.held, search.tight) = start;
-        let at = search.at(c.primal.clone(), c.multipliers.clone())?;
-        search.choose(&at, &slopes(&c))?;
-        end = search.follow(at.x, at.prices);
+    let mut end = search.from(&from);
+    if end.is_none() && !search.unit.is_empty() {
+        let c = again(search.system, &from.primal, &search.unit)?;
+        end = search.from(&c);
     }
     let (at, noise, rounds) = end?;
-    let bound = |side| {
+    let price = |side: f64| -> Vec<f64> {
         let each = search.held.iter().zip(&at.slopes);
-        let price = move |(held, z): (&Option<bool>, &f64)| {
-            let z = if side { *z } else { -z };
-            if held.is_some() { z.max(0.) } else { 0. }
-        };
-        each.map(price).collect()
+        each.map(|(held, z)| {
+            if held.is_some() {
+                (side * z).max(0.)
+            } else {
+                0.
+            }
+        })
+        .collect()
     };
     Some(Found {
         candidate: Candidate {
             status: 0,
-            lower_dual: bound(true),
-            upper_dual: bound(false),
+            lower_dual: price(1.),
+            upper_dual: price(-1.),
             primal: at.x,
             multipliers: at.prices,
             iterations: 1,
@@ -645,9 +700,24 @@ fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, seconds: f64) -> bool {
     }
     let unit = |j: usize| sizes.get(&j).copied().unwrap_or(1.);
     let mut own = Candidate {
-        primal: c.primal.iter().enumerate().map(|(j, x)| x / unit(j)).collect(),
-        lower_dual: c.lower_dual.iter().enumerate().map(|(j, z)| z * unit(j)).collect(),
-        upper_dual: c.upper_dual.iter().enumerate().map(|(j, z)| z * unit(j)).collect(),
+        primal: c
+            .primal
+            .iter()
+            .enumerate()
+            .map(|(j, x)| x / unit(j))
+            .collect(),
+        lower_dual: c
+            .lower_dual
+            .iter()
+            .enumerate()
+            .map(|(j, z)| z * unit(j))
+            .collect(),
+        upper_dual: c
+            .upper_dual
+            .iter()
+            .enumerate()
+            .map(|(j, z)| z * unit(j))
+            .collect(),
         multipliers: c.multipliers.clone(),
         ..*c
     };
@@ -679,14 +749,10 @@ fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, seconds: f64) -> bool {
     system.limit.seconds = seconds;
     let before = own.primal.clone();
     let verdict = system.verify(&q, &mut own, None);
-    if std::env::var("OG_X").is_ok() { eprintln!("own: {:?}", verdict.as_ref().map(|v| (v.0, v.1)).map_err(|e| e.message.clone())); }
     // The check may end at a neighbour that is better in the last digits.
     let moves = own.primal.iter().zip(&before).skip(1);
     let far = moves.map(|(a, b)| (a - b).abs()).fold(0f64, f64::max);
-    if std::env::var("OG_X").is_ok() { eprintln!("own far {far:.2e}"); }
-    matches!(verdict, Ok((2, 1, _)))
-        && far <= SAME
-        && stated(p, s, &c.primal)
+    matches!(verdict, Ok((2, 1, _))) && far <= SAME && stated(p, s, &c.primal)
 }
 
 /// Do the rows hold as written? An objective of 1e13 cannot meet its
@@ -753,6 +819,15 @@ pub(super) fn refined(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> 
     found
 }
 
+/// The same right after the first search, if that has no verdict.
+pub(super) fn early(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
+    let open = matches!(first.model_status, 7 | 12) && first.solve_status != 3;
+    if !open || seconds <= 0. || crate::proof::constant_objective(p).is_some() {
+        return first;
+    }
+    withheld(p, s, first, seconds)
+}
+
 /// A point without a claim, often because the units of the model do not
 /// fit the absolute checks. In balanced units it can still be confirmed.
 fn withheld(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
@@ -766,7 +841,9 @@ fn withheld(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
         if left() <= 0. {
             break;
         }
-        let Some(found) = beside(p, s, claim, left()) else { continue };
+        let Some(found) = beside(p, s, claim, left()) else {
+            continue;
+        };
         if let Some(mut better) = confirmed(p, s, found, first.iterations, left()) {
             better.solver = first.solver.clone();
             return better;
@@ -777,21 +854,24 @@ fn withheld(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
 
 /// The solution at a point of the search, if every check agrees.
 fn confirmed(p: &Problem, s: &Solve, found: Found, before: i32, seconds: f64) -> Option<Solution> {
-    let trace = std::env::var("OG_X").is_ok();
     let mut system = System::new(p, s).ok()?;
     system.limit.seconds = seconds;
     let mut c = found.candidate;
     defined(p, &mut c.primal);
-    let restore = Candidate { primal: c.primal.clone(), lower_dual: c.lower_dual.clone(), upper_dual: c.upper_dual.clone(), multipliers: c.multipliers.clone(), ..c };
-    let verdict = system.verify(p, &mut c, None);
-    if trace { eprintln!("exact: verdict {:?}", verdict.as_ref().map(|v| (v.0, v.1)).map_err(|e| e.message.clone())); }
-    let levels = match verdict {
+    let exact = Candidate {
+        primal: c.primal.clone(),
+        lower_dual: c.lower_dual.clone(),
+        upper_dual: c.upper_dual.clone(),
+        multipliers: c.multipliers.clone(),
+        ..c
+    };
+    let levels = match system.verify(p, &mut c, None) {
         Ok((2, 1, levels)) => levels,
         _ => {
-            c = restore;
-            let own = in_own_units(p, s, &c, system.remaining());
-            if trace { eprintln!("exact: in own units {own}"); }
-            if !own { return None; }
+            c = exact;
+            if !in_own_units(p, s, &c, system.remaining()) {
+                return None;
+            }
             super::levels(p, &c.primal)
         }
     };
@@ -802,21 +882,22 @@ fn confirmed(p: &Problem, s: &Solve, found: Found, before: i32, seconds: f64) ->
 
 /// The second value says whether the search confirms the point.
 fn nearest(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> (Solution, bool) {
-    let trace = std::env::var("OG_X").is_ok();
     let Some(found) = beside(p, s, &first, seconds) else {
-        if trace { eprintln!("exact: none"); }
         return (first, false);
     };
-    let size = first.primal.iter().skip(1).fold(0f64, |a, x| a.max(x.abs()));
-    let mut most = (0f64, 0);
-    for (j, (new, old)) in found.candidate.primal.iter().zip(&first.primal).enumerate().skip(1) {
-        let change = (new - old).abs();
-        let zero = new.abs() <= 10. * found.noise[j];
+    let size = first
+        .primal
+        .iter()
+        .skip(1)
+        .fold(0f64, |a, x| a.max(x.abs()));
+    let each = found.candidate.primal.iter().zip(&first.primal);
+    let same = each.zip(&found.noise).skip(1).all(|((new, old), noise)| {
+        // A quantity that is 0 up to rounding has no size of its own.
+        let zero = new.abs() <= 10. * noise;
         let unit = if zero { size } else { new.abs().max(old.abs()) };
-        if change > 0. { most = if change / unit > most.0 { (change / unit, j) } else { most }; }
-    }
-    if trace { eprintln!("exact: moved {:.2e} at {} in {}", most.0, most.1, found.rounds); }
-    if most.0 <= SAME {
+        (new - old).abs() <= SAME * unit
+    });
+    if same {
         return (first, true);
     }
     let Some(mut better) = confirmed(p, s, found, first.iterations, seconds) else {

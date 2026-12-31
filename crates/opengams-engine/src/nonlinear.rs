@@ -754,6 +754,11 @@ pub fn solve(
         return Ok(result);
     }
     let left = || limit - started.elapsed().as_secs_f64();
+    if s.kind != "cns" && !stops_early(p) {
+        // Often only the units of the model are in the way. This is much
+        // shorter than the further searches.
+        result = exact::early(p, s, result, 0.25 * left());
+    }
     let apart = s.kind != "cns" && dependent::wanted(p, &result);
     let early = apart && dependent::affordable(p, &result);
     let mut spare = None;

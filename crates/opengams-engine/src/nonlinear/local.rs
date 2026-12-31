@@ -198,7 +198,7 @@ impl System {
             Err(_) if self.remaining() == 0. => Ok(Minimum::Rejected(
                 "time limit reached while checking for descent",
             )),
-            Err(e) if !e.missing => { if std::env::var("OG_X").is_ok() { eprintln!("descent: {}", e.message); } Ok(Minimum::Rejected("the check for descent failed")) }
+            Err(e) if !e.missing => Ok(Minimum::Rejected("the check for descent failed")),
             found => found,
         }
     }

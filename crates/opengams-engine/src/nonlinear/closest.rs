@@ -37,7 +37,10 @@ impl System {
                 most[i] = most[i].max((g * unit[j]).abs());
             }
         }
-        let own: Vec<_> = most.iter().map(|v| if *v > 0. { 1. / v } else { 0. }).collect();
+        let own: Vec<_> = most
+            .iter()
+            .map(|v| if *v > 0. { 1. / v } else { 0. })
+            .collect();
         let weights = weights.map_or(own, <[f64]>::to_vec);
         for (i, v) in rows.iter_mut().enumerate() {
             let below = (*v - self.problem.row_lower[i]).min(0.);
@@ -50,7 +53,11 @@ impl System {
             };
         }
         let finite = rows.iter().chain(&weights).all(|v| v.is_finite());
-        finite.then_some(Misfit { rows, weights, jacobian })
+        finite.then_some(Misfit {
+            rows,
+            weights,
+            jacobian,
+        })
     }
 
     /// The smallest step that takes the misfit away, relative to the levels.
@@ -69,7 +76,10 @@ impl System {
         }
         let size = n + at.rows.len();
         let diagonal = |i: usize| if i < n { 1. } else { -DAMPING };
-        let all = entries.iter().copied().chain((0..size).map(|i| (i, i, diagonal(i))));
+        let all = entries
+            .iter()
+            .copied()
+            .chain((0..size).map(|i| (i, i, diagonal(i))));
         let factors = inertia::factor(size, all, || self.remaining() == 0.)?;
         let mut rhs = vec![0.; n];
         rhs.extend(at.rows.iter().map(|v| -v));
@@ -94,7 +104,13 @@ impl System {
     fn closest(&mut self, mut x: Vec<f64>) -> Option<(Vec<f64>, i32)> {
         self.clip(&mut x);
         let fixed = |(lo, up): (&f64, &f64)| lo == up;
-        let fixed: Vec<_> = self.problem.lower.iter().zip(&self.problem.upper).map(fixed).collect();
+        let fixed: Vec<_> = self
+            .problem
+            .lower
+            .iter()
+            .zip(&self.problem.upper)
+            .map(fixed)
+            .collect();
         let norm = |v: &[f64]| v.iter().map(|v| v * v).sum::<f64>().sqrt();
         let mut steps = 0;
         for _ in 0..ROUNDS {
@@ -105,7 +121,11 @@ impl System {
                 let step = self.smallest(&x, &held, &at)?;
                 let mut more = false;
                 for (j, d) in step.iter().enumerate().filter(|(_, d)| d.abs() > SETTLED) {
-                    let bound = if *d < 0. { self.problem.lower[j] } else { self.problem.upper[j] };
+                    let bound = if *d < 0. {
+                        self.problem.lower[j]
+                    } else {
+                        self.problem.upper[j]
+                    };
                     if !held[j] && x[j] == bound {
                         held[j] = true;
                         more = true;
@@ -122,7 +142,9 @@ impl System {
             let before = norm(&at.rows);
             let mut part = 1f64;
             let next = loop {
-                let mut y: Vec<_> = (0..x.len()).map(|j| x[j] + part * step[j] * unit[j]).collect();
+                let mut y: Vec<_> = (0..x.len())
+                    .map(|j| x[j] + part * step[j] * unit[j])
+                    .collect();
                 self.clip(&mut y);
                 let after = self.misfit(&y, &held, Some(&at.weights));
                 if after.is_some_and(|m| norm(&m.rows) < (1. - part / 4.) * before) {
@@ -145,7 +167,13 @@ fn units(x: &[f64]) -> Vec<f64> {
     let mut sizes: Vec<_> = x.iter().map(|x| x.abs()).filter(|x| *x > 0.).collect();
     sizes.sort_by(f64::total_cmp);
     let usual = sizes.get(sizes.len() / 2).copied().unwrap_or(1.);
-    let own = |x: &f64| if x.abs() > f64::MIN_POSITIVE { x.abs() } else { usual };
+    let own = |x: &f64| {
+        if x.abs() > f64::MIN_POSITIVE {
+            x.abs()
+        } else {
+            usual
+        }
+    };
     x.iter().map(own).collect()
 }
 
