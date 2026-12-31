@@ -67,7 +67,7 @@ impl Runtime<'_> {
                 {
                     words.push(s.as_str());
                     if *normal && !s.is_empty() {
-                        self.displays.push(super::display::message(line, s));
+                        self.keep_display(super::display::message(line, s));
                     }
                 }
                 self.display_items(line, items, env)?;

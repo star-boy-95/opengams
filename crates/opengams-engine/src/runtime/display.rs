@@ -46,9 +46,16 @@ impl Runtime<'_> {
             shown["layout"] = json!(format.get(1..).unwrap_or_default());
             shown["width"] = json!(self.settings.get("dispwidth").copied().unwrap_or(10.) as u32);
             shown["follows"] = json!(n > 0);
-            self.displays.push(shown);
+            self.keep_display(shown);
         }
         Ok(())
+    }
+
+    /// The program has run the statement. Only some callers want the record.
+    pub(super) fn keep_display(&mut self, shown: Value) {
+        if self.options.keep_solves || self.options.listing {
+            self.displays.push(shown);
+        }
     }
 
     fn display_symbol(&self, line: usize, r: &Reference) -> Result<Value> {

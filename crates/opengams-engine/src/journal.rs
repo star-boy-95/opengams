@@ -4,7 +4,6 @@
 //! the folder for temporary files that the caller has given and removes.
 //! What a process has written survives its end, so the files stay open and
 //! need no renames, which would make short solves wait for the disk.
-use crate::Output;
 use crate::ast::Solve;
 use crate::error::Diagnostic;
 use crate::listing::Shown;
@@ -20,7 +19,7 @@ use std::time::{Duration, Instant};
 const SHARE: u32 = 50;
 const FREE: Duration = Duration::from_millis(200);
 /// Above this size, the engine keeps a listing only here.
-const LISTING: usize = 1 << 20;
+const LISTING: u64 = 1 << 20;
 
 /// A part of the listing.
 #[derive(Debug, Default)]
@@ -29,6 +28,13 @@ struct Text {
     written: u64,
     /// The first bytes, which the engine no longer has.
     only_here: u64,
+}
+
+impl Text {
+    /// What is here and in the engine as well.
+    fn twice(&self) -> u64 {
+        self.written - self.only_here
+    }
 }
 
 #[derive(Debug)]
@@ -212,7 +218,13 @@ impl Runtime<'_> {
         let mut journal = self.journal.take();
         if let Some(journal) = &mut journal {
             journal.before(self, s, solver.unwrap_or_default(), background);
-            if self.solve_listings.len() > LISTING && !journal.failed {
+            let [solves, displays] = [&journal.solves, &journal.displays].map(Text::twice);
+            let displays = if self.options.keep_solves {
+                0
+            } else {
+                displays
+            };
+            if solves + displays > LISTING && !journal.failed {
                 self.drop_listing(journal);
             }
         }
@@ -225,8 +237,8 @@ impl Runtime<'_> {
         journal.solves.only_here = journal.solves.written;
         journal.shown.solves_dropped();
         journal.dropped.solves_dropped();
-        // The other outputs contain the displays themselves.
-        if self.options.output == Output::Summary {
+        // Other callers want the displays themselves.
+        if !self.options.keep_solves {
             self.displays.clear();
             journal.displays.only_here = journal.displays.written;
             journal.shown.displays_dropped();
