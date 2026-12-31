@@ -5,13 +5,15 @@
 //! ends where only rounding is left, in any units. The point it finds
 //! takes the place of the accepted one only after the same check.
 use super::local::{self, inertia};
-use super::{Candidate, Problem, Solution, Solve, System};
+use super::{Candidate, Problem, Solution, Solve, System, newton};
 use crate::arithmetic::compensated as sum;
 
 /// Newton steps, and changes of what is active, at most.
 const ROUNDS: usize = 200;
 /// A relative move below this one changes no digit that a user reads.
 const SAME: f64 = 1e-6;
+/// Digits of a large objective that its definition may miss.
+const LAST: f64 = 8.;
 /// Keeps dependent rows and flat directions from stopping the search.
 const DAMPING: f64 = 1e-11;
 
@@ -46,28 +48,40 @@ struct Matrix {
     rows: Vec<usize>,
 }
 
-/// The size of every quantity, times one factor that brings the largest
-/// curvature to 1. Without it large linear entries hide the curvature.
-fn sizes(size: usize, known: &[f64], entries: &[(usize, usize, f64)]) -> Vec<f64> {
-    let mut each: Vec<_> = known.iter().map(|x| x.abs()).filter(|x| *x > 0.).collect();
-    each.sort_by(f64::total_cmp);
-    let usual = each.get(each.len() / 2).copied().unwrap_or(1.);
-    let unit = |j: usize| if known[j] == 0. { usual } else { known[j].abs() };
-    let n = known.len();
-    let mut most = 0f64;
-    for &(i, j, v) in entries.iter().filter(|(i, _, _)| *i < n) {
-        most = most.max((v * unit(i) * unit(j)).abs());
+/// Units for every level and price. What a level times a slope times a
+/// price adds to the objective is the weight of the row and the column.
+/// The late years of a growth model weigh almost nothing, and one factor
+/// for all of them would hide their curvature.
+fn sizes(known: &[f64], entries: &[(usize, usize, f64)]) -> Vec<f64> {
+    let mut weight = vec![0f64; known.len()];
+    for &(i, j, v) in entries {
+        let w = (v * known[i] * known[j]).abs();
+        weight[i] = weight[i].max(w);
+        weight[j] = weight[j].max(w);
     }
-    let factor = if most > 0. { 1. / most.sqrt() } else { 1. };
-    let mut scale: Vec<_> = (0..n).map(|j| unit(j) * factor).collect();
-    scale.resize(size, 0.);
-    for &(i, j, v) in entries.iter().filter(|(i, _, _)| *i >= n) {
-        scale[i] = scale[i].max((v * scale[j]).abs());
+    let each = known.iter().zip(&weight);
+    let mut scale: Vec<_> = each
+        .map(|(v, w)| if w.is_normal() { v.abs() / w.sqrt() } else { 0. })
+        .collect();
+    // A level or price of 0 takes its unit from its neighbours.
+    for _ in 0..3 {
+        let mut most = vec![0f64; scale.len()];
+        for &(i, j, v) in entries {
+            most[i] = most[i].max((v * scale[j]).abs());
+            most[j] = most[j].max((v * scale[i]).abs());
+        }
+        for (s, m) in scale.iter_mut().zip(most) {
+            if *s == 0. && m > 0. {
+                *s = 1. / m;
+            }
+        }
     }
-    for s in &mut scale[n..] {
-        *s = if *s > 0. { 1. / *s } else { 1. };
+    for s in &mut scale {
+        if !s.is_normal() {
+            *s = 1.;
+        }
     }
-    if scale.iter().all(|s| s.is_normal()) { scale } else { vec![1.; size] }
+    scale
 }
 
 fn balance(mut scale: Vec<f64>, entries: &[(usize, usize, f64)]) -> Vec<f64> {
@@ -150,9 +164,9 @@ impl Search<'_> {
                 entries.push((i, j, v));
             }
         }
-        let size = columns.len() + rows.len();
-        let known: Vec<_> = columns.iter().map(|&j| at.x[j]).collect();
-        let scale = balance(sizes(size, &known, &entries), &entries);
+        let known = columns.iter().map(|&j| at.x[j]);
+        let known: Vec<_> = known.chain(rows.iter().map(|&i| at.prices[i])).collect();
+        let scale = balance(sizes(&known, &entries), &entries);
         if std::env::var("OG_M").is_ok() { eprintln!("scale {:?}\nentries {:?}", scale.iter().map(|v| format!("{v:.1e}")).collect::<Vec<_>>(), entries.iter().map(|(i, j, v)| format!("{i},{j}:{v:.1e}={:.1e}", v * scale[*i] * scale[*j])).collect::<Vec<_>>()); }
         for (i, j, v) in &mut entries {
             *v *= scale[*i] * scale[*j];
@@ -326,7 +340,9 @@ impl Search<'_> {
             let mut done = moves(SETTLED, &noise);
             if !done && length <= 1e-3 {
                 noise = self.noise(&at, &k, &factors)?;
-                done = moves(SETTLED, &noise) || length > last / 2. && moves(SAME / 10., &noise);
+                let most = noise.iter().fold(0f64, |a, v| a.max(*v));
+                done = moves(SETTLED, &noise)
+                    || length > last / 2. && (length <= 8. * most || moves(SAME / 10., &noise));
             }
             let trace = std::env::var("OG_X").is_ok();
             if trace {
@@ -385,6 +401,7 @@ impl Search<'_> {
                     let room = if d < 0. { at.x[j] - problem.lower[j] } else { problem.upper[j] - at.x[j] };
                     if d.abs() > room {
                         stops.push(j);
+                        if room < 1e-2 * d.abs() { blocked[j] = blocked[j].saturating_add(3); }
                         part = part.min(0.9 * room / d.abs());
                     }
                 }
@@ -396,6 +413,7 @@ impl Search<'_> {
                     let room = if *d < 0. { at.values[i] - problem.row_lower[i] } else { problem.row_upper[i] - at.values[i] };
                     if d.abs() > room.max(0.) {
                         stops.push(n + i);
+                        if room < 1e-2 * d.abs() { blocked[n + i] = blocked[n + i].saturating_add(3); }
                         part = part.min(0.9 * room.max(0.) / d.abs());
                     }
                 }
@@ -427,10 +445,17 @@ impl Search<'_> {
                 }
                 let x = at.x.iter().zip(&dx).map(|(x, d)| x + part * d);
                 let prices = at.prices.iter().zip(&dm).map(|(m, d)| m + part * d);
-                let (x, prices) = (x.collect(), prices.collect());
+                let (x, prices): (Vec<f64>, Vec<f64>) = (x.collect(), prices.collect());
+                if trace {
+                    let t = self.at(x.clone(), prices.clone());
+                    let r = t.and_then(|t| k.solve(&factors, &self.misfit(&t, &k)));
+                    let worst = r.as_ref().map(|r| r.iter().enumerate().fold((0, 0f64), |a, (i, v)| if v.abs() > a.1.abs() { (i, *v) } else { a }));
+                    let first = scaled.iter().enumerate().fold((0, 0f64), |a, (i, v)| if v.abs() > a.1.abs() { (i, *v) } else { a });
+                    eprintln!("    part {part:.1e} rest {:?} worst {worst:?} step {first:?} stops {}", r.map(|r| norm(&r)), stops.len());
+                }
                 if let Some(trial) = self.at(x, prices)
                     && let Some(rest) = k.solve(&factors, &self.misfit(&trial, &k))
-                    && norm(&rest) <= (1. - part / 4.) * length
+                    && norm(&rest) <= (1. - part / 10.) * length
                 {
                     break Some(trial);
                 }
@@ -545,12 +570,19 @@ fn again(system: &mut System, from: &Candidate, scale: &[f64], tight: usize) -> 
 /// The optimum next to an accepted one.
 fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Found> {
     let n = p.cols.len();
-    if (claim.primal.len(), claim.reduced.len()) != (n, n) || claim.duals.len() != p.rows.len() {
+    if claim.primal.len() != n || claim.primal.iter().any(|x| !x.is_finite()) {
         return None;
     }
     let mut system = System::new(p, s).ok()?;
     system.limit.seconds = seconds;
-    let from = local::reported(p, s, claim);
+    let mut from = local::reported(p, s, claim);
+    let priced = claim.reduced.len() == n && claim.duals.len() == p.rows.len();
+    let prices = from.lower_dual.iter().chain(&from.upper_dual).chain(&from.multipliers);
+    if !priced || prices.into_iter().any(|v| !v.is_finite()) {
+        from.lower_dual = vec![0.; n];
+        from.upper_dual = vec![0.; n];
+        from.multipliers = vec![0.; system.problem.row_lower.len()];
+    }
     let fixed = |(lo, up): (&f64, &f64)| (lo == up).then_some(true);
     let bounds = system.problem.lower.iter().zip(&system.problem.upper);
     let held = bounds.map(fixed).collect();
@@ -619,7 +651,13 @@ fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, seconds: f64) -> bool {
         multipliers: c.multipliers.clone(),
         ..*c
     };
-    if let ObjectiveUnits::Small(scale) = ObjectiveScale::detect(&q, &own.primal) {
+    let size = own.primal[0].abs();
+    let scale = match ObjectiveScale::detect(&q, &own.primal) {
+        ObjectiveUnits::Small(scale) => Some(scale),
+        _ if size > 100. => ObjectiveScale::divided(&q, size),
+        _ => None,
+    };
+    if let Some(scale) = scale {
         scale.apply(&mut q);
         own.primal[0] *= scale.factor;
         let mut row = 0;
@@ -644,18 +682,126 @@ fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, seconds: f64) -> bool {
     if std::env::var("OG_X").is_ok() { eprintln!("own: {:?}", verdict.as_ref().map(|v| (v.0, v.1)).map_err(|e| e.message.clone())); }
     matches!(verdict, Ok((2, 1, _)))
         && own.primal == before
-        && super::as_written(p, s, &c.primal).unwrap_or(false)
+        && stated(p, s, &c.primal)
+}
+
+/// Do the rows hold as written? An objective of 1e13 cannot meet its
+/// definition within 1e-6, because its last digit is larger. No other row
+/// depends on it, so there it may miss by a few units of that digit.
+fn stated(p: &Problem, s: &Solve, x: &[f64]) -> bool {
+    use crate::auglag::ObjectiveScale;
+    let digits = LAST * crate::generate::residual::ulp(x[0]);
+    if digits <= super::TOL {
+        return super::as_written(p, s, x).unwrap_or(false);
+    }
+    let Some(scale) = ObjectiveScale::divided(p, digits / super::TOL) else {
+        return false;
+    };
+    let mut q = p.clone();
+    scale.apply(&mut q);
+    let mut y = x.to_vec();
+    y[0] *= scale.factor;
+    super::as_written(&q, s, &y).unwrap_or(false)
+}
+
+/// The objective that its definition gives, to the last digit.
+fn defined(p: &Problem, x: &mut [f64]) {
+    use crate::auglag::ObjectiveScale;
+    let Some(scale) = ObjectiveScale::divided(p, 1.) else {
+        return;
+    };
+    for _ in 0..2 {
+        let row = &p.rows[scale.row];
+        if let Some([lo, up]) = crate::proof::written_range(p, row, x)
+            && let y = x[0] - (lo / 2. + up / 2.) / scale.coef()
+            && y.is_finite()
+        {
+            x[0] = y.max(p.cols[0].lo).min(p.cols[0].up);
+        }
+    }
 }
 
 /// Move an accepted optimum to the exact one, if they differ.
 pub(super) fn refined(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
-    if first.model_status != 2 || seconds <= 0. || crate::proof::constant_objective(p).is_some() {
+    if seconds <= 0. {
         return first;
     }
+    let fixed = crate::proof::constant_objective(p);
+    if first.model_status == 7 && fixed.is_none() && first.solve_status != 3 {
+        return withheld(p, s, first, seconds);
+    }
+    if first.model_status != 2 {
+        return first;
+    }
+    let (mut found, confirmed) = match fixed {
+        Some(fixed) => (super::closest::refined(p, s, first, fixed, seconds), false),
+        None => nearest(p, s, first, seconds),
+    };
+    // A row that only defines the objective may miss a value near 0.
+    let defines = |r: &crate::generate::Row| {
+        fixed.is_none() && r.folded.contains(&crate::algebra::Step::Column(0))
+    };
+    let mut equations = p.rows.iter().filter(|r| r.sense == "e" && !defines(r));
+    if !confirmed && newton::rough(p, &found.primal, &mut equations) {
+        (found.model_status, found.solve_status) = (7, 4);
+        found.message = newton::ROUGH.into();
+    }
+    found
+}
+
+/// A point without a claim, often because the units of the model do not
+/// fit the absolute checks. In balanced units it can still be confirmed.
+fn withheld(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
+    let started = std::time::Instant::now();
+    let left = || seconds - started.elapsed().as_secs_f64();
+    let initial = Solution {
+        primal: p.cols.iter().map(|v| v.initial).collect(),
+        ..Default::default()
+    };
+    for claim in [&first, &initial] {
+        if left() <= 0. {
+            break;
+        }
+        let Some(found) = beside(p, s, claim, left()) else { continue };
+        if let Some(mut better) = confirmed(p, s, found, first.iterations, left()) {
+            better.solver = first.solver.clone();
+            return better;
+        }
+    }
+    first
+}
+
+/// The solution at a point of the search, if every check agrees.
+fn confirmed(p: &Problem, s: &Solve, found: Found, before: i32, seconds: f64) -> Option<Solution> {
+    let trace = std::env::var("OG_X").is_ok();
+    let mut system = System::new(p, s).ok()?;
+    system.limit.seconds = seconds;
+    let mut c = found.candidate;
+    defined(p, &mut c.primal);
+    let restore = Candidate { primal: c.primal.clone(), lower_dual: c.lower_dual.clone(), upper_dual: c.upper_dual.clone(), multipliers: c.multipliers.clone(), ..c };
+    let verdict = system.verify(p, &mut c, None);
+    if trace { eprintln!("exact: verdict {:?}", verdict.as_ref().map(|v| (v.0, v.1)).map_err(|e| e.message.clone())); }
+    let levels = match verdict {
+        Ok((2, 1, levels)) => levels,
+        _ => {
+            c = restore;
+            let own = in_own_units(p, s, &c, system.remaining());
+            if trace { eprintln!("exact: in own units {own}"); }
+            if !own { return None; }
+            super::levels(p, &c.primal)
+        }
+    };
+    let steps = before.saturating_add(found.rounds as i32);
+    let better = super::solution(p, s, c, (2, 1), levels, steps).ok()?;
+    super::quadratic::supports(p, &better).then_some(better)
+}
+
+/// The second value says whether the search confirms the point.
+fn nearest(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> (Solution, bool) {
     let trace = std::env::var("OG_X").is_ok();
     let Some(found) = beside(p, s, &first, seconds) else {
         if trace { eprintln!("exact: none"); }
-        return first;
+        return (first, false);
     };
     let size = first.primal.iter().skip(1).fold(0f64, |a, x| a.max(x.abs()));
     let mut most = (0f64, 0);
@@ -667,28 +813,13 @@ pub(super) fn refined(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> 
     }
     if trace { eprintln!("exact: moved {:.2e} at {} in {}", most.0, most.1, found.rounds); }
     if most.0 <= SAME {
-        return first;
+        return (first, true);
     }
-    let Ok(mut system) = System::new(p, s) else { return first };
-    system.limit.seconds = seconds;
-    let mut c = found.candidate;
-    let restore = Candidate { primal: c.primal.clone(), lower_dual: c.lower_dual.clone(), upper_dual: c.upper_dual.clone(), multipliers: c.multipliers.clone(), ..c };
-    let verdict = system.verify(p, &mut c, None);
-    if trace { eprintln!("exact: verdict {:?}", verdict.as_ref().map(|v| (v.0, v.1)).map_err(|e| e.message.clone())); }
-    let levels = match verdict {
-        Ok((2, 1, levels)) => levels,
-        _ => {
-            c = restore;
-            let own = in_own_units(p, s, &c, seconds);
-            if trace { eprintln!("exact: in own units {own}"); }
-            if !own { return first; }
-            super::levels(p, &c.primal)
-        }
+    let Some(mut better) = confirmed(p, s, found, first.iterations, seconds) else {
+        return (first, false);
     };
-    let steps = first.iterations.saturating_add(found.rounds as i32);
-    let Ok(mut better) = super::solution(p, s, c, (2, 1), levels, steps) else { return first };
     better.solver = first.solver.clone();
     better.message = first.message.clone();
     better.degenerate = first.degenerate;
-    better
+    (better, true)
 }

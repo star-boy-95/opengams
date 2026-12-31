@@ -70,8 +70,9 @@ fn power_of_two(v: f64) -> f64 {
     v.log2().floor().exp2()
 }
 
-fn unit(v: f64) -> f64 {
-    power_of_two(v.abs().max(UNIT))
+fn unit(v: f64, least: f64) -> f64 {
+    let size = v.abs().max(least);
+    power_of_two(if size > 0. { size } else { UNIT })
 }
 
 impl System {
@@ -285,22 +286,31 @@ impl System {
     /// Whether the equations leave no other point near the candidate.
     /// False only means that this proof does not apply.
     fn is_isolated(&self, c: &Candidate, face: &Face) -> bool {
-        REACH.iter().any(|&reach| self.isolated(c, face, reach))
+        // The proof holds for a box of any shape. Where all quantities are
+        // tiny, only one in their own units is narrow enough.
+        let tiny = c.primal.iter().any(|x| x.abs() < UNIT && *x != 0.);
+        let units = [Some(UNIT), tiny.then_some(0.)];
+        let mut each = units.into_iter().flatten();
+        each.any(|least| {
+            REACH
+                .iter()
+                .any(|&reach| self.isolated(c, face, reach, least))
+        })
     }
 
-    fn isolated(&self, c: &Candidate, face: &Face, reach: f64) -> bool {
+    fn isolated(&self, c: &Candidate, face: &Face, reach: f64, least: f64) -> bool {
         let mut x = c.primal.clone();
         // A solver can stop a little before the solution. Beside a place
         // where solutions meet, these steps never become short enough.
         for _ in 0..8 {
-            let Some(step) = self.last_step(&x, face, reach) else {
+            let Some(step) = self.last_step(&x, face, reach, least) else {
                 return false;
             };
             if step.iter().all(|d| d.abs() <= NEAR * reach) {
                 return true;
             }
             for (j, d) in step.into_iter().enumerate() {
-                x[j] -= d * unit(x[j]);
+                x[j] -= d * unit(x[j], least);
                 if (x[j] - c.primal[j]).abs() > 10. * TOL * c.primal[j].abs().max(1.) {
                     return false;
                 }
@@ -341,9 +351,9 @@ impl System {
 
     /// The Newton step from the point, relative to the units, if no two
     /// points of the box around it solve the equations.
-    fn last_step(&self, x: &[f64], face: &Face, reach: f64) -> Option<Vec<f64>> {
+    fn last_step(&self, x: &[f64], face: &Face, reach: f64, least: f64) -> Option<Vec<f64>> {
         let p = &self.problem;
-        let units: Vec<_> = x.iter().map(|&v| unit(v)).collect();
+        let units: Vec<_> = x.iter().map(|&v| unit(v, least)).collect();
         let end = |side: f64| -> Vec<f64> {
             (0..x.len())
                 .map(|j| {
