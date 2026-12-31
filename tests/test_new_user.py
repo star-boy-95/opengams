@@ -58,6 +58,24 @@ class OutputTests(TempDirTest):
         self.model = self.root / "trnsport.gms"
         self.model.write_text(get_library_model_source("trnsport"), encoding="utf-8")
 
+    def test_curdir_and_include_search(self):
+        folder = self.root / "scenario"
+        opts = [str(self.model), "--gams-arg", f"curdir={folder}"]
+        self.model.write_text("$include rates.inc\ndisplay tax;")
+        rates = self.root / "rates.inc"
+        rates.write_text("scalar tax /0.2/;")
+        for cmd in ("run", "check", "export"):
+            code, message = run_cli(cmd, *opts)
+            self.assertEqual(code, 2)
+            self.assertIn(f"Invalid curdir {folder.resolve()}", message)
+            self.assertNotIn("using Python", message)
+        folder.mkdir()
+        for used in (rates, folder / rates.name):
+            used.write_text("scalar tax /0.3/;")
+            with self.assertLogs("opengams", "INFO") as log:
+                self.assertEqual(run_cli("run", *opts)[0], 0)
+            self.assertIn(f"using {used.resolve()}", "\n".join(log.output))
+
     def test_bad_parameter_cannot_replace_a_result(self):
         self.model.write_text("$include data.inc\n$echo changed > marker\nexecute_unload 'out.gdx', tax;")
         (self.root / "data.inc").write_text("$if set policy scalar tax /2/;")

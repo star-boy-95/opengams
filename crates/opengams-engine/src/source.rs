@@ -1456,6 +1456,9 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     {
                         frame.pending = Some(governed(after.trim(), line)?);
                     }
+                    if vars.gams.contains_key("curdir") {
+                        result.say(format!("${name} {arg}: using {}", path.display()));
+                    }
                     let shown = files::working_directory()
                         .ok()
                         .and_then(|p| path.strip_prefix(p).ok())
