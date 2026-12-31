@@ -586,14 +586,20 @@ fn size(p: &Problem, r: &Row, x: &[f64]) -> Option<(f64, f64)> {
 /// Whether every equation holds well for the size of its own terms, and no
 /// group of values is 0 as a whole, unless it has to be. Such a point is
 /// right at any level, as below a cap on a price. An unused tax may be 0,
-/// or a trace of it.
+/// or a trace of it. The price of a good that nobody makes stands only in
+/// rows that are 0 = 0, and says nothing about the level of the others.
 fn firm(p: &Problem, s: &Solve, open: &Open, x: &[f64]) -> bool {
     let trace = |v: f64| v.abs() < 1e-13;
+    let mut counts = vec![false; x.len()];
+    for at in binding(p, s, x).into_iter().filter_map(|r| r.evaluate(x)) {
+        for (&j, g) in at.gradient.iter() {
+            counts[j] |= !trace(x[j]) && !trace(g * x[j]);
+        }
+    }
     let level = |k: usize| {
         let group = |j: usize| open.parts[j].iter().any(|&(l, _)| l == k);
         let group: Vec<_> = (0..x.len()).map(group).collect();
-        (0..x.len()).any(|j| group[j] && !trace(x[j]))
-            || zero(p, s, open, x, &group, Determined::All)
+        (0..x.len()).any(|j| group[j] && counts[j]) || zero(p, s, open, x, &group, Determined::All)
     };
     let holds = |at: &[f64]| {
         let mut rows = binding(p, s, at).into_iter();
@@ -752,10 +758,13 @@ fn logarithmic(p: &Problem, s: &Solve, start: &[f64]) -> Option<(Vec<f64>, i32)>
 /// small for the check. Without one, no verdict, unless 0 is a solution.
 fn away(p: &Problem, s: &Solve, first: Solution, start: &[f64], search: Search) -> Solution {
     let x = &first.primal;
-    if !empty(p, s, start, x) {
+    let shrunk = empty(p, s, start, x);
+    if !shrunk && solved(&first) {
         return first;
     }
-    let good = |y: &[f64]| accepted(p, s, y) && !empty(p, s, start, y);
+    let good = |y: &[f64]| {
+        accepted(p, s, y) && !empty(p, s, start, y) && (solved(&first) || !bent(p, s, &first, y))
+    };
     let better = |y: Vec<f64>, steps| {
         let (y, more) = if good(&y) {
             (y, 0)
@@ -784,16 +793,32 @@ fn away(p: &Problem, s: &Solve, first: Solution, start: &[f64], search: Search) 
         let found = search(&q)?;
         (found.primal.len() == x.len()).then(|| better(found.primal, found.iterations))?
     };
-    if let Some(found) = better(start.to_vec(), 0)
-        .or_else(logs)
-        .or_else(|| LEAST.iter().find_map(second))
-    {
+    if let Some(found) = better(start.to_vec(), 0).or_else(logs) {
+        return found;
+    }
+    // The point is at a level like that of the start, but no solution.
+    if !shrunk {
+        return first;
+    }
+    if let Some(found) = LEAST.iter().find_map(second) {
         return found;
     }
     if solved(&first) && nothing(p, s, start, x, false) {
         return first;
     }
     withheld(first, SMALL)
+}
+
+/// Whether an `=e=` row does not hold because its column is at a bound,
+/// other than in the first solution. Such a point can be meant, but
+/// nothing here says so.
+fn bent(p: &Problem, s: &Solve, first: &Solution, x: &[f64]) -> bool {
+    s.kind == "mcp"
+        && equations(p).any(|r| {
+            let open = |x: &[f64]| r.residual(x).is_ok_and(|f| f.abs() > 1e-6);
+            let known = || solved(first) && open(&first.primal);
+            r.pair.is_some_and(|j| free(p, j)) && open(x) && !known()
+        })
 }
 
 /// No verdict, or the one that was none before, and what to do.
@@ -892,21 +917,12 @@ pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -
         near(v.lo) || near(v.up)
     };
     let corner = |y: &[f64]| (0..x.len()).any(|j| free(p, j) && edge(y, j) && !edge(x, j));
-    // An `=e=` row need not hold where its column is at a bound. Such a
-    // point can be meant, but nothing here says so.
-    let bent = |y: &[f64]| {
-        p.rows.iter().filter(|r| r.sense == "e").any(|r| {
-            let open = |y: &[f64]| r.residual(y).is_ok_and(|f| f.abs() > 1e-6);
-            let known = solved(&first) && open(x);
-            s.kind == "mcp" && r.pair.is_some_and(|j| free(p, j)) && open(y) && !known
-        })
-    };
     let any = |strict: bool| {
         let passes = |y: &[f64]| {
             accepted(p, s, y)
                 && !empty(p, s, &start, y)
                 && !(floor && corner(y))
-                && !(strict && bent(y))
+                && !(strict && bent(p, s, &first, y))
         };
         let good = |y: &[f64]| passes(y) && level(y, &[]);
         // With one value of every group held, no step can lead along the level.
@@ -1051,6 +1067,85 @@ mod tests {
         for (status, x) in values(source) {
             assert_eq!(status, 1, "{x:?}");
             assert!((x[6] - 0.7712992734559).abs() < 1e-6, "{x:?}");
+        }
+    }
+
+    #[test]
+    fn a_fixed_price_index_is_solved_from_a_far_start() {
+        // No level is open, and Newton's method needs the logarithms.
+        let rows = "a0.. x0 =e= l0**0.57*k0**0.43; a1.. x1 =e= l1**0.65*k1**0.35;
+            b0.. w*l0 =e= 0.57*p0*x0; b1.. w*l1 =e= 0.65*p1*x1;
+            c0.. r*k0 =e= 0.43*p0*x0; c1.. r*k1 =e= 0.35*p1*x1;
+            d0.. p0*x0 =e= 0.68*y; d1.. p1*x1 =e= 0.32*y;
+            e.. k0+k1 =e= 40; f.. y =e= w*10+r*40; g.. p0+p1 =e= 2;
+            w.l=0.062; r.l=0.0087; y.l=3.4; p0.l=0.095; p1.l=0.053; x0.l=1.2;
+            x1.l=1; l0.l=1.3; l1.l=0.35; k0.l=0.87; k1.l=0.55;";
+        let names = "variables w,r,y,p0,p1,x0,x1,l0,l1,k0,k1";
+        let model = "equations a0,a1,b0,b1,c0,c1,d0,d1,e,f,g";
+        let dummy = format!(
+            "{names},dummy; {model},obj; obj.. dummy =e= 0; {rows}
+             model m/all/; solve m using nlp min dummy;"
+        );
+        let plain = format!("{names}; {model}; {rows} model m/all/; solve m using cns;");
+        // An unused tax is no level that could be held.
+        let taxed = format!(
+            "{names},t,z; {model},h; h.. t =e= 0.1*y*z; z.fx=0; t.l=1; {rows}
+             model m/all/; solve m using cns;"
+        );
+        for (source, right) in [(dummy, 2), (plain, 16), (taxed, 16)] {
+            for (status, x) in values(&source) {
+                assert_eq!(status, right, "{x:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_price_of_a_good_that_nobody_makes_confirms_no_collapse() {
+        // Wages, incomes and the other prices were 0, this one 1.6e10.
+        let source = "
+            set s/s1,s2,s3,s4,s5/;
+            parameter a(s)/s1 0.7194453711499529, s2 0.7141178038308498, s3 0.6687308332278583, s4 0.47109939235973924, s5 0.7130273815425552/,b(s)/s1 1.7459198941886336e-09, s2 0.218427367205554, s3 0.30651876322701743, s4 0.24241337906530872, s5 0.23264048875619994/,g(s)/s1 0.9747550782684298, s2 2.5097507818026212, s3 1.6894080905221907, s4 2.03489708514841, s5 0.9654342139907824/;
+            variables P(s),X(s),LD(s),KD(s),W,R,Y,dummy;
+            equations prod(s),dl(s),dk(s),dem(s),ml,mk,inc,obj,cpi;
+            prod(s).. X(s)=e=g(s)*LD(s)**a(s)*KD(s)**(1-a(s));
+            dl(s).. W*LD(s)=e=a(s)*P(s)*X(s);
+            dk(s).. R*KD(s)=e=(1-a(s))*P(s)*X(s);
+            dem(s).. P(s)*X(s)=e=b(s)*Y;
+            ml.. sum(s,LD(s))=e=148088.38003007605;
+            mk.. sum(s,KD(s))=e=203890.67614464267;
+            inc.. Y=e=W*148088.38003007605+R*203890.67614464267;
+            obj.. dummy=e=0;
+            cpi.. sum(s,b(s)*P(s))=e=863347600.8720975;
+            P.lo(s)=0;P.l('s1')=257203304.7787117;
+            P.l('s2')=974343896.4415884;
+            P.l('s3')=20600337515.83408;
+            P.l('s4')=1783480073.206438;
+            P.l('s5')=1293709516.9576707;
+            X.lo(s)=0;X.l('s1')=7.622912577145222e-05;
+            X.l('s2')=7663.06209406105;
+            X.l('s3')=2540085.6564775775;
+            X.l('s4')=518122.761281405;
+            X.l('s5')=6739.447696473664;
+            LD.lo(s)=0;LD.l('s1')=0.0005514814203934413;
+            LD.l('s2')=149098.83984025082;
+            LD.l('s3')=753471.5325308576;
+            LD.l('s4')=5921.064713704928;
+            LD.l('s5')=10773.173609946125;
+            KD.lo(s)=0;KD.l('s1')=3.3156045095568175e-05;
+            KD.l('s2')=65320.345772418696;
+            KD.l('s3')=1017719.8974272796;
+            KD.l('s4')=359033.78964277526;
+            KD.l('s5')=3266.751600096294;
+            W.lo=0;W.l=418912859.72769994;
+            R.lo=0;R.l=22813370.54620635;
+            Y.lo=0;Y.l=23009736579199.586;
+            model m/prod.X,dem.P,dl.LD,dk.KD,mk.R,inc.Y,ml.W/;
+            solve m using mcp;";
+        for (status, x) in values(source) {
+            assert!(
+                status != 1 || x.iter().filter(|&&v| v > 0.).count() > 20,
+                "{x:?}"
+            );
         }
     }
 
