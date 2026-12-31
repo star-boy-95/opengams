@@ -817,8 +817,9 @@ def validate_sam_workbook(
                     for (r, c), value in legacy.sheet(title).values.items():
                         ws.cell(r, c, value)
         else:
-            wb_values = openpyxl.load_workbook(path, data_only=True)
-            wb_formulas = openpyxl.load_workbook(path, data_only=False)
+            with open(path, "rb") as file:  # openpyxl keeps a damaged file open: locked on Windows
+                wb_values = openpyxl.load_workbook(file, data_only=True)
+                wb_formulas = openpyxl.load_workbook(file, data_only=False)
     except Exception as exc:
         issues.append(
             SamIssue(
