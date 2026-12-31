@@ -314,6 +314,7 @@ pub(crate) fn candidate(
     x: &[f64],
     started: Instant,
     mut iterations: i32,
+    automatic: bool,
 ) -> Result<(Vec<f64>, u8, i32, bool)> {
     let mut points = vec![x.to_vec()];
     let mut tried = vec![];
@@ -324,6 +325,11 @@ pub(crate) fn candidate(
         session.problem.objective = objective.take().map(|j| (j, 1.));
         session.started = started;
         session.iterations = iterations;
+        // Only a reduced system after a failed gap search. Ending a stalled
+        // repair is no evidence of infeasibility. The first status still
+        // governs failure, and every returned point still needs its checks.
+        session.limit.stop_stalled_restoration =
+            automatic && matches!(first, Some(-2 | 2)) && p.ipopt.is_empty();
         if session.problem.jacobian.is_empty() {
             break;
         }

@@ -256,7 +256,8 @@ fn general(
     let seconds = p.options.get("reslim").copied().unwrap_or(60.);
     let limit = budget.limit;
     let attempt = |used: i32| -> Result<_> {
-        let (point, stop, total, infeasible) = complementarity::candidate(p, s, &x, started, used)?;
+        let (point, stop, total, infeasible) =
+            complementarity::candidate(p, s, &x, started, used, fallback)?;
         let mut result = finish(p, s, point, stop, total)?;
         result.solver = "ipopt".into();
         let no_solution = result.model_status == 5;
