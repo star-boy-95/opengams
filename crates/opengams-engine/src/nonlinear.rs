@@ -143,6 +143,8 @@ pub(crate) struct System {
     postponed: bool,
     /// The search may end where only rounding is left.
     hand_over: bool,
+    /// The place among the equations of an objective in a tiny unit.
+    tiny: Option<usize>,
     line: usize,
 }
 
@@ -252,6 +254,7 @@ impl System {
             brief: false,
             postponed: false,
             hand_over: false,
+            tiny: None,
             line: s.line,
         })
     }
@@ -534,7 +537,10 @@ impl System {
                     p,
                     &mut self.graph,
                     &c.primal,
-                    Claim::Minimum(&at.tolerances),
+                    match self.tiny {
+                        Some(row) => Claim::Scaled(&at.tolerances, row),
+                        None => Claim::Minimum(&at.tolerances),
+                    },
                 )
             };
             // A disagreement on feasibility survives an inconclusive

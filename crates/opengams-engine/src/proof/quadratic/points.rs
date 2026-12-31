@@ -9,6 +9,10 @@ const TOL: f64 = 1e-6;
 
 pub(crate) enum Claim<'a> {
     Minimum(&'a [f64]),
+    /// The same where the objective is counted in a tiny unit. The rounding
+    /// of a constant in the row that defines it, here by its place among the
+    /// equations, is large in that unit but moves no optimum.
+    Scaled(&'a [f64], usize),
     Infeasible,
 }
 
@@ -17,6 +21,8 @@ pub(super) struct Limits {
     pub lost: f64,
     pub rounded: f64,
     pub local: bool,
+    /// The rounding of the constant counts.
+    pub constant: bool,
 }
 
 pub(super) enum Activities {
@@ -28,7 +34,7 @@ impl Claim<'_> {
     pub(super) fn limits(&self, p: &Problem, t: &mut Program, x: &[f64]) -> Option<Activities> {
         if p.cols.len() != x.len()
             || p.rows.iter().filter(|r| r.sense != "n").count() != t.rows()
-            || matches!(self, Self::Minimum(tols) if tols.len() != t.rows())
+            || matches!(self, Self::Minimum(tols) | Self::Scaled(tols, _) if tols.len() != t.rows())
         {
             return None;
         }
@@ -44,7 +50,8 @@ impl Claim<'_> {
             Limits {
                 lost: TOL,
                 rounded: 0.,
-                local: matches!(self, Self::Minimum(_))
+                local: !matches!(self, Self::Infeasible),
+                constant: true,
             };
             t.rows()
         ];
@@ -107,10 +114,13 @@ impl Claim<'_> {
                 let bound = &mut limits[i];
                 bound.lost = bound.lost.min(slack);
                 bound.rounded = match self {
-                    Self::Minimum(tols) => tols[i].min(slack),
+                    Self::Minimum(tols) | Self::Scaled(tols, _) => tols[i].min(slack),
                     Self::Infeasible => TOL.min(slack.max(bound.rounded)),
                 };
             }
+        }
+        if let Self::Scaled(_, row) = self {
+            limits.get_mut(*row)?.constant = false;
         }
         for bound in &mut limits {
             bound.lost = 1e-3 * bound.lost.min(bound.rounded);

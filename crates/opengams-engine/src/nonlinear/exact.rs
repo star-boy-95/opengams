@@ -800,7 +800,10 @@ fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, asked: Asked, seconds: f6
         _ if size > 100. => ObjectiveScale::divided(&q, size),
         _ => None,
     };
+    let mut tiny = None;
     if let Some(scale) = scale {
+        let before = q.rows[..scale.row].iter().filter(|r| r.sense != "n");
+        tiny = (scale.factor > 1.).then(|| before.count());
         scale.apply(&mut q);
         own.primal[0] *= scale.factor;
         let mut row = 0;
@@ -821,6 +824,7 @@ fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, asked: Asked, seconds: f6
     };
     system.limit.seconds = seconds;
     system.brief = asked.brief;
+    system.tiny = tiny;
     let before = own.primal.clone();
     let verdict = system.verify(&q, &mut own, None);
     // The check may end at a neighbour that is better in the last digits.

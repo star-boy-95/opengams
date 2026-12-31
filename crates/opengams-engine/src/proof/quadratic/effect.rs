@@ -66,6 +66,8 @@ struct Domain<'a> {
     /// Half the width of the box about the point, relative to its size.
     reach: f64,
     lost_only: bool,
+    /// The rounding of the constant of the row counts.
+    constant: bool,
     repeated: Option<&'a super::repeated::Repeated>,
     values: BTreeMap<usize, Effect>,
 }
@@ -149,7 +151,11 @@ impl Domain<'_> {
             let total = totals
                 .as_ref()
                 .map(|(names, group)| group.terms.get(&names.key(*key)).unwrap_or(&zero));
-            let delta = self.difference(w, c, total)?;
+            let delta = if root && !self.constant && !self.lost_only && *key == [ONE, ONE] {
+                0.
+            } else {
+                self.difference(w, c, total)?
+            };
             let a = self.factor(key[0])?;
             let b = self.factor(key[1])?;
             // |w uv - c u'v'| <= |w-c| |uv| + |c| |uv-u'v'|.
@@ -335,6 +341,7 @@ impl Atoms {
             point: near.filter(|_| !self.elided_power),
             reach: WIDE,
             lost_only: true,
+            constant: true,
             repeated: self.repeated.as_ref(),
             values: BTreeMap::new(),
         };
@@ -377,6 +384,7 @@ impl Atoms {
                     point,
                     reach,
                     lost_only,
+                    constant: limits.constant,
                     repeated: self.repeated.as_ref().filter(|_| lost_only),
                     values: BTreeMap::new(),
                 };
