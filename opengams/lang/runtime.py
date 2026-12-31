@@ -309,9 +309,7 @@ class GAMSRuntime(Runtime, Loader):
         from opengams._backend import check_continuation
 
         # Load the solvers now: an interrupt that hits an import later makes Python print "Exception ignored".
-        import opengams.solvers.nlsystem  # noqa: F401
         import opengams.solvers.registry  # noqa: F401
-        import opengams.solvers.separable  # noqa: F401
 
         check_continuation(self)
         self._program, self._python, self._dimensions = program, None, None
