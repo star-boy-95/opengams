@@ -4,6 +4,7 @@ mod automatic;
 pub(crate) mod complementarity;
 mod constant;
 mod dependent;
+mod exact;
 mod local;
 pub(crate) mod newton;
 mod primal;
@@ -702,7 +703,7 @@ pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
     }
     separable::refute(p, s, &mut found, left());
     if found.model_status != 5 {
-        return Ok(found);
+        return Ok(exact::refined(p, s, found, left()));
     }
     Ok(separable::settle(p, s, found, left()))
 }
@@ -812,6 +813,9 @@ pub fn solve(
     if s.kind != "cns" && !quadratic::supports(p, &result) {
         result.model_status = 7;
         result.solve_status = 4;
+    }
+    if s.kind != "cns" && !stops_early(p) {
+        result = exact::refined(p, s, result, left());
     }
     Ok(result)
 }

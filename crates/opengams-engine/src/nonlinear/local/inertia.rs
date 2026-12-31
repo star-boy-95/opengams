@@ -92,7 +92,7 @@ struct Pivot {
     below: Vec<(usize, [f64; 2])>,
 }
 
-pub(super) struct Factors {
+pub(in crate::nonlinear) struct Factors {
     pivots: Vec<Pivot>,
     pub negative: usize,
     /// For the difference E of K and the product, x'Ex is at most the
@@ -193,7 +193,7 @@ impl Matrix {
 
 /// None if the matrix is singular, not finite, or fills up, or if the
 /// time is over. Each entry (i, j) stands for (j, i) as well, once.
-pub(super) fn factor(
+pub(in crate::nonlinear) fn factor(
     size: usize,
     entries: impl Iterator<Item = (usize, usize, f64)>,
     late: impl Fn() -> bool,
@@ -310,7 +310,7 @@ pub(super) fn factor(
 }
 
 impl Factors {
-    pub(super) fn solve(&self, mut x: Vec<f64>) -> Vec<f64> {
+    pub(in crate::nonlinear) fn solve(&self, mut x: Vec<f64>) -> Vec<f64> {
         for p in &self.pivots {
             let (u, v) = (x[p.at.0], p.at.1.map_or(0., |j| x[j]));
             for &(r, l) in &p.below {
