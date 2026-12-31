@@ -161,6 +161,31 @@ fn command_reply(
     Ok(reply)
 }
 
+/// Programs of a GAMS system that other systems do not have.
+/// The shell answers 127 if it does not find the program.
+pub(crate) fn utility(status: i32, command: &str) -> Option<&'static str> {
+    if status != 127 {
+        return None;
+    }
+    let name = command.trim_start_matches(['=', '"']).to_ascii_lowercase();
+    let name = name.split_whitespace().next()?.trim_end_matches(".exe");
+    Some(match name {
+        "xls2gms" => {
+            "xls2gms is no part of OpenGAMS. Read the workbook with $call gdxxrw or with PandasExcelReader in embedded Connect code"
+        }
+        "cholesky" | "eigenvalue" | "eigenvector" => {
+            "The matrix programs of GAMS are no part of OpenGAMS, except invert. Use embedded Python code with numpy.linalg"
+        }
+        "invert" => {
+            "At compile time invert is not available. Use execute 'invert ...' or executeTool 'linalg.invert i a inva'"
+        }
+        "gdx2xls" | "gdxviewer" | "gdxmerge" | "mdb2gms" | "sql2gms" => {
+            "This program is no part of OpenGAMS. Use embedded Connect or Python code"
+        }
+        _ => return None,
+    })
+}
+
 pub(crate) fn command(
     options: &crate::Options,
     env: &BTreeMap<String, Option<String>>,
@@ -211,11 +236,22 @@ impl Runtime<'_> {
             crate::error::quoted(name)
         );
         if !name.eq_ignore_ascii_case("win32.shellexecute") {
+            let name = name.to_ascii_lowercase();
+            let instead = match name.rsplit('.').next().unwrap_or_default() {
+                "cholesky" | "eigenvalue" | "eigenvector" | "ols" => {
+                    ". Use embedded Python code with numpy.linalg"
+                }
+                "csvread" | "csvwrite" | "xlsread" | "xlswrite" | "xlstalk" | "sqlitewrite"
+                | "sqliteread" | "exceldump" => {
+                    ". Use embedded Connect code, which reads and writes such files"
+                }
+                _ => "",
+            };
             return Err(Diagnostic::new(
                 "NotSupportedError",
                 line,
                 0,
-                format!("executeTool: {message}"),
+                format!("executeTool: {message}{instead}"),
             ));
         }
         if self.check_only {
@@ -253,6 +289,9 @@ impl Runtime<'_> {
             crate::host::command(self.options, &self.env, line, what, command, check)?;
         self.errorlevel.set(status);
         self.log.extend(log);
+        if let Some(hint) = utility(status, command) {
+            self.log.keep(hint.into(), true);
+        }
         Ok(())
     }
 

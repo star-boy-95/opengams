@@ -461,11 +461,22 @@ impl Parser<'_> {
                     )));
                 }
                 if matches!(kind, "sos1" | "sos2" | "semicont" | "semiint") {
+                    let instead = match kind {
+                        "sos1" => {
+                            "Use one binary variable b(i) for each x(i), with x(i) =l= x.up(i)*b(i) and sum(i, b(i)) =l= 1"
+                        }
+                        "sos2" => {
+                            "Use one binary variable for each pair of neighbours, of which at most one is 1, and let x(i) be positive only if a pair with i is chosen"
+                        }
+                        _ => {
+                            "Use a binary variable b with x =l= up*b and x =g= lo*b, where lo and up are the limits of x when it is not 0"
+                        }
+                    };
                     return Err(Diagnostic::new(
                         "NotSupportedError",
                         line,
                         0,
-                        format!("{} variables are not supported", prefix.text),
+                        format!("{} variables are not supported. {instead}", prefix.text),
                     ));
                 }
                 self.declarations(SymbolKind::Var, subtype)
@@ -1660,10 +1671,9 @@ mod tests {
                 ..Default::default()
             });
             assert_eq!(v["error"]["kind"], "NotSupportedError", "{v}");
-            assert_eq!(
-                v["error"]["message"],
-                format!("{name} variables are not supported")
-            );
+            let message = v["error"]["message"].as_str().unwrap();
+            let start = format!("{name} variables are not supported. Use ");
+            assert!(message.starts_with(&start), "{message}");
         }
         let v = crate::run(&Job {
             source: "Positive x;".into(),

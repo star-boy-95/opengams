@@ -375,7 +375,13 @@ impl Runtime<'_> {
         if which.is_none() && (attr != "fx" || f.equation) {
             return Err(Diagnostic::eval(
                 line,
-                format!("Unknown {kind} attribute '.{attr}' on '{name}'"),
+                if attr == "stage" {
+                    format!(
+                        "'{name}.stage' is not supported. Give the scenarios of a stochastic program an index of their own and solve it as one model"
+                    )
+                } else {
+                    format!("Unknown {kind} attribute '.{attr}' on '{name}'")
+                },
             ));
         }
         self.check_assignment(r, cond, value, env)?;

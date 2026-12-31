@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Notices where GAMS stops (Rust engine).** Two things that OpenGAMS accepts and GAMS refuses now give a notice in the log: `$loadR` of a set that has data and is the domain of another symbol, without `$onMultiR`, and labels that embedded code or Connect adds while the program runs.
 - **Equations in which every variable cancels (Rust engine)**, as `x(i,i) =e= x(i,i)`, no longer count in `m.numEqu` and in the listing, as in GAMS.
 - **`not` of `NA` or `UNDF` is an error (Rust engine).** It was false, as the GAMS documentation says, but true in published results of GAMS. Check with `mapVal(x) = 5` instead.
+- The messages for `$sysinclude`, MPEC and EMP models, `sos` and `semicont` variables, `.stage`, `solveOpt = replace`, lists such as `(e1,e2):(x1,x2)` in a `Model` statement and missing GAMS programs say what to write instead (Rust engine).
 
 ### Deprecated
 

@@ -98,8 +98,13 @@ impl Parser<'_> {
                         key.line,
                         0,
                         format!(
-                            "Models of type {} are not supported",
-                            value.to_ascii_uppercase()
+                            "Models of type {} are not supported. {}",
+                            value.to_ascii_uppercase(),
+                            if value == "emp" {
+                                "Write the first order conditions of every agent as equations and solve them as an MCP"
+                            } else {
+                                "Write each complementary pair f =g= 0 and x >= 0 with f*x =l= 0 and solve an NLP, or an MCP if nothing is optimized"
+                            }
                         ),
                     ));
                 }

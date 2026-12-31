@@ -1202,5 +1202,34 @@ class RowTests(unittest.TestCase):
         self.assertAlmostEqual(-row.eval_residual(point)[0] / math.exp(-40.0), 1.0)
 
 
+@unittest.skipUnless(RUST, "the advice is only in the messages of the Rust engine")
+class WhatToWriteInstead(unittest.TestCase):
+    def test_messages(self):
+        model = "Variables x, y, z; Equations o, e; o.. z =e= x; e.. y =e= 1;"
+        for source, message in (
+            ("$sysinclude mpsgeset m", "write the model as an MCP"),
+            ("$sysinclude tools", "$batInclude"),
+            ("sos1 Variable x;", "binary variable"),
+            ("semicont Variable x;", "x =g= lo*b"),
+            (model + "Model m /(o,e):(x,y)/;", "Write e.x for every pair"),
+            (model + "Model m /all/; Solve m using mpec min z;", "f*x =l= 0"),
+            (model + "Model m /all/; Solve m using emp min z;", "MCP"),
+            (model + "x.stage = 2;", "scenarios"),
+            ("option solveOpt = replace;", "yourself"),
+        ):
+            with self.subTest(source=source), self.assertRaises(OpenGAMSError) as caught:
+                run(source)
+            self.assertIn(message, str(caught.exception))
+        # A program of GAMS that other systems do not have
+        if os.name != "nt":
+            ctx = run_gams("execute 'cholesky a b c d'; Scalar e; e = errorLevel;", allow_exec=True)
+            self.assertEqual(ctx.params["e"].get(()), 127.0)
+            self.assertIn("numpy.linalg", ctx.log[-1])
+        # The way out for a list of equations with a list of variables
+        ctx = run_gams("Variables x, y; Positive variable p; Equations e, f, g; e.. x =e= 1; f.. x + y =e= 3; g.. p =g= 5;\n"
+                       "Model m / e, f, g.p /; Solve m using mcp; Scalars a, b, c; a = x.l; b = y.l; c = p.l;")
+        self.assertEqual([round(ctx.params[n].get(()), 6) for n in "abc"], [1.0, 2.0, 5.0])
+
+
 if __name__ == "__main__":
     unittest.main()

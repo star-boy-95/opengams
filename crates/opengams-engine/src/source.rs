@@ -17,6 +17,21 @@ pub mod undo;
 pub(crate) use modes::Mode;
 pub use modes::Modes;
 const DIRECTIVES: &str = "set setlocal setglobal drop droplocal dropglobal eval evallocal evalglobal setddlist setenv dropenv setargs shift macro include batinclude libinclude if ifi ife ifthen ifthene iftheni elseif elseifi elseife else endif stop error exit abort label goto ontext offtext title stitle hidden double single eject lines stars remark show showfiles showmacros showvariables use999 maxgoto comment log funclibin eolcom inlinecom onecho onechos onechov offecho echo echon onput onputs onputv offput clear gdxin gdxout gdxload declareandload load loaddc loaddcm loaddcr loadm loadr unload call onembeddedcode onembeddedcodes onembeddedcodev offembeddedcode";
+/// What to write in place of a directive that economists use.
+fn instead(name: &str, rest: &str) -> &'static str {
+    let file = rest.split_whitespace().next().unwrap_or_default();
+    match name {
+        "sysinclude" if file.to_ascii_lowercase().starts_with("mpsge") => {
+            ". MPS/GE models are not supported: write the model as an MCP, with a zero profit, a market clearing and an income equation, each matched with its variable"
+        }
+        "sysinclude" | "libinclude" => {
+            ". The include files of GAMS are not part of OpenGAMS: put a copy beside the program and use $batInclude"
+        }
+        "calltool" => ". Use executeTool, or embedded Python code, for what the tool computes",
+        "encrypt" | "decrypt" | "compress" | "decompress" => ". Keep the file as plain text",
+        _ => "",
+    }
+}
 const REFUSED: &str = "calltool clearerror clearerrors compress decompress dollar encrypt escape expose gdxloadall gdxunload hiddencall hiddencalltool hide kill loadfiltered loadfilteredm loadfilteredr loadidx maxcol mincol offexpand offnestcom onexpand onnestcom phantom prefixpath protect purge save scratchfilename setcomps setnames slice splitoption sysinclude terminate use205 use225 version xsave";
 
 // The native worker calls this before solver setup adds its own variables.
@@ -1510,6 +1525,9 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     )?;
                     result.errorlevel = status;
                     result.log.extend(output);
+                    if let Some(hint) = crate::host::utility(status, cmd) {
+                        result.say(hint.into());
+                    }
                 }
                 "include" | "batinclude" | "libinclude" if !job.options.allow_file_io => {
                     return Err(fail(&format!(
@@ -1541,7 +1559,10 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         return Err(Diagnostic::lex(
                             line,
                             col,
-                            format!("Unsupported GAMS directive '${name}'"),
+                            format!(
+                                "Unsupported GAMS directive '${name}'{}",
+                                instead(&name, rest)
+                            ),
                         ));
                     }
                 }

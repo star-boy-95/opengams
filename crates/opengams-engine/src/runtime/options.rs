@@ -131,9 +131,16 @@ impl Runtime<'_> {
                         _ => "True",
                     };
                     if shown != expected && !(key == "solveopt" && shown == "1") {
+                        let instead = if key == "solveopt" {
+                            ". Set the .l and .m of what the solve leaves out to 0 yourself"
+                        } else {
+                            ". Set the upper bounds with x.up"
+                        };
                         return Err(Diagnostic::eval(
                             line,
-                            format!("Option {key} = {shown} is not supported, only {expected}"),
+                            format!(
+                                "Option {key} = {shown} is not supported, only {expected}{instead}"
+                            ),
                         ));
                     }
                     self.settings
