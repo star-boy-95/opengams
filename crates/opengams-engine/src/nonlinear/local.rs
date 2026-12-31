@@ -248,13 +248,9 @@ impl System {
         let endpoint = modes.endpoint.take();
         let mut joint = None;
         if probe.descent.is_none() && !negative && !sampled {
-            let (soft, positive) = if strict {
-                (self.soft_axes(c, at, &face), Vec::new())
-            } else {
-                joint::soften(modes)
-            };
+            let modes = (!strict).then_some(&modes);
             // Only a better point counts, not a search that fails.
-            let found = self.jointly(p, c, at, &face, positive, &soft);
+            let found = self.jointly(p, c, at, &face, modes);
             joint = found.ok().and_then(|(better, _)| better);
             self.time_left()?;
         }
@@ -376,8 +372,7 @@ impl System {
         let at = self.primal(p, &c.primal)?;
         let face = self.face(c, &at);
         if n > FEW && self.is_strict(c, &at, &face) {
-            let soft = self.soft_axes(c, &at, &face);
-            let (better, _) = self.jointly(p, c, &at, &face, Vec::new(), &soft)?;
+            let (better, _) = self.jointly(p, c, &at, &face, None)?;
             return Ok(Ok(better));
         }
         if n > DENSE {
@@ -410,8 +405,7 @@ impl System {
                 return Ok(Ok(probe.descent));
             }
         }
-        let (soft, positive) = joint::soften(modes);
-        let (better, tried) = self.jointly(p, c, &at, &face, positive, &soft)?;
+        let (better, tried) = self.jointly(p, c, &at, &face, Some(&modes))?;
         Ok(match better {
             None if !(all && tried) => Err("too many products of variables"),
             better => Ok(better),
@@ -616,6 +610,39 @@ mod tests {
                         let case = format!("{solver} {n} {factor} {start}: {status} {value}");
                         assert!(status == 7 || (value - least).abs() < 1e-4, "{case}");
                         assert!(n > 17 || solver == "auglag" || status == 2, "{case}");
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn a_saddle_is_found_whatever_the_units_of_its_columns() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        // Columns 1 to 3 leave the origin together if the factor is 5. The
+        // others share terms with them and keep every column there alone.
+        for solver in ["ipopt", "auglag"] {
+            for units in ["1,1,10,0.1,0.1", "10,1,1,0.1,10", "0.1,10,1,1,10"] {
+                for rows in ["", "l(i).. x(i)=e=2*y(i);"] {
+                    for (factor, saddle) in [(5, true), (1, false)] {
+                        let sizes: String = units
+                            .split(',')
+                            .enumerate()
+                            .map(|(i, u)| format!("s('{}')={u}; ", i + 1))
+                            .collect();
+                        let list = if rows.is_empty() { "" } else { ",l(i)" };
+                        let (status, value) = status(format!(
+                            "set i/1*5/; parameter s(i); {sizes}
+                             variables x(i),y(i),z; equations o{list}; x.lo(i)=-9; x.up(i)=9;
+                             o.. z=e=sum(i,power(x(i)/s(i),4))+sqr(x('4')/s('4')*x('2')/s('2'))
+                                 +sqr(x('4')/s('4')*x('1')/s('1'))+sqr(x('5')/s('5')*x('3')/s('3'))
+                                 -{factor}*sqr(x('1')/s('1'))*x('2')/s('2')*x('3')/s('3');
+                             {rows} model m/all/; option nlp={solver}; solve m using nlp min z;"
+                        ));
+                        let case = format!("{solver} {units} {rows} {factor}: {status} {value}");
+                        assert!(status == 7 || saddle == (value < -1e-3), "{case}");
+                        assert!(saddle || status == 2, "{case}");
                     }
                 }
             }

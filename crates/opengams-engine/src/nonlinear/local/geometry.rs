@@ -20,6 +20,8 @@ pub(super) struct Modes {
     /// Residuals within the tolerance are worth something in the objective.
     /// A gain of that size alone does not make the point a saddle.
     pub lenient: bool,
+    /// The directions lead down at a tenth of their length.
+    pub lower: bool,
 }
 
 pub(super) fn dot(a: &[f64], b: &[f64]) -> f64 {

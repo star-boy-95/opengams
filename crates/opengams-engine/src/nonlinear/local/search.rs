@@ -217,7 +217,8 @@ impl System {
                             break;
                         };
                         let value = sign * y[j];
-                        if value > previous + noise {
+                        // Beside a saddle a small rise may come first.
+                        if value > previous + noise && !(modes.lower && power < -3) {
                             complete |= power > -20;
                             if best.is_none() && previous < start {
                                 valley = Some(power);
