@@ -25,6 +25,7 @@ use std::ffi::CString;
 use std::time::Instant;
 
 const TOL: f64 = 1e-6;
+const LOCAL_STEPS: i32 = 200;
 const TOO_FEW: &str = "IPOPT: Problem has too few degrees of freedom.";
 
 pub(crate) fn compile<'a>(
@@ -259,7 +260,7 @@ impl System {
         loop {
             options.iterations = self.limit.iterations.saturating_sub(self.iterations).max(0);
             if local {
-                options.iterations = options.iterations.min(200);
+                options.iterations = options.iterations.min(LOCAL_STEPS);
             }
             options.seconds = self.remaining();
             let c = match &self.part {
@@ -891,7 +892,8 @@ pub(crate) fn solve_from(
             .equations(p, s, &start, row, price)
             .map(Attempt::Final);
     }
-    let result = optimize(&mut system, p, s, &start)?;
+    let warm = automatic && s.kind == "dnlp" && p.ipopt.is_empty() && penalty_start(p, s);
+    let result = optimize(&mut system, p, s, &start, warm)?;
     if system.disputed {
         return Ok(Attempt::Disputed(result));
     }
@@ -953,7 +955,41 @@ pub(crate) fn solve_from(
     })
 }
 
-fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Result<Solution> {
+// An equality defines the loss as a sum of nonnegative deviations.
+// A large initial barrier pushes them off their bounds and can take
+// the search across a kink into a different branch of the equations.
+fn penalty_start(p: &Problem, s: &Solve) -> bool {
+    !s.maximize
+        && p.rows.iter().all(|r| r.sense == "e")
+        && p.rows.iter().any(|r| {
+            let Some(a) = &r.affine else {
+                return false;
+            };
+            let Some(&cost) = a.terms.get(&0) else {
+                return false;
+            };
+            let mut active = false;
+            for (&j, &g) in &a.terms {
+                if j == 0 {
+                    continue;
+                }
+                let col = &p.cols[j];
+                if col.lo != 0. || g.signum() == cost.signum() {
+                    return false;
+                }
+                active |= col.initial <= 1e-6;
+            }
+            active
+        })
+}
+
+fn optimize(
+    system: &mut System,
+    p: &Problem,
+    s: &Solve,
+    start: &[f64],
+    warm: bool,
+) -> Result<Solution> {
     let table = (!stops_early(p))
         .then(|| separable::Table::new(p, system))
         .flatten();
@@ -963,7 +999,16 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
         system.limit.iterations = system.limit.iterations.min(3000);
         system.limit.seconds *= 0.8;
     }
-    let mut c = system.polished(p, start)?;
+    let mut c = if warm && system.limit.iterations > LOCAL_STEPS {
+        let trial = system.candidate(p, start, true)?;
+        if trial.status == 0 || system.remaining() == 0. {
+            trial
+        } else {
+            system.polished(p, start)?
+        }
+    } else {
+        system.polished(p, start)?
+    };
     // IPOPT can stop at an infeasible point only because a large offset
     // of the objective row was not yet matched.
     if c.status == 2
@@ -1109,6 +1154,31 @@ fn solution(
 mod tests {
     use super::*;
     use crate::{Job, run};
+    #[test]
+    fn small_deviations_start_on_the_supplied_side_of_a_kink() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        // There is a second local minimum at x=-1 with loss 0.0008.
+        // On the supplied branch both deviations can vanish at x=5/49.
+        let out = run(&Job {
+            source: "variables x,z; positive variables a,b; equations e,f;
+                x.lo=-1; x.l=0.1;
+                e.. max(0,x)-0.02*x=e=0.1+a-b;
+                f.. z=e=a+0.01*b;
+                option dnlp=conopt; model m /all/; solve m using dnlp min z;"
+                .into(),
+            ..Default::default()
+        });
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"], 2, "{s}");
+        assert_eq!(s["solve_status"], 1, "{s}");
+        assert!(
+            (s["primal"][1].as_f64().unwrap() - 5. / 49.).abs() < 1e-7,
+            "{s}"
+        );
+    }
+
     #[test]
     fn too_many_equations_are_the_reason_of_a_refusal() {
         if !ipopt::available() {
