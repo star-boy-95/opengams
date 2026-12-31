@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Scenario inputs.** OpenGAMS checks `--param` names after reading the program and before executing statements. A typo stops the run before a solve or `execute_unload`. Compile-time commands such as `$call` may already have written files.
+- **Command-line options.** `--gams-arg` now applies `iterlim`, `reslim`, `optcr`, `optca`, `nodlim`, `threads`, `holdfixed`, `savepoint`, `decimals`, `dispwidth`, `solver` and solver choices such as `lp` and `nlp`. This can change results or write solution files. `wdir` and `workdir` select the working folder. An empty or missing folder, `save`, `restart` or an unknown option the model does not use stops the run. Compatibility options without an effect give a notice.
+- **Excel data.** A date in a workbook with the 1904 date system now gives its own serial (44196 for 1 January 2025, previously 45658). An explicit range stops the import if a required formula has no saved result and cannot be computed. Recalculate and save the workbook first. Asking to run macros is an error.
+- **Excel notices.** Check for skipped amounts, empty tables, rows after a gap and occupied cells cleared outside an output table. A notice does not cancel a write.
+- **Listings and JSON.** After includes, solve and display lines can include the original location in brackets, for example `[m.gms:5]`. JSON adds `source_file` and `source_line` alongside the expanded `line`. Readers of listings may need to allow the extra text.
 - `opengams` now depends on `opengams-fast`. On computers without a ready-made engine, `pip` installs a small package without an engine.
 - A solver that you add with `DEFAULT_REGISTRY.register` changes the program to the Python engine if the program names it. The Rust engine ignored it.
 - **`opengams run` with the Rust engine needs less time and memory**, because the engine writes the listing itself. A model with 16,300 equations takes half the computing time and 40 % of the memory. `--json` and `--ogdx` still transfer all values, which now takes less room.
