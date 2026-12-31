@@ -456,13 +456,35 @@ mod tests {
     fn a_fixed_price_may_leave_every_market_in_the_model() {
         // One equation more than free columns. The full steps end at the
         // least squares, where the largest markets miss by more than 1e-6.
-        let fixed = "mk,fm,zp,inc,o/; w.fx('1','lab')=1; w.fx('2','lab')=1; w.fx('3','lab')=1;
-                     solve c using nlp min z";
-        for (leak, right) in [(0., true), (1e-12, false)] {
-            let Some(out) = solve(&countries(fixed, leak)) else {
-                return;
-            };
-            assert_eq!(out[0]["model_status"] == 2, right, "{leak} {}", out[0]);
+        let fixed = "mk,fm,zp,inc,o/; w.fx('1','lab')=1; w.fx('2','lab')=1; w.fx('3','lab')=1;";
+        for option in ["", "option nlp=ipopt;"] {
+            for (leak, right) in [(0., true), (1e-12, false)] {
+                let model = format!("{fixed} {option} solve c using nlp min z");
+                let Some(out) = solve(&countries(&model, leak)) else {
+                    return;
+                };
+                let status = &out[0]["model_status"];
+                assert_eq!(*status == 2, right, "{option} {leak} {status}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_equation_too_many_has_to_hold_like_all_others() {
+        // The last equation contradicts the others by 0.012, a small part of
+        // its terms. With a fixed objective only the equations count.
+        for (off, right) in [("", true), ("+0.012", false)] {
+            for option in ["", "option nlp=ipopt;"] {
+                let Some(out) = solve(&format!(
+                    "variables z,x,y; equations o,a,b,c; x.l=1e10; y.l=1e10; o.. z=e=1;
+                     a.. 2*x+y=e=1e11; b.. x-y=e=2e10; c.. 3*x=e=1.2e11{off}; model m/all/;
+                     {option} solve m using nlp min z;"
+                )) else {
+                    return;
+                };
+                let status = &out[0]["model_status"];
+                assert_eq!(*status == 2, right, "{off} {option} {status}");
+            }
         }
     }
 

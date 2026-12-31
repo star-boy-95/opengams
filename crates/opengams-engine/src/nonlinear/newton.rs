@@ -1047,6 +1047,14 @@ fn answer(p: &Problem, s: &Solve, at: Between, steps: i32) -> Option<Solution> {
     (found.model_status == 2).then_some(found)
 }
 
+/// The answer at a point that meets the equations, or at the solution that
+/// only rounding keeps it from, if the objective is the same at all of them.
+pub(super) fn root_beside(p: &Problem, s: &Solve, x: &[f64]) -> Option<Solution> {
+    crate::proof::constant_objective(p)?;
+    let at = square::settled(p, x, s.line, NEAR)?;
+    answer(p, s, at, 0)
+}
+
 pub(super) fn root_of_system(p: &Problem, at: Between, steps: i32) -> Solution {
     Solution {
         solver: "ipopt".into(),
