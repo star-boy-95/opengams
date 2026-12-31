@@ -736,16 +736,9 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
 /// a function where all quantities are tiny. Repeat it with every
 /// quantity counted by its size. The equations count as written.
 fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, brief: bool, seconds: f64) -> bool {
-    let Some((mut q, factors)) = eased(p, s, &c.primal) else {
+    let Some((mut q, factors, sizes)) = own(p, s, &c.primal, true) else {
         return false;
     };
-    // With powers of two the two models are the same, not only nearly.
-    let each = c.primal.iter().enumerate().skip(1);
-    let each = each.map(|(j, x)| (j, x.abs().log2().round().exp2()));
-    let sizes: Sizes = each.filter(|(_, u)| u.is_normal()).collect();
-    if change_units(&mut q, &c.primal, &sizes).is_none() {
-        return false;
-    }
     let unit = |j: usize| sizes.get(&j).copied().unwrap_or(1.);
     let mut own = Candidate {
         primal: c
@@ -809,12 +802,25 @@ fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, brief: bool, seconds: f64
     matches!(verdict, Ok((2, 1, _))) && far <= SAME && stated(p, s, &c.primal)
 }
 
-/// Levels of 1e11 have no digits left for an absolute tolerance of 1e-6.
-/// A row may miss by what the last digits of its levels move it. The full
-/// slopes count, so a large term that cancels in the row excuses nothing.
-/// Such a row is divided until the usual tolerance is this miss. The
-/// result has the factor of every row that is an equation or inequality.
-fn eased(p: &Problem, s: &Solve, x: &[f64]) -> Option<(Problem, Vec<f64>)> {
+/// The model with every column counted in its own unit and every row by the
+/// size of its terms. The factor of every equation or inequality is there
+/// as well. With powers of two it is the same model, not only nearly.
+///
+/// A tolerance of 1e-6 is nothing for levels of 1e11, which have no such
+/// digits, and everything for x*y =e= 0 at x = y = 1e-9. Measured by its
+/// terms, x*y never meets that row unless one of them is 0. The full slopes
+/// count: a large term that cancels in the row excuses nothing.
+fn own(p: &Problem, s: &Solve, x: &[f64], small: bool) -> Option<(Problem, Vec<f64>, Sizes)> {
+    let power = |v: f64| v.log2().round().exp2();
+    let sizes: Sizes = x
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(j, x)| (j, power(x.abs())))
+        .filter(|(_, u)| u.is_normal() && (small || *u > 1.))
+        .collect();
+    let mut q = p.clone();
+    change_units(&mut q, x, &sizes)?;
     let own = ObjectiveScale::divided(p, 1.).map(|scale| scale.row);
     let mut system = System::new(p, s).ok()?;
     let mut slopes = vec![0.; system.problem.jacobian.len()];
@@ -825,19 +831,27 @@ fn eased(p: &Problem, s: &Solve, x: &[f64]) -> Option<(Problem, Vec<f64>)> {
     for (&[i, j], v) in system.problem.jacobian.iter().zip(&slopes) {
         size[i as usize] += (v * x[j as usize]).abs();
     }
-    let mut q = p.clone();
     let mut factors = vec![1.; size.len()];
     let rows = q
         .rows
         .iter_mut()
         .enumerate()
         .filter(|(_, r)| r.sense != "n");
-    for ((i, row), (size, factor)) in rows.zip(size.iter().zip(&mut factors)) {
+    for ((i, row), (&size, factor)) in rows.zip(size.iter().zip(&mut factors)) {
         let miss = DIGITS * f64::EPSILON * size;
-        if own == Some(i) || miss <= super::TOL {
+        let wanted = if own == Some(i) || size == 0. {
+            1.
+        } else if miss > super::TOL {
+            super::TOL / miss
+        } else if small && size < 1. {
+            1. / size
+        } else {
+            1.
+        };
+        if wanted == 1. {
             continue;
         }
-        *factor = (super::TOL / miss).log2().floor().exp2();
+        *factor = power(wanted);
         if !factor.is_normal() {
             return None;
         }
@@ -857,16 +871,32 @@ fn eased(p: &Problem, s: &Solve, x: &[f64]) -> Option<(Problem, Vec<f64>)> {
             row.folded = times(&row.folded);
         }
     }
-    Some((q, factors))
+    Some((q, factors, sizes))
 }
 
-/// Do the rows hold in the units of the model, by the usual check?
+/// Do the rows hold in the units of the model, by the usual check, and are
+/// they the rows that the solver sees? Only levels above 1 are divided for
+/// the second question. Their rounding alone would exceed its limits.
 fn stated(p: &Problem, s: &Solve, x: &[f64]) -> bool {
     let inspect = || System::new(p, s)?.inspect(p, x);
-    match inspect() {
-        Ok(Some(check)) => check.collected && matches!(check.written, Ok(true)),
-        _ => false,
+    let Ok(Some(check)) = inspect() else {
+        return false;
+    };
+    if !check.collected || !matches!(check.written, Ok(true)) {
+        return false;
     }
+    let Some((mut q, _, sizes)) = own(p, s, x, false) else {
+        return false;
+    };
+    let unit = |j: usize| sizes.get(&j).copied().unwrap_or(1.);
+    let mut y: Vec<_> = x.iter().enumerate().map(|(j, x)| x / unit(j)).collect();
+    if x[0].abs() > 1.
+        && let Some(scale) = ObjectiveScale::divided(&q, x[0].abs())
+    {
+        y[0] *= scale.factor;
+        scale.apply(&mut q);
+    }
+    super::as_written(&q, s, &y).unwrap_or(false)
 }
 
 /// The objective that its definition gives, to the last digit.
