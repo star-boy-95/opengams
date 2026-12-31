@@ -1027,7 +1027,7 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
         ..part
     };
     // Every search has its turn before IPOPT uses the rest of the limits.
-    for (next, again) in [(longer, true), (whole, false)] {
+    for (next, again) in [(longer, !system.graph.quadratic()), (whole, false)] {
         if !paused || !matches!(c.status, 5 | -1 | -4 | -5) {
             break;
         }
@@ -1045,7 +1045,8 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
         system.limit = next;
         if system.remaining() > 0. && system.iterations < next.iterations {
             // Whether IPOPT finds an answer in the end depends on its whole
-            // path, so the second turn repeats the first and goes on.
+            // path, so the second turn repeats the first and goes on. On a
+            // quadratic model it is quicker from here.
             let from = if again { start.to_vec() } else { c.primal };
             c = system.polished(p, &from)?;
         }
