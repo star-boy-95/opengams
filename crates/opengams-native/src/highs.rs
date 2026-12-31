@@ -79,6 +79,72 @@ fn output<T>(values: &mut [T]) -> *mut T {
     }
 }
 
+/// The bit of the rule "aggregator" in the option `presolve_rule_off`.
+const AGGREGATOR: i32 = 1 << 12;
+/// Entries that this rule may change before it takes about five seconds.
+const SLOW: usize = 30_000_000;
+/// Fewer entries in a row are never slow.
+const LONG: usize = 100;
+/// The rule stops at blocks with more gaps, because they would fill in.
+const GAPS: usize = 8;
+
+/// Whether rows with nearly the same columns, as in a complete input-output
+/// table, form blocks so large that the aggregator takes minutes. It
+/// replaces one row after the other in all others, and looks at the clock
+/// only every 1024 replacements. The simplex method needs a second for such
+/// a model.
+fn has_large_blocks(p: &Linear) -> bool {
+    // Every row is compared with the first one of each block. If most rows
+    // differ, that would take longer than the solve.
+    let mut steps = 10_000_000 + 20 * p.values.len();
+    find_large_blocks(p, &mut steps) == Some(true)
+}
+
+/// None if the steps do not suffice.
+fn find_large_blocks(p: &Linear, steps: &mut usize) -> Option<bool> {
+    let row = |i: usize| &p.indices[p.starts[i] as usize..p.starts[i + 1] as usize];
+    let mut rows: Vec<_> = (0..p.row_lower.len())
+        .filter(|&i| row(i).len() >= LONG)
+        .collect();
+    // The longest rows make the slowest blocks.
+    rows.sort_by_key(|&i| std::cmp::Reverse(row(i).len()));
+    let mut work = 0usize;
+    let mut marks = vec![usize::MAX; p.cost.len()];
+    while let Some(&first) = rows.first() {
+        let size = row(first).len();
+        *steps = steps.checked_sub(size)?;
+        for &j in row(first) {
+            marks[j as usize] = first;
+        }
+        let mut count = 0;
+        let mut others = Vec::with_capacity(rows.len());
+        for &i in &rows {
+            // Its own columns and those that only the first row has.
+            let mut own = 0;
+            let mut seen = 0;
+            for &j in row(i) {
+                seen += 1;
+                own += usize::from(marks[j as usize] != first);
+                if own > GAPS {
+                    break;
+                }
+            }
+            *steps = steps.checked_sub(seen)?;
+            if own <= GAPS && size + 2 * own <= row(i).len() + GAPS {
+                count += 1;
+            } else {
+                others.push(i);
+            }
+        }
+        rows = others;
+        work = work.saturating_add((count * size).saturating_mul(count.min(size)));
+        if work >= SLOW {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// Before 1.16 all instances share one scheduler, so they take turns.
 #[cfg(not(has_highs_thread_scheduler))]
 static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -185,6 +251,9 @@ fn load(p: &Linear, limits: &Limits) -> Result<Loaded> {
                 c"presolve".as_ptr(),
                 c"off".as_ptr(),
             ))?;
+        } else if has_large_blocks(p) {
+            let key = c"presolve_rule_off".as_ptr();
+            ok(Highs_setIntOptionValue(ptr, key, AGGREGATOR))?;
         }
     }
     // SAFETY: Linear::validate checked every length, i32 conversion, CSR
@@ -325,5 +394,91 @@ impl Loaded {
             iterations,
             nodes,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// x(i) = sum(j, a(i,j)*x(j)) + 1 in blocks, with some gaps in each row.
+    fn table(n: usize, blocks: usize, gaps: usize) -> Linear {
+        let all = n * blocks;
+        let mut p = Linear {
+            cost: vec![1.; all],
+            lower: vec![0.; all],
+            upper: vec![100.; all],
+            integer: vec![0; all],
+            row_lower: vec![1.; all],
+            row_upper: vec![1.; all],
+            starts: vec![0],
+            ..Default::default()
+        };
+        for i in 0..all {
+            let start = i / n * n;
+            for j in (start..start + n).filter(|j| i == *j || (i + n - j) % n > gaps) {
+                let a = (0.3 + ((i * 7 + j * 13) % 11) as f64 / 20.) / n as f64;
+                p.indices.push(j as i32);
+                p.values.push(f64::from(i == j) - a);
+            }
+            p.starts.push(p.indices.len() as i32);
+        }
+        p
+    }
+
+    #[test]
+    fn only_large_complete_blocks_are_slow() {
+        assert!(!has_large_blocks(&table(250, 1, 0)));
+        assert!(has_large_blocks(&table(400, 1, 0)));
+        assert!(has_large_blocks(&table(400, 1, 2)));
+        assert!(!has_large_blocks(&table(400, 1, 40)));
+        // Several blocks add up, wherever they are.
+        assert!(has_large_blocks(&table(250, 2, 0)));
+        assert!(!has_large_blocks(&table(20, 100, 0)));
+    }
+
+    /// Adds rows of the same length, each with other columns.
+    fn with_different_rows(mut p: Linear, count: usize) -> Linear {
+        let n = p.cost.len();
+        for i in 0..count {
+            let first = i * 37 % n;
+            let mut columns: Vec<_> = (0..LONG).map(|k| ((first + k * 3) % n) as i32).collect();
+            columns.sort_unstable();
+            p.indices.extend(columns);
+            p.values.extend([1.; LONG]);
+            p.starts.push(p.indices.len() as i32);
+            p.row_lower.push(0.);
+            p.row_upper.push(f64::INFINITY);
+        }
+        p
+    }
+
+    #[test]
+    fn the_search_for_blocks_has_a_limit() {
+        // Rows that all differ make it quadratic.
+        let p = with_different_rows(table(20, 200, 0), 3000);
+        let mut steps = 100_000_000;
+        assert_eq!(find_large_blocks(&p, &mut steps), Some(false));
+        let all = 100_000_000 - steps;
+        assert!(all > 20 * p.values.len(), "{all}");
+        let mut steps = 10 * p.values.len();
+        assert_eq!(find_large_blocks(&p, &mut steps), None);
+        // They do not hide a large block of longer rows.
+        let p = with_different_rows(table(400, 1, 0), 3000);
+        let mut steps = 2 * p.values.len();
+        assert_eq!(find_large_blocks(&p, &mut steps), Some(true));
+    }
+
+    #[test]
+    fn a_complete_table_does_not_exceed_its_time() {
+        let p = table(500, 1, 0);
+        let limits = Limits {
+            time: Some(20.),
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let found = p.solve(&limits).unwrap();
+        assert_eq!(found.status, 7);
+        assert!(start.elapsed().as_secs() < 20);
     }
 }
