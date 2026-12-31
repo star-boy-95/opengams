@@ -8,6 +8,12 @@ use super::{
 use crate::generate::Problem;
 use crate::random::Generator;
 
+/// A scale from which on the units of the model matter for the search.
+const WIDE: f64 = 1e3;
+
+/// Rounds for the scales. Every round passes them on by one equation.
+const ROUNDS: usize = 5000;
+
 type Search<T> = Result<T, Stop>;
 type Step = Option<Vec<f64>>;
 
@@ -287,6 +293,52 @@ impl<'a> Newton<'a> {
         }
         Some(())
     }
+    /// Scales with which every slope is near 1 and the largest row value,
+    /// too. The slopes of one column can belong to quantities in dollars and
+    /// to prices per dollar, so the largest one says little. None if no
+    /// column needs them.
+    fn units(&mut self, x: &[f64]) -> Option<()> {
+        let (values, grads) = self.raw(x)?;
+        let n = x.len();
+        let mut place = vec![(0., 0.); n];
+        let mean = |(total, count): (f64, f64)| if count > 0. { total / count } else { 0. };
+        // Logarithms, so that sums stand for products.
+        let (mut cs, mut rs) = (vec![0.; n], vec![0.; n]);
+        for _ in 0..ROUNDS {
+            let mut change = 0f64;
+            place.fill((0., 0.));
+            for (row, s) in grads.iter().zip(&mut rs) {
+                let each = row.iter().map(|&(j, g)| g.abs().ln() + cs[j]);
+                *s = -mean(each.fold((0., 0.), |(sum, k), v| (sum + v, k + 1.)));
+                for &(j, g) in row {
+                    place[j].0 += g.abs().ln() + *s;
+                    place[j].1 += 1.;
+                }
+            }
+            for (c, &p) in cs.iter_mut().zip(&place) {
+                let to = -mean(p);
+                change = change.max((to - *c).abs());
+                *c = to;
+            }
+            if change < 1e-3 {
+                break;
+            }
+        }
+        let largest = |i: f64, (v, s): (&f64, &f64)| i.max(v.abs().ln() + s);
+        let size = values.iter().zip(&rs).fold(f64::NEG_INFINITY, largest);
+        let size = if size.is_finite() { size } else { 0. };
+        let all = || cs.iter().map(|c| c + size);
+        let widest = all().fold(0f64, |m, c| m.max(c.abs()));
+        if widest < WIDE.ln() || !widest.is_finite() {
+            return None;
+        }
+        self.cs = all().map(|c| c.clamp(-300., 300.).exp()).collect();
+        self.rs = rs
+            .iter()
+            .map(|s| (s - size).clamp(-300., 300.).exp())
+            .collect();
+        Some(())
+    }
     fn at(&self, x: Vec<f64>, prox: Option<(f64, &[f64])>) -> Option<Point> {
         let (mut f, mut jac) = self.raw(&x)?;
         let mut phi = Vec::with_capacity(x.len());
@@ -425,6 +477,15 @@ impl<'a> Newton<'a> {
         }
         Ok(solution)
     }
+    /// The solution with the columns at a bound that this point has there.
+    fn confirmed(&mut self, x: Vec<f64>) -> Search<Step> {
+        if let Some(y) = self.polish(x)? {
+            return Ok(Some(y));
+        }
+        let near = crate::nonlinear::newton::NEAR;
+        let at = crate::nonlinear::complementarity::settled(self.p, &self.polished, 0, near);
+        Ok(at.map(|at| at.x))
+    }
     fn descend(&mut self, x: &[f64], prox: Option<(f64, &[f64])>) -> Search<(Step, Option<Point>)> {
         let Some(mut p) = self.at(x.to_vec(), prox) else {
             return Ok((None, None));
@@ -439,7 +500,7 @@ impl<'a> Newton<'a> {
                 }
                 if p.merit < (1e-2 * n as f64).min(1e-2 * polished) {
                     polished = p.merit;
-                    if let Some(y) = self.polish(p.x.clone())? {
+                    if let Some(y) = self.confirmed(p.x.clone())? {
                         return Ok((Some(y), Some(p)));
                     }
                     if certificate::undecided(self.p, &self.polished) {
@@ -566,6 +627,27 @@ pub(super) struct End {
     /// tolerance in the units of the search, the point is no evidence that
     /// the model has none, however far its equations are from holding.
     pub violated: bool,
+}
+
+/// The solution that the search finds in units in which the slopes are near
+/// 1, with the number of steps to it. None if the units of the model are as
+/// good, or if it finds none.
+pub(super) fn in_units(p: &Problem, x: &[f64], budget: Budget) -> Option<(Vec<f64>, i32)> {
+    let mut search = Newton::new(p, x.to_vec(), budget)?;
+    let start: Vec<_> = search.cols.iter().map(|&j| x[j]).collect();
+    search.units(&start)?;
+    let found = search.descend(&start, None).ok()?.0?;
+    // What rounding leaves of a quantity that is zero, as in a market
+    // without trade, is large beside the other terms of its equation.
+    let mut clean = found.clone();
+    for (&j, c) in search.cols.iter().zip(&search.cs) {
+        let near = |bound: f64| (found[j] - bound).abs() < 1e-12 * c;
+        if let Some(bound) = [p.cols[j].lo, p.cols[j].up].into_iter().find(|&b| near(b)) {
+            clean[j] = bound;
+        }
+    }
+    let solved = certificate::solved(p, &clean);
+    Some((if solved { clean } else { found }, search.budget.iterations))
 }
 
 pub(super) fn candidate(p: &Problem, x: Vec<f64>, budget: Budget) -> Option<End> {

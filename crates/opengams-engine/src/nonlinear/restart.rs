@@ -57,10 +57,18 @@ pub(crate) fn solve_with_restarts(
     // A restart of a large system must not displace a root already
     // found by Newton on the original start.
     let restart = newton.solution.is_none() || p.cols.len().max(p.rows.len()) <= SMALL;
-    let result = if used > 0.01 * seconds {
+    let steps = p.options.get("iterlim").copied().unwrap_or(100_000.);
+    let enough = newton.solution.as_ref();
+    let enough = enough.map(|found| super::newton::enough(found.refined));
+    let result = if enough.is_some() || used > 0.01 * seconds {
         let mut rest = p.clone();
-        rest.options
-            .insert("reslim".into(), (seconds - used).max(0.));
+        let mut left = (seconds - used).max(0.);
+        if let Some((most, share)) = enough {
+            left = left.min(share * seconds);
+            let steps = steps.min(f64::from(most));
+            rest.options.insert("iterlim".into(), steps);
+        }
+        rest.options.insert("reslim".into(), left);
         general(&rest, s, second, targets, restart)
     } else {
         general(p, s, second, targets, restart)

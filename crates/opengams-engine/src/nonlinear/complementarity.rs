@@ -2,12 +2,16 @@
 //! Minimize distance-to-bound times slack, then solve the implied
 //! square system with active variables fixed exactly at their bounds.
 //! Neither auxiliary problem is used to certify the original model.
+use super::between::{self, Between};
 use super::{Instant, System, newton};
 use crate::algebra::{Affine, Step};
 use crate::arithmetic::Op;
 use crate::ast::Solve;
 use crate::error::Result;
-use crate::generate::{Column, Problem, Row, residual::Evaluation};
+use crate::generate::{
+    Column, Problem, Row,
+    residual::{Evaluation, ulp},
+};
 use crate::mcp::certificate;
 
 fn auxiliary(p: &mut Problem, name: &str, lo: f64, initial: f64) -> usize {
@@ -115,6 +119,8 @@ fn gap(p: &Problem, x: &[f64], line: usize) -> (Problem, Option<usize>) {
 
 type Active = Vec<(usize, bool)>;
 
+/// Rounds in which a refined solution may put columns at their bound.
+const ROUNDS: usize = 5;
 /// How often the refinement may choose the columns at a bound.
 const CHOICES: usize = 20;
 
@@ -131,6 +137,19 @@ fn at_bound(cols: &[Column], r: &Row, x: &[f64], at: &Evaluation) -> Option<(usi
     let goal = x[j] - r.accurate(x, at) / if norm == 0. { 1. } else { norm };
     let v = &cols[j];
     (goal <= v.lo || goal >= v.up).then_some((j, goal <= v.lo))
+}
+
+/// The same where the last digits of the levels can make up the value of the
+/// row. Then the value says nothing, and the column stays where it is.
+fn held(cols: &[Column], r: &Row, x: &[f64], at: &Evaluation) -> Option<(usize, bool)> {
+    let j = r.pair?;
+    let each = at.gradient.iter();
+    let rounding: f64 = each.map(|(&k, g)| g.abs() * ulp(x[k])).sum();
+    if r.accurate(x, at).abs() > 2. * rounding {
+        return at_bound(cols, r, x, at);
+    }
+    let v = &cols[j];
+    (x[j] <= v.lo || x[j] >= v.up).then_some((j, x[j] <= v.lo))
 }
 
 /// Whether a solution is too rough to count in the units of the model.
@@ -233,6 +252,115 @@ pub(crate) fn refined(p: &Problem, x: &[f64], line: usize) -> Option<(Vec<f64>, 
     newton::moved(&root, x).then_some((root, steps))
 }
 
+/// The point if it is a solution, or the solution beside it that only
+/// rounding keeps it from, as in units in which the last digit of a level is
+/// more than the tolerance. The columns at a bound stay there.
+pub(crate) fn settled(p: &Problem, x: &[f64], line: usize, near: f64) -> Option<Between> {
+    if certificate::solved(p, x) {
+        return Some(Between::plain(x.to_vec()));
+    }
+    if x.len() != p.cols.len() {
+        return None;
+    }
+    let mut at = x.to_vec();
+    let mut fixed: Vec<_> = p.cols.iter().map(|v| v.lo == v.up).collect();
+    let mut rows = Vec::with_capacity(p.rows.len());
+    for r in &p.rows {
+        if r.pair.is_some_and(|j| fixed[j]) {
+            continue;
+        }
+        let here = r.evaluate(x)?;
+        if let Some((j, lower)) = held(&p.cols, r, x, &here) {
+            at[j] = if lower { p.cols[j].lo } else { p.cols[j].up };
+            fixed[j] = true;
+        } else {
+            rows.push((r, here));
+        }
+    }
+    for _ in 0..ROUNDS {
+        // Nothing determines the price in a market without trade, within
+        // some range. Such a column stays, too.
+        let mut known = fixed.clone();
+        for (_, here) in &rows {
+            for (&j, _) in here.gradient.iter().filter(|(_, g)| **g != 0.) {
+                known[j] = true;
+            }
+        }
+        let mut q = Problem {
+            cols: p.cols.clone(),
+            options: p.options.clone(),
+            ..Problem::default()
+        };
+        for (j, v) in q.cols.iter_mut().enumerate() {
+            if fixed[j] || !known[j] {
+                (v.lo, v.up) = (at[j], at[j]);
+            }
+        }
+        let each: Vec<_> = rows.iter().map(|(r, _)| *r).collect();
+        let found = between::beside(&q, &each, line, &at, near)?;
+        let out = found.outside(p);
+        if out.is_empty() {
+            return certificate::solved(&found.model(p), &found.x).then_some(found);
+        }
+        // Where a column and its row are both zero, rounding decides on
+        // which side of the bound it ends.
+        for (j, bound) in out {
+            at[j] = bound;
+            fixed[j] = true;
+        }
+        rows.retain(|(r, _)| r.pair.is_none_or(|j| !fixed[j]));
+    }
+    None
+}
+
+/// The solution that Newton's steps reach if they choose the columns at a
+/// bound anew at every root, until the choice agrees with the root that it
+/// leads to. None if that takes many choices or one of them has no root.
+pub(crate) fn chosen(p: &Problem, start: &[f64], line: usize) -> Option<(Vec<f64>, i32)> {
+    let free = |j: usize| p.cols[j].lo != p.cols[j].up;
+    let started = Instant::now();
+    let seconds = 0.15 * p.options.get("reslim").copied().unwrap_or(60.);
+    let (mut at, mut steps, mut last) = (start.to_vec(), 0, None);
+    for _ in 0..CHOICES {
+        let mut held = Vec::new();
+        let mut rows = Vec::with_capacity(p.rows.len());
+        for r in p.rows.iter().filter(|r| r.pair.is_none_or(free)) {
+            match self::held(&p.cols, r, &at, &r.evaluate(&at)?) {
+                Some(bound) => held.push(bound),
+                None => rows.push(r),
+            }
+        }
+        if last.as_ref() == Some(&held) {
+            return settled(p, &at, line, newton::NEAR).map(|at| (at.x, steps));
+        }
+        let left = seconds - started.elapsed().as_secs_f64();
+        if rows.is_empty() || left <= 0. {
+            return None;
+        }
+        let mut q = Problem {
+            cols: p.cols.clone(),
+            options: p.options.clone(),
+            ..Problem::default()
+        };
+        // Newton's method takes a part of this limit.
+        let limit = f64::from(newton::SHARE) * left;
+        q.options.insert("reslim".into(), limit);
+        // A column that leaves its range belongs at the bound next time.
+        for j in rows.iter().filter_map(|r| r.pair) {
+            (q.cols[j].lo, q.cols[j].up) = (f64::NEG_INFINITY, f64::INFINITY);
+        }
+        for &(j, lower) in &held {
+            at[j] = if lower { p.cols[j].lo } else { p.cols[j].up };
+            (q.cols[j].lo, q.cols[j].up) = (at[j], at[j]);
+        }
+        last = Some(held);
+        let (root, more) = newton::nearest(&q, rows, line, at)?;
+        at = root;
+        steps += more;
+    }
+    None
+}
+
 fn reduced(p: &Problem, x: &[f64]) -> Option<(Problem, Active)> {
     let mut q = system(p, x);
     let mut active = vec![];
@@ -306,8 +434,8 @@ pub(crate) fn candidate(
             break;
         };
         let fixed = q.cols.iter().map(|v| v.initial).collect::<Vec<_>>();
-        if certificate::solved(p, &fixed) {
-            return Ok((fixed, 1, iterations, false));
+        if let Some(at) = settled(p, &fixed, s.line, newton::NEAR) {
+            return Ok((at.x, 1, iterations, false));
         }
         points.push(fixed);
         if q.rows.is_empty()
@@ -381,6 +509,92 @@ mod tests {
             });
             let s = &out["solves"][0];
             assert_eq!(s["model_status"], status, "{row} {solver}: {out}");
+        }
+    }
+
+    #[test]
+    fn a_market_without_trade_does_not_keep_the_others_from_being_confirmed() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // Nothing is sold in the second market. So its price can lie anywhere
+        // from 5 to the cost there. At the cost itself, flow and slack are
+        // both zero.
+        let u = 1e12;
+        let p = crate::nonlinear::newton::tests::problem(
+            &format!(
+                "set j /1*3/; parameter c(j) /1 50,2 5,3 60/, d(j) /1 0.37,2 1,3 0.41/, t(j) /1 3,2 3,3 4/;
+                 positive variables s,r,q(j),p(j),x(j); equations es,fs,fd(j),ed(j),fx(j);
+                 es.. s =g= sum(j,x(j)); fs.. 2+0.3*s/{u} =g= r; ed(j).. x(j) =g= q(j);
+                 fd(j).. p(j) =g= c(j)-d(j)*q(j)/{u}; fx(j).. r+t(j) =g= p(j);
+                 model test /es.r,fs.s,fd.q,ed.p,fx.x/;"
+            ),
+            "mcp",
+        );
+        let supply = (45. / 0.37 + 54. / 0.41) / (1. + 0.3 / 0.37 + 0.3 / 0.41);
+        let r = 2. + 0.3 * supply;
+        let (one, three) = ((47. - r) / 0.37 * u, (56. - r) / 0.41 * u);
+        for (price, flow) in [(9., 0.), (r + 3., 1e-14), (r + 3., 0.)] {
+            let mut seen = std::collections::HashMap::new();
+            let x: Vec<_> = p
+                .cols
+                .iter()
+                .map(|v| {
+                    let k = seen.entry(v.name.clone()).or_insert(0);
+                    *k += 1;
+                    match (v.name.as_str(), *k) {
+                        ("s", _) => supply * u,
+                        ("r", _) => r,
+                        ("p", 1) => r + 3.,
+                        ("p", 2) => price,
+                        ("p", _) => r + 4.,
+                        (_, 1) => one,
+                        ("x", 2) => flow,
+                        (_, 2) => 0.,
+                        _ => three,
+                    }
+                })
+                .collect();
+            assert!(!crate::mcp::certificate::solved(&p, &x));
+            let at = super::settled(&p, &x, 1, 1e-6).unwrap();
+            assert!(at.refined());
+            for (a, b) in at.x.iter().zip(&x) {
+                assert!((a - b).abs() <= 1e-9 * b.abs().max(1.), "{a} {b}");
+            }
+            // No solution lies beside a point with another price.
+            let wrong: Vec<_> = x.iter().map(|v| v * (1. + 1e-5)).collect();
+            assert!(super::settled(&p, &wrong, 1, 1e-6).is_none());
+        }
+    }
+
+    #[test]
+    fn a_long_model_with_a_binding_lower_bound_takes_a_few_choices() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The interest rate is zero at first. Where the rule holds instead
+        // from the start, the root of the equations is far away.
+        for unit in ["1e-3", "1", "1e6"] {
+            let p = crate::nonlinear::newton::tests::problem(
+                &format!(
+                    "set t /1*200/; variables x(t),p(t),i(t); equations is(t),pc(t),rule(t);
+                     i.lo(t)=0; i.l(t)=0.01*{unit};
+                     is(t).. x(t) =e= x(t+1)-(i(t)-p(t+1)-{unit}*(0.01-0.035*0.8**(ord(t)-1)))/1.5;
+                     pc(t).. p(t) =e= 0.99*p(t+1)+0.12*x(t);
+                     rule(t).. i(t) =g= 0.01*{unit}+1.6*p(t)+0.125*x(t);
+                     model test /is.x,pc.p,rule.i/;"
+                ),
+                "mcp",
+            );
+            let start: Vec<_> = p.cols.iter().map(|v| v.initial).collect();
+            let (x, _) = super::chosen(&p, &start, 1).unwrap();
+            assert!(crate::mcp::certificate::solved(&p, &x));
+            let zeros = p
+                .cols
+                .iter()
+                .zip(&x)
+                .filter(|(v, x)| v.lo == 0. && **x == 0.);
+            assert!((1..30).contains(&zeros.count()));
         }
     }
 }
