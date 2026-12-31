@@ -6,7 +6,7 @@ mod threads;
 use self::api::{Api, Ptr, api};
 pub(crate) use self::threads::Session;
 use crate::Result;
-use crate::nonlinear::{Candidate, Evaluate, Options, Problem, Setting};
+use crate::nonlinear::{AT_ROUNDING, Candidate, Evaluate, Options, Problem, Setting};
 use std::ffi::CString;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -45,9 +45,53 @@ struct Context<'a> {
     scratch: Vec<f64>,
     started: Instant,
     seconds: f64,
+    tol: f64,
     iterations: i32,
     regularization: f64,
     failed: bool,
+    rounding: Option<Rounding>,
+}
+
+/// What rounding does to the rows at the last point with derivatives.
+#[derive(Default)]
+struct Rounding {
+    /// Points of the last values and of the last derivatives.
+    at: [Vec<f64>; 2],
+    values: Vec<f64>,
+    /// For every row the sum of its slopes times its levels.
+    sizes: Vec<f64>,
+    /// Iterations in a row that ended there.
+    count: u8,
+    reached: bool,
+}
+
+impl Rounding {
+    /// Units of the last digit that the terms of a row may add up to.
+    const DIGITS: f64 = 16.;
+
+    fn slopes(&mut self, p: &Problem, x: &[f64], jacobian: &[f64]) {
+        self.sizes.clear();
+        self.sizes.resize(p.row_lower.len(), 0.);
+        for (&[i, j], v) in p.jacobian.iter().zip(jacobian) {
+            self.sizes[i as usize] += (v * x[j as usize]).abs();
+        }
+        self.at[1].clear();
+        self.at[1].extend(x);
+    }
+
+    /// Whether some row misses the tolerance, and all by no more than the
+    /// rounding of their levels.
+    fn holds(&self, p: &Problem, violation: f64, tol: f64) -> bool {
+        let miss = |size: f64| Self::DIGITS * f64::EPSILON * size;
+        let most = self.sizes.iter().fold(0f64, |a, &v| a.max(v));
+        let limits = p.row_lower.iter().zip(&p.row_upper);
+        let mut each = self.values.iter().zip(limits).zip(&self.sizes);
+        violation > tol
+            && violation <= miss(most)
+            && !self.values.is_empty()
+            && self.at[0] == self.at[1]
+            && each.all(|((v, (lo, up)), size)| (lo - v).max(v - up) <= tol.max(miss(*size)))
+    }
 }
 
 // SAFETY invariant shared by the following callbacks: after creation the
@@ -100,11 +144,22 @@ impl Context<'_> {
             }
             Request::Rows => {
                 let len = p.row_lower.len();
-                (len, self.eval.constraints(x, &mut self.scratch[..len]))
+                let ok = self.eval.constraints(x, &mut self.scratch[..len]);
+                if let Some(r) = &mut self.rounding {
+                    r.values.clear();
+                    r.values.extend(&self.scratch[..len]);
+                    r.at[0].clear();
+                    r.at[0].extend(x);
+                }
+                (len, ok)
             }
             Request::Jacobian => {
                 let len = p.jacobian.len();
-                (len, self.eval.jacobian(x, &mut self.scratch[..len]))
+                let ok = self.eval.jacobian(x, &mut self.scratch[..len]);
+                if let Some(r) = &mut self.rounding {
+                    r.slopes(p, x, &self.scratch[..len]);
+                }
+                (len, ok)
             }
             Request::Hessian(lambda) => {
                 let lambda = if p.row_lower.is_empty() {
@@ -233,12 +288,12 @@ unsafe extern "C" fn hessian(
     }
 }
 unsafe extern "C" fn progress(
-    _: i32,
+    mode: i32,
     k: i32,
     _: f64,
-    _: f64,
-    _: f64,
-    _: f64,
+    violation: f64,
+    slope: f64,
+    barrier: f64,
     _: f64,
     reg: f64,
     _: f64,
@@ -251,6 +306,17 @@ unsafe extern "C" fn progress(
         callback(data, |c| {
             c.iterations = k;
             c.regularization = reg;
+            // All that is left to do is out of reach for these levels.
+            let settled = mode == 0 && slope <= c.tol && barrier <= 10. * c.tol;
+            let tol = c.tol;
+            if let Some(r) = &mut c.rounding {
+                let here = settled && r.holds(c.problem, violation, tol);
+                r.count = if here { r.count + 1 } else { 0 };
+                r.reached = r.count == 2;
+                if r.reached {
+                    return false;
+                }
+            }
             c.started.elapsed().as_secs_f64() < c.seconds
         })
     }
@@ -450,9 +516,11 @@ pub(super) fn run(
         scratch: vec![0.; n.max(m).max(p.jacobian.len()).max(p.hessian.len())],
         started: Instant::now(),
         seconds: options.seconds,
+        tol: options.tol,
         iterations: 0,
         regularization: 0.,
         failed: false,
+        rounding: options.hand_over.then(Rounding::default),
     };
     // SAFETY: each output buffer and the unique callback context remain
     // valid for this entire synchronous call. The handle is freed on return.
@@ -472,8 +540,9 @@ pub(super) fn run(
         return Err("IPOPT callback failed");
     }
     multipliers.truncate(m);
+    let reached = ctx.rounding.is_some_and(|r| r.reached);
     Ok(Candidate {
-        status,
+        status: if reached { AT_ROUNDING } else { status },
         primal,
         multipliers,
         lower_dual,

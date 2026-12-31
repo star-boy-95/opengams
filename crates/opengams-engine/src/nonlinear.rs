@@ -141,6 +141,8 @@ pub(crate) struct System {
     /// Do without the dense search for descent, and note where it is due.
     brief: bool,
     postponed: bool,
+    /// The search may end where only rounding is left.
+    hand_over: bool,
     line: usize,
 }
 
@@ -249,6 +251,7 @@ impl System {
             elsewhere: false,
             brief: false,
             postponed: false,
+            hand_over: false,
             line: s.line,
         })
     }
@@ -263,6 +266,7 @@ impl System {
     ) -> Result<Candidate> {
         let mut options = self.limit;
         options.local = local;
+        options.hand_over = self.hand_over && !local;
         loop {
             options.iterations = self.limit.iterations.saturating_sub(self.iterations).max(0);
             if local {
@@ -993,7 +997,17 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
         system.limit.iterations = system.limit.iterations.min(3000);
         system.limit.seconds *= 0.8;
     }
+    system.hand_over = !stops_early(p);
     let mut c = system.polished(p, start)?;
+    system.hand_over = false;
+    let mut found = None;
+    if c.status == ipopt::AT_ROUNDING {
+        if let Some((better, levels)) = exact::proven(p, s, system, &c) {
+            (c, found) = (better, Some(levels));
+        } else {
+            c = system.polished(p, start)?;
+        }
+    }
     // IPOPT can stop at an infeasible point only because a large offset
     // of the objective row was not yet matched.
     if c.status == 2
@@ -1004,7 +1018,6 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
         c = system.polished(p, &point)?;
     }
     system.limit = whole;
-    let mut found = None;
     if c.status != 0
         && let Some(table) = &table
     {

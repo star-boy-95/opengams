@@ -25,6 +25,10 @@ pub enum Setting {
     Number(f64),
 }
 
+/// The status of a search that has ended at the rounding of its levels.
+/// IPOPT would go on, and can leave the solution again for good.
+pub const AT_ROUNDING: i32 = 100;
+
 pub trait Evaluate {
     fn constraints(&mut self, x: &[f64], values: &mut [f64]) -> bool;
     fn jacobian(&mut self, x: &[f64], values: &mut [f64]) -> bool;
@@ -41,6 +45,9 @@ pub struct Options {
     pub near_bound: bool,
     pub local: bool,
     pub strict: bool,
+    /// End with [`AT_ROUNDING`] where only rounding keeps the rows from
+    /// their absolute tolerance.
+    pub hand_over: bool,
     pub tol: f64,
     pub constr_viol_tol: f64,
 }
@@ -53,6 +60,7 @@ impl Default for Options {
             near_bound: false,
             local: false,
             strict: false,
+            hand_over: false,
             tol: 1e-9,
             constr_viol_tol: 1e-7,
         }
