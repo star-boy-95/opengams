@@ -165,32 +165,40 @@ impl<'a> Equations<'a> {
         line: usize,
         budget: Budget,
     ) -> Option<Self> {
-        let free: Vec<_> = (0..p.cols.len())
-            .filter(|&j| p.cols[j].lo != p.cols[j].up)
-            .collect();
+        let system = Self::open(p, rows, line, budget)?;
+        let free = p.cols.iter().filter(|v| v.lo != v.up).count();
+        (system.rows.len() >= free && system.free.len() == free).then_some(system)
+    }
+
+    /// The equations with the columns that they contain, also if they leave
+    /// some of them open. Then only damped steps exist.
+    fn open<'b>(
+        p: &'a Problem,
+        rows: impl IntoIterator<Item = &'b Row>,
+        line: usize,
+        budget: Budget,
+    ) -> Option<Self> {
         let rows: Vec<_> = rows.into_iter().collect();
-        if free.is_empty() || rows.len() < free.len() {
-            return None;
-        }
         // The size limit can only refuse this attempt, not the model.
         let graph = schedule(p.cols.len(), rows, line, false).ok()?;
+        let mut own = vec![None; graph.rows()];
+        let mut seen = vec![false; p.cols.len()];
+        for &[i, j] in graph.jacobian_pattern() {
+            if p.cols[j as usize].lo != p.cols[j as usize].up {
+                own[i as usize] = Some(0);
+                seen[j as usize] = true;
+            }
+        }
+        let free: Vec<_> = (0..seen.len()).filter(|&j| seen[j]).collect();
         let mut place = vec![None; p.cols.len()];
         for (k, &j) in free.iter().enumerate() {
             place[j] = Some(k);
-        }
-        let mut own = vec![None; graph.rows()];
-        let mut seen = vec![false; free.len()];
-        for &[i, j] in graph.jacobian_pattern() {
-            if let Some(k) = place[j as usize] {
-                own[i as usize] = Some(0);
-                seen[k] = true;
-            }
         }
         let rows: Vec<_> = (0..own.len()).filter(|&i| own[i].is_some()).collect();
         for (k, &i) in rows.iter().enumerate() {
             own[i] = Some(k);
         }
-        (rows.len() >= free.len() && seen.iter().all(|&s| s)).then_some(Self {
+        (!free.is_empty()).then_some(Self {
             p,
             graph,
             free,
@@ -737,6 +745,20 @@ pub(super) fn regular<'a>(
     slope().is_some_and(|size| size < 1e14)
 }
 
+/// The nearest point that meets the equations up to rounding, also if they
+/// leave columns open.
+pub(super) fn closest<'a>(
+    p: &'a Problem,
+    rows: impl IntoIterator<Item = &'a Row>,
+    line: usize,
+    start: Vec<f64>,
+) -> Option<Vec<f64>> {
+    let seconds = option(p, "reslim", 60.) / f64::from(SHARE);
+    let mut system = Equations::open(p, rows, line, Budget::new(seconds, steps(p)))?;
+    (system.rounding, system.damped) = (0., true);
+    Some(system.once(start)?.x)
+}
+
 /// The root near the start in tiny units, in which a residual of 1e-15 can be
 /// an error. Without a fixed price level one equation of an economy repeats the
 /// others. Then a full step does not exist, or leads far away along the
@@ -815,30 +837,23 @@ pub(crate) fn rough<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &
         })
 }
 
-/// Whether a row is zero up to rounding, measured by its own terms. A small
-/// quantity that it determines is then no zero, in whatever units.
-pub(super) fn is_zero(r: &Row, x: &[f64], at: &Evaluation<'_>) -> bool {
-    let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
-    r.accurate(x, at).abs() <= 1e-9 * terms.sum::<f64>()
-}
+/// Zero up to rounding, as a part of the terms of a row.
+pub(super) const NOTHING: f64 = 1e-9;
+/// A row that misses by more than this part of its terms is rough.
+pub(super) const ROUGHLY: f64 = 1e-3;
 
-/// Whether a row holds in the same sense, also as an inequality.
-pub(super) fn holds_by_its_terms(r: &Row, x: &[f64]) -> bool {
-    r.evaluate(x).is_some_and(|at| {
-        let inside = match r.sense {
-            "l" => r.accurate(x, &at) <= 0.,
-            "g" => r.accurate(x, &at) >= 0.,
-            _ => false,
-        };
-        inside || is_zero(r, x, &at)
-    })
+/// Whether a row is zero, measured by its own terms. A small quantity that
+/// it determines is then no zero, in whatever units.
+pub(super) fn is_zero(r: &Row, x: &[f64], at: &Evaluation<'_>, part: f64) -> bool {
+    let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
+    r.accurate(x, at).abs() <= part * terms.sum::<f64>()
 }
 
 pub(super) fn rough_row(x: &[f64], at: &Evaluation<'_>, [lo, hi]: [f64; 2]) -> bool {
     let misfit = hi.max(-lo) - Row::hidden_at(at.value, [lo, hi]);
     let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
     let steepest = at.gradient.values().fold(0f64, |a, g| a.max(g.abs()));
-    misfit > 1e-3 * terms.sum::<f64>() && misfit > SPECK * steepest
+    misfit > ROUGHLY * terms.sum::<f64>() && misfit > SPECK * steepest
 }
 
 /// The root from a start next to an accepted point, and the steps to it,

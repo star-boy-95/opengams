@@ -501,7 +501,7 @@ pub(super) fn reduced(
                 left_out.len()
             );
             let open = (free + left_out.len()).saturating_sub(equations().count());
-            if open > 0 && p.cols[0].lo == p.cols[0].up {
+            if open > 0 && super::is_fixed(p) {
                 found.message += &format!(
                     ". The objective is fixed and the equations leave {open} variables open, so \
                      other solutions may exist"
@@ -698,20 +698,20 @@ mod tests {
         if !super::ipopt::available() || !opengams_native::precise::available() {
             return;
         }
-        let (p, s) = crate::nonlinear::tests::generated(
-            "set i /1*200/; variables x(i),y(i),z; equations a(i),b(i),c(i),o;
-             a(i).. x(i)*y(i)=e=2; b(i).. 2*x(i)*y(i)=e=4; c(i).. 3*x(i)*y(i)=e=6;
-             o.. z=e=0*x('1'); x.l(i)=1; y.l(i)=1; x.lo(i)=0.01; y.lo(i)=0.01; z.fx=0;",
-        );
-        let never = crate::nonlinear::Second::Never;
-        let first = crate::nonlinear::solve(&p, &s, never, None).unwrap();
-        let out = super::reduced(&p, &s, never, None, first, std::time::Instant::now()).unwrap();
-        assert_eq!(out.model_status, 2, "{}", out.message);
-        assert!(
-            out.message.contains("leave 200 variables open"),
-            "{}",
-            out.message
-        );
+        for objective in ["z=e=0*x('1'); z.fx=0;", "z=e=1;"] {
+            let (p, s) = crate::nonlinear::tests::generated(&format!(
+                "set i /1*200/; variables x(i),y(i),z; equations a(i),b(i),c(i),o;
+                 a(i).. x(i)*y(i)=e=2; b(i).. 2*x(i)*y(i)=e=4; c(i).. 3*x(i)*y(i)=e=6;
+                 x.l(i)=1; y.l(i)=1; x.lo(i)=0.01; y.lo(i)=0.01; o.. {objective}"
+            ));
+            let never = crate::nonlinear::Second::Never;
+            let first = crate::nonlinear::solve(&p, &s, never, None).unwrap();
+            let now = std::time::Instant::now();
+            let out = super::reduced(&p, &s, never, None, first, now).unwrap();
+            assert_eq!(out.model_status, 2, "{}", out.message);
+            let said = out.message.contains("leave 200 variables open");
+            assert!(said, "{}", out.message);
+        }
     }
 
     #[test]
