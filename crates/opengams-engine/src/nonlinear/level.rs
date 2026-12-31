@@ -433,10 +433,12 @@ impl Open {
             logs = small(a, b);
         }
         let factors: Vec<_> = (0..x.len()).map(|j| self.moved(&logs, j).exp()).collect();
-        // Below 0 if most of the columns of one level are.
+        // Below 0 if most of the columns of one level are. A trace of 0 far
+        // below that level has no sign.
+        let signed = |j: usize| x[j].abs() * factors[j] > SAME * start[j].abs();
         let below = (0..self.count).any(|k| {
             let group = |j: usize| self.parts[j].iter().any(|&(l, _)| l == k);
-            let group: Vec<_> = seen.iter().filter(|&&j| group(j)).collect();
+            let group: Vec<_> = seen.iter().filter(|&&j| group(j) && signed(j)).collect();
             let flipped = group.iter().filter(|&&&j| x[j] * start[j] < 0.);
             2 * flipped.count() > group.len()
         });
@@ -1049,6 +1051,19 @@ mod tests {
         for (status, x) in values(source) {
             assert_eq!(status, 1, "{x:?}");
             assert!((x[6] - 0.7712992734559).abs() < 1e-6, "{x:?}");
+        }
+    }
+
+    #[test]
+    fn traces_of_0_have_no_sign_that_could_change() {
+        // Changes from a base year: no quantity changes, all prices alike.
+        let source = "variables p0,q0,p1,q1; equations a,b,c,d;
+            a.. q1+0.8*(p1-(0.44*p0+0.56*p1)) =n= 0; b.. q1-6e-15 =n= 0;
+            c.. q0+0.8*(p0-(0.84*p0+0.16*p1)) =n= 0; d.. q0+6e-15 =n= 0;
+            p0.l=0.012; q0.l=0.08; p1.l=-0.52; q1.l=-0.18;
+            model m/a.q1,b.p1,c.q0,d.p0/; solve m using mcp;";
+        for (status, x) in values(source) {
+            assert_eq!(status, 1, "{x:?}");
         }
     }
 
