@@ -64,6 +64,10 @@ struct Equations<'a> {
     /// whether such columns stop there without holding the others back.
     held: bool,
     clamped: bool,
+    /// Whether any point that meets the equations will do. Then a smaller
+    /// residual also counts as progress. Along a direction that they hardly
+    /// determine the length of the next step says little.
+    any: bool,
 }
 
 /// Whether a column stays at its bound for one step. Each can be released
@@ -180,6 +184,7 @@ impl<'a> Equations<'a> {
             damped: false,
             held: false,
             clamped: false,
+            any: false,
         })
     }
 
@@ -452,9 +457,15 @@ impl<'a> Equations<'a> {
                     let v = &self.p.cols[j];
                     x[j] = (x[j] + part * d).max(v.lo).min(v.up);
                 }
+                let bound = 1. - part / 4.;
+                let missing = |values: &[f64]| {
+                    let each = values.iter().zip(&linear.row_scale);
+                    norm(&each.map(|(v, w)| v * w).collect::<Vec<_>>())
+                };
                 if let Some(trial) = self.at(x)
                     && let Some(rest) = linear.step(&trial.values)
-                    && norm(&rest) <= (1. - part / 4.) * length
+                    && (norm(&rest) <= bound * length
+                        || self.any && missing(&trial.values) <= bound * missing(&at.values))
                 {
                     break Some(trial);
                 }
@@ -509,7 +520,7 @@ pub(super) fn feasible<'a>(
 ) -> Option<Vec<f64>> {
     let mut equations = equations(p, rows, line)?;
     [false, true].into_iter().find_map(|damped| {
-        equations.damped = damped;
+        (equations.damped, equations.any) = (damped, damped);
         equations.budget.iterations = 0;
         let root = equations.search(start.clone())?;
         (root.residual <= super::TOL).then_some(root.x)
@@ -661,7 +672,23 @@ pub(super) fn attempt(p: &Problem, s: &Solve) -> Attempt {
     let Some(mut system) = equations(p, equalities.clone(), s.line) else {
         return result;
     };
-    let root = system.search(start.clone());
+    let mut root = system.search(start.clone());
+    // Equations that repeat each other can leave several points, and the
+    // full step does not exist. With a fixed objective each of them is an
+    // optimum.
+    let misses = |root: &Root| root.residual > super::TOL;
+    if !cns
+        && system.place[0].is_none()
+        && system.rows.len() > system.free.len()
+        && root.as_ref().is_none_or(misses)
+    {
+        let steps = std::mem::take(&mut system.budget.iterations);
+        (system.damped, system.any) = (true, true);
+        let shortest = system.search(start.clone());
+        (system.damped, system.any) = (false, false);
+        system.budget.iterations += steps;
+        root = shortest.filter(|root| !misses(root)).or(root);
+    }
     result.steps = system.budget.iterations;
     if let Some(root) = root {
         result.solution = if root.residual > super::TOL {
@@ -1023,6 +1050,22 @@ mod tests {
                 };
                 assert!(near("u", u) && near("v", v), "{:?}", root.x);
             });
+        }
+    }
+
+    #[test]
+    fn any_point_that_meets_all_equations_answers_a_fixed_objective() {
+        // Three equations for two columns, which leave a curve. The last
+        // two contradict each other in the second model.
+        for (last, status) in [("36", 2), ("36.1", 14)] {
+            let Some(out) = summary(&format!(
+                "set i /1*200/; variables z,x(i),y(i); equations a(i),b(i),c(i); z.fx=0; x.l(i)=1;
+                 y.l(i)=2; a(i).. x(i)*y(i)=e=6; b(i).. 2*x(i)*y(i)=e=12; c(i).. sqr(x(i)*y(i))=e={last};
+                 model m/all/; option nlp=conopt; solve m using nlp min z;"
+            )) else {
+                return;
+            };
+            assert_eq!(out["model_status_code"], status, "{out}");
         }
     }
 

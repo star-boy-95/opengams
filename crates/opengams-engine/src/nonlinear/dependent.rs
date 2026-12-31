@@ -279,6 +279,7 @@ pub(super) fn overfull(p: &Problem, s: &Solve, first: &Solution) -> bool {
     let free = p.cols.iter().filter(|v| v.lo < v.up).count();
     let equations = p.rows.iter().filter(|r| r.sense == "e");
     s.kind != "cns"
+        && !stops_early(p)
         && !matches!(first.model_status, 1..=5)
         && equations.filter(|r| !only_fixed(p, r)).count() > free
 }
@@ -319,16 +320,26 @@ pub(super) fn reduced(
         }
     }
     tries.push((p.clone(), left_out));
-    for (mut rest, left_out) in tries {
-        let steps = limit(p) - f64::from(first.iterations);
-        if left_out.is_empty() || steps < 1. || left() <= 0. {
+    // With many products that have to be zero IPOPT can lose its way from
+    // one start and not from the next. Another path is the last attempt.
+    let mut other = tries[tries.len() - 1].clone();
+    let path = ("mu_strategy".to_string(), "adaptive".into());
+    other.0.ipopt.insert(0, path);
+    tries.push(other);
+    let last = tries.len() - 1;
+    for (k, (mut rest, left_out)) in tries.into_iter().enumerate() {
+        // An early attempt leaves half of the limits to the others.
+        let share = if k == last { 1. } else { 0.5 };
+        let steps = ((limit(p) - f64::from(first.iterations)) * share).floor();
+        let seconds = left() * share;
+        if left_out.is_empty() || steps < 1. || seconds <= 0. {
             continue;
         }
         for &i in &left_out {
             rest.rows[i].sense = "n";
         }
         rest.options.insert("iterlim".into(), steps);
-        rest.options.insert("reslim".into(), left());
+        rest.options.insert("reslim".into(), seconds);
         let Some(mut found) = decided(super::solve(&rest, s, second, targets))? else {
             continue;
         };
