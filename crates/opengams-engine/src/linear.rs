@@ -904,6 +904,9 @@ mod tests {
              e..sqrt(2)*x+y=g=3e12; model m/all/; solve m using lp min z;",
             "positive variables x,y; variable z; equations o,e; o..z=e=x+2*y;
              e..1e-10*sqrt(2)*x+1e-10*y=g=5; model m/all/; solve m using lp min z;",
+            "set t/1*100/; positive variables k(t); variable z; equations o,e(t);
+             o..z=e=sum(t$(ord(t)=card(t)),k(t)); e(t)..k(t)=e=k(t-1)*exp(0.2)+1$(ord(t)=1);
+             model m/all/; solve m using lp min z;",
             "variables x,y,z; equations o,e,f; o..z=e=x; e..0.7*x-0.3*y=e=0;
              f..0.7*x-0.29999999999999*y=e=1; model m/all/; solve m using lp min z;",
         ] {
