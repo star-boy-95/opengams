@@ -3,6 +3,7 @@
 use super::{Candidate, DENSE, Diagnostic, Face, Primal, Problem, Result, System, TOL};
 use opengams_native::dense;
 
+#[derive(Clone)]
 pub(super) struct Mode {
     pub value: f64,
     pub vector: Vec<f64>,

@@ -215,7 +215,13 @@ impl Search<'_> {
         if second.model_status == 2 {
             match decided(self.recheck(&mut first, &second))? {
                 Some(Recheck::Clear) => {}
-                None | Some(Recheck::Unconfirmed) => return Ok(first),
+                // A feasible point says more than a search without one.
+                None | Some(Recheck::Unconfirmed) => {
+                    if !matches!(first.model_status, 5 | 6 | 12 | 14) {
+                        return Ok(first);
+                    }
+                    (second.model_status, second.solve_status) = (7, 4);
+                }
                 Some(Recheck::Disputed) => {
                     second.model_status = 7;
                     second.solve_status = 4;

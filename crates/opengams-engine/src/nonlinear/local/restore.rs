@@ -4,6 +4,12 @@
 use super::{Candidate, Face, Primal, Result, System, geometry::add_to};
 use opengams_native::dense;
 
+/// Newton steps back to the equations.
+const STEPS: usize = 8;
+/// Beside a root of an equation such as `sqr(x-y) =e= 0` each step only
+/// halves the distance. More steps are worth it as long as they do so.
+const HALVINGS: usize = 40;
+
 pub(super) struct Path<'a> {
     pub active: &'a [bool],
     pub pinned: &'a [bool],
@@ -33,17 +39,41 @@ impl System {
         (slots.next().is_none() && p.row_lower[i] == p.row_upper[i] && k != 0.).then_some((i, j, k))
     }
 
+    /// Rows that are repeated in other words are parallel up to rounding.
+    /// What little remains between them would push the point along the very
+    /// direction that is tried. So first correct within the rank that also
+    /// defines the tangent directions.
     pub(super) fn restore(
+        &mut self,
+        x: Vec<f64>,
+        face: &Face,
+        path: &Path<'_>,
+        objective: Option<(usize, usize, f64)>,
+        c: &Candidate,
+    ) -> Result<Option<Vec<f64>>> {
+        let eps = f64::EPSILON * x.len().max(face.active.len()) as f64;
+        for cutoff in [eps.sqrt(), eps] {
+            let found = self.corrected(x.clone(), face, path, objective, c, cutoff)?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+
+    fn corrected(
         &mut self,
         mut x: Vec<f64>,
         face: &Face,
         path: &Path<'_>,
         objective: Option<(usize, usize, f64)>,
         c: &Candidate,
+        cutoff: f64,
     ) -> Result<Option<Vec<f64>>> {
         self.clip(&mut x);
         let n = x.len();
-        for _ in 0..8 {
+        let mut last = f64::INFINITY;
+        for round in 0..HALVINGS {
             self.time_left()?;
             let Ok(values) = self.residuals(&x) else {
                 return Ok(None);
@@ -132,8 +162,12 @@ impl System {
             rows.truncate(error.len());
             matrix.truncate(n * error.len());
             let old = error.iter().map(|v| v * v).sum::<f64>();
-            let mut delta =
-                dense::least_squares(matrix, error, n).map_err(|why| self.dense(why))?;
+            if round >= STEPS && old > 0.3 * last {
+                return Ok(None);
+            }
+            last = old;
+            let mut delta = dense::least_squares_within(matrix, error, n, cutoff)
+                .map_err(|why| self.dense(why))?;
             for (d, s) in delta.iter_mut().zip(&face.scale) {
                 *d *= s;
             }
