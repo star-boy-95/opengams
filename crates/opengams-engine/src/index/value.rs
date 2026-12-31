@@ -84,7 +84,10 @@ impl<'a> Aggregate<'a> {
             let term = &mut plan.term;
             plan.domain
                 .walk_with(rt, env, &mut plan.walk, &mut |scope| {
-                    total = accumulate(name, total, term.evaluate(rt, scope)?, line)?;
+                    let x = term
+                        .evaluate(rt, scope)
+                        .map_err(|why| rt.unguarded(name, self.body, why))?;
+                    total = accumulate(name, total, x, line)?;
                     Ok(())
                 })?;
         }

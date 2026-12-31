@@ -186,26 +186,6 @@ impl Expressions {
         flags
     }
 
-    /// Whether an evaluation can draw random numbers. Every call counts
-    /// that is not known to be free of them.
-    pub(crate) fn draws(&self, id: Id) -> bool {
-        match &self[id].expr {
-            Expr::Number(_) | Expr::Text(_) => false,
-            Expr::Neg(a) | Expr::Not(a) => self.draws(*a),
-            Expr::Binary(_, a, b) => self.draws(*a) || self.draws(*b),
-            Expr::Chain(chain) => chain.operands().any(|a| self.draws(a)),
-            Expr::Ref(Reference { args, .. }) | Expr::Tuple(args) => {
-                args.iter().any(|&a| self.draws(a))
-            }
-            Expr::Call(name, args) => {
-                !matches!(
-                    name.as_str(),
-                    "sum" | "prod" | "smin" | "smax" | "ord" | "card" | "abs" | "sameas"
-                ) || args.iter().any(|&a| self.draws(a))
-            }
-        }
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.0.len()
     }

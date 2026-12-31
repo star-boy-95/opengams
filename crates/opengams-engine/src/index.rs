@@ -201,7 +201,6 @@ impl Domain {
     /// Let the term of a sum drive the walk where it is known to be zero
     /// at every record it leaves out.
     fn filter_term(&mut self, rt: &Runtime<'_>, body: Id) {
-        self.filters.extend(first_condition(rt, body));
         if let Some(filter) = rt.tuple_factor(body) {
             self.filters.push(filter);
         } else {
@@ -393,23 +392,6 @@ impl Domain {
             self.step(rt, pos + 1, env, visit)?;
         }
         Ok(())
-    }
-}
-
-/// The condition c of a product (a$c)*b. In a sum the term is zero where c
-/// is false, and b is not evaluated: `sum(i, 1$x(i)*x(i)**(-0.5))` may skip
-/// the i without x. The published results of PEP 1-1 depend on this.
-fn first_condition(rt: &Runtime<'_>, mut body: Id) -> Option<Id> {
-    let exprs = &rt.program.exprs;
-    loop {
-        body = match &exprs[body].expr {
-            Expr::Binary(Op::Mul, first, _) => *first,
-            Expr::Chain(chain) if chain.links.iter().all(|link| link.op == Op::Mul) => chain.first,
-            // The guard is evaluated once more with its factor, so it must
-            // not draw random numbers.
-            Expr::Binary(Op::When, _, guard) if !exprs.draws(*guard) => return Some(*guard),
-            _ => return None,
-        };
     }
 }
 
@@ -733,12 +715,37 @@ impl Runtime<'_> {
         plan.unordered = name != "sum" && name != "prod";
         let mut acc = neutral(name);
         plan.walk(self, env, &mut |scope| {
-            let x = self.eval(body, scope)?;
+            let x = self
+                .eval(body, scope)
+                .map_err(|why| self.unguarded(name, body, why))?;
             acc = accumulate(name, acc, x, line)?;
             Ok(())
         })?;
         Ok(acc)
     }
+    /// The condition of one factor, as in `sum(i, 1$x(i)*x(i)**(-0.5))`, does
+    /// not leave out the term: the other factor is still evaluated.
+    fn unguarded(&self, name: &str, body: Id, mut why: Diagnostic) -> Diagnostic {
+        let exprs = &self.program.exprs;
+        let mut todo = vec![body];
+        while let Some(id) = todo.pop() {
+            match &exprs[id].expr {
+                Expr::Binary(Op::Mul | Op::Div, a, b) => todo.extend([*a, *b]),
+                Expr::Chain(chain) if chain.product() => todo.extend(chain.operands()),
+                Expr::Binary(Op::When, ..)
+                    if name == "sum" && why.message.starts_with("Division by zero") =>
+                {
+                    why.message.push_str(
+                        ". A $ condition on one factor does not leave out the term. Move it to the index: sum(i$x(i), ...)",
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+        why
+    }
+
     pub fn label_text(&self, arg: Id, env: &Env) -> Result<String> {
         match &self.program.exprs[arg].expr {
             Expr::Text(text) => Ok(text.trim_end().to_ascii_lowercase()),
