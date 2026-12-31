@@ -123,6 +123,8 @@ struct Primal {
 pub(crate) struct System {
     graph: Program,
     problem: ipopt::Problem,
+    /// What IPOPT sees instead if it does without some rows.
+    part: Option<dependent::Part>,
     started: Instant,
     limit: Options,
     pub(crate) iterations: i32,
@@ -206,6 +208,7 @@ impl System {
                 .row_upper
                 .push(if r.sense == "g" { f64::INFINITY } else { 0. });
         }
+        let part = (!p.left_out.is_empty()).then(|| dependent::Part::new(p, &problem));
         let mut limit = Options::default();
         if let Some(&v) = p.options.get("iterlim") {
             limit.iterations = v as i32;
@@ -216,6 +219,7 @@ impl System {
         Ok(Self {
             graph,
             problem,
+            part,
             started: Instant::now(),
             limit,
             iterations: 0,
@@ -244,10 +248,11 @@ impl System {
                 options.iterations = options.iterations.min(200);
             }
             options.seconds = self.remaining();
-            let c = self
-                .problem
-                .solve(initial, &mut self.graph, options)
-                .map_err(|why| Diagnostic::gap(self.line, why))?;
+            let c = match &self.part {
+                Some(part) => part.solve(initial, &mut self.graph, options),
+                None => self.problem.solve(initial, &mut self.graph, options),
+            }
+            .map_err(|why| Diagnostic::gap(self.line, why))?;
             self.iterations = self.iterations.saturating_add(c.iterations);
             if c.status != 0
                 || options.bound_relax == 0.
