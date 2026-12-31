@@ -3,11 +3,12 @@
 //! other equation. Search once without the free objective column and row.
 //! Verification still uses the entire original graph.
 use super::super::{LOCAL_STEPS, optimize};
-use super::{
-    Candidate, Evaluate, Options, Part, Problem, Solution, Solve, System, following, ipopt,
-};
+use super::{Candidate, Evaluate, Part, Problem, Solution, Solve, System, following, ipopt};
+use crate::IpoptTolerances;
 use crate::algebra::{Step, suffix};
 use crate::arithmetic::Op;
+use crate::auglag::{ObjectiveScale, ObjectiveUnits};
+use crate::clock::Instant;
 
 /// z - f(x) = 0. With z held at zero, minus this row is the cost.
 pub(super) struct Loss {
@@ -51,10 +52,7 @@ impl Loss {
 
 fn prepare(p: &Problem, system: &System, start: &[f64]) -> Option<(usize, Vec<f64>)> {
     let model = &system.problem;
-    if model.objective != Some((0, 1.))
-        || model.lower[0].is_finite()
-        || model.upper[0].is_finite()
-        || p.rows.iter().any(|r| r.sense != "e")
+    if model.objective != Some((0, 1.)) || model.lower[0].is_finite() || model.upper[0].is_finite()
     {
         return None;
     }
@@ -118,32 +116,40 @@ fn prepare(p: &Problem, system: &System, start: &[f64]) -> Option<(usize, Vec<f6
     Some((home, x))
 }
 
+/// Replace only an unconfirmed result. Charge every step even if the
+/// trial fails. The ordinary solver has already used its original start.
 pub(in super::super) fn retry(
-    first: &mut System,
     p: &Problem,
     s: &Solve,
-    start: &[f64],
-    budget: Options,
+    targets: Option<IpoptTolerances>,
+    started: Instant,
     result: &mut Solution,
 ) {
-    if budget.iterations.saturating_sub(first.iterations) < 3 * LOCAL_STEPS
-        || first.remaining() == 0.
-        || first.part.is_some()
+    if !p.left_out.is_empty() || p.rows.iter().any(|r| r.sense != "e") {
+        return;
+    }
+    let Ok(mut trial) = System::new(p, s) else {
+        return;
+    };
+    trial.started = started;
+    if trial.limit.iterations.saturating_sub(result.iterations) < 3 * LOCAL_STEPS
+        || trial.remaining() == 0.
     {
         return;
     }
-    let Some((home, x)) = prepare(p, first, start) else {
+    let start = p.cols.iter().map(|c| c.initial).collect::<Vec<_>>();
+    let Some((home, x)) = prepare(p, &trial, &start) else {
         return;
     };
-    let Ok(skip) = following(p, s, first.remaining()) else {
+    let Ok(skip) = following(p, s, trial.remaining()) else {
         return;
     };
-    if skip.is_empty() || first.remaining() == 0. {
+    if skip.is_empty() || trial.remaining() == 0. {
         return;
     }
     // Omit the suspected dependencies only in IPOPT. Even a row
     // whose derivative vanishes here can exclude the returned point.
-    let model = &first.problem;
+    let model = &trial.problem;
     let rows: Vec<_> = (0..p.rows.len())
         .filter(|&i| i != home && !skip.contains(&i))
         .collect();
@@ -172,24 +178,26 @@ pub(in super::super) fn retry(
         c"nlp_scaling_method".into(),
         ipopt::Setting::Text(c"none".into()),
     ));
-    let Ok(mut trial) = System::new(p, s) else {
-        return;
-    };
     trial.part = Some(part);
-    trial.started = first.started;
-    trial.limit = budget;
+    if let Some(targets) = targets {
+        trial.limit.tol = targets.tol;
+        trial.limit.constr_viol_tol = targets.constr_viol_tol;
+    }
     // One search and two nearby starts share the remaining user budget.
-    trial.limit.iterations = first.iterations + 3 * LOCAL_STEPS;
-    trial.iterations = first.iterations;
+    trial.limit.iterations = 3 * LOCAL_STEPS;
     let found = optimize(&mut trial, p, s, &x, false);
-    first.iterations = trial.iterations;
-    result.iterations = trial.iterations;
-    if let Ok(found) = found
+    result.iterations = result.iterations.saturating_add(trial.iterations);
+    // A scaled objective would need a further independent solve in other
+    // units. Do not promote the direct trial in that case.
+    if let Ok(mut found) = found
         && found.model_status == 2
         && !trial.disputed
+        && matches!(
+            ObjectiveScale::detect(p, &found.primal),
+            ObjectiveUnits::Ordinary
+        )
     {
+        found.iterations = result.iterations;
         *result = found;
-        result.elsewhere = true;
-        *first = trial;
     }
 }
