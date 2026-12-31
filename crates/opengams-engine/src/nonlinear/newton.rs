@@ -208,6 +208,22 @@ impl<'a> Equations<'a> {
         Some((matrix, row_scale))
     }
 
+    /// The size of every free column. One at 0, as a trade balance can be,
+    /// counts by the terms that it stands beside.
+    fn sizes(&self, x: &[f64], matrix: &[sparse::Row]) -> Vec<f64> {
+        let mut beside = vec![f64::INFINITY; self.free.len()];
+        for row in matrix {
+            let terms = row.iter().map(|&(k, g)| (g * x[self.free[k]]).abs());
+            let largest = terms.fold(0., f64::max);
+            for &(k, g) in row.iter().filter(|(_, g)| *g != 0.) {
+                beside[k] = beside[k].min(largest / g.abs());
+            }
+        }
+        let each = self.free.iter().zip(beside);
+        each.map(|(&j, b)| x[j].abs().max(b.min(f64::MAX)).max(1e-3))
+            .collect()
+    }
+
     fn linear(
         &self,
         at: &Point,
@@ -215,8 +231,7 @@ impl<'a> Equations<'a> {
         row_scale: Vec<f64>,
     ) -> std::result::Result<Option<Linear>, Stop> {
         let (m, n) = (self.rows.len(), self.free.len());
-        let size = |&j: &usize| at.x[j].abs().max(1e-3);
-        let mut col_scale: Vec<_> = self.free.iter().map(size).collect();
+        let mut col_scale = self.sizes(&at.x, &matrix);
         if self.damped {
             // The damping must not hold a column that is small in its rows.
             let mut largest = vec![0f64; n];
@@ -731,15 +746,75 @@ mod tests {
     use serde_json::Value;
 
     fn solve(source: &str) -> Option<Value> {
+        Some(solve_all(source)?["solves"][0].clone())
+    }
+
+    fn solve_all(source: &str) -> Option<Value> {
         (opengams_native::nonlinear::available() && opengams_native::precise::available()).then(
             || {
                 run(&Job {
                     source: source.into(),
                     ..Job::default()
-                })["solves"][0]
-                    .clone()
+                })
             },
         )
+    }
+
+    /// The model `test` of a program.
+    pub(in crate::nonlinear) fn problem(source: &str, kind: &str) -> crate::generate::Problem {
+        let job = Job {
+            source: source.into(),
+            ..Job::default()
+        };
+        let input = crate::source::preprocess(&job).unwrap();
+        let program = crate::parser::parse(&input).unwrap();
+        let mut rt = crate::runtime::Runtime::new(&program, &input, &job.options);
+        rt.run().unwrap();
+        let solve = crate::ast::Solve {
+            name: "test".into(),
+            line: 1,
+            kind: kind.into(),
+            objective: String::new(),
+            maximize: false,
+        };
+        crate::generate::generate(&rt, &solve).unwrap().0
+    }
+
+    #[test]
+    fn a_column_at_zero_does_not_hold_up_the_search_in_large_units() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The difference in the first market is 0, up to rounding.
+        for unit in ["1", "1e6", "1e8", "1e10"] {
+            let p = problem(
+                &format!(
+                    "set i /1*6/; parameter e(i), a(i); a(i)=ord(i)/21;
+                     e(i)={unit}*(10*ord(i)+0.37*mod(7*ord(i),5));
+                     positive variables p(i),y,x(i); variable d; equations m(i),q(i),income;
+                     p.lo(i)=1e-4; p.l(i)=1.3; y.l=100*{unit}; x.l(i)={unit}; p.fx('1')=1;
+                     m(i).. x(i) =e= a(i)*y/p(i)+d$(ord(i)=1); q(i).. x(i) =e= e(i);
+                     income.. y =e= sum(i,p(i)*e(i)); model test /all/;"
+                ),
+                "cns",
+            );
+            let start: Vec<_> = p.cols.iter().map(|v| v.initial).collect();
+            let mut system = super::equations(&p, &p.rows, 1).unwrap();
+            let root = system.search(start).unwrap();
+            assert!(root.steps <= 12, "{} steps in units of {unit}", root.steps);
+            // Every price times its supply is the same share of income.
+            let level = |name: &str, k: usize| {
+                let each = p.cols.iter().zip(&root.x).filter(|(v, _)| v.name == name);
+                *each.map(|(_, x)| x).nth(k).unwrap()
+            };
+            for k in 0..6 {
+                let share = level("p", k) * level("x", k) / level("y", 0);
+                assert!(
+                    (share * 21. / (k + 1) as f64 - 1.).abs() < 1e-9,
+                    "{unit} {k} {share}"
+                );
+            }
+        }
     }
 
     /// The message is part of the summary only.
