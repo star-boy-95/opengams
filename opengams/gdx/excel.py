@@ -20,6 +20,7 @@ import warnings
 import zipfile
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal, localcontext
+from pathlib import Path
 from typing import Any, Callable, Optional
 from xml.dom import minidom
 
@@ -168,6 +169,10 @@ class _Command:
         if option is None:
             return
         key, parsed = option
+        if key in ("i", "o") and key in self.opts:
+            kind = "input" if key == "i" else "output"
+            raise OpenGAMSError(f"gdxxrw: two {kind} files: {self.opts[key]!r} and {parsed!r}. "
+                                'Give one of each. Put filenames with spaces in double quotes, e.g. "tax results.xlsx".')
         if key in ("i", "o", "index", "trace", "acronyms") or key in _OUT:
             self.opts[key] = parsed
         elif self.entries:
@@ -1565,6 +1570,17 @@ def _index(book: _Book, where: str, command: _Command, notes: _Notes) -> None:
         command.entries.append(_Entry(kind, name, opts={**persistent, **options}))
 
 
+def _create_output_folder(target: str) -> None:
+    path = Path(target)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        for folder in path.parents:
+            if folder.is_file():
+                raise OpenGAMSError(f"gdxxrw: {folder} is a file, not a folder. Choose another output folder.") from exc
+        raise
+
+
 def _to_gdx(source: str, target: str, command: _Command, notes: _Notes) -> None:
     from .binary import write_gdx
 
@@ -1577,6 +1593,7 @@ def _to_gdx(source: str, target: str, command: _Command, notes: _Notes) -> None:
     if not entries:
         raise OpenGAMSError("gdxxrw: no symbols to read (give par=, set=, dset= or index=)")
     symbols = _symbols(book, command, entries, notes)
+    _create_output_folder(target)
     write_gdx(target, symbols, acronyms=[name for name, _ in book.acronyms.values()])
     notes.append(f"read {len(symbols)} symbol(s) from {source} into {target}")
 
@@ -1879,8 +1896,10 @@ def _cell_value(entry: _Entry, symbol: GdxSymbol, record: Any, opts: dict) -> An
         default = VAR_DEFAULTS[symbol.subtype or "free"] if symbol.kind == "var" else (0.0, 0.0)
         if opts.get("squeeze", True) and position < len(default) and value == default[position] and not is_eps(value):
             return None
-    if ACRONYM <= value < math.inf and opts.get("acronyms"):
+    if ACRONYM <= value < math.inf and "acronym_names" in opts:
         name = opts["acronym_names"][round(value / ACRONYM) - 1]
+        if not opts.get("acronyms"):
+            raise OpenGAMSError(f"gdxxrw: {entry.name} contains the acronym {name!r}. Use acronyms=1 to write its name.")
         if name.lower() in _SPECIAL or not _ACRONYM_NAME.fullmatch(name):
             raise OpenGAMSError(f"gdxxrw: acronyms=1 cannot preserve {name!r} in Excel. Rename the acronym or use GDX.")
         return name
@@ -2008,7 +2027,7 @@ def _to_excel(source: str, target: str, command: _Command, notes: _Notes) -> Non
     if not entries:
         raise OpenGAMSError("gdxxrw: no symbols to write (give par=, set=, var= or equ=)")
     with GdxFile(source) as gdx:
-        if command.opts.get("acronyms"):
+        if gdx._acronyms:
             names = list(gdx._acronyms.values())
             gdx.acronyms = [name.lower() for name in names]
             command.opts["acronym_names"] = names
@@ -2040,6 +2059,7 @@ def _to_excel(source: str, target: str, command: _Command, notes: _Notes) -> Non
     for entry, symbol in loaded:
         sheet = book.sheet(_range(entry.opts["rng"])[0] if "rng" in entry.opts else "")
         _write_symbol(sheet, old, entry, symbol, order, {**command.opts, **entry.opts}, notes, shown)
+    _create_output_folder(target)
     book.save(target)
     notes.append(f"wrote {len(loaded)} symbol(s) from {source} into {target}")
 
@@ -2117,7 +2137,6 @@ def run_gdxxrw(command: str, work_dir: str, find_file: Callable[[str], Optional[
         # only a different spelling of the same path: a finder may search include folders too
         if found and os.path.abspath(found).lower() == os.path.abspath(target).lower():
             target = found
-        os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
         with naming(*files):
             (_to_excel if to_excel else _to_gdx)(source, target, parsed, notes)
         trace = parsed.opts.get("trace", 1)
