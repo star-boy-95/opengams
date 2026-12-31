@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `execute_unload` with the same symbol twice writes it once with a notice (Rust engine). Two symbols with one name remain an error.
 - A division by zero in a sum such as `sum(i, 1$x(i)*x(i)**(-0.5))` says that the condition of one factor does not leave out the term, and to write `sum(i$x(i), ...)` (Rust engine).
 - An equation without variables is left out only if it holds within `tolInfeas` (10 times the machine precision by default). One that is off by more, as `0*x =e= 1e-7`, stays in the model and is named in the log, since GAMS stops there (Rust engine).
+- `run_gams` says in a warning that a folder in `gams_args`, such as `curdir`, does not change where files are read; `base_dir` does.
 
 ### Deprecated
 

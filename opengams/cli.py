@@ -24,7 +24,7 @@ from opengams.gdx.context import unload
 from opengams.gdx.model import fold_label
 from opengams.gdx.ogdx import context_to_ogdx_dict, save_ogdx
 from opengams.lang.external import read_source
-from opengams.lang.session import Runtime
+from opengams.lang.session import Runtime, given_folders
 from opengams.models import get_library_model_source, list_library_models
 from opengams.reporting.listing import context_to_dict, generate_listing
 
@@ -95,18 +95,10 @@ def _parse_gams_args(raw_args: Optional[list[str]]) -> dict[str, str]:
     return args
 
 
-# "curDir (Synonym: CDir) sets the current working directory"; workDir (WDir) is "the directory where GAMS creates and
-# reads files from by default. If it is not specified, the working directory will be set to the directory curDir."
-_FOLDERS = {"curdir": "curdir", "cdir": "curdir", "workdir": "workdir", "wdir": "workdir"}
-
-
 def _source_options(args: argparse.Namespace, path: Path) -> dict[str, Any]:
     """Preprocessor options shared by run, check and export."""
     gams_args = _parse_gams_args(args.gams_arg)
-    given = {}  # the folders of the call, each by its last setting
-    for name, value in gams_args.items():
-        if not name.startswith("--") and (key := name.lstrip("-/").lower()) in _FOLDERS:
-            given[_FOLDERS[key]] = name, value
+    given = given_folders(gams_args)
     current = Path(given["curdir"][1] if "curdir" in given else path.parent).resolve()
     base_dir = current
     if "workdir" in given:

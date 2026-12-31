@@ -13,6 +13,17 @@ if TYPE_CHECKING:
     from opengams.lang.runtime import GAMSRuntime
 
 
+# "curDir (Synonym: CDir) sets the current working directory"; workDir (WDir) is "the directory where GAMS creates and
+# reads files from by default. If it is not specified, the working directory will be set to the directory curDir."
+_FOLDERS = {"curdir": "curdir", "cdir": "curdir", "workdir": "workdir", "wdir": "workdir"}
+
+
+def given_folders(gams_args: Mapping[str, str]) -> dict[str, tuple[str, str]]:
+    """The option and its value for ``curdir`` and ``workdir``, if the call gives them; the last setting counts."""
+    return {_FOLDERS[key]: (name, value) for name, value in gams_args.items()
+            if not name.startswith("--") and (key := name.lstrip("-/").lower()) in _FOLDERS}
+
+
 class Runtime:
     """Runs programs one after the other on the same context, in the selected engine."""
 

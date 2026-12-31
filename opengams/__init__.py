@@ -81,9 +81,21 @@ def run_gams(
     gams_args: dict[str, str] | None = None,
     filename: str | None = None,
 ) -> ExecutionContext:
-    """Convenience helper to parse and execute GAMS (.gms) source code."""
-    from opengams.lang.session import Runtime
+    """Convenience helper to parse and execute GAMS (.gms) source code.
 
+    Files are read from ``base_dir``. A folder in ``gams_args``, such as ``curdir``, only fills ``%gams.curdir%``.
+    """
+    from opengams.lang.session import Runtime, given_folders
+
+    given = given_folders(gams_args or {})
+    if given:
+        import logging
+        import os
+
+        name, folder = given.get("workdir") or given["curdir"]
+        if os.path.realpath(folder) != os.path.realpath(base_dir):
+            logging.getLogger("opengams").warning(
+                "%s=%s does not change where files are read; run_gams reads them from base_dir=%s", name, folder, base_dir)
     rt = Runtime(
         forced_solver=solver,
         base_dir=base_dir,

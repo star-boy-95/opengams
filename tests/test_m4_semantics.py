@@ -1502,12 +1502,19 @@ class MissingSemicolons(unittest.TestCase):
                     self.assertAlmostEqual(ctx.params["b"].values[("i", "i")], 0.2)
 
     def test_a_program_that_ends_after_the_keyword(self):
-        for word in ("if", "loop", "abort", "set", "scalar", "putclose", "execute", "function"):
+        for word in ("if", "loop", "abort", "set", "scalar", "putclose", "execute", "function",
+                     "executeTool", "executeTool.", "execute_unloaddi", "execute_unloadidx"):
             for end in ("", "\n", " ", "\n\n"):
                 for table in ("table m(*,*)\n    a\na   1\n", "table m(*,*)\n    a\n", "table m(*,*)\n"):
                     with self.subTest(word=word, end=end, table=table), self.assertRaises(OpenGAMSError) as caught:
                         run_gams(table + word + end)
                     self.assertNotIn("panic", str(caught.exception))
+                for data in ("", "scalar p /1/\n", "variable x\n"):
+                    with self.subTest(word=word, end=end, data=data):
+                        try:
+                            run_gams(data + word + end)
+                        except OpenGAMSError as error:  # after data, a word such as function is one more name
+                            self.assertNotIn("unexpectedly", str(error))
 
 
 class CommandLineOptions(unittest.TestCase):
@@ -1623,6 +1630,14 @@ class CommandLineOptions(unittest.TestCase):
             with self.assertLogs("opengams", "WARNING") as said:
                 self.assertEqual(demand(f"workDir={tax}", extra=("--allow-exec",)), 12)
             self.assertIn("GAMS runs them in curDir", "\n".join(said.output))
+            # In the Python interface base_dir names the folder
+            for name in ("curdir", "-wDir"):
+                with self.subTest(name=name), self.assertLogs("opengams", "WARNING") as said:
+                    ctx = run_gams("$include demand.inc", base_dir=base, gams_args={name: tax})
+                    self.assertEqual(ctx.params["demand"].get(()), 7)
+                    self.assertIn(f"{name}={tax} does not change where files are read", said.output[0])
+            with self.assertNoLogs("opengams", "WARNING"):
+                run_gams("$include demand.inc", base_dir=base, gams_args={"curdir": base})
 
     def test_without_effect(self):
         self.assertIn("gdx=all.gdx has no effect in OpenGAMS; use --ogdx all.gdx", self.values({"gdx": "all.gdx"})[1])
