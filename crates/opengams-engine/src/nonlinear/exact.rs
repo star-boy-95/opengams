@@ -16,8 +16,6 @@ const ROUNDS: usize = 200;
 const SAME: f64 = 1e-6;
 /// Iterations of the second search in balanced units.
 const AGAIN: i32 = 300;
-/// Digits of a large objective that its definition may miss.
-const LAST: f64 = 8.;
 /// Digits of its levels that any row may miss.
 const DIGITS: f64 = 2.;
 /// Keeps dependent rows and flat directions from stopping the search.
@@ -737,8 +735,10 @@ fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, brief: bool, seconds: f64
     let Some((mut q, factors)) = eased(p, s, &c.primal) else {
         return false;
     };
-    let each = c.primal.iter().map(|x| x.abs()).enumerate().skip(1);
-    let sizes: Sizes = each.filter(|(_, x)| *x > 0.).collect();
+    // With powers of two the two models are the same, not only nearly.
+    let each = c.primal.iter().enumerate().skip(1);
+    let each = each.map(|(j, x)| (j, x.abs().log2().round().exp2()));
+    let sizes: Sizes = each.filter(|(_, u)| u.is_normal()).collect();
     if change_units(&mut q, &c.primal, &sizes).is_none() {
         return false;
     }
@@ -856,24 +856,13 @@ fn eased(p: &Problem, s: &Solve, x: &[f64]) -> Option<(Problem, Vec<f64>)> {
     Some((q, factors))
 }
 
-/// Do the rows hold as written? An objective of 1e13 cannot meet its
-/// definition within 1e-6, because its last digit is larger. No other row
-/// depends on it, so there it may miss by a few units of that digit.
+/// Do the rows hold in the units of the model, by the usual check?
 fn stated(p: &Problem, s: &Solve, x: &[f64]) -> bool {
-    let Some((mut q, _)) = eased(p, s, x) else {
-        return false;
-    };
-    let digits = LAST * crate::generate::residual::ulp(x[0]);
-    if digits <= super::TOL {
-        return super::as_written(&q, s, x).unwrap_or(false);
+    let inspect = || System::new(p, s)?.inspect(p, x);
+    match inspect() {
+        Ok(Some(check)) => check.collected && matches!(check.written, Ok(true)),
+        _ => false,
     }
-    let Some(scale) = ObjectiveScale::divided(&q, digits / super::TOL) else {
-        return false;
-    };
-    scale.apply(&mut q);
-    let mut y = x.to_vec();
-    y[0] *= scale.factor;
-    super::as_written(&q, s, &y).unwrap_or(false)
 }
 
 /// The objective that its definition gives, to the last digit.
