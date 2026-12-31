@@ -177,7 +177,7 @@ impl Search<'_> {
         // and coefficient audit above, but do not launch more solves.
         if budget.is_none()
             || session
-                .dual_bound(&c, &at.values, &at.jac)
+                .dual_bound(left, &c, &at.values, &at.jac)
                 .is_some_and(|gap| gap <= TOL)
         {
             return Ok(Recheck::Clear);

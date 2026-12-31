@@ -12,6 +12,7 @@ pub(crate) use primal::levels;
 pub(crate) use restart::solve_with_restarts;
 mod scaling;
 mod separable;
+mod shape;
 pub(crate) mod square;
 mod units;
 use crate::ast::Solve;
@@ -337,14 +338,22 @@ impl System {
         }
         Ok(cost)
     }
-    /// A convex quadratic Lagrangian bounds the improvement on a box
+    /// A convex Lagrangian bounds the improvement on a box
     /// extending at most 1000 variable scales. Include the price of
     /// complementarity and any nonzero stationarity residual.
-    fn dual_bound(&mut self, c: &Candidate, values: &[f64], jac: &[f64]) -> Option<f64> {
+    fn dual_bound(
+        &mut self,
+        p: &Problem,
+        c: &Candidate,
+        values: &[f64],
+        jac: &[f64],
+    ) -> Option<f64> {
         let x = &c.primal;
         let problem = &self.problem;
         let (objective, sign) = problem.objective?;
-        let curvature = self.graph.convex_curvature(x, &c.multipliers)?;
+        let curvature = self.graph.convex_curvature(x, &c.multipliers);
+        let flat = || shape::convex(p, c).then(|| vec![0.; x.len()]);
+        let curvature = curvature.or_else(flat)?;
         let mut gap = 0.;
         for (i, &m) in c.multipliers.iter().enumerate() {
             if !m.is_finite()
@@ -542,7 +551,7 @@ impl System {
             // A fixed objective is the same at every feasible point.
             let bounded = p.cols[0].lo == p.cols[0].up
                 || self
-                    .dual_bound(c, &at.values, &at.jac)
+                    .dual_bound(p, c, &at.values, &at.jac)
                     .is_some_and(|gap| gap <= TOL);
             // The bound knows the rows as floats compute them.
             if !bounded || separable::rounded_cost(p, c) > TOL {
