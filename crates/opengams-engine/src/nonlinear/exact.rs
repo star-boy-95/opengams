@@ -1144,9 +1144,15 @@ fn own(p: &Problem, s: &Solve, x: &[f64], small: bool) -> Option<(Problem, Vec<f
     let mut unit: Vec<_> = x.iter().map(|x| x.abs()).collect();
     if small {
         let room = room(&system.problem.jacobian, &slopes, &size, x.len());
-        for (u, room) in unit.iter_mut().zip(room) {
-            // What rounding leaves of 0 has no size either.
-            if *u == 0. || room.is_finite() && *u <= CURVED * f64::EPSILON * room {
+        let mut bent = vec![false; x.len()];
+        for j in system.problem.hessian.iter().flatten() {
+            bent[*j as usize] = true;
+        }
+        for ((u, room), bent) in unit.iter_mut().zip(room).zip(bent) {
+            // What rounding leaves of 0 has no size either. Under a root or
+            // a logarithm even the smallest quantity has its own.
+            let speck = CURVED * f64::EPSILON * room;
+            if *u == 0. || !bent && room.is_finite() && *u <= speck {
                 *u = room;
             }
         }
@@ -1280,8 +1286,9 @@ fn open(first: &Solution) -> bool {
 }
 
 /// The same right after the first search, if that has no verdict. A search
-/// from the start of the user would lead anywhere, for example to a worse
-/// fit, so it waits until all others have failed. `last`: there are none.
+/// from the start of the user can lead anywhere, for example to a worse
+/// fit. Unless it ends beside the start, as from the base year of an
+/// economy, it waits until all others have failed. `last`: there are none.
 pub(super) fn early(p: &Problem, s: &Solve, first: Solution, last: bool, seconds: f64) -> Solution {
     if !open(&first) || seconds <= 0. || crate::proof::constant_objective(p).is_some() {
         return first;
@@ -1299,17 +1306,17 @@ fn withheld(p: &Problem, s: &Solve, first: Solution, last: bool, seconds: f64) -
         iterations: first.iterations,
         ..Default::default()
     };
-    for claim in [Some(&first), last.then_some(&initial)]
-        .into_iter()
-        .flatten()
-    {
+    for claim in [&first, &initial] {
         if left() <= 0. {
             break;
         }
         let Some(found) = beside(p, s, claim, left()) else {
             continue;
         };
-        if !falls_short(p, s, &initial.primal, &found.candidate.primal)
+        let point = &found.candidate.primal;
+        let far = std::ptr::eq(claim, &initial) && !last && !beside_start(point, &initial.primal);
+        if !far
+            && !falls_short(p, s, &initial.primal, point)
             && let Some(mut better) = confirmed(p, s, found, true, left())
         {
             better.solver = first.solver.clone();
@@ -1439,6 +1446,14 @@ pub(super) fn proven(
 fn as_good(s: &Solve, new: &[f64], old: &[f64]) -> bool {
     let sign = if s.maximize { -1. } else { 1. };
     sign * (new[0] - old[0]) <= super::TOL.max(SAME * old[0].abs())
+}
+
+/// Whether the levels are a tenth off the start or less, on average. A few
+/// may be new, like a balance that is 0 in the base year.
+fn beside_start(x: &[f64], start: &[f64]) -> bool {
+    let each = x.iter().zip(start).skip(1).filter(|(a, b)| a != b);
+    let change = |(a, b): (&f64, &f64)| (a - b).abs() / a.abs().max(b.abs());
+    each.map(change).sum::<f64>() <= 0.1 * x.len() as f64
 }
 
 /// Whether the user already had a better plan in the start. Another optimum
@@ -1718,6 +1733,24 @@ mod tests {
             assert_eq!(out["model_status"], 2, "{out}");
             assert!(out["objective"].as_f64().unwrap() < 0.01, "{out}");
         }
+    }
+
+    /// The first quantities should be 3.6e-10 and 2.7e-9 beside a budget of
+    /// 520. The constant hides from the solver that 1e-13 is too little.
+    #[test]
+    fn a_tiny_quantity_under_a_root_is_no_rounded_zero() {
+        let source = "variables x0,x1,x2,x3,z; equations o,c; x0.lo=3.6e-14; x1.lo=2.7e-13;
+             x2.lo=0.052; x3.lo=1.3e-15; x0.l=130; x1.l=130; x2.l=130; x3.l=130;
+             o.. z =e= -1.3682424582443534e-10*(3.7271e-7*x0**0.5+1.02354e-6*x1**0.5
+                 +0.4474*x2**0.5+7.1167e-8*x3**0.5)/0.5+13129259.463800041;
+             c.. x0+x1+x2+x3 =l= 519.7823599449758; model m/all/; solve m using nlp min z;";
+        let Some(out) = solve(source) else {
+            return;
+        };
+        let x = levels(&out);
+        let first = 519.78 * (3.7271e-7f64 / 0.4474).powi(2);
+        let right = (x[1] / first - 1.).abs() < 1e-3;
+        assert!(right || out["model_status"] != 2, "{out}");
     }
 
     /// Stocks above what is needed cost nothing, so the start may stay.

@@ -279,6 +279,10 @@ Things that are easy to break and not obvious from one file:
     after 40 of them (`ENDLESS`), and no second one starts.
   - A point that no solver has accepted is not confirmed if the start of
     the user is feasible and better (`falls_short`).
+  - A search from the start of the user comes last. In a curve fit it can
+    lead to a much worse optimum than the other solvers find. It counts
+    early only if it ends beside the start (`beside_start`), like an economy
+    that starts in its base year.
   - If the exact point fails the check, but only defined quantities without
     curvature differ from the accepted point, and by less than 1e-9, the
     verdict stays with the exact point, provided `stated` holds there. A
@@ -286,7 +290,8 @@ Things that are easy to break and not obvious from one file:
   - `own` divides every row by its size, large ones too, so that the verdict
     is the same whatever the unit. Only the row with the objective keeps its
     scale. A level that rounding leaves instead of 0, below 64 units in the
-    last place of the other terms of its rows, gets their unit.
+    last place of the other terms of its rows, gets their unit, if the column
+    is linear everywhere. Under a root 1e-13 may be wrong for 4e-10.
     Otherwise it would be a quantity of its own with a missed equation.
 - `newton::unmet` withdraws status 2 where a row is off by a thousandth of
   its own terms. How far the point leaves its bounds shows the noise of the
