@@ -41,7 +41,7 @@ from opengams.solvers._ipopt_capi import (
     ipopt_backend_info,
     load_ipopt_library,
 )
-from opengams.solvers.base import InterruptibleLock, SolverBackend, import_in_thread, interruptible, remaining
+from opengams.solvers.base import InterruptibleLock, SolverBackend, check_ipopt_options, import_in_thread, interruptible, remaining
 from opengams.solvers.mcp import mcp_result, start_point
 from opengams.solvers.nlp import AugmentedLagrangianNLPSolver, _find_eliminable_obj_eq, _nearby_slopes
 
@@ -341,6 +341,7 @@ class _Session:
         cap = max(0, self.iterlim - self.iterations)
         options["max_iter"] = min(cap, _LOCAL_ITERS) if local else cap
         extra_opts = self.problem.options.get("ipopt_options")
+        check_ipopt_options(extra_opts)
         if isinstance(extra_opts, Mapping):
             for key, val in extra_opts.items():
                 key_str = str(key)

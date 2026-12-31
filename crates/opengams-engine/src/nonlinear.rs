@@ -168,6 +168,15 @@ fn stops_early(p: &Problem) -> bool {
 }
 
 /// The options in the form of IPOPT. None if it has none for a value.
+/// IPOPT 3.14 writes outside its memory with this option.
+fn crashes((name, value): &(String, serde_json::Value)) -> bool {
+    let name = name.rsplit('.').next().unwrap_or_default();
+    name.eq_ignore_ascii_case("dependency_detector")
+        && !value
+            .as_str()
+            .is_some_and(|v| v.eq_ignore_ascii_case("none"))
+}
+
 fn settings(options: &[(String, serde_json::Value)]) -> Option<Vec<(CString, ipopt::Setting)>> {
     use serde_json::Value;
     let convert = |(name, value): &(String, Value)| {
@@ -186,6 +195,11 @@ fn settings(options: &[(String, serde_json::Value)]) -> Option<Vec<(CString, ipo
 
 impl System {
     pub(crate) fn new(p: &Problem, s: &Solve) -> Result<Self> {
+        if p.ipopt.iter().any(crashes) {
+            let why =
+                "the IPOPT option dependency_detector is not allowed: IPOPT 3.14 can crash with it";
+            return Err(Diagnostic::eval(s.line, why));
+        }
         let rows = p.rows.iter().filter(|r| r.sense != "n");
         let graph = compile(p.cols.len(), rows.clone(), s.line)?;
         let mut problem = ipopt::Problem {

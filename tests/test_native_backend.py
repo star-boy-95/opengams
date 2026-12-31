@@ -1527,6 +1527,18 @@ class PythonModels(unittest.TestCase):
                         opengams.solve_problem(tuned(**option))
                 self.assertRegex(log.getvalue(), "^OpenGAMS: using Python .*IPOPT option")
 
+    def test_an_option_that_can_crash_ipopt_is_refused(self):
+        with backend("python"):
+            problem = opengams.run_gams("Variable x, z; Equation e; e.. z =e= sqr(x - 1); Model m /e/; Solve m using nlp min z;").solves[0].problem
+        for mode in ("python", "rust", "auto"):
+            for name in ("dependency_detector", "resto.Dependency_Detector"):
+                with self.subTest(mode=mode, name=name), backend(mode):
+                    with self.assertRaisesRegex(OpenGAMSError, f"{name} is not allowed"):
+                        opengams.solve_problem(replace(problem, options={**problem.options, "ipopt_options": {name: "mumps"}}))
+            with self.subTest(mode=mode), backend(mode):
+                result = opengams.solve_problem(replace(problem, options={**problem.options, "ipopt_options": {"dependency_detector": "none"}}))
+                self.assertAlmostEqual(result.objective_value, 0)
+
     def test_a_flat_point_is_marked(self):
         for power, flat in ((2, False), (4, True)):
             source = f"Variable x, z; Equation e; e.. z =e= power(x, {power}); Model m /e/; Solve m using nlp min z;"
