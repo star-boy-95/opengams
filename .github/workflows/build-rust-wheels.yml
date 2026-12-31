@@ -32,10 +32,13 @@ jobs:
             tag: manylinux_2_28_aarch64
           - os: macos-15
             tag: macosx_14_0_arm64
+          - os: macos-15-intel  # GitHub has Intel Macs until autumn 2027
+            tag: macosx_11_0_x86_64
+            macos: '11.0'
           - os: windows-2022
             tag: win_amd64
     env:
-      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos || '14.0' }}
       OPENBLAS_NUM_THREADS: '1'
       OMP_NUM_THREADS: '1'
     steps:
@@ -63,6 +66,25 @@ jobs:
           rustup default stable
           python -m pip install "maturin>=1.9,<2"
           python packages/opengams-fast/build.py
+      # PyPI may not have this wheel yet. The script and the versions are those of build-ipopt-wheels.yml.
+      - name: Build IPOPT for Macs with an Intel processor
+        if: matrix.os == 'macos-15-intel'
+        env:
+          CONDA_OVERRIDE_OSX: ${{ matrix.macos }}
+        run: |
+          set -euo pipefail
+          mamba="$RUNNER_TEMP/micromamba"
+          curl -fsSL --retry 3 -o "$mamba" https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-osx-64
+          echo "0d6a447ffb45a422089b10da0ee284a975e3c511e8445d561ce527626c542324  $mamba" | shasum -a 256 -c
+          chmod +x "$mamba"
+          export MAMBA_ROOT_PREFIX="$RUNNER_TEMP/mamba-root"
+          "$mamba" create --yes --no-rc --override-channels -c conda-forge -p "$RUNNER_TEMP/ipopt-prefix" \
+            "ipopt=3.14.*" "mumps-seq=5.8.*" "libblas=*=*openblas" "liblapack=*=*openblas"
+          python -m pip install "setuptools>=77" build twine
+          python packages/opengams-ipopt/scripts/bundle_ipopt.py --prefix "$RUNNER_TEMP/ipopt-prefix" \
+            --pkgs-dir "$MAMBA_ROOT_PREFIX/pkgs" --platform-tag ${{ matrix.tag }} --builder pep517 --output-dir dist-ipopt
+          # The test below must not find the libraries outside the wheel.
+          rm -rf "${RUNNER_TEMP:?}/ipopt-prefix" "${RUNNER_TEMP:?}/mamba-root"
       - name: Install and test both distributions without system MPFR
         shell: bash
         run: |
@@ -74,12 +96,14 @@ jobs:
           else
             source "$RUNNER_TEMP/clean/bin/activate"
           fi
+          [[ ! -d dist-ipopt ]] || export PIP_FIND_LINKS="$PWD/dist-ipopt"
           python -m pip install ".[manage]" highspy==1.16.1 dist/*.whl
           python -I - <<'PY'
           import ctypes, sys
           names = {
               "linux": ["libmpfr.so.6"],
-              "darwin": ["libmpfr.6.dylib", "/opt/homebrew/opt/mpfr/lib/libmpfr.6.dylib"],
+              "darwin": ["libmpfr.6.dylib", "/opt/homebrew/opt/mpfr/lib/libmpfr.6.dylib",
+                         "/usr/local/opt/mpfr/lib/libmpfr.6.dylib"],
               "win32": ["libmpfr-6.dll"],
           }
           for name in names[sys.platform]:
@@ -99,7 +123,10 @@ jobs:
           version=$(python -I -c 'import opengams; print(opengams.__version__)')
           python -m pip wheel --quiet --no-deps --wheel-dir "$RUNNER_TEMP/root" .
           links=(--no-index --find-links "$RUNNER_TEMP/root" --find-links dist)
-          for before in "" "opengams<$version" "opengams[fast]<$version"; do
+          tries=("" "opengams<$version" "opengams[fast]<$version")
+          # Before 0.8.0 there was no opengams-fast for these computers.
+          [[ ${{ matrix.tag }} != macosx_11_0_x86_64 ]] || tries=("" "opengams<$version")
+          for before in "${tries[@]}"; do
             python -m venv --clear "$RUNNER_TEMP/user"
             bin="$RUNNER_TEMP/user/bin"
             [[ "$RUNNER_OS" != Windows ]] || bin="$RUNNER_TEMP/user/Scripts"

@@ -967,11 +967,13 @@ class TestBuildIpoptWheelsWorkflow(unittest.TestCase):
         self.assertIn("timeout-minutes: 30", text)
         self.assertIn("workflow_dispatch:", text)
 
-        # All 4 target OSes and wheel platform tags.
+        # All 5 target systems and wheel platform tags.
         for required in (
             "macos-15",
-            'CONDA_OVERRIDE_OSX: "14.0"',
+            "CONDA_OVERRIDE_OSX: ${{ matrix.macos || '14.0' }}",
             "macosx_14_0_arm64",
+            "macos-15-intel",
+            "macosx_11_0_x86_64",
             "ubuntu-24.04",
             "manylinux_2_28_x86_64",
             "ubuntu-24.04-arm",

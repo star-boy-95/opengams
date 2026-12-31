@@ -10,6 +10,8 @@ name: Publish opengams-ipopt to PyPI
 # repo `opengams`, workflow `publish-ipopt.yml`, environment `pypi`.
 # The `pypi` environment only accepts `v*` tags, so dispatch from a release tag:
 #   gh workflow run publish-ipopt.yml --ref v0.4.0 -f run_id=<build run id>
+# With -f only=<platform tag> it adds one wheel to an earlier version. PyPI allows
+# that for 14 days after the version appeared.
 
 on:
   workflow_dispatch:
@@ -17,6 +19,11 @@ on:
       run_id:
         description: "Id of a successful build-ipopt-wheels.yml run on main"
         required: true
+        type: string
+      only:
+        description: "Add only this platform's wheel to a version that is on PyPI, such as macosx_11_0_x86_64"
+        required: false
+        default: ""
         type: string
 
 permissions: {}
@@ -73,14 +80,19 @@ jobs:
         with:
           python-version: "3.12"
       - name: Require one wheel per platform, all of the tagged version
+        env:
+          ONLY: ${{ inputs.only }}
         run: |
           python - <<'PY'
+          import json
           import os
           import pathlib
           import re
           import sys
+          import urllib.request
 
           expected = [
+              "macosx_11_0_x86_64",
               "macosx_14_0_arm64",
               "manylinux_2_28_aarch64",
               "manylinux_2_28_x86_64",
@@ -95,7 +107,19 @@ jobs:
           ):
               sys.exit(f"Expected one wheel per platform {expected} of one version, got {names}")
           tag = os.environ["GITHUB_REF_NAME"]
-          if tag != "v" + found[0][1]:
+          only = os.environ["ONLY"].strip()
+          if only:
+              if only not in expected:
+                  sys.exit(f"{only} is none of {expected}")
+              with urllib.request.urlopen(f"https://pypi.org/pypi/opengams-ipopt/{found[0][1]}/json") as reply:
+                  there = [file["filename"] for file in json.load(reply)["urls"]]
+              if any(name.endswith(f"-{only}.whl") for name in there):
+                  sys.exit(f"PyPI has this wheel already: {there}")
+              for m in found:
+                  if m[2] != only:
+                      pathlib.Path("dist", m[0]).unlink()
+              names = [m[0] for m in found if m[2] == only]
+          elif tag != "v" + found[0][1]:
               sys.exit(f"Wheel version {found[0][1]} does not match tag {tag}")
           print("\n".join(names))
           PY
