@@ -1204,9 +1204,9 @@ class _Book:
             return
         openpyxl = _openpyxl()
         self._parts = checked_parts(path)
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), open(path, "rb") as file:  # openpyxl keeps a damaged file open: locked on Windows
             warnings.simplefilter("ignore")  # openpyxl warns about extensions that reading does not need
-            self._book = openpyxl.load_workbook(path, data_only=True, keep_links=False)
+            self._book = openpyxl.load_workbook(file, data_only=True, keep_links=False)
         self.epoch = self._book.epoch
         self._names = _sheet_parts(self._parts)[1]
         self._formulas: Optional[_Formulas] = None
@@ -1251,9 +1251,9 @@ class _Book:
     def _stale(self) -> _Formulas:
         """The formulas without a result in the whole workbook, because formulas refer to other sheets."""
         if self._formulas is None:
-            with warnings.catch_warnings():
+            with warnings.catch_warnings(), open(self.path, "rb") as file:
                 warnings.simplefilter("ignore")
-                source = _openpyxl().load_workbook(self.path, keep_links=False)
+                source = _openpyxl().load_workbook(file, keep_links=False)
             sheets = {}
             for ws in self._book.worksheets:
                 cells = source[ws.title]._cells
