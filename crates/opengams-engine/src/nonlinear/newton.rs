@@ -459,7 +459,7 @@ pub(crate) fn coarse(p: &Problem, x: &[f64]) -> bool {
 
 /// A step this short makes no difference. A solver ends that near to 0
 /// where 0 is the solution.
-const SPECK: f64 = 1e-12;
+const SPECK: f64 = 1e-13;
 
 /// What the report says about a point that is too rough to count.
 pub(crate) const ROUGH: &str = "The point passes the absolute check, but the values are so small that \
@@ -475,9 +475,6 @@ pub(crate) fn rough<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &
 
 /// The same for any point, also one where every tiny value is 0.
 pub(crate) fn misses<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &'a Row>) -> bool {
-    // Beside large values, as at a high price level, 0 is less exact.
-    let largest = x.iter().fold(0f64, |a, x| a.max(x.abs()));
-    let speck = SPECK.max(f64::EPSILON * largest);
     rows.into_iter().any(|r| {
         // A misfit that binary64 numbers do not show, as in exp(x) - 1
         // near 0, is none.
@@ -488,7 +485,7 @@ pub(crate) fn misses<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = 
             let misfit = hi.max(-lo) - r.hidden(x, [lo, hi]);
             let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
             let steepest = at.gradient.values().fold(0f64, |a, g| a.max(g.abs()));
-            misfit > 1e-3 * terms.sum::<f64>() && misfit > speck * steepest
+            misfit > 1e-3 * terms.sum::<f64>() && misfit > SPECK * steepest
         })
     })
 }
