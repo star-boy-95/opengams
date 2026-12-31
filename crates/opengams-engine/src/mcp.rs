@@ -159,10 +159,39 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         };
     }
     if result.model_status == 1 && complementarity::rough(p, &result.primal) {
+        // The point does not count, so Newton's root may, as where the
+        // search finds no point at all.
+        if requested == "auto"
+            && let Some((root, steps)) = newton_root(p, s.line, &start(p))
+            && !complementarity::rough(p, &root)
+        {
+            let steps = result.iterations.saturating_add(steps);
+            return Ok(Solution {
+                solver: result.solver,
+                message: crate::nonlinear::newton::message(steps),
+                ..finish(p, s, root, 1, steps)?
+            });
+        }
         (result.model_status, result.solve_status) = (7, 4);
         result.message = crate::nonlinear::newton::ROUGH.into();
     }
     Ok(result)
+}
+
+/// The start of the model, within the bounds.
+fn start(p: &Problem) -> Vec<f64> {
+    let each = p.cols.iter().map(|v| v.initial.max(v.lo).min(v.up));
+    each.collect()
+}
+
+/// The solution that Newton's steps reach if every column that can move
+/// is taken to lie between its bounds, where its row is an equation.
+fn newton_root(p: &Problem, line: usize, start: &[f64]) -> Option<(Vec<f64>, i32)> {
+    let open = |r: &&crate::generate::Row| r.pair.is_none_or(|j| p.cols[j].lo != p.cols[j].up);
+    let rows = p.rows.iter().filter(open);
+    let (point, steps) = crate::nonlinear::newton::root(p, rows, line, start.to_vec())?;
+    let point = point.filter(|at| certificate::solved(p, at))?;
+    Some((point, steps))
 }
 
 /// The solution as the solvers leave it.
@@ -181,11 +210,7 @@ pub(crate) fn search(p: &Problem, s: &Solve, requested: &str) -> Result<Solution
             ..Default::default()
         });
     }
-    let x = p
-        .cols
-        .iter()
-        .map(|v| v.initial.max(v.lo).min(v.up))
-        .collect::<Vec<_>>();
+    let x = start(p);
     if certificate::solved(p, &x) {
         let mut result = finish(p, s, x, 1, 0)?;
         if direct {
@@ -193,18 +218,9 @@ pub(crate) fn search(p: &Problem, s: &Solve, requested: &str) -> Result<Solution
         }
         return Ok(result);
     }
-    let mut root = None;
-    if requested == "auto" {
-        // Between its bounds a column meets its row as an equation.
-        let open = |r: &&crate::generate::Row| r.pair.is_none_or(|j| p.cols[j].lo != p.cols[j].up);
-        let rows = p.rows.iter().filter(open);
-        if let Some((Some(point), steps)) =
-            crate::nonlinear::newton::root(p, rows, s.line, x.clone())
-            && certificate::solved(p, &point)
-        {
-            root = Some((point, steps));
-        }
-    }
+    let root = (requested == "auto")
+        .then(|| newton_root(p, s.line, &x))
+        .flatten();
     let result = general(p, s, x, started, budget, (direct, fallback));
     // With several solutions, the one of the general search stands. Newton's
     // steps ignore the bounds, so they can pass it by.
@@ -578,6 +594,29 @@ mod tests {
                 assert!(*status != 1 && *status != 16, "{out}");
             }
         }
+    }
+
+    #[test]
+    fn newtons_root_counts_where_the_other_point_is_too_rough() {
+        // Demand for two goods. Near 0 all rows pass the absolute check,
+        // though the first two miss by all of their terms.
+        let out = run(&Job {
+            source: "positive variables a,b,q; equations ea,eb,eq; a.l=1; b.l=1; q.l=1;
+                     a.lo=1e-9; b.lo=1e-9; q.lo=1e-9;
+                     ea.. q*a =g= 0.4*a**0.4*b**0.6; eb.. q*4*b =g= 0.6*a**0.4*b**0.6;
+                     eq.. 50 =g= a+4*b; model m/ea.a,eb.b,eq.q/; solve m using mcp;"
+                .into(),
+            ..Default::default()
+        });
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"], 1, "{out}");
+        let value = |k: usize| s["primal"][k].as_f64().unwrap_or(0.);
+        let mut point = [value(0), value(1), value(2)];
+        point.sort_by(f64::total_cmp);
+        assert!(
+            (point[1] - 7.5).abs() < 1e-6 && (point[2] - 20.).abs() < 1e-6,
+            "{out}"
+        );
     }
 
     #[test]
