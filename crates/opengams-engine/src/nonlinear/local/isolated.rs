@@ -165,7 +165,12 @@ impl System {
             let mut steep = false;
             for round in 0..12 {
                 let Ok(near) = self.residuals(&y) else {
-                    return Way::Undefined;
+                    // A correction that runs off to infinity is none.
+                    return if round == 0 {
+                        Way::Undefined
+                    } else {
+                        Way::Closed
+                    };
                 };
                 let gap: Vec<_> = (0..m)
                     .map(|i| {
@@ -624,6 +629,22 @@ mod tests {
             let kept = found.is_none_or(|(status, z)| status == 2 && (z - best).abs() < 1e-5);
             assert!(kept, "{body}: {found:?}");
         }
+    }
+
+    #[test]
+    fn a_correction_that_runs_off_leaves_the_point_unproven() {
+        // y is measured in thousandths. x = y = 0 and w = 1.43 is better.
+        let found = verdict(
+            "set k/1*5/; variables z,x(k),y(k),w(k),s0(k),s1(k),s2(k);
+             equations o,e0(k),e1(k),e2(k),e3(k),e4(k),e5(k);
+             x.l(k)=1.97; y.l(k)=0.00192; w.l(k)=1.31;
+             e0(k).. s1(k)=e=x(k)*w(k); e1(k).. s0(k)=e=0;
+             e2(k).. s0(k)=e=x(k)*(y(k)/0.001); e3(k).. s2(k)=e=0;
+             e4(k).. s2(k)=e=(y(k)/0.001)*w(k); e5(k).. s1(k)=e=0;
+             o.. z=e=sum(k,sqr(x(k)-0.87)+sqr((y(k)/0.001)-0.84)+sqr(w(k)-1.43));",
+        );
+        let wrong = found.is_some_and(|(status, z)| status == 2 && z > 7.4);
+        assert!(!wrong, "{found:?}");
     }
 
     #[test]
