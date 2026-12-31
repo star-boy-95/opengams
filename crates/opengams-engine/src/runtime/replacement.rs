@@ -17,6 +17,20 @@ impl Runtime<'_> {
         let new = symbol.records.iter().map(|(k, _)| k).collect();
         self.retain_domain(name, new, keep, line)
     }
+    /// The first symbol in the order of names that has this set as a domain.
+    pub(crate) fn dependent(&self, set: &str) -> Option<&str> {
+        self.sets
+            .keys()
+            .chain(self.params.keys())
+            .chain(self.vars.keys())
+            .chain(self.eqs.keys())
+            .filter(|&name| {
+                self.meta(name)
+                    .is_some_and(|(_, domain)| domain.iter().any(|d| self.root(d) == set))
+            })
+            .min()
+            .map(String::as_str)
+    }
     pub(crate) fn retain_domain(
         &mut self,
         name: &str,

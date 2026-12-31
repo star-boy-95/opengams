@@ -595,7 +595,17 @@ impl Runtime<'_> {
             symbol.records = kept;
             staged.push((name, symbol, replace));
         }
-        if next_labels.spelling.len() != self.labels.spelling.len() {
+        let known = self.labels.spelling.len();
+        if next_labels.spelling.len() != known {
+            let new = &next_labels.spelling[known..];
+            let mut names = new.iter().take(3).map(|s| quoted(s)).collect::<Vec<_>>();
+            if new.len() > names.len() {
+                names.push(format!("and {} more", new.len() - names.len()));
+            }
+            messages.push(format!(
+                "{action}: added labels that the program did not have: {}. GAMS adds none at execution time and stops here. For GAMS, list them in a set or use $onEmbeddedCode",
+                names.join(", ")
+            ));
             self.labels = next_labels;
             self.universe.take();
         }

@@ -20,7 +20,7 @@ import time
 import unittest
 from pathlib import Path
 
-from opengams import run_gams
+from opengams import _backend, run_gams
 from opengams.cli import main as cli_main
 from opengams.errors import EvaluationError, LexError, NotSupportedError, OpenGAMSError, ParseError
 from opengams.gdx.binary import GdxFile, write_gdx
@@ -31,6 +31,8 @@ from opengams.lang.external import fix_case, ignore_case
 from opengams.lang.parser import parse_gams
 from opengams.lang.preprocessor import preprocess_gams
 from opengams.studio.server import handle_export_request, handle_run_request
+
+RUST = _backend.select()[1] is not None  # the engine of run_gams here
 
 HAS_OPENPYXL = importlib.util.find_spec("openpyxl") is not None
 posix = unittest.skipIf(os.name == "nt", "POSIX shell commands")
@@ -1154,6 +1156,8 @@ class EmbeddedCodeTests(DataCase):
         ctx = self.run_gams(self.python("Set s; Parameter q(*);\n", (
             "x", "gams.set('s', ['fresh'])\ngams.set('q', [('new', 7)])")), allow_exec=True)  # as before
         self.assertEqual((ctx.sets["s"].elements, ctx.params["q"].values), ([("fresh",)], {("new",): 7}))
+        if RUST:  # new in the Rust engine; UG_EmbeddedCode, gams.set: "The attempt will result in an execution error"
+            self.assertRegex("\n".join(ctx.log), "did not have: 'fresh', 'new'. GAMS adds none at execution time")
 
 
 class CaseFallbackTests(DataCase):

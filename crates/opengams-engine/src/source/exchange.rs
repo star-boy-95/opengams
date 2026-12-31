@@ -650,6 +650,16 @@ impl Load<'_, '_> {
                 }
                 symbol.records = kept;
             }
+            if ctx.name.ends_with('r')
+                && !ctx.modes.has(Mode::MultiR)
+                && rt.sets.contains_key(&name)
+                && has_records(rt, &name)
+                && let Some(other) = rt.dependent(&name)
+            {
+                self.messages.push(format!(
+                    "{action} {name}: this set is the domain of '{other}' and already has data. GAMS replaces it only after $onMultiR"
+                ));
+            }
             let mut clear = replace;
             self.singleton(rt, &name, &mut symbol, labels, &mut clear)
                 .map_err(error)?;
@@ -778,6 +788,24 @@ mod tests {
         );
         assert_eq!(v["state"]["labels"], json!(["a", "B", "C"]), "{v}");
         assert_eq!(v["state"]["params"]["t"]["records"][0][1], 12.);
+        for (head, notice) in [
+            ("set i /b/; parameter p(i) /b 5/;", true),
+            ("set i /b/; parameter p(i) /b 5/;\n$onMultiR", false),
+            ("set i; parameter p(i);", false),
+            ("set i /b/;", false),
+        ] {
+            let source = crate::source::preprocess(&Job {
+                source: format!("{head}\n$gdxin {}\n$loadR i", file.to_string_lossy()),
+                ..Default::default()
+            })
+            .unwrap();
+            let text = source.log.concat();
+            assert_eq!(
+                text.contains("only after $onMultiR"),
+                notice,
+                "{head}: {text}"
+            );
+        }
         let v = execute("set i /b,a/;parameter p(i);\n$gdxLoad FILE p\n");
         assert_eq!(
             v["state"]["params"]["p"]["records"],
