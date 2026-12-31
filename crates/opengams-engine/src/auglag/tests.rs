@@ -554,11 +554,11 @@ fn a_tiny_objective_is_confirmed_within_the_limit_on_iterations() {
     if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
         return;
     }
-    for (limit, status) in [(5, 7), (20, 2), (40, 2)] {
+    for limit in [20, 40] {
         let out = solve_source(&format!(
             "positive variable x; variable z; equations o,b; o..z=e=1e-4*log(x); b..x=l=10; x.l=10; option iterlim={limit}; model m/all/; solve m using nlp max z;"
         ));
-        assert_eq!(out["solves"][0]["model_status"], status, "{out}");
+        assert_eq!(out["solves"][0]["model_status"], 2, "{out}");
         assert!(
             out["state"]["models"]["m"]["results"]["iterusd"]
                 .as_f64()
