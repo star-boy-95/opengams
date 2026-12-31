@@ -5,6 +5,7 @@ pub mod arithmetic;
 pub mod ast;
 #[cfg(feature = "native")]
 mod auglag;
+mod calendar;
 mod callback;
 mod check;
 #[cfg(feature = "native")]

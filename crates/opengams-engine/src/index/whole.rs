@@ -22,6 +22,7 @@ fn about_run(name: &str) -> bool {
             | "timeexec"
             | "heapsize"
             | "jnow"
+            | "jstart"
             | "jobhandle"
             | "errorlevel"
             | "execseed"

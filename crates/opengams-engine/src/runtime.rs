@@ -714,8 +714,11 @@ impl<'a> Runtime<'a> {
             ("errorlevel", []) => return Ok(f64::from(self.errorlevel.get())),
             ("execseed", []) => return Ok(self.system.seed as f64),
             ("execerror", []) => return Ok(self.system.errors()),
-            ("timeelapsed" | "timeexec" | "heapsize" | "jnow", []) => {
+            ("timeelapsed" | "timeexec" | "heapsize" | "jnow" | "jstart", []) => {
                 return self.system_read(name, line);
+            }
+            ("heapfree" | "heaplimit", []) => {
+                return arithmetic::check_arguments(name, 0, line).map(|()| 0.);
             }
             ("gamsrelease", []) => return Ok(55.2),
             ("gamsversion", []) => return Ok(552.0),

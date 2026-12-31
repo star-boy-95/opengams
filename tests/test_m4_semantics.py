@@ -737,6 +737,42 @@ class Functions(Case):
         self.assertGreaterEqual(ctx.params["t"].get(()), 0.0)
         self.assertGreater(value(ctx, "h"), 0.0)
 
+    @unittest.skipUnless(RUST, "new functions are only in the Rust engine")
+    def test_calendar(self):
+        """Serial day 1 is 1 January 1900."""
+        ctx = run("$eval d jdate(2024,2,29)\n$eval y gyear(%d%)\n"
+                  "Set i / 1*3 /; Parameter p(i,*); Scalar first, d / %d% /, y / %y% /, t, h, m, s, ms, now;\n"
+                  "first = jdate(1900,1,1); p(i,'day') = gday(d - 1 + ord(i)); p(i,'month') = gmonth(d - 1 + ord(i));\n"
+                  "p(i,'leap') = gleap(jdate(1998 + ord(i),1,1)); t = jdate(2024,2,29) + jtime(14,30,5);\n"
+                  "h = ghour(t); m = gminute(t); s = gsecond(t); ms = gmillisec(t);\n"
+                  "now = jstart = jstart and jstart <= jnow and jnow - jstart < 0.1;")
+        self.expect(ctx, first=1.0, d=45350.0, y=2024.0, h=14.0, m=30.0, s=5.0, ms=0.0, now=1.0)
+        self.assertEqual(ctx.params["p"].values, {
+            ("1", "day"): 28.0 + 1, ("2", "day"): 1.0, ("3", "day"): 2.0, ("1", "month"): 2.0, ("2", "month"): 3.0,
+            ("3", "month"): 3.0, ("2", "leap"): 1.0})
+        for wrong, message in (("jdate(2023,2,29)", "no day 29"), ("jdate(1800,1,1)", "1900"), ("gyear(0)", "serial day 0"),
+                               ("gdow(1)", "mod(floor(d),7)"), ("betaReg(1,2,3)", "embedded Python"), ("heapFree", "heapSize")):
+            with self.subTest(wrong=wrong), self.assertRaises(EvaluationError) as caught:
+                run(f"Scalar a; a = {wrong};")
+            self.assertIn(message, str(caught.exception))
+
+    @unittest.skipUnless(RUST, "new functions are only in the Rust engine")
+    def test_beta_and_logit(self):
+        ctx = run("Scalar a, b, c; a = beta(2,3); b = logBeta(200,300); c = logit(0.2);")
+        for name, expected in (("a", 1 / 12), ("b", math.lgamma(200) + math.lgamma(300) - math.lgamma(500)), ("c", math.log(0.25))):
+            self.assertAlmostEqual(ctx.params[name].get(()), expected, places=11)
+        # A symbol of the program keeps its name, as with gamma
+        self.expect(run("Set i / a /; Parameter beta(i) / a 4 /, logit / 3 /; Scalar s; s = beta('a') + logit;"), s=7.0)
+        for wrong in ("beta(0,1)", "logBeta(1,-1)", "logit(1)"):
+            with self.subTest(wrong=wrong), self.assertRaises(EvaluationError):
+                run(f"Scalar a; a = {wrong};")
+        solve = run_gams("Positive variables x, y; Variable z; Equations o, c; Scalars lx, ly, p / 0.3 /; x.lo = 0.01; x.up = 0.9; x.l = 0.5;\n"
+                         "y.lo = 0.5; y.up = 3; y.l = 1; c.. x =l= gyear(jdate(2024,1,1))/2024;\n"
+                         "o.. z =e= sqr(logit(x) - logit(p)) + sqr(logBeta(y,2) - logBeta(1.5,2)) + sqr(beta(y,2) - beta(1.5,2));\n"
+                         "Model m / all /; Solve m using dnlp min z; lx = x.l; ly = y.l;")
+        for name, expected in (("lx", 0.3), ("ly", 1.5)):
+            self.assertAlmostEqual(solve.params[name].get(()), expected, places=3)
+
     def test_aggregates_over_empty_domains(self):
         ctx = run("Set i / a, b /, e(i);  Parameter p(i) / a 3, b -2 /;  Scalar lo, hi, pr, su, lo0, hi0, pr0;  e(i) = no;\n"
                   "lo = smin(i, p(i));  hi = smax(i, p(i));  pr = prod(i, p(i));\n"

@@ -50,6 +50,16 @@ impl Builder<'_> {
                     ops.push(Step::Binary(Op::Data(f)));
                 }
             }
+            _ if crate::calendar::arguments(name).is_some() => {
+                let mut values = Vec::with_capacity(args.len());
+                for &id in args {
+                    if self.varying[id] {
+                        return Err(self.endogenous(rt, id));
+                    }
+                    values.push(rt.eval(id, env)?);
+                }
+                ops.push(Step::Number(crate::arithmetic::call(name, &values, line)?));
+            }
             ("mapval", [id]) => {
                 if self.varying[*id] {
                     return Err(self.endogenous(rt, *id));
@@ -97,6 +107,35 @@ impl Builder<'_> {
                     Step::Function("log"),
                     Step::Binary(Op::Mul),
                 ]);
+            }
+            ("logit", [x]) => {
+                self.expr(rt, *x, env, ops)?;
+                ops.push(Step::Number(1.));
+                self.expr(rt, *x, env, ops)?;
+                ops.extend([
+                    Step::Binary(Op::Sub),
+                    Step::Binary(Op::Div),
+                    Step::Function("log"),
+                ]);
+            }
+            ("beta" | "logbeta", [x, y]) => {
+                for (i, x) in [x, y].into_iter().enumerate() {
+                    self.expr(rt, *x, env, ops)?;
+                    ops.push(Step::Function("loggamma"));
+                    if i == 1 {
+                        ops.push(Step::Binary(Op::Add));
+                    }
+                }
+                self.expr(rt, *x, env, ops)?;
+                self.expr(rt, *y, env, ops)?;
+                ops.extend([
+                    Step::Binary(Op::Add),
+                    Step::Function("loggamma"),
+                    Step::Binary(Op::Sub),
+                ]);
+                if name == "beta" {
+                    ops.push(Step::Function("exp"));
+                }
             }
             ("div" | "div0", [a, b]) => {
                 self.expr(rt, *a, env, ops)?;
