@@ -9,11 +9,14 @@ use super::{Candidate, Problem, Solution, Solve, System};
 use crate::arithmetic::compensated as sum;
 
 /// Newton steps, and changes of what is active, at most.
-const ROUNDS: usize = 60;
+const ROUNDS: usize = 200;
 /// A relative move below this one changes no digit that a user reads.
 const SAME: f64 = 1e-6;
 /// Keeps dependent rows and flat directions from stopping the search.
 const DAMPING: f64 = 1e-11;
+
+/// A step that changes a level or price by less than this is no step.
+const SETTLED: f64 = 1e-10;
 
 /// The conditions of an optimum at one point.
 struct Point {
@@ -43,8 +46,32 @@ struct Matrix {
     rows: Vec<usize>,
 }
 
-fn balance(size: usize, entries: &[(usize, usize, f64)]) -> Vec<f64> {
-    let mut scale = vec![1f64; size];
+/// The size of every quantity, times one factor that brings the largest
+/// curvature to 1. Without it large linear entries hide the curvature.
+fn sizes(size: usize, known: &[f64], entries: &[(usize, usize, f64)]) -> Vec<f64> {
+    let mut each: Vec<_> = known.iter().map(|x| x.abs()).filter(|x| *x > 0.).collect();
+    each.sort_by(f64::total_cmp);
+    let usual = each.get(each.len() / 2).copied().unwrap_or(1.);
+    let unit = |j: usize| if known[j] == 0. { usual } else { known[j].abs() };
+    let n = known.len();
+    let mut most = 0f64;
+    for &(i, j, v) in entries.iter().filter(|(i, _, _)| *i < n) {
+        most = most.max((v * unit(i) * unit(j)).abs());
+    }
+    let factor = if most > 0. { 1. / most.sqrt() } else { 1. };
+    let mut scale: Vec<_> = (0..n).map(|j| unit(j) * factor).collect();
+    scale.resize(size, 0.);
+    for &(i, j, v) in entries.iter().filter(|(i, _, _)| *i >= n) {
+        scale[i] = scale[i].max((v * scale[j]).abs());
+    }
+    for s in &mut scale[n..] {
+        *s = if *s > 0. { 1. / *s } else { 1. };
+    }
+    if scale.iter().all(|s| s.is_normal()) { scale } else { vec![1.; size] }
+}
+
+fn balance(mut scale: Vec<f64>, entries: &[(usize, usize, f64)]) -> Vec<f64> {
+    let size = scale.len();
     for _ in 0..12 {
         let mut largest = vec![0f64; size];
         for &(i, j, v) in entries {
@@ -124,7 +151,9 @@ impl Search<'_> {
             }
         }
         let size = columns.len() + rows.len();
-        let scale = balance(size, &entries);
+        let known: Vec<_> = columns.iter().map(|&j| at.x[j]).collect();
+        let scale = balance(sizes(size, &known, &entries), &entries);
+        if std::env::var("OG_M").is_ok() { eprintln!("scale {:?}\nentries {:?}", scale.iter().map(|v| format!("{v:.1e}")).collect::<Vec<_>>(), entries.iter().map(|(i, j, v)| format!("{i},{j}:{v:.1e}={:.1e}", v * scale[*i] * scale[*j])).collect::<Vec<_>>()); }
         for (i, j, v) in &mut entries {
             *v *= scale[*i] * scale[*j];
         }
@@ -141,6 +170,37 @@ impl Search<'_> {
         let rows = k.rows.iter().map(|&i| -at.values[i]);
         let each = columns.chain(rows).zip(&k.scale);
         each.map(|(v, s)| v * s).collect()
+    }
+}
+
+impl Search<'_> {
+    /// What rounding in the slopes and rows can do to every unknown.
+    fn noise(&self, at: &Point, k: &Matrix, factors: &inertia::Factors) -> Option<Vec<f64>> {
+        let mut slopes = vec![0f64; at.x.len()];
+        let mut rows = vec![0f64; at.values.len()];
+        slopes[0] = 1.;
+        for (&[i, j], g) in self.system.problem.jacobian.iter().zip(&at.jacobian) {
+            let (i, j) = (i as usize, j as usize);
+            slopes[j] += (g * at.prices[i]).abs();
+            rows[i] += (g * at.x[j]).abs();
+        }
+        let columns = k.columns.iter().map(|&j| slopes[j]);
+        let each = columns.chain(k.rows.iter().map(|&i| rows[i])).zip(&k.scale);
+        let size: Vec<_> = each.map(|(v, s)| 4. * f64::EPSILON * v * s).collect();
+        let mut noise = vec![0f64; size.len()];
+        let mut bits = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..3 {
+            let rhs: Vec<_> = size.iter().map(|v| {
+                bits ^= bits << 13;
+                bits ^= bits >> 7;
+                bits ^= bits << 17;
+                if bits & 1024 == 0 { *v } else { -v }
+            }).collect();
+            for (n, v) in noise.iter_mut().zip(k.solve(factors, &rhs)?) {
+                *n = n.max(v.abs());
+            }
+        }
+        Some(noise)
     }
 }
 
@@ -253,18 +313,24 @@ impl Search<'_> {
             {
                 dm[i] = v * s;
             }
-            let far = dx.iter().zip(&at.x).map(|(d, x)| {
-                if *d == 0. {
-                    0.
-                } else {
-                    d.abs() / x.abs().max(d.abs())
-                }
-            });
-            let far = far.fold(0., f64::max);
-            let done = far <= 1e-10 || far <= 1. && length > last / 2. && length <= 1e-6;
+            let known = k.columns.iter().map(|&j| at.x[j]);
+            let known = known.chain(k.rows.iter().map(|&i| at.prices[i]));
+            let sizes: Vec<_> = known.zip(&k.scale).map(|(v, s)| (v / s).abs()).collect();
+            let moves = |least: f64, noise: &[f64]| {
+                let each = scaled.iter().zip(&sizes).enumerate();
+                each.map(|(q, (d, v))| {
+                    if d.abs() <= noise.get(q).map_or(0., |n| 8. * n) { 0. } else { d.abs() / v.max(d.abs()) }
+                }).fold(0f64, f64::max) <= least
+            };
+            let mut noise = Vec::new();
+            let mut done = moves(SETTLED, &noise);
+            if !done && length <= 1e-3 {
+                noise = self.noise(&at, &k, &factors)?;
+                done = moves(SETTLED, &noise) || length > last / 2. && moves(SAME / 10., &noise);
+            }
             let trace = std::env::var("OG_X").is_ok();
             if trace {
-                eprintln!("  round {round}: length {length:.2e} far {far:.2e} negative {} rows {} held {}", factors.negative, k.rows.len(), self.held.iter().flatten().count());
+                eprintln!("  round {round}: length {length:.2e} done {done} noise {:.1e} negative {} rows {} held {}", noise.iter().copied().fold(0., f64::max), factors.negative, k.rows.len(), self.held.iter().flatten().count());
             }
             if done {
                 // Prices of the wrong sign speak against what is held.
@@ -296,6 +362,12 @@ impl Search<'_> {
                 if !changed {
                     if factors.negative != k.rows.len() {
                         return None;
+                    }
+                    if noise.is_empty() {
+                        noise = self.noise(&at, &k, &factors)?;
+                    }
+                    for (v, (&j, s)) in noise.iter().zip(k.columns.iter().zip(&k.scale)) {
+                        dx[j] = dx[j].abs().max(v * s);
                     }
                     return Some((at, dx, round));
                 }
@@ -365,7 +437,13 @@ impl Search<'_> {
                 part /= 2.;
             };
             last = length;
-            at = next?;
+            match next {
+                Some(next) => at = next,
+                // Nothing better in double precision: the next round says
+                // whether this is near enough.
+                None if moves(SAME / 10., &noise) => last = 0.,
+                None => return None,
+            }
         }
         None
     }
@@ -583,7 +661,7 @@ pub(super) fn refined(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> 
     let mut most = (0f64, 0);
     for (j, (new, old)) in found.candidate.primal.iter().zip(&first.primal).enumerate().skip(1) {
         let change = (new - old).abs();
-        let zero = new.abs() <= 10. * found.noise[j].abs();
+        let zero = new.abs() <= 10. * found.noise[j];
         let unit = if zero { size } else { new.abs().max(old.abs()) };
         if change > 0. { most = if change / unit > most.0 { (change / unit, j) } else { most }; }
     }
