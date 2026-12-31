@@ -507,6 +507,7 @@ impl Search<'_> {
     fn follow(&mut self, x: Vec<f64>, prices: Vec<f64>) -> Option<(Point, Vec<f64>)> {
         let mut at = self.on_bounds(x, prices)?;
         let mut last = f64::INFINITY;
+        let mut stuck = false;
         for _ in 0..ROUNDS {
             if self.system.remaining() == 0. || !self.system.steps_left() {
                 return None;
@@ -542,9 +543,13 @@ impl Search<'_> {
                 done |= settled(SETTLED, &noise)
                     || stalled && (length <= 8. * most || settled(SAME / 10., &noise));
             }
-            if done {
+            // In a curved valley a step that is short enough to be rounding can
+            // still lead on. Levels that move are left only if no step helps.
+            let mut levels = step.iter().zip(&known).zip(&gone).take(k.columns.len());
+            let moves = levels.any(|((d, v), gone)| !gone && d.abs() > SAME * v.abs().max(NEAR));
+            if done && (stuck || !moves) {
                 if self.tighten(&at) || self.release(&at)? {
-                    last = f64::INFINITY;
+                    (last, stuck) = (f64::INFINITY, false);
                     at = self.on_bounds(at.x, at.prices)?;
                     continue;
                 }
@@ -598,7 +603,7 @@ impl Search<'_> {
                 Some(next) => at = next,
                 // Nothing better in double precision: the next round says
                 // whether this is near enough.
-                None if settled(SAME / 10., &noise) => last = 0.,
+                None if settled(SAME / 10., &noise) => (last, stuck) = (0., true),
                 None => return None,
             }
         }
@@ -1331,6 +1336,37 @@ mod tests {
     fn levels(solve: &Value) -> Vec<f64> {
         let each = solve["primal"].as_array().unwrap().iter();
         each.map(|v| v.as_f64().unwrap_or(0.)).collect()
+    }
+
+    /// Costs that end at 0, and with them all slopes of their rows.
+    #[test]
+    fn costs_that_vanish_at_the_optimum_do_not_stop_the_search() {
+        for unit in ["1", "1e-3", "1e-6", "1e-9"] {
+            let source = format!(
+                "Variables x,y,c1,c2,z; Equations o,a,b; x.l=5; y.l=5;
+                 a.. c1 =e= {unit}*sqr(sqr(x/6-2.5)-1); b.. c2 =e= {unit}*sqr(y/3-0.7);
+                 o.. z =e= c1+c2; Model m/all/; option nlp=ipopt; Solve m using nlp min z;"
+            );
+            let Some(s) = solve(&source) else { return };
+            assert_eq!(s["model_status"], 2, "{unit}: {s}");
+            let x = levels(&s);
+            // The columns are z, c1, c2, x, y. Two optima: x = 9 and x = 21.
+            assert!(((x[3] - 15.).abs() - 6.).abs() < 1e-5, "{unit}: {x:?}");
+            assert!((x[4] - 2.1).abs() < 1e-6, "{unit}: {x:?}");
+        }
+    }
+
+    /// Every step along a curved valley is short beside what rounding could
+    /// do, and yet there is a long way to go.
+    #[test]
+    fn a_long_curved_valley_is_not_taken_for_its_end() {
+        let source = "Variables x0,x1,z; Equation o; x0.l = 5.5; x1.l = 3.8;
+             o.. z =e= 670*(8000*sqr(x1-sqr(x0)) + 8.3e-9*sqr(x0-1.4)) + 28000;
+             Model m/all/; option nlp=ipopt; Solve m using nlp min z;";
+        let Some(s) = solve(source) else { return };
+        let x = levels(&s);
+        let gap = 670. * (8000. * (x[2] - x[1] * x[1]).powi(2) + 8.3e-9 * (x[1] - 1.4).powi(2));
+        assert!(s["model_status"] != 2 || gap < 1e-6, "{gap:e}: {s}");
     }
 
     /// Stocks above what is needed cost nothing, so the start may stay.
