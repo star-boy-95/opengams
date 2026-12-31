@@ -220,11 +220,16 @@ impl System {
         // Where the equations leave no direction, there is no curvature to
         // check. Otherwise the sparse proof covers every direction at once.
         // Small models keep the dense check, which also searches them.
+        let inertia = c.iterations > 0 && c.regularization == 0.;
+        let large = x.len().max(at.values.len()) > DENSE;
+        // Above this size no dense search follows, unless the solver had to
+        // change the curvature.
+        let brief = self.brief && x.len() > FEW && !(large && inertia);
         let strict =
             x.len() > FEW && (self.is_determined(c, at, &face) || self.is_strict(c, at, &face));
         let modes = if strict {
             geometry::Modes::default()
-        } else if self.brief && x.len() > FEW {
+        } else if brief {
             self.postponed = true;
             return Ok(Minimum::Rejected("the dense search for descent is due"));
         } else {
@@ -251,11 +256,9 @@ impl System {
         }
         let probe = self.probe(p, c, at, &face, &modes)?;
         self.time_left()?;
-        let inertia = c.iterations > 0 && c.regularization == 0.;
         let weak = !modes.flat.is_empty();
         self.weak = weak;
         self.descent = modes.negative || probe.descent.is_some();
-        let large = x.len().max(at.values.len()) > DENSE;
         if x.len() > SMALL && inertia && !self.descent && (large || !weak) {
             return Ok(Minimum::Confirmed);
         }
