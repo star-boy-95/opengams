@@ -194,14 +194,11 @@ impl Whole<'_> {
                 self.value(id)?;
                 continue;
             };
+            // `e(a(i,t+1))..` is defined for the member (i,t+1) of a, as
+            // `e(t+1)..` is for t+1. It is not documented which member the
+            // name a would then stand for, so that it stays uncontrolled.
             if self.key(&r.args, true)? {
-                return Err(Diagnostic::eval(
-                    r.line,
-                    format!(
-                        "Lag/lead is not supported inside the set filter {}(...)",
-                        r.name
-                    ),
-                ));
+                continue;
             }
             if !self.scope.controls(&r.name) {
                 self.scope.bind(&r.name, Vec::new(), true);

@@ -131,6 +131,12 @@ impl Domain {
                     self.implied.push(id);
                 }
             }
+            Expr::Binary(Op::Add | Op::Sub | Op::Lag | Op::Lead, ..) => {
+                return Err(Diagnostic::eval(
+                    line,
+                    "Lag/lead is not allowed in the index of an indexed operation or a loop. Write a condition: sum((i,t)$a(i,t+1), ...) and not sum(a(i,t+1), ...)",
+                ));
+            }
             _ => return Err(Diagnostic::gap(line, "index domain expression")),
         }
         Ok(())

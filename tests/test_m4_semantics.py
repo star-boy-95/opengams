@@ -665,6 +665,29 @@ rows = m.numequ;  cols = m.numvar;  total = sum(ts, v(ts));
         self.expect(ctx, rows=3.0, cols=3.0, total=2.0)
         self.assertEqual(value(ctx, "obj"), 9.0)
 
+    @unittest.skipUnless(RUST, "new features are only in the Rust engine")
+    def test_lead_in_the_filter_of_a_left_side(self):
+        """"A lag or lead to the left of the '..' symbol is a modification of the domain of definition of the equation",
+        and the equation kk(t+1) is listed as kk(t2), kk(t3) and so on:
+        https://www.gams.com/latest/docs/UG_OrderedSets.html#UG_OrderedSets_LagsAndLeadsInEquations"""
+        head = ("Sets i / a, b /, t / 1*40 /, on(i,t) / a.(2,5), b.(1,4,40) /; Variables x(i,t), z; Equations e(i,t), o;\n"
+                "o.. z =e= 0; Parameters p(i,t), r(i,t); Model m / all /;\n")
+        tail = "\nSolve m using lp min z; Scalar rows; rows = m.numEqu; r(i,t) = x.l(i,t); p(on(i,t+1)) = ord(t);"
+        ctx = run_gams(head + "e(on(i,t+1)).. x(i,t+1) =e= ord(t);" + tail)
+        want = {("a", "2"): 1.0, ("a", "5"): 4.0, ("b", "4"): 3.0, ("b", "40"): 39.0}  # b.1 has no t before it
+        for name in "pr":
+            self.assertEqual({k: v for k, v in ctx.params[name].values.items() if v}, want)
+        self.expect(ctx, rows=5.0)
+        ctx = run_gams(head + "e(i,t+1)$on(i,t+1).. x(i,t+1) =e= ord(t);" + tail)
+        self.assertEqual({k: v for k, v in ctx.params["r"].values.items() if v}, want)
+        for source, message in (("Scalar s; s = sum(on(i,t+1), 1);", "Write a condition"),
+                                ("loop(on(i,t+1), p(i,t) = 1);", "Write a condition"),
+                                ("p(on(i,t+1)) = ord(on);", "ord(on)")):
+            with self.subTest(source=source), self.assertRaises(OpenGAMSError) as caught:
+                run_gams(head + source)
+            self.assertIn(message, str(caught.exception))
+            self.assertEqual(caught.exception.line, 3)
+
     def test_sameas_as_domain_and_self_domain(self):
         ctx = run("""
 Set i / a, b, c /, j / b, c, d /;  Parameter p(i) / a 1, b 2, c 4 /, d(i,j);  d(i,j) = 1;
