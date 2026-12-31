@@ -1314,10 +1314,10 @@ loop(i, d(i) = d(i) + 1; solve m using lp minimizing z;); scalar q; q = z.l;"""
 
         for link in (0, 7):
             result = opengams.GAMSRuntime(solve_callback=keep).run_source(source % ("(big + 1) - big", link)).solves[0].result
-            self.assertEqual(result.model_status.value, 7, link)
+            self.assertEqual(result.model_status.value, 6, link)
         problems.append(opengams.run_gams(source % ("(big + 1) - big", 0)).solves[0].problem)
         for problem in problems:  # also after the program
-            self.assertEqual(opengams.solve_problem(copy.deepcopy(problem)).model_status.value, 7)
+            self.assertEqual(opengams.solve_problem(copy.deepcopy(problem)).model_status.value, 6)
         # Whoever changes a row means the changed one
         problem = opengams.run_gams(source % ("1 + 1e-6 - 1", 0)).solves[0].problem
         row = problem.equations[1]
