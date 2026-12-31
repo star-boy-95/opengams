@@ -1671,10 +1671,12 @@ class LevelsOfFixedVariables(unittest.TestCase):
         for kind in types:
             for hold in (0, 1):
                 with self.subTest(kind, holdfixed=hold):
-                    self.assertEqual(self.levels(
+                    x, y = self.levels(
                         "variables x, y, z; equations balance, cost; balance.. y =e= x; cost.. z =e= y;"
                         f"model m /{'all' if 'z' in kind else 'balance'}/; m.holdfixed = {hold};"
-                        f"x.fx = 42; x.l = 10; solve m using {kind};", "x", "y"), [42, 42])
+                        f"x.fx = 42; x.l = 10; solve m using {kind};", "x", "y")
+                    self.assertEqual(x, 42)
+                    self.assertAlmostEqual(y, 42, delta=1e-9)  # y is free: its level is that of the solver
 
     def test_the_next_scenario_reads_the_fixed_value(self):
         ctx = run_gams(
@@ -1724,6 +1726,7 @@ class LevelsOfFixedVariables(unittest.TestCase):
         result = SolveResult("ipopt", SolveStatus.NORMAL_COMPLETION, ModelStatus.OPTIMAL, primal=[1 - 1e-9, 3 + 1e-9, 5e-6 - 1e-12])
         self.assertEqual(_at_fixed_values(problem, result).primal, [1 - 1e-9, 3.0, 5e-6 - 1e-12])
 
+    @unittest.skipUnless(RUST or IPOPTSolver().is_available(), "needs IPOPT")
     def test_the_equations_hold_at_the_levels(self):
         """Balancing with weights 1/a: small cells end at a small lower bound, where the objective is steep."""
         ctx = run_gams(
