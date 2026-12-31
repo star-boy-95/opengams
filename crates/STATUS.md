@@ -259,7 +259,8 @@ Things that are easy to break and not obvious from one file:
 - The order of the searches in `optimize`: IPOPT stops after 3000 iterations
   or 80 % of the time for `exact::proven` and the table search, and then
   repeats its path from the start. Going on from the interrupted point loses
-  its proof that a table is infeasible. It also stops with `AT_ROUNDING`
+  its proof that a table is infeasible. Only quadratic models go on from
+  there: a repeated path uses up their iterations. IPOPT also stops with `AT_ROUNDING`
   where levels of 1e10 have no more digits to meet a tolerance of 1e-9.
 - The sparse proof in own units comes before the dense search for descent,
   which takes 20 s for 300 periods.

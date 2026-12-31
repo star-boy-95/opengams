@@ -18,6 +18,8 @@ const SAME: f64 = 1e-6;
 const AGAIN: i32 = 300;
 /// The part of its own size by which rounding may move a price.
 const LOST: f64 = 0.1;
+/// Rounding of a sum, as a part of its terms.
+const ROUNDING: f64 = 4. * f64::EPSILON;
 /// The part of the terms of a slope that is no price of a bound.
 const IDLE: f64 = 1e-9;
 /// Seconds for more digits of a point that is accepted already.
@@ -232,7 +234,22 @@ impl Search<'_> {
         }
         let columns = k.columns.iter().map(|&j| slopes[j]);
         let each = columns.chain(k.rows.iter().map(|&i| rows[i])).zip(&k.scale);
-        let size: Vec<_> = each.map(|(v, s)| 4. * f64::EPSILON * v * s).collect();
+        let mut size: Vec<_> = each.map(|(v, s)| ROUNDING * v * s).collect();
+        // The levels are rounded, too, and curvature carries that into the
+        // slopes. Where the slopes of a row vanish it is all that moves it.
+        let n = k.columns.len();
+        let level = |q: usize| (at.x[k.columns[q]] / k.scale[q]).abs();
+        let mut bent = 0.;
+        for &(i, j, v) in k.entries.iter().filter(|e| e.0 < n && e.1 < n) {
+            size[i] += ROUNDING * v.abs() * level(j);
+            if i != j {
+                size[j] += ROUNDING * v.abs() * level(i);
+            }
+            bent += v.abs() * level(i) * level(j);
+        }
+        for (q, &i) in k.rows.iter().enumerate().filter(|(_, i)| at.prices[**i] != 0.) {
+            size[n + q] += ROUNDING.powi(2) * bent * k.scale[n + q] / at.prices[i].abs();
+        }
         let mut noise = vec![0f64; size.len()];
         let mut bits = 0x9e37_79b9_7f4a_7c15u64;
         for _ in 0..3 {
