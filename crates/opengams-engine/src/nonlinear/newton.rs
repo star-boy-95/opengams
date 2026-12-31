@@ -22,6 +22,11 @@ const RESIDUAL: f64 = 1e-9;
 /// No step improves a residual below this one.
 const ROUNDING: f64 = 1e-15;
 const SHORTEST: f64 = 1e-7;
+/// What the square of a scaled step costs beside the squares of the
+/// residuals, if the equations leave a direction open.
+const DAMPING: f64 = 1e-10;
+/// A root this close to an accepted point is the one that it stands for.
+const NEAR: f64 = 1e-3;
 
 pub(crate) struct Root {
     pub x: Vec<f64>,
@@ -45,6 +50,9 @@ struct Equations<'a> {
     budget: Budget,
     /// No step improves a residual below this one.
     rounding: f64,
+    /// Whether to take the shortest step that meets the equations, which
+    /// also exists if they repeat each other.
+    damped: bool,
 }
 
 /// Values and slopes at a point.
@@ -56,7 +64,7 @@ struct Point {
 
 /// A factored Jacobian with rows and columns near one. More rows than
 /// columns meet at the least squares, through the augmented system
-/// [I B; B' 0].
+/// [I B; B' 0]. With a damped step the last block is -DAMPING * I.
 struct Linear {
     factors: Factors,
     row_scale: Vec<f64>,
@@ -149,6 +157,7 @@ impl<'a> Equations<'a> {
             own,
             budget,
             rounding: ROUNDING,
+            damped: false,
         })
     }
 
@@ -202,14 +211,27 @@ impl<'a> Equations<'a> {
     ) -> std::result::Result<Option<Linear>, Stop> {
         let (m, n) = (self.rows.len(), self.free.len());
         let size = |&j: &usize| at.x[j].abs().max(1e-3);
-        let col_scale: Vec<_> = self.free.iter().map(size).collect();
+        let mut col_scale: Vec<_> = self.free.iter().map(size).collect();
+        if self.damped {
+            // The damping must not hold a column that is small in its rows.
+            let mut largest = vec![0f64; n];
+            for (row, w) in matrix.iter().zip(&row_scale) {
+                for &(j, g) in row {
+                    largest[j] = largest[j].max((g * w).abs());
+                }
+            }
+            for (c, g) in col_scale.iter_mut().zip(largest).filter(|(_, g)| *g > 0.) {
+                *c = 1. / g;
+            }
+        }
         for (row, w) in matrix.iter_mut().zip(&row_scale) {
             for (j, g) in row.iter_mut() {
                 *g *= w * col_scale[*j];
             }
             row.retain(|&(_, g)| g != 0.);
         }
-        if m > n {
+        let square = m == n && !self.damped;
+        if !square {
             let mut below = vec![Vec::new(); n];
             for (i, row) in matrix.iter_mut().enumerate() {
                 for (j, g) in row.iter_mut() {
@@ -218,13 +240,18 @@ impl<'a> Equations<'a> {
                 }
                 row.push((i, 1.));
             }
+            if self.damped {
+                for (j, row) in below.iter_mut().enumerate() {
+                    row.push((m + j, -DAMPING));
+                }
+            }
             matrix.append(&mut below);
         }
         Ok(sparse::factor(matrix, &self.budget)?.map(|factors| Linear {
             factors,
             row_scale,
             col_scale,
-            square: m == n,
+            square,
         }))
     }
 
@@ -365,6 +392,9 @@ pub(crate) fn root<'a>(
 }
 
 /// The same in tiny units, in which a residual of 1e-15 can be an error.
+/// Without a fixed price level one equation of an economy repeats the
+/// others. Then a full step does not exist, or leads far away along the
+/// open direction, and the root of damped steps counts.
 pub(crate) fn exact_root<'a>(
     p: &'a Problem,
     rows: impl IntoIterator<Item = &'a Row>,
@@ -373,8 +403,22 @@ pub(crate) fn exact_root<'a>(
 ) -> Option<(Vec<f64>, i32)> {
     let mut equations = equations(p, rows, line)?;
     equations.rounding = 0.;
-    let (root, steps) = search_from(equations, start)?;
-    Some((root?, steps))
+    let end = equations.follow(start.clone(), &mut None).ok().flatten();
+    let full = end.filter(|root| root.residual <= super::TOL);
+    let far = |root: &Root| {
+        let each = root.x.iter().zip(&start);
+        let each = each.map(|(x, s)| (x - s).abs() / s.abs().max(1e-3));
+        each.fold(0., f64::max)
+    };
+    if let Some(root) = full.as_ref().filter(|root| far(root) <= NEAR) {
+        return Some((root.x.clone(), root.steps));
+    }
+    let limit = full.as_ref().map_or(f64::INFINITY, far);
+    equations.damped = true;
+    let near = equations.search(start.clone());
+    let near = near.filter(|root| root.residual <= super::TOL);
+    let root = near.filter(|root| far(root) < limit).or(full)?;
+    Some((root.x, equations.budget.iterations))
 }
 
 fn search_from(mut equations: Equations<'_>, start: Vec<f64>) -> Option<(Option<Vec<f64>>, i32)> {

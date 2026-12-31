@@ -456,6 +456,53 @@ mod tests {
     }
 
     #[test]
+    fn quantities_at_zero_keep_their_verdict_without_a_fixed_price_level() {
+        if !opengams_native::nonlinear::available() {
+            return;
+        }
+        // One equation of the economy repeats the others, so full Newton
+        // steps do not exist. b and c are 0 in every solution. The solvers
+        // end next to 0, which misses the row of c by most of its terms.
+        for seed in [615, 2826, 41] {
+            for solve in [
+                "model m/inc.y,mk.p,z1.b,z2.c/; solve m using mcp;",
+                "model m/all/; solve m using cns;",
+            ] {
+                let out = run(&Job {
+                    source: format!(
+                        "set i/1*4/; alias(i,j); parameters e(i,j),a(i,j),t(i); option seed={seed};
+                         e(i,j)=uniform(1,9)*100; a(i,j)=uniform(.2,1); t(i)=sum(j,a(i,j));
+                         a(i,j)=a(i,j)/t(i); variables p(i),y(i),b,c; p.lo(i)=1e-6;
+                         equations inc(i),mk(i),z1,z2; inc(i)..y(i)=e=sum(j,p(j)*e(i,j));
+                         mk(i)..sum(j,a(j,i)*y(j))=e=p(i)*sum(j,e(j,i));
+                         z1..b=e=0.2*c*p('1'); z2..c*p('1')=e=0.3*c*p('2');
+                         p.l(i)=1+0.05*uniform(-1,1); y.l(i)=sum(j,p.l(j)*e(i,j)); b.l=5; c.l=-5;
+                         {solve}"
+                    ),
+                    ..Default::default()
+                });
+                let s = &out["solves"][0];
+                assert!(s["model_status"] == 1 || s["model_status"] == 16, "{out}");
+                for (column, x) in s["columns"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .zip(s["primal"].as_array().unwrap())
+                {
+                    let x = x.as_f64().unwrap();
+                    match column[0].as_str().unwrap() {
+                        "b" | "c" => assert!(x.abs() < 1e-13, "{out}"),
+                        // Here the solver ends near the start, and the last
+                        // steps leave the price level where it is.
+                        "p" if solve.ends_with("cns;") => assert!(x > 0.1 && x < 10., "{out}"),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_tiny_row_that_holds_exactly_at_a_bound_does_not_stop_the_refinement() {
         // The row of a column at its bound holds as an equation. Rounding
         // decides on which side it is.

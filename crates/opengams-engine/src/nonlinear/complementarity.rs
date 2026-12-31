@@ -164,6 +164,14 @@ pub(crate) fn refined(p: &Problem, x: &[f64], line: usize) -> Option<(Vec<f64>, 
     // choice agrees with the solution that it leads to.
     let (mut at, mut steps, mut last) = (x.to_vec(), 0, None);
     let mut places = vec![None; p.cols.len()];
+    let mut roots = Vec::new();
+    // Rounding can leave a column just outside its range.
+    let inside = |mut at: Vec<f64>| {
+        for (x, v) in at.iter_mut().zip(&p.cols) {
+            *x = x.max(v.lo).min(v.up);
+        }
+        at
+    };
     // All the choices together get the time of one attempt.
     let started = std::time::Instant::now();
     let seconds = p.options.get("reslim").copied().unwrap_or(60.) / 4.;
@@ -184,10 +192,7 @@ pub(crate) fn refined(p: &Problem, x: &[f64], line: usize) -> Option<(Vec<f64>, 
             }
         }
         if last.as_ref() == Some(&held) {
-            // Rounding can leave a column just outside its range.
-            for (x, v) in at.iter_mut().zip(&p.cols) {
-                *x = x.max(v.lo).min(v.up);
-            }
+            let at = inside(at);
             return newton::moved(&at, x).then_some((at, steps));
         }
         let mut q = Problem {
@@ -215,8 +220,13 @@ pub(crate) fn refined(p: &Problem, x: &[f64], line: usize) -> Option<(Vec<f64>, 
         let (root, more) = root(&open).or_else(|| root(&q))?;
         at = root;
         steps += more;
+        roots.push(at.clone());
     }
-    None
+    // More than one choice can fit, as where any price may be the one at
+    // its bound. The first solution in the units of the model counts.
+    let mut roots = roots.into_iter().map(inside);
+    let root = roots.find(|at| certificate::solved(p, at) && !rough(p, at))?;
+    newton::moved(&root, x).then_some((root, steps))
 }
 
 fn reduced(p: &Problem, x: &[f64]) -> Option<(Problem, Active)> {
