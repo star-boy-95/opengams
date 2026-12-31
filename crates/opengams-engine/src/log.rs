@@ -6,6 +6,11 @@ use std::rc::Rc;
 /// The host's way to show a line while the program runs.
 pub trait Listener: std::fmt::Debug {
     fn say(&self, text: &str, warning: bool);
+    /// Take the record of a finished solve. The engine keeps those that the
+    /// host does not take, until the end of the program.
+    fn solved(&self, _record: &serde_json::Value) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -77,6 +82,48 @@ mod tests {
         assert_eq!(out["error"]["message"], "Aborted: x", "{out}");
         assert!(out.get("messages").is_none());
         assert_eq!(*heard.0.borrow(), ["one", "two", "three"]);
+    }
+
+    #[derive(Debug, Default)]
+    struct Taker(RefCell<Vec<String>>);
+    impl Listener for Taker {
+        fn say(&self, _: &str, _: bool) {}
+        fn solved(&self, record: &serde_json::Value) -> bool {
+            assert!(record["problem"]["rows"].is_array());
+            self.0.borrow_mut().push(record["objective"].to_string());
+            true
+        }
+    }
+
+    #[test]
+    fn the_reply_has_only_the_solves_that_nobody_took() {
+        let taker = Rc::new(Taker::default());
+        let source = "variable x; equation e; scalar k /0/; e.. x =g= k; model m /e/;
+            while(k < 3, k = k + 1; solve m using lp min x);";
+        let solve = |output, keep_solves, listener: Option<Rc<dyn Listener>>| {
+            run(&Job {
+                source: source.into(),
+                options: Options {
+                    output,
+                    keep_solves,
+                    listener,
+                    listing: true,
+                    ..Default::default()
+                },
+            })
+        };
+        let kept = solve(Output::Detailed, true, None);
+        assert_eq!(kept["solves"].as_array().unwrap().len(), 3);
+        for out in [
+            solve(Output::Detailed, true, Some(taker.clone())),
+            solve(Output::Detailed, false, Some(taker.clone())),
+            solve(Output::Summary, false, None),
+        ] {
+            assert_eq!(out["solves"], serde_json::json!([]));
+            let listing = out["listing"].as_str().unwrap();
+            assert!(listing.contains("SOLVE #3 M"), "{listing}");
+        }
+        assert_eq!(*taker.0.borrow(), ["1.0", "2.0", "3.0"]);
     }
 
     #[test]

@@ -102,6 +102,8 @@ pub struct Options {
     pub listing: bool,
     /// Give the records of all symbols as packed arrays instead of nested lists.
     pub packed: bool,
+    /// Whether the caller wants the records of the solves.
+    pub keep_solves: bool,
     pub filename: Option<String>,
     pub check_only: bool,
     /// Return the last generated linear model as text for other solvers.
@@ -122,7 +124,8 @@ pub struct Options {
     pub callbacks: Callbacks,
     #[serde(skip)]
     pub caller: Option<std::rc::Rc<dyn host::Host>>,
-    /// Shows messages at once. The result then has no `messages`.
+    /// Shows messages at once. The result then has no `messages`. It can also
+    /// take the detailed records of the solves, one by one.
     #[serde(skip)]
     pub listener: Option<std::rc::Rc<dyn log::Listener>>,
     pub gams_args: Option<std::collections::BTreeMap<String, String>>,
@@ -160,6 +163,7 @@ impl Default for Options {
             output: Output::Full,
             listing: false,
             packed: false,
+            keep_solves: true,
             filename: None,
             check_only: false,
             export: None,
@@ -237,7 +241,7 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
                 out["export"] = json!(text);
             }
             if job.options.listing {
-                out["listing"] = Value::String(rt.listing_text());
+                out["listing"] = rt.whole_listing("");
             }
             if job.options.output == Output::Summary {
                 out["log"] = json!(rt.log);
@@ -253,7 +257,7 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
             if job.options.output != Output::Full {
                 out["values_read"] = json!(source.values_read);
             }
-            out["solves"] = Value::Array(std::mem::take(&mut rt.solves));
+            out["solves"] = Value::Array(rt.kept_solves());
             out
         }
         Err(e) => {
@@ -304,12 +308,11 @@ fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&mut runtime::Runti
         json!({"error":err})
     };
     if job.options.listing && err.kind != "Unsupported" {
-        let prefix = rt
-            .as_deref()
-            .filter(|r| !r.solves.is_empty() || !r.displays.is_empty())
-            .map(|r| r.listing_text())
-            .unwrap_or_default();
-        out["listing"] = Value::String(format!("{prefix}**** {}\n", listing::diagnostic(&err)));
+        let end = format!("**** {}\n", listing::diagnostic(&err));
+        out["listing"] = match rt.as_deref() {
+            Some(r) if r.solved > 0 || !r.displays.is_empty() => r.whole_listing(&end),
+            _ => Value::String(end),
+        };
     }
     if restart {
         out["restart"] = json!(true);
@@ -322,10 +325,7 @@ fn failure(job: &Job, mut err: error::Diagnostic, rt: Option<&mut runtime::Runti
             if !read.is_empty() {
                 out["results_read"] = json!(read);
             }
-            (
-                std::mem::take(&mut r.displays),
-                std::mem::take(&mut r.solves),
-            )
+            (std::mem::take(&mut r.displays), r.kept_solves())
         })
         .unwrap_or_default();
     out["displays"] = Value::Array(displays);

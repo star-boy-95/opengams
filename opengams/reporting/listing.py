@@ -126,7 +126,7 @@ def _format_solve_record(
     solve_num: int,
     max_eq_preview: int,
 ) -> list[str]:
-    prob = sr.problem
+    prob = sr.look()
     res = sr.result
     lines: list[str] = []
     var_names, eq_names = ctx.full_names(prob.variables), ctx.full_names(prob.equations)
@@ -409,7 +409,7 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
 
     solves_out = []
     for sr in ctx.solves:
-        prob = sr.problem
+        prob = sr.look()
         res = sr.result
         var_names, eq_names = ctx.full_names(prob.variables), ctx.full_names(prob.equations)
         var_rows = []

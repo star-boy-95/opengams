@@ -81,7 +81,10 @@ def run_gams(
     gams_args: dict[str, str] | None = None,
     filename: str | None = None,
 ) -> ExecutionContext:
-    """Convenience helper to parse and execute GAMS (.gms) source code."""
+    """Convenience helper to parse and execute GAMS (.gms) source code.
+
+    ``ctx.solves`` of the result keeps the model and the results of every solve. For a program with thousands of solves,
+    use ``GAMSRuntime(record_solve=function)``, which hands each one over as it ends and keeps none."""
     from opengams.lang.session import Runtime
 
     rt = Runtime(

@@ -61,6 +61,25 @@ class SolveRecord:
     problem: OptimizationProblem
     result: SolveResult
 
+    @classmethod
+    def later(cls, line: int, model_name: str, load: Callable[[], OptimizationProblem], result: SolveResult) -> SolveRecord:
+        """A record whose problem is built when somebody asks for it, as those of many solves need much memory."""
+        record = cls.__new__(cls)
+        record.line, record.model_name, record.result = line, model_name, result
+        record.__dict__["_load"] = load
+        return record
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "problem" and "_load" in self.__dict__:
+            self.problem = self.__dict__.pop("_load")()  # kept, because the caller may change it
+            return self.problem
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def look(self) -> OptimizationProblem:
+        """The problem for reading only. One that nobody has asked for before is not kept."""
+        load = self.__dict__.get("_load")
+        return self.problem if load is None or "problem" in self.__dict__ else load()
+
 
 @dataclass
 class ExecutionContext:

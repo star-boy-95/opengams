@@ -194,7 +194,7 @@ impl Runtime<'_> {
         let _ = writeln!(
             out,
             "\n---- Equation Listing   SOLVE #{} {} (line {})\n",
-            self.solves.len() + 1,
+            self.solved + 1,
             solve.name.to_ascii_uppercase(),
             solve.line
         );

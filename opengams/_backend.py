@@ -117,7 +117,7 @@ def _decode(raw):
     return reply
 
 
-def invoke(engine, payload, host=None, say=None):
+def invoke(engine, payload, host=None, say=None, solved=None):
     from opengams import _native_client
 
     roots = [str(Path(p).resolve().parents[1]) for p in (__file__, engine.__file__)]
@@ -129,6 +129,7 @@ def invoke(engine, payload, host=None, say=None):
             _decode,
             host,
             say,
+            solved,
         )
     except (OSError, ValueError) as exc:
         raise OpenGAMSError(f"The Rust engine failed: {exc}") from exc
@@ -224,14 +225,37 @@ def _start(rt):
 def run(rt, source, *, manage_targets=None, on_report=None, annual_retry=False):
     """Run the program in Rust, or return None if Python has to run it."""
     callbacks = None
+    received = []
+    rt.listed = None
     if (rt.solve_callback is not None or rt.record_solve is not None) and manage_targets is None:
         from opengams._native_callbacks import Callbacks
 
         callbacks = Callbacks(rt)
+        callbacks.received = received
+    try:
+        return _run(rt, source, manage_targets, on_report, annual_retry, callbacks, received)
+    except MemoryError as exc:
+        count = len(received)
+        received.clear()
+        raise OpenGAMSError(_no_memory(count)) from exc
+
+
+def _no_memory(count):
+    text = "Memory ran out"
+    if count > 1:
+        text += (
+            f" after {count} solves. ctx.solves keeps the model and the results of each one. If you do not need them all, "
+            "run the file with `opengams run`, which does not keep them, or take each one as it ends: "
+            "GAMSRuntime(record_solve=function)"
+        )
+    return text
+
+
+def _run(rt, source, manage_targets, on_report, annual_retry, callbacks, received):
     try:
         out = _attempt(
             rt, source, manage_targets, callbacks, talk=True, output="summary" if on_report else "detailed", packed=True,
-            annual_retry=annual_retry, listing=rt.keep_listing,
+            annual_retry=annual_retry, listing=rt.keep_listing, keep_solves=rt.keep_solves, received=received,
         )
     except KeyboardInterrupt:
         from opengams.solvers.base import give_back_import_lock
@@ -243,8 +267,9 @@ def run(rt, source, *, manage_targets=None, on_report=None, annual_retry=False):
             callbacks.close()
     if out is None:
         return None
-    from opengams._native_results import context, diagnostic
+    from opengams._native_results import context
 
+    out["solves"] = received + out["solves"] if received else out.get("solves", [])
     if on_report:
         for report in out["solves"]:
             on_report(report)
@@ -257,10 +282,21 @@ def run(rt, source, *, manage_targets=None, on_report=None, annual_retry=False):
         rt.ctx.log = out["log"]
         rt.ctx.values_read = out["values_read"]
     if callbacks:
-        callbacks.finish(rt.ctx, out.get("solves", ()), out.get("error"))
+        callbacks.finish(rt.ctx, out["solves"], out.get("error"))
     if "error" in out:
-        raise diagnostic(out["error"])
+        raise _failure(out)
+    rt.listed = out.get("listing")
     return rt.ctx
+
+
+def _failure(out):
+    """The error of a program, with the listing up to it if the caller wants one."""
+    from opengams._native_results import diagnostic
+
+    exc = diagnostic(out["error"])
+    if listing := out.get("listing"):
+        exc.listing = listing.removesuffix(f"**** {exc}\n")
+    return exc
 
 
 def _ipopt_options(given):
@@ -312,16 +348,12 @@ def solve(problem, solver=None, *, written=False):
 def listing(rt, source, wanted=True):
     """The listing of the program, if it is wanted, and the names of its parameters if values were given
     for some. None if Python has to run it. The engine writes the listing, so no symbols come back."""
-    out = _attempt(rt, source, talk=True, output="summary", listing=wanted)
+    out = _attempt(rt, source, talk=True, output="summary", listing=wanted, keep_solves=False)
     if out is None:
         return None
     rt.ran_in_rust = True
     if "error" in out:
-        from opengams._native_results import diagnostic
-
-        exc = diagnostic(out["error"])
-        exc.listing = (out.get("listing") or "").removesuffix(f"**** {exc}\n")
-        raise exc
+        raise _failure(out)
     return out.get("listing"), out.get("params", ())
 
 
@@ -389,8 +421,9 @@ def without_repeats(rt):
             each.removeFilter(repeated)
 
 
-def _attempt(rt, source, manage_targets=None, callbacks=None, talk=False, **options):
+def _attempt(rt, source, manage_targets=None, callbacks=None, talk=False, received=None, **options):
     """The engine's reply, or None if Python has to run the program. ``talk`` shows its messages while it runs.
+    ``received`` gets the detailed record of each solve at once, which the reply then lacks.
 
     The engine works in the model's own folder. It parses the whole program
     before the first statement, and it can take back its own file changes
@@ -480,13 +513,18 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, talk=False, **opti
                 return callbacks.handle(message, ask)
             return services(message, ask)
 
+    from opengams._native_results import store
+
     said = []
 
     def say(text, warning):
         said.append(text)
         logger.log(logging.WARNING if warning else logging.INFO, "%s", text)
 
-    out = invoke(engine, payload, host, say)
+    def solved(record):
+        received.append(store(record))
+
+    out = invoke(engine, payload, host, say, solved)
     if "unsupported" in out and "error" not in out:
         gap = out["unsupported"]
         instead = ""

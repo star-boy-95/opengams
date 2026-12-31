@@ -206,6 +206,18 @@ print(ctx.vars["x"].level[("seattle", "chicago")])
 300.0
 ```
 
+**Programs with thousands of solves:** `ctx.solves` keeps the model and the results of every solve, so memory grows with their number. If you do not need them all, let a function take each solve as it ends. Then `ctx.solves` stays empty, and memory does not grow:
+
+```python
+from opengams import GAMSRuntime
+from opengams.models import get_library_model_source
+
+source = get_library_model_source("trnsport")
+values = []
+rt = GAMSRuntime(record_solve=lambda solve: values.append(solve.result.objective_value))
+ctx = rt.run_source(source)
+```
+
 Other arguments: `solver="ipopt"`, `base_dir="folder"` (where the model finds its files), `gams_args={"--scenario": "base"}` and `allow_exec=True`.
 
 ### Write a model in Python

@@ -55,11 +55,11 @@ def receive(lines, folders):
     os._exit(1)
 
 
-def attempt(job, directory, host, say):
+def attempt(job, directory, *calls):
     """The engine's reply. Nothing has run yet if the folder or an option cannot be used."""
     try:
         os.chdir(directory)
-        return opengams_fast.run(json.dumps(job, allow_nan=False), host, say)
+        return opengams_fast.run(json.dumps(job, allow_nan=False), *calls)
     except OSError as exc:
         why = f"the working folder {directory} cannot be used ({exc.strerror})"
     except ValueError as exc:
@@ -87,6 +87,10 @@ def main():
             result.write(json.dumps({"say": text, "warning": warning}).encode() + b"\n")
             result.flush()
 
+        def solved(record):
+            result.write(b'{"solved":' + record.encode() + b"}\n")
+            result.flush()
+
         while True:
             line = lines.get()
             # The binding creates a new Job with its own runtime on every call.
@@ -97,7 +101,8 @@ def main():
             if request["solver"] and not prepared:
                 prepare_solver()
                 prepared = True
-            reply = attempt(job, request["directory"], host, say if request["say"] else None)
+            calls = (say, solved) if request["say"] else ()
+            reply = attempt(job, request["directory"], host, *calls)
             os.chdir(home)
             result.write(reply.encode())
             result.write(b"\n")

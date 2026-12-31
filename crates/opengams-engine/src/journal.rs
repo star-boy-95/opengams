@@ -4,8 +4,10 @@
 //! the folder for temporary files that the caller has given and removes.
 //! What a process has written survives its end, so the files stay open and
 //! need no renames, which would make short solves wait for the disk.
+use crate::Output;
 use crate::ast::Solve;
 use crate::error::Diagnostic;
+use crate::listing::Shown;
 use crate::runtime::Runtime;
 use crate::source::files;
 use serde_json::{Value, json};
@@ -17,15 +19,30 @@ use std::time::{Duration, Instant};
 /// For put files at most this part of the time, but always this much.
 const SHARE: u32 = 50;
 const FREE: Duration = Duration::from_millis(200);
+/// Above this size, the engine keeps a listing only here.
+const LISTING: usize = 1 << 20;
+
+/// A part of the listing.
+#[derive(Debug, Default)]
+struct Text {
+    file: Option<File>,
+    written: u64,
+    /// The first bytes, which the engine no longer has.
+    only_here: u64,
+}
 
 #[derive(Debug)]
 pub(crate) struct Journal {
     folder: PathBuf,
     /// The first line is the solve at work, or empty.
     note: File,
-    solves: Option<File>,
-    displays: Option<File>,
-    shown: crate::listing::Shown,
+    solves: Text,
+    displays: Text,
+    /// What is in the files, and what of it the engine no longer has.
+    shown: Shown,
+    dropped: Shown,
+    /// A file could not be written, so the engine drops no more.
+    failed: bool,
     started: Instant,
     spent: Duration,
     /// Open put files that have been written here, and their names here.
@@ -51,9 +68,11 @@ impl Journal {
         Some(Self {
             folder,
             note,
-            solves: None,
-            displays: None,
+            solves: Default::default(),
+            displays: Default::default(),
             shown: Default::default(),
+            dropped: Default::default(),
+            failed: false,
             started: Instant::now(),
             spent: Duration::ZERO,
             copies: Vec::new(),
@@ -62,18 +81,33 @@ impl Journal {
         })
     }
 
-    /// Nothing here may end a program, so errors do not count.
-    fn add(folder: &Path, file: &mut Option<File>, name: &str, text: &str) {
+    /// Nothing here may end a program, so an error only says that the file
+    /// lacks something.
+    fn add(folder: &Path, to: &mut Text, name: &str, text: &str) -> bool {
         if text.is_empty() {
-            return;
+            return true;
         }
-        if file.is_none() {
+        if to.file.is_none() {
             let path = folder.join(name);
-            *file = OpenOptions::new().create(true).append(true).open(path).ok();
+            to.file = OpenOptions::new().create(true).append(true).open(path).ok();
         }
-        if let Some(file) = file {
-            let _ = file.write_all(text.as_bytes());
-        }
+        to.written += text.len() as u64;
+        (to.file.as_mut()).is_some_and(|file| file.write_all(text.as_bytes()).is_ok())
+    }
+
+    pub(crate) fn holds_listing(&self) -> bool {
+        self.solves.only_here + self.displays.only_here > 0
+    }
+
+    /// Where the parts are that the engine no longer has.
+    pub(crate) fn listing_files(&self) -> [Value; 2] {
+        [("solves", &self.solves), ("displays", &self.displays)]
+            .map(|(name, text)| json!({"file":name,"size":text.only_here}))
+    }
+
+    /// The solves and the displays after those parts.
+    pub(crate) fn rest_of_listing(&self, rt: &Runtime<'_>) -> [String; 2] {
+        rt.new_listing(&mut self.dropped.clone())
     }
 
     fn save_puts(&mut self, rt: &Runtime<'_>) -> bool {
@@ -109,8 +143,8 @@ impl Journal {
     fn before(&mut self, rt: &Runtime<'_>, s: &Solve, solver: &str, background: bool) {
         if rt.options.listing {
             let [solves, displays] = rt.new_listing(&mut self.shown);
-            Self::add(&self.folder, &mut self.solves, "solves", &solves);
-            Self::add(&self.folder, &mut self.displays, "displays", &displays);
+            self.failed |= !Self::add(&self.folder, &mut self.solves, "solves", &solves)
+                | !Self::add(&self.folder, &mut self.displays, "displays", &displays);
         }
         let complete = self.save_puts(rt);
         let lost: Vec<_> = rt
@@ -123,7 +157,7 @@ impl Journal {
             place.file.clone_from(&rt.options.filename);
         }
         self.current = Some(json!({
-            "model": rt.spelled(&s.name), "type": s.kind, "number": rt.solves.len() + 1,
+            "model": rt.spelled(&s.name), "type": s.kind, "number": rt.solved + 1,
             "line": place.line, "file": place.file, "background": background,
             "instead": other(&s.kind, solver), "puts": self.puts, "lost": lost,
             "complete": complete && !background,
@@ -178,8 +212,26 @@ impl Runtime<'_> {
         let mut journal = self.journal.take();
         if let Some(journal) = &mut journal {
             journal.before(self, s, solver.unwrap_or_default(), background);
+            if self.solve_listings.len() > LISTING && !journal.failed {
+                self.drop_listing(journal);
+            }
         }
         self.journal = journal;
+    }
+
+    /// The journal has the text up to here.
+    fn drop_listing(&mut self, journal: &mut Journal) {
+        self.solve_listings.clear();
+        journal.solves.only_here = journal.solves.written;
+        journal.shown.solves_dropped();
+        journal.dropped.solves_dropped();
+        // The other outputs contain the displays themselves.
+        if self.options.output == Output::Summary {
+            self.displays.clear();
+            journal.displays.only_here = journal.displays.written;
+            journal.shown.displays_dropped();
+            journal.dropped.displays = journal.shown.displays.clone();
+        }
     }
 
     /// Call after a solve that the program has waited for.

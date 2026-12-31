@@ -15,8 +15,9 @@ import stat
 import subprocess
 import sys
 from contextlib import contextmanager, suppress
+from itertools import islice
 from pathlib import Path
-from typing import Any, Collection, Iterator, Optional
+from typing import Any, Collection, Iterable, Iterator, Optional
 
 from opengams._version import __version__
 from opengams.errors import OpenGAMSError, Terminated, naming
@@ -33,10 +34,29 @@ class _OutputClosed(Exception):
     """The reader of our stdout has left, as in `opengams run big.gms | head`."""
 
 
-def _print_result(text: str, end: str = "\n") -> None:
+def _pieces(text: str | Iterable[str]) -> Iterable[str]:
+    """Those of a long text, which would need much memory in one."""
+    return (text,) if isinstance(text, str) else text
+
+
+def _in_batches(pieces: Iterator[str]) -> Iterator[str]:
+    """Many short texts as fewer long ones."""
+    while batch := "".join(islice(pieces, 10_000)):
+        yield batch
+
+
+def _write_listing(path: str, listing: str | Iterable[str], end: str = "") -> None:
+    with open(path, "w", encoding="utf-8") as file:
+        file.writelines(_pieces(listing))
+        file.write(end)
+
+
+def _print_result(text: str | Iterable[str], end: str = "\n") -> None:
     """Print to stdout and flush, so that a closed pipe is known to be ours and not, say, a solver's."""
     try:
-        print(text, end=end, flush=True)
+        for piece in _pieces(text):
+            print(piece, end="")
+        print(end=end, flush=True)
     except OSError as exc:
         closed = isinstance(exc, BrokenPipeError)
         if sys.platform == "win32" and exc.errno == errno.EINVAL:  # a closed pipe on Windows, but also other errors of a file
@@ -150,13 +170,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
         **_source_options(args, path),
     )
     need_stdout_listing = not args.json and not args.quiet
-    listing = None
+    listing: Optional[str | Iterable[str]] = None
     try:
         source = read_source(str(path))
         if args.json or args.ogdx:
             rt.keep_listing = bool(args.lst or need_stdout_listing)
+            rt.keep_solves = args.json
             ctx = rt.run_source(source)
-            listing = generate_listing(ctx) if args.lst or need_stdout_listing else None
+            if rt.keep_listing:
+                listing = generate_listing(ctx) if rt.listed is None else rt.listed
             params: Collection[str] = ctx.params
         else:
             listing, params = rt.listing(source, bool(args.lst or need_stdout_listing))
@@ -167,12 +189,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if not listing and (args.lst or need_stdout_listing) and (rt.ctx.solves or rt.ctx.displays):
             listing = generate_listing(rt.ctx)
         if args.lst:
-            Path(args.lst).write_text(f"{listing}**** {exc}\n", encoding="utf-8")
+            _write_listing(args.lst, listing, f"**** {exc}\n")
         if listing and need_stdout_listing:
             _print_result(listing, end="")
         raise
     if args.lst:
-        Path(args.lst).write_text(listing, encoding="utf-8")
+        _write_listing(args.lst, listing)
     if args.ogdx:
         with naming(args.ogdx):
             if args.ogdx.lower().endswith(".gdx"):
@@ -181,7 +203,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 save_ogdx(ctx, args.ogdx)
 
     if args.json:
-        _print_result(json.dumps(context_to_dict(ctx), indent=2))
+        _print_result(_in_batches(json.JSONEncoder(indent=2).iterencode(context_to_dict(ctx))))
     elif need_stdout_listing:
         _print_result(listing)
     return 0
