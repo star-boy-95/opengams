@@ -69,7 +69,13 @@ pub(super) fn in_units(p: &Problem, x: &[f64], scale: ObjectiveScale) -> Result<
     Ok(next)
 }
 
-fn restore(p: &Problem, s: &Solve, unit: ObjectiveScale, out: &mut Solution) -> Result<()> {
+fn restore(
+    p: &Problem,
+    s: &Solve,
+    unit: ObjectiveScale,
+    out: &mut Solution,
+    seconds: f64,
+) -> Result<()> {
     out.primal[0] /= unit.factor;
     out.objective = Some(out.primal[0]);
     for (i, d) in out.duals.iter_mut().enumerate() {
@@ -81,14 +87,17 @@ fn restore(p: &Problem, s: &Solve, unit: ObjectiveScale, out: &mut Solution) -> 
         *cost /= unit.factor;
     }
     let mut system = System::new(p, s)?;
+    system.limit.seconds = seconds;
     let claim = if out.model_status == 2 {
         let at = system.primal(p, &out.primal)?;
         out.levels = at.levels;
-        quadratic::unchanged(
+        let left = system.remaining();
+        quadratic::unchanged_within(
             p,
             &mut system.graph,
             &out.primal,
             Claim::Minimum(&at.tolerances),
+            left,
         )
     } else {
         out.levels = p
@@ -99,7 +108,8 @@ fn restore(p: &Problem, s: &Solve, unit: ObjectiveScale, out: &mut Solution) -> 
                     .map_or(crate::arithmetic::UNDF, |v| v + r.rhs)
             })
             .collect();
-        quadratic::unchanged(p, &mut system.graph, &out.primal, Claim::Infeasible)
+        let left = system.remaining();
+        quadratic::unchanged_within(p, &mut system.graph, &out.primal, Claim::Infeasible, left)
     };
     if claim != Some(true) {
         out.model_status = 7;
@@ -162,7 +172,8 @@ fn in_coordinates(
         return Ok(Decision::from_attempt(attempt));
     };
     let steps = limit.saturating_sub(first.iterations);
-    let seconds = p.options.get("reslim").copied().unwrap_or(60.) - started.elapsed().as_secs_f64();
+    let left = || p.options.get("reslim").copied().unwrap_or(60.) - started.elapsed().as_secs_f64();
+    let seconds = left();
     if steps <= 0 || seconds <= 0. {
         first.solve_status = if steps <= 0 { 2 } else { 3 };
         return Ok(Decision::refuse(first));
@@ -188,7 +199,7 @@ fn in_coordinates(
         return Ok(Decision::refuse(first));
     }
     out.iterations = first.iterations;
-    if decided(restore(p, s, scale, out))?.is_none() {
+    if decided(restore(p, s, scale, out, left()))?.is_none() {
         return Ok(Decision::refuse(first));
     }
     second.disputed = out.model_status == 7;

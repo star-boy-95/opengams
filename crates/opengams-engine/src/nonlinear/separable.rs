@@ -350,8 +350,8 @@ impl Table {
     ) -> bool {
         let mut tolerances = at.tolerances.clone();
         tolerances[self.home] = tolerances[self.home].max(allowed);
-        quadratic::unchanged(p, &mut system.graph, &c.primal, Claim::Minimum(&tolerances))
-            == Some(true)
+        let (claim, left) = (Claim::Minimum(&tolerances), system.remaining());
+        quadratic::unchanged_within(p, &mut system.graph, &c.primal, claim, left) == Some(true)
     }
 
     /// The optimum, for a search that ended without one.
