@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/star-boy-95/opengams/blob/main/LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/downloads/)
 
-OpenGAMS runs models written in the GAMS language (`.gms` files) without a GAMS installation. It is free, open source (MIT) and written in Python. It has its own solvers for small models and can use larger free solvers such as IPOPT and HiGHS. It reads and writes GDX files, and Excel files with an optional package.
+OpenGAMS runs models written in the GAMS language (`.gms` files) without a GAMS installation. It is free and open source (MIT), with Rust and Python engines. It has its own solvers for small models and can use larger free solvers such as IPOPT and HiGHS. It reads and writes GDX files, and Excel files with an optional package.
 
 You need a terminal (command window) for the steps below. You do not need to know Python.
 
@@ -19,7 +19,7 @@ On Linux and macOS:
 ```bash
 python3 -m venv opengams-env
 source opengams-env/bin/activate
-pip install "opengams[ipopt]"
+pip install "opengams[ipopt,excel]"
 ```
 
 On Windows (Command Prompt):
@@ -27,12 +27,12 @@ On Windows (Command Prompt):
 ```bat
 py -m venv opengams-env
 opengams-env\Scripts\activate
-pip install "opengams[ipopt]"
+pip install "opengams[ipopt,excel]"
 ```
 
 Repeat the second line, which activates the environment, in every new terminal. If the first line fails on Debian or Ubuntu, run `sudo apt install python3-venv` and try again.
 
-`[ipopt]` adds the solver IPOPT, which you want for nonlinear (CGE) models. `pip install opengams` alone also works and installs only OpenGAMS itself. For Excel, HiGHS and other solvers, see [Installation](https://github.com/star-boy-95/opengams/blob/main/docs/GETTING_STARTED.md#1-installation).
+This installs IPOPT for nonlinear models and openpyxl for Excel. Run `opengams doctor` and check both lines. For a smaller install, `pip install opengams` includes the matching engine package. See [Installation](https://github.com/star-boy-95/opengams/blob/main/docs/GETTING_STARTED.md#1-installation).
 
 ### The Rust engine
 

@@ -197,6 +197,16 @@ class ReadTests(_Excel):
         self.assertIn("no data", self.run_("gdxxrw in.xlsx par=p rng=S!A1:B2"))
         self.assertFails("gdxxrw in.xlsx par=p rng=Miss!A1", "Choose one of: S")
 
+    def test_getting_started_trade_example(self):
+        from pathlib import Path
+        from opengams import run_gams
+
+        guide = (Path(__file__).resolve().parents[1] / "docs/GETTING_STARTED.md").read_text(encoding="utf-8")
+        example = guide.split("### A small Excel round trip")[1].split("```gams")[1].split("```")[0]
+        self.book("Trade data.xlsx", Trade=[[None, "sigma", "eta"], ["grain", 1.4, 0.6], ["dairy", 1.6, 0.7]])
+        run_gams(example, base_dir=self.dir, allow_exec=True)
+        self.assertEqual(self.cells("checked.xlsx", "Trade"), self.cells("Trade data.xlsx", "Trade"))
+
     def test_1904_dates_match_the_workbook_serial(self):
         import datetime
         import openpyxl

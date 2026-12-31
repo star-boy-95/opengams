@@ -10,7 +10,9 @@ What OpenGAMS supports, and where it differs from GAMS, is listed in the [featur
 
 Install OpenGAMS in a virtual environment, as shown in the [README](../README.md#install).
 
-`pip install opengams` installs OpenGAMS alone. It needs Python 3.10 or newer and no other package. Everything else is an optional *extra*:
+Use Python 3.10 or newer. For CGE with Excel, run `pip install "opengams[ipopt,excel]"` and then `opengams doctor`. Check the engine, IPOPT and openpyxl lines. READY means the core works.
+
+`pip install opengams` includes the matching `opengams-fast` package. The following *extras* are optional.
 
 | Command | Adds | For |
 | --- | --- | --- |
@@ -24,7 +26,9 @@ Install OpenGAMS in a virtual environment, as shown in the [README](../README.md
 
 Two more solvers are used if their programs are installed on your computer and found on the `PATH`: GLPK (`glpsol`) for linear and integer models, and Bonmin (`bonmin`) for `MINLP` and `MIQCP`.
 
-**The Rust engine:** since 0.8.0, `pip install opengams` also installs `opengams-fast`, an engine written in Rust that runs large models faster, where there is a ready-made package for your computer. Elsewhere the Python engine runs every program. See the [Rust engine guide](RUST_ENGINE.md) for the differences and for the way back to Python.
+If a colleague gives you both wheels for testing, put them in one folder. In a fresh environment, run `pip install --find-links . "opengams[ipopt,excel]==0.8.0"` from that folder. Change `0.8.0` to the version on both files. Check the versions in `opengams doctor`. Read the guides from the same branch as the wheels. The README links on PyPI point to the main branch.
+
+OpenGAMS uses the Rust engine where a build is available for your computer. Elsewhere the Python engine runs every program. See the [Rust engine guide](RUST_ENGINE.md) for the differences and for the way back to Python.
 
 **Where IPOPT installs without extra work:** Windows (64-bit Intel/AMD), macOS 14 or newer on Apple processors, and Linux with glibc 2.28 or newer (64-bit Intel/AMD and ARM). On a Mac with an Intel processor, `pip` installs `cyipopt` instead, which needs the IPOPT library of the system. On older macOS on Apple processors, on older Linux systems and on Alpine Linux the extra cannot be installed: install the IPOPT library (3.12 or newer), then `pip install opengams "cyipopt>=1.4" numpy`.
 
@@ -123,7 +127,7 @@ Topeka          2.1                     2.4
 
 The layout is that of the GAMS User's Guide:
 
-- `8` is the line of the `display` statement.
+- `8` is the line of the `display` statement after includes are expanded. Where this differs, look for the original file and line in brackets. In JSON, `line` is the expanded number and `source_file` and `source_line` give the original location.
 - Labels are in the order in which they first occur in the program (`t1`, `t2`, `t10`) and are spelled as there. Sets follow this same order: if a set's labels appeared in another order earlier in the program, `ord`, `.ord` and lags (such as `t-1`) stop with an error unless you declare the set first or write `$offOrder`. The set attribute `.uel` gives a label's place in this list.
 - An empty place is a zero. If all values are zero, you see `( ALL       0.000 )`.
 - A number that is too small or too large for the table has an exponent: `1.300000E-4` is 0.00013. Only an exact zero is shown as `0.000`.
@@ -135,6 +139,8 @@ Lines can be very long. `--gams-arg pageWidth=80` breaks wide tables into parts 
 In the versions up to 0.4.2, labels were in alphabetical order and small numbers were shown as `0.000`. If a program of yours reads this output or the JSON output, check it: the [changelog](../CHANGELOG.md) lists the changes.
 
 ### Change data for one run
+
+Use a decimal point, for example `--param growth=0.04`. Use `--param` for initial data. A later assignment in the program replaces the value again. Keep the input in a separate scalar if you need it for several solves. Declare it in the model or an existing include so OpenGAMS can check its name before running commands.
 
 `--param` replaces the value of a scalar, or of one element of a parameter (join labels with dots, as in `a.seattle=400` or `d.seattle.chicago=5`). It can be repeated:
 
@@ -148,7 +154,13 @@ opengams run trnsport.gms --param f=120 --param a.seattle=400
 opengams run trnsport.gms --gams-arg=--scenario=base
 ```
 
-`--gams-arg curdir=data` makes the folder `data` the working folder, from which other files are read. `--gams-arg forLim=1000` stops the program if a `for`, `while` or `repeat` loop makes more than 1,000 passes. Without it there is no limit, as in GAMS: stop an endless loop with Ctrl+C.
+`--gams-arg curdir=data` requires an existing folder. For an include, OpenGAMS looks there first and then beside the file that asks for it. Check the path printed in the log before using scenario results.
+
+`--gams-arg iterlim=100` sets the initial iteration limit. You can also set `reslim`, `optcr`, `optca`, `nodlim`, `threads`, `holdfixed`, `savepoint`, `decimals`, `dispwidth`, a solver for one model type (`lp=simplex`, `nlp=ipopt`, `mcp=mcp`) or a general `solver`. Options in the program can change those settings.
+
+OpenGAMS does not save or restart an entire job. To reuse solution levels and marginals, put `option savepoint=1;` before solving model `m`. In the next program declare the model again and use `execute_loadpoint 'm_p.gdx';` before solving. Save other data separately with `execute_unload` and read it back with `execute_load`.
+
+`--gams-arg forLim=1000` stops the program if a `for`, `while` or `repeat` loop makes more than 1,000 passes. Without it there is no limit, as in GAMS: stop an endless loop with Ctrl+C.
 
 ---
 
@@ -159,7 +171,7 @@ opengams run trnsport.gms --gams-arg=--scenario=base
 | Command | What it does | Main options |
 | --- | --- | --- |
 | `run <file>` | Solves a model | `--solver`, `--lst`, `--ogdx`, `--json`, `-q`/`--quiet`, `--param`, `--gams-arg`, `--allow-exec` |
-| `check <file>` | Reads a model and builds its equations without solving | `--gams-arg`, `--allow-exec` |
+| `check <file>` | Reads a model and builds its equations without solving | `--param`, `--gams-arg`, `--allow-exec` |
 | `export <file>` | Writes the last `Solve` as an LP or MPS file, or all data as JSON | `--format lp`, `mps` or `json`, `-o`/`--output`, `--solver`, `--param`, `--gams-arg`, `--allow-exec` |
 | `library list`, `show <name>`, `run <name>` | Example models | `--solver` |
 | `solvers` | Lists the solvers | `--json` |
@@ -170,6 +182,7 @@ opengams run trnsport.gms --gams-arg=--scenario=base
 - `--ogdx results.gdx` writes a GDX file. With any other file name it writes OGDX, a text format (JSON) of OpenGAMS.
 - `--json` prints the results as JSON instead of the listing, also together with `--quiet`.
 - `--solver` stops with an error if the solver is not installed. Names of other GAMS solvers, such as `cplex`, are replaced: see [below](#models-that-name-another-solver).
+- Even `check` can run compile-time commands such as `$call` with `--allow-exec`. They can write files. Work on a copy.
 - `--allow-exec` lets the model start programs and run embedded Python and GAMS Connect. Use it only for models you trust. Studio never allows it. See the [security policy](../SECURITY.md).
 
 ### Exit codes
@@ -296,7 +309,8 @@ The first command opens `http://127.0.0.1:8765` in your browser. The second uses
 
 - **Editor:** choose a library model on the left, or paste your own. Studio cannot open or save files.
 - **Solve** runs the model. *Solution* shows variables and equations, *Listing* the GAMS listing and *Display* the output of `display`.
-- **MIRO Scenarios** solves the model again with other parameter values and compares the objective values.
+- **MIRO Scenarios** solves the model again with other parameter values and compares the objective values. A CNS has no objective. Add `display x.l;` after the solve and open Display after each scenario.
+- The heading shows the selected engine. Check Listing for the solver used. Run models with includes or workbooks from the terminal.
 
 Studio stops a program when its loops have made 1,000,000 passes in all.
 
@@ -310,9 +324,38 @@ For safety, only your own computer can reach Studio, and models in it cannot rea
 - **OGDX:** a file name that ends in `.json` gives OGDX, a text format of OpenGAMS with the same content. Files from version 0.4.2 and older can still be read, but [hold less](FEATURE_SUPPORT.md#gdx-and-ogdx-files).
 - **Special values** such as `NA` and `EPS` are kept in GDX, OGDX and `gdxxrw`. With CSV files, GAMS Connect and Python, see the [table](FEATURE_SUPPORT.md#gdx-and-ogdx-files).
 - **A damaged data file** stops the program with an error that names the file.
-- **Excel:** `$call gdxxrw ...` and `execute 'gdxxrw ...'` work without the GAMS program, for `.xlsx` files. They need `opengams[excel]` and `--allow-exec`. If a workbook was saved without the results of its formulas, OpenGAMS computes common formulas itself. For others it prints a warning and reads the cell as empty or as an Excel error.
+- **Excel:** `$call gdxxrw ...` and `execute 'gdxxrw ...'` work without the GAMS program, for `.xlsx` files. They need `opengams[excel]` and `--allow-exec`. If a workbook was saved without the results of its formulas, OpenGAMS computes common formulas itself. Recalculate and save in Excel first. An uncomputed formula inside an explicit rectangle stops the import. With only a start cell it produces a warning and a blank. Excel errors give UNDF.
 - **GAMS Connect:** `embeddedCode Connect:` works with `--allow-exec`.
 - **Embedded Python:** `$onEmbeddedCode Python:` and `embeddedCode Python:` work with `--allow-exec`. Functions, classes and variables defined in one section stay available in later sections of the same run.
+
+### A small Excel round trip
+
+Create `Trade data.xlsx`. Name the sheet `Trade` and enter this table in A1:C3. Leave A1 empty. Use numeric cells, with the decimal separator Excel expects.
+
+|   | sigma | eta |
+|---|---|---|
+| grain | 1.4 | 0.6 |
+| dairy | 1.6 | 0.7 |
+
+Close the workbook. Save this as `trade.gms` in the same folder.
+
+```gams
+$call gdxxrw "Trade data.xlsx" output=trade.gdx par=el rng=Trade!A1:C3 rdim=1 cdim=1
+sets i /grain,dairy/, k /sigma,eta/;
+parameter el(i,k);
+$gdxin trade.gdx
+$load el
+$gdxin
+abort$(smin((i,k),el(i,k))<=0) 'Missing or invalid elasticity',el;
+execute_unload 'checked.gdx',el;
+execute 'gdxxrw checked.gdx output=checked.xlsx par=el rng=Trade!A1:C3';
+```
+
+Run `opengams run trade.gms --allow-exec`. Compare the four numbers in `checked.xlsx` with the input. Here `rdim=1 cdim=1` means one column of row labels and one row of column labels.
+
+Label every populated row and column. Missing labels can leave amounts out. Check the warnings in the listing and compare totals before calibrating. A blank can become zero. Use `NA` for a missing value. Date labels are ISO text. A date used as a number follows the workbook's date system.
+
+Close the output workbook before running. Use a new sheet or give both corners of the range. With just a start cell, such as `Trade!A1`, GDXXRW can clear other values and formulas below and to the right. OpenGAMS warns about occupied cells outside the table. A warning does not cancel the write.
 
 The exact limits are in the [feature list](FEATURE_SUPPORT.md#6-data-exchange-excel-embedded-python--interfaces).
 
@@ -344,13 +387,15 @@ How IPOPT and `auglag` work together, and how OpenGAMS checks an optimum, is des
 
 ### What the model status means
 
-OpenGAMS checks a solution before it reports a status. Some statuses are therefore more careful than those of GAMS:
+A zero exit code alone does not certify a solution. For a CNS, check for model status 16 and inspect the residuals before saving results. OpenGAMS checks a solution before it reports a status. Some statuses are therefore more careful than those of GAMS:
 
 | Status | Meaning |
 | --- | --- |
 | `1 Optimal` | Proven for `LP`, and for `MIP` solved with `bnb`. With another `MIP` solver it is checked, but [not always proven](FEATURE_SUPPORT.md#lp-and-mip-results). For `MCP`: the conditions hold. |
 | `2 Locally Optimal` | No better point was found nearby. |
 | `16 Solved` | The solution of a `CNS` model: the equations hold. |
+| `4 Infeasible` | The constraints cannot hold together. Check the data and bounds. |
+| `12 Error Unknown` | No usable solution was returned. If the solver hit an iteration limit, check the starting values and the limit. |
 | `7 Intermediate Nonoptimal` | A point was found, but its optimality could not be confirmed. |
 | `8 Integer Solution` | An integer solution, perhaps not the best one. The message gives the remaining gap. |
 
