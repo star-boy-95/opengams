@@ -28,7 +28,7 @@ impl Ball {
         Self { mid, rad: 0. }
     }
 
-    fn new([lo, hi]: [f64; 2]) -> Option<Self> {
+    pub fn new([lo, hi]: [f64; 2]) -> Option<Self> {
         if lo == hi {
             return lo.is_finite().then_some(Self::exact(lo));
         }

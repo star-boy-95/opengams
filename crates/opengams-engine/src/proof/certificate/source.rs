@@ -154,7 +154,7 @@ pub(crate) fn target(p: &Problem, maximize: bool, claim: &Solution) -> Option<Q>
 
 /// The rows with operations outside ordinary affine arithmetic, such as a
 /// logarithm or a square root of the data.
-fn irrational_rows(p: &Problem) -> Vec<usize> {
+pub(super) fn irrational_rows(p: &Problem) -> Vec<usize> {
     let rational = |s: &Step| {
         matches!(
             s,

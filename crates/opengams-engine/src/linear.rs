@@ -936,6 +936,30 @@ mod tests {
     }
 
     #[test]
+    fn large_levels_of_a_general_system_keep_their_optimum() {
+        // The bounds of the elimination grow along such a matrix. A row that
+        // repeats two others is right, and one that is off by 1 is not.
+        let source = |extra: &str| {
+            format!(
+                "set i/1*160/; alias(i,j); option seed=3; parameter a(i,j),b(i);
+                 a(i,j)$(uniform(0,1)<0.2)=round(uniform(-1,1),3); a(i,i)=a(i,i)+3;
+                 b(i)=1e7*uniformint(1,50)/10; variables x(i),z; equations e(i),f,o;
+                 e(i)..sum(j,a(i,j)*x(j))=e=b(i); o..z=e=sum(i,x(i));
+                 f..sum(j,(a('1',j)+a('2',j))*x(j))=e=b('1')+b('2')+{extra};
+                 model m/{}/; solve m using lp min z;",
+                if extra.is_empty() { "e,o" } else { "all" }
+            )
+            .replace("+;", ";")
+        };
+        if !opengams_native::HAS_HIGHS {
+            return;
+        }
+        assert_eq!(claims(&source("")).0, 1);
+        assert_eq!(claims(&source("0")).0, 1);
+        assert_ne!(claims(&source("1")).0, 1);
+    }
+
+    #[test]
     fn a_ray_may_start_at_any_decimal_bound() {
         if !opengams_native::precise::available() {
             return;

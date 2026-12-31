@@ -5,6 +5,7 @@
 mod cost;
 mod dual;
 mod enclosed;
+mod near;
 mod projection;
 mod source;
 mod tight;
