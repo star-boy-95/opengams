@@ -15,6 +15,7 @@ use crate::scaling;
 use interface::Interface;
 use num_traits::ToPrimitive;
 use opengams_native::Linear;
+use std::cell::OnceCell;
 
 fn clean(x: f64, tol: f64) -> f64 {
     if x.abs() < tol { 0.0 } else { x }
@@ -22,7 +23,8 @@ fn clean(x: f64, tol: f64) -> f64 {
 
 pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let start = std::time::Instant::now();
-    let mut out = candidate(p, s, requested)?;
+    let rate = OnceCell::new();
+    let mut out = candidate(p, s, requested, &rate)?;
     if matches!(out.model_status, 1 | 4 | 8 | 10) && crate::proof::certificate::irrational(p) {
         confirm_written(p, s, requested, &mut out, start);
     }
@@ -36,7 +38,9 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
     let open =
         matches!((out.model_status, out.solve_status), (7, 4) | (12, 1)) && out.primal.is_empty();
     if (open || out.model_status == 3)
-        && let Some(rate) = ray::rate(p, s).or_else(|| slow_rate(p, s, &out))
+        && let Some(rate) = rate
+            .get_or_init(|| ray::rate(p, s))
+            .or_else(|| slow_rate(p, s, &out))
     {
         out.model_status = 3;
         out.solve_status = 1;
@@ -183,7 +187,7 @@ fn confirms_weaker(
         return None;
     }
     weak.options.insert("reslim".into(), left);
-    let found = candidate(&weak, s, requested).ok()?;
+    let found = candidate(&weak, s, requested, &OnceCell::new()).ok()?;
     if matches!(claim.model_status, 4 | 10) {
         return matches!(found.model_status, 4 | 10).then_some(());
     }
@@ -199,7 +203,11 @@ fn signed(s: &Solve, x: f64) -> Option<crate::rational::Q> {
     crate::rational::Q::from_float(if s.maximize { -x } else { x })
 }
 
-fn candidate(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
+/// How fast a model improves without end, once somebody asked for the proof.
+/// It can take seconds, and a second try would end the same way.
+type Rate = OnceCell<Option<f64>>;
+
+fn candidate(p: &Problem, s: &Solve, requested: &str, rate: &Rate) -> Result<Solution> {
     let start = std::time::Instant::now();
     let integer = s.kind == "mip";
     if requested == "simplex" && integer || requested == "bnb" && !integer {
@@ -244,7 +252,7 @@ fn candidate(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         "clarabel" => Interface::Clarabel,
         _ => Interface::Highs,
     };
-    let (mut out, settled) = external(p, s, interface)?;
+    let (mut out, settled) = external(p, s, interface, rate)?;
     let discrete = p.cols.iter().any(|v| v.integer);
     if out.model_status == 1 && discrete {
         // The provisional point may have a nearly closed switch carrying
@@ -290,7 +298,7 @@ fn with_highs(p: &Problem, s: &Solve, used: i32, start: std::time::Instant) -> O
     let mut rest = p.clone();
     rest.options.insert("reslim".into(), seconds);
     rest.options.insert("iterlim".into(), iterations);
-    let mut out = candidate(&rest, s, "highs").ok()?;
+    let mut out = candidate(&rest, s, "highs", &OnceCell::new()).ok()?;
     if out.model_status != 1 {
         return None;
     }
@@ -316,9 +324,15 @@ fn unproven(out: &mut Solution) {
 /// operates on the continuous relaxation. Its infeasibility rules out
 /// integer points too. A rational ray can take integral steps after
 /// multiplying by a common denominator, provided its base is integral.
-fn confirm_negative(p: &Problem, s: &Solve, claim: u8, start: std::time::Instant) -> bool {
+fn confirm_negative(
+    p: &Problem,
+    s: &Solve,
+    claim: u8,
+    start: std::time::Instant,
+    rate: &Rate,
+) -> bool {
     use crate::proof::exact_lp::{self, Verdict};
-    if claim == 3 && ray::unbounded(p, s) {
+    if claim == 3 && rate.get_or_init(|| ray::rate(p, s)).is_some() {
         return true;
     }
     let Some(certificate) = Certificate::new(p, s.maximize, 0.) else {
@@ -362,11 +376,12 @@ fn confirm_negative(p: &Problem, s: &Solve, claim: u8, start: std::time::Instant
 
 /// A verified candidate, and whether its value is settled. If not, it may
 /// stand only if a recheck finds another point.
-fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<(Solution, bool)> {
+fn external(p: &Problem, s: &Solve, interface: Interface, rate: &Rate) -> Result<(Solution, bool)> {
     let start = std::time::Instant::now();
     let mut out = raw(p, s, interface)?;
     if matches!(out.model_status, 3 | 4 | 10)
-        && (crate::proof::changed(p, &[])? || !confirm_negative(p, s, out.model_status, start))
+        && (crate::proof::changed(p, &[])?
+            || !confirm_negative(p, s, out.model_status, start, rate))
     {
         unproven(&mut out);
     }
@@ -833,6 +848,22 @@ mod tests {
                  model m/all/; option lp=simplex; solve m using lp max z;"
             );
             assert_eq!(claims(&source).0, status, "{cost} {limit}");
+        }
+    }
+
+    #[test]
+    fn an_integer_ray_needs_a_base_even_when_no_slack_is_possible() {
+        if !opengams_native::HAS_HIGHS || !opengams_native::precise::available() {
+            return;
+        }
+        for (rhs, feasible) in [(6, true), (7, false)] {
+            let source = format!(
+                "set i /1*260/; positive variable x(i); integer variable k; variable z;
+                 equations e,f,o; e..2*k=g={rhs}; f..2*k=l={rhs};
+                 o..z=e=sum(i,x(i)); model m/all/; solve m using mip max z;"
+            );
+            let status = claims(&source).0;
+            assert_eq!(status == 3, feasible, "{source} {status}");
         }
     }
 
