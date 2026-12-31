@@ -462,6 +462,10 @@ _ROUNDING = 1e-4  # of the total of an account: published tables are rounded
 class _Notes(excel._Notes):
     """What gdxxrw has to say about a workbook, kept for the report instead of logged."""
 
+    def notice(self, message: str) -> None:
+        # Empty optional tables are valid. _check_unread checks the individual amounts.
+        pass
+
     def warn(self, message: str) -> None:
         self.append(message)
 

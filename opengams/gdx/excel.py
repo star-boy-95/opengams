@@ -219,6 +219,10 @@ def _without_unranged(entries: list[_Entry], notes: _Notes) -> list[_Entry]:
 
 
 class _Notes(list):
+    def notice(self, message: str) -> None:
+        """An empty or incomplete table can be intentional, for example in a MANAGE bridge."""
+        self.warn(message)
+
     def warn(self, message: str) -> None:
         _log.warning("gdxxrw: %s", message)
         self.append(f"warning: {message}")
@@ -1421,11 +1425,11 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
                 total = f"{math.fsum(numbers):.15g}"
             except OverflowError:
                 total = "outside numeric range"
-            notes.warn(f"{book.path}: {entry.name}: missing row or column label on {sheet.name}. "
+            notes.notice(f"{book.path}: {entry.name}: missing row or column label on {sheet.name}. "
                        f"Skipped {len(skipped)} value(s) at {', '.join(skipped)} (numeric sum {total}). "
                        "Fill the missing labels or narrow the range.")
         if not populated and not skipped:
-            notes.warn(f"{book.path}: {entry.name}: no data in {sheet.name} at {_a1(row, col)}. Check the range.")
+            notes.notice(f"{book.path}: {entry.name}: no data in {sheet.name} at {_a1(row, col)}. Check the range.")
     missing = sorted(
         (r, c) for r, c in sheet.uncached
         if row <= r <= end_row and col <= c <= end_col and ((r, c) in seen or r not in rows or c not in columns)
@@ -1445,7 +1449,7 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
         notes.warn(f"{entry.name}: {len(bad)} row(s)/column(s) with an Excel error as label skipped, "
                    f"first at {sheet.name}!{bad[0]}")
     if unread:
-        notes.warn(f"{book.path}: {entry.name}: {len(unread)} cell(s) are not numbers, stored as Undf: "
+        notes.warn(f"{entry.name}: {book.path}: {len(unread)} cell(s) are not numbers, stored as Undf: "
                    f"{', '.join(unread[:5])}. Use numeric cells in Excel, or NA for missing values.")
     return rdim + cdim, records
 
