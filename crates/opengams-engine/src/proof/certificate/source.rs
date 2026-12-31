@@ -209,20 +209,22 @@ pub(crate) fn written_rows(p: &Problem) -> Option<Vec<enclosed::Row>> {
     Some(rows)
 }
 
-/// The nearest exact solution of the equalities with rational coefficients
-/// that changes only the given columns. With `slope` their constants count
-/// as zero. The first result tells which rows it satisfies.
+/// An exact solution next to the point of the equalities with rational
+/// coefficients, and of the inequalities in `tight`, which then hold as
+/// equations. It changes only the given columns. With `slope` the constants
+/// count as zero. The first result tells which rows it satisfies.
 pub(crate) fn project(
     p: &Problem,
     mut point: Vec<Q>,
     movable: &[bool],
     slope: bool,
     skip: usize,
+    tight: &[bool],
 ) -> Option<(Vec<bool>, Vec<Q>)> {
     let mut rows = Vec::new();
     let mut met = vec![false; p.rows.len()];
     for (i, row) in p.rows.iter().enumerate() {
-        if row.sense == "e"
+        if (row.sense == "e" || tight[i])
             && i != skip
             && let Some(mut form) = Exact::with_numbers(&row.expression, decimal)
         {
