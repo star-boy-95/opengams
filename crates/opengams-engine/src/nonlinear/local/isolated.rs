@@ -74,11 +74,12 @@ fn unit(v: f64) -> f64 {
     power_of_two(v.abs().max(UNIT))
 }
 
-/// The last answer of `is_isolated`. A proof also holds in other units of
-/// the objective, as its equation alone sets the first column.
+/// The last answer of `is_isolated`.
 #[derive(Clone)]
 pub(crate) struct Held {
     point: Vec<f64>,
+    /// The first column that has to agree.
+    first: usize,
     /// Half the width of the box of the proof. Zero if there is none.
     reach: f64,
     /// The slopes at the point leave no direction either.
@@ -90,10 +91,17 @@ impl Held {
         self.reach > 0.
     }
 
+    /// The proof for the same equations with the objective in other units.
+    /// Those change only if one equation alone sets the first column, and
+    /// linearly. Then the other columns decide.
+    pub(in crate::nonlinear) fn in_other_units(self) -> Option<Self> {
+        self.proves().then_some(Self { first: 1, ..self })
+    }
+
     /// None if the answer says nothing about this point. A proof covers the
     /// points close to its own one.
     fn answer(&self, x: &[f64]) -> Option<bool> {
-        let mut pairs = self.point.iter().zip(x).skip(1);
+        let mut pairs = self.point.iter().zip(x).skip(self.first);
         let same = pairs.all(|(a, b)| (a - b).abs() <= NEAR * self.reach * unit(*a));
         same.then_some(self.proves())
     }
@@ -344,6 +352,7 @@ impl System {
         }
         self.held = Some(Held {
             point: c.primal.clone(),
+            first: 0,
             reach: found,
             determined: false,
         });
@@ -579,16 +588,20 @@ mod tests {
         // Without time no matrix is factored, so only the proof can answer.
         let source = "variables z,x,y; z.l=1; x.l=1; y.l=2; equations o,a,b;
                       o.. z=e=x; a.. x+y=e=3; b.. x*y=e=2";
-        for (away, column, holds) in [
-            (0., 1, true),
-            (1e-9, 1, true),
-            (1e-3, 1, false),
-            // The objective may have other units.
-            (1e3, 0, true),
+        for (away, column, units, holds) in [
+            (0., 1, false, true),
+            (1e-9, 1, false, true),
+            (1e-3, 1, false, false),
+            (1e-3, 1, true, false),
+            (1e3, 0, false, false),
+            (1e3, 0, true, true),
         ] {
             let kept = at_levels(source, |system, c, at, face| {
                 assert!(system.is_determined(c, at, face));
                 system.limit.seconds = 0.;
+                if units {
+                    system.held = system.held.take().and_then(Held::in_other_units);
+                }
                 let mut primal = c.primal.clone();
                 primal[column] += away;
                 let c = Candidate {
@@ -600,8 +613,27 @@ mod tests {
                 };
                 system.is_determined(&c, at, face)
             });
-            assert_ne!(kept, Some(!holds), "{away} {column}");
+            assert_ne!(kept, Some(!holds), "{away} {column} {units}");
         }
+    }
+
+    #[test]
+    fn a_proof_says_nothing_about_another_objective_value() {
+        // z=0, x=2 is isolated. Through z=1, x=2 leads the line z=3-x.
+        let source = "variables z,x; z.l=0; x.l=2; equations a,b;
+                      a.. (z+x-3)*z=e=0; b.. (z+x-3)*(x-2)=e=0";
+        let found = at_levels(source, |system, c, at, face| {
+            assert!(system.is_determined(c, at, face));
+            let c = Candidate {
+                primal: vec![1., 2.],
+                lower_dual: vec![0.; 2],
+                upper_dual: vec![0.; 2],
+                multipliers: vec![0.; 2],
+                ..*c
+            };
+            system.is_determined(&c, at, face)
+        });
+        assert_ne!(found, Some(true));
     }
 
     #[test]
