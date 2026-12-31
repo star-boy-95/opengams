@@ -379,6 +379,38 @@ impl Search<'_> {
         Some(changed)
     }
 
+    /// Hold the rows that are missed by more than rounding, and let go the
+    /// columns that can move the right way. The search can start there: a
+    /// solver takes what is below its absolute tolerance for feasible.
+    fn tighten(&mut self, at: &Point) -> bool {
+        let problem = &self.system.problem;
+        let mut size = vec![0f64; self.tight.len()];
+        for (&[i, j], g) in problem.jacobian.iter().zip(&at.jacobian) {
+            size[i as usize] += (g * at.x[j as usize]).abs();
+        }
+        // The change of the value that is wanted.
+        let wanted: Vec<_> = (0..self.tight.len())
+            .map(|i| {
+                let (v, lo, up) = (at.values[i], problem.row_lower[i], problem.row_upper[i]);
+                let miss = (lo - v).max(0.) - (v - up).max(0.);
+                let real = !self.tight[i] && miss.abs() > SAME * size[i];
+                if real { miss } else { 0. }
+            })
+            .collect();
+        for (&[i, j], g) in problem.jacobian.iter().zip(&at.jacobian) {
+            let (i, j) = (i as usize, j as usize);
+            let fixed = problem.lower[j] == problem.upper[j];
+            let helps = self.held[j].is_some_and(|lower| (wanted[i] * g > 0.) == lower);
+            if wanted[i] * g != 0. && !fixed && helps {
+                self.held[j] = None;
+            }
+        }
+        for (tight, wanted) in self.tight.iter_mut().zip(&wanted) {
+            *tight |= *wanted != 0.;
+        }
+        wanted.iter().any(|v| *v != 0.)
+    }
+
     /// How much of a step fits before a bound or a row is in the way, and
     /// whether one of them is held from now on.
     fn room(&mut self, at: &Point, step: &[f64], near: bool) -> (f64, bool) {
@@ -473,7 +505,7 @@ impl Search<'_> {
                     || stalled && (length <= 8. * most || settled(SAME / 10., &noise));
             }
             if done {
-                if self.release(&at)? {
+                if self.tighten(&at) || self.release(&at)? {
                     last = f64::INFINITY;
                     at = self.on_bounds(at.x, at.prices)?;
                     continue;
@@ -982,7 +1014,8 @@ pub(super) fn refined(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> 
     // A row that only defines the objective may miss a value near 0.
     let defines = |r: &crate::generate::Row| fixed.is_none() && r.folded.contains(&Step::Column(0));
     let mut equations = p.rows.iter().filter(|r| r.sense == "e" && !defines(r));
-    if !confirmed && newton::rough(p, &found.primal, &mut equations) {
+    let mut rough = |x: &[f64]| newton::rough(p, x, &mut equations) || newton::violated(p, x);
+    if !confirmed && rough(&found.primal) {
         (found.model_status, found.solve_status) = (7, 4);
         found.message = newton::ROUGH.into();
     }
@@ -1508,6 +1541,34 @@ mod tests {
             let made = 1.8f64.powf(0.6) * 2f64.powf(0.4);
             let u = s["objective"].as_f64().unwrap();
             assert!((u / (0.9 * made) - 1.).abs() < 1e-8, "{unit:e}: {s}");
+        }
+    }
+
+    /// At the lower bounds the constraint misses all of its 1e-9, which an
+    /// absolute tolerance does not see.
+    #[test]
+    fn a_tiny_requirement_is_not_met_by_nothing() {
+        for solver in ["ipopt", "auglag"] {
+            for unit in [1., 1e-5, 1e-9] {
+                let source = format!(
+                    "Set i/1*3/; Parameters p(i)/1 1,2 2,3 4/, a(i)/1 0.5,2 0.3,3 0.2/;
+                     Positive Variable x(i); Variable z; Equations o,b;
+                     o.. z =e= 0.001*sum(i, p(i)*x(i));
+                     b.. sum(i, a(i)*x(i)**(-0.25))**(-4) =g= {unit:e};
+                     x.lo(i) = 0.01*{unit:e}; x.l(i) = 5*{unit:e};
+                     Model m/all/; option nlp={solver}; Solve m using nlp minimizing z;"
+                );
+                let Some(s) = solve(&source) else { return };
+                assert_eq!(s["model_status"], 2, "{unit:e} {solver}: {s}");
+                let x = levels(&s);
+                let each = x[1..].iter().zip([0.5, 0.3, 0.2]);
+                let made: f64 = each.map(|(x, a)| a * (x / unit).powf(-0.25)).sum();
+                assert!((made - 1.).abs() < 1e-6, "{unit:e} {solver}: {x:?}");
+                // Equal slopes: a*x**(-1.25)/p.
+                let share = |j: usize, a: f64, p: f64| (a / p).powf(0.8) / x[j];
+                let ratio = share(1, 0.5, 1.) / share(3, 0.2, 4.);
+                assert!((ratio - 1.).abs() < 1e-6, "{unit:e} {solver}: {x:?}");
+            }
         }
     }
 }

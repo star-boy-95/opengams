@@ -474,19 +474,33 @@ pub(crate) const ROUGH: &str = "The point passes the absolute check, but the val
 /// has then found no solution beside it, and there may be none.
 pub(crate) fn rough<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &'a Row>) -> bool {
     coarse(p, x)
-        && rows.into_iter().any(|r| {
-            // A misfit that binary64 numbers do not show, as in exp(x) - 1
-            // near 0, is none.
-            let Some([lo, hi]) = crate::proof::written_range(p, r, x) else {
-                return false;
-            };
-            r.evaluate(x).is_some_and(|at| {
-                let misfit = hi.max(-lo) - r.hidden(x, [lo, hi]);
-                let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
-                let steepest = at.gradient.values().fold(0f64, |a, g| a.max(g.abs()));
-                misfit > 1e-3 * terms.sum::<f64>() && misfit > SPECK * steepest
-            })
+        && rows
+            .into_iter()
+            .any(|r| misses(p, r, x, |[lo, hi]| hi.max(-lo)))
+}
+
+/// The same for inequalities, which only miss on one side.
+pub(crate) fn violated(p: &Problem, x: &[f64]) -> bool {
+    coarse(p, x)
+        && p.rows.iter().any(|r| match r.sense {
+            "l" => misses(p, r, x, |[_, hi]| hi),
+            "g" => misses(p, r, x, |[lo, _]| -lo),
+            _ => false,
         })
+}
+
+fn misses(p: &Problem, r: &Row, x: &[f64], misfit: impl Fn([f64; 2]) -> f64) -> bool {
+    // A misfit that binary64 numbers do not show, as in exp(x) - 1
+    // near 0, is none.
+    let Some(range) = crate::proof::written_range(p, r, x) else {
+        return false;
+    };
+    r.evaluate(x).is_some_and(|at| {
+        let misfit = misfit(range) - r.hidden(x, range);
+        let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
+        let steepest = at.gradient.values().fold(0f64, |a, g| a.max(g.abs()));
+        misfit > 1e-3 * terms.sum::<f64>() && misfit > SPECK * steepest
+    })
 }
 
 /// The root from a start next to an accepted point, and the steps to it,
