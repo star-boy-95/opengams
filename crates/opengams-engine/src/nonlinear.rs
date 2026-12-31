@@ -4,6 +4,7 @@ mod automatic;
 pub(crate) mod complementarity;
 mod constant;
 mod dependent;
+pub(crate) mod level;
 mod local;
 pub(crate) mod newton;
 mod primal;

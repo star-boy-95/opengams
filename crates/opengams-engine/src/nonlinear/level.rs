@@ -1,0 +1,922 @@
+//! Prices without a numeraire. If the equations leave a level open, every
+//! multiple of a solution is one too. Near level 0 every point passes the
+//! absolute check, so what stands there says nothing. Such a point moves to
+//! the level of the start, where the check counts.
+use super::{System, complementarity, newton, square};
+use crate::algebra::{Affine, Step};
+use crate::arithmetic::Op;
+use crate::ast::Solve;
+use crate::generate::{Problem, Row};
+use crate::mcp::{self, certificate};
+use crate::proof::constant_objective;
+use crate::results::Solution;
+use std::collections::BTreeMap;
+
+/// How far a level may fall below the start before the absolute check is
+/// too weak for it.
+const FALL: f64 = 100.;
+/// Rounded exponents, such as shares that add up to 1, are equal this near.
+const SAME: f64 = 1e-9;
+/// A constant this small beside the other terms is what rounding left of
+/// the data. It holds no level.
+const NOISE: f64 = 1e-12;
+/// A factor back from below this would not be a number.
+const NOTHING: f64 = 1e-200;
+/// Work and open levels beyond these are not worth it.
+const WORK: usize = 20_000_000;
+const LEVELS: usize = 100;
+/// At most this many groups are tried at 0 one by one.
+const GROUPS: usize = 8;
+
+/// The least size of a column in the second search, beside its start.
+const LEAST: [f64; 2] = [1e-2, 1e-4];
+
+const SMALL: &str = "The equations also hold, within their tolerance, where all these values are nearly 0, \
+     and the search ended there. That says nothing about the solution. Give the variables lower bounds \
+     above 0, or a start nearer to the solution.";
+const OPEN: &str = "The equations determine only relative values, such as relative prices, and no level: \
+     every multiple of a solution is one too. The search ended near level 0, where any point passes the \
+     check. Fix one of these values, for example one price (the numeraire).";
+
+/// How a quantity changes with the logarithms of the open levels.
+type Degree = BTreeMap<usize, f64>;
+
+/// The degree of every column so far: free, or a combination of others.
+struct Degrees {
+    of: Vec<Option<Degree>>,
+    work: usize,
+}
+
+fn add(to: &mut Degree, from: &Degree, times: f64) {
+    for (&j, v) in from {
+        *to.entry(j).or_default() += times * v;
+    }
+}
+
+impl Degrees {
+    /// The same degree in terms of columns that are still free.
+    fn plain(&mut self, mut d: Degree) -> Option<Degree> {
+        loop {
+            self.work = self.work.checked_sub(1 + d.len())?;
+            d.retain(|_, v| v.abs() > SAME);
+            let Some((j, v)) = d
+                .iter()
+                .find(|(j, _)| self.of[**j].is_some())
+                .map(|(&j, &v)| (j, v))
+            else {
+                return Some(d);
+            };
+            d.remove(&j);
+            let other = self.of[j].clone()?;
+            self.work = self.work.checked_sub(other.len())?;
+            add(&mut d, &other, v);
+        }
+    }
+
+    /// Terms of one sum have the same degree.
+    fn equal(&mut self, a: &Degree, b: &Degree) -> Option<()> {
+        let mut d = a.clone();
+        add(&mut d, b, -1.);
+        let mut d = self.plain(d)?;
+        let Some((&j, &v)) = d.iter().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())) else {
+            return Some(());
+        };
+        d.remove(&j);
+        d.values_mut().for_each(|c| *c /= -v);
+        self.of[j] = Some(d);
+        Some(())
+    }
+}
+
+/// A part of an equation: its value at the start, and its degree. A part
+/// that is always 0 has any degree.
+struct Part {
+    value: f64,
+    degree: Option<Degree>,
+    constant: bool,
+}
+impl Part {
+    fn number(value: f64) -> Self {
+        Self {
+            value,
+            degree: (value != 0.).then(Degree::new),
+            constant: true,
+        }
+    }
+}
+
+fn sum(known: &mut Degrees, a: Part, b: Part, sign: f64) -> Option<Part> {
+    let value = a.value + sign * b.value;
+    let constant = a.constant && b.constant;
+    if constant {
+        return Some(Part::number(value));
+    }
+    let slight = |a: &Part, b: &Part| a.constant && a.value.abs() <= NOISE * b.value.abs();
+    let degree = match (a.degree.clone(), b.degree.clone()) {
+        (Some(_), Some(d)) if slight(&a, &b) => Some(d),
+        (Some(d), Some(_)) if slight(&b, &a) => Some(d),
+        (Some(d), Some(e)) => {
+            known.equal(&d, &e)?;
+            Some(d)
+        }
+        (d, e) => d.or(e),
+    };
+    Some(Part {
+        value,
+        degree,
+        constant,
+    })
+}
+
+/// The degree of a postfix expression.
+fn degree(known: &mut Degrees, ops: &[Step], columns: &[Part]) -> Option<Part> {
+    let mut stack: Vec<Part> = Vec::new();
+    for &op in ops {
+        known.work = known.work.checked_sub(1)?;
+        let part = match op {
+            Step::Number(v) => Part::number(v),
+            Step::Column(j) => {
+                let c = &columns[j];
+                Part {
+                    value: c.value,
+                    degree: c.degree.clone(),
+                    constant: c.constant,
+                }
+            }
+            Step::Absent(_) => Part::number(0.),
+            Step::Neg => {
+                let a = stack.pop()?;
+                Part {
+                    value: -a.value,
+                    ..a
+                }
+            }
+            Step::Binary(Op::Add | Op::Sub) => {
+                let (b, a) = (stack.pop()?, stack.pop()?);
+                let sign = if op == Step::Binary(Op::Add) { 1. } else { -1. };
+                sum(known, a, b, sign)?
+            }
+            Step::Binary(Op::Mul | Op::Div) => {
+                let (b, a) = (stack.pop()?, stack.pop()?);
+                let times = op == Step::Binary(Op::Mul);
+                Part {
+                    value: if times {
+                        a.value * b.value
+                    } else {
+                        a.value / b.value
+                    },
+                    constant: a.constant && b.constant,
+                    degree: match (a.degree, b.degree) {
+                        (Some(mut d), Some(e)) => {
+                            add(&mut d, &e, if times { 1. } else { -1. });
+                            Some(known.plain(d)?)
+                        }
+                        _ => None,
+                    },
+                }
+            }
+            Step::Binary(Op::Pow | Op::SignPow) if stack.last()?.constant => {
+                let (b, mut a) = (stack.pop()?, stack.pop()?);
+                a.value = a.value.abs().powf(b.value);
+                if b.value == 0. {
+                    Part::number(1.)
+                } else {
+                    if let Some(d) = &mut a.degree {
+                        d.values_mut().for_each(|c| *c *= b.value);
+                    }
+                    a
+                }
+            }
+            Step::Function("sqr") => {
+                let mut a = stack.pop()?;
+                a.value *= a.value;
+                if let Some(d) = &mut a.degree {
+                    d.values_mut().for_each(|c| *c *= 2.);
+                }
+                a
+            }
+            Step::Function("sqrt") => {
+                let mut a = stack.pop()?;
+                a.value = a.value.abs().sqrt();
+                if let Some(d) = &mut a.degree {
+                    d.values_mut().for_each(|c| *c /= 2.);
+                }
+                a
+            }
+            Step::Function("abs") => stack.pop()?,
+            Step::Extremum(_) => {
+                let (b, a) = (stack.pop()?, stack.pop()?);
+                // A bound of 0 holds at every level.
+                let part = sum(known, a, b, 1.)?;
+                Part {
+                    constant: false,
+                    ..part
+                }
+            }
+            // Anything else has a level of its own.
+            _ => {
+                let from = stack.len().checked_sub(op.arity())?;
+                let mut constant = true;
+                for a in stack.drain(from..) {
+                    constant &= a.constant;
+                    if let Some(d) = a.degree {
+                        known.equal(&d, &Degree::new())?;
+                    }
+                }
+                Part {
+                    value: 1.,
+                    degree: Some(Degree::new()),
+                    constant,
+                }
+            }
+        };
+        stack.push(part);
+    }
+    stack.pop().filter(|_| stack.is_empty())
+}
+
+/// How every column changes with the levels that the equations leave open.
+/// None if none is open.
+struct Open {
+    /// For each column its part in every level.
+    parts: Vec<Vec<(usize, f64)>>,
+    count: usize,
+}
+
+fn free(p: &Problem, j: usize) -> bool {
+    p.cols[j].lo != p.cols[j].up
+}
+
+fn open(p: &Problem, start: &[f64]) -> Option<Open> {
+    let n = p.cols.len();
+    let mut known = Degrees {
+        of: vec![None; n],
+        work: WORK,
+    };
+    let columns: Vec<_> = (0..n)
+        .map(|j| {
+            if !free(p, j) {
+                return Part::number(p.cols[j].lo);
+            }
+            Part {
+                value: if start[j] == 0. { 1. } else { start[j] },
+                degree: Some(Degree::from([(j, 1.)])),
+                constant: false,
+            }
+        })
+        .collect();
+    // The row of a fixed column says nothing.
+    let rows = |r: &&Row| r.pair.map_or(r.sense != "n", |j| free(p, j));
+    for r in p.rows.iter().filter(rows) {
+        if let Some(a) = &r.affine {
+            let mut total = Part::number(0.);
+            for (&j, &g) in a.terms.iter().filter(|(_, g)| **g != 0.) {
+                let c = &columns[j];
+                let term = Part {
+                    value: g * c.value,
+                    degree: c.degree.clone(),
+                    constant: c.constant,
+                };
+                total = sum(&mut known, total, term, 1.)?;
+            }
+            sum(&mut known, total, Part::number(a.constant), 1.)?;
+        } else {
+            degree(&mut known, &r.folded, &columns)?;
+        }
+    }
+    let mut number = BTreeMap::new();
+    let mut parts = vec![Vec::new(); n];
+    for j in (0..n).filter(|&j| free(p, j)) {
+        for (k, v) in known.plain(Degree::from([(j, 1.)]))? {
+            let next = number.len();
+            parts[j].push((*number.entry(k).or_insert(next), v));
+        }
+    }
+    let count = number.len();
+    (1..=LEVELS)
+        .contains(&count)
+        .then_some(Open { parts, count })
+}
+
+/// Solve a small symmetric system with a positive diagonal.
+fn small(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
+    let n = b.len();
+    for i in 0..n {
+        let (above, below) = a.split_at_mut(i + 1);
+        let pivot = &above[i];
+        for (k, row) in below.iter_mut().enumerate() {
+            let f = row[i] / pivot[i];
+            if f != 0. {
+                for (x, y) in row[i..].iter_mut().zip(&pivot[i..]) {
+                    *x -= f * y;
+                }
+                b[i + 1 + k] -= f * b[i];
+            }
+        }
+    }
+    for i in (0..n).rev() {
+        let rest: f64 = (i + 1..n).map(|k| a[i][k] * b[k]).sum();
+        b[i] = (b[i] - rest) / a[i][i];
+    }
+    b
+}
+
+/// Where a point stands against the start.
+struct Shift {
+    /// The factor that brings each column to the level of the start.
+    factors: Vec<f64>,
+    /// Whether the level is too far below the start, or below 0.
+    fallen: bool,
+}
+
+impl Open {
+    fn moved(&self, logs: &[f64], j: usize) -> f64 {
+        self.parts[j].iter().map(|&(k, v)| v * logs[k]).sum()
+    }
+
+    fn shift(&self, p: &Problem, start: &[f64], x: &[f64]) -> Shift {
+        let taken = |&j: &usize| !self.parts[j].is_empty() && start[j] != 0.;
+        let seen: Vec<_> = (0..x.len()).filter(taken).collect();
+        let gaps: Vec<_> = seen
+            .iter()
+            .filter(|&&j| x[j].abs() > NOTHING)
+            .map(|&j| (j, (start[j] / x[j]).abs().ln()))
+            .collect();
+        // Most columns agree on the level. A few prices may truly go to 0,
+        // so the distances count, not their squares.
+        let mut logs = vec![0.; self.count];
+        for _ in 0..30 {
+            let mut a = vec![vec![0.; self.count]; self.count];
+            let mut b = vec![0.; self.count];
+            for (i, row) in a.iter_mut().enumerate() {
+                row[i] = 1e-9;
+            }
+            for &(j, gap) in &gaps {
+                let weight = 1. / (gap - self.moved(&logs, j)).abs().max(1e-3);
+                for &(k, v) in &self.parts[j] {
+                    b[k] += weight * v * gap;
+                    for &(l, w) in &self.parts[j] {
+                        a[k][l] += weight * v * w;
+                    }
+                }
+            }
+            logs = small(a, b);
+        }
+        let factors: Vec<_> = (0..x.len()).map(|j| self.moved(&logs, j).exp()).collect();
+        let below = seen.iter().filter(|&&j| x[j] * start[j] < 0.).count();
+        let gone = !seen.is_empty() && gaps.is_empty();
+        let far = seen
+            .iter()
+            .any(|&j| factors[j] > FALL && x[j].abs() * FALL < start[j].abs());
+        Shift {
+            fallen: factors.iter().all(|f| f.is_finite())
+                && (gone || far || 2 * below > seen.len())
+                && seen.iter().any(|&j| p.cols[j].lo < p.cols[j].up),
+            factors,
+        }
+    }
+}
+
+/// A finite bound other than 0 where a column stands. It holds the level.
+fn held(p: &Problem, x: &[f64], j: usize) -> bool {
+    let v = &p.cols[j];
+    [v.lo, v.up]
+        .iter()
+        .any(|&b| b != 0. && b.is_finite() && (x[j] - b).abs() <= 1e-9 * b.abs())
+}
+
+fn equations(p: &Problem) -> impl Iterator<Item = &Row> + Clone {
+    p.rows.iter().filter(|r| r.sense == "e")
+}
+
+fn accepted(p: &Problem, s: &Solve, x: &[f64]) -> bool {
+    if s.kind == "mcp" {
+        certificate::solved(p, x) && !complementarity::rough(p, x)
+    } else {
+        square::solved(p, x).unwrap_or(false) && !newton::rough(p, x, equations(p))
+    }
+}
+
+fn root(p: &Problem, s: &Solve, from: Vec<f64>) -> Option<(Vec<f64>, i32)> {
+    if s.kind == "mcp" {
+        complementarity::next(p, from, s.line)
+    } else {
+        newton::exact_root(p, equations(p), s.line, from)
+    }
+}
+
+/// How much must follow from the equations where some values are 0.
+#[derive(Clone, Copy, PartialEq)]
+enum Determined {
+    /// The values at 0 as well: no other solution is near.
+    All,
+    /// The values beside them.
+    Others,
+}
+
+/// Whether some values are 0 in a solution. In `x = 2*y, y = 3*x` they
+/// are, and in `x*x = y, y = 0`. At prices of 0 any quantity fits, so
+/// the other values must follow from the equations there, up to the
+/// levels that they leave open themselves. In a linear model, as one in
+/// changes from a base year, 0 is as good as any level.
+fn zero(p: &Problem, s: &Solve, open: &Open, x: &[f64], gone: &[bool], what: Determined) -> bool {
+    let mut at = x.to_vec();
+    let mut q = p.clone();
+    let mut held = vec![false; open.count];
+    for (j, v) in q.cols.iter_mut().enumerate() {
+        let level = open.parts[j].iter().find(|(k, _)| !held[*k]);
+        if gone[j] {
+            at[j] = 0f64.max(v.lo).min(v.up);
+            if what == Determined::Others {
+                (v.lo, v.up) = (at[j], at[j]);
+            }
+        } else if let Some(&(k, _)) = level
+            && x[j].abs() > NOTHING
+        {
+            held[k] = true;
+            (v.lo, v.up) = (x[j], x[j]);
+        }
+    }
+    let linear = || {
+        let gone = |op: &Step| matches!(op, Step::Column(j) if gone[*j]);
+        let mut rows = p.rows.iter();
+        rows.all(|r| r.affine.is_some() || !r.folded.iter().any(gone))
+    };
+    if s.kind == "mcp" {
+        certificate::solved(p, &at)
+            && (complementarity::regular(&q, &at, s.line) || what == Determined::Others && linear())
+    } else {
+        square::solved(p, &at).unwrap_or(false)
+            && (newton::regular(&q, equations(p), &at, s.line)
+                || what == Determined::Others && linear())
+    }
+}
+
+fn answer(p: &Problem, s: &Solve, x: Vec<f64>, first: &Solution, steps: i32) -> Option<Solution> {
+    let steps = first.iterations.saturating_add(steps);
+    let mut found = if s.kind == "mcp" {
+        mcp::finish(p, s, x, 1, steps).ok()?
+    } else {
+        newton::root_of_system(p, x, steps)
+    };
+    if !matches!(s.kind.as_str(), "mcp" | "cns") {
+        let (row, price) = constant_objective(p)?;
+        found.objective = found.primal.first().copied();
+        let mut system = System::new(p, s).ok()?;
+        system.fixed_objective(p, s, &mut found, row, price).ok()?;
+    }
+    found.solver.clone_from(&first.solver);
+    found.message = if first.solve_status == 1 {
+        first.message.clone()
+    } else {
+        newton::message(steps)
+    };
+    matches!(found.model_status, 1 | 2 | 16).then_some(found)
+}
+
+/// The equations that a point must meet: those of the columns between
+/// their bounds.
+fn binding<'a>(p: &'a Problem, s: &Solve, x: &'a [f64]) -> Vec<&'a Row> {
+    if s.kind == "mcp" {
+        complementarity::binding(p, x).collect()
+    } else {
+        equations(p).collect()
+    }
+}
+
+/// Whether an equation misses by about the size of its own terms, and only
+/// passes the check because these are far smaller than at the start. In a
+/// linear row this is what rounded data leave, and 0 is no special place.
+fn shrunk(p: &Problem, s: &Solve, start: &[f64], x: &[f64]) -> bool {
+    let size = |r: &Row, x: &[f64]| {
+        let at = r.evaluate(x)?;
+        let terms = at.gradient.iter().filter(|(j, _)| free(p, **j));
+        let size: f64 = terms.map(|(&j, g)| (g * x[j]).abs()).sum();
+        Some((size, r.accurate(x, &at).abs()))
+    };
+    let mut rows = binding(p, s, x).into_iter().filter(|r| r.affine.is_none());
+    rows.any(|r| {
+        size(r, x).is_some_and(|(now, misfit)| {
+            misfit > 1e-3 * now
+                && size(r, start).is_some_and(|(then, _)| now.max(misfit) * FALL < then)
+        })
+    })
+}
+
+/// Whether the smallest values stand for 0, and the equations hold there.
+/// Beside the other values they may also have to be the only ones.
+fn nothing(p: &Problem, s: &Solve, start: &[f64], x: &[f64], only: bool) -> bool {
+    [1e-4, 1e-6, 1e-8, 1e-10, 1e-13].iter().any(|&least| {
+        let mut at = x.to_vec();
+        let mut rest = p.clone();
+        for (y, v) in at.iter_mut().zip(&mut rest.cols) {
+            if y.abs() < least && v.lo <= 0. && v.up >= 0. {
+                *y = 0.;
+            } else {
+                (v.lo, v.up) = (*y, *y);
+            }
+        }
+        if shrunk(p, s, start, &at) {
+            false
+        } else if s.kind == "mcp" {
+            certificate::solved(p, &at) && (!only || complementarity::regular(&rest, &at, s.line))
+        } else {
+            square::solved(p, &at).unwrap_or(false)
+                && (!only || newton::regular(&rest, equations(p), &at, s.line))
+        }
+    })
+}
+
+/// A linear row as the difference of two sums that are positive at the start.
+fn split(a: &Affine, start: &[f64]) -> Vec<Step> {
+    let size = |j: usize| if start[j] < 0. { -1. } else { 1. };
+    let terms = a.terms.iter().filter(|(_, g)| **g != 0.);
+    let mut parts: Vec<_> = terms
+        .map(|(&j, &g)| (g * size(j) > 0., g, Some(j)))
+        .collect();
+    if a.constant != 0. {
+        parts.push((a.constant > 0., a.constant, None));
+    }
+    let mut all = Vec::new();
+    for side in [true, false] {
+        let from = all.len();
+        for &(_, g, j) in parts.iter().filter(|(left, ..)| *left == side) {
+            let first = all.len() == from;
+            all.push(Step::Number(if side { g } else { -g }));
+            if let Some(j) = j {
+                all.extend([Step::Column(j), Step::Binary(Op::Mul)]);
+            }
+            if !first {
+                all.push(Step::Binary(Op::Add));
+            }
+        }
+        if all.len() == from {
+            all.push(Step::Number(0.));
+        }
+    }
+    all.push(Step::Binary(Op::Sub));
+    all
+}
+
+/// The logarithm of both sides of an equation in place of the sides.
+fn sides(ops: &[Step]) -> Option<Vec<Step>> {
+    let (Step::Binary(Op::Sub), all) = ops.split_last()? else {
+        return None;
+    };
+    // The right side is the shortest end that leaves one value.
+    let mut open = 1;
+    let from = (0..all.len()).rev().find(|&i| {
+        open = open + all[i].arity() - 1;
+        open == 0
+    })?;
+    let (left, right) = all.split_at(from);
+    let log = [Step::Function("log")];
+    Some([left, &log, right, &log, &[Step::Binary(Op::Sub)]].concat())
+}
+
+/// The root from the start in logarithms, of the free columns and, where
+/// both are positive, of the sides of the equations. No step can reach 0
+/// there, and products are linear. All rows count as equations.
+fn logarithmic(p: &Problem, s: &Solve, start: &[f64]) -> Option<(Vec<f64>, i32)> {
+    let mut q = p.clone();
+    let mut from = start.to_vec();
+    let inside = |j: usize| free(p, j) && start[j] != 0.;
+    for (j, v) in q.cols.iter_mut().enumerate().filter(|(j, _)| inside(*j)) {
+        from[j] = start[j].abs().ln();
+        (v.lo, v.up) = (f64::NEG_INFINITY, f64::INFINITY);
+        v.initial = from[j];
+    }
+    let sizes = |ops: &[Step]| {
+        let each = ops.iter().flat_map(|&op| match op {
+            Step::Column(j) if inside(j) => {
+                let sign = (start[j] < 0.).then_some(Step::Neg);
+                [Some(op), Some(Step::Function("exp")), sign]
+            }
+            _ => [Some(op), None, None],
+        });
+        each.flatten().collect::<Vec<_>>()
+    };
+    q.rows
+        .retain(|r| r.pair.is_none_or(|j| free(p, j)) && matches!(r.sense, "e" | "n"));
+    for r in &mut q.rows {
+        let ops = r.affine.as_ref().map(|a| split(a, start));
+        r.folded = sizes(ops.as_ref().unwrap_or(&r.folded));
+        r.expression.clone_from(&r.folded);
+        r.affine = None;
+        if let Some(ops) = sides(&r.folded) {
+            let other = Row {
+                expression: ops.clone(),
+                folded: ops,
+                ..r.clone()
+            };
+            if other.evaluate(&from).is_some() {
+                *r = other;
+            }
+        }
+    }
+    let (mut y, steps) = newton::exact_root(&q, &q.rows, s.line, from)?;
+    for (j, v) in y.iter_mut().enumerate().filter(|(j, _)| inside(*j)) {
+        *v = v
+            .exp()
+            .copysign(start[j])
+            .max(p.cols[j].lo)
+            .min(p.cols[j].up);
+    }
+    Some((y, steps))
+}
+
+/// A solution away from 0, where the search ended at values that are too
+/// small for the check. Without one, no verdict, unless 0 is a solution.
+fn away(p: &Problem, s: &Solve, first: Solution, start: &[f64], search: Search) -> Solution {
+    let x = &first.primal;
+    if !shrunk(p, s, start, x) || nothing(p, s, start, x, true) {
+        return first;
+    }
+    let good = |y: &[f64]| accepted(p, s, y) && !shrunk(p, s, start, y);
+    let better = |y: Vec<f64>, steps| {
+        let (y, more) = if good(&y) {
+            (y, 0)
+        } else {
+            root(p, s, y).filter(|(y, _)| good(y))?
+        };
+        answer(p, s, y, &first, steps + more)
+    };
+    let logs = || {
+        let (y, steps) = logarithmic(p, s, start)?;
+        better(y, steps)
+    };
+    let second = |least: &f64| {
+        let mut q = p.clone();
+        for (j, v) in q.cols.iter_mut().enumerate() {
+            let bound = start[j] * least;
+            if !free(p, j) || x[j].abs() * FALL >= start[j].abs() {
+                continue;
+            }
+            if bound > 0. {
+                v.lo = v.lo.max(bound);
+            } else {
+                v.up = v.up.min(bound);
+            }
+        }
+        let found = search(&q)?;
+        (found.primal.len() == x.len()).then(|| better(found.primal, found.iterations))?
+    };
+    if let Some(found) = better(start.to_vec(), 0)
+        .or_else(logs)
+        .or_else(|| LEAST.iter().find_map(second))
+    {
+        return found;
+    }
+    if solved(&first) && nothing(p, s, start, x, false) {
+        return first;
+    }
+    withheld(first, SMALL)
+}
+
+/// No verdict, or the one that was none before, and what to do.
+fn withheld(first: Solution, message: &str) -> Solution {
+    let (model_status, solve_status) = if solved(&first) {
+        (7, 4)
+    } else {
+        (first.model_status, first.solve_status)
+    };
+    Solution {
+        model_status,
+        solve_status,
+        message: message.into(),
+        ..first
+    }
+}
+
+fn solved(first: &Solution) -> bool {
+    matches!((first.model_status, first.solve_status), (1 | 2 | 16, 1))
+}
+
+type Search<'a> = &'a dyn Fn(&Problem) -> Option<Solution>;
+
+/// The same answer at the level of the start, if the equations leave the
+/// level open and the search ended near 0. Without a solution there, no
+/// verdict.
+pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution {
+    let kind = s.kind.as_str();
+    let square = matches!(kind, "mcp" | "cns") || constant_objective(p).is_some();
+    // A search that ends there without a verdict has missed the solution.
+    let missed = matches!(
+        (first.model_status, first.solve_status),
+        (6 | 7 | 12, 1 | 4)
+    );
+    if !(solved(&first) || missed)
+        || !square
+        || first.primal.len() != p.cols.len()
+        || !opengams_native::precise::available()
+    {
+        return first;
+    }
+    let x = &first.primal;
+    let begin = p.cols.iter().map(|v| v.initial.max(v.lo).min(v.up));
+    let start: Vec<_> = begin.collect();
+    // Nearly every solution stays near its start, and needs no more.
+    let left = |j: usize| {
+        free(p, j) && start[j] != 0. && (x[j].abs() * FALL < start[j].abs() || x[j] * start[j] < 0.)
+    };
+    if !(0..x.len()).any(left) {
+        return first;
+    }
+    let Some(open) = open(p, &start) else {
+        return away(p, s, first, &start, search);
+    };
+    let shift = open.shift(p, &start, x);
+    if !shift.fallen {
+        return away(p, s, first, &start, search);
+    }
+    let gone: Vec<_> = (0..x.len())
+        .map(|j| shift.factors[j] > FALL || x[j].abs() <= NOTHING && !open.parts[j].is_empty())
+        .collect();
+    // The other values must have kept their level.
+    let kept = {
+        let (mut from, mut at) = (start.clone(), x.clone());
+        for j in (0..x.len()).filter(|&j| gone[j]) {
+            (from[j], at[j]) = (0., 0.);
+        }
+        solved(&first) && gone.contains(&true) && !open.shift(p, &from, &at).fallen
+    };
+    if kept && zero(p, s, &open, x, &gone, Determined::All) {
+        return first;
+    }
+    let scaled: Vec<_> = (0..x.len())
+        .map(|j| {
+            if open.parts[j].is_empty() || kind == "mcp" && held(p, x, j) {
+                return x[j];
+            }
+            let size = x[j].abs() * shift.factors[j];
+            let y = if start[j] == 0. {
+                size.copysign(x[j])
+            } else {
+                size.copysign(start[j])
+            };
+            y.max(p.cols[j].lo).min(p.cols[j].up)
+        })
+        .collect();
+    let good = |y: &[f64]| accepted(p, s, y) && !open.shift(p, &start, y).fallen;
+    let mixed = (0..x.len()).map(|j| {
+        if open.parts[j].is_empty() {
+            x[j]
+        } else {
+            start[j]
+        }
+    });
+    let mixed: Vec<_> = mixed.collect();
+    let found = good(&scaled)
+        .then(|| (scaled.clone(), 0))
+        .or_else(|| {
+            // One group may be 0 in every solution, and another only fallen.
+            (0..open.count.min(GROUPS)).find_map(|k| {
+                let group = |j: usize| open.parts[j].iter().any(|&(l, _)| l == k);
+                let group: Vec<_> = (0..x.len()).map(group).collect();
+                let mut y = scaled.clone();
+                for j in (0..x.len()).filter(|&j| group[j]) {
+                    y[j] = 0f64.max(p.cols[j].lo).min(p.cols[j].up);
+                }
+                let fits = |y: &[f64]| good(y) && zero(p, s, &open, y, &group, Determined::All);
+                if fits(&y) {
+                    return Some((y, 0));
+                }
+                root(p, s, y).filter(|(y, _)| fits(y))
+            })
+        })
+        .or_else(|| root(p, s, scaled).filter(|(y, _)| good(y)))
+        .or_else(|| root(p, s, mixed).filter(|(y, _)| good(y)))
+        .or_else(|| root(p, s, start.clone()).filter(|(y, _)| good(y)))
+        .or_else(|| {
+            let (y, steps) = logarithmic(p, s, &start)?;
+            if good(&y) {
+                return Some((y, steps));
+            }
+            root(p, s, y).filter(|(y, _)| good(y))
+        });
+    if let Some((y, steps)) = found
+        && let Some(better) = answer(p, s, y, &first, steps)
+    {
+        return better;
+    }
+    // A price at its floor holds the level, and the checks count there.
+    let floor = (0..x.len()).any(|j| !open.parts[j].is_empty() && held(p, x, j));
+    if floor || kept && zero(p, s, &open, x, &gone, Determined::Others) {
+        return first;
+    }
+    withheld(first, OPEN)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Job, Options, Output, run};
+    use serde_json::Value;
+
+    fn solves(source: &str) -> Vec<Value> {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return Vec::new();
+        }
+        let options = Options {
+            output: Output::Summary,
+            ..Default::default()
+        };
+        let source = source.into();
+        let out = run(&Job { source, options });
+        out["solves"].as_array().cloned().unwrap_or_default()
+    }
+
+    fn values(source: &str) -> Vec<(i64, Vec<f64>)> {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return Vec::new();
+        }
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        let one = |s: &Value| {
+            let x = s["primal"].as_array().unwrap().iter();
+            let x = x.map(|v| v.as_f64().unwrap_or(0.)).collect();
+            (s["model_status"].as_i64().unwrap(), x)
+        };
+        out["solves"].as_array().unwrap().iter().map(one).collect()
+    }
+
+    /// Two goods, bought with the income from endowments of 10 and 20 in
+    /// shares of 0.3 and 0.7. The right price ratio is 6/7.
+    const MARKETS: &str = "p1.l=1; p2.l=1; y.l=30;
+        a.. 0.3*y =e= 10*p1; b.. 0.7*y =e= 20*p2; c.. y =e= 10*p1+20*p2;";
+
+    #[test]
+    fn prices_without_a_numeraire_keep_the_level_of_the_start() {
+        // From a start near 0 any point passes the check.
+        for (declare, solve) in [
+            ("variables p1,p2,y;", "model m/all/; solve m using cns;"),
+            (
+                "positive variables p1,p2,y;",
+                "model m/a.p1,b.p2,c.y/; solve m using mcp;",
+            ),
+        ] {
+            for (status, x) in values(&format!("{declare} equations a,b,c; {MARKETS} {solve}")) {
+                assert!(matches!(status, 1 | 16), "{status} {x:?}");
+                assert!(x.iter().all(|&v| v > 0.1), "{x:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_economy_of_size_0_is_no_steady_state() {
+        // Capital 36, labour 1 and output 6: r = 1/12, wage 3.
+        for kind in ["cns", "mcp"] {
+            for start in [
+                "k.l=5; n.l=.3; y.l=1; c.l=4; w.l=1;",
+                "k.l=300; n.l=9; y.l=.7; c.l=1; w.l=20;",
+            ] {
+                let source = format!(
+                    "variables k,n,y,c,w; equations a,b,d,e,g; {start}
+                    a.. y =e= sqrt(k*n); b.. w =e= 0.5*y/n; d.. k/12 =e= 0.5*y;
+                    e.. 3*n**4 =e= w*(c/4.2)**(-0.5); g.. y =e= c+0.05*k;
+                    model m/all/; solve m using {kind};"
+                );
+                for (status, x) in values(&source) {
+                    let solved = matches!(status, 1 | 16);
+                    assert!(
+                        solved && x.iter().any(|v| (v / 36. - 1.).abs() < 1e-6),
+                        "{status} {x:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_solution_of_0_stays() {
+        for source in [
+            "x.l=5; y.l=1; a.. x =e= 2*y; b.. y =e= 3*x;",
+            "x.l=5; y.l=1; a.. x*x =e= y; b.. 2*y =e= 0;",
+            "x.l=5; y.l=1; a.. x =e= y*(1+y); b.. y =e= 3*x;",
+        ] {
+            let source =
+                format!("variables x,y; equations a,b; {source} model m/all/; solve m using cns;");
+            for (status, x) in values(&source) {
+                assert_eq!(status, 16, "{source}");
+                assert!(x.iter().all(|v| v.abs() < 1e-3), "{x:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn prices_that_only_fit_at_0_get_no_verdict() {
+        // Without the prices the equations leave q open.
+        for out in solves(
+            "variables p,r,q; equations a,b,c; p.l=100; r.l=40; q.l=2;
+            a.. p*q =e= 2*r; b.. r*q =e= 3*p; c.. p*q*q =e= 7*p;
+            model m/all/; solve m using cns;",
+        ) {
+            assert_eq!(out["model_status_code"], 7, "{out}");
+            assert!(
+                out["message"].as_str().unwrap().contains("numeraire"),
+                "{out}"
+            );
+        }
+    }
+}

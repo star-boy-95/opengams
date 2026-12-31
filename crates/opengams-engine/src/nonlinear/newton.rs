@@ -400,6 +400,27 @@ pub(crate) fn root<'a>(
     search_from(equations(p, rows, line)?, start)
 }
 
+/// Whether the equations determine every free column at a point.
+pub(super) fn regular<'a>(
+    p: &'a Problem,
+    rows: impl IntoIterator<Item = &'a Row>,
+    x: &[f64],
+    line: usize,
+) -> bool {
+    if p.cols.iter().all(|v| v.lo == v.up) {
+        return true;
+    }
+    let slope = || {
+        let mut system = equations(p, rows, line)?;
+        let mut at = system.at(x.to_vec())?;
+        let (matrix, row_scale) = system.slopes(&mut at)?;
+        let ones: Vec<_> = row_scale.iter().map(|w| 1. / w).collect();
+        let step = system.linear(&at, matrix, row_scale).ok()??.step(&ones)?;
+        Some(norm(&step))
+    };
+    slope().is_some_and(|size| size < 1e14)
+}
+
 /// The same in tiny units, in which a residual of 1e-15 can be an error.
 /// Without a fixed price level one equation of an economy repeats the
 /// others. Then a full step does not exist, or leads far away along the
@@ -580,7 +601,7 @@ pub(super) fn attempt(p: &Problem, s: &Solve) -> Attempt {
     result
 }
 
-fn root_of_system(p: &Problem, x: Vec<f64>, steps: i32) -> Solution {
+pub(super) fn root_of_system(p: &Problem, x: Vec<f64>, steps: i32) -> Solution {
     Solution {
         solver: "ipopt".into(),
         model_status: 16,
