@@ -221,6 +221,15 @@ impl Parser<'_> {
         }
     }
 
+    /// Whether a word after a dot belongs to a statement and is no label.
+    fn statement_suffix(&self, word: &Token, suffix: &Token) -> bool {
+        match word.text.to_ascii_lowercase().as_str() {
+            "abort" => suffix.is("noerror"),
+            "execute" | "executetool" => suffix.is("checkerrorlevel") || suffix.is("async"),
+            _ => false,
+        }
+    }
+
     /// Whether a line of a table begins the next statement: "The semicolon at
     /// the end of a statement can be omitted if a new GAMS keyword follows",
     /// and "GAMS keywords may be used as labels if they are quoted". A keyword
@@ -236,7 +245,7 @@ impl Parser<'_> {
         }
         if next.line == word.line {
             return Ok(!self.cell(next)
-                || word.is("abort") && next.is(".") && self.tokens[self.pos + 2].is("noerror"));
+                || next.is(".") && self.statement_suffix(word, &self.tokens[self.pos + 2]));
         }
         // The keyword stands alone in its line, as a row without values does.
         let after = &self.tokens[self.pos + 2];

@@ -19,7 +19,7 @@ from opengams.lang import ast_nodes as ast
 from opengams.lang.arith import ACRONYM, FUNCTIONS, mul
 from opengams.lang.ctexpr import LOGICAL, WORD_RELATIONS, CTExpr, CTExprError
 from opengams.lang.preprocessor import DataSwitches
-from opengams.lang.symbols import APOSTROPHE, RESERVED_VALUES, TABLE_ENDS, begins_cell, no_table
+from opengams.lang.symbols import APOSTROPHE, RESERVED_VALUES, SUFFIXED, TABLE_ENDS, begins_cell, no_table
 from opengams.lang.lexer import PreprocessedSource, Token, preprocess_gams, tokenize
 
 
@@ -886,11 +886,13 @@ class GAMSParser:
         )
 
     def _next_statement(self, tok: Token) -> bool:
-        """Whether a list without ";" ends here. Three of the words may be names of the program, but not with a text."""
+        """Whether a list without ";" ends here. Three of the words may be names of the program,
+        with a text only after a comma or with data."""
         if tok.kind != "IDENT" or tok.value.lower() not in ("executetool", "execute_unloaddi", "execute_unloadidx"):
             return tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS
         before = next((t for t in reversed(self.tokens[:self.pos]) if t.kind != "NEWLINE"), tok)
-        return before.value != "," and (self.peek(1).kind == "STRING"
+        data = ("/", ",") if tok.value.lower() == "executetool" else ("/",)  # the others have a comma after the file
+        return before.value != "," and (self.peek(1).kind == "STRING" and self.peek(2).value not in data
                                         or self.peek(1).value == "." and self.peek(2).value.lower() == "checkerrorlevel")
 
     def _ends_table(self) -> bool:
@@ -907,7 +909,7 @@ class GAMSParser:
             return True
         if after[0].line == word.line:
             return after[0].kind == "STRING" or not begins_cell(after[0].value, self.acronyms) or (
-                word.value.lower() == "abort" and after[0].value == "." and after[1].value.lower() == "noerror")
+                after[0].value == "." and f"{word.value}.{after[1].value}".lower() in SUFFIXED)
         # The keyword stands alone in its line, as a row without values does
         if (after[0].kind in ("IDENT", "NUMBER") and after[1].line == after[0].line and after[1].value not in ("=", ".")
                 and after[1].kind != "EOF" and begins_cell(after[1].value, self.acronyms)):

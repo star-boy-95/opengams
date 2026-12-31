@@ -46,6 +46,8 @@ TABLE_ENDS = frozenset((*_KINDS, *_PREFIXES, *"""
     abort break continue display embeddedcode execute execute_load execute_loaddc execute_loadhandle execute_loadpoint
     execute_unload execute_unloaddi execute_unloadidx executetool for function functions if loop option options put
     put_utilities put_utility putclear putclose putfmcl puthd putheader putpage puttitle puttl repeat solve while""".split()))
+# The same with a suffix; after another word the dot belongs to a label
+SUFFIXED = ("abort.noerror", "execute.checkerrorlevel", "execute.async", "executetool.checkerrorlevel", "executetool.async")
 _TABLE_END = re.compile(r"[ \t]*([a-z]\w*)[ \t]*(.*)", re.IGNORECASE)
 _IDENT = re.compile(r"[A-Za-z_]\w*\Z")
 _SET_REFERENCE = re.compile(r"""'[^']*'|"[^"]*"|(?<![\w+-])(?:set\s*\.\s*|\#)([A-Za-z_]\w*)(?![\w+-])""", re.IGNORECASE)
@@ -467,7 +469,7 @@ class SymbolScanner:
             return
         if not match[2].strip():
             self._table_word = len(self._raw), match[1].lower()
-        elif f"{match[1]}{match[2]}".lower().startswith("abort.noerror") or not begins_cell(match[2], self.acronyms):
+        elif f"{match[1]}{match[2]}".lower().startswith(SUFFIXED) or not begins_cell(match[2], self.acronyms):
             self._in_table(";", ";")
 
     def _start_data(self, line: int) -> None:

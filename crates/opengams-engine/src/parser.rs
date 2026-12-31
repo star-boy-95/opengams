@@ -246,14 +246,18 @@ impl Parser<'_> {
     fn keyword(&self) -> bool {
         let word = self.peek();
         // The last three may be names of the program. With a text they are
-        // names only after a comma.
+        // names only after a comma or with data. The two for GDX files have
+        // a comma after the name of the file.
         word.kind == Kind::Name
             && (listed(STATEMENTS, &word.text)
                 || !self.prev().is(",")
                     && listed("executetool execute_unloaddi execute_unloadidx", &word.text)
                     && self.tokens.get(self.pos + 1).is_some_and(|next| {
+                        let after = &self.tokens[self.pos + 2];
                         next.kind == Kind::Text
-                            || next.is(".") && self.tokens[self.pos + 2].is("checkerrorlevel")
+                            && !after.is("/")
+                            && !(after.is(",") && word.is("executetool"))
+                            || next.is(".") && after.is("checkerrorlevel")
                     }))
     }
     /// Refuse a complete assignment or equation definition where a list
@@ -545,6 +549,13 @@ impl Parser<'_> {
                     wait,
                 })
             }
+            "execute_unloaddi" | "execute_unloadidx" if self.keyword() => Err(Diagnostic::gap(
+                line,
+                format!(
+                    "{}. Use execute_unload, and list the sets of the domains too",
+                    token.text
+                ),
+            )),
             "execute_load" | "execute_unload" | "execute_loaddc" | "execute_loadpoint"
             | "execute_loadhandle" => self.exchange(),
             "display" => {
