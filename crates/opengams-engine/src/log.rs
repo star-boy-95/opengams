@@ -126,6 +126,7 @@ mod tests {
         // Without a listener, the messages stay in the reply.
         let out = solve(Output::Detailed, true, Some(taker.clone()));
         assert!(out["messages"].is_array(), "{out}");
+        assert!(out["origins"]["2"].is_array(), "{out}");
         assert_eq!(taker.0.borrow()[..3], ["1.0", "2.0", "3.0"]);
     }
 

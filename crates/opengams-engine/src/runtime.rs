@@ -71,6 +71,8 @@ pub struct Runtime<'a> {
     pub solves: Vec<Value>,
     /// How many have been in `solves`, also if the host has taken them.
     pub(crate) solved: usize,
+    /// Lines of the solves whose records the host has taken.
+    pub(crate) taken: std::collections::BTreeSet<u64>,
     pub(crate) solve_listings: String,
     /// Text of the last model, or why it has none.
     pub(crate) exported: Option<Result<String>>,
@@ -127,6 +129,7 @@ impl<'a> Runtime<'a> {
             loads: 0,
             solves: Vec::new(),
             solved: 0,
+            taken: std::collections::BTreeSet::new(),
             solve_listings: String::new(),
             exported: None,
             results_read: Default::default(),

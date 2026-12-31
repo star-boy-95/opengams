@@ -466,6 +466,7 @@ impl Runtime<'_> {
             && let Some(recorder) = &self.options.recorder
             && recorder.solved(&record)
         {
+            self.taken.extend(record["line"].as_u64());
             return;
         }
         self.solves.push(record);

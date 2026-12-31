@@ -294,10 +294,11 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
 fn detail(out: &mut Value, rt: &mut runtime::Runtime<'_>, source: &source::Source) {
     // Only lines used in reports need to cross the Python boundary.
     let mut origins = std::collections::BTreeMap::new();
-    for item in rt.solves.iter().chain(&rt.displays) {
-        if let Some(line) = item["line"].as_u64()
-            && let Some(origin) = source.origin(line as usize)
-        {
+    let mut lines = std::mem::take(&mut rt.taken);
+    let kept = rt.solves.iter().chain(&rt.displays);
+    lines.extend(kept.filter_map(|item| item["line"].as_u64()));
+    for line in lines {
+        if let Some(origin) = source.origin(line as usize) {
             origins.insert(line, origin);
         }
     }
