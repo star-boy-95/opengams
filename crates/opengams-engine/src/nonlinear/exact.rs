@@ -766,10 +766,20 @@ fn again(
 impl Search<'_> {
     /// Rows that only define a quantity for a report have the price 0. A
     /// solver leaves some rounding there, which says nothing about units.
-    /// A column inside its bounds needs two rows with a price, or none.
-    /// Its equation determines such a quantity.
+    /// A column inside its bounds needs two rows with a price, or none, if
+    /// its slope is a number and not one that vanishes at the optimum. Its
+    /// equation determines such a quantity.
     fn without_price(&mut self, x: &[f64], prices: &mut [f64]) {
         self.report = vec![false; x.len()];
+        let count = self.system.problem.jacobian.len();
+        let (mut here, mut aside) = (vec![0.; count], vec![0.; count]);
+        let other: Vec<_> = x.iter().map(|x| x + 1e-3 * x.abs()).collect();
+        let graph = &mut self.system.graph;
+        if !graph.jacobian(x, &mut here) || !graph.jacobian(&other, &mut aside) {
+            return;
+        }
+        let constant = |k: usize| here[k] != 0. && here[k] == aside[k];
+        let own = self.definition.map(|d| d.0);
         let problem = &self.system.problem;
         let inside = |j: usize| {
             let room = (x[j] - problem.lower[j]).min(problem.upper[j] - x[j]);
@@ -777,8 +787,8 @@ impl Search<'_> {
         };
         let mut rows = vec![Vec::new(); x.len()];
         let mut columns = vec![Vec::new(); prices.len()];
-        for &[i, j] in &problem.jacobian {
-            rows[j as usize].push(i as usize);
+        for (k, &[i, j]) in problem.jacobian.iter().enumerate() {
+            rows[j as usize].push((i as usize, constant(k) && own != Some(i as usize)));
             columns[i as usize].push(j as usize);
         }
         let mut left: Vec<_> = rows.iter().map(Vec::len).collect();
@@ -788,16 +798,14 @@ impl Search<'_> {
             if left[j] != 1 || !inside(j) {
                 continue;
             }
-            for &i in rows[j].iter().filter(|&&i| !gone[i]) {
-                prices[i] = 0.;
-                self.report[j] = problem.row_lower[i] == problem.row_upper[i];
-                open.extend(&columns[i]);
-            }
-            for &i in &rows[j] {
-                if !std::mem::replace(&mut gone[i], true) {
-                    columns[i].iter().for_each(|&j| left[j] -= 1);
-                }
-            }
+            let Some(&(i, true)) = rows[j].iter().find(|(i, _)| !gone[*i]) else {
+                continue;
+            };
+            prices[i] = 0.;
+            gone[i] = true;
+            self.report[j] = problem.row_lower[i] == problem.row_upper[i];
+            columns[i].iter().for_each(|&j| left[j] -= 1);
+            open.extend(&columns[i]);
         }
     }
 
