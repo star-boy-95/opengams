@@ -1162,6 +1162,7 @@ mod tests {
             lost: 1e-9,
             rounded: 1e-6,
             local: true,
+            constant: true,
         };
         assert_eq!(
             Atoms::default().agrees(&q, &Poly::default(), &p, &[0.], limits, &mut 10),
