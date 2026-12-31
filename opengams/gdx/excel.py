@@ -1,8 +1,8 @@
-"""In-process replacement for the Windows tool GDXXRW (GDX <-> Excel), with optional openpyxl.
+"""In-process replacement for the Windows tool GDXXRW (GDX <-> Excel), with optional Excel readers.
 
-openpyxl reads workbooks. Formulas that other tools saved without a result are computed here if they
-use the few functions _Formulas knows, and read as blank with a warning otherwise. Writing edits the sheet XML directly, because saving through openpyxl
-drops the cached results of every formula, and drawings and comments with them.
+xlrd reads saved values from .xls. For .xlsx and .xlsm, openpyxl reads the workbook and
+_Formulas handles a subset of formulas saved without results. Writing edits the sheet XML
+directly to keep cached results, drawings and comments.
 https://www.gams.com/latest/docs/T_GDXXRW.html
 """
 
@@ -15,6 +15,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import warnings
 import zipfile
 from dataclasses import dataclass, field
@@ -39,7 +40,7 @@ _ERRORS = {"#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A"}
 _BAD_XML = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
 
 _KINDS = ("par", "set", "dset", "var", "equ")
-_IGNORED = {"trace", "log", "logappend", "updlinks", "runmacros", "runmarcos", "rwait", "filter"}
+_IGNORED = {"trace", "log", "logappend", "updlinks", "rwait", "filter"}
 _FLAGS = {"merge", "clear", "dsettext", "squeeze"}
 _INTS = {"rdim", "cdim", "dim", "skipempty", "cmerge", "maxdupeerrors"}
 _OUT = {"epsout": "Eps", "naout": "NA", "pinfout": "+Inf", "minfout": "-Inf", "undfout": "Undf", "zeroout": "0"}
@@ -114,6 +115,10 @@ def _flag(key: str, value: str) -> bool:
 def _option(key: str, value: str) -> Optional[tuple[str, Any]]:
     """Canonical (name, value) of one option; None if it only concerns logging or the Excel window."""
     key = _ALIASES.get(key.strip().lower(), key.strip().lower())
+    if key in ("runmacros", "runmarcos"):
+        if _flag(key, value):
+            raise OpenGAMSError(f"gdxxrw: {key} is not supported. Save the values in Excel before importing.")
+        return None
     if key in _IGNORED:
         return None
     if key in _FLAGS:
@@ -214,6 +219,10 @@ def _without_unranged(entries: list[_Entry], notes: _Notes) -> list[_Entry]:
 
 
 class _Notes(list):
+    def notice(self, message: str) -> None:
+        """An empty or incomplete table can be intentional, for example in a MANAGE bridge."""
+        self.warn(message)
+
     def warn(self, message: str) -> None:
         _log.warning("gdxxrw: %s", message)
         self.append(f"warning: {message}")
@@ -273,7 +282,7 @@ def require_openpyxl(context: str = "gdxxrw") -> Any:
         import openpyxl
     except ImportError:
         raise OpenGAMSError(
-            f"{context} needs openpyxl for Excel files: pip install opengams[excel] "
+            f'{context} needs openpyxl for Excel files. Run pip install "opengams[excel]" '
             '(or uv tool install "opengams[manage]")'
         ) from None
     return openpyxl
@@ -283,10 +292,14 @@ def _openpyxl() -> Any:
     return require_openpyxl("gdxxrw")
 
 
+def check_excel_output(path: str) -> None:
+    if path.lower().endswith(".xls"):
+        raise OpenGAMSError(f"{path}: .xls is read-only. Choose an .xlsx output file.")
+
+
 def _parts(path: str) -> dict[str, bytes]:
     """All parts of an untrusted workbook; refuses bombs and DTDs (entity expansion)."""
-    if path.lower().endswith(".xls"):
-        raise OpenGAMSError(f"{path}: the old .xls format is not supported, save it as .xlsx")
+    check_excel_output(path)
     with warnings.catch_warnings(), zipfile.ZipFile(path) as archive:
         warnings.simplefilter("ignore")  # about parts that overlap; their checksums tell whether they are damaged
         if sum(i.file_size for i in archive.infolist()) > _MAX_UNZIPPED:
@@ -351,6 +364,7 @@ class _Sheet:
     def __init__(self, name: str, values: dict, merged: list, uncached: set) -> None:
         self.name, self.values, self.merged, self.uncached = name, values, merged, uncached
         self._filled: Optional[dict] = None
+        self.serials: dict[tuple[int, int], float] = {}  # exact BIFF dates, before conversion for labels
 
     def filled(self) -> dict:
         """Cells with merged areas taking the value of their top left cell."""
@@ -464,9 +478,18 @@ class _Formulas:
     _Unknown rather than guess.
     """
 
-    def __init__(self, sheets: dict[str, tuple[dict, dict]]) -> None:
+    def __init__(self, sheets: dict[str, tuple[dict, dict]], *, warning_limit: int | None = None) -> None:
         self.sheets = {k.lower(): v for k, v in sheets.items()}  # lower-case sheet name -> values, formulas
+        self.failures: dict[tuple, str] = {}
+        self._warnings_left = warning_limit
         self.done: dict[tuple, Any] = {}  # (sheet, row, column) -> value, or _Unknown
+
+    def _warn(self, message: str, *args: Any) -> None:
+        if self._warnings_left is not None:
+            if not self._warnings_left:  # _read gives a count for the range
+                return
+            self._warnings_left -= 1
+        _log.warning(message, *args)
 
     def compute(self, sheet: str, cell: tuple[int, int]) -> Any:
         """The value of one cell, or _Unknown. Works through long chains of cells without recursion."""
@@ -493,7 +516,7 @@ class _Formulas:
             except _Missing as need:
                 cycle = next((dep for dep in need.args[0] if dep in active_set), None)
                 if cycle is not None:
-                    _log.warning(
+                    self._warn(
                         "gdxxrw: circular reference in formula at %s!%s (references %s!%s); reading as blank",
                         here[0], _a1(*here[1:]), cycle[0], _a1(*cycle[1:]),
                     )
@@ -502,14 +525,15 @@ class _Formulas:
                     stack.extend(need.args[0])
                     continue
             except _Failed as error:
-                _log.warning("gdxxrw: formula at %s!%s evaluated to %s", here[0], _a1(*here[1:]), error)
+                self._warn("gdxxrw: formula at %s!%s evaluated to %s", here[0], _a1(*here[1:]), error)
                 self.done[here] = str(error)
             except _Unknown as exc:
+                self.failures[here] = str(exc)
                 detail = f" ({exc})" if str(exc) else ""
-                _log.warning("gdxxrw: cannot compute formula at %s!%s%s; reading as blank", here[0], _a1(*here[1:]), detail)
+                self._warn("gdxxrw: cannot compute formula at %s!%s%s; reading as blank", here[0], _a1(*here[1:]), detail)
                 self.done[here] = _Unknown
             except (OpenGAMSError, OverflowError, RecursionError):  # also malformed references
-                _log.warning("gdxxrw: cannot compute formula at %s!%s; reading as blank", here[0], _a1(*here[1:]))
+                self._warn("gdxxrw: cannot compute formula at %s!%s; reading as blank", here[0], _a1(*here[1:]))
                 self.done[here] = _Unknown
             active_set.discard(here)
             if active and active[-1] == here:
@@ -527,7 +551,7 @@ class _Formulas:
         while pos < len(text):
             match = _FORMULA.match(text, pos)
             if not match:
-                raise _Unknown(text[pos:])
+                raise _Unknown(f"unsupported operator {text[pos]!r}")
             tokens.append(match)
             pos = match.end()
         tokens.reverse()  # consumed from the end
@@ -1117,44 +1141,112 @@ class _Formulas:
         return float(args[0][3])
 
 
+def _open_xls(path: str) -> Any:
+    try:
+        import xlrd
+    except ImportError:
+        raise OpenGAMSError(f'{path}: reading .xls needs xlrd. Run pip install "opengams[excel]"') from None
+    if os.path.getsize(path) > _MAX_UNZIPPED:
+        raise OpenGAMSError(f"{path}: workbook is implausibly large")
+    try:
+        # formatting_info supplies merged ranges. Keep loader diagnostics out of JSON on stdout.
+        book = xlrd.open_workbook(path, formatting_info=True, ragged_rows=True, logfile=sys.stderr)
+    except Exception as exc:
+        raise OpenGAMSError(f"{path}: cannot read .xls workbook ({exc}). Check the format and remove any password.") from exc
+    if not book.nsheets:
+        raise OpenGAMSError(f"{path}: no worksheets in .xls workbook")
+    return book
+
+
+def _xls_sheet(book: Any, name: str, path: str) -> _Sheet:
+    import xlrd
+
+    ws = book.sheet_by_name(name)
+    merged = [(c + 1, r + 1, end_c, end_r) for r, end_r, c, end_c in ws.merged_cells]
+    sheet = _Sheet(name, {}, merged, set())
+    for r in range(ws.nrows):
+        for c, cell in enumerate(ws.row(r)):
+            value = cell.value
+            if cell.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK):
+                continue
+            at = r + 1, c + 1
+            if cell.ctype == xlrd.XL_CELL_DATE:
+                sheet.serials[at] = value
+                try:
+                    date = xlrd.xldate_as_datetime(value, book.datemode)
+                except (ValueError, OverflowError) as exc:
+                    raise OpenGAMSError(f"{path}: invalid date at {name}!{_a1(*at)}: {value}") from exc
+                value = date.time() if 0 <= value < 1 and not book.datemode else date
+            elif cell.ctype == xlrd.XL_CELL_BOOLEAN:
+                value = bool(value)
+            elif cell.ctype == xlrd.XL_CELL_ERROR:
+                value = xlrd.error_text_from_code.get(value, "#VALUE!")
+            elif cell.ctype == xlrd.XL_CELL_TEXT and not value.strip():
+                if not value:  # xlrd cannot distinguish an empty result from an unsaved formula result
+                    _log.warning("%s: empty text at %s!%s treated as blank. Recalculate and save any formulas in Excel.",
+                                 path, name, _a1(*at))
+                continue
+            sheet.values[at] = value
+    return sheet
+
+
 class _Book:
     def __init__(self, path: str) -> None:
-        openpyxl = _openpyxl()
         self.path = path
+        self.display_name = os.path.basename(path)
+        self._sheets: dict[str, _Sheet] = {}
+        self._xls = path.lower().endswith(".xls")
+        if self._xls:
+            self._book = _open_xls(path)
+            self.titles = self._book.sheet_names()
+            self.first = self.titles[0]
+            self.epoch = dt.datetime(1904, 1, 1) if self._book.datemode else dt.datetime(1899, 12, 30)
+            return
+        openpyxl = _openpyxl()
         self._parts = checked_parts(path)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # openpyxl warns about extensions that reading does not need
             self._book = openpyxl.load_workbook(path, data_only=True, keep_links=False)
+        self.epoch = self._book.epoch
         self._names = _sheet_parts(self._parts)[1]
-        self._sheets: dict[str, _Sheet] = {}
         self._formulas: Optional[_Formulas] = None
-        self.first = self._book.worksheets[0].title
+        self.titles = [ws.title for ws in self._book.worksheets]
+        self.first = self.titles[0]
 
     def has(self, sheet: str) -> bool:
-        return any(ws.title.lower() == (sheet or self.first).lower() for ws in self._book.worksheets)
+        return (sheet or self.first).lower() in map(str.lower, self.titles)
 
-    def sheet(self, name: str) -> _Sheet:
+    def sheet(self, name: str, bounds: tuple[int, int, int, int] | None = None) -> _Sheet:
         name = name or self.first
         key = name.lower()
         if key not in self._sheets:
-            ws = next((w for w in self._book.worksheets if w.title.lower() == key), None)
-            if ws is None:
-                raise OpenGAMSError(f"gdxxrw: {self.path}: no sheet named {name!r}")
+            title = next((s for s in self.titles if s.lower() == key), None)
+            if title is None:
+                raise OpenGAMSError(f"gdxxrw: {self.path}: no sheet named {name!r}. "
+                                    f"Choose one of: {', '.join(self.titles)}")
+            if self._xls:
+                self._sheets[key] = _xls_sheet(self._book, title, self.path)
+                return self._sheets[key]
+            ws = self._book[title]
             # _cells holds only cells present in the file, iter_rows() would walk max_row x max_column
             values = {k: c.value for k, c in ws._cells.items()
                       if c.value is not None and not (isinstance(c.value, str) and not c.value.strip())}
             uncached = self._uncached(self._names[ws.title])
-            if uncached:
-                formulas = self._stale()
-                for cell in sorted(uncached):
-                    value = formulas.compute(key, cell)
-                    if value is not _Unknown:
-                        uncached.discard(cell)
-                        if not isinstance(value, str) or value.strip():
-                            values[cell] = value
             merged = [m.bounds for m in ws.merged_cells.ranges]
             self._sheets[key] = _Sheet(ws.title, values, merged, uncached)
-        return self._sheets[key]
+        sheet = self._sheets[key]
+        # Leave unrelated formulas for later ranges. compute follows references across the workbook.
+        for cell in sorted(sheet.uncached):
+            if bounds:
+                top, left, bottom, right = bounds
+                if not (top <= cell[0] <= bottom and left <= cell[1] <= right):
+                    continue
+            value = self._stale().compute(key, cell)
+            if value is not _Unknown:
+                sheet.uncached.discard(cell)
+                if not isinstance(value, str) or value.strip():
+                    sheet.values[cell] = value
+        return sheet
 
     def _stale(self) -> _Formulas:
         """The formulas without a result in the whole workbook, because formulas refer to other sheets."""
@@ -1168,7 +1260,7 @@ class _Book:
                 stale = self._uncached(self._names[ws.title])
                 raw = {k: c.value for k, c in ws._cells.items() if c.value is not None}  # " " is not blank to a formula
                 sheets[ws.title.lower()] = (raw, {k: cells[k].value for k in stale if k in cells})
-            self._formulas = _Formulas(sheets)
+            self._formulas = _Formulas(sheets, warning_limit=5)
         return self._formulas
 
     def _uncached(self, part: str) -> set:
@@ -1199,7 +1291,7 @@ def _label(value: Any) -> str:
 _SPECIAL = {"eps": EPS, "na": NA, "undf": UNDF, "undef": UNDF, "inf": math.inf, "+inf": math.inf, "-inf": -math.inf}
 
 
-def _number(value: Any) -> Optional[float]:
+def _number(value: Any, epoch: dt.datetime) -> Optional[float]:
     """The parameter value of a cell, None if it is not one."""
     if isinstance(value, bool):
         return -1.0 if value else 0.0  # GDXXRW's (Visual Basic) truth values
@@ -1208,7 +1300,7 @@ def _number(value: Any) -> Optional[float]:
     if isinstance(value, (dt.date, dt.time, dt.timedelta)):
         from openpyxl.utils.datetime import to_excel
 
-        return float(to_excel(value))
+        return float(to_excel(value, epoch))
     return _SPECIAL.get(str(value).strip().lower())
 
 
@@ -1254,9 +1346,11 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
         sheet_name, row, col, last_row, last_col = _range(entry.opts["rng"])
     else:
         sheet_name, row, col, last_row, last_col = "", 1, 1, None, None
-    sheet = book.sheet(sheet_name)
     rdim, cdim = _dimensions(entry)
     cmerge, skip = opts.get("cmerge", 0), opts.get("skipempty", 1)
+    # A merged label can start outside the rectangle.
+    bounds = None if cmerge else (row, col, last_row or _MAX_ROW, last_col or _MAX_COL)
+    sheet = book.sheet(sheet_name, bounds)
     heads = sheet.filled() if cmerge else sheet.values
     data = sheet.filled() if cmerge == 2 else sheet.values
     top, left = row + cdim, col + rdim  # first data cell
@@ -1284,6 +1378,8 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
     squeeze = opts.get("squeeze", True)
     records = []
     unread: list[str] = []
+    populated = False
+
     for r, row_key in row_keys:
         for c, column_key in column_keys:
             if row_key is None or column_key is None:
@@ -1295,7 +1391,8 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
             if entry.kind == "par":
                 if value is None:
                     continue
-                number = _number(value)
+                populated = True
+                number = _number(sheet.serials.get((r, c), value), book.epoch)
                 if number is None:
                     unread.append(f"{sheet.name}!{_a1(r, c)}={str(value)[:20]!r}")
                     number = UNDF
@@ -1324,18 +1421,62 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
     # also the rows and columns that ended the block: a label formula without a result looks blank
     end_row = last_row or max(rows, default=top) + skip + 1
     end_col = last_col or max(columns, default=left) + skip + 1
+    if entry.kind == "par":
+        used_rows, used_cols = set(rows), set(columns)
+        skipped = []
+        numbers = []
+        after_gap = None
+        for (r, c), value in sheet.values.items():
+            if last_row is None and rdim and r > end_row and c in used_cols:
+                if after_gap is None or r < after_gap:
+                    after_gap = r
+            elif (top <= r <= (end_row if rdim else top) and left <= c <= (end_col if cdim else left)
+                  and (r not in used_rows or c not in used_cols)):
+                number = _number(sheet.serials.get((r, c), value), book.epoch)
+                if number is not None:
+                    numbers.append(number)
+                    if len(skipped) < 5:
+                        skipped.append(_a1(r, c))
+        if after_gap is not None:
+            notes.notice(f"{book.display_name}: {entry.name}: stopped at empty rows on {sheet.name}. "
+                         f"Row {after_gap} is the first populated row not read. Give an end cell or increase skipEmpty.")
+        if skipped:
+            try:
+                total = f"{math.fsum(x for x in numbers if math.isfinite(x)):.15g}"
+            except OverflowError:
+                total = "outside numeric range"
+            notes.notice(f"{book.display_name}: {entry.name}: missing row or column label on {sheet.name}. "
+                         f"Skipped {len(numbers)} value(s), first at {', '.join(skipped)} (numeric sum {total}). "
+                         "Fill the missing labels or narrow the range.")
+        if not populated and not skipped:
+            notes.notice(f"{book.display_name}: {entry.name}: no data in {sheet.name} at {_a1(row, col)}. Check the range.")
     missing = sorted(
         (r, c) for r, c in sheet.uncached
         if row <= r <= end_row and col <= c <= end_col and ((r, c) in seen or r not in rows or c not in columns)
     )
     if missing:
-        notes.warn(f"{entry.name}: {len(missing)} formula cell(s) without a stored result that OpenGAMS cannot "
-                   f"compute, read as blank (open and save the workbook in Excel), first {sheet.name}!{_a1(*missing[0])}")
+        def problem(cell: tuple[int, int]) -> str:
+            reason = book._stale().failures.get((sheet.name.lower(), *cell))
+            return f"{sheet.name}!{_a1(*cell)}" + (f" ({reason})" if reason else "")
+
+        # A missing label can exclude the entire row or column from 'seen'.
+        required = [(r, c) for r, c in missing if (r, c) in seen
+                    or c in label_cols and any((r, j) in data for j in columns)
+                    or r in header_rows and any((i, c) in data for i in rows)]
+        stop = last_row is not None and bool(required)
+        affected = required if stop else missing
+        message = (f"{book.display_name}: {entry.name}: {len(affected)} formula cell(s) without a stored result that "
+                   f"OpenGAMS cannot compute, first {', '.join(map(problem, affected[:5]))}. "
+                   "Recalculate and save the workbook in Excel.")
+        if stop:
+            raise OpenGAMSError(f"gdxxrw: {message}")
+        notes.warn(f"{message} Uncomputed cells were read as blank.")
     if bad:
         notes.warn(f"{entry.name}: {len(bad)} row(s)/column(s) with an Excel error as label skipped, "
                    f"first at {sheet.name}!{bad[0]}")
     if unread:
-        notes.warn(f"{entry.name}: {len(unread)} cell(s) are not numbers, stored as Undf: {', '.join(unread[:5])}")
+        notes.warn(f"{entry.name}: {book.display_name}: {len(unread)} cell(s) are not numbers, stored as Undf: "
+                   f"{', '.join(unread[:5])}. Use numeric cells in Excel, or NA for missing values.")
     return rdim + cdim, records
 
 
@@ -1382,8 +1523,9 @@ def _index(book: _Book, where: str, command: _Command, notes: _Notes) -> None:
 def _to_gdx(source: str, target: str, command: _Command, notes: _Notes) -> None:
     from .binary import write_gdx
 
-    require_openpyxl("gdxxrw")
     book = _Book(source)
+    if not os.path.isabs(command.opts["i"]):
+        book.display_name = command.opts["i"]
     if "index" in command.opts:
         _index(book, command.opts["index"], command, notes)
     entries = _without_unranged(command.entries, notes)
@@ -1455,7 +1597,8 @@ def _serialize(doc: Any) -> bytes:
 
 
 class _SheetXml:
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, name: str) -> None:
+        self.name = name
         self.doc = minidom.parseString(data)
         self.root = self.doc.documentElement
         self.data = _elements(self.root, "sheetData")[0]
@@ -1587,7 +1730,7 @@ class _Workbook:
             if not part:
                 part = self._new_sheet(name)
         if part not in self.sheets:
-            self.sheets[part] = _SheetXml(self.parts[part])
+            self.sheets[part] = _SheetXml(self.parts[part], name or next(iter(self.names)))
         return self.sheets[part]
 
     def _new_sheet(self, name: str) -> str:
@@ -1658,6 +1801,8 @@ class _Workbook:
             if os.path.exists(path):
                 shutil.copymode(path, temp)
             os.replace(temp, path)
+        except PermissionError as exc:
+            raise OpenGAMSError(f"Cannot write {path}. Close the workbook in Excel and check write permissions.") from exc
         finally:
             if os.path.exists(temp):
                 os.unlink(temp)
@@ -1710,7 +1855,7 @@ def _cell_value(entry: _Entry, symbol: GdxSymbol, record: Any, opts: dict) -> An
 
 
 def _write_symbol(sheet: _SheetXml, old: Optional[_Book], entry: _Entry, symbol: GdxSymbol, order: dict,
-                  opts: dict, notes: _Notes) -> None:
+                  opts: dict, notes: _Notes, target: str = "") -> None:
     rng = entry.opts.get("rng")
     sheet_name, row, col, last_row, last_col = _range(rng) if rng else ("", 1, 1, None, None)
     rdim, cdim = entry.opts.get("rdim"), entry.opts.get("cdim")
@@ -1776,10 +1921,17 @@ def _write_symbol(sheet: _SheetXml, old: Optional[_Book], entry: _Entry, symbol:
     if bottom > (last_row or _MAX_ROW) or right > (last_col or _MAX_COL):
         raise OpenGAMSError(f"gdxxrw: {symbol.name} does not fit into the range {rng or 'of the sheet'}")
     if rng and not entry.opts.get("overlay"):  # no old rows or columns may survive; without rng that would wipe the first sheet
-        for r, c in sheet.content():
-            if (row <= r <= (last_row or _MAX_ROW) and col <= c <= (last_col or _MAX_COL)
-                    and (r, c) not in sheet.written):
-                sheet.put(r, c, None)
+        clear = [(r, c) for r, c in sheet.content()
+                 if row <= r <= (last_row or _MAX_ROW) and col <= c <= (last_col or _MAX_COL)
+                 and (r, c) not in sheet.written]
+        extra = [(r, c) for r, c in clear if r > bottom or c > right]
+        if extra:
+            end = _a1(last_row or max(r for r, _ in clear), last_col or max(c for _, c in clear))
+            notes.warn(f"{target}: {sheet.name}!{_a1(row, col)}:{end} will clear {len(extra)} occupied "
+                       f"cell(s) outside {symbol.name}, including {_a1(*extra[0])}. "
+                       "Limit the output range to the table or choose a new sheet.")
+        for r, c in clear:
+            sheet.put(r, c, None)
     for j, column_fold in enumerate(columns):
         for k, label in enumerate(column_keys[column_fold]):
             sheet.put(row + k, left + j, label or None)
@@ -1828,15 +1980,19 @@ def _to_excel(source: str, target: str, command: _Command, notes: _Notes) -> Non
     book = _Workbook(_parts(target) if exists else _blank_workbook(first))
     needs_labels = any(e.opts.get("merge") or e.opts.get("clear") for e, _ in loaded)
     old = _Book(target) if exists and needs_labels else None
+    shown = command.opts.get("o") or os.path.basename(target)
+    if os.path.isabs(shown):
+        shown = os.path.basename(shown)
     for entry, symbol in loaded:
         sheet = book.sheet(_range(entry.opts["rng"])[0] if "rng" in entry.opts else "")
-        _write_symbol(sheet, old, entry, symbol, order, {**command.opts, **entry.opts}, notes)
+        _write_symbol(sheet, old, entry, symbol, order, {**command.opts, **entry.opts}, notes, shown)
     book.save(target)
     notes.append(f"wrote {len(loaded)} symbol(s) from {source} into {target}")
 
 
 def overlay(path: str, items: list[tuple[GdxSymbol, str, int]]) -> None:
     """Write (symbol, range, rdim) over the cells of a workbook, new or old; other cells stay, as with GAMS Connect."""
+    check_excel_output(path)
     require_openpyxl("Excel overlay")
     path = os.path.realpath(path)
     first = _range(items[0][1])[0] or "Sheet1" if items else "Sheet1"
@@ -1850,6 +2006,7 @@ def overlay(path: str, items: list[tuple[GdxSymbol, str, int]]) -> None:
 
 def put_cells(path: str, cells: list[tuple[str, int, int, Any]]) -> None:
     """Set single cells (sheet, row, column, text or number) of a workbook, new or old."""
+    check_excel_output(path)
     require_openpyxl("Excel cell update")
     path = os.path.realpath(path)
     book = _Workbook(_parts(path) if os.path.exists(path) else _blank_workbook(cells[0][0]))
@@ -1893,11 +2050,12 @@ def run_gdxxrw(command: str, work_dir: str, find_file: Callable[[str], Optional[
         stem, extension = os.path.splitext(os.path.basename(source))
         to_excel = extension.lower() == ".gdx"
         if not to_excel and extension.lower() not in (".xlsx", ".xlsm", ".xls"):
-            raise OpenGAMSError(f"gdxxrw: cannot tell the direction from input {source!r} (.gdx, .xlsx or .xlsm)")
+            raise OpenGAMSError(f"gdxxrw: cannot tell the direction from input {source!r} (.gdx, .xls, .xlsx or .xlsm)")
         wanted = (".xlsx", ".xlsm") if to_excel else (".gdx",)
         output = parsed.opts.get("o", stem)
         if not os.path.splitext(output)[1]:
             output += wanted[0]
+        check_excel_output(output)
         if os.path.splitext(output)[1].lower() not in wanted:
             raise OpenGAMSError(f"gdxxrw: output {output!r} should end in {' or '.join(wanted)}")
         target = os.path.join(work_dir, plain(output))
@@ -1905,7 +2063,6 @@ def run_gdxxrw(command: str, work_dir: str, find_file: Callable[[str], Optional[
         # only a different spelling of the same path: a finder may search include folders too
         if found and os.path.abspath(found).lower() == os.path.abspath(target).lower():
             target = found
-        require_openpyxl("gdxxrw")
         with naming(*files):
             (_to_excel if to_excel else _to_gdx)(source, target, parsed, notes)
     except OpenGAMSError:

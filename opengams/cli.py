@@ -14,16 +14,18 @@ import signal
 import stat
 import subprocess
 import sys
+from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, Collection, Iterator, Optional
+from typing import Any, Optional
 
 from opengams._version import __version__
-from opengams.errors import OpenGAMSError, Terminated, naming
+from opengams.errors import CallOptionError, OpenGAMSError, Terminated, naming
 from opengams.gdx.context import unload
 from opengams.gdx.model import fold_label
 from opengams.gdx.ogdx import context_to_ogdx_dict, save_ogdx
-from opengams.lang.external import read_source
+from opengams.lang.context import ExecutionContext
+from opengams.lang.external import _NO_EFFECT, _SHORT, read_source
 from opengams.lang.session import Runtime
 from opengams.models import get_library_model_source, list_library_models
 from opengams.reporting.listing import context_to_dict, generate_listing
@@ -36,7 +38,10 @@ class _OutputClosed(Exception):
 def _print_result(text: str, end: str = "\n") -> None:
     """Print to stdout and flush, so that a closed pipe is known to be ours and not, say, a solver's."""
     try:
-        print(text, end=end, flush=True)
+        try:
+            print(text, end=end, flush=True)
+        except UnicodeEncodeError as exc:
+            print(text.encode(exc.encoding, "replace").decode(exc.encoding), end=end, flush=True)
     except OSError as exc:
         closed = isinstance(exc, BrokenPipeError)
         if sys.platform == "win32" and exc.errno == errno.EINVAL:  # a closed pipe on Windows, but also other errors of a file
@@ -62,7 +67,8 @@ def _parse_param_overrides(raw_params: list[str]) -> dict[str, Any]:
         try:
             val = float(rhs.strip())
         except ValueError as exc:
-            raise OpenGAMSError(f"Invalid numeric value for --param {item!r}") from exc
+            hint = ". Use a decimal point, for example 1.25." if "," in rhs else ""
+            raise OpenGAMSError(f"Invalid numeric value for --param {item!r}{hint}") from exc
         if not math.isfinite(val):
             raise OpenGAMSError(f"Invalid non-finite numeric value for --param {item!r}")
         if "." in lhs_clean:
@@ -90,33 +96,77 @@ def _parse_gams_args(raw_args: Optional[list[str]]) -> dict[str, str]:
         name, sep, value = item.partition("=")
         if not sep or not name.lstrip("-").strip():
             raise OpenGAMSError(f"Invalid --gams-arg format {item!r}; expected option=value or --name=value")
-        args[name.strip()] = value
+        name = name.strip().lower()
+        if not name.startswith("--"):
+            name = name.removeprefix("-")
+            name = "pagewidth" if name == "pw" else _SHORT.get(name, name)
+        args[name] = value
     return args
+
+
+def _call_option(options: dict[str, Any], name: str, value: str) -> str | None:
+    """Set the same initial options in both engines. Model statements can override them."""
+    from opengams.ir import ProblemType
+    from opengams.lang.runtime import OPTION_NUMBERS, check_number
+
+    if name in {"user1", "user2", "user3", "user4", "user5"}:
+        return  # read as %gams.user1% etc.
+    if name in {"curdir", "libincdir", "optdir", "scrdir"}:
+        if not value.strip():
+            raise OpenGAMSError(f"--gams-arg {name} needs a folder name")
+        return
+    if name == "digit":
+        if value.lower() not in ("on", "off"):
+            raise OpenGAMSError("--gams-arg digit expects on or off")
+        return
+    if name in {"save", "restart"}:
+        raise OpenGAMSError(f"--gams-arg {name} is unsupported. Use option savepoint=1 and execute_loadpoint "
+                            "for solution levels, or execute_unload and execute_load for data.")
+    if name == "solver" or name in set(ProblemType):
+        if not value.strip():
+            raise OpenGAMSError(f"--gams-arg {name} expects a solver name. Run opengams solvers.")
+        if value.lower() != "default":
+            options[name] = value.lower()
+        return
+    if name in {"iterlim", "reslim", "optcr", "optca", "nodlim", "threads", "holdfixed", "savepoint",
+                "decimals", "dispwidth", "forlim", "pagewidth"}:
+        try:
+            number = float(value)
+        except ValueError:
+            raise OpenGAMSError(f"--gams-arg {name} expects a number. Use a decimal point, for example 1.25.") from None
+        limits = (True, 72, 32767) if name == "pagewidth" else OPTION_NUMBERS[name]
+        checked = check_number(name, number, limits, f"--gams-arg {name}", 0)
+        if name != "pagewidth":
+            options[name] = checked
+        return
+    if name in _NO_EFFECT:
+        print(f"Notice: --gams-arg {name} has no effect in OpenGAMS.", file=sys.stderr)
+        return
+    if name in ("gdx", "output"):
+        alternative = "--ogdx results.gdx" if name == "gdx" else "--lst results.lst"
+        raise OpenGAMSError(f"Unsupported --gams-arg {name!r}. Use {alternative}.")
+    # A custom name is valid if the program or a file it includes reads %gams.name%.
+    return name
 
 
 def _source_options(args: argparse.Namespace, path: Path) -> dict[str, Any]:
     """Preprocessor options shared by run, check and export."""
     gams_args = _parse_gams_args(args.gams_arg)
-    base_dir = Path(next((v for k, v in gams_args.items() if k.lower() == "curdir"), path.parent)).resolve()
+    base_dir = Path(gams_args.get("curdir", path.parent)).resolve()
+    if not base_dir.is_dir():
+        raise OpenGAMSError(f"Invalid curdir {base_dir}: choose an existing working folder")
     model = path.parent.resolve() / path.name  # a link keeps its own name
+    ctx = ExecutionContext(base_dir=str(base_dir))
+    custom = [name for name, value in gams_args.items()
+              if not name.startswith("--") and _call_option(ctx.options, name, value)]
     return {
+        "ctx": ctx,
+        "cli_options": custom,
         "base_dir": str(base_dir),
         "filename": os.path.relpath(model, base_dir) if model.drive == base_dir.drive else str(model),
         "allow_exec": args.allow_exec,
         "gams_args": gams_args,
     }
-
-
-def _validate_param_overrides(overrides: dict[str, Any], params: Collection[str]) -> None:
-    if not overrides:
-        return
-    unknown = [name for name in overrides if name not in params]
-    if unknown:
-        available = ", ".join(sorted(params)) or "(none)"
-        names_str = ", ".join(repr(n) for n in unknown)
-        raise OpenGAMSError(
-            f"Unknown parameter(s) in --param: {names_str}. Available parameters: {available}"
-        )
 
 
 def _check_output(output: Optional[str], model: Path) -> None:
@@ -151,17 +201,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
     need_stdout_listing = not args.json and not args.quiet
     listing = None
+    source = read_source(str(path))
     try:
-        source = read_source(str(path))
         if args.json or args.ogdx:
             ctx = rt.run_source(source)
             listing = generate_listing(ctx) if args.lst or need_stdout_listing else None
-            params: Collection[str] = ctx.params
         else:
-            listing, params = rt.listing(source, bool(args.lst or need_stdout_listing))
-        _validate_param_overrides(overrides, params)
+            listing, _ = rt.listing(source, bool(args.lst or need_stdout_listing))
+    except CallOptionError:
+        raise  # Keep the listing of the last run.
     except OpenGAMSError as exc:
-        # What the Rust engine wrote before the error, or all of it if only --param is wrong
+        # What the Rust engine wrote before the error
         listing = getattr(exc, "listing", "") or listing or ""
         if not listing and (args.lst or need_stdout_listing) and (rt.ctx.solves or rt.ctx.displays):
             listing = generate_listing(rt.ctx)
@@ -192,8 +242,12 @@ def _cmd_check(args: argparse.Namespace) -> int:
         print(f"Error: file not found: {path}", file=sys.stderr)
         return 1
 
-    rt = Runtime(check_only=True, **_source_options(args, path))
-    ctx = rt.run_source(read_source(str(path)))
+    rt = Runtime(check_only=True, param_overrides=_parse_param_overrides(args.param or []), **_source_options(args, path))
+    source = read_source(str(path))
+    if args.allow_exec:
+        print("Check with --allow-exec can run compile-time commands such as $call and write files. "
+              "Use a copy of the project.", file=sys.stderr)
+    ctx = rt.run_source(source)
     _print_result(f"Syntax & instantiation OK: {path.name}")
     _print_result(f"  Sets: {len(ctx.sets)}, Parameters: {len(ctx.params)}, Variables: {len(ctx.vars)}, Equations: {len(ctx.eqs)}")
     for sr in ctx.solves:
@@ -225,13 +279,11 @@ def _cmd_export(args: argparse.Namespace) -> int:
     )
     if fmt == "json":
         ctx = rt.run_source(source)
-        _validate_param_overrides(overrides, ctx.params)
         out_text = json.dumps(context_to_ogdx_dict(ctx), indent=2)
     else:
         from opengams._backend import export
 
-        out_text, params = export(rt, source, fmt)
-        _validate_param_overrides(overrides, params)
+        out_text, _ = export(rt, source, fmt)
         if out_text is None:
             print("Error: model file contains no Solve statement to export", file=sys.stderr)
             return 1
@@ -497,6 +549,7 @@ def _cmd_manage_ui(args: argparse.Namespace) -> int:
 
 
 def _add_source_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--param", action="append", help="Override initial scalar/parameter data (e.g. --param f=120)")
     parser.add_argument(
         "--allow-exec",
         action="store_true",
@@ -535,7 +588,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Suppress the .lst listing printed to stdout (still writes --lst/--ogdx; --json still emits JSON)",
     )
-    p_run.add_argument("--param", action="append", help="Override scalar/parameter (e.g. --param f=120)")
     _add_source_options(p_run)
     p_run.set_defaults(func=_cmd_run)
 
@@ -549,7 +601,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--format", choices=["lp", "mps", "json"], default="lp")
     p_exp.add_argument("-o", "--output", default=None, help="Output file path")
     p_exp.add_argument("--solver", default=None, help="Solver backend (used for multi-solve or OGDX JSON export)")
-    p_exp.add_argument("--param", action="append", help="Override scalar/parameter (e.g. --param f=120)")
     _add_source_options(p_exp)
     p_exp.set_defaults(func=_cmd_export)
 
@@ -676,7 +727,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_m_tpl.set_defaults(func=_cmd_manage_sam_template)
 
     p_m_chk = manage_sub.add_parser("sam-check", help="Validate a custom country SAM Excel workbook")
-    p_m_chk.add_argument("sam_file", help="Path to the SAM .xlsx workbook to validate")
+    p_m_chk.add_argument("sam_file", help="Path to the SAM .xls or .xlsx workbook to validate")
     p_m_chk.add_argument(
         "--balance-tol",
         type=float,

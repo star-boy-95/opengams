@@ -1824,6 +1824,7 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
         self.assertTrue(good.valid, good.format_text())
         self.assertEqual((good.country_code, good.base_year, good.account_count), ("GHA", 2014, 4))
         self.assertIn("Not checked:", good.format_text())
+        self.assertNotIn("no data in", good.format_text())
 
         def cell(sheet: str, name: str, value: Any) -> Any:
             return lambda wb: wb[sheet].__setitem__(name, value)

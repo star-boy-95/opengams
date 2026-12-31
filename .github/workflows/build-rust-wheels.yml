@@ -120,6 +120,10 @@ jobs:
           python -I -m unittest discover -s tests -p test_balancing.py
           python -I -m unittest discover -s tests -p test_solver_scaling.py -k values_in_millions -k equation_levels_after_a_change -k all_attempts_share
           python -I -m unittest discover -s tests -p test_tutorials.py -k small_cge
+          # Excel files, drives, folder names and encodings of this system
+          python -I -m unittest discover -s tests -p test_m3_excel.py
+          python -I -m unittest discover -s tests -p test_new_user.py
+          python -I -m unittest discover -s tests -p test_windows_files.py
 
           # As users do it: a new installation, and an update from the last release
           # with and without [fast]. Nobody sets OPENGAMS_BACKEND.

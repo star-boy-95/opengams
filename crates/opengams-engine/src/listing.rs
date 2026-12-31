@@ -49,6 +49,21 @@ fn number(value: f64, digits: usize, width: usize, acronyms: &[String]) -> Strin
 }
 
 impl Runtime<'_> {
+    fn location(&self, line: usize) -> String {
+        match self.source.origin(line) {
+            Some((file, original, included)) if included || original != line => {
+                let path = std::path::Path::new(file.unwrap_or("<source>"));
+                let shown = if path.is_absolute() {
+                    path.file_name().unwrap_or_default()
+                } else {
+                    path.as_os_str()
+                };
+                format!(" [{}:{original}]", shown.to_string_lossy())
+            }
+            _ => String::new(),
+        }
+    }
+
     pub(crate) fn listing_text(&self) -> String {
         let mut output =
             format!("{RULE}\nOpenGAMS 0.7.3   Open-Source General Algebraic Modeling System\n");
@@ -56,6 +71,11 @@ impl Runtime<'_> {
             let _ = writeln!(output, "Title: {}", self.source.title);
         }
         let _ = writeln!(output, "{RULE}");
+        for line in self.log.lines.iter().flat_map(|msg| msg.lines()) {
+            if line.starts_with("gdxxrw: warning:") {
+                let _ = writeln!(output, "{line}");
+            }
+        }
         output.push_str(&self.solve_listings);
         if !self.displays.is_empty() {
             output.push_str("\nE x e c u t i o n\n\n\n");

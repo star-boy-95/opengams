@@ -245,12 +245,36 @@ impl<'a> Runtime<'a> {
     }
 
     pub fn run(&mut self) -> Result<()> {
+        for name in self.options.cli_options.iter().flatten() {
+            if !self
+                .source
+                .values_read
+                .contains_key(&format!("gams.{name}"))
+            {
+                return Err(Diagnostic::new(
+                    "CallOptionError",
+                    0,
+                    0,
+                    format!(
+                        "Unsupported --gams-arg '{name}'. Check the spelling or use --gams-arg=--{name}=value for a model parameter."
+                    ),
+                ));
+            }
+        }
         // $abort.noError ends compilation after parsing. Names and
         // labels are visible, but no declarations or writes take effect.
         if self.source.aborted_no_error {
             self.log.lines.clone_from(&self.source.log);
             return Ok(());
         }
+        self.log.lines.extend(
+            self.source
+                .log
+                .iter()
+                .flat_map(|msg| msg.lines())
+                .filter(|line| line.starts_with("gdxxrw: warning:"))
+                .map(str::to_owned),
+        );
         let overrides = self
             .options
             .param_overrides

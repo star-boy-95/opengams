@@ -758,7 +758,7 @@ def read_raw_excel(db: ConnectDatabase, options: Options) -> None:
     merged = options.get("mergedCells", bool, False)
     options.finish()
     book = excel._Book(db.workbook(options.where, file))
-    titles = [sheet.title for sheet in book._book.worksheets]
+    titles = book.titles
     texts: dict[Key, str] = {}
     uels: dict[Key, str] = {}
     numbers: dict[Key, float] = {}

@@ -16,7 +16,7 @@ from fractions import Fraction
 from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import (
-    EvaluationError, ModelError, NotSupportedError, OpenGAMSError, ParseError, SourceError, naming, nesting
+    CallOptionError, EvaluationError, ModelError, NotSupportedError, OpenGAMSError, ParseError, SourceError, naming, nesting
 )
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.connect import run_block
@@ -321,6 +321,10 @@ class GAMSRuntime(Runtime, Loader):
         self._modes = program.modes
         self._env = dict(program.env)
         self.ctx.values_read = program.values_read
+        for name in self.cli_options or ():
+            if f"gams.{name}" not in program.values_read:
+                raise CallOptionError(f"Unsupported --gams-arg {name!r}. Check the spelling or use "
+                                      f"--gams-arg=--{name}=value for a model parameter.")
         self.ctx.names = program.names()
         for low, label in program.labels().items():  # after those of a program that ran before
             self._labels.setdefault(low, label)
@@ -329,6 +333,8 @@ class GAMSRuntime(Runtime, Loader):
             for msg in program.compile_log:
                 self._print(msg)
             return self.ctx
+        self.ctx.log.extend(line for msg in program.compile_log for line in msg.splitlines()
+                            if line.startswith("gdxxrw: warning:"))
         checker = check_program(program, self.ctx, self.param_overrides, self.put.files)
         try:
             self._execute(program, checker)
@@ -449,7 +455,7 @@ class GAMSRuntime(Runtime, Loader):
             if should_abort:
                 if stmt.no_error:
                     if stmt.message:
-                        self.ctx.displays.append(DisplayRecord(stmt.line, "", stmt.message, dim=0))
+                        self.ctx.displays.append(DisplayRecord(stmt.line, "", stmt.message, origin=self._origin(stmt.line)))
                     if stmt.items:
                         self._exec_display(ast.DisplayStmt(stmt.line, stmt.items), env)
                     message = " ".join(
@@ -1333,6 +1339,10 @@ class GAMSRuntime(Runtime, Loader):
                     # A bare redeclaration in a later run preserves the previous run's assignments.
                     if item.has_data or item.name in loaded or item.name not in self.ctx.applied_overrides:
                         declared[item.name] = item
+        if self.cli_options is not None and (unknown := self.param_overrides.keys() - declared.keys()):
+            names = ", ".join(map(repr, sorted(unknown)))
+            available = ", ".join(sorted(declared)) or "(none)"
+            raise CallOptionError(f"Unknown parameter(s) in --param: {names}. Available parameters: {available}")
         for name, value in self.param_overrides.items():
             if name not in declared:
                 continue
@@ -2274,6 +2284,12 @@ class GAMSRuntime(Runtime, Loader):
             if all(self._eval_cond(cond, inner) for cond in conds) and not self._run_body(stmt.body, inner):
                 break
 
+    def _origin(self, line: int) -> tuple[str | None, int, bool] | None:
+        source = self._program.source_map
+        if source and (origin := source.origin(line)):
+            return origin.file, origin.line, bool(origin.include_chain)
+        return None
+
     def _exec_display(self, stmt: ast.DisplayStmt, env: IndexEnv) -> None:
         if stmt.cond is not None and not self._eval_cond(stmt.cond, env):
             return
@@ -2289,6 +2305,7 @@ class GAMSRuntime(Runtime, Loader):
             own = self.ctx.display_formats.get(self.ctx.resolve_set_name(rec.label.partition(".")[0].lower()), ())
             rec.decimals = own[0] if own else shown["decimals"]
             rec.layout, rec.width, rec.follows = own[1:], shown.get("dispwidth", 10), n > 0
+            rec.origin = self._origin(rec.line)
             self.ctx.displays.append(rec)
 
     def _attribute_table(self, symbol: Any, attr: Optional[str], line: int) -> dict[Key, float]:
@@ -2633,6 +2650,7 @@ class GAMSRuntime(Runtime, Loader):
         return rows
 
     def _record(self, record: SolveRecord) -> None:
+        record.origin = self._origin(record.line)
         if self.record_solve is None:
             self.ctx.solves.append(record)
         else:

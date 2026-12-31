@@ -6,6 +6,7 @@ import contextlib
 import errno
 import importlib.util
 import io
+import json
 import os
 import shutil
 import socket
@@ -41,11 +42,138 @@ class TempDirTest(unittest.TestCase):
         self.root = Path(tmp.name)
 
 
+class StudioTests(unittest.TestCase):
+    def test_solvers_match_the_active_engine(self):
+        from opengams._backend import solvers
+        from opengams.studio.server import StudioRequestHandler
+
+        request = mock.Mock(path="/api/solvers")
+        StudioRequestHandler.do_GET(request)
+        engine, available = solvers()
+        request._send_json.assert_called_once_with(200, {"engine": engine or "Python", "solvers": available})
+
+
 class OutputTests(TempDirTest):
     def setUp(self) -> None:
         super().setUp()
         self.model = self.root / "trnsport.gms"
         self.model.write_text(get_library_model_source("trnsport"), encoding="utf-8")
+
+    def test_curdir_and_include_search(self):
+        folder = self.root / "scenario"
+        opts = [str(self.model), "--gams-arg", f"curdir={folder}"]
+        self.model.write_text("$include rates.inc\ndisplay tax;")
+        rates = self.root / "rates.inc"
+        rates.write_text("scalar tax /0.2/;")
+        for cmd in ("run", "check", "export"):
+            code, message = run_cli(cmd, *opts)
+            self.assertEqual(code, 2)
+            self.assertIn(f"Invalid curdir {folder.resolve()}", message)
+            self.assertNotIn("using Python", message)
+        folder.mkdir()
+        for used in (rates, folder / rates.name):
+            used.write_text("scalar tax /0.3/;")
+            with self.assertLogs("opengams", "INFO") as log:
+                self.assertEqual(run_cli("run", *opts)[0], 0)
+            self.assertIn(f"using {used.resolve()}", "\n".join(log.output))
+
+    def test_typo_and_decimal_point_hints(self):
+        self.model.write_text("variable x; equation tax;\ntax.. x =ee= 3;")
+        code, err = run_cli("run", str(self.model))
+        self.assertEqual(code, 2)
+        self.assertIn("line 2, col 9", err)
+        self.assertIn("Use =e=", err)
+        self.model.write_text("scalar g /1,25/;")
+        for flags in ((), ("--param", "g=1,25")):
+            code, err = run_cli("run", str(self.model), *flags)
+            self.assertEqual(code, 2)
+            self.assertIn("decimal point", err)
+
+    def test_reports_keep_original_and_expanded_lines(self):
+        (self.root / "data.inc").write_text("scalar g /2/;\ndisplay g;\n* end")
+        self.model.write_text("$include data.inc\nvariable x; equation e; e.. x=e=g; model m /all/;\n"
+                              "solve m using cns;\ndisplay x.l;")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(main(["run", str(self.model), "--json"]), 0)
+        report = json.loads(out.getvalue())
+        for rec, file, line in ((report["displays"][0], "data.inc", 2), (report["solves"][0], self.model.name, 3),
+                                (report["displays"][1], self.model.name, 4)):
+            self.assertEqual((rec["source_file"], rec["source_line"]), (file, line))
+            self.assertIn(f"[{file}:{line}]", report["listing"])
+        self.assertGreater(report["solves"][0]["line"], 3)
+        listing = self.root / "out.lst"
+        self.assertEqual(run_cli("run", str(self.model), "--lst", str(listing))[0], 0)
+        self.assertIn("[data.inc:2]", listing.read_text())
+        self.assertIn(f"[{self.model.name}:3]", listing.read_text())
+
+    def test_call_options(self):
+        self.model.write_text("variable x; equation e; e.. x=g=2; model m /all/; solve m using lp minimizing x; "
+                              "display m.iterlim,m.reslim,m.optca,m.optcr,m.nodlim;")
+        out = self.root / "test.lst"
+        args = ["run", str(self.model), "--lst", str(out)]
+        options = ["LP=simplex", "iterLim=11", "reslim=12", "optca=13", "optcr=0.25", "nodlim=15"]
+        self.assertEqual(run_cli(*args, *("--gams-arg=" + x for x in options))[0], 0)
+        text = out.read_text()
+        self.assertIn("SOLVER  SIMPLEX", text)
+        for name, number in (("iterlim", 11), ("reslim", 12), ("optca", 13), ("optcr", 0.25), ("nodlim", 15)):
+            self.assertRegex(text, rf"m[.]{name}\s+=\s+{number:.3f}")
+        for option in ("save=test", "restart=missing", "typo=1", "iterlim=1.5", "reslim=-1", "lp=", "pw=1"):
+            code, err = run_cli(*args, "--gams-arg", option)
+            self.assertEqual(code, 2, option)
+            self.assertIn(option.split("=")[0].replace("pw", "pagewidth"), err)
+
+    def test_compatibility_options_and_custom_substitutions(self):
+        self.model.write_text("$include values.inc\nabort$(tax<>5) 'bad options';")
+        (self.root / "values.inc").write_text("scalar tax; tax=%gams.user1%+%gams.foo%;")
+        opts = ["lo=2", "limrow=0", "limcol=0", "optfile=1", "u1=2", "foo=3"]
+        code, err = run_cli("run", str(self.model), *("--gams-arg=" + x for x in opts))
+        self.assertEqual(code, 0, err)
+        for name in ("lo", "limrow", "limcol", "optfile"):
+            self.assertIn(f"{name} has no effect", err)
+
+    def test_check_overrides_and_warns_about_commands(self):
+        self.model.write_text("scalar g /0/; scalar x; x=1/g;")
+        code, err = run_cli("check", str(self.model), "--param", "g=2", "--allow-exec")
+        self.assertEqual(code, 0, err)
+        self.assertIn("$call", err)
+
+    def test_bad_parameter_cannot_replace_a_result(self):
+        self.model.write_text("$include data.inc\nfile f /marker/; put f 'changed'; putclose;\nexecute_unload 'out.gdx', tax;")
+        (self.root / "data.inc").write_text("$if set policy scalar tax /2/;")
+        for name in ("marker", "out.gdx", "old.lst"):
+            (self.root / name).write_text("old")
+        args = [str(self.model), "--gams-arg=--policy=1", "--param", "tax=4"]
+        for command in ("run", "export"):
+            opts = ["--lst", str(self.root / "old.lst")] if command == "run" else ["--format", "json"]
+            code, err = run_cli(command, *args, *opts, "--param", "tx=5")
+            self.assertEqual(code, 2)
+            self.assertIn("Unknown parameter(s) in --param: 'tx'", err)
+            for name in ("marker", "out.gdx", "old.lst"):
+                self.assertEqual((self.root / name).read_text(), "old")
+        self.assertEqual(run_cli("run", *args), (0, ""))
+        self.assertTrue(is_gdx(self.root / "out.gdx"))
+        self.model.write_text("$declareAndLoad out.gdx\ndisplay tax;")
+        self.assertEqual(run_cli("run", *args), (0, ""))
+
+    def test_override_uses_the_actual_compile_time_branch(self):
+        self.model.write_text("$call gams write.gms\n$ifThen exist x.gdx\n$declareAndLoad x.gdx\n"
+                              "$else\n$abort missing\n$endIf\nabort$(tax<>2) 'bad override';")
+        (self.root / "write.gms").write_text("scalar tax /1/; execute_unload 'x.gdx',tax;")
+        flags = ["--allow-exec", "--param", "tax=2"]
+        self.assertEqual(run_cli("run", str(self.model), *flags)[0], 0)
+        self.model.write_text("$call gams write.gms\n$include generated.inc\nabort$(tax<>2) 'bad override';")
+        (self.root / "write.gms").write_text("file f /generated.inc/; put f 'scalar tax /1/;'/; putclose;")
+        self.assertEqual(run_cli("run", str(self.model), *flags)[0], 0)
+        self.model.write_text("$call gams write.gms\n$ifThen exist absent.txt\nscalar a /1/;\n"
+                              "$else\nscalar b /1/;\n$endIf\nabort$(b<>2) 'bad override';")
+        for command in ("run", "check", "export"):
+            args = [command, str(self.model), "--allow-exec", "--param"]
+            extra = ["--format", "json"] if command == "export" else []
+            code, err = run_cli(*args, "a=2", *extra)
+            self.assertEqual(code, 2)
+            self.assertIn("Unknown parameter(s) in --param: 'a'", err)
+            self.assertEqual(run_cli(*args, "b=2", *extra)[0], 0)
 
     def test_gdx_extension_writes_binary_gdx(self) -> None:
         out = self.root / "out.gdx"

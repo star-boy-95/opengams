@@ -1033,6 +1033,24 @@ class RawExcelCells(ConnectCase):
 
 @unittest.skipUnless(HAS_OPENPYXL, "needs openpyxl")
 class RawExcel(ConnectCase):
+    @unittest.skipUnless(importlib.util.find_spec("xlrd"), "needs xlrd")
+    def test_xls_readers(self):
+        for year, serial in [(1900, 45658.5), (1904, 44196.5)]:
+            source = Path(__file__).with_name("fixtures") / f"trade{year}.xls"
+            target = self.dir / "in.xls"
+            target.write_bytes(source.read_bytes())
+            got = self.gdx("""- PandasExcelReader:
+    file: in.xls
+    symbols:
+      - {name: p, range: "Prix été!B2:D4"}
+- RawExcelReader: {file: in.xls, mergedCells: true}""")
+            self.assertEqual(got["p"].records, {("café", "rate"): 1.25, ("café", "date"): serial, ("grain", "rate"): -15})
+            self.assertIn(("S1", "Prix été"), got["ws"].records)
+            self.assertEqual(got["vf"].records["S1", "R3", "C4"], 2460677)
+            self.assertEqual(got["vs"].records["S2", "R4", "C1"], "note")
+        self.refused("- RawExcelWriter: {file: in.xls}", "only .xlsx", NotSupportedError)
+        self.assertEqual(target.read_bytes(), source.read_bytes())
+
     def workbook(self, name="in.xlsx"):
         import datetime
 

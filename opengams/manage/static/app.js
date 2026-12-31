@@ -424,7 +424,7 @@
     const name = chosenSamName();
     state.checkedSam = null;
     if (!name) {
-      hint.textContent = "Select a .xlsx file or enter a project-relative SAM path first.";
+      hint.textContent = "Select an .xls or .xlsx file or enter a project-relative SAM path first.";
       return false;
     }
     state.samCheckId += 1;

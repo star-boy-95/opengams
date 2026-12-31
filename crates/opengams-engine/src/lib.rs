@@ -137,6 +137,8 @@ pub struct Options {
     /// Give an annual model that fails twice in a row one more attempt, for MANAGE.
     pub annual_retry: bool,
     pub param_overrides: Option<Value>,
+    /// None for API callers. The CLI also requires these custom %gams.name% inputs to be read.
+    pub cli_options: Option<Vec<String>>,
     /// The state that the program starts from.
     pub context: Option<Context>,
     /// Optional ordered measurements of time and process memory for deterministic replay.
@@ -179,6 +181,7 @@ impl Default for Options {
             ipopt_options: Vec::new(),
             annual_retry: false,
             param_overrides: None,
+            cli_options: None,
             context: None,
             system_inputs: None,
             solve_times: None,
@@ -276,6 +279,16 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
 }
 
 fn detail(out: &mut Value, rt: &mut runtime::Runtime<'_>, source: &source::Source) {
+    // Only lines used in reports need to cross the Python boundary.
+    let mut origins = std::collections::BTreeMap::new();
+    for item in rt.solves.iter().chain(&rt.displays) {
+        if let Some(line) = item["line"].as_u64()
+            && let Some(origin) = source.origin(line as usize)
+        {
+            origins.insert(line, origin);
+        }
+    }
+    out["origins"] = json!(origins);
     out["initial_params"] = rt.initial_params.take();
     out["source"] = json!(source.text);
     out["carry"] = rt.carry();
