@@ -563,6 +563,44 @@ pub(crate) fn candidate(
 mod tests {
     use crate::{Job, run};
     #[test]
+    fn a_small_quantity_that_its_row_determines_is_no_speck() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The point misses the row of z a little, which the units hide.
+        for (row, left) in [
+            ("z+1e5*w =e= 1e-8", 0.9),
+            ("z+1e5*w =e= 1e-10", 2.),
+            ("z =e= 1e-13", 1.01),
+            ("z**0.5+1e5*w =e= 1e-4", 0.9),
+        ] {
+            for big in ["1", "1e6", "1e9"] {
+                let p = crate::nonlinear::newton::tests::problem(
+                    &format!(
+                        "positive variables y,z,w; equations a,b,c; a.. y =e= {big}+z;
+                         b.. {row}; c.. w =g= 0; model test /a.y,b.z,c.w/;"
+                    ),
+                    "mcp",
+                );
+                let z = left
+                    * match row {
+                        "z+1e5*w =e= 1e-10" => 1e-10,
+                        "z =e= 1e-13" => 1e-13,
+                        _ => 1e-8,
+                    };
+                let each = p.cols.iter().map(|v| match v.name.as_str() {
+                    "y" => big.parse::<f64>().unwrap() + z,
+                    "z" => z,
+                    _ => 0.,
+                });
+                let x: Vec<_> = each.collect();
+                let to = super::without_specks(&p, &x);
+                assert!(to.is_none(), "{row} {big} {to:?}");
+            }
+        }
+    }
+
+    #[test]
     fn refine_at_upper_and_lower_bounds() {
         if !opengams_native::nonlinear::available() {
             return;
