@@ -1243,5 +1243,30 @@ class ManageWBCompileGate(unittest.TestCase):
         self.assertRegex(pre.text, r"(?i)kill=e_\w+")  # written by embedded code from gams.db
 
 
+@unittest.skipUnless(RUST, "new features are only in the Rust engine")
+class InvertTests(unittest.TestCase):
+    """The tool of GAMS for the inverse of a matrix. The first case is the example of its documentation."""
+
+    def test_both_commands(self):
+        data = ("Set i / i1*i3 /; Alias (i,j); Table a(i,j)\n    i1 i2 i3\ni1  1  2  3\ni2  1  3  4\ni3  1  4  3;\n"
+                "Parameter inva(i,j) / i1.i1 7 /, unit(i,j); execute_unload 'a.gdx', i, a;\n")
+        for command in ("executeTool.checkErrorLevel 'linalg.invert i a inva -gdxIn=a.gdx -gdxOut=b.gdx'; execute_load 'b.gdx', inva;",
+                        "executeTool 'linalg.invert i a inva';", "execute 'invert a.gdx i a b.gdx inva'; execute_load 'b.gdx', inva;",
+                        "execute '=invert a.gdx i a b.gdx inva'; execute_load 'b.gdx', inva;"):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as folder:
+                ctx = run_gams(data + command + " Alias (i,k); unit(i,j) = round(sum(k, a(i,k)*inva(k,j)), 12);", base_dir=folder, allow_exec=True)
+                self.assertEqual(ctx.params["unit"].values, {(x, x): 1.0 for x in ("i1", "i2", "i3")})
+                self.assertAlmostEqual(ctx.params["inva"].get(("i1", "i1")), 3.5, places=12)
+
+    def test_refusals(self):
+        data = "Set i / a, b /, k / c /; Parameter a(i,i) / a.a 1, a.b 2, b.a 2, b.b 4 /, b(i,i) / a.a 1 /, c(k,k) / c.c 1 /, v(i) / a 1 /;\n"
+        for command, message in (("linalg.invert i a b", "has no inverse"), ("linalg.invert k a b", "outside the set"),
+                                 ("invert i v b", "two dimensions"), ("invert i b", "write 'linalg.invert"),
+                                 ("invert k c b", "not in the domain"), ("linalg.eigenvalue i a v", "numpy")):
+            with self.subTest(command=command), self.assertRaises((EvaluationError, NotSupportedError)) as caught:
+                run_gams(data + f"executeTool '{command}';")
+            self.assertIn(message, str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

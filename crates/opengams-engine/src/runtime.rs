@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 mod control;
 mod display;
 mod exchange;
+mod inverse;
 pub(crate) mod options;
 mod overrides;
 mod put;
@@ -364,12 +365,29 @@ impl<'a> Runtime<'a> {
                 command,
                 check,
                 wait,
-            } => self.execute_command(*line, "execute", command, *check, *wait)?,
+            } => {
+                if let Some(call) = inverse::Invert::program(command).filter(|_| *wait) {
+                    self.invert(&call, *line)?;
+                    self.errorlevel.set(0);
+                } else {
+                    self.execute_command(*line, "execute", command, *check, *wait)?
+                }
+            }
             Statement::Tool {
                 line,
                 command,
                 check,
-            } => self.tool(*line, command, *check)?,
+            } => {
+                if let Some(call) = inverse::Invert::tool(command) {
+                    let call = call.map_err(|why| {
+                        Diagnostic::eval(*line, format!("executeTool invert: {why}"))
+                    })?;
+                    self.invert(&call, *line)?;
+                    self.errorlevel.set(0);
+                } else {
+                    self.tool(*line, command, *check)?
+                }
+            }
             Statement::Embedded(line) => self.embedded(*line)?,
             Statement::Put(p) => self.put_statement(p, env)?,
             Statement::Exchange(e) => {

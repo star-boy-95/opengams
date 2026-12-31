@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Clarabel in the Rust engine.** `option lp = clarabel;`, `option qcp = clarabel;` and `--solver clarabel` work in the Rust engine without installing another package, for `LP`, `RMIP` and convex `QCP`. GLPK, SCIP and Bonmin stay with the Python engine; with `OPENGAMS_BACKEND=rust`, the message names a solver to choose instead.
 - **`ifthen` with variables in its condition (Rust engine)**, as in `t =e= ifthen(y > 100, 0.5*(y - 100), 0);`, in `DNLP` models. See the [supported features](docs/FEATURE_SUPPORT.md) for how such models are solved.
 - The calendar functions `gyear`, `gmonth`, `gday`, `ghour`, `gminute`, `gsecond`, `gmillisec`, `gleap`, `jdate`, `jtime` and `jstart`, and `beta`, `logBeta` and `logit`, also with variables (Rust engine).
+- The GAMS tool `invert` for the inverse of a matrix, as `executeTool 'linalg.invert i a inva'` or `execute 'invert in.gdx i a out.gdx inva'` (Rust engine).
 
 ### Changed
 
