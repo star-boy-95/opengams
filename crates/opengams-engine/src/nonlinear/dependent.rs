@@ -5,17 +5,21 @@
 //!
 //! The option `dependency_detector` of IPOPT would leave them out. It writes
 //! outside its arrays if MUMPS finds a zero pivot in the part of the columns.
-use super::{Candidate, Options, Problem, Result, Solution, Solve, System, ipopt, stops_early};
+use super::{
+    Candidate, Options, Problem, Result, Solution, Solve, System, ipopt, newton, stops_early,
+};
 use crate::IpoptTolerances;
 use crate::error::decided;
+use crate::proof::only_fixed;
 use opengams_native::dense;
 use opengams_native::nonlinear::Evaluate;
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 /// Larger dense decompositions would cost more than the solve.
 const ROWS: usize = 500;
 /// The sparse elimination passes over every pair of equations.
-const EQUATIONS: usize = 5000;
+const EQUATIONS: usize = 20_000;
 /// What is left of an equation that follows from others.
 const REST: f64 = 1e-9;
 /// Without the dependent equations a hundred steps were always enough.
@@ -26,7 +30,8 @@ const STEPS: f64 = 300.;
 /// the dependence.
 pub(super) fn wanted(p: &Problem, first: &Solution) -> bool {
     let steep = || first.duals.iter().any(|v| v.abs() > 1e10);
-    !matches!(first.model_status, 1..=5)
+    p.left_out.is_empty()
+        && !matches!(first.model_status, 1..=5)
         && first.solve_status != 3
         && !stops_early(p)
         && crate::proof::constant_objective(p).is_none()
@@ -195,10 +200,11 @@ impl Evaluate for View<'_> {
     }
 }
 
-/// The equations whose slopes follow from those of earlier ones, beside the
-/// start. This only selects a search and proves nothing: other equations
-/// can depend on each other at one point only, or contradict each other.
-fn following(p: &Problem, s: &Solve, seconds: f64) -> Result<Vec<usize>> {
+/// The equations whose slopes follow from those of earlier ones, at the
+/// start or beside it. This only selects a search and proves nothing: other
+/// equations can depend on each other at one point only, or contradict each
+/// other.
+fn following(p: &Problem, s: &Solve, seconds: f64, beside_it: bool) -> Result<Vec<usize>> {
     let mut system = System::new(p, s)?;
     system.limit.seconds = seconds;
     let mut start: Vec<_> = p.cols.iter().map(|c| c.initial).collect();
@@ -207,7 +213,8 @@ fn following(p: &Problem, s: &Solve, seconds: f64) -> Result<Vec<usize>> {
     let mut beside: Vec<_> = beside.map(|(x, d)| x + 0.1 * d * x.abs().max(1.)).collect();
     let mut slopes = vec![0.; system.problem.jacobian.len()];
     let mut defined = false;
-    for x in [&mut beside, &mut start] {
+    let places = [&mut beside, &mut start];
+    for x in places.into_iter().skip(usize::from(!beside_it)) {
         system.clip(x);
         defined = system.graph.jacobian(x, &mut slopes) && slopes.iter().all(|v| v.is_finite());
         if defined {
@@ -266,6 +273,80 @@ fn following(p: &Problem, s: &Solve, seconds: f64) -> Result<Vec<usize>> {
     Ok(found)
 }
 
+/// Whether a model stays open that has more equations than free columns.
+/// IPOPT refuses it, although some equations may follow from the others.
+pub(super) fn overfull(p: &Problem, s: &Solve, first: &Solution) -> bool {
+    let free = p.cols.iter().filter(|v| v.lo < v.up).count();
+    let equations = p.rows.iter().filter(|r| r.sense == "e");
+    s.kind != "cns"
+        && !matches!(first.model_status, 1..=5)
+        && equations.filter(|r| !only_fixed(p, r)).count() > free
+}
+
+/// Solve such a model without the equations that follow from others. An
+/// optimum of the rest that also meets the equations left out is one of the
+/// whole model, where they have the price zero. Without one the first result
+/// stands.
+///
+/// Balances written as products follow from others at a solution only. If
+/// the slopes beside the start leave no direction, Newton's method first
+/// looks for a point that meets all equations, and the rows are chosen there.
+pub(super) fn reduced(
+    p: &Problem,
+    s: &Solve,
+    second: super::Second,
+    targets: Option<IpoptTolerances>,
+    mut first: Solution,
+    started: Instant,
+) -> Result<Solution> {
+    let whole = p.options.get("reslim").copied().unwrap_or(60.);
+    let left = || whole - started.elapsed().as_secs_f64();
+    let find = |p: &Problem, beside| -> Result<Vec<usize>> {
+        Ok(decided(following(p, s, left(), beside))?.unwrap_or_default())
+    };
+    let equations = || p.rows.iter().filter(|r| r.sense == "e");
+    let left_out = find(p, true)?;
+    let mut tries = Vec::new();
+    if equations().count() - left_out.len() == p.cols.iter().filter(|v| v.lo < v.up).count() {
+        let start = p.cols.iter().map(|v| v.initial.max(v.lo).min(v.up));
+        if let Some(x) = newton::feasible(p, equations(), s.line, start.collect()) {
+            let mut there = p.clone();
+            for (v, x) in there.cols.iter_mut().zip(x) {
+                v.initial = x;
+            }
+            let left_out = find(&there, false)?;
+            tries.push((there, left_out));
+        }
+    }
+    tries.push((p.clone(), left_out));
+    for (mut rest, left_out) in tries {
+        let steps = limit(p) - f64::from(first.iterations);
+        if left_out.is_empty() || steps < 1. || left() <= 0. {
+            continue;
+        }
+        for &i in &left_out {
+            rest.rows[i].sense = "n";
+        }
+        rest.options.insert("iterlim".into(), steps);
+        rest.options.insert("reslim".into(), left());
+        let Some(mut found) = decided(super::solve(&rest, s, second, targets))? else {
+            continue;
+        };
+        first.iterations = first.iterations.saturating_add(found.iterations);
+        if matches!(found.model_status, 1 | 2)
+            && decided(super::as_written(p, s, &found.primal))? == Some(true)
+        {
+            found.iterations = first.iterations;
+            found.message = format!(
+                "Equations that follow from the others were left out of the search: {}",
+                left_out.len()
+            );
+            return Ok(found);
+        }
+    }
+    Ok(first)
+}
+
 /// Search again from the same start without the dependent equations. The
 /// point passes the same checks of all equations as any other one. Without a confirmed minimum the first result stands, with
 /// the iterations of both.
@@ -281,7 +362,7 @@ pub(super) fn again(
         return Ok(None);
     }
     let started = std::time::Instant::now();
-    let left_out = decided(following(p, s, seconds))?.unwrap_or_default();
+    let left_out = decided(following(p, s, seconds, true))?.unwrap_or_default();
     let seconds = seconds - started.elapsed().as_secs_f64();
     if left_out.is_empty() || seconds <= 0. {
         return Ok(None);
@@ -391,7 +472,7 @@ mod tests {
             let names = rows.iter().map(|&i| p.rows[i].name.to_lowercase());
             names.collect::<Vec<_>>()
         };
-        p.left_out = following(&p, &s, 20.).unwrap();
+        p.left_out = following(&p, &s, 20., true).unwrap();
         assert_eq!(names(&p.left_out), ["c", "d"]);
         if opengams_native::nonlinear::available() {
             let mut system = System::new(&p, &s).unwrap();
@@ -403,6 +484,46 @@ mod tests {
                 assert_eq!(found.multipliers[i], 0.);
             }
             assert!(system.primal(&p, &found.primal).is_ok());
+        }
+    }
+
+    #[test]
+    fn more_equations_than_free_columns_are_no_obstacle_if_some_follow() {
+        for (rows, start) in [
+            // Multiples of the first equation.
+            (
+                "a(i).. x(i)+y(i)=e=2; b(i).. 2*x(i)+2*y(i)=e=4+wrong$sameas(i,'7');
+                 c(i).. w(i)*x(i)+w(i)*y(i)=e=2*w(i);",
+                1.,
+            ),
+            // Products, which only follow from the others at a solution.
+            (
+                "a(i).. v(i)=e=x(i)*y(i); b(i).. v(i)*y(i)=e=x(i)*sqr(y(i));
+                 c(i).. x(i)*y(i)=e=w(i)+wrong$sameas(i,'7'); d(i).. v(i)=e=w(i);",
+                1.5,
+            ),
+        ] {
+            for (wrong, solver) in [(0., "ipopt"), (0., "auto"), (0.01, "ipopt")] {
+                let Some(out) = solve(&format!(
+                    "set i /1*200/; scalar wrong /{wrong}/; parameter w(i); w(i)=1+mod(ord(i),7)/10;
+                     variables x(i),y(i),v(i),z; equations a(i),b(i),c(i){},o;
+                     x.l(i)={start}; y.l(i)=2; v.l(i)=1; x.lo(i)=0.01; y.lo(i)=0.01;
+                     {rows} o.. z=e=sum(i,sqr(x(i)-1)+w(i)*sqr(y(i)-2)); model m/all/;
+                     option nlp={solver}; solve m using nlp min z;",
+                    if rows.contains("d(i)..") { ",d(i)" } else { "" }
+                )) else {
+                    return;
+                };
+                let out = &out["solves"][0];
+                if wrong != 0. {
+                    assert_eq!(out["model_status"], 14, "{solver} {rows}");
+                    continue;
+                }
+                assert_eq!(out["model_status"], 2, "{solver} {rows}");
+                let prices = out["duals"].as_array().unwrap();
+                let zero = prices.iter().filter(|v| v.as_f64() == Some(0.)).count();
+                assert!(zero >= 400, "{zero}");
+            }
         }
     }
 

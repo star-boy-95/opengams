@@ -2,7 +2,9 @@
 //! it has a solution. After everything else has failed, try starts with
 //! all variables near a few sizes. A new start can only add a solution.
 //! Without one the first result stands.
-use super::{Claim, Instant, Problem, Solve, System, local::SMALL, quadratic, solve_from};
+use super::{
+    Claim, Instant, Problem, Solve, System, dependent, local::SMALL, quadratic, solve_from,
+};
 use crate::IpoptTolerances;
 use crate::algebra::Step;
 use crate::error::Result;
@@ -46,10 +48,14 @@ pub(crate) fn solve_with_restarts(
     named: bool,
     targets: Option<IpoptTolerances>,
 ) -> Result<Solution> {
-    if named {
-        return general(p, s, second, targets);
-    }
     let started = Instant::now();
+    if named {
+        let first = general(p, s, second, targets)?;
+        if dependent::overfull(p, s, &first) {
+            return dependent::reduced(p, s, second, targets, first, started);
+        }
+        return Ok(first);
+    }
     let newton = super::newton::attempt(p, s);
     let seconds = p.options.get("reslim").copied().unwrap_or(60.);
     let used = started.elapsed().as_secs_f64();
@@ -69,6 +75,9 @@ pub(crate) fn solve_with_restarts(
         };
     }
     let mut result = result?;
+    if dependent::overfull(p, s, &result) {
+        result = dependent::reduced(p, s, second, targets, result, started)?;
+    }
     if !matches!(result.model_status, 1 | 2 | 16)
         && let Some(why) = newton.misfit
     {

@@ -500,6 +500,22 @@ pub(crate) fn root<'a>(
     search_from(equations(p, rows, line)?, start)
 }
 
+/// A point near the start that meets all rows, also if they leave several.
+pub(super) fn feasible<'a>(
+    p: &'a Problem,
+    rows: impl IntoIterator<Item = &'a Row>,
+    line: usize,
+    start: Vec<f64>,
+) -> Option<Vec<f64>> {
+    let mut equations = equations(p, rows, line)?;
+    [false, true].into_iter().find_map(|damped| {
+        equations.damped = damped;
+        equations.budget.iterations = 0;
+        let root = equations.search(start.clone())?;
+        (root.residual <= super::TOL).then_some(root.x)
+    })
+}
+
 /// A root near the start in tiny units, in which a residual of 1e-15 can be
 /// an error. Without a fixed price level one equation of an economy repeats the
 /// others. Then a full step does not exist, or leads far away along the
