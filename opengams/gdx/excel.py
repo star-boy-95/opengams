@@ -1125,6 +1125,7 @@ class _Book:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # openpyxl warns about extensions that reading does not need
             self._book = openpyxl.load_workbook(path, data_only=True, keep_links=False)
+        self.epoch = self._book.epoch
         self._names = _sheet_parts(self._parts)[1]
         self._sheets: dict[str, _Sheet] = {}
         self._formulas: Optional[_Formulas] = None
@@ -1139,7 +1140,8 @@ class _Book:
         if key not in self._sheets:
             ws = next((w for w in self._book.worksheets if w.title.lower() == key), None)
             if ws is None:
-                raise OpenGAMSError(f"gdxxrw: {self.path}: no sheet named {name!r}")
+                raise OpenGAMSError(f"gdxxrw: {self.path}: no sheet named {name!r}. "
+                                    f"Choose one of: {', '.join(self._book.sheetnames)}")
             # _cells holds only cells present in the file, iter_rows() would walk max_row x max_column
             values = {k: c.value for k, c in ws._cells.items()
                       if c.value is not None and not (isinstance(c.value, str) and not c.value.strip())}
@@ -1199,7 +1201,7 @@ def _label(value: Any) -> str:
 _SPECIAL = {"eps": EPS, "na": NA, "undf": UNDF, "undef": UNDF, "inf": math.inf, "+inf": math.inf, "-inf": -math.inf}
 
 
-def _number(value: Any) -> Optional[float]:
+def _number(value: Any, epoch: dt.datetime) -> Optional[float]:
     """The parameter value of a cell, None if it is not one."""
     if isinstance(value, bool):
         return -1.0 if value else 0.0  # GDXXRW's (Visual Basic) truth values
@@ -1208,7 +1210,7 @@ def _number(value: Any) -> Optional[float]:
     if isinstance(value, (dt.date, dt.time, dt.timedelta)):
         from openpyxl.utils.datetime import to_excel
 
-        return float(to_excel(value))
+        return float(to_excel(value, epoch))
     return _SPECIAL.get(str(value).strip().lower())
 
 
@@ -1284,6 +1286,7 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
     squeeze = opts.get("squeeze", True)
     records = []
     unread: list[str] = []
+    populated = False
     for r, row_key in row_keys:
         for c, column_key in column_keys:
             if row_key is None or column_key is None:
@@ -1295,7 +1298,8 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
             if entry.kind == "par":
                 if value is None:
                     continue
-                number = _number(value)
+                populated = True
+                number = _number(value, book.epoch)
                 if number is None:
                     unread.append(f"{sheet.name}!{_a1(r, c)}={str(value)[:20]!r}")
                     number = UNDF
@@ -1324,6 +1328,24 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
     # also the rows and columns that ended the block: a label formula without a result looks blank
     end_row = last_row or max(rows, default=top) + skip + 1
     end_col = last_col or max(columns, default=left) + skip + 1
+    if entry.kind == "par":
+        used_rows, used_cols = set(rows), set(columns)
+        skipped = {}
+        for (r, c), value in sheet.values.items():
+            if (top <= r <= (end_row if rdim else top) and left <= c <= (end_col if cdim else left)
+                    and (r not in used_rows or c not in used_cols)):
+                skipped[_a1(r, c)] = _number(value, book.epoch)
+        if skipped:
+            numbers = [x for x in skipped.values() if x is not None and math.isfinite(x)]
+            try:
+                total = f"{math.fsum(numbers):.15g}"
+            except OverflowError:
+                total = "outside numeric range"
+            notes.warn(f"{book.path}: {entry.name}: missing row or column label on {sheet.name}. "
+                       f"Skipped {len(skipped)} value(s) at {', '.join(skipped)} (numeric sum {total}). "
+                       "Fill the missing labels or narrow the range.")
+        if not populated and not skipped:
+            notes.warn(f"{book.path}: {entry.name}: no data in {sheet.name} at {_a1(row, col)}. Check the range.")
     missing = sorted(
         (r, c) for r, c in sheet.uncached
         if row <= r <= end_row and col <= c <= end_col and ((r, c) in seen or r not in rows or c not in columns)

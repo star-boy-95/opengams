@@ -329,6 +329,8 @@ class GAMSRuntime(Runtime, Loader):
             for msg in program.compile_log:
                 self._print(msg)
             return self.ctx
+        self.ctx.log.extend(line for msg in program.compile_log for line in msg.splitlines()
+                            if line.startswith("gdxxrw: warning:"))
         checker = check_program(program, self.ctx, self.param_overrides, self.put.files)
         try:
             self._execute(program, checker)

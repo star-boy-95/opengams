@@ -251,6 +251,14 @@ impl<'a> Runtime<'a> {
             self.log.lines.clone_from(&self.source.log);
             return Ok(());
         }
+        self.log.lines.extend(
+            self.source
+                .log
+                .iter()
+                .flat_map(|msg| msg.lines())
+                .filter(|line| line.starts_with("gdxxrw: warning:"))
+                .map(str::to_owned),
+        );
         let overrides = self
             .options
             .param_overrides

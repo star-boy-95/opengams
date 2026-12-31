@@ -177,6 +177,38 @@ class _Excel(_Dir):
 
 
 class ReadTests(_Excel):
+    def test_unlabelled_amounts_are_reported_in_the_listing(self):
+        from opengams import run_gams
+        from opengams.reporting.listing import generate_listing
+
+        self.book(Trade=[[None, "y1", None, "y3"], ["a", 1, 45, None], [None, -2], ["b", 3, None, 4]])
+        with self.assertLogs("opengams", "WARNING") as log:
+            ctx = run_gams("$call gdxxrw in.xlsx par=p rng=Trade!A1:D4", base_dir=self.dir, allow_exec=True)
+        for text in ("\n".join(log.output), generate_listing(ctx)):
+            for token in ("in.xlsx", "Trade", "C2", "B3", "2 value(s)", "sum 43"):
+                self.assertIn(token, text)
+            self.assertNotIn("C4", text)
+        self.assertEqual(len(self.gdx("in.gdx")["p"]), 3)
+
+    def test_no_warning_for_blank_or_zero_amounts_with_labels(self):
+        self.book(S=[[None, "x", None, "y"], ["a", 0], [], ["b", None, None, 0]])
+        self.assertNotIn("warning", self.run_("gdxxrw in.xlsx par=p rng=S!A1:D4"))
+        self.book(S=[[None, "x"]])
+        self.assertIn("no data", self.run_("gdxxrw in.xlsx par=p rng=S!A1:B2"))
+        self.assertFails("gdxxrw in.xlsx par=p rng=Miss!A1", "Choose one of: S")
+
+    def test_1904_dates_match_the_workbook_serial(self):
+        import datetime
+        import openpyxl
+
+        book = openpyxl.Workbook()
+        book.epoch = openpyxl.utils.datetime.CALENDAR_MAC_1904
+        book.active.append(["date", datetime.date(2025, 1, 1)])
+        book.active.append(["raw", 44196])
+        book.save(self.path("in.xlsx"))
+        self.run_("gdxxrw in.xlsx par=p rng=Sheet!A1:B2 rdim=1")
+        self.assertEqual(self.gdx("in.gdx")["p"], {("date",): 44196, ("raw",): 44196})
+
     def test_labels_trimmed_and_numbers(self) -> None:  # trap 1
         self.book(S=[[None, 2014.0, " x "], [" TOFP", 1, 2], [2014.0, 3, None], [True, 4, None], [2.5, 5, None]])
         self.run_("gdxxrw in.xlsx par=p rng=S!A1")

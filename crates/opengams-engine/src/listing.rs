@@ -56,6 +56,11 @@ impl Runtime<'_> {
             let _ = writeln!(output, "Title: {}", self.source.title);
         }
         let _ = writeln!(output, "{RULE}");
+        for line in self.log.lines.iter().flat_map(|msg| msg.lines()) {
+            if line.starts_with("gdxxrw: warning:") {
+                let _ = writeln!(output, "{line}");
+            }
+        }
         output.push_str(&self.solve_listings);
         if !self.displays.is_empty() {
             output.push_str("\nE x e c u t i o n\n\n\n");

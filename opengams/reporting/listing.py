@@ -111,6 +111,7 @@ def generate_listing(
     lines.append("=" * 78)
     lines.append("")
 
+    lines.extend(line for msg in ctx.log for line in msg.splitlines() if line.startswith("gdxxrw: warning:"))
     for idx, sr in enumerate(ctx.solves, start=1):
         lines.extend(_format_solve_record(sr, ctx, idx, max_eq_preview))
 
