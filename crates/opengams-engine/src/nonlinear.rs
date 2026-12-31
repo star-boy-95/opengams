@@ -792,12 +792,12 @@ pub fn solve(
     } = scaling::decide(p, s, automatic, targets, false)?;
     let left = || limit - started.elapsed().as_secs_f64();
     if disputed {
-        return Ok(exact::early(p, s, result, left()));
+        return Ok(exact::early(p, s, result, true, left()));
     }
     if s.kind != "cns" && !stops_early(p) {
         // Often only the units of the model are in the way. This is much
         // shorter than the further searches.
-        result = exact::early(p, s, result, 0.25 * left());
+        result = exact::early(p, s, result, false, 0.25 * left());
     }
     let apart = s.kind != "cns" && dependent::wanted(p, &result);
     let early = apart && dependent::affordable(p, &result);

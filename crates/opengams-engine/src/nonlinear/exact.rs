@@ -1250,8 +1250,8 @@ pub(super) fn refined(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> 
         return first;
     }
     let fixed = crate::proof::constant_objective(p);
-    if first.model_status == 7 && fixed.is_none() && first.solve_status != 3 {
-        return withheld(p, s, first, seconds);
+    if fixed.is_none() && open(&first) {
+        return withheld(p, s, first, true, seconds);
     }
     if first.model_status != 2 {
         return first;
@@ -1274,18 +1274,24 @@ pub(super) fn refined(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> 
     found
 }
 
-/// The same right after the first search, if that has no verdict.
-pub(super) fn early(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
-    let open = matches!(first.model_status, 7 | 12) && first.solve_status != 3;
-    if !open || seconds <= 0. || crate::proof::constant_objective(p).is_some() {
+/// A search that ended without a verdict, but not by the limit on time.
+fn open(first: &Solution) -> bool {
+    matches!(first.model_status, 7 | 12) && first.solve_status != 3
+}
+
+/// The same right after the first search, if that has no verdict. A search
+/// from the start of the user would lead anywhere, for example to a worse
+/// fit, so it waits until all others have failed. `last`: there are none.
+pub(super) fn early(p: &Problem, s: &Solve, first: Solution, last: bool, seconds: f64) -> Solution {
+    if !open(&first) || seconds <= 0. || crate::proof::constant_objective(p).is_some() {
         return first;
     }
-    withheld(p, s, first, seconds)
+    withheld(p, s, first, last, seconds)
 }
 
 /// A point without a claim, often because the units of the model do not
 /// fit the absolute checks. In balanced units it can still be confirmed.
-fn withheld(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
+fn withheld(p: &Problem, s: &Solve, first: Solution, last: bool, seconds: f64) -> Solution {
     let started = std::time::Instant::now();
     let left = || seconds - started.elapsed().as_secs_f64();
     let initial = Solution {
@@ -1293,7 +1299,10 @@ fn withheld(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
         iterations: first.iterations,
         ..Default::default()
     };
-    for claim in [&first, &initial] {
+    for claim in [Some(&first), last.then_some(&initial)]
+        .into_iter()
+        .flatten()
+    {
         if left() <= 0. {
             break;
         }
@@ -1685,6 +1694,29 @@ mod tests {
             let left = 670. * 8.3e-9 * (levels(&s)[2] - 1.4).powi(2);
             let right = s["model_status"] != 2 || left < 1e-6;
             assert!(right, "{unit}: {left:e} {s}");
+        }
+    }
+    /// IPOPT fails on two equations that say the same. A search from the
+    /// start ends at a loss of 1.85 and is right only as a last resort. The
+    /// other solvers find 0.0078.
+    #[test]
+    fn a_worse_fit_waits_for_the_other_searches() {
+        for solver in ["", "option nlp=ipopt;"] {
+            let source = format!(
+                "set t/1*12/; parameter q(t),d(t)/1 0.275144, 2 0.741459, 3 1.436993, 4 1.56676,
+                 5 1.247543, 6 0.656497, 7 0.22651, 8 0.052886, 9 0.008236, 10 0.000855, 11 4.8e-5,
+                 12 3e-6/; q(t)=0.3+0.45*(ord(t)-1); variables z,a,w,v,c,y(t);
+                 equations o,e,f,g(t); y.l(t)=d(t); a.l=0.1054449723847426; w.l=0.8197151430106591;
+                 v.l=0.47862941006975435; c.l=0.48456828140036534; w.lo=0; w.up=20; a.lo=-10;
+                 a.up=10; o.. z=e=sum(t,sqr(y(t)-d(t))); e.. w=e=v; f.. v=e=w;
+                 g(t).. y(t)=e=a*exp(-sqr(q(t)-v))+c; model m/all/; {solver}
+                 solve m using nlp min z;"
+            );
+            let Some(out) = solve(&source) else {
+                return;
+            };
+            assert_eq!(out["model_status"], 2, "{out}");
+            assert!(out["objective"].as_f64().unwrap() < 0.01, "{out}");
         }
     }
 
