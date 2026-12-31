@@ -42,6 +42,7 @@ const SHORTEST: f64 = 1e-6;
 const WRONG: f64 = 1e-8;
 
 /// The conditions of an optimum at one point.
+#[derive(Clone)]
 struct Point {
     x: Vec<f64>,
     /// Prices of the rows, as IPOPT counts them.
@@ -508,6 +509,8 @@ impl Search<'_> {
         let mut at = self.on_bounds(x, prices)?;
         let mut last = f64::INFINITY;
         let mut stuck = false;
+        // Where the search could have ended, and by how much that may move.
+        let mut first: Option<(Point, Vec<f64>)> = None;
         for _ in 0..ROUNDS {
             if self.system.remaining() == 0. || !self.system.steps_left() {
                 return None;
@@ -547,9 +550,13 @@ impl Search<'_> {
             // still lead on. Levels that move are left only if no step helps.
             let mut levels = step.iter().zip(&known).zip(&gone).take(k.columns.len());
             let moves = levels.any(|((d, v), gone)| !gone && d.abs() > SAME * v.abs().max(NEAR));
+            let mut left = vec![0.; at.x.len()];
+            for (q, &j) in k.columns.iter().enumerate() {
+                left[j] = step[q].abs().max(noise[q]) * k.scale[q];
+            }
             if done && (stuck || !moves) {
                 if self.tighten(&at) || self.release(&at)? {
-                    (last, stuck) = (f64::INFINITY, false);
+                    (last, stuck, first) = (f64::INFINITY, false, None);
                     at = self.on_bounds(at.x, at.prices)?;
                     continue;
                 }
@@ -562,11 +569,22 @@ impl Search<'_> {
                 {
                     return None;
                 }
-                let mut left = vec![0.; at.x.len()];
-                for (q, &j) in k.columns.iter().enumerate() {
-                    left[j] = step[q].abs().max(noise[q]) * k.scale[q];
+                // Prices that vanish have no digits that count.
+                for (&i, _) in k.rows.iter().zip(&gone[k.columns.len()..]).filter(|g| *g.1) {
+                    at.prices[i] = 0.;
                 }
-                return Some((at, left));
+                // The prices of dependent rows drift with every step. If the
+                // levels stayed, the first ones are the best.
+                return first
+                    .filter(|(old, left)| {
+                        let each = old.x.iter().zip(&at.x).zip(left);
+                        each.into_iter()
+                            .all(|((old, new), left)| (old - new).abs() <= 10. * left)
+                    })
+                    .or(Some((at, left)));
+            }
+            if done && first.is_none() {
+                first = Some((at.clone(), left));
             }
             let mut dx = vec![0.; at.x.len()];
             let mut dm = vec![0.; at.prices.len()];
@@ -578,7 +596,7 @@ impl Search<'_> {
             }
             let (mut part, held) = self.room(&at, &dx, length <= NEAR);
             if held {
-                last = f64::INFINITY;
+                (last, first) = (f64::INFINITY, None);
                 at = self.on_bounds(at.x, at.prices)?;
                 continue;
             }
