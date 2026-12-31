@@ -26,8 +26,8 @@ const IDLE: f64 = 1e-9;
 const LONGER: f64 = 10.;
 /// Digits of its levels that any row may miss.
 const DIGITS: f64 = 2.;
-/// What is smaller than this part of the largest, in the units of the
-/// steps, and goes to 0, is 0.
+/// What stays below this part of the largest, in the units of the steps,
+/// counts as 0. The root of its weight in the objective is as small.
 const NOTHING: f64 = 1e-16;
 /// Keeps dependent rows and flat directions from stopping the search.
 const DAMPING: f64 = 1e-11;
@@ -228,12 +228,7 @@ impl Search<'_> {
 impl Search<'_> {
     /// What rounding in the slopes and rows can do to every unknown, and to
     /// the objective.
-    fn noise(
-        &mut self,
-        at: &Point,
-        k: &Matrix,
-        factors: &inertia::Factors,
-    ) -> Option<(Vec<f64>, f64)> {
+    fn noise(&self, at: &Point, k: &Matrix, factors: &inertia::Factors) -> Option<(Vec<f64>, f64)> {
         let mut slopes = vec![0f64; at.x.len()];
         let mut rows = vec![0f64; at.values.len()];
         slopes[0] = 1.;
@@ -255,16 +250,7 @@ impl Search<'_> {
             if bits & 1024 == 0 { v } else { -v }
         };
         for _ in 0..3 {
-            let mut rhs: Vec<_> = size.iter().map(|v| either(*v)).collect();
-            // The levels are rounded, too. Where the slopes of a row vanish
-            // its curvature alone tells what that does.
-            let near = at.x.iter().map(|x| x + either(ROUNDING * x)).collect();
-            if let Some(near) = self.at(near, at.prices.clone()) {
-                let moved = self.misfit(&near, k).into_iter().zip(self.misfit(at, k));
-                for (v, (new, old)) in rhs.iter_mut().zip(moved) {
-                    *v += (new - old).abs().copysign(*v);
-                }
-            }
+            let rhs: Vec<_> = size.iter().map(|v| either(*v)).collect();
             let moved = k.solve(factors, &rhs)?;
             hidden = hidden.max(gain(k.columns.len(), &rhs, &moved));
             for (n, v) in noise.iter_mut().zip(moved) {
@@ -528,7 +514,7 @@ impl Search<'_> {
             let known: Vec<_> = known.zip(&k.scale).map(|(v, s)| v / s).collect();
             let least = NOTHING * known.iter().fold(0f64, |a, v| a.max(v.abs()));
             // A level or price that goes to 0 has no size to compare with.
-            let gone = |(d, v): (&f64, &f64)| v.abs() <= least && (v + d).abs() <= SAME * v.abs();
+            let gone = |(d, v): (&f64, &f64)| v.abs().max((v + d).abs()) <= least;
             let gone: Vec<_> = step.iter().zip(&known).map(gone).collect();
             let mut noise = vec![0.; step.len()];
             let mut hidden = 0f64;
