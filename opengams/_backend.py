@@ -265,6 +265,9 @@ def run(rt, source, *, manage_targets=None, on_report=None, annual_retry=False):
 
 def _ipopt_options(given):
     """The caller's options for IPOPT as pairs. The type of a value decides which kind of option it is."""
+    from opengams.solvers.base import check_ipopt_options
+
+    check_ipopt_options(given)
     pairs = []
     for name, value in given.items() if isinstance(given, Mapping) else ():
         name = str(name)

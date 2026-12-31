@@ -2,17 +2,22 @@
 //! follows from the rest. Rounding alone decides whether IPOPT notices. If
 //! it does not, its prices grow without limit, and it stops at a point that
 //! is no optimum, or not at all, on one processor and not on another.
-use super::{Problem, Result, Solution, Solve, stops_early};
+//!
+//! The option `dependency_detector` of IPOPT would leave them out. It writes
+//! outside its arrays if MUMPS finds a zero pivot in the part of the columns.
+use super::{Candidate, Options, Problem, Result, Solution, Solve, System, ipopt, stops_early};
 use crate::IpoptTolerances;
 use crate::error::decided;
 use opengams_native::dense;
+use opengams_native::nonlinear::Evaluate;
 use std::collections::BTreeMap;
 
-/// Find the equations that follow from others at the start and leave them
-/// out. The check of the point sees all equations.
-const OPTION: [&str; 2] = ["dependency_detector", "mumps"];
 /// Larger dense decompositions would cost more than the solve.
 const ROWS: usize = 500;
+/// The sparse elimination passes over every pair of equations.
+const EQUATIONS: usize = 5000;
+/// What is left of an equation that follows from others.
+const REST: f64 = 1e-9;
 /// Without the dependent equations a hundred steps were always enough.
 const STEPS: f64 = 300.;
 
@@ -20,12 +25,10 @@ const STEPS: f64 = 300.;
 /// its prices are beyond what a model can mean, or a linear equation shows
 /// the dependence.
 pub(super) fn wanted(p: &Problem, first: &Solution) -> bool {
-    let own = |(name, _): &(String, _)| name.eq_ignore_ascii_case(OPTION[0]);
     let steep = || first.duals.iter().any(|v| v.abs() > 1e10);
     !matches!(first.model_status, 1..=5)
         && first.solve_status != 3
         && !stops_early(p)
-        && !p.ipopt.iter().any(own)
         && crate::proof::constant_objective(p).is_none()
         && (steep() || dependent(p))
 }
@@ -101,9 +104,170 @@ fn dependent(p: &Problem) -> bool {
     dense::symmetric(products, m).is_ok_and(|s| s.values.first().is_some_and(|&v| v < 1e-12))
 }
 
+/// What IPOPT sees without some of the rows.
+pub(super) struct Part {
+    problem: ipopt::Problem,
+    rows: Vec<usize>,
+    /// Places of the remaining slopes among all.
+    slopes: Vec<usize>,
+    /// The numbers of all rows and slopes.
+    all: [usize; 2],
+}
+
+impl Part {
+    pub(super) fn new(p: &Problem, whole: &ipopt::Problem) -> Self {
+        let rows = p.rows.iter().enumerate().filter(|(_, r)| r.sense != "n");
+        let kept = rows.map(|(i, _)| !p.left_out.contains(&i));
+        let rows: Vec<_> = (0..).zip(kept).filter(|e| e.1).map(|e| e.0).collect();
+        let mut place = vec![None; whole.row_lower.len()];
+        for (new, &old) in (0..).zip(&rows) {
+            place[old] = Some(new);
+        }
+        let entries = whole.jacobian.iter().enumerate();
+        let entries = entries.filter_map(|(k, &[i, j])| Some((k, [place[i as usize]?, j])));
+        let (slopes, jacobian) = entries.unzip();
+        Self {
+            problem: ipopt::Problem {
+                lower: whole.lower.clone(),
+                upper: whole.upper.clone(),
+                row_lower: rows.iter().map(|&i| whole.row_lower[i]).collect(),
+                row_upper: rows.iter().map(|&i| whole.row_upper[i]).collect(),
+                objective: whole.objective,
+                jacobian,
+                hessian: whole.hessian.clone(),
+                settings: whole.settings.clone(),
+            },
+            rows,
+            slopes,
+            all: [whole.row_lower.len(), whole.jacobian.len()],
+        }
+    }
+
+    /// The rows left out get the price zero.
+    pub(super) fn solve(
+        &self,
+        x: &[f64],
+        eval: &mut dyn Evaluate,
+        options: Options,
+    ) -> opengams_native::Result<Candidate> {
+        let mut c = self
+            .problem
+            .solve(x, &mut View { part: self, eval }, options)?;
+        c.multipliers = self.spread(&c.multipliers);
+        Ok(c)
+    }
+
+    fn spread(&self, prices: &[f64]) -> Vec<f64> {
+        let mut all = vec![0.; self.all[0]];
+        for (&i, &v) in self.rows.iter().zip(prices) {
+            all[i] = v;
+        }
+        all
+    }
+}
+
+struct View<'a> {
+    part: &'a Part,
+    eval: &'a mut dyn Evaluate,
+}
+
+fn pick(all: &[f64], places: &[usize], values: &mut [f64]) {
+    for (v, &k) in values.iter_mut().zip(places) {
+        *v = all[k];
+    }
+}
+
+impl Evaluate for View<'_> {
+    fn constraints(&mut self, x: &[f64], values: &mut [f64]) -> bool {
+        let mut all = vec![0.; self.part.all[0]];
+        let defined = self.eval.constraints(x, &mut all);
+        pick(&all, &self.part.rows, values);
+        defined
+    }
+    fn jacobian(&mut self, x: &[f64], values: &mut [f64]) -> bool {
+        let mut all = vec![0.; self.part.all[1]];
+        let defined = self.eval.jacobian(x, &mut all);
+        pick(&all, &self.part.slopes, values);
+        defined
+    }
+    fn hessian(&mut self, x: &[f64], multipliers: &[f64], values: &mut [f64]) -> bool {
+        self.eval.hessian(x, &self.part.spread(multipliers), values)
+    }
+}
+
+/// The equations whose slopes follow from those of earlier ones, beside the
+/// start. This only selects a search and proves nothing: other equations
+/// can depend on each other at one point only, or contradict each other.
+fn following(p: &Problem, s: &Solve, seconds: f64) -> Result<Vec<usize>> {
+    let mut system = System::new(p, s)?;
+    system.limit.seconds = seconds;
+    let mut start: Vec<_> = p.cols.iter().map(|c| c.initial).collect();
+    let steps = super::local::signs(start.len());
+    let beside = start.iter().zip(steps);
+    let mut beside: Vec<_> = beside.map(|(x, d)| x + 0.1 * d * x.abs().max(1.)).collect();
+    let mut slopes = vec![0.; system.problem.jacobian.len()];
+    let mut defined = false;
+    for x in [&mut beside, &mut start] {
+        system.clip(x);
+        defined = system.graph.jacobian(x, &mut slopes) && slopes.iter().all(|v| v.is_finite());
+        if defined {
+            break;
+        }
+    }
+    let free = |j: usize| p.cols[j].lo < p.cols[j].up;
+    let mut rows = vec![Vec::new(); system.problem.row_lower.len()];
+    for (&[i, j], &v) in system.problem.jacobian.iter().zip(&slopes) {
+        if free(j as usize) && v != 0. {
+            rows[i as usize].push((j as usize, v));
+        }
+    }
+    let places = p.rows.iter().enumerate().filter(|(_, r)| r.sense != "n");
+    let equations = places.zip(rows).filter(|((_, r), _)| r.sense == "e");
+    let equations: Vec<_> = equations.map(|((i, _), row)| (i, row)).collect();
+    if !defined || equations.len() > EQUATIONS {
+        return Ok(Vec::new());
+    }
+    // Each earlier equation is reduced, with the slope one at its pivot.
+    let mut pivots = Vec::<(usize, Vec<(usize, f64)>)>::new();
+    let mut found = Vec::new();
+    let mut dense = vec![0.; p.cols.len()];
+    for (i, row) in equations {
+        if system.remaining() == 0. {
+            return Ok(Vec::new());
+        }
+        let largest = |row: &[(usize, f64)]| row.iter().fold(0f64, |a, e| a.max(e.1.abs()));
+        let size = largest(&row);
+        dense.fill(0.);
+        for (j, v) in row {
+            dense[j] = v / size;
+        }
+        for (at, row) in &pivots {
+            let v = dense[*at];
+            if v != 0. {
+                for &(j, a) in row {
+                    dense[j] -= v * a;
+                }
+                dense[*at] = 0.;
+            }
+        }
+        let rest = dense
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|e| e.1.abs() > REST);
+        let mut rest: Vec<_> = rest.collect();
+        let Some(&(at, pivot)) = rest.iter().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())) else {
+            found.push(i);
+            continue;
+        };
+        rest.iter_mut().for_each(|e| e.1 /= pivot);
+        pivots.push((at, rest));
+    }
+    Ok(found)
+}
+
 /// Search again from the same start without the dependent equations. The
-/// point passes the same checks as
-/// any other one. Without a confirmed minimum the first result stands, with
+/// point passes the same checks of all equations as any other one. Without a confirmed minimum the first result stands, with
 /// the iterations of both.
 pub(super) fn again(
     p: &Problem,
@@ -116,8 +280,14 @@ pub(super) fn again(
     if steps < 1. || seconds <= 0. {
         return Ok(None);
     }
+    let started = std::time::Instant::now();
+    let left_out = decided(following(p, s, seconds))?.unwrap_or_default();
+    let seconds = seconds - started.elapsed().as_secs_f64();
+    if left_out.is_empty() || seconds <= 0. {
+        return Ok(None);
+    }
     let mut next = p.clone();
-    next.ipopt.push((OPTION[0].into(), OPTION[1].into()));
+    next.left_out = left_out;
     next.options.insert("iterlim".into(), steps);
     next.options.insert("reslim".into(), seconds);
     let Some(found) = decided(super::scaling::decide(&next, s, false, targets, false))? else {
@@ -145,6 +315,95 @@ mod tests {
                 })
             },
         )
+    }
+
+    #[test]
+    fn a_cge_model_with_dependent_equations_runs_to_its_end() {
+        if let Some(out) = solve(include_str!("../../tests/dependent_equations.gms")) {
+            assert_eq!(out["solves"].as_array().unwrap().len(), 4, "{out}");
+        }
+    }
+
+    #[test]
+    fn equations_that_only_seem_to_follow_confirm_nothing() {
+        // The last equation follows from the first two, contradicts them, or
+        // has the same slopes at the start only.
+        for (last, best) in [
+            ("3*x+2*y+w=e=11", Some(2.)),
+            ("3*x+2*y+w=e=11.001", None),
+            ("3*x+2*y+w+power(x-1,2)*(x-5)=e=11", None),
+        ] {
+            let out = solve(&format!(
+                "variables z,x,y,w; equations o,a,b,c; x.l=1; y.l=1; w.l=1;
+                 x.lo=0.1; y.lo=0.1; w.lo=0.1; x.up=9; y.up=9; w.up=9;
+                 a.. x+y+w=e=6; b.. 2*x+y=e=5; c.. {last};
+                 o.. z=e=sqr(x-2)+sqr(y-1)+sqr(w-3)+2;
+                 model m/all/; option nlp=ipopt; solve m using nlp min z;"
+            ));
+            let Some(out) = out else { return };
+            let s = &out["solves"][0];
+            if s["model_status"] == 2 {
+                let x = s["primal"].as_array().unwrap();
+                let x: Vec<_> = x.iter().map(|v| v.as_f64().unwrap_or(0.)).collect();
+                let left = 3. * x[1] + 2. * x[2] + x[3];
+                let curved = (x[1] - 1.).powi(2) * (x[1] - 5.);
+                let gap = if last.contains("power") {
+                    left + curved - 11.
+                } else {
+                    left - 11.
+                };
+                assert!(
+                    !last.contains("11.001") && gap.abs() < 2e-5,
+                    "{last}: {out}"
+                );
+                assert!(best.is_none_or(|z| (x[0] - z).abs() < 1e-6), "{out}");
+            } else {
+                assert!(best.is_none(), "{last}: {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_left_out_is_an_equation_that_follows_and_has_no_price() {
+        use super::{System, following};
+        // One equation is the sum of two others, one has no free variable,
+        // and an inequality never counts.
+        let job = Job {
+            source: "variables z,x,y,w,f; f.fx=2; x.l=1; y.l=2; w.l=3; x.lo=-9; y.lo=-9; w.lo=-9;
+                     equations o,a,g,b,c,d; o.. z=e=sqr(x)+sqr(y)+sqr(w); a.. x*y+w=e=5;
+                     g.. x+y=l=9; b.. x-w=e=-2; c.. x*y+x=e=3; d.. f=e=2; model m/all/;"
+                .into(),
+            ..Default::default()
+        };
+        let input = crate::source::preprocess(&job).unwrap();
+        let program = crate::parser::parse(&input).unwrap();
+        let mut rt = crate::runtime::Runtime::new(&program, &input, &job.options);
+        rt.run().unwrap();
+        let s = crate::ast::Solve {
+            name: "m".into(),
+            line: 1,
+            kind: "nlp".into(),
+            objective: "z".into(),
+            maximize: false,
+        };
+        let (mut p, _) = crate::generate::generate(&rt, &s).unwrap();
+        let names = |rows: &[usize]| {
+            let names = rows.iter().map(|&i| p.rows[i].name.to_lowercase());
+            names.collect::<Vec<_>>()
+        };
+        p.left_out = following(&p, &s, 20.).unwrap();
+        assert_eq!(names(&p.left_out), ["c", "d"]);
+        if opengams_native::nonlinear::available() {
+            let mut system = System::new(&p, &s).unwrap();
+            let start: Vec<_> = p.cols.iter().map(|c| c.initial).collect();
+            let found = system.candidate(&p, &start, false).unwrap();
+            assert_eq!(found.status, 0);
+            assert_eq!(found.multipliers.len(), p.rows.len());
+            for &i in &p.left_out {
+                assert_eq!(found.multipliers[i], 0.);
+            }
+            assert!(system.primal(&p, &found.primal).is_ok());
+        }
     }
 
     #[test]

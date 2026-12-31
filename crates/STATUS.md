@@ -225,9 +225,10 @@ Things that are easy to break and not obvious from one file:
   the end of an IPOPT run depends on the BLAS kernel of the processor, not
   on threads or load. Where IPOPT does not notice the dependence, its
   prices grow to 1e14 and it stops at a wrong point, which the check
-  refuses, or it uses up its iterations. A second search with
-  `dependency_detector=mumps` leaves the dependent equations out. Its point
-  counts at once if the model is linear but for a sum of convex functions of
+  refuses, or it uses up its iterations. A second search leaves the
+  dependent equations out: `following` finds them, and IPOPT gets the others.
+  Never set its own option `dependency_detector`: IPOPT 3.14 then writes
+  outside its arrays in some models. The point counts at once if the model is linear but for a sum of convex functions of
   one column each, and otherwise only if no other solver confirmed one. To test
   this on one computer, set `OPENBLAS_CORETYPE` to `Haswell` (AVX2),
   `SkylakeX` (AVX-512), `Sandybridge` and `Nehalem`. Open: a program that

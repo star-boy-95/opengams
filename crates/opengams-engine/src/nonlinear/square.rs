@@ -162,6 +162,7 @@ pub(crate) fn builtin(p: &Problem, s: &Solve, remaining: Option<(i32, f64)>) -> 
         rows: p.rows.iter().filter(|r| r.sense == "e").cloned().collect(),
         options: p.options.clone(),
         ipopt: p.ipopt.clone(),
+        left_out: Vec::new(),
     };
     if let Some((iterations, seconds)) = remaining {
         equations
