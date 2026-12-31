@@ -1249,14 +1249,16 @@ class Speed(unittest.TestCase):
         self.assertEqual([ctx.params[n].values[()] for n in "ce"], [2000.0, 400.0])
 
     def growth(self, program, n=1500):
-        """Time for four times as many loop iterations, over the time for n: 4 when linear, 16 when quadratic."""
+        """Time for four times as many loop iterations, over the time for n: 4 when linear, 16 when quadratic.
+
+        Only the processor time counts, as other programs on the machine lengthen the rest."""
         times = []
         for size in (n, 4 * n):
             best = INF
             for _ in range(3):
-                started = time.perf_counter()
+                started = time.process_time()
                 run_gams(program.format(n=size))
-                best = min(best, time.perf_counter() - started)
+                best = min(best, time.process_time() - started)
             times.append(best)
         return times[1] / times[0]
 
