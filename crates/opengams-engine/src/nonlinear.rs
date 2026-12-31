@@ -985,6 +985,7 @@ pub fn solve(
             result = spare.take().unwrap_or(result);
         }
     }
+    let mut fit_pending = false;
     if automatic
         && s.kind != "cns"
         && result.solver == "ipopt"
@@ -1002,7 +1003,16 @@ pub fn solve(
                 result = search.check_flat(result, flat)?;
             }
         } else if matches!(result.model_status, 5 | 6 | 7 | 12 | 14) && result.solve_status != 3 {
-            result = search.retry(result)?;
+            // A confirmed spare already takes precedence over a new start.
+            fit_pending = spare.is_none()
+                && s.kind == "nlp"
+                && !s.maximize
+                && p.ipopt.is_empty()
+                && matches!(
+                    (result.model_status, result.solve_status),
+                    (12, 2 | 4) | (7, 4)
+                );
+            result = search.retry(result, &mut fit_pending)?;
         }
     }
     let small = s.kind != "cns"
@@ -1022,6 +1032,13 @@ pub fn solve(
         if let Some(mut found) = spare.filter(|c| c.model_status == 2) {
             found.iterations = found.iterations.max(result.iterations);
             result = found;
+        }
+    }
+    // Let refinement and the saved solution settle feasible points first.
+    if fit_pending && !matches!(result.model_status, 1..=4) {
+        dependent::fit::retry(p, s, targets, started, &mut result);
+        if small && result.model_status == 2 {
+            result = crate::auglag::refined(p, s, result, left());
         }
     }
     if !stops_early(p) {

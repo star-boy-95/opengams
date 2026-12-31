@@ -108,7 +108,7 @@ enum Request {
     Gradient,
     Rows,
     Jacobian,
-    Hessian(*const f64),
+    Hessian(*const f64, f64),
 }
 impl Context<'_> {
     unsafe fn values(&mut self, n: i32, x: *const f64, out: *mut f64, request: Request) -> bool {
@@ -120,13 +120,21 @@ impl Context<'_> {
         let x = unsafe { std::slice::from_raw_parts(x, n as usize) };
         let (len, ok) = match request {
             Request::Cost => {
-                self.scratch[0] = p.objective.map_or(0., |(j, sign)| sign * x[j]);
+                self.scratch[0] = match p.objective {
+                    Some((j, sign)) => sign * x[j],
+                    None => match self.eval.cost(x) {
+                        Some(value) => value,
+                        None => return false,
+                    },
+                };
                 (1, true)
             }
             Request::Gradient => {
                 self.scratch[..x.len()].fill(0.);
                 if let Some((j, sign)) = p.objective {
                     self.scratch[j] = sign;
+                } else if !self.eval.gradient(x, &mut self.scratch[..x.len()]) {
+                    return false;
                 }
                 (x.len(), true)
             }
@@ -138,7 +146,7 @@ impl Context<'_> {
                 let len = p.jacobian.len();
                 (len, self.eval.jacobian(x, &mut self.scratch[..len]))
             }
-            Request::Hessian(lambda) => {
+            Request::Hessian(lambda, factor) => {
                 let lambda = if p.row_lower.is_empty() {
                     &[]
                 } else if lambda.is_null() {
@@ -148,7 +156,11 @@ impl Context<'_> {
                     unsafe { std::slice::from_raw_parts(lambda, p.row_lower.len()) }
                 };
                 let len = p.hessian.len();
-                (len, self.eval.hessian(x, lambda, &mut self.scratch[..len]))
+                (
+                    len,
+                    self.eval
+                        .lagrangian(x, factor, lambda, &mut self.scratch[..len]),
+                )
             }
         };
         if !ok || len == 0 {
@@ -236,7 +248,7 @@ unsafe extern "C" fn hessian(
     n: i32,
     x: *mut f64,
     _: bool,
-    _: f64,
+    factor: f64,
     m: i32,
     lambda: *mut f64,
     _: bool,
@@ -259,7 +271,7 @@ unsafe extern "C" fn hessian(
             if v.is_null() {
                 pattern(&p.hessian, row, col)
             } else {
-                c.values(n, x, v, Request::Hessian(lambda))
+                c.values(n, x, v, Request::Hessian(lambda, factor))
             }
         })
     }
@@ -363,6 +375,16 @@ struct Constant<'a> {
     rows: usize,
 }
 impl Evaluate for Constant<'_> {
+    fn cost(&mut self, x: &[f64]) -> Option<f64> {
+        self.eval.cost(x)
+    }
+    fn gradient(&mut self, x: &[f64], out: &mut [f64]) -> bool {
+        self.eval.gradient(x, out)
+    }
+    fn lagrangian(&mut self, x: &[f64], factor: f64, _: &[f64], values: &mut [f64]) -> bool {
+        self.eval
+            .lagrangian(x, factor, &vec![0.; self.rows], values)
+    }
     fn constraints(&mut self, _: &[f64], _: &mut [f64]) -> bool {
         true
     }

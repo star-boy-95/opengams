@@ -204,7 +204,7 @@ impl Search<'_> {
     /// A small model that IPOPT did not settle can benefit from a
     /// different search. All attempts start from the original point.
     /// Keep a feasible intermediate point in preference to no solution.
-    pub(super) fn retry(&self, mut first: Solution) -> Result<Solution> {
+    pub(super) fn retry(&self, mut first: Solution, fit_pending: &mut bool) -> Result<Solution> {
         let stopped = self.limit() > 3000 && first.iterations >= 3000 && first.model_status != 5;
         let Some(left) = self.remaining(first.iterations, f64::INFINITY) else {
             return Ok(first);
@@ -224,6 +224,7 @@ impl Search<'_> {
                     (second.model_status, second.solve_status) = (7, 4);
                 }
                 Some(Recheck::Disputed) => {
+                    *fit_pending = false;
                     second.model_status = 7;
                     second.solve_status = 4;
                 }
@@ -236,6 +237,19 @@ impl Search<'_> {
             return Ok(second);
         }
 
+        // A retry of IPOPT from the same start can use up the whole budget.
+        // Try the direct loss first only after both solvers failed, with
+        // no feasible intermediate point left to refine.
+        if stopped
+            && first.model_status == 12
+            && second.model_status != 7
+            && std::mem::take(fit_pending)
+        {
+            super::dependent::fit::retry(self.p, self.s, self.targets, self.started, &mut first);
+            if first.model_status == 2 {
+                return Ok(first);
+            }
+        }
         // IPOPT's first attempt is capped to leave room for the second
         // solver. A real user limit still bounds the final attempt.
         if stopped

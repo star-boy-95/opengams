@@ -5,6 +5,7 @@
 //!
 //! The option `dependency_detector` of IPOPT would leave them out. It writes
 //! outside its arrays if MUMPS finds a zero pivot in the part of the columns.
+pub(super) mod fit;
 use super::{
     Candidate, Options, Problem, Result, Solution, Solve, System, ipopt, newton, stops_early,
 };
@@ -140,6 +141,7 @@ pub(super) struct Part {
     slopes: Vec<usize>,
     /// The numbers of all rows and slopes.
     all: [usize; 2],
+    loss: Option<fit::Loss>,
 }
 
 impl Part {
@@ -172,6 +174,7 @@ impl Part {
             rows,
             slopes,
             all: [whole.row_lower.len(), whole.jacobian.len()],
+            loss: None,
         }
     }
 
@@ -186,6 +189,9 @@ impl Part {
             .problem
             .solve(x, &mut View { part: self, eval }, options)?;
         c.multipliers = self.spread(&c.multipliers);
+        if let Some(loss) = &self.loss {
+            loss.restore(&mut c, eval);
+        }
         Ok(c)
     }
 
@@ -210,6 +216,34 @@ fn pick(all: &[f64], places: &[usize], values: &mut [f64]) {
 }
 
 impl Evaluate for View<'_> {
+    fn cost(&mut self, x: &[f64]) -> Option<f64> {
+        match &self.part.loss {
+            Some(loss) => loss.value(x, self.eval),
+            None => Some(0.),
+        }
+    }
+
+    fn gradient(&mut self, x: &[f64], out: &mut [f64]) -> bool {
+        self.part
+            .loss
+            .as_ref()
+            .is_none_or(|loss| loss.gradient(x, out, self.eval))
+    }
+
+    fn lagrangian(
+        &mut self,
+        x: &[f64],
+        factor: f64,
+        multipliers: &[f64],
+        values: &mut [f64],
+    ) -> bool {
+        let mut weights = self.part.spread(multipliers);
+        if let Some(loss) = &self.part.loss {
+            weights[loss.row] = -factor;
+        }
+        self.eval.hessian(x, &weights, values)
+    }
+
     fn constraints(&mut self, x: &[f64], values: &mut [f64]) -> bool {
         let mut all = vec![0.; self.part.all[0]];
         let defined = self.eval.constraints(x, &mut all);
@@ -223,7 +257,7 @@ impl Evaluate for View<'_> {
         defined
     }
     fn hessian(&mut self, x: &[f64], multipliers: &[f64], values: &mut [f64]) -> bool {
-        self.eval.hessian(x, &self.part.spread(multipliers), values)
+        self.lagrangian(x, 0., multipliers, values)
     }
 }
 
@@ -742,6 +776,128 @@ mod tests {
         // No feasible value for the block, even though its price is zero.
         let out = solve(&model(501., -1)).unwrap();
         assert_ne!(out["solves"][0]["model_status"], 2);
+    }
+
+    #[test]
+    fn fit_with_a_repeated_equation_and_a_distant_start() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let source = "variables z,x,y,u,v; equations o,a,b,c,d;
+             x.l=1; y.l=1; u.l=30;
+             a.. x=e=exp(u+v); b.. y=e=u+v; c.. u=e=v; d.. v=e=u;
+             o.. z=e=sqr(x-1)+sqr(y-1); model m/all/; option iterlim=3700;";
+        // Exercise the alternate start with 700 steps left. In automatic
+        // mode the original second solver may use all those steps itself.
+        let retry = |source: &str, used| {
+            let job = Job {
+                source: source.into(),
+                ..Job::default()
+            };
+            let input = crate::source::preprocess(&job).unwrap();
+            let program = crate::parser::parse(&input).unwrap();
+            let mut rt = crate::runtime::Runtime::new(&program, &input, &job.options);
+            rt.run().unwrap();
+            let stmt = super::Solve {
+                name: "m".into(),
+                line: 1,
+                kind: "nlp".into(),
+                objective: "z".into(),
+                maximize: false,
+            };
+            let (p, _) = crate::generate::generate(&rt, &stmt).unwrap();
+            let mut result = super::Solution {
+                model_status: 12,
+                solve_status: 2,
+                iterations: used,
+                ..Default::default()
+            };
+            super::fit::retry(&p, &stmt, None, crate::clock::Instant::now(), &mut result);
+            result
+        };
+        let s = retry(source, 3000);
+        assert_eq!((s.model_status, s.solve_status), (2, 1));
+        // With t = u + v, the minimum solves exp(t)*(exp(t)-1) + t - 1 = 0.
+        let t = s.primal[2];
+        assert!((t.exp() * (t.exp() - 1.) + t - 1.).abs() < 1e-7);
+        assert!((s.objective.unwrap() - 0.597277540745).abs() < 1e-7);
+        assert!((s.duals[0] - 1.).abs() < 1e-7);
+        assert!((3001..=3700).contains(&s.iterations));
+        let short = retry(source, 3700);
+        assert_eq!(
+            (short.model_status, short.solve_status, short.iterations),
+            (12, 2, 3700)
+        );
+        // The same Jacobian can hide an inconsistent equation.
+        let bad = retry(&source.replace("v=e=u;", "v=e=u+1;"), 3000);
+        assert_ne!(bad.model_status, 2);
+    }
+
+    #[test]
+    fn a_fit_can_still_recover_after_both_solvers_stop() {
+        let source = "set t /1*8/; parameter q(t),d(t) /1 0.198309, 2 0.398332, 3 0.537984,
+             4 0.464135, 5 0.291173, 6 0.116683, 7 0.028412, 8 0.00556/; q(t)=0.3+0.45*(ord(t)-1);
+             variables z,a,w,v,c,y(t); equations o,e,f,g(t); y.l(t)=d(t);
+             a.l=1; w.l=1; v.l=-6;
+             o.. z=e=sum(t,sqr(y(t)-d(t))); e.. w=e=v; f.. v=e=w;
+             g(t).. y(t)=e=a*exp(-sqr(q(t)-v))+c;
+             model m/all/; option iterlim=3700; solve m using nlp min z;";
+        let Some(out) = solve(source) else {
+            return;
+        };
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"], 2, "{out}");
+        assert_eq!(s["solve_status"], 1);
+        assert!((s["objective"].as_f64().unwrap() - 0.000234335833).abs() < 1e-8);
+        let iterations = &out["state"]["models"]["m"]["results"]["iterusd"];
+        assert!(iterations.as_f64().unwrap() <= 3700.);
+    }
+
+    #[test]
+    fn a_fit_from_another_start_does_not_replace_a_better_one() {
+        // A bell curve with two equal unknowns. The search from the original
+        // point reaches a loss of 0.0078, the one from the middle of the
+        // bounds a loss of 1.85. Preserve the generating order of q:
+        // 0.45*ord(t)-0.15 rounds four points differently and IPOPT
+        // then accepts the worse optimum without ever reaching a retry.
+        let source = "set t/1*12/; parameter q(t),d(t) /1 0.275144, 2 0.741459, 3 1.436993,
+             4 1.56676, 5 1.247543, 6 0.656497, 7 0.22651, 8 0.052886, 9 0.008236,
+             10 0.000855, 11 4.8e-5, 12 3e-6/; q(t)=0.3+0.45*(ord(t)-1);
+             variables z,a,w,v,c,y(t); equations o,e,f,g(t); y.l(t)=d(t);
+             a.l=0.1054449723847426; w.l=0.8197151430106591; v.l=0.47862941006975435;
+             c.l=0.48456828140036534; w.lo=0; w.up=20; a.lo=-10; a.up=10;
+             o.. z=e=sum(t,sqr(y(t)-d(t))); e.. w=e=v; f.. v=e=w;
+             g(t).. y(t)=e=a*exp(-sqr(q(t)-v))+c;
+             model m/all/; solve m using nlp min z;";
+        let Some(out) = solve(source) else {
+            return;
+        };
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"], 2, "{out}");
+        assert!(s["objective"].as_f64().unwrap() < 0.01, "{out}");
+    }
+
+    #[test]
+    fn a_small_difference_in_loss_does_not_displace_the_original_fit() {
+        // The direct start gives 1.1514515913. Comparing after that search
+        // used to discard the original 1.1514502247 within the allowance
+        // for residuals. Keep the confirmed point from the original start.
+        let source = "set t/1*12/; parameter q(t),d(t) /1 0.085245, 2 0.244935, 3 0.583686,
+             4 0.86489, 5 0.83294, 6 0.535029, 7 0.268507, 8 0.056262, 9 0.012483,
+             10 0.001587, 11 0.000119, 12 8e-6/; q(t)=0.3+0.45*(ord(t)-1);
+             variables z,a,w,v,c,y(t); equations o,e,f,g(t); y.l(t)=d(t);
+             a.l=-0.16828328454512542; w.l=0.3489180276862114; v.l=0.04587286010376834;
+             c.l=0.6171456137644007;
+             o.. z=e=sum(t,sqr(y(t)-d(t))); e.. w=e=v; f.. v=e=w;
+             g(t).. y(t)=e=a*exp(-sqr(q(t)-v))+c;
+             model m/all/; option reslim=10; solve m using nlp min z;";
+        let Some(out) = solve(source) else {
+            return;
+        };
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"], 2, "{out}");
+        assert_eq!(s["solve_status"], 1);
+        assert!(s["objective"].as_f64().unwrap() < 1.1514503, "{out}");
     }
 
     #[test]
