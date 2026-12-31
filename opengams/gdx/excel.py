@@ -478,10 +478,18 @@ class _Formulas:
     _Unknown rather than guess.
     """
 
-    def __init__(self, sheets: dict[str, tuple[dict, dict]]) -> None:
+    def __init__(self, sheets: dict[str, tuple[dict, dict]], *, warning_limit: int | None = None) -> None:
         self.sheets = {k.lower(): v for k, v in sheets.items()}  # lower-case sheet name -> values, formulas
         self.failures: dict[tuple, str] = {}
+        self._warnings_left = warning_limit
         self.done: dict[tuple, Any] = {}  # (sheet, row, column) -> value, or _Unknown
+
+    def _warn(self, message: str, *args: Any) -> None:
+        if self._warnings_left is not None:
+            if not self._warnings_left:  # _read gives a count for the range
+                return
+            self._warnings_left -= 1
+        _log.warning(message, *args)
 
     def compute(self, sheet: str, cell: tuple[int, int]) -> Any:
         """The value of one cell, or _Unknown. Works through long chains of cells without recursion."""
@@ -508,7 +516,7 @@ class _Formulas:
             except _Missing as need:
                 cycle = next((dep for dep in need.args[0] if dep in active_set), None)
                 if cycle is not None:
-                    _log.warning(
+                    self._warn(
                         "gdxxrw: circular reference in formula at %s!%s (references %s!%s); reading as blank",
                         here[0], _a1(*here[1:]), cycle[0], _a1(*cycle[1:]),
                     )
@@ -517,15 +525,15 @@ class _Formulas:
                     stack.extend(need.args[0])
                     continue
             except _Failed as error:
-                _log.warning("gdxxrw: formula at %s!%s evaluated to %s", here[0], _a1(*here[1:]), error)
+                self._warn("gdxxrw: formula at %s!%s evaluated to %s", here[0], _a1(*here[1:]), error)
                 self.done[here] = str(error)
             except _Unknown as exc:
                 self.failures[here] = str(exc)
                 detail = f" ({exc})" if str(exc) else ""
-                _log.warning("gdxxrw: cannot compute formula at %s!%s%s; reading as blank", here[0], _a1(*here[1:]), detail)
+                self._warn("gdxxrw: cannot compute formula at %s!%s%s; reading as blank", here[0], _a1(*here[1:]), detail)
                 self.done[here] = _Unknown
             except (OpenGAMSError, OverflowError, RecursionError):  # also malformed references
-                _log.warning("gdxxrw: cannot compute formula at %s!%s; reading as blank", here[0], _a1(*here[1:]))
+                self._warn("gdxxrw: cannot compute formula at %s!%s; reading as blank", here[0], _a1(*here[1:]))
                 self.done[here] = _Unknown
             active_set.discard(here)
             if active and active[-1] == here:
@@ -1252,7 +1260,7 @@ class _Book:
                 stale = self._uncached(self._names[ws.title])
                 raw = {k: c.value for k, c in ws._cells.items() if c.value is not None}  # " " is not blank to a formula
                 sheets[ws.title.lower()] = (raw, {k: cells[k].value for k in stale if k in cells})
-            self._formulas = _Formulas(sheets)
+            self._formulas = _Formulas(sheets, warning_limit=5)
         return self._formulas
 
     def _uncached(self, part: str) -> set:
@@ -1415,20 +1423,31 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
     end_col = last_col or max(columns, default=left) + skip + 1
     if entry.kind == "par":
         used_rows, used_cols = set(rows), set(columns)
-        skipped = {}
+        skipped = []
+        numbers = []
+        after_gap = None
         for (r, c), value in sheet.values.items():
-            if (top <= r <= (end_row if rdim else top) and left <= c <= (end_col if cdim else left)
-                    and (r not in used_rows or c not in used_cols)):
-                skipped[_a1(r, c)] = _number(sheet.serials.get((r, c), value), book.epoch)
+            if last_row is None and rdim and r > end_row and c in used_cols:
+                if after_gap is None or r < after_gap:
+                    after_gap = r
+            elif (top <= r <= (end_row if rdim else top) and left <= c <= (end_col if cdim else left)
+                  and (r not in used_rows or c not in used_cols)):
+                number = _number(sheet.serials.get((r, c), value), book.epoch)
+                if number is not None:
+                    numbers.append(number)
+                    if len(skipped) < 5:
+                        skipped.append(_a1(r, c))
+        if after_gap is not None:
+            notes.notice(f"{book.display_name}: {entry.name}: stopped at empty rows on {sheet.name}. "
+                         f"Row {after_gap} is the first populated row not read. Give an end cell or increase skipEmpty.")
         if skipped:
-            numbers = [x for x in skipped.values() if x is not None and math.isfinite(x)]
             try:
-                total = f"{math.fsum(numbers):.15g}"
+                total = f"{math.fsum(x for x in numbers if math.isfinite(x)):.15g}"
             except OverflowError:
                 total = "outside numeric range"
             notes.notice(f"{book.display_name}: {entry.name}: missing row or column label on {sheet.name}. "
-                       f"Skipped {len(skipped)} value(s) at {', '.join(skipped)} (numeric sum {total}). "
-                       "Fill the missing labels or narrow the range.")
+                         f"Skipped {len(numbers)} value(s), first at {', '.join(skipped)} (numeric sum {total}). "
+                         "Fill the missing labels or narrow the range.")
         if not populated and not skipped:
             notes.notice(f"{book.display_name}: {entry.name}: no data in {sheet.name} at {_a1(row, col)}. Check the range.")
     missing = sorted(
@@ -1440,10 +1459,16 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
             reason = book._stale().failures.get((sheet.name.lower(), *cell))
             return f"{sheet.name}!{_a1(*cell)}" + (f" ({reason})" if reason else "")
 
-        message = (f"{book.display_name}: {entry.name}: {len(missing)} formula cell(s) without a stored result that "
-                   f"OpenGAMS cannot compute, first {', '.join(map(problem, missing))}. "
+        # A missing label can exclude the entire row or column from 'seen'.
+        required = [(r, c) for r, c in missing if (r, c) in seen
+                    or c in label_cols and any((r, j) in data for j in columns)
+                    or r in header_rows and any((i, c) in data for i in rows)]
+        stop = last_row is not None and bool(required)
+        affected = required if stop else missing
+        message = (f"{book.display_name}: {entry.name}: {len(affected)} formula cell(s) without a stored result that "
+                   f"OpenGAMS cannot compute, first {', '.join(map(problem, affected[:5]))}. "
                    "Recalculate and save the workbook in Excel.")
-        if last_row is not None:
+        if stop:
             raise OpenGAMSError(f"gdxxrw: {message}")
         notes.warn(f"{message} Uncomputed cells were read as blank.")
     if bad:
@@ -1899,13 +1924,12 @@ def _write_symbol(sheet: _SheetXml, old: Optional[_Book], entry: _Entry, symbol:
         clear = [(r, c) for r, c in sheet.content()
                  if row <= r <= (last_row or _MAX_ROW) and col <= c <= (last_col or _MAX_COL)
                  and (r, c) not in sheet.written]
-        if last_row is None:
-            extra = [(r, c) for r, c in clear if r > bottom or c > right]
-            if extra:
-                end = _a1(max(r for r, _ in clear), max(c for _, c in clear))
-                notes.warn(f"{target}: {sheet.name}!{_a1(row, col)}:{end} will clear {len(extra)} occupied "
-                           f"cell(s) outside {symbol.name}, including {_a1(*extra[0])}. "
-                           "Give both corners of the output range to protect other cells.")
+        extra = [(r, c) for r, c in clear if r > bottom or c > right]
+        if extra:
+            end = _a1(last_row or max(r for r, _ in clear), last_col or max(c for _, c in clear))
+            notes.warn(f"{target}: {sheet.name}!{_a1(row, col)}:{end} will clear {len(extra)} occupied "
+                       f"cell(s) outside {symbol.name}, including {_a1(*extra[0])}. "
+                       "Limit the output range to the table or choose a new sheet.")
         for r, c in clear:
             sheet.put(r, c, None)
     for j, column_fold in enumerate(columns):

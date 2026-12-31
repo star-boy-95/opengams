@@ -209,6 +209,25 @@ class ReadTests(_Excel):
         self.assertIn("no data", self.run_("gdxxrw in.xlsx par=p rng=S!A1:B2"))
         self.assertFails("gdxxrw in.xlsx par=p rng=Miss!A1", "Choose one of: S")
 
+    def test_empty_rows_and_unlabelled_totals(self):
+        self.book(S=[[None, "x"], ["a", 1], ["b", 2], [None, "=PRODUCT(B2:B3)"], [None, "memo"], ["c", 3]])
+        out = self.run_("gdxxrw in.xlsx par=p rng=S!A1:B5")
+        self.assertIn("S!B4", out)
+        self.assertNotIn("missing row", out)
+        self.assertEqual(self.gdx("in.gdx")["p"], {("a", "x"): 1, ("b", "x"): 2})
+        self.assertIn("Row 6 is the first populated row not read", self.run_("gdxxrw in.xlsx par=p rng=S!A1"))
+        self.book(S=[[None, "x"], ["=NOW()", 2]])
+        self.assertFails("gdxxrw in.xlsx par=p rng=S!A1:B2", "S!A2")
+
+    def test_warning_examples_are_limited_to_five(self):
+        self.book(S=[[None, "x"], ["a", 1]] + [[None, 2]] * 8)
+        out = self.run_("gdxxrw in.xlsx par=p rng=S!A1:B10")
+        self.assertIn("8 value(s), first at B3, B4, B5, B6, B7 (numeric sum 16)", out)
+        self.book(S=[[str(i), "=NOW()"] for i in range(8)])
+        out = self.run_("gdxxrw in.xlsx par=p rng=S!A1 rdim=1")
+        self.assertIn("8 formula cell(s)", out)
+        self.assertNotIn("B6", out + self.logs)
+
     def test_getting_started_trade_example(self):
         from pathlib import Path
 
@@ -463,6 +482,8 @@ class WriteTests(_Excel):
         for text in (log.output[0], generate_listing(ctx)):
             self.assertIn("out.xlsx", text)
             self.assertIn("Sheet!B2:J20 will clear 2", text)
+        book.save(self.path("out.xlsx"))
+        self.assertIn("Sheet!B2:J21 will clear 2", self.run_(command + ":J21"))
         result = openpyxl.load_workbook(self.path("out.xlsx"))
         self.assertEqual(result.active["A1"].value, "=1+2")
         self.assertIsNone(result.active["H8"].value)
