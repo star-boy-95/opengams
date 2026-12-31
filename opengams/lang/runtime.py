@@ -16,7 +16,7 @@ from fractions import Fraction
 from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import (
-    EvaluationError, ModelError, NotSupportedError, OpenGAMSError, ParseError, SourceError, naming, nesting
+    CallOptionError, EvaluationError, ModelError, NotSupportedError, OpenGAMSError, ParseError, SourceError, naming, nesting
 )
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.connect import run_block
@@ -1335,6 +1335,10 @@ class GAMSRuntime(Runtime, Loader):
                     # A bare redeclaration in a later run preserves the previous run's assignments.
                     if item.has_data or item.name in loaded or item.name not in self.ctx.applied_overrides:
                         declared[item.name] = item
+        if self.strict_overrides and (unknown := self.param_overrides.keys() - declared.keys()):
+            names = ", ".join(map(repr, sorted(unknown)))
+            available = ", ".join(sorted(declared)) or "(none)"
+            raise CallOptionError(f"Unknown parameter(s) in --param: {names}. Available parameters: {available}")
         for name, value in self.param_overrides.items():
             if name not in declared:
                 continue

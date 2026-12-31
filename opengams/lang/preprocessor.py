@@ -1264,8 +1264,7 @@ class Preprocessor:
             msg = _unquote(text[end:])
             if msg:
                 self.result.log.append(msg)
-                if not self.dry_run:
-                    logger.info("%s", msg)
+                logger.info("%s", msg)
             self.result.aborted_no_error = True
             for frame in self.frames:
                 frame.pos = len(frame.lines)
@@ -1350,8 +1349,7 @@ class Preprocessor:
     def _do_log(self, name: str, tag: str, text: str, end: int) -> None:
         message = _unquote(text[end:])
         self.result.log.append(message)
-        if not self.dry_run:
-            logger.info("%s", message)
+        logger.info("%s", message)
         self._emit("")
 
     def _do_funclibin(self, name: str, tag: str, text: str, end: int) -> None:
@@ -1529,7 +1527,7 @@ class Preprocessor:
         previous, opened = self.gdx_in, self.gdx_open["gdxin"]
         self.gdx_in, self.gdx_open["gdxin"] = None, True
         try:
-            if not self.dry_run or name == "declareAndLoad" and not self._file_pending(file):
+            if not self.dry_run:
                 path = self._find_file(file, extension=".gdx")
                 if path is None:
                     self._fail(f"${name} file not found: {file}")

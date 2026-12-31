@@ -130,7 +130,7 @@ class OutputTests(TempDirTest):
         self.assertIn("$call", err)
 
     def test_bad_parameter_cannot_replace_a_result(self):
-        self.model.write_text("$include data.inc\n$echo changed > marker\nexecute_unload 'out.gdx', tax;")
+        self.model.write_text("$include data.inc\nfile f /marker/; put f 'changed'; putclose;\nexecute_unload 'out.gdx', tax;")
         (self.root / "data.inc").write_text("$if set policy scalar tax /2/;")
         for name in ("marker", "out.gdx", "old.lst"):
             (self.root / name).write_text("old")
@@ -146,6 +146,25 @@ class OutputTests(TempDirTest):
         self.assertTrue(is_gdx(self.root / "out.gdx"))
         self.model.write_text("$declareAndLoad out.gdx\ndisplay tax;")
         self.assertEqual(run_cli("run", *args), (0, ""))
+
+    def test_override_uses_the_actual_compile_time_branch(self):
+        self.model.write_text("$call gams write.gms\n$ifThen exist x.gdx\n$declareAndLoad x.gdx\n"
+                              "$else\n$abort missing\n$endIf\nabort$(tax<>2) 'bad override';")
+        (self.root / "write.gms").write_text("scalar tax /1/; execute_unload 'x.gdx',tax;")
+        flags = ["--allow-exec", "--param", "tax=2"]
+        self.assertEqual(run_cli("run", str(self.model), *flags)[0], 0)
+        self.model.write_text("$call gams write.gms\n$include generated.inc\nabort$(tax<>2) 'bad override';")
+        (self.root / "write.gms").write_text("file f /generated.inc/; put f 'scalar tax /1/;'/; putclose;")
+        self.assertEqual(run_cli("run", str(self.model), *flags)[0], 0)
+        self.model.write_text("$call gams write.gms\n$ifThen exist absent.txt\nscalar a /1/;\n"
+                              "$else\nscalar b /1/;\n$endIf\nabort$(b<>2) 'bad override';")
+        for command in ("run", "check", "export"):
+            args = [command, str(self.model), "--allow-exec", "--param"]
+            extra = ["--format", "json"] if command == "export" else []
+            code, err = run_cli(*args, "a=2", *extra)
+            self.assertEqual(code, 2)
+            self.assertIn("Unknown parameter(s) in --param: 'a'", err)
+            self.assertEqual(run_cli(*args, "b=2", *extra)[0], 0)
 
     def test_gdx_extension_writes_binary_gdx(self) -> None:
         out = self.root / "out.gdx"

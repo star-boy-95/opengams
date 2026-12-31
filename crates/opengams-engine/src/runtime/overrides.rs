@@ -208,6 +208,29 @@ impl Runtime<'_> {
                 }
             }
         }
+        if self.options.strict_overrides {
+            let unknown = values
+                .keys()
+                .filter(|k| !declared.contains_key(k.as_str()))
+                .map(|k| format!("'{k}'"))
+                .collect::<Vec<_>>();
+            if !unknown.is_empty() {
+                let names = unknown.join(", ");
+                let available = if declared.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    declared.keys().copied().collect::<Vec<_>>().join(", ")
+                };
+                return Err(Diagnostic::new(
+                    "CallOptionError",
+                    0,
+                    0,
+                    format!(
+                        "Unknown parameter(s) in --param: {names}. Available parameters: {available}"
+                    ),
+                ));
+            }
+        }
         for (name, value) in values {
             if let Some(d) = declared.get(name.to_ascii_lowercase().as_str()) {
                 self.override_parameter(d, value)?;

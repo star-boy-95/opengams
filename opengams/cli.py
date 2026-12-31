@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from opengams._version import __version__
-from opengams.errors import OpenGAMSError, Terminated, naming
+from opengams.errors import CallOptionError, OpenGAMSError, Terminated, naming
 from opengams.gdx.context import unload
 from opengams.gdx.model import fold_label
 from opengams.gdx.ogdx import context_to_ogdx_dict, save_ogdx
@@ -154,29 +154,12 @@ def _source_options(args: argparse.Namespace, path: Path) -> dict[str, Any]:
             _call_option(ctx.options, name, value)
     return {
         "ctx": ctx,
+        "strict_overrides": True,
         "base_dir": str(base_dir),
         "filename": os.path.relpath(model, base_dir) if model.drive == base_dir.drive else str(model),
         "allow_exec": args.allow_exec,
         "gams_args": gams_args,
     }
-
-
-def _validate_param_overrides(rt: Runtime, source: str) -> None:
-    if not rt.param_overrides:
-        return
-    from opengams.lang.preprocessor import Preprocessor
-
-    # Resolve includes and conditionals without running $call, embedded code or file writes.
-    pre = Preprocessor(rt.base_dir, allow_exec=rt.allow_exec, dry_run=True, gams_args=rt.gams_args)
-    pre.run(source, rt.filename)
-    params = {name for name, kind in pre.symbols.kinds.items() if kind == "par"}
-    unknown = [name for name in rt.param_overrides if name not in params]
-    if unknown:
-        available = ", ".join(sorted(params)) or "(none)"
-        names_str = ", ".join(repr(n) for n in unknown)
-        raise OpenGAMSError(
-            f"Unknown parameter(s) in --param: {names_str}. Available parameters: {available}"
-        )
 
 
 def _check_output(output: Optional[str], model: Path) -> None:
@@ -212,13 +195,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
     need_stdout_listing = not args.json and not args.quiet
     listing = None
     source = read_source(str(path))
-    _validate_param_overrides(rt, source)
     try:
         if args.json or args.ogdx:
             ctx = rt.run_source(source)
             listing = generate_listing(ctx) if args.lst or need_stdout_listing else None
         else:
             listing, _ = rt.listing(source, bool(args.lst or need_stdout_listing))
+    except CallOptionError:
+        raise  # Keep the listing of the last run.
     except OpenGAMSError as exc:
         # What the Rust engine wrote before the error
         listing = getattr(exc, "listing", "") or listing or ""
@@ -253,7 +237,6 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
     rt = Runtime(check_only=True, param_overrides=_parse_param_overrides(args.param or []), **_source_options(args, path))
     source = read_source(str(path))
-    _validate_param_overrides(rt, source)
     if args.allow_exec:
         print("Check with --allow-exec can run compile-time commands such as $call and write files. "
               "Use a copy of the project.", file=sys.stderr)
@@ -287,7 +270,6 @@ def _cmd_export(args: argparse.Namespace) -> int:
         param_overrides=overrides,
         **_source_options(args, path),
     )
-    _validate_param_overrides(rt, source)
     if fmt == "json":
         ctx = rt.run_source(source)
         out_text = json.dumps(context_to_ogdx_dict(ctx), indent=2)
