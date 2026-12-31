@@ -347,7 +347,7 @@ impl<'a> Runtime<'a> {
 
     pub(crate) fn notice(&mut self, message: String) {
         if self.notices.insert(message.clone()) {
-            self.log.push(message);
+            self.log.keep(message, true);
         }
     }
 

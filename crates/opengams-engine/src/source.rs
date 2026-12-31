@@ -779,6 +779,11 @@ impl Frame {
 }
 
 impl Source {
+    /// The same about something that GAMS or the program may mean otherwise.
+    fn tell(&mut self, text: String) {
+        self.log.push(text.clone());
+        self.messages.keep(text, true);
+    }
     fn say(&mut self, text: String) {
         self.log.push(text.clone());
         self.messages.push(text);
@@ -844,7 +849,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 vars.gams.insert(key, v.clone());
             }
             if let Some(text) = call::notice(k, v)? {
-                result.say(text);
+                result.tell(text);
             }
             if let Some(name) = k.strip_prefix("--") {
                 vars.scoped.insert(name.to_ascii_lowercase(), v.clone());

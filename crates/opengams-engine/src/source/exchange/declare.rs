@@ -154,24 +154,65 @@ fn declarations<'a>(
 
 /// The declared symbols that a file has too, for $gdxLoadAll: "it compares
 /// the list of previous declared symbols with the symbols in the specified
-/// GDX file and loads all symbols that match". A set is declared before the
-/// symbols over it, so that this order loads it first.
+/// GDX file and loads all symbols that match". A set of the file may have the
+/// name of an alias here, as for $load. Sets are loaded before the symbols
+/// over them.
 pub(super) fn known(
-    src: &Source,
+    src: &mut Source,
     ctx: &Directive<'_>,
-    symbols: &[Symbol],
+    file: &mut gdx::Reader<std::fs::File>,
 ) -> Result<Vec<LoadItem>> {
     let program = parser::prefix(src)?;
     let mut rt = Runtime::new(&program, src, ctx.opts);
     rt.install_declarations()?;
+    let root = |item: &LoadItem| rt.root(&item.target.to_ascii_lowercase()).to_owned();
+    let alias = |item: &LoadItem| rt.aliases.contains_key(&item.target.to_ascii_lowercase());
+    let find = |name: &str| {
+        file.symbols
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
+    };
     let mut items = rt.symbols_in_order(true);
+    let places: HashMap<_, _> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| (item.target.to_ascii_lowercase(), i))
+        .collect();
     items.retain(|item| {
-        // An alias has no records of its own.
-        !rt.aliases.contains_key(&item.target.to_ascii_lowercase())
-            && symbols
-                .iter()
-                .any(|s| s.name.eq_ignore_ascii_case(&item.target))
+        // An alias in the file has no records of its own.
+        find(&item.target)
+            .is_some_and(|s| !alias(item) || s.kind != Kind::Alias && root(item) != "*")
     });
+    // The set under its own name counts more than one under an alias.
+    items.sort_by_key(alias);
+    let mut filled = HashMap::new();
+    let mut twice = Vec::new();
+    items.retain(|item| {
+        let first = filled
+            .entry(root(item))
+            .or_insert_with(|| item.target.clone());
+        if *first != item.target {
+            twice.push((first.clone(), item.target.clone(), root(item)));
+        }
+        *first == item.target
+    });
+    items.sort_by_key(|item| places.get(&root(item)).copied());
+    for (first, name, root) in twice {
+        let mut labels = |name: &str| {
+            let set = file.load(name, &[]).map_err(|why| ctx.fail(why))?;
+            Result::Ok(
+                set.records
+                    .into_iter()
+                    .map(|(key, _)| key)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        if labels(&first)? != labels(&name)? {
+            src.tell(format!(
+                "$gdxLoadAll: the set {name} of the file is left out, since it is an alias of {root} here, which is loaded from {first}"
+            ));
+        }
+    }
     Ok(items)
 }
 

@@ -160,9 +160,9 @@ impl DataFiles {
             if declare {
                 declared = Some(declare::from_file(source, &ctx, &temporary.file.symbols)?);
             } else if name == "gdxloadall" {
-                let items = declare::known(source, &ctx, &temporary.file.symbols)?;
+                let items = declare::known(source, &ctx, &mut temporary.file)?;
                 if items.is_empty() {
-                    source.say(format!(
+                    source.tell(format!(
                         "$gdxLoadAll: {file} has no symbol that is declared here"
                     ));
                     return Ok(tail);
@@ -301,7 +301,7 @@ impl DataFiles {
             load.read(&mut runtime, Records::File(input), &items)?;
             batch.labels = labels.spelling.split_off(batch.base);
         }
-        messages.into_iter().for_each(|text| source.say(text));
+        messages.into_iter().for_each(|text| source.tell(text));
         source.batches.push(batch);
         Ok(tail)
     }
@@ -371,7 +371,7 @@ pub(super) fn embedded(ctx: &Directive<'_>, source: &mut Source, block: &Block) 
         &items,
     )?;
     batch.labels = labels.spelling.split_off(batch.base);
-    messages.into_iter().for_each(|text| source.say(text));
+    messages.into_iter().for_each(|text| source.tell(text));
     source.env.extend(data.env);
     if !batch.entries.is_empty() {
         source.batches.push(batch);

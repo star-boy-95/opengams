@@ -829,6 +829,16 @@ class GdxAndEmbeddedTests(TreeCase):
         self.assertNotIn("f", ctx.params)
         ctx = load("Set i; Alias (i,ii); Variable x(i);\n$gdxLoadAll trnsport\nScalar n; n = sum(ii, x.up(ii) + x.l(ii));")
         self.assertEqual(ctx.params["n"].values[()], 13.0)
+        # A set of the file with the name of an alias here, as with $load
+        for declared in ("Set s, j; Parameter c(s,j); Alias (s,i);", "Set j; Set s; Alias (s,i); Parameter c(i,j);"):
+            with self.subTest(declared):
+                ctx = load(f"{declared}\n$gdxLoadAll trnsport\nScalar n; n = sum((i,j), c(i,j)) + 10*card(s);")
+                self.assertEqual(ctx.params["n"].values[()], 23.0)
+        run_gams("Sets i / a /, k / a, b /; execute_unload 'two.gdx', i, k;", base_dir=base, allow_file_io=True)
+        with self.assertLogs("opengams", "WARNING") as said:
+            ctx = load("Set i; Alias (i,k);\n$gdxLoadAll two.gdx\nScalar n; n = card(i);")
+        self.assertEqual(ctx.params["n"].values[()], 1.0)
+        self.assertIn("the set k of the file is left out, since it is an alias of i here", "\n".join(said.output))
         # The records outside of the domain are left out, as with $load
         self.assertEqual(load("Set i / a /, j; Parameter c(i,j);\n$onMulti\n$gdxLoadAll trnsport.gdx").params["c"].values,
                          {("a", "c"): 1.0, ("b", "d"): 2.0})
