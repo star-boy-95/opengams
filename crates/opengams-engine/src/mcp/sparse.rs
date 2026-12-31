@@ -1,6 +1,7 @@
 //! Sparse Gaussian elimination for Newton systems. A row is an ordered
 //! list, so fill-ins are appended without changing back-substitution order.
 use super::{Budget, Stop};
+pub(crate) mod dominant;
 mod members;
 use members::Members;
 use std::collections::BTreeMap;

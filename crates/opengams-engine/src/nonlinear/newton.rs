@@ -229,13 +229,32 @@ impl<'a> Equations<'a> {
                 *c = 1. / g;
             }
         }
+        let square = m == n && !self.damped;
+        // On large sparse systems dynamic pivot selection can fill most
+        // of a row. Try a fixed order only when the diagonal permits it.
+        let order = if square && n >= 1_000 {
+            sparse::dominant::order(&matrix)
+        } else {
+            None
+        };
         for (row, w) in matrix.iter_mut().zip(&row_scale) {
             for (j, g) in row.iter_mut() {
                 *g *= w * col_scale[*j];
             }
+        }
+        if let Some(order) = order
+            && let Some(factors) = sparse::dominant::factor(&matrix, &order, &self.budget)?
+        {
+            return Ok(Some(Linear {
+                factors,
+                row_scale,
+                col_scale,
+                square,
+            }));
+        }
+        for row in &mut matrix {
             row.retain(|&(_, g)| g != 0.);
         }
-        let square = m == n && !self.damped;
         if !square {
             let mut below = vec![Vec::new(); n];
             for (i, row) in matrix.iter_mut().enumerate() {
