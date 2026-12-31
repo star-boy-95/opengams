@@ -84,6 +84,7 @@ pub struct Runtime<'a> {
     pub(crate) told: crate::callback::Told,
     pub(crate) passes: usize,
     transfer: Option<Transfer>,
+    pub(crate) journal: Option<crate::journal::Journal>,
 }
 
 impl<'a> Runtime<'a> {
@@ -135,6 +136,7 @@ impl<'a> Runtime<'a> {
             told: Default::default(),
             passes: 0,
             transfer: None,
+            journal: None,
         }
     }
 

@@ -125,6 +125,11 @@ impl Grid {
         Ok(())
     }
 
+    /// How many solves can be at work in the background.
+    pub(crate) fn workers(&self) -> usize {
+        self.pool.as_ref().map_or(0, |p| p.limit)
+    }
+
     fn stop(&mut self, cancel: bool) -> Result<()> {
         if let Some(mut pool) = self.pool.take() {
             pool.close(cancel);

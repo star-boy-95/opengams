@@ -154,6 +154,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     try:
         source = read_source(str(path))
         if args.json or args.ogdx:
+            rt.keep_listing = bool(args.lst or need_stdout_listing)
             ctx = rt.run_source(source)
             listing = generate_listing(ctx) if args.lst or need_stdout_listing else None
             params: Collection[str] = ctx.params

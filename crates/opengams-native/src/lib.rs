@@ -14,6 +14,7 @@ mod library;
 pub mod memory;
 pub mod nonlinear;
 pub mod precise;
+pub mod turn;
 pub mod vector_math;
 pub mod zlib;
 

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
 import signal
 import sys
 import threading
+import time
 import traceback
 from queue import SimpleQueue
 
@@ -40,6 +42,14 @@ def receive(lines, folders):
     """Pass on the caller's messages. Without a caller, a job must not go on writing files."""
     while line := sys.stdin.buffer.readline():
         lines.put(line)
+    # As no_more_files() of the caller, which is gone
+    own = sys.argv[3]
+    with contextlib.suppress(OSError):
+        open(os.path.join(own, "stop"), "wb").close()
+        for _ in range(1000):
+            if not os.path.exists(os.path.join(own, "writing")):
+                break
+            time.sleep(0.005)
     for folder in folders:
         shutil.rmtree(folder, ignore_errors=True)
     os._exit(1)
