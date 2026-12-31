@@ -182,6 +182,9 @@ impl Builder<'_> {
         }
         let (op, a, b) = match predicate(&node.expr) {
             Some(Predicate::Not(a)) => {
+                if !self.varying[a] && !boolean(&rt.program.exprs[a].expr) {
+                    crate::arithmetic::not(self.numeric(rt, a, env)?, node.line)?;
+                }
                 let x = self.judge(rt, a, env, ops)?;
                 return Ok(Judged {
                     value: !x.value,

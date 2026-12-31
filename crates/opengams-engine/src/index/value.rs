@@ -4,7 +4,7 @@
 //! their original position, including random draws. A nested aggregate
 //! keeps its own plan from one tuple to the next.
 use super::{Domain, Env, Expr, Id, Op, Result, Runtime, Walk, accumulate, neutral, reads::Read};
-use crate::arithmetic::{binary, call, flag, neg, truth};
+use crate::arithmetic::{binary, call, neg, truth};
 use crate::error::Diagnostic;
 
 enum Instruction<'a> {
@@ -13,7 +13,7 @@ enum Instruction<'a> {
     Evaluate(Id),
     Aggregate(usize),
     Neg,
-    Not,
+    Not(usize),
     Binary(Op, usize),
     Call(&'a str, usize, usize),
     When(usize),
@@ -140,7 +140,7 @@ impl<'a> Value<'a> {
                 self.code.push(if matches!(node.expr, Expr::Neg(_)) {
                     Instruction::Neg
                 } else {
-                    Instruction::Not
+                    Instruction::Not(node.line)
                 });
             }
             Expr::Binary(Op::When, value, guard) => {
@@ -236,7 +236,9 @@ impl<'a> Value<'a> {
                 },
                 Instruction::Evaluate(id) => rt.eval(id, env)?,
                 Instruction::Aggregate(i) => self.aggregates[i].evaluate(rt, env)?,
-                Instruction::Not => flag(!truth(stack.pop().ok_or_else(invalid)?)),
+                Instruction::Not(line) => {
+                    crate::arithmetic::not(stack.pop().ok_or_else(invalid)?, line)?
+                }
                 Instruction::Neg => neg(stack.pop().ok_or_else(invalid)?),
                 Instruction::Binary(op, line) => {
                     let b = stack.pop().ok_or_else(invalid)?;

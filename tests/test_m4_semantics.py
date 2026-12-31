@@ -121,11 +121,23 @@ class SpecialValueTables(Case):
 
     def test_stored_specials_and_comparisons(self):
         run("""$onundf
-            Scalar a /na/, u /undf/;
-            abort$(not a or not u or not eps or not inf or not (-inf)) 'missing record';
+            Scalar a /na/, u /undf/, r /0/;
+            r$(a and u) = 1;
+            abort$(r <> 1 or not eps or not inf or not (-inf)) 'missing record';
             abort$(eps <> 0 or inf <= 5 or -inf >= 5) 'numeric comparison';
             abort$(not (a = na) or not (u = undf) or a = u) 'special equality';
         """)
+
+    def test_not_of_a_missing_value(self):
+        """The guide calls NA true, so "not NA" would be false; in published results of GAMS 32.2 (EUmod) it is true."""
+        for source in ("r = not a;", "r = bool_not(a);", "p(i)$(not q(i)) = 5;", "p(i) = 5$(not q(i));", "r = sum(i$(not q(i)), 1);"):
+            with self.subTest(source=source):
+                source = "Set i /1, 2/; Scalar a /na/, r; Parameter p(i), q(i) /1 na/;\n" + source
+                if RUST:
+                    with self.assertRaisesRegex(EvaluationError, "'not' of NA.*mapVal"):
+                        run(source)
+                else:  # the Python engine takes it as false without a word
+                    run(source)
 
     def test_report_only_available_node_counts(self):
         run("""

@@ -664,7 +664,7 @@ impl<'a> Runtime<'a> {
         match &node.expr {
             Expr::Number(x) => Ok(*x),
             Expr::Neg(x) => Ok(arithmetic::neg(self.eval(*x, env)?)),
-            Expr::Not(x) => Ok(flag(!truth(self.eval(*x, env)?))),
+            Expr::Not(x) => crate::arithmetic::not(self.eval(*x, env)?, node.line),
             Expr::Binary(Op::When, x, cond) => {
                 if truth(self.eval(*cond, env)?) {
                     self.eval(*x, env)
@@ -696,7 +696,7 @@ impl<'a> Runtime<'a> {
         }
         match (name, args) {
             ("$undf", _) => return Err(Diagnostic::eval(line, "UNDF needs $onUndf")),
-            ("bool_not", [a]) => return Ok(flag(!truth(self.eval(*a, env)?))),
+            ("bool_not", [a]) => return crate::arithmetic::not(self.eval(*a, env)?, line),
             (s, [a, b])
                 if (s.starts_with("bool_") || s.starts_with("rel_"))
                     && let Some((op, _)) =

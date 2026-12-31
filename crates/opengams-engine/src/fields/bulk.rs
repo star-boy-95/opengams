@@ -77,6 +77,9 @@ pub(super) fn prepare(
                 .map(|name| r.args.iter().position(|&a| index(rt, a) == Some(name)))
                 .collect::<Option<Vec<_>>>()?;
             let records: Box<dyn Iterator<Item = &Key>> = if let Some(p) = rt.params.get(&r.name) {
+                if p.values.values().any(|x| x.is_nan()) {
+                    return None;
+                }
                 Box::new(p.values.keys())
             } else {
                 Box::new(rt.set(&r.name)?.elements.keys())

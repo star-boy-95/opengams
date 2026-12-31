@@ -39,6 +39,20 @@ pub fn is_na(x: f64) -> bool {
 pub fn truth(x: f64) -> bool {
     x.to_bits() != 0
 }
+/// The guide calls every special value true. In published results of GAMS
+/// "not NA" is true as well, so nobody can say what a program expects.
+pub fn not(x: f64, line: usize) -> Result<f64> {
+    if x.is_nan() {
+        let what = if is_na(x) { "NA" } else { "UNDF" };
+        return Err(Diagnostic::eval(
+            line,
+            format!(
+                "'not' of {what} is not supported: the GAMS documentation and published results of GAMS contradict each other. Check mapVal(x) first: it is 5 for NA and 4 for UNDF"
+            ),
+        ));
+    }
+    Ok(flag(!truth(x)))
+}
 pub fn flag(b: bool) -> f64 {
     f64::from(b)
 }

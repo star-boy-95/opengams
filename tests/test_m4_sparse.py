@@ -200,6 +200,8 @@ class Oracle:
         if kind == "mem":
             return self.key(x[2], env) in self.sets[x[1]]
         if kind == "not":
+            if RUST and x[1][0] in ("ref", "bin", "neg") and math.isnan(self.eval(x[1], env)):
+                raise EvaluationError("'not' of a missing value", 0)
             return not self.truth(x[1], env)
         if kind == "dollar":
             return self.truth(x[2], env) and self.truth(x[1], env)
