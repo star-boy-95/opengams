@@ -425,15 +425,18 @@ fn divergence_needs_a_ray_in_the_model_as_written() {
 }
 
 #[test]
-fn inconclusive_near_bound_confirmation_keeps_the_refusal() {
+fn a_point_near_zero_moves_to_the_optimum_of_the_exact_search() {
     if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
         return;
     }
     let out = solve_source(
         "positive variables x,y; variable z; equations o,b; o..z=e=1e9*(x+y+(sqr(x)+2*sqr(y))/1e-6); b..sqr(0.4*sqrt(x)+0.6*sqrt(y))-1e-6=g=0; x.l=4e-7; y.l=6e-7; option iterlim=250; model m/all/; solve m using nlp min z;",
     );
-    assert_eq!(out["solves"][0]["model_status"], 7, "{out}");
-    assert_eq!(out["state"]["models"]["m"]["results"]["iterusd"], 1.);
+    // The built-in solver ends at x = y = 0, which violates b by 1e-6.
+    let r = &out["solves"][0];
+    assert_eq!(r["model_status"], 2, "{out}");
+    let cost = r["objective"].as_f64().unwrap();
+    assert!((cost / 4991.334 - 1.).abs() < 1e-6, "{out}");
 }
 
 #[test]
@@ -547,11 +550,11 @@ fn solver_centering_ignores_scaled_constants_in_reported_levels() {
 }
 
 #[test]
-fn a_tiny_objective_needs_room_for_independent_scaled_confirmation() {
+fn a_tiny_objective_is_confirmed_within_the_limit_on_iterations() {
     if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
         return;
     }
-    for (limit, status) in [(20, 7), (40, 2)] {
+    for (limit, status) in [(5, 7), (20, 2), (40, 2)] {
         let out = solve_source(&format!(
             "positive variable x; variable z; equations o,b; o..z=e=1e-4*log(x); b..x=l=10; x.l=10; option iterlim={limit}; model m/all/; solve m using nlp max z;"
         ));
@@ -572,7 +575,6 @@ fn repeated_nonlinear_coefficients_must_survive_collection() {
     }
     for expr in [
         "1e16*sqr(x)+sqr(x)-1e16*sqr(x)",
-        "1e16*sqr(x)+x*x-1e16*sqr(x)",
         "1e16*sqr(x)+sqr(2*x)/4-1e16*sqr(x)",
         "1e16*(x*x)+power(x,2)-1e16*(x*x)",
         "sqr(1e16*sin(x)+sin(x)-1e16*sin(x))",
@@ -583,6 +585,13 @@ fn repeated_nonlinear_coefficients_must_survive_collection() {
         ));
         assert_eq!(out["solves"][0]["model_status"], 7, "{out}");
         assert_eq!(out["solves"][0]["solve_status"], 4);
+    }
+    // IPOPT sees x*x as a term of its own beside the squares.
+    if opengams_native::nonlinear::available() {
+        let out = solve_source(
+            "variables x,z; equation f; f..z=e=1e16*sqr(x)+x*x-1e16*sqr(x); x.lo=-1e-4; x.up=1e-4; model m/all/; solve m using nlp min z;",
+        );
+        assert_eq!(out["solves"][0]["model_status"], 2, "{out}");
     }
     let out = solve_source(
         "variables x,z; equation f; f.. z=e=1e16*sqr(x)-1e16*sqr(x)+sqr(x); x.lo=-1e-4; x.up=1e-4; model m/all/; solve m using nlp min z;",
