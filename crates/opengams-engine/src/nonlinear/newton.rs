@@ -601,6 +601,16 @@ impl Steps {
         &self.linear.sizes
     }
 
+    /// How the equations repeat each other, from what the damped steps leave
+    /// of them: with these weights their slopes add up to zero.
+    pub(super) fn repeated(&self, residuals: &[f64]) -> Vec<f64> {
+        let mut weights = vec![0.; residuals.len()];
+        for (&i, w) in self.rows.iter().zip(&self.linear.row_scale) {
+            weights[i] = residuals[i] * w * w;
+        }
+        weights
+    }
+
     /// The step of every free column. A row without one has no say.
     pub(super) fn from(&self, residuals: &[f64]) -> Option<Vec<(usize, f64)>> {
         let values: Vec<_> = self.rows.iter().map(|&i| residuals[i]).collect();
