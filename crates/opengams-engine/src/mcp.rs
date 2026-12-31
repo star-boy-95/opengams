@@ -179,6 +179,16 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         };
     }
     if result.model_status == 1 && complementarity::rough(p, &result.primal) {
+        if let Some(at) = complementarity::without_specks(p, &result.primal)
+            && certificate::solved(p, &at)
+            && !complementarity::rough(p, &at)
+        {
+            return Ok(Solution {
+                solver: result.solver,
+                message: result.message,
+                ..finish(p, s, at, 1, result.iterations)?
+            });
+        }
         // The point does not count, so Newton's root may, as where the
         // search finds no point at all.
         if requested == "auto"
@@ -693,6 +703,54 @@ mod tests {
                 });
                 let status = &out["solves"][0]["model_status"];
                 assert!(*status != 1 && *status != 16, "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_market_without_trade_keeps_its_zero_in_large_units() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        // The search leaves a flow of 1e-12 to a market that buys nothing,
+        // beside flows of 1e7. In the last one it comes from a supplier that
+        // sells nothing else.
+        let far = "x.l(i,j)=1e6; s.l(i)=1e6; q.l(j)=1e6; ps.l(i)=20; pd.l(j)=30;";
+        for (suppliers, markets, seed, reserve, start) in [
+            (3, 6, 5654, "15,90", ""),
+            (2, 4, 2427, "15,90", ""),
+            (4, 3, 3785, "15,90", ""),
+            (5, 8, 50, "10,60", far),
+        ] {
+            let program = |unit: f64| {
+                format!(
+                    "set i /1*{suppliers}/, j /1*{markets}/; option seed={seed}, reslim=20;
+                     parameters a(i),b(i),c(j),d(j),t(i,j); a(i)=uniform(2,20);
+                     b(i)=uniform(0.1,1)/{unit:e}; c(j)=uniform({reserve});
+                     d(j)=uniform(0.5,1.5)/{unit:e}; t(i,j)=uniform(1,12);
+                     positive variables x(i,j),s(i),q(j),ps(i),pd(j);
+                     equations es(i),ed(j),fs(i),fd(j),fx(i,j);
+                     es(i).. s(i) =g= sum(j,x(i,j)); ed(j).. sum(i,x(i,j)) =g= q(j);
+                     fs(i).. a(i)+b(i)*s(i) =g= ps(i); fd(j).. pd(j) =g= c(j)-d(j)*q(j);
+                     fx(i,j).. ps(i)+t(i,j) =g= pd(j); model e /es.ps,ed.pd,fs.s,fd.q,fx.x/;
+                     {start} solve e using mcp;"
+                )
+            };
+            let demand = |unit: f64| {
+                let out = run(&Job {
+                    source: program(unit),
+                    ..Default::default()
+                });
+                let s = &out["solves"][0];
+                assert_eq!(s["model_status"], 1, "{unit} {out}");
+                let each = s["columns"].as_array().unwrap().iter();
+                let each = each.zip(s["primal"].as_array().unwrap());
+                each.filter(|(c, _)| c[0] == "q")
+                    .map(|(_, v)| v.as_f64().unwrap() / unit)
+                    .collect::<Vec<_>>()
+            };
+            for (a, b) in demand(1.).iter().zip(demand(1e6)) {
+                assert!((a - b).abs() < 1e-5, "{a} {b}");
             }
         }
     }

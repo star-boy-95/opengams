@@ -158,6 +158,43 @@ pub(crate) fn rough(p: &Problem, x: &[f64]) -> bool {
     newton::rough(p, x, binding(p, x))
 }
 
+/// The same point without what rounding left of a zero, as of the trade with
+/// a market that buys nothing. There a flow of 1e-12 is less than the last
+/// digit of the flows that it is added to, but large beside the other zeros
+/// in the balance of its own market. None if there is no such column. The
+/// caller checks the point like any other.
+pub(crate) fn without_specks(p: &Problem, x: &[f64]) -> Option<Vec<f64>> {
+    let each = p.rows.iter().map(|r| r.evaluate(x));
+    let rows: Vec<_> = each.collect::<Option<_>>()?;
+    let mut at = x.to_vec();
+    // What rounding elsewhere can leave of the columns that go to a bound.
+    let mut noise = std::collections::HashMap::new();
+    loop {
+        let before = noise.len();
+        for here in &rows {
+            let terms = || here.gradient.iter().filter(|(_, g)| **g != 0.);
+            let largest = terms().fold(0f64, |m, (&j, g)| m.max((g * x[j]).abs()));
+            let passed = terms().filter_map(|(j, g)| Some(g.abs() * noise.get(j)?));
+            let size = passed.fold(ulp(largest), f64::max);
+            for (&j, g) in terms() {
+                let v = &p.cols[j];
+                let near = |bound: &f64| (g * (x[j] - bound)).abs() < size;
+                if x[j] != v.lo
+                    && x[j] != v.up
+                    && !noise.contains_key(&j)
+                    && let Some(bound) = [v.lo, v.up].into_iter().find(near)
+                {
+                    at[j] = bound;
+                    noise.insert(j, size / g.abs());
+                }
+            }
+        }
+        if noise.len() == before {
+            return (before > 0).then_some(at);
+        }
+    }
+}
+
 /// The rows that must be zero at a point.
 pub(super) fn binding<'a>(p: &'a Problem, x: &'a [f64]) -> impl Iterator<Item = &'a Row> {
     let free = move |j: usize| p.cols[j].lo != p.cols[j].up;
