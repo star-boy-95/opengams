@@ -9,7 +9,9 @@ mod joint;
 mod restore;
 mod search;
 
-use super::{Candidate, Diagnostic, Primal, Problem, Result, Solution, Solve, System, TOL};
+use super::{
+    Candidate, Diagnostic, Instant, Primal, Problem, Result, Solution, Solve, System, TOL,
+};
 use std::f64::consts::SQRT_2;
 
 pub(super) const DENSE: usize = 2000;
@@ -19,8 +21,11 @@ pub(super) const STEPS: &str = "iteration limit";
 const LONG: &str = "it took too long";
 const MISSING: &str = "derivatives or a decomposition are missing";
 const LARGE: &str = "the matrix of the equations could not be factored";
+const MEET: &str = "the slopes of the equations vanish there";
 const COLUMNS: &str = "more than 2,000 variables";
 const FEW: usize = 50;
+/// Updates of one entry in a factorization that every model may take.
+const WORK: usize = 60_000_000;
 /// Most directions along two coupled columns after another solver.
 const COUPLED: usize = 2000;
 /// Most columns of an equation that defines one of them.
@@ -144,6 +149,26 @@ impl System {
             ))
         }
     }
+    /// Whether a factorization with so much work has to stop. Beyond `WORK`
+    /// all factorizations of the check of a point together may take as long
+    /// as the solve before it. Without a clock they stop there.
+    fn late(&self, work: usize, seconds: f64) -> bool {
+        self.remaining() == 0. || work > WORK && seconds >= self.before + self.checked
+    }
+
+    /// Factor a matrix for the check of a point.
+    fn factor(
+        &self,
+        size: usize,
+        entries: impl Iterator<Item = (usize, usize, f64)>,
+    ) -> Option<inertia::Factors> {
+        let (start, before) = (Instant::now(), self.factored.get());
+        let spent = || before + start.elapsed().as_secs_f64();
+        let found = inertia::factor(size, entries, |work| self.late(work, spent()));
+        self.factored.set(spent());
+        found
+    }
+
     /// Without LAPACK the check is not there. Otherwise it has failed.
     fn dense(&self, why: &str) -> Diagnostic {
         if opengams_native::dense::available() {
@@ -196,11 +221,16 @@ impl System {
         c: &Candidate,
         at: &Primal,
     ) -> Result<Minimum> {
+        self.checked = self.started.elapsed().as_secs_f64();
+        self.factored.set(0.);
         match self.descends(p, c, at) {
             // With enough equations the verdict rests on their slopes.
-            Ok(Minimum::Confirmed) if self.may_meet(c, at) => Ok(Minimum::Rejected(
-                "the slopes of the equations vanish, so other solutions can meet",
-            )),
+            Ok(Minimum::Confirmed) if self.may_meet(c, at) => {
+                self.unchecked = Some(MEET);
+                Ok(Minimum::Rejected(
+                    "the slopes of the equations vanish, so other solutions can meet",
+                ))
+            }
             // The solve ends with its limit and the program goes on.
             Err(_) if self.remaining() == 0. => {
                 self.unchecked = Some(TIME);
@@ -880,6 +910,87 @@ mod tests {
             assert!(matches!(found, Minimum::Confirmed), "{term}");
             assert_eq!(system.unchecked, expected, "{term} {searched}");
         }
+    }
+    #[test]
+    fn a_point_where_solutions_can_meet_has_a_reason() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        for (row, expected) in [("x*y", Some(MEET)), ("x+y", None)] {
+            let job = crate::Job {
+                source: format!(
+                    "variables x,y,s,z; equations o,a,b,c; o.. z=e=sqr(x)+sqr(y);
+                     a.. s=e=0; b.. s=e={row}; c.. x=e=y; model m/all/;"
+                ),
+                ..Default::default()
+            };
+            let input = crate::source::preprocess(&job).unwrap();
+            let program = crate::parser::parse(&input).unwrap();
+            let mut rt = crate::runtime::Runtime::new(&program, &input, &job.options);
+            rt.run().unwrap();
+            let s = Solve {
+                name: "m".into(),
+                line: 1,
+                kind: "nlp".into(),
+                objective: "z".into(),
+                maximize: false,
+            };
+            let (p, _) = crate::generate::generate(&rt, &s).unwrap();
+            let mut system = System::new(&p, &s).unwrap();
+            let n = p.cols.len();
+            let c = Candidate {
+                status: 0,
+                primal: vec![0.; n],
+                lower_dual: vec![0.; n],
+                upper_dual: vec![0.; n],
+                multipliers: vec![-1., 0., 0., 0.],
+                iterations: 1,
+                regularization: 0.,
+            };
+            let at = system.inspect(&p, &c.primal).unwrap().unwrap().at;
+            let found = system.local_minimum(&p, &c, &at).unwrap();
+            assert_eq!(matches!(found, Minimum::Confirmed), expected.is_none());
+            assert_eq!(system.unchecked, expected, "{row}");
+        }
+    }
+    #[test]
+    fn a_long_factorization_may_take_as_long_as_the_solve() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        let job = crate::Job {
+            source: "variables x,z; equation o; o.. z=e=sqr(x); model m/all/;".into(),
+            ..Default::default()
+        };
+        let input = crate::source::preprocess(&job).unwrap();
+        let program = crate::parser::parse(&input).unwrap();
+        let mut rt = crate::runtime::Runtime::new(&program, &input, &job.options);
+        rt.run().unwrap();
+        let s = Solve {
+            name: "m".into(),
+            line: 1,
+            kind: "nlp".into(),
+            objective: "z".into(),
+            maximize: false,
+        };
+        let (p, _) = crate::generate::generate(&rt, &s).unwrap();
+        let mut system = System::new(&p, &s).unwrap();
+        // Before, all factorizations of this check, and work.
+        for (solve, factored, work, stops) in [
+            (0., 9., WORK, false),
+            (0., 0., WORK + 1, true),
+            (100., 1., WORK + 1, false),
+            (100., 100., WORK + 1, true),
+        ] {
+            system.before = solve;
+            assert_eq!(
+                system.late(work, factored),
+                stops,
+                "{solve} {factored} {work}"
+            );
+        }
+        system.limit.seconds = 0.;
+        assert!(system.late(0, 0.));
     }
     #[test]
     fn a_flat_minimum_with_too_many_rows_for_the_check_is_named() {

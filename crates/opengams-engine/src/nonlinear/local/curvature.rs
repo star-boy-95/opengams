@@ -163,7 +163,7 @@ impl System {
             };
         }
         for _ in 0..2 {
-            let f = self.factor(at, face, t, h, &margin)?;
+            let f = self.factor_tangent(at, face, t, h, &margin)?;
             if f.negative != size - t.free {
                 return None;
             }
@@ -182,7 +182,7 @@ impl System {
         None
     }
 
-    fn factor(
+    fn factor_tangent(
         &self,
         at: &Primal,
         face: &Face,
@@ -207,7 +207,7 @@ impl System {
             None => (i, i, -m),
         });
         let entries = hessian.chain(jacobian).chain(diagonal);
-        inertia::factor(t.diagonal.len(), entries, || self.remaining() == 0.)
+        self.factor(t.diagonal.len(), entries)
     }
 
     /// Whether the candidate is a strict local minimum up to TOL. False

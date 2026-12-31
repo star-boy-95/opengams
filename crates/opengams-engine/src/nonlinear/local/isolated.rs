@@ -19,7 +19,7 @@
 //! x*y =e= 0 at the origin, the slopes vanish only at the origin itself,
 //! and a box that misses it looks regular. So a few Newton steps from
 //! the point have to end well inside a box.
-use super::{Candidate, Face, LARGE, Primal, System, TIME, TOL, inertia, signs};
+use super::{Candidate, Face, LARGE, Primal, System, TIME, TOL, signs};
 
 /// Half the width of the box relative to the columns. Beside a column of
 /// thousands, or one of 1e-6, the slopes change too much over a wide one.
@@ -134,7 +134,7 @@ impl System {
         let factor = |own: f64| {
             let diagonal = (0..n + m).map(move |i| (i, i, if i < n { WEAK * WEAK } else { own }));
             let slopes = slopes.iter().map(|&(i, k, g)| (n + i, k, g));
-            inertia::factor(n + m, slopes.chain(diagonal), || self.remaining() == 0.)
+            self.factor(n + m, slopes.chain(diagonal))
         };
         if factor(1.)?.negative == n {
             return Some(true);
@@ -274,7 +274,7 @@ impl System {
             let diagonal = (0..n + m).map(|i| (i, i, if i < n { margin } else { 1. }));
             let slopes = slopes.iter().map(|&(i, k, g)| (n + i, k, g));
             let entries = slopes.chain(diagonal);
-            let Some(f) = inertia::factor(n + m, entries, || self.remaining() == 0.) else {
+            let Some(f) = self.factor(n + m, entries) else {
                 return false;
             };
             let error = most(&f.error);
@@ -433,7 +433,7 @@ impl System {
         for _ in 0..2 {
             let diagonal = (0..n + m).map(|i| (i, i, if i < n { margin } else { 1. }));
             let entries = matrix.iter().copied().chain(diagonal);
-            let f = inertia::factor(n + m, entries, || self.remaining() == 0.)?;
+            let f = self.factor(n + m, entries)?;
             if f.negative != n {
                 return None;
             }
@@ -550,22 +550,27 @@ mod tests {
 
     #[test]
     fn a_check_of_the_slopes_without_an_answer_is_named() {
-        // Every x is in every equation, which is too much for n = 400.
-        for (n, seconds, expected) in [
-            (40, 60., None),
-            (40, 0., Some(TIME)),
-            (400, 600., Some(LARGE)),
+        for (seconds, slope, expected) in [
+            (60., 1., None),
+            (0., 1., Some(TIME)),
+            // No matrix with such an entry has factors.
+            (60., f64::NAN, Some(LARGE)),
         ] {
-            let source = format!(
-                "set i/1*{n}/; alias(i,j); variables z,x(i); equations o,a(i);
+            let source = "set i/1*40/; alias(i,j); variables z,x(i); equations o,a(i);
                  x.l(i)=1; o.. z=e=0;
-                 a(i).. sum(j,(1+mod(ord(i)*ord(j),7))*(x(j)-1))+{n}*10*(x(i)-1)=e=0"
-            );
-            let same = at_levels(&source, |system, c, at, face| {
+                 a(i).. sum(j,(1+mod(ord(i)*ord(j),7))*(x(j)-1))+400*(x(i)-1)=e=0";
+            let same = at_levels(source, |system, c, at, face| {
                 system.limit.seconds = seconds;
-                system.slopes_decide(&c.primal, at, face) && system.unchecked == expected
+                let at = Primal {
+                    levels: at.levels.clone(),
+                    tolerances: at.tolerances.clone(),
+                    values: at.values.clone(),
+                    jac: at.jac.iter().map(|g| g * slope).collect(),
+                    norms: at.norms.clone(),
+                };
+                system.slopes_decide(&c.primal, &at, face) && system.unchecked == expected
             });
-            assert_ne!(same, Some(false), "{n} {seconds}");
+            assert_ne!(same, Some(false), "{seconds} {slope}");
         }
     }
 
