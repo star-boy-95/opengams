@@ -48,20 +48,45 @@ fn number(value: f64, digits: usize, width: usize, acronyms: &[String]) -> Strin
     value.to_string()
 }
 
+/// How much of a listing the caller has already.
+#[derive(Debug, Default)]
+pub(crate) struct Shown {
+    header: bool,
+    solves: usize,
+    displays: display::Shown,
+}
+
 impl Runtime<'_> {
     pub(crate) fn listing_text(&self) -> String {
-        let mut output =
-            format!("{RULE}\nOpenGAMS 0.7.3   Open-Source General Algebraic Modeling System\n");
-        if !self.source.title.is_empty() {
-            let _ = writeln!(output, "Title: {}", self.source.title);
+        let [mut text, displays] = self.new_listing(&mut Shown::default());
+        text.push_str(&displays);
+        text
+    }
+
+    /// What has come to the solves and to the displays, which follow them.
+    pub(crate) fn new_listing(&self, shown: &mut Shown) -> [String; 2] {
+        let mut output = String::new();
+        if !shown.header {
+            shown.header = true;
+            let _ = writeln!(
+                output,
+                "{RULE}\nOpenGAMS 0.7.3   Open-Source General Algebraic Modeling System"
+            );
+            if !self.source.title.is_empty() {
+                let _ = writeln!(output, "Title: {}", self.source.title);
+            }
+            let _ = writeln!(output, "{RULE}");
         }
-        let _ = writeln!(output, "{RULE}");
-        output.push_str(&self.solve_listings);
-        if !self.displays.is_empty() {
-            output.push_str("\nE x e c u t i o n\n\n\n");
-            display::append(self, &mut output);
-        }
-        output
+        output.push_str(&self.solve_listings[shown.solves..]);
+        shown.solves = self.solve_listings.len();
+        let mut displays = String::new();
+        display::append(self, &mut shown.displays, &mut displays);
+        [output, displays]
+    }
+
+    /// A name as the program declares it.
+    pub(crate) fn spelled<'a>(&'a self, name: &'a str) -> &'a str {
+        self.program.names.get(name).map_or(name, String::as_str)
     }
 }
 

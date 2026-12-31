@@ -154,6 +154,7 @@ fn fit(text: String, width: usize, side: usize) -> String {
     format!("{}{}{}", " ".repeat(left), text, " ".repeat(gap - left))
 }
 
+#[derive(Clone)]
 pub(crate) enum Piece {
     Text(String),
     Page {
@@ -181,6 +182,7 @@ impl Piece {
     }
 }
 
+#[derive(Clone)]
 struct Run {
     row: usize,
     start: usize,
@@ -188,6 +190,7 @@ struct Run {
     pieces: Vec<Piece>,
     later: Vec<std::ops::Range<usize>>,
 }
+#[derive(Clone)]
 struct Area {
     lines: Vec<String>,
     row: usize,
@@ -311,6 +314,7 @@ pub(crate) enum OutputValue {
     Number(f64),
     Page,
 }
+#[derive(Clone)]
 pub(crate) struct Output {
     pub name: String,
     pub path: String,
@@ -728,6 +732,10 @@ impl Output {
         }
         self.count += 1;
         Ok(())
+    }
+    /// The file as it would be if it were closed now.
+    pub fn text(&self, line: usize) -> Result<String> {
+        self.clone().finish(line)
     }
     pub fn finish(&mut self, line: usize) -> Result<String> {
         self.page(line)?;

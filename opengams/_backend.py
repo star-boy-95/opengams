@@ -231,7 +231,7 @@ def run(rt, source, *, manage_targets=None, on_report=None, annual_retry=False):
     try:
         out = _attempt(
             rt, source, manage_targets, callbacks, talk=True, output="summary" if on_report else "detailed", packed=True,
-            annual_retry=annual_retry,
+            annual_retry=annual_retry, listing=rt.keep_listing,
         )
     except KeyboardInterrupt:
         from opengams.solvers.base import give_back_import_lock

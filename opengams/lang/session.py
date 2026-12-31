@@ -43,6 +43,7 @@ class Runtime:
         self.filename = filename
         self.ctx = ExecutionContext(base_dir=base_dir) if ctx is None else ctx
         self.ran_in_rust = False
+        self.keep_listing = False  # the caller wants one, so an error must bring what there is of it
         self.carry = None  # what the Rust engine needs besides ctx to go on with another program
         self.said_in_rust: list[str] = []  # messages shown by a run that Python starts again
         self.reads_in_rust: set[str] = set()  # the same as model_results_read

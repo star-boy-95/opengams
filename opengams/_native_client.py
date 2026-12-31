@@ -4,6 +4,7 @@ import atexit
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -25,6 +26,18 @@ def close():
 
 
 atexit.register(close)
+
+
+def no_more_files(temporary, seconds=5):
+    """Let the engine finish the file that it is writing, and start no other one. A drive that does not answer cannot
+    hold up the end for long."""
+    try:
+        open(os.path.join(temporary, "stop"), "wb").close()
+    except OSError:
+        return
+    end = time.monotonic() + seconds
+    while os.path.exists(os.path.join(temporary, "writing")) and time.monotonic() < end:
+        time.sleep(0.005)
 
 
 class Worker:
@@ -52,8 +65,12 @@ class Worker:
     def stop(self):
         try:
             with self.proc:
-                self.proc.kill()
-                self.proc.wait()
+                try:
+                    if self.proc.poll() is None:
+                        no_more_files(self.temporary)
+                finally:
+                    self.proc.kill()
+                    self.proc.wait()
         finally:
             shutil.rmtree(self.temporary, ignore_errors=True)
 
@@ -113,6 +130,76 @@ def _borrow(command):
             worker.stop()
 
 
+def _reason(code):
+    """What the exit code of the child says."""
+    if os.name == "nt":
+        name = {0xC0000005: "memory access violation", 0xC0000374: "damaged heap", 0xC00000FD: "stack overflow"}.get(code & 0xFFFFFFFF)
+        return f"exit code {code & 0xFFFFFFFF:#x}" + f", {name}" * bool(name)
+    if code < 0:
+        try:
+            return f"signal {-code}, {signal.Signals(-code).name}"
+        except ValueError:
+            pass
+    return f"exit code {code}"
+
+
+def _finish_puts(notes, folder):
+    """Write the put files that were open, as an ordinary error does. Their names, and those that failed."""
+    done, failed = [], []
+    for put in notes.get("puts", ()):
+        try:
+            text = Path(folder, put["text"]).read_bytes()[: put["size"]]
+            with open(put["path"], "ab" if put["append"] else "wb") as file:
+                file.write(text)
+            done.append(put["path"])
+        except OSError as exc:
+            failed.append(f"{put['path']} ({exc.strerror})")
+    return done, failed
+
+
+def crashed(code, folder):
+    """The error for a child that has ended before its reply. Before each solve it notes in the folder which
+    solve it is and what a caller would miss (journal.rs)."""
+
+    def read(name):
+        try:
+            return Path(folder, name).read_text(encoding="utf-8")
+        except OSError:
+            return ""
+
+    try:
+        notes = json.loads(read("solve.json").partition("\n")[0])
+    except ValueError:
+        notes = {}
+    reason = _reason(code)
+    text = "The Rust engine crashed"
+    if notes:
+        place = " ".join(filter(None, [f"line {notes['line']}", notes["file"] and f"of {notes['file']}"]))
+        solve = f"solve {notes['number']}: {notes['type'].upper()} model {notes['model']}, {place}"
+        text += f" while it solved in the background ({reason}). The last to start was {solve}" if notes["background"] else f" in {solve} ({reason})"
+    else:
+        text += f" ({reason})"
+    if code == -9:  # Linux does that to the process that needs most
+        text += ". Another program ended it, or the system did because memory ran out"
+    elif notes:
+        text += ". The fault is in OpenGAMS or a solver library (HiGHS, IPOPT, OpenBLAS), not in your program"
+    advice = [f"Try 'option {notes['type']} = {notes['instead']};' before the solve"] if notes.get("instead") else []
+    advice.append(("or set" if advice else "Set") + " OPENGAMS_BACKEND=python to run in Python")
+    text += ". " + ", ".join(advice)
+    if notes:
+        text += ". Numbers of very different size in one equation are a common cause: scale the model"
+    done, failed = _finish_puts(notes, folder)
+    if done:
+        text += f". Put files that were still open are written up to {'here' if notes['complete'] else 'shortly before'}: {', '.join(done)}"
+    if notes.get("lost"):
+        text += f". Put files that were still open and could not be kept: {', '.join(notes['lost'])}"
+    if failed:
+        text += f". Could not write {', '.join(failed)}"
+    error = OpenGAMSError(text)
+    error.listing = read("solves") + read("displays")
+    return error
+
+
 def request(command, payload, decode, host=None, say=None):
     """Run one job. ``host`` answers the engine's requests for commands and embedded code.
     ``say`` gets each message of the program at once, and whether it is a warning."""
@@ -129,9 +216,7 @@ def request(command, payload, decode, host=None, say=None):
             reply = host(json.loads(raw)["host"], ask)
             raw = worker.request(json.dumps(reply, allow_nan=False).encode())
         if not raw.endswith(b"\n"):
-            raise OpenGAMSError(
-                f"The Rust engine stopped unexpectedly (exit code {worker.proc.wait()}). Set OPENGAMS_BACKEND=python to run in Python."
-            )
+            raise crashed(worker.proc.wait(), Path(worker.temporary, "running"))
         reply = decode(raw)
     # A long run may have used much memory, and a new child costs little.
     if time.monotonic() - start > 1:
