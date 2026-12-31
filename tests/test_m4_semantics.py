@@ -5,10 +5,11 @@ import math
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from opengams import _backend, run_gams
-from opengams.cli import _parse_gams_args
+from opengams.cli import _parse_gams_args, _source_options, build_parser
 from opengams.errors import EvaluationError, NotSupportedError, OpenGAMSError, ParseError
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.model import NA, UNDF, GdxSymbol, is_eps, is_na
@@ -1482,9 +1483,23 @@ class MissingSemicolons(unittest.TestCase):
 
     def test_execute_tool_after_data(self):
         for data in ("scalar p /1/", "parameter p 'text'", "set p /a/", "table p(*,*)\n    a\nb   1"):
-            for word in ("executeTool", "executeTool.checkErrorLevel", "execute_unloaddi"):
-                with self.subTest(data=data, word=word), self.assertRaises(OpenGAMSError):
-                    run_gams(f"{data}\n{word} 'csvread x';")
+            for word, text in (("executeTool", "csvread"), ("executeTool.checkErrorLevel", "csvread"),
+                               ("execute.checkErrorLevel", "nothing"), ("execute_unloaddi", "(?i)execute_unloaddi|expected")):
+                with self.subTest(data=data, word=word):
+                    with self.assertRaisesRegex(OpenGAMSError, text if "Error" not in word or "Tool" in word else "(?i)exec") as caught:
+                        run_gams(f"{data}\n{word} 'csvread x'{', p' if 'unload' in word else ''};")
+                    self.assertNotIn("numeric", str(caught.exception))
+        # With data the word is a name, as before
+        self.assertEqual(run_gams("scalar p /1/\nexecuteTool 'quantity' /7/; scalar q; q = executeTool;").params["q"].get(()), 7)
+
+    @unittest.skipUnless(RUST, "new features are only in the Rust engine")
+    def test_a_tool_that_works_after_a_table(self):
+        head = "set s /i/; parameter b(s,s); b(s,s) = 0; table a(s,s)\n    i\ni   5"
+        for word in ("executeTool", "executeTool.checkErrorLevel"):
+            for end in ("", ";"):
+                with self.subTest(word=word, end=end):
+                    ctx = run_gams(f"{head}{end}\n{word} 'linalg.invert s a b';")
+                    self.assertAlmostEqual(ctx.params["b"].values[("i", "i")], 0.2)
 
     def test_a_program_that_ends_after_the_keyword(self):
         for word in ("if", "loop", "abort", "set", "scalar", "putclose", "execute", "function"):
@@ -1576,6 +1591,38 @@ class CommandLineOptions(unittest.TestCase):
             self.assertEqual(run_gams(loop, gams_args=_parse_gams_args(["forlim=2", "-forlim=6"])).params["n"].get(()), 5)
             with self.assertRaisesRegex(OpenGAMSError, "(?i)forlim"):
                 run_gams(loop, gams_args=_parse_gams_args(["-forlim=6", "forlim=2"]))
+
+    def test_the_folder_of_the_call(self):
+        """curDir (CDir) is the folder of the run; workDir (WDir) the one "where GAMS creates and reads files from by
+        default", which is curDir if it is not given. So another scenario is never read without a message."""
+        with tempfile.TemporaryDirectory() as root:
+            root = os.path.realpath(root)
+            for folder, demand in ((".", 1), ("base", 7), ("tax", 12), ("base/tax", 3)):
+                os.makedirs(os.path.join(root, folder), exist_ok=True)
+                with open(os.path.join(root, folder, "demand.inc"), "w") as handle:
+                    handle.write(f"scalar demand /{demand}/;")
+            with open(os.path.join(root, "m.gms"), "w") as handle:
+                handle.write("$include demand.inc\ndisplay demand;")
+            base, tax = os.path.join(root, "base"), os.path.join(root, "tax")
+
+            def demand(*options, extra=()):
+                args = build_parser().parse_args(["run", os.path.join(root, "m.gms"), *extra, *(f"--gams-arg={o}" for o in options)])
+                options = _source_options(args, Path(args.file))
+                return run_gams("$include demand.inc", **options).params["demand"].get(())
+
+            self.assertEqual(demand(), 1)
+            for name in ("curDir", "-curDir", "cDir", "-CDIR", "workDir", "wDir", "-wdir"):
+                with self.subTest(name=name):
+                    self.assertEqual(demand(f"{name}={tax}"), 12)
+            for one, two in (("curDir", "-curDir"), ("-curDir", "curDir"), ("curDir", "cDir"), ("wDir", "workDir")):
+                with self.subTest(one=one, two=two):
+                    self.assertEqual(demand(f"{one}={base}", f"{two}={tax}"), 12)
+            self.assertEqual(demand(f"curDir={base}", "workDir=tax"), 3)
+            self.assertEqual(demand(f"workDir={tax}", f"curDir={base}"), 12)
+            self.assertEqual(demand(f"--curDir={tax}"), 1)
+            with self.assertLogs("opengams", "WARNING") as said:
+                self.assertEqual(demand(f"workDir={tax}", extra=("--allow-exec",)), 12)
+            self.assertIn("GAMS runs them in curDir", "\n".join(said.output))
 
     def test_without_effect(self):
         self.assertIn("gdx=all.gdx has no effect in OpenGAMS; use --ogdx all.gdx", self.values({"gdx": "all.gdx"})[1])

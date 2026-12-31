@@ -223,6 +223,7 @@ pub(super) fn notice(name: &str, value: &str) -> Result<Option<String>> {
     let Some(key) = option(name) else {
         return Ok(None);
     };
+    let key = canonical(&key).to_owned();
     if ["s", "save", "fsave", "r", "restart"].contains(&key.as_str()) {
         return Err(Diagnostic::gap(
             0,

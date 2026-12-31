@@ -81,6 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A line `executeTool ...` directly after data without a semicolon is a statement again and not a further name of the data statement.
 - `$gdxLoadAll` stops, as `$load` does, if the file has something else than a set under the name of an alias, or a set under another name of the set of all labels. It left them out without a message.
 - Of two options of the GAMS call that set the same, the last one counts, also if they are written by different names such as `user1` and `u1` or `optcr` and `-optcr` (both engines).
+- The command line uses the folder given by `-curDir`, `cDir`, `workDir` and `wDir`, not only by `curDir`. Before, files of the folder of the program were read without a message.
 
 ## [0.7.3] - 2026-12-30
 

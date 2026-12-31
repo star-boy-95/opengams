@@ -95,10 +95,27 @@ def _parse_gams_args(raw_args: Optional[list[str]]) -> dict[str, str]:
     return args
 
 
+# "curDir (Synonym: CDir) sets the current working directory"; workDir (WDir) is "the directory where GAMS creates and
+# reads files from by default. If it is not specified, the working directory will be set to the directory curDir."
+_FOLDERS = {"curdir": "curdir", "cdir": "curdir", "workdir": "workdir", "wdir": "workdir"}
+
+
 def _source_options(args: argparse.Namespace, path: Path) -> dict[str, Any]:
     """Preprocessor options shared by run, check and export."""
     gams_args = _parse_gams_args(args.gams_arg)
-    base_dir = Path(next((v for k, v in reversed(gams_args.items()) if k.lower() == "curdir"), path.parent)).resolve()
+    given = {}  # the folders of the call, each by its last setting
+    for name, value in gams_args.items():
+        if not name.startswith("--") and (key := name.lstrip("-/").lower()) in _FOLDERS:
+            given[_FOLDERS[key]] = name, value
+    current = Path(given["curdir"][1] if "curdir" in given else path.parent).resolve()
+    base_dir = current
+    if "workdir" in given:
+        name, folder = given["workdir"]
+        base_dir = (current / folder).resolve()
+        gams_args[name] = str(base_dir)
+        if args.allow_exec and base_dir != current:
+            logging.getLogger("opengams").warning(
+                "%s=%s: OpenGAMS also runs the commands of $call and execute there; GAMS runs them in curDir", name, folder)
     model = path.parent.resolve() / path.name  # a link keeps its own name
     return {
         "base_dir": str(base_dir),

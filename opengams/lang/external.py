@@ -99,7 +99,7 @@ def _is_program(command: str, *names: str) -> bool:
 # GAMS options about the log, the listing and process folders, which have no meaning here
 _NO_EFFECT = frozenset("lo logoption lf logfile al appendlog ide errmsg errorlog pw pagewidth ps pagesize pc pagecontr "
                        "execerr maxprocdir lsttitleleftaligned license".split())
-_SHORT = {"o": "output", "wdir": "curdir", "workdir": "curdir", "sd": "scrdir", "ldir": "libincdir",
+_SHORT = {"o": "output", "cdir": "curdir", "wdir": "curdir", "workdir": "curdir", "sd": "scrdir", "ldir": "libincdir",
           **{f"u{n}": f"user{n}" for n in range(1, 6)}}
 _PASSED = frozenset(["curdir", "scrdir", "optdir", "libincdir", *(f"user{n}" for n in range(1, 6))])
 
