@@ -1018,6 +1018,65 @@ mod tests {
     }
 
     #[test]
+    fn only_the_rounding_of_a_constant_may_be_left_out() {
+        use Step::*;
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // sqr(x) + 1e10/3, and the same with a factor of 1/3 that has lost
+        // 1e-16 of it.
+        let row = |tail: &[Step]| {
+            let mut ops = vec![Column(0), Function("sqr")];
+            ops.extend(tail);
+            single_row(ops, 10.)
+        };
+        let third = [Number(1e10), Number(3.), Binary(Op::Div), Binary(Op::Add)];
+        let (p, mut t) = row(&third);
+        let tols = [1e-7];
+        let plain = unchanged(&p, &mut t, &[1.], Claim::Minimum(&tols));
+        assert_eq!(plain, Some(false));
+        let scaled = |p: &Problem, t: &mut Program| unchanged(p, t, &[1.], Claim::Scaled(&tols, 0));
+        assert_eq!(scaled(&p, &mut t), Some(true));
+        // Here the slope of x is lost, not a constant.
+        let slope = [
+            Number(1e10),
+            Binary(Op::Add),
+            Column(0),
+            Number(1.),
+            Number(1e-17),
+            Binary(Op::Add),
+            Number(1.),
+            Binary(Op::Sub),
+            Number(1e17),
+            Binary(Op::Mul),
+            Binary(Op::Mul),
+            Binary(Op::Add),
+        ];
+        let (p, mut t) = row(&slope);
+        assert_ne!(scaled(&p, &mut t), Some(true));
+    }
+
+    #[test]
+    fn a_rounded_base_of_a_variable_power_is_bounded() {
+        use Step::*;
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let rounded = vec![
+            Column(0),
+            Number(3.),
+            Binary(Op::Div),
+            Column(0),
+            Binary(Op::Pow),
+        ];
+        let (p, mut t) = single_row(rounded, 1e9);
+        let local = || Claim::Minimum(&[1e-6]);
+        assert_eq!(unchanged(&p, &mut t, &[2.], local()), Some(true));
+        // At 0 the base has no logarithm.
+        assert_ne!(unchanged(&p, &mut t, &[0.], local()), Some(true));
+    }
+
+    #[test]
     fn equivalent_spellings_of_a_shifted_square_still_cancel() {
         use Step::*;
         if !opengams_native::precise::available() {

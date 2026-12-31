@@ -1340,4 +1340,174 @@ mod tests {
         assert_ne!(s["model_status"], 2, "{s}");
         assert_eq!(s["solve_status"], 2, "{s}");
     }
+
+    /// An asset that is not held has no size of its own, and its price is
+    /// tiny beside a variance of 1e10.
+    #[test]
+    fn a_portfolio_with_empty_positions_does_not_depend_on_the_unit() {
+        for unit in [1e-3, 1., 1e3, 1e6, 1e9] {
+            let source = format!(
+                "Set i/1*4/; Alias(i,j); Parameters r(i)/1 0.02,2 0.05,3 0.09,4 0.12/, v(i)/1 0.1,2 0.2,3 0.3,4 0.5/;
+                 Positive Variable x(i); Variable z; Equations o,b,m;
+                 o.. z =e= sum((i,j), v(i)*v(j)*(0.3 + 0.7$sameas(i,j))*x(i)*x(j));
+                 b.. sum(i, x(i)) =e= {unit:e}; m.. sum(i, r(i)*x(i)) =g= 0.105*{unit:e};
+                 x.l(i) = {unit:e}/4; Model q/all/; Solve q using nlp minimizing z;"
+            );
+            let Some(s) = solve(&source) else { return };
+            assert_eq!(s["model_status"], 2, "{unit:e}: {s}");
+            // Two assets have to reach the return: x3 + x4 = 1 and
+            // 0.09*x3 + 0.12*x4 = 0.105.
+            let x = levels(&s);
+            for (x, right) in x[1..].iter().zip([0., 0., 0.5, 0.5]) {
+                assert!((x / unit - right).abs() < 1e-6, "{unit:e}: {s}");
+            }
+        }
+    }
+
+    /// Consumption in thousands makes the utility c**(-3) as small as 1e-9,
+    /// and the constant beside it is all that is left of the objective.
+    #[test]
+    fn utility_with_a_constant_does_not_depend_on_the_unit() {
+        for unit in [1., 1e3, 1e6] {
+            let source = format!(
+                "Set t/1*30/; Positive Variable c(t); Variable w; Equations o,b;
+                 o.. w =e= sum(t, 0.95**(ord(t)-1)*(c(t)**(-3) - 1)/(-3));
+                 b.. sum(t, c(t)*1.03**(1-ord(t))) =e= 40*{unit:e};
+                 c.lo(t) = 1e-3*{unit:e}; c.l(t) = {unit:e};
+                 Model m/all/; Solve m using nlp maximizing w;"
+            );
+            let Some(s) = solve(&source) else { return };
+            assert_eq!(s["model_status"], 2, "{unit:e}: {s}");
+            let growth = (0.95f64 * 1.03).powf(0.25);
+            for pair in levels(&s)[1..].windows(2) {
+                let error = pair[1] / pair[0] / growth - 1.;
+                assert!(error.abs() < 1e-7, "{unit:e}: {pair:?}");
+            }
+        }
+    }
+
+    /// Deviations of a few basis points make a loss near 1e-9, which is
+    /// below every tolerance of a solver.
+    #[test]
+    fn a_tiny_quadratic_loss_is_minimized() {
+        let source = "Set t/1*12/; Variables x(t),i(t),loss; Equations o,e(t);
+            o.. loss =e= sum(t, 0.99**ord(t)*(sqr(x(t)) + 0.5*sqr(i(t))));
+            e(t).. x(t) =e= 0.8*x(t-1) - 0.5*i(t) + 1e-4$(ord(t)=1);
+            i.lo(t) = -1; i.up(t) = 3e-5; Model m/all/; Solve m using nlp minimizing loss;";
+        let Some(s) = solve(source) else { return };
+        assert_eq!(s["model_status"], 2, "{s}");
+        let columns = s["columns"].as_array().unwrap();
+        let x = levels(&s);
+        let at = |name: &str, t: &str| {
+            let place = |c: &Value| c[0] == name && c[1][0] == t;
+            x[columns.iter().position(place).unwrap()]
+        };
+        // The rate is at its limit first. In the last period its slope is
+        // 0.5*i = 0.5*x.
+        assert_eq!(at("i", "1"), 3e-5, "{s}");
+        assert!((at("x", "1") - 8.5e-5).abs() < 1e-14, "{s}");
+        assert!(at("x", "12") > 0., "{s}");
+        assert!((at("i", "12") / at("x", "12") - 1.).abs() < 1e-6, "{s}");
+    }
+
+    /// Here IPOPT alone uses all of its time. The proof for a plan this
+    /// long must not need the dense search either.
+    #[test]
+    fn a_long_plan_in_a_tiny_unit_is_solved_within_the_limits() {
+        for unit in [1., 1e-8] {
+            let source = format!(
+                "Set t/1*300/; Positive Variable c(t); Variables k(t),w; Equations o,b(t),e;
+                 o.. w =e= {unit:e}*sum(t, 0.95**(ord(t)-1)*c(t)**(-1))/(-1);
+                 b(t)$(ord(t)<card(t)).. k(t+1) =e= 1.03*k(t) + 3*{unit:e} - c(t);
+                 e.. sum(t$(ord(t)=card(t)), 1.03*k(t) + 3*{unit:e} - c(t)) =g= 0;
+                 k.fx('1') = 24*{unit:e}; c.lo(t) = 1e-4*{unit:e}; c.l(t) = 3*{unit:e}; k.l(t) = 24*{unit:e};
+                 Model m/all/; Solve m using nlp maximizing w;"
+            );
+            let started = std::time::Instant::now();
+            let Some(s) = solve(&source) else { return };
+            assert_eq!(s["model_status"], 2, "{unit:e}: {}", s["message"]);
+            assert!(started.elapsed().as_secs() < 50, "{unit:e}");
+            let growth = (0.95f64 * 1.03).sqrt();
+            let columns = s["columns"].as_array().unwrap();
+            let c = columns.iter().zip(levels(&s));
+            let c: Vec<_> = c.filter(|(c, _)| c[0] == "c").map(|(_, x)| x).collect();
+            for pair in c.windows(2) {
+                let error = pair[1] / pair[0] / growth - 1.;
+                assert!(error.abs() < 1e-6, "{unit:e}: {pair:?}");
+            }
+        }
+    }
+
+    /// A balanced table in single units: one of its totals follows from the
+    /// others, and no level of 1e11 has a digit at 1e-6.
+    #[test]
+    fn a_table_with_a_dependent_total_is_balanced_in_every_unit() {
+        for unit in [1., 1e6, 1e11] {
+            let source = format!(
+                "Set i/1*3/; Alias(i,j); Table a(i,j)
+                       1   2   3
+                   1   4   1   3
+                   2   2   5   1
+                   3   1   2   6;
+                 Parameters r(i)/1 9,2 8,3 10/, k(j)/1 8,2 9,3 10/;
+                 Positive Variable x(i,j); Variable z; Equations o,row(i),col(j);
+                 o.. z =e= sum((i,j), x(i,j)*log(x(i,j)/({unit:e}*a(i,j))) - x(i,j));
+                 row(i).. sum(j, x(i,j)) =e= {unit:e}*r(i); col(j).. sum(i, x(i,j)) =e= {unit:e}*k(j);
+                 x.lo(i,j) = 1e-6*{unit:e}; x.l(i,j) = {unit:e}*a(i,j);
+                 Model m/all/; Solve m using nlp minimizing z;"
+            );
+            let Some(s) = solve(&source) else { return };
+            assert_eq!(s["model_status"], 2, "{unit:e}: {s}");
+            // x(i,j) = a(i,j)*u(i)*v(j)
+            let x = levels(&s);
+            let a = [4., 1., 3., 2., 5., 1., 1., 2., 6.];
+            let share: Vec<_> = x[1..].iter().zip(a).map(|(x, a)| x / a / unit).collect();
+            for (i, j) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+                let ratio = share[0] * share[3 * i + j] / (share[3 * i] * share[j]);
+                assert!((ratio - 1.).abs() < 1e-6, "{unit:e}: {share:?}");
+            }
+        }
+    }
+
+    /// Prices that grow without limit belong to no optimum. The rows
+    /// x*y = 0 and x = y meet in one point, where both have no slope left.
+    #[test]
+    fn prices_that_run_off_confirm_nothing() {
+        for unit in [1., 1e-8] {
+            let source = format!(
+                "Variables x,y,z; Equations o,a,b; o.. z =e= x + 2*y;
+                 a.. x*y =e= 0; b.. x =e= y; x.lo=-{unit:e}; x.l=0.3*{unit:e}; y.l=0.2*{unit:e};
+                 Model m/all/; Solve m using nlp minimizing z;"
+            );
+            let Some(s) = solve(&source) else { return };
+            if s["model_status"] == 2 {
+                let x = levels(&s);
+                assert!(
+                    x[1..].iter().all(|v| v.abs() < 1e-6 * unit),
+                    "{unit:e}: {s}"
+                );
+            }
+        }
+    }
+
+    /// Nothing is left to choose here. That other solutions are not near
+    /// can only be shown in units in which the quantities are not all 0.
+    #[test]
+    fn a_tiny_economy_without_a_choice_is_confirmed() {
+        for unit in [1., 1e-4, 1e-8] {
+            let source = format!(
+                "Positive Variables x,l,p,c; Variable u; Equations make,work,pay,use,o;
+                 make.. x =e= l**0.6*(2*{unit:e})**0.4; work.. l =e= 0.6*p*x; pay.. p*x =e= 3*{unit:e};
+                 use.. c =e= 0.9*x; o.. u =e= c/{unit:e};
+                 x.lo=1e-6*{unit:e}; l.lo=1e-6*{unit:e}; p.lo=1e-6;
+                 x.l=2*{unit:e}; l.l=2*{unit:e}; p.l=1; c.l=2*{unit:e};
+                 Model m/all/; Solve m using nlp maximizing u;"
+            );
+            let Some(s) = solve(&source) else { return };
+            assert_eq!(s["model_status"], 2, "{unit:e}: {s}");
+            let made = 1.8f64.powf(0.6) * 2f64.powf(0.4);
+            let u = s["objective"].as_f64().unwrap();
+            assert!((u / (0.9 * made) - 1.).abs() < 1e-8, "{unit:e}: {s}");
+        }
+    }
 }
