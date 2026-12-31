@@ -615,18 +615,83 @@ impl System {
 /// Whether a point of another solver satisfies the equations, both as they
 /// are written and with the coefficients that a solver sees.
 pub(crate) fn as_written(p: &Problem, s: &Solve, x: &[f64]) -> Result<bool> {
-    let mut system = System::new(p, s)?;
-    let Some(check) = system.inspect(p, x)? else {
-        return Ok(false);
-    };
-    if !check.collected || !check.written? {
-        return Ok(false);
+    Ok(System::new(p, s)?.holds(p, x)?.is_some())
+}
+
+/// The part of a column by which IPOPT may end beside a bound that holds it.
+const BESIDE: f64 = 1e-7;
+/// A price this many times the distance to the bound says that it holds.
+const HELD: f64 = 1e3;
+
+impl System {
+    /// The values at a point that satisfies all rows, as written and with
+    /// the coefficients that a solver sees.
+    fn holds(&mut self, p: &Problem, x: &[f64]) -> Result<Option<Primal>> {
+        let Some(check) = self.inspect(p, x)? else {
+            return Ok(None);
+        };
+        if !check.collected || !check.written? {
+            return Ok(None);
+        }
+        let same = if p.rows.iter().all(|r| r.sense == "n" || r.affine.is_some()) {
+            !crate::proof::changed(p, x)?
+        } else {
+            let claim = Claim::Minimum(&check.at.tolerances);
+            quadratic::unchanged(p, &mut self.graph, x, claim) == Some(true)
+        };
+        Ok(same.then_some(check.at))
     }
-    if p.rows.iter().all(|r| r.sense == "n" || r.affine.is_some()) {
-        return Ok(!crate::proof::changed(p, x)?);
+}
+
+/// IPOPT ends at 4e-9 or -5e-11 where a bound of zero holds a column. A
+/// program that goes on with these levels, as in a share or in $x.l(i),
+/// needs the bound itself. All rows are checked again there, and the prices
+/// have to fit there as well. Beside zero in x*log(x) they do not.
+fn at_bounds(p: &Problem, s: &Solve, mut found: Solution) -> Solution {
+    if found.model_status != 2
+        || (found.primal.len(), found.reduced.len()) != (p.cols.len(), p.cols.len())
+        || found.duals.len() != p.rows.len()
+    {
+        return found;
     }
-    let claim = Claim::Minimum(&check.at.tolerances);
-    Ok(quadratic::unchanged(p, &mut system.graph, x, claim) == Some(true))
+    let c = local::reported(p, s, &found);
+    let mut x = c.primal.clone();
+    for (j, v) in p.cols.iter().enumerate().skip(1) {
+        for (bound, price) in [(v.lo, c.lower_dual[j]), (v.up, c.upper_dual[j])] {
+            let distance = (x[j] - bound).abs();
+            if distance <= BESIDE * bound.abs().max(1.) && price > HELD * distance {
+                x[j] = bound;
+            }
+        }
+    }
+    if x != c.primal
+        && let Ok(mut system) = System::new(p, s)
+        && let Some(levels) = system.levels_with(p, &c, &x)
+    {
+        (found.primal, found.levels) = (x, levels);
+    }
+    found
+}
+
+impl System {
+    /// The levels of the rows if they and the prices of a candidate also
+    /// hold at x, a point beside it.
+    fn levels_with(&mut self, p: &Problem, c: &Candidate, x: &[f64]) -> Option<Vec<f64>> {
+        let mut before = vec![0.; self.problem.jacobian.len()];
+        if !self.graph.jacobian(&c.primal, &mut before) {
+            return None;
+        }
+        let at = self.holds(p, x).ok()??;
+        let mut change = vec![0.; x.len()];
+        let mut size = vec![1f64; x.len()];
+        for ((&[i, j], new), old) in self.problem.jacobian.iter().zip(&at.jac).zip(before) {
+            let (price, j) = (c.multipliers[i as usize], j as usize);
+            change[j] += price * (new - old);
+            size[j] = size[j].max((price * old).abs());
+        }
+        let fits = change.iter().zip(size).all(|(d, s)| d.abs() <= TOL * s);
+        fits.then_some(at.levels)
+    }
 }
 
 // A free row contributes no constraint to IPOPT. An undefined value at
@@ -1167,6 +1232,25 @@ mod tests {
             maximize: false,
         };
         (crate::generate::generate(&rt, &s).unwrap().0, s)
+    }
+
+    #[test]
+    fn a_column_that_a_bound_holds_ends_at_the_bound() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source:
+                "set i /1*5/; parameter a(i) /1 -1, 2 0.4, 3 0.5, 4 -0.2, 5 9/; variables x(i),z;
+                x.lo(i)=0; x.up('5')=0.3; x.l(i)=0.2; equations s,o; s.. sum(i,x(i))=e=1;
+                o.. z=e=sum(i,sqr(x(i)-a(i)))+exp(x('2'))/10; model m/all/; option nlp=ipopt;
+                solve m using nlp min z;"
+                    .into(),
+            ..Default::default()
+        });
+        let x = &out["solves"][0]["primal"];
+        assert_eq!(out["solves"][0]["model_status"], 2, "{out}");
+        assert_eq!([&x[1], &x[4], &x[5]], [0., 0., 0.3], "{x}");
     }
 
     #[test]

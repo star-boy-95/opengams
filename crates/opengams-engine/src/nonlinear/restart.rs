@@ -48,6 +48,17 @@ pub(crate) fn solve_with_restarts(
     named: bool,
     targets: Option<IpoptTolerances>,
 ) -> Result<Solution> {
+    let found = searched(p, s, second, named, targets)?;
+    Ok(super::at_bounds(p, s, found))
+}
+
+fn searched(
+    p: &Problem,
+    s: &Solve,
+    second: super::Second,
+    named: bool,
+    targets: Option<IpoptTolerances>,
+) -> Result<Solution> {
     let started = Instant::now();
     if named {
         let first = general(p, s, second, targets)?;
