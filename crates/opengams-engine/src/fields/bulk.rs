@@ -1,7 +1,7 @@
 //! Sparse defaults for constant assignments over whole domains. Their
 //! representation is observable, including explicit base values kept as
 //! exceptions. See Field.cover and _blanket in the 0.6.3 interpreter.
-use super::{Fields, LEVEL, LOWER, SCALE, UPPER};
+use super::{Fields, LEVEL, LOWER, UPPER};
 use crate::arithmetic::neg;
 use crate::ast::{Expr, Id, Key, Reference};
 use crate::error::{Diagnostic, Result};
@@ -43,7 +43,6 @@ pub(super) fn prepare(
     if plan.axes.is_empty()
         || target.args.len() != f.domain.len()
         || plan.axes.len() != target.args.len()
-        || (which == Some(SCALE) && f.discrete() && target.attr == "scale")
     {
         return None;
     }

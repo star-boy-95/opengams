@@ -227,15 +227,6 @@ impl Runtime<'_> {
                 f.clear(n);
             }
         } else if let Some(n) = f.which(name, attr, line)? {
-            if attr == "scale" && f.discrete() && f.values[n].values().any(|v| *v == f64::INFINITY)
-            {
-                return Err(Diagnostic::eval(
-                    line,
-                    format!(
-                        "{name}.scale: a binary or integer variable has no scale factor, and .prior = inf, which shares its place, relaxes it. Use .prior"
-                    ),
-                ));
-            }
             f.clear(n);
         } else {
             return Err(Diagnostic::eval(

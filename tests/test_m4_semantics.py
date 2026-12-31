@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from opengams import run_gams
+from opengams import _backend, run_gams
 from opengams.errors import EvaluationError, OpenGAMSError
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.model import NA, UNDF, GdxSymbol, is_eps, is_na
@@ -15,6 +15,8 @@ from opengams.reporting.listing import generate_listing
 from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.registry import DEFAULT_REGISTRY
 from opengams.studio.server import handle_export_request, handle_run_request
+
+RUST = _backend.select()[1] is not None  # the engine of run_gams here
 
 INF = math.inf
 
@@ -867,16 +869,16 @@ class BranchingPriority(Case):
     def test_infinity_relaxes(self):
         for head, expected in (("x.prior = inf;", 0.5), ("x.prior = inf;  x.prior = 1;", 0.0),
                                ("x.prior = inf;  option clear = x.prior;", 0.0), ("x.prior = 3;  m.priorOpt = 1;", 0.0),
-                               ("x.scale = 5;", 0.0), ("Binary Variable x / prior inf /;", 0.5)):
+                               ("Binary Variable x / prior inf /;", 0.5)):
             with self.subTest(head=head):
                 self.expect(run(self.CAP.format(head=head)), r=expected)
 
     def test_values_by_element(self):
         ctx = run("Set i / a, b /;  Integer Variable x(i) / b.prior 4 /;  Variable z;  Equation o;\n"
                   "o.. z =e= sum(i, x(i));  x.up(i) = 1.5;  x.prior('a') = inf;  Model m / all /;\n"
-                  "Solve m using mip max z;\nScalar r, a, b, s;  r = z.l;  a = x.prior('a');  b = x.prior('b');\n"
-                  "s = x.scale('b');  display x.prior;")
-        self.expect(ctx, r=2.5, a="INF", b=4.0, s=4.0)
+                  "Solve m using mip max z;\nScalar r, a, b;  r = z.l;  a = x.prior('a');  b = x.prior('b');\n"
+                  "display x.prior;")
+        self.expect(ctx, r=2.5, a="INF", b=4.0)
         self.assertEqual(ctx.displays[-1].data, {("a",): math.inf, ("b",): 4.0})
 
     def test_gdx_keeps_it_in_the_field_of_scale(self):
@@ -905,6 +907,15 @@ class BranchingPriority(Case):
                      "x.prior = inf;  option clear = x.scale;", "$ondotscale\nx = inf;"):
             with self.subTest(text=text), self.assertRaisesRegex(EvaluationError, "Use .prior"):
                 run("Binary Variable x;\n" + text)
+
+    @unittest.skipUnless(RUST, "the Python engine takes .scale of a discrete variable as its priority")
+    def test_scale_is_no_other_name(self):
+        """UG_Variables, "Variable Attributes": .scale is "Only applicable for continuous variables"."""
+        for text in ("Binary Variable x;  x.scale = 5;", "Integer Variable x;  Scalar r;  r = x.scale;",
+                     "Binary Variable x / scale 5 /;", "Integer Variable x;  display x.scale;",
+                     "Integer Variable x;  option clear = x.scale;", "Variable x;  x.scale = 5;  Binary Variable x;"):
+            with self.subTest(text=text), self.assertRaisesRegex(EvaluationError, "Use .prior"):
+                run(text)
 
 
 # ---------------------------------------------------------------------------

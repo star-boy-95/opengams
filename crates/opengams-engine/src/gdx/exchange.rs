@@ -182,6 +182,11 @@ impl<R: Read + Seek> Reader<R> {
                     "{source}.prior: only binary and integer variables have a branching priority"
                 ));
             }
+            if suffix == "scale" && matches!(symbol.subtype.as_str(), "binary" | "integer") {
+                return Err(format!(
+                    "{source}.scale: a binary or integer variable has no scale factor. Use .prior for its branching priority"
+                ));
+            }
             if kind != Kind::Parameter {
                 return Err(format!(
                     "{source}.{suffix} can only be loaded into a parameter, not {target}"
