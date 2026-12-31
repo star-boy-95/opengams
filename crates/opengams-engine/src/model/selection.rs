@@ -211,7 +211,7 @@ impl Solver {
         constants: &crate::proof::Decisions,
     ) -> Result<Solution> {
         #[cfg(feature = "native")]
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         p.ipopt = self.ipopt.clone();
         let mut result = constants.solve(p, |model, bad| self.candidate(stmt, model, bad))?;
         result.describe_integer_solution();

@@ -4,8 +4,8 @@
 use super::{Attempt, Claim, Diagnostic, Problem, Result, Solution, Solve, System, quadratic};
 use crate::IpoptTolerances;
 use crate::auglag::{ObjectiveScale, Offsets};
+use crate::clock::Instant;
 use crate::error::decided;
-use std::time::Instant;
 
 pub(super) struct Decision {
     pub result: Solution,

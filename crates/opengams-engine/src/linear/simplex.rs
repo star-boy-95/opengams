@@ -4,13 +4,13 @@ mod form;
 mod tableau;
 use crate::arithmetic::compensated;
 use crate::ast::Solve;
+use crate::clock::Instant;
 use crate::error::{Diagnostic, Result};
 use crate::generate::Problem;
 use crate::rational::Q;
 use crate::results::Solution;
 use form::Form;
 use num_traits::ToPrimitive;
-use std::time::Instant;
 use tableau::{Budget, Stop, Tableau};
 
 pub(super) fn levels(p: &Problem, x: &[f64]) -> Option<Vec<f64>> {

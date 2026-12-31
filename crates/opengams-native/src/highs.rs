@@ -85,7 +85,7 @@ static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(super) fn run(p: &Linear, limits: &Limits) -> Result<Candidate> {
     #[cfg(not(has_highs_thread_scheduler))]
-    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _turn = crate::turn::wait(|| TURN.lock()).unwrap_or_else(|e| e.into_inner());
     load(p, limits)?.execute()
 }
 
@@ -100,14 +100,14 @@ pub(super) struct Loaded {
 impl Loaded {
     pub(super) fn new(p: &Linear, limits: &Limits) -> Result<Self> {
         #[cfg(not(has_highs_thread_scheduler))]
-        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = crate::turn::wait(|| TURN.lock()).unwrap_or_else(|e| e.into_inner());
         load(p, limits)
     }
 
     /// The caller has checked the length and the order of the bounds.
     pub(super) fn solve(&mut self, lower: &[f64], upper: &[f64]) -> Result<Candidate> {
         #[cfg(not(has_highs_thread_scheduler))]
-        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = crate::turn::wait(|| TURN.lock()).unwrap_or_else(|e| e.into_inner());
         assert!(lower.len() == self.columns && upper.len() == self.columns);
         // SAFETY: the model has this many columns, at least one, and the
         // library copies both arrays.

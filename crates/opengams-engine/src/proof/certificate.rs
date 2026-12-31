@@ -19,12 +19,12 @@ pub(crate) use tight::agree;
 
 use super::decimal;
 use super::{Exact, Q, rational, small, violates};
+use crate::clock::Instant;
 use crate::generate::Problem;
 use crate::results::Solution;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
-use std::time::Instant;
 
 type Line = BTreeMap<usize, Q>;
 
@@ -914,7 +914,7 @@ impl Certificate {
                 None => doubtful = true,
             }
         }
-        let start = std::time::Instant::now();
+        let start = crate::clock::Instant::now();
         let budget = p.options.get("reslim").copied().unwrap_or(60.).min(1.);
         if self.small_problem
             && self.strict

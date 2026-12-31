@@ -21,6 +21,7 @@ mod verify;
 
 use crate::arithmetic::compensated as sum;
 use crate::ast::Solve;
+use crate::clock::Instant;
 use crate::error::{Diagnostic, Result, decided};
 use crate::generate::Column;
 use crate::generate::{Problem, Row};
@@ -32,7 +33,6 @@ pub(crate) use offsets::Offsets;
 pub(crate) use refine::escape_plateau;
 use stationarity::Movement;
 pub(crate) use stationarity::least_squares;
-use std::time::Instant;
 use units::{Coordinates, Point};
 pub(crate) use units::{ObjectiveScale, ObjectiveUnits, Sizes, change_units, large_units};
 

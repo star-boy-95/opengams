@@ -426,7 +426,7 @@ pub(super) fn again(
     if steps < 1. || seconds <= 0. {
         return Ok(None);
     }
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let left_out = decided(following(p, s, seconds))?.unwrap_or_default();
     let seconds = seconds - started.elapsed().as_secs_f64();
     if left_out.is_empty() || seconds <= 0. {

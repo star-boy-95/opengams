@@ -31,7 +31,7 @@ pub(crate) enum Stop {
 }
 
 pub(crate) struct Budget {
-    started: std::time::Instant,
+    started: crate::clock::Instant,
     seconds: f64,
     limit: i32,
     pub(crate) iterations: i32,
@@ -39,7 +39,7 @@ pub(crate) struct Budget {
 impl Budget {
     pub(crate) fn new(seconds: f64, limit: i32) -> Self {
         Self {
-            started: std::time::Instant::now(),
+            started: crate::clock::Instant::now(),
             seconds,
             limit,
             iterations: 0,
@@ -226,7 +226,7 @@ fn newton_root(p: &Problem, line: usize, start: &[f64]) -> Option<(Vec<f64>, i32
 
 /// The solution as the solvers leave it.
 pub(crate) fn search(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let fallback = requested == "auto" && opengams_native::nonlinear::available();
     let direct = requested == "ipopt" || fallback && p.rows.len() > 500;
     let seconds = p.options.get("reslim").copied().unwrap_or(60.);
@@ -294,7 +294,7 @@ fn general(
     p: &Problem,
     s: &Solve,
     x: Vec<f64>,
-    started: std::time::Instant,
+    started: crate::clock::Instant,
     budget: Budget,
     (direct, fallback): (bool, bool),
 ) -> Result<Solution> {
