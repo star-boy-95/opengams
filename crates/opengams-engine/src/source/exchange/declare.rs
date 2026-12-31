@@ -109,7 +109,9 @@ fn declarations<'a>(
         let name = s.name.to_ascii_lowercase();
         for d in domain(s) {
             let key = d.to_ascii_lowercase();
-            if key != "*" && !roots.contains_key(&key) && rt.set(&key).is_none() {
+            let universe = rt.root(&key) == "*";
+            let known = universe || roots.contains_key(&key) || rt.set(&key).is_some();
+            if !known && !(s.kind == Kind::Set && s.domain.len() == 1 && key == name) {
                 return Err(ctx.fail(format!(
                     "$declareAndLoad: unknown or circular domain {} of {}",
                     quoted(d),
@@ -173,7 +175,9 @@ pub(super) fn from_file(
             let indices = if s.domain.is_empty() {
                 String::new()
             } else {
-                format!("({})", s.domain.join(","))
+                // A set that is its own domain has any label.
+                let own = s.kind == Kind::Set && s.domain[0].eq_ignore_ascii_case(name);
+                format!("({})", if own { "*".into() } else { s.domain.join(",") })
             };
             let description = s
                 .description
@@ -263,6 +267,53 @@ mod tests {
         }
         let result = execute("scalar p;\n$declareAndLoad 'FOLDER/test$data'");
         assert_eq!(result["error"]["line"], 2, "{result}");
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_set_over_itself_and_aliases_of_the_universe() {
+        let folder = std::env::temp_dir().join(format!("og-declare-own-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let mut i = Symbol::new("i", Kind::Set, vec!["i".into()]);
+        i.records = vec![(vec![0], Value::Text(String::new()))];
+        let mut u = Symbol::new("u", Kind::Alias, vec![]);
+        u.alias_of = Some("*".into());
+        let mut p = Symbol::new("p", Kind::Parameter, vec!["i".into(), "u".into()]);
+        p.records = vec![(vec![0, 1], Value::Number(2.))];
+        let execute = |symbols, head: &str| {
+            let dataset = Dataset {
+                labels: vec!["a".into(), "b".into()],
+                symbols,
+                acronyms: vec![],
+            };
+            fs::write(
+                folder.join("own.gdx"),
+                gdx::encode(&dataset, false).unwrap(),
+            )
+            .unwrap();
+            run(&Job {
+                source: format!(
+                    "{head}\n$declareAndLoad '{}'\nscalar r; r=sum((i,u),p(i,u));",
+                    folder.join("own.gdx").to_string_lossy()
+                ),
+                options: Options {
+                    io_root: Some(folder.canonicalize().unwrap()),
+                    ..Default::default()
+                },
+            })
+        };
+        for (symbols, head) in [
+            (vec![p.clone(), i.clone(), u.clone()], ""),
+            (vec![p.clone(), i.clone()], "alias (*,u);"),
+            (vec![p, i, u], "set i; alias (*,u);"),
+        ] {
+            let out = execute(symbols, head);
+            assert_eq!(
+                out["state"]["params"]["r"]["records"][0][1],
+                json!(2.),
+                "{head}: {out}"
+            );
+        }
         fs::remove_dir_all(folder).unwrap();
     }
 

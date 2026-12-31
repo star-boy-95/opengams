@@ -55,6 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With the Rust engine, the solver message says again if another solver than the requested one ran, and warnings go through Python's `logging` as warnings. The warnings for very small numbers after `$onDigit` and for a second `$else` were missing.
 - After a run in the Rust engine, equations written from Python (`save_ogdx`, GDX) had extra records without any value.
 - If a `Model` statement fails in the Rust engine, the caller no longer finds some of its models declared.
+- `$declareAndLoad` (Rust engine) accepts a set that is its own domain in the file, and domains that are aliases of the universal set.
 
 ## [0.7.3] - 2026-12-30
 
