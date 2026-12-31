@@ -12,7 +12,7 @@ use crate::proof::certificate::{
 use crate::rational::Q;
 use crate::results::Solution;
 use crate::scaling::Scales;
-use num_traits::ToPrimitive;
+use num_traits::{ToPrimitive, Zero};
 use opengams_native::Session;
 use std::time::Instant;
 
@@ -226,7 +226,7 @@ impl Search {
         let trial = self.violations.as_mut()?;
         let mut all: Bounds = trial.p.cols.iter().map(|v| (v.lo, v.up)).collect();
         all[1..=bounds.len()].copy_from_slice(bounds);
-        if trial.positive(&all).is_some() {
+        if trial.positive(&all, self.exact).is_some() {
             return Some(());
         }
         // Rounded prices prove nothing beside a column without a bound.
@@ -241,13 +241,21 @@ impl Search {
 pub(super) fn infeasible(p: &Problem, s: &Solve) -> Option<()> {
     let mut trial = violations(p, s)?;
     let bounds: Bounds = trial.p.cols.iter().map(|v| (v.lo, v.up)).collect();
-    trial.positive(&bounds)
+    trial.positive(&bounds, false)
 }
 
 impl Relaxation {
-    fn positive(&mut self, bounds: &[(f64, f64)]) -> Option<()> {
-        let out = self.solve(bounds)?;
-        (out.model_status == 1 && self.program.lower_bound(&out.duals)? > 0.).then_some(())
+    fn positive(&mut self, bounds: &[(f64, f64)], exact: bool) -> Option<()> {
+        let out = self.solve(bounds).filter(|out| out.model_status == 1)?;
+        let bound = self.program.lower_bound(&out.duals);
+        if bound.is_some_and(|b| b > 0.) {
+            return Some(());
+        }
+        // Rounded prices leave a rest on a column without a bound. In a
+        // cycle such as u1 < u2 < u1 only exact ones cancel.
+        let least = out.objective.filter(|z| exact && *z > 0.)?;
+        let cert = Certificate::new(&self.p, false, least)?;
+        (cert.bound(&out)? > Q::zero()).then_some(())
     }
 }
 
@@ -356,6 +364,24 @@ mod tests {
                  equations o,l(i),e(i); o..z=e=sum(i,f(i)*y(i)+c(i)*q(i)+7000*h(i));
                  l(i)..q(i)=l=sum(j,d(j))*y(i); e(i)..h(i)=e=h(i-1)+q(i)-d(i);
                  model m/all/; option optcr=0.01; solve m using mip min z;"
+            );
+            assert_eq!(statuses(&source), [1], "{seed}");
+        }
+    }
+
+    #[test]
+    fn a_cycle_of_columns_without_a_bound_is_proven_infeasible() {
+        // Tours without a cycle beside the first city. The orders u have
+        // no upper bound, and only the exact prices of a cycle cancel.
+        for seed in [1, 2, 3, 4, 5, 6] {
+            let source = format!(
+                "set i/1*5/; alias(i,j); parameter c(i,j); option seed={seed};
+                 c(i,j)=uniformint(20,300); c(i,i)=1000; positive variable u(i);
+                 binary variable x(i,j); variable z; equations o,a(i),b(j),s(i,j);
+                 o..z=e=sum((i,j),c(i,j)*x(i,j)); a(i)..sum(j,x(i,j))=e=1;
+                 b(j)..sum(i,x(i,j))=e=1;
+                 s(i,j)$(ord(i)>1 and ord(j)>1 and ord(i)<>ord(j))..u(i)-u(j)+5*x(i,j)=l=4;
+                 model m/all/; solve m using mip min z;"
             );
             assert_eq!(statuses(&source), [1], "{seed}");
         }
