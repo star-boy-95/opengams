@@ -539,9 +539,11 @@ impl System {
                 );
             }
             self.weak = false;
-            let bounded = self
-                .dual_bound(c, &at.values, &at.jac)
-                .is_some_and(|gap| gap <= TOL);
+            // A fixed objective is the same at every feasible point.
+            let bounded = p.cols[0].lo == p.cols[0].up
+                || self
+                    .dual_bound(c, &at.values, &at.jac)
+                    .is_some_and(|gap| gap <= TOL);
             // The bound knows the rows as floats compute them.
             if !bounded || separable::rounded_cost(p, c) > TOL {
                 let table = separable::Table::new(p, self);
@@ -993,6 +995,12 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
     if found.is_none() {
         found = system.minimum_in_units(p, s, &mut c)?;
     }
+    if c.status == 1
+        && p.cols[0].lo == p.cols[0].up
+        && decided(as_written(p, s, &c.primal))? == Some(true)
+    {
+        forget_prices(&mut c, s);
+    }
     let undefined = c.status == 0 && undefined_free_row(p, &c.primal);
     let (model_status, solve_status, levels) = if let Some(levels) = found {
         (2, 1, levels)
@@ -1062,6 +1070,21 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
     Ok(result)
 }
 
+/// Every feasible point of a fixed objective is as good, which prices of
+/// zero show. So it does not matter that the solver ended with rough ones.
+fn forget_prices(c: &mut Candidate, s: &Solve) {
+    c.multipliers.fill(0.);
+    c.lower_dual.fill(0.);
+    c.upper_dual.fill(0.);
+    let objective = if s.maximize {
+        &mut c.upper_dual
+    } else {
+        &mut c.lower_dual
+    };
+    objective[0] = 1.;
+    c.status = 0;
+}
+
 /// Marginals are derivatives of the objective in the model's own sense.
 fn solution(
     p: &Problem,
@@ -1126,6 +1149,55 @@ mod tests {
         assert_eq!(out["solves"][0]["solve_status_code"], 6, "{out}");
         assert_eq!(out["solves"][0]["message"], TOO_FEW);
     }
+    /// A model from its source, to be minimized over z.
+    pub(super) fn generated(source: &str) -> (Problem, Solve) {
+        let job = Job {
+            source: format!("{source} model m/all/;"),
+            ..Default::default()
+        };
+        let input = crate::source::preprocess(&job).unwrap();
+        let program = crate::parser::parse(&input).unwrap();
+        let mut rt = crate::runtime::Runtime::new(&program, &input, &job.options);
+        rt.run().unwrap();
+        let s = Solve {
+            name: "m".into(),
+            line: 1,
+            kind: "nlp".into(),
+            objective: "z".into(),
+            maximize: false,
+        };
+        (crate::generate::generate(&rt, &s).unwrap().0, s)
+    }
+
+    #[test]
+    fn a_feasible_point_of_a_fixed_objective_needs_no_prices() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for (level, want) in [(3., true), (3.01, false)] {
+            let (p, mut s) = generated(&format!(
+                "variables z,x,y; equations o,a,b; z.fx=0; x.l=2; y.l={level};
+                 o.. z=e=0*x; a.. x*y=e=6; b.. sqr(x)*y=e=6*x;"
+            ));
+            for maximize in [false, true] {
+                s.maximize = maximize;
+                let mut system = System::new(&p, &s).unwrap();
+                let mut c = Candidate {
+                    status: 1,
+                    primal: p.cols.iter().map(|v| v.initial).collect(),
+                    lower_dual: vec![7.; p.cols.len()],
+                    upper_dual: vec![0.; p.cols.len()],
+                    multipliers: vec![5.; p.rows.len()],
+                    iterations: 1,
+                    regularization: 0.,
+                };
+                forget_prices(&mut c, &s);
+                let verdict = system.verify(&p, &mut c, None);
+                assert_eq!(matches!(verdict, Ok((2, 1, _))), want, "{level}");
+            }
+        }
+    }
+
     #[test]
     fn dependent_balances_do_not_leave_the_optimum_to_rounding() {
         if !ipopt::available() || !opengams_native::precise::available() {
