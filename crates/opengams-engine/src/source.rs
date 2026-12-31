@@ -361,15 +361,20 @@ impl Variables {
                             }
                             name
                         }
-                        ("gams", k) if self.gams.contains_key(k) => self.gams[k].clone(),
+                        ("gams", k) if let Some(value) = call::value(&self.gams, k) => {
+                            value.clone()
+                        }
                         ("gams", k)
                             if listed(
-                                "docfile gdx restart save user1 user2 user3 user4 user5 lp mip rmip nlp dnlp cns mcp qcp miqcp rmiqcp minlp rminlp mpec rmpec emp",
+                                "docfile gdx jobtrace jt restart save user1 user2 user3 user4 user5 lp mip rmip nlp dnlp cns mcp qcp miqcp rmiqcp minlp rminlp mpec rmpec emp",
                                 k,
                             ) =>
                         {
                             String::new()
                         }
+                        // The default values in the list of all options.
+                        ("gams", "ide" | "ps" | "pagesize") => "0".into(),
+                        ("gams", "pw" | "pagewidth") => "32767".into(),
                         ("gams", k) => {
                             return Err(Diagnostic::lex(
                                 line,

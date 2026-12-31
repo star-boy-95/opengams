@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With the Rust engine, a solver that GAMS offers for several model types may be named for each of them, as in `option lp = conopt, nlp = baron;` or `option nlp = ipopth;`. OpenGAMS uses its own solver for that type and prints a notice. Before, this was an unknown solver.
 - `$gdxLoadAll file` (Rust engine) loads every declared symbol that the GDX file has, as `$load` would, and ignores the others.
 - `e(a(i,t+1))..` and `p(a(i,t+1)) = ..` (Rust engine): a lag or lead in the set filter of an equation or an assignment. The equation is defined for the member `(i,t+1)`, as `e(t+1)..` is for `t+1`. In a sum or a loop the message says how to write it as a condition.
+- `%gams.jt%`, `%gams.ide%`, `%gams.ps%` and `%gams.pw%` have their documented defaults if the call does not set them, and an option can be read by its short or its long name (Rust engine).
 
 ### Changed
 

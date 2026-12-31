@@ -1190,6 +1190,21 @@ class SystemVariables(Base):
         self.assertEqual((sep, filesys), (os.sep, "MSNT" if os.name == "nt" else "UNIX"))
         self.assertRegex(release, r"^\d+\.\d+$")
 
+    @unittest.skipUnless(RUST, "new features are only in the Rust engine")
+    def test_options_that_the_call_does_not_set(self):
+        """"If we do not specify the option on the command line we will get the default value for option page size and
+        page width. %gams.mip% remains empty." "We can either use the short or long name."
+        https://www.gams.com/latest/docs/UG_DollarControlOptions.html (Command Line Parameters in String Comparison Tests)"""
+        def text(name, **args):
+            return run_gams(f"Set s / a '%gams.{name}%' /;", gams_args=args).sets["s"].element_descs.get(("a",), "")
+
+        for name, args, want in (("jt", {}, ""), ("jobTrace", {}, ""), ("ide", {}, "0"), ("ps", {}, "0"),
+                                 ("pageWidth", {}, "32767"), ("jt", {"jobTrace": "run 1"}, "run 1"),
+                                 ("jobTrace", {"jt": "run 1"}, "run 1"), ("pageSize", {"PS": "60"}, "60")):
+            with self.subTest(name=name, args=args):
+                self.assertEqual(text(name, **args), want)
+        self.assertEqual(run_gams("Scalar a / 1 /;\n$if not x%gams.jt%==x $exit\na = 2;").params["a"].values[()], 2.0)
+
     def test_unknown_system_and_gams_names_raise(self):
         for ref in ("%system.nosuchthing%", "%gams.nosuchthing%"):
             with self.subTest(ref=ref):

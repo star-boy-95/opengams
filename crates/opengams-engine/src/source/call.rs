@@ -1,6 +1,7 @@
 //! Options of the GAMS command line that a run is given, as in
 //! `--gams-arg optcr=0.05`. None of them may be dropped silently.
 use crate::error::{Diagnostic, Result};
+use std::collections::HashMap;
 
 /// Options that the option statement knows too; they hold from the start
 /// of the run until the program sets another value.
@@ -70,6 +71,8 @@ const KNOWN: &[&str] = &[
     "execerr",
     "forlim",
     "ide",
+    "jobtrace",
+    "jt",
     "ldir",
     "lf",
     "libincdir",
@@ -101,6 +104,31 @@ const KNOWN: &[&str] = &[
     "wdir",
     "workdir",
 ];
+
+/// The two names of an option in `%gams.name%`: "We can either use the short
+/// or long name on the command line and in the compile-time variable."
+const SYNONYMS: &[[&str; 2]] = &[
+    ["jt", "jobtrace"],
+    ["lo", "logoption"],
+    ["lf", "logfile"],
+    ["ps", "pagesize"],
+    ["pw", "pagewidth"],
+    ["sd", "scrdir"],
+    ["u1", "user1"],
+    ["u2", "user2"],
+    ["u3", "user3"],
+    ["u4", "user4"],
+    ["u5", "user5"],
+    ["wdir", "workdir"],
+];
+
+/// The value that the call gives to an option, by either name.
+pub(super) fn value<'a>(given: &'a HashMap<String, String>, name: &str) -> Option<&'a String> {
+    given.get(name).or_else(|| {
+        let pair = SYNONYMS.iter().find(|pair| pair.contains(&name))?;
+        pair.iter().find_map(|other| given.get(*other))
+    })
+}
 
 /// The name of an option; none for a user-defined `--name`.
 fn option(name: &str) -> Option<String> {
