@@ -360,7 +360,8 @@ impl System {
         let problem = &self.problem;
         let (objective, sign) = problem.objective?;
         let curvature = self.graph.convex_curvature(x, &c.multipliers);
-        let flat = || shape::convex(p, c).then(|| vec![0.; x.len()]);
+        // Without prices every model is convex, also one that is not solved.
+        let flat = || (!blurred(p, x) && shape::convex(p, c)).then(|| vec![0.; x.len()]);
         let curvature = curvature.or_else(flat)?;
         let mut gap = 0.;
         for (i, &m) in c.multipliers.iter().enumerate() {
@@ -556,8 +557,7 @@ impl System {
                 );
             }
             self.weak = false;
-            // A fixed objective is the same at every feasible point.
-            let bounded = p.cols[0].lo == p.cols[0].up
+            let bounded = any_point_will_do(p, &c.primal)
                 || self
                     .dual_bound(p, c, &at.values, &at.jac)
                     .is_some_and(|gap| gap <= TOL);
@@ -1128,7 +1128,7 @@ fn optimize(
         found = system.minimum_in_units(p, s, &mut c)?;
     }
     if c.status == 1
-        && p.cols[0].lo == p.cols[0].up
+        && any_point_will_do(p, &c.primal)
         && decided(as_written(p, s, &c.primal))? == Some(true)
     {
         forget_prices(&mut c, s);
@@ -1200,6 +1200,18 @@ fn optimize(
     result.degenerate = system.weak && model_status == 2;
     result.rejected = system.descent && model_status != 2;
     Ok(result)
+}
+
+/// Whether a point with tiny values misses an equation by a part of its own
+/// terms. It can be far from every solution, so the usual search goes on.
+fn blurred(p: &Problem, x: &[f64]) -> bool {
+    newton::rough(p, x, p.rows.iter().filter(|r| r.sense == "e"))
+}
+
+/// Whether the objective is fixed, so that it is the same at every feasible
+/// point.
+fn any_point_will_do(p: &Problem, x: &[f64]) -> bool {
+    p.cols[0].lo == p.cols[0].up && !blurred(p, x)
 }
 
 /// Every feasible point of a fixed objective is as good, which prices of
@@ -1324,6 +1336,28 @@ mod tests {
             maximize: false,
         };
         (crate::generate::generate(&rt, &s).unwrap().0, s)
+    }
+
+    #[test]
+    fn a_fixed_objective_does_not_excuse_a_point_that_is_rough_in_tiny_units() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: "set i /1*15/; parameter g(i),b(i); g(i)=0.5+mod(ord(i)*7,11)/10;
+                b('1')=9e-9; loop(i, b(i+1)=b(i)*g(i)); variables h(i),obj; equations o,a,r(i);
+                o.. obj=e=1; a.. h('1')=e=b('1');
+                r(i)$(ord(i)>1).. h(i)=e=g(i-1)*h(i-1)*(h(i-1)/b(i-1))**0.5;
+                h.lo(i)=1e-15; h.l(i)=b(i)*(1+0.3*power(-1,ord(i))); model m/all/;
+                option nlp=ipopt; solve m using nlp min obj;"
+                .into(),
+            ..Default::default()
+        });
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"], 2, "{s}");
+        // Passing the absolute check alone, the last level was 265,000.
+        let last = s["primal"][15].as_f64().unwrap();
+        assert!((last / 7.0614415872e-9 - 1.).abs() < 1e-6, "{last}");
     }
 
     #[test]

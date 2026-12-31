@@ -493,6 +493,7 @@ pub(super) fn reduced(
         first.iterations = first.iterations.saturating_add(found.iterations);
         if matches!(found.model_status, 1 | 2)
             && decided(super::as_written(p, s, &found.primal))? == Some(true)
+            && !super::blurred(p, &found.primal)
         {
             found.iterations = first.iterations;
             found.message = format!(
