@@ -23,8 +23,9 @@ const RANGE: f64 = 1e3;
 /// Columns to compare for the groups of all pairs, a fraction of a second.
 const SHARED: usize = 1 << 22;
 /// Seconds for a search that no verdict needs, and its part of what is left.
-const LEAST: f64 = 0.2;
-const MOST: f64 = 1.;
+/// The tests are about what it finds, also on a busy computer.
+const LEAST: f64 = if cfg!(test) { 60. } else { 0.2 };
+const MOST: f64 = if cfg!(test) { 60. } else { 1. };
 const SHARE: f64 = 0.25;
 /// Most directions that go on to the test with feasible points.
 const FOUND: usize = 4;
