@@ -26,6 +26,9 @@ const IDLE: f64 = 1e-9;
 const LONGER: f64 = 10.;
 /// Digits of its levels that any row may miss.
 const DIGITS: f64 = 2.;
+/// What is smaller than this part of the largest, in the units of the
+/// steps, and goes to 0, is 0.
+const NOTHING: f64 = 1e-16;
 /// Keeps dependent rows and flat directions from stopping the search.
 const DAMPING: f64 = 1e-11;
 /// A step that changes a level or price by less than this is no step.
@@ -465,12 +468,12 @@ impl Search<'_> {
     /// Where the slopes of the rows vanish together no finite prices exist.
     /// They grow until rounding hides it, but they still balance a part of
     /// the slope of some column that is no rounding.
-    fn runs_off(&self, at: &Point, k: &Matrix, step: &[f64], noise: &[f64]) -> bool {
+    fn runs_off(&self, at: &Point, k: &Matrix, step: &[f64], noise: &[f64], gone: &[bool]) -> bool {
         let n = k.columns.len();
         let mut lost = vec![false; at.prices.len()];
         for (q, &i) in k.rows.iter().enumerate() {
             let moves = step[n + q].abs().max(8. * noise[n + q]) * k.scale[n + q];
-            lost[i] = moves > LOST * at.prices[i].abs();
+            lost[i] = !gone[n + q] && moves > LOST * at.prices[i].abs();
         }
         let part = |i: usize, g: f64| (g * at.prices[i]).abs();
         let mut all = vec![0f64; at.x.len()];
@@ -501,11 +504,17 @@ impl Search<'_> {
             let length = norm(&step);
             let known = k.columns.iter().map(|&j| at.x[j]);
             let known = known.chain(k.rows.iter().map(|&i| at.prices[i]));
-            let known: Vec<_> = known.zip(&k.scale).map(|(v, s)| (v / s).abs()).collect();
+            let known: Vec<_> = known.zip(&k.scale).map(|(v, s)| v / s).collect();
+            let least = NOTHING * known.iter().fold(0f64, |a, v| a.max(v.abs()));
+            // A level or price that goes to 0 has no size to compare with.
+            let gone = |(d, v): (&f64, &f64)| v.abs() <= least && (v + d).abs() <= SAME * v.abs();
+            let gone: Vec<_> = step.iter().zip(&known).map(gone).collect();
             let mut noise = vec![0.; step.len()];
             let settled = |part: f64, noise: &[f64]| {
-                let mut each = step.iter().zip(&known).zip(noise);
-                each.all(|((d, v), n)| d.abs() <= (8. * n).max(part * v.max(d.abs())))
+                let mut each = step.iter().zip(&known).zip(noise.iter().zip(&gone));
+                each.all(|((d, v), (n, gone))| {
+                    *gone || d.abs() <= (8. * n).max(part * v.abs().max(d.abs()))
+                })
             };
             let mut done = settled(SETTLED, &noise);
             // Where rows depend on each other their prices can shift
@@ -523,7 +532,8 @@ impl Search<'_> {
                     at = self.on_bounds(at.x, at.prices)?;
                     continue;
                 }
-                if factors.negative != k.rows.len() || self.runs_off(&at, &k, &step, &noise) {
+                if factors.negative != k.rows.len() || self.runs_off(&at, &k, &step, &noise, &gone)
+                {
                     return None;
                 }
                 let mut left = vec![0.; at.x.len()];
