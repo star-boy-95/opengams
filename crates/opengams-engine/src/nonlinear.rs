@@ -140,6 +140,10 @@ pub(crate) struct System {
     checked: f64,
     /// Seconds that its factorizations took.
     factored: std::cell::Cell<f64>,
+    /// Whether the last one had to stop.
+    stopped: std::cell::Cell<bool>,
+    /// Whether the equations hold the last point in place.
+    held: Option<local::Held>,
     limit: Options,
     pub(crate) iterations: i32,
     disputed: bool,
@@ -255,6 +259,8 @@ impl System {
             searched: 0.,
             checked: 0.,
             factored: Default::default(),
+            stopped: Default::default(),
+            held: None,
             limit,
             iterations: 0,
             disputed: false,
@@ -1077,6 +1083,7 @@ pub(crate) enum Attempt {
     Rescale {
         first: Solution,
         scale: crate::auglag::ObjectiveScale,
+        held: Option<local::Held>,
         limit: i32,
         /// The limit is lower than the one of the user.
         brief: bool,
@@ -1090,12 +1097,14 @@ const AGAIN: i32 = 1000;
 
 /// An independent confirmation must start at the actual candidate, even
 /// when IPOPT's usual interior push would move it away from a bound.
+/// `held` is a proof about the same equations in other units.
 pub(crate) fn solve_from(
     p: &Problem,
     s: &Solve,
     automatic: bool,
     targets: Option<crate::IpoptTolerances>,
     near_bound: bool,
+    held: Option<local::Held>,
 ) -> Result<Attempt> {
     ipopt::ready().map_err(|why| Diagnostic::missing(s.line, why))?;
     if !opengams_native::precise::available() {
@@ -1105,6 +1114,7 @@ pub(crate) fn solve_from(
         ));
     }
     let mut system = System::new(p, s)?;
+    system.held = held;
     if near_bound {
         system.limit.near_bound = true;
         system.limit.bound_relax = 0.;
@@ -1152,6 +1162,7 @@ pub(crate) fn solve_from(
                 return Ok(Attempt::Rescale {
                     first: result,
                     scale,
+                    held: system.held.filter(local::Held::proves),
                     limit: if brief {
                         again
                     } else {

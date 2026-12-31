@@ -84,6 +84,10 @@ const THRESHOLD: f64 = 0.01;
 const CHEAP: usize = 8;
 /// Rows from which on a dense block pays off, if half of it is filled.
 const BLOCK: usize = 256;
+/// Rows that may always be looked at for a pivot.
+const LOOK: usize = 400;
+/// A longer search may take one part in so many of the update.
+const SEARCH: usize = 8;
 
 /// Whether the growth is too large, the growth, the fill, the pivot.
 type Choice = (bool, f64, usize, (usize, Option<usize>));
@@ -178,8 +182,13 @@ impl Matrix {
         best
     }
 
-    /// A pivot that starts at row i, its growth, and its fill.
-    fn candidate(&self, i: usize) -> Option<(f64, usize, Option<usize>)> {
+    /// A pivot that starts at row i, its growth, and its fill. `tops` keeps
+    /// the largest entries of the partners seen so far.
+    fn candidate(
+        &self,
+        i: usize,
+        tops: &mut BTreeMap<usize, [(f64, usize); 2]>,
+    ) -> Option<(f64, usize, Option<usize>)> {
         let (d, (peak, j)) = (self.diagonal(i).abs(), self.largest(i, None));
         let length = self.rows[i].len();
         let single = (d > 0.).then_some((peak / d, length * length, None));
@@ -187,11 +196,13 @@ impl Matrix {
             return single;
         }
         let (a, b, c) = (self.diagonal(i), self.rows[i].get(j), self.diagonal(j));
-        let growth = growth(
-            [a, b, c],
-            self.largest(i, Some(j)).0,
-            self.largest(j, Some(i)).0,
-        );
+        // Many short rows can share one long partner.
+        let top = tops.entry(j).or_insert_with(|| {
+            let first = self.largest(j, None);
+            [first, self.largest(j, Some(first.1))]
+        });
+        let beside = if top[0].1 == i { top[1].0 } else { top[0].0 };
+        let growth = growth([a, b, c], self.largest(i, Some(j)).0, beside);
         let both = length + self.rows[j].len();
         let pair = growth.is_finite().then_some((growth, both * both, Some(j)));
         match (single, pair) {
@@ -200,19 +211,29 @@ impl Matrix {
         }
     }
 
-    fn choose(&self) -> Option<(usize, Option<usize>)> {
+    /// The next pivot. `work` grows by what a long search costs.
+    fn choose(&self, work: &mut usize) -> Option<(usize, Option<usize>)> {
         let mut best: Option<Choice> = None;
+        let (mut tops, mut seen) = (BTreeMap::new(), 0);
         for (tried, &(_, i)) in self.lengths.iter().enumerate() {
             // Several short rows can all need the same long partner.
             // Taking that pair connects its entire neighbourhood. Keep
             // looking if even the best stable pair is much wider than
             // the next two rows. Small fronts cost little either way.
             let width = (2 * self.rows[i].len()).max(32);
-            let settled = best.is_some_and(|b| !b.0 && b.2 <= width * width);
-            if tried >= 400 || tried >= 8 && settled {
+            let within = |width| best.is_some_and(|b| b.2 <= width * width);
+            let settled = within(width) && best.is_some_and(|b| !b.0);
+            // All of them may want it. Then the search goes on as long as it
+            // costs little beside the update by the best pivot so far. Two
+            // rows of about the same length are no reason to go on.
+            let costly = within(2 * width) || best.is_none_or(|b| SEARCH * seen > b.2);
+            if tried >= LOOK && costly || tried >= 8 && settled {
                 break;
             }
-            let Some((growth, fill, j)) = self.candidate(i) else {
+            if tried >= LOOK {
+                seen += self.rows[i].len();
+            }
+            let Some((growth, fill, j)) = self.candidate(i, &mut tops) else {
                 continue;
             };
             let wild = growth * THRESHOLD > 1.;
@@ -225,6 +246,7 @@ impl Matrix {
                 best = Some((wild, growth, fill, (i, j)));
             }
         }
+        *work += seen;
         best.map(|b| b.3)
     }
 
@@ -301,7 +323,7 @@ impl Block {
     /// The first pivot with little growth, or the one with the least.
     fn choose(&self) -> Option<(usize, Option<usize>)> {
         let mut best: Option<(f64, usize, Option<usize>)> = None;
-        for i in (0..self.rows.len()).rev().take(400) {
+        for i in (0..self.rows.len()).rev().take(LOOK) {
             let (d, (peak, j)) = (self.get(i, i), self.largest(i, None));
             let single = if d == 0. {
                 f64::INFINITY
@@ -488,7 +510,7 @@ pub(super) fn factor(
                 break;
             }
         }
-        let (i, j) = k.choose()?;
+        let (i, j) = k.choose(&mut work)?;
         let mut first = k.take(i);
         let a = first.remove(i);
         let (second, b, c) = if let Some(j) = j {
@@ -602,6 +624,22 @@ mod tests {
         assert_eq!(f.negative, 1);
         assert_eq!(f.pivots[0].at, (40, None));
         assert_eq!(f.pivots[1].at, (41, None));
+    }
+
+    #[test]
+    fn the_search_for_a_pivot_goes_past_many_rows_with_one_partner() {
+        // Four such rows in the middle, each with fewer neighbours than a
+        // long row, but with more of them together than are always tried.
+        let (n, few) = (1200, 1200 / 4);
+        assert!(n > LOOK);
+        let mut entries: Vec<_> = (n..n + 6).map(|i| (i, i, 1.)).collect();
+        entries.extend((0..n).map(|i| (i, i, 1e-5)));
+        entries.extend((0..n).map(|i| (i, n + 2 + i / few, 1.)));
+        entries.extend((n..n + 2).map(|i| (i, n + 2, 1.)));
+        let f = factor(n + 6, entries.into_iter(), |_| false).unwrap();
+        assert_eq!(f.pivots[0].at, (n, None));
+        assert_eq!(f.pivots[1].at, (n + 1, None));
+        assert_eq!(f.negative, 4);
     }
 
     #[test]

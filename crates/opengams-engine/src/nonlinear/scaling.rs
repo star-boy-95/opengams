@@ -150,10 +150,11 @@ fn in_coordinates(
     near_bound: bool,
 ) -> Result<Decision> {
     let started = Instant::now();
-    let attempt = super::solve_from(p, s, automatic, targets, near_bound)?;
+    let attempt = super::solve_from(p, s, automatic, targets, near_bound, None)?;
     let Attempt::Rescale {
         mut first,
         scale,
+        held,
         limit,
         brief,
     } = attempt
@@ -171,7 +172,10 @@ fn in_coordinates(
     };
     next.options.insert("iterlim".into(), f64::from(steps));
     next.options.insert("reslim".into(), seconds);
-    let Some(second) = decided(super::solve_from(&next, s, false, targets, near_bound))? else {
+    let Some(second) = decided(super::solve_from(
+        &next, s, false, targets, near_bound, held,
+    ))?
+    else {
         return Ok(Decision::refuse(first));
     };
     let mut second = Decision::from_attempt(second);
