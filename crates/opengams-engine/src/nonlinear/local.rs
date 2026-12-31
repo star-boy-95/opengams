@@ -61,7 +61,7 @@ impl Face {
 
 use crate::generate::residual::ulp;
 
-fn signs(n: usize) -> impl Iterator<Item = f64> {
+pub(super) fn signs(n: usize) -> impl Iterator<Item = f64> {
     (1..=n).map(|i| {
         let phase = i as f64 * SQRT_2;
         (0.5 + 0.5 * phase.fract()).copysign(phase.sin())
@@ -145,7 +145,7 @@ impl System {
             Diagnostic::missing(self.line, why)
         }
     }
-    fn clip(&self, x: &mut [f64]) {
+    pub(super) fn clip(&self, x: &mut [f64]) {
         for (j, v) in x.iter_mut().enumerate() {
             *v = v.clamp(self.problem.lower[j], self.problem.upper[j]);
         }
