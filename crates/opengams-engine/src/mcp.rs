@@ -93,7 +93,13 @@ fn same_system(p: &Problem, x: &[f64], line: usize) -> bool {
     })
 }
 
-fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> Result<Solution> {
+pub(crate) fn finish(
+    p: &Problem,
+    s: &Solve,
+    x: Vec<f64>,
+    status: u8,
+    iterations: i32,
+) -> Result<Solution> {
     let verified = certificate::solved(p, &x);
     let unproven = !verified && certificate::unproven(p, &x);
     let (model_status, solve_status) = if verified {

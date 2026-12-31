@@ -557,6 +557,41 @@ impl Solver {
         requested: &str,
         stand_in: bool,
     ) -> Result<crate::results::Solution> {
+        #[cfg(feature = "native")]
+        let started = std::time::Instant::now();
+        let result = self.search(stmt, p, requested, stand_in)?;
+        #[cfg(feature = "native")]
+        let result = {
+            let first = f64::from(result.iterations);
+            // A second search gets what the first left of the limits.
+            let again = |q: &crate::generate::Problem| {
+                let mut q = q.clone();
+                let used = [
+                    ("reslim", started.elapsed().as_secs_f64()),
+                    ("iterlim", first),
+                ];
+                for (name, used) in used {
+                    if let Some(limit) = q.options.get_mut(name) {
+                        *limit -= used;
+                        if *limit < 1. {
+                            return None;
+                        }
+                    }
+                }
+                self.search(stmt, &q, requested, stand_in).ok()
+            };
+            crate::nonlinear::level::settled(p, stmt, result, &again)
+        };
+        Ok(result)
+    }
+
+    fn search(
+        &self,
+        stmt: &Solve,
+        p: &crate::generate::Problem,
+        requested: &str,
+        stand_in: bool,
+    ) -> Result<crate::results::Solution> {
         #[cfg(not(feature = "native"))]
         let _ = (p, self.targets, stand_in);
         #[cfg(feature = "native")]
