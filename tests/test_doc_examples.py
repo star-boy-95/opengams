@@ -24,6 +24,7 @@ import unittest
 from collections import Counter
 from pathlib import Path
 
+from opengams import _backend, run_gams
 from opengams.cli import build_parser
 
 REPO = Path(__file__).resolve().parent.parent
@@ -118,6 +119,18 @@ class DocExamplesTests(unittest.TestCase):
                             shown = " ".join(output.split())
                             for line in code.splitlines():
                                 self.assertIn(" ".join(line.split()), shown)
+
+    def test_examples_of_the_feature_list(self) -> None:
+        text = (REPO / "docs/FEATURE_SUPPORT.md").read_text(encoding="utf-8")
+        for heading, shown in (("### Levels after a solve", 2.0), ("### Programs that OpenGAMS replaces", 0.5)):
+            if shown == 0.5 and _backend.select()[1] is None:
+                continue  # only the Rust engine inverts a matrix
+            with self.subTest(heading):
+                ctx = run_gams(text.split(heading)[1].split("```gams")[1].split("```")[0])
+                values = ctx.vars["x"].level if shown == 2.0 else ctx.params["inva"].values
+                self.assertEqual(list(values.values()), [shown])
+                if shown == 2.0:
+                    self.assertEqual(ctx.solves[-1].result.model_status, 4)
 
     def run_command(self, args: list[str], folder: str) -> str:
         target = None

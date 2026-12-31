@@ -10,25 +10,25 @@ What OpenGAMS supports, and where it differs from GAMS, is listed in the [featur
 
 Install OpenGAMS in a virtual environment, as shown in the [README](../README.md#install).
 
-Use Python 3.10 or newer. For CGE with Excel, run `pip install "opengams[ipopt,excel]"` and then `opengams doctor`. Check the engine, IPOPT and openpyxl lines. READY means the core works.
+Use Python 3.10 or newer. For CGE with Excel, run `pip install "opengams[ipopt,excel]"` and then `opengams doctor`. Check the engine, IPOPT and openpyxl lines. READY means the core works. `doctor` does not check the reader for old `.xls` files: if your project uses one, try to read it.
 
 `pip install opengams` includes the matching `opengams-fast` package. The following *extras* are optional.
 
 | Command | Adds | For |
 | --- | --- | --- |
 | `pip install "opengams[ipopt]"` | IPOPT, `numpy` | Nonlinear models: `NLP`, `QCP`, `CNS`, `MCP`, CGE models |
-| `pip install "opengams[solvers]"` | HiGHS, SciPy | Large linear models: `LP`, `MIP` |
+| `pip install "opengams[solvers]"` | HiGHS, SciPy | Python engine: large linear models, `LP` and `MIP`. The Rust engine includes HiGHS |
 | `pip install "opengams[excel]"` | `openpyxl`, `xlrd` | Excel files: `gdxxrw` and GAMS Connect |
 | `pip install "opengams[manage]"` | The three above | [MANAGE-WB](MANAGE_GUIDE.md) |
-| `pip install "opengams[scip]"` | SCIP | Another solver for linear, integer and nonlinear models |
-| `pip install "opengams[clarabel]"` | Clarabel, SciPy | Another solver for `LP` and convex `QCP` |
+| `pip install "opengams[scip]"` | SCIP | Python engine: another solver for linear, integer and nonlinear models |
+| `pip install "opengams[clarabel]"` | Clarabel, SciPy | Python engine: another solver for `LP` and convex `QCP`. The Rust engine includes Clarabel |
 | `pip install "opengams[all]"` | All of the above | |
 
-Two more solvers are used if their programs are installed on your computer and found on the `PATH`: GLPK (`glpsol`) for linear and integer models, and Bonmin (`bonmin`) for `MINLP` and `MIQCP`.
+With the Python engine, two more solvers are used if their programs are on the `PATH`: GLPK (`glpsol`) for linear and integer models, and Bonmin (`bonmin`) for `MINLP` and `MIQCP`.
 
 ### Which computers get which engine
 
-`pip install opengams` chooses the engine for your computer. Both engines run the same models; the Rust engine is faster for large ones. `opengams doctor` shows which one you have. You need Python 3.10 or newer.
+`pip install opengams` chooses the engine for your computer, and `opengams doctor` shows which one you have. The commands are the same, and most models run in both engines. The [Rust engine guide](RUST_ENGINE.md) explains what may differ. Check the engine notices, the model status and your key totals when you move a project. The table assumes 64-bit CPython 3.10 or newer and a current `pip`.
 
 | Computer | Engine | IPOPT with `opengams[ipopt]` |
 | --- | --- | --- |
@@ -36,11 +36,10 @@ Two more solvers are used if their programs are installed on your computer and f
 | Mac with an Apple processor, macOS 14 or newer | Rust | ready-made |
 | Mac with an Intel processor, macOS 11 or newer | Rust | ready-made |
 | Linux with glibc 2.28 or newer, 64-bit Intel, AMD or ARM (such as Ubuntu 20.04, Debian 10, RHEL 8) | Rust | ready-made |
-| All others, such as Alpine Linux, older systems, Windows on ARM and 32-bit systems | Python | install it yourself, see below |
+| All others, such as Alpine Linux, older macOS, Windows on ARM and 32-bit systems | Python | install it yourself, see below |
 
-- **IPOPT yourself:** where there is no ready-made one, the extra cannot be installed. Install the IPOPT library (3.12 or newer), then `pip install opengams "cyipopt>=1.4" numpy`.
-- **Python engine although the table says Rust?** Then `pip` is probably too old. Run `pip install --upgrade pip`, then `pip install --force-reinstall --no-deps opengams-fast`.
-- The [Rust engine guide](RUST_ENGINE.md) explains the differences and the way back to Python.
+- **IPOPT yourself:** install the IPOPT library (3.12 or newer), then `pip install opengams "cyipopt>=1.4" numpy`.
+- **Python engine although the table says Rust?** Then `pip` is probably too old. Run `pip install --upgrade pip`, then install your version of OpenGAMS with its extras again, for example `pip install --force-reinstall "opengams[ipopt]"`. The packages `opengams` and `opengams-fast` must have the same version.
 
 **From source:** you need [git](https://git-scm.com/). In a virtual environment:
 
@@ -158,19 +157,35 @@ opengams run trnsport.gms --param f=120 --param a.seattle=400
 
 Use a decimal point, for example `--param growth=0.04`. A later assignment in the program replaces this initial value. Keep the input in a separate scalar if you need it for several solves.
 
-OpenGAMS checks the names after reading the program. An unknown name stops the run before a solve or `execute_unload`. Compile-time commands such as `$call` may already have written files.
+OpenGAMS checks the names after reading the program. An unknown name stops the run before a solve or `execute_unload`. Commands that run while the program is read, such as `$call`, may already have written files.
 
-`--gams-arg` passes an option of the GAMS command line. For `gams model.gms --scenario=base`, where the model uses `%scenario%`, write (keeping the `=` before `--` so the option is not misread):
+`--gams-arg` passes an option of the GAMS command line. For a scenario, the model must read the name, here `%scenario%`. Save this as `growth.gms`:
 
-```bash
-opengams run trnsport.gms --gams-arg=--scenario=base
+```gams
+$if not set scenario $set scenario base
+$log Scenario %scenario%
+scalar growth 'yearly growth' / 0.02 /;
+$if "%scenario%" == "high" growth = 0.04;
+display growth;
 ```
 
-`--gams-arg curdir=data` makes the existing folder `data` the working folder. For an include, OpenGAMS looks there first and then beside the file that asks for it. Check the path printed in the log before using scenario results. `workdir=data` does the same; if commands may run (`--allow-exec`), they run there too, where GAMS would stay in `curdir`.
+For `gams growth.gms --scenario=high`, write (keep the `=` before `--`):
 
-`--gams-arg iterlim=100` sets the initial iteration limit. You can also set `reslim`, `optcr`, `optca`, `nodlim`, `threads`, `holdfixed`, `savepoint`, `decimals`, `dispwidth`, a solver for one model type (`lp=simplex`, `nlp=ipopt`, `mcp=mcp`) or a general `solver`. The Rust engine also takes the other options that GAMS has as an option statement, such as `seed=5`; the Python engine says that they have no effect. Options in the program can change those settings.
+```bash
+opengams run growth.gms --gams-arg=--scenario=high
+```
 
-Use `--gams-arg foo=2` for a program that reads `%gams.foo%`. Omit it if this scenario skips the branch that reads it. Options such as `lo`, `limrow`, `limcol` and `optfile` give a notice because they have no effect. Check the spelling if an unrecognised option stops the run.
+```text
+PARAMETER growth                 =        0.040  yearly growth
+```
+
+The line `$log` prints the scenario on the screen. A model that does not read `%scenario%` runs as before, without a message.
+
+**Limits and solvers:** `--gams-arg iterlim=100` sets the initial value. The same works for `reslim`, `optcr`, `optca`, `nodlim`, `threads`, `holdfixed`, `savepoint`, `decimals`, `dispwidth`, a solver for one model type (`nlp=ipopt`) and `solver`. The Rust engine also takes the other options that GAMS has as an option statement, such as `seed=5`; the Python engine says that they have no effect. The program can change these values. If you give an option twice, also by its short and its long name, the last value counts.
+
+**Other names:** use `--gams-arg foo=2` for a program that reads `%gams.foo%`. An unknown option that the program does not read stops the run. Options such as `lo`, `limrow` and `optfile` give a notice because they have no effect.
+
+**Folders:** `--gams-arg curdir=PATH` or `workdir=PATH` makes an existing folder the working folder. Files of an `$include` are looked for there first, and then beside the file that asks for them. Give a full path if you can. A relative `curdir` starts at the folder of your terminal. A relative `workdir` starts at `curdir`, which is the folder of the model if you do not set it. With `--allow-exec`, commands run in `workdir` too, where GAMS would stay in `curdir`. In Python, use `base_dir`.
 
 OpenGAMS does not save or restart an entire job. To reuse solution levels and marginals, put `option savepoint=1;` before solving model `m`. In the next program declare the model again and use `execute_loadpoint 'm_p.gdx';` before solving. Save other data separately with `execute_unload` and read it back with `execute_load`.
 
@@ -186,7 +201,7 @@ OpenGAMS does not save or restart an entire job. To reuse solution levels and ma
 | --- | --- | --- |
 | `run <file>` | Solves a model | `--solver`, `--lst`, `--ogdx`, `--json`, `-q`/`--quiet`, `--param`, `--gams-arg`, `--allow-exec` |
 | `check <file>` | Reads a model and builds its equations without solving | `--param`, `--gams-arg`, `--allow-exec` |
-| `export <file>` | Writes the last `Solve` as an LP or MPS file, or all data as JSON | `--format lp`, `mps` or `json`, `-o`/`--output`, `--solver`, `--param`, `--gams-arg`, `--allow-exec` |
+| `export <file>` | Writes the last `Solve` as an LP or MPS file, or all data as JSON. It can run earlier solves, and JSON runs the whole program | `--format lp`, `mps` or `json`, `-o`/`--output`, `--solver`, `--param`, `--gams-arg`, `--allow-exec` |
 | `library list`, `show <name>`, `run <name>` | Example models | `--solver` |
 | `solvers` | Lists the solvers | `--json` |
 | `doctor` | Tests the installation | `--manage`, `--dir`, `--no-smoke`, `--json` |
@@ -196,7 +211,7 @@ OpenGAMS does not save or restart an entire job. To reuse solution levels and ma
 - `--ogdx results.gdx` writes a GDX file. With any other file name it writes OGDX, a text format (JSON) of OpenGAMS.
 - `--json` prints the results as JSON instead of the listing, also together with `--quiet`.
 - `--solver` stops with an error if the solver is not installed. Names of other GAMS solvers, such as `cplex`, are replaced: see [below](#models-that-name-another-solver).
-- Even `check` can run compile-time commands such as `$call` with `--allow-exec`. They can write files. Work on a copy.
+- `check` and `export` can run commands such as `$call` with `--allow-exec`, and `export` can write the files of the model. Work on a copy.
 - `--allow-exec` lets the model start programs and run embedded Python and GAMS Connect. Use it only for models you trust. Studio never allows it. See the [security policy](../SECURITY.md).
 
 ### Exit codes
@@ -233,7 +248,7 @@ print(ctx.vars["x"].level[("seattle", "chicago")])
 300.0
 ```
 
-**Programs with thousands of solves:** `ctx.solves` keeps the model and the results of every solve, so memory grows with their number. If you do not need them all, let a function take each solve as it ends. Then `ctx.solves` stays empty, and memory does not grow:
+**Programs with thousands of solves:** `ctx.solves` keeps every solve, so memory grows with their number. To keep only what you need, let a function take each solve as it ends. Then `ctx.solves` stays empty. Here only the objective values stay in memory:
 
 ```python
 from opengams import GAMSRuntime
@@ -320,7 +335,7 @@ print(market.solve().model_status.name, round(x.l[()], 6))
 OPTIMAL 2.0
 ```
 
-For integer and nonlinear models, set `problem=` to the GAMS model type and the `type=` of a variable to `"integer"` or `"binary"`.
+Set `problem=` to the GAMS model type, such as `"NLP"` or `"MIP"`. Give a variable the `type=` `"integer"` or `"binary"` only if it must take whole values.
 
 ---
 
@@ -350,9 +365,9 @@ For safety, only your own computer can reach Studio, and models in it cannot rea
 - **OGDX:** a file name that ends in `.json` gives OGDX, a text format of OpenGAMS with the same content. Files from version 0.4.2 and older can still be read, but [hold less](FEATURE_SUPPORT.md#gdx-and-ogdx-files).
 - **Special values** such as `NA` and `EPS` are kept in GDX, OGDX and `gdxxrw`. With CSV files, GAMS Connect and Python, see the [table](FEATURE_SUPPORT.md#gdx-and-ogdx-files).
 - **A damaged data file** stops the program with an error that names the file.
-- **Excel:** `$call gdxxrw ...` and `execute 'gdxxrw ...'` read `.xls`, `.xlsx` and `.xlsm` files. Run `pip install "opengams[excel]"` and use `--allow-exec`. Write new workbooks as `.xlsx`. For a MANAGE-WB bridge, use Save As in Excel to convert an old file to `.xlsx` before running `sam-check`.
+- **Excel:** `$call gdxxrw ...` and `execute 'gdxxrw ...'` read `.xls`, `.xlsx` and `.xlsm` files. Run `pip install "opengams[excel]"` and use `--allow-exec`. Write new workbooks as `.xlsx`. For a MANAGE-WB bridge, use Save As in Excel to convert an old file to `.xlsx` before running `sam-check`. The points below are about GDXXRW; the readers of [GAMS Connect](FEATURE_SUPPORT.md#gams-connect) have their own rules for errors, formulas and dates.
 - **Old Excel files** can stay in `.xls` format for input. Keep the original sheet names and ranges. OpenGAMS reads the saved results of formulas and never runs Excel macros. Recalculate and save first. Password-protected workbooks cannot be read.
-- **Formulas in .xlsx and .xlsm files.** If a workbook was saved without the results of its formulas, OpenGAMS computes common formulas itself. Recalculate and save in Excel first. An uncomputed formula needed for a value or label inside an explicit rectangle stops the import. With only a start cell it produces a warning and a blank. Excel errors give UNDF.
+- **Formulas in .xlsx and .xlsm files.** GDXXRW uses the saved results. Without one, it computes common formulas itself. Give both corners of the range: then a formula that cannot be computed stops the import. With only a start cell it gives a warning and a blank, which can read as zero. Check totals and labels. Excel errors give UNDF.
 - **GAMS Connect:** `embeddedCode Connect:` works with `--allow-exec`.
 - **Embedded Python:** `$onEmbeddedCode Python:` and `embeddedCode Python:` work with `--allow-exec`. Functions, classes and variables defined in one section stay available in later sections of the same run.
 
@@ -385,7 +400,7 @@ Label every populated row and column. Missing labels can leave amounts out. Two 
 
 Put filenames with spaces in double quotes, as in `$include "tax rates.inc"` and `execute_unload "tax results.gdx", tax;`. GDXXRW creates missing output folders. Use `trace=2` or `trace 2` to list symbols and ranges. You can also put this option in an `@file`.
 
-If the data cells contain GAMS acronyms, use `acronyms=1` when reading and writing. Declare the names in your model before loading the GDX file. A name such as `Deferred` then stays a name. Use a set for free text.
+If the data cells contain GAMS acronyms, use `acronyms=1` when reading and writing. Declare the names in your model before loading the GDX file. A name such as `Deferred` then stays a name, but its capital letters can change. Use a set for free text.
 
 Close the output workbook before running. Use a new sheet or give both corners of the range. This protects cells outside the range. GDXXRW can clear other values and formulas inside it. With just a start cell, such as `Trade!A1`, the range extends down and to the right. OpenGAMS warns about occupied cells outside the table. A warning does not cancel the write.
 
@@ -399,19 +414,19 @@ Usually you need not choose. OpenGAMS takes the first solver in this table that 
 
 | Model type | Automatic choice | Also possible |
 | --- | --- | --- |
-| `LP`, `RMIP` | `highs`, `scipy`, `scip`, `clarabel`, `simplex` | `glpk` |
-| `MIP` | `highs`, `scipy`, `scip`, `bnb` | `glpk` |
-| `NLP`, `DNLP`, `QCP`, `RMINLP`, `RMIQCP` | `ipopt`. Without it: `auglag` up to 500 variables and equations; above that `scip` (not for `DNLP`), then `clarabel` (only `QCP`), then `auglag` | |
+| `LP`, `RMIP` | Rust engine: `highs`. Python engine: `highs`, `scipy`, `scip`, `clarabel`, `simplex` | `glpk` |
+| `MIP` | Rust engine: `highs`. Python engine: `highs`, `scipy`, `scip`, `bnb` | `glpk` |
+| `NLP`, `DNLP`, `QCP`, `RMINLP`, `RMIQCP` | `ipopt`. Without it `auglag`, which suits small models. Python engine, above 500 variables or equations without IPOPT: `scip` (not for `DNLP`), then `clarabel` (only `QCP`), then `auglag` | |
 | `CNS` | `ipopt`, then `mcp`. Without IPOPT: `mcp`, up to 500 equations | |
 | `MCP` | `mcp`, then `ipopt`. Above 500 equations: `ipopt` | |
 | `MINLP`, `MIQCP` | `minlp`; linear models are solved as `MIP` | `scip`, `bonmin` |
 
-`simplex`, `bnb`, `auglag`, `mcp` and `minlp` are built in. For very small linear models with extreme numbers, OpenGAMS uses `simplex` or `bnb` directly. Install IPOPT for CGE models.
+`simplex`, `bnb`, `auglag`, `mcp` and `minlp` are built in. The Rust engine also includes HiGHS and Clarabel. `glpk`, `scip` and `bonmin` need the Python engine. For very small linear models with extreme numbers, OpenGAMS uses `simplex` or `bnb` directly. Install IPOPT for CGE models.
 
 ### If a nonlinear model does not solve
 
 - **Give starting values** (`x.l = ...`) near the solution, and bounds that keep `log(x)` or `1/x` away from zero.
-- **Use suitable units.** If values differ by many orders of magnitude, state the large ones in thousands or millions. `.scale` has no effect. The built-in `auglag` often stops with `7 Intermediate Nonoptimal` or `6 Intermediate Infeasible` on models in large units; IPOPT handles more of them, because OpenGAMS rescales the model when IPOPT fails.
+- **Use suitable units.** Choose units that keep typical quantities near one: state large ones in thousands or millions. OpenGAMS stores `.scale` but does not pass it to the solver. The built-in `auglag` often stops without a solution on models in large units; IPOPT handles more of them.
 - **Fix one price in an equilibrium model** (`w.fx = 1;`), if only relative prices matter. Without this numeraire every price level is a solution, and OpenGAMS sometimes reports `7 Intermediate Nonoptimal` for a right one. In an `MCP`, the equation paired with the fixed price is then not used. In a `CNS`, or an `NLP` with a dummy objective, set `m.holdfixed = 1;` (`m` is the model) and leave out the equation of one market: by Walras' law it holds by itself. [Tutorial 4](tutorials/04_mcp_equilibrium.md#2-general-equilibrium-with-a-tax) shows an example.
 - **Raise the limits** (`option iterlim`, `option reslim`) if the solver status is 2 or 3.
 
@@ -419,22 +434,26 @@ How IPOPT and `auglag` work together, and how OpenGAMS checks an optimum, is des
 
 ### What the model status means
 
-A zero exit code alone does not certify a solution. For a CNS, check for model status 16 and inspect the residuals before saving results. OpenGAMS checks a solution before it reports a status. Some statuses are therefore more careful than those of GAMS:
+A zero exit code alone does not certify a solution. **Read `modelStat` first, then `solveStat`, which says why the search stopped.** OpenGAMS checks a solution before it reports a status, so some statuses are more careful than those of GAMS:
 
 | Status | Meaning |
 | --- | --- |
 | `1 Optimal` | Proven for `LP`, and for `MIP` solved with `bnb`. With another `MIP` solver it is checked, but [not always proven](FEATURE_SUPPORT.md#lp-and-mip-results). For `MCP`: the conditions hold. |
-| `2 Locally Optimal` | No better point was found nearby. |
+| `2 Locally Optimal` | No better point was found nearby. A better one can exist elsewhere, and in rare cases also nearby. |
+| `8 Integer Solution` | An integer solution, perhaps not the best one. Check the bound or gap if there is one. |
 | `16 Solved` | The solution of a `CNS` model: the equations hold. |
-| `7 Intermediate Nonoptimal` | A point was found that satisfies the equations and bounds, but its optimality could not be confirmed. |
-| `6 Intermediate Infeasible` | The search ended without a solution, and the point it returned does not satisfy the model. The message names the equation that is violated most. Do not use these levels. |
-| `4 Infeasible` | The constraints cannot hold together. Check the data and bounds. |
-| `12 Error Unknown` | No usable solution was returned. If the solver hit an iteration limit, check the starting values and the limit. |
-| `8 Integer Solution` | An integer solution, perhaps not the best one. The message gives the remaining gap. |
+| `7 Intermediate Nonoptimal` | The levels satisfy the equations and bounds within the tolerances, but OpenGAMS could not confirm the result. |
+| `6 Intermediate Infeasible` | The search ended without an answer, and the point violates the model or there is no point. **Never use these levels as a solution.** The message gives the largest violation if there is one to measure. |
+| `4 Infeasible`, `10 Integer Infeasible` | The constraints cannot hold together. Check the data and bounds. |
+| `5 Locally Infeasible` | The search found no point that satisfies the model. That is no proof: another start may help. |
+| `3 Unbounded` | The objective can improve without end. Often a bound is missing. |
+| `12 Error Unknown`, `14 No Solution Returned` | No usable solution was returned. If the solver reached a limit, check the starting values and the limit. |
+
+Check the status before you copy levels to the next scenario. After a failed solve they can look plausible: see [levels after a solve](FEATURE_SUPPORT.md#levels-after-a-solve).
 
 ### Models that name another solver
 
-Existing models often contain a line such as `option nlp = conopt4;`. OpenGAMS then uses one of its own solvers and prints a notice:
+Existing models often contain a line such as `option nlp = conopt4;`. OpenGAMS then uses one of its own solvers. Check the solver message to see which one ran:
 
 | In the model | OpenGAMS uses |
 | --- | --- |
@@ -443,7 +462,7 @@ Existing models often contain a line such as `option nlp = conopt4;`. OpenGAMS t
 | `path`, `miles`, `nlpec` | The automatic choice for `MCP` |
 | `dicopt`, `sbb`, `baron`, `shot` and similar | `minlp` |
 
-With the Rust engine, a solver that GAMS offers for several model types may be named for each of them, as in `option lp = conopt, nlp = baron;`. OpenGAMS then also uses its own solver for that type.
+In the Rust engine such a solver may be named for every model type that GAMS offers it for, as in `option lp = conopt, nlp = baron;`. The Python engine knows only the pairs in the table.
 
 ---
 
