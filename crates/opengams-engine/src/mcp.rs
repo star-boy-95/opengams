@@ -7,12 +7,18 @@ pub(crate) mod sparse;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result, decided};
 use crate::generate::Problem;
+use crate::nonlinear::between::Between;
 use crate::nonlinear::complementarity;
+use crate::nonlinear::newton::NEAR;
 use crate::proof::quadratic;
 use crate::results::Solution;
 
 /// Rows that the built-in search accepts.
 const SEARCH: usize = 2000;
+
+/// How far beside the start its solution may lie, relative to the levels.
+/// Data that were rounded to binary64 leave less.
+const START: f64 = 1e-9;
 
 #[derive(Debug)]
 pub(crate) enum Stop {
@@ -94,12 +100,16 @@ fn same_system(p: &Problem, x: &[f64], line: usize) -> bool {
 }
 
 fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> Result<Solution> {
-    let verified = certificate::solved(p, &x);
-    let unproven = !verified && certificate::unproven(p, &x);
+    let settled = complementarity::settled(p, &x, s.line, NEAR);
+    let verified = settled.is_some();
+    let at = settled.unwrap_or_else(|| Between::plain(x));
+    let model = at.model(p);
+    let x = &at.x;
+    let unproven = !verified && certificate::unproven(p, x);
     let (model_status, solve_status) = if verified {
         (1, 1)
     } else if unproven
-        || status == 1 && (gradient::misled(p, &x) || certificate::within_tolerance(p, &x))
+        || status == 1 && (gradient::misled(p, x) || certificate::within_tolerance(p, x))
     {
         (7, 4)
     } else if status == 1 {
@@ -112,10 +122,10 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
     let mut reduced = vec![0.; p.cols.len()];
     let mut levels = Vec::with_capacity(p.rows.len());
     let mut duals = Vec::with_capacity(p.rows.len());
-    for (r, j) in p.rows.iter().zip(pairs) {
+    for (r, j) in model.rows.iter().zip(pairs) {
         let f = r
-            .middle(&x)
-            .or_else(|| r.residual(&x).ok())
+            .middle(x)
+            .or_else(|| r.residual(x).ok())
             .unwrap_or(f64::NAN);
         reduced[j] = f;
         levels.push(f + r.rhs);
@@ -126,7 +136,7 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
         model_status,
         solve_status,
         iterations,
-        primal: x,
+        primal: at.x,
         reduced,
         levels,
         duals,
@@ -189,9 +199,9 @@ fn start(p: &Problem) -> Vec<f64> {
 fn newton_root(p: &Problem, line: usize, start: &[f64]) -> Option<(Vec<f64>, i32)> {
     let open = |r: &&crate::generate::Row| r.pair.is_none_or(|j| p.cols[j].lo != p.cols[j].up);
     let rows = p.rows.iter().filter(open);
-    let (point, steps) = crate::nonlinear::newton::root(p, rows, line, start.to_vec())?;
-    let point = point.filter(|at| certificate::solved(p, at))?;
-    Some((point, steps))
+    crate::nonlinear::newton::root(p, rows, line, start, |x| {
+        complementarity::settled(p, x, line, NEAR)
+    })
 }
 
 /// The solution as the solvers leave it.
@@ -201,7 +211,6 @@ pub(crate) fn search(p: &Problem, s: &Solve, requested: &str) -> Result<Solution
     let direct = requested == "ipopt" || fallback && p.rows.len() > 500;
     let seconds = p.options.get("reslim").copied().unwrap_or(60.);
     let limit = p.options.get("iterlim").copied().unwrap_or(100000.) as i32;
-    let budget = Budget::new(if fallback { 0.5 * seconds } else { seconds }, limit);
     if p.cols.iter().any(|v| v.lo > v.up) {
         return Ok(Solution {
             solver: if direct { "ipopt" } else { "mcp" }.into(),
@@ -211,8 +220,8 @@ pub(crate) fn search(p: &Problem, s: &Solve, requested: &str) -> Result<Solution
         });
     }
     let x = start(p);
-    if certificate::solved(p, &x) {
-        let mut result = finish(p, s, x, 1, 0)?;
+    if let Some(at) = complementarity::settled(p, &x, s.line, START) {
+        let mut result = finish(p, s, at.x, 1, 0)?;
         if direct {
             result.solver = "ipopt".into();
         }
@@ -221,6 +230,8 @@ pub(crate) fn search(p: &Problem, s: &Solve, requested: &str) -> Result<Solution
     let root = (requested == "auto")
         .then(|| newton_root(p, s.line, &x))
         .flatten();
+    // The searches before this one do not take from its time.
+    let budget = Budget::new(if fallback { 0.5 * seconds } else { seconds }, limit);
     let result = general(p, s, x, started, budget, (direct, fallback));
     // With several solutions, the one of the general search stands. Newton's
     // steps ignore the bounds, so they can pass it by.
@@ -268,7 +279,7 @@ fn general(
                 .then(|| newton::candidate(p, from.clone(), left))
                 .flatten();
             if let Some(end) = &end
-                && certificate::solved(p, &end.point)
+                && complementarity::settled(p, &end.point, s.line, NEAR).is_some()
             {
                 let used = result.iterations.saturating_add(end.iterations);
                 result = finish(p, s, end.point.clone(), 1, used)?;

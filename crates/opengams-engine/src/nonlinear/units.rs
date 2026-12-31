@@ -2,6 +2,7 @@
 //! converges. Search once more with every large column counted by its
 //! size. A point found that way is only a candidate: it is accepted in
 //! the original units, by the same checks as a point found there.
+use super::newton::NEAR;
 use super::{Candidate, Problem, Result, Solve, System, square, undefined_free_row};
 use crate::auglag::{Sizes, change_units, large_units};
 
@@ -85,7 +86,7 @@ impl System {
             c.status = found.status;
         } else if matches!(found.status, 0 | 1 | 6) && solved(&other.p, &found) {
             let found = other.restore(p, found);
-            if solved(p, &found) {
+            if square::settled(p, &found.primal, s.line, NEAR).is_some() {
                 return Ok(found);
             }
         }

@@ -400,6 +400,15 @@ impl<'a> Newton<'a> {
         }
         Ok(solution)
     }
+    /// The solution with the columns at a bound that this point has there.
+    fn confirmed(&mut self, x: Vec<f64>) -> Search<Step> {
+        if let Some(y) = self.polish(x)? {
+            return Ok(Some(y));
+        }
+        let near = crate::nonlinear::newton::NEAR;
+        let at = crate::nonlinear::complementarity::settled(self.p, &self.polished, 0, near);
+        Ok(at.map(|at| at.x))
+    }
     fn descend(&mut self, x: &[f64], prox: Option<(f64, &[f64])>) -> Search<(Step, Option<Point>)> {
         let Some(mut p) = self.at(x.to_vec(), prox) else {
             return Ok((None, None));
@@ -414,7 +423,7 @@ impl<'a> Newton<'a> {
                 }
                 if p.merit < (1e-2 * n as f64).min(1e-2 * polished) {
                     polished = p.merit;
-                    if let Some(y) = self.polish(p.x.clone())? {
+                    if let Some(y) = self.confirmed(p.x.clone())? {
                         return Ok((Some(y), Some(p)));
                     }
                     if certificate::undecided(self.p, &self.polished) {

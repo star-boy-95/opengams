@@ -1,6 +1,7 @@
 //! Generate a solver problem and check its candidate in the model's own
 //! units. The solver sees a flat constraint graph, never the source tape.
 mod automatic;
+pub(crate) mod between;
 pub(crate) mod complementarity;
 mod constant;
 mod dependent;
