@@ -582,11 +582,22 @@ impl Steps {
         line: usize,
         x: &[f64],
         damped: bool,
+        by_terms: bool,
     ) -> Option<Self> {
         let mut system = equations(p, rows.iter().copied(), line)?;
         system.damped = damped;
         let mut at = system.at(x.to_vec())?;
-        let (matrix, row_scale) = system.slopes(&mut at)?;
+        let (matrix, mut row_scale) = system.slopes(&mut at)?;
+        if by_terms {
+            let sizes = system.sizes(&at.x, &matrix);
+            for (w, row) in row_scale.iter_mut().zip(&matrix) {
+                let terms = row.iter().map(|(j, g)| (g * sizes[*j]).abs());
+                let largest = terms.fold(0., f64::max);
+                if largest > 0. && largest.is_finite() {
+                    *w = 1. / largest;
+                }
+            }
+        }
         let none = vec![Rest::No; system.free.len()];
         let linear = system.linear(&at, matrix, row_scale, &none).ok()??;
         Some(Self {

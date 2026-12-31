@@ -158,12 +158,26 @@ pub(crate) fn beside(
         return None;
     }
     // Equations that repeat each other have only the damped steps.
-    let full = refine(p, rows, line, x, near, false);
+    let full = refine(p, rows, line, x, near, false, false);
     if full.as_ref().is_some_and(|(_, size)| *size <= FOUND) {
         return full.map(|(at, _)| at);
     }
     // Damped steps that are still on their way can be anywhere.
-    let damped = refine(p, rows, line, x, near, true);
+    let damped = refine(p, rows, line, x, near, true, false);
+    let met = |(at, size): &(Between, f64)| {
+        let miss = at.residuals(rows).filter(|_| *size <= FOUND);
+        miss.is_some_and(|miss| miss.iter().all(|r| r.abs() <= super::TOL))
+    };
+    // The rows count by their slopes. A price of 0.01 beside a quantity of
+    // 1e15 then hides all other columns of its row, which the terms do not.
+    // The terms in turn hide a small one beside large ones.
+    if !damped.as_ref().is_some_and(met)
+        && let Some((at, _)) = refine(p, rows, line, x, near, true, true).filter(met)
+        // Beside 1e13 a level of -1e-11 is not as good as zero.
+        && at.outside(p).is_empty()
+    {
+        return Some(at);
+    }
     let (first, second) = match &damped {
         Some((_, size)) if *size <= FOUND => (damped, full),
         _ => (full, damped),
@@ -179,8 +193,9 @@ fn refine(
     x: &[f64],
     near: f64,
     damped: bool,
+    by_terms: bool,
 ) -> Option<(Between, f64)> {
-    let steps = newton::Steps::new(p, rows, line, x, damped)?;
+    let steps = newton::Steps::new(p, rows, line, x, damped, by_terms)?;
     let mut at = Between {
         x: x.to_vec(),
         rest: vec![0.; x.len()],
@@ -485,6 +500,27 @@ mod tests {
                 let status = &out[0]["model_status"];
                 assert_eq!(*status == 2, right, "{off} {option} {status}");
             }
+        }
+    }
+
+    #[test]
+    fn a_small_price_beside_a_large_quantity_hides_no_other_column() {
+        // The last equation follows from the others. The slope of p is 1e9
+        // times that of x or y, which looked like columns left open.
+        let model = "variables z,x,y,t,q,p; equations a,b,c,d,e; z.fx=0; x.l=7211102.55;
+             t.l=2; t.lo=0.001; y.l=6e6; y.lo=0; q.l=4.97e15; p.l=0.0066; p.lo=0;
+             a.. 5*sqr(x)+13*power(t,3)+20*sqr(y)+16*q*p=e=1508000000000104;
+             b.. 3*sqr(x)+2*sqr(y)+4*q*p=e=3.6e14; c.. 4*sqr(x)-5*sqr(y)=e=2.8e13;
+             d.. 4*power(t,3)=e=32;
+             e.. -4*sqr(x)-power(t,3)-4*sqr(y)-4*q*p=e=-484000000000008; model m/all/;";
+        for (solve_it, status) in [
+            ("option cns=ipopt; solve m using cns;", 16),
+            ("option nlp=ipopt; solve m using nlp min z;", 2),
+        ] {
+            let Some(out) = solve(&format!("{model} {solve_it}")) else {
+                return;
+            };
+            assert_eq!(out[0]["model_status"], status, "{}", out[0]);
         }
     }
 
