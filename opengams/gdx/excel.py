@@ -1136,7 +1136,7 @@ class _Book:
     def has(self, sheet: str) -> bool:
         return any(ws.title.lower() == (sheet or self.first).lower() for ws in self._book.worksheets)
 
-    def sheet(self, name: str) -> _Sheet:
+    def sheet(self, name: str, bounds: tuple[int, int, int, int] | None = None) -> _Sheet:
         name = name or self.first
         key = name.lower()
         if key not in self._sheets:
@@ -1148,17 +1148,21 @@ class _Book:
             values = {k: c.value for k, c in ws._cells.items()
                       if c.value is not None and not (isinstance(c.value, str) and not c.value.strip())}
             uncached = self._uncached(self._names[ws.title])
-            if uncached:
-                formulas = self._stale()
-                for cell in sorted(uncached):
-                    value = formulas.compute(key, cell)
-                    if value is not _Unknown:
-                        uncached.discard(cell)
-                        if not isinstance(value, str) or value.strip():
-                            values[cell] = value
             merged = [m.bounds for m in ws.merged_cells.ranges]
             self._sheets[key] = _Sheet(ws.title, values, merged, uncached)
-        return self._sheets[key]
+        sheet = self._sheets[key]
+        # Leave unrelated formulas for later ranges. compute follows references across the workbook.
+        for cell in sorted(sheet.uncached):
+            if bounds:
+                top, left, bottom, right = bounds
+                if not (top <= cell[0] <= bottom and left <= cell[1] <= right):
+                    continue
+            value = self._stale().compute(key, cell)
+            if value is not _Unknown:
+                sheet.uncached.discard(cell)
+                if not isinstance(value, str) or value.strip():
+                    sheet.values[cell] = value
+        return sheet
 
     def _stale(self) -> _Formulas:
         """The formulas without a result in the whole workbook, because formulas refer to other sheets."""
@@ -1258,9 +1262,11 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
         sheet_name, row, col, last_row, last_col = _range(entry.opts["rng"])
     else:
         sheet_name, row, col, last_row, last_col = "", 1, 1, None, None
-    sheet = book.sheet(sheet_name)
     rdim, cdim = _dimensions(entry)
     cmerge, skip = opts.get("cmerge", 0), opts.get("skipempty", 1)
+    # A merged label can start outside the rectangle.
+    bounds = None if cmerge else (row, col, last_row or _MAX_ROW, last_col or _MAX_COL)
+    sheet = book.sheet(sheet_name, bounds)
     heads = sheet.filled() if cmerge else sheet.values
     data = sheet.filled() if cmerge == 2 else sheet.values
     top, left = row + cdim, col + rdim  # first data cell

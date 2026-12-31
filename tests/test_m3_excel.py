@@ -199,6 +199,7 @@ class ReadTests(_Excel):
 
     def test_getting_started_trade_example(self):
         from pathlib import Path
+
         from opengams import run_gams
 
         guide = (Path(__file__).resolve().parents[1] / "docs/GETTING_STARTED.md").read_text(encoding="utf-8")
@@ -209,6 +210,7 @@ class ReadTests(_Excel):
 
     def test_1904_dates_match_the_workbook_serial(self):
         import datetime
+
         import openpyxl
 
         book = openpyxl.Workbook()
@@ -396,6 +398,7 @@ class WriteTests(_Excel):
     def test_open_range_warns_before_clearing_and_keeps_the_rest(self):
         import openpyxl
         from openpyxl.chart import BarChart, Reference
+
         from opengams import run_gams
         from opengams.reporting.listing import generate_listing
 
@@ -520,6 +523,13 @@ class WriteTests(_Excel):
         for text in ("\n".join(log.output), generate_listing(ctx)):
             self.assertIn("Trade!B2 (unsupported operator '%')", text)
             self.assertIn("Trade!B3 (unsupported operator '^')", text)
+
+    def test_only_requested_formulas_and_their_inputs_are_evaluated(self):
+        self.book(S=[["a", "=B3+1"], ["b", "=1/0"], ["c", "=3*2"], ["d", "=B1+2"]])
+        self.run_("gdxxrw in.xlsx par=p rng=S!A1:B1 rdim=1 par=q rng=S!A4:B4 rdim=1")
+        self.assertNotIn("#DIV/0!", self.logs)
+        self.assertEqual(self.gdx("in.gdx")["p"], {("a",): 7})
+        self.assertEqual(self.gdx("in.gdx")["q"], {("d",): 9})
 
     def test_formula_without_result_is_reported(self) -> None:  # trap 5
         self.book(S=[["a", "=NOW()"], ["b", 2], ["=RAND()", 3]])
