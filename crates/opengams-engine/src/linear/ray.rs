@@ -7,13 +7,13 @@
 use super::{Interface, raw};
 use crate::algebra::{Affine, Step};
 use crate::ast::Solve;
+use crate::clock::Instant;
 use crate::generate::Problem;
 use crate::proof::certificate::{WrittenRow, project, written_rows};
 use crate::proof::{decimal, outward_pair};
 use crate::rational::Q;
 use crate::results::Solution;
 use num_traits::Signed;
-use std::time::Instant;
 
 /// Part of its largest term below which the change of a row is rounding.
 const STILL: f64 = 1e-6;

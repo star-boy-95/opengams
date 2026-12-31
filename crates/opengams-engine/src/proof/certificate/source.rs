@@ -5,12 +5,13 @@
 use super::{Certificate, Cut, Exact, Q, Range, decimal, enclosed, rational, small};
 use crate::algebra::{Affine, Step};
 use crate::arithmetic::Op;
+use crate::clock::Instant;
 use crate::generate::{Column, Problem};
 use crate::proof::quadratic::{Coefficient, affine_terms};
 use crate::results::Solution;
 use num_traits::{Signed, ToPrimitive, Zero};
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const BUDGET: usize = 2_000_000;
 

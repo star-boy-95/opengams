@@ -8,8 +8,9 @@ mod dual;
 mod twice;
 
 use super::{Candidate, Claim, Problem, Solution, Solve, System, TOL, quadratic, solution};
+use crate::clock::Instant;
 use dual::{Model, ROWS, Rows};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use twice::Twice;
 
 /// A share of the objective, as in the tolerance given to IPOPT.

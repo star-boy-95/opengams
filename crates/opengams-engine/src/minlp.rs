@@ -10,6 +10,7 @@ mod point;
 
 use crate::algebra::Step;
 use crate::ast::Solve;
+use crate::clock::Instant;
 use crate::error::{Diagnostic, Result, decided};
 use crate::generate::Problem;
 use crate::generate::residual::ulp;
@@ -22,7 +23,6 @@ use point::{Incumbent, Local, Trial};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::rc::Rc;
-use std::time::Instant;
 
 const INF: f64 = f64::INFINITY;
 const TOL: f64 = 1e-6;

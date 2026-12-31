@@ -2,10 +2,10 @@
 //! coefficients from the source expressions before normalizing bounds.
 //! Neither a rounded basis nor a finite big-M number enters this solve.
 use super::{Exact, Q, decimal, small, violates};
+use crate::clock::Instant;
 use crate::generate::Problem;
 use num_traits::{One, Signed, Zero};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
 
 type Line = BTreeMap<usize, Q>;
 const RHS: usize = usize::MAX;
