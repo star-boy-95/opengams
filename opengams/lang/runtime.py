@@ -44,6 +44,7 @@ from opengams.ir import (
     match_pairs,
     quoted_label,
     row_violations,
+    redefined_rows,
     validate_problem,
 )
 from opengams.lang import ast_nodes as ast
@@ -2750,10 +2751,25 @@ class GAMSRuntime(Runtime, Loader):
 
         return DEFAULT_REGISTRY.solve(problem, solver_name=str(solver_pref) if solver_pref else None)
 
+    def _note_redefined(self, problem: OptimizationProblem, result: SolveResult) -> None:
+        """Name the equations that do not hold. A fixed variable is meant to drop its equation."""
+        result.redefined = redefined_rows(problem, result)
+        rows = [(eq, problem.variables[eq.pair_col]) for eq in map(problem.equations.__getitem__, result.redefined)]
+        rows = [(eq, v) for eq, v in rows if v.lower != v.upper]
+        if not rows:
+            return
+        names = ", ".join(f"{self.ctx.full_name(eq)} with {self.ctx.full_name(v)}" for eq, v in rows[:3])
+        note = ("1 equation is not satisfied, because its variable is at its bound" if len(rows) == 1 else
+                f"{len(rows)} equations are not satisfied, because their variables are at a bound")
+        note += f" (REDEF): {names}{', ...' if len(rows) > 3 else ''}"
+        result.message = f"{result.message}; {note}" if result.message else note
+        self.notice(f"{problem.model_name}: {note}")
+
     def _load_solution(self, job: SolveJob, result: SolveResult) -> None:
         """Store what a solve returned: levels, marginals and model attributes."""
         problem, msym = job.problem, self.ctx.models[job.model]
         result = _at_fixed_values(problem, result)
+        self._note_redefined(problem, result)
         msym.last_problem, msym.last_result = problem, result
         # another solve may have been submitted meanwhile
         msym.results = {**self._solve_results(job, result), **{k: msym.results[k] for k in ("number", "handle")}}
@@ -2852,13 +2868,7 @@ class GAMSRuntime(Runtime, Loader):
     def _solve_results(job: SolveJob, result: SolveResult) -> dict[str, float]:
         """Model attributes after a solve. Infeasibilities are NA when the solver returned no point."""
         problem = job.problem
-        count, total, worst, redefined = 0.0, 0.0, 0.0, 0
-        if problem.problem_type == ProblemType.MCP and result.has_feasible_solution:
-            # rows that hold as complementarity, but not as the =e=, =g= or =l= they are written with
-            for eq in problem.equations:
-                if eq.pair_col >= 0:
-                    slack = result.reduced_costs[eq.pair_col]
-                    redefined += {EqSense.EQ: abs(slack), EqSense.GE: -slack, EqSense.LE: slack}.get(eq.sense, 0) > 1e-6
+        count, total, worst = 0.0, 0.0, 0.0
         if not result.has_feasible_solution:
             count = total = worst = NA
             violations = row_violations(problem, result.primal) if result.primal else None
@@ -2890,7 +2900,7 @@ class GAMSRuntime(Runtime, Loader):
             "nodusd": float(result.nodes), "numvar": float(problem.num_vars), "numequ": float(problem.num_eqs),
             "numdvar": float(problem.num_discrete_vars), "numnz": float(problem.num_nonzeros),
             "numinfes": count, "suminfes": total, "maxinfes": worst, "meaninfes": total / count if count else 0.0,
-            "numnopt": 0.0 if result.is_optimal else NA, "numredef": float(redefined),
+            "numnopt": 0.0 if result.is_optimal else NA, "numredef": float(len(result.redefined)),
             "marginals": float(any(not is_na(x) for x in (result.duals or result.reduced_costs))), "line": float(job.line),
             "procused": float(MODEL_TYPE_NUMBERS[problem.problem_type.value]), "linkused": float(job.link),
             "number": float(job.number), "handle": job.handle,

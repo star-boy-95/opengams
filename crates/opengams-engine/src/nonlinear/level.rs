@@ -404,6 +404,25 @@ impl Open {
         self.parts[j].iter().map(|&(k, v)| v * logs[k]).sum()
     }
 
+    /// The least move of every level that brings the columns inside their
+    /// bounds. Only columns of one level alone say how far it has to go.
+    fn within(&self, p: &Problem, y: &[f64]) -> Vec<f64> {
+        let mut logs = vec![0f64; self.count];
+        for (j, v) in p.cols.iter().enumerate().filter(|(_, v)| v.lo != v.up) {
+            let &[(k, part)] = &self.parts[j][..] else {
+                continue;
+            };
+            let bound = if y[j] > v.up { v.up } else { v.lo };
+            if (y[j] > v.up || y[j] < v.lo) && bound * y[j] > 0. {
+                let way = (bound / y[j]).ln() / part;
+                if way.is_finite() && way.abs() > logs[k].abs() {
+                    logs[k] = way;
+                }
+            }
+        }
+        logs
+    }
+
     fn shift(&self, p: &Problem, start: &[f64], x: &[f64]) -> Shift {
         let taken = |&j: &usize| !self.parts[j].is_empty() && start[j] != 0.;
         let seen: Vec<_> = (0..x.len()).filter(taken).collect();
@@ -454,6 +473,18 @@ impl Open {
             factors,
         }
     }
+}
+
+/// The model with one value of every group held at the start, if the
+/// equations leave a level open.
+pub(super) fn pinned(p: &Problem, start: &[f64]) -> Option<Problem> {
+    open(&without_zeros(p, start), start).map(|open| open.pinned(p, start))
+}
+
+/// Whether an accepted point is far below the level of the start.
+pub(super) fn low(p: &Problem, s: &Solve, start: &[f64], x: &[f64]) -> bool {
+    let open = || open(&without_zeros(p, start), start);
+    empty(p, s, start, x) || open().is_some_and(|open| open.shift(p, start, x).fallen)
 }
 
 /// A finite bound other than 0 where a column stands. It holds the level.
@@ -614,22 +645,42 @@ fn firm(p: &Problem, s: &Solve, open: &Open, x: &[f64]) -> bool {
 }
 
 /// Whether an equation misses by about the size of its own terms, and only
-/// passes the check because these are far smaller than at the start. In a
-/// linear row this is what rounded data leave, and 0 is no special place.
-fn shrunk(p: &Problem, s: &Solve, start: &[f64], x: &[f64]) -> bool {
-    let mut rows = binding(p, s, x).into_iter().filter(|r| r.affine.is_none());
+/// passes the check because these are far smaller than at the start. The
+/// savings of a collapsed economy can miss in a linear row alone. A power
+/// of 0 can have no slope to size its terms with. With `zeros` these rows
+/// say nothing if they hold, and neither does a linear row whose terms are
+/// all 0: what is left of it is rounded data. An `=e=` row counts also
+/// where its column is at a bound, if it seems to hold.
+fn shrunk(p: &Problem, s: &Solve, start: &[f64], x: &[f64], zeros: bool) -> bool {
+    let seems = |r: &&Row| {
+        s.kind == "mcp"
+            && r.pair.is_some_and(|j| free(p, j))
+            && r.residual(x).is_ok_and(|f| f != 0. && f.abs() <= 1e-6)
+    };
+    let mut rows = binding(p, s, x)
+        .into_iter()
+        .chain(equations(p).filter(seems));
     rows.any(|r| {
-        size(p, r, x).is_some_and(|(now, misfit)| {
-            misfit > 1e-3 * now
-                && size(p, r, start).is_some_and(|(then, _)| now.max(misfit) * FALL < then)
-        })
+        let Some((now, misfit)) = size(p, r, x) else {
+            return !zeros || r.residual(x).is_ok_and(|f| f != 0.);
+        };
+        misfit > 1e-3 * now
+            && !(zeros && now == 0. && r.affine.is_some())
+            && size(p, r, start).is_some_and(|(then, _)| now.max(misfit) * FALL < then)
     })
 }
 
 /// Whether the smallest values stand for 0, and the equations hold there.
 /// Beside the other values they may also have to be the only ones.
 fn nothing(p: &Problem, s: &Solve, start: &[f64], x: &[f64], only: bool) -> bool {
-    [1e-4, 1e-6, 1e-8, 1e-10, 1e-13].iter().any(|&least| {
+    let small = |least: f64| {
+        let each = x.iter().zip(&p.cols);
+        let zero = |(y, v): (&f64, &Column)| y.abs() < least && v.lo <= 0. && v.up >= 0.;
+        each.filter(|&pair| zero(pair)).count()
+    };
+    let mut sizes = vec![1e-4, 1e-6, 1e-8, 1e-10, 1e-13];
+    sizes.dedup_by_key(|least| small(*least));
+    sizes.iter().any(|&least| {
         let mut at = x.to_vec();
         let mut rest = p.clone();
         for (y, v) in at.iter_mut().zip(&mut rest.cols) {
@@ -639,7 +690,7 @@ fn nothing(p: &Problem, s: &Solve, start: &[f64], x: &[f64], only: bool) -> bool
                 (v.lo, v.up) = (*y, *y);
             }
         }
-        if shrunk(p, s, start, &at) {
+        if shrunk(p, s, start, &at, true) {
             false
         } else if s.kind == "mcp" {
             certificate::solved(p, &at) && (!only || complementarity::regular(&rest, &at, s.line))
@@ -653,7 +704,7 @@ fn nothing(p: &Problem, s: &Solve, start: &[f64], x: &[f64], only: bool) -> bool
 /// Whether a point only passes the check because its values are too small
 /// for it, and 0 is not what they stand for.
 fn empty(p: &Problem, s: &Solve, start: &[f64], x: &[f64]) -> bool {
-    shrunk(p, s, start, x) && !nothing(p, s, start, x, true)
+    shrunk(p, s, start, x, false) && !nothing(p, s, start, x, true)
 }
 
 /// A linear row as the difference of two sums that are positive at the start.
@@ -706,7 +757,7 @@ fn sides(ops: &[Step]) -> Option<Vec<Step>> {
 /// The root from the start in logarithms, of the free columns and, where
 /// both are positive, of the sides of the equations. No step can reach 0
 /// there, and products are linear. All rows count as equations.
-fn logarithmic(p: &Problem, s: &Solve, start: &[f64]) -> Option<(Vec<f64>, i32)> {
+pub(super) fn logarithmic(p: &Problem, s: &Solve, start: &[f64]) -> Option<(Vec<f64>, i32)> {
     let mut q = p.clone();
     let mut from = start.to_vec();
     let inside = |j: usize| free(p, j) && start[j] != 0.;
@@ -754,16 +805,49 @@ fn logarithmic(p: &Problem, s: &Solve, start: &[f64]) -> Option<(Vec<f64>, i32)>
     Some((y, steps))
 }
 
+/// Whether a point with small values is only rounded: the exact solution
+/// beside it has values of the same size. From a collapsed economy the
+/// steps lead to 0 or far away. So this decides without a count, for one
+/// region of many as for a whole model, and spares a solution the search.
+fn beside(p: &Problem, s: &Solve, start: &[f64], x: &[f64]) -> bool {
+    root(p, s, x.to_vec()).is_some_and(|(y, _)| {
+        let near = |(x, y): (&f64, &f64)| {
+            let ratio = y / x;
+            x == y || (0.5..=2.).contains(&ratio)
+        };
+        let fell = |j: usize| x[j].abs() * 10. < start[j].abs();
+        let mut pairs = x.iter().zip(&y).enumerate();
+        pairs.all(|(j, pair)| !fell(j) || near(pair))
+            && accepted(p, s, &y)
+            && !shrunk(p, s, start, &y, false)
+    })
+}
+
 /// A solution away from 0, where the search ended at values that are too
 /// small for the check. Without one, no verdict, unless 0 is a solution.
-fn away(p: &Problem, s: &Solve, first: Solution, start: &[f64], search: Search) -> Solution {
+///
+/// Another solution must also have kept its `level`, if one is open.
+fn away(
+    p: &Problem,
+    s: &Solve,
+    first: Solution,
+    start: &[f64],
+    level: &dyn Fn(&[f64]) -> bool,
+    search: Search,
+) -> Solution {
     let x = &first.primal;
+    if solved(&first) && (!shrunk(p, s, start, x, false) || beside(p, s, start, x)) {
+        return first;
+    }
     let shrunk = empty(p, s, start, x);
-    if !shrunk && solved(&first) {
+    if solved(&first) && !shrunk {
         return first;
     }
     let good = |y: &[f64]| {
-        accepted(p, s, y) && !empty(p, s, start, y) && (shrunk || !bent(p, s, &first, y))
+        accepted(p, s, y)
+            && !empty(p, s, start, y)
+            && level(y)
+            && (shrunk || !bent(p, s, &first, y))
     };
     let better = |y: Vec<f64>, steps| {
         let (y, more) = if good(&y) {
@@ -800,7 +884,13 @@ fn away(p: &Problem, s: &Solve, first: Solution, start: &[f64], search: Search) 
     if !shrunk {
         return first;
     }
-    if let Some(found) = LEAST.iter().find_map(second) {
+    // The exact solution near the point, if its small values were only wrong.
+    let sign = |y: &[f64]| (0..y.len()).all(|j| y[j] * start[j] >= 0. || x[j] * start[j] < 0.);
+    let near = || {
+        let (y, steps) = root(p, s, x.clone())?;
+        (sign(&y) && good(&y)).then(|| answer(p, s, start, y, &first, steps))?
+    };
+    if let Some(found) = near().or_else(|| LEAST.iter().find_map(second)) {
         return found;
     }
     if solved(&first) && nothing(p, s, start, x, false) {
@@ -845,7 +935,27 @@ type Search<'a> = &'a dyn Fn(&Problem) -> Option<Solution>;
 /// The same answer at the level of the start, if the equations leave the
 /// level open and the search ended near 0. Without a solution there, no
 /// verdict.
-pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution {
+///
+/// Where the user has named the solver, only its solutions are checked.
+/// Without one, there is no other search.
+pub(crate) fn settled(
+    p: &Problem,
+    s: &Solve,
+    first: Solution,
+    named: bool,
+    search: Search,
+) -> Solution {
+    if named && !solved(&first) {
+        return first;
+    }
+    let mut found = checked(p, s, first, search);
+    if named && !solved(&found) {
+        found.message += " The default solver would search further.";
+    }
+    found
+}
+
+fn checked(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution {
     let kind = s.kind.as_str();
     let square = matches!(kind, "mcp" | "cns") || constant_objective(p).is_some();
     // A search that ends there without a verdict has missed the solution.
@@ -873,11 +983,12 @@ pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -
     // The same with fewer columns, for what the equations say of the levels.
     let plain = without_zeros(p, &start);
     let Some(open) = open(&plain, &start) else {
-        return away(p, s, first, &start, search);
+        return away(p, s, first, &start, &|_| true, search);
     };
     let shift = open.shift(p, &start, x);
+    let kept_level = |y: &[f64]| !open.shift(p, &start, y).fallen;
     if !shift.fallen && solved(&first) {
-        return away(p, s, first, &start, search);
+        return away(p, s, first, &start, &kept_level, search);
     }
     let gone: Vec<_> = (0..x.len())
         .map(|j| shift.factors[j] > FALL || x[j].abs() <= NOTHING && !open.parts[j].is_empty())
@@ -894,20 +1005,27 @@ pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -
     if kept && zero(&plain, s, &open, x, &gone, Determined::All) {
         return first;
     }
-    let scaled: Vec<_> = (0..x.len())
-        .map(|j| {
+    let scaled = |logs: &[f64]| -> Vec<f64> {
+        let each = (0..x.len()).map(|j| {
             if open.parts[j].is_empty() || kind == "mcp" && held(p, x, j) {
                 return x[j];
             }
-            let size = x[j].abs() * shift.factors[j];
-            let y = if start[j] == 0. {
+            let size = x[j].abs() * shift.factors[j] * open.moved(logs, j).exp();
+            if start[j] == 0. {
                 size.copysign(x[j])
             } else {
                 size.copysign(start[j])
-            };
-            y.max(p.cols[j].lo).min(p.cols[j].up)
-        })
-        .collect();
+            }
+        });
+        each.collect()
+    };
+    let within = |y: Vec<f64>| -> Vec<f64> {
+        let each = y.iter().zip(&p.cols);
+        each.map(|(y, v)| y.max(v.lo).min(v.up)).collect()
+    };
+    // A cap on one price holds the level of the others as well.
+    let level_of = open.within(p, &scaled(&vec![0.; open.count]));
+    let scaled = within(scaled(&level_of));
     // A price at its floor holds the level, and the checks count there.
     // Then no other column may go to a bound.
     let floor = (0..x.len()).any(|j| !open.parts[j].is_empty() && held(p, x, j));
@@ -975,7 +1093,7 @@ pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -
         return first;
     }
     if !shift.fallen {
-        return away(p, s, first, &start, search);
+        return away(p, s, first, &start, &kept_level, search);
     }
     if solved(&first) && !shift.below && firm(&plain, s, &open, x) {
         return first;
@@ -1163,6 +1281,51 @@ mod tests {
     }
 
     #[test]
+    fn one_collapsed_region_of_many_is_found() {
+        // Regions with a steady state each, tied by the output of the world.
+        // The first one starts far too small, and 0 is a steady state too.
+        // With a bound of 0 only its linear row shows that it is not there.
+        for (kind, pairs, bounds) in [
+            ("mcp", "m/world.w,make.y,save.k/", ""),
+            ("mcp", "m/world.w,make.y,save.k/", "y.lo(r)=0; k.lo(r)=0;"),
+            ("cns", "m/world,make,save/", ""),
+            ("cns", "m/world,make,save/", "y.lo(r)=1e-12; k.lo(r)=1e-12;"),
+        ] {
+            let source = format!(
+                "set r/1*40/; variables w,y(r),k(r); equations world,make(r),save(r);
+                 world.. w =e= sum(r, y(r)); make(r).. y(r) =e= k(r)**0.4*100**0.6*(w/7368.063)**0.1;
+                 save(r).. 0.2*y(r) =e= 0.08*k(r); k.l(r)=460.504; y.l(r)=184.2016; w.l=7368.063;
+                 {bounds} k.l('1')=0.46; y.l('1')=0.184; model {pairs}; solve m using {kind};
+                 abort$(smin(r, k.l(r)) < 460 or m.solvestat<>1) 'collapsed', k.l;"
+            );
+            if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+                return;
+            }
+            let out = run(&Job {
+                source,
+                ..Default::default()
+            });
+            assert!(out["error"].is_null(), "{kind} {bounds}: {}", out["error"]);
+        }
+    }
+
+    #[test]
+    fn paths_that_are_given_do_not_hide_a_collapse() {
+        let source = "set t/1*40/; variables k,y,a(t),b(t); equations e,g,p(t),q(t);
+            e.. y =e= k**0.4*100**0.6*a('1'); g.. 0.2*y =e= 0.08*k; p(t).. a(t) =e= 1; q(t).. b(t)*b(t) =e= 4;
+            k.l=0.46; y.l=0.184; a.l(t)=1; b.l(t)=2; model m/e.y,g.k,p.a,q.b/; solve m using mcp;
+            abort$(abs(k.l-460.504)>0.001) 'collapsed', k.l;";
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        assert!(out["error"].is_null(), "{}", out["error"]);
+    }
+
+    #[test]
     fn traces_of_0_have_no_sign_that_could_change() {
         // Changes from a base year: no quantity changes, all prices alike.
         let source = "variables p0,q0,p1,q1; equations a,b,c,d;
@@ -1205,6 +1368,54 @@ mod tests {
             let mut x: Vec<_> = x.into_iter().filter(|&v| v > 0.).collect();
             x.sort_by(f64::total_cmp);
             assert!((x[1] / x[0] - 8. / 3.).abs() < 1e-6, "{x:?}");
+        }
+    }
+
+    #[test]
+    fn a_cap_lowers_the_level_of_all_prices() {
+        // At the level of the start p would be above its cap.
+        let s = "variables d,p,w,x,l,y; equations o,a,b,c,e,f; o.. d =e= 0; a.. x =e= 2*l; b.. p*x =e= y;
+                 c.. w*l =e= p*x; e.. y =e= w*50; f.. l =e= 50*w/w; p.up=3; p.l=2.9; w.l=30; x.l=90; l.l=55; y.l=1500;
+                 model m/all/; solve m using nlp min d;
+                 abort$(m.modelstat>2 or m.solvestat<>1 or abs(w.l/p.l-2)>1e-6 or p.l<0.1 or p.l>3) 'level', p.l, w.l;";
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: s.into(),
+            ..Default::default()
+        });
+        assert!(out["error"].is_null(), "{}", out["error"]);
+    }
+
+    #[test]
+    fn a_fixed_objective_variable_is_a_dummy_as_well() {
+        // An exchange economy of two, without a numeraire. The objective
+        // variable is fixed, defined by a row that is 0 = 0, or by none.
+        for (dummy, rows) in [
+            ("", "o.. z =e= 0*m0;"),
+            ("z.fx=0;", "o.. z =e= 0*m0;"),
+            ("z.fx=0;", "o.. m0 =e= m0;"),
+        ] {
+            let source = format!(
+                "variables z,p0,p1,p2,m0,m1,a0,a1,a2,b0,b1,b2; equations o,i,j,c0,c1,c2,d0,d1,d2,k0,k1,k2;
+                 {rows} i.. m0 =e= 1.89*p0+1.12*p1+1.32*p2; j.. m1 =e= 0.68*p0+0.78*p1+1.16*p2;
+                 c0.. a0*p0 =e= 0.4*m0; c1.. a1*p1 =e= 0.35*m0; c2.. a2*p2 =e= 0.25*m0;
+                 d0.. b0*p0 =e= 0.2*m1; d1.. b1*p1 =e= 0.3*m1; d2.. b2*p2 =e= 0.5*m1;
+                 k0.. a0+b0 =e= 2.57; k1.. a1+b1 =e= 1.9; k2.. a2+b2 =e= 2.48;
+                 p0.lo=0;p1.lo=0;p2.lo=0;m0.lo=0;m1.lo=0;a0.lo=0;a1.lo=0;a2.lo=0;b0.lo=0;b1.lo=0;b2.lo=0;
+                 p0.l=1;p1.l=1;p2.l=1;m0.l=1;m1.l=1;a0.l=1;a1.l=1;a2.l=1;b0.l=1;b1.l=1;b2.l=1; {dummy}
+                 model m/all/; solve m using nlp min z;
+                 abort$(m.modelstat>2 or m.solvestat<>1 or p0.l<0.01 or abs(a0.l*p0.l/m0.l-0.4)>1e-4) 'collapsed', p0.l;"
+            );
+            if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+                return;
+            }
+            let out = run(&Job {
+                source,
+                ..Default::default()
+            });
+            assert!(out["error"].is_null(), "{dummy} {rows}: {}", out["error"]);
         }
     }
 

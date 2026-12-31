@@ -33,12 +33,14 @@ pub(crate) use constants::{Decisions, ordinary, settles, sign};
 #[cfg(feature = "native")]
 pub(crate) use constants::{only_fixed, without_constant_rows};
 
-/// Find an affine equality that still fixes the objective after fixing
-/// columns and reconstructing all coefficients of the original equation.
-/// The reported marginal comes from the same collected row as in IPOPT.
+/// Whether the objective is the same at every feasible point: an affine
+/// equality fixes it, also after fixing columns and reconstructing all
+/// coefficients of the original equation, or its variable is fixed itself.
+/// The reported marginal is that of the row, from the same collected row as
+/// in IPOPT, and without such a row that of the objective variable.
 #[cfg(feature = "native")]
-pub(crate) fn constant_objective(p: &Problem) -> Option<(usize, f64)> {
-    p.rows.iter().enumerate().find_map(|(i, row)| {
+pub(crate) fn constant_objective(p: &Problem) -> Option<(Option<usize>, f64)> {
+    let row = p.rows.iter().enumerate().find_map(|(i, row)| {
         if row.sense != "e" {
             return None;
         }
@@ -47,17 +49,24 @@ pub(crate) fn constant_objective(p: &Problem) -> Option<(usize, f64)> {
         if !price.is_finite() {
             return None;
         }
+        let fixed = |j: usize| j != 0 && p.cols[j].lo == p.cols[j].up;
         let ops: Vec<_> = row
             .expression
             .iter()
             .map(|&s| match s {
-                Step::Column(j) if p.cols[j].lo == p.cols[j].up => Step::Number(p.cols[j].lo),
+                Step::Column(j) if fixed(j) => Step::Number(p.cols[j].lo),
                 _ => s,
             })
             .collect();
         let terms = Exact::rebuild(&ops)?.coefficients;
-        (terms.len() == 1 && terms.get(&0).is_some_and(|c| !c.is_zero())).then_some((i, price))
-    })
+        (terms.len() == 1 && terms.get(&0).is_some_and(|c| !c.is_zero()))
+            .then_some((Some(i), price))
+    });
+    let itself = || {
+        let v = p.cols.first()?;
+        (v.lo == v.up).then_some((None, 1.))
+    };
+    row.or_else(itself)
 }
 
 const MAX_BITS: u64 = 32_768;

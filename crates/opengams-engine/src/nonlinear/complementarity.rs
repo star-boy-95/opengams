@@ -45,6 +45,7 @@ fn system(p: &Problem, x: &[f64]) -> Problem {
         options: p.options.clone(),
         ipopt: p.ipopt.clone(),
         left_out: Vec::new(),
+        known: Vec::new(),
         off: None,
         rows: Vec::with_capacity(p.rows.len()),
     };
@@ -278,6 +279,16 @@ pub(crate) fn refined(p: &Problem, x: &[f64], line: usize) -> Option<(Vec<f64>, 
 
 /// The solution next to a point that need not pass the check.
 pub(super) fn next(p: &Problem, x: Vec<f64>, line: usize) -> Option<(Vec<f64>, i32)> {
+    nearest(p, x, line, false)
+}
+
+/// The same where every `=e=` row counts as an equation, also at a bound.
+pub(super) fn root(p: &Problem, x: Vec<f64>, line: usize) -> Option<(Vec<f64>, i32)> {
+    nearest(p, x, line, true)
+}
+
+fn nearest(p: &Problem, x: Vec<f64>, line: usize, equations: bool) -> Option<(Vec<f64>, i32)> {
+    let equation = |r: &Row| equations && r.sense == "e";
     let free = |j: usize| p.cols[j].lo != p.cols[j].up;
     // The columns at a bound are chosen anew at every point, until the
     // choice agrees with the solution that it leads to.
@@ -301,6 +312,10 @@ pub(super) fn next(p: &Problem, x: Vec<f64>, line: usize) -> Option<(Vec<f64>, i
         let mut held = Vec::new();
         let mut rows = Vec::with_capacity(p.rows.len());
         for r in p.rows.iter().filter(|r| r.pair.is_none_or(free)) {
+            if equation(r) {
+                rows.push(r);
+                continue;
+            }
             let values = r.evaluate(&at)?;
             let bound = at_bound(&p.cols, r, &at, &values);
             // A free choice comes first: a kept column can stand in its way.
@@ -335,7 +350,15 @@ pub(super) fn next(p: &Problem, x: Vec<f64>, line: usize) -> Option<(Vec<f64>, i
             (open.cols[j].lo, open.cols[j].up) = (f64::NEG_INFINITY, f64::INFINITY);
         }
         let root = |q: &Problem| newton::exact_root(q, rows.iter().copied(), line, at.clone());
-        let (root, more) = root(&open).or_else(|| root(&q))?;
+        // The column of an equation has no other place than its range.
+        let ranges = |(at, _): &(Vec<f64>, i32)| {
+            let mut rows = rows.iter().filter(|r| equation(r));
+            rows.all(|r| {
+                r.pair
+                    .is_none_or(|j| (p.cols[j].lo..=p.cols[j].up).contains(&at[j]))
+            })
+        };
+        let (root, more) = root(&open).filter(ranges).or_else(|| root(&q))?;
         at = root;
         steps += more;
         roots.push(at.clone());

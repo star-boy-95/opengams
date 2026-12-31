@@ -12,7 +12,7 @@ use crate::arithmetic::{NA, number};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
 use crate::fields::{LEVEL, LOWER, MARGINAL, UPPER};
-use crate::generate::Problem;
+use crate::generate::{Problem, Row};
 use crate::runtime::Runtime;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -121,6 +121,18 @@ impl Solution {
         Some((count, total, worst))
     }
 
+    /// The rows that do not hold as they are written, because their column
+    /// is at a bound.
+    pub(crate) fn redefined<'a>(
+        &'a self,
+        kind: &str,
+        p: &'a Problem,
+    ) -> impl Iterator<Item = &'a Row> {
+        let counts = kind == "mcp" && self.optimal();
+        let rows = p.rows.iter().filter(move |_| counts);
+        rows.filter(|r| r.redefined(&self.reduced))
+    }
+
     fn attrs(&self, s: &Solve, p: &Problem, iteration: f64) -> BTreeMap<String, f64> {
         let models = "lp mip rmip nlp mcp mpec rmpec cns dnlp rminlp minlp qcp miqcp rmiqcp emp";
         let proc = models
@@ -144,20 +156,7 @@ impl Solution {
             0.0
         };
         let optimal = matches!(self.model_status, 1 | 2 | 16);
-        let mut redefined = 0;
-        if s.kind == "mcp" && optimal {
-            for r in &p.rows {
-                if let Some(&v) = r.pair.and_then(|j| self.reduced.get(j)) {
-                    let gap = match r.sense {
-                        "e" => v.abs(),
-                        "g" => -v,
-                        "l" => v,
-                        _ => 0.,
-                    };
-                    redefined += usize::from(gap > 1e-6);
-                }
-            }
-        }
+        let redefined = self.redefined(&s.kind, p).count();
         let (count, total, worst) = {
             #[cfg(feature = "native")]
             if s.kind == "mcp" && !optimal && !self.primal.is_empty() {
@@ -290,6 +289,12 @@ impl Solution {
                 out[name] = json!(true);
             }
         }
+        let rows = p.rows.iter().enumerate();
+        let open = |r: &Row| s.kind == "mcp" && self.optimal() && r.redefined(&self.reduced);
+        let redefined: Vec<_> = rows.filter(|(_, r)| open(r)).map(|(i, _)| i).collect();
+        if !redefined.is_empty() {
+            out["redefined"] = json!(redefined);
+        }
         if let Some(n) = self.asked {
             out["asked"] = json!(n);
         }
@@ -393,6 +398,13 @@ impl Runtime<'_> {
         let result = checked.as_ref().unwrap_or(result);
         if record && !result.notice.is_empty() {
             self.log.warn(&result.notice);
+        }
+        #[cfg(feature = "native")]
+        if record
+            && s.kind == "mcp"
+            && let Some(note) = self.missed(p, result)
+        {
+            self.notice(format!("{}: {note}", s.name));
         }
         let times = self.solve_times(self.loads, observed, s.line)?;
         self.loads += 1;

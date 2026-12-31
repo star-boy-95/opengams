@@ -9,6 +9,7 @@ pub(crate) mod selection;
 use crate::arithmetic::number;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
+use crate::fields::MARGINAL;
 use crate::guard;
 use crate::runtime::Runtime;
 use crate::source::Mode;
@@ -438,7 +439,7 @@ impl Runtime<'_> {
         }
         self.system.check(stmt.line)?;
         let start = self.system.elapsed();
-        let (p, constants, branches) =
+        let (mut p, constants, branches) =
             crate::generate::generate_at(self, stmt, Default::default())?;
         self.check_call(&p, stmt.line)?;
         let generated = self.system.elapsed() - start;
@@ -453,6 +454,7 @@ impl Runtime<'_> {
             ));
         }
         self.solve_notices(&stmt.name, &p);
+        p.known = self.known(stmt, &p);
         let ask = self.options.callbacks.solve && !self.check_only;
         let link = p.options.get("solvelink").copied().unwrap_or(2.) as u8;
         let solver = self.select_solver(stmt);
@@ -503,6 +505,28 @@ impl Runtime<'_> {
         }
         self.submitted(stmt, 0., sequence)?;
         self.accept(stmt, &p, &result, observed, true, sequence)
+    }
+
+    /// The equations that did not hold after the last solve of this
+    /// complementarity problem, and whose columns still start at the bound.
+    fn known(&self, stmt: &Solve, p: &crate::generate::Problem) -> Vec<usize> {
+        let model = self.models.list.get(&stmt.name);
+        let count = model.and_then(|m| m.results.get("numredef"));
+        if stmt.kind != "mcp" || count.is_none_or(|&n| n == 0.) {
+            return Vec::new();
+        }
+        let open = |r: &crate::generate::Row| {
+            r.pair.is_some_and(|j| {
+                let v = &p.cols[j];
+                let bound = v.initial == v.lo || v.initial == v.up;
+                let slack = || self.vars.get(&v.name).map(|f| f.get(MARGINAL, &v.key));
+                v.lo != v.up && bound && slack().is_some_and(|m| m.abs() > 1e-6)
+            })
+        };
+        let rows = p.rows.iter().enumerate();
+        rows.filter(|(_, r)| r.sense == "e" && open(r))
+            .map(|(i, _)| i)
+            .collect()
     }
 
     /// Solve while the program waits. It `started` when the model was ready.
@@ -563,8 +587,10 @@ impl Solver {
         #[cfg(feature = "native")]
         let result = {
             let first = f64::from(result.iterations);
+            // A stand-in for a solver that is not there is our own choice.
+            let named = requested != "auto" && !stand_in;
             // A second search gets what the first left of the limits.
-            let again = |q: &crate::generate::Problem| {
+            let rest = |q: &crate::generate::Problem| {
                 let mut q = q.clone();
                 let used = [
                     ("reslim", started.elapsed().as_secs_f64()),
@@ -578,9 +604,13 @@ impl Solver {
                         }
                     }
                 }
-                self.search(stmt, &q, requested, stand_in).ok()
+                Some(q)
             };
-            crate::nonlinear::level::settled(p, stmt, result, &again)
+            let again = |q: &crate::generate::Problem| {
+                self.search(stmt, &rest(q)?, requested, stand_in).ok()
+            };
+            let result = crate::nonlinear::level::settled(p, stmt, result, named, &again);
+            crate::nonlinear::redefined::settled(p, stmt, result, &rest)
         };
         Ok(result)
     }

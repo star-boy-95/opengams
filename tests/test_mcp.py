@@ -314,6 +314,23 @@ class ConventionTests(unittest.TestCase):
             ctx = run(f"Variable x; Equation e; e.. {body}; {bounds} Model m / e.x /; Solve m using MCP; Scalar n; n = m.numredef;")
             self.assertEqual(ctx.params["n"].get(()), count, body)
 
+    def test_redefined_rows_are_shown(self):
+        source = ("Set i / a, b /; Variable x(i), y; Equation e(i), f; e(i).. x(i) =e= 5; f.. y =e= x('a'); {} "
+                  "Model m / e.x, f.y /; Solve m using MCP;")
+        ctx = run(source.format("x.up('a') = 2;"))
+        note = "1 equation is not satisfied, because its variable is at its bound (REDEF): e(a) with x(a)"
+        self.assertEqual(outcome(ctx).redefined, [0])
+        self.assertIn(note, outcome(ctx).message)
+        listing = generate_listing(ctx)
+        self.assertEqual([line.split()[0] for line in listing.splitlines() if line.endswith(" REDEF")], ["e(a)"])
+        self.assertIn("REPORT SUMMARY :        1  REDEFINED", listing)
+        # a fixed variable is meant to drop its equation: it counts, without a sentence
+        ctx = run(source.format("x.fx('a') = 2;"))
+        self.assertEqual((outcome(ctx).redefined, "REDEF" in outcome(ctx).message), ([0], False))
+        ctx = run(source.format(""))
+        self.assertEqual((outcome(ctx).redefined, "REDEF" in outcome(ctx).message), ([], False))
+        self.assertIn("REPORT SUMMARY :        0  REDEFINED", generate_listing(ctx))
+
     def test_levels_and_marginals_of_a_transport_model(self):
         for solver in SOLVERS:
             ctx = run(TRANSPORT, solver)
