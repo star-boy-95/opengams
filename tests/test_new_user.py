@@ -123,6 +123,15 @@ class OutputTests(TempDirTest):
             self.assertEqual(code, 2, option)
             self.assertIn(option.split("=")[0].replace("pw", "pagewidth"), err)
 
+    def test_compatibility_options_and_custom_substitutions(self):
+        self.model.write_text("$include values.inc\nabort$(tax<>5) 'bad options';")
+        (self.root / "values.inc").write_text("scalar tax; tax=%gams.user1%+%gams.foo%;")
+        opts = ["lo=2", "limrow=0", "limcol=0", "optfile=1", "u1=2", "foo=3"]
+        code, err = run_cli("run", str(self.model), *("--gams-arg=" + x for x in opts))
+        self.assertEqual(code, 0, err)
+        for name in ("lo", "limrow", "limcol", "optfile"):
+            self.assertIn(f"{name} has no effect", err)
+
     def test_check_overrides_and_warns_about_commands(self):
         self.model.write_text("scalar g /0/; scalar x; x=1/g;")
         code, err = run_cli("check", str(self.model), "--param", "g=2", "--allow-exec")

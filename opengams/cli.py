@@ -25,7 +25,7 @@ from opengams.gdx.context import unload
 from opengams.gdx.model import fold_label
 from opengams.gdx.ogdx import context_to_ogdx_dict, save_ogdx
 from opengams.lang.context import ExecutionContext
-from opengams.lang.external import read_source
+from opengams.lang.external import _NO_EFFECT, _SHORT, read_source
 from opengams.lang.session import Runtime
 from opengams.models import get_library_model_source, list_library_models
 from opengams.reporting.listing import context_to_dict, generate_listing
@@ -99,12 +99,12 @@ def _parse_gams_args(raw_args: Optional[list[str]]) -> dict[str, str]:
         name = name.strip().lower()
         if not name.startswith("--"):
             name = name.removeprefix("-")
-            name = {"pw": "pagewidth", "wdir": "curdir", "workdir": "curdir"}.get(name, name)
+            name = "pagewidth" if name == "pw" else _SHORT.get(name, name)
         args[name] = value
     return args
 
 
-def _call_option(options: dict[str, Any], name: str, value: str) -> None:
+def _call_option(options: dict[str, Any], name: str, value: str) -> str | None:
     """Set the same initial options in both engines. Model statements can override them."""
     from opengams.ir import ProblemType
     from opengams.lang.runtime import OPTION_NUMBERS, check_number
@@ -139,9 +139,14 @@ def _call_option(options: dict[str, Any], name: str, value: str) -> None:
         if name != "pagewidth":
             options[name] = checked
         return
-    alternative = {"gdx": "--ogdx results.gdx", "output": "--lst results.lst", "o": "--lst results.lst"}.get(
-        name, f"--gams-arg=--{name}=value for a model parameter")
-    raise OpenGAMSError(f"Unsupported --gams-arg {name!r}. Use {alternative}.")
+    if name in _NO_EFFECT:
+        print(f"Notice: --gams-arg {name} has no effect in OpenGAMS.", file=sys.stderr)
+        return
+    if name in ("gdx", "output"):
+        alternative = "--ogdx results.gdx" if name == "gdx" else "--lst results.lst"
+        raise OpenGAMSError(f"Unsupported --gams-arg {name!r}. Use {alternative}.")
+    # A custom name is valid if the program or a file it includes reads %gams.name%.
+    return name
 
 
 def _source_options(args: argparse.Namespace, path: Path) -> dict[str, Any]:
@@ -152,12 +157,11 @@ def _source_options(args: argparse.Namespace, path: Path) -> dict[str, Any]:
         raise OpenGAMSError(f"Invalid curdir {base_dir}: choose an existing working folder")
     model = path.parent.resolve() / path.name  # a link keeps its own name
     ctx = ExecutionContext(base_dir=str(base_dir))
-    for name, value in gams_args.items():
-        if not name.startswith("--"):
-            _call_option(ctx.options, name, value)
+    custom = [name for name, value in gams_args.items()
+              if not name.startswith("--") and _call_option(ctx.options, name, value)]
     return {
         "ctx": ctx,
-        "strict_overrides": True,
+        "cli_options": custom,
         "base_dir": str(base_dir),
         "filename": os.path.relpath(model, base_dir) if model.drive == base_dir.drive else str(model),
         "allow_exec": args.allow_exec,

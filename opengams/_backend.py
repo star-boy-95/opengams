@@ -427,7 +427,7 @@ def _attempt(rt, source, manage_targets=None, callbacks=None, talk=False, **opti
     opts = {
         "filename": os.fspath(rt.filename) if rt.filename else None,
         "check_only": rt.check_only,
-        "strict_overrides": rt.strict_overrides,
+        "cli_options": rt.cli_options,
         "allow_file_io": rt.allow_file_io,
         "allow_exec": rt.allow_exec,
         "undo": True,

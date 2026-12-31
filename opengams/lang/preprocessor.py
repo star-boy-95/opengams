@@ -690,7 +690,8 @@ class Preprocessor:
             if family == "system":
                 return self._system_variable(key)
             if family == "gams":
-                return self._gams_option(key)
+                value = self._gams_option(key)
+                return self._note(name, value) if key in self.gams_args else value
             if family in _CONSTANTS:
                 if key not in _CONSTANTS[family]:
                     self._fail(f"Unknown constant {match[0]}")

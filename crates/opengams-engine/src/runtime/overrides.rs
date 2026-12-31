@@ -208,7 +208,7 @@ impl Runtime<'_> {
                 }
             }
         }
-        if self.options.strict_overrides {
+        if self.options.cli_options.is_some() {
             let unknown = values
                 .keys()
                 .filter(|k| !declared.contains_key(k.as_str()))

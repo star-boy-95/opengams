@@ -137,7 +137,8 @@ pub struct Options {
     /// Give an annual model that fails twice in a row one more attempt, for MANAGE.
     pub annual_retry: bool,
     pub param_overrides: Option<Value>,
-    pub strict_overrides: bool,
+    /// None for API callers. The CLI also requires these custom %gams.name% inputs to be read.
+    pub cli_options: Option<Vec<String>>,
     /// The state that the program starts from.
     pub context: Option<Context>,
     /// Optional ordered measurements of time and process memory for deterministic replay.
@@ -180,7 +181,7 @@ impl Default for Options {
             ipopt_options: Vec::new(),
             annual_retry: false,
             param_overrides: None,
-            strict_overrides: false,
+            cli_options: None,
             context: None,
             system_inputs: None,
             solve_times: None,

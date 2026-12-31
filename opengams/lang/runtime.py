@@ -321,6 +321,10 @@ class GAMSRuntime(Runtime, Loader):
         self._modes = program.modes
         self._env = dict(program.env)
         self.ctx.values_read = program.values_read
+        for name in self.cli_options or ():
+            if f"gams.{name}" not in program.values_read:
+                raise CallOptionError(f"Unsupported --gams-arg {name!r}. Check the spelling or use "
+                                      f"--gams-arg=--{name}=value for a model parameter.")
         self.ctx.names = program.names()
         for low, label in program.labels().items():  # after those of a program that ran before
             self._labels.setdefault(low, label)
@@ -1335,7 +1339,7 @@ class GAMSRuntime(Runtime, Loader):
                     # A bare redeclaration in a later run preserves the previous run's assignments.
                     if item.has_data or item.name in loaded or item.name not in self.ctx.applied_overrides:
                         declared[item.name] = item
-        if self.strict_overrides and (unknown := self.param_overrides.keys() - declared.keys()):
+        if self.cli_options is not None and (unknown := self.param_overrides.keys() - declared.keys()):
             names = ", ".join(map(repr, sorted(unknown)))
             available = ", ".join(sorted(declared)) or "(none)"
             raise CallOptionError(f"Unknown parameter(s) in --param: {names}. Available parameters: {available}")
