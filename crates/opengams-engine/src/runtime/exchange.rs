@@ -59,7 +59,7 @@ impl Runtime<'_> {
                     self.expand_fields(&name, e.line)?;
                 }
             } else {
-                let mut fields = HashSet::new();
+                let mut seen = HashSet::new();
                 for item in &e.items {
                     let key = item.target.to_ascii_lowercase();
                     // A field on execute_unload still writes the entire symbol.
@@ -77,9 +77,17 @@ impl Runtime<'_> {
                                 ),
                             ));
                         }
-                        if !fields.insert((key.clone(), item.source.to_ascii_lowercase())) {
-                            continue;
+                    }
+                    // The same symbol under the same name is one symbol in
+                    // the file. Two symbols with one name remain an error.
+                    if !seen.insert((key.clone(), item.source.to_ascii_lowercase())) {
+                        if item.suffix.is_empty() {
+                            self.notice(format!(
+                                "Line {}: execute_{action} lists {} twice; the file contains it once",
+                                e.line, item.source
+                            ));
                         }
+                        continue;
                     }
                     items.push(item.clone());
                     self.expand_fields(&key, e.line)?;

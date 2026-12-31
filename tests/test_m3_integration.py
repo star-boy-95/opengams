@@ -437,6 +437,19 @@ class RuntimeLoadTests(DataCase):
             with self.assertRaisesRegex(OpenGAMSError, "error 141"):
                 self.run_gams(f"Scalar s,r; {load} 'data.gdx'; r=s;")
 
+    @unittest.skipUnless(RUST, "new features are only in the Rust engine")
+    def test_unload_lists_a_symbol_twice(self):
+        # PEP w-1 (https://www.pep-net.org) lists FishPMX twice. The file is the same with either meaning.
+        with tempfile.TemporaryDirectory() as folder:
+            ctx = run_gams("Scalar a / 1 /, b / 2 /; Variable x; x.l = 3;\nexecute_unload 'o.gdx', a, b, A, x, x.l;\n"
+                           "a = 0; x.l = 0; execute_load 'o.gdx', a, x;", base_dir=folder, allow_file_io=True)
+            self.assertEqual((ctx.params["a"].values[()], ctx.vars["x"].level[()]), (1.0, 3.0))
+            self.assertEqual([m for m in ctx.log if "twice" in m],
+                             ["Line 2: execute_unload lists A twice; the file contains it once"])
+            with self.assertRaises(OpenGAMSError) as caught:
+                run_gams("Scalar a / 1 /, b / 2 /;\nexecute_unload 'o.gdx', a, b=a;", base_dir=folder, allow_file_io=True)
+            self.assertEqual(caught.exception.line, 2)
+
     def test_unload_suffix_writes_all_fields(self):
         for suffix in ("l", "M", "lo", "up", "scale"):
             self.run_gams(f"""

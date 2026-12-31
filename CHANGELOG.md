@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Options of the GAMS call that are passed with `--gams-arg` or `gams_args` are no longer ignored without a message. With the Rust engine, `optcr`, `optca`, `reslim`, `iterlim`, `seed`, `solver`, `lp`, `nlp` and the others that the `option` statement knows take effect. For the rest a notice says that the option does nothing. `s=` and `r=` (save and restart) are an error.
 - In a sum, the condition of the first factor chooses the terms (Rust engine): `sum(i, 1$x(i)*x(i)**(-0.5))` leaves out the `i` without `x(i)` and no longer stops with a division by zero. The published results of PEP 1-1 depend on this.
 - A comment line inside a continued `$macro` is an error with its line number (Rust engine). It used to become part of the macro and failed, or multiplied, where the macro was used. The documentation does not say what GAMS does.
+- `execute_unload` with the same symbol twice writes it once with a notice (Rust engine). Two symbols with one name remain an error.
 
 ### Deprecated
 
