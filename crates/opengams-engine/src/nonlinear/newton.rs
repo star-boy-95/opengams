@@ -454,7 +454,7 @@ const TINY: f64 = 1e-2;
 /// Whether the units of a free column are too small for the checks.
 pub(crate) fn coarse(p: &Problem, x: &[f64]) -> bool {
     let mut each = p.cols.iter().zip(x);
-    each.any(|(v, x)| v.lo != v.up && *x != 0. && x.abs() < TINY)
+    each.any(|(v, x)| v.lo != v.up && x.abs() < TINY)
 }
 
 /// A step this short makes no difference. A solver ends that near to 0
@@ -470,24 +470,20 @@ pub(crate) const ROUGH: &str = "The point passes the absolute check, but the val
 /// by more than a thousandth of the equation's own terms. The refinement
 /// has then found no solution beside it, and there may be none.
 pub(crate) fn rough<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &'a Row>) -> bool {
-    coarse(p, x) && misses(p, x, rows)
-}
-
-/// The same for any point, also one where every tiny value is 0.
-pub(crate) fn misses<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &'a Row>) -> bool {
-    rows.into_iter().any(|r| {
-        // A misfit that binary64 numbers do not show, as in exp(x) - 1
-        // near 0, is none.
-        let Some([lo, hi]) = crate::proof::written_range(p, r, x) else {
-            return false;
-        };
-        r.evaluate(x).is_some_and(|at| {
-            let misfit = hi.max(-lo) - r.hidden(x, [lo, hi]);
-            let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
-            let steepest = at.gradient.values().fold(0f64, |a, g| a.max(g.abs()));
-            misfit > 1e-3 * terms.sum::<f64>() && misfit > SPECK * steepest
+    coarse(p, x)
+        && rows.into_iter().any(|r| {
+            // A misfit that binary64 numbers do not show, as in exp(x) - 1
+            // near 0, is none.
+            let Some([lo, hi]) = crate::proof::written_range(p, r, x) else {
+                return false;
+            };
+            r.evaluate(x).is_some_and(|at| {
+                let misfit = hi.max(-lo) - r.hidden(x, [lo, hi]);
+                let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
+                let steepest = at.gradient.values().fold(0f64, |a, g| a.max(g.abs()));
+                misfit > 1e-3 * terms.sum::<f64>() && misfit > SPECK * steepest
+            })
         })
-    })
 }
 
 /// The root from a start next to an accepted point, and the steps to it,

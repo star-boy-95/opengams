@@ -505,38 +505,40 @@ mod tests {
     }
 
     #[test]
-    fn an_unused_tax_keeps_its_verdict_at_a_high_price_level() {
+    fn a_shortened_last_step_does_not_cost_the_verdict() {
         if !opengams_native::nonlinear::available() {
             return;
         }
-        // The government g and the savings sv are 0. IPOPT ends at prices
-        // near 1e4, where 0 is only known to 1e-12.
+        // An economy without a fixed price level, whose trade balance tb is
+        // 0. The full steps end beside the start, cut short.
         let out = run(&Job {
-            source: "positive variables p1,p2,p3,p4,p5,w,r,x1,x2,x3,x4,x5;
-                     variables y1,y2,g,sv;
-                     equations q_x1,q_x2,q_x3,q_x4,q_x5,q_p1,q_p2,q_p3,q_p4,q_p5,q_w,q_r,q_y1,q_y2,q_g,q_sv;
-                     q_x1.. 1.198*w**0.617*r**0.383-p1*(1-(0.0)) =g= 0;
-                     q_x2.. 0.931*w**0.619*r**0.381-p2*(1-(0.0)) =g= 0;
-                     q_x3.. 0.574*w**0.642*r**0.358-p3*(1-(0.0)) =g= 0;
-                     q_x4.. 1.217*w**0.381*r**0.619-p4*(1-(0.0)) =g= 0;
-                     q_x5.. 1.563*w**0.514*r**0.486-p5*(1-(0.0)) =g= 0;
-                     q_p1.. p1*(x1)-(0.269763529933353*(1-(0.0))*(1-(0.0))*y1+0.2879427484394297*(1-(0.0))*(1-(0.0))*y2+0.1511465602356007*g+0.2053902270266446*sv) =g= 0;
-                     q_p2.. p2*(x2)-(0.228324610909296*(1-(0.0))*(1-(0.0))*y1+0.2603089700727189*(1-(0.0))*(1-(0.0))*y2+0.27409801019678426*g+0.20459590869341307*sv) =g= 0;
-                     q_p3.. p3*(x3)-(0.2949231313805282*(1-(0.0))*(1-(0.0))*y1+0.20437490880543932*(1-(0.0))*(1-(0.0))*y2+0.19879293953570185*g+0.14682344392848476*sv) =g= 0;
-                     q_p4.. p4*(x4)-(0.09907520064006738*(1-(0.0))*(1-(0.0))*y1+0.1435563105441791*(1-(0.0))*(1-(0.0))*y2+0.30773580061409284*g+0.2880213199013512*sv) =g= 0;
-                     q_p5.. p5*(x5)-(0.1079135271367554*(1-(0.0))*(1-(0.0))*y1+0.10381706213823289*(1-(0.0))*(1-(0.0))*y2+0.06822668941782037*g+0.15516910045010635*sv) =g= 0;
-                     q_w.. 0.994*w-(0.617*1.198*w**0.617*r**0.383*x1+0.619*0.931*w**0.619*r**0.381*x2+0.642*0.574*w**0.642*r**0.358*x3+0.381*1.217*w**0.381*r**0.619*x4+0.514*1.563*w**0.514*r**0.486*x5) =g= 0;
-                     q_r.. 0.9570000000000001*r-(0.383*1.198*w**0.617*r**0.383*x1+0.381*0.931*w**0.619*r**0.381*x2+0.358*0.574*w**0.642*r**0.358*x3+0.619*1.217*w**0.381*r**0.619*x4+0.486*1.563*w**0.514*r**0.486*x5) =g= 0;
-                     q_y1.. y1-(0.13999999999999999*w+0.169*r) =e= 0;
-                     q_y2.. y2-(0.854*w+0.788*r) =e= 0;
-                     q_g.. g-((0.0)*p1*x1+(0.0)*p2*x2+(0.0)*p3*x3+(0.0)*p4*x4+(0.0)*p5*x5+(0.0)*y1+(0.0)*y2) =e= 0;
-                     q_sv.. sv-((0.0)*(1-(0.0))*y1+(0.0)*(1-(0.0))*y2) =e= 0;
-                     p1.lo=1e-06;p1.l=1.2896961238520717;p2.lo=1e-06;p2.l=1.0393638674161156;p3.lo=1e-06;p3.l=0.569783489204321;p4.lo=1e-06;p4.l=0.96583797026408;p5.lo=1e-06;p5.l=1.5987136221211466;w.lo=1e-06;w.l=0.9015915956247867;r.lo=1e-06;r.l=0.777395825569189;x1.l=0.447722104380279;x2.l=0.5038210006670962;x3.l=0.6264028286550536;x4.l=0.2677802880650172;x5.l=0.1138659219984538;y1.l=0.2923166618201834;y2.l=1.3133169106060738;g.l=0.15000000000000002;sv.l=0.03;
-                     model m/q_x1.x1,q_x2.x2,q_x3.x3,q_x4.x4,q_x5.x5,q_p1.p1,q_p2.p2,q_p3.p3,q_p4.p4,q_p5.p5,q_w.w,q_r.r,q_y1.y1,q_y2.y2,q_g.g,q_sv.sv/; option reslim=4,mcp=ipopt; solve m using mcp;"
+            source: "positive variables p1,p2,p3,w,r,x1,x2,x3,er,e1,e2,e3;
+                     variables y1,y2,y3,y4,g,tb,ty2,sr1,sr3,sr4,td2,td4,z;
+                     equations q_x1,q_x2,q_x3,q_p1,q_p2,q_p3,q_w,q_r,q_y1,q_y2,q_y3,q_y4,q_g,q_e1,q_e2,q_e3,q_tb,q_er,o;
+                     q_x1.. 1.521*w**0.248*r**0.752-p1*(1-(0.0)) =e= 0;
+                     q_x2.. 1.986*w**0.412*r**0.5880000000000001-p2*(1-ty2) =e= 0;
+                     q_x3.. 1.616*w**0.379*r**0.621-p3*(1-(0.0)) =e= 0;
+                     q_p1.. p1*(x1-e1)-(0.35003159471368167*(1-sr1)*(1-(0.0))*y1+0.18147852524272293*(1-(0.0))*(1-td2)*y2+0.25445488628160867*(1-sr3)*(1-(0.0))*y3+0.30354273811199206*(1-sr4)*(1-td4)*y4+0.20739153829528123*g) =e= 0;
+                     q_p2.. p2*(x2-e2)-(0.16262240416806026*(1-sr1)*(1-(0.0))*y1+0.19242709404121838*(1-(0.0))*(1-td2)*y2+0.283580659914251*(1-sr3)*(1-(0.0))*y3+0.18009516919142615*(1-sr4)*(1-td4)*y4+0.570453301731967*g) =e= 0;
+                     q_p3.. p3*(x3-e3)-(0.24936189708617473*(1-sr1)*(1-(0.0))*y1+0.295067182066018*(1-(0.0))*(1-td2)*y2+0.25284711078585287*(1-sr3)*(1-(0.0))*y3+0.3450987865029684*(1-sr4)*(1-td4)*y4+0.22215515997275181*g) =e= 0;
+                     q_w.. 15.71*w-(0.248*1.521*w**0.248*r**0.752*x1+0.412*1.986*w**0.412*r**0.5880000000000001*x2+0.379*1.616*w**0.379*r**0.621*x3) =e= 0;
+                     q_r.. 14.83*r-(0.752*1.521*w**0.248*r**0.752*x1+0.5880000000000001*1.986*w**0.412*r**0.5880000000000001*x2+0.621*1.616*w**0.379*r**0.621*x3) =e= 0;
+                     q_y1.. y1-(4.07*w+1.22*r) =e= 0;
+                     q_y2.. y2-(4.62*w+5.53*r) =e= 0;
+                     q_y3.. y3-(2.35*w+4.2*r) =e= 0;
+                     q_y4.. y4-(4.67*w+3.88*r) =e= 0;
+                     q_g.. g-((0.0)*p1*x1+ty2*p2*x2+(0.0)*p3*x3+(0.0)*y1+td2*y2+(0.0)*y3+td4*y4) =e= 0;
+                     q_e1.. e1-1.3196400000000001*(er/p1)**2 =e= 0;
+                     q_e2.. e2-1.6286033333333334*(er/p2)**2 =e= 0;
+                     q_e3.. e3-0.7069500000000001*(er/p3)**2 =e= 0;
+                     q_tb.. tb*p1 =e= 0;
+                     q_er.. p1*e1+p2*e2+p3*e3-(0.23798410403208334*(1-sr1)*(1-(0.0))*y1+0.33102719865004065*(1-(0.0))*(1-td2)*y2+0.20911734301828744*(1-sr3)*(1-(0.0))*y3+0.17126330619361335*(1-sr4)*(1-td4)*y4)-tb =e= 0;
+                     p1.lo=1e-06;p1.l=1;p2.lo=1e-06;p2.l=1;p3.lo=1e-06;p3.l=1;w.lo=1e-06;w.l=1;r.lo=1e-06;r.l=1;x1.l=1;x2.l=1;x3.l=1;y1.l=1;y2.l=1;y3.l=1;y4.l=1;g.l=1;er.lo=1e-06;er.l=1;tb.l=1;e1.l=1;e2.l=1;e3.l=1;ty2.fx=0;sr1.fx=0;sr3.fx=0;sr4.fx=0;td2.fx=0;td4.fx=0;o.. z=e=0;
+                     model m/q_x1,q_x2,q_x3,q_p1,q_p2,q_p3,q_w,q_r,q_y1,q_y2,q_y3,q_y4,q_g,q_e1,q_e2,q_e3,q_tb,q_er,o/; m.holdfixed=1; option reslim=10,nlp=conopt; solve m using nlp min z;"
                 .into(),
             ..Default::default()
         });
-        assert_eq!(out["solves"][0]["model_status"], 1, "{out}");
+        assert_eq!(out["solves"][0]["model_status"], 2, "{out}");
     }
 
     #[test]
@@ -556,6 +558,47 @@ mod tests {
             s["model_status"] != 1 || (x1 - 1e-11).abs() < 1e-14,
             "{out}"
         );
+    }
+
+    #[test]
+    fn an_unrelated_large_value_does_not_hide_a_contradiction_in_small_units() {
+        for unit in ["1e-6", "1e-8", "1e-11"] {
+            for model in [
+                "model m/all/; solve m using cns;",
+                "model m/e1.x,e2.y,e3.w/; solve m using mcp;",
+            ] {
+                let out = run(&Job {
+                    source: format!(
+                        "variables x,y,w; equations e1,e2,e3; x.l={unit}; y.l={unit}; w.l=1e9;
+                         e1..x+y=e=2*{unit}; e2..x+y=e=2.4*{unit}; e3..w=e=1e9; {model}"
+                    ),
+                    ..Default::default()
+                });
+                let status = &out["solves"][0]["model_status"];
+                assert!(*status != 1 && *status != 16, "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_start_at_0_does_not_count_for_a_solution_in_small_units() {
+        // At 0 both rows pass the absolute check. Right is (1e-8, 2e-8).
+        for model in [
+            "model m/e1.x,e2.y/; solve m using mcp;",
+            "model m/e1.x,e2.y/; option mcp=mcp; solve m using mcp;",
+            "model m/all/; solve m using cns;",
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "variables x,y; equations e1,e2; e1..x+2*y=e=5e-8; e2..3*x-y=e=1e-8; {model}"
+                ),
+                ..Default::default()
+            });
+            let s = &out["solves"][0];
+            assert!(s["model_status"] == 1 || s["model_status"] == 16, "{out}");
+            let x = s["primal"][0].as_f64().unwrap_or(0.);
+            assert!((x - 1e-8).abs() < 1e-12, "{out}");
+        }
     }
 
     #[test]
