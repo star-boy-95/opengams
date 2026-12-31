@@ -550,7 +550,8 @@ impl Search<'_> {
                 }
                 // In a long valley rounding can hide a slope that still leads
                 // somewhere.
-                if hidden.max(gain(k.columns.len(), &misfit, &step)) > super::TOL {
+                let digit = f64::EPSILON * at.x[0].abs();
+                if hidden.max(gain(k.columns.len(), &misfit, &step)) > super::TOL.max(digit) {
                     return None;
                 }
                 if factors.negative != k.rows.len() || self.runs_off(&at, &k, &step, &noise, &gone)
