@@ -189,6 +189,7 @@ pub(in super::super) fn retry(
         && !trial.disputed
     {
         *result = found;
+        result.elsewhere = true;
         *first = trial;
     }
 }

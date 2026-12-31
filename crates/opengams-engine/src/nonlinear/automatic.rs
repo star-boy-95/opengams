@@ -251,6 +251,29 @@ impl Search<'_> {
         Ok(first)
     }
 
+    /// A fit that began elsewhere may have ended at a worse optimum than
+    /// the second solver finds from the original point. Take the better one.
+    pub(super) fn compare(&self, mut first: Solution) -> Result<Solution> {
+        let Some(left) = self.remaining(first.iterations, 5.) else {
+            return Ok(first);
+        };
+        let Some(mut second) = decided(auglag::probe(&left, self.s))? else {
+            return Ok(first);
+        };
+        first.iterations = first.iterations.saturating_add(second.iterations);
+        if second.model_status == 2
+            && self.better(&second, &first)
+            && matches!(
+                decided(self.recheck(&mut first, &second))?,
+                Some(Recheck::Clear)
+            )
+        {
+            second.iterations = first.iterations;
+            return Ok(second);
+        }
+        Ok(first)
+    }
+
     pub(super) fn check_flat(&self, mut first: Solution, flat: bool) -> Result<Solution> {
         let x = &first.primal;
         let near_start = self.p.cols.len() <= 50

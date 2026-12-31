@@ -787,7 +787,9 @@ pub fn solve(
             targets,
         };
         if result.model_status == 2 {
-            if second == Second::Always {
+            if result.elsewhere {
+                result = search.compare(result)?;
+            } else if second == Second::Always {
                 result = search.check_flat(result, flat)?;
             }
         } else if matches!(result.model_status, 5 | 6 | 7 | 12 | 14) && result.solve_status != 3 {

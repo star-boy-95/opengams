@@ -641,6 +641,28 @@ mod tests {
     }
 
     #[test]
+    fn a_fit_from_another_start_does_not_replace_a_better_one() {
+        // A bell curve with two equal unknowns. The search from the original
+        // point reaches a loss of 0.0078, the one from the middle of the
+        // bounds a loss of 1.85.
+        let source = "set t/1*12/; parameter q(t),d(t) /1 0.275144, 2 0.741459, 3 1.436993,
+             4 1.56676, 5 1.247543, 6 0.656497, 7 0.22651, 8 0.052886, 9 0.008236,
+             10 0.000855, 11 4.8e-5, 12 3e-6/; q(t)=0.45*ord(t)-0.15;
+             variables z,a,w,v,c,y(t); equations o,e,f,g(t); y.l(t)=d(t);
+             a.l=0.1054449723847426; w.l=0.8197151430106591; v.l=0.47862941006975435;
+             c.l=0.48456828140036534; w.lo=0; w.up=20; a.lo=-10; a.up=10;
+             o.. z=e=sum(t,sqr(y(t)-d(t))); e.. w=e=v; f.. v=e=w;
+             g(t).. y(t)=e=a*exp(-sqr(q(t)-v))+c;
+             model m/all/; solve m using nlp min z;";
+        let Some(out) = solve(source) else {
+            return;
+        };
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"], 2, "{out}");
+        assert!(s["objective"].as_f64().unwrap() < 0.01, "{out}");
+    }
+
+    #[test]
     fn an_accounting_matrix_in_large_units_is_balanced() {
         let source = "set i /a1*a4/; alias(i,j); parameter t(i,j) /a1.a2 78.8, a1.a3 189.1,
             a1.a4 147, a2.a3 107.3, a2.a4 33.9, a3.a2 229.8, a3.a4 185.4, a4.a2 66.2, a4.a1 280.4/;

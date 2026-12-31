@@ -176,6 +176,7 @@ fn in_coordinates(
     };
     let mut second = Decision::from_attempt(second);
     let out = &mut second.result;
+    out.elsewhere = first.elsewhere;
     first.iterations = first.iterations.saturating_add(out.iterations);
     if out.solve_status == 3 || out.solve_status == 2 && !brief {
         first.solve_status = out.solve_status;

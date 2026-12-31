@@ -35,6 +35,8 @@ pub struct Solution {
     pub retry: Option<(i32, u8)>,
     /// A local optimum with directions of no clear curvature.
     pub degenerate: bool,
+    /// A fit from a start of its own. Another solver may know a better one.
+    pub elsewhere: bool,
     /// The search ended at its limit on nodes, not at the time limit.
     pub node_limit: bool,
     /// The descent check ruled this point out.
