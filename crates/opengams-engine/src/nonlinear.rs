@@ -138,6 +138,9 @@ pub(crate) struct System {
     /// The candidate was found in other units. It has no evidence from
     /// its own search here, so every restart has to return to it.
     elsewhere: bool,
+    /// Do without the dense search for descent, and note where it is due.
+    brief: bool,
+    postponed: bool,
     line: usize,
 }
 
@@ -244,6 +247,8 @@ impl System {
             descent: false,
             improved: false,
             elsewhere: false,
+            brief: false,
+            postponed: false,
             line: s.line,
         })
     }
@@ -572,6 +577,21 @@ impl System {
                 }
                 let minimum = if proven {
                     local::Minimum::Confirmed
+                } else if let Some(s) = solver {
+                    // The dense search takes long. The sparse proof often
+                    // only fails in the units of the model.
+                    self.postponed = false;
+                    let before = std::mem::replace(&mut self.brief, true);
+                    let first = self.local_minimum(p, c, &at);
+                    self.brief = before;
+                    if !self.postponed {
+                        first?
+                    } else if let Some((better, levels)) = exact::proven(p, s, self, c) {
+                        *c = better;
+                        return Ok((2, 1, levels));
+                    } else {
+                        self.local_minimum(p, c, &at)?
+                    }
                 } else {
                     self.local_minimum(p, c, &at)?
                 };

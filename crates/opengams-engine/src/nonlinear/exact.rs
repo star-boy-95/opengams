@@ -6,7 +6,8 @@
 //! takes the place of the accepted one only after the same check.
 use super::local::{self, inertia};
 use super::{Candidate, Problem, Solution, Solve, System, newton};
-use crate::arithmetic::compensated as sum;
+use crate::algebra::Step;
+use crate::arithmetic::{Op, compensated as sum};
 use crate::auglag::{ObjectiveScale, ObjectiveUnits, Sizes, change_units};
 
 /// Newton steps, and changes of what is active, at most.
@@ -17,6 +18,8 @@ const SAME: f64 = 1e-6;
 const AGAIN: i32 = 300;
 /// Digits of a large objective that its definition may miss.
 const LAST: f64 = 8.;
+/// Digits of its levels that any row may miss.
+const DIGITS: f64 = 2.;
 /// Keeps dependent rows and flat directions from stopping the search.
 const DAMPING: f64 = 1e-11;
 /// A step that changes a level or price by less than this is no step.
@@ -730,8 +733,10 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
 /// The usual check takes steps of about 1, which can leave the domain of
 /// a function where all quantities are tiny. Repeat it with every
 /// quantity counted by its size. The equations count as written.
-fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, seconds: f64) -> bool {
-    let mut q = p.clone();
+fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, brief: bool, seconds: f64) -> bool {
+    let Some((mut q, factors)) = eased(p, s, &c.primal) else {
+        return false;
+    };
     let each = c.primal.iter().map(|x| x.abs()).enumerate().skip(1);
     let sizes: Sizes = each.filter(|(_, x)| *x > 0.).collect();
     if change_units(&mut q, &c.primal, &sizes).is_none() {
@@ -757,7 +762,12 @@ fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, seconds: f64) -> bool {
             .enumerate()
             .map(|(j, z)| z * unit(j))
             .collect(),
-        multipliers: c.multipliers.clone(),
+        multipliers: c
+            .multipliers
+            .iter()
+            .zip(&factors)
+            .map(|(m, f)| m / f)
+            .collect(),
         ..*c
     };
     let size = own.primal[0].abs();
@@ -786,6 +796,7 @@ fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, seconds: f64) -> bool {
         return false;
     };
     system.limit.seconds = seconds;
+    system.brief = brief;
     let before = own.primal.clone();
     let verdict = system.verify(&q, &mut own, None);
     // The check may end at a neighbour that is better in the last digits.
@@ -794,18 +805,71 @@ fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, seconds: f64) -> bool {
     matches!(verdict, Ok((2, 1, _))) && far <= SAME && stated(p, s, &c.primal)
 }
 
+/// Levels of 1e11 have no digits left for an absolute tolerance of 1e-6.
+/// A row may miss by what the last digits of its levels move it. The full
+/// slopes count, so a large term that cancels in the row excuses nothing.
+/// Such a row is divided until the usual tolerance is this miss. The
+/// result has the factor of every row that is an equation or inequality.
+fn eased(p: &Problem, s: &Solve, x: &[f64]) -> Option<(Problem, Vec<f64>)> {
+    let own = ObjectiveScale::divided(p, 1.).map(|scale| scale.row);
+    let mut system = System::new(p, s).ok()?;
+    let mut slopes = vec![0.; system.problem.jacobian.len()];
+    if !system.graph.jacobian(x, &mut slopes) {
+        return None;
+    }
+    let mut size = vec![0f64; system.problem.row_lower.len()];
+    for (&[i, j], v) in system.problem.jacobian.iter().zip(&slopes) {
+        size[i as usize] += (v * x[j as usize]).abs();
+    }
+    let mut q = p.clone();
+    let mut factors = vec![1.; size.len()];
+    let rows = q
+        .rows
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, r)| r.sense != "n");
+    for ((i, row), (size, factor)) in rows.zip(size.iter().zip(&mut factors)) {
+        let miss = DIGITS * f64::EPSILON * size;
+        if own == Some(i) || miss <= super::TOL {
+            continue;
+        }
+        *factor = (super::TOL / miss).log2().floor().exp2();
+        if !factor.is_normal() {
+            return None;
+        }
+        let times = |steps: &[Step]| -> Vec<Step> {
+            let mut out = vec![Step::Number(*factor)];
+            out.extend(steps);
+            out.push(Step::Binary(Op::Mul));
+            out
+        };
+        row.expression = times(&row.expression);
+        row.rhs *= *factor;
+        row.level_shift *= *factor;
+        if let Some(a) = &mut row.affine {
+            a.terms.values_mut().for_each(|g| *g *= *factor);
+            a.constant *= *factor;
+        } else {
+            row.folded = times(&row.folded);
+        }
+    }
+    Some((q, factors))
+}
+
 /// Do the rows hold as written? An objective of 1e13 cannot meet its
 /// definition within 1e-6, because its last digit is larger. No other row
 /// depends on it, so there it may miss by a few units of that digit.
 fn stated(p: &Problem, s: &Solve, x: &[f64]) -> bool {
-    let digits = LAST * crate::generate::residual::ulp(x[0]);
-    if digits <= super::TOL {
-        return super::as_written(p, s, x).unwrap_or(false);
-    }
-    let Some(scale) = ObjectiveScale::divided(p, digits / super::TOL) else {
+    let Some((mut q, _)) = eased(p, s, x) else {
         return false;
     };
-    let mut q = p.clone();
+    let digits = LAST * crate::generate::residual::ulp(x[0]);
+    if digits <= super::TOL {
+        return super::as_written(&q, s, x).unwrap_or(false);
+    }
+    let Some(scale) = ObjectiveScale::divided(&q, digits / super::TOL) else {
+        return false;
+    };
     scale.apply(&mut q);
     let mut y = x.to_vec();
     y[0] *= scale.factor;
@@ -845,9 +909,7 @@ pub(super) fn refined(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> 
         None => nearest(p, s, first, seconds),
     };
     // A row that only defines the objective may miss a value near 0.
-    let defines = |r: &crate::generate::Row| {
-        fixed.is_none() && r.folded.contains(&crate::algebra::Step::Column(0))
-    };
+    let defines = |r: &crate::generate::Row| fixed.is_none() && r.folded.contains(&Step::Column(0));
     let mut equations = p.rows.iter().filter(|r| r.sense == "e" && !defines(r));
     if !confirmed && newton::rough(p, &found.primal, &mut equations) {
         (found.model_status, found.solve_status) = (7, 4);
@@ -892,29 +954,72 @@ fn withheld(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
 
 /// The solution at a point of the search, if every check agrees.
 fn confirmed(p: &Problem, s: &Solve, found: Found, seconds: f64) -> Option<Solution> {
+    let iterations = found.iterations;
+    let (c, levels) = checked(p, s, found.candidate, false, seconds)?;
+    let better = super::solution(p, s, c, (2, 1), levels, iterations).ok()?;
+    super::quadratic::supports(p, &better).then_some(better)
+}
+
+fn checked(
+    p: &Problem,
+    s: &Solve,
+    mut c: Candidate,
+    brief: bool,
+    seconds: f64,
+) -> Option<(Candidate, Vec<f64>)> {
     let mut system = System::new(p, s).ok()?;
     system.limit.seconds = seconds;
-    let mut c = found.candidate;
+    system.brief = brief;
     defined(p, &mut c.primal);
-    let exact = Candidate {
+    let exact = copy(&c);
+    if let Ok((2, 1, levels)) = system.verify(p, &mut c, None) {
+        return Some((c, levels));
+    }
+    let own = in_own_units(p, s, &exact, brief, system.remaining());
+    own.then(|| {
+        let levels = super::levels(p, &exact.primal);
+        (exact, levels)
+    })
+}
+
+fn copy(c: &Candidate) -> Candidate {
+    Candidate {
         primal: c.primal.clone(),
         lower_dual: c.lower_dual.clone(),
         upper_dual: c.upper_dual.clone(),
         multipliers: c.multipliers.clone(),
-        ..c
-    };
-    let levels = match system.verify(p, &mut c, None) {
-        Ok((2, 1, levels)) => levels,
-        _ => {
-            c = exact;
-            if !in_own_units(p, s, &c, system.remaining()) {
-                return None;
-            }
-            super::levels(p, &c.primal)
-        }
-    };
-    let better = super::solution(p, s, c, (2, 1), levels, found.iterations).ok()?;
-    super::quadratic::supports(p, &better).then_some(better)
+        ..*c
+    }
+}
+
+/// The optimum beside the end of a search, if the sparse proof covers it
+/// in the units of the model or in its own.
+pub(super) fn proven(
+    p: &Problem,
+    s: &Solve,
+    system: &mut System,
+    c: &Candidate,
+) -> Option<(Candidate, Vec<f64>)> {
+    if crate::proof::constant_objective(p).is_some() {
+        return None;
+    }
+    let levels = super::levels(p, &c.primal);
+    let claim = super::solution(p, s, copy(c), (7, 4), levels, system.iterations).ok()?;
+    let found = beside(p, s, &claim, system.remaining())?;
+    if !as_good(s, &found.candidate.primal, &c.primal) {
+        return None;
+    }
+    let iterations = found.iterations;
+    let (c, levels) = checked(p, s, found.candidate, true, system.remaining())?;
+    let better = super::solution(p, s, copy(&c), (2, 1), levels.clone(), iterations).ok()?;
+    system.iterations = iterations;
+    super::quadratic::supports(p, &better).then_some((c, levels))
+}
+
+/// The search may not end at another optimum that is worse.
+fn as_good(s: &Solve, new: &[f64], old: &[f64]) -> bool {
+    let sign = if s.maximize { -1. } else { 1. };
+    sign * (new[0] - old[0]) <= super::TOL.max(SAME * old[0].abs())
 }
 
 /// The second value says whether the search confirms the point.
@@ -936,6 +1041,9 @@ fn nearest(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> (Solution, 
     });
     if same {
         return (first, true);
+    }
+    if !as_good(s, &found.candidate.primal, &first.primal) {
+        return (first, false);
     }
     let Some(mut better) = confirmed(p, s, found, seconds) else {
         return (first, false);

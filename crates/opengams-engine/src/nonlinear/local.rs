@@ -224,6 +224,9 @@ impl System {
             x.len() > FEW && (self.is_determined(c, at, &face) || self.is_strict(c, at, &face));
         let modes = if strict {
             geometry::Modes::default()
+        } else if self.brief && x.len() > FEW {
+            self.postponed = true;
+            return Ok(Minimum::Rejected("the dense search for descent is due"));
         } else {
             self.modes(p, c, at, &face)?
         };
