@@ -332,8 +332,16 @@ class BuiltinStoppingTests(unittest.TestCase):
             confirmed = registry.SolverRegistry()._confirm_refinement(p, IPOPTSolver(), point, ipopt.SolveTimer())
         self.assertIs(confirmed, other)
 
+    def assert_refused_or_exact(self, r, optimum=None):
+        """No claim, except for the true optimum where there is one"""
+        if optimum is not None and r.is_optimal:
+            self.assertAlmostEqual(r.objective_value, optimum, places=9, msg=r.message)
+        else:
+            self.assertEqual(r.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, r.message)
+
     def test_confirmation_preserves_refusal_on_flat_directions(self):
         # At v=s, w=s², t=s³, x=1+s⁶ and y=t/2 the first objective falls by 0.2497*s⁶.
+        # With sqr(t) nothing is below 0.0003, at x=1 and y=t=0.
         for cost, links in (("sqr(y)-y*t", "h..t=e=v*w; g..w=e=sqr(v);"),
                             ("sqr(y)+sqr(t)", "h..t=e=v*w; g..w=e=sqr(v);"),
                             ("sqr(y)+sqr(t)", "h..t=e=0; g..w=e=v;")):
@@ -342,7 +350,7 @@ class BuiltinStoppingTests(unittest.TestCase):
                              f"o..z=e=0.0003*x+{cost}; b..x=g=1+sqr(t); {links} "
                              "x.l=1; v.lo=-1; v.up=1; option nlp=auglag,iterlim=180; "
                              "Model m/all/; Solve m using nlp min z;")
-                self.assertEqual(r.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, r.message)
+                self.assert_refused_or_exact(r, 0.0003 if "sqr(t)" in cost else None)
 
     def test_rows_with_slack_do_not_hide_a_flat_direction(self):
         # As above: both rows leave v a slack of 10, which is little next to q but not for v.
@@ -358,7 +366,7 @@ class BuiltinStoppingTests(unittest.TestCase):
                                  f"o..z=e=0.0003*x+sqr(y){cost}; b..x=g=1+sqr(t); h..t=e=v*w; g..w=e=sqr(v); {slack} "
                                  "q.fx=100000000; x.l=1; v.lo=-1; v.up=1; option nlp=auglag,iterlim=180; "
                                  "Model m/all/; Solve m using nlp min z;")
-                    self.assertEqual(r.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, r.message)
+                    self.assert_refused_or_exact(r, 0.0003 if "sqr(t)" in cost else None)
 
     def test_a_nearly_tight_row_does_not_hide_a_descent(self):
         # Within the slack of 5e-7, v can move by 0.007, and the objective falls
@@ -502,7 +510,8 @@ class BuiltinStoppingTests(unittest.TestCase):
                          "b..x+y-2.5e-8*sqr(x-y)=g=2000; h..t=e=v+w; x.up=1800.032; y.lo=200.032; "
                          "x.l=1800.032; y.l=200.032; w.lo=-1; w.up=1; v.lo=-1; v.up=1; "
                          "option dnlp=auglag,iterlim=250; Model m/all/; Solve m using dnlp min z;")
-        self.assertFalse(r.is_optimal, r.message)
+        # The minimum is at x=y=1000 and v=w=1 or v=w=-1: 0.6+2-4+0.4
+        self.assert_refused_or_exact(r, -1)
 
     def test_curvature_includes_active_row_prices_and_objective_sense(self):
         for sense, sign in (("min", 1), ("max", -1)):
@@ -936,7 +945,8 @@ class BuiltinStoppingTests(unittest.TestCase):
             context, r = solve(src, "auglag")
             self.assertTrue(r.is_optimal, r.message)
             self.assertAlmostEqual(r.objective_value - shift, 1e-4 * (math.hypot(x, y) - math.sqrt(limit))**2, delta=1e-8)
-            self.assertLessEqual(context.solves[-1].problem.equations[1].eval_residual(r.primal)[0], 0)
+            # On the limit itself, up to rounding
+            self.assertLessEqual(context.solves[-1].problem.equations[1].eval_residual(r.primal)[0], 4*math.ulp(limit))
 
     def test_descent_cannot_spend_rounding_on_two_linked_rows(self):
         for pin in ("y=e=1e10", "y=g=1e10"):

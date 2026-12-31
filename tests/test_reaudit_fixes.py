@@ -760,6 +760,11 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
             "Positive Variable x; Variable y, z; y.fx = 1; Equation f; f.. z =e= x - ((sqr(y)+1e16)-1e16)*sqr(x); Model m /all/; Solve m using NLP maximizing z;",
         ):
             c_asym = run_gams(bounded_asym_src)
+            if "exp(x/1e18)" in bounded_asym_src and c_asym.solves[0].result.is_optimal:
+                # The slope is 0 at x = 1e18*log(1e18)
+                best = 1e18*(math.log(1e18) - 1)
+                self.assertAlmostEqual(c_asym.solves[0].result.objective_value / best, 1, places=9)
+                continue
             self.assertIn(  # refused, not UNBOUNDED; IPOPT calls a run it gave up on ERROR_UNKNOWN
                 c_asym.solves[0].result.model_status,
                 (ModelStatus.INTERMEDIATE_NONOPTIMAL, ModelStatus.ERROR_UNKNOWN),
