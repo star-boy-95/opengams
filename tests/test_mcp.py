@@ -14,6 +14,7 @@ import re
 import time
 import unittest
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 from opengams import _backend, run_gams
@@ -783,10 +784,20 @@ class OffsetTests(unittest.TestCase):
             self.assertTrue(outcome(ctx).is_optimal, (rhs, outcome(ctx).message))
 
     def test_a_solution_between_two_numbers(self):
-        """3*x = 1e14 + 1 holds for no float x within 1e-6. That is said, and not called a solution."""
-        for _, _, result in self.solve("Positive Variable x; Equation e; e.. 3*x =n= 1e14 + 1; x.l = 1e13;"):
+        """3*x = 1e14 + 1 holds for no float x within 1e-6. Python says that. Rust computes the solution to more digits,
+        checks the equation there and returns the number next to it. Equations that contradict each other stay open."""
+        for _, x, result in self.solve("Positive Variable x; Equation e; e.. 3*x =n= 1e14 + 1; x.l = 1e13;"):
+            if RUST:
+                self.assertEqual((result.model_status, x), (ModelStatus.OPTIMAL, float(Fraction(10**14 + 1, 3))), result.message)
+                continue
             self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
             self.assertIn("scale the model", result.message)
+        for gap, solver in itertools.product((1, 0.25), (*SOLVERS, None)):
+            with self.subTest(gap=gap, solver=solver):
+                result = outcome(run(f"Variables x, y; Equations e, f; e.. x + y =n= 1e14 + 1; f.. x + y =n= 1e14 + 1 + {gap}; "
+                                     "x.l = 1e13; Model m / e.x, f.y /; Solve m using MCP;", solver))
+                self.assertIn(result.model_status, (ModelStatus.INTERMEDIATE_INFEASIBLE, ModelStatus.INTERMEDIATE_NONOPTIMAL,
+                                                    ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.INFEASIBLE), result.message)
 
     def test_an_offset_in_the_bounds(self):
         for body, solution in (("x =n= 1e14 + 0.75", 1e14 + 0.75), ("1e9*x =n= 1e9*1e14 + 5e8", 1e14 + 0.5),
