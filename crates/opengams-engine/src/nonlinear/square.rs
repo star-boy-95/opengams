@@ -231,7 +231,9 @@ pub(super) fn finish(
     if automatic
         && model_status != 16
         && solve_status != 3
-        && p.rows.len() <= 500
+        // Large systems get budgeted starts in restart::square instead of
+        // repeating the original start with the size-limited MCP solver.
+        && p.rows.len() <= super::local::SMALL
         && left > 0
         && seconds > 0.
         && let Some(mut next) = decided(builtin(p, s, Some((left, seconds))))?
