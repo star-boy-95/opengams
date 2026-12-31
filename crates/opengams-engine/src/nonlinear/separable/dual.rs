@@ -2,7 +2,7 @@
 //! a positive diagonal H. For given prices every column has its minimum in
 //! closed form. A Newton search with an exact line search finds the prices.
 use super::twice::Twice;
-use std::time::Instant;
+use crate::clock::Instant;
 
 /// Rows a dense factor can take in a moment.
 pub(super) const ROWS: usize = 400;

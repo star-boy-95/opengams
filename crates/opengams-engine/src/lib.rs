@@ -8,6 +8,7 @@ mod auglag;
 mod calendar;
 mod callback;
 mod check;
+mod clock;
 #[cfg(feature = "native")]
 mod conic;
 mod context;

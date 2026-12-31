@@ -70,7 +70,10 @@ fn within<T: Send + 'static>(seconds: f64, work: impl FnOnce() -> T + Send + 'st
         let left = time.saturating_sub(start.elapsed());
         if left.is_zero() {
             #[cfg(feature = "native")]
-            turns.give_up();
+            {
+                turns.give_up();
+                turns.join();
+            }
             return None;
         }
         // Not less, or a solve that waits would keep this thread at work.
@@ -80,6 +83,8 @@ fn within<T: Send + 'static>(seconds: f64, work: impl FnOnce() -> T + Send + 'st
         }
     };
     idle().push(thread);
+    #[cfg(feature = "native")]
+    turns.join();
     Some(done.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
 }
 

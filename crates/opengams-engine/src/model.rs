@@ -441,7 +441,8 @@ impl Runtime<'_> {
         let (p, constants, branches) =
             crate::generate::generate_at(self, stmt, Default::default())?;
         self.check_call(&p, stmt.line)?;
-        let ready = self.system.elapsed();
+        let generated = self.system.elapsed() - start;
+        let started = crate::clock::Instant::now();
         if let Some(format) = self.options.export {
             self.exported = Some(self.model_text(format, stmt, &p));
         }
@@ -470,7 +471,6 @@ impl Runtime<'_> {
             .copied()
             .unwrap_or_default()
             + 1.;
-        let generated = ready - start;
         if asynchronous {
             let task = crate::grid::Task {
                 s: stmt.clone(),
@@ -494,18 +494,18 @@ impl Runtime<'_> {
         } else if self.check_only {
             (crate::results::Solution::checked_model(), p)
         } else {
-            let solved = self.solve_here(stmt, p, constants, branches, &solver, ready);
+            let solved = self.solve_here(stmt, p, constants, branches, &solver, started);
             self.note_end();
             solved?
         };
         if !ask {
-            observed[1] = self.system.elapsed() - ready;
+            observed[1] = started.elapsed().as_secs_f64();
         }
         self.submitted(stmt, 0., sequence)?;
         self.accept(stmt, &p, &result, observed, true, sequence)
     }
 
-    /// Solve while the program waits. `ready` is when the model was.
+    /// Solve while the program waits. It `started` when the model was ready.
     fn solve_here(
         &self,
         stmt: &Solve,
@@ -513,7 +513,7 @@ impl Runtime<'_> {
         constants: crate::proof::Decisions,
         branches: crate::generate::branches::Branches,
         solver: &Solver,
-        ready: f64,
+        started: crate::clock::Instant,
     ) -> Result<(crate::results::Solution, crate::generate::Problem)> {
         let Some((result, p, constants)) = guard::solve(solver, stmt, p, constants) else {
             // The other thread keeps its model. This is the same one.
@@ -523,13 +523,13 @@ impl Runtime<'_> {
         let result = result?;
         #[cfg(feature = "native")]
         let result = if self.options.annual_retry {
-            let spent = self.system.elapsed() - ready;
+            let spent = started.elapsed().as_secs_f64();
             self.last_attempt(stmt, &p, solver, &constants, result, spent)?
         } else {
             result
         };
         #[cfg(not(feature = "native"))]
-        let _ = (constants, ready);
+        let _ = (constants, started);
         if p.branches.is_empty() {
             Ok((result, p))
         } else {
@@ -558,7 +558,7 @@ impl Solver {
         stand_in: bool,
     ) -> Result<crate::results::Solution> {
         #[cfg(feature = "native")]
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let result = self.search(stmt, p, requested, stand_in)?;
         #[cfg(feature = "native")]
         let result = {

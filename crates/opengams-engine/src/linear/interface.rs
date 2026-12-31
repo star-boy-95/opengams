@@ -1,10 +1,10 @@
 //! Two calling conventions for the same native HiGHS library. The SciPy
 //! interface minimizes a signed objective, puts <= rows before equalities
 //! in linprog and calls milp without presolve. Never change column order.
+use crate::clock::Instant;
 use crate::generate::Problem;
 use crate::scaling::{self, Scales};
 use opengams_native::{Candidate, Limits, Linear};
-use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Interface {

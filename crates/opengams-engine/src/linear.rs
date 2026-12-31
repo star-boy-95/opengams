@@ -22,7 +22,7 @@ fn clean(x: f64, tol: f64) -> f64 {
 }
 
 pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
-    let start = std::time::Instant::now();
+    let start = crate::clock::Instant::now();
     let rate = OnceCell::new();
     let mut out = candidate(p, s, requested, &rate)?;
     if matches!(out.model_status, 1 | 4 | 8 | 10) && crate::proof::certificate::irrational(p) {
@@ -101,7 +101,7 @@ fn confirm_written(
     s: &Solve,
     requested: &str,
     out: &mut Solution,
-    start: std::time::Instant,
+    start: crate::clock::Instant,
 ) {
     let limit = p.options.get("reslim").copied().unwrap_or(60.).min(60.);
     let left = || limit - start.elapsed().as_secs_f64();
@@ -117,7 +117,7 @@ fn confirm_written(
         let limit = tree::Limit {
             nodes,
             work: f64::INFINITY,
-            until: Some(std::time::Instant::now() + time),
+            until: Some(crate::clock::Instant::now() + time),
         };
         tree::search(p, s, &goal, &limit) == tree::Outcome::Proven
     };
@@ -162,7 +162,7 @@ fn confirm_written(
 }
 
 /// The same limits on every computer, unless the time of the user ends.
-fn deadline(p: &Problem, start: std::time::Instant) -> tree::Limit {
+fn deadline(p: &Problem, start: crate::clock::Instant) -> tree::Limit {
     let seconds = p.options.get("reslim").copied().unwrap_or(1e6);
     tree::Limit {
         nodes: 5000,
@@ -208,7 +208,7 @@ fn signed(s: &Solve, x: f64) -> Option<crate::rational::Q> {
 type Rate = OnceCell<Option<f64>>;
 
 fn candidate(p: &Problem, s: &Solve, requested: &str, rate: &Rate) -> Result<Solution> {
-    let start = std::time::Instant::now();
+    let start = crate::clock::Instant::now();
     let integer = s.kind == "mip";
     if requested == "simplex" && integer || requested == "bnb" && !integer {
         return Err(Diagnostic::missing(
@@ -288,7 +288,7 @@ fn candidate(p: &Problem, s: &Solve, requested: &str, rate: &Rate) -> Result<Sol
 
 /// An optimum that HiGHS finds and the checks confirm, within what is left
 /// of the limits.
-fn with_highs(p: &Problem, s: &Solve, used: i32, start: std::time::Instant) -> Option<Solution> {
+fn with_highs(p: &Problem, s: &Solve, used: i32, start: crate::clock::Instant) -> Option<Solution> {
     let option = |name, default| p.options.get(name).copied().unwrap_or(default);
     let seconds = option("reslim", 60.) - start.elapsed().as_secs_f64();
     let iterations = option("iterlim", 100_000.) - f64::from(used);
@@ -328,7 +328,7 @@ fn confirm_negative(
     p: &Problem,
     s: &Solve,
     claim: u8,
-    start: std::time::Instant,
+    start: crate::clock::Instant,
     rate: &Rate,
 ) -> bool {
     use crate::proof::exact_lp::{self, Verdict};
@@ -346,7 +346,7 @@ fn confirm_negative(
     if !small_problem(p) {
         return false;
     }
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let seconds = p.options.get("reslim").copied().unwrap_or(60.).min(20.);
     if let Some(result) = exact_lp::solve(p, s.maximize, seconds) {
         match result.verdict {
@@ -377,7 +377,7 @@ fn confirm_negative(
 /// A verified candidate, and whether its value is settled. If not, it may
 /// stand only if a recheck finds another point.
 fn external(p: &Problem, s: &Solve, interface: Interface, rate: &Rate) -> Result<(Solution, bool)> {
-    let start = std::time::Instant::now();
+    let start = crate::clock::Instant::now();
     let mut out = raw(p, s, interface)?;
     if matches!(out.model_status, 3 | 4 | 10)
         && (crate::proof::changed(p, &[])?

@@ -276,7 +276,7 @@ mod tests {
     #[test]
     fn release_wrong_sign_price_at_a_corner() {
         let clock = Clock {
-            started: std::time::Instant::now(),
+            started: crate::clock::Instant::now(),
             seconds: 10.,
         };
         let mut fit = Fit::default();

@@ -18,6 +18,7 @@ mod shape;
 pub(crate) mod square;
 mod units;
 use crate::ast::Solve;
+use crate::clock::Instant;
 use crate::error::{Diagnostic, Result, decided};
 use crate::generate::{Problem, Row};
 use crate::proof::quadratic::{self, Claim};
@@ -26,7 +27,6 @@ use crate::tape::{Builder, Program};
 use opengams_native::nonlinear::{self as ipopt, Candidate, Options};
 use std::collections::BTreeMap;
 use std::ffi::CString;
-use std::time::Instant;
 
 const TOL: f64 = 1e-6;
 const LOCAL_STEPS: i32 = 200;

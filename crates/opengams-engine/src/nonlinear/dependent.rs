@@ -9,12 +9,12 @@ use super::{
     Candidate, Options, Problem, Result, Solution, Solve, System, ipopt, newton, stops_early,
 };
 use crate::IpoptTolerances;
+use crate::clock::Instant;
 use crate::error::decided;
 use crate::proof::only_fixed;
 use opengams_native::dense;
 use opengams_native::nonlinear::Evaluate;
 use std::collections::BTreeMap;
-use std::time::Instant;
 
 /// Steps from the point to the start in the test of the objective.
 const LINE: i32 = 16;
@@ -527,7 +527,7 @@ pub(super) fn again(
     if steps < 1. || seconds <= 0. {
         return Ok(None);
     }
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let left_out = decided(following(p, s, seconds, true))?.unwrap_or_default();
     let seconds = seconds - started.elapsed().as_secs_f64();
     if left_out.is_empty() || seconds <= 0. {
@@ -706,7 +706,7 @@ mod tests {
             ));
             let never = crate::nonlinear::Second::Never;
             let first = crate::nonlinear::solve(&p, &s, never, None).unwrap();
-            let now = std::time::Instant::now();
+            let now = crate::clock::Instant::now();
             let out = super::reduced(&p, &s, never, None, first, now).unwrap();
             assert_eq!(out.model_status, 2, "{}", out.message);
             let said = out.message.contains("leave 200 variables open");

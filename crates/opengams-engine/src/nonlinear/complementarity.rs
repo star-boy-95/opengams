@@ -292,7 +292,7 @@ pub(super) fn next(p: &Problem, x: Vec<f64>, line: usize) -> Option<(Vec<f64>, i
         at
     };
     // All the choices together get the time of one attempt.
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let seconds = p.options.get("reslim").copied().unwrap_or(60.) / 4.;
     for choice in 0..CHOICES {
         if started.elapsed().as_secs_f64() > seconds {

@@ -20,7 +20,7 @@ impl Runtime<'_> {
         solver: &Solver,
         mut result: Solution,
     ) -> Result<(Solution, Problem)> {
-        let start = self.system.elapsed();
+        let started = crate::clock::Instant::now();
         let limit = p.options.get("reslim").copied().unwrap_or(60.);
         let mut seen = Vec::new();
         let mut point = p.point(&p.cols.iter().map(|c| c.initial).collect::<Vec<_>>());
@@ -49,7 +49,7 @@ impl Runtime<'_> {
                 point.extend(found);
                 (next, constants, chosen)
             };
-            let left = limit - (self.system.elapsed() - start);
+            let left = limit - started.elapsed().as_secs_f64();
             if left <= 0. {
                 break;
             }

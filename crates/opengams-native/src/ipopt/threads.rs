@@ -2,6 +2,7 @@
 //! configures another number. The fronts of these sparse systems are too
 //! small for more: they slow the solver down several times, and the last
 //! digits of its iterates change from run to run.
+use crate::turn::Turn;
 use std::ffi::CStr;
 use std::sync::MutexGuard;
 
@@ -49,11 +50,11 @@ impl Runtimes {
 /// Holds the libraries for one caller and restores the thread counts.
 pub(crate) struct Session {
     restore: Vec<(Set, i32)>,
-    _busy: MutexGuard<'static, ()>,
+    _busy: Turn<MutexGuard<'static, ()>>,
 }
 
 impl Session {
-    pub(super) fn new(runtimes: &Runtimes, busy: MutexGuard<'static, ()>) -> Self {
+    pub(super) fn new(runtimes: &Runtimes, busy: Turn<MutexGuard<'static, ()>>) -> Self {
         let mut restore = Vec::new();
         for &(get, set) in &runtimes.0 {
             // SAFETY: loaded functions without preconditions. The guard

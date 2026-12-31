@@ -2,8 +2,8 @@
 //! attempts draw from the same time and iteration budgets.
 use super::{Problem, Result, Solution, Solve, System, TOL, local};
 use crate::auglag;
+use crate::clock::Instant;
 use crate::error::{Diagnostic, decided};
-use std::time::Instant;
 
 enum Recheck {
     Clear,
