@@ -9,6 +9,9 @@ use super::{Problem, Solution, Solve, System, newton};
 const ROUNDS: usize = 200;
 /// A step shorter than this part of the levels is only rounding.
 const SETTLED: f64 = 1e-12;
+/// After so many steps in which the misfit did not halve, no solution is near.
+/// A tiny level can take a dozen to grow to its size.
+const LOST: usize = 40;
 /// Keeps dependent equations apart.
 const DAMPING: f64 = 1e-10;
 
@@ -113,6 +116,7 @@ impl System {
             .collect();
         let norm = |v: &[f64]| v.iter().map(|v| v * v).sum::<f64>().sqrt();
         let mut steps = 0;
+        let (mut least, mut lost) = (f64::INFINITY, 0);
         for _ in 0..ROUNDS {
             let mut held = fixed.clone();
             // What would leave the box from its bound stays there.
@@ -140,6 +144,12 @@ impl System {
             }
             let unit = units(&x);
             let before = norm(&at.rows);
+            lost += 1;
+            if before < least / 2. {
+                (least, lost) = (before, 0);
+            } else if lost >= LOST {
+                return None;
+            }
             let mut part = 1f64;
             let next = loop {
                 let mut y: Vec<_> = (0..x.len())
@@ -188,7 +198,10 @@ pub(super) fn refined(
     let Ok(mut system) = System::new(p, s) else {
         return first;
     };
-    system.limit.seconds = seconds;
+    // It may take as long as the solve before it. That is enough where it
+    // finds something, and on a large model a failure costs much more.
+    let limit = p.options.get("reslim").copied().unwrap_or(60.);
+    system.limit.seconds = seconds.min((limit - seconds).max(1.));
     let Some((x, steps)) = system.closest(first.primal.clone()) else {
         return first;
     };
