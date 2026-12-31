@@ -93,11 +93,13 @@ fn searched(
     if let Some(root) = newton.solution {
         return match result {
             // Unbounded is an answer, too.
-            Ok(first) if matches!(first.model_status, 1..=3 | 16) => Ok(first),
+            Ok(first) if matches!(first.model_status, 1..=3 | 16) => {
+                Ok(super::sharp(p, s, first, || Some(root)))
+            }
             _ => Ok(root),
         };
     }
-    let mut result = result?;
+    let mut result = super::sharp(p, s, result?, || None);
     if dependent::overfull(p, s, &result) {
         result = dependent::reduced(p, s, second, targets, result, started)?;
     }

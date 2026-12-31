@@ -243,7 +243,11 @@ impl System {
         // Restarts cannot confirm such a point: see below. But a direction can
         // also seem flat for its unit alone, as a profit of zero beside a
         // revenue of millions.
-        if !modes.flat.is_empty() && self.has_redundant_rows(&face) && self.is_isolated(c, &face) {
+        if !modes.flat.is_empty()
+            && self.has_redundant_rows(&face)
+            && !super::blurred(p, &c.primal)
+            && self.is_isolated(c, &face)
+        {
             return Ok(Minimum::Confirmed);
         }
         let probe = self.probe(p, c, at, &face, &modes)?;

@@ -6,7 +6,7 @@ use super::between::Between;
 use super::{Candidate, Program, System, schedule, square};
 use crate::arithmetic::compensated as sum;
 use crate::ast::Solve;
-use crate::generate::{Problem, Row};
+use crate::generate::{Problem, Row, residual::Evaluation};
 use crate::mcp::sparse::{self, Factors};
 use crate::mcp::{Budget, Stop};
 use crate::proof::quadratic;
@@ -815,11 +815,26 @@ pub(crate) fn rough<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &
         })
 }
 
-pub(super) fn rough_row(
-    x: &[f64],
-    at: &crate::generate::residual::Evaluation<'_>,
-    [lo, hi]: [f64; 2],
-) -> bool {
+/// Whether a row is zero up to rounding, measured by its own terms. A small
+/// quantity that it determines is then no zero, in whatever units.
+pub(super) fn is_zero(r: &Row, x: &[f64], at: &Evaluation<'_>) -> bool {
+    let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
+    r.accurate(x, at).abs() <= 1e-9 * terms.sum::<f64>()
+}
+
+/// Whether a row holds in the same sense, also as an inequality.
+pub(super) fn holds_by_its_terms(r: &Row, x: &[f64]) -> bool {
+    r.evaluate(x).is_some_and(|at| {
+        let inside = match r.sense {
+            "l" => r.accurate(x, &at) <= 0.,
+            "g" => r.accurate(x, &at) >= 0.,
+            _ => false,
+        };
+        inside || is_zero(r, x, &at)
+    })
+}
+
+pub(super) fn rough_row(x: &[f64], at: &Evaluation<'_>, [lo, hi]: [f64; 2]) -> bool {
     let misfit = hi.max(-lo) - Row::hidden_at(at.value, [lo, hi]);
     let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
     let steepest = at.gradient.values().fold(0f64, |a, g| a.max(g.abs()));

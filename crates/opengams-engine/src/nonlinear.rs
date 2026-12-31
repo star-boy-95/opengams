@@ -24,6 +24,7 @@ use crate::proof::quadratic::{self, Claim};
 use crate::results::Solution;
 use crate::tape::{Builder, Program};
 use opengams_native::nonlinear::{self as ipopt, Candidate, Options};
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::time::Instant;
 
@@ -663,8 +664,12 @@ impl System {
 
 /// IPOPT ends at 4e-9 or -5e-11 where a bound of zero holds a column. A
 /// program that goes on with these levels, as in a share or in $x.l(i),
-/// needs the bound itself. All rows are checked again there, and the prices
-/// have to fit there as well. Beside zero in x*log(x) they do not.
+/// needs the bound itself.
+///
+/// The tolerance of 1e-6 cannot tell such a level from a quantity of 4e-9
+/// that a row determines. So the equations decide by their own terms, and
+/// the prices have to fit at the bound as well. Beside zero in x*log(x)
+/// they do not.
 fn at_bounds(p: &Problem, s: &Solve, mut found: Solution) -> Solution {
     if found.model_status != 2
         || (found.primal.len(), found.reduced.len()) != (p.cols.len(), p.cols.len())
@@ -673,22 +678,93 @@ fn at_bounds(p: &Problem, s: &Solve, mut found: Solution) -> Solution {
         return found;
     }
     let c = local::reported(p, s, &found);
-    let mut x = c.primal.clone();
+    // No price tells which bounds hold if the objective is fixed.
+    let blind = is_fixed(p) && is_rough(p, &c.primal);
+    let mut held = BTreeMap::new();
     for (j, v) in p.cols.iter().enumerate().skip(1) {
+        let x = c.primal[j];
         for (bound, price) in [(v.lo, c.lower_dual[j]), (v.up, c.upper_dual[j])] {
-            let distance = (x[j] - bound).abs();
-            if distance <= BESIDE * bound.abs().max(1.) && price > HELD * distance {
-                x[j] = bound;
+            let distance = (x - bound).abs();
+            if x != bound && is_beside(x, bound) && (blind || price > HELD * distance) {
+                held.insert(j, bound);
             }
         }
     }
-    if x != c.primal
+    if held.is_empty() {
+        return found;
+    }
+    let small = p.cols.len().max(p.rows.len()) <= local::SMALL;
+    let direct = without_change(p, &c.primal, held.clone());
+    let all = direct.len() == held.len();
+    let moved = (!all && small).then(|| with_change(p, s, &c.primal, &held));
+    let direct = || (!direct.is_empty()).then(|| placed(&c.primal, &direct));
+    if let Some(x) = moved.flatten().or_else(direct)
         && let Ok(mut system) = System::new(p, s)
         && let Some(levels) = system.levels_with(p, &c, &x)
     {
+        found.objective = found.objective.map(|_| x[0]);
         (found.primal, found.levels) = (x, levels);
     }
     found
+}
+
+fn is_beside(x: f64, bound: f64) -> bool {
+    bound.is_finite() && (x - bound).abs() <= BESIDE * bound.abs().max(1.)
+}
+
+fn placed(x: &[f64], held: &BTreeMap<usize, f64>) -> Vec<f64> {
+    let mut x = x.to_vec();
+    for (&j, &bound) in held {
+        x[j] = bound;
+    }
+    x
+}
+
+/// Those of the columns that can go to their bounds while all others stay:
+/// every row that they are in still holds by its own terms.
+fn without_change(p: &Problem, x: &[f64], mut held: BTreeMap<usize, f64>) -> BTreeMap<usize, f64> {
+    loop {
+        let at = placed(x, &held);
+        let mut stay = Vec::new();
+        for r in p.rows.iter().filter(|r| r.sense != "n") {
+            let columns = || {
+                let steps = r.expression.iter().filter_map(|&step| match step {
+                    crate::algebra::Step::Column(j) => Some(j),
+                    _ => None,
+                });
+                steps.filter(|j| held.contains_key(j))
+            };
+            if columns().next().is_some() && !newton::holds_by_its_terms(r, &at) {
+                stay.extend(columns());
+            }
+        }
+        if stay.is_empty() {
+            return held;
+        }
+        held.retain(|j, _| !stay.contains(j));
+    }
+}
+
+/// The solution beside x with these columns at their bounds. The others may
+/// only follow in their last digits. If a row determines one of the columns,
+/// there is no such solution.
+fn with_change(p: &Problem, s: &Solve, x: &[f64], held: &BTreeMap<usize, f64>) -> Option<Vec<f64>> {
+    let start = placed(x, held);
+    let mut rest = p.clone();
+    for (&j, &bound) in held {
+        (rest.cols[j].lo, rest.cols[j].up) = (bound, bound);
+    }
+    let rows = rest
+        .rows
+        .iter()
+        .filter(|r| r.sense == "e" || r.sense != "n" && !newton::holds_by_its_terms(r, &start));
+    let (at, _) = newton::exact_root(&rest, rows, s.line, start.clone())?;
+    let near = |(j, (a, b)): (usize, (&f64, &f64))| {
+        held.contains_key(&j) || j == 0 || (a - b).abs() <= TOL * b.abs()
+    };
+    let mut rows = p.rows.iter().filter(|r| r.sense != "n");
+    (at.iter().zip(x).enumerate().all(near) && rows.all(|r| newton::holds_by_its_terms(r, &at)))
+        .then_some(at)
 }
 
 impl System {
@@ -788,9 +864,40 @@ pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
     }
     separable::refute(p, s, &mut found, left());
     if found.model_status != 5 {
-        return Ok(found);
+        return Ok(sharp(p, s, found, || newton::attempt(p, s).solution));
     }
     Ok(separable::settle(p, s, found, left()))
+}
+
+/// With a fixed objective nothing but the equations confirms a point of the
+/// built-in solver, and it stops where they hold to 1e-6. In tiny units that
+/// can be far from every solution. Then Newton's root counts, or the bounds
+/// beside the point, or there is no answer.
+fn sharp(
+    p: &Problem,
+    s: &Solve,
+    found: Solution,
+    root: impl FnOnce() -> Option<Solution>,
+) -> Solution {
+    let rough = |found: &Solution| {
+        found.model_status == 2
+            && found.solver == "auglag"
+            && is_fixed(p)
+            && is_rough(p, &found.primal)
+    };
+    if !rough(&found) {
+        return found;
+    }
+    if let Some(mut root) = root() {
+        root.iterations = root.iterations.saturating_add(found.iterations);
+        return root;
+    }
+    let mut found = at_bounds(p, s, found);
+    if rough(&found) {
+        (found.model_status, found.solve_status) = (7, 4);
+        found.message = newton::ROUGH.into();
+    }
+    found
 }
 
 /// Whether the built-in solver may follow IPOPT on a small model.
@@ -1204,28 +1311,36 @@ fn optimize(
 }
 
 /// Whether a point with tiny values misses an equation by a part of its own
-/// terms. It can be far from every solution, so the usual search goes on.
+/// terms. It can be far from every solution.
+fn is_rough(p: &Problem, x: &[f64]) -> bool {
+    newton::rough(p, x, p.rows.iter().filter(|r| r.sense == "e"))
+}
+
+/// Whether nothing says that a rough point stands for a solution, so that
+/// the usual search has to go on.
 ///
 /// A product that has to be zero always misses by all of its terms, as in
 /// mu*(1 - leisure) with 4e-11 for a mu that its bound holds at 0. There
 /// the point with such columns at their bounds has to meet the equations.
 fn blurred(p: &Problem, x: &[f64]) -> bool {
-    let rows = || p.rows.iter().filter(|r| r.sense == "e");
-    let rough = |x: &[f64]| newton::rough(p, x, rows());
-    if !rough(x) {
+    if !is_rough(p, x) {
         return false;
     }
     let held = p.cols.iter().zip(x).map(|(v, &x)| {
-        let near = |b: &f64| b.is_finite() && (x - b).abs() <= BESIDE * b.abs().max(1.);
-        [v.lo, v.up].into_iter().find(near).unwrap_or(x)
+        let bounds = [v.lo, v.up].into_iter();
+        bounds.into_iter().find(|&b| is_beside(x, b)).unwrap_or(x)
     });
     let held: Vec<_> = held.collect();
+    let mut rows = p.rows.iter().filter(|r| r.sense == "e");
     // An equation without a value there would not count as rough.
-    held == x || rough(&held) || rows().any(|r| r.evaluate(&held).is_none())
+    held == x || is_rough(p, &held) || rows.any(|r| r.evaluate(&held).is_none())
 }
 
-/// Whether the objective is fixed, so that it is the same at every feasible
-/// point.
+/// Whether the objective is the same at every feasible point.
+fn is_fixed(p: &Problem) -> bool {
+    p.cols[0].lo == p.cols[0].up || crate::proof::constant_objective(p).is_some()
+}
+
 fn any_point_will_do(p: &Problem, x: &[f64]) -> bool {
     p.cols[0].lo == p.cols[0].up && !blurred(p, x)
 }

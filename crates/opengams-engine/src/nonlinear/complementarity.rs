@@ -205,8 +205,7 @@ fn agree(p: &Problem, x: &[f64], of: impl Fn(usize) -> bool) -> bool {
                 let v = &p.cols[j];
                 x[j] == if lower { v.lo } else { v.up }
             });
-            let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
-            holds || r.accurate(x, &at).abs() <= 1e-9 * terms.sum::<f64>()
+            holds || newton::is_zero(r, x, &at)
         })
     })
 }
