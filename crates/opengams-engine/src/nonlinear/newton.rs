@@ -570,7 +570,31 @@ pub(super) fn attempt(p: &Problem, s: &Solve) -> Attempt {
     let Some(mut system) = equations(p, equalities.clone(), s.line) else {
         return result;
     };
-    let root = system.search(start.clone());
+    let mut root = system.search(start.clone());
+    // A calibration with fixed objective need only solve its equations.
+    // If the steps stall at a bound, try the interior of finite intervals.
+    // Keep the supplied scales of the other columns and share the original
+    // Newton budget. The general solvers still get the author's start.
+    if !cns
+        && root.as_ref().is_none_or(|r| r.residual > super::TOL)
+        && crate::proof::constant_objective(p).is_some()
+    {
+        let mut interior = start.clone();
+        for &j in &system.free {
+            let v = &p.cols[j];
+            if v.lo.is_finite() && v.up.is_finite() {
+                interior[j] = v.lo.midpoint(v.up);
+            }
+        }
+        // Charge the move itself, even if the midpoint is already a root.
+        if interior != start
+            && system.budget.count().is_ok()
+            && let Some(other) = system.search(interior)
+            && other.residual <= super::TOL
+        {
+            root = Some(other);
+        }
+    }
     result.steps = system.budget.iterations;
     if let Some(root) = root {
         result.solution = if root.residual > super::TOL {
@@ -781,6 +805,36 @@ mod tests {
                     .clone()
             },
         )
+    }
+
+    #[test]
+    fn bounded_calibration_can_leave_a_local_residual_minimum() {
+        // The small valley near 0.1 contains no root. Only -4 solves the row.
+        let source = "variables x,z; equations e,f;
+            x.lo=-8; x.up=0.5;
+            e.. (x+4)*(sqr(x-0.1)+0.001)=e=0;
+            f.. z=e=0;
+            option iterlim=100, nlp=conopt;
+            model m /all/; solve m using nlp min z;";
+        let Some(s) = solve(source) else { return };
+        assert_eq!(s["model_status"], 2, "{s}");
+        assert_eq!(s["solve_status"], 1, "{s}");
+        assert!((s["primal"][1].as_f64().unwrap() + 4.).abs() < 1e-9, "{s}");
+    }
+
+    #[test]
+    fn no_midpoint_move_when_the_newton_budget_is_zero() {
+        let Some(s) = solve(
+            "variables x,z; equations e,f;
+             x.lo=-8.5; x.up=0.5;
+             e.. (x+4)*(sqr(x-0.1)+0.001)=e=0;
+             f.. z=e=0;
+             option iterlim=1, nlp=conopt;
+             model m /all/; solve m using nlp min z;",
+        ) else {
+            return;
+        };
+        assert_ne!(s["model_status"], 2, "{s}");
     }
 
     /// An exchange economy with prices p. Demand spends all income, so the

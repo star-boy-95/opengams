@@ -125,7 +125,7 @@ impl System {
         };
         self.limit = limit;
         self.problem.objective = objective;
-        let result = super::optimize(self, p, s, start)?;
+        let result = super::optimize(self, p, s, start, false)?;
         if first.model_status == 5 && result.model_status != 2 {
             first.iterations = self.iterations;
             Ok(first)
