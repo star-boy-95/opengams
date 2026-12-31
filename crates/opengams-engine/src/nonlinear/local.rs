@@ -61,7 +61,7 @@ impl Face {
 
 use crate::generate::residual::ulp;
 
-fn signs(n: usize) -> impl Iterator<Item = f64> {
+pub(super) fn signs(n: usize) -> impl Iterator<Item = f64> {
     (1..=n).map(|i| {
         let phase = i as f64 * SQRT_2;
         (0.5 + 0.5 * phase.fract()).copysign(phase.sin())
@@ -145,7 +145,7 @@ impl System {
             Diagnostic::missing(self.line, why)
         }
     }
-    fn clip(&self, x: &mut [f64]) {
+    pub(super) fn clip(&self, x: &mut [f64]) {
         for (j, v) in x.iter_mut().enumerate() {
             *v = v.clamp(self.problem.lower[j], self.problem.upper[j]);
         }
@@ -217,9 +217,11 @@ impl System {
         let x = &c.primal;
         let target = sign * x[j];
         let face = self.face(c, at);
-        // The sparse proof covers every tangent direction at once. Small
-        // models keep the dense check, which also searches them.
-        let strict = x.len() > FEW && self.is_strict(c, at, &face);
+        // Where the equations leave no direction, there is no curvature to
+        // check. Otherwise the sparse proof covers every direction at once.
+        // Small models keep the dense check, which also searches them.
+        let strict =
+            x.len() > FEW && (self.is_determined(c, at, &face) || self.is_strict(c, at, &face));
         let modes = if strict {
             geometry::Modes::default()
         } else {

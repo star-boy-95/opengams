@@ -119,6 +119,8 @@ pub struct Problem {
     pub mcp_columns: Vec<usize>,
     /// Options of the caller for IPOPT itself.
     pub ipopt: crate::IpoptOptions,
+    /// Rows that IPOPT does not see in a second search. Every check does.
+    pub left_out: Vec<usize>,
 }
 impl Problem {
     pub fn nonzeros(&self) -> usize {

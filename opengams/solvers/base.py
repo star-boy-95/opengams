@@ -14,8 +14,9 @@ import time
 from abc import ABC, abstractmethod
 from contextlib import nullcontext, suppress
 from dataclasses import replace
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 
+from opengams.errors import SolverError
 from opengams.ir import OptimizationProblem, ProblemType, SolveResult
 
 
@@ -204,3 +205,10 @@ def remaining(problem: OptimizationProblem, started: float, iterations: int) -> 
     if seconds <= 0.0 or rest <= 0:
         return None
     return replace(problem, options={**problem.options, "reslim": seconds, "iterlim": rest})
+
+
+def check_ipopt_options(given: Any) -> None:
+    """Refuse what can end the whole process: IPOPT 3.14 writes outside its memory with this option."""
+    for name, value in given.items() if isinstance(given, Mapping) else ():
+        if str(name).lower().rpartition(".")[2] == "dependency_detector" and str(value).lower() != "none":
+            raise SolverError(f"The IPOPT option {name} is not allowed, because IPOPT 3.14 can crash with it. Remove it from ipopt_options")
