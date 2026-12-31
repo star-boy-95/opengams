@@ -750,10 +750,10 @@ pub fn solve(
         flat,
         disputed,
     } = scaling::decide(p, s, automatic, targets, false)?;
-    if disputed {
-        return Ok(result);
-    }
     let left = || limit - started.elapsed().as_secs_f64();
+    if disputed {
+        return Ok(exact::early(p, s, result, left()));
+    }
     if s.kind != "cns" && !stops_early(p) {
         // Often only the units of the model are in the way. This is much
         // shorter than the further searches.
