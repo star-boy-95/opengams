@@ -1630,6 +1630,28 @@ mod tests {
         }
     }
 
+    /// Two flows end a little below 0. That is the noise of the solver and
+    /// no equation that asks for a tiny amount.
+    #[test]
+    fn flows_a_little_below_zero_keep_the_verdict_of_a_blend() {
+        let source = "Set i/s1*s6/, j/d1*d6/;
+             Parameter q(i)/s1 1.6,s2 0.7,s3 3.1,s4 2.8,s5 2.1,s6 2.0/, c(i)/s1 13,s2 10,s3 16,s4 12,s5 16,s6 13/,
+             p(j)/d1 9,d2 10,d3 19,d4 20,d5 11,d6 20/, qm(j)/d1 1.8,d2 2.1,d3 2.7,d4 2.0,d5 1.9,d6 2.0/,
+             d(j)/d1 125,d2 158,d3 134,d4 129,d5 72,d6 51/;
+             Positive Variables x(i),y(j),w(j); Variables ql,z; Equations b,m,h(j),de(j),o;
+             ql.lo=0.7; ql.up=3.1; ql.l=2; x.up(i)=300; y.l(j)=10; x.l(i)=10;
+             b.. sum(i,x(i)) =e= sum(j,y(j)); m.. sum(i,q(i)*x(i)) =e= ql*sum(j,y(j));
+             h(j).. (ql-qm(j))*y(j)+(1-qm(j))*w(j) =l= 0; de(j).. y(j)+w(j) =l= d(j);
+             o.. z =e= sum(j,p(j)*(y(j)+w(j))-13*w(j))-sum(i,c(i)*x(i));
+             Model m1/all/; option nlp=ipopt; Solve m1 using nlp maximizing z;";
+        let Some(s) = solve(source) else { return };
+        assert_eq!(s["model_status"], 2, "{s}");
+        assert!(
+            (s["objective"].as_f64().unwrap() - 2978.).abs() < 1e-5,
+            "{s}"
+        );
+    }
+
     /// Costs that end at 0, and with them all slopes of their rows.
     #[test]
     fn costs_that_vanish_at_the_optimum_do_not_stop_the_search() {

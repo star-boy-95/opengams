@@ -674,7 +674,7 @@ pub(crate) fn rough<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &
 /// counts only if it asks for something of that size: a constant or a fixed
 /// level. The noise around 0 in `x =g= 0` is all of its terms, but no error.
 pub(crate) fn unmet<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &'a Row>) -> bool {
-    let asked = |r: &Row| {
+    let asked = |r: &Row, x: &[f64]| {
         r.evaluate(x).map_or(0., |at| {
             let free = |j: usize| p.cols[j].lo != p.cols[j].up;
             let terms = at.gradient.iter().filter(|(j, _)| free(**j));
@@ -682,7 +682,7 @@ pub(crate) fn unmet<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &
             sum(terms.chain([at.value])).abs()
         })
     };
-    let missed = |r: &Row| {
+    let missed = |r: &Row, x: &[f64]| {
         let side = |[lo, hi]: [f64; 2]| match r.sense {
             "l" => hi,
             "g" => -lo,
@@ -690,10 +690,28 @@ pub(crate) fn unmet<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &
         };
         misses(p, r, x, |range| {
             let misfit = side(range);
-            if misfit <= 10. * asked(r) { misfit } else { 0. }
+            if misfit <= 10. * asked(r, x) {
+                misfit
+            } else {
+                0.
+            }
         })
     };
-    coarse(p, x) && rows.into_iter().any(missed)
+    // How far a point leaves its bounds shows the noise of the solver. Levels
+    // that close to a bound are on it.
+    let sides = || p.cols.iter().zip(x);
+    let noise = sides().fold(0f64, |a, (v, x)| a.max(v.lo - x).max(x - v.up));
+    let on_bounds: Vec<_> = sides()
+        .map(|(v, &x)| {
+            let near = |bound: f64| (x - bound).abs() <= 10. * noise;
+            let low = near(v.lo).then_some(v.lo);
+            low.or(near(v.up).then_some(v.up)).unwrap_or(x)
+        })
+        .collect();
+    coarse(p, x)
+        && rows
+            .into_iter()
+            .any(|r| missed(r, x) && (noise == 0. || missed(r, &on_bounds)))
 }
 
 fn misses(p: &Problem, r: &Row, x: &[f64], misfit: impl Fn([f64; 2]) -> f64) -> bool {
