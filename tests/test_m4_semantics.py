@@ -1,5 +1,6 @@
 """Runtime semantics of whole programs, judged by the public GAMS User's Guide."""
 
+import logging
 import math
 import os
 import tempfile
@@ -7,7 +8,7 @@ import unittest
 from unittest import mock
 
 from opengams import _backend, run_gams
-from opengams.errors import EvaluationError, OpenGAMSError, ParseError
+from opengams.errors import EvaluationError, NotSupportedError, OpenGAMSError, ParseError
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.model import NA, UNDF, GdxSymbol, is_eps, is_na
 from opengams.lang.runtime import GAMSRuntime
@@ -1342,6 +1343,43 @@ class MissingSemicolons(unittest.TestCase):
         for statement in ("loop(i, z = z + 1);", "loop (i, z = 1);", "for(z = 1 to 3, z = z);"):
             with self.subTest(statement), self.assertRaisesRegex(ParseError, "line 5"):
                 run_gams(table + statement)
+
+
+class CommandLineOptions(unittest.TestCase):
+    """Options of the GAMS call, by the User's Guide ("The GAMS Call"): the option statement takes precedence."""
+
+    PROGRAM = (
+        "variable z; equation e; e.. z =l= 3; model m /all/; {}solve m using lp max z;"
+        "scalars cr, lim, u; cr = m.optcr; lim = m.iterlim; u = uniform(0, 1);")
+
+    def values(self, args, option=""):
+        with self.assertLogs("opengams") as said:
+            logging.getLogger("opengams").warning("start")
+            ctx = run_gams(self.PROGRAM.format(option), gams_args=args)
+        return [ctx.params[name].get(()) for name in ("cr", "lim", "u")], "\n".join(
+            text for text in (r.getMessage() for r in said.records) if "GAMS option" in text)
+
+    def test_take_effect_or_say_so(self):
+        (cr, lim, u), log = self.values({"optCR": "0.25", "-iterlim": "77", "seed": "5", "--optca": "3"})
+        if RUST:
+            self.assertEqual((cr, lim, log), (0.25, 77, ""))
+            self.assertEqual(u, run_gams("option seed = 5; scalar u; u = uniform(0, 1);").params["u"].get(()))
+            self.assertEqual(self.values({"optcr": "0.25"}, "option optcr = 0.5; ")[0][0], 0.5)
+            with self.assertRaisesRegex(OpenGAMSError, "Unknown solver 'nosuch'"):
+                self.values({"lp": "nosuch"})
+            with self.assertRaisesRegex(OpenGAMSError, "'optcr' requires a finite numeric value"):
+                self.values({"optcr": "x"})
+        else:
+            self.assertIn("optcr=0.25 has no effect with the Python engine; write option optcr = 0.25;", log)
+
+    def test_without_effect(self):
+        self.assertIn("gdx=all.gdx has no effect in OpenGAMS; use --ogdx all.gdx", self.values({"gdx": "all.gdx"})[1])
+        self.assertEqual(self.values({"lo": "3", "user1": "x", "pageWidth": "100"})[1], "")
+
+    def test_save_and_restart(self):
+        for name in ("s", "save", "r", "restart"):
+            with self.subTest(name), self.assertRaisesRegex(NotSupportedError, "Save and restart.*execute_unload"):
+                self.values({name: "base"})
 
 
 if __name__ == "__main__":

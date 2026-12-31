@@ -148,6 +148,8 @@ opengams run trnsport.gms --param f=120 --param a.seattle=400
 opengams run trnsport.gms --gams-arg=--scenario=base
 ```
 
+With the Rust engine, options such as `--gams-arg optcr=0.05`, `reslim=600`, `seed=5` or `nlp=ipopt` hold as in GAMS until the program sets another value. OpenGAMS says so if an option has no effect. Save and restart (`s=`, `r=`) is refused: use GDX files.
+
 `--gams-arg curdir=data` makes the folder `data` the working folder, from which other files are read. `--gams-arg forLim=1000` stops the program if a `for`, `while` or `repeat` loop makes more than 1,000 passes. Without it there is no limit, as in GAMS: stop an endless loop with Ctrl+C.
 
 ---

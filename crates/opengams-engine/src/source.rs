@@ -4,6 +4,7 @@ use crate::{Job, lexer};
 use condition::{BRANCHES, Branch, Context};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+pub(crate) mod call;
 mod condition;
 mod constants;
 mod echo;
@@ -832,6 +833,9 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
     if let Some(args) = &job.options.gams_args {
         for (k, v) in args {
             vars.gams.insert(k.to_lowercase(), v.clone());
+            if let Some(text) = call::notice(k, v)? {
+                result.say(text);
+            }
             if k.eq_ignore_ascii_case("digit") {
                 modes.switch(Mode::Digit, v.eq_ignore_ascii_case("on"));
             }

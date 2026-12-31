@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`not` of `NA` or `UNDF` is an error (Rust engine).** It was false, as the GAMS documentation says, but true in published results of GAMS. Check with `mapVal(x) = 5` instead.
 - The messages for `$sysinclude`, MPEC and EMP models, `sos` and `semicont` variables, `.stage`, `solveOpt = replace`, lists such as `(e1,e2):(x1,x2)` in a `Model` statement and missing GAMS programs say what to write instead (Rust engine).
 - **Mistakes in what never runs (Rust engine).** The whole program is checked before its first statement, as GAMS does: an index that nothing controls, as in `e(i).. x(i) =e= p(ii);`, one that is controlled twice, unknown names and functions, and a wrong objective or name in a model. Before, an equation without a solve and a branch that did not run hid them.
+- Options of the GAMS call that are passed with `--gams-arg` or `gams_args` are no longer ignored without a message. With the Rust engine, `optcr`, `optca`, `reslim`, `iterlim`, `seed`, `solver`, `lp`, `nlp` and the others that the `option` statement knows take effect. For the rest a notice says that the option does nothing. `s=` and `r=` (save and restart) are an error.
 
 ### Deprecated
 

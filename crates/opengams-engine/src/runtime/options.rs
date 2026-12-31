@@ -72,6 +72,31 @@ fn numeric(key: &str, v: &Setting, line: usize) -> Result<f64> {
 }
 
 impl Runtime<'_> {
+    /// The options of the command line hold as if the program began with
+    /// them. A program that goes on after another one has them already.
+    pub(crate) fn call_options(&mut self) -> Result<()> {
+        let options = self.options;
+        let Some(args) = options
+            .gams_args
+            .as_ref()
+            .filter(|_| options.context.is_none())
+        else {
+            return Ok(());
+        };
+        for (name, value) in args {
+            if let Some(key) = crate::source::call::statement(name) {
+                let value = value.trim();
+                let value = if value.parse::<f64>().is_ok() {
+                    Setting::Number(value.into())
+                } else {
+                    Setting::Text(value.into())
+                };
+                self.settings(0, &[(key, value)])?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn settings(&mut self, line: usize, items: &[(String, Setting)]) -> Result<()> {
         for (key, value) in items {
             match value {

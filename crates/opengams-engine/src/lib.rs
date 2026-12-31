@@ -226,7 +226,11 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
     rt.check_only |= job.options.export.is_some() && !export::needs_solves(&program.statements);
     rt.system = system;
     rt.log.listener.clone_from(&job.options.listener);
-    let mut out = match rt.run().and_then(|()| rt.exported.take().transpose()) {
+    let mut out = match rt
+        .call_options()
+        .and_then(|()| rt.run())
+        .and_then(|()| rt.exported.take().transpose())
+    {
         Ok(exported) => {
             let mut out = json!({});
             if let Some(text) = exported {

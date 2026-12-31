@@ -37,7 +37,7 @@ from opengams.gdx.exchange import (
 from opengams.gdx.model import EPS, GdxSymbol, Key, fold_label, is_eps
 from opengams.lang.ctexpr import CTExpr, CTExprError, format_number
 from opengams.lang.embedded import EmbeddedPython, PythonGlobals
-from opengams.lang.external import ignore_case, read_source, run_command, scratch_dir
+from opengams.lang.external import call_option_notice, ignore_case, read_source, run_command, scratch_dir
 from opengams.lang.symbols import APOSTROPHE, SymbolScanner
 
 if TYPE_CHECKING:
@@ -371,6 +371,10 @@ class Preprocessor:
         self.result = PreprocessedSource("", "", None, self.out, env=self.env, global_vars=self.global_vars)
         if self.gams_args.get("digit", "").lower() == "on":
             self._switch("digit", True)
+        for key, value in self.gams_args.items():
+            if (text := call_option_notice(key, value)) is not None:
+                self.result.log.append(text)
+                logger.warning("%s", text)
         self._scanner = SymbolScanner(self.result.modes)
         self._unscanned: list[tuple[str, int]] = []  # code and its line in the output
         self.virtual_files: dict[str, str] = {}

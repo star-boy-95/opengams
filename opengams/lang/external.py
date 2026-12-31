@@ -104,6 +104,33 @@ _SHORT = {"o": "output", "wdir": "curdir", "workdir": "curdir", "sd": "scrdir", 
 _PASSED = frozenset(["curdir", "scrdir", "optdir", "libincdir", *(f"user{n}" for n in range(1, 6))])
 
 
+# Options of the command line that the option statement knows too, and those that are read or mean nothing here
+_STATEMENTS = frozenset((
+    "asyncsollst bratio checkerrorlevel cns dnlp domlim ecimplicitload emp fddelta fdopt holdfixedasync "
+    "integer1 integer2 integer3 integer4 integer5 intvarup iterlim limcol limrow lp maxgenericfiles mcp "
+    "mcprholdfx minlp mip miqcp mpec nlp nodlim optca optcr profile profiletol qcp requestmarginals "
+    "reslim rminlp rmip rmiqcp rmpec savepoint seed solprint solvelink solver strictsingleton sysout "
+    "threads threadsasync workfactor workspace").split())
+_KNOWN = _NO_EFFECT | _PASSED | frozenset(_SHORT) - {"o"} | {"digit", "forlim"}
+
+
+def call_option_notice(name: str, value: str) -> Optional[str]:
+    """What to tell about an option of the GAMS command line that does nothing in this engine."""
+    key = name.removeprefix("-").strip().lower()
+    if key in ("s", "save", "fsave", "r", "restart"):
+        raise NotSupportedError(
+            f"Save and restart ({key}={value}) is not supported. "
+            "Write the data to a GDX file with execute_unload and read it with $load")
+    if key in _KNOWN:
+        return None
+    if key in _STATEMENTS:
+        return f"The GAMS option {key}={value} has no effect with the Python engine; write option {key} = {value}; in the program"
+    instead = {
+        "gdx": f"; use --ogdx {value}", "o": f"; use --lst {value}", "output": f"; use --lst {value}",
+        "optfile": f"; write m.optFile = {value}; for the model m"}.get(key, "")
+    return f"The GAMS option {key}={value} has no effect in OpenGAMS{instead}"
+
+
 def _gams_command(command: str, work_dir: str, find_file: FindFile) -> list[str]:
     """The command line that runs OpenGAMS on ``gams model.gms --x=1 o=model.lst``."""
     # unlike gdxxrw, "--x= --y=1" leaves x empty
