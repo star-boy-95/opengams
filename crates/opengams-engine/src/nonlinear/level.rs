@@ -327,6 +327,7 @@ struct Shift {
     factors: Vec<f64>,
     /// Whether the level is too far below the start, or below 0.
     fallen: bool,
+    below: bool,
 }
 
 impl Open {
@@ -395,6 +396,7 @@ impl Open {
             fallen: factors.iter().all(|f| f.is_finite())
                 && (far || below)
                 && seen.iter().any(|&j| p.cols[j].lo < p.cols[j].up),
+            below,
             factors,
         }
     }
@@ -475,7 +477,19 @@ fn zero(p: &Problem, s: &Solve, open: &Open, x: &[f64], gone: &[bool], what: Det
     }
 }
 
-fn answer(p: &Problem, s: &Solve, x: Vec<f64>, first: &Solution, steps: i32) -> Option<Solution> {
+/// The solution at a point. No way to it spares the check that its values
+/// are more than nothing.
+fn answer(
+    p: &Problem,
+    s: &Solve,
+    start: &[f64],
+    x: Vec<f64>,
+    first: &Solution,
+    steps: i32,
+) -> Option<Solution> {
+    if !accepted(p, s, &x) || empty(p, s, start, &x) {
+        return None;
+    }
     let steps = first.iterations.saturating_add(steps);
     let mut found = if s.kind == "mcp" {
         mcp::finish(p, s, x, 1, steps).ok()?
@@ -507,21 +521,31 @@ fn binding<'a>(p: &'a Problem, s: &Solve, x: &'a [f64]) -> Vec<&'a Row> {
     }
 }
 
+/// The size of the terms of a row that can change, and its misfit.
+fn size(p: &Problem, r: &Row, x: &[f64]) -> Option<(f64, f64)> {
+    let at = r.evaluate(x)?;
+    let terms = at.gradient.iter().filter(|(j, _)| free(p, **j));
+    let size: f64 = terms.map(|(&j, g)| (g * x[j]).abs()).sum();
+    Some((size, r.accurate(x, &at).abs()))
+}
+
+/// Whether every equation holds well for the size of its own terms. Such
+/// a point is right at any level, as below a cap on a price.
+fn firm(p: &Problem, s: &Solve, x: &[f64]) -> bool {
+    binding(p, s, x)
+        .into_iter()
+        .all(|r| size(p, r, x).is_some_and(|(now, misfit)| now > NOTHING && misfit <= 1e-6 * now))
+}
+
 /// Whether an equation misses by about the size of its own terms, and only
 /// passes the check because these are far smaller than at the start. In a
 /// linear row this is what rounded data leave, and 0 is no special place.
 fn shrunk(p: &Problem, s: &Solve, start: &[f64], x: &[f64]) -> bool {
-    let size = |r: &Row, x: &[f64]| {
-        let at = r.evaluate(x)?;
-        let terms = at.gradient.iter().filter(|(j, _)| free(p, **j));
-        let size: f64 = terms.map(|(&j, g)| (g * x[j]).abs()).sum();
-        Some((size, r.accurate(x, &at).abs()))
-    };
     let mut rows = binding(p, s, x).into_iter().filter(|r| r.affine.is_none());
     rows.any(|r| {
-        size(r, x).is_some_and(|(now, misfit)| {
+        size(p, r, x).is_some_and(|(now, misfit)| {
             misfit > 1e-3 * now
-                && size(r, start).is_some_and(|(then, _)| now.max(misfit) * FALL < then)
+                && size(p, r, start).is_some_and(|(then, _)| now.max(misfit) * FALL < then)
         })
     })
 }
@@ -548,6 +572,12 @@ fn nothing(p: &Problem, s: &Solve, start: &[f64], x: &[f64], only: bool) -> bool
                 && (!only || newton::regular(&rest, equations(p), &at, s.line))
         }
     })
+}
+
+/// Whether a point only passes the check because its values are too small
+/// for it, and 0 is not what they stand for.
+fn empty(p: &Problem, s: &Solve, start: &[f64], x: &[f64]) -> bool {
+    shrunk(p, s, start, x) && !nothing(p, s, start, x, true)
 }
 
 /// A linear row as the difference of two sums that are positive at the start.
@@ -652,17 +682,17 @@ fn logarithmic(p: &Problem, s: &Solve, start: &[f64]) -> Option<(Vec<f64>, i32)>
 /// small for the check. Without one, no verdict, unless 0 is a solution.
 fn away(p: &Problem, s: &Solve, first: Solution, start: &[f64], search: Search) -> Solution {
     let x = &first.primal;
-    if !shrunk(p, s, start, x) || nothing(p, s, start, x, true) {
+    if !empty(p, s, start, x) {
         return first;
     }
-    let good = |y: &[f64]| accepted(p, s, y) && !shrunk(p, s, start, y);
+    let good = |y: &[f64]| accepted(p, s, y) && !empty(p, s, start, y);
     let better = |y: Vec<f64>, steps| {
         let (y, more) = if good(&y) {
             (y, 0)
         } else {
             root(p, s, y).filter(|(y, _)| good(y))?
         };
-        answer(p, s, y, &first, steps + more)
+        answer(p, s, start, y, &first, steps + more)
     };
     let logs = || {
         let (y, steps) = logarithmic(p, s, start)?;
@@ -786,50 +816,70 @@ pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -
     let floor = (0..x.len()).any(|j| !open.parts[j].is_empty() && held(p, x, j));
     let edge = |y: &[f64], j: usize| {
         let v = &p.cols[j];
-        let near = |b: f64| (y[j] - b).abs() <= 1e-9 * b.abs().max(1.);
+        let near = |b: f64| b.is_finite() && (y[j] - b).abs() <= 1e-9 * b.abs().max(1.);
         near(v.lo) || near(v.up)
     };
     let corner = |y: &[f64]| (0..x.len()).any(|j| free(p, j) && edge(y, j) && !edge(x, j));
-    let passes = |y: &[f64]| accepted(p, s, y) && !(floor && corner(y));
-    let good = |y: &[f64]| passes(y) && level(y, &[]);
-    // With one value of every group held, no step can lead along the level.
-    let attempt = |from: &[f64]| {
-        let (y, steps) = root(&open.pinned(p, from), s, from.to_vec())?;
-        good(&y).then_some((y, steps))
+    // An `=e=` row need not hold where its column is at a bound. Such a
+    // point can be meant, but nothing here says so.
+    let bent = |y: &[f64]| {
+        p.rows.iter().filter(|r| r.sense == "e").any(|r| {
+            let open = |y: &[f64]| r.residual(y).is_ok_and(|f| f.abs() > 1e-6);
+            let known = solved(&first) && open(x);
+            s.kind == "mcp" && r.pair.is_some_and(|j| free(p, j)) && open(y) && !known
+        })
     };
-    let found = good(&scaled)
-        .then(|| (scaled.clone(), 0))
-        .or_else(|| {
-            // One group may be 0 in every solution, and another only fallen.
-            (0..open.count.min(GROUPS)).find_map(|k| {
-                let group = |j: usize| open.parts[j].iter().any(|&(l, _)| l == k);
-                let group: Vec<_> = (0..x.len()).map(group).collect();
-                let mut y = scaled.clone();
-                for j in (0..x.len()).filter(|&j| group[j]) {
-                    y[j] = 0f64.max(p.cols[j].lo).min(p.cols[j].up);
-                }
-                let fits = |y: &[f64]| {
-                    passes(y) && level(y, &group) && zero(p, s, &open, y, &group, Determined::All)
-                };
-                if fits(&y) {
-                    return Some((y, 0));
-                }
-                root(p, s, y).filter(|(y, _)| fits(y))
+    let any = |strict: bool| {
+        let passes = |y: &[f64]| {
+            accepted(p, s, y)
+                && !empty(p, s, &start, y)
+                && !(floor && corner(y))
+                && !(strict && bent(y))
+        };
+        let good = |y: &[f64]| passes(y) && level(y, &[]);
+        // With one value of every group held, no step can lead along the level.
+        let attempt = |from: &[f64]| {
+            let (y, steps) = root(&open.pinned(p, from), s, from.to_vec())?;
+            good(&y).then_some((y, steps))
+        };
+
+        good(&scaled)
+            .then(|| (scaled.clone(), 0))
+            .or_else(|| {
+                // One group may be 0 in every solution, and another only fallen.
+                (0..open.count.min(GROUPS)).find_map(|k| {
+                    let group = |j: usize| open.parts[j].iter().any(|&(l, _)| l == k);
+                    let group: Vec<_> = (0..x.len()).map(group).collect();
+                    let mut y = scaled.clone();
+                    for j in (0..x.len()).filter(|&j| group[j]) {
+                        y[j] = 0f64.max(p.cols[j].lo).min(p.cols[j].up);
+                    }
+                    let fits = |y: &[f64]| {
+                        passes(y)
+                            && level(y, &group)
+                            && zero(p, s, &open, y, &group, Determined::All)
+                    };
+                    if fits(&y) {
+                        return Some((y, 0));
+                    }
+                    root(p, s, y).filter(|(y, _)| fits(y))
+                })
             })
-        })
-        .or_else(|| attempt(&scaled))
-        .or_else(|| attempt(&start))
-        .or_else(|| {
-            let (y, steps) = logarithmic(&open.pinned(p, &start), s, &start)?;
-            if good(&y) {
-                return Some((y, steps));
-            }
-            root(p, s, y).filter(|(y, _)| good(y))
-        })
-        .or_else(|| root(p, s, scaled.clone()).filter(|(y, _)| good(y)))
-        .or_else(|| root(p, s, start.clone()).filter(|(y, _)| good(y)));
+            .or_else(|| attempt(&scaled))
+            .or_else(|| attempt(&start))
+            .or_else(|| {
+                let (y, steps) = logarithmic(&open.pinned(p, &start), s, &start)?;
+                if good(&y) {
+                    return Some((y, steps));
+                }
+                root(p, s, y).filter(|(y, _)| good(y))
+            })
+            .or_else(|| root(p, s, scaled.clone()).filter(|(y, _)| good(y)))
+            .or_else(|| root(p, s, start.clone()).filter(|(y, _)| good(y)))
+    };
+    let found = any(true).or_else(|| solved(&first).then(|| any(false))?);
     if let Some((y, steps)) = found
-        && let Some(better) = answer(p, s, y, &first, steps)
+        && let Some(better) = answer(p, s, &start, y, &first, steps)
     {
         return better;
     }
@@ -838,6 +888,9 @@ pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -
     }
     if !shift.fallen {
         return away(p, s, first, &start, search);
+    }
+    if solved(&first) && !shift.below && firm(p, s, x) {
+        return first;
     }
     withheld(first, OPEN)
 }
@@ -895,6 +948,72 @@ mod tests {
                 assert!(matches!(status, 1 | 16), "{status} {x:?}");
                 assert!(x.iter().all(|&v| v > 0.1), "{x:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_price_at_its_floor_is_no_reason_for_a_quantity_at_its_floor() {
+        // The search ends with p3 at its floor. Another solution of the
+        // model has x2 at its floor, where an equation does not hold.
+        let source = "variables p0,p1,p2,p3,x0,x1,x2,x3,oo; equations q_x0,q_x1,q_x2,q_x3,q_p0,q_p1,q_p2,q_p3;
+            q_x0.. x0 =e= 0.39798821740215007; q_x1.. p1 =e=
+            0.6731632677114952*p0**0.28799223946337704*p1**0.14995995206176327*p2**0.4462334239891027*p3**0.11581438448575691;
+            q_x2.. p2 =e=
+            0.8557461723529542*p0**0.45666583352014717*p1**0.15216343403705646*p2**0.20087504070200138*p3**0.19029569174079503;
+            q_x3.. p3 =e=
+            0.5668142591155494*p0**0.24431568146366242*p1**0.1363613333912604*p2**0.20073254838099058*p3**0.4185904367640866;
+            q_p0.. p0*x0 =e=
+            0.09784389451253006*p0*x0+0.28799223946337704*p1*x1+0.45666583352014717*p2*x2+0.24431568146366242*p3*x3;
+            q_p1.. p1*x1 =e=
+            0.3071116786807727*p0*x0+0.14995995206176327*p1*x1+0.15216343403705646*p2*x2+0.1363613333912604*p3*x3;
+            q_p2.. p2*x2 =e=
+            0.18442828817244056*p0*x0+0.4462334239891027*p1*x1+0.20087504070200138*p2*x2+0.20073254838099058*p3*x3;
+            q_p3.. p3*x3 =e=
+            0.4106161386342567*p0*x0+0.11581438448575691*p1*x1+0.19029569174079503*p2*x2+0.4185904367640866*p3*x3;
+            p0.lo=1e-6; p1.lo=1e-6; p2.lo=1e-6; p3.lo=1e-6; x0.lo=1e-6; x1.lo=1e-6; x2.lo=1e-6;
+            x3.lo=1e-6;p0.l=0.22445497048331722; p1.l=0.021236417164090127; p2.l=0.3577859394308454;
+            p3.l=0.2942541810500098; x0.l=0.14880502696375172; x1.l=0.061929067148314455;
+            x2.l=0.013426392328941873; x3.l=1.8783873171087875; model
+            m/q_x0.x0,q_x1.x1,q_x2.x2,q_x3.x3,q_p0.p0,q_p1.p1,q_p2.p2,q_p3.p3/; option reslim=8;
+            solve m using mcp;";
+        for (status, x) in values(source) {
+            assert_eq!(status, 1, "{x:?}");
+            assert!((x[6] - 0.7712992734559).abs() < 1e-6, "{x:?}");
+        }
+    }
+
+    #[test]
+    fn a_cap_on_a_price_keeps_the_level_that_it_allows() {
+        // The start is 300 times above the cap, but every level below the
+        // cap is right.
+        let source = "positive variables p1,p2,y1,y2; equations a,b,c,d;
+            a.. 100 =g= 0.6*y1/p1 + 0.3*y2/p1; b.. 50 =g= 0.4*y1/p2 + 0.7*y2/p2;
+            c.. y1 =e= 100*p1; d.. y2 =e= 50*p2; p1.lo=1e-5; p2.lo=1e-5; p1.up=1;
+            p1.l=300; p2.l=300; y1.l=30000; y2.l=15000;
+            model m/a.p1,b.p2,c.y1,d.y2/; solve m using mcp;";
+        for (status, x) in values(source) {
+            assert_eq!(status, 1, "{x:?}");
+            assert!((x[3] / x[1] - 8. / 3.).abs() < 1e-6, "{x:?}");
+        }
+    }
+
+    #[test]
+    fn a_steady_state_in_small_units_is_not_confirmed_at_size_0() {
+        // Capital is 0.027248 in the closed form. A point near 0 passes the
+        // absolute check, and its misfit is below every measure of rounding.
+        let source = "variables k,n,y,c,w,r,dummy;
+            equations prod,wage,rent,euler,labour,market,obj;
+            prod.. y =e= 0.03162277660168379*k**0.5*n**0.5; wage.. w =e= 0.5*y/n;
+            rent.. r =e= 0.5*y/k; euler.. 1 =e= 0.995*(r + 1 - 0.05);
+            labour.. 25.497898868347402*n**2 =e= w/c; market.. y =e= c + 0.05*k;
+            obj.. dummy =e= 0;
+            k.l=0.00199209493273691; y.l=0.0003026920125469969;
+            c.l=0.0002116811036940617; w.l=0.0005610899975887783;
+            r.l=0.013852719275620819; n.l=0.06535075743278698;
+            model m/all/; solve m using nlp min dummy;";
+        for (status, x) in values(source) {
+            let solved = matches!(status, 1 | 2);
+            assert!(solved && (x[2] - 0.027248).abs() < 1e-5, "{status} {x:?}");
         }
     }
 
