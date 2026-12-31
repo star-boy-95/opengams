@@ -308,6 +308,11 @@ class GAMSRuntime(Runtime, Loader):
     def _run_program(self, program: ast.Program) -> ExecutionContext:
         from opengams._backend import check_continuation
 
+        # Load the solvers now: an interrupt that hits an import later makes Python print "Exception ignored".
+        import opengams.solvers.nlsystem  # noqa: F401
+        import opengams.solvers.registry  # noqa: F401
+        import opengams.solvers.separable  # noqa: F401
+
         check_continuation(self)
         self._program, self._python, self._dimensions = program, None, None
         self._settled.update((name, self.ctx.set_dimension(symbol)) for name, symbol in self.ctx.sets.items())
