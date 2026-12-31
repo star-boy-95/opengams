@@ -1,5 +1,6 @@
 """Runtime semantics of whole programs, judged by the public GAMS User's Guide."""
 
+import contextlib
 import logging
 import math
 import os
@@ -1637,7 +1638,12 @@ class CommandLineOptions(unittest.TestCase):
                     self.assertEqual(ctx.params["demand"].get(()), 7)
                     self.assertIn(f"{name}={tax} does not change where files are read", said.output[0])
             with self.assertNoLogs("opengams", "WARNING"):
-                run_gams("$include demand.inc", base_dir=base, gams_args={"curdir": base})
+                for folder in (base, "."):
+                    run_gams("$include demand.inc", base_dir=base, gams_args={"curdir": folder})
+            # A relative folder starts from base_dir, as %gams.wdir% does
+            with contextlib.chdir(root) if hasattr(contextlib, "chdir") else contextlib.nullcontext():
+                with self.assertLogs("opengams", "WARNING"):
+                    run_gams("$include demand.inc", base_dir=base, gams_args={"wdir": "base"})
 
     def test_without_effect(self):
         self.assertIn("gdx=all.gdx has no effect in OpenGAMS; use --ogdx all.gdx", self.values({"gdx": "all.gdx"})[1])

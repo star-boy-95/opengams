@@ -93,7 +93,7 @@ def run_gams(
         import os
 
         name, folder = given.get("workdir") or given["curdir"]
-        if os.path.realpath(folder) != os.path.realpath(base_dir):
+        if os.path.realpath(os.path.join(base_dir, folder)) != os.path.realpath(base_dir):
             logging.getLogger("opengams").warning(
                 "%s=%s does not change where files are read; run_gams reads them from base_dir=%s", name, folder, base_dir)
     rt = Runtime(
