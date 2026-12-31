@@ -221,6 +221,17 @@ Things that are easy to break and not obvious from one file:
   rest of the time and all iterations, so that they take the same way as
   without it. Below 100 iterations only the start is checked. A program that
   names `ipopt` or `mcp` skips all of it.
+- `nonlinear/dependent.rs`: with dependent equations (accounting matrices)
+  the end of an IPOPT run depends on the BLAS kernel of the processor, not
+  on threads or load. Where IPOPT does not notice the dependence, its
+  prices grow to 1e14 and it stops at a wrong point, which the check
+  refuses, or it uses up its iterations. A second search with
+  `dependency_detector=mumps` leaves the dependent equations out. Its point
+  counts at once if the model is linear but for a sum of convex functions of
+  one column each, and otherwise only if no other solver confirmed one. To test
+  this on one computer, set `OPENBLAS_CORETYPE` to `Haswell` (AVX2),
+  `SkylakeX` (AVX-512), `Sandybridge` and `Nehalem`. Open: a program that
+  names `ipopt`, where the first run uses up `iterlim` itself.
 - `nonlinear/local/isolated.rs` can only take a confirmed NLP optimum
   back, never confirm one. It asks whether other solutions meet at the
   point, if there are enough equations for all free columns. Looking at the
