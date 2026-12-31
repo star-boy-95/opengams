@@ -418,20 +418,25 @@ impl Search<'_> {
     }
 
     /// Where the slopes of the rows vanish together no finite prices exist.
-    /// They grow until rounding hides it. What such a row adds to the
-    /// objective is no small part of it.
+    /// They grow until rounding hides it, but they still balance a part of
+    /// the slope of some column that is no rounding.
     fn runs_off(&self, at: &Point, k: &Matrix, step: &[f64], noise: &[f64]) -> bool {
-        let mut size = vec![0f64; at.prices.len()];
-        for (&[i, j], g) in self.system.problem.jacobian.iter().zip(&at.jacobian) {
-            size[i as usize] += (g * at.x[j as usize]).abs();
-        }
-        let weight = |i: usize| (at.prices[i] * size[i]).abs();
-        let most = (0..size.len()).map(weight).fold(0f64, f64::max);
         let n = k.columns.len();
-        k.rows.iter().enumerate().any(|(q, &i)| {
+        let mut lost = vec![false; at.prices.len()];
+        for (q, &i) in k.rows.iter().enumerate() {
             let moves = step[n + q].abs().max(8. * noise[n + q]) * k.scale[n + q];
-            let lost = moves > LOST * at.prices[i].abs();
-            lost && weight(i) > SAME * most
+            lost[i] = moves > LOST * at.prices[i].abs();
+        }
+        let part = |i: usize, g: f64| (g * at.prices[i]).abs();
+        let mut all = vec![0f64; at.x.len()];
+        all[0] = 1.;
+        let slopes = || self.system.problem.jacobian.iter().zip(&at.jacobian);
+        for (&[i, j], g) in slopes() {
+            all[j as usize] += part(i as usize, *g);
+        }
+        slopes().any(|(&[i, j], g)| {
+            let i = i as usize;
+            lost[i] && part(i, *g) > SAME * all[j as usize]
         })
     }
 
@@ -1050,7 +1055,14 @@ fn checked(
     system.brief = asked.brief;
     defined(p, &mut c.primal);
     let exact = copy(&c);
-    if let Ok((2, 1, levels)) = system.verify(p, &mut c, None)
+    // An objective without slopes of an ordinary size needs the check in
+    // other units, as after every search.
+    let ordinary = matches!(
+        ObjectiveScale::detect(p, &c.primal),
+        ObjectiveUnits::Ordinary
+    );
+    if ordinary
+        && let Ok((2, 1, levels)) = system.verify(p, &mut c, None)
         && !(asked.strict && system.weak)
     {
         return Some((c, levels));
