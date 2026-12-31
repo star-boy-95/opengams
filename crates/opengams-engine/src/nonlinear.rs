@@ -991,7 +991,9 @@ fn optimize(
     warm: bool,
 ) -> Result<Solution> {
     if let Some((c, levels)) = dependent::separate(p, s, system, start) {
-        return solution(p, s, c, (2, 1), levels, system.iterations);
+        let mut result = solution(p, s, c, (2, 1), levels, system.iterations)?;
+        result.degenerate = system.weak;
+        return Ok(result);
     }
     let table = (!stops_early(p))
         .then(|| separable::Table::new(p, system))
