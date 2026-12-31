@@ -756,6 +756,16 @@ class MacroTests(TreeCase):
         with self.assertRaises(OpenGAMSError):
             run_gams("Scalar a /1/;\n$macro a 2\nScalar b; b = a;\n")
 
+    @unittest.skipUnless(RUST, "the Python engine joins the comment line to the macro")
+    def test_comment_line_in_a_continued_macro(self):
+        # The section on macros does not say whether the comment ends the macro, belongs to it or is left out.
+        with self.assertRaises(LexError) as caught:
+            run_gams("scalar a;\n$macro update \\\n a=1; \\\n* previous formula\n a=2;\nupdate\n")
+        self.assertEqual(caught.exception.line, 4)
+        self.assertIn("Move it above the $macro", caught.exception.message)
+        ctx = run_gams("scalar a;\n* previous formula\n$macro update \\\n a=1; \\\n a=a \\\n *6;\nupdate\n")
+        self.assertEqual(ctx.params["a"].values[()], 6.0)
+
     def test_macro_from_include_is_visible(self):
         base = self.tree({"lib.gms": "$macro twice(x) 2*(x)\n"})
         ctx = run_gams("$include lib\nscalar y; y = TWICE(4);\n", base_dir=base)

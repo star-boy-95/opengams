@@ -1199,6 +1199,13 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         };
                         frame.pos += 1;
                         count += 1;
+                        if comments.line_comment(next) {
+                            return Err(Diagnostic::lex(
+                                frame.pos,
+                                1,
+                                "The documentation does not say what a comment line inside a continued $macro does. Move it above the $macro, or begin the line with a space if it belongs to the macro",
+                            ));
+                        }
                         let part = comments.strip(next, frame.pos, modes);
                         let part = vars.expand(&part, frame.pos, result.locations.len() + 1)?;
                         definition.pop();

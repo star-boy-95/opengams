@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Mistakes in what never runs (Rust engine).** The whole program is checked before its first statement, as GAMS does: an index that nothing controls, as in `e(i).. x(i) =e= p(ii);`, one that is controlled twice, unknown names and functions, and a wrong objective or name in a model. Before, an equation without a solve and a branch that did not run hid them.
 - Options of the GAMS call that are passed with `--gams-arg` or `gams_args` are no longer ignored without a message. With the Rust engine, `optcr`, `optca`, `reslim`, `iterlim`, `seed`, `solver`, `lp`, `nlp` and the others that the `option` statement knows take effect. For the rest a notice says that the option does nothing. `s=` and `r=` (save and restart) are an error.
 - In a sum, the condition of the first factor chooses the terms (Rust engine): `sum(i, 1$x(i)*x(i)**(-0.5))` leaves out the `i` without `x(i)` and no longer stops with a division by zero. The published results of PEP 1-1 depend on this.
+- A comment line inside a continued `$macro` is an error with its line number (Rust engine). It used to become part of the macro and failed, or multiplied, where the macro was used. The documentation does not say what GAMS does.
 
 ### Deprecated
 
