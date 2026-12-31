@@ -1,5 +1,9 @@
 //! Strings cross the ABI. A host exchange can request symbols only during invoke.
-use opengams_engine::{Job, host::Host, log::Listener};
+use opengams_engine::{
+    Job,
+    host::Host,
+    log::{Listener, Recorder},
+};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use serde_json::Value;
 
@@ -26,28 +30,28 @@ impl Host for Bridge {
     }
 }
 
-/// Passes messages and the records of solves on without an answer. A message that cannot be shown must not end a run.
+/// Passes messages on without an answer. A message that cannot be shown must not end a run.
 #[derive(Debug)]
-struct Say {
-    say: Py<PyAny>,
-    solved: Option<Py<PyAny>>,
-}
+struct Say(Py<PyAny>);
 
 impl Listener for Say {
     fn say(&self, text: &str, warning: bool) {
         Python::attach(|py| {
-            if let Err(e) = self.say.call1(py, (text, warning)) {
+            if let Err(e) = self.0.call1(py, (text, warning)) {
                 e.write_unraisable(py, None);
             }
         });
     }
+}
 
+/// Hands over the records of solves. One that the caller cannot take stays in the reply.
+#[derive(Debug)]
+struct Solved(Py<PyAny>);
+
+impl Recorder for Solved {
     fn solved(&self, record: &Value) -> bool {
-        let Some(solved) = &self.solved else {
-            return false;
-        };
         let text = record.to_string();
-        Python::attach(|py| match solved.call1(py, (text,)) {
+        Python::attach(|py| match self.0.call1(py, (text,)) {
             Ok(_) => true,
             Err(e) => {
                 e.write_unraisable(py, None);
@@ -74,7 +78,8 @@ fn run(
             job.options.host = bridge.clone().map(|x| x as _);
         }
         job.options.caller = bridge.map(|x| x as _);
-        job.options.listener = say.map(|x| std::rc::Rc::new(Say { say: x, solved }) as _);
+        job.options.listener = say.map(|x| std::rc::Rc::new(Say(x)) as _);
+        job.options.recorder = solved.map(|x| std::rc::Rc::new(Solved(x)) as _);
         let mut out = opengams_engine::run(&job);
         out.as_object_mut().unwrap().remove("before");
         Ok(out.to_string())

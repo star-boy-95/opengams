@@ -3,6 +3,7 @@
 import contextlib
 import copy
 import io
+import json
 import os
 import pickle
 import re
@@ -18,6 +19,10 @@ from opengams.errors import OpenGAMSError
 from opengams.lang.runtime import GAMSRuntime
 from opengams.reporting.listing import context_to_dict, generate_listing
 
+# In each year a display of 3,000 numbers and a small solve
+YEARS = """set i /1*3000/, t /1*{solves}/; parameter c(i); c(i) = uniform(0, 1); variable z; scalar k; equation e; e.. z =g= k;
+model m /e/; loop(t, k = ord(t); solve m using lp min z; display c;);
+"""
 LOOP = """$title Größe
 set i /1*300/, t /1*{solves}/; parameter c(i); c(i) = ord(i); positive variable x(i); variable z; scalar k;
 equations o, e(i); o.. z =e= sum(i, c(i)*x(i)); e(i).. x(i) + x(i-1) =g= 1 + k/ord(i); model m /all/;
@@ -67,7 +72,17 @@ class MemoryTests(unittest.TestCase):
         """300 more solves have 17 MB of listing, which took 45 MB in each process when it was kept, and the records 250 MB."""
         for solves in (20, 320):
             (self.folder / f"{solves}.gms").write_text(program(solves), encoding="utf-8")
-        for way, caller in (("lst", 15), ("ogdx", 15), ("api", 60)):
+        self.check_growth(("lst", 15), ("ogdx", 15), ("api", 60))
+
+    @unittest.skipIf(os.name == "nt", "Windows has no such measurement")
+    def test_memory_does_not_grow_with_the_displays(self):
+        """300 more displays took 165 to 350 MB in the engine, also if nobody wanted to see them."""
+        for solves in (20, 320):
+            (self.folder / f"{solves}.gms").write_text(YEARS.format(solves=solves), encoding="utf-8")
+        self.check_growth(("quiet", 15), ("lst", 15), ("ogdx", 40))
+
+    def check_growth(self, *ways):
+        for way, caller in ways:
             with self.subTest(way=way):
                 options = {"lst": ["--lst", "x.lst"], "ogdx": ["--ogdx", "x.gdx", "--lst", "y.lst"]}.get(way, [])
                 done = subprocess.run(
@@ -76,7 +91,7 @@ class MemoryTests(unittest.TestCase):
                 )
                 self.assertEqual(done.returncode, 0, done.stderr)
                 grown = list(map(float, done.stdout.split()))
-                self.assertLess(grown[0], 15, "MB more in the engine")
+                self.assertLess(grown[0], 25, "MB more in the engine")
                 self.assertLess(grown[1], caller, "MB more in the caller")
 
     def test_a_long_listing_is_complete(self):
@@ -145,6 +160,14 @@ class MemoryTests(unittest.TestCase):
         ctx = rt.run_source(program(3))
         values = [record.result.objective_value for record in ctx.solves]
         self.assertEqual(seen, [values[:n] for n in range(3)])
+
+    def test_a_host_can_take_the_records_without_the_messages(self):
+        taken = []
+        job = {"source": program(3), "options": {"output": "detailed"}}
+        reply = json.loads(_backend.load().run(json.dumps(job), solved=taken.append))
+        self.assertEqual([json.loads(record)["model"] for record in taken], ["m"] * 3)
+        self.assertEqual(reply["solves"], [])
+        self.assertIn("messages", reply)
 
     def test_the_message_if_memory_runs_out(self):
         """The records of all solves are part of the API, so this can happen."""

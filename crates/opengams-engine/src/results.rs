@@ -463,8 +463,8 @@ impl Runtime<'_> {
         if !self.options.keep_solves {
             self.solves.clear(); // the next solve may still look at the last one
         } else if self.options.output == crate::Output::Detailed
-            && let Some(listener) = &self.options.listener
-            && listener.solved(&record)
+            && let Some(recorder) = &self.options.recorder
+            && recorder.solved(&record)
         {
             return;
         }

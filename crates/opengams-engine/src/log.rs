@@ -6,11 +6,12 @@ use std::rc::Rc;
 /// The host's way to show a line while the program runs.
 pub trait Listener: std::fmt::Debug {
     fn say(&self, text: &str, warning: bool);
-    /// Take the record of a finished solve. The engine keeps those that the
-    /// host does not take, until the end of the program.
-    fn solved(&self, _record: &serde_json::Value) -> bool {
-        false
-    }
+}
+
+/// The host's way to take the record of a solve as soon as it exists. The
+/// engine keeps those that it does not take, until the end of the program.
+pub trait Recorder: std::fmt::Debug {
+    fn solved(&self, record: &serde_json::Value) -> bool;
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -86,8 +87,7 @@ mod tests {
 
     #[derive(Debug, Default)]
     struct Taker(RefCell<Vec<String>>);
-    impl Listener for Taker {
-        fn say(&self, _: &str, _: bool) {}
+    impl Recorder for Taker {
         fn solved(&self, record: &serde_json::Value) -> bool {
             assert!(record["problem"]["rows"].is_array());
             self.0.borrow_mut().push(record["objective"].to_string());
@@ -100,13 +100,13 @@ mod tests {
         let taker = Rc::new(Taker::default());
         let source = "variable x; equation e; scalar k /0/; e.. x =g= k; model m /e/;
             while(k < 3, k = k + 1; solve m using lp min x);";
-        let solve = |output, keep_solves, listener: Option<Rc<dyn Listener>>| {
+        let solve = |output, keep_solves, recorder: Option<Rc<dyn Recorder>>| {
             run(&Job {
                 source: source.into(),
                 options: Options {
                     output,
                     keep_solves,
-                    listener,
+                    recorder,
                     listing: true,
                     ..Default::default()
                 },
@@ -123,7 +123,28 @@ mod tests {
             let listing = out["listing"].as_str().unwrap();
             assert!(listing.contains("SOLVE #3 M"), "{listing}");
         }
-        assert_eq!(*taker.0.borrow(), ["1.0", "2.0", "3.0"]);
+        // Without a listener, the messages stay in the reply.
+        let out = solve(Output::Detailed, true, Some(taker.clone()));
+        assert!(out["messages"].is_array(), "{out}");
+        assert_eq!(taker.0.borrow()[..3], ["1.0", "2.0", "3.0"]);
+    }
+
+    #[test]
+    fn displays_that_nobody_wants_are_not_kept() {
+        let source = "scalar a /2/; display a; display 'text', a; abort 'stop', a;";
+        for (listing, kept) in [(false, 0), (true, 4)] {
+            let out = run(&Job {
+                source: source.into(),
+                options: Options {
+                    output: Output::Summary,
+                    keep_solves: false,
+                    listing,
+                    ..Default::default()
+                },
+            });
+            assert_eq!(out["error"]["message"], "Aborted: stop (a)", "{out}");
+            assert_eq!(out["displays"].as_array().unwrap().len(), kept, "{out}");
+        }
     }
 
     #[test]

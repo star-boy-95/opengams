@@ -143,7 +143,8 @@ the caller's folder for `%gams.scrdir%`, which later programs can still read.
 A host that passes `solved`, a function for one JSON text, gets the record of
 each solve with the output `detailed` as soon as it exists, and the reply lacks
 them. Python keeps them compressed and builds a problem when somebody reads it.
-Without `keep_solves`, the engine makes no such records. If a listing exceeds
+It works with and without `say`. Without `keep_solves`, the engine makes no such
+records and keeps displays only until they are in the listing. If a listing exceeds
 1 MB, `listing` is not a text but four parts: solves, more solves, displays,
 more displays. The first of each pair is the name and `size` of a file in the
 folder `running` of the worker's temporary folder, the other one the text that

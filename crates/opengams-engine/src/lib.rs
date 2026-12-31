@@ -102,7 +102,8 @@ pub struct Options {
     pub listing: bool,
     /// Give the records of all symbols as packed arrays instead of nested lists.
     pub packed: bool,
-    /// Whether the caller wants the records of the solves.
+    /// Whether the caller wants the records of the solves and displays, and
+    /// not only the listing or the symbols.
     pub keep_solves: bool,
     pub filename: Option<String>,
     pub check_only: bool,
@@ -124,10 +125,12 @@ pub struct Options {
     pub callbacks: Callbacks,
     #[serde(skip)]
     pub caller: Option<std::rc::Rc<dyn host::Host>>,
-    /// Shows messages at once. The result then has no `messages`. It can also
-    /// take the detailed records of the solves, one by one.
+    /// Shows messages at once. The result then has no `messages`.
     #[serde(skip)]
     pub listener: Option<std::rc::Rc<dyn log::Listener>>,
+    /// Takes the detailed records of the solves, one by one.
+    #[serde(skip)]
+    pub recorder: Option<std::rc::Rc<dyn log::Recorder>>,
     pub gams_args: Option<std::collections::BTreeMap<String, String>>,
     pub solver: Option<String>,
     /// Lower-case names of solvers that only the host has installed. A solve
@@ -179,6 +182,7 @@ impl Default for Options {
             callbacks: Callbacks::default(),
             caller: None,
             listener: None,
+            recorder: None,
             gams_args: None,
             solver: None,
             host_solvers: Vec::new(),
