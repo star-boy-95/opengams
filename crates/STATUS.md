@@ -240,6 +240,29 @@ Things that are easy to break and not obvious from one file:
   hides that those of `x*y` vanish. So a step that all slopes together
   leave free must change the rows as the slopes tell. If it does not, only
   the proof that the point is isolated keeps the verdict.
+- `nonlinear/exact.rs` ends every NLP with an objective: Newton's method on
+  slopes, prices and active bounds from the point of the solver, in units
+  that balance the matrix. The unit of a column or price is its size over the
+  root of its weight in the objective. One factor for all would hide the
+  curvature of late periods. If that finds nothing, IPOPT searches in these
+  units (`again`). A point of its own passes `verify` in the units of the
+  model, or in own units (`own`: powers of two, so it is the same model to
+  the last bit) and then `stated`, which checks the rows and coefficients of
+  the model as written. Four rules there each stand for tests that failed
+  without them:
+  - A row counts by its own terms. Otherwise `x*y =e= 0` holds at 1e-9.
+  - If no solver has accepted the point, one flat direction is one too many.
+  - Prices that still move and yet carry a slope belong to no optimum
+    (`runs_off`): solutions meet there.
+  - A verdict in the units of the model does not count if the objective is
+    tiny there. All its slopes are below the tolerances.
+- The order of the searches in `optimize`: IPOPT stops after 3000 iterations
+  or 80 % of the time for `exact::proven` and the table search, and then
+  repeats its path from the start. Going on from the interrupted point loses
+  its proof that a table is infeasible. It also stops with `AT_ROUNDING`
+  where levels of 1e10 have no more digits to meet a tolerance of 1e-9.
+- The sparse proof in own units comes before the dense search for descent,
+  which takes 20 s for 300 periods.
 - The check of a CNS lets a row with zero slopes pass by its absolute
   value. Before a start or a Newton point goes there, its residuals must be
   small relative to the slopes. Otherwise `sqr(x) =e= -1e-8` is solved at 0.
@@ -375,8 +398,9 @@ engine does not have them.
 - **Tiny values** (`newton::rough`). An MCP, CNS or NLP without an objective
   is refined after the solver stops. If an equation is still wrong by more than
   1e-3 of its own terms, there is no verdict. A larger term in the same row can
-  hide the error. An NLP with an objective is not covered. Users are told in
-  `docs/FEATURE_SUPPORT.md`.
+  hide the error. An NLP with an objective is covered as well, including its
+  inequalities (`newton::violated`), unless `exact.rs` confirms the point.
+  Users are told in `docs/FEATURE_SUPPORT.md`.
 - **Integer models** (`integer_verdict` in `certificate.rs`). If the own proof
   of a small model fails with the default gap, the result is an integer
   solution (8) and no longer the word of HiGHS. Above 250 rows or columns, or
