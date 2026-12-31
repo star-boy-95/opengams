@@ -472,7 +472,7 @@ mod tests {
     }
     #[test]
     fn equation_uses_supply_domains_before_execution() {
-        let src = "set i /a,b/,j /c,d/, arc(i,j) /a.c/; variable x,y; equation e(i,j); e(arc(i,j))..x(arc(i,j))=e=y(i);";
+        let src = "set i /a,b/,j /c,d/, arc(i,j) /a.c/; variable x,y; equation e(i,j); e(arc(i,j))..x(arc)=e=y(i);";
         let result = run(&Job {
             source: src.into(),
             ..Default::default()

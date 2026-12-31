@@ -211,7 +211,7 @@ mod tests {
             "slexp(x)",
             "sqexp(2,x)",
             "mapval(x)",
-            "poly(x,1)",
+            "poly(x,1,2,3)",
         ] {
             let out = run(&Job {
                 source: format!(

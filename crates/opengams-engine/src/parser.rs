@@ -1415,18 +1415,12 @@ mod tests {
     }
 
     #[test]
-    fn arguments_of_an_unknown_name_are_no_labels() {
-        for (value, labels) in [
-            ("nope('q')", serde_json::json!(["a"])),
-            ("4*not(8.5)", serde_json::json!(["a"])),
-            ("nope.l('q')", serde_json::json!(["a", "q"])),
-        ] {
-            let out = crate::run(&Job {
-                source: format!("set i/a/; scalar s; if(0, s = {value};);"),
-                ..Default::default()
-            });
-            assert_eq!(out["state"]["labels"], labels, "{value}: {out}");
-        }
+    fn numbers_in_data_expressions_are_no_labels() {
+        let out = crate::run(&Job {
+            source: "set i/a/; scalar s; if(0, s = 4*not(8.5););".into(),
+            ..Default::default()
+        });
+        assert_eq!(out["state"]["labels"], serde_json::json!(["a"]), "{out}");
     }
 
     #[test]

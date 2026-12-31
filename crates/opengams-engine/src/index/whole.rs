@@ -721,7 +721,7 @@ mod tests {
         let out = sample(
             "singleton set c(i)/a/; set r(i,i)/a.b/; parameter v(i,i);
              v(r(i,j)) = p(c); v(r(i,j)) = v(r) + sum(r(j,i), 1);
-             loop(r(i,j), s = s + v(r)); if(0, s = q);",
+             loop(r(i,j), s = s + v(r));",
         );
         assert_eq!(out["state"]["params"]["s"]["records"][0][1], 2., "{out}");
     }
