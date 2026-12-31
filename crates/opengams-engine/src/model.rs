@@ -2,6 +2,7 @@
 //! cannot include equations introduced later.
 #[cfg(feature = "native")]
 mod annual;
+mod branches;
 #[cfg(feature = "native")]
 mod prices;
 mod selection;
@@ -422,7 +423,8 @@ impl Runtime<'_> {
         }
         self.system.check(stmt.line)?;
         let start = self.system.elapsed();
-        let (mut p, constants) = crate::generate::generate(self, stmt)?;
+        let (mut p, constants, branches) =
+            crate::generate::generate_at(self, stmt, Default::default())?;
         let ready = self.system.elapsed();
         if let Some(format) = self.options.export {
             self.exported = Some(self.model_text(format, stmt, &p));
@@ -437,6 +439,13 @@ impl Runtime<'_> {
         let ask = self.options.callbacks.solve && !self.check_only;
         let link = p.options.get("solvelink").copied().unwrap_or(2.) as u8;
         let solver = self.select_solver(stmt);
+        let asynchronous = !self.check_only && crate::grid::asynchronous(link);
+        if !p.branches.is_empty() && (self.options.export.is_some() || ask || asynchronous) {
+            return Err(Diagnostic::eval(
+                stmt.line,
+                "ifthen with variables in its condition works only with the solvers of OpenGAMS and with solveLink 0, 1, 2 or 5, not with an export, a solve_callback or a solve in the background. Use min, max or abs where possible",
+            ));
+        }
         let sequence = self
             .models
             .list
@@ -446,7 +455,7 @@ impl Runtime<'_> {
             .unwrap_or_default()
             + 1.;
         let generated = ready - start;
-        if !self.check_only && crate::grid::asynchronous(link) {
+        if asynchronous {
             let task = crate::grid::Task {
                 s: stmt.clone(),
                 p,
@@ -473,7 +482,11 @@ impl Runtime<'_> {
             } else {
                 result
             };
-            result
+            if p.branches.is_empty() {
+                result
+            } else {
+                self.settle(stmt, &mut p, branches, &solver, result)?
+            }
         };
         if !ask {
             observed[1] = self.system.elapsed() - ready;

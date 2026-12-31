@@ -34,6 +34,7 @@ fn equation(r: &Row) -> Row {
 fn system(p: &Problem, x: &[f64]) -> Problem {
     let mut q = Problem {
         mcp_columns: Vec::new(),
+        branches: Vec::new(),
         omitted: p.omitted.clone(),
         cols: p.cols.clone(),
         options: p.options.clone(),

@@ -157,6 +157,7 @@ pub(super) fn levels(p: &Problem, x: &[f64]) -> Vec<f64> {
 pub(crate) fn builtin(p: &Problem, s: &Solve, remaining: Option<(i32, f64)>) -> Result<Solution> {
     let mut equations = Problem {
         mcp_columns: Vec::new(),
+        branches: Vec::new(),
         omitted: p.omitted.clone(),
         cols: p.cols.clone(),
         rows: p.rows.iter().filter(|r| r.sense == "e").cloned().collect(),

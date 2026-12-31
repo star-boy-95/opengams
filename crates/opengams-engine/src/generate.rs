@@ -1,6 +1,7 @@
 //! Expand equation domains into ordered rows and assign columns at first
 //! use. The objective, when present, is column zero.
-mod conditions;
+pub(crate) mod branches;
+pub(crate) mod conditions;
 mod infinite;
 mod matching;
 mod order;
@@ -91,6 +92,14 @@ impl Row {
             algebra::activity::gradient(&self.folded, x, self.line).map(|(value, _)| value)
         }
     }
+    fn columns(&self) -> impl Iterator<Item = usize> {
+        let affine = self.affine.iter().flat_map(|a| a.terms.keys().copied());
+        let folded = self.folded.iter().filter(|_| self.affine.is_none());
+        affine.chain(folded.filter_map(|step| match step {
+            Step::Column(j) => Some(*j),
+            _ => None,
+        }))
+    }
     pub fn bounds(&self) -> (f64, f64) {
         (
             if matches!(self.sense, "e" | "g") {
@@ -117,6 +126,8 @@ pub struct Problem {
     /// Presentation order for the free, unmatched MCP columns. The
     /// search continues to use first-appearance order.
     pub mcp_columns: Vec<usize>,
+    /// The columns of `ifthen` conditions and of both their branches, by row.
+    pub branches: Vec<(usize, Vec<usize>)>,
     /// Options of the caller for IPOPT itself.
     pub ipopt: crate::IpoptOptions,
     /// Rows that IPOPT does not see in a second search. Every check does.
@@ -124,23 +135,19 @@ pub struct Problem {
 }
 impl Problem {
     pub fn nonzeros(&self) -> usize {
+        let branches: HashMap<_, _> = self.branches.iter().map(|(i, cols)| (*i, cols)).collect();
         self.rows
             .iter()
-            .map(|r| {
-                if let Some(a) = &r.affine {
+            .enumerate()
+            .map(|(i, r)| {
+                if let Some(cols) = branches.get(&i) {
+                    let mut all: HashSet<_> = cols.iter().copied().collect();
+                    all.extend(r.columns());
+                    all.len()
+                } else if let Some(a) = &r.affine {
                     a.terms.len()
                 } else {
-                    r.folded
-                        .iter()
-                        .filter_map(|s| {
-                            if let Step::Column(j) = s {
-                                Some(*j)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect::<HashSet<_>>()
-                        .len()
+                    r.columns().collect::<HashSet<_>>().len()
                 }
             })
             .sum()
@@ -163,6 +170,9 @@ impl Problem {
                 }
             }
         }
+        for &j in self.branches.iter().flat_map(|(_, cols)| cols) {
+            used[j] = true;
+        }
         if used.iter().all(|&x| x) {
             return;
         }
@@ -180,6 +190,11 @@ impl Problem {
             } else {
                 self.omitted.insert(i, [col.lo, col.up]);
                 original.push(Step::Absent(i));
+            }
+        }
+        for (_, cols) in &mut self.branches {
+            for j in cols {
+                *j = place[*j].unwrap_or(*j);
             }
         }
         for r in &mut self.rows {
@@ -237,6 +252,7 @@ struct Builder<'a> {
     planner: order::Planner,
     reductions: Vec<(usize, Reduction)>,
     vanished: vanished::Vanished,
+    branches: branches::Branches,
 }
 impl<'a> Builder<'a> {
     fn truncate(&mut self, ops: &mut Vec<Step>, n: usize) {
@@ -270,6 +286,11 @@ impl<'a> Builder<'a> {
             return Ok(Step::Number(lo));
         }
         let mut initial = vs.get(LEVEL, &key);
+        if !self.branches.point.is_empty()
+            && let Some(&x) = self.branches.point.get(&(name.to_owned(), key.clone()))
+        {
+            initial = x;
+        }
         if lo.is_finite() && initial < lo {
             initial = lo;
         }
@@ -740,6 +761,11 @@ impl<'a> Builder<'a> {
                 }
                 Step::SmoothMin(name == "ncpvusin")
             }
+            Expr::Call(name, args)
+                if name == "ifthen" && args.len() == 3 && self.varying[args[0]] =>
+            {
+                return self.ifthen(rt, args, env, ops);
+            }
             Expr::Call(name, args) if name == "ifthen" && args.len() == 3 => {
                 let branch = if self.decision(rt, args[0], env, ops)? {
                     args[1]
@@ -895,6 +921,7 @@ impl<'a> Builder<'a> {
             let mut expression = Vec::new();
             self.reductions.clear();
             self.undefined_row = false;
+            self.branches.columns.clear();
             // Drop only the infinite side of a bound. Keep the finite
             // expression for the reported activity and its domain checks.
             let mut sense = eq.relation;
@@ -966,6 +993,7 @@ impl<'a> Builder<'a> {
                 // that cannot hold stays, so that the solve ends infeasible.
                 if a.terms.is_empty()
                     && !matched
+                    && self.branches.columns.is_empty()
                     && (self.hold || !self.undefined_row) {
                     if sense == "n" || self.undefined_row {
                         return Ok(());
@@ -990,6 +1018,7 @@ impl<'a> Builder<'a> {
             if self.p.rows.len() >= 2_000_000 {
                 return Err(Diagnostic::gap(line, "row count limit"));
             }
+            self.finish_branches();
             self.p.rows.push(Row {
                 name: name.clone(),
                 key,
@@ -1019,7 +1048,7 @@ pub(crate) fn endogenous(r: &Reference) -> Diagnostic {
     Diagnostic::eval(
         r.line,
         format!(
-            "Decision variable '{}' cannot appear in an endogenous condition or unsupported function inside an equation. To switch between two formulas, as with ifthen, use min, max or abs where possible",
+            "Decision variable '{}' cannot appear in an endogenous condition or unsupported function inside an equation. To switch between two formulas, use min, max or abs where possible, or ifthen in a DNLP model",
             r.name
         ),
     )
@@ -1064,7 +1093,16 @@ fn unary(name: &str) -> Option<&'static str> {
     .find(|&n| n == name)
 }
 
+#[cfg(all(test, feature = "native"))]
 pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<(Problem, crate::proof::Decisions)> {
+    generate_at(rt, s, branches::Point::new()).map(|(p, constants, _)| (p, constants))
+}
+/// The model with the branches of `ifthen` that hold at a point.
+pub(crate) fn generate_at(
+    rt: &Runtime<'_>,
+    s: &Solve,
+    point: branches::Point,
+) -> Result<(Problem, crate::proof::Decisions, branches::Branches)> {
     let name = &s.name;
     let m = rt
         .models
@@ -1073,6 +1111,11 @@ pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<(Problem, crate::proof::D
         .ok_or_else(|| model_error(s, format!("Undeclared model '{name}'")))?;
     let mut b = Builder {
         varying: rt.program.exprs.varying(|name| rt.vars.contains_key(name)),
+        branches: branches::Branches {
+            point,
+            refused: (s.kind != "dnlp").then(|| s.kind.to_ascii_uppercase()),
+            ..Default::default()
+        },
         ..Builder::default()
     };
     b.p.options.clone_from(&rt.settings);
@@ -1172,7 +1215,7 @@ pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<(Problem, crate::proof::D
         }
     }
     b.p.validate(rt, s)?;
-    Ok((b.p, b.constants))
+    Ok((b.p, b.constants, b.branches))
 }
 
 impl Problem {
@@ -1503,7 +1546,7 @@ e..{expr};model m/e.x/;solve m using mcp;"
             } else {
                 assert_eq!(
                     out["error"]["message"],
-                    "Decision variable 'z' cannot appear in an endogenous condition or unsupported function inside an equation. To switch between two formulas, as with ifthen, use min, max or abs where possible",
+                    "Decision variable 'z' cannot appear in an endogenous condition or unsupported function inside an equation. To switch between two formulas, use min, max or abs where possible, or ifthen in a DNLP model",
                     "{out}"
                 );
             }

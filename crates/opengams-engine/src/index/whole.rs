@@ -554,6 +554,34 @@ impl Whole<'_> {
     }
 
     /// A part of an equation, which may contain variables.
+    /// The first argument of `ifthen`, the only condition with variables.
+    fn condition(&mut self, id: Id, varying: &[bool]) -> Result<()> {
+        use crate::generate::conditions::{Predicate, predicate};
+        let expr = &self.rt.program.exprs[id].expr;
+        if !varying[id] {
+            return self.value(id);
+        }
+        if let Expr::Chain(chain) = expr
+            && chain.logical()
+        {
+            return chain
+                .operands()
+                .try_for_each(|part| self.condition(part, varying));
+        }
+        match predicate(expr) {
+            Some(Predicate::Not(a)) => self.condition(a, varying),
+            Some(Predicate::Logical(_, a, b)) => {
+                self.condition(a, varying)?;
+                self.condition(b, varying)
+            }
+            Some(Predicate::Compare(_, a, b)) => {
+                self.term(a, varying)?;
+                self.term(b, varying)
+            }
+            None => self.term(id, varying),
+        }
+    }
+
     fn term(&mut self, id: Id, varying: &[bool]) -> Result<()> {
         let rt = self.rt;
         let node = &rt.program.exprs[id];
@@ -581,7 +609,7 @@ impl Whole<'_> {
             }
             Expr::Call(name, args) => match (name.as_str(), args.as_slice()) {
                 ("ifthen", &[cond, yes, no]) => {
-                    self.value(cond)?;
+                    self.condition(cond, varying)?;
                     self.term(yes, varying)?;
                     self.term(no, varying)
                 }
