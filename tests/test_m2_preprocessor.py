@@ -19,13 +19,15 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from opengams import run_gams
+from opengams import _backend, run_gams
 from opengams.cli import main as cli_main
 from opengams.errors import EvaluationError, LexError, OpenGAMSError, ParseError
 from opengams.lang.parser import parse_gams
 from opengams.lang.preprocessor import preprocess_gams
 from opengams.lang.runtime import GAMSRuntime
 from opengams.studio.server import handle_export_request, handle_run_request
+
+RUST = _backend.select()[1] is not None  # the engine of run_gams here
 
 posix = unittest.skipIf(os.name == "nt", "POSIX shell commands")
 
@@ -571,15 +573,27 @@ class MultiAndDotLTests(TreeCase):
         self.assertEqual(ctx.params["p"].values, {("c", "c"): 3})
         self.assertEqual(ctx.vars["x"].level, {("c",): 7})
 
-    def test_multir_singleton_domain_is_refused(self):
+    def test_multir_singleton_domain(self):
+        """UG_DollarControlOptions, $onMultiR: "also the dependent symbol gets reduced ... also with $clear and $load"."""
         head = "Set i /a,b/; Singleton Set s(i) /b/; "
         mode = "\n$offStrictSingleton\n$onMultiR\n"
         replace = "Singleton Set s(i) /a,b/; "
+        if RUST:  # the Python engine refuses the data statements and keeps the records after $clear
+            for change in (replace, "Set k(s<) /a/;", "$clear s"):
+                with self.subTest(change=change):
+                    ctx = run_gams(head + "Parameter p(s) /b 9/; Variable x(s) /b.l 9/; Set j(s) /b/;" + mode + change
+                                   + "\nSingleton Set s(i) /b/;")
+                    self.assertEqual((ctx.params["p"].values, ctx.vars["x"].level, ctx.sets["j"].elements), ({}, {}, []))
+            return
         for decl, value in (("Parameter p(s) /b 9/;", "p(s)"), ("Variable x(s) /b.l 9/;", "x.l(s)")):
             with self.subTest(decl=decl), self.assertRaisesRegex(OpenGAMSError, "removes elements of set 's'"):
                 run_gams(head + decl + mode + replace + f"Singleton Set s(i) /b/; Scalar r; r=sum(s,{value});")
         with self.assertRaisesRegex(OpenGAMSError, "the domain of 'j': not supported"):
             run_gams(head + "Set j(s) /b/;" + mode + "Set k(s<) /a/;")
+
+    def test_multir_singleton_domain_without_loss(self):
+        head = "Set i /a,b/; Singleton Set s(i) /b/; "
+        mode = "\n$offStrictSingleton\n$onMultiR\n"
         # The same element stays the first one, or there is nothing to lose
         for data in ("/a,b/", "/b,a/", "/a/"):
             with self.subTest(data=data):

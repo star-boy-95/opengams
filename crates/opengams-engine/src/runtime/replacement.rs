@@ -14,23 +14,23 @@ impl Runtime<'_> {
         keep: Option<HashSet<&str>>,
         line: usize,
     ) -> Result<()> {
-        // File loads have already selected the surviving singleton key.
-        if self.sets.get(name).is_some_and(|s| s.singleton) {
-            return Ok(());
-        }
         let new = symbol.records.iter().map(|(k, _)| k).collect();
         self.retain_domain(name, new, keep, line)
     }
     pub(crate) fn retain_domain(
         &mut self,
         name: &str,
-        new: HashSet<&Key>,
+        mut new: HashSet<&Key>,
         keep: Option<HashSet<&str>>,
         line: usize,
     ) -> Result<()> {
         let Some(set) = self.sets.get(name) else {
             return Ok(());
         };
+        // Of several candidates a singleton set keeps the first one.
+        if set.singleton {
+            new = new.into_iter().min().into_iter().collect();
+        }
         let removed: HashSet<Key> = set
             .elements
             .keys()
@@ -60,26 +60,6 @@ impl Runtime<'_> {
             }
         }
         names.sort_by_key(|key| (self.meta(key).map(|(k, _)| k as u8), rank.get(key).copied()));
-        if set.singleton {
-            // Declarations choose the first candidate after replacement.
-            // We cannot remove dependent records until that choice is made.
-            for other in &names {
-                if other != name
-                    && !self.eqs.contains_key(other)
-                    && self
-                        .meta(other)
-                        .is_some_and(|(_, domain)| domain.iter().any(|d| self.root(d) == name))
-                {
-                    return Err(Diagnostic::eval(
-                        line,
-                        format!(
-                            "$onMultiR removes elements of set '{name}', the domain of '{other}': not supported"
-                        ),
-                    ));
-                }
-            }
-            return Ok(());
-        }
         let mut queue = vec![(name.to_owned(), removed)];
         while let Some((parent, removed)) = queue.pop() {
             for other in &names {
@@ -157,27 +137,40 @@ mod tests {
     use crate::{Job, run};
     use serde_json::json;
     #[test]
-    fn singleton_replacement_respects_dependent_domains() {
-        let run_case = |initial, replace: &str| {
-            run(&Job {
+    fn replacing_a_singleton_set_removes_dependent_records() {
+        let left = |initial, replace: &str| {
+            let v = run(&Job {
                 source: format!(
-                    "set i/a,b/; singleton set s(i) /{initial}/; alias(s,t); parameter p(t);\n$offStrictSingleton\n$onMultiR\n{replace}"
+                    "set i/a,b/; singleton set s(i) /{initial}/; alias(s,t); parameter p(t) /{initial} 3/;\n$offStrictSingleton\n$onMultiR\n{replace}"
                 ),
                 ..Default::default()
-            })
+            });
+            v["state"]["params"]["p"]["records"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{replace}: {v}"))
+                .len()
         };
-        for decl in ["singleton set s(i) /a/;", "set k(s<) /a/;"] {
-            let v = run_case("b", decl);
-            assert_eq!(
-                v["error"]["message"],
-                "$onMultiR removes elements of set 's', the domain of 'p': not supported",
-                "{v}"
-            );
-            let v = run_case("a", decl);
-            assert!(v.get("state").is_some(), "{v}");
+        for decl in [
+            "singleton set s(i) /a/;",
+            "singleton set s(i) /b,a/;",
+            "set k(s<) /a/;",
+        ] {
+            assert_eq!(left("b", decl), 0, "{decl}");
+            assert_eq!(left("a", decl), 1, "{decl}");
         }
-        let v = run_case("b", "$clear s");
-        assert_eq!(v["state"]["sets"]["s"]["records"], json!([]), "{v}");
+        assert_eq!(left("b", "$clear s"), 0);
+    }
+    #[test]
+    fn a_set_that_becomes_a_singleton_keeps_one_element() {
+        let v = run(&Job {
+            source: "set i/a,b/, s(i)/a,b/; parameter p(s) /a 3,b 4/;\n$offStrictSingleton\n$onMultiR\nsingleton set s(i) /b,a/;".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            v["state"]["params"]["p"]["records"],
+            json!([[["a"], 3.]]),
+            "{v}"
+        );
     }
     #[test]
     fn reduction_is_transitive() {

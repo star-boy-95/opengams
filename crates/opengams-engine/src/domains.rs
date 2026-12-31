@@ -288,11 +288,14 @@ impl Runtime<'_> {
             }
             SymbolKind::Set => {
                 if item.data.is_some() && replace {
-                    let keys = data
+                    let mut keys: std::collections::HashSet<_> = data
                         .iter()
                         .filter(|r| item.subtype != "table" || crate::arithmetic::truth(r.value))
                         .map(|r| &r.key)
                         .collect();
+                    if item.subtype == "singleton" {
+                        keys = keys.into_iter().min().into_iter().collect();
+                    }
                     self.retain_domain(name, keys, None, line)?;
                 }
                 let s = self.sets.slot(name, Set::default);

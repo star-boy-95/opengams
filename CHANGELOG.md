@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - If redundant equations of a model contradict each other, for example because of rounded data, the message now says by how much and in which equation.
 - **Clearer messages from the Rust engine.** If numbers in an equation cancel or are rounded away, so that no solution can be confirmed, the message names the equation and says what helps. It also names a linear equation that cannot hold within the bounds of its variables. A search that ends at `nodLim` says so, and no longer speaks of a time limit.
 - **`.scale` of a binary or integer variable is an error (Rust engine)**, as in GAMS. It set the branching priority, because both share one place. Use `.prior`.
+- **`$onMultiR` and singleton sets (Rust engine).** If a data statement, a load or `$clear` takes the element of a singleton set away, symbols over this set lose their records of it, as in GAMS. The records stayed after a load and `$clear`, and the data statement was refused.
 
 ### Deprecated
 
