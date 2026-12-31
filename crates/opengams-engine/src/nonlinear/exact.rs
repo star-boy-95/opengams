@@ -762,6 +762,40 @@ fn again(
 }
 
 impl Search<'_> {
+    /// Rows that only define a quantity for a report have the price 0. A
+    /// solver leaves some rounding there, which says nothing about units.
+    /// A column inside its bounds needs two rows with a price, or none.
+    fn without_price(&self, x: &[f64], prices: &mut [f64]) {
+        let problem = &self.system.problem;
+        let inside = |j: usize| {
+            let room = (x[j] - problem.lower[j]).min(problem.upper[j] - x[j]);
+            j > 0 && room > SAME * x[j].abs()
+        };
+        let mut rows = vec![Vec::new(); x.len()];
+        let mut columns = vec![Vec::new(); prices.len()];
+        for &[i, j] in &problem.jacobian {
+            rows[j as usize].push(i as usize);
+            columns[i as usize].push(j as usize);
+        }
+        let mut left: Vec<_> = rows.iter().map(Vec::len).collect();
+        let mut open: Vec<_> = (0..x.len()).collect();
+        let mut gone = vec![false; prices.len()];
+        while let Some(j) = open.pop() {
+            if left[j] != 1 || !inside(j) {
+                continue;
+            }
+            for &i in rows[j].iter().filter(|&&i| !gone[i]) {
+                prices[i] = 0.;
+                open.extend(&columns[i]);
+            }
+            for &i in &rows[j] {
+                if !std::mem::replace(&mut gone[i], true) {
+                    columns[i].iter().for_each(|&j| left[j] -= 1);
+                }
+            }
+        }
+    }
+
     /// The optimum that Newton's method finds from the candidate.
     fn from(&mut self, c: &Candidate) -> Option<(Point, Vec<f64>)> {
         let problem = &self.system.problem;
@@ -779,6 +813,7 @@ impl Search<'_> {
         if let Some((row, price)) = self.definition {
             prices[row] = price;
         }
+        self.without_price(&c.primal, &mut prices);
         let at = self.at(c.primal.clone(), prices)?;
         let reduced = c.lower_dual.iter().zip(&c.upper_dual);
         let reduced: Vec<_> = reduced.map(|(l, u)| l - u).collect();
