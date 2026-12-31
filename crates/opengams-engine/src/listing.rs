@@ -5,6 +5,7 @@ mod expression;
 pub(crate) mod solve;
 use crate::arithmetic::{eps, is_na};
 use crate::runtime::Runtime;
+use serde_json::{Value, json};
 use std::fmt::Write as _;
 
 const RULE: &str = "==============================================================================";
@@ -49,12 +50,25 @@ fn number(value: f64, digits: usize, width: usize, acronyms: &[String]) -> Strin
 }
 
 /// How much of a listing the caller has already.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Shown {
     header: bool,
-    messages: usize,
+    pub(crate) messages: usize,
     solves: usize,
-    displays: display::Shown,
+    pub(crate) displays: display::Shown,
+}
+
+impl Shown {
+    /// The engine has emptied its text of the solves.
+    pub(crate) fn solves_dropped(&mut self) {
+        self.header = true;
+        self.solves = 0;
+    }
+
+    /// The engine has emptied its list of displays, all of which are shown.
+    pub(crate) fn displays_dropped(&mut self) {
+        self.displays.count = 0;
+    }
 }
 
 impl Runtime<'_> {
@@ -73,10 +87,16 @@ impl Runtime<'_> {
         }
     }
 
-    pub(crate) fn listing_text(&self) -> String {
-        let [mut text, displays] = self.new_listing(&mut Shown::default());
-        text.push_str(&displays);
-        text
+    /// The listing with this `end`: one text, or in parts if the first ones
+    /// are in files already.
+    pub(crate) fn whole_listing(&self, end: &str) -> Value {
+        let Some(journal) = self.journal.as_ref().filter(|j| j.holds_listing()) else {
+            let [solves, displays] = self.new_listing(&mut Shown::default());
+            return Value::String(solves + &displays + end);
+        };
+        let [solves, displays] = journal.rest_of_listing(self);
+        let [earlier, shown] = journal.listing_files();
+        json!([earlier, solves, shown, displays + end])
     }
 
     /// What has come to the solves and to the displays, which follow them.

@@ -26,27 +26,45 @@ impl Host for Bridge {
     }
 }
 
-/// Passes messages on without an answer. A message that cannot be shown must not end a run.
+/// Passes messages and the records of solves on without an answer. A message that cannot be shown must not end a run.
 #[derive(Debug)]
-struct Say(Py<PyAny>);
+struct Say {
+    say: Py<PyAny>,
+    solved: Option<Py<PyAny>>,
+}
 
 impl Listener for Say {
     fn say(&self, text: &str, warning: bool) {
         Python::attach(|py| {
-            if let Err(e) = self.0.call1(py, (text, warning)) {
+            if let Err(e) = self.say.call1(py, (text, warning)) {
                 e.write_unraisable(py, None);
             }
         });
     }
+
+    fn solved(&self, record: &Value) -> bool {
+        let Some(solved) = &self.solved else {
+            return false;
+        };
+        let text = record.to_string();
+        Python::attach(|py| match solved.call1(py, (text,)) {
+            Ok(_) => true,
+            Err(e) => {
+                e.write_unraisable(py, None);
+                false
+            }
+        })
+    }
 }
 
 #[pyfunction]
-#[pyo3(signature = (payload, exchange=None, say=None))]
+#[pyo3(signature = (payload, exchange=None, say=None, solved=None))]
 fn run(
     py: Python<'_>,
     payload: String,
     exchange: Option<Py<PyAny>>,
     say: Option<Py<PyAny>>,
+    solved: Option<Py<PyAny>>,
 ) -> PyResult<String> {
     py.detach(move || {
         let mut job: Job =
@@ -56,7 +74,7 @@ fn run(
             job.options.host = bridge.clone().map(|x| x as _);
         }
         job.options.caller = bridge.map(|x| x as _);
-        job.options.listener = say.map(|x| std::rc::Rc::new(Say(x)) as _);
+        job.options.listener = say.map(|x| std::rc::Rc::new(Say { say: x, solved }) as _);
         let mut out = opengams_engine::run(&job);
         out.as_object_mut().unwrap().remove("before");
         Ok(out.to_string())

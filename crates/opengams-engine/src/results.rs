@@ -338,7 +338,11 @@ impl Runtime<'_> {
     }
     fn solve_record(&self, s: &Solve, p: &Problem, result: &Solution, elapsed: f64) -> Value {
         use crate::Output;
-        match self.options.output {
+        let output = match self.options.output {
+            Output::Detailed if !self.options.keep_solves => Output::Summary,
+            other => other,
+        };
+        match output {
             Output::Full => result.record(s, p, &self.labels),
             Output::Summary => {
                 let mut report = result.report(s, p, &self.labels, elapsed);
@@ -448,8 +452,32 @@ impl Runtime<'_> {
             };
             self.list_solve(s, p, result, elapsed, &solver, &message);
         }
-        self.solves.push(record);
+        self.keep_solve(record);
         self.save_point(s, p, sequence)
+    }
+
+    /// A program can solve thousands of models, so only what the caller
+    /// wants may stay here.
+    fn keep_solve(&mut self, record: Value) {
+        self.solved += 1;
+        if !self.options.keep_solves {
+            self.solves.clear(); // the next solve may still look at the last one
+        } else if self.options.output == crate::Output::Detailed
+            && let Some(listener) = &self.options.listener
+            && listener.solved(&record)
+        {
+            return;
+        }
+        self.solves.push(record);
+    }
+
+    pub(crate) fn kept_solves(&mut self) -> Vec<Value> {
+        let kept = std::mem::take(&mut self.solves);
+        if self.options.keep_solves {
+            kept
+        } else {
+            Vec::new()
+        }
     }
 }
 

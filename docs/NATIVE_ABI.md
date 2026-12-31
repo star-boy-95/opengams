@@ -140,6 +140,15 @@ output is wanted. `ipopt_options` holds pairs of name and value for IPOPT; a
 JSON integer, number or text decides the type. The option `scratch` names
 the caller's folder for `%gams.scrdir%`, which later programs can still read.
 
+A host that passes `solved`, a function for one JSON text, gets the record of
+each solve with the output `detailed` as soon as it exists, and the reply lacks
+them. Python keeps them compressed and builds a problem when somebody reads it.
+Without `keep_solves`, the engine makes no such records. If a listing exceeds
+1 MB, `listing` is not a text but four parts: solves, more solves, displays,
+more displays. The first of each pair is the name and `size` of a file in the
+folder `running` of the worker's temporary folder, the other one the text that
+follows. The caller reads the files before the next job.
+
 With the option `packed` the records of a symbol are not nested lists but `count`, `keys` (the
 label numbers of all keys, u32) and `values` (f64), both little-endian and
 base64. EPS is -0.0, and NA is told from UNDF by its bits. A set has `texts`,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Mapping, Optional
 
 from opengams.ir import OptimizationProblem, SolveResult
 from opengams.lang.context import ExecutionContext, SolveRecord
@@ -45,7 +45,9 @@ class Runtime:
         self.filename = filename
         self.ctx = ExecutionContext(base_dir=base_dir) if ctx is None else ctx
         self.ran_in_rust = False
-        self.keep_listing = False  # the caller wants one, so an error must bring what there is of it
+        self.keep_listing = False  # the caller wants one, also after an error, as far as there is one
+        self.keep_solves = True  # in ctx.solves; False only saves memory
+        self.listed: Optional[Iterable[str]] = None  # the listing, if the Rust engine has written it
         self.carry = None  # what the Rust engine needs besides ctx to go on with another program
         self.said_in_rust: list[str] = []  # messages shown by a run that Python starts again
         self.reads_in_rust: set[str] = set()  # the same as model_results_read
@@ -65,8 +67,9 @@ class Runtime:
         with without_repeats(self):
             return self.in_python().run_in_python(source)
 
-    def listing(self, source: str, wanted: bool = True) -> tuple[Optional[str], Collection[str]]:
+    def listing(self, source: str, wanted: bool = True) -> tuple[Optional[Iterable[str]], Collection[str]]:
         """Run a program only for its listing, which saves building its symbols and solves as Python objects.
+        The listing is a text or, if it is long, the pieces of one.
         Also the names of its parameters, if ``param_overrides`` are given."""
         from opengams._backend import listing
 

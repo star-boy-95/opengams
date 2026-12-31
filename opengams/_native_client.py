@@ -1,6 +1,8 @@
 """One idle child process for calls on the interpreter's main thread."""
 
 import atexit
+import codecs
+import io
 import json
 import os
 import shutil
@@ -40,12 +42,50 @@ def no_more_files(temporary, seconds=5):
         time.sleep(0.005)
 
 
+class Listing:
+    """A long listing. It stays in a file and is read in pieces."""
+
+    def __init__(self, parts, source):
+        try:
+            self.file = tempfile.TemporaryFile(dir=folder)
+            self._copy(parts, source)
+        except OSError:  # the disk is full
+            self.file = io.BytesIO()
+            self._copy(parts, source)
+
+    def _copy(self, parts, source):
+        for part in parts:
+            if isinstance(part, str):
+                self.file.write(part.encode())
+                continue
+            if left := part["size"]:
+                with open(Path(source, part["file"]), "rb") as file:
+                    while left and (data := file.read(min(left, 1 << 20))):
+                        self.file.write(data)
+                        left -= len(data)
+            if left:
+                raise OSError("A part of the listing is missing")
+
+    def __iter__(self):
+        self.file.seek(0)
+        return codecs.iterdecode(iter(lambda: self.file.read(1 << 20), b""), "utf-8")
+
+    def removesuffix(self, text):
+        end = text.encode()
+        start = max(self.file.seek(0, os.SEEK_END) - len(end), 0)
+        self.file.seek(start)
+        if self.file.read() == end:
+            self.file.truncate(start)
+        return self
+
+
 class Worker:
     def __init__(self, command):
         self.owner = os.getpid()
         self.command = command
         self.env = os.environ.copy()
         self.say = None  # shows a message of the running program
+        self.solved = None  # takes the record of a finished solve
         # Removed here, because a killed child cannot do it.
         self.temporary = tempfile.mkdtemp(prefix="opengams-", dir=folder)
         # The child enters the model's folder for each job and leaves it
@@ -77,9 +117,14 @@ class Worker:
     def exchange(self, request):
         self.proc.stdin.write(request + b"\n")
         self.proc.stdin.flush()
-        while (line := self.proc.stdout.readline()).startswith(b'{"say":') and line.endswith(b"\n"):
-            message = json.loads(line)
-            self.say(message["say"], message["warning"])
+        while (line := self.proc.stdout.readline()).endswith(b"\n"):
+            if line.startswith(b'{"solved":'):
+                self.solved(line[len(b'{"solved":') : -len(b"}\n")])
+            elif line.startswith(b'{"say":'):
+                message = json.loads(line)
+                self.say(message["say"], message["warning"])
+            else:
+                break
         return line
 
     def request(self, payload):
@@ -181,6 +226,8 @@ def crashed(code, folder):
         text += f" ({reason})"
     if code == -9:  # Linux does that to the process that needs most
         text += ". Another program ended it, or the system did because memory ran out"
+    elif code == -6 and notes:
+        text += ". Either memory ran out, or the fault is in OpenGAMS or a solver library (HiGHS, IPOPT, OpenBLAS), not in your program"
     elif notes:
         text += ". The fault is in OpenGAMS or a solver library (HiGHS, IPOPT, OpenBLAS), not in your program"
     advice = [f"Try 'option {notes['type']} = {notes['instead']};' before the solve"] if notes.get("instead") else []
@@ -200,12 +247,13 @@ def crashed(code, folder):
     return error
 
 
-def request(command, payload, decode, host=None, say=None):
+def request(command, payload, decode, host=None, say=None, solved=None):
     """Run one job. ``host`` answers the engine's requests for commands and embedded code.
-    ``say`` gets each message of the program at once, and whether it is a warning."""
+    ``say`` gets each message of the program at once, and whether it is a warning, and ``solved`` the record of
+    each solve as JSON."""
     start = time.monotonic()
     with _borrow(command) as worker:
-        worker.say = say
+        worker.say, worker.solved = say, solved
         raw = worker.request(payload)
 
         def ask(message):
@@ -218,6 +266,8 @@ def request(command, payload, decode, host=None, say=None):
         if not raw.endswith(b"\n"):
             raise crashed(worker.proc.wait(), Path(worker.temporary, "running"))
         reply = decode(raw)
+        if isinstance(reply, dict) and isinstance(reply.get("listing"), list):
+            reply["listing"] = Listing(reply["listing"], Path(worker.temporary, "running"))
     # A long run may have used much memory, and a new child costs little.
     if time.monotonic() - start > 1:
         close()

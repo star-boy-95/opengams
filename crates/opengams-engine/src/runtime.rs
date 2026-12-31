@@ -69,6 +69,8 @@ pub struct Runtime<'a> {
     pub(crate) errorlevel: std::cell::Cell<i32>,
     pub(crate) jobs: crate::host::Jobs,
     pub solves: Vec<Value>,
+    /// How many have been in `solves`, also if the host has taken them.
+    pub(crate) solved: usize,
     pub(crate) solve_listings: String,
     /// Text of the last model, or why it has none.
     pub(crate) exported: Option<Result<String>>,
@@ -124,6 +126,7 @@ impl<'a> Runtime<'a> {
             grid: crate::grid::Grid::new(options).into(),
             loads: 0,
             solves: Vec::new(),
+            solved: 0,
             solve_listings: String::new(),
             exported: None,
             results_read: Default::default(),

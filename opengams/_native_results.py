@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import math
 import sys
+import zlib
 from array import array
 from base64 import b64decode
 from functools import partial
@@ -185,11 +187,34 @@ def result(item):
     )
 
 
-def solve(ctx, item):
-    record = SolveRecord(item["line"], item["model"], problem(ctx, item), result(item))
-    model = ctx.models[item["model"]]
-    model.last_problem, model.last_result = record.problem, record.result
-    return record
+def store(line):
+    """The record of a solve as it stays in memory until somebody needs it."""
+    return zlib.compress(line, 1)
+
+
+def read(item):
+    return json.loads(zlib.decompress(item)) if isinstance(item, bytes) else item
+
+
+def _stored_problem(known, item):
+    return problem(known, read(item))
+
+
+def solves(ctx, items):
+    known = ExecutionContext(names=ctx.names, labels=ctx.labels)  # all that the names of variables need
+    latest = {}
+    out = []
+    for item in items:
+        data = read(item)
+        if isinstance(item, bytes):
+            record = SolveRecord.later(data["line"], data["model"], partial(_stored_problem, known, item), result(data))
+        else:
+            record = SolveRecord(data["line"], data["model"], problem(known, data), result(data))
+        latest[data["model"]] = record
+        out.append(record)
+    for name, record in latest.items():
+        ctx.models[name].last_problem, ctx.models[name].last_result = record.problem, record.result
+    return out
 
 
 def encode(ctx):
@@ -312,7 +337,7 @@ def context(out, rt):
         elif display.label:
             display.data = number(display.data)
         ctx.displays.append(display)
-    ctx.solves = [solve(ctx, item) for item in out["solves"]]
+    ctx.solves = solves(ctx, out["solves"])
     origins = {int(line): tuple(origin) for line, origin in out.get("origins", {}).items()}
     for record in ctx.solves + ctx.displays:
         record.origin = origins.get(record.line)

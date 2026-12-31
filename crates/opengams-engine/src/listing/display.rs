@@ -17,9 +17,9 @@ enum Item {
 type Cell = (Key, String);
 
 /// The displays that are written already, and what the last one was.
-#[derive(Debug, Default)]
-pub(super) struct Shown {
-    count: usize,
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Shown {
+    pub(super) count: usize,
     previous: Option<Item>,
 }
 
@@ -57,7 +57,7 @@ fn label(rt: &Runtime<'_>, text: &str) -> String {
 
 pub(super) fn append(rt: &Runtime<'_>, shown: &mut Shown, output: &mut String) {
     let width = page_width(rt);
-    if shown.count == 0 && !rt.displays.is_empty() {
+    if shown.previous.is_none() && !rt.displays.is_empty() {
         output.push_str("\nE x e c u t i o n\n\n\n");
     }
     let mut previous = shown.previous;
