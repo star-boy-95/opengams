@@ -260,6 +260,7 @@ impl<'a> Checker<'a> {
                     for item in items {
                         self.free(&item.name, "model", item.line)?;
                         self.check_matches(item)?;
+                        self.check_list(item)?;
                         self.models.declare(item, crate::model::Phase::Check)?;
                         if let Some(entries) = &item.data {
                             if entries.iter().any(|e| self.earlier.contains(&e.symbol)) {
@@ -728,6 +729,7 @@ impl<'a> Checker<'a> {
         let name = &s.name;
         self.visible(name, s.line)?;
         self.visible(&s.objective, s.line)?;
+        self.check_objective(s)?;
         // The runtime knows more about these models, or refuses them.
         let known = |_: &&_| !self.earlier.contains(name);
         let Some(model) = self.models.list.get(name).filter(known) else {

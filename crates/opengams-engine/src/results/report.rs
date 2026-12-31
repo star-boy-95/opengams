@@ -291,6 +291,24 @@ mod tests {
                 "No solution confirmed; e(a) with only fixed variables or terms that cancel",
             ),
             (
+                "e(i)..round(1e16+1-1e16)=g=1; x.up(i)=1;",
+                "lp min z",
+                6,
+                "No solution confirmed; e(a) with only fixed variables or terms that cancel",
+            ),
+            (
+                "e(i)..-round(1e16+1-1e16)=l=-1; x.up(i)=1;",
+                "lp min z",
+                6,
+                "No solution confirmed; e(a) with only fixed variables or terms that cancel",
+            ),
+            (
+                "e(i)..round(1e16+1-1e16)=l=0; x.up(i)=1;",
+                "lp min z",
+                7,
+                "No solution confirmed; e(a) with only fixed variables or terms that cancel",
+            ),
+            (
                 "e(i)$(sqrt(2)*sqrt(2)-2>0)..z=g=1; z.lo=0;",
                 "lp min z",
                 7,

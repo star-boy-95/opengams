@@ -59,7 +59,7 @@ impl Runtime<'_> {
                     self.expand_fields(&name, e.line)?;
                 }
             } else {
-                let mut fields = HashSet::new();
+                let mut seen = HashSet::new();
                 for item in &e.items {
                     let key = item.target.to_ascii_lowercase();
                     // A field on execute_unload still writes the entire symbol.
@@ -77,9 +77,17 @@ impl Runtime<'_> {
                                 ),
                             ));
                         }
-                        if !fields.insert((key.clone(), item.source.to_ascii_lowercase())) {
-                            continue;
+                    }
+                    // The same symbol under the same name is one symbol in
+                    // the file. Two symbols with one name remain an error.
+                    if !seen.insert((key.clone(), item.source.to_ascii_lowercase())) {
+                        if item.suffix.is_empty() {
+                            self.notice(format!(
+                                "Line {}: execute_{action} lists {} twice; the file contains it once",
+                                e.line, item.source
+                            ));
                         }
+                        continue;
                     }
                     items.push(item.clone());
                     self.expand_fields(&key, e.line)?;
@@ -595,7 +603,17 @@ impl Runtime<'_> {
             symbol.records = kept;
             staged.push((name, symbol, replace));
         }
-        if next_labels.spelling.len() != self.labels.spelling.len() {
+        let known = self.labels.spelling.len();
+        if next_labels.spelling.len() != known {
+            let new = &next_labels.spelling[known..];
+            let mut names = new.iter().take(3).map(|s| quoted(s)).collect::<Vec<_>>();
+            if new.len() > names.len() {
+                names.push(format!("and {} more", new.len() - names.len()));
+            }
+            messages.push(format!(
+                "{action}: added labels that the program did not have: {}. GAMS adds none at execution time and stops here. For GAMS, list them in a set or use $onEmbeddedCode",
+                names.join(", ")
+            ));
             self.labels = next_labels;
             self.universe.take();
         }

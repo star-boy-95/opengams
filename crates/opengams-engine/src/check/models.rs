@@ -1,9 +1,59 @@
 //! Visibility of explicit model matches and diagnostics for equation names.
-use super::Checker;
-use crate::ast::{ModelSpec, SymbolKind};
+use super::{Checker, Symbol};
+use crate::ast::{ModelSpec, Solve, Statement, SymbolKind};
 use crate::error::{Diagnostic, Result};
 
 impl Checker<'_> {
+    /// The runtime refuses the same at a solve, but not every solve runs.
+    pub(super) fn check_objective(&self, s: &Solve) -> Result<()> {
+        let name = &s.objective;
+        let why = match self.symbols.get(name) {
+            _ if name.is_empty() => return Ok(()),
+            Some(symbol) if symbol.kind != SymbolKind::Var => "is not a variable",
+            Some(Symbol {
+                domain: Some(domain),
+                ..
+            }) if !domain.is_empty() => "must be a scalar variable",
+            Some(_) => return Ok(()),
+            None => "is not declared",
+        };
+        Err(Diagnostic::new(
+            "ModelError",
+            s.line,
+            0,
+            format!("Objective variable '{name}' {why}"),
+        ))
+    }
+
+    /// The names in a model list are equations or models. One that is
+    /// declared later is accepted, as it was before.
+    pub(super) fn check_list(&self, item: &ModelSpec) -> Result<()> {
+        for entry in item.data.iter().flatten() {
+            let name = &entry.symbol;
+            let equation = self
+                .symbols
+                .get(name)
+                .is_some_and(|s| s.kind == SymbolKind::Eq);
+            let later = !self.symbols.contains_key(name)
+                && self.program.names.contains_key(name)
+                && !self.program.statements.iter().any(|stmt| {
+                    matches!(stmt, Statement::Declare(items)
+                        if items.iter().any(|x| x.name == *name && x.kind != SymbolKind::Eq))
+                });
+            if name == "all" || equation || later || self.models.list.contains_key(name) {
+                continue;
+            }
+            return Err(Diagnostic::eval(
+                item.line,
+                format!(
+                    "Model '{}' lists '{name}', which is no equation or model of the program",
+                    item.name
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn check_matches(&self, item: &ModelSpec) -> Result<()> {
         for entry in item.data.iter().flatten() {
             if entry.variables.is_empty() {

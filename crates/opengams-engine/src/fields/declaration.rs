@@ -1,7 +1,7 @@
 //! Variables and equations share attribute records, but equation bounds
 //! acquire their defaults only when the relation is defined.
 use super::{Fields, LEVEL, LOWER, NAMES, SCALE, UPPER};
-use crate::ast::{Declaration, Label, Record, SymbolKind};
+use crate::ast::{Declaration, Record, SymbolKind};
 use crate::error::{Diagnostic, Result};
 use crate::runtime::Runtime;
 
@@ -20,12 +20,13 @@ impl Fields {
         }
         self.set_type(relation);
     }
-    pub(super) fn check_scale(&self, name: &str, key: &[Label], x: f64, line: usize) -> Result<()> {
-        if self.discrete() && (x == f64::INFINITY || self.get(SCALE, key) == f64::INFINITY) {
+    /// A scale factor would become a priority, since both share one place.
+    pub(super) fn check_scale(&self, name: &str, line: usize) -> Result<()> {
+        if self.discrete() {
             return Err(Diagnostic::eval(
                 line,
                 format!(
-                    "{name}.scale: a binary or integer variable has no scale factor, and .prior = inf, which shares its place, relaxes it. Use .prior"
+                    "{name}.scale: a binary or integer variable has no scale factor. Use .prior for its branching priority"
                 ),
             ));
         }
@@ -62,9 +63,6 @@ impl Fields {
         }
     }
     fn store(&mut self, name: &str, r: &Record) -> Result<()> {
-        if r.text == "scale" {
-            self.check_scale(name, &r.key, r.value, r.line)?;
-        }
         if let Some(i) = self.which(name, &r.text, r.line)? {
             if self.equation {
                 self.equation_data.entry(r.key.clone()).or_default()[i] = Some(r.value);
@@ -205,10 +203,8 @@ impl Runtime<'_> {
         if !f.equation && !item.subtype.is_empty() {
             let was_discrete = f.discrete();
             f.set_type(&item.subtype);
-            if f.discrete() && !was_discrete {
-                for (key, x) in &f.values[SCALE] {
-                    f.check_scale(name, key, *x, item.line)?;
-                }
+            if !was_discrete && !f.values[SCALE].is_empty() {
+                f.check_scale(name, item.line)?;
             }
         }
         if !data.is_empty() {

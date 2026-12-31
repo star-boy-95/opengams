@@ -5,6 +5,7 @@ pub mod arithmetic;
 pub mod ast;
 #[cfg(feature = "native")]
 mod auglag;
+mod calendar;
 mod callback;
 mod check;
 #[cfg(feature = "native")]
@@ -131,6 +132,8 @@ pub struct Options {
     /// Takes the detailed records of the solves, one by one.
     #[serde(skip)]
     pub recorder: Option<std::rc::Rc<dyn log::Recorder>>,
+    /// The last of two that set the same option counts.
+    #[serde(deserialize_with = "source::call::read")]
     pub gams_args: Option<std::collections::BTreeMap<String, String>>,
     pub solver: Option<String>,
     /// Lower-case names of solvers that only the host has installed. A solve
@@ -241,7 +244,11 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
         rt.journal = journal::Journal::new();
     }
     rt.log.listener.clone_from(&job.options.listener);
-    let mut out = match rt.run().and_then(|()| rt.exported.take().transpose()) {
+    let mut out = match rt
+        .call_options()
+        .and_then(|()| rt.run())
+        .and_then(|()| rt.exported.take().transpose())
+    {
         Ok(exported) => {
             let mut out = json!({});
             if let Some(text) = exported {

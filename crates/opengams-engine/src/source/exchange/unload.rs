@@ -27,10 +27,7 @@ pub(super) fn destination(
         }
         real.starts_with(&cwd)
             || source.scratch.path().is_some_and(|p| real.starts_with(p))
-            || opts
-                .gams_args
-                .as_ref()
-                .and_then(|args| args.get("scrdir"))
+            || crate::source::call::value(opts, "scrdir")
                 .and_then(|dir| cwd.join(dir).canonicalize().ok())
                 .is_some_and(|dir| real.starts_with(dir))
     };

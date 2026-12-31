@@ -13,6 +13,17 @@ if TYPE_CHECKING:
     from opengams.lang.runtime import GAMSRuntime
 
 
+# "curDir (Synonym: CDir) sets the current working directory"; workDir (WDir) is "the directory where GAMS creates and
+# reads files from by default. If it is not specified, the working directory will be set to the directory curDir."
+_FOLDERS = {"curdir": "curdir", "cdir": "curdir", "workdir": "workdir", "wdir": "workdir"}
+
+
+def given_folders(gams_args: Mapping[str, str]) -> dict[str, tuple[str, str]]:
+    """The option and its value for ``curdir`` and ``workdir``, if the call gives them; the last setting counts."""
+    return {_FOLDERS[key]: (name, value) for name, value in gams_args.items()
+            if not name.startswith("--") and (key := name.lstrip("-/").lower()) in _FOLDERS}
+
+
 class Runtime:
     """Runs programs one after the other on the same context, in the selected engine."""
 
@@ -31,12 +42,15 @@ class Runtime:
         max_passes: float = math.inf,
         ctx: Optional[ExecutionContext] = None,
         cli_options: list[str] | None = None,
+        first_options: Optional[Mapping[str, Any]] = None,
     ) -> None:
         self.solve_callback = solve_callback
         self.forced_solver = forced_solver
         self.base_dir = base_dir
         self.param_overrides = {k.lower(): v for k, v in (param_overrides or {}).items()}
         self.cli_options = cli_options  # None for API callers, otherwise custom %gams.name% inputs
+        # The options of the command line for the Python engine, checked. The Rust engine takes them from gams_args.
+        self.first_options = first_options
         self.check_only = check_only
         self.allow_file_io = allow_file_io
         self.allow_exec = allow_exec
@@ -88,7 +102,9 @@ class Runtime:
             self._interpreter = GAMSRuntime(
                 self.solve_callback, self.forced_solver, self.base_dir, self.param_overrides, self.check_only, self.allow_file_io,
                 self.allow_exec, self.gams_args, self.filename, self.record_solve, self.max_passes, self.ctx, self.cli_options,
+                self.first_options,
             )
+            self.ctx.options.update(self.first_options or {})
         self._interpreter.ran_in_rust = self.ran_in_rust
         return self._interpreter
 
@@ -98,7 +114,7 @@ class Runtime:
 
     def _call_option(self, default: float, least: float, most: float, *names: str) -> float:
         """A number given on the command line (GAMS call options); outside its range, the default counts."""
-        for key, value in (self.gams_args or {}).items():
+        for key, value in reversed(list((self.gams_args or {}).items())):  # the last one counts
             if not key.startswith("--") and key.lstrip("-").lower() in names:
                 with suppress(ValueError):
                     if least <= float(value) <= most:

@@ -39,6 +39,20 @@ pub fn is_na(x: f64) -> bool {
 pub fn truth(x: f64) -> bool {
     x.to_bits() != 0
 }
+/// The guide calls every special value true. In published results of GAMS
+/// "not NA" is true as well, so nobody can say what a program expects.
+pub fn not(x: f64, line: usize) -> Result<f64> {
+    if x.is_nan() {
+        let what = if is_na(x) { "NA" } else { "UNDF" };
+        return Err(Diagnostic::eval(
+            line,
+            format!(
+                "'not' of {what} is not supported: it is not certain what GAMS gives. Check mapVal(x) first: it is 5 for NA and 4 for UNDF"
+            ),
+        ));
+    }
+    Ok(flag(!truth(x)))
+}
 pub fn flag(b: bool) -> f64 {
     f64::from(b)
 }
@@ -488,8 +502,23 @@ pub(crate) fn smooth_min(sine: bool, a: f64, b: f64, mu: f64) -> (f64, [f64; 2],
     )
 }
 
+/// Functions of GAMS that are an error here, but only where they are called.
+pub fn without_support(name: &str) -> bool {
+    matches!(
+        name,
+        "gdow" | "betareg" | "gammareg" | "heapfree" | "heaplimit"
+    )
+}
+
 fn unknown(name: &str, line: usize) -> Diagnostic {
-    let message = format!("Unknown built-in function '{name}'");
+    let message = match name {
+        "gdow" => "gdow() is not supported: the GAMS documentation does not say which number a day of the week has. mod(floor(d),7) of a serial day number d is 1 on a Monday and 0 on a Sunday".into(),
+        "betareg" | "gammareg" => format!(
+            "{name}() is not supported. Compute the values outside, as with scipy.special in embedded Python code, and read them as a parameter"
+        ),
+        "heapfree" | "heaplimit" => format!("{name} is not supported, as memory has no such limit here. heapSize gives the memory in use"),
+        _ => format!("Unknown built-in function '{name}'"),
+    };
     Diagnostic::new("EvaluationError", line, 0, message)
 }
 
@@ -501,14 +530,18 @@ pub fn check_arguments(name: &str, count: usize, line: usize) -> Result<()> {
         "poly" => (4, 22),
         "binomial" => (2, 2),
         "stodclib.pdfnormal" | "stodclib.cdfnormal" | "stodclib.icdfnormal" => (3, 3),
-        "gamma" | "loggamma" | "errorf" | "fact" => (1, 1),
+        "gamma" | "loggamma" | "errorf" | "fact" | "logit" => (1, 1),
+        "beta" | "logbeta" => (2, 2),
         "round" | "slexp" | "sqexp" | "sllog10" | "sqlog10" | "slrec" | "sqrec" => (1, 2),
         "mod" | "power" | "div" | "div0" | "signpower" | "vcpower" | "rpower" | "cvpower"
         | "arctan2" => (2, 2),
         "exp" | "log" | "log10" | "log2" | "sqrt" | "abs" | "sqr" | "sin" | "cos" | "tan"
         | "arcsin" | "arccos" | "arctan" | "sinh" | "cosh" | "tanh" | "sigmoid" | "floor"
         | "ceil" | "trunc" | "frac" | "sign" | "mapval" | "entropy" => (1, 1),
-        _ => return Err(unknown(name, line)),
+        _ => match crate::calendar::arguments(name) {
+            Some(n) => (n, n),
+            None => return Err(unknown(name, line)),
+        },
     };
     if !(lo..=hi).contains(&count) {
         let expected = if lo == hi {
@@ -607,6 +640,29 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
             )));
         }
         "loggamma" => crate::special::log_gamma(a),
+        "beta" | "logbeta" if a <= 0. || b <= 0. => {
+            return Err(error(&format!(
+                "both arguments must be above 0, got {a:?} and {b:?}"
+            )));
+        }
+        "beta" | "logbeta" => {
+            use crate::special::{gamma, log_beta};
+            // The gamma function overflows for large arguments.
+            match name {
+                "beta" if a + b < 150. => gamma(a) / gamma(a + b) * gamma(b),
+                "beta" => log_beta(a, b).exp(),
+                _ => log_beta(a, b),
+            }
+        }
+        "logit" if !(a > 0. && a < 1.) => {
+            return Err(error(&format!(
+                "logit needs an argument between 0 and 1, got {a:?}"
+            )));
+        }
+        "logit" => (a / (1. - a)).ln(),
+        _ if crate::calendar::arguments(name).is_some() => {
+            return crate::calendar::evaluate(name, args, line);
+        }
         "binomial" if !(a > -1. && b > -1. && b < a + 1.) => {
             return Err(error("binomial(n,k) needs n > -1 and -1 < k < n + 1"));
         }
@@ -771,8 +827,8 @@ mod tests {
     #[test]
     fn numeric_polynomial_distance_and_cross_entropy() {
         assert_eq!(call("poly", &[2., 1., 2., 3.], 7).unwrap(), 17.);
-        let why = call("gyear", &[1.], 7).unwrap_err();
-        assert_eq!(why.message, "Unknown built-in function 'gyear'");
+        let why = call("gyears", &[1.], 7).unwrap_err();
+        assert_eq!(why.message, "Unknown built-in function 'gyears'");
         // Infinite arguments leave them undefined.
         for (name, args) in [("poly", &[INF, 0., 1., 1.][..]), ("binomial", &[INF, 2.])] {
             let value = call(name, args, 7).unwrap();

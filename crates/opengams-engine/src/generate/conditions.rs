@@ -4,13 +4,13 @@
 use super::{Builder, Domain, Env, Expr, Id, Op, Result, Runtime, Step};
 use crate::arithmetic::{binary, flag, truth};
 
-enum Predicate {
+pub(crate) enum Predicate {
     Not(Id),
     Compare(Op, Id, Id),
     Logical(Op, Id, Id),
 }
 
-fn predicate(expr: &Expr) -> Option<Predicate> {
+pub(crate) fn predicate(expr: &Expr) -> Option<Predicate> {
     let (op, a, b) = match expr {
         Expr::Not(x) => return Some(Predicate::Not(*x)),
         Expr::Binary(op, a, b) => (*op, *a, *b),
@@ -182,6 +182,9 @@ impl Builder<'_> {
         }
         let (op, a, b) = match predicate(&node.expr) {
             Some(Predicate::Not(a)) => {
+                if !self.varying[a] && !boolean(&rt.program.exprs[a].expr) {
+                    crate::arithmetic::not(self.numeric(rt, a, env)?, node.line)?;
+                }
                 let x = self.judge(rt, a, env, ops)?;
                 return Ok(Judged {
                     value: !x.value,

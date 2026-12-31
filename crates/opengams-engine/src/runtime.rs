@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 mod control;
 mod display;
 mod exchange;
+mod inverse;
 pub(crate) mod options;
 mod overrides;
 mod put;
@@ -318,6 +319,7 @@ impl<'a> Runtime<'a> {
                 .map(|(k, v)| (k.clone(), v.snapshot(&self.labels, self.options.packed)))
                 .collect();
         }
+        self.check_program()?;
         let execution = self.execute_statements();
         // Keep output explaining a runtime error, without replacing the
         // original error if a deferred write itself fails. An engine gap
@@ -377,7 +379,7 @@ impl<'a> Runtime<'a> {
 
     pub(crate) fn notice(&mut self, message: String) {
         if self.notices.insert(message.clone()) {
-            self.log.push(message);
+            self.log.keep(message, true);
         }
     }
 
@@ -396,12 +398,29 @@ impl<'a> Runtime<'a> {
                 command,
                 check,
                 wait,
-            } => self.execute_command(*line, "execute", command, *check, *wait)?,
+            } => {
+                if let Some(call) = inverse::Invert::program(command).filter(|_| *wait) {
+                    self.invert(&call, *line)?;
+                    self.errorlevel.set(0);
+                } else {
+                    self.execute_command(*line, "execute", command, *check, *wait)?
+                }
+            }
             Statement::Tool {
                 line,
                 command,
                 check,
-            } => self.tool(*line, command, *check)?,
+            } => {
+                if let Some(call) = inverse::Invert::tool(command) {
+                    let call = call.map_err(|why| {
+                        Diagnostic::eval(*line, format!("executeTool invert: {why}"))
+                    })?;
+                    self.invert(&call, *line)?;
+                    self.errorlevel.set(0);
+                } else {
+                    self.tool(*line, command, *check)?
+                }
+            }
             Statement::Embedded(line) => self.embedded(*line)?,
             Statement::Put(p) => self.put_statement(p, env)?,
             Statement::Exchange(e) => {
@@ -696,7 +715,7 @@ impl<'a> Runtime<'a> {
         match &node.expr {
             Expr::Number(x) => Ok(*x),
             Expr::Neg(x) => Ok(arithmetic::neg(self.eval(*x, env)?)),
-            Expr::Not(x) => Ok(flag(!truth(self.eval(*x, env)?))),
+            Expr::Not(x) => crate::arithmetic::not(self.eval(*x, env)?, node.line),
             Expr::Binary(Op::When, x, cond) => {
                 if truth(self.eval(*cond, env)?) {
                     self.eval(*x, env)
@@ -728,7 +747,7 @@ impl<'a> Runtime<'a> {
         }
         match (name, args) {
             ("$undf", _) => return Err(Diagnostic::eval(line, "UNDF needs $onUndf")),
-            ("bool_not", [a]) => return Ok(flag(!truth(self.eval(*a, env)?))),
+            ("bool_not", [a]) => return crate::arithmetic::not(self.eval(*a, env)?, line),
             (s, [a, b])
                 if (s.starts_with("bool_") || s.starts_with("rel_"))
                     && let Some((op, _)) =
@@ -746,8 +765,11 @@ impl<'a> Runtime<'a> {
             ("errorlevel", []) => return Ok(f64::from(self.errorlevel.get())),
             ("execseed", []) => return Ok(self.system.seed as f64),
             ("execerror", []) => return Ok(self.system.errors()),
-            ("timeelapsed" | "timeexec" | "heapsize" | "jnow", []) => {
+            ("timeelapsed" | "timeexec" | "heapsize" | "jnow" | "jstart", []) => {
                 return self.system_read(name, line);
+            }
+            ("heapfree" | "heaplimit", []) => {
+                return arithmetic::check_arguments(name, 0, line).map(|()| 0.);
             }
             ("gamsrelease", []) => return Ok(55.2),
             ("gamsversion", []) => return Ok(552.0),

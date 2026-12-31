@@ -10,7 +10,7 @@ import math
 import re
 from array import array
 from contextlib import suppress
-from typing import Any, Iterable, Iterator, Mapping, NoReturn, Optional, Sequence
+from typing import Any, Collection, Iterable, Iterator, Mapping, NoReturn, Optional, Sequence
 
 from opengams.errors import LexError, NotSupportedError, ParseError, SourceError, nesting
 from opengams.gdx.exchange import LoadItem
@@ -19,7 +19,7 @@ from opengams.lang import ast_nodes as ast
 from opengams.lang.arith import ACRONYM, FUNCTIONS, mul
 from opengams.lang.ctexpr import LOGICAL, WORD_RELATIONS, CTExpr, CTExprError
 from opengams.lang.preprocessor import DataSwitches
-from opengams.lang.symbols import APOSTROPHE, RESERVED_VALUES, TABLE_ENDS
+from opengams.lang.symbols import APOSTROPHE, RESERVED_VALUES, SUFFIXED, TABLE_ENDS, begins_cell, no_table
 from opengams.lang.lexer import PreprocessedSource, Token, preprocess_gams, tokenize
 
 
@@ -86,6 +86,7 @@ def parse_gams(
     filename: Optional[str] = None,
     allow_exec: bool = False,
     gams_args: Optional[Mapping[str, str]] = None,
+    applied: Optional[Collection[str]] = None,
 ) -> ast.Program:
     """Parse GAMS source text into a Program AST."""
     pre = preprocess_gams(
@@ -95,6 +96,7 @@ def parse_gams(
         filename=filename,
         allow_exec=allow_exec,
         gams_args=gams_args,
+        applied=applied,
     )
     _reject_unsupported(pre)
     try:
@@ -184,7 +186,7 @@ class GAMSParser:
         if tok.kind != "IDENT" or (self.peek(1).value == "." and tok.value.lower() == "file"):
             return False
         low = tok.value.lower()
-        if low in DECL_KEYWORDS | {"else", "elseif", "until"}:
+        if low in ("else", "elseif", "until") or self._next_statement(tok):
             return True
         return self._on_end(tok.line) and low in END_KEYWORDS
 
@@ -514,7 +516,7 @@ class GAMSParser:
             if tok.kind == "PUNCT" and tok.value == ",":
                 self.advance()
                 continue
-            if tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS and items:
+            if items and self._next_statement(tok):
                 break
 
             name_tok = self._expect_name()
@@ -719,7 +721,7 @@ class GAMSParser:
             if tok.kind == "PUNCT" and tok.value == ",":
                 self.advance()
                 continue
-            if tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS and items:
+            if items and self._next_statement(tok):
                 break
 
             name_tok = self._expect_name()
@@ -771,7 +773,7 @@ class GAMSParser:
             if tok.kind == "PUNCT" and tok.value == ",":
                 self.advance()
                 continue
-            if tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS and items:
+            if items and self._next_statement(tok):
                 break
 
             name_tok = self._expect_name()
@@ -839,7 +841,8 @@ class GAMSParser:
                 break
             if t.kind == "EOF":
                 break
-            if self.pos == row and rows and self._ends_table():
+            if self.pos == row and t.kind != "NEWLINE" and (self._ends_table() if rows else row and not self.pre.modes.at(
+                    "delim", t.line) and no_table(self.pre.text[t.raw_offset:], self.acronyms)):
                 semi_tok = t
                 break
             self.pos += 1
@@ -884,14 +887,38 @@ class GAMSParser:
             has_data=has_data,
         )
 
+    def _next_statement(self, tok: Token) -> bool:
+        """Whether a list without ";" ends here. Three of the words may be names of the program,
+        with a text only after a comma or with data."""
+        if tok.kind != "IDENT" or tok.value.lower() not in ("executetool", "execute_unloaddi", "execute_unloadidx"):
+            return tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS
+        before = next((t for t in reversed(self.tokens[:self.pos]) if t.kind != "NEWLINE"), tok)
+        data = ("/", ",") if tok.value.lower() == "executetool" else ("/",)  # the others have a comma after the file
+        return before.value != "," and (self.peek(1).kind == "STRING" and self.peek(2).value not in data
+                                        or self.peek(1).value == "." and self.peek(2).value.lower() == "checkerrorlevel")
+
     def _ends_table(self) -> bool:
-        """Whether a declaration or display starts here, which ends a table without ";": no row has a name after its label."""
-        word, name, after = (self.tokens[min(self.pos + n, len(self.tokens) - 1)] for n in range(3))
+        """Whether a line of a table begins the next statement.
+
+        "The semicolon at the end of a statement can be omitted if a new GAMS keyword follows", and "GAMS keywords may be
+        used as labels if they are quoted". A keyword with a value after it is still read as a label.
+        """
+        word = self.tokens[self.pos]
         if word.kind != "IDENT" or word.value.lower() not in TABLE_ENDS or self.pre.modes.at("delim", word.line):
             return False
-        if name.kind == "NEWLINE":  # a row may be blank, so look for "p(i)"
-            return after.kind == "IDENT" and self.tokens[self.pos + 3].value == "("
-        return name.kind == "IDENT" and name.value.lower() not in {*RESERVED_VALUES, *self.acronyms}
+        after = [t for t in self.tokens[self.pos + 1:self.pos + 40] if t.kind != "NEWLINE"][:2]
+        if not after or after[0].kind == "EOF":
+            return True
+        if after[0].line == word.line:
+            return after[0].kind == "STRING" or not begins_cell(after[0].value, self.acronyms) or (
+                after[0].value == "." and f"{word.value}.{after[1].value}".lower() in SUFFIXED)
+        # The keyword stands alone in its line, as a row without values does
+        if (after[0].kind in ("IDENT", "NUMBER") and after[1].line == after[0].line and after[1].value not in ("=", ".")
+                and after[1].kind != "EOF" and begins_cell(after[1].value, self.acronyms)):
+            raise ParseError(
+                f"{word.value!r} is a GAMS keyword. Quote it if it is a row label of the table, or write ';' before it "
+                "if it begins a statement", word.line, word.col)
+        return True
 
     # ------------------------------------------------------------------
     # Variables & Equations declarations
@@ -941,7 +968,7 @@ class GAMSParser:
             if tok.kind == "PUNCT" and tok.value == ",":
                 self.advance()
                 continue
-            if tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS and items:
+            if items and self._next_statement(tok):
                 break
 
             name_tok = self._expect_name()
@@ -1029,7 +1056,7 @@ class GAMSParser:
             if tok.kind == "PUNCT" and tok.value == ",":
                 self.advance()
                 continue
-            if tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS and items:
+            if items and self._next_statement(tok):
                 break
 
             name_tok = self._expect_name()
@@ -1661,7 +1688,7 @@ class GAMSParser:
             comma = self.match("PUNCT", ",")
             self.skip_newlines()
             tok = self.peek()
-            if tok.kind != "IDENT" or (not comma and tok.value.lower() in DECL_KEYWORDS):
+            if tok.kind != "IDENT" or (not comma and self._next_statement(tok)):
                 break
             item = self._parse_load_item()
             if kw.value.lower() == "execute_unload" and not item.suffix and self.match("OP", ".", skip_nl=False):
@@ -2981,6 +3008,9 @@ _EQUATION_LIST = re.compile(r"\(([^()]*)\)\s*:\s*([A-Za-z_]\w*)")
 _TABLE_TOKEN_RE = re.compile(_BRACKETS.pattern + r"|(?:'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|[^\s'\"])+")
 
 
+_CALL = re.compile(r"\s*([A-Za-z_]\w*)\s*\(")
+
+
 def _parse_table_body(
     raw: str,
     dim: int,
@@ -3105,6 +3135,8 @@ def _parse_table_body(
                 raise ParseError("Incomplete table row label before a value", line)
             if toks and toks[-1][0].endswith("."):
                 prefix = "".join(text for text, _, _ in toks)
+            elif match := _CALL.match(row_line):  # not a label, but a statement such as loop(...), which would be lost
+                raise ParseError(f"missing ';' before {match[1]!r}: the table above has no end", line)
             elif found is not None:
                 with suppress(ParseError):
                     _split_label_tuple("".join(text for text, _, _ in toks), line, fold, strict=False, found=found)

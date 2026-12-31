@@ -171,7 +171,10 @@ impl Fields {
             "m" => MARGINAL,
             "lo" => LOWER,
             "up" => UPPER,
-            "scale" => SCALE,
+            "scale" => {
+                self.check_scale(name, line)?;
+                SCALE
+            }
             "prior" if self.discrete() => SCALE,
             "prior" => {
                 return Err(Diagnostic::eval(
@@ -372,7 +375,13 @@ impl Runtime<'_> {
         if which.is_none() && (attr != "fx" || f.equation) {
             return Err(Diagnostic::eval(
                 line,
-                format!("Unknown {kind} attribute '.{attr}' on '{name}'"),
+                if attr == "stage" {
+                    format!(
+                        "'{name}.stage' is not supported. Give the scenarios of a stochastic program an index of their own and solve it as one model"
+                    )
+                } else {
+                    format!("Unknown {kind} attribute '.{attr}' on '{name}'")
+                },
             ));
         }
         self.check_assignment(r, cond, value, env)?;
@@ -408,14 +417,6 @@ impl Runtime<'_> {
             Ok(())
         })?;
         drop(validate);
-        // Evaluate the entire right hand side before checking the records.
-        // An expression error in a later row takes precedence over a bad
-        // field value, and no part of the assignment has taken effect yet.
-        if attr == "scale" && f.discrete() {
-            for (key, value) in &staged {
-                f.check_scale(name, key, *value, line)?;
-            }
-        }
         for &(_, v) in &staged {
             if v.is_nan() {
                 let field = if attr == "prior" { "scale" } else { attr };
@@ -518,11 +519,24 @@ mod tests {
         }
     }
     #[test]
-    fn priority_guard() {
-        let v = run(&Job {
-            source: "integer variable x;x.prior=inf;x.scale=2;".into(),
-            ..Job::default()
-        });
-        assert_eq!(v["error"]["kind"], "EvaluationError", "{v}");
+    fn discrete_variables_have_no_scale_factor() {
+        for source in [
+            "integer variable x;x.prior=inf;x.scale=2;",
+            "binary variable x;x.scale=5;",
+            "binary variable x;scalar r;r=x.scale;",
+            "set i/a/;binary variable x(i);x.scale(i)=5;",
+            "integer variable x/scale 5/;",
+            "integer variable x;display x.scale;",
+            "integer variable x;option clear=x.scale;",
+            "variable x;x.scale=5;binary variable x;",
+            "variable x/scale 5/;binary variable x;",
+        ] {
+            let v = run(&Job {
+                source: source.into(),
+                ..Job::default()
+            });
+            let message = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("Use .prior"), "{source}: {v}");
+        }
     }
 }

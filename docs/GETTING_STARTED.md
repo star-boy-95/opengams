@@ -166,9 +166,9 @@ OpenGAMS checks the names after reading the program. An unknown name stops the r
 opengams run trnsport.gms --gams-arg=--scenario=base
 ```
 
-`--gams-arg curdir=data` requires an existing folder. For an include, OpenGAMS looks there first and then beside the file that asks for it. Check the path printed in the log before using scenario results.
+`--gams-arg curdir=data` makes the existing folder `data` the working folder. For an include, OpenGAMS looks there first and then beside the file that asks for it. Check the path printed in the log before using scenario results. `workdir=data` does the same; if commands may run (`--allow-exec`), they run there too, where GAMS would stay in `curdir`.
 
-`--gams-arg iterlim=100` sets the initial iteration limit. You can also set `reslim`, `optcr`, `optca`, `nodlim`, `threads`, `holdfixed`, `savepoint`, `decimals`, `dispwidth`, a solver for one model type (`lp=simplex`, `nlp=ipopt`, `mcp=mcp`) or a general `solver`. Options in the program can change those settings.
+`--gams-arg iterlim=100` sets the initial iteration limit. You can also set `reslim`, `optcr`, `optca`, `nodlim`, `threads`, `holdfixed`, `savepoint`, `decimals`, `dispwidth`, a solver for one model type (`lp=simplex`, `nlp=ipopt`, `mcp=mcp`) or a general `solver`. The Rust engine also takes the other options that GAMS has as an option statement, such as `seed=5`; the Python engine says that they have no effect. Options in the program can change those settings.
 
 Use `--gams-arg foo=2` for a program that reads `%gams.foo%`. Omit it if this scenario skips the branch that reads it. Options such as `lo`, `limrow`, `limcol` and `optfile` give a notice because they have no effect. Check the spelling if an unrecognised option stops the run.
 
@@ -442,6 +442,8 @@ Existing models often contain a line such as `option nlp = conopt4;`. OpenGAMS t
 | `conopt`, `knitro`, `minos`, `snopt` | `ipopt`; an error if it is not installed |
 | `path`, `miles`, `nlpec` | The automatic choice for `MCP` |
 | `dicopt`, `sbb`, `baron`, `shot` and similar | `minlp` |
+
+With the Rust engine, a solver that GAMS offers for several model types may be named for each of them, as in `option lp = conopt, nlp = baron;`. OpenGAMS then also uses its own solver for that type.
 
 ---
 

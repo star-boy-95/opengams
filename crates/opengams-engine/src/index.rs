@@ -131,6 +131,12 @@ impl Domain {
                     self.implied.push(id);
                 }
             }
+            Expr::Binary(Op::Add | Op::Sub | Op::Lag | Op::Lead, ..) => {
+                return Err(Diagnostic::eval(
+                    line,
+                    "Lag/lead is not allowed in the index of an indexed operation or a loop. Write a condition: sum((i,t)$a(i,t+1), ...) and not sum(a(i,t+1), ...)",
+                ));
+            }
             _ => return Err(Diagnostic::gap(line, "index domain expression")),
         }
         Ok(())
@@ -709,12 +715,37 @@ impl Runtime<'_> {
         plan.unordered = name != "sum" && name != "prod";
         let mut acc = neutral(name);
         plan.walk(self, env, &mut |scope| {
-            let x = self.eval(body, scope)?;
+            let x = self
+                .eval(body, scope)
+                .map_err(|why| self.unguarded(name, body, why))?;
             acc = accumulate(name, acc, x, line)?;
             Ok(())
         })?;
         Ok(acc)
     }
+    /// The condition of one factor, as in `sum(i, 1$x(i)*x(i)**(-0.5))`, does
+    /// not leave out the term: the other factor is still evaluated.
+    fn unguarded(&self, name: &str, body: Id, mut why: Diagnostic) -> Diagnostic {
+        let exprs = &self.program.exprs;
+        let mut todo = vec![body];
+        while let Some(id) = todo.pop() {
+            match &exprs[id].expr {
+                Expr::Binary(Op::Mul | Op::Div, a, b) => todo.extend([*a, *b]),
+                Expr::Chain(chain) if chain.product() => todo.extend(chain.operands()),
+                Expr::Binary(Op::When, ..)
+                    if name == "sum" && why.message.starts_with("Division by zero") =>
+                {
+                    why.message.push_str(
+                        ". A $ condition on one factor does not leave out the term. If the zero is where the condition is false, move the condition to the index: sum(i$x(i), ...)",
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+        why
+    }
+
     pub fn label_text(&self, arg: Id, env: &Env) -> Result<String> {
         match &self.program.exprs[arg].expr {
             Expr::Text(text) => Ok(text.trim_end().to_ascii_lowercase()),

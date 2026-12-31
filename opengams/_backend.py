@@ -378,7 +378,7 @@ def export(rt, source, form):
         # twice, as directives can already have performed writes.
         program = parse_gams(
             source, base_dir=rt.base_dir, allow_file_io=rt.allow_file_io, filename=rt.filename,
-            allow_exec=rt.allow_exec, gams_args=rt.gams_args,
+            allow_exec=rt.allow_exec, gams_args=rt.gams_args, applied=rt.first_options,
         )
         rt.check_only = not _program_needs_full_execution(program)
         ctx = rt._run_program(program)

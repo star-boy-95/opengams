@@ -136,6 +136,30 @@ class OutputTests(TempDirTest):
         self.assertEqual(code, 2)
         self.assertIn("did not read %gams.foo%", err)
 
+    def test_an_option_is_told_once_and_by_every_name(self):
+        """The command line and the engine both know the options; only one of them may speak."""
+        self.model.write_text("scalar a, b; a = %gams.user1%; b = uniform(0,1);\nabort$(a <> 2) 'bad', a;")
+        run = ["run", str(self.model), "--gams-arg=-u1=2"]
+        code, err = run_cli(*run, "--gams-arg=pageSize=50", "--gams-arg=optfile=1", "--gams-arg=limrow=0")
+        self.assertEqual(code, 0, err)
+        for name in ("pagesize", "optfile", "limrow"):
+            self.assertEqual(err.count(name), 1, err)
+        for name in ("s", "-save", "r", "Restart"):
+            self.assertIn("is unsupported", run_cli(*run, f"--gams-arg={name}=x")[1])
+        self.assertIn("Invalid workdir", run_cli(*run, "--gams-arg=wdir=missing")[1])
+        for option in ("holdfixed=1", "decimals=5", "dispwidth=12", "optcr=0.5"):
+            self.assertEqual(run_cli(*run, "--gams-arg=" + option), (0, ""))
+
+    def test_the_program_counts_more_than_the_call(self):
+        self.model.write_text("option decimals = 1; scalar a /3.14159/; display a; option decimals = 4; display a;")
+        out = self.root / "test.lst"
+        for option, shown in (("decimals=2", "3.1"), ("optcr=0.5", "3.1")):
+            self.assertEqual(run_cli("run", str(self.model), "--lst", str(out), "--gams-arg=" + option), (0, ""))
+            self.assertRegex(out.read_text(), rf"=\s+{shown}\s")
+        self.model.write_text("scalar a /3.14159/; display a;")
+        self.assertEqual(run_cli("run", str(self.model), "--lst", str(out), "--gams-arg=decimals=2"), (0, ""))
+        self.assertRegex(out.read_text(), r"=\s+3\.14\s")
+
     def test_check_overrides_and_warns_about_commands(self):
         self.model.write_text("scalar g /0/; scalar x; x=1/g;")
         code, err = run_cli("check", str(self.model), "--param", "g=2", "--allow-exec")

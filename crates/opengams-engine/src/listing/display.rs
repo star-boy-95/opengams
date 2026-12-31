@@ -24,26 +24,10 @@ pub(crate) struct Shown {
 }
 
 fn page_width(rt: &Runtime<'_>) -> usize {
-    rt.options
-        .gams_args
-        .iter()
-        .flat_map(|args| args.iter())
-        .find_map(|(name, val)| {
-            if name.starts_with("--")
-                || !matches!(
-                    name.trim_start_matches('-').to_ascii_lowercase().as_str(),
-                    "pw" | "pagewidth"
-                )
-            {
-                return None;
-            }
-            val.trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|n| (72. ..=32767.).contains(n))
-                .map(|n| n as usize)
-        })
-        .unwrap_or(32767)
+    crate::source::call::value(rt.options, "pw")
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|n| (72. ..=32767.).contains(n))
+        .map_or(32767, |n| n as usize)
 }
 fn label(rt: &Runtime<'_>, text: &str) -> String {
     let (symbol, attr) = text.split_once('.').unwrap_or((text, ""));

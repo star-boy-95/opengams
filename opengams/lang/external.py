@@ -14,7 +14,7 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Callable, Iterator, Mapping, Optional
+from typing import Any, Callable, Collection, Iterator, Mapping, Optional
 
 from opengams.errors import NotSupportedError, OpenGAMSError
 from opengams.gdx import excel
@@ -99,9 +99,40 @@ def _is_program(command: str, *names: str) -> bool:
 # GAMS options about the log, the listing and process folders, which have no meaning here
 _NO_EFFECT = frozenset("lo logoption lf logfile al appendlog ide errmsg errorlog pw pagewidth ps pagesize pc pagecontr "
                        "execerr maxprocdir lsttitleleftaligned license limrow limcol optfile".split())
-_SHORT = {"o": "output", "wdir": "curdir", "workdir": "curdir", "sd": "scrdir", "ldir": "libincdir",
+_SHORT = {"o": "output", "cdir": "curdir", "wdir": "curdir", "workdir": "curdir", "sd": "scrdir", "ldir": "libincdir",
           **{f"u{n}": f"user{n}" for n in range(1, 6)}}
 _PASSED = frozenset(["curdir", "scrdir", "optdir", "libincdir", *(f"user{n}" for n in range(1, 6))])
+
+
+# Options of the command line that the option statement knows too, and those that are read or mean nothing here
+_STATEMENTS = frozenset((
+    "asyncsollst bratio checkerrorlevel cns decimals dispwidth dnlp domlim ecimplicitload emp fddelta fdopt holdfixed holdfixedasync "
+    "integer1 integer2 integer3 integer4 integer5 intvarup iterlim limcol limrow lp maxgenericfiles mcp "
+    "mcprholdfx minlp mip miqcp mpec nlp nodlim optca optcr profile profiletol qcp requestmarginals "
+    "reslim rminlp rmip rmiqcp rmpec savepoint seed solprint solvelink solver strictsingleton sysout "
+    "threads threadsasync workfactor workspace").split())
+_KNOWN = _NO_EFFECT - {"limrow", "limcol", "optfile"} | _PASSED | frozenset(_SHORT) - {"o"} | {"digit", "forlim"}
+
+
+def call_option_notice(name: str, value: str, applied: Optional[Collection[str]] = None) -> Optional[str]:
+    """What to tell about an option of the GAMS command line that does nothing in this engine.
+
+    ``applied`` names those that the ``opengams`` command has set by itself. It has also checked the others."""
+    key = name.removeprefix("-").strip().lower()
+    if key in ("s", "save", "fsave", "r", "restart"):
+        raise NotSupportedError(
+            f"Save and restart ({key}={value}) is not supported. "
+            "Write the data to a GDX file with execute_unload and read it with $load")
+    if key in _KNOWN or applied is not None and (key in applied or key in _NO_EFFECT or key not in _STATEMENTS):
+        return None
+    if key in _STATEMENTS:
+        switch = {"checkerrorlevel": "CheckErrorLevel", "ecimplicitload": "ECImplicitLoad", "strictsingleton": "StrictSingleton"}.get(key)
+        first = f" and ${'off' if value.lower() in ('0', 'off') else 'on'}{switch} in its first line" if switch else ""
+        return f"The GAMS option {key}={value} has no effect with the Python engine; write option {key} = {value}; in the program{first}"
+    instead = {
+        "gdx": f"; use --ogdx {value}", "o": f"; use --lst {value}", "output": f"; use --lst {value}",
+        "optfile": f"; write m.optFile = {value}; for the model m"}.get(key, "")
+    return f"The GAMS option {key}={value} has no effect in OpenGAMS{instead}"
 
 
 def _gams_command(command: str, work_dir: str, find_file: FindFile) -> list[str]:

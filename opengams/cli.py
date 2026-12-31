@@ -25,9 +25,8 @@ from opengams.errors import CallOptionError, OpenGAMSError, Terminated, naming
 from opengams.gdx.context import unload
 from opengams.gdx.model import fold_label
 from opengams.gdx.ogdx import context_to_ogdx_dict, save_ogdx
-from opengams.lang.context import ExecutionContext
-from opengams.lang.external import _NO_EFFECT, _SHORT, read_source
-from opengams.lang.session import Runtime
+from opengams.lang.external import _NO_EFFECT, _SHORT, _STATEMENTS, read_source
+from opengams.lang.session import Runtime, given_folders
 from opengams.models import get_library_model_source, list_library_models
 from opengams.reporting.listing import context_to_dict, generate_listing
 
@@ -116,16 +115,20 @@ def _parse_gams_args(raw_args: Optional[list[str]]) -> dict[str, str]:
         name, sep, value = item.partition("=")
         if not sep or not name.lstrip("-").strip():
             raise OpenGAMSError(f"Invalid --gams-arg format {item!r}; expected option=value or --name=value")
-        name = name.strip().lower()
-        if not name.startswith("--"):
-            name = name.removeprefix("-")
-            name = "pagewidth" if name == "pw" else _SHORT.get(name, name)
-        args[name] = value
+        args.pop(name.strip(), None)  # the last of several counts, also among the names of one option
+        args[name.strip()] = value
     return args
 
 
+def _option_name(name: str) -> str:
+    """One name for both that a call option may have; it may follow a dash or a slash."""
+    name = (name[1:] if name[0] in "-/" else name).strip().lower()
+    return {"pw": "pagewidth", "s": "save", "fsave": "save", "r": "restart"}.get(name) or _SHORT.get(name, name)
+
+
 def _call_option(options: dict[str, Any], name: str, value: str) -> str | None:
-    """Set the same initial options in both engines. Model statements can override them."""
+    """Check an initial option and set it for the Python engine. The Rust engine takes it from the call itself.
+    Model statements can override it. The name comes back if only the program can know it."""
     from opengams.ir import ProblemType
     from opengams.lang.runtime import OPTION_NUMBERS, check_number
 
@@ -162,6 +165,8 @@ def _call_option(options: dict[str, Any], name: str, value: str) -> str | None:
     if name in _NO_EFFECT:
         print(f"Notice: --gams-arg {name} has no effect in OpenGAMS.", file=sys.stderr)
         return
+    if name in _STATEMENTS:
+        return  # the engine checks it, or says that it has no effect
     if name in ("gdx", "output"):
         alternative = "--ogdx results.gdx" if name == "gdx" else "--lst results.lst"
         raise OpenGAMSError(f"Unsupported --gams-arg {name!r}. Use {alternative}.")
@@ -172,15 +177,25 @@ def _call_option(options: dict[str, Any], name: str, value: str) -> str | None:
 def _source_options(args: argparse.Namespace, path: Path) -> dict[str, Any]:
     """Preprocessor options shared by run, check and export."""
     gams_args = _parse_gams_args(args.gams_arg)
-    base_dir = Path(gams_args.get("curdir", path.parent)).resolve()
+    given = given_folders(gams_args)
+    current = Path(given["curdir"][1] if "curdir" in given else path.parent).resolve()
+    base_dir = current
+    if "workdir" in given:
+        name, folder = given["workdir"]
+        base_dir = (current / folder).resolve()
+        gams_args[name] = str(base_dir)
+        if args.allow_exec and base_dir != current:
+            logging.getLogger("opengams").warning(
+                "%s=%s: OpenGAMS also runs the commands of $call and execute there; GAMS runs them in curDir", name, folder)
     if not base_dir.is_dir():
-        raise OpenGAMSError(f"Invalid curdir {base_dir}: choose an existing working folder")
+        option = "workdir" if "workdir" in given else "curdir"
+        raise OpenGAMSError(f"Invalid {option} {base_dir}: choose an existing working folder")
     model = path.parent.resolve() / path.name  # a link keeps its own name
-    ctx = ExecutionContext(base_dir=str(base_dir))
-    custom = [name for name, value in gams_args.items()
-              if not name.startswith("--") and _call_option(ctx.options, name, value)]
+    options: dict[str, Any] = {}
+    custom = [key for name, value in gams_args.items() if not name.startswith("--")
+              and _call_option(options, key := _option_name(name), value)]
     return {
-        "ctx": ctx,
+        "first_options": options,
         "cli_options": custom,
         "base_dir": str(base_dir),
         "filename": os.path.relpath(model, base_dir) if model.drive == base_dir.drive else str(model),

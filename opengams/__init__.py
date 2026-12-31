@@ -84,9 +84,21 @@ def run_gams(
     """Convenience helper to parse and execute GAMS (.gms) source code.
 
     ``ctx.solves`` of the result keeps the model and the results of every solve. For a program with thousands of solves,
-    use ``GAMSRuntime(record_solve=function)``, which hands each one over as it ends and keeps none."""
-    from opengams.lang.session import Runtime
+    use ``GAMSRuntime(record_solve=function)``, which hands each one over as it ends and keeps none.
 
+    Files are read from ``base_dir``. A folder in ``gams_args``, such as ``curdir``, only fills ``%gams.curdir%``.
+    """
+    from opengams.lang.session import Runtime, given_folders
+
+    given = given_folders(gams_args or {})
+    if given:
+        import logging
+        import os
+
+        for name, folder in given.values():
+            if os.path.realpath(os.path.join(base_dir, folder)) != os.path.realpath(base_dir):
+                logging.getLogger("opengams").warning(
+                    "%s=%s does not change where files are read; run_gams reads them from base_dir=%s", name, folder, base_dir)
     rt = Runtime(
         forced_solver=solver,
         base_dir=base_dir,
