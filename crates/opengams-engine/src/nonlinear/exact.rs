@@ -36,6 +36,9 @@ const SETTLED: f64 = 1e-10;
 /// The steps are measured in units in which the matrix is balanced. After
 /// one this short what is held no longer changes by chance.
 const NEAR: f64 = 1e-3;
+/// Near a proper optimum the steps soon shrink faster than by any factor. So
+/// many that do not mean that slopes and curvature vanish there together.
+const ENDLESS: usize = 40;
 /// The shortest part of a step.
 const SHORTEST: f64 = 1e-6;
 /// A price of the wrong sign that is more than rounding, in those units.
@@ -67,6 +70,8 @@ struct Search<'a> {
     /// The row that only defines the objective, and its price, which is
     /// the same everywhere.
     definition: Option<(usize, f64)>,
+    /// Whether the search only crept on, as another one would.
+    endless: bool,
 }
 
 /// A bound that was in the way so often is held from then on.
@@ -497,6 +502,7 @@ impl Search<'_> {
         let mut at = self.on_bounds(x, prices)?;
         let mut last = f64::INFINITY;
         let mut stuck = false;
+        let mut slow = 0;
         // Where the search could have ended, and by how much that may move.
         let mut first: Option<(Point, Vec<f64>)> = None;
         for _ in 0..ROUNDS {
@@ -605,6 +611,12 @@ impl Search<'_> {
                 }
                 part /= 2.;
             };
+            let creeps = part == 1. && length <= NEAR && length > 0.3 * last;
+            slow = if creeps { slow + 1 } else { 0 };
+            if slow > ENDLESS {
+                self.endless = true;
+                return None;
+            }
             last = length;
             match next {
                 Some(next) => at = next,
@@ -812,9 +824,10 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
         unit: Vec::new(),
         blocked: Vec::new(),
         definition,
+        endless: false,
     };
     let mut end = search.from(&from);
-    if end.is_none() && !search.unit.is_empty() {
+    if end.is_none() && !search.unit.is_empty() && !search.endless {
         let c = again(search.system, &from.primal, &search.unit, search.definition)?;
         end = search.from(&c);
     }
