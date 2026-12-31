@@ -404,6 +404,25 @@ impl Open {
         self.parts[j].iter().map(|&(k, v)| v * logs[k]).sum()
     }
 
+    /// The least move of every level that brings the columns inside their
+    /// bounds. Only columns of one level alone say how far it has to go.
+    fn within(&self, p: &Problem, y: &[f64]) -> Vec<f64> {
+        let mut logs = vec![0f64; self.count];
+        for (j, v) in p.cols.iter().enumerate().filter(|(_, v)| v.lo != v.up) {
+            let &[(k, part)] = &self.parts[j][..] else {
+                continue;
+            };
+            let bound = if y[j] > v.up { v.up } else { v.lo };
+            if (y[j] > v.up || y[j] < v.lo) && bound * y[j] > 0. {
+                let way = (bound / y[j]).ln() / part;
+                if way.is_finite() && way.abs() > logs[k].abs() {
+                    logs[k] = way;
+                }
+            }
+        }
+        logs
+    }
+
     fn shift(&self, p: &Problem, start: &[f64], x: &[f64]) -> Shift {
         let taken = |&j: &usize| !self.parts[j].is_empty() && start[j] != 0.;
         let seen: Vec<_> = (0..x.len()).filter(taken).collect();
@@ -806,7 +825,16 @@ fn beside(p: &Problem, s: &Solve, start: &[f64], x: &[f64]) -> bool {
 
 /// A solution away from 0, where the search ended at values that are too
 /// small for the check. Without one, no verdict, unless 0 is a solution.
-fn away(p: &Problem, s: &Solve, first: Solution, start: &[f64], search: Search) -> Solution {
+///
+/// Another solution must also have kept its `level`, if one is open.
+fn away(
+    p: &Problem,
+    s: &Solve,
+    first: Solution,
+    start: &[f64],
+    level: &dyn Fn(&[f64]) -> bool,
+    search: Search,
+) -> Solution {
     let x = &first.primal;
     if solved(&first) && (!shrunk(p, s, start, x, false) || beside(p, s, start, x)) {
         return first;
@@ -816,7 +844,10 @@ fn away(p: &Problem, s: &Solve, first: Solution, start: &[f64], search: Search) 
         return first;
     }
     let good = |y: &[f64]| {
-        accepted(p, s, y) && !empty(p, s, start, y) && (shrunk || !bent(p, s, &first, y))
+        accepted(p, s, y)
+            && !empty(p, s, start, y)
+            && level(y)
+            && (shrunk || !bent(p, s, &first, y))
     };
     let better = |y: Vec<f64>, steps| {
         let (y, more) = if good(&y) {
@@ -952,11 +983,12 @@ fn checked(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution 
     // The same with fewer columns, for what the equations say of the levels.
     let plain = without_zeros(p, &start);
     let Some(open) = open(&plain, &start) else {
-        return away(p, s, first, &start, search);
+        return away(p, s, first, &start, &|_| true, search);
     };
     let shift = open.shift(p, &start, x);
+    let kept_level = |y: &[f64]| !open.shift(p, &start, y).fallen;
     if !shift.fallen && solved(&first) {
-        return away(p, s, first, &start, search);
+        return away(p, s, first, &start, &kept_level, search);
     }
     let gone: Vec<_> = (0..x.len())
         .map(|j| shift.factors[j] > FALL || x[j].abs() <= NOTHING && !open.parts[j].is_empty())
@@ -973,20 +1005,27 @@ fn checked(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution 
     if kept && zero(&plain, s, &open, x, &gone, Determined::All) {
         return first;
     }
-    let scaled: Vec<_> = (0..x.len())
-        .map(|j| {
+    let scaled = |logs: &[f64]| -> Vec<f64> {
+        let each = (0..x.len()).map(|j| {
             if open.parts[j].is_empty() || kind == "mcp" && held(p, x, j) {
                 return x[j];
             }
-            let size = x[j].abs() * shift.factors[j];
-            let y = if start[j] == 0. {
+            let size = x[j].abs() * shift.factors[j] * open.moved(logs, j).exp();
+            if start[j] == 0. {
                 size.copysign(x[j])
             } else {
                 size.copysign(start[j])
-            };
-            y.max(p.cols[j].lo).min(p.cols[j].up)
-        })
-        .collect();
+            }
+        });
+        each.collect()
+    };
+    let within = |y: Vec<f64>| -> Vec<f64> {
+        let each = y.iter().zip(&p.cols);
+        each.map(|(y, v)| y.max(v.lo).min(v.up)).collect()
+    };
+    // A cap on one price holds the level of the others as well.
+    let level_of = open.within(p, &scaled(&vec![0.; open.count]));
+    let scaled = within(scaled(&level_of));
     // A price at its floor holds the level, and the checks count there.
     // Then no other column may go to a bound.
     let floor = (0..x.len()).any(|j| !open.parts[j].is_empty() && held(p, x, j));
@@ -1054,7 +1093,7 @@ fn checked(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution 
         return first;
     }
     if !shift.fallen {
-        return away(p, s, first, &start, search);
+        return away(p, s, first, &start, &kept_level, search);
     }
     if solved(&first) && !shift.below && firm(&plain, s, &open, x) {
         return first;
@@ -1329,6 +1368,54 @@ mod tests {
             let mut x: Vec<_> = x.into_iter().filter(|&v| v > 0.).collect();
             x.sort_by(f64::total_cmp);
             assert!((x[1] / x[0] - 8. / 3.).abs() < 1e-6, "{x:?}");
+        }
+    }
+
+    #[test]
+    fn a_cap_lowers_the_level_of_all_prices() {
+        // At the level of the start p would be above its cap.
+        let s = "variables d,p,w,x,l,y; equations o,a,b,c,e,f; o.. d =e= 0; a.. x =e= 2*l; b.. p*x =e= y;
+                 c.. w*l =e= p*x; e.. y =e= w*50; f.. l =e= 50*w/w; p.up=3; p.l=2.9; w.l=30; x.l=90; l.l=55; y.l=1500;
+                 model m/all/; solve m using nlp min d;
+                 abort$(m.modelstat>2 or m.solvestat<>1 or abs(w.l/p.l-2)>1e-6 or p.l<0.1 or p.l>3) 'level', p.l, w.l;";
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: s.into(),
+            ..Default::default()
+        });
+        assert!(out["error"].is_null(), "{}", out["error"]);
+    }
+
+    #[test]
+    fn a_fixed_objective_variable_is_a_dummy_as_well() {
+        // An exchange economy of two, without a numeraire. The objective
+        // variable is fixed, defined by a row that is 0 = 0, or by none.
+        for (dummy, rows) in [
+            ("", "o.. z =e= 0*m0;"),
+            ("z.fx=0;", "o.. z =e= 0*m0;"),
+            ("z.fx=0;", "o.. m0 =e= m0;"),
+        ] {
+            let source = format!(
+                "variables z,p0,p1,p2,m0,m1,a0,a1,a2,b0,b1,b2; equations o,i,j,c0,c1,c2,d0,d1,d2,k0,k1,k2;
+                 {rows} i.. m0 =e= 1.89*p0+1.12*p1+1.32*p2; j.. m1 =e= 0.68*p0+0.78*p1+1.16*p2;
+                 c0.. a0*p0 =e= 0.4*m0; c1.. a1*p1 =e= 0.35*m0; c2.. a2*p2 =e= 0.25*m0;
+                 d0.. b0*p0 =e= 0.2*m1; d1.. b1*p1 =e= 0.3*m1; d2.. b2*p2 =e= 0.5*m1;
+                 k0.. a0+b0 =e= 2.57; k1.. a1+b1 =e= 1.9; k2.. a2+b2 =e= 2.48;
+                 p0.lo=0;p1.lo=0;p2.lo=0;m0.lo=0;m1.lo=0;a0.lo=0;a1.lo=0;a2.lo=0;b0.lo=0;b1.lo=0;b2.lo=0;
+                 p0.l=1;p1.l=1;p2.l=1;m0.l=1;m1.l=1;a0.l=1;a1.l=1;a2.l=1;b0.l=1;b1.l=1;b2.l=1; {dummy}
+                 model m/all/; solve m using nlp min z;
+                 abort$(m.modelstat>2 or m.solvestat<>1 or p0.l<0.01 or abs(a0.l*p0.l/m0.l-0.4)>1e-4) 'collapsed', p0.l;"
+            );
+            if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+                return;
+            }
+            let out = run(&Job {
+                source,
+                ..Default::default()
+            });
+            assert!(out["error"].is_null(), "{dummy} {rows}: {}", out["error"]);
         }
     }
 
