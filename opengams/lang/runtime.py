@@ -169,23 +169,16 @@ def _nl_preview_stats(root: NLNode, max_nodes: int = 250) -> tuple[int, int]:
 # ---------------------------------------------------------------------------
 
 
-_INFEASIBLE = frozenset((
-    ModelStatus.INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.INTERMEDIATE_INFEASIBLE,
-    ModelStatus.INTEGER_INFEASIBLE))
+def _at_fixed_values(problem: OptimizationProblem, result: SolveResult) -> SolveResult:
+    """The result with fixed variables at their value.
 
-
-def _inside_bounds(problem: OptimizationProblem, result: SolveResult) -> SolveResult:
-    """The result with levels inside the bounds, and fixed variables at their value.
-
-    "A solve statement will project the activity level within the active bounds" (User's Guide, Variables). A solver may
-    miss a bound by its tolerance. A point that is reported as infeasible keeps its other levels.
+    "A solve statement will project the activity level within the active bounds" (User's Guide, Variables). Every other
+    level is that of the solver, also where it misses a bound by its tolerance: moving it would disturb the equations.
     """
-    infeasible = result.model_status in _INFEASIBLE
     levels = list(result.primal)
-    for v, x in zip(problem.variables, result.primal):
-        bound = v.lower if x < v.lower or v.lower == v.upper else v.upper if x > v.upper else x
-        if v.lower == v.upper or not infeasible and abs(x - bound) <= 1e-6 * max(1.0, abs(bound)):
-            levels[v.col] = bound
+    for v, _ in zip(problem.variables, result.primal):
+        if v.lower == v.upper:
+            levels[v.col] = v.lower
     return result if levels == list(result.primal) else dataclasses.replace(result, primal=levels)
 
 
@@ -2733,7 +2726,7 @@ class GAMSRuntime(Runtime, Loader):
     def _load_solution(self, job: SolveJob, result: SolveResult) -> None:
         """Store what a solve returned: levels, marginals and model attributes."""
         problem, msym = job.problem, self.ctx.models[job.model]
-        result = _inside_bounds(problem, result)
+        result = _at_fixed_values(problem, result)
         msym.last_problem, msym.last_result = problem, result
         # another solve may have been submitted meanwhile
         msym.results = {**self._solve_results(job, result), **{k: msym.results[k] for k in ("number", "handle")}}

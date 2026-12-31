@@ -376,7 +376,7 @@ impl Runtime<'_> {
         let explained = self.explained(&s.kind, p, result);
         #[cfg(feature = "native")]
         let result = explained.as_ref().unwrap_or(result);
-        let inside = bounds::inside(p, result);
+        let inside = bounds::fixed(p, result);
         let result = inside.as_ref().unwrap_or(result);
         if record && !result.notice.is_empty() {
             self.log.warn(&result.notice);

@@ -11,7 +11,8 @@ from opengams import _backend, run_gams
 from opengams.errors import EvaluationError, NotSupportedError, OpenGAMSError, ParseError
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.model import NA, UNDF, GdxSymbol, is_eps, is_na
-from opengams.lang.runtime import GAMSRuntime
+from opengams.ir import ModelStatus, SolveResult, SolveStatus, VariableIR
+from opengams.lang.runtime import GAMSRuntime, _at_fixed_values
 from opengams.reporting.listing import generate_listing
 from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.registry import DEFAULT_REGISTRY
@@ -1539,7 +1540,7 @@ class CommandLineOptions(unittest.TestCase):
                 self.values({name: "base"})
 
 
-class LevelsInsideBounds(unittest.TestCase):
+class LevelsOfFixedVariables(unittest.TestCase):
     """User's Guide, Variables: "A solve statement will project the activity level within the active bounds." """
 
     def levels(self, source, *names):
@@ -1594,6 +1595,15 @@ class LevelsInsideBounds(unittest.TestCase):
                 with self.subTest(load):
                     ctx = run_gams("variables x, y; equation e; e.. y =e= x; " + load, base_dir=folder)
                     self.assertEqual(ctx.vars["x"].level[()], 42)
+
+    def test_other_levels_are_those_of_the_solver(self):
+        """The Rust engine has the same test in results/bounds.rs."""
+        def variable(col, lower, upper):
+            return VariableIR(col, "x", (str(col),), lower=lower, upper=upper)
+
+        problem = mock.Mock(variables=[variable(0, 1.0, 2.0), variable(1, 3.0, 3.0), variable(2, 5e-6, 1.0)])
+        result = SolveResult("ipopt", SolveStatus.NORMAL_COMPLETION, ModelStatus.OPTIMAL, primal=[1 - 1e-9, 3 + 1e-9, 5e-6 - 1e-12])
+        self.assertEqual(_at_fixed_values(problem, result).primal, [1 - 1e-9, 3.0, 5e-6 - 1e-12])
 
     def test_background_solve(self):
         self.assertEqual(self.levels(
