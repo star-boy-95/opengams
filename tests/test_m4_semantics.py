@@ -1640,6 +1640,9 @@ class CommandLineOptions(unittest.TestCase):
             with self.assertNoLogs("opengams", "WARNING"):
                 for folder in (base, "."):
                     run_gams("$include demand.inc", base_dir=base, gams_args={"curdir": folder})
+            with self.assertLogs("opengams", "WARNING") as said:  # one option does not hide the other
+                run_gams("$include demand.inc", base_dir=base, gams_args={"cdir": tax, "workdir": "."})
+            self.assertIn(f"cdir={tax} does not change", said.output[0])
             # A relative folder starts from base_dir, as %gams.wdir% does
             with contextlib.chdir(root) if hasattr(contextlib, "chdir") else contextlib.nullcontext():
                 with self.assertLogs("opengams", "WARNING"):
