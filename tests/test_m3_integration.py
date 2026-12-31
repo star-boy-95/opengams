@@ -930,7 +930,7 @@ class ExecuteTests(DataCase):
     @unittest.skipIf(HAS_OPENPYXL, "openpyxl is installed")
     def test_missing_openpyxl_is_named(self):
         Path(self.path("p.xlsx")).write_bytes(b"")
-        with self.assertRaisesRegex(LexError, r"pip install opengams\[excel\]"):
+        with self.assertRaisesRegex(LexError, r'pip install "opengams\[excel\]"'):
             self.pp("$call gdxxrw i=p.xlsx o=p.gdx par=p rng=A1\n", allow_exec=True)
 
 

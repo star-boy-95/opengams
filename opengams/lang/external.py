@@ -98,7 +98,7 @@ def _is_program(command: str, *names: str) -> bool:
 
 # GAMS options about the log, the listing and process folders, which have no meaning here
 _NO_EFFECT = frozenset("lo logoption lf logfile al appendlog ide errmsg errorlog pw pagewidth ps pagesize pc pagecontr "
-                       "execerr maxprocdir lsttitleleftaligned license".split())
+                       "execerr maxprocdir lsttitleleftaligned license limrow limcol optfile".split())
 _SHORT = {"o": "output", "wdir": "curdir", "workdir": "curdir", "sd": "scrdir", "ldir": "libincdir",
           **{f"u{n}": f"user{n}" for n in range(1, 6)}}
 _PASSED = frozenset(["curdir", "scrdir", "optdir", "libincdir", *(f"user{n}" for n in range(1, 6))])
@@ -125,7 +125,9 @@ def _gams_command(command: str, work_dir: str, find_file: FindFile) -> list[str]
         name = _SHORT.get(name, name)
         if name in _PASSED or name == "output":
             options[name] = value.replace("\\", "/") if os.sep == "/" else value
-        elif name not in _NO_EFFECT:
+        elif name in _NO_EFFECT:
+            logger.warning("gams: option %s has no effect in OpenGAMS", name)
+        else:
             raise NotSupportedError(f"gams: option {name} is not supported when a model runs another one")
     options["curdir"] = folder = os.path.join(work_dir, options["curdir"])
     listing = options.pop("output", os.path.splitext(os.path.basename(model))[0] + ".lst")

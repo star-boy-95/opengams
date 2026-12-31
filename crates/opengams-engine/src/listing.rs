@@ -52,11 +52,27 @@ fn number(value: f64, digits: usize, width: usize, acronyms: &[String]) -> Strin
 #[derive(Debug, Default)]
 pub(crate) struct Shown {
     header: bool,
+    messages: usize,
     solves: usize,
     displays: display::Shown,
 }
 
 impl Runtime<'_> {
+    fn location(&self, line: usize) -> String {
+        match self.source.origin(line) {
+            Some((file, original, included)) if included || original != line => {
+                let path = std::path::Path::new(file.unwrap_or("<source>"));
+                let shown = if path.is_absolute() {
+                    path.file_name().unwrap_or_default()
+                } else {
+                    path.as_os_str()
+                };
+                format!(" [{}:{original}]", shown.to_string_lossy())
+            }
+            _ => String::new(),
+        }
+    }
+
     pub(crate) fn listing_text(&self) -> String {
         let [mut text, displays] = self.new_listing(&mut Shown::default());
         text.push_str(&displays);
@@ -77,6 +93,15 @@ impl Runtime<'_> {
             }
             let _ = writeln!(output, "{RULE}");
         }
+        for line in self.log.lines[shown.messages..]
+            .iter()
+            .flat_map(|msg| msg.lines())
+        {
+            if line.starts_with("gdxxrw: warning:") {
+                let _ = writeln!(output, "{line}");
+            }
+        }
+        shown.messages = self.log.lines.len();
         output.push_str(&self.solve_listings[shown.solves..]);
         shown.solves = self.solve_listings.len();
         let mut displays = String::new();

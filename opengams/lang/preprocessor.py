@@ -690,7 +690,8 @@ class Preprocessor:
             if family == "system":
                 return self._system_variable(key)
             if family == "gams":
-                return self._gams_option(key)
+                value = self._gams_option(key)
+                return self._note(name, value) if key in self.gams_args else value
             if family in _CONSTANTS:
                 if key not in _CONSTANTS[family]:
                     self._fail(f"Unknown constant {match[0]}")
@@ -1187,7 +1188,9 @@ class Preprocessor:
                 source = read_source(path)
             except OSError as exc:
                 self._fail(f"Cannot read {name}: {exc}")
-        shown = os.path.relpath(path, self.work_dir)
+        if "curdir" in self.gams_args and not self.dry_run:
+            self._print(f"${directive} {name}: using {path}")
+        shown = os.path.relpath(path, self.work_dir) if os.path.splitdrive(path)[0] == os.path.splitdrive(self.work_dir)[0] else path
         if shown.startswith(".."):
             shown = path
         chain = self.frame.chain + ((self.frame.name, self.frame.line),)

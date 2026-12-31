@@ -30,11 +30,13 @@ class Runtime:
         record_solve: Optional[Callable[[SolveRecord], None]] = None,
         max_passes: float = math.inf,
         ctx: Optional[ExecutionContext] = None,
+        cli_options: list[str] | None = None,
     ) -> None:
         self.solve_callback = solve_callback
         self.forced_solver = forced_solver
         self.base_dir = base_dir
         self.param_overrides = {k.lower(): v for k, v in (param_overrides or {}).items()}
+        self.cli_options = cli_options  # None for API callers, otherwise custom %gams.name% inputs
         self.check_only = check_only
         self.allow_file_io = allow_file_io
         self.allow_exec = allow_exec
@@ -82,7 +84,7 @@ class Runtime:
         if self._interpreter is None:
             self._interpreter = GAMSRuntime(
                 self.solve_callback, self.forced_solver, self.base_dir, self.param_overrides, self.check_only, self.allow_file_io,
-                self.allow_exec, self.gams_args, self.filename, self.record_solve, self.max_passes, self.ctx,
+                self.allow_exec, self.gams_args, self.filename, self.record_solve, self.max_passes, self.ctx, self.cli_options,
             )
         self._interpreter.ran_in_rust = self.ran_in_rust
         return self._interpreter

@@ -111,6 +111,9 @@ pub(super) fn append(rt: &Runtime<'_>, shown: &mut Shown, output: &mut String) {
                 .trim_end_matches(|c: char| c != '\n' && c.is_whitespace())
                 .len(),
         );
+        if !follow {
+            output.push_str(&rt.location(rec["line"].as_u64().unwrap_or_default() as usize));
+        }
         output.push('\n');
         if now == Item::Data {
             output.push('\n');

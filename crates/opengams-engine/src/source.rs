@@ -124,6 +124,11 @@ impl Source {
         }
         err
     }
+    pub(crate) fn origin(&self, line: usize) -> Option<(Option<&str>, usize, bool)> {
+        let &(id, original) = self.locations.get(line.checked_sub(1)?)?;
+        Some((self.inputs.get(id)?.name.as_deref(), original, id != 0))
+    }
+
     /// Tell the user about a place in the program that is no error.
     pub(crate) fn warn(&self, what: Diagnostic) {
         let at = self.locate(what);
@@ -345,7 +350,10 @@ impl Variables {
                             }
                             name
                         }
-                        ("gams", k) if self.gams.contains_key(k) => self.gams[k].clone(),
+                        ("gams", k) if self.gams.contains_key(k) => {
+                            self.note(&key, &self.gams[k]);
+                            self.gams[k].clone()
+                        }
                         ("gams", k)
                             if listed(
                                 "docfile gdx restart save user1 user2 user3 user4 user5 lp mip rmip nlp dnlp cns mcp qcp miqcp rmiqcp minlp rminlp mpec rmpec emp",
@@ -805,7 +813,8 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(p))
         });
     let mut vars = Variables {
-        reads: (job.options.output != crate::Output::Full).then(Default::default),
+        reads: (job.options.output != crate::Output::Full || job.options.cli_options.is_some())
+            .then(Default::default),
         scratch: result.scratch.clone(),
         io_root: job.options.io_root.clone(),
         path: path.clone(),
@@ -1455,6 +1464,9 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         && let Some(frame) = frames.last_mut()
                     {
                         frame.pending = Some(governed(after.trim(), line)?);
+                    }
+                    if vars.gams.contains_key("curdir") {
+                        result.say(format!("${name} {arg}: using {}", path.display()));
                     }
                     let shown = files::working_directory()
                         .ok()

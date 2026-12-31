@@ -983,9 +983,14 @@ class GAMSParser:
         self._parse_conditions(conds)
 
         self.expect("OP", "..")
+        start = self.pos
         lhs = self.parse_expr()
         sense_tok = self.peek_non_nl()
         if sense_tok.kind != "OP" or sense_tok.value not in ("=e=", "=l=", "=g=", "=n="):
+            for i in range(start, self.pos - 2):
+                a, word, b = self.tokens[i:i + 3]
+                if a.value == b.value == "=" and word.value.lower() == "ee":
+                    raise ParseError("Unknown equation relation =ee=. Use =e= for equality.", a.line, a.col)
             raise ParseError(
                 f"Expected equation relation (=e=, =l=, =g=, =n=), got {sense_tok.value!r}",
                 sense_tok.line,
@@ -2214,7 +2219,8 @@ def _parse_gams_number(
         raise ParseError("UNDF can only be entered after $onUNDF; use NA for a value that is not available", line)
     if s in ("na", "undf"):
         return NA if s == "na" else UNDF
-    raise ParseError(f"Invalid numeric literal {text!r}", line)
+    hint = ". Use a decimal point, for example 1.25." if "," in text else ""
+    raise ParseError(f"Invalid numeric literal {text!r}{hint}", line)
 
 
 _NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?", re.ASCII)

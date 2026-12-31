@@ -21,6 +21,10 @@ class OpenGAMSError(Exception):
     """Base exception for all OpenGAMS errors."""
 
 
+class CallOptionError(OpenGAMSError):
+    """An invalid command-line option found after reading the program."""
+
+
 class SourceError(OpenGAMSError):
     """An error tied to a source position; ``locate`` pins it to the original file and line."""
 

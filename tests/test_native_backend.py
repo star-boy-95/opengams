@@ -1023,7 +1023,7 @@ $if setenv OPENGAMS_IPOPT_LIB visible=1;"""
                     if name == "listing":
                         with patch("opengams._native_results.context", side_effect=AssertionError):
                             self.assertEqual(main(["run", str(model), "--lst", f"{folder}/x.lst", "--param", "q=2"]), 0)
-                            # The listing comes before the error about the name.
+                            # Reject the name before the first solve.
                             wrong = io.StringIO()
                             with contextlib.redirect_stdout(wrong), self.assertRaisesRegex(OpenGAMSError, "nosuch"):
                                 main.__globals__["_cmd_run"](main.__globals__["build_parser"]().parse_args(
@@ -1034,7 +1034,7 @@ $if setenv OPENGAMS_IPOPT_LIB visible=1;"""
             expected = json.loads(shown["json"])["listing"]
             clean = lambda text: re.sub(r"LIMIT .*", "", text)
             self.assertEqual(clean(shown["listing"]), clean(expected) + "\n")
-            self.assertIn("MODEL STATISTICS", wrong.getvalue())
+            self.assertEqual(wrong.getvalue(), "")
             self.assertEqual(Path(folder, "x.lst").read_text() + "\n", shown["listing"])
 
     def test_messages_appear_while_the_program_runs(self):

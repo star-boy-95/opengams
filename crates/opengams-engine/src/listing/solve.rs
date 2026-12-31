@@ -190,10 +190,11 @@ impl Runtime<'_> {
         let rows = Names::new(self, p.rows.iter().map(|x| (x.name.as_str(), &x.key)));
         let model = self.spelled(&solve.name).to_owned();
         let objective = self.spelled(&solve.objective).to_owned();
+        let location = self.location(solve.line);
         let out = &mut self.solve_listings;
         let _ = writeln!(
             out,
-            "\n---- Equation Listing   SOLVE #{} {} (line {})\n",
+            "\n---- Equation Listing   SOLVE #{} {} (line {}){location}\n",
             self.solves.len() + 1,
             solve.name.to_ascii_uppercase(),
             solve.line
@@ -264,7 +265,7 @@ impl Runtime<'_> {
         }
         let _ = writeln!(
             out,
-            "     SOLVER  {:<20} FROM LINE  {}\n",
+            "     SOLVER  {:<20} FROM LINE  {}{location}\n",
             solver.to_ascii_uppercase(),
             solve.line
         );
