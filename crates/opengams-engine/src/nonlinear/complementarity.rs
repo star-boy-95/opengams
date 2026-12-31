@@ -190,9 +190,25 @@ pub(crate) fn without_specks(p: &Problem, x: &[f64]) -> Option<Vec<f64>> {
             }
         }
         if noise.len() == before {
-            return (before > 0).then_some(at);
+            return (before > 0 && agree(p, &at, |j| noise.contains_key(&j))).then_some(at);
         }
     }
+}
+
+/// Whether the rows of these columns hold them where they are, or are 0 there
+/// up to rounding. A small quantity that its row determines is no 0.
+fn agree(p: &Problem, x: &[f64], of: impl Fn(usize) -> bool) -> bool {
+    let mut rows = p.rows.iter().filter(|r| r.pair.is_some_and(&of));
+    rows.all(|r| {
+        r.evaluate(x).is_some_and(|at| {
+            let holds = at_bound(&p.cols, r, x, &at).is_some_and(|(j, lower)| {
+                let v = &p.cols[j];
+                x[j] == if lower { v.lo } else { v.up }
+            });
+            let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
+            holds || r.accurate(x, &at).abs() <= 1e-9 * terms.sum::<f64>()
+        })
+    })
 }
 
 /// The rows that must be zero at a point.
