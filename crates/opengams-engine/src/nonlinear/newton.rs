@@ -499,13 +499,19 @@ pub(crate) fn rough<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &
             let Some([lo, hi]) = crate::proof::written_range(p, r, x) else {
                 return false;
             };
-            r.evaluate(x).is_some_and(|at| {
-                let misfit = hi.max(-lo) - r.hidden(x, [lo, hi]);
-                let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
-                let steepest = at.gradient.values().fold(0f64, |a, g| a.max(g.abs()));
-                misfit > 1e-3 * terms.sum::<f64>() && misfit > SPECK * steepest
-            })
+            r.evaluate(x).is_some_and(|at| rough_row(x, &at, [lo, hi]))
         })
+}
+
+pub(super) fn rough_row(
+    x: &[f64],
+    at: &crate::generate::residual::Evaluation<'_>,
+    [lo, hi]: [f64; 2],
+) -> bool {
+    let misfit = hi.max(-lo) - Row::hidden_at(at.value, [lo, hi]);
+    let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
+    let steepest = at.gradient.values().fold(0f64, |a, g| a.max(g.abs()));
+    misfit > 1e-3 * terms.sum::<f64>() && misfit > SPECK * steepest
 }
 
 /// The root from a start next to an accepted point, and the steps to it,
