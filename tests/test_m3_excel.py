@@ -210,6 +210,8 @@ $load p
 $gdxin
 abort$(p('a')<>TaxFree or p('b')<>Deferred) 'wrong acronym';
 """, base_dir=self.dir, allow_exec=True)
+        self.assertFails("gdxxrw in.gdx o=new/out.xlsx par=p rng=S!A1 rdim=1", "TaxFree.*acronyms=1")
+        self.assertFalse(os.path.exists(self.path("new")))
         self.run_("gdxxrw in.gdx o=out.xlsx par=p rng=S!A1 rdim=1 acronyms=1")
         values = self.cells("out.xlsx", "S")
         self.assertEqual([values[f"B{i}"] for i in range(1, 6)], ["TaxFree", "Deferred", "TaxFree", 7, "NA"])
@@ -217,9 +219,39 @@ abort$(p('a')<>TaxFree or p('b')<>Deferred) 'wrong acronym';
         self.assertFails("gdxxrw special.gdx o=out.xlsx par=p acronyms=1", "acronyms=1.*inf.*Rename")
         self.assertEqual(self.cells("out.xlsx", "S"), values)
 
+    def test_input_and_output_cannot_be_replaced_by_later_arguments(self):
+        from pathlib import Path
+
+        self.book("m.xlsx", S=[["a", 7]])
+        self.make_gdx("x.gdx", ("p", "par", 1, {("a",): 7}))
+        self.book("report.xlsx", S=[["old", 42]])
+        self.make_gdx("report.gdx", ("p", "par", 1, {("old",): 42}))
+        self.text("opts.txt", "output=report.gdx")
+        before = {p: p.read_bytes() for p in Path(self.dir).iterdir()}
+        for args, kind in (
+            ("o=report new.xlsx i=x.gdx", "input"),
+            ("o=report new.gdx i=m.xlsx", "input"),
+            ("i=m.xlsx i=x.gdx", "input"),
+            ("input=x.gdx i=x.gdx", "input"),
+            ("i=x.gdx o=other.xlsx o=report.xlsx", "output"),
+            ("m.xlsx o=other.gdx @opts.txt", "output"),
+        ):
+            with self.subTest(args=args):
+                self.assertFails(f"gdxxrw {args} par=p", f"two {kind} files.*double quotes")
+                self.assertEqual({p: p.read_bytes() for p in Path(self.dir).iterdir()}, before)
+        self.run_('gdxxrw o="report new.gdx" i=m.xlsx par=p rng=S!A1 rdim=1')
+        self.run_('gdxxrw o="report new.xlsx" i=x.gdx par=p rng=S!A1 rdim=1')
+        self.assertEqual(self.gdx("report new.gdx")["p"], {("a",): 7})
+        self.assertEqual(self.cells("report new.xlsx", "S")["B1"], 7)
+
     def test_new_output_folders(self):
         self.book(S=[["a", 7]])
+        self.assertFails("gdxxrw in.xlsx o=tmp/o.gdx par=p rng=NoSheet!A1", "no sheet")
+        self.assertFalse(os.path.exists(self.path("tmp")))
+        self.text("blocked", "old")
+        self.assertFails("gdxxrw in.xlsx o=blocked/o.gdx par=p rng=S!A1 rdim=1", "blocked is a file, not a folder")
         self.run_("gdxxrw in.xlsx o=tmp/o.gdx par=p rng=S!A1 rdim=1")
+        self.assertFails("gdxxrw tmp/o.gdx o=blocked/sub/o.xlsx par=p rdim=1", "blocked is a file, not a folder")
         self.run_("gdxxrw tmp/o.gdx o=reports/new/o.xlsx par=p rng=S!A1 rdim=1")
         self.assertEqual(self.cells("reports/new/o.xlsx", "S")["B1"], 7)
 
