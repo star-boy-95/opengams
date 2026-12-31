@@ -73,9 +73,9 @@ class TestDoctorDiagnostics(unittest.TestCase):
             code = cli_main(argv)
         return code, out.getvalue(), err.getvalue()
 
-    def test_cge_install_hint_in_heading(self):
+    def test_cge_install_hint_below_status(self):
         report = DoctorReport([CheckResult("openpyxl", "warn", "missing")], True, False, {}, 0)
-        self.assertIn('pip install "opengams[ipopt,excel]"', report.format_text().splitlines()[0])
+        self.assertIn('pip install "opengams[ipopt,excel]"', report.format_text().splitlines()[3])
 
     def test_healthy_run_with_builtin_lp_smoke_and_no_stray_files(self) -> None:
         fake_openpyxl = _fake_module("openpyxl", __version__="3.1.5")

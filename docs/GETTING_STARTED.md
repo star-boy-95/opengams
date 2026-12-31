@@ -26,8 +26,6 @@ Use Python 3.10 or newer. For CGE with Excel, run `pip install "opengams[ipopt,e
 
 Two more solvers are used if their programs are installed on your computer and found on the `PATH`: GLPK (`glpsol`) for linear and integer models, and Bonmin (`bonmin`) for `MINLP` and `MIQCP`.
 
-If a colleague gives you both wheels for testing, put them in one folder. In a fresh environment, run `pip install --find-links . "opengams[ipopt,excel]==0.8.0"` from that folder. Change `0.8.0` to the version on both files. Check the versions in `opengams doctor`. Read the guides from the same branch as the wheels. The README links on PyPI point to the main branch.
-
 OpenGAMS uses the Rust engine where a build is available for your computer. Elsewhere the Python engine runs every program. See the [Rust engine guide](RUST_ENGINE.md) for the differences and for the way back to Python.
 
 **Where IPOPT installs without extra work:** Windows (64-bit Intel/AMD), macOS 14 or newer on Apple processors, and Linux with glibc 2.28 or newer (64-bit Intel/AMD and ARM). On a Mac with an Intel processor, `pip` installs `cyipopt` instead, which needs the IPOPT library of the system. On older macOS on Apple processors, on older Linux systems and on Alpine Linux the extra cannot be installed: install the IPOPT library (3.12 or newer), then `pip install opengams "cyipopt>=1.4" numpy`.
@@ -140,13 +138,15 @@ In the versions up to 0.4.2, labels were in alphabetical order and small numbers
 
 ### Change data for one run
 
-Use a decimal point, for example `--param growth=0.04`. Use `--param` for initial data. A later assignment in the program replaces the value again. Keep the input in a separate scalar if you need it for several solves. Declare it in the model or an existing include so OpenGAMS can check its name before running commands.
-
 `--param` replaces the value of a scalar, or of one element of a parameter (join labels with dots, as in `a.seattle=400` or `d.seattle.chicago=5`). It can be repeated:
 
 ```bash
 opengams run trnsport.gms --param f=120 --param a.seattle=400
 ```
+
+Use a decimal point, for example `--param growth=0.04`. A later assignment in the program replaces this initial value. Keep the input in a separate scalar if you need it for several solves.
+
+OpenGAMS checks the names after reading the program. An unknown name stops the run before a solve or `execute_unload`. Compile-time commands such as `$call` may already have written files.
 
 `--gams-arg` passes an option of the GAMS command line. For `gams model.gms --scenario=base`, where the model uses `%scenario%`, write (keeping the `=` before `--` so the option is not misread):
 
@@ -157,6 +157,8 @@ opengams run trnsport.gms --gams-arg=--scenario=base
 `--gams-arg curdir=data` requires an existing folder. For an include, OpenGAMS looks there first and then beside the file that asks for it. Check the path printed in the log before using scenario results.
 
 `--gams-arg iterlim=100` sets the initial iteration limit. You can also set `reslim`, `optcr`, `optca`, `nodlim`, `threads`, `holdfixed`, `savepoint`, `decimals`, `dispwidth`, a solver for one model type (`lp=simplex`, `nlp=ipopt`, `mcp=mcp`) or a general `solver`. Options in the program can change those settings.
+
+Use `--gams-arg foo=2` for a program that reads `%gams.foo%`. Options such as `lo`, `limrow`, `limcol` and `optfile` give a notice because they have no effect. Check the spelling if an unrecognised option stops the run.
 
 OpenGAMS does not save or restart an entire job. To reuse solution levels and marginals, put `option savepoint=1;` before solving model `m`. In the next program declare the model again and use `execute_loadpoint 'm_p.gdx';` before solving. Save other data separately with `execute_unload` and read it back with `execute_load`.
 
@@ -326,7 +328,7 @@ For safety, only your own computer can reach Studio, and models in it cannot rea
 - **A damaged data file** stops the program with an error that names the file.
 - **Excel:** `$call gdxxrw ...` and `execute 'gdxxrw ...'` read `.xls`, `.xlsx` and `.xlsm` files. Run `pip install "opengams[excel]"` and use `--allow-exec`. Write new workbooks as `.xlsx`.
 - **Old Excel files** can stay in `.xls` format for input. Keep the original sheet names and ranges. OpenGAMS reads the saved results of formulas and never runs Excel macros. Recalculate and save first. Password-protected workbooks cannot be read.
-- **Formulas in .xlsx and .xlsm files.** If a workbook was saved without the results of its formulas, OpenGAMS computes common formulas itself. Recalculate and save in Excel first. An uncomputed formula inside an explicit rectangle stops the import. With only a start cell it produces a warning and a blank. Excel errors give UNDF.
+- **Formulas in .xlsx and .xlsm files.** If a workbook was saved without the results of its formulas, OpenGAMS computes common formulas itself. Recalculate and save in Excel first. An uncomputed formula needed for a value or label inside an explicit rectangle stops the import. With only a start cell it produces a warning and a blank. Excel errors give UNDF.
 - **GAMS Connect:** `embeddedCode Connect:` works with `--allow-exec`.
 - **Embedded Python:** `$onEmbeddedCode Python:` and `embeddedCode Python:` work with `--allow-exec`. Functions, classes and variables defined in one section stay available in later sections of the same run.
 
@@ -355,9 +357,9 @@ execute 'gdxxrw checked.gdx output=checked.xlsx par=el rng=Trade!A1:C3';
 
 Run `opengams run trade.gms --allow-exec`. Compare the four numbers in `checked.xlsx` with the input. Here `rdim=1 cdim=1` means one column of row labels and one row of column labels.
 
-Label every populated row and column. Missing labels can leave amounts out. Check the warnings in the listing and compare totals before calibrating. A blank can become zero. Use `NA` for a missing value. Date labels are ISO text. A date used as a number follows the workbook's date system.
+Label every populated row and column. Missing labels can leave amounts out. Two empty rows can end a table when you give only the start cell. Check the warnings in the listing and compare totals before calibrating. A blank can become zero. Use `NA` for a missing value. Date labels are ISO text. A date used as a number follows the workbook's date system.
 
-Close the output workbook before running. Use a new sheet or give both corners of the range. With just a start cell, such as `Trade!A1`, GDXXRW can clear other values and formulas below and to the right. OpenGAMS warns about occupied cells outside the table. A warning does not cancel the write.
+Close the output workbook before running. Use a new sheet or give both corners of the range. This protects cells outside the range. GDXXRW can clear other values and formulas inside it. With just a start cell, such as `Trade!A1`, the range extends down and to the right. OpenGAMS warns about occupied cells outside the table. A warning does not cancel the write.
 
 The exact limits are in the [feature list](FEATURE_SUPPORT.md#6-data-exchange-excel-embedded-python--interfaces).
 
