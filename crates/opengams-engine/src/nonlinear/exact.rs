@@ -223,7 +223,7 @@ impl Search<'_> {
 
 impl Search<'_> {
     /// What rounding in the slopes and rows can do to every unknown.
-    fn noise(&self, at: &Point, k: &Matrix, factors: &inertia::Factors) -> Option<Vec<f64>> {
+    fn noise(&mut self, at: &Point, k: &Matrix, factors: &inertia::Factors) -> Option<Vec<f64>> {
         let mut slopes = vec![0f64; at.x.len()];
         let mut rows = vec![0f64; at.values.len()];
         slopes[0] = 1.;
@@ -234,34 +234,26 @@ impl Search<'_> {
         }
         let columns = k.columns.iter().map(|&j| slopes[j]);
         let each = columns.chain(k.rows.iter().map(|&i| rows[i])).zip(&k.scale);
-        let mut size: Vec<_> = each.map(|(v, s)| ROUNDING * v * s).collect();
-        // The levels are rounded, too, and curvature carries that into the
-        // slopes. Where the slopes of a row vanish it is all that moves it.
-        let n = k.columns.len();
-        let level = |q: usize| (at.x[k.columns[q]] / k.scale[q]).abs();
-        let mut bent = 0.;
-        for &(i, j, v) in k.entries.iter().filter(|e| e.0 < n && e.1 < n) {
-            size[i] += ROUNDING * v.abs() * level(j);
-            if i != j {
-                size[j] += ROUNDING * v.abs() * level(i);
-            }
-            bent += v.abs() * level(i) * level(j);
-        }
-        for (q, &i) in k.rows.iter().enumerate().filter(|(_, i)| at.prices[**i] != 0.) {
-            size[n + q] += ROUNDING.powi(2) * bent * k.scale[n + q] / at.prices[i].abs();
-        }
+        let size: Vec<_> = each.map(|(v, s)| ROUNDING * v * s).collect();
         let mut noise = vec![0f64; size.len()];
         let mut bits = 0x9e37_79b9_7f4a_7c15u64;
+        let mut either = |v: f64| {
+            bits ^= bits << 13;
+            bits ^= bits >> 7;
+            bits ^= bits << 17;
+            if bits & 1024 == 0 { v } else { -v }
+        };
         for _ in 0..3 {
-            let rhs: Vec<_> = size
-                .iter()
-                .map(|v| {
-                    bits ^= bits << 13;
-                    bits ^= bits >> 7;
-                    bits ^= bits << 17;
-                    if bits & 1024 == 0 { *v } else { -v }
-                })
-                .collect();
+            let mut rhs: Vec<_> = size.iter().map(|v| either(*v)).collect();
+            // The levels are rounded, too. Where the slopes of a row vanish
+            // its curvature alone tells what that does.
+            let near = at.x.iter().map(|x| x + either(ROUNDING * x)).collect();
+            if let Some(near) = self.at(near, at.prices.clone()) {
+                let moved = self.misfit(&near, k).into_iter().zip(self.misfit(at, k));
+                for (v, (new, old)) in rhs.iter_mut().zip(moved) {
+                    *v += (new - old).abs().copysign(*v);
+                }
+            }
             for (n, v) in noise.iter_mut().zip(k.solve(factors, &rhs)?) {
                 *n = n.max(v.abs());
             }
