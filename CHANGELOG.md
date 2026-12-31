@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The calendar functions `gyear`, `gmonth`, `gday`, `ghour`, `gminute`, `gsecond`, `gmillisec`, `gleap`, `jdate`, `jtime` and `jstart`, and `beta`, `logBeta` and `logit`, also with variables (Rust engine).
 - The GAMS tool `invert` for the inverse of a matrix, as `executeTool 'linalg.invert i a inva'` or `execute 'invert in.gdx i a out.gdx inva'` (Rust engine).
 - With the Rust engine, a solver that GAMS offers for several model types may be named for each of them, as in `option lp = conopt, nlp = baron;` or `option nlp = ipopth;`. OpenGAMS uses its own solver for that type and prints a notice. Before, this was an unknown solver.
+- `$gdxLoadAll file` (Rust engine) loads every declared symbol that the GDX file has, as `$load` would, and ignores the others.
 
 ### Changed
 

@@ -17,7 +17,7 @@ mod modes;
 pub mod undo;
 pub(crate) use modes::Mode;
 pub use modes::Modes;
-const DIRECTIVES: &str = "set setlocal setglobal drop droplocal dropglobal eval evallocal evalglobal setddlist setenv dropenv setargs shift macro include batinclude libinclude if ifi ife ifthen ifthene iftheni elseif elseifi elseife else endif stop error exit abort label goto ontext offtext title stitle hidden double single eject lines stars remark show showfiles showmacros showvariables use999 maxgoto comment log funclibin eolcom inlinecom onecho onechos onechov offecho echo echon onput onputs onputv offput clear gdxin gdxout gdxload declareandload load loaddc loaddcm loaddcr loadm loadr unload call onembeddedcode onembeddedcodes onembeddedcodev offembeddedcode";
+const DIRECTIVES: &str = "set setlocal setglobal drop droplocal dropglobal eval evallocal evalglobal setddlist setenv dropenv setargs shift macro include batinclude libinclude if ifi ife ifthen ifthene iftheni elseif elseifi elseife else endif stop error exit abort label goto ontext offtext title stitle hidden double single eject lines stars remark show showfiles showmacros showvariables use999 maxgoto comment log funclibin eolcom inlinecom onecho onechos onechov offecho echo echon onput onputs onputv offput clear gdxin gdxout gdxload gdxloadall declareandload load loaddc loaddcm loaddcr loadm loadr unload call onembeddedcode onembeddedcodes onembeddedcodev offembeddedcode";
 /// What to write in place of a directive that economists use.
 fn instead(name: &str, rest: &str) -> &'static str {
     let file = rest.split_whitespace().next().unwrap_or_default();
@@ -33,7 +33,7 @@ fn instead(name: &str, rest: &str) -> &'static str {
         _ => "",
     }
 }
-const REFUSED: &str = "calltool clearerror clearerrors compress decompress dollar encrypt escape expose gdxloadall gdxunload hiddencall hiddencalltool hide kill loadfiltered loadfilteredm loadfilteredr loadidx maxcol mincol offexpand offnestcom onexpand onnestcom phantom prefixpath protect purge save scratchfilename setcomps setnames slice splitoption sysinclude terminate use205 use225 version xsave";
+const REFUSED: &str = "calltool clearerror clearerrors compress decompress dollar encrypt escape expose gdxunload hiddencall hiddencalltool hide kill loadfiltered loadfilteredm loadfilteredr loadidx maxcol mincol offexpand offnestcom onexpand onnestcom phantom prefixpath protect purge save scratchfilename setcomps setnames slice splitoption sysinclude terminate use205 use225 version xsave";
 
 // The native worker calls this before solver setup adds its own variables.
 // Keep the original order for the case-insensitive fallback.
@@ -1085,8 +1085,8 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     result.libraries.insert(internal.to_ascii_lowercase());
                     tail = rest;
                 }
-                "gdxin" | "gdxout" | "gdxload" | "declareandload" | "load" | "loaddc" | "loadm"
-                | "loadr" | "loaddcm" | "loaddcr" | "unload" | "clear" => {
+                "gdxin" | "gdxout" | "gdxload" | "gdxloadall" | "declareandload" | "load"
+                | "loaddc" | "loadm" | "loadr" | "loaddcm" | "loaddcr" | "unload" | "clear" => {
                     let ctx = exchange::Directive {
                         line,
                         name: &name,

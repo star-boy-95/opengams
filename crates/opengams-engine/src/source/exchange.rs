@@ -59,6 +59,7 @@ impl Directive<'_> {
     fn spelling(&self) -> &str {
         match self.name {
             "gdxload" => "gdxLoad",
+            "gdxloadall" => "gdxLoadAll",
             "declareandload" => "declareAndLoad",
             name => name,
         }
@@ -145,19 +146,28 @@ impl DataFiles {
         let split_tail = |text: &'a str| text.split_at(text.find('$').unwrap_or(text.len()));
         let mut temporary;
         let mut declared = None;
-        let (input, body, tail) = if matches!(name, "gdxload" | "declareandload") {
+        let (input, body, tail) = if matches!(name, "gdxload" | "gdxloadall" | "declareandload") {
             let (file, items) = word(rest);
             let (items, tail) = split_tail(items);
             if file.is_empty() {
                 return Err(ctx.fail(format!("${} needs a file name", ctx.spelling())));
             }
             let declare = name == "declareandload";
-            if declare && !items.trim_matches([' ', ';']).is_empty() {
-                return Err(ctx.fail("$declareAndLoad takes only a file name"));
+            if name != "gdxload" && !items.trim_matches([' ', ';']).is_empty() {
+                return Err(ctx.fail(format!("${} takes only a file name", ctx.spelling())));
             }
             temporary = ctx.open(file)?;
             if declare {
                 declared = Some(declare::from_file(source, &ctx, &temporary.file.symbols)?);
+            } else if name == "gdxloadall" {
+                let items = declare::known(source, &ctx, &temporary.file.symbols)?;
+                if items.is_empty() {
+                    source.say(format!(
+                        "$gdxLoadAll: {file} has no symbol that is declared here"
+                    ));
+                    return Ok(tail);
+                }
+                declared = Some(items);
             }
             ctx.name = "load";
             (Some(&mut temporary), items, tail)

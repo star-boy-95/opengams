@@ -152,6 +152,29 @@ fn declarations<'a>(
     Ok(emit)
 }
 
+/// The declared symbols that a file has too, for $gdxLoadAll: "it compares
+/// the list of previous declared symbols with the symbols in the specified
+/// GDX file and loads all symbols that match". A set is declared before the
+/// symbols over it, so that this order loads it first.
+pub(super) fn known(
+    src: &Source,
+    ctx: &Directive<'_>,
+    symbols: &[Symbol],
+) -> Result<Vec<LoadItem>> {
+    let program = parser::prefix(src)?;
+    let mut rt = Runtime::new(&program, src, ctx.opts);
+    rt.install_declarations()?;
+    let mut items = rt.symbols_in_order(true);
+    items.retain(|item| {
+        // An alias has no records of its own.
+        !rt.aliases.contains_key(&item.target.to_ascii_lowercase())
+            && symbols
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(&item.target))
+    });
+    Ok(items)
+}
+
 pub(super) fn from_file(
     src: &mut Source,
     ctx: &Directive<'_>,

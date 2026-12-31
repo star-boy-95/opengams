@@ -800,6 +800,34 @@ class GdxAndEmbeddedTests(TreeCase):
         self.assertEqual(pre.actions[0].text, "data.gdx")
         self.assertEqual(pre.pending, pre.actions)
 
+    @unittest.skipUnless(RUST, "new features are only in the Rust engine")
+    def test_gdxloadall(self):
+        """"It compares the list of previous declared symbols with the symbols in the GDX file and loads all symbols
+        that match. Symbols in GDX that don't exist in GAMS are just ignored." The example is the one of the User's
+        Guide: https://www.gams.com/latest/docs/UG_DollarControlOptions.html#DOLLARgdxloadall"""
+        base = self.tree()
+        run_gams("Sets i / a, b /, j / c, d /, other / e /; Parameters c(i,j) / a.c 1, b.d 2 /, f / 90 /;\n"
+                 "Variable x(i); x.up(i) = 5; x.l('b') = 3; Set k(i) / a /; Alias (i,ii);\n"
+                 "execute_unload 'trnsport.gdx', c, f, x, i, j, other, k, ii;", base_dir=base, allow_file_io=True)
+
+        def load(source):
+            return run_gams(source, base_dir=base, allow_file_io=True)
+
+        ctx = load("Set i,j,k;\nParameter c(i,j);\n$gdxLoadAll trnsport.gdx\nScalar n; n = card(i) + 10*card(k);")
+        self.assertEqual(ctx.params["c"].values, {("a", "c"): 1.0, ("b", "d"): 2.0})
+        self.assertEqual(ctx.params["n"].values[()], 12.0)
+        self.assertNotIn("f", ctx.params)
+        ctx = load("Set i; Alias (i,ii); Variable x(i);\n$gdxLoadAll trnsport\nScalar n; n = sum(ii, x.up(ii) + x.l(ii));")
+        self.assertEqual(ctx.params["n"].values[()], 13.0)
+        # The records outside of the domain are left out, as with $load
+        self.assertEqual(load("Set i / a /, j; Parameter c(i,j);\n$onMulti\n$gdxLoadAll trnsport.gdx").params["c"].values,
+                         {("a", "c"): 1.0, ("b", "d"): 2.0})
+        for source in ("Set i / a /;\n$gdxLoadAll trnsport.gdx", "Parameter i;\n$gdxLoadAll trnsport.gdx",
+                       "Set i;\n$gdxLoadAll trnsport.gdx i", "Set i;\n$gdxLoadAll", "Set i;\n$gdxLoadAll no.gdx"):
+            with self.subTest(source=source), self.assertRaises(OpenGAMSError) as caught:
+                load(source)
+            self.assertEqual(caught.exception.line, 2)
+
     def test_load_without_gdxin(self):
         for src in ("$load a\n", "$gdxin d.gdx\n$gdxin\n$load a\n", "$gdxout o.gdx\n$load a\n"):
             with self.subTest(src=src), self.assertRaises(LexError):
