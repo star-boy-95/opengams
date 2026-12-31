@@ -1150,7 +1150,9 @@ fn withheld(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
         let Some(found) = beside(p, s, claim, left()) else {
             continue;
         };
-        if let Some(mut better) = confirmed(p, s, found, true, left()) {
+        if !falls_short(p, s, &initial.primal, &found.candidate.primal)
+            && let Some(mut better) = confirmed(p, s, found, true, left())
+        {
             better.solver = first.solver.clone();
             return better;
         }
@@ -1253,7 +1255,9 @@ pub(super) fn proven(
     let levels = super::levels(p, &c.primal);
     let claim = super::solution(p, s, copy(c), (7, 4), levels, system.iterations).ok()?;
     let found = beside(p, s, &claim, system.remaining())?;
-    if !as_good(s, &found.candidate.primal, &c.primal) {
+    let initial: Vec<_> = p.cols.iter().map(|v| v.initial).collect();
+    let point = &found.candidate.primal;
+    if !as_good(s, point, &c.primal) || falls_short(p, s, &initial, point) {
         return None;
     }
     let iterations = found.iterations;
@@ -1276,6 +1280,30 @@ pub(super) fn proven(
 fn as_good(s: &Solve, new: &[f64], old: &[f64]) -> bool {
     let sign = if s.maximize { -1. } else { 1. };
     sign * (new[0] - old[0]) <= super::TOL.max(SAME * old[0].abs())
+}
+
+/// Whether the user already had a better plan in the start. Another optimum
+/// far from it may be a true one, but nobody asked for it.
+fn falls_short(p: &Problem, s: &Solve, start: &[f64], new: &[f64]) -> bool {
+    let mut start = start.to_vec();
+    defined(p, &mut start);
+    let inside = |(v, x): (&crate::generate::Column, &f64)| (v.lo..=v.up).contains(x);
+    p.cols.iter().zip(&start).all(inside)
+        && !as_good(s, new, &start)
+        && p.rows.iter().filter(|r| r.sense != "n").all(|r| {
+            let Some([lo, up]) = crate::proof::written_range(p, r, &start) else {
+                return false;
+            };
+            let miss = match r.sense {
+                "l" => up,
+                "g" => -lo,
+                _ => up.max(-lo),
+            };
+            r.evaluate(&start).is_some_and(|at| {
+                let terms = at.gradient.iter().map(|(&j, g)| (g * start[j]).abs());
+                miss <= SAME * terms.sum::<f64>()
+            })
+        })
 }
 
 /// The second value says whether the search confirms the point.
@@ -1356,6 +1384,18 @@ mod tests {
     fn levels(solve: &Value) -> Vec<f64> {
         let each = solve["primal"].as_array().unwrap().iter();
         each.map(|v| v.as_f64().unwrap_or(0.)).collect()
+    }
+
+    /// The equation has two branches. The start is on the cheap one.
+    #[test]
+    fn a_far_optimum_that_is_worse_than_the_start_is_not_confirmed() {
+        let source = "Positive Variables x,y; Variable z; Equations o,b;
+             o.. z =e= 1000*(0.5*x+0.5*y); b.. x+y-0.001*sqr(x-y) =e= 0.002;
+             x.lo=1e-7; y.lo=1e-7; x.up=0.001; x.l=0.00080000008; y.l=0.0012000000799999998;
+             option nlp=auglag, iterlim=250; Model m/all/; Solve m using nlp min z;";
+        let Some(s) = solve(source) else { return };
+        let cost = s["objective"].as_f64().unwrap();
+        assert!(s["model_status"] != 2 || cost < 1.1, "{s}");
     }
 
     /// Costs that end at 0, and with them all slopes of their rows.

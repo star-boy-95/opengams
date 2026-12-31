@@ -1047,7 +1047,14 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
             // Whether IPOPT finds an answer in the end depends on its whole
             // path, so the second turn repeats the first and goes on. On a
             // quadratic model it is quicker from here.
-            let from = if again { start.to_vec() } else { c.primal };
+            let from = if again {
+                // What is done twice counts once, so the path ends where it
+                // would have ended without a pause.
+                system.iterations = 0;
+                start.to_vec()
+            } else {
+                c.primal
+            };
             c = system.polished(p, &from)?;
         }
     }
