@@ -3,10 +3,12 @@
 import unittest
 
 from opengams import _backend, run_gams
+from opengams.solvers.external import HiGHSSolver
 from opengams.solvers.ipopt import IPOPTSolver
 
 HAS_IPOPT = IPOPTSolver().is_available()
 RUST = _backend.select()[1] is not None  # the engine of run_gams here
+HAS_HIGHS = RUST or HiGHSSolver().is_available()  # part of the Rust engine
 
 KNAPSACK = """Set i / 1*40 /; Binary Variables x(i); Variable z; Equations o, c; o.. z =e= sum(i, (17 + mod(ord(i)*7, 23))*x(i));
     c.. sum(i, (17.3 + mod(ord(i)*11, 29))*x(i)) =l= 400; Model m / all /; m.optCr = 0; """
@@ -36,16 +38,18 @@ class LimitTests(unittest.TestCase):
     def test_node_limit(self):
         nodes, both = "Stopped at the node limit", "Node/time limit reached before finding integer solution"
         self.ends(KNAPSACK + "m.nodLim = 1; Solve m using mip max z;", "bnb", (3, 14), nodes, both)
-        self.ends(SPLIT + "m.nodLim = 1; Solve m using mip min z;", "highs", (4, 8), nodes, "HighsModelStatus.kSolutionLimit")
+        if HAS_HIGHS:
+            self.ends(SPLIT + "m.nodLim = 1; Solve m using mip min z;", "highs", (4, 8), nodes, "HighsModelStatus.kSolutionLimit")
         if HAS_IPOPT:
             self.ends(ROUNDED + "m.nodLim = 1; Solve m using miqcp min z;", None, (3, 8), nodes, "Stopped by a limit")
 
     def test_time_limit(self):
         clock, both = "Stopped at the time limit", "Node/time limit reached before finding integer solution"
         self.ends(KNAPSACK + "m.resLim = 0.05; Solve m using mip max z;", "bnb", (3, 14), clock, both)
-        result = self.ends(SPLIT + "m.resLim = 1; Solve m using mip min z;", "highs", (3, 8), clock, "HighsModelStatus.kTimeLimit")
-        # No time is left for the prices, which must not hide the limit
-        self.assertTrue(result.message.endswith("; fixed-model marginals unavailable"), result.message)
+        if HAS_HIGHS:
+            result = self.ends(SPLIT + "m.resLim = 1; Solve m using mip min z;", "highs", (3, 8), clock, "HighsModelStatus.kTimeLimit")
+            # No time is left for the prices, which must not hide the limit
+            self.assertTrue(result.message.endswith("; fixed-model marginals unavailable"), result.message)
 
     def test_iteration_limit(self):
         self.ends(KNAPSACK + "m.iterLim = 5; Solve m using mip max z;", "bnb", (2, 14), "Stopped at the iteration limit",
