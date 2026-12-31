@@ -337,6 +337,7 @@ Usually you need not choose. OpenGAMS takes the first solver in this table that 
 
 - **Give starting values** (`x.l = ...`) near the solution, and bounds that keep `log(x)` or `1/x` away from zero.
 - **Use suitable units.** If values differ by many orders of magnitude, state the large ones in thousands or millions. `.scale` has no effect. The built-in `auglag` often stops with `7 Intermediate Nonoptimal` on models in large units; IPOPT handles more of them, because OpenGAMS rescales the model when IPOPT fails.
+- **Fix one price in an equilibrium model** (`w.fx = 1;`), if only relative prices matter. Without this numeraire every price level is a solution, and OpenGAMS sometimes reports `7 Intermediate Nonoptimal` for a right one. In an `MCP`, the equation paired with the fixed price is then not used. In a `CNS`, or an `NLP` with a dummy objective, set `m.holdfixed = 1;` (`m` is the model) and leave out the equation of one market: by Walras' law it holds by itself. [Tutorial 4](tutorials/04_mcp_equilibrium.md#2-general-equilibrium-with-a-tax) shows an example.
 - **Raise the limits** (`option iterlim`, `option reslim`) if the solver status is 2 or 3.
 
 How IPOPT and `auglag` work together, and how OpenGAMS checks an optimum, is described in the [feature list](FEATURE_SUPPORT.md#how-the-automatic-choice-solves-nonlinear-models).
