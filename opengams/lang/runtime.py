@@ -323,8 +323,8 @@ class GAMSRuntime(Runtime, Loader):
         self.ctx.values_read = program.values_read
         for name in self.cli_options or ():
             if f"gams.{name}" not in program.values_read:
-                raise CallOptionError(f"Unsupported --gams-arg {name!r}. Check the spelling or use "
-                                      f"--gams-arg=--{name}=value for a model parameter.")
+                raise CallOptionError(f"Unsupported --gams-arg {name!r}. This run did not read "
+                                      f"%gams.{name}%. Check the spelling or omit this option for this scenario.")
         self.ctx.names = program.names()
         for low, label in program.labels().items():  # after those of a program that ran before
             self._labels.setdefault(low, label)
@@ -1860,7 +1860,7 @@ class GAMSRuntime(Runtime, Loader):
             filename = stmt.filename or self._gdx.get("gdxout" if stmt.action == "unload" else "gdxin", "")
             if not filename:
                 raise OpenGAMSError(f"execute_{stmt.action} without a file name needs put_utility "
-                                    f"'{'gdxout' if stmt.action == 'unload' else 'gdxin'}' first")
+                                    f"'{'gdxout' if stmt.action == 'unload' else 'gdxin'}' first. Put filenames in quotes.")
             with naming(filename):
                 if stmt.action == "unload":
                     from opengams.gdx.context import unload

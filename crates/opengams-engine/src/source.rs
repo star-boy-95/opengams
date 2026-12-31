@@ -1442,7 +1442,12 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     let lib = (name == "libinclude")
                         .then(|| vars.gams.get("libincdir").map_or("inclib", String::as_str));
                     let Some(path) = files::find(arg, &frame.path, lib, &job.options, false) else {
-                        return Err(fail(&format!("${name} file not found: {arg}")));
+                        let hint = if name == "include" {
+                            r#". Put filenames with spaces in double quotes, e.g. "tax rates.inc"."#
+                        } else {
+                            ""
+                        };
+                        return Err(fail(&format!("${name} file not found: {arg}{hint}")));
                     };
                     let mut args = Vec::new();
                     if name != "include" {

@@ -1176,7 +1176,8 @@ class Preprocessor:
                 self._assume(f"{name!r} is taken to be empty: it is written by code that has not been run")
                 self._emit("")
                 return
-            self._fail(f"${directive} file not found: {name}")
+            hint = '. Put filenames with spaces in double quotes, e.g. "tax rates.inc".' if directive == "include" else ""
+            self._fail(f"${directive} file not found: {name}{hint}")
         if not self.modes.get("recurse") and any(f.path == path for f in self.frames):
             self._fail(f"Circular ${directive} detected: {name}")
         if len(self.frames) >= MAX_INCLUDE_DEPTH:

@@ -131,6 +131,10 @@ class OutputTests(TempDirTest):
         self.assertEqual(code, 0, err)
         for name in ("lo", "limrow", "limcol", "optfile"):
             self.assertIn(f"{name} has no effect", err)
+        self.model.write_text("$ifThen 1==0\nscalar tax /%gams.foo%/;\n$endIf\nscalar x;")
+        code, err = run_cli("run", str(self.model), "--gams-arg=foo=3")
+        self.assertEqual(code, 2)
+        self.assertIn("did not read %gams.foo%", err)
 
     def test_check_overrides_and_warns_about_commands(self):
         self.model.write_text("scalar g /0/; scalar x; x=1/g;")

@@ -728,6 +728,11 @@ def check_sam_for_model(
     if any(issue.code in ("file_not_found", "unreadable_workbook") for issue in report.issues):
         return report
     if report.workbook_type == "manage_bridge" and (model is None or _model_references_global(model, "bridgeFile")):
+        if Path(sam_path).suffix.lower() == ".xls":
+            report.issues.append(SamIssue("error", "bridge_format", "Workbook", Path(sam_path).name,
+                                          message="The MANAGE-WB bridge expects .xlsx.",
+                                          suggestion="Use Save As in Excel to convert it."))
+            report.valid = False
         return report
     if model is not None and _model_references_global(model, "samFile"):
         return report
@@ -774,8 +779,6 @@ def _validate_and_classify_sam(sam_path: Path, project: _ResolvedProject) -> tup
     if not report.valid:
         raise RunnerError(f"Custom SAM workbook failed validation:\n{report.format_text()}")
     if report.workbook_type == "manage_bridge" and _model_references_global(model_dir, "bridgeFile"):
-        if suffix == ".xls":
-            raise RunnerError(f"{sam_path.name}: the MANAGE-WB bridge expects .xlsx. Use Save As in Excel to convert it.")
         return "manage_bridge", report.base_year
     return "model_samFile", None
 

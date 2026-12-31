@@ -256,7 +256,7 @@ impl<'a> Runtime<'a> {
                     0,
                     0,
                     format!(
-                        "Unsupported --gams-arg '{name}'. Check the spelling or use --gams-arg=--{name}=value for a model parameter."
+                        "Unsupported --gams-arg '{name}'. This run did not read %gams.{name}%. Check the spelling or omit this option for this scenario."
                     ),
                 ));
             }

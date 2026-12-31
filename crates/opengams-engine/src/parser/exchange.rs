@@ -9,6 +9,22 @@ impl Parser<'_> {
         let filename = if self.peek().kind == Kind::Text {
             self.next().text
         } else {
+            if action == "unload"
+                && self.tokens[self.pos..]
+                    .windows(2)
+                    .take_while(|pair| {
+                        pair[0].line == self.peek().line && !pair[0].is(",") && !pair[0].is(";")
+                    })
+                    .any(|pair| {
+                        pair[0].text.ends_with('.') && (pair[1].is("gdx") || pair[1].is("ogdx"))
+                    })
+            {
+                return Err(Diagnostic::parse(
+                    token.line,
+                    token.col,
+                    r#"Put the filename in quotes, e.g. execute_unload "tax results.gdx", tax;"#,
+                ));
+            }
             String::new()
         };
         let mut items = Vec::new();

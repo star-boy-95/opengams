@@ -1,4 +1,4 @@
-"""Rebuild the two invented .xls inputs with xlwt 1.3.0. Tests only need the saved files."""
+"""Rebuild the invented .xls inputs with xlwt 1.3.0. Tests only need the saved files."""
 
 from datetime import datetime
 from pathlib import Path
@@ -41,3 +41,12 @@ def make(mac):
 if __name__ == "__main__":
     make(False)
     make(True)
+    book = xlwt.Workbook()
+    sheet = book.add_sheet("S")
+    sheet.write(0, 0, "base")
+    sheet.write(0, 1, 42)
+    for r in range(1, 9):
+        sheet.write(r, 0, f"row{r}")
+        sheet.write(r, 1, xlwt.Formula('IF(1=1,"",7)'))
+    sheet.write(9, 9, 3_000_000, xlwt.easyxf(num_format_str="YYYY-MM-DD"))
+    book.save(str(Path(__file__).with_name("blank-and-date.xls")))
