@@ -61,6 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - After a run in the Rust engine, equations written from Python (`save_ogdx`, GDX) had extra records without any value.
 - If a `Model` statement fails in the Rust engine, the caller no longer finds some of its models declared.
 - `$declareAndLoad` (Rust engine) accepts a set that is its own domain in the file, and domains that are aliases of the universal set.
+- Imported values are no longer lost with the Python engine after `alias` statements without a semicolon between them: `alias(j,jj)` and `alias(k,kk)` on two lines made `k` an alias of `j`, and `$load x` then dropped all records of `x(k)`. A `loop`, `if` or `while` after a table without a semicolon is now an error there, as with the Rust engine; before, the statement was skipped.
 
 ## [0.7.3] - 2026-12-30
 

@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 
 from opengams import _backend, run_gams
-from opengams.errors import EvaluationError, OpenGAMSError
+from opengams.errors import EvaluationError, OpenGAMSError, ParseError
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.model import NA, UNDF, GdxSymbol, is_eps, is_na
 from opengams.lang.runtime import GAMSRuntime
@@ -1288,6 +1288,36 @@ class CompileTimeChecks(unittest.TestCase):
         ):
             with self.subTest(source=source):
                 run_gams(self.HEAD + source)
+
+
+@unittest.skipUnless(RUST, "the Python engine refuses these names")
+class MissingSemicolons(unittest.TestCase):
+    """GAMS ends a statement at the next declaration; nothing may get lost where the ";" is missing."""
+
+    def test_load_after_unterminated_declarations(self):
+        with tempfile.TemporaryDirectory() as folder:
+            gdx = os.path.join(folder, "input.gdx")
+            load = f"\n$gdxin '{gdx}'\n$load x\n$gdxin\nscalar total; total = sum(k, x(k));"
+            run_gams(f"set k /c/; parameter x(k) /c 42/; execute_unload '{gdx}', x;")
+            for text in (
+                "sets i /a/, j /b/, k /c/;\nalias(i,ii)\nalias(j,jj)\nalias(k,kk);\nparameter x(k);",
+                "sets i /a/, j /b/, k /c/;\nalias(i,ii)\nalias(j,jj)\nalias(k,kk)\nparameter x(kk);",
+                "set j /b/\nset k /c/\nalias (j,jj), (k,kk)\nset sub(kk) a subset\nparameter x(k)\nalias(j,j2)",
+                "set j /b/\nset k /c/\nalias(j,jj)\nacronym yes1\nalias(k,kk)\nfile f\nparameter x(kk)\nmodel m /all/",
+            ):
+                with self.subTest(text):
+                    ctx = run_gams(text + load)
+                    self.assertEqual(ctx.params["x"].values, {("c",): 42})
+                    self.assertEqual(ctx.params["total"].values, {(): 42})
+
+    def test_statement_after_an_unterminated_table(self):
+        table = "set i /a/; scalar z /0/;\ntable t(i,*)\n   u\na  1\n"
+        for statement in ("loop(i,z=z+1);", "if(z=0,z=5);", "while(z<3,z=z+1);"):
+            with self.subTest(statement), self.assertRaisesRegex(ParseError, r"line 5.*missing ';' before '\w+'"):
+                run_gams(table + statement)
+        for statement in ("loop(i, z = z + 1);", "loop (i, z = 1);", "for(z = 1 to 3, z = z);"):
+            with self.subTest(statement), self.assertRaisesRegex(ParseError, "line 5"):
+                run_gams(table + statement)
 
 
 if __name__ == "__main__":

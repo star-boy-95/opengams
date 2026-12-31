@@ -486,12 +486,15 @@ impl Parser<'_> {
             if pieces.len() == count {
                 if label.ends_with('.') {
                     prefix = label;
-                } else if label
+                } else if let Some((name, _)) = label
                     .split_once('(')
-                    .is_some_and(|(name, _)| name.ends_with(|c: char| c.is_alphanumeric()))
+                    .filter(|(name, _)| name.ends_with(|c: char| c.is_alphanumeric()))
                 {
                     // Not a label, but a statement such as loop(...).
-                    return Err(fail(EMBEDDED.into()));
+                    return Err(fail(format!(
+                        "missing ';' before {}: the table above has no end",
+                        quoted(name)
+                    )));
                 } else {
                     // A row with no values contributes labels only.
                     let _ = self.table_keys(

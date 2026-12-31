@@ -2966,6 +2966,9 @@ _EQUATION_LIST = re.compile(r"\(([^()]*)\)\s*:\s*([A-Za-z_]\w*)")
 _TABLE_TOKEN_RE = re.compile(_BRACKETS.pattern + r"|(?:'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|[^\s'\"])+")
 
 
+_CALL = re.compile(r"\s*([A-Za-z_]\w*)\s*\(")
+
+
 def _parse_table_body(
     raw: str,
     dim: int,
@@ -3090,6 +3093,8 @@ def _parse_table_body(
                 raise ParseError("Incomplete table row label before a value", line)
             if toks and toks[-1][0].endswith("."):
                 prefix = "".join(text for text, _, _ in toks)
+            elif match := _CALL.match(row_line):  # not a label, but a statement such as loop(...), which would be lost
+                raise ParseError(f"missing ';' before {match[1]!r}: the table above has no end", line)
             elif found is not None:
                 with suppress(ParseError):
                     _split_label_tuple("".join(text for text, _, _ in toks), line, fold, strict=False, found=found)

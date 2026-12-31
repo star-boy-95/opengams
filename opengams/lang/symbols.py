@@ -452,7 +452,7 @@ class SymbolScanner:
         self._table = keyword == "table"
         self._first_name = True
         self._state = "alias" if self._kind == "alias" else "prefix" if keyword in _PREFIXES else "name"
-        self._alias_names = []
+        self._alias_names, self._depth = [], 0
 
     def _scan(self, token: str) -> None:
         getattr(self, f"_in_{self._state}")(token, token.lower())
@@ -576,7 +576,13 @@ class SymbolScanner:
         self._state = "start"
 
     def _in_alias(self, token: str, low: str) -> None:
+        if token in ("(", "[", "{", ")", "]", "}"):
+            self._depth = 1 if token in "([{" else 0
         if _IDENT.match(token):
+            if not self._depth:  # the next statement: the ";" may be missing
+                self._state = "start"
+                self._in_start(token, low)
+                return
             self._alias_names.append(low)
             self.spelled.setdefault(low, token)
         elif token in ";\n)]}" and self._alias_names:
