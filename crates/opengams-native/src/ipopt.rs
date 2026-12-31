@@ -47,7 +47,39 @@ struct Context<'a> {
     seconds: f64,
     iterations: i32,
     regularization: f64,
+    restoration: Option<Restoration>,
     failed: bool,
+}
+
+/// IPOPT can spend the rest of the solve restoring the same infeasible
+/// point. Compare with the start of the interval so small steps accumulate.
+#[derive(Default)]
+struct Restoration {
+    iteration: i32,
+    since: f64,
+    primal: f64,
+    dual: f64,
+}
+
+impl Restoration {
+    fn stalled(&mut self, mode: i32, k: i32, seconds: f64, primal: f64, dual: f64) -> bool {
+        // Only consecutive restoration steps, well away from feasibility.
+        if mode != 1 || !primal.is_finite() || primal < 1e-5 || !dual.is_finite() {
+            *self = Self::default();
+            return false;
+        }
+        if (primal - self.primal).abs() > 1e-8 * self.primal
+            || (dual - self.dual).abs() > 1e-5 * self.dual.abs()
+        {
+            *self = Self {
+                iteration: k,
+                since: seconds,
+                primal,
+                dual,
+            };
+        }
+        seconds - self.since >= 8. && k - self.iteration >= 1000
+    }
 }
 
 // SAFETY invariant shared by the following callbacks: after creation the
@@ -233,11 +265,11 @@ unsafe extern "C" fn hessian(
     }
 }
 unsafe extern "C" fn progress(
-    _: i32,
+    mode: i32,
     k: i32,
     _: f64,
-    _: f64,
-    _: f64,
+    primal: f64,
+    dual: f64,
     _: f64,
     _: f64,
     reg: f64,
@@ -251,7 +283,12 @@ unsafe extern "C" fn progress(
         callback(data, |c| {
             c.iterations = k;
             c.regularization = reg;
-            c.started.elapsed().as_secs_f64() < c.seconds
+            let elapsed = c.started.elapsed().as_secs_f64();
+            elapsed < c.seconds
+                && !c
+                    .restoration
+                    .as_mut()
+                    .is_some_and(|r| r.stalled(mode, k, elapsed, primal, dual))
         })
     }
 }
@@ -450,6 +487,7 @@ pub(super) fn run(
         scratch: vec![0.; n.max(m).max(p.jacobian.len()).max(p.hessian.len())],
         started: Instant::now(),
         seconds: options.seconds,
+        restoration: options.stop_stalled_restoration.then(Restoration::default),
         iterations: 0,
         regularization: 0.,
         failed: false,
@@ -481,4 +519,32 @@ pub(super) fn run(
         iterations: ctx.iterations,
         regularization: ctx.regularization,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Restoration;
+
+    #[test]
+    fn a_stalled_repair_needs_both_time_and_iterations() {
+        let mut r = Restoration::default();
+        assert!(!r.stalled(1, 75, 0.1, 0.002898, 47527.));
+        assert!(!r.stalled(1, 975, 9., 0.002898, 47527.));
+        assert!(r.stalled(1, 1075, 10., 0.002898 - 1e-15, 47526.95));
+        assert!(!r.stalled(0, 1076, 11., 0.002898, 47527.));
+        assert!(!r.stalled(1, 1077, 12., 0.002898, 47527.));
+        assert!(!r.stalled(1, 5077, 13., 0.002898, 47527.));
+    }
+
+    #[test]
+    fn progress_in_either_residual_keeps_the_repair_alive() {
+        let mut r = Restoration::default();
+        for i in 0..20 {
+            let primal = 1. - 2e-9 * f64::from(i);
+            assert!(!r.stalled(1, 1000 * i, f64::from(i), primal, 1.));
+        }
+        assert!(!r.stalled(1, 30_000, 30., 1. - 4e-8, 0.5));
+        assert!(!r.stalled(1, 40_000, 40., 1e-8, 0.5));
+        assert!(!r.stalled(1, 50_000, 50., 1e-8, 0.5));
+    }
 }

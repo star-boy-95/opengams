@@ -39,6 +39,8 @@ pub struct Options {
     pub bound_relax: f64,
     /// Preserve a near-bound point during independent confirmation.
     pub near_bound: bool,
+    /// End a feasibility retry if IPOPT stays in restoration without progress.
+    pub stop_stalled_restoration: bool,
     pub local: bool,
     pub strict: bool,
     pub tol: f64,
@@ -51,6 +53,7 @@ impl Default for Options {
             seconds: 60.,
             bound_relax: 1e-10,
             near_bound: false,
+            stop_stalled_restoration: false,
             local: false,
             strict: false,
             tol: 1e-9,
