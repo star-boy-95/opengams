@@ -14,6 +14,10 @@ use crate::auglag::{ObjectiveScale, ObjectiveUnits, Sizes, change_units};
 const ROUNDS: usize = 200;
 /// A relative move below this one changes no digit that a user reads.
 const SAME: f64 = 1e-6;
+/// Two sums that differ by less are the same up to rounding.
+const EQUAL: f64 = 1e-12;
+/// Levels that differ by less belong to the same optimum.
+const BESIDE: f64 = 1e-2;
 /// Iterations of the second search in balanced units.
 const AGAIN: i32 = 300;
 /// The part of its own size by which rounding may move a price.
@@ -93,6 +97,9 @@ struct Matrix {
     /// Places of the free columns and of the tight rows.
     columns: Vec<usize>,
     rows: Vec<usize>,
+    /// Without any entry, such as a row whose columns are all held. Its price
+    /// has no unit and says nothing about the size of the others.
+    alone: Vec<bool>,
 }
 
 /// Units for every level and price. What a level times a slope times a
@@ -217,20 +224,25 @@ impl Search<'_> {
         let known = columns.iter().map(|&j| at.x[j]);
         let known: Vec<_> = known.chain(rows.iter().map(|&i| at.prices[i])).collect();
         let scale = balance(sizes(&known, &entries), &entries);
+        let mut alone = vec![true; known.len()];
         for (i, j, v) in &mut entries {
             *v *= scale[*i] * scale[*j];
+            (alone[*i], alone[*j]) = (false, false);
         }
         Some(Matrix {
             entries,
             scale,
             columns,
             rows,
+            alone,
         })
     }
 
     fn misfit(&self, at: &Point, k: &Matrix) -> Vec<f64> {
         let columns = k.columns.iter().map(|&j| -at.slopes[j]);
-        let rows = k.rows.iter().map(|&i| -at.values[i]);
+        let alone = &k.alone[k.columns.len()..];
+        let rows = k.rows.iter().zip(alone);
+        let rows = rows.map(|(&i, alone)| if *alone { 0. } else { -at.values[i] });
         let each = columns.chain(rows).zip(&k.scale);
         each.map(|(v, s)| v * s).collect()
     }
@@ -416,7 +428,8 @@ impl Search<'_> {
 
     /// Hold the rows that are missed by more than rounding, and let go the
     /// columns that can move the right way. The search can start there: a
-    /// solver takes what is below its absolute tolerance for feasible.
+    /// solver takes what is below its absolute tolerance for feasible. A row
+    /// that is held already can have lost its columns to their bounds.
     fn tighten(&mut self, at: &Point) -> bool {
         let problem = &self.system.problem;
         let size = terms(&problem.jacobian, &at.jacobian, &at.x, self.tight.len());
@@ -425,22 +438,34 @@ impl Search<'_> {
             .map(|i| {
                 let (v, lo, up) = (at.values[i], problem.row_lower[i], problem.row_upper[i]);
                 let miss = (lo - v).max(0.) - (v - up).max(0.);
-                let real = !self.tight[i] && miss.abs() > SAME * size[i];
-                if real { miss } else { 0. }
+                if miss.abs() > SAME * size[i] {
+                    miss
+                } else {
+                    0.
+                }
             })
             .collect();
+        let mut changed = false;
         for (&[i, j], g) in problem.jacobian.iter().zip(&at.jacobian) {
             let (i, j) = (i as usize, j as usize);
             let fixed = problem.lower[j] == problem.upper[j];
             let helps = self.held[j].is_some_and(|lower| (wanted[i] * g > 0.) == lower);
-            if wanted[i] * g != 0. && !fixed && helps {
+            // Not a second time for a row that was held before.
+            let again = self.tight[i] && self.blocked[j] >= FREED;
+            if wanted[i] * g != 0. && !fixed && helps && !again {
                 self.held[j] = None;
+                if self.tight[i] {
+                    self.blocked[j] = FREED;
+                    changed = true;
+                }
             }
         }
         for (tight, wanted) in self.tight.iter_mut().zip(&wanted) {
-            *tight |= *wanted != 0.;
+            let new = *wanted != 0. && !*tight;
+            *tight |= new;
+            changed |= new;
         }
-        wanted.iter().any(|v| *v != 0.)
+        changed
     }
 
     /// How much of a step fits before a bound or a row is in the way, and
@@ -481,15 +506,49 @@ impl Search<'_> {
         (part, !held.is_empty())
     }
 
+    /// Rows whose price has no digits that count, as where all levels go to
+    /// 0. A price that balances a slope of others, though, is no such price.
+    fn worthless(&self, at: &Point, k: &Matrix, gone: &[bool]) -> Vec<bool> {
+        let mut nothing = vec![false; at.prices.len()];
+        for (&i, gone) in k.rows.iter().zip(&gone[k.columns.len()..]) {
+            nothing[i] = *gone;
+        }
+        let mut all = vec![0f64; at.x.len()];
+        all[0] = 1.;
+        // The part that prices with digits have.
+        let mut rest = all.clone();
+        let slopes = || self.system.problem.jacobian.iter().zip(&at.jacobian);
+        let slopes = || slopes().map(|(&[i, j], g)| (i as usize, j as usize, g));
+        for (i, j, g) in slopes() {
+            let own = (g * at.prices[i]).abs();
+            all[j] += own;
+            rest[j] += if nothing[i] { 0. } else { own };
+        }
+        let mut needed = vec![false; nothing.len()];
+        for (i, j, g) in slopes() {
+            let least = SAME * all[j];
+            needed[i] |= rest[j] > least && (g * at.prices[i]).abs() > least;
+        }
+        let each = nothing.iter().zip(needed);
+        each.map(|(nothing, needed)| *nothing && !needed).collect()
+    }
+
     /// Where the slopes of the rows vanish together no finite prices exist.
     /// They grow until rounding hides it, but they still balance a part of
     /// the slope of some column that is no rounding.
-    fn runs_off(&self, at: &Point, k: &Matrix, step: &[f64], noise: &[f64], gone: &[bool]) -> bool {
+    fn runs_off(
+        &self,
+        at: &Point,
+        k: &Matrix,
+        step: &[f64],
+        noise: &[f64],
+        nothing: &[bool],
+    ) -> bool {
         let n = k.columns.len();
         let mut lost = vec![false; at.prices.len()];
         for (q, &i) in k.rows.iter().enumerate() {
             let moves = step[n + q].abs().max(8. * noise[n + q]) * k.scale[n + q];
-            lost[i] = !gone[n + q] && moves > LOST * at.prices[i].abs();
+            lost[i] = !nothing[i] && moves > LOST * at.prices[i].abs();
         }
         let part = |i: usize, g: f64| (g * at.prices[i]).abs();
         let mut all = vec![0f64; at.x.len()];
@@ -526,7 +585,8 @@ impl Search<'_> {
             let known = k.columns.iter().map(|&j| at.x[j]);
             let known = known.chain(k.rows.iter().map(|&i| at.prices[i]));
             let known: Vec<_> = known.zip(&k.scale).map(|(v, s)| v / s).collect();
-            let least = NOTHING * known.iter().fold(0f64, |a, v| a.max(v.abs()));
+            let sized = known.iter().zip(&k.alone).filter(|(_, alone)| !**alone);
+            let least = NOTHING * sized.fold(0f64, |a, (v, _)| a.max(v.abs()));
             // A level or price that goes to 0 has no size to compare with.
             let gone = |(d, v): (&f64, &f64)| v.abs().max((v + d).abs()) <= least;
             let gone: Vec<_> = step.iter().zip(&known).map(gone).collect();
@@ -568,13 +628,14 @@ impl Search<'_> {
                 if hidden.max(gain(k.columns.len(), &misfit, &step)) > super::TOL.max(digit) {
                     return None;
                 }
-                if factors.negative != k.rows.len() || self.runs_off(&at, &k, &step, &noise, &gone)
+                let nothing = self.worthless(&at, &k, &gone);
+                if factors.negative != k.rows.len()
+                    || self.runs_off(&at, &k, &step, &noise, &nothing)
                 {
                     return None;
                 }
-                // Prices that vanish have no digits that count.
-                for (&i, _) in k.rows.iter().zip(&gone[k.columns.len()..]).filter(|g| *g.1) {
-                    at.prices[i] = 0.;
+                for (price, _) in at.prices.iter_mut().zip(&nothing).filter(|p| *p.1) {
+                    *price = 0.;
                 }
                 // The prices of dependent rows drift with every step. If the
                 // levels stayed, the first ones are the best.
@@ -1276,6 +1337,8 @@ pub(super) fn refined(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> 
     if seconds <= 0. {
         return first;
     }
+    let started = std::time::Instant::now();
+    let left = || seconds - started.elapsed().as_secs_f64();
     let fixed = crate::proof::constant_objective(p);
     if fixed.is_none() && open(&first) {
         return withheld(p, s, first, true, seconds);
@@ -1283,20 +1346,31 @@ pub(super) fn refined(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> 
     if first.model_status != 2 {
         return first;
     }
-    let (mut found, confirmed) = match fixed {
-        Some(fixed) => (super::closest::refined(p, s, first, fixed, seconds), false),
+    let mut found = match fixed {
+        Some(fixed) => super::closest::refined(p, s, first, fixed, seconds),
         None => nearest(p, s, first, seconds),
     };
-    // A row that only defines the objective may miss a value near 0. With a
-    // fixed objective `sharp` decides, which also has Newton's root.
-    let defines = |r: &crate::generate::Row| r.folded.contains(&Step::Column(0));
-    let others = p.rows.iter().filter(|r| r.sense != "n" && !defines(r));
-    let rough = !confirmed && !super::is_fixed(p) && newton::unmet(p, &found.primal, others);
-    if rough {
+    // With a fixed objective `sharp` decides, which also has Newton's root.
+    if !super::is_fixed(p) && off(p, &found.primal) {
         (found.model_status, found.solve_status) = (7, 4);
         found.message = newton::ROUGH.into();
+        if fixed.is_none() {
+            found = withheld(p, s, found, true, left());
+        }
+    } else if fixed.is_none()
+        && let Some(better) = from_start(p, s, &found, left())
+    {
+        return better;
     }
     found
+}
+
+/// Whether the point misses a row by more than a thousandth of its terms. A
+/// row that only defines the objective may miss a value near 0.
+fn off(p: &Problem, x: &[f64]) -> bool {
+    let defines = |r: &crate::generate::Row| r.folded.contains(&Step::Column(0));
+    let others = p.rows.iter().filter(|r| r.sense != "n" && !defines(r));
+    newton::unmet(p, x, others)
 }
 
 /// A search that ended without a verdict, but not by the limit on time.
@@ -1335,7 +1409,7 @@ fn withheld(p: &Problem, s: &Solve, first: Solution, last: bool, seconds: f64) -
         let point = &found.candidate.primal;
         let far = std::ptr::eq(claim, &initial) && !last && !beside_start(point, &initial.primal);
         if !far
-            && !falls_short(p, s, &initial.primal, point)
+            && !falls_short(p, s, &found.candidate)
             && let Some(mut better) = confirmed(p, s, found, true, left())
         {
             better.solver = first.solver.clone();
@@ -1356,11 +1430,12 @@ fn confirmed(p: &Problem, s: &Solve, found: Found, strict: bool, seconds: f64) -
         Asked {
             brief: true,
             strict,
+            moved: false,
         },
         seconds,
     );
     let (c, levels) = quick.or_else(|| {
-        let left = seconds - started.elapsed().as_secs_f64();
+        let left = (seconds - started.elapsed().as_secs_f64()).max(0.);
         checked(
             p,
             s,
@@ -1368,12 +1443,18 @@ fn confirmed(p: &Problem, s: &Solve, found: Found, strict: bool, seconds: f64) -
             Asked {
                 brief: false,
                 strict,
+                moved: false,
             },
             left,
         )
     })?;
     let better = super::solution(p, s, c, (2, 1), levels, iterations).ok()?;
-    super::quadratic::supports(p, &better).then_some(better)
+    holds(p, &better).then_some(better)
+}
+
+/// What every point has to show before it takes the place of another one.
+fn holds(p: &Problem, better: &Solution) -> bool {
+    !off(p, &better.primal) && super::quadratic::supports(p, better)
 }
 
 /// How much a check has to show.
@@ -1383,6 +1464,8 @@ struct Asked {
     brief: bool,
     /// Not even a flat direction. A solver has not accepted the point.
     strict: bool,
+    /// The point is already one to which an earlier check has led.
+    moved: bool,
 }
 
 fn checked(
@@ -1407,7 +1490,27 @@ fn checked(
         && let Ok((2, 1, levels)) = system.verify(p, &mut c, None)
         && !(asked.strict && system.weak)
     {
-        return Some((c, levels));
+        let mut each = c.primal.iter().zip(&exact.primal).skip(1);
+        if each.all(|(a, b)| near(*a, *b)) {
+            return Some((c, levels));
+        }
+        // The check ended somewhere else. That is a better optimum if the
+        // search ends there too. Otherwise the point is only better by what
+        // it misses, which absolute tolerances allow.
+        if !asked.moved
+            && let Ok(claim) = super::solution(p, s, c, (7, 4), levels, system.iterations)
+            && let Some(other) = beside(p, s, &claim, system.remaining())
+            && !as_good(p, s, &exact, &other.candidate.primal)
+            && let Some(better) = {
+                let asked = Asked {
+                    moved: true,
+                    ..asked
+                };
+                checked(p, s, other.candidate, asked, system.remaining())
+            }
+        {
+            return Some(better);
+        }
     }
     let own = in_own_units(p, s, &exact, asked, system.remaining());
     own.then(|| {
@@ -1440,9 +1543,9 @@ pub(super) fn proven(
     let levels = super::levels(p, &c.primal);
     let claim = super::solution(p, s, copy(c), (7, 4), levels, system.iterations).ok()?;
     let found = beside(p, s, &claim, system.remaining())?;
-    let initial: Vec<_> = p.cols.iter().map(|v| v.initial).collect();
-    let point = &found.candidate.primal;
-    if !as_good(s, point, &c.primal) || falls_short(p, s, &initial, point) {
+    if !as_good(p, s, &found.candidate, &c.primal) && !off(p, &c.primal)
+        || falls_short(p, s, &found.candidate)
+    {
         return None;
     }
     let iterations = found.iterations;
@@ -1453,18 +1556,81 @@ pub(super) fn proven(
         Asked {
             brief: true,
             strict: true,
+            moved: false,
         },
         system.remaining(),
     )?;
     let better = super::solution(p, s, copy(&c), (2, 1), levels.clone(), iterations).ok()?;
     system.iterations = iterations;
-    super::quadratic::supports(p, &better).then_some((c, levels))
+    holds(p, &better).then_some((c, levels))
 }
 
-/// The search may not end at another optimum that is worse.
-fn as_good(s: &Solve, new: &[f64], old: &[f64]) -> bool {
+/// The same number, measured by its own size.
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() <= SAME * a.abs().max(b.abs())
+}
+
+/// The search may not end at another optimum that is worse. In a tiny unit,
+/// or beside a constant of 1e10, no usual limit shows that. So it may only
+/// be behind by what the other point owes to what it misses.
+fn as_good(p: &Problem, s: &Solve, new: &Candidate, old: &[f64]) -> bool {
+    let mut old = old.to_vec();
+    defined(p, &mut old);
     let sign = if s.maximize { -1. } else { 1. };
-    sign * (new[0] - old[0]) <= super::TOL.max(SAME * old[0].abs())
+    let gain = sign * (new.primal[0] - old[0]);
+    let size = new.primal[0].abs().max(old[0].abs());
+    let digits = EQUAL * size.max(parts(p, &old));
+    if gain <= digits {
+        return true;
+    }
+    // The prices of rows that repeat each other can be of any size. They
+    // count without a limit only beside the same optimum, or if a row is
+    // really missed.
+    let mut pairs = new.primal.iter().zip(&old).skip(1);
+    let beside = pairs.all(|(a, b)| (a - b).abs() <= BESIDE * a.abs().max(b.abs()));
+    let limit = if !beside && meets(p, &old, newton::ROUGHLY) {
+        super::TOL.max(SAME * size)
+    } else {
+        f64::INFINITY
+    };
+    gain <= limit && gain <= 2. * owed(p, new, &old) + digits
+}
+
+/// The size of the terms whose sum is the objective. A profit of 1e-13 can be
+/// the difference of two flows of 1e-4, and has only their digits.
+fn parts(p: &Problem, x: &[f64]) -> f64 {
+    let Some(scale) = ObjectiveScale::divided(p, 1.) else {
+        return 0.;
+    };
+    let at = p.rows[scale.row].with_all_slopes(x, |_| {});
+    let terms = at.map_or(0., |at| {
+        let each = at.gradient.iter().filter(|(j, _)| **j != 0);
+        each.map(|(&j, g)| (g * x[j]).abs()).sum()
+    });
+    terms / scale.coef().abs()
+}
+
+/// What a point gains by what it misses, at the prices of the optimum.
+fn owed(p: &Problem, c: &Candidate, x: &[f64]) -> f64 {
+    let rows = p.rows.iter().filter(|r| r.sense != "n");
+    let rows = rows.zip(&c.multipliers).filter(|(_, m)| **m != 0.);
+    let rows = rows.map(|(r, m)| m.abs() * missed(p, r, x).unwrap_or(0.));
+    let duals = c.lower_dual.iter().zip(&c.upper_dual);
+    let sides = p.cols.iter().zip(x).zip(duals).skip(1);
+    let sides = sides
+        .map(|((v, x), (lo, up))| lo.abs() * (v.lo - x).max(0.) + up.abs() * (x - v.up).max(0.));
+    rows.chain(sides).sum()
+}
+
+/// How far a point is on the wrong side of a row.
+fn missed(p: &Problem, r: &crate::generate::Row, x: &[f64]) -> Option<f64> {
+    let [lo, up] = crate::proof::written_range(p, r, x)?;
+    let miss = match r.sense {
+        "l" => up,
+        "g" => -lo,
+        _ => up.max(-lo),
+    };
+    Some(miss.max(0.))
 }
 
 /// Whether the levels are a tenth off the start or less, on average. A few
@@ -1478,51 +1644,81 @@ fn beside_start(x: &[f64], start: &[f64]) -> bool {
     each.map(change).sum::<f64>() <= 0.1 * x.len() as f64
 }
 
-/// Whether the user already had a better plan in the start. Another optimum
-/// far from it may be a true one, but nobody asked for it.
-fn falls_short(p: &Problem, s: &Solve, start: &[f64], new: &[f64]) -> bool {
-    let mut start = start.to_vec();
-    defined(p, &mut start);
-    let inside = |(v, x): (&crate::generate::Column, &f64)| (v.lo..=v.up).contains(x);
-    p.cols.iter().zip(&start).all(inside)
-        && !as_good(s, new, &start)
-        && p.rows.iter().filter(|r| r.sense != "n").all(|r| {
-            let Some([lo, up]) = crate::proof::written_range(p, r, &start) else {
-                return false;
-            };
-            let miss = match r.sense {
-                "l" => up,
-                "g" => -lo,
-                _ => up.max(-lo),
-            };
-            r.evaluate(&start).is_some_and(|at| {
-                let terms = at.gradient.iter().map(|(&j, g)| (g * start[j]).abs());
-                miss <= SAME * terms.sum::<f64>()
-            })
-        })
+/// Whether every row holds up to this part of its own terms.
+fn meets(p: &Problem, x: &[f64], part: f64) -> bool {
+    p.rows.iter().filter(|r| r.sense != "n").all(|r| {
+        let terms = r.with_all_slopes(x, |_| {}).map(|at| {
+            let each = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
+            each.sum::<f64>()
+        });
+        let miss = missed(p, r, x);
+        miss.zip(terms).is_some_and(|(m, all)| m <= part * all)
+    })
 }
 
-/// The second value says whether the search confirms the point.
-fn nearest(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> (Solution, bool) {
+/// The start of the user, if it is a plan that meets everything.
+fn plan(p: &Problem) -> Option<Vec<f64>> {
+    let mut start: Vec<_> = p.cols.iter().map(|v| v.initial).collect();
+    defined(p, &mut start);
+    let inside = |(v, x): (&crate::generate::Column, &f64)| (v.lo..=v.up).contains(x);
+    (p.cols.iter().zip(&start).all(inside) && meets(p, &start, SAME)).then_some(start)
+}
+
+/// Whether the user already had a better plan in the start. Another optimum
+/// far from it may be a true one, but nobody asked for it.
+fn falls_short(p: &Problem, s: &Solve, new: &Candidate) -> bool {
+    plan(p).is_some_and(|start| !as_good(p, s, new, &start))
+}
+
+/// The optimum beside the start, if the start was better than the end of the
+/// search. In a tiny unit a solver can stop anywhere, also behind it.
+fn from_start(p: &Problem, s: &Solve, found: &Solution, seconds: f64) -> Option<Solution> {
+    let started = std::time::Instant::now();
+    let start = plan(p)?;
+    let mut end = found.primal.clone();
+    defined(p, &mut end);
+    let sign = if s.maximize { -1. } else { 1. };
+    let size = end[0].abs().max(start[0].abs());
+    if sign * (end[0] - start[0]) <= IDLE * size || seconds <= 0. {
+        return None;
+    }
+    let claim = Solution {
+        primal: start,
+        iterations: found.iterations,
+        ..Default::default()
+    };
+    let other = beside(p, s, &claim, seconds)?;
+    if falls_short(p, s, &other.candidate) {
+        return None;
+    }
+    let left = seconds - started.elapsed().as_secs_f64();
+    let mut better = confirmed(p, s, other, true, left.max(0.))?;
+    better.solver = found.solver.clone();
+    Some(better)
+}
+
+/// The exact optimum beside an accepted one, if the check covers it.
+fn nearest(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
+    let started = std::time::Instant::now();
+    let left = || seconds - started.elapsed().as_secs_f64();
     let Some(mut found) = beside(p, s, &first, seconds) else {
-        return (first, false);
+        return first;
     };
     // Of several equally good solutions the first one stays: these columns
     // keep their levels, and the others are searched again. That point is
-    // as good if no slope speaks against a level that was kept.
-    let same = |j: usize| {
-        let (new, old) = (found.candidate.primal[j], first.primal[j]);
-        (new - old).abs() <= SAME * new.abs().max(old.abs())
-    };
+    // as good if no slope speaks against a level that was kept. An equation
+    // can also determine a level that weighs nothing.
+    let same = |j: usize| near(found.candidate.primal[j], first.primal[j]);
     let kept = (1..p.cols.len()).filter(|&j| found.idle[j] && !same(j));
     let kept: Vec<_> = kept.collect();
-    if !kept.is_empty() {
+    if !kept.is_empty() && left() > 0. {
         let mut q = p.clone();
         for &j in &kept {
             (q.cols[j].lo, q.cols[j].up) = (first.primal[j], first.primal[j]);
         }
-        if let Some(other) = beside(&q, s, &first, seconds)
+        if let Some(other) = beside(&q, s, &first, left())
             && kept.iter().all(|&j| other.idle[j])
+            && (meets(p, &other.candidate.primal, SAME) || !meets(p, &found.candidate.primal, SAME))
         {
             found = other;
         }
@@ -1545,11 +1741,12 @@ fn nearest(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> (Solution, 
         (new - old).abs() <= SAME * unit
     });
     let same: Vec<_> = same.collect();
-    if same.iter().skip(1).all(|same| *same) {
-        return (first, true);
+    if same.iter().skip(1).all(|same| *same) && !off(p, &first.primal) {
+        return first;
     }
-    if !as_good(s, &found.candidate.primal, &first.primal) {
-        return (first, false);
+    // A first point that misses an equation has no objective to defend.
+    if !as_good(p, s, &found.candidate, &first.primal) && !off(p, &first.primal) {
+        return first;
     }
     // A cost of 0 is a sum of rounding at the first point. If only such
     // defined quantities change, by less than the check can see, its verdict
@@ -1561,19 +1758,19 @@ fn nearest(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> (Solution, 
         *same || *linear && near
     });
     let point = defined.then(|| (copy(&found.candidate), found.iterations));
-    let better = confirmed(p, s, found, false, seconds.min(LONGER));
+    let better = confirmed(p, s, found, false, left().clamp(0., LONGER));
     let Some(mut better) = better.or_else(|| {
         let (c, iterations) = point.filter(|(c, _)| stated(p, s, &c.primal))?;
         let levels = super::levels(p, &c.primal);
         let better = super::solution(p, s, c, (2, 1), levels, iterations).ok()?;
-        super::quadratic::supports(p, &better).then_some(better)
+        holds(p, &better).then_some(better)
     }) else {
-        return (first, false);
+        return first;
     };
     better.solver = first.solver.clone();
     better.message = first.message.clone();
     better.degenerate = first.degenerate;
-    (better, true)
+    better
 }
 
 #[cfg(test)]
@@ -2121,6 +2318,138 @@ mod tests {
                 let ratio = share[0] * share[3 * i + j] / (share[3 * i] * share[j]);
                 assert!((ratio - 1.).abs() < 1e-6, "{unit:e}: {share:?}");
             }
+        }
+    }
+
+    fn compare(models: &[(&str, &[f64])]) {
+        for solver in ["", "option nlp=ipopt;", "option nlp=auglag;"] {
+            for (source, right) in models {
+                let source = source.replace("solve", &format!("{solver} solve"));
+                let Some(s) = solve(&source) else { return };
+                // A named solver may leave them open.
+                if s["model_status"] != 2 && !solver.is_empty() {
+                    continue;
+                }
+                let x = levels(&s);
+                let each = x.iter().zip(*right);
+                let near = each.into_iter().all(|(x, r)| super::near(x / r, 1.));
+                assert!(near, "{source}: {right:?} {s}");
+            }
+        }
+    }
+
+    /// In a tiny unit every difference of the objective is below the
+    /// absolute tolerance, and beside a constant of 1e10 below any relative
+    /// one. A better optimum stays all the same.
+    #[test]
+    fn a_worse_optimum_does_not_replace_a_better_one_in_any_unit() {
+        for unit in ["1", "1e-6", "1e-9", "1e10+1e3"] {
+            for solver in ["auglag", "ipopt"] {
+                let source = format!(
+                    "variables z,q,x; equations o,h; h.. q=e=sqr(sqr(x)-1)+0.25*x; o.. z=e={unit}*q;
+                     x.l=-0.75; q.l=0.0039; x.lo=-20; x.up=20; model m/all/; option nlp={solver};
+                     solve m using nlp min z;"
+                );
+                let Some(s) = solve(&source) else { return };
+                assert_eq!(s["model_status"], 2, "{unit}: {s}");
+                let x = levels(&s);
+                assert!((x[1] + 0.253791).abs() < 1e-5, "{unit} {solver}: {s}");
+            }
+        }
+    }
+
+    /// These levels follow from the equations alone. The usual check forgives
+    /// more than all of them, and with a large price another level seems
+    /// better: a neighbour, a bound, or the other root of a square.
+    #[test]
+    fn tiny_levels_that_equations_determine_are_right_or_open() {
+        compare(&[
+            (
+                "variables z,x,y; equations o,a,b; x.lo=6e-8; x.l=2e-7; y.lo=2.5e4; y.l=7.5e4;
+                 o.. z=e=7e10*x-1e4*y; a.. sqr(x)=e=1.69e-14; b.. sqr(y)=e=2.5e9; model m/all/;
+                 solve m using nlp max z;",
+                &[-499990900., 1.3e-7, 5e4],
+            ),
+            (
+                "variables z,x,y; equations o,a,b; x.lo=2e-16; x.l=2e-7; y.lo=1e-10; y.l=2e-7;
+                 o.. z=e=5e9*x+y; a.. sqr(x)=e=4e-20; b.. power(y,3)+y*4e-20=e=1.6e-29;
+                 model m/all/; solve m using nlp min z;",
+                &[1.0000000002, 2e-10, 2e-10],
+            ),
+            (
+                "variables z,x,y; equations o,a,b; x.lo=7e-10; x.l=7e-5; y.lo=1.5e-11; y.l=3e-11;
+                 o.. z=e=-1e6*x-2e13*y; a.. 1e7*x=e=1; b.. sqr(y)=e=9e-22; model m/all/;
+                 solve m using nlp max z;",
+                &[-600.1, 1e-7, 3e-11],
+            ),
+        ]);
+    }
+
+    /// The end of a search can owe its better objective to a budget that it
+    /// exceeds in the last digits. The exact plan counts, also where the
+    /// objective is near 0 and shows no size of its own.
+    #[test]
+    fn a_budget_that_is_exceeded_does_not_defend_a_rough_plan() {
+        for solver in ["ipopt", "auglag"] {
+            let source = format!(
+                "variables z,x,y; equations o,c; x.lo=4e-11; x.l=0.08; y.lo=8e-9; y.l=16;
+                 o.. z=e=1000*(log(x/0.04)+1e-4*log(y/8)); c.. 100*x+5e-5*y=l=4.0004;
+                 model m/all/; option nlp={solver}; solve m using nlp max z;"
+            );
+            let Some(s) = solve(&source) else { return };
+            assert_eq!(s["model_status"], 2, "{s}");
+            let x = levels(&s);
+            assert!(super::near(x[1], 0.04) && super::near(x[2], 8.), "{s}");
+        }
+    }
+
+    /// The start is a plan that spends less, and still better than where the
+    /// solver stops in this unit. The search from the start counts then.
+    #[test]
+    fn a_plan_that_is_worse_than_the_start_is_searched_again() {
+        for unit in ["1", "1e-9"] {
+            let source = format!(
+                "variables z,x,y,v; equations o,c; x.lo=3e-16; x.l=3e-7; y.lo=1.7e-17; y.l=8e-9;
+                 v.lo=2e-18; v.l=1.2e-9; o.. z=e={unit}*(3e-7/x+9.6e-22/y+3.6e-15/v);
+                 c.. 1e5*x+1.25e-7*y+30*v=l=0.030000108; model m/all/; solve m using nlp min z;"
+            );
+            let Some(s) = solve(&source) else { return };
+            assert_eq!(s["model_status"], 2, "{unit}: {s}");
+            let (x, unit) = (levels(&s), unit.parse::<f64>().unwrap());
+            assert!((x[0] / unit - 1.).abs() < 1e-6, "{unit}: {s}");
+        }
+    }
+
+    /// All slopes of a cube vanish beside 1e-10. Its terms still show that
+    /// the equation holds to the last digit.
+    #[test]
+    fn a_row_of_tiny_slopes_is_measured_by_its_terms() {
+        let source = "variables z,x,y; equations o,a,b; x.lo=4e-16; x.l=4e-10; y.l=2e-12;
+             o.. z=e=1e15*x+1e17*y; a.. power(x,3)+x*1.6e-19=e=1.28e-28;
+             b.. power(y,3)+y*4e-24=e=1.6e-35; model m/all/; solve m using nlp min z;";
+        let Some(s) = solve(source) else { return };
+        assert_eq!(s["model_status"], 2, "{s}");
+        let x = levels(&s);
+        assert!(super::near(x[1], 4e-10) && super::near(x[2], 2e-12), "{s}");
+    }
+
+    /// At x = y = 0 the rows have no slope left, but the objective has one.
+    /// Next to that point a unit of 1e-100 would hide it.
+    #[test]
+    fn a_slope_that_no_price_balances_is_no_optimum() {
+        for solver in ["ipopt", "auglag"] {
+            let source = format!(
+                "variables z,x,y,v,w,p,q; equations o,a,b,c,d,e,f,g; positive variable p;
+                 q.lo=-1e-4; x.l=1.5; y.l=7800; v.l=0.016; w.l=-1.3; p.l=8e-7; q.l=1e-6;
+                 o.. z=e=0.8*sqr(v/0.01-1.1)+0.9*sqr(w-2)+1.6*sqr(x-0.9)+1.8*y/1e4
+                     +1.8*sqr(p/1e-4-1.3)+2.8*sqr(q/1e-4-1.6);
+                 a.. sqr(x-y/1e4)=e=0; b.. x*(x-y/1e4)=e=0; c.. sqr(x)-sqr(y/1e4)=e=0;
+                 d.. v*w/0.01=e=0; e.. sqr(p/1e-4)*q/1e-4=e=0;
+                 f.. p*q/1e-8*(p+q)/1e-4=e=0; g.. p/1e-4*sqr(q/1e-4)=e=0;
+                 model m/all/; option nlp={solver}; solve m using nlp min z;"
+            );
+            let Some(s) = solve(&source) else { return };
+            assert_ne!(s["model_status"], 2, "{s}");
         }
     }
 

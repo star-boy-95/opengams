@@ -928,9 +928,10 @@ mod tests {
 
     #[test]
     fn a_small_difference_in_loss_does_not_displace_the_original_fit() {
-        // The direct start gives 1.1514515913. Comparing after that search
-        // used to discard the original 1.1514502247 within the allowance
-        // for residuals. Keep the confirmed point from the original start.
+        // The fit for the best a and c, as a function of v alone, has its
+        // minimum of 1.1514515913 near v = -2. A solver ends at 1.1514502247,
+        // which is below it only by the residuals that it allows. Both are
+        // the fit from the original start.
         let source = "set t/1*12/; parameter q(t),d(t) /1 0.085245, 2 0.244935, 3 0.583686,
              4 0.86489, 5 0.83294, 6 0.535029, 7 0.268507, 8 0.056262, 9 0.012483,
              10 0.001587, 11 0.000119, 12 8e-6/; q(t)=0.3+0.45*(ord(t)-1);
@@ -946,7 +947,8 @@ mod tests {
         let s = &out["solves"][0];
         assert_eq!(s["model_status"], 2, "{out}");
         assert_eq!(s["solve_status"], 1);
-        assert!(s["objective"].as_f64().unwrap() < 1.1514503, "{out}");
+        let loss = s["objective"].as_f64().unwrap();
+        assert!((loss - 1.1514515913).abs() < 2e-6, "{out}");
     }
 
     #[test]

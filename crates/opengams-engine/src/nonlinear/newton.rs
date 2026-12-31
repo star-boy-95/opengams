@@ -874,7 +874,7 @@ pub(crate) fn rough<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &
 /// level. The noise around 0 in `x =g= 0` is all of its terms, but no error.
 pub(crate) fn unmet<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &'a Row>) -> bool {
     let asked = |r: &Row, x: &[f64]| {
-        r.evaluate(x).map_or(0., |at| {
+        r.with_all_slopes(x, |_| {}).map_or(0., |at| {
             let free = |j: usize| p.cols[j].lo != p.cols[j].up;
             let terms = at.gradient.iter().filter(|(j, _)| free(**j));
             let terms = terms.map(|(&j, g)| -g * x[j]);
@@ -899,10 +899,15 @@ pub(crate) fn unmet<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &
     // How far a point leaves its bounds shows the noise of the solver. Levels
     // that close to a bound are on it. Beside a flow of 1e8 that noise can be
     // more than all of a small quantity, so a bound other than 0 also needs
-    // its first digits.
+    // its first digits. The levels inside their bounds count: with x at least
+    // 1e-11 the equation sqr(x) =e= 4e-22 does not hold at -2e-11.
     let sides = || p.cols.iter().zip(x);
     let noise = sides().fold(0f64, |a, (v, x)| a.max(v.lo - x).max(x - v.up));
-    let on_bounds: Vec<_> = sides()
+    let inside: Vec<_> = sides().map(|(v, x)| x.max(v.lo).min(v.up)).collect();
+    let on_bounds: Vec<_> = p
+        .cols
+        .iter()
+        .zip(&inside)
         .map(|(v, &x)| {
             let near = |bound: f64| {
                 let off = (x - bound).abs();
@@ -915,7 +920,7 @@ pub(crate) fn unmet<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &
     coarse(p, x)
         && rows
             .into_iter()
-            .any(|r| missed(r, x) && (noise == 0. || missed(r, &on_bounds)))
+            .any(|r| missed(r, &inside) && (noise == 0. || missed(r, &on_bounds)))
 }
 
 fn misses(p: &Problem, r: &Row, x: &[f64], misfit: impl Fn([f64; 2]) -> f64) -> bool {
@@ -924,7 +929,7 @@ fn misses(p: &Problem, r: &Row, x: &[f64], misfit: impl Fn([f64; 2]) -> f64) -> 
     let Some(range) = crate::proof::written_range(p, r, x) else {
         return false;
     };
-    r.evaluate(x)
+    r.with_all_slopes(x, |_| {})
         .is_some_and(|at| rough_by(x, &at, range, misfit(range)))
 }
 
