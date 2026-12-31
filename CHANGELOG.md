@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **The option `dependency_detector` of IPOPT is refused with a message in both engines.** IPOPT 3.14 can write outside its memory with it, which ends the program without a result.
+- **A file `ipopt.opt` in the current folder no longer changes a solve in the Python engine.** IPOPT read it without a message, although OpenGAMS says that it reads no solver option files. The Rust engine never read it. Use `ipopt_options` in Python instead.
 - **A crash in a solver library no longer takes your finished work with it (Rust engine).** The message names the solve, the model and its line, and says what helps. The listing up to that solve, the GDX files and the put files are kept, also the text of put files that were still open. The exit code is 2.
 - **`resLim` now holds if a solver does not look at the clock (Rust engine).** Such a solve is given up at the latest 10 to 60 seconds after `resLim`, with solver status 3 and model status 14, and the program goes on. This also holds for solves in the background. Before, such a program never ended.
 - **Integer models with coefficients of very different size (Rust engine).** Two faults of HiGHS 1.16.1 are corrected in `opengams-fast`: a very large coefficient could crash the engine or lead to a wrong value in the search, and rounding could keep the presolve at work without end. The Python engine uses `highspy`, which still has both.

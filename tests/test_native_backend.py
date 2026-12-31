@@ -1539,6 +1539,21 @@ class PythonModels(unittest.TestCase):
                 result = opengams.solve_problem(replace(problem, options={**problem.options, "ipopt_options": {"dependency_detector": "none"}}))
                 self.assertAlmostEqual(result.objective_value, 0)
 
+    def test_an_ipopt_opt_in_the_current_folder_is_not_read(self):
+        source = "option nlp = ipopt; Variable x, z; Equation e; e.. z =e= exp(x) - 2*x; Model m /e/; Solve m using nlp min z;"
+        before = os.getcwd()
+        with tempfile.TemporaryDirectory() as folder:
+            try:
+                os.chdir(folder)
+                for text in ("max_iter 0\n", "nosuch 1\n"):
+                    Path("ipopt.opt").write_text(text, encoding="utf-8")
+                    for mode in ("python", "rust"):
+                        with self.subTest(text=text, mode=mode), backend(mode):
+                            result = opengams.run_gams(source).solves[0].result
+                            self.assertEqual((result.solve_status, result.model_status), (1, 2))
+            finally:
+                os.chdir(before)
+
     def test_a_flat_point_is_marked(self):
         for power, flat in ((2, False), (4, True)):
             source = f"Variable x, z; Equation e; e.. z =e= power(x, {power}); Model m /e/; Solve m using nlp min z;"

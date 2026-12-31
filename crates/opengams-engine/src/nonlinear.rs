@@ -167,7 +167,6 @@ fn stops_early(p: &Problem) -> bool {
     p.ipopt.iter().any(limit)
 }
 
-/// The options in the form of IPOPT. None if it has none for a value.
 /// IPOPT 3.14 writes outside its memory with this option.
 fn crashes((name, value): &(String, serde_json::Value)) -> bool {
     let name = name.rsplit('.').next().unwrap_or_default();
@@ -177,6 +176,7 @@ fn crashes((name, value): &(String, serde_json::Value)) -> bool {
             .is_some_and(|v| v.eq_ignore_ascii_case("none"))
 }
 
+/// The options in the form of IPOPT. None if it has none for a value.
 fn settings(options: &[(String, serde_json::Value)]) -> Option<Vec<(CString, ipopt::Setting)>> {
     use serde_json::Value;
     let convert = |(name, value): &(String, Value)| {
