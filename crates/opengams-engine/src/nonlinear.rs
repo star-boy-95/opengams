@@ -993,14 +993,19 @@ pub(crate) fn solve_from(
     })
 }
 
+/// Iterations of the first search before another one has its turn.
+const PAUSE: i32 = 3000;
+
 fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Result<Solution> {
     let table = (!stops_early(p))
         .then(|| separable::Table::new(p, system))
         .flatten();
     let whole = system.limit;
-    if table.is_some() && system.graph.quadratic() {
-        // Leave time for the search that suits a table.
-        system.limit.iterations = system.limit.iterations.min(3000);
+    let paused = !stops_early(p) && (table.is_none() || system.graph.quadratic());
+    if paused {
+        // Leave time for the search that suits a table, or for one in the
+        // units of the quantities.
+        system.limit.iterations = system.limit.iterations.min(PAUSE);
         system.limit.seconds *= 0.8;
     }
     system.hand_over = !stops_early(p);
@@ -1012,6 +1017,26 @@ fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Resul
             (c, found) = (better, Some(levels));
         } else {
             c = system.polished(p, start)?;
+        }
+    }
+    let part = system.limit;
+    let longer = ipopt::Options {
+        iterations: whole.iterations,
+        ..part
+    };
+    for next in [longer, whole] {
+        if !paused || table.is_some() || !matches!(c.status, -1 | -4 | -5) {
+            break;
+        }
+        system.limit = whole;
+        if let Some((better, levels)) = exact::proven(p, s, system, &c) {
+            (c, found) = (better, Some(levels));
+            break;
+        }
+        system.limit = next;
+        if system.remaining() > 0. && system.iterations < next.iterations {
+            let start = c.primal;
+            c = system.polished(p, &start)?;
         }
     }
     // IPOPT can stop at an infeasible point only because a large offset
