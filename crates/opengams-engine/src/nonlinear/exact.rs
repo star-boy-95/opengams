@@ -70,6 +70,8 @@ struct Search<'a> {
     /// The row that only defines the objective, and its price, which is
     /// the same everywhere.
     definition: Option<(usize, f64)>,
+    /// Columns that only a report asks for, with an equation of their own.
+    report: Vec<bool>,
     /// Whether the search only crept on, as another one would.
     endless: bool,
 }
@@ -765,7 +767,9 @@ impl Search<'_> {
     /// Rows that only define a quantity for a report have the price 0. A
     /// solver leaves some rounding there, which says nothing about units.
     /// A column inside its bounds needs two rows with a price, or none.
-    fn without_price(&self, x: &[f64], prices: &mut [f64]) {
+    /// Its equation determines such a quantity.
+    fn without_price(&mut self, x: &[f64], prices: &mut [f64]) {
+        self.report = vec![false; x.len()];
         let problem = &self.system.problem;
         let inside = |j: usize| {
             let room = (x[j] - problem.lower[j]).min(problem.upper[j] - x[j]);
@@ -786,6 +790,7 @@ impl Search<'_> {
             }
             for &i in rows[j].iter().filter(|&&i| !gone[i]) {
                 prices[i] = 0.;
+                self.report[j] = problem.row_lower[i] == problem.row_upper[i];
                 open.extend(&columns[i]);
             }
             for &i in &rows[j] {
@@ -858,6 +863,7 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
         tight: Vec::new(),
         unit: Vec::new(),
         blocked: Vec::new(),
+        report: Vec::new(),
         definition,
         endless: false,
     };
@@ -889,7 +895,7 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
     let idle = (0..n)
         .map(|j| match search.held[j] {
             Some(_) => at.slopes[j].abs() <= IDLE * priced[j],
-            None => priced[j] * search.unit[j] <= IDLE,
+            None => !search.report[j] && priced[j] * search.unit[j] <= IDLE,
         })
         .collect();
     let multipliers = at.prices.iter().map(|m| zero(m, -sign * 0.)).collect();
