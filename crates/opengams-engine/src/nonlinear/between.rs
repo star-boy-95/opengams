@@ -162,9 +162,13 @@ pub(crate) fn beside(
     if full.as_ref().is_some_and(|(_, size)| *size <= FOUND) {
         return full.map(|(at, _)| at);
     }
-    refine(p, rows, line, x, near, true)
-        .or(full)
-        .map(|(at, _)| at)
+    // Damped steps that are still on their way can be anywhere.
+    let damped = refine(p, rows, line, x, near, true);
+    let (first, second) = match &damped {
+        Some((_, size)) if *size <= FOUND => (damped, full),
+        _ => (full, damped),
+    };
+    first.or(second).map(|(at, _)| at)
 }
 
 /// The point that the steps lead to, and the size of the last one.
@@ -446,6 +450,33 @@ mod tests {
             let status = out[0]["model_status"].as_i64().unwrap();
             assert!(![1, 2, 16].contains(&status), "{model} {status}");
         }
+    }
+
+    #[test]
+    fn damped_steps_that_have_not_arrived_do_not_count() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // Where IPOPT ends, the slope of k is far from the one at its level
+        // of 1.2e-12. The damped steps then stop where b misses by 58,000,
+        // the full ones at the solution.
+        let p = crate::nonlinear::newton::tests::problem(
+            "variables k,b,pb,total; equations ek,eb,ep,et; ek.. k =e= 912870.929175*k**1.5;
+             eb.. b =e= 1e9*pb**0.3; ep.. pb + b/1e9 =g= 2; et.. total =e= b + 1000*k;
+             k.lo=0; b.lo=0; pb.lo=0; model test /ek.k,eb.b,ep.pb,et.total/;",
+            "mcp",
+        );
+        let level = |name: &str| match name {
+            "k" => 1.1467846335871572e-10,
+            "b" => 1000099112.8373783,
+            "pb" => 1.0003304143282115,
+            _ => 1000099112.8373784,
+        };
+        let x: Vec<_> = p.cols.iter().map(|v| level(&v.name)).collect();
+        let rows: Vec<_> = p.rows.iter().collect();
+        let at = super::beside(&p, &rows, 1, &x, 1e-3).unwrap();
+        let miss = at.residuals(&rows).unwrap();
+        assert!(miss.iter().all(|r| r.abs() <= 1e-6), "{miss:?}");
     }
 
     #[test]
