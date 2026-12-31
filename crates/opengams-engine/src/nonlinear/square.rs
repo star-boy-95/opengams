@@ -123,6 +123,45 @@ fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
     Ok(verdict)
 }
 
+/// A correction of a tiny column can be large relative to the column
+/// and still be rounding in every row that uses it. Keep the point that
+/// already passed the checks only if both sets of reported levels agree.
+fn rounding(p: &Problem, x: &[f64], root: &[f64]) -> bool {
+    const ROUND: f64 = 32. * f64::EPSILON;
+    let close = |a: f64, b: f64| {
+        a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-10_f64.max(ROUND * a.abs())
+    };
+    if !x
+        .iter()
+        .zip(root)
+        .zip(&p.cols)
+        .all(|((&a, &b), v)| v.lo <= a && a <= v.up && close(a, b))
+    {
+        return false;
+    }
+    for row in &p.rows {
+        let Some(at) = row.evaluate(x) else {
+            return false;
+        };
+        let Ok(next) = row.residual(root) else {
+            return false;
+        };
+        if !close(at.value + row.rhs, next + row.rhs) {
+            return false;
+        }
+        let mut size = 0_f64;
+        let mut change = 0.;
+        for (&j, &g) in at.gradient.iter() {
+            size = size.max((g * x[j]).abs());
+            change += (g * (x[j] - root[j])).abs();
+        }
+        if !size.is_finite() || change > ROUND * size || (next - at.value).abs() > ROUND * size {
+            return false;
+        }
+    }
+    true
+}
+
 /// Move a solution closer to the exact one, if the check is too coarse for
 /// the units of the model. Without one the verdict is withheld.
 fn refine(p: &Problem, line: usize, result: &mut Solution) {
@@ -135,11 +174,15 @@ fn refine(p: &Problem, line: usize, result: &mut Solution) {
     for (x, v) in start.iter_mut().zip(&p.cols) {
         *x = x.max(v.lo).min(v.up);
     }
-    if let Some((root, steps)) = newton::beside(p, rows(), line, start, x)
-        && solved(p, &root).unwrap_or(false)
-    {
-        result.primal = root;
-        result.iterations = result.iterations.saturating_add(steps);
+    if let Some((root, steps)) = newton::beside(p, rows(), line, start, x) {
+        // A rough point must still get the chance to improve.
+        if rounding(p, x, &root) && !newton::rough(p, x, rows()) {
+            return;
+        }
+        if solved(p, &root).unwrap_or(false) {
+            result.primal = root;
+            result.iterations = result.iterations.saturating_add(steps);
+        }
     }
     if newton::rough(p, &result.primal, rows()) {
         (result.model_status, result.solve_status) = (7, 4);
@@ -268,6 +311,30 @@ pub(super) fn finish(
 #[cfg(test)]
 mod tests {
     use crate::{Job, run};
+    #[test]
+    fn rounding_is_relative_to_each_equation() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for (row, stays) in [
+            ("x+y=e=100", true),
+            ("x=e=0", false),
+            ("1e5*x+y=e=100", false),
+        ] {
+            let source = format!(
+                "variables x,y; equations e,f; e..{row}; f..y=e=100;
+                 x.l=1e-13; y.l=100; model m/all/; option cns=mcp; solve m using cns;"
+            );
+            let out = run(&Job {
+                source,
+                ..Job::default()
+            });
+            let solved = &out["solves"][0];
+            assert_eq!(solved["model_status"], 16, "{solved}");
+            assert_eq!(solved["primal"][0] == 1e-13, stays, "{solved}");
+        }
+    }
+
     #[test]
     fn nearly_parallel_tiny_equations_still_reach_their_solution() {
         if !opengams_native::nonlinear::available() {
