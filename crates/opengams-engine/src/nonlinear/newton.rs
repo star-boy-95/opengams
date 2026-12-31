@@ -64,6 +64,8 @@ struct Equations<'a> {
     /// whether such columns stop there without holding the others back.
     held: bool,
     clamped: bool,
+    /// Whether the check of an equation system judges the root.
+    checked: bool,
     /// Whether any point that meets the equations will do. Then a smaller
     /// residual also counts as progress. Along a direction that they hardly
     /// determine the length of the next step says little.
@@ -184,6 +186,7 @@ impl<'a> Equations<'a> {
             damped: false,
             held: false,
             clamped: false,
+            checked: false,
             any: false,
         })
     }
@@ -375,7 +378,10 @@ impl<'a> Equations<'a> {
     /// Rounding in one equation with large terms can end the search while
     /// another one still misses its tolerance. Then a few more steps help.
     fn polished(&mut self, root: Root) -> Root {
-        if root.residual > RESIDUAL || square::solved(self.p, &root.x).unwrap_or(true) {
+        if !self.checked
+            || root.residual > RESIDUAL
+            || square::solved(self.p, &root.x).unwrap_or(true)
+        {
             return root;
         }
         let more = self.once(root.x.clone());
@@ -519,6 +525,7 @@ pub(super) fn feasible<'a>(
     start: Vec<f64>,
 ) -> Option<Vec<f64>> {
     let mut equations = equations(p, rows, line)?;
+    equations.checked = true;
     [false, true].into_iter().find_map(|damped| {
         (equations.damped, equations.any) = (damped, damped);
         equations.budget.iterations = 0;
@@ -672,6 +679,7 @@ pub(super) fn attempt(p: &Problem, s: &Solve) -> Attempt {
     let Some(mut system) = equations(p, equalities.clone(), s.line) else {
         return result;
     };
+    system.checked = true;
     let mut root = system.search(start.clone());
     // Equations that repeat each other can leave several points, and the
     // full step does not exist. With a fixed objective each of them is an
@@ -1083,6 +1091,7 @@ mod tests {
                 step: 0.,
             };
             assert!(rough.residual < super::RESIDUAL);
+            equations.checked = true;
             assert!(!super::square::solved(equations.p, &rough.x).unwrap());
             let root = equations.polished(rough);
             assert!(super::square::solved(equations.p, &root.x).unwrap());
