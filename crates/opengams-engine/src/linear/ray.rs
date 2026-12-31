@@ -54,6 +54,11 @@ pub(super) fn rate(p: &Problem, s: &Solve) -> Option<f64> {
             .or_else(|| search.allowed(&way))
             .map(|()| way.gain)
     };
+    // Without such columns the inner direction is as dense as the first,
+    // which then needs all the time.
+    if !search.own_columns() {
+        return attempt(Kind::Clear, SECONDS).or_else(|| attempt(Kind::Gain, SECONDS));
+    }
     let found = attempt(Kind::Clear, BRIEF)
         .or_else(|| attempt(Kind::Inner, SECONDS))
         .or_else(|| attempt(Kind::Gain, SECONDS));
@@ -233,6 +238,23 @@ impl<'a> Search<'a> {
             *x = x.clamp(v.lo, v.up);
         }
         Some(direction)
+    }
+
+    /// Whether most equations have a column that can move and that no other
+    /// equation uses.
+    fn own_columns(&self) -> bool {
+        let equations = || {
+            let rows = self.p.rows.iter().enumerate();
+            rows.filter(|&(i, r)| r.sense == "e" && i != self.defined)
+                .filter_map(|(_, r)| r.affine.as_ref())
+        };
+        let mut uses = vec![0usize; self.p.cols.len()];
+        for &j in equations().flat_map(|a| a.terms.keys()) {
+            uses[j] += 1;
+        }
+        let own = |j: &usize| uses[*j] == 1 && self.ways.cols[*j].lo != self.ways.cols[*j].up;
+        let with = equations().filter(|a| a.terms.keys().any(own)).count();
+        2 * with > equations().count()
     }
 
     /// Reward every column that leaves its only limit, up to a small level.
@@ -467,4 +489,42 @@ impl<'a> Search<'a> {
 
 fn ends(x: &[Q]) -> Option<Vec<[f64; 2]>> {
     x.iter().map(outward_pair).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn own_columns(columns: &str) -> bool {
+        let source = format!(
+            "set i/1*5/, j/1*20/; parameter a(i,j); a(i,j)=uniform(-1,1);
+             positive variables x(j),y(i); variable z; equations o,e(i); o..z=e=sum(j,x(j));
+             e(i)..sum(j,a(i,j)*x(j)){columns}=e=1; model m/all/;"
+        );
+        let job = crate::Job {
+            source,
+            ..Default::default()
+        };
+        let input = crate::source::preprocess(&job).unwrap();
+        let program = crate::parser::parse(&input).unwrap();
+        let mut rt = crate::runtime::Runtime::new(&program, &input, &job.options);
+        rt.run().unwrap();
+        let solve = Solve {
+            name: "m".into(),
+            line: 1,
+            kind: "lp".into(),
+            objective: "z".into(),
+            maximize: true,
+        };
+        let (p, _) = crate::generate::generate(&rt, &solve).unwrap();
+        Search::new(&p, &solve).unwrap().own_columns()
+    }
+
+    #[test]
+    fn only_equations_with_own_columns_shorten_the_first_attempt() {
+        // Without such columns the inner direction is no easier, and with
+        // 52 rows it took the time that the first one needs.
+        assert!(!own_columns(""));
+        assert!(own_columns("-y(i)"));
+    }
 }
