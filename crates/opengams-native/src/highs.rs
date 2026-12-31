@@ -94,31 +94,55 @@ const GAPS: usize = 8;
 /// only every 1024 replacements. The simplex method needs a second for such
 /// a model.
 fn has_large_blocks(p: &Linear) -> bool {
+    // Every row is compared with the first one of each block. If most rows
+    // differ, that would take longer than the solve.
+    let mut steps = 10_000_000 + 20 * p.values.len();
+    find_large_blocks(p, &mut steps) == Some(true)
+}
+
+/// None if the steps do not suffice.
+fn find_large_blocks(p: &Linear, steps: &mut usize) -> Option<bool> {
     let row = |i: usize| &p.indices[p.starts[i] as usize..p.starts[i + 1] as usize];
     let mut rows: Vec<_> = (0..p.row_lower.len())
         .filter(|&i| row(i).len() >= LONG)
         .collect();
+    // The longest rows make the slowest blocks.
+    rows.sort_by_key(|&i| std::cmp::Reverse(row(i).len()));
     let mut work = 0usize;
     let mut marks = vec![usize::MAX; p.cost.len()];
     while let Some(&first) = rows.first() {
+        let size = row(first).len();
+        *steps = steps.checked_sub(size)?;
         for &j in row(first) {
             marks[j as usize] = first;
         }
-        let size = row(first).len();
-        let before = rows.len();
-        rows.retain(|&i| {
-            let own = row(i).iter().filter(|&&j| marks[j as usize] != first);
-            let own = own.take(GAPS + 1).count();
+        let mut count = 0;
+        let mut others = Vec::with_capacity(rows.len());
+        for &i in &rows {
             // Its own columns and those that only the first row has.
-            i != first && (own > GAPS || size + 2 * own > row(i).len() + GAPS)
-        });
-        let count = before - rows.len();
+            let mut own = 0;
+            let mut seen = 0;
+            for &j in row(i) {
+                seen += 1;
+                own += usize::from(marks[j as usize] != first);
+                if own > GAPS {
+                    break;
+                }
+            }
+            *steps = steps.checked_sub(seen)?;
+            if own <= GAPS && size + 2 * own <= row(i).len() + GAPS {
+                count += 1;
+            } else {
+                others.push(i);
+            }
+        }
+        rows = others;
         work = work.saturating_add((count * size).saturating_mul(count.min(size)));
         if work >= SLOW {
-            return true;
+            return Some(true);
         }
     }
-    false
+    Some(false)
 }
 
 /// Before 1.16 all instances share one scheduler, so they take turns.
@@ -411,6 +435,38 @@ mod tests {
         // Several blocks add up, wherever they are.
         assert!(has_large_blocks(&table(250, 2, 0)));
         assert!(!has_large_blocks(&table(20, 100, 0)));
+    }
+
+    /// Adds rows of the same length, each with other columns.
+    fn with_different_rows(mut p: Linear, count: usize) -> Linear {
+        let n = p.cost.len();
+        for i in 0..count {
+            let first = i * 37 % n;
+            let mut columns: Vec<_> = (0..LONG).map(|k| ((first + k * 3) % n) as i32).collect();
+            columns.sort_unstable();
+            p.indices.extend(columns);
+            p.values.extend([1.; LONG]);
+            p.starts.push(p.indices.len() as i32);
+            p.row_lower.push(0.);
+            p.row_upper.push(f64::INFINITY);
+        }
+        p
+    }
+
+    #[test]
+    fn the_search_for_blocks_has_a_limit() {
+        // Rows that all differ make it quadratic.
+        let p = with_different_rows(table(20, 200, 0), 3000);
+        let mut steps = 100_000_000;
+        assert_eq!(find_large_blocks(&p, &mut steps), Some(false));
+        let all = 100_000_000 - steps;
+        assert!(all > 20 * p.values.len(), "{all}");
+        let mut steps = 10 * p.values.len();
+        assert_eq!(find_large_blocks(&p, &mut steps), None);
+        // They do not hide a large block of longer rows.
+        let p = with_different_rows(table(400, 1, 0), 3000);
+        let mut steps = 2 * p.values.len();
+        assert_eq!(find_large_blocks(&p, &mut steps), Some(true));
     }
 
     #[test]
