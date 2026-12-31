@@ -873,6 +873,22 @@ mod tests {
     }
 
     #[test]
+    fn a_small_clear_margin_is_not_taken_for_rounding() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // With x3 rising, the second row can improve by 1e-8 only.
+        for (last, open) in [("0.9999999", true), ("1", false)] {
+            let source = format!(
+                "variables x1,x2,x3,z; equations a,b,o; a..-x1-x2=l=5;
+                 b..sqrt(2)*(3*x1+2*x2+x3)=g=-5*sqrt(2); o..z=e=3*x1+2*x2+{last}*x3;
+                 model m/all/; solve m using lp min z;"
+            );
+            assert_eq!(claims(&source).0 == 3, open, "{last}");
+        }
+    }
+
+    #[test]
     fn a_tie_does_not_depend_on_the_rounding_of_a_literal() {
         if !opengams_native::precise::available() {
             return;

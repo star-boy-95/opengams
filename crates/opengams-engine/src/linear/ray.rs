@@ -32,8 +32,12 @@ pub(super) fn rate(p: &Problem, s: &Solve) -> Option<f64> {
     // A direction that only has to improve the objective can stop at the
     // limit of a row with irrational coefficients. So the clear one, which
     // changes no row in vain, comes first.
+    // A clear margin can be small, so such rows are moved onto zero only
+    // if the direction does not hold without that.
     [true, false].into_iter().find_map(|clear| {
-        let way = search.exact(&search.direction(clear)?)?;
+        let direction = search.direction(clear)?;
+        let plain = clear.then(|| search.exact(&direction, false)).flatten();
+        let way = plain.or_else(|| search.exact(&direction, true))?;
         let near_zero = search.near_zero();
         near_zero
             .and_then(|start| search.allows(start, &way))
@@ -214,9 +218,14 @@ impl<'a> Search<'a> {
     }
 
     /// The exact direction next to the given one, if every row that it
-    /// changes certainly improves.
-    fn exact(&self, direction: &[f64]) -> Option<Way> {
-        let still = self.still(direction);
+    /// changes certainly improves. With `settle`, rows that it changes by
+    /// rounding only are moved onto zero first.
+    fn exact(&self, direction: &[f64], settle: bool) -> Option<Way> {
+        let still = if settle {
+            self.still(direction)
+        } else {
+            vec![false; self.p.rows.len()]
+        };
         // A column at its limit may leave it in one direction only.
         let free: Vec<bool> = self
             .ways
