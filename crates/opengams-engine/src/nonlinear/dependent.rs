@@ -715,6 +715,29 @@ mod tests {
     }
 
     #[test]
+    fn a_small_difference_in_loss_does_not_displace_the_original_fit() {
+        // The direct start gives 1.1514515913. Comparing after that search
+        // used to discard the original 1.1514502247 within the allowance
+        // for residuals. Keep the confirmed point from the original start.
+        let source = "set t/1*12/; parameter q(t),d(t) /1 0.085245, 2 0.244935, 3 0.583686,
+             4 0.86489, 5 0.83294, 6 0.535029, 7 0.268507, 8 0.056262, 9 0.012483,
+             10 0.001587, 11 0.000119, 12 8e-6/; q(t)=0.3+0.45*(ord(t)-1);
+             variables z,a,w,v,c,y(t); equations o,e,f,g(t); y.l(t)=d(t);
+             a.l=-0.16828328454512542; w.l=0.3489180276862114; v.l=0.04587286010376834;
+             c.l=0.6171456137644007;
+             o.. z=e=sum(t,sqr(y(t)-d(t))); e.. w=e=v; f.. v=e=w;
+             g(t).. y(t)=e=a*exp(-sqr(q(t)-v))+c;
+             model m/all/; option reslim=10; solve m using nlp min z;";
+        let Some(out) = solve(source) else {
+            return;
+        };
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"], 2, "{out}");
+        assert_eq!(s["solve_status"], 1);
+        assert!(s["objective"].as_f64().unwrap() < 1.1514503, "{out}");
+    }
+
+    #[test]
     fn an_accounting_matrix_in_large_units_is_balanced() {
         let source = "set i /a1*a4/; alias(i,j); parameter t(i,j) /a1.a2 78.8, a1.a3 189.1,
             a1.a4 147, a2.a3 107.3, a2.a4 33.9, a3.a2 229.8, a3.a4 185.4, a4.a2 66.2, a4.a1 280.4/;
