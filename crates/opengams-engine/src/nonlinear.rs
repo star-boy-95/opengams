@@ -954,6 +954,9 @@ pub(crate) fn solve_from(
 }
 
 fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Result<Solution> {
+    if let Some((c, levels)) = dependent::separate(p, s, system, start) {
+        return solution(p, s, c, (2, 1), levels, system.iterations);
+    }
     let table = (!stops_early(p))
         .then(|| separable::Table::new(p, system))
         .flatten();

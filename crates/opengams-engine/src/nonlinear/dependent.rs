@@ -119,6 +119,10 @@ impl Part {
         let rows = p.rows.iter().enumerate().filter(|(_, r)| r.sense != "n");
         let kept = rows.map(|(i, _)| !p.left_out.contains(&i));
         let rows: Vec<_> = (0..).zip(kept).filter(|e| e.1).map(|e| e.0).collect();
+        Self::keeping(whole, rows)
+    }
+
+    fn keeping(whole: &ipopt::Problem, rows: Vec<usize>) -> Self {
         let mut place = vec![None; whole.row_lower.len()];
         for (new, &old) in (0..).zip(&rows) {
             place[old] = Some(new);
@@ -193,6 +197,103 @@ impl Evaluate for View<'_> {
     fn hessian(&mut self, x: &[f64], multipliers: &[f64], values: &mut [f64]) -> bool {
         self.eval.hessian(x, &self.part.spread(multipliers), values)
     }
+}
+
+/// A large QCP can include both a primal and a dual problem, with only
+/// one objective in use. A second quadratic equation defining an unused
+/// value can obstruct the search even though its block is already
+/// feasible at the initial point or at zero.
+/// Follow structural dependencies, including slopes that vanish at zero.
+pub(super) fn separate(
+    p: &Problem,
+    s: &Solve,
+    system: &mut System,
+    start: &[f64],
+) -> Option<(Candidate, Vec<f64>)> {
+    if s.kind != "qcp"
+        || p.rows.len() <= super::local::SMALL
+        || !p.ipopt.is_empty()
+        || system.part.is_some()
+        || system.limit.iterations < 1000
+        || !system.graph.quadratic()
+        || p.rows
+            .iter()
+            .filter(|r| r.affine.is_none())
+            .nth(1)
+            .is_none()
+    {
+        return None;
+    }
+    let n = p.cols.len();
+    let m = system.problem.row_lower.len();
+    let mut links = vec![Vec::new(); n + m];
+    for &[i, j] in &system.problem.jacobian {
+        let (row, col) = (n + i as usize, j as usize);
+        links[row].push(col);
+        links[col].push(row);
+    }
+    let mut seen = vec![false; n + m];
+    let mut todo = vec![system.problem.objective?.0];
+    while let Some(k) = todo.pop() {
+        if !std::mem::replace(&mut seen[k], true) {
+            todo.extend(&links[k]);
+        }
+    }
+    let (active, kept) = seen.split_at(n);
+    if kept.iter().filter(|&&b| !b).count() <= super::local::SMALL {
+        return None;
+    }
+    let fits = |x: &[f64]| {
+        let mut cols = p.cols.iter().enumerate().filter(|(j, _)| !active[*j]);
+        let rows = p.rows.iter().filter(|r| r.sense != "n");
+        cols.all(|(j, v)| v.lo <= x[j] && x[j] <= v.up)
+            && rows.zip(kept).all(|(r, &keep)| {
+                keep || r.residual(x).is_ok_and(|value| match r.sense {
+                    "l" => value <= 0.,
+                    "g" => value >= 0.,
+                    _ => value == 0.,
+                })
+            })
+    };
+    let mut x = start.to_vec();
+    if !fits(&x) {
+        for j in (0..n).filter(|&j| !active[j]) {
+            x[j] = 0.;
+        }
+        if !fits(&x) {
+            return None;
+        }
+    }
+    let rows = (0..m).filter(|&i| kept[i]).collect();
+    let mut part = Part::keeping(&system.problem, rows);
+    for j in (0..n).filter(|&j| !active[j]) {
+        part.problem.lower[j] = x[j];
+        part.problem.upper[j] = x[j];
+    }
+    let mut trial = System::new(p, s).ok()?;
+    trial.part = Some(part);
+    trial.limit = system.limit;
+    trial.limit.seconds = system.remaining() / 3.;
+    trial.limit.iterations /= 3;
+    let found = trial.polished(p, &x);
+    system.iterations = system.iterations.saturating_add(trial.iterations);
+    let mut c = found.ok()?;
+    if c.status != 0 || super::undefined_free_row(p, &c.primal) {
+        return None;
+    }
+    // The unused rows and columns are present during every check.
+    trial.part = None;
+    let before = trial.iterations;
+    let checked = trial.verify(p, &mut c, None);
+    system.iterations = system.iterations.saturating_add(trial.iterations - before);
+    let (2, 1, levels) = checked.ok()? else {
+        return None;
+    };
+    if trial.disputed || trial.descent {
+        return None;
+    }
+    system.weak = trial.weak;
+    Some((c, levels))
 }
 
 /// The equations whose slopes follow from those of earlier ones, beside the
@@ -404,6 +505,35 @@ mod tests {
             }
             assert!(system.primal(&p, &found.primal).is_ok());
         }
+    }
+
+    #[test]
+    fn an_independent_quadratic_block_keeps_a_feasible_start() {
+        let model = |initial, bound| {
+            format!(
+                "set i /i1*i501/; variables z,x,t; positive variable a(i);
+             equations cost,other,b(i); cost..z=e=sqr(x-3)+1;
+             other..t=e=sum(i,sqr(a(i))); b(i)..a(i)=l={bound};
+             a.l(i)=1; t.l={initial}; model m/all/; solve m using qcp min z;"
+            )
+        };
+        for (initial, expected) in [(501, 501.), (2, 0.)] {
+            let Some(out) = solve(&model(initial, 2)) else {
+                return;
+            };
+            let s = &out["solves"][0];
+            assert_eq!(s["model_status"], 2);
+            assert!((s["objective"].as_f64().unwrap() - 1.).abs() < 1e-8);
+            assert_eq!(s["primal"][2], expected);
+            assert!(
+                s["duals"].as_array().unwrap()[1..]
+                    .iter()
+                    .all(|v| v == 0. || v == "EPS")
+            );
+        }
+        // No feasible value for the block, even though its price is zero.
+        let out = solve(&model(501, -1)).unwrap();
+        assert_ne!(out["solves"][0]["model_status"], 2);
     }
 
     #[test]
