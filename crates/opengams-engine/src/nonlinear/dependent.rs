@@ -256,7 +256,9 @@ pub(super) fn separate(
             })
     };
     let mut x = start.to_vec();
-    if !fits(&x) {
+    // A previous solve may already have verified this whole point even
+    // though its defining equations have rounding residuals.
+    if !fits(&x) && system.primal(p, start).is_err() {
         for j in (0..n).filter(|&j| !active[j]) {
             x[j] = 0.;
         }
@@ -275,7 +277,27 @@ pub(super) fn separate(
     trial.limit = system.limit;
     trial.limit.seconds = system.remaining() / 3.;
     trial.limit.iterations /= 3;
-    let found = trial.polished(p, &x);
+    // After changing data a warm start can stall, especially with a
+    // large objective penalty. Share the same trial budget with a cold
+    // start, keeping the feasible block unchanged.
+    let mut cold = x.clone();
+    for j in (0..n).filter(|&j| active[j]) {
+        cold[j] = 0_f64.max(p.cols[j].lo).min(p.cols[j].up);
+    }
+    let limit = trial.limit;
+    if cold != x {
+        trial.limit.seconds *= 0.5;
+        trial.limit.iterations /= 2;
+    }
+    let mut found = trial.polished(p, &x);
+    trial.limit = limit;
+    if cold != x
+        && found.as_ref().is_ok_and(|c| c.status != 0)
+        && trial.remaining() > 0.
+        && trial.iterations < trial.limit.iterations
+    {
+        found = trial.polished(p, &cold);
+    }
     system.iterations = system.iterations.saturating_add(trial.iterations);
     let mut c = found.ok()?;
     if c.status != 0 || super::undefined_free_row(p, &c.primal) {
@@ -514,10 +536,10 @@ mod tests {
                 "set i /i1*i501/; variables z,x,t; positive variable a(i);
              equations cost,other,b(i); cost..z=e=sqr(x-3)+1;
              other..t=e=sum(i,sqr(a(i))); b(i)..a(i)=l={bound};
-             a.l(i)=1; t.l={initial}; model m/all/; solve m using qcp min z;"
+             x.l=3; z.l=1; a.l(i)=1; t.l={initial}; model m/all/; solve m using qcp min z;"
             )
         };
-        for (initial, expected) in [(501, 501.), (2, 0.)] {
+        for (initial, expected) in [(501., 501.), (501.00000000001, 501.00000000001), (2., 0.)] {
             let Some(out) = solve(&model(initial, 2)) else {
                 return;
             };
@@ -532,7 +554,7 @@ mod tests {
             );
         }
         // No feasible value for the block, even though its price is zero.
-        let out = solve(&model(501, -1)).unwrap();
+        let out = solve(&model(501., -1)).unwrap();
         assert_ne!(out["solves"][0]["model_status"], 2);
     }
 
