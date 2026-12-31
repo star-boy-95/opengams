@@ -16,7 +16,7 @@ import subprocess
 import sys
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, Collection, Iterator, Optional
+from typing import Any, Iterator, Optional
 
 from opengams._version import __version__
 from opengams.errors import OpenGAMSError, Terminated, naming
@@ -107,10 +107,16 @@ def _source_options(args: argparse.Namespace, path: Path) -> dict[str, Any]:
     }
 
 
-def _validate_param_overrides(overrides: dict[str, Any], params: Collection[str]) -> None:
-    if not overrides:
+def _validate_param_overrides(rt: Runtime, source: str) -> None:
+    if not rt.param_overrides:
         return
-    unknown = [name for name in overrides if name not in params]
+    from opengams.lang.preprocessor import Preprocessor
+
+    # Resolve includes and conditionals without running $call, embedded code or file writes.
+    pre = Preprocessor(rt.base_dir, allow_exec=rt.allow_exec, dry_run=True, gams_args=rt.gams_args)
+    pre.run(source, rt.filename)
+    params = {name for name, kind in pre.symbols.kinds.items() if kind == "par"}
+    unknown = [name for name in rt.param_overrides if name not in params]
     if unknown:
         available = ", ".join(sorted(params)) or "(none)"
         names_str = ", ".join(repr(n) for n in unknown)
@@ -151,17 +157,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
     need_stdout_listing = not args.json and not args.quiet
     listing = None
+    source = read_source(str(path))
+    _validate_param_overrides(rt, source)
     try:
-        source = read_source(str(path))
         if args.json or args.ogdx:
             ctx = rt.run_source(source)
             listing = generate_listing(ctx) if args.lst or need_stdout_listing else None
-            params: Collection[str] = ctx.params
         else:
-            listing, params = rt.listing(source, bool(args.lst or need_stdout_listing))
-        _validate_param_overrides(overrides, params)
+            listing, _ = rt.listing(source, bool(args.lst or need_stdout_listing))
     except OpenGAMSError as exc:
-        # What the Rust engine wrote before the error, or all of it if only --param is wrong
+        # What the Rust engine wrote before the error
         listing = getattr(exc, "listing", "") or listing or ""
         if not listing and (args.lst or need_stdout_listing) and (rt.ctx.solves or rt.ctx.displays):
             listing = generate_listing(rt.ctx)
@@ -223,15 +228,14 @@ def _cmd_export(args: argparse.Namespace) -> int:
         param_overrides=overrides,
         **_source_options(args, path),
     )
+    _validate_param_overrides(rt, source)
     if fmt == "json":
         ctx = rt.run_source(source)
-        _validate_param_overrides(overrides, ctx.params)
         out_text = json.dumps(context_to_ogdx_dict(ctx), indent=2)
     else:
         from opengams._backend import export
 
-        out_text, params = export(rt, source, fmt)
-        _validate_param_overrides(overrides, params)
+        out_text, _ = export(rt, source, fmt)
         if out_text is None:
             print("Error: model file contains no Solve statement to export", file=sys.stderr)
             return 1

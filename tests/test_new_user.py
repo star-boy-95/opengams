@@ -47,6 +47,24 @@ class OutputTests(TempDirTest):
         self.model = self.root / "trnsport.gms"
         self.model.write_text(get_library_model_source("trnsport"), encoding="utf-8")
 
+    def test_bad_parameter_cannot_replace_a_result(self):
+        self.model.write_text("$include data.inc\n$echo changed > marker\nexecute_unload 'out.gdx', tax;")
+        (self.root / "data.inc").write_text("$if set policy scalar tax /2/;")
+        for name in ("marker", "out.gdx", "old.lst"):
+            (self.root / name).write_text("old")
+        args = [str(self.model), "--gams-arg=--policy=1", "--param", "tax=4"]
+        for command in ("run", "export"):
+            opts = ["--lst", str(self.root / "old.lst")] if command == "run" else ["--format", "json"]
+            code, err = run_cli(command, *args, *opts, "--param", "tx=5")
+            self.assertEqual(code, 2)
+            self.assertIn("Unknown parameter(s) in --param: 'tx'", err)
+            for name in ("marker", "out.gdx", "old.lst"):
+                self.assertEqual((self.root / name).read_text(), "old")
+        self.assertEqual(run_cli("run", *args), (0, ""))
+        self.assertTrue(is_gdx(self.root / "out.gdx"))
+        self.model.write_text("$declareAndLoad out.gdx\ndisplay tax;")
+        self.assertEqual(run_cli("run", *args), (0, ""))
+
     def test_gdx_extension_writes_binary_gdx(self) -> None:
         out = self.root / "out.gdx"
         self.assertEqual(run_cli("run", str(self.model), "-q", "--ogdx", str(out))[0], 0)
