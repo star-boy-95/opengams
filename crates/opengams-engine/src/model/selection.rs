@@ -30,7 +30,45 @@ const LINEAR: &[&str] = &[
     "bdmlpd",
     "cplexmip",
 ];
-const LOCAL: &[&str] = &["conopt", "conopt3", "conopt4", "knitro", "minos", "snopt"];
+const LOCAL: &[&str] = &[
+    "conopt",
+    "conopt3",
+    "conopt4",
+    "knitro",
+    "minos",
+    "snopt",
+    "ipopth",
+    "minos5",
+    "minos55",
+    "quadminos",
+    "pathnlp",
+    "msnlp",
+    "oqnlp",
+    "lgo",
+];
+/// Names that count for further model types when a program asks for them,
+/// as in the table of the GAMS solver manuals. A general `option solver`
+/// goes by the lists above.
+const NONLINEAR: &[&str] = &[
+    "antigone",
+    "baron",
+    "couenne",
+    "gurobi",
+    "lindo",
+    "lindoglobal",
+    "mosek",
+    "octeract",
+    "scip",
+    "xpress",
+];
+const DISCRETE: &[&str] = &[
+    "baron",
+    "lindo",
+    "lindoglobal",
+    "odhcplex",
+    "shot",
+    "knitro",
+];
 const MIXED: &[&str] = &[
     "bonmin",
     "bonminh",
@@ -64,6 +102,23 @@ fn proxy(name: &str, kind: &str) -> Option<&'static str> {
         "lp" | "mip" | "rmip" | "qcp" if LINEAR.contains(&name) => Some("auto"),
         _ => None,
     }
+}
+/// A solver for this type of model that stands in for one asked for by name.
+fn named(name: &str, kind: &str) -> Option<&'static str> {
+    proxy(name, kind).or(match kind {
+        // An explicit request for PATH also covers square systems. A
+        // general `option solver = path` still concerns MCP models only.
+        "cns" if matches!(name, "path" | "pathc" | "pathnlp") => Some("auto"),
+        "mcp" if name == "knitro" => Some("auto"),
+        "lp" | "rmip"
+            if name == "ipopt" || [LOCAL, DISCRETE].iter().any(|list| list.contains(&name)) =>
+        {
+            Some("auto")
+        }
+        "mip" | "miqcp" if DISCRETE.contains(&name) => Some("auto"),
+        "nlp" | "dnlp" | "qcp" | "cns" if NONLINEAR.contains(&name) => Some("ipopt"),
+        _ => None,
+    })
 }
 pub(super) fn supports(name: &str, kind: &str) -> bool {
     match name {
@@ -214,11 +269,7 @@ impl Solver {
         {
             return Err(Diagnostic::gap(stmt.line, "solver 'ipopt'"));
         }
-        // An explicit request for PATH also covers square systems. A
-        // general `option solver = path` still concerns MCP models only.
-        let substitute = proxy(&lower, kind).or_else(|| {
-            (kind == "cns" && matches!(lower.as_str(), "path" | "pathc")).then_some("auto")
-        });
+        let substitute = named(&lower, kind);
         let requested = substitute.unwrap_or(&lower);
         let linear_mixed = matches!(kind.as_str(), "minlp" | "miqcp")
             && p.rows.iter().all(|r| r.affine.is_some())
@@ -301,10 +352,17 @@ impl Solver {
             } else {
                 format!("using '{}' instead", result.solver)
             };
-            result.notice = format!(
-                "Requested solver {} is not available; {instead}",
-                quoted(name)
-            );
+            result.notice = if lower == "ipopt" {
+                format!(
+                    "OpenGAMS does not use 'ipopt' for {} models; {instead}",
+                    kind.to_ascii_uppercase()
+                )
+            } else {
+                format!(
+                    "Requested solver {} is not available; {instead}",
+                    quoted(name)
+                )
+            };
             if stand_in && result.solver == "auglag" && matches!(result.model_status, 2 | 3) {
                 // An open end asks the host for the usual words on the outcome.
                 result.message = format!(
@@ -329,11 +387,17 @@ mod tests {
         assert_eq!(proxy("conopt4", "nlp"), Some("ipopt"));
         assert_eq!(proxy("knitro", "rminlp"), Some("auto"));
         assert_eq!(proxy("path", "mcp"), Some("auto"));
+        // By name for one type of model, but not as the general solver.
+        assert_eq!(named("conopt", "lp"), Some("auto"));
+        assert_eq!(proxy("conopt", "lp"), None);
+        assert_eq!(named("baron", "nlp"), Some("ipopt"));
+        assert_eq!(named("conopt", "mip"), None);
+        assert_eq!(named("cplex", "nlp"), None);
     }
     #[test]
     fn specific_requests_report_unsupported_model_types() {
         for (request, text) in [
-            ("lp=ipopt", "Solver 'ipopt' does not support LP models"),
+            ("lp=auglag", "Solver 'auglag' does not support LP models"),
             ("solver=cplexx", "Unknown solver 'cplexx'"),
         ] {
             let out = run(&Job {

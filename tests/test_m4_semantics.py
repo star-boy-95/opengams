@@ -1291,6 +1291,30 @@ class CompileTimeChecks(unittest.TestCase):
 
 
 @unittest.skipUnless(RUST, "the Python engine refuses these names")
+class SolverNames(unittest.TestCase):
+    """The table of solvers and model types in https://www.gams.com/latest/docs/S_MAIN.html"""
+
+    MODEL = ("Positive variable x; Variable z; Equations o, c, f; o.. z =e= x; c.. x =g= 1; f.. x =e= 1;\n"
+             "Models m / o, c /, q / f /;")
+
+    def test_names_of_the_manual(self):
+        for kind, names in {"lp": "conopt conopt3 minos snopt knitro ipopt ipopth baron lindo quadminos cplex", "mip": "baron lindo odhcplex",
+                            "nlp": "ipopth baron antigone lindo lindoglobal scip mosek xpress gurobi", "qcp": "ipopth baron",
+                            "dnlp": "ipopth baron", "cns": "baron antigone path"}.items():
+            solve = "solve q using cns;" if kind == "cns" else f"solve m using {kind} min z;"
+            for name in names.split():
+                with self.subTest(kind=kind, name=name):
+                    result = run_gams(f"option {kind} = {name}; {self.MODEL} {solve}").solves[0].result
+                    self.assertAlmostEqual(result.primal[0] if isinstance(result.primal, list) else 1.0, 1.0, places=6)
+                    self.assertIn(int(result.model_status), (1, 2, 16))
+                    self.assertIn(f"'{name}'", result.message)
+
+    def test_misspelled_names(self):
+        for kind, name in (("lp", "conoptt"), ("nlp", "cplex"), ("mip", "conopt")):
+            with self.subTest(kind=kind, name=name), self.assertRaisesRegex(OpenGAMSError, "Unknown solver"):
+                run_gams(f"option {kind} = {name}; {self.MODEL} solve m using {kind} min z;")
+
+
 class MissingSemicolons(unittest.TestCase):
     """GAMS ends a statement at the next declaration; nothing may get lost where the ";" is missing."""
 

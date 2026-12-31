@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ifthen` with variables in its condition (Rust engine)**, as in `t =e= ifthen(y > 100, 0.5*(y - 100), 0);`, in `DNLP` models. See the [supported features](docs/FEATURE_SUPPORT.md) for how such models are solved.
 - The calendar functions `gyear`, `gmonth`, `gday`, `ghour`, `gminute`, `gsecond`, `gmillisec`, `gleap`, `jdate`, `jtime` and `jstart`, and `beta`, `logBeta` and `logit`, also with variables (Rust engine).
 - The GAMS tool `invert` for the inverse of a matrix, as `executeTool 'linalg.invert i a inva'` or `execute 'invert in.gdx i a out.gdx inva'` (Rust engine).
+- With the Rust engine, a solver that GAMS offers for several model types may be named for each of them, as in `option lp = conopt, nlp = baron;` or `option nlp = ipopth;`. OpenGAMS uses its own solver for that type and prints a notice. Before, this was an unknown solver.
 
 ### Changed
 

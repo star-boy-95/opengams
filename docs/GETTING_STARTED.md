@@ -365,6 +365,8 @@ Existing models often contain a line such as `option nlp = conopt4;`. OpenGAMS t
 | `path`, `miles`, `nlpec` | The automatic choice for `MCP` |
 | `dicopt`, `sbb`, `baron`, `shot` and similar | `minlp` |
 
+With the Rust engine, a solver that GAMS offers for several model types may be named for each of them, as in `option lp = conopt, nlp = baron;`. OpenGAMS then also uses its own solver for that type.
+
 ---
 
 ## 8. Next steps
