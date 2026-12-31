@@ -102,7 +102,13 @@ fn same_system(p: &Problem, x: &[f64], line: usize) -> bool {
     })
 }
 
-fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> Result<Solution> {
+pub(crate) fn finish(
+    p: &Problem,
+    s: &Solve,
+    x: Vec<f64>,
+    status: u8,
+    iterations: i32,
+) -> Result<Solution> {
     let settled = complementarity::settled(p, &x, s.line, NEAR);
     let verified = settled.is_some();
     let at = settled.unwrap_or_else(|| Between::plain(x));
