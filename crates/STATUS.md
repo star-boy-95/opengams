@@ -256,12 +256,24 @@ Things that are easy to break and not obvious from one file:
     (`runs_off`): solutions meet there.
   - A verdict in the units of the model does not count if the objective is
     tiny there. All its slopes are below the tolerances.
+  Four more keep the search itself honest:
+  - It does not end while the levels still move and a step helps, however
+    short: in a curved valley every step is as short as rounding.
+  - What rounding can hide in the objective must be below 1e-6. Only the
+    levels count there. Prices of dependent rows drift without end, so the
+    first point at which the search could have ended is the one that stays.
+  - What is below 1e-16 of the largest quantity in balanced units is 0.
+    Without this, costs that vanish at the optimum are never settled.
+  - Of several equally good points the first one stays (`Found::idle`). A
+    level is kept only if its slope at the new point is 0 beside the terms
+    of the slope. In balanced units a small slope looks like none.
 - The order of the searches in `optimize`: IPOPT stops after 3000 iterations
   or 80 % of the time for `exact::proven` and the table search, and then
   repeats its path from the start. Going on from the interrupted point loses
   its proof that a table is infeasible. Only quadratic models go on from
-  there: a repeated path uses up their iterations. IPOPT also stops with `AT_ROUNDING`
-  where levels of 1e10 have no more digits to meet a tolerance of 1e-9.
+  there: a repeated path uses up their iterations. IPOPT also stops with
+  `AT_ROUNDING` where levels of 1e10 have no more digits to meet a tolerance
+  of 1e-9.
 - The sparse proof in own units comes before the dense search for descent,
   which takes 20 s for 300 periods.
 - The check of a CNS lets a row with zero slopes pass by its absolute
