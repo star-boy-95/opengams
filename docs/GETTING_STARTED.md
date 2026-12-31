@@ -18,7 +18,7 @@ Use Python 3.10 or newer. For CGE with Excel, run `pip install "opengams[ipopt,e
 | --- | --- | --- |
 | `pip install "opengams[ipopt]"` | IPOPT, `numpy` | Nonlinear models: `NLP`, `QCP`, `CNS`, `MCP`, CGE models |
 | `pip install "opengams[solvers]"` | HiGHS, SciPy | Large linear models: `LP`, `MIP` |
-| `pip install "opengams[excel]"` | `openpyxl` | Excel files: `gdxxrw` and GAMS Connect |
+| `pip install "opengams[excel]"` | `openpyxl`, `xlrd` | Excel files: `gdxxrw` and GAMS Connect |
 | `pip install "opengams[manage]"` | The three above | [MANAGE-WB](MANAGE_GUIDE.md) |
 | `pip install "opengams[scip]"` | SCIP | Another solver for linear, integer and nonlinear models |
 | `pip install "opengams[clarabel]"` | Clarabel, SciPy | Another solver for `LP` and convex `QCP` |
@@ -324,7 +324,9 @@ For safety, only your own computer can reach Studio, and models in it cannot rea
 - **OGDX:** a file name that ends in `.json` gives OGDX, a text format of OpenGAMS with the same content. Files from version 0.4.2 and older can still be read, but [hold less](FEATURE_SUPPORT.md#gdx-and-ogdx-files).
 - **Special values** such as `NA` and `EPS` are kept in GDX, OGDX and `gdxxrw`. With CSV files, GAMS Connect and Python, see the [table](FEATURE_SUPPORT.md#gdx-and-ogdx-files).
 - **A damaged data file** stops the program with an error that names the file.
-- **Excel:** `$call gdxxrw ...` and `execute 'gdxxrw ...'` work without the GAMS program, for `.xlsx` files. They need `opengams[excel]` and `--allow-exec`. If a workbook was saved without the results of its formulas, OpenGAMS computes common formulas itself. Recalculate and save in Excel first. An uncomputed formula inside an explicit rectangle stops the import. With only a start cell it produces a warning and a blank. Excel errors give UNDF.
+- **Excel:** `$call gdxxrw ...` and `execute 'gdxxrw ...'` read `.xls`, `.xlsx` and `.xlsm` files. Run `pip install "opengams[excel]"` and use `--allow-exec`. Write new workbooks as `.xlsx`.
+- **Old Excel files** can stay in `.xls` format for input. Keep the original sheet names and ranges. OpenGAMS reads the saved results of formulas and never runs Excel macros. Recalculate and save first. Password-protected workbooks cannot be read.
+- **Formulas in .xlsx and .xlsm files.** If a workbook was saved without the results of its formulas, OpenGAMS computes common formulas itself. Recalculate and save in Excel first. An uncomputed formula inside an explicit rectangle stops the import. With only a start cell it produces a warning and a blank. Excel errors give UNDF.
 - **GAMS Connect:** `embeddedCode Connect:` works with `--allow-exec`.
 - **Embedded Python:** `$onEmbeddedCode Python:` and `embeddedCode Python:` work with `--allow-exec`. Functions, classes and variables defined in one section stay available in later sections of the same run.
 

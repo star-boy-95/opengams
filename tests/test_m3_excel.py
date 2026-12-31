@@ -100,6 +100,7 @@ class CommandLineTests(_Dir):
         self.text("a.xlsx", "")
         self.assertFails("gdxxrw a.xlsx par=x bogus=1", "unknown or unsupported option 'bogus'")
         self.assertFails("gdxxrw a.xlsx par=x reCalc=y", "reCalc")
+        self.assertFails("gdxxrw a.xlsx runMacros=1 par=x", "runmacros.*Save the values")
         self.assertFails("gdxxrw a.xlsx rdim=1 par=x", "must follow")
         self.assertFails("gdxxrw a.xlsx par=x stray", "unknown argument")
         self.assertFails("gdxxrw a.xlsx 'par=x", "unterminated")
@@ -111,6 +112,16 @@ class CommandLineTests(_Dir):
         self.text("a.xlsx", "")
         with mock.patch.dict(sys.modules, {"openpyxl": None}):
             self.assertFails("gdxxrw a.xlsx par=x rng=S!A1", re.escape('pip install "opengams[excel]"'))
+
+    def test_xls_missing_reader_and_refused_output_leave_files_alone(self):
+        self.text("in.xls", "original")
+        self.text("out.gdx", "previous")
+        with mock.patch.dict(sys.modules, {"xlrd": None}):
+            self.assertFails("gdxxrw in.xls o=out.gdx par=p", re.escape('in.xls: reading .xls needs xlrd. Run pip install "opengams[excel]"'))
+        self.assertFails("gdxxrw out.gdx o=in.xls par=p", "in.xls.*read-only.*xlsx")
+        for name, expected in (("in.xls", "original"), ("out.gdx", "previous")):
+            with open(self.path(name), encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), expected)
 
     def test_find_file(self) -> None:
         asked = []
@@ -326,14 +337,31 @@ class ReadTests(_Excel):
         self.assertEqual((got["q"], got["scalar"]), ({("b",): 2}, {(): 1}))
         self.assertIn("no sheet for gone", out)
 
+    @unittest.skipUnless(importlib.util.find_spec("xlrd"), "needs xlrd")
+    def test_xls_dates_and_range(self):
+        from pathlib import Path
+
+        from opengams import run_gams
+
+        for year, serial in [(1900, 45658.5), (1904, 44196.5)]:
+            source = Path(__file__).with_name("fixtures") / f"trade{year}.xls"
+            shutil.copyfile(source, self.path("prix été.XLS"))
+            run_gams('$call gdxxrw "prix été.XLS" o=data.gdx par=p rng="PRIX ÉTÉ!B2:D4" '
+                     'par=q rng=Dates!A1:B2 rdim=1\n', allow_exec=True, base_dir=self.dir)
+            got = self.gdx("data.gdx")
+            self.assertEqual(got["p"], {("café", "rate"): 1.25, ("café", "date"): serial, ("grain", "rate"): -15})
+            self.assertEqual(got["q"], {("2025-01-01",): 45, ("enabled",): -1})
+            self.assertEqual(Path(self.path("prix été.XLS")).read_bytes(), source.read_bytes())
+        self.assertFails('gdxxrw "prix été.XLS" par=p rng=missing!B2', "missing.*Prix été, Dates")
+        self.text("bad.xls", "junk")
+        self.assertFails("gdxxrw bad.xls par=p", "bad.xls.*cannot read .xls")
+
     def test_bad_input(self) -> None:
         self.book(S=[["a", 1]])
         self.assertFails("gdxxrw in.xlsx par=p rng=Nope!A1", "no sheet named 'Nope'")
         self.assertFails("gdxxrw in.xlsx", "no symbols")
         self.assertFails("gdxxrw in.xlsx var=x.l", "cannot be read")
         self.assertFails("gdxxrw in.xlsx par=p o=out.xlsx", "should end in")
-        self.text("old.xls", "")
-        self.assertFails("gdxxrw old.xls par=p", "old .xls format")
         self.text("junk.xlsx", "junk")
         self.assertFails("gdxxrw junk.xlsx par=p", "junk.xlsx.*BadZipFile")
         self.patch_xml("in.xlsx", "xl/worksheets/sheet1.xml", "</sheetData>", '</sheetData><mergeCells><mergeCell ref="C1:XFD1048576"/></mergeCells>')

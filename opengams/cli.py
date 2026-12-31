@@ -738,7 +738,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_m_tpl.set_defaults(func=_cmd_manage_sam_template)
 
     p_m_chk = manage_sub.add_parser("sam-check", help="Validate a custom country SAM Excel workbook")
-    p_m_chk.add_argument("sam_file", help="Path to the SAM .xlsx workbook to validate")
+    p_m_chk.add_argument("sam_file", help="Path to the SAM .xls or .xlsx workbook to validate")
     p_m_chk.add_argument(
         "--balance-tol",
         type=float,

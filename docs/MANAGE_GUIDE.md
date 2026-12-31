@@ -173,7 +173,7 @@ The last lines of a run name the SAM that was used and the folder with the resul
 
 ## 5. Use your own SAM
 
-MANAGE-WB reads the SAM and the other country data from one Excel file, the *bridge workbook*. OpenGAMS makes one for you to change.
+MANAGE-WB reads the SAM and the other country data from one Excel file, the *bridge workbook*. OpenGAMS makes one for you to change. The MANAGE-WB bridge expects `.xlsx`. For an older `.xls` bridge, use Save As in Excel before a run. The SAM checker and models that read a custom `%samFile%` can use `.xls` input directly.
 
 **1. Make the workbook.** Give a path in the folder `inputs` of your project:
 

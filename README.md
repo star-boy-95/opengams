@@ -32,7 +32,7 @@ pip install "opengams[ipopt,excel]"
 
 Repeat the second line, which activates the environment, in every new terminal. If the first line fails on Debian or Ubuntu, run `sudo apt install python3-venv` and try again.
 
-This installs IPOPT for nonlinear models and openpyxl for Excel. Run `opengams doctor` and check both lines. For a smaller install, `pip install opengams` includes the matching engine package. See [Installation](https://github.com/star-boy-95/opengams/blob/main/docs/GETTING_STARTED.md#1-installation).
+This installs IPOPT for nonlinear models, openpyxl for modern Excel files and xlrd for reading older `.xls` files. Use `.xlsx` for output. Run `opengams doctor` and check the IPOPT and openpyxl lines. For a smaller install, `pip install opengams` includes the matching engine package. See [Installation](https://github.com/star-boy-95/opengams/blob/main/docs/GETTING_STARTED.md#1-installation).
 
 ### The Rust engine
 
