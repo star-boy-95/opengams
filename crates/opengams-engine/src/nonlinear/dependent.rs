@@ -25,6 +25,8 @@ const ROWS: usize = 500;
 const EQUATIONS: usize = 20_000;
 /// What is left of an equation that follows from others.
 const REST: f64 = 1e-9;
+/// Rounds to bring the slopes of every row and column near one.
+const SCALINGS: usize = 5;
 /// Without the dependent equations a hundred steps were always enough.
 const STEPS: f64 = 300.;
 
@@ -415,6 +417,24 @@ fn following(p: &Problem, s: &Solve, seconds: f64, beside_it: bool) -> Result<Ve
     if !defined || equations.len() > EQUATIONS {
         return Ok(Vec::new());
     }
+    // Beside quantities of 1e10 the slopes of prices would hide all others.
+    let mut sizes = vec![1.; p.cols.len()];
+    for _ in 0..SCALINGS {
+        let mut most = vec![0f64; sizes.len()];
+        for (_, row) in &equations {
+            let largest = row
+                .iter()
+                .fold(0f64, |a, (j, v)| a.max((v * sizes[*j]).abs()));
+            for (j, v) in row {
+                most[*j] = most[*j].max((v * sizes[*j]).abs() / largest);
+            }
+        }
+        for (size, most) in sizes.iter_mut().zip(most) {
+            if most > 0. {
+                *size /= most;
+            }
+        }
+    }
     // Each earlier equation is reduced, with the slope one at its pivot.
     let mut pivots = Vec::<(usize, Vec<(usize, f64)>)>::new();
     let mut found = Vec::new();
@@ -423,10 +443,10 @@ fn following(p: &Problem, s: &Solve, seconds: f64, beside_it: bool) -> Result<Ve
         if system.remaining() == 0. {
             return Ok(Vec::new());
         }
-        let largest = |row: &[(usize, f64)]| row.iter().fold(0f64, |a, e| a.max(e.1.abs()));
-        let size = largest(&row);
+        let scaled = row.iter().map(|&(j, v)| (j, v * sizes[j]));
+        let size = scaled.clone().fold(0f64, |a, e| a.max(e.1.abs()));
         dense.fill(0.);
-        for (j, v) in row {
+        for (j, v) in scaled {
             dense[j] = v / size;
         }
         for (at, row) in &pivots {
@@ -526,10 +546,18 @@ pub(super) fn reduced(
             continue;
         };
         first.iterations = first.iterations.saturating_add(found.iterations);
-        if matches!(found.model_status, 1 | 2)
-            && decided(super::as_written(p, s, &found.primal))? == Some(true)
-            && !super::blurred(p, &found.primal)
-        {
+        let fits = matches!(found.model_status, 1 | 2)
+            && if super::is_fixed(p) {
+                // Only the equations confirm such a point, so each of them
+                // has to hold to 1e-6, at the solution beside it if rounding
+                // hides that in large units.
+                let at = newton::root_beside(p, s, &found.primal);
+                at.map(|at| found = at).is_some()
+            } else {
+                decided(super::as_written(p, s, &found.primal))? == Some(true)
+            }
+            && (found.refined || !super::blurred(p, &found.primal));
+        if fits {
             found.iterations = first.iterations;
             found.message = format!(
                 "Equations that follow from the others were left out of the search: {}",

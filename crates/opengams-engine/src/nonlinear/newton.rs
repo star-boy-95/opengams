@@ -601,8 +601,14 @@ impl Steps {
         &self.linear.sizes
     }
 
-    /// How the equations repeat each other, from what the damped steps leave
-    /// of them: with these weights their slopes add up to zero.
+    /// Whether there are as many equations as free columns, so that a full
+    /// step meets each of them. Other steps meet at the least squares.
+    pub(super) fn square(&self) -> bool {
+        self.linear.square
+    }
+
+    /// How the equations repeat each other, from what such steps leave of
+    /// them: with these weights their slopes add up to zero.
     pub(super) fn repeated(&self, residuals: &[f64]) -> Vec<f64> {
         let mut weights = vec![0.; residuals.len()];
         for (&i, w) in self.rows.iter().zip(&self.linear.row_scale) {
@@ -1039,6 +1045,14 @@ fn answer(p: &Problem, s: &Solve, at: Between, steps: i32) -> Option<Solution> {
     let mut system = System::new(p, s).ok()?;
     system.fixed_objective(p, s, &mut found, row, price).ok()?;
     (found.model_status == 2).then_some(found)
+}
+
+/// The answer at a point that meets the equations, or at the solution that
+/// only rounding keeps it from, if the objective is the same at all of them.
+pub(super) fn root_beside(p: &Problem, s: &Solve, x: &[f64]) -> Option<Solution> {
+    crate::proof::constant_objective(p)?;
+    let at = square::settled(p, x, s.line, NEAR)?;
+    answer(p, s, at, 0)
 }
 
 pub(super) fn root_of_system(p: &Problem, at: Between, steps: i32) -> Solution {
