@@ -276,6 +276,23 @@ class SpecialValueTables(Case):
               "none(i) = 0; w(all) = 0; x.l(i) = 0; z = 0;\n")
     SOLVE = " Model m /e/; solve m using nlp minimizing o;"
 
+    @unittest.skipUnless(RUST, "new features are only in the Rust engine")
+    def test_first_factor_with_a_condition_selects_the_terms_of_a_sum(self):
+        """PEP 1-1 (https://www.pep-net.org) has SUM[l, beta_LD(l,j)$LDO(l,j)*LDO(l,j)**(-rho_LD(j))] with zeros in LDO
+        and rho_LD > 0. The workbook with the results of GAMS is published with the program."""
+        head = "Set i / 1*{n} /; Parameter x(i) / 1 4, 9 16 /; Scalar z; "
+        for n in (9, 40):
+            for body, want in (("1$x(i)*x(i)**(-0.5)", 0.75), ("2$x(i)*3*x(i)**(-0.5)", 4.5),
+                               ("(1$x(i))*(1/x(i))", 0.3125)):
+                with self.subTest(body=body, n=n):
+                    self.expect(run_gams(head.format(n=n) + f"z = sum(i, {body});"), z=want)
+            # Nothing published decides these
+            for body in ("x(i)*x(i)**(-0.5)", "x(i)**(-0.5)*1$x(i)", "1$x(i)/x(i)", "1 + 1$x(i)*x(i)**(-0.5)"):
+                with self.subTest(body=body, n=n), self.assertRaises(EvaluationError):
+                    run_gams(head.format(n=n) + f"z = sum(i, {body});")
+        with self.assertRaises(EvaluationError):
+            run_gams("Scalar z, q / 0 /; z = 1$q*q**(-1);")
+
     def test_zero_factor_does_not_hide_a_failing_lag_or_label(self):
         lag, label = "Division by zero", "Cannot convert set label"
         cases = {

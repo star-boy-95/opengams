@@ -201,6 +201,7 @@ impl Domain {
     /// Let the term of a sum drive the walk where it is known to be zero
     /// at every record it leaves out.
     fn filter_term(&mut self, rt: &Runtime<'_>, body: Id) {
+        self.filters.extend(first_condition(rt, body));
         if let Some(filter) = rt.tuple_factor(body) {
             self.filters.push(filter);
         } else {
@@ -392,6 +393,23 @@ impl Domain {
             self.step(rt, pos + 1, env, visit)?;
         }
         Ok(())
+    }
+}
+
+/// The condition c of a product (a$c)*b. In a sum the term is zero where c
+/// is false, and b is not evaluated: `sum(i, 1$x(i)*x(i)**(-0.5))` may skip
+/// the i without x. The published results of PEP 1-1 depend on this.
+fn first_condition(rt: &Runtime<'_>, mut body: Id) -> Option<Id> {
+    let exprs = &rt.program.exprs;
+    loop {
+        body = match &exprs[body].expr {
+            Expr::Binary(Op::Mul, first, _) => *first,
+            Expr::Chain(chain) if chain.links.iter().all(|link| link.op == Op::Mul) => chain.first,
+            // The guard is evaluated once more with its factor, so it must
+            // not draw random numbers.
+            Expr::Binary(Op::When, _, guard) if !exprs.draws(*guard) => return Some(*guard),
+            _ => return None,
+        };
     }
 }
 
