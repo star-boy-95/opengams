@@ -173,6 +173,10 @@ pub(super) fn known(
             .find(|s| s.name.eq_ignore_ascii_case(name))
     };
     let mut items = rt.symbols_in_order(true);
+    // Another name of the set of all labels cannot be loaded; $load says so.
+    let mut all: Vec<_> = rt.aliases.iter().filter(|(_, root)| *root == "*").collect();
+    all.sort();
+    items.extend(all.into_iter().map(|(name, _)| LoadItem::same(name)));
     let places: HashMap<_, _> = items
         .iter()
         .enumerate()
@@ -180,8 +184,7 @@ pub(super) fn known(
         .collect();
     items.retain(|item| {
         // An alias in the file has no records of its own.
-        find(&item.target)
-            .is_some_and(|s| !alias(item) || s.kind != Kind::Alias && root(item) != "*")
+        find(&item.target).is_some_and(|s| !alias(item) || s.kind != Kind::Alias)
     });
     // The set under its own name counts more than one under an alias.
     items.sort_by_key(alias);
@@ -191,10 +194,13 @@ pub(super) fn known(
         let first = filled
             .entry(root(item))
             .or_insert_with(|| item.target.clone());
-        if *first != item.target {
-            twice.push((first.clone(), item.target.clone(), root(item)));
+        // Something else than a set stays: loading it ends with the reason,
+        // since after a type conflict GAMS gives an error too.
+        if *first == item.target || find(&item.target).is_some_and(|s| s.kind != Kind::Set) {
+            return true;
         }
-        *first == item.target
+        twice.push((first.clone(), item.target.clone(), root(item)));
+        false
     });
     items.sort_by_key(|item| places.get(&root(item)).copied());
     for (first, name, root) in twice {

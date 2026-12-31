@@ -839,6 +839,14 @@ class GdxAndEmbeddedTests(TreeCase):
             ctx = load("Set i; Alias (i,k);\n$gdxLoadAll two.gdx\nScalar n; n = card(i);")
         self.assertEqual(ctx.params["n"].values[()], 1.0)
         self.assertIn("the set k of the file is left out, since it is an alias of i here", "\n".join(said.output))
+        # A variable of the file is no set, as $load says too; its labels are not those of the set by chance.
+        run_gams("Set sec / a /; Variable i(sec); i.l(sec) = 12; Scalar rate / 7 /; Set k / a /;\n"
+                 "execute_unload 'kinds.gdx', sec, i, rate, k;", base_dir=base, allow_file_io=True)
+        for declared, name in (("Set sec; Alias (sec,i);", "i"), ("Alias (*,k);", "k")):
+            for directive in ("$gdxLoadAll kinds.gdx", f"$gdxin kinds.gdx\n$load {name}"):
+                with self.subTest(declared=declared, directive=directive), \
+                        self.assertRaisesRegex(OpenGAMSError, rf"\b{name}\b"):
+                    load(f"{declared} Scalar rate;\n{directive}")
         # The records outside of the domain are left out, as with $load
         self.assertEqual(load("Set i / a /, j; Parameter c(i,j);\n$onMulti\n$gdxLoadAll trnsport.gdx").params["c"].values,
                          {("a", "c"): 1.0, ("b", "d"): 2.0})
