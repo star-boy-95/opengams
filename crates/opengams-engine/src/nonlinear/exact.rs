@@ -225,8 +225,14 @@ impl Search<'_> {
 }
 
 impl Search<'_> {
-    /// What rounding in the slopes and rows can do to every unknown.
-    fn noise(&mut self, at: &Point, k: &Matrix, factors: &inertia::Factors) -> Option<Vec<f64>> {
+    /// What rounding in the slopes and rows can do to every unknown, and to
+    /// the objective.
+    fn noise(
+        &mut self,
+        at: &Point,
+        k: &Matrix,
+        factors: &inertia::Factors,
+    ) -> Option<(Vec<f64>, f64)> {
         let mut slopes = vec![0f64; at.x.len()];
         let mut rows = vec![0f64; at.values.len()];
         slopes[0] = 1.;
@@ -239,6 +245,7 @@ impl Search<'_> {
         let each = columns.chain(k.rows.iter().map(|&i| rows[i])).zip(&k.scale);
         let size: Vec<_> = each.map(|(v, s)| ROUNDING * v * s).collect();
         let mut noise = vec![0f64; size.len()];
+        let mut hidden = 0f64;
         let mut bits = 0x9e37_79b9_7f4a_7c15u64;
         let mut either = |v: f64| {
             bits ^= bits << 13;
@@ -257,11 +264,13 @@ impl Search<'_> {
                     *v += (new - old).abs().copysign(*v);
                 }
             }
-            for (n, v) in noise.iter_mut().zip(k.solve(factors, &rhs)?) {
+            let moved = k.solve(factors, &rhs)?;
+            hidden = hidden.max(gain(&rhs, &moved));
+            for (n, v) in noise.iter_mut().zip(moved) {
                 *n = n.max(v.abs());
             }
         }
-        Some(noise)
+        Some((noise, hidden))
     }
 }
 
@@ -290,6 +299,11 @@ impl Matrix {
         }
         x.iter().all(|v| v.is_finite()).then_some(x)
     }
+}
+
+/// What a step changes in the objective, in any units.
+fn gain(misfit: &[f64], step: &[f64]) -> f64 {
+    sum(misfit.iter().zip(step).map(|(m, d)| m * d)).abs() / 2.
 }
 
 fn norm(x: &[f64]) -> f64 {
@@ -500,7 +514,8 @@ impl Search<'_> {
             self.system.iterations += 1;
             let k = self.matrix(&at)?;
             let factors = k.factor(|| self.system.remaining() == 0.)?;
-            let step = k.solve(&factors, &self.misfit(&at, &k))?;
+            let misfit = self.misfit(&at, &k);
+            let step = k.solve(&factors, &misfit)?;
             let length = norm(&step);
             let known = k.columns.iter().map(|&j| at.x[j]);
             let known = known.chain(k.rows.iter().map(|&i| at.prices[i]));
@@ -510,6 +525,7 @@ impl Search<'_> {
             let gone = |(d, v): (&f64, &f64)| v.abs() <= least && (v + d).abs() <= SAME * v.abs();
             let gone: Vec<_> = step.iter().zip(&known).map(gone).collect();
             let mut noise = vec![0.; step.len()];
+            let mut hidden = 0f64;
             let settled = |part: f64, noise: &[f64]| {
                 let mut each = step.iter().zip(&known).zip(noise.iter().zip(&gone));
                 each.all(|((d, v), (n, gone))| {
@@ -521,7 +537,7 @@ impl Search<'_> {
             // together, and there even rounding makes a long step.
             let stalled = length > last / 2.;
             if done || stalled || length <= NEAR {
-                noise = self.noise(&at, &k, &factors)?;
+                (noise, hidden) = self.noise(&at, &k, &factors)?;
                 let most = noise.iter().fold(0f64, |a, v| a.max(*v));
                 done |= settled(SETTLED, &noise)
                     || stalled && (length <= 8. * most || settled(SAME / 10., &noise));
@@ -531,6 +547,11 @@ impl Search<'_> {
                     last = f64::INFINITY;
                     at = self.on_bounds(at.x, at.prices)?;
                     continue;
+                }
+                // In a long valley rounding can hide a slope that still leads
+                // somewhere.
+                if hidden.max(gain(&misfit, &step)) > super::TOL {
+                    return None;
                 }
                 if factors.negative != k.rows.len() || self.runs_off(&at, &k, &step, &noise, &gone)
                 {
