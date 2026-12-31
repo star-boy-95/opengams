@@ -126,6 +126,10 @@ pub(crate) struct System {
     /// What IPOPT sees instead if it does without some rows.
     part: Option<dependent::Part>,
     started: Instant,
+    /// Seconds that the solve took before, and that searches without a claim
+    /// took since.
+    before: f64,
+    searched: f64,
     limit: Options,
     pub(crate) iterations: i32,
     disputed: bool,
@@ -235,6 +239,8 @@ impl System {
             problem,
             part,
             started: Instant::now(),
+            before: 0.,
+            searched: 0.,
             limit,
             iterations: 0,
             disputed: false,
@@ -663,7 +669,8 @@ pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
         };
         let mut unchecked = None;
         let better = better.or_else(|| {
-            let found = local::descent(p, s, &found, left());
+            let spent = started.elapsed().as_secs_f64();
+            let found = local::descent(p, s, &found, spent, left());
             found
                 .map_err(|why| unchecked = Some(why))
                 .ok()?

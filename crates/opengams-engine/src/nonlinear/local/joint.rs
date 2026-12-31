@@ -22,7 +22,9 @@ const ROUNDS: usize = 6;
 const RANGE: f64 = 1e3;
 /// Columns to compare for the groups of all pairs, a fraction of a second.
 const SHARED: usize = 1 << 22;
-/// The part of the time left for a search that no verdict needs.
+/// Seconds for a search that no verdict needs, and its part of what is left.
+const LEAST: f64 = 0.2;
+const MOST: f64 = 1.;
 const SHARE: f64 = 0.25;
 /// Most directions that go on to the test with feasible points.
 const FOUND: usize = 4;
@@ -69,10 +71,14 @@ fn parts(flat: &[Sparse], units: &[f64]) -> Vec<f64> {
 }
 
 /// The same directions, orthogonal and of length 1 in other units.
-fn orthogonal(flat: Vec<Sparse>, units: &[f64]) -> Vec<Sparse> {
+/// None if the time is over.
+fn orthogonal(flat: Vec<Sparse>, units: &[f64], in_time: impl Fn() -> bool) -> Option<Vec<Sparse>> {
     let mut out: Vec<Sparse> = Vec::with_capacity(flat.len());
     let mut v = vec![0.; units.len()];
     for u in flat {
+        if !in_time() {
+            return None;
+        }
         v.fill(0.);
         add(&mut v, &u, 1.);
         let length = |v: &[f64]| {
@@ -93,11 +99,16 @@ fn orthogonal(flat: Vec<Sparse>, units: &[f64]) -> Vec<Sparse> {
             out.push(entries.map(|(j, a)| (j, a / rest)).collect());
         }
     }
-    out
+    Some(out)
 }
 
 /// The directions along which the rows, sparse and in units, do not change.
-fn null_space(mut rows: Vec<Sparse>, columns: &[usize]) -> Vec<Sparse> {
+/// None if the time is over.
+fn null_space(
+    mut rows: Vec<Sparse>,
+    columns: &[usize],
+    in_time: impl Fn() -> bool,
+) -> Option<Vec<Sparse>> {
     let place = |j: usize| columns.binary_search(&j).ok();
     let n = columns.len();
     let mut a = vec![0.; rows.len() * n];
@@ -114,6 +125,9 @@ fn null_space(mut rows: Vec<Sparse>, columns: &[usize]) -> Vec<Sparse> {
     let mut left = vec![true; m];
     let mut free = vec![true; n];
     loop {
+        if !in_time() {
+            return None;
+        }
         // The largest entry that is left keeps the factors small.
         let mut most = (1e-9, 0, 0);
         for i in (0..m).filter(|&i| left[i]) {
@@ -147,7 +161,7 @@ fn null_space(mut rows: Vec<Sparse>, columns: &[usize]) -> Vec<Sparse> {
         let entries = follow.filter(|(_, v)| *v != 0.);
         entries.chain([(columns[f], 1.)]).collect()
     };
-    (0..n).filter(|&f| free[f]).map(direction).collect()
+    Some((0..n).filter(|&f| free[f]).map(direction).collect())
 }
 
 /// The columns that rows connect, each part with its rows.
@@ -263,9 +277,11 @@ impl System {
         let noise = 64. * ulp(base).max(ulp(1.) * AWAY.powi(4));
         let entries = flat.iter().map(Vec::len).sum::<usize>();
         let turn_work = 4 * entries + 48 * self.problem.jacobian.len();
+        // What it finds needs a test, and other units a search as well.
+        let rest = 0.5 * self.remaining();
         for start in 0..STARTS {
             for group in &groups {
-                if self.remaining() <= 0. || *work > WORK {
+                if self.remaining() <= rest || *work > WORK {
                     return (found.into_iter().map(|(_, d)| d).collect(), false);
                 }
                 // Each start has other signs and sizes.
@@ -304,7 +320,8 @@ impl System {
                     let mut side = down;
                     add_to(&mut side, &d, -along / (AWAY * AWAY));
                     let size = length(&side);
-                    if size.is_nan() || size == 0. {
+                    // No turn changes more than rounding does.
+                    if size.is_nan() || size * AWAY <= noise {
                         break;
                     }
                     let mut next = d.clone();
@@ -374,30 +391,27 @@ impl System {
         groups.into_iter().filter(|g| g.len() > 1).collect()
     }
 
+    /// A better point from a search that no verdict needs: only what it finds
+    /// counts, not its errors, and it may take about as long as the solve.
+    pub(super) fn briefly(
+        &mut self,
+        search: impl FnOnce(&mut Self) -> Result<(Option<Vec<f64>>, bool)>,
+    ) -> Option<Vec<f64>> {
+        let (limit, left) = (self.limit.seconds, self.remaining());
+        let start = self.started.elapsed().as_secs_f64();
+        let own = self.before + start - self.searched;
+        let most = own.clamp(LEAST, MOST) - self.searched;
+        self.limit.seconds = start + most.min(SHARE * left);
+        let found = search(self);
+        self.limit.seconds = limit;
+        self.searched += self.started.elapsed().as_secs_f64() - start;
+        found.ok()?.0
+    }
+
     /// A better point that only several columns together lead to, among the
     /// directions with little or no curvature, and whether all were tried.
     /// Without modes, the axes of columns take their place.
     pub(super) fn jointly(
-        &mut self,
-        p: &Problem,
-        c: &Candidate,
-        at: &Primal,
-        face: &Face,
-        modes: Option<&Modes>,
-    ) -> Result<(Option<Vec<f64>>, bool)> {
-        if modes.is_some() {
-            return self.jointly_among(p, c, at, face, modes);
-        }
-        // Where all curvature is positive, the point stands without this
-        // search, so neither its time nor its errors may matter.
-        let limit = self.limit.seconds;
-        self.limit.seconds -= (1. - SHARE) * self.remaining();
-        let found = self.jointly_among(p, c, at, face, None);
-        self.limit.seconds = limit;
-        Ok(found.unwrap_or((None, false)))
-    }
-
-    fn jointly_among(
         &mut self,
         p: &Problem,
         c: &Candidate,
@@ -445,7 +459,10 @@ impl System {
             if *work > WORK {
                 return Ok((None, false));
             }
-            soft = orthogonal(soft, units);
+            match orthogonal(soft, units, || self.remaining() > 0.) {
+                Some(flat) => soft = flat,
+                None => return Ok((None, false)),
+            }
         }
         let groups = self.groups(other.is_some());
         let (flat, all) = self.downhill(c, face, units, &soft, groups, work);
@@ -525,10 +542,13 @@ impl System {
                 continue;
             }
             *work += rows.len().pow(2) * columns.len();
-            if *work > WORK || self.remaining() <= 0. {
+            if *work > WORK {
                 return Vec::new();
             }
-            directions.extend(null_space(rows, &columns));
+            match null_space(rows, &columns, || self.remaining() > 0.) {
+                Some(flat) => directions.extend(flat),
+                None => return Vec::new(),
+            }
         }
         for (j, a) in directions.iter_mut().flatten() {
             *a *= units[*j];
@@ -576,7 +596,8 @@ mod tests {
         for (columns, own) in parts {
             // One of three columns follows, one of two, and none of one.
             let free = [1, 1, 2][columns.len() - 1];
-            let flat = orthogonal(null_space(own, &columns), &units);
+            let flat = null_space(own, &columns, || true).unwrap();
+            let flat = orthogonal(flat, &units, || true).unwrap();
             assert_eq!(flat.len(), free);
             for (k, u) in flat.iter().enumerate() {
                 let mut d = vec![0.; 7];
