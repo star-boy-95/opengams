@@ -249,9 +249,7 @@ impl System {
         let mut joint = None;
         if probe.descent.is_none() && !negative && !sampled {
             let modes = (!strict).then_some(&modes);
-            // Only a better point counts, not a search that fails.
-            let found = self.jointly(p, c, at, &face, modes);
-            joint = found.ok().and_then(|(better, _)| better);
+            joint = self.briefly(|s| s.jointly(p, c, at, &face, modes));
             self.time_left()?;
         }
         self.weak = weak;
@@ -351,7 +349,8 @@ type Found = std::result::Result<Option<Vec<f64>>, &'static str>;
 /// A better point than the claimed minimum of another solver, along a
 /// direction in which the curvature is negative or zero. An error says
 /// why the search is not finished, so that a saddle may be left.
-pub(super) fn descent(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Found {
+/// The solve has already taken the time `spent`.
+pub(super) fn descent(p: &Problem, s: &Solve, claim: &Solution, spent: f64, seconds: f64) -> Found {
     let n = p.cols.len();
     if (claim.primal.len(), claim.reduced.len()) != (n, n) || claim.duals.len() != p.rows.len() {
         return Ok(None);
@@ -359,6 +358,7 @@ pub(super) fn descent(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) ->
     let failed = |_| "derivatives or a decomposition are missing";
     let mut system = System::new(p, s).map_err(failed)?;
     system.limit.seconds = seconds;
+    system.before = spent;
     let found = system.beside(p, &reported(p, s, claim));
     if system.remaining() <= 0. && !matches!(found, Ok(Ok(Some(_)))) {
         return Err("time limit");
@@ -372,7 +372,7 @@ impl System {
         let at = self.primal(p, &c.primal)?;
         let face = self.face(c, &at);
         if n > FEW && self.is_strict(c, &at, &face) {
-            let (better, _) = self.jointly(p, c, &at, &face, None)?;
+            let better = self.briefly(|s| s.jointly(p, c, &at, &face, None));
             return Ok(Ok(better));
         }
         if n > DENSE {
@@ -386,6 +386,9 @@ impl System {
         }
         if modes.sampled {
             return Ok(Err("too many equations"));
+        }
+        if self.is_quadratic(p, c, &at, &face) {
+            return Ok(Ok(None));
         }
         // Pairs first, and then more columns together.
         let mut all = true;
@@ -409,6 +412,32 @@ impl System {
         Ok(match better {
             None if !(all && tried) => Err("too many products of variables"),
             better => Ok(better),
+        })
+    }
+
+    /// Whether only the objective is nonlinear, and its curvature is the same
+    /// everywhere. Then no direction leads down that has none.
+    fn is_quadratic(&mut self, p: &Problem, c: &Candidate, at: &Primal, face: &Face) -> bool {
+        let own = self.explicit_objective(at).map(|(i, ..)| i);
+        let mut rows = p.rows.iter().filter(|r| r.sense != "n").enumerate();
+        if rows.any(|(i, r)| r.affine.is_none() && own != Some(i)) {
+            return false;
+        }
+        let Ok(here) = self.hessian(&c.primal, &c.multipliers, &face.pinned) else {
+            return false;
+        };
+        let most = here.iter().fold(0_f64, |a, v| a.max(v.abs()));
+        [0.01, 0.1, 1.].into_iter().all(|away| {
+            let mut y = c.primal.clone();
+            for (j, y) in y.iter_mut().enumerate() {
+                *y += away * face.scale[j] * ((j + 1) as f64 * SQRT_2).sin();
+            }
+            self.clip(&mut y);
+            let there = self.hessian(&y, &c.multipliers, &face.pinned);
+            there.is_ok_and(|there| {
+                let mut pairs = here.iter().zip(&there);
+                pairs.all(|(a, b)| (a - b).abs() <= 1e-12 * most)
+            })
         })
     }
 
@@ -646,6 +675,91 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+    #[test]
+    fn equations_that_hold_every_flat_column_do_not_hide_a_saddle() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        // IPOPT ends a little beside the saddle, where every column bends up.
+        for (factor, saddle) in [(5, true), (1, false)] {
+            let (status, value) = status(format!(
+                "set i/1*60/; variables x(i),y(i),z; equations o,l(i); x.lo(i)=-9; x.up(i)=9;
+                 x.l(i)=0.02*sin(7*ord(i)); y.l(i)=x.l(i)/2; l(i).. x(i)=e=2*y(i);
+                 o.. z=e=sum(i,power(x(i),4))-{factor}*sqr(x('7'))*x('20')*x('41');
+                 model m/all/; option nlp=ipopt; solve m using nlp min z;"
+            ));
+            let case = format!("{factor}: {status} {value}");
+            assert!(status == 2 && saddle == (value < -1e-3), "{case}");
+        }
+    }
+    #[test]
+    fn a_search_that_no_verdict_needs_leaves_time_for_the_others() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        let (status, value) = status(
+            "set i/1*300/; variables x(i),y(i),z; equations o,l(i); x.lo(i)=-9; x.up(i)=9;
+             x.l(i)=0.02*sin(7*ord(i)); y.l(i)=x.l(i)/2; l(i).. x(i)=e=2*y(i);
+             o.. z=e=sum(i,power(x(i),4)+sqr(x(i)*x(i++1))); model m/all/;
+             option nlp=ipopt, reslim=3; solve m using nlp min z;"
+                .into(),
+        );
+        assert!(status == 2 && value.abs() < 1e-9, "{status} {value}");
+    }
+    #[test]
+    fn only_a_curvature_that_changes_asks_for_pairs() {
+        if !opengams_native::nonlinear::available() {
+            return;
+        }
+        let head =
+            "set i/1*5/; variables x(i),z; equations o,s; x.l(i)=0.2; x.lo(i)=-9; x.up(i)=9;";
+        for (objective, row, expected) in [
+            ("sqr(x('1')+x('2'))", "sum(i,x(i))=e=1", true),
+            (
+                "sqr(x('1')+x('2'))+1e-3*power(x('3'),3)",
+                "sum(i,x(i))=e=1",
+                false,
+            ),
+            ("sqr(x('1')+x('2'))", "sum(i,sqr(x(i)))=l=1", false),
+        ] {
+            let job = crate::Job {
+                source: format!(
+                    "{head} o.. z=e={objective}; s.. {row}; model m/all/; solve m using nlp min z;"
+                ),
+                options: crate::Options {
+                    check_only: true,
+                    ..Default::default()
+                },
+            };
+            let input = crate::source::preprocess(&job).unwrap();
+            let program = crate::parser::parse(&input).unwrap();
+            let mut rt = crate::runtime::Runtime::new(&program, &input, &job.options);
+            rt.run().unwrap();
+            let s = Solve {
+                name: "m".into(),
+                line: 1,
+                kind: "nlp".into(),
+                objective: "z".into(),
+                maximize: false,
+            };
+            let (p, _) = crate::generate::generate(&rt, &s).unwrap();
+            let mut system = System::new(&p, &s).unwrap();
+            let n = p.cols.len();
+            let c = Candidate {
+                status: 0,
+                primal: vec![0.2; n],
+                lower_dual: vec![0.; n],
+                upper_dual: vec![0.; n],
+                multipliers: vec![-1., 0.],
+                iterations: 1,
+                regularization: 0.,
+            };
+            let at = system.inspect(&p, &c.primal).unwrap().unwrap().at;
+            let face = system.face(&c, &at);
+            let found = system.is_quadratic(&p, &c, &at, &face);
+            assert_eq!(found, expected, "{objective} {row}");
         }
     }
     #[test]

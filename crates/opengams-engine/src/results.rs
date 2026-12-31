@@ -4,6 +4,8 @@ mod point;
 #[cfg(feature = "native")]
 mod reasons;
 pub(crate) mod report;
+#[cfg(feature = "native")]
+mod unmet;
 mod written;
 use crate::arithmetic::{NA, number};
 use crate::ast::*;
@@ -379,6 +381,10 @@ impl Runtime<'_> {
         let explained = self.explained(&s.kind, p, result);
         #[cfg(feature = "native")]
         let result = explained.as_ref().unwrap_or(result);
+        #[cfg(feature = "native")]
+        let checked = self.checked(&s.kind, p, result);
+        #[cfg(feature = "native")]
+        let result = checked.as_ref().unwrap_or(result);
         if record && !result.notice.is_empty() {
             self.log.warn(&result.notice);
         }

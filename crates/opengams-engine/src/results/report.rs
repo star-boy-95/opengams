@@ -287,7 +287,7 @@ mod tests {
             (
                 "e(i)..round(1e16+1-1e16)=e=1; x.up(i)=1;",
                 "lp min z",
-                7,
+                6,
                 "No solution confirmed; e(a) with only fixed variables or terms that cancel",
             ),
             (

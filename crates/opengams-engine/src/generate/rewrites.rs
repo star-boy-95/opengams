@@ -310,6 +310,6 @@ mod tests {
             ..Default::default()
         });
         let record = &out["solves"][0];
-        assert_eq!(record["model_status"], 7, "{out}");
+        assert_eq!(record["model_status"], 6, "{out}");
     }
 }

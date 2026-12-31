@@ -22,7 +22,7 @@ from opengams.gdx.model import NA
 from opengams.ir import (
     EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VariableIR, VarType,
 )
-from opengams.solvers.duality import _Claim, _solve_dense, _solve_exactly, confirm, is_unproven
+from opengams.solvers.duality import _Claim, _solve_dense, _solve_exactly, confirm
 from opengams.solvers.external import _highs_gave_up, _interpret_highs_result
 from opengams.solvers.registry import DEFAULT_REGISTRY
 from opengams.solvers.simplex import SimplexLPSolver, _solve_in_rationals
@@ -30,10 +30,15 @@ from opengams.solvers.simplex import SimplexLPSolver, _solve_in_rationals
 INF = math.inf
 RUST = _backend.select()[1] is not None  # the engine of run_gams and GAMSRuntime here
 OPTIMAL, UNBOUNDED, UNDECIDED = ModelStatus.OPTIMAL, ModelStatus.UNBOUNDED, ModelStatus.INTERMEDIATE_NONOPTIMAL
+UNPROVEN = (UNDECIDED, ModelStatus.INTERMEDIATE_INFEASIBLE)  # with a feasible point, and without one
 CLAIMS_INFEASIBLE = (ModelStatus.INFEASIBLE, ModelStatus.INTEGER_INFEASIBLE)
 
 TINY = "1000*x - 1000.0000000001*y"  # times -1 where x and y cannot be positive
 FREE, POSITIVE, NEGATIVE = "Variables x, y, z; ", "Positive Variables x, y; Variable z; ", "Negative Variables x, y; Variable z; "
+
+
+def is_unproven(result):
+    return result.model_status in UNPROVEN and result.solve_status == SolveStatus.TERMINATED_BY_SOLVER
 
 
 def is_available(name):
@@ -82,7 +87,7 @@ class LinearCase:
 
     def test_unbounded_is_not_optimal(self):
         for result in self.solves(unbounded_models()):
-            self.assertIn(result.model_status, (UNBOUNDED,) if self.settles else (UNBOUNDED, UNDECIDED), result.message)
+            self.assertIn(result.model_status, (UNBOUNDED,) if self.settles else (UNBOUNDED, *UNPROVEN), result.message)
 
     def test_feasible_far_out_is_not_infeasible(self):
         for result in self.solves(far_models()):
@@ -99,7 +104,7 @@ class LinearCase:
                     "e(i).. x - 0.99999999999999*y =l= 1; Model m /all/; Solve m using LP " + sense + " z;")
             result = run_gams(text, solver=self.lp or None).solves[-1].result
             if self.settles:
-                self.assertEqual(result.model_status, OPTIMAL if rows == 248 else UNDECIDED, result.message)
+                self.assertIn(result.model_status, (OPTIMAL,) if rows == 248 else UNPROVEN, result.message)
             self.assertNotIn(result.model_status, (UNBOUNDED, *CLAIMS_INFEASIBLE), result.message)
 
     def test_unbounded_is_proven(self):
@@ -189,7 +194,7 @@ class LinearCase:
             ("sqrt(2)*x - sqrt(2)*y", OPTIMAL), ("0.1*x + 0.2*x - 0.3000000000001*y", UNBOUNDED), (TINY, UNBOUNDED),
         ):
             for result in self.solves([(FREE, f"obj.. z =e= {row}; e.. x =e= y;", "minimizing")]):
-                allowed = (expected,) if self.settles or expected == OPTIMAL else (UNBOUNDED, UNDECIDED)
+                allowed = (expected,) if self.settles or expected == OPTIMAL else (UNBOUNDED, *UNPROVEN)
                 self.assertIn(result.model_status, allowed, result.message)
 
     def test_far_bounds_do_not_hide_it(self):
@@ -238,7 +243,7 @@ class LinearCase:
                     self.assertEqual(result.model_status, UNDECIDED, result.message)
                 elif clear or self.settles and not any(kind in result.message for kind in ("MINLP", "MIQCP")):
                     self.assertEqual(result.model_status, OPTIMAL, result.message)
-                self.assertIn(result.model_status, (OPTIMAL, UNDECIDED), result.message)
+                self.assertIn(result.model_status, (OPTIMAL, *UNPROVEN), result.message)
                 if result.is_optimal:
                     self.assertAlmostEqual(result.objective_value, expected, msg=result.message)
             for result in self.solves([(declare + "x.lo = 0.8; ", row, "maximizing")]):
@@ -698,7 +703,7 @@ class ConditionTests(unittest.TestCase):
                 with self.subTest(condition=condition, kind=kind):
                     result = run_gams(f"{base} c(i)$({condition}).. {row}; Model m /all/; Solve m using {kind} max z;").solves[-1].result
                     if expected is None:
-                        self.assertEqual(result.model_status, UNDECIDED, result.message)
+                        self.assertIn(result.model_status, UNPROVEN, result.message)
                     else:
                         self.assertTrue(result.is_optimal, result.message)
                         self.assertAlmostEqual(result.objective_value, expected, places=6)

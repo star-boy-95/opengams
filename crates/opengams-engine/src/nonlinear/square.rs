@@ -5,7 +5,7 @@ use super::{Candidate, System, TOL, newton};
 use crate::algebra::Step;
 use crate::ast::Solve;
 use crate::error::{Result, decided};
-use crate::generate::{Problem, residual::ulp};
+use crate::generate::{Problem, Row, residual::ulp};
 use crate::results::Solution;
 use std::collections::BTreeMap;
 
@@ -20,6 +20,23 @@ enum Verdict {
 
 pub(super) fn solved(p: &Problem, x: &[f64]) -> Result<bool> {
     Ok(check(p, x)? == Verdict::Solved)
+}
+
+/// What a step of the columns to the next number changes, and what floats
+/// do not show of the residual.
+pub(crate) fn last_digit(
+    p: &Problem,
+    r: &Row,
+    x: &[f64],
+    slopes: &BTreeMap<usize, f64>,
+    range: [f64; 2],
+) -> f64 {
+    slopes
+        .iter()
+        .filter(|(j, _)| p.cols[**j].lo != p.cols[**j].up)
+        .map(|(&j, g)| g.abs() * ulp(x[j]))
+        .sum::<f64>()
+        + r.hidden(x, range)
 }
 
 fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
@@ -130,13 +147,7 @@ fn check_rows(
                 most = most.max(grad.terms[&j].abs());
             }
         }
-        let last: f64 = grad
-            .terms
-            .iter()
-            .filter(|(j, _)| p.cols[**j].lo != p.cols[**j].up)
-            .map(|(&j, g)| g.abs() * ulp(x[j]))
-            .sum::<f64>()
-            + r.hidden(x, [lo, hi]);
+        let last = last_digit(p, r, x, &grad.terms, [lo, hi]);
         // Preserve the absolute check for genuine constants and flat
         // points. A spurious nonzero solver slope cannot invoke it.
         let flat = grad.terms.values().all(|g| *g == 0.);
@@ -409,12 +420,12 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            out["solves"][0]["model_status"], 7,
+            out["solves"][0]["model_status"], 6,
             "{}",
             out["unsupported"]
         );
         assert_eq!(out["solves"][0]["solve_status"], 4);
-        assert_eq!(out["state"]["params"]["after"]["records"][0][1], 7.);
+        assert_eq!(out["state"]["params"]["after"]["records"][0][1], 6.);
     }
     #[test]
     fn a_failed_step_leaves_the_model_to_the_next_solver() {

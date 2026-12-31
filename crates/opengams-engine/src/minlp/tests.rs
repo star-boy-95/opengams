@@ -125,13 +125,13 @@ fn cancellation_at_the_start_prevents_a_definite_claim() {
     if !available() {
         return;
     }
-    for row in ["sqr(x)+1e16-1e16=g=4", "(1e16+1)-1e16-x=l=0"] {
+    for (row, status) in [("sqr(x)+1e16-1e16=g=4", 7), ("(1e16+1)-1e16-x=l=0", 6)] {
         let v = run_model(&format!(
             "integer variable n;n.up=2;positive variable x;variable z;
              equations o,c; c..{row};o..z=e=x+sqr(n); model m/all/; solve m using minlp min z;"
         ));
         let sol = &v["solves"][0];
-        assert_eq!(sol["model_status"], 7, "{sol}");
+        assert_eq!(sol["model_status"], status, "{sol}");
         assert_eq!(sol["solve_status"], 4, "{sol}");
     }
 }
@@ -349,7 +349,7 @@ fn centered_fixed_columns_are_restored_and_checked_in_original_units() {
     // An unrepresentable RHS changes the folded constraint. A good
     // numerical solve in centered coordinates must not conceal that.
     let shifted = solve("1e16-1");
-    assert_eq!(shifted["model_status"], 7, "{shifted}");
+    assert_eq!(shifted["model_status"], 6, "{shifted}");
     let impossible = solve("1e16+8");
     assert!(
         !matches!(impossible["model_status"].as_i64(), Some(1 | 2 | 8)),
@@ -402,7 +402,7 @@ fn fixed_affine_balances_need_independent_contradictions() {
     // A one-unit discrepancy is invisible in only the folded form.
     // The source is infeasible, the folded row admits x = 0.
     let sol = solve("y-x=e=1e16+1");
-    assert_eq!(sol["model_status"], 7, "{sol}");
+    assert_eq!(sol["model_status"], 6, "{sol}");
     let finite = solve("y-x=e=1e16-4");
     assert_eq!(finite["model_status"], 1, "{finite}");
 }

@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Model status 7 now always means a feasible point, in both engines.** If a solve ended without a confirmed solution, the status was 7 even if the returned point violated the equations. A program that tests `m.modelstat = 7`, as many published ones do, went on with wrong levels. The status is now `6 Intermediate Infeasible` if the point violates the model as written by more than the usual tolerance, or if there is no point, and the message names the equation with the largest violation. A feasible point that is not proven optimal still has status 7, and the solver status is unchanged.
 - **The option `dependency_detector` of IPOPT is refused with a message in both engines.** IPOPT 3.14 can write outside its memory with it, which ends the program without a result.
 - **A file `ipopt.opt` in the current folder no longer changes a solve in the Python engine.** IPOPT read it without a message, although OpenGAMS says that it reads no solver option files. The Rust engine never read it. Use `ipopt_options` in Python instead.
 - **A crash in a solver library no longer takes your finished work with it (Rust engine).** The message names the solve, the model and its line, and says what helps. The listing up to that solve, the GDX files and the put files are kept, also the text of put files that were still open. The exit code is 2.

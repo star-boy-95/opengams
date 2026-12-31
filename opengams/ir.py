@@ -1349,6 +1349,104 @@ def _largest_term(eq: EquationIR, grad: Mapping[int, float], x: Sequence[float])
     return max(terms)
 
 
+def _row_tolerance(
+    problem: OptimizationProblem, eq: EquationIR, x: Sequence[float], res: float, grad: Mapping[int, float], tol: float,
+) -> tuple[float, float, float]:
+    """What a residual may be, also divided by the largest coefficient of the row, and that coefficient."""
+    # Use ONLY variables present in THIS row for magnitude scaling (never global max_abs_x!),
+    # so unrelated large variables or zeroed Big-M columns cannot mask real row violations.
+    terms = eq.linear_coeffs if eq.is_linear and eq.linear_coeffs else grad
+    row_norm = max((abs(g) for g in terms.values()), default=1.0)
+    row_max_ax = max((abs(g * x[col]) for col, g in terms.items()), default=0.0)
+    row_max_x = max((abs(x[col]) for col in terms), default=1.0)
+    excused = 0.0
+    for col, g in terms.items():
+        v = problem.variables[col]
+        if not (problem.problem_type in DISCRETE_TYPES and v.var_type in (VarType.BINARY, VarType.INTEGER)):
+            room = x[col] - v.lower if (g > 0.0) == (res > 0.0) else v.upper - x[col]
+            excused += abs(g) * max(0.0, min(room, 1e-9 * abs(x[col])))
+    return (
+        max(tol, min(excused, 1e-9 * max(abs(eq.rhs), row_max_ax))),
+        max(tol, min(excused / (row_norm or 1.0), 1e-9 * max(1.0, row_max_x))),
+        row_norm,
+    )
+
+
+def unmet(problem: OptimizationProblem, x: Sequence[float]) -> Optional[str]:
+    """What a point violates most, in words; None if it satisfies the model within the tolerance.
+
+    The equations as written decide, and floats only where an interval does not settle them. What the last digit of a
+    variable explains is no violation of an MCP or CNS.
+    """
+    if len(x) != problem.num_vars or not all(map(math.isfinite, x)):
+        return "the solver returned no point"
+    if problem.problem_type in NO_OBJECTIVE_TYPES:
+        failures = complementarity_failures(problem, x)
+        if failures is None:
+            missing = next((eq for eq in problem.equations if not is_defined(eq, x)), None)
+            return f"{missing.full_name} is not defined at the point" if missing else None
+        amount, text = max(failures, default=(0.0, ""))
+        if amount <= STRICT_TOLERANCE or solves_mcp(problem, x, last_digit=True):
+            return None
+        return text
+    worst = 0.0, ""
+    for eq in problem.equations:
+        amount = _missed(problem, eq, x)
+        if amount > worst[0]:
+            worst = amount, eq.full_name
+    if worst[0] == INF:
+        return f"{worst[1]} is not defined at the point"
+    if worst[1]:
+        return f"the point violates {worst[1]} by {worst[0]:.3e}"
+    for v in problem.variables:
+        value = x[v.col]
+        limit = min(max(value, v.lower), v.upper)
+        if abs(value - limit) > max(STRICT_TOLERANCE, 1e-9 * max(abs(value), abs(limit))):
+            return f"{v.full_name} is outside its bounds at the point"
+        if (problem.problem_type in DISCRETE_TYPES and v.var_type in (VarType.BINARY, VarType.INTEGER)
+                and abs(value - round(value)) > STRICT_TOLERANCE):
+            return f"{v.full_name} is not an integer at the point"
+    return None
+
+
+def _missed(problem: OptimizationProblem, eq: EquationIR, x: Sequence[float]) -> float:
+    """By how much a row is off, 0 within its tolerance and infinite if it has no value."""
+    if eq.sense == EqSense.FREE:
+        return 0.0
+    grad: Mapping[int, float] = {}
+    seen: Optional[float]
+    try:
+        seen, grad = eq.eval_residual(x)  # type: ignore[arg-type]
+    except (OpenGAMSError, ArithmeticError, ValueError):
+        try:  # such as sqrt(0), which has a value but no derivative
+            seen = eq.nl_node.value_at(x) if eq.nl_node is not None else None
+        except (OpenGAMSError, ArithmeticError, ValueError):
+            seen = None
+    if seen is not None and not math.isfinite(seen):
+        seen = None
+    try:
+        low, high = residual_interval(eq, x)
+    except (OpenGAMSError, ArithmeticError, ValueError):
+        low, high = -INF, INF
+
+    def off(value: float) -> float:
+        amount = abs(value) if eq.sense == EqSense.EQ else value if eq.sense == EqSense.LE else -value
+        if amount <= STRICT_TOLERANCE:
+            return 0.0
+        absolute, scaled, norm = _row_tolerance(problem, eq, x, value, grad, STRICT_TOLERANCE)
+        allowed = min(absolute, scaled * norm) if 0.0 < norm < 1.0 else absolute
+        return amount if amount > max(STRICT_TOLERANCE, allowed) else 0.0
+
+    nearest = low if low > 0.0 else high if high < 0.0 else 0.0
+    if amount := off(nearest):
+        return amount
+    if not (off(low) or off(high)):
+        return 0.0
+    if seen is not None:
+        return off(seen)
+    return 0.0 if math.isfinite(low) and math.isfinite(high) else INF
+
+
 def verify_primal_feasibility(
     problem: OptimizationProblem,
     x: list[float],
@@ -1438,30 +1536,8 @@ def verify_primal_feasibility(
         else:
             viol = 0.0
 
-        # Use ONLY variables present in THIS row for magnitude scaling (never global max_abs_x!),
-        # so unrelated large variables or zeroed Big-M columns cannot mask real row violations.
-        if eq.is_linear and eq.linear_coeffs:
-            row_norm = max(abs(c) for c in eq.linear_coeffs.values())
-            row_max_ax = max((abs(c * x[col]) for col, c in eq.linear_coeffs.items()), default=0.0)
-            row_max_x = max((abs(x[col]) for col in eq.linear_coeffs), default=1.0)
-        elif grad:
-            row_norm = max(abs(g) for g in grad.values())
-            row_max_ax = max((abs(g * x[col]) for col, g in grad.items()), default=0.0)
-            row_max_x = max((abs(x[col]) for col in grad), default=1.0)
-        else:
-            row_norm = 1.0
-            row_max_ax = 0.0
-            row_max_x = 1.0
-
-        excused = 0.0
-        for col, g in (eq.linear_coeffs if eq.is_linear and eq.linear_coeffs else grad).items():
-            v = problem.variables[col]
-            if not (discrete and v.var_type in (VarType.BINARY, VarType.INTEGER)):
-                room = x[col] - v.lower if (g > 0.0) == (res > 0.0) else v.upper - x[col]
-                excused += abs(g) * max(0.0, min(room, 1e-9 * abs(x[col])))
-        abs_tol = max(feas_tol, min(excused, 1e-9 * max(abs(eq.rhs), row_max_ax)))
+        abs_tol, norm_tol, row_norm = _row_tolerance(problem, eq, x, res, grad, feas_tol)
         norm_viol = (viol / row_norm) if row_norm > 0.0 else viol
-        norm_tol = max(feas_tol, min(excused / (row_norm or 1.0), 1e-9 * max(1.0, row_max_x)))
         is_violated = (viol > abs_tol) or (row_norm > 0.0 and row_norm < 1.0 and norm_viol > norm_tol)
         if viol > STRICT_TOLERANCE and _is_constant(eq, problem.variables):
             # No solver can repair such a row, so a tolerance relative to its terms would only hide that it is wrong

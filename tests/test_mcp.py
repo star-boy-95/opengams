@@ -1098,7 +1098,7 @@ class ConstantRowTests(unittest.TestCase):
             run(self.source("NLP", "1e10*sin(x) =e= 1e10*sin(1) + 1", 1, "1"))
         for kind in ("LP", "NLP", "MIP"):  # the solver, which sees x =e= 1 and x =g= 2 with floats, must not decide it either
             result = outcome(run(self.source(kind, "x =g= 2 - round((1e16 + 1) - 1e16)", 0, "1")))
-            self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
+            self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_INFEASIBLE, result.message)  # x = 1 is too small
             self.assertTrue(outcome(run(self.source(kind, "x =g= 2 - ((1e16 + 1) - 1e16)", 0, "1"))).is_optimal)
             self.assertTrue(outcome(run(self.source(kind, "x =e= 1", 0, "1"))).is_optimal)
         # floats cannot evaluate the derivative, which must neither stop the program nor make the model infeasible
@@ -1110,7 +1110,7 @@ class ConstantRowTests(unittest.TestCase):
 
     def test_variables_that_cancel(self):
         one = "((1e16 + 1) - 1e16)"  # 0 with floats
-        undecided, wrong, solved = ModelStatus.INTERMEDIATE_NONOPTIMAL, ModelStatus.INFEASIBLE, None
+        undecided, wrong, solved = (ModelStatus.INTERMEDIATE_NONOPTIMAL, ModelStatus.INTERMEDIATE_INFEASIBLE), (ModelStatus.INFEASIBLE,), None
         for bounds, body, status in (
             ("x.lo = 2; y.up = -2;", f"{one}*(x - y) =e= 0", wrong),
             ("x.lo = 2; y.up = -2;", f"{one}*(x - y) =l= 3", wrong),
@@ -1134,7 +1134,7 @@ class ConstantRowTests(unittest.TestCase):
                     if status is solved:
                         self.assertTrue(result.is_optimal, result.message)
                     else:
-                        self.assertEqual(result.model_status, status, result.message)
+                        self.assertIn(result.model_status, status, result.message)
 
     def test_smoothing_parameters(self):
         for name, value in (("ncpvupow", -0.1875), ("ncpvusin", -0.5 + 1/math.pi)):
