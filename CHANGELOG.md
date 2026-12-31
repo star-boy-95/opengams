@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`.scale` of a binary or integer variable is an error (Rust engine)**, as in GAMS. It set the branching priority, because both share one place. Use `.prior`.
 - **`$onMultiR` and singleton sets (Rust engine).** If a data statement, a load or `$clear` takes the element of a singleton set away, symbols over this set lose their records of it, as in GAMS. The records stayed after a load and `$clear`, and the data statement was refused.
 - **Notices where GAMS stops (Rust engine).** Two things that OpenGAMS accepts and GAMS refuses now give a notice in the log: `$loadR` of a set that has data and is the domain of another symbol, without `$onMultiR`, and labels that embedded code or Connect adds while the program runs.
+- **Equations in which every variable cancels (Rust engine)**, as `x(i,i) =e= x(i,i)`, no longer count in `m.numEqu` and in the listing, as in GAMS.
 
 ### Deprecated
 

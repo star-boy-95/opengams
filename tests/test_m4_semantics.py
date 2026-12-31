@@ -860,6 +860,23 @@ Model m / all /;
         self.assertRegex(log, "(?i)scaleopt")
 
 
+class EmptyEquations(Case):
+    """UG_GamsCall, tolInfeas, and UG_ExecErrPerformance: a row without variables is checked, not handed to the solver."""
+
+    SRC = ("Set i /a, b, c/; Alias (i, j); Positive Variable x(i,j); Variable z; x.up(i,j) = 4; Equations o, s(i,j);\n"
+           "o.. z =e= sum((i,j), x(i,j));  s(i,j)$(ord(i) >= ord(j)).. x(i,j) =e= x(j,i);\n"
+           "Model m / all /; Solve m using lp max z; Scalars n, v, k, r; n = m.numEqu; v = m.numVar; k = m.numNz; r = z.l;")
+
+    def test_an_equation_in_which_every_variable_cancels(self):
+        # The Python engine counts the three equations x(i,i) =e= x(i,i), as the Rust engine did before 0.8.0
+        self.expect(run(self.SRC), n=4.0 if RUST else 7.0, v=10.0, k=16.0, r=36.0)
+
+    def test_one_that_cannot_hold_is_reported(self):
+        ctx = run("Variables x, z; Scalar q /0/, s; Equations a, b; a.. z =e= x; b.. q*x =e= 1; x.lo = 1;\n"
+                  "Model m / all /; Solve m using lp min z; s = m.modelStat;")
+        self.expect(ctx, s=4.0)
+
+
 class BranchingPriority(Case):
     """UG_Variables: ".prior" of a discrete variable, which shares its place with ".scale"; +inf relaxes it."""
 

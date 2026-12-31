@@ -788,10 +788,11 @@ class Equations(Generator):
                 diff = padd(left, {} if always == "rhs" else self.poly(rhs, env, hold), -1.0)
                 terms = {t: c for t, c in diff.items() if t and c != 0.0}
                 const = diff.get((), 0.0)
-                if hold and not terms:
-                    if not always and infeasible(sense, -const):
+                if not terms and (hold or RUST):  # the Rust engine leaves them out without holdFixed, too
+                    if always or not infeasible(sense, -const):
+                        continue
+                    if hold:
                         raise EvaluationError("infeasible row without variables", 0)
-                    continue
                 out.append((name, tuple(env[n] for n in names), "=n=" if always else sense, terms, const))
         return out
 

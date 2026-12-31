@@ -962,11 +962,19 @@ impl<'a> Builder<'a> {
                         format!("Overflow in equation {}", full(&rt.labels, name, &key)),
                     ));
                 }
-                if a.terms.is_empty() && self.hold && !matched {
+                // An equation without variables is no part of the model. One
+                // that cannot hold stays, so that the solve ends infeasible.
+                if a.terms.is_empty()
+                    && !matched
+                    && (self.hold || !self.undefined_row) {
                     if sense == "n" || self.undefined_row {
                         return Ok(());
                     }
-                    return self.eliminated(expression, sense, line, &full(&rt.labels, name, &key));
+                    let name = full(&rt.labels, name, &key);
+                    let checked = self.eliminated(expression.clone(), sense, line, &name);
+                    if checked.is_ok() || self.hold {
+                        return checked;
+                    }
                 }
                 if a.constant == 0.0 { 0.0 } else { -a.constant }
             } else if flip {

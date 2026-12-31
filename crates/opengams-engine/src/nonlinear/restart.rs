@@ -421,7 +421,7 @@ mod tests {
         };
         assert_eq!(out["model_status"], 2, "{out}");
         assert_eq!(out["objective"], 3.);
-        assert_eq!(out["equation_levels"], json!([3., 0., 0.]));
-        assert_eq!(out["duals"], json!([1., 0., 0.]));
+        assert_eq!(out["equation_levels"], json!([3.]));
+        assert_eq!(out["duals"], json!([1.]));
     }
 }
