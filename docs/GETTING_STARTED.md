@@ -359,6 +359,10 @@ Run `opengams run trade.gms --allow-exec`. Compare the four numbers in `checked.
 
 Label every populated row and column. Missing labels can leave amounts out. Two empty rows can end a table when you give only the start cell. Check the warnings in the listing and compare totals before calibrating. A blank can become zero. Use `NA` for a missing value. Date labels are ISO text. A date used as a number follows the workbook's date system.
 
+Put filenames with spaces in double quotes, as in `$include "tax rates.inc"` and `execute_unload "tax results.gdx", tax;`. GDXXRW creates missing output folders. Use `trace=2` or `trace 2` to list symbols and ranges. You can also put this option in an `@file`.
+
+If the data cells contain GAMS acronyms, use `acronyms=1` when reading and writing. Declare the names in your model before loading the GDX file. A name such as `Deferred` then stays a name. Use a set for free text.
+
 Close the output workbook before running. Use a new sheet or give both corners of the range. This protects cells outside the range. GDXXRW can clear other values and formulas inside it. With just a start cell, such as `Trade!A1`, the range extends down and to the right. OpenGAMS warns about occupied cells outside the table. A warning does not cancel the write.
 
 The exact limits are in the [feature list](FEATURE_SUPPORT.md#6-data-exchange-excel-embedded-python--interfaces).

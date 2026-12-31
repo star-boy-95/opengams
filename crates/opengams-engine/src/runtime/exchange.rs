@@ -101,7 +101,7 @@ impl Runtime<'_> {
             return Err(Diagnostic::eval(
                 e.line,
                 format!(
-                    "execute_{action} without a file name needs put_utility '{directive}' first"
+                    "execute_{action} without a file name needs put_utility '{directive}' first. Put filenames in quotes."
                 ),
             ));
         }

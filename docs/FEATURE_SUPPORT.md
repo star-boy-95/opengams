@@ -350,7 +350,7 @@ Which values come back when data is written and read again:
 | Connect: CSV and Excel, with `valueSubstitutions` | yes | yes | yes | yes | error |
 | Connect: `CSVReader` without `valueSubstitutions` | left out, with a warning | error | error | error | error |
 | Connect: `PandasExcelReader` without `valueSubstitutions` | error | error | error | error | error |
-| `gdxxrw` | yes | yes | yes | yes | error |
+| `gdxxrw` | yes | yes | yes | yes | names with `acronyms=1` |
 | Embedded Python: `gams.get`, `gams.set` | yes | yes | 0, unless `gams.epsAsZero = False` | yes | yes |
 | `gams.transfer` | yes | yes | 0, unless `eps_to_zero=False` | yes | error |
 | Python API: `param_overrides`, `save_ogdx`, `load_ogdx` | yes | yes | yes | yes | yes |

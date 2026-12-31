@@ -1860,7 +1860,7 @@ class GAMSRuntime(Runtime, Loader):
             filename = stmt.filename or self._gdx.get("gdxout" if stmt.action == "unload" else "gdxin", "")
             if not filename:
                 raise OpenGAMSError(f"execute_{stmt.action} without a file name needs put_utility "
-                                    f"'{'gdxout' if stmt.action == 'unload' else 'gdxin'}' first")
+                                    f"'{'gdxout' if stmt.action == 'unload' else 'gdxin'}' first. Put filenames in quotes.")
             with naming(filename):
                 if stmt.action == "unload":
                     from opengams.gdx.context import unload
