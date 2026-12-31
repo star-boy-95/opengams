@@ -74,6 +74,31 @@ fn unit(v: f64) -> f64 {
     power_of_two(v.abs().max(UNIT))
 }
 
+/// The last answer of `is_isolated`. A proof also holds in other units of
+/// the objective, as its equation alone sets the first column.
+#[derive(Clone)]
+pub(crate) struct Held {
+    point: Vec<f64>,
+    /// Half the width of the box of the proof. Zero if there is none.
+    reach: f64,
+    /// The slopes at the point leave no direction either.
+    determined: bool,
+}
+
+impl Held {
+    pub(in crate::nonlinear) fn proves(&self) -> bool {
+        self.reach > 0.
+    }
+
+    /// None if the answer says nothing about this point. A proof covers the
+    /// points close to its own one.
+    fn answer(&self, x: &[f64]) -> Option<bool> {
+        let mut pairs = self.point.iter().zip(x).skip(1);
+        let same = pairs.all(|(a, b)| (a - b).abs() <= NEAR * self.reach * unit(*a));
+        same.then_some(self.proves())
+    }
+}
+
 impl System {
     /// Whether other solutions can meet at the candidate, although there are
     /// enough equations to determine every column.
@@ -81,7 +106,10 @@ impl System {
         let face = self.face(c, at);
         let equations = face.equal.iter().filter(|&&e| e).count();
         let columns = face.fixed.iter().filter(|&&f| !f).count();
+        // With a proof there is no need to ask what the slopes tell.
+        let proven = self.held.as_ref().and_then(|h| h.answer(&c.primal));
         equations >= columns
+            && proven != Some(true)
             && !(self.slopes_describe(&c.primal, at, &face)
                 && self.slopes_decide(&c.primal, at, &face))
             && !self.is_isolated(c, &face)
@@ -231,8 +259,16 @@ impl System {
 
     /// Whether the equations alone hold the candidate in place, so that it
     /// has no tangent direction. False only means that this is not proven.
-    pub(super) fn is_determined(&self, c: &Candidate, at: &Primal, face: &Face) -> bool {
-        self.leaves_no_direction(at, face) && self.is_isolated(c, face)
+    pub(super) fn is_determined(&mut self, c: &Candidate, at: &Primal, face: &Face) -> bool {
+        let held = self.held.as_ref();
+        if held.is_some_and(|h| h.determined && h.answer(&c.primal) == Some(true)) {
+            return true;
+        }
+        let determined = self.leaves_no_direction(at, face) && self.is_isolated(c, face);
+        if let Some(held) = self.held.as_mut().filter(|_| determined) {
+            held.determined = true;
+        }
+        determined
     }
 
     /// The question of the dense check, whether the slopes have full rank
@@ -291,8 +327,27 @@ impl System {
 
     /// Whether the equations leave no other point near the candidate.
     /// False only means that this proof does not apply.
-    fn is_isolated(&self, c: &Candidate, face: &Face) -> bool {
-        REACH.iter().any(|&reach| self.isolated(c, face, reach))
+    fn is_isolated(&mut self, c: &Candidate, face: &Face) -> bool {
+        if let Some(answer) = self.held.as_ref().and_then(|h| h.answer(&c.primal)) {
+            return answer;
+        }
+        let mut found = 0.;
+        for reach in REACH {
+            self.stopped.set(false);
+            if self.isolated(c, face, reach) {
+                found = reach;
+            }
+            // The matrix of a smaller box fills up in the same way.
+            if found > 0. || self.stopped.get() {
+                break;
+            }
+        }
+        self.held = Some(Held {
+            point: c.primal.clone(),
+            reach: found,
+            determined: false,
+        });
+        found > 0.
     }
 
     fn isolated(&self, c: &Candidate, face: &Face, reach: f64) -> bool {
@@ -516,6 +571,36 @@ mod tests {
         ] {
             let source = format!("scalar none/0/; {two} {rest}");
             assert_ne!(proven(&source), Some(false), "{rest}");
+        }
+    }
+
+    #[test]
+    fn a_proof_holds_for_the_points_beside_its_own() {
+        // Without time no matrix is factored, so only the proof can answer.
+        let source = "variables z,x,y; z.l=1; x.l=1; y.l=2; equations o,a,b;
+                      o.. z=e=x; a.. x+y=e=3; b.. x*y=e=2";
+        for (away, column, holds) in [
+            (0., 1, true),
+            (1e-9, 1, true),
+            (1e-3, 1, false),
+            // The objective may have other units.
+            (1e3, 0, true),
+        ] {
+            let kept = at_levels(source, |system, c, at, face| {
+                assert!(system.is_determined(c, at, face));
+                system.limit.seconds = 0.;
+                let mut primal = c.primal.clone();
+                primal[column] += away;
+                let c = Candidate {
+                    primal,
+                    lower_dual: Vec::new(),
+                    upper_dual: Vec::new(),
+                    multipliers: Vec::new(),
+                    ..*c
+                };
+                system.is_determined(&c, at, face)
+            });
+            assert_ne!(kept, Some(!holds), "{away} {column}");
         }
     }
 

@@ -12,6 +12,7 @@ mod search;
 use super::{
     Candidate, Diagnostic, Instant, Primal, Problem, Result, Solution, Solve, System, TOL,
 };
+pub(crate) use isolated::Held;
 use std::f64::consts::SQRT_2;
 
 pub(super) const DENSE: usize = 2000;
@@ -150,10 +151,13 @@ impl System {
         }
     }
     /// Whether a factorization with so much work has to stop. Beyond `WORK`
-    /// all factorizations of the check of a point together may take as long
-    /// as the solve before it. Without a clock they stop there.
+    /// all factorizations of the check of a point together may take twice as
+    /// long as the solve before it. Without a clock they stop there.
     fn late(&self, work: usize, seconds: f64) -> bool {
-        self.remaining() == 0. || work > WORK && seconds >= self.before + self.checked
+        let late =
+            self.remaining() == 0. || work > WORK && seconds >= 2. * (self.before + self.checked);
+        self.stopped.set(late);
+        late
     }
 
     /// Factor a matrix for the check of a point.
@@ -223,6 +227,8 @@ impl System {
     ) -> Result<Minimum> {
         self.checked = self.started.elapsed().as_secs_f64();
         self.factored.set(0.);
+        // Another check may have more time.
+        self.held = self.held.take().filter(Held::proves);
         match self.descends(p, c, at) {
             // With enough equations the verdict rests on their slopes.
             Ok(Minimum::Confirmed) if self.may_meet(c, at) => {
@@ -908,7 +914,7 @@ mod tests {
         }
     }
     #[test]
-    fn a_long_factorization_may_take_as_long_as_the_solve() {
+    fn long_factorizations_may_take_twice_as_long_as_the_solve() {
         if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
             return;
         }
@@ -933,8 +939,8 @@ mod tests {
         for (solve, factored, work, stops) in [
             (0., 9., WORK, false),
             (0., 0., WORK + 1, true),
-            (100., 1., WORK + 1, false),
-            (100., 100., WORK + 1, true),
+            (100., 199., WORK + 1, false),
+            (100., 200., WORK + 1, true),
         ] {
             system.before = solve;
             assert_eq!(

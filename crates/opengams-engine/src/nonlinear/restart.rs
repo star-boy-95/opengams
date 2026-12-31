@@ -187,7 +187,8 @@ fn square(
         system.options.insert("iterlim".into(), steps);
         system.options.insert("reslim".into(), seconds);
         // What a trial cannot decide is no reason to lose the first result.
-        let Ok(super::Attempt::Final(mut trial)) = solve_from(&system, &cns, false, targets, false)
+        let Ok(super::Attempt::Final(mut trial)) =
+            solve_from(&system, &cns, false, targets, false, None)
         else {
             continue;
         };
