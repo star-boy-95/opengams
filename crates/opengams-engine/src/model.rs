@@ -402,7 +402,10 @@ impl Runtime<'_> {
             ("cutoff", "no part of the search is left out"),
             ("defpoint", "solvers start from the current levels"),
             ("prioropt", "solvers choose the branching order themselves"),
-            ("tolinfeas", "rows without variables may be off by 1e-6"),
+            (
+                "tolinfeas",
+                "a row without variables may be off by 1e-6 at most",
+            ),
             ("tolproj", "levels are stored as the solver returns them"),
             ("tryint", "solvers start from the current levels"),
         ] {
@@ -418,7 +421,7 @@ impl Runtime<'_> {
                 n => format!(" and {n} more equations"),
             };
             notices.push(format!(
-                "In {first}{more} no variable is left, and the sides differ by {off:.1e}. GAMS stops here: \"Equation infeasible due to rhs value\". Correct the data, or set {name}.tolInfeas"
+                "In {first}{more} no variable is left, and the sides differ by {off:.1e}. GAMS stops here: \"Equation infeasible due to rhs value\". Correct the data, or set {name}.tolInfeas, which can be 1e-6 at most in OpenGAMS"
             ));
         }
         for message in notices {

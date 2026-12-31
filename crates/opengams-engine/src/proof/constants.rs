@@ -367,6 +367,8 @@ impl Decisions {
         self.undefined = true;
     }
 
+    /// How far apart the sides of a row without variables are, if it holds
+    /// within the tolerance here.
     pub fn eliminated(
         &mut self,
         ops: &[Step],
@@ -374,9 +376,15 @@ impl Decisions {
         sense: &str,
         line: usize,
         name: &str,
-    ) -> Result<()> {
+    ) -> Result<f64> {
         match holds(sense, bounds(ops, cols)) {
-            Verdict::Holds(_) => (),
+            Verdict::Holds([lo, hi]) => {
+                return Ok(match sense {
+                    "l" => hi,
+                    "g" => -lo,
+                    _ => hi.max(-lo),
+                });
+            }
             _ if holds_as_written(sense, ops, cols) => (),
             // The row itself may be absent. The verdict is withheld later.
             Verdict::Violated(_) if self.condition => (),
@@ -385,7 +393,7 @@ impl Decisions {
             }
             Verdict::Unknown => self.uncertain.push(name.into()),
         }
-        Ok(())
+        Ok(0.)
     }
 
     pub fn check(&mut self, p: &Problem, objective: bool, name: impl Fn(&Row) -> String) {

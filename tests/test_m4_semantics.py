@@ -980,6 +980,9 @@ class EmptyEquations(Case):
                 self.expect(ctx, n=count)
                 text = "In b no variable is left, and the sides differ by 1.0e-7. GAMS stops here"
                 self.assertEqual(any(text in line for line in ctx.log), said, ctx.log)
+        log = "\n".join(run(src.format("1e-5", "m.tolInfeas = 1e-4;")).log)
+        self.assertIn("a row without variables may be off by 1e-6 at most", log)
+        self.assertNotIn("GAMS stops", log)
 
 
 class BranchingPriority(Case):

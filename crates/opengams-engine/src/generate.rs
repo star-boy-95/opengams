@@ -1013,25 +1013,19 @@ impl<'a> Builder<'a> {
                         return Ok(());
                     }
                     let name = full(&rt.labels, name, &key);
-                    let off = match sense {
-                        "l" => a.constant,
-                        "g" => -a.constant,
-                        _ => a.constant.abs(),
-                    };
-                    let allowed = self.p.options.get("tolinfeas").filter(|&&x| x != 0.);
-                    let even = off <= allowed.copied().unwrap_or(10. * f64::EPSILON);
-                    if even || self.hold {
-                        let checked = self.eliminated(expression.clone(), sense, line, &name);
-                        if checked.is_err() && self.hold {
-                            return checked;
-                        }
-                        if checked.is_ok() && even {
-                            return checked;
-                        }
+                    let checked = self.eliminated(expression.clone(), sense, line, &name);
+                    if checked.is_err() && self.hold {
+                        return checked.map(|_| ());
                     }
-                    self.p.off.get_or_insert((0, name, off)).0 += 1;
-                    if self.hold {
-                        return Ok(());
+                    if let Ok(off) = checked {
+                        let allowed = self.p.options.get("tolinfeas").filter(|&&x| x != 0.);
+                        if off <= allowed.copied().unwrap_or(10. * f64::EPSILON) {
+                            return Ok(());
+                        }
+                        self.p.off.get_or_insert((0, name, off)).0 += 1;
+                        if self.hold {
+                            return Ok(());
+                        }
                     }
                 }
                 if a.constant == 0.0 { 0.0 } else { -a.constant }
