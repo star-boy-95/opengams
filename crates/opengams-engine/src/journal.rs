@@ -1,0 +1,203 @@
+//! A fault in a solver library ends the whole process. So before each solve
+//! the engine keeps here what the caller needs then: which solve it is, the
+//! listing so far, and the text of put files that are still open. It is in
+//! the folder for temporary files that the caller has given and removes.
+//! What a process has written survives its end, so the files stay open and
+//! need no renames, which would make short solves wait for the disk.
+use crate::ast::Solve;
+use crate::error::Diagnostic;
+use crate::runtime::Runtime;
+use crate::source::files;
+use serde_json::{Value, json};
+use std::fs::{File, OpenOptions};
+use std::io::{Seek as _, SeekFrom, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// For put files at most this part of the time, but always this much.
+const SHARE: u32 = 50;
+const FREE: Duration = Duration::from_millis(200);
+
+#[derive(Debug)]
+pub(crate) struct Journal {
+    folder: PathBuf,
+    /// The first line is the solve at work, or empty.
+    note: File,
+    solves: Option<File>,
+    displays: Option<File>,
+    shown: crate::listing::Shown,
+    started: Instant,
+    spent: Duration,
+    /// Open put files that have been written here, and their names here.
+    copies: Vec<(PathBuf, File)>,
+    puts: Vec<Value>,
+    /// What the note says, while there is one.
+    current: Option<Value>,
+}
+
+/// One call of the system, so that no crash of another thread can cut it.
+fn rewrite(file: &mut File, text: &str) -> std::io::Result<()> {
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(text.as_bytes())
+}
+
+impl Journal {
+    /// None unless a caller can read it.
+    pub(crate) fn new() -> Option<Self> {
+        let folder = files::temporary_folder()?.join("running");
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir(&folder).ok()?;
+        let note = File::create(folder.join("solve.json")).ok()?;
+        Some(Self {
+            folder,
+            note,
+            solves: None,
+            displays: None,
+            shown: Default::default(),
+            started: Instant::now(),
+            spent: Duration::ZERO,
+            copies: Vec::new(),
+            puts: Vec::new(),
+            current: None,
+        })
+    }
+
+    /// Nothing here may end a program, so errors do not count.
+    fn add(folder: &Path, file: &mut Option<File>, name: &str, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if file.is_none() {
+            let path = folder.join(name);
+            *file = OpenOptions::new().create(true).append(true).open(path).ok();
+        }
+        if let Some(file) = file {
+            let _ = file.write_all(text.as_bytes());
+        }
+    }
+
+    fn save_puts(&mut self, rt: &Runtime<'_>) -> bool {
+        let limit = FREE.max(self.started.elapsed() / SHARE);
+        if self.spent > limit {
+            return false;
+        }
+        let start = Instant::now();
+        self.puts.clear();
+        for (path, append, text) in rt.open_puts() {
+            // A note is text, so other names are lost.
+            let Some(shown) = path.to_str() else {
+                continue;
+            };
+            let known = self.copies.iter().position(|c| c.0 == path);
+            let index = known.unwrap_or(self.copies.len());
+            let name = format!("put{index}");
+            if known.is_none() {
+                let Ok(file) = File::create(self.folder.join(&name)) else {
+                    continue;
+                };
+                self.copies.push((path.into(), file));
+            }
+            if rewrite(&mut self.copies[index].1, &text).is_ok() {
+                self.puts
+                    .push(json!({"path":shown,"append":append,"text":name,"size":text.len()}));
+            }
+        }
+        self.spent += start.elapsed();
+        true
+    }
+
+    fn before(&mut self, rt: &Runtime<'_>, s: &Solve, solver: &str, background: bool) {
+        if rt.options.listing {
+            let [solves, displays] = rt.new_listing(&mut self.shown);
+            Self::add(&self.folder, &mut self.solves, "solves", &solves);
+            Self::add(&self.folder, &mut self.displays, "displays", &displays);
+        }
+        let complete = self.save_puts(rt);
+        let lost: Vec<_> = rt
+            .open_put_paths()
+            .map(Path::to_string_lossy)
+            .filter(|p| !self.puts.iter().any(|q| q["path"] == **p))
+            .collect();
+        let mut place = rt.source.locate(Diagnostic::eval(s.line, ""));
+        if place.file.is_none() {
+            place.file.clone_from(&rt.options.filename);
+        }
+        self.current = Some(json!({
+            "model": rt.spelled(&s.name), "type": s.kind, "number": rt.solves.len() + 1,
+            "line": place.line, "file": place.file, "background": background,
+            "instead": other(&s.kind, solver), "puts": self.puts, "lost": lost,
+            "complete": complete && !background,
+        }));
+        self.write_note();
+    }
+
+    fn write_note(&mut self) {
+        let note = self.current.as_ref().map(Value::to_string);
+        let _ = rewrite(&mut self.note, &(note.unwrap_or_default() + "\n"));
+    }
+
+    /// The program has written a put file. A copy from before must not replace it.
+    pub(crate) fn closed(&mut self, path: &Path) {
+        self.puts.retain(|p| p["path"] != *path.to_string_lossy());
+        if let Some(note) = &mut self.current {
+            note["puts"] = json!(self.puts);
+            self.write_note();
+        }
+    }
+
+    fn after(&mut self) {
+        self.current = None;
+        self.write_note();
+    }
+}
+
+/// The process can go on with another program.
+impl Drop for Journal {
+    fn drop(&mut self) {
+        self.after();
+    }
+}
+
+/// A solver that does without the libraries of the usual choice.
+fn other(kind: &str, solver: &str) -> Option<&'static str> {
+    let name = match kind {
+        "lp" | "rmip" => "simplex",
+        "mip" => "bnb",
+        "nlp" | "dnlp" | "qcp" | "rminlp" | "rmiqcp" => "auglag",
+        "mcp" | "cns" => "mcp",
+        _ => return None,
+    };
+    (!solver.eq_ignore_ascii_case(name)).then_some(name)
+}
+
+impl Runtime<'_> {
+    /// Call before a solve starts. With others in the background nobody can
+    /// tell later which one has failed.
+    pub(crate) fn note_solve(&mut self, s: &Solve, solver: Option<&str>, background: bool) {
+        let background = background || self.grid.borrow().workers() > 0;
+        let mut journal = self.journal.take();
+        if let Some(journal) = &mut journal {
+            journal.before(self, s, solver.unwrap_or_default(), background);
+        }
+        self.journal = journal;
+    }
+
+    /// Call after a solve that the program has waited for.
+    pub(crate) fn note_end(&mut self) {
+        if let Some(journal) = &mut self.journal
+            && self.grid.borrow().workers() == 0
+        {
+            journal.after();
+        }
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    #[test]
+    fn another_solver_is_named_only_if_it_is_another() {
+        assert_eq!(super::other("mip", "highs"), Some("bnb"));
+        assert_eq!(super::other("mip", "BNB"), None);
+        assert_eq!(super::other("minlp", ""), None);
+    }
+}

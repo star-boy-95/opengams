@@ -8,6 +8,7 @@ mod selection;
 use crate::arithmetic::number;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
+use crate::guard;
 use crate::runtime::Runtime;
 use crate::source::Mode;
 pub(crate) use selection::Solver;
@@ -422,7 +423,7 @@ impl Runtime<'_> {
         }
         self.system.check(stmt.line)?;
         let start = self.system.elapsed();
-        let (mut p, constants) = crate::generate::generate(self, stmt)?;
+        let (p, constants) = crate::generate::generate(self, stmt)?;
         let ready = self.system.elapsed();
         if let Some(format) = self.options.export {
             self.exported = Some(self.model_text(format, stmt, &p));
@@ -455,31 +456,55 @@ impl Runtime<'_> {
                 generated,
                 sequence,
             };
+            self.note_solve(stmt, task.solver.requested(), true);
             return self.submit(task, link);
         }
         let mut observed = [generated, 0.];
-        let result = if ask {
+        if !ask && !self.check_only {
+            self.note_solve(stmt, solver.requested(), false);
+        }
+        let (result, p) = if ask {
             let (result, time) = self.ask_solution(stmt, &p, solver.requested())?;
             observed[1] = time;
-            result
+            (result, p)
         } else if self.check_only {
-            crate::results::Solution::checked_model()
+            (crate::results::Solution::checked_model(), p)
         } else {
-            let result = solver.solve(stmt, &mut p, &constants)?;
-            #[cfg(feature = "native")]
-            let result = if self.options.annual_retry {
-                let spent = self.system.elapsed() - ready;
-                self.last_attempt(stmt, &p, &solver, &constants, result, spent)?
-            } else {
-                result
-            };
-            result
+            let solved = self.solve_here(stmt, p, constants, &solver, ready);
+            self.note_end();
+            solved?
         };
         if !ask {
             observed[1] = self.system.elapsed() - ready;
         }
         self.submitted(stmt, 0., sequence)?;
         self.accept(stmt, &p, &result, observed, true, sequence)
+    }
+
+    /// Solve while the program waits. `ready` is when the model was.
+    fn solve_here(
+        &self,
+        stmt: &Solve,
+        p: crate::generate::Problem,
+        constants: crate::proof::Decisions,
+        solver: &Solver,
+        ready: f64,
+    ) -> Result<(crate::results::Solution, crate::generate::Problem)> {
+        let Some((result, p, constants)) = guard::solve(solver, stmt, p, constants) else {
+            // The other thread keeps its model. This is the same one.
+            let (p, _) = crate::generate::generate(self, stmt)?;
+            return Ok((guard::stopped(solver, &p), p));
+        };
+        let result = result?;
+        #[cfg(feature = "native")]
+        if self.options.annual_retry {
+            let spent = self.system.elapsed() - ready;
+            let result = self.last_attempt(stmt, &p, solver, &constants, result, spent)?;
+            return Ok((result, p));
+        }
+        #[cfg(not(feature = "native"))]
+        let _ = (constants, ready);
+        Ok((result, p))
     }
 
     pub(crate) fn submitted(&mut self, stmt: &Solve, handle: f64, sequence: f64) -> Result<()> {

@@ -20,8 +20,10 @@ mod fields;
 pub mod gdx;
 mod generate;
 mod grid;
+mod guard;
 pub mod host;
 mod index;
+mod journal;
 pub mod lexer;
 #[cfg(feature = "native")]
 mod linear;
@@ -224,6 +226,9 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
     // An export needs results only if a statement can depend on them.
     rt.check_only |= job.options.export.is_some() && !export::needs_solves(&program.statements);
     rt.system = system;
+    if job.options.reports() && !rt.check_only {
+        rt.journal = journal::Journal::new();
+    }
     rt.log.listener.clone_from(&job.options.listener);
     let mut out = match rt.run().and_then(|()| rt.exported.take().transpose()) {
         Ok(exported) => {
