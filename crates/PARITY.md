@@ -68,7 +68,8 @@ comparison with Python 0.7.3 therefore shows these intended differences:
   that never runs. Names in `display`, `put` and `execute_unload` are still
   checked only when the statement runs.
 - Fixed variables end at their fixed value, now in both engines.
-- `.scale` of a discrete variable is an error, and so is `not` of NA or UNDF.
+- `.scale` of a discrete variable is an error, and so is `not` of NA or UNDF
+  where the result depends on it.
 - Error messages that say what to write instead, and more notices.
 - Functions, solver names, call options and `ifthen` with variables in its
   condition that Python refuses or ignores.

@@ -12,7 +12,7 @@ pub(crate) use join::MAX_VISITS;
 use join::{Drivers, Join, count_visit, too_dense};
 pub(crate) use value::Value as AssignmentValue;
 
-use crate::arithmetic::{self, Op, flag, truth};
+use crate::arithmetic::{self, Op, every, flag, truth};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
 use crate::runtime::{Env, Runtime};
@@ -177,16 +177,14 @@ impl Domain {
                 env.bind(&r.name, key, true);
             }
         }
-        for (i, &cond) in self.filters.iter().enumerate() {
-            let holds = match guards.get_mut(i) {
-                Some(guard) => guard.holds(rt, env)?,
-                None => rt.domain_guard(cond, env)?,
-            };
-            if !holds {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        every(
+            rt,
+            self.filters.iter().enumerate(),
+            |(i, &cond)| match guards.get_mut(i) {
+                Some(guard) => guard.holds(rt, env),
+                None => rt.domain_guard(cond, env),
+            },
+        )
     }
     /// A sum's outer dollar conditions select tuples before the term
     /// is evaluated. Other aggregates keep their conditional zero terms.
@@ -682,15 +680,10 @@ impl Runtime<'_> {
                 self.set_lookup(r, env, true).map(truth)
             }
             Expr::Chain(ref chain) if chain.links.first().is_some_and(|s| s.op == Op::And) => {
-                for part in chain.operands() {
-                    if !self.domain_guard(part, env)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+                every(self, chain.operands(), |part| self.domain_guard(part, env))
             }
             Expr::Binary(Op::And, first, second) | Expr::Binary(Op::When, second, first) => {
-                Ok(self.domain_guard(first, env)? && self.domain_guard(second, env)?)
+                every(self, [first, second], |part| self.domain_guard(part, env))
             }
             _ => self.condition(id, env),
         }
@@ -705,6 +698,7 @@ impl Runtime<'_> {
         line: usize,
     ) -> Result<f64> {
         let mut plan = Domain::build(self, &[domain], env, true, line)?;
+        let term = body;
         if name == "sum" {
             body = plan.sum_body(self, body);
             if let Some(value) = plan.parameter_sum(self, body, env, line) {
@@ -714,14 +708,49 @@ impl Runtime<'_> {
         }
         plan.unordered = name != "sum" && name != "prod";
         let mut acc = neutral(name);
-        plan.walk(self, env, &mut |scope| {
+        let walked = plan.walk(self, env, &mut |scope| {
             let x = self
                 .eval(body, scope)
                 .map_err(|why| self.unguarded(name, body, why))?;
             acc = accumulate(name, acc, x, line)?;
             Ok(())
+        });
+        match walked {
+            Ok(()) => Ok(acc),
+            Err(why) => self.settled_sum(name, domain, term, env, why),
+        }
+    }
+    /// A sum with an undecided condition. A term of 0 is 0 with and without
+    /// it, so the error stays only if a term that is not 0 depends on it.
+    fn settled_sum(
+        &self,
+        name: &str,
+        domain: Id,
+        mut body: Id,
+        env: &Env,
+        why: Diagnostic,
+    ) -> Result<f64> {
+        let why = self.skips(domain, self.skips(body, why));
+        if !why.undecided || name != "sum" {
+            return Err(why);
+        }
+        let mut plan = Domain::build(self, &[domain], env, true, why.line)?;
+        body = plan.sum_body(self, body);
+        let conditions = std::mem::take(&mut plan.filters);
+        let mut total = neutral(name);
+        plan.walk(self, env, &mut |scope| {
+            let x = match every(self, &conditions, |&id| self.domain_guard(id, scope)) {
+                Ok(false) => return Ok(()),
+                Ok(true) => self.eval(body, scope)?,
+                Err(why) => {
+                    self.behind(body, why, scope)?;
+                    return Ok(());
+                }
+            };
+            total = accumulate(name, total, x, why.line)?;
+            Ok(())
         })?;
-        Ok(acc)
+        Ok(total)
     }
     /// The condition of one factor, as in `sum(i, 1$x(i)*x(i)**(-0.5))`, does
     /// not leave out the term: the other factor is still evaluated.
