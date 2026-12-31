@@ -191,8 +191,7 @@ pub(crate) fn without_specks(p: &Problem, x: &[f64]) -> Option<Vec<f64>> {
         }
         if noise.len() == before {
             let moves = |j| noise.contains_key(&j);
-            return (before > 0 && agree(p, x, &at, moves) && straight(p, x, &at, moves))
-                .then_some(at);
+            return (before > 0 && agree(p, x, &at, moves)).then_some(at);
         }
     }
 }
@@ -215,36 +214,35 @@ fn agree(p: &Problem, x: &[f64], to: &[f64], of: impl Fn(usize) -> bool) -> bool
                 })
             };
             let terms = at.gradient.iter().map(|(&j, g)| (g * to[j]).abs());
-            value.abs() <= 1e-9 * terms.sum::<f64>() || holds()
+            let zero = value.abs() <= 1e-9 * terms.sum::<f64>();
+            holds() || zero && straight(r, x, to, &of)
         })
     })
 }
 
-/// Whether the rows of these columns are straight lines in them on the way
-/// from x to another point. Otherwise both points can be solutions, as in
-/// k =e= c*k**1.5 for an economy without capital, and the start of the model
-/// has chosen one of them. Two columns can leave a solution together, so
-/// their rows are judged in all of them.
-fn straight(p: &Problem, x: &[f64], to: &[f64], of: impl Fn(usize) -> bool) -> bool {
+/// Whether a row is a straight line in these columns on the way from x to
+/// another point. Otherwise both points can be solutions, as in k =e= c*k**1.5
+/// for an economy without capital, and the start of the model has chosen one
+/// of them. Two columns can leave a solution together, so the row is judged
+/// in all of them. A row that holds its column at the bound at both points
+/// need not be straight, as the cost t*(1 + (x/cap)**4) of a road.
+fn straight(r: &Row, x: &[f64], to: &[f64], of: impl Fn(usize) -> bool) -> bool {
+    if r.affine.is_some() {
+        return true;
+    }
     let half: Vec<_> = x.iter().zip(to).map(|(a, b)| a / 2. + b / 2.).collect();
-    let mut rows = p.rows.iter().filter(|r| r.pair.is_some_and(&of));
-    rows.all(|r| {
-        let slopes = |at: &[f64]| Some(r.evaluate(at)?.gradient.into_owned());
-        r.affine.is_some()
-            || slopes(x).is_some_and(|here| {
-                [&half[..], to].into_iter().all(|at| {
-                    slopes(at).is_some_and(|there| {
-                        let slope = |g: &std::collections::BTreeMap<usize, f64>, j| {
-                            g.get(j).copied().unwrap_or(0.)
-                        };
-                        let columns = here.keys().chain(there.keys()).filter(|j| of(**j));
-                        columns.into_iter().all(|j| {
-                            let (a, b) = (slope(&here, j), slope(&there, j));
-                            (a - b).abs() <= 1e-6 * a.abs().max(b.abs())
-                        })
-                    })
+    let slopes = |at: &[f64]| Some(r.evaluate(at)?.gradient.into_owned());
+    let slope = |g: &std::collections::BTreeMap<usize, f64>, j| g.get(&j).copied().unwrap_or(0.);
+    slopes(x).is_some_and(|here| {
+        [&half[..], to].into_iter().all(|at| {
+            slopes(at).is_some_and(|there| {
+                let mut columns = here.keys().chain(there.keys()).filter(|j| of(**j));
+                columns.all(|&j| {
+                    let (a, b) = (slope(&here, j), slope(&there, j));
+                    (a - b).abs() <= 1e-6 * a.abs().max(b.abs())
                 })
             })
+        })
     })
 }
 
@@ -662,6 +660,42 @@ mod tests {
             let k = s["primal"][at.unwrap()].as_f64().unwrap();
             assert_eq!(s["model_status"], 1, "{solver} {out}");
             assert!((k / 1.2e-12 - 1.).abs() < 1e-6, "{solver} {k}");
+        }
+    }
+
+    #[test]
+    fn a_curved_cost_does_not_keep_a_speck_that_its_row_holds_at_zero() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // Nobody buys in the second market. The cost of its road is far from
+        // the price at any flow like this one.
+        for cost in [
+            "1",
+            "(1 + 0.15*(x2/3e7)**4)",
+            "(1 + sqr(x2/3e7))",
+            "(1 + (x2/3e7)**1.5)",
+            "(1 + sqr(x2/3))",
+        ] {
+            let p = crate::nonlinear::newton::tests::problem(
+                &format!(
+                    "variables x1,x2,s,ps,pd2; x1.lo=0; x2.lo=0; s.lo=0; ps.lo=0; pd2.lo=0;
+                     equations e1,e2,es,ep,ed; e1.. x1 =e= 5e7; es.. s =e= x1 + x2; ep.. ps =e= 10 + s/1e7;
+                     e2.. ps + 4*{cost} =g= pd2; ed.. x2 =g= 0*pd2;
+                     model test /e1.x1,es.s,ep.ps,e2.x2,ed.pd2/;"
+                ),
+                "mcp",
+            );
+            let each = p.cols.iter().map(|v| match v.name.as_str() {
+                "x1" | "s" => 5e7,
+                "x2" => 3e-12,
+                "ps" => 15.,
+                _ => 0.,
+            });
+            let x: Vec<_> = each.collect();
+            let to = super::without_specks(&p, &x).expect(cost);
+            let j = p.cols.iter().position(|v| v.name == "x2").unwrap();
+            assert_eq!(to[j], 0., "{cost}");
         }
     }
 
