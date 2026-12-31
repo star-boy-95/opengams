@@ -226,6 +226,18 @@ impl Domain<'_> {
             Abs | Sin | Cos | Atan | Tanh | Sigmoid => dx,
             Square => times(dx, times(2., size(a))),
             Exp => times(dx, size(span.as_ref())),
+            // Both partial derivatives of x**y over the whole box. Only a
+            // positive base has them for every exponent.
+            Pow => {
+                let (base, exponent) = (a?, b?);
+                if base.ends()?[0] <= 0. {
+                    return None;
+                }
+                let less = exponent.binary(B::Sub, &Range::number(1.)?)?;
+                let slope = exponent.binary(B::Mul, &base.binary(B::Pow, &less)?)?;
+                let bend = span.as_ref()?.binary(B::Mul, &apply(Log, base, None)?)?;
+                plus(times(dx, magnitude(&slope)?), times(dy, magnitude(&bend)?))
+            }
             Sinh | Cosh => times(dx, magnitude(&apply(Cosh, a?, None)?)?),
             Log | Log2 | Log10 => {
                 if let Some(ratio) = ratio {

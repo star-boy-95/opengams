@@ -680,8 +680,12 @@ fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, seconds: f64) -> bool {
     let before = own.primal.clone();
     let verdict = system.verify(&q, &mut own, None);
     if std::env::var("OG_X").is_ok() { eprintln!("own: {:?}", verdict.as_ref().map(|v| (v.0, v.1)).map_err(|e| e.message.clone())); }
+    // The check may end at a neighbour that is better in the last digits.
+    let moves = own.primal.iter().zip(&before).skip(1);
+    let far = moves.map(|(a, b)| (a - b).abs()).fold(0f64, f64::max);
+    if std::env::var("OG_X").is_ok() { eprintln!("own far {far:.2e}"); }
     matches!(verdict, Ok((2, 1, _)))
-        && own.primal == before
+        && far <= SAME
         && stated(p, s, &c.primal)
 }
 
