@@ -5,9 +5,12 @@
 //! compare the constants, which do not depend on the levels. Every number
 //! carries a bound on its rounding error, so that a slope which should
 //! cancel is told from a small one.
+use super::Certificate;
 use super::enclosed::{Ball, Row};
-use super::source::written_rows;
+use super::near::{Demand, exists};
+use super::source::{irrational_rows, written_rows};
 use crate::generate::Problem;
+use crate::mcp::Budget;
 use std::collections::{BTreeSet, HashMap};
 
 /// Updates of single coefficients.
@@ -171,10 +174,14 @@ pub(crate) fn agree(p: &Problem, x: &[f64]) -> Option<bool> {
         !v.integer && v.lo < x[j] && x[j] < v.up
     };
     let mut lines = Vec::new();
+    // The row of each line, and what every row may be off by.
+    let mut origin = Vec::new();
+    let mut allowed = vec![0.; rows.len()];
     let mut open = Vec::new();
-    for row in rows.iter().filter(|r| r.sense != "n") {
+    for (i, row) in rows.iter().enumerate().filter(|(_, r)| r.sense != "n") {
         let [low, high] = row.activity(&point, true)?;
         let line = Line::new(row, x, &fixed);
+        allowed[i] = line.allowed;
         let miss = match row.sense {
             "l" => high,
             "g" => -low,
@@ -186,6 +193,7 @@ pub(crate) fn agree(p: &Problem, x: &[f64]) -> Option<bool> {
         let largest = row.terms.iter().map(|(j, a)| (a.mid * x[*j]).abs());
         if row.sense == "e" || miss > -largest.fold(line.allowed, |m, v| m.max(1e-9 * v)) {
             lines.push((row.sense, line));
+            origin.push(i);
         }
     }
     if open.is_empty() {
@@ -206,6 +214,7 @@ pub(crate) fn agree(p: &Problem, x: &[f64]) -> Option<bool> {
             }
         }
     }
+    let tight: BTreeSet<usize> = matter.iter().map(|&i| origin[i]).collect();
     let mut lines: Vec<_> = matter
         .into_iter()
         .map(|i| std::mem::take(&mut lines[i]))
@@ -218,8 +227,39 @@ pub(crate) fn agree(p: &Problem, x: &[f64]) -> Option<bool> {
     if first == Some(true) {
         return first;
     }
+    if beside(p, &rows, &tight, &allowed, x, movable).is_some() {
+        return Some(true);
+    }
     lines.sort_by_key(|(_, line)| line.terms.len());
     consistent(&lines, x, movable)
+}
+
+/// Whether a point next to x satisfies all rows.
+/// The bounds of the elimination grow along general matrices, so they can
+/// leave open what this settles.
+fn beside(
+    p: &Problem,
+    rows: &[Row],
+    tight: &BTreeSet<usize>,
+    allowed: &[f64],
+    x: &[f64],
+    movable: impl Fn(usize) -> bool,
+) -> Option<()> {
+    let cuts = Certificate::new(p, false, 0.)?.rows;
+    let irrational: BTreeSet<usize> = irrational_rows(p).into_iter().collect();
+    let demands: Vec<_> = (0..rows.len())
+        .filter(|&i| rows[i].sense != "n")
+        .map(|i| Demand {
+            sense: rows[i].sense,
+            row: &rows[i],
+            cut: (!irrational.contains(&i)).then(|| &cuts[i]),
+            allowed: allowed[i],
+            tight: tight.contains(&i),
+        })
+        .collect();
+    let room = |j: usize| 0.5 * (x[j] - p.cols[j].lo).min(p.cols[j].up - x[j]);
+    let seconds = p.options.get("reslim").copied().unwrap_or(60.).min(60.) / 4.;
+    exists(&demands, x, movable, room, &Budget::new(seconds, 0))
 }
 
 /// Whether the rows, taken in this order, agree at the point.

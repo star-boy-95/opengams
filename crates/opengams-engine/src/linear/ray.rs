@@ -96,6 +96,12 @@ pub(super) fn rate(p: &Problem, s: &Solve) -> Option<f64> {
         *x = x.clamp(v.lo, v.up);
     }
 
+    // Without a movement the objective cannot improve. The exact point below
+    // can take long, and would be of no use.
+    if direction.iter().all(|&x| x == 0.) {
+        return None;
+    }
+
     // Start at the allowed point next to zero. Far enough along the
     // direction every row that it changes holds. The others hold here.
     let mut start = Vec::with_capacity(p.cols.len());

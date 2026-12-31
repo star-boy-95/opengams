@@ -3,7 +3,8 @@
 //! only the bounds and contradictions that follow from its prices for every
 //! coefficient within its rounding count.
 use super::{Interface, clean, restore_primal, scaled};
-use crate::algebra::Affine;
+use crate::algebra::{Affine, Step};
+use crate::arithmetic::Op;
 use crate::ast::Solve;
 use crate::generate::{Column, Problem};
 use crate::proof::certificate::{
@@ -241,7 +242,7 @@ impl Search {
 pub(super) fn infeasible(p: &Problem, s: &Solve) -> Option<()> {
     let mut trial = violations(p, s)?;
     let bounds: Bounds = trial.p.cols.iter().map(|v| (v.lo, v.up)).collect();
-    trial.positive(&bounds, false)
+    trial.positive(&bounds, !irrational(p))
 }
 
 impl Relaxation {
@@ -293,7 +294,24 @@ fn violations(p: &Problem, s: &Solve) -> Option<Relaxation> {
             }
         }
         written.push(exact.elastic(&slacks));
+        // The exact proof has to read the row as written. Its collected
+        // coefficients are rounded.
+        let mut steps = std::mem::take(&mut row.expression);
+        for step in &mut steps {
+            if let Step::Column(j) = step {
+                *j += 1;
+            }
+        }
+        for &(j, unit) in &slacks {
+            steps.extend([
+                Step::Number(unit),
+                Step::Column(j),
+                Step::Binary(Op::Mul),
+                Step::Binary(Op::Add),
+            ]);
+        }
         *row = row.replaced(row.sense, affine);
+        row.expression = steps;
     }
     let mut total = Affine::column(0);
     for j in n + 1..trial.cols.len() {
@@ -385,6 +403,27 @@ mod tests {
             );
             assert_eq!(statuses(&source), [1], "{seed}");
         }
+    }
+
+    #[test]
+    fn a_large_transport_model_without_enough_supply_is_infeasible() {
+        // The flows have no upper bound, and there are too many of them for
+        // the exact simplex method.
+        for sense in ["l", "e"] {
+            let source = format!(
+                "set i/1*30/; alias(i,j); parameter a(i),b(i); option seed=2;
+                 a(i)=uniformint(1,50); b(i)=uniformint(51,99); positive variable x(i,j);
+                 variable z; equations o,s(i),d(j); o..z=e=sum((i,j),ord(i)*x(i,j));
+                 s(i)..sum(j,x(i,j))={sense}=a(i); d(j)..sum(i,x(i,j))=e=b(j);
+                 model m/all/; solve m using lp min z;"
+            );
+            assert_eq!(statuses(&source), [4], "{sense}");
+        }
+        // The collected coefficients are equal, the written ones are not:
+        // feasible, although only for a very large x.
+        let source = "variables x,y,z; equations o,e,f; o..z=e=0*x; e..(0.1+0.2)*x-y=e=0;
+             f..0.30000000000000004*x-y=e=1; model m/all/; solve m using lp min z;";
+        assert_ne!(statuses(source), [4]);
     }
 
     #[test]
