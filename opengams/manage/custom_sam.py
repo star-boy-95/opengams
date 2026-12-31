@@ -555,6 +555,15 @@ def _check_unread(book: Any, entries: Sequence[Any], symbols: Any, places: Any, 
             rows = excel._within(values, top + cdim, last_row, 0, range(left, left + rdim), skip) if rdim else [top]
             columns = excel._within(values, left + rdim, last_column, 1, range(top, top + cdim), skip) if cdim else [left + rdim]
             if entry.kind != "par":
+                if rdim and last_row is None:
+                    end_row = max(rows, default=top + cdim - 1) + skip + 1
+                    first = min(((r, c) for r, c in values if r > end_row and left <= c < left + rdim), default=None)
+                    if first:
+                        issues.append(SamIssue(
+                            "warning", "unread_label", name, _cell_ref(name, *first), None,
+                            f"MANAGE-WB stopped at empty rows in {entry.name}. Row {first[0]} is the first label not read.",
+                            "Remove the empty rows or give an end cell in Layout.",
+                        ))
                 read.update((r, c) for r in (*range(top, top + cdim), *rows) for c in (*range(left, left + rdim), *columns))
                 continue
             end = max(rows, default=top + cdim - 1), max(columns, default=left + rdim - 1)
@@ -814,7 +823,9 @@ def validate_sam_workbook(
             for title in legacy.titles:
                 ws = wb_values.create_sheet(title)
                 if title.strip().lower() in ("accounts", "sam", "macro metadata"):
-                    for (r, c), value in legacy.sheet(title).values.items():
+                    sheet = legacy.sheet(title)
+                    sheet.check_xls(legacy.display_name, excel._Notes())
+                    for (r, c), value in sheet.values.items():
                         ws.cell(r, c, value)
         else:
             wb_values = openpyxl.load_workbook(path, data_only=True)

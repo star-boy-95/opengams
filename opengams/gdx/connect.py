@@ -606,6 +606,8 @@ def _read_symbol(book: Any, name: str, options: Options) -> GdxSymbol:
     # without labels in rows or columns, one index row or column stands in their place
     top = row + (columns or 1) + gap
     left = col + (rows or 1)
+    sheet.check_xls(book.display_name, excel._Notes(), (row, col, (last_row or excel._MAX_ROW) if rows else top,
+                                                        (last_col or excel._MAX_COL) if columns else left))
     cells = {(r, c): value for (r, c), value in sheet.values.items()
              if r >= row and c >= col and (last_row is None or r <= last_row) and (last_col is None or c <= last_col)}
     if not columns:

@@ -413,6 +413,34 @@ execute_unload "tax results.gdx", tax;
         self.assertIn("no sheet for gone", out)
 
     @unittest.skipUnless(importlib.util.find_spec("xlrd"), "needs xlrd")
+    def test_xls_notices_and_dates_only_in_the_range(self):
+        from pathlib import Path
+
+        from opengams import run_gams
+        from opengams.reporting.listing import generate_listing
+
+        source = Path(__file__).with_name("fixtures") / "blank-and-date.xls"
+        shutil.copyfile(source, self.path("input.xls"))
+        with self.assertLogs("opengams", "WARNING") as log:
+            ctx = run_gams("$call gdxxrw input.xls par=p rng=S!A1:B8 rdim=1", base_dir=self.dir, allow_exec=True)
+        for text in ("\n".join(log.output), generate_listing(ctx)):
+            self.assertEqual(text.count("7 empty text cell(s)"), 1, text)
+            self.assertIn("B2, B3, B4, B5, B6.", text)
+            self.assertNotIn(self.dir, text)
+        self.assertEqual(self.gdx("input.gdx")["p"], {("base",): 42})
+        self.assertNotIn("empty text", self.run_("gdxxrw input.xls par=p rng=S!A1:B1 rdim=1"))
+        self.assertFails("gdxxrw input.xls par=p rng=S!J10 dim=0", "invalid date at S!J10")
+
+    @unittest.skipUnless(importlib.util.find_spec("xlrd"), "needs xlrd")
+    def test_wrong_excel_extension(self):
+        from pathlib import Path
+
+        self.book("in.xls", S=[["a", 7]])
+        self.assertFails("gdxxrw in.xls par=p", "Rename it to end in .xlsx")
+        shutil.copyfile(Path(__file__).with_name("fixtures") / "trade1900.xls", self.path("in.xlsx"))
+        self.assertFails("gdxxrw in.xlsx par=p", "Rename it to end in .xls")
+
+    @unittest.skipUnless(importlib.util.find_spec("xlrd"), "needs xlrd")
     def test_xls_dates_and_range(self):
         from pathlib import Path
 
