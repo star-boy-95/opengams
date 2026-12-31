@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import opengams
+
 HAS_EXCEL = importlib.util.find_spec("openpyxl") is not None
 READ = "$call gdxxrw {book} output=in.gdx par=p rng=Trade!A1:C3 rdim=1 cdim=1\n"
 LOAD = "set i / a, b /, j / x, y /; parameter p(i,j);\n$gdxin in.gdx\n$load p\n$gdxin\n"
@@ -33,6 +35,7 @@ class FilesTest(unittest.TestCase):
         """Run a program as from a terminal, with the output going to a file as in ``opengams run m.gms > out.txt``."""
         (folder / "m.gms").write_bytes(source if isinstance(source, bytes) else source.encode())
         env = {key: value for key, value in os.environ.items() if key not in ("PYTHONIOENCODING", "PYTHONUTF8")}
+        env["PYTHONPATH"] = str(Path(opengams.__file__).resolve().parents[1])  # also without an installation
         if os.name != "nt":
             env["PYTHONIOENCODING"] = "cp1252"  # what Windows uses in Western Europe and America
         with open(self.root / "out.txt", "wb") as out, open(self.root / "err.txt", "wb") as err:
