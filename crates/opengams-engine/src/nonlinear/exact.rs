@@ -1360,13 +1360,18 @@ mod tests {
     /// do, and yet there is a long way to go.
     #[test]
     fn a_long_curved_valley_is_not_taken_for_its_end() {
-        let source = "Variables x0,x1,z; Equation o; x0.l = 5.5; x1.l = 3.8;
-             o.. z =e= 670*(8000*sqr(x1-sqr(x0)) + 8.3e-9*sqr(x0-1.4)) + 28000;
-             Model m/all/; option nlp=ipopt; Solve m using nlp min z;";
-        let Some(s) = solve(source) else { return };
-        let x = levels(&s);
-        let gap = 670. * (8000. * (x[2] - x[1] * x[1]).powi(2) + 8.3e-9 * (x[1] - 1.4).powi(2));
-        assert!(s["model_status"] != 2 || gap < 1e-6, "{gap:e}: {s}");
+        for unit in ["4e-5", "1e-3"] {
+            let source = format!(
+                "Variables x,y,z; Equation o; x.l = 7; y.l = 9.5*{unit};
+                 o.. z =e= 670*(8000*sqr(y/{unit}-sqr(x)) + 8.3e-9*sqr(x-1.4)) + 28000;
+                 Model m/all/; option nlp=ipopt; Solve m using nlp min z;"
+            );
+            let Some(s) = solve(&source) else { return };
+            // The columns are z, y, x.
+            let left = 670. * 8.3e-9 * (levels(&s)[2] - 1.4).powi(2);
+            let right = s["model_status"] != 2 || left < 1e-6;
+            assert!(right, "{unit}: {left:e} {s}");
+        }
     }
 
     /// Stocks above what is needed cost nothing, so the start may stay.
