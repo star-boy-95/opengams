@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 **Check these points before you compare results with older versions:**
 
-- **Model status 6 and 7 (both engines).** A 7 now means that the levels satisfy the model within its tolerances, but the result is not confirmed. If the point violates the model, or if there is no point, the status is 6. Before, it was 7 in both cases, and a program that tests `m.modelStat = 7` could go on with wrong levels. See [what the model status means](docs/GETTING_STARTED.md#what-the-model-status-means).
+- **Model status 6 and 7 (both engines).** A 7 now means that the levels satisfy the model within its tolerances, but the result is not confirmed. Where a search would otherwise end with 7, the status is now 6 if the point violates the model or if there is no point. Before, it was 7, and a program that tests `m.modelStat = 7` could go on with wrong levels. See [what the model status means](docs/GETTING_STARTED.md#what-the-model-status-means).
 - **Fixed variables end at their fixed value (both engines).** With `m.holdfixed = 1`, `x.fx = 42; x.l = 10;` and a solve, `x.l` stayed at 10. Models that copy levels from year to year went on with a wrong value. After a solve without a solution, the other levels are no solution either: see [levels after a solve](docs/FEATURE_SUPPORT.md#levels-after-a-solve).
 - **Options of the GAMS call take effect (both engines).** `--gams-arg optcr=0.1` and others were ignored without a message. They can now change a result.
 - **Dates from Excel for Mac (both engines).** A date in a workbook with the 1904 date system now gives its own serial: 44196 for 1 January 2025, before 45658.
@@ -34,12 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Command-line options (both engines).** The program can change an option that the call sets. If an option is given twice, also by its short and its long name, the last value counts. An unknown option stops the run unless the program reads it with `%gams.name%`. Options without an effect give a notice, and `save` and `restart` are errors. See [change data for one run](docs/GETTING_STARTED.md#change-data-for-one-run).
 - **Folders (both engines).** `curDir`, `cDir`, `workDir` and `wDir` select the folder from which a run reads its files; `workDir` counts before `curDir`. Before, only `curDir` did, and otherwise the files beside the program were read without a message. In Python, `base_dir` selects the folder. A warning says so if you pass one of the others there.
 - **Scenario inputs (both engines).** `--param` names are checked before the first statement runs, so a typing error stops the run before a solve.
-- **Excel (both engines).** With an explicit range, a formula without a saved result that cannot be computed stops the import. Notices name skipped amounts, empty tables, rows after a gap and cells outside the range that are cleared. A notice does not stop the write.
+- **Excel (both engines).** If you give both corners of the range, a formula that a value of the table needs stops the import if it has no saved result and cannot be computed. Notices name skipped amounts, empty tables, rows after a gap, and occupied cells in the output range that are cleared because the new table does not fill them. A notice does not stop the write.
 - **Listings and JSON (both engines).** Lines from an included file show their origin in brackets, as in `[m.gms:5]`. JSON has `source_file` and `source_line` as well. Programs that read listings may need a change.
 - **Mistakes are found earlier (Rust engine).** Many wrong names, indices and models stop the run before its first statement, as in GAMS, also in branches that never run. See the [feature list](docs/FEATURE_SUPPORT.md#3-built-in-functions--semantics).
 - **`.scale` of a binary or integer variable is an error (Rust engine)**, as in GAMS. It changed the branching priority. Use `.prior`.
 - **`not` of a missing value is an error (Rust engine)** where the result depends on it, because the documentation and published results of GAMS contradict each other. Test with `mapVal(x) = 5` for `NA` and `mapVal(x) = 4` for `UNDF` first.
-- **Equations without variables (Rust engine).** One in which every variable cancels, as `x(i,i) =e= x(i,i)`, no longer counts in `m.numEqu`, as in GAMS. If its two sides differ by more than `tolInfeas`, it stays in the model and a warning names it, since GAMS stops there.
+- **Equations without variables (Rust engine).** One in which every variable cancels, as `x(i,i) =e= x(i,i)`, no longer counts in `m.numEqu`, as in GAMS. If its two sides differ by more than `tolInfeas`, a warning names it, since GAMS stops there. It stays in the model, unless `holdFixed` removes it.
 - **Singleton sets and `$onMultiR` (Rust engine).** If the element of a singleton set is replaced, the symbols over this set lose their records of it, as in GAMS.
 - **Notices where GAMS stops (Rust engine):** for `$loadR` of a set that is the domain of another symbol, without `$onMultiR`, and for labels that embedded code adds while the program runs.
 - **Smaller differences (Rust engine).** A comment line inside a continued `$macro` is an error; it became part of the macro. A symbol that `execute_unload` lists twice is written once.
@@ -75,7 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A crash in a solver library no longer takes your finished work with it (Rust engine).** The message names the solve, and the listing, GDX and put files written so far stay. The exit code is 2.
 - **Programs with many solves need far less memory (Rust engine)**: see [memory](docs/RUST_ENGINE.md#memory).
 - A nonlinear model whose objective falls without end, but hardly, could take a minute. It now ends within seconds, without a claim (Rust engine).
-- Ctrl+C no longer leaves a put file half written, and no longer blocks later imports if it comes during a `solve_callback` (Rust engine).
+- On Ctrl+C, OpenGAMS waits up to five seconds for the file it is writing. Later imports are no longer blocked if Ctrl+C comes during a `solve_callback` (Rust engine).
 - MANAGE with the Rust engine gives a year that has failed twice one more attempt with stricter IPOPT settings, as with the Python engine.
 
 **Reading programs and data**

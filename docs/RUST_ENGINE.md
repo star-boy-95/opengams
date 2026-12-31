@@ -16,7 +16,7 @@ Times depend on the model, the output, the computer and the solver. Some models 
 
 With `opengams run`, also with `--lst` and `--ogdx`, solving the same model many times needs little more memory than solving it once. A long listing waits in the temporary folder. A model or data that grow in the program still need more.
 
-Python (`ctx.solves`), Studio and `--json` keep every solve, because their result contains them. If memory runs out in Python, the error says after how many solves. `record_solve` keeps none ([example](GETTING_STARTED.md#run-a-gms-model-from-python)); then only what your function stores stays in memory.
+Python (`ctx.solves`), Studio and `--json` keep every solve, because their result contains them. If memory runs out in Python, the error says after how many solves. With `record_solve`, `ctx.solves` stays empty ([example](GETTING_STARTED.md#run-a-gms-model-from-python)). The results of `display`, the current data and what your function stores still stay in memory.
 
 ## 1. Install
 

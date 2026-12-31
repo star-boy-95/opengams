@@ -131,6 +131,15 @@ class DocExamplesTests(unittest.TestCase):
                 self.assertEqual(list(values.values()), [shown])
                 if shown == 2.0:
                     self.assertEqual(ctx.solves[-1].result.model_status, 4)
+                    self.assertEqual(list(ctx.params["nextyear"].values.values()), [6.0])
+
+    def test_the_example_for_a_missing_price(self) -> None:
+        text = (REPO / "docs/FEATURE_SUPPORT.md").read_text(encoding="utf-8")
+        source = text.split("**Missing values in conditions.**")[1].split("```gams")[1].split("```")[0]
+        for price, high in (("NA", 0), ("UNDF", 0), ("0", 0), ("4", 0), ("7", 1)):
+            with self.subTest(price):
+                ctx = run_gams("$onUndf\n" + source.replace("/ NA /", f"/ {price} /"))
+                self.assertEqual(float(ctx.params["high"].values.get((), 0)), high)
 
     def run_command(self, args: list[str], folder: str) -> str:
         target = None

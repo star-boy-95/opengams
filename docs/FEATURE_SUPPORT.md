@@ -107,12 +107,14 @@ variable x; equations a, b;
 a.. x =g= 12;
 b.. x =l= 4;
 x.lo = 2; x.l = 6;
+scalar nextYear / 6 /;
 model m / all /;
 solve m using lp minimizing x;
-display x.l;
+if(m.modelStat = 1, nextYear = x.l;);
+display x.l, nextYear;
 ```
 
-So check the status before you copy levels to the next scenario, for example `if(m.modelStat <= 2, start(i) = x.l(i));`. For a `CNS`, a solution has status 16.
+So copy a level to the next year or scenario only after a successful solve, as the `if` does here: `nextYear` stays 6. The status to test depends on the model type: 1 for an `LP`, 16 for a `CNS` ([all statuses](GETTING_STARTED.md#what-the-model-status-means)). Collect the result of a [background solve](#asynchronous-solves) before you test the status or read levels. Until then, both are those from before the solve.
 
 ---
 
@@ -136,7 +138,16 @@ So check the status before you copy levels to the next scenario, for example `if
 
 The GAMS 34.3 Portfolio listing shows node counts selected by `<> NA`, despite the manual's general statement about comparisons. OpenGAMS keeps this behavior for equality and inequality, including `rel_eq` and `rel_ne`. Published EUmod results from GAMS 32.2 suggest that both `not NA` and `NA > number` were true, assuming the published inputs match that run. OpenGAMS follows the conditional expressions guide for a bare value. As the evidence for `not NA` is contradictory, `not` of a missing or undefined value is an error in the Rust engine wherever the result depends on it; in the Python engine it is false.
 
-**Missing values in conditions.** `mapVal(x) = 5` tests for `NA`, and `mapVal(x) = 4` for `UNDF`. Test for both before you compare a value, for example `(mapVal(x) <> 5) and (mapVal(x) <> 4) and (x > 5)`. For "missing, undefined or zero", write `(mapVal(x) = 5) or (mapVal(x) = 4) or (x = 0)`. This gives the same in both engines, and does not need `not x`.
+**Missing values in conditions.** `mapVal(x) = 5` tests for `NA`, and `mapVal(x) = 4` for `UNDF`. For "missing, undefined or zero", write `(mapVal(x) = 5) or (mapVal(x) = 4) or (x = 0)`. This gives the same in both engines, and does not need `not x`.
+
+Before `<`, `<=`, `>` or `>=`, test for missing values in a step of its own. In an assignment or an `if`, OpenGAMS can evaluate both sides of `and`, and the comparison then stops the run:
+
+```gams
+scalar price / NA /, high;
+high = 0;
+if((mapVal(price) <> 5) and (mapVal(price) <> 4), high = (price > 5););
+display high;
+```
 
 ---
 
@@ -226,7 +237,7 @@ Written from [The Grid and Multi-Threading Solve Facility](https://www.gams.com/
 | `LP`, `RMIP`, convex `QCP` via `Clarabel` (included in the Rust engine; the Python engine needs `clarabel` + `scipy`) with conic SOC lifting & exact PSD convexity checks | Supported | `tests/test_scip_clarabel.py` (LP/RMIP verified via `duality.py`; QCP verified via exact PSD convexity proof, equality-reduced LP recession check, and convex Lagrangian dual lower-bound check with a `1e9`-radius penalty on free-variable numerical residuals, reporting at most `2 Locally Optimal` and rejecting nonconvex or unproven forms) | [#50](https://github.com/star-boy-95/opengams/issues/50) |
 | `LP`, `RMIP`, `MIP`, `QCP`, `RMIQCP`, `MIQCP`, `NLP`, `RMINLP`, `MINLP` via optional `SCIP` (`pyscipopt`) | Supported | `tests/test_scip_clarabel.py` (LP/MIP verified via `duality.py`; nonlinear continuous models report `2 Locally Optimal`/`5 Locally Infeasible`, MIQCP/MINLP report `8 Integer Solution`/`5 Locally Infeasible` after feasibility & `misjudged_rows` checks) | [#50](https://github.com/star-boy-95/opengams/issues/50) |
 | `RMINLP`, `RMIQCP`: solved like `NLP` and `QCP`, with binary and integer variables continuous within their bounds | Supported | `tests/test_minlp.py`, `tests/test_p2_corpus_coverage.py` | [#20](https://github.com/star-boy-95/opengams/issues/20), [#21](https://github.com/star-boy-95/opengams/issues/21) |
-| `CNS` (Constrained Nonlinear Systems) via `ipopt`, or without it via built-in `mcp` up to 500 equations | Supported | `tests/test_m1_nonlinear.py`, `tests/test_p2_corpus_coverage.py` | [#7](https://github.com/star-boy-95/opengams/issues/7) |
+| `CNS` (Constrained Nonlinear Systems) via `ipopt`, or without it via built-in `mcp` up to 500 equations. Above that the Python engine requires IPOPT; Rust can still solve some systems without it | Supported | `tests/test_m1_nonlinear.py`, `tests/test_p2_corpus_coverage.py` | [#7](https://github.com/star-boy-95/opengams/issues/7) |
 | `MCP` (Mixed Complementarity Problems) via built-in `mcp` or optional `IPOPT`; see [MCP rules](#mcp-rules) | Supported | `tests/test_mcp.py` | [#19](https://github.com/star-boy-95/opengams/issues/19) |
 | `MINLP`, `MIQCP` via built-in branch and bound `minlp` (relaxations by `ipopt` if installed, else `auglag`); linear ones as `MIP`; see [MINLP results](#minlp-results) | Supported | `tests/test_minlp.py` (small/medium problems) | [#21](https://github.com/star-boy-95/opengams/issues/21) |
 | `MINLP`, `MIQCP` via an optional `bonmin` executable | Partly Supported | `tests/test_minlp.py`, with a stand-in for the executable: not run against Bonmin itself, for which Debian and Ubuntu have no package | [#21](https://github.com/star-boy-95/opengams/issues/21) |
@@ -356,7 +367,7 @@ With `F = lhs - rhs`, a row matched with a variable `x` in `[lo, up]` holds if `
 | Binary `.gdx` version 7, read (compressed or not) & write, pure Python | Supported | `tests/test_m3_binary_gdx.py` (other GDX versions raise an error), `tests/test_m6_scenarios.py` (acronym values) | [#12](https://github.com/star-boy-95/opengams/issues/12) |
 | Built-in `gdxxrw` in `$call` and `execute` for `.xlsx`, `.xlsm` and read-only `.xls` (`pip install "opengams[excel]"`) | Supported | `tests/test_m3_excel.py`, `tests/test_m3_integration.py` (see the notes below) | [#13](https://github.com/star-boy-95/opengams/issues/13) |
 | `invert`: `executeTool 'linalg.invert i a inva'`, with `gdxIn=` and `gdxOut=` or without, and `execute 'invert in.gdx i a out.gdx inva'` | Supported (Rust engine) | `tests/test_m3_integration.py`. The inverse of a square matrix, as for the Leontief inverse of an input-output table. It is part of the engine and needs no `--allow-exec`. See the [example](#programs-that-opengams-replaces). A matrix without an inverse stops the run, before a later test of `errorLevel`. Not at compile time (`$call`, `$callTool`). For other matrix tools use embedded Python code with `numpy.linalg` | — |
-| Excel formulas saved without a result (as `openpyxl` and GAMS Connect write them): `+ - * / &`, comparisons, 1D/2D references across sheets, `IF`, `AND`, `OR`, `NOT`, `SUM`, `AVERAGE`, `MIN`, `MAX`, `SUMIF`, `SUMIFS` (exact, comparison operators, wildcards), `INDEX`, `MATCH` (exact match, `match_type=0`), `VLOOKUP` (exact match), `HLOOKUP` (exact match), `ABS`, `ROUND` (half-away-from-zero, positive/zero/negative digits), `SUBSTITUTE`, `ADDRESS`, `COLUMN` | Partly Supported | `tests/test_m3_excel.py`. Computed when read. Approximate lookups, circular references, non-finite results, mismatched `SUMIF` shapes, unsupported functions, and any formula depending on them give a diagnostic. An unresolved formula in an explicit rectangle stops the import. In an open-ended range it reads as blank with a warning. Excel errors propagate; stored results are used as they are. This is `gdxxrw`; the readers of [GAMS Connect](#gams-connect) have their own rules | [#17](https://github.com/star-boy-95/opengams/issues/17), [#51](https://github.com/star-boy-95/opengams/issues/51) |
+| Excel formulas saved without a result (as `openpyxl` and GAMS Connect write them): `+ - * / &`, comparisons, 1D/2D references across sheets, `IF`, `AND`, `OR`, `NOT`, `SUM`, `AVERAGE`, `MIN`, `MAX`, `SUMIF`, `SUMIFS` (exact, comparison operators, wildcards), `INDEX`, `MATCH` (exact match, `match_type=0`), `VLOOKUP` (exact match), `HLOOKUP` (exact match), `ABS`, `ROUND` (half-away-from-zero, positive/zero/negative digits), `SUBSTITUTE`, `ADDRESS`, `COLUMN` | Partly Supported | `tests/test_m3_excel.py`. Computed when read. Approximate lookups, circular references, non-finite results, mismatched `SUMIF` shapes, unsupported functions, and any formula depending on them give a diagnostic. With both corners of the range given, an unresolved formula that a value of the table needs stops the import. In an open-ended range it reads as blank with a warning. Excel errors propagate; stored results are used as they are. This is `gdxxrw`; the readers of [GAMS Connect](#gams-connect) have their own rules | [#17](https://github.com/star-boy-95/opengams/issues/17), [#51](https://github.com/star-boy-95/opengams/issues/51) |
 | Embedded Python API (`gams.get`, `gams.set`, `gams.db`, `gams.ws.add_database_from_gdx`, `gams.wdir`, `gams.printLog`, `os.environ`) | Supported | `tests/test_m3_embedded.py`, `tests/test_m3_integration.py` (label numbers, new control-API symbols and `gams*` imports other than the two below raise an error) | [#14](https://github.com/star-boy-95/opengams/issues/14) |
 | `gams.transfer` in embedded Python: `Container` (`read`, `write`, `addSet`, `addParameter`, `addAlias`), `Set`, `Parameter`, `Alias`, `SpecialValues`. Records are lists, tuples, dicts or DataFrames; pandas is optional. Changes made in `records` change the symbol | Partly Supported | `tests/test_p1_manage_workflows.py` (variables, equations, domain forwarding and everything else raise an error) | [#19](https://github.com/star-boy-95/opengams/issues/19) |
 | GAMS Connect: agents for CSV, GDX, Excel and GAMS, `Projection`, `Filter`, `LabelManipulator`, `PythonCode` | Supported | `tests/test_p3_solvelink_connect_options.py`, `tests/test_p1_manage_workflows.py`, see [GAMS Connect](#gams-connect) (other agents and options raise an error) | [#19](https://github.com/star-boy-95/opengams/issues/19), [#21](https://github.com/star-boy-95/opengams/issues/21) |

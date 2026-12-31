@@ -2,7 +2,7 @@
 
 This page explains how to install OpenGAMS, run `.gms` models, exchange data and choose a solver. If you only want to try it, follow the [README](../README.md) first.
 
-What OpenGAMS supports, and where it differs from GAMS, is listed in the [feature list](FEATURE_SUPPORT.md).
+What OpenGAMS supports, and where it differs from GAMS, is listed in the [feature list](FEATURE_SUPPORT.md). Read also the [known limits](RUST_ENGINE.md#known-limits).
 
 ---
 
@@ -88,6 +88,8 @@ opengams export trnsport.gms --format lp --output trnsport.lp
 ```
 
 An LP or MPS file uses the names of your model, such as `x(seattle,topeka)`. Characters that the format does not allow are replaced, and a table at the top of the file gives the original names.
+
+**Before you use any levels, check [the model status](#what-the-model-status-means).** A run can end normally without a solution.
 
 To stop a run, press Ctrl+C.
 
@@ -239,16 +241,18 @@ source = get_library_model_source("trnsport")
 # For your own file: source = open("model.gms", encoding="utf-8").read()
 
 ctx = run_gams(source, param_overrides={"f": 120.0})
+print(int(ctx.solves[-1].result.model_status))  # 1 = optimal
 print(round(ctx.solves[-1].result.objective_value, 4))
 print(ctx.vars["x"].level[("seattle", "chicago")])
 ```
 
 ```text
+1
 204.9
 300.0
 ```
 
-**Programs with thousands of solves:** `ctx.solves` keeps every solve, so memory grows with their number. To keep only what you need, let a function take each solve as it ends. Then `ctx.solves` stays empty. Here only the objective values stay in memory:
+**Programs with thousands of solves:** `ctx.solves` keeps every solve, so memory grows with their number. To keep only what you need, let a function take each solve as it ends. Then `ctx.solves` stays empty. Here the function keeps only the objective values:
 
 ```python
 from opengams import GAMSRuntime
@@ -367,7 +371,7 @@ For safety, only your own computer can reach Studio, and models in it cannot rea
 - **A damaged data file** stops the program with an error that names the file.
 - **Excel:** `$call gdxxrw ...` and `execute 'gdxxrw ...'` read `.xls`, `.xlsx` and `.xlsm` files. Run `pip install "opengams[excel]"` and use `--allow-exec`. Write new workbooks as `.xlsx`. For a MANAGE-WB bridge, use Save As in Excel to convert an old file to `.xlsx` before running `sam-check`. The points below are about GDXXRW; the readers of [GAMS Connect](FEATURE_SUPPORT.md#gams-connect) have their own rules for errors, formulas and dates.
 - **Old Excel files** can stay in `.xls` format for input. Keep the original sheet names and ranges. OpenGAMS reads the saved results of formulas and never runs Excel macros. Recalculate and save first. Password-protected workbooks cannot be read.
-- **Formulas in .xlsx and .xlsm files.** GDXXRW uses the saved results. Without one, it computes common formulas itself. Give both corners of the range: then a formula that cannot be computed stops the import. With only a start cell it gives a warning and a blank, which can read as zero. Check totals and labels. Excel errors give UNDF.
+- **Formulas in .xlsx and .xlsm files.** GDXXRW uses the saved results. Without one, it computes common formulas itself. Give both corners of the range: then a formula that a value of the table needs stops the import if it cannot be computed. With only a start cell it gives a warning and a blank, which can read as zero. Check totals and labels. Excel errors give UNDF.
 - **GAMS Connect:** `embeddedCode Connect:` works with `--allow-exec`.
 - **Embedded Python:** `$onEmbeddedCode Python:` and `embeddedCode Python:` work with `--allow-exec`. Functions, classes and variables defined in one section stay available in later sections of the same run.
 
@@ -402,7 +406,7 @@ Put filenames with spaces in double quotes, as in `$include "tax rates.inc"` and
 
 If the data cells contain GAMS acronyms, use `acronyms=1` when reading and writing. Declare the names in your model before loading the GDX file. A name such as `Deferred` then stays a name, but its capital letters can change. Use a set for free text.
 
-Close the output workbook before running. Use a new sheet or give both corners of the range. This protects cells outside the range. GDXXRW can clear other values and formulas inside it. With just a start cell, such as `Trade!A1`, the range extends down and to the right. OpenGAMS warns about occupied cells outside the table. A warning does not cancel the write.
+Close the output workbook before running. Use a new sheet or give both corners of the range. This protects cells outside the range. GDXXRW can clear other values and formulas inside it. With just a start cell, such as `Trade!A1`, the range extends down and to the right. OpenGAMS warns about occupied cells in the range but outside the new table. A warning does not cancel the write.
 
 The exact limits are in the [feature list](FEATURE_SUPPORT.md#6-data-exchange-excel-embedded-python--interfaces).
 
@@ -417,8 +421,8 @@ Usually you need not choose. OpenGAMS takes the first solver in this table that 
 | `LP`, `RMIP` | Rust engine: `highs`. Python engine: `highs`, `scipy`, `scip`, `clarabel`, `simplex` | `glpk` |
 | `MIP` | Rust engine: `highs`. Python engine: `highs`, `scipy`, `scip`, `bnb` | `glpk` |
 | `NLP`, `DNLP`, `QCP`, `RMINLP`, `RMIQCP` | `ipopt`. Without it `auglag`, which suits small models. Python engine, above 500 variables or equations without IPOPT: `scip` (not for `DNLP`), then `clarabel` (only `QCP`), then `auglag` | |
-| `CNS` | `ipopt`, then `mcp`. Without IPOPT: `mcp`, up to 500 equations | |
-| `MCP` | `mcp`, then `ipopt`. Above 500 equations: `ipopt` | |
+| `CNS` | `ipopt`, then `mcp`. Without IPOPT: `mcp`, up to 500 equations. Above that Python requires IPOPT; Rust can still solve some systems | |
+| `MCP` | `mcp`, then `ipopt`. Above 500 equations: `ipopt` if installed, otherwise `mcp` | |
 | `MINLP`, `MIQCP` | `minlp`; linear models are solved as `MIP` | `scip`, `bonmin` |
 
 `simplex`, `bnb`, `auglag`, `mcp` and `minlp` are built in. The Rust engine also includes HiGHS and Clarabel. `glpk`, `scip` and `bonmin` need the Python engine. For very small linear models with extreme numbers, OpenGAMS uses `simplex` or `bnb` directly. Install IPOPT for CGE models.
