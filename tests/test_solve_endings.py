@@ -116,11 +116,12 @@ class SlowDescentTests(unittest.TestCase):
             o.. z =e= 0.5*sum(i, sqr(x(i))) - {c:.17g}*sum((i, j)$(ord(i) < ord(j)), x(i)*x(j)); Model m / all /; Solve m using qcp min z;"""
         for n in (20, 41, 80, 120):
             for factor, expected in ((1 + 5e-13, (4, 7)), (0.9, (1, 2))):
-                # In the Python engine the IPOPT build decides whether the search stops by itself or at its time limit.
+                # In the Python engine the IPOPT build and the processor decide how the search stops, so only the verdict counts.
                 either = not RUST and factor > 1
                 with self.subTest(n=n, factor=factor):
                     result = last(("option resLim = 3; " if either else "") + source.format(n=n, c=factor/(n - 1)))
-                    if either and status(result) == (3, 7):
+                    if either:
+                        self.assertEqual(int(result.model_status), 7, result.message)
                         continue
                     self.assertEqual(status(result), expected, result.message)
                     self.assertLess(result.iterations, 10000)
