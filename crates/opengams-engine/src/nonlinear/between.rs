@@ -26,6 +26,7 @@ const SHARES: usize = 10;
 /// Rounding up to this part of the tolerance is left to the usual check.
 const FINE: f64 = 0.1;
 
+#[derive(Clone)]
 pub(crate) struct Between {
     /// The levels to report.
     pub x: Vec<f64>,
@@ -162,13 +163,31 @@ pub(crate) fn beside(
     if full.as_ref().is_some_and(|(_, size)| *size <= FOUND) {
         return full.map(|(at, _)| at);
     }
-    // Damped steps that are still on their way can be anywhere.
     let damped = refine(p, rows, line, x, near, true);
-    let (first, second) = match &damped {
-        Some((_, size)) if *size <= FOUND => (damped, full),
-        _ => (full, damped),
+    let (Some(full), Some(damped)) = (&full, &damped) else {
+        return full.or(damped).map(|(at, _)| at);
     };
-    first.or(second).map(|(at, _)| at)
+    let holds = |at: &Between| {
+        let miss = at.residuals(rows);
+        miss.is_some_and(|miss| miss.iter().all(|r| r.abs() <= super::TOL))
+    };
+    let at = if damped_first(holds(&full.0), holds(&damped.0), damped.1) {
+        &damped.0
+    } else {
+        &full.0
+    };
+    Some(at.clone())
+}
+
+/// Damped steps that are still on their way can be anywhere, and where they
+/// end the equations can still miss. Full steps that fell a little short can
+/// be at the solution all the same.
+fn damped_first(full_holds: bool, damped_holds: bool, last: f64) -> bool {
+    if full_holds == damped_holds {
+        last <= FOUND
+    } else {
+        damped_holds
+    }
 }
 
 /// The point that the steps lead to, and the size of the last one.
@@ -449,6 +468,17 @@ mod tests {
             let out = solve(&countries(&format!("{names}{model}"), 1e-12)).unwrap();
             let status = out[0]["model_status"].as_i64().unwrap();
             assert!(![1, 2, 16].contains(&status), "{model} {status}");
+        }
+    }
+
+    #[test]
+    fn the_point_that_holds_goes_first() {
+        use super::damped_first;
+        // Arrived or not, a point that misses gives way to one that holds.
+        assert!(!damped_first(true, false, 0.) && damped_first(false, true, 1.));
+        // Otherwise the damped steps count if they have arrived.
+        for holds in [true, false] {
+            assert!(damped_first(holds, holds, 0.) && !damped_first(holds, holds, 1e-6));
         }
     }
 
