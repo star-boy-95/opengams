@@ -1319,13 +1319,30 @@ class TestManagePageInBrowser(unittest.TestCase):
             return 200, {}
 
         app.validate_sam = validate_or_tell  # type: ignore[method-assign]
-        with mock.patch("opengams.manage.web.STATIC_DIR", static), _RunningServer(project, app=app) as srv:
+        opened = threading.Event()
+        first = app.get_initial_state
+
+        def state() -> dict[str, Any]:
+            opened.set()
+            return first()
+
+        app.get_initial_state = state  # type: ignore[method-assign]
+        # Without a desktop, Chrome waits 25 s for each of its services that does not answer before it opens the page.
+        env = {**os.environ, "DBUS_SESSION_BUS_ADDRESS": "disabled:", "DBUS_SYSTEM_BUS_ADDRESS": "disabled:"}
+        errors = Path(tmp.name, "chrome.txt")
+        with mock.patch("opengams.manage.web.STATIC_DIR", static), _RunningServer(project, app=app) as srv, open(
+            errors, "wb") as stderr:
             page = subprocess.Popen(
                 [browser, "--headless=new", "--no-sandbox", "--disable-gpu", f"--user-data-dir={tmp.name}/profile",
-                 f"http://127.0.0.1:{srv.port}/"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                 f"http://127.0.0.1:{srv.port}/"], stdout=subprocess.DEVNULL, stderr=stderr, env=env,
             )
             try:
-                seen = told.get(timeout=60)  # it comes as soon as the page is through, however long that takes
+                # The start of the browser is not the page's time.
+                if not opened.wait(120):
+                    self.fail("the browser did not open the page: " + errors.read_text(errors="replace")[-3000:])
+                seen = told.get(timeout=60)  # it comes as soon as the page is through
+            except queue.Empty:
+                self.fail("the page did not come to its end: " + errors.read_text(errors="replace")[-3000:])
             finally:
                 done.set()
                 page.terminate()
