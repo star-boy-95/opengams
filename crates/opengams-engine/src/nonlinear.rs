@@ -883,6 +883,7 @@ pub(crate) fn solve_from(
         && s.kind != "cns"
         && p.cols.len() <= local::SMALL
         && p.rows.len() <= local::SMALL;
+    let budget = system.limit;
     if system.limit.iterations > 3000
         && (second
             || matches!(s.kind.as_str(), "nlp" | "dnlp")
@@ -902,7 +903,19 @@ pub(crate) fn solve_from(
             .map(Attempt::Final);
     }
     let warm = automatic && s.kind == "dnlp" && p.ipopt.is_empty() && penalty_start(p, s);
-    let result = optimize(&mut system, p, s, &start, warm)?;
+    let mut result = optimize(&mut system, p, s, &start, warm)?;
+    if second
+        && s.kind == "nlp"
+        && !s.maximize
+        && p.ipopt.is_empty()
+        && !system.disputed
+        && matches!(
+            (result.model_status, result.solve_status),
+            (12, 2 | 4) | (7, 4)
+        )
+    {
+        dependent::fit::retry(&mut system, p, s, &start, budget, &mut result);
+    }
     if system.disputed {
         return Ok(Attempt::Disputed(result));
     }

@@ -5,6 +5,7 @@
 //!
 //! The option `dependency_detector` of IPOPT would leave them out. It writes
 //! outside its arrays if MUMPS finds a zero pivot in the part of the columns.
+pub(super) mod fit;
 use super::{Candidate, Options, Problem, Result, Solution, Solve, System, ipopt, stops_early};
 use crate::IpoptTolerances;
 use crate::error::decided;
@@ -135,6 +136,7 @@ pub(super) struct Part {
     slopes: Vec<usize>,
     /// The numbers of all rows and slopes.
     all: [usize; 2],
+    loss: Option<fit::Loss>,
 }
 
 impl Part {
@@ -167,6 +169,7 @@ impl Part {
             rows,
             slopes,
             all: [whole.row_lower.len(), whole.jacobian.len()],
+            loss: None,
         }
     }
 
@@ -181,6 +184,9 @@ impl Part {
             .problem
             .solve(x, &mut View { part: self, eval }, options)?;
         c.multipliers = self.spread(&c.multipliers);
+        if let Some(loss) = &self.loss {
+            loss.restore(&mut c, eval);
+        }
         Ok(c)
     }
 
@@ -205,6 +211,34 @@ fn pick(all: &[f64], places: &[usize], values: &mut [f64]) {
 }
 
 impl Evaluate for View<'_> {
+    fn cost(&mut self, x: &[f64]) -> Option<f64> {
+        match &self.part.loss {
+            Some(loss) => loss.value(x, self.eval),
+            None => Some(0.),
+        }
+    }
+
+    fn gradient(&mut self, x: &[f64], out: &mut [f64]) -> bool {
+        self.part
+            .loss
+            .as_ref()
+            .is_none_or(|loss| loss.gradient(x, out, self.eval))
+    }
+
+    fn lagrangian(
+        &mut self,
+        x: &[f64],
+        factor: f64,
+        multipliers: &[f64],
+        values: &mut [f64],
+    ) -> bool {
+        let mut weights = self.part.spread(multipliers);
+        if let Some(loss) = &self.part.loss {
+            weights[loss.row] = -factor;
+        }
+        self.eval.hessian(x, &weights, values)
+    }
+
     fn constraints(&mut self, x: &[f64], values: &mut [f64]) -> bool {
         let mut all = vec![0.; self.part.all[0]];
         let defined = self.eval.constraints(x, &mut all);
@@ -218,7 +252,7 @@ impl Evaluate for View<'_> {
         defined
     }
     fn hessian(&mut self, x: &[f64], multipliers: &[f64], values: &mut [f64]) -> bool {
-        self.eval.hessian(x, &self.part.spread(multipliers), values)
+        self.lagrangian(x, 0., multipliers, values)
     }
 }
 
@@ -579,6 +613,31 @@ mod tests {
         // No feasible value for the block, even though its price is zero.
         let out = solve(&model(501., -1)).unwrap();
         assert_ne!(out["solves"][0]["model_status"], 2);
+    }
+
+    #[test]
+    fn fit_with_a_repeated_equation_and_a_distant_start() {
+        let source = "variables z,x,y,u,v; equations o,a,b,c,d;
+             x.l=1; y.l=1; u.l=30;
+             a.. x=e=exp(u+v); b.. y=e=u+v; c.. u=e=v; d.. v=e=u;
+             o.. z=e=sqr(x-1)+sqr(y-1);
+             model m/all/; option iterlim=3700; solve m using nlp min z;";
+        let Some(out) = solve(source) else {
+            return;
+        };
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"], 2, "{out}");
+        assert_eq!(s["solve_status"], 1);
+        // With t = u + v, the minimum solves exp(t)*(exp(t)-1) + t - 1 = 0.
+        let t = s["primal"][2].as_f64().unwrap();
+        assert!((t.exp() * (t.exp() - 1.) + t - 1.).abs() < 1e-7);
+        assert!((s["objective"].as_f64().unwrap() - 0.597277540745).abs() < 1e-7);
+        assert!((s["duals"][0].as_f64().unwrap() - 1.).abs() < 1e-7);
+        let iterations = &out["state"]["models"]["m"]["results"]["iterusd"];
+        assert!(iterations.as_f64().unwrap() <= 3700.);
+        // The same Jacobian can hide an inconsistent equation.
+        let bad = solve(&source.replace("v=e=u;", "v=e=u+1;")).unwrap();
+        assert_ne!(bad["solves"][0]["model_status"], 2);
     }
 
     #[test]
