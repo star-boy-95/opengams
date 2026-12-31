@@ -79,6 +79,48 @@ fn output<T>(values: &mut [T]) -> *mut T {
     }
 }
 
+/// The bit of the rule "aggregator" in the option `presolve_rule_off`.
+const AGGREGATOR: i32 = 1 << 12;
+/// Entries that this rule may change before it takes about five seconds.
+const SLOW: usize = 30_000_000;
+/// Fewer entries in a row are never slow.
+const LONG: usize = 100;
+/// The rule stops at blocks with more gaps, because they would fill in.
+const GAPS: usize = 8;
+
+/// Whether rows with nearly the same columns, as in a complete input-output
+/// table, form blocks so large that the aggregator takes minutes. It
+/// replaces one row after the other in all others, and looks at the clock
+/// only every 1024 replacements. The simplex method needs a second for such
+/// a model.
+fn has_large_blocks(p: &Linear) -> bool {
+    let row = |i: usize| &p.indices[p.starts[i] as usize..p.starts[i + 1] as usize];
+    let mut rows: Vec<_> = (0..p.row_lower.len())
+        .filter(|&i| row(i).len() >= LONG)
+        .collect();
+    let mut work = 0usize;
+    let mut marks = vec![usize::MAX; p.cost.len()];
+    while let Some(&first) = rows.first() {
+        for &j in row(first) {
+            marks[j as usize] = first;
+        }
+        let size = row(first).len();
+        let before = rows.len();
+        rows.retain(|&i| {
+            let own = row(i).iter().filter(|&&j| marks[j as usize] != first);
+            let own = own.take(GAPS + 1).count();
+            // Its own columns and those that only the first row has.
+            i != first && (own > GAPS || size + 2 * own > row(i).len() + GAPS)
+        });
+        let count = before - rows.len();
+        work = work.saturating_add((count * size).saturating_mul(count.min(size)));
+        if work >= SLOW {
+            return true;
+        }
+    }
+    false
+}
+
 /// Before 1.16 all instances share one scheduler, so they take turns.
 #[cfg(not(has_highs_thread_scheduler))]
 static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -185,6 +227,9 @@ fn load(p: &Linear, limits: &Limits) -> Result<Loaded> {
                 c"presolve".as_ptr(),
                 c"off".as_ptr(),
             ))?;
+        } else if has_large_blocks(p) {
+            let key = c"presolve_rule_off".as_ptr();
+            ok(Highs_setIntOptionValue(ptr, key, AGGREGATOR))?;
         }
     }
     // SAFETY: Linear::validate checked every length, i32 conversion, CSR
@@ -325,5 +370,59 @@ impl Loaded {
             iterations,
             nodes,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// x(i) = sum(j, a(i,j)*x(j)) + 1 in blocks, with some gaps in each row.
+    fn table(n: usize, blocks: usize, gaps: usize) -> Linear {
+        let all = n * blocks;
+        let mut p = Linear {
+            cost: vec![1.; all],
+            lower: vec![0.; all],
+            upper: vec![100.; all],
+            integer: vec![0; all],
+            row_lower: vec![1.; all],
+            row_upper: vec![1.; all],
+            starts: vec![0],
+            ..Default::default()
+        };
+        for i in 0..all {
+            let start = i / n * n;
+            for j in (start..start + n).filter(|j| i == *j || (i + n - j) % n > gaps) {
+                let a = (0.3 + ((i * 7 + j * 13) % 11) as f64 / 20.) / n as f64;
+                p.indices.push(j as i32);
+                p.values.push(f64::from(i == j) - a);
+            }
+            p.starts.push(p.indices.len() as i32);
+        }
+        p
+    }
+
+    #[test]
+    fn only_large_complete_blocks_are_slow() {
+        assert!(!has_large_blocks(&table(250, 1, 0)));
+        assert!(has_large_blocks(&table(400, 1, 0)));
+        assert!(has_large_blocks(&table(400, 1, 2)));
+        assert!(!has_large_blocks(&table(400, 1, 40)));
+        // Several blocks add up, wherever they are.
+        assert!(has_large_blocks(&table(250, 2, 0)));
+        assert!(!has_large_blocks(&table(20, 100, 0)));
+    }
+
+    #[test]
+    fn a_complete_table_does_not_exceed_its_time() {
+        let p = table(500, 1, 0);
+        let limits = Limits {
+            time: Some(20.),
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let found = p.solve(&limits).unwrap();
+        assert_eq!(found.status, 7);
+        assert!(start.elapsed().as_secs() < 20);
     }
 }
