@@ -965,6 +965,20 @@ class EmptyEquations(Case):
         self.expect(ctx, s=4.0)
 
 
+    @unittest.skipUnless(RUST, "new features are only in the Rust engine")
+    def test_one_that_is_slightly_off_stays_and_is_named(self):
+        """By default tolInfeas is 10 times the machine precision."""
+        src = ("Variables x, z; Scalar n; Equations a, b, c; a.. z =e= x; b.. 0*x =e= {}; c.. 0*x =l= 0; x.lo = 1;\n"
+               "Model m / all /; {} Solve m using lp min z; n = m.numEqu;")
+        for off, option, count, said in (("1e-7", "", 2.0, True), ("1e-15", "", 1.0, False), ("0", "", 1.0, False),
+                                         ("1e-7", "m.holdFixed = 1;", 1.0, True), ("1e-7", "m.tolInfeas = 1e-6;", 1.0, False)):
+            with self.subTest(off=off, option=option):
+                ctx = run(src.format(off, option))
+                self.expect(ctx, n=count)
+                text = "In b no variable is left, and the sides differ by 1.0e-7. GAMS stops here"
+                self.assertEqual(any(text in line for line in ctx.log), said, ctx.log)
+
+
 class BranchingPriority(Case):
     """UG_Variables: ".prior" of a discrete variable, which shares its place with ".scale"; +inf relaxes it."""
 

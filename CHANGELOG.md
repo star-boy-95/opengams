@@ -42,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A comment line inside a continued `$macro` is an error with its line number (Rust engine). It used to become part of the macro and failed, or multiplied, where the macro was used. The documentation does not say what GAMS does.
 - `execute_unload` with the same symbol twice writes it once with a notice (Rust engine). Two symbols with one name remain an error.
 - A division by zero in a sum such as `sum(i, 1$x(i)*x(i)**(-0.5))` says that the condition of one factor does not leave out the term, and to write `sum(i$x(i), ...)` (Rust engine).
+- An equation without variables is left out only if it holds within `tolInfeas` (10 times the machine precision by default). One that is off by more, as `0*x =e= 1e-7`, stays in the model and is named in the log, since GAMS stops there (Rust engine).
 
 ### Deprecated
 

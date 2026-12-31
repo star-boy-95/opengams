@@ -406,9 +406,20 @@ impl Runtime<'_> {
             ("tolproj", "levels are stored as the solver returns them"),
             ("tryint", "solvers start from the current levels"),
         ] {
-            if option(attr) != 0. {
+            // Below the 1e-6 it decides which rows are named.
+            if option(attr) > if attr == "tolinfeas" { 1e-6 } else { 0. } {
                 notices.push(format!("{name}.{attr} has no effect: {reason}"));
             }
+        }
+        if let Some((count, first, off)) = &p.off {
+            let more = match count - 1 {
+                0 => String::new(),
+                1 => " and one more equation".into(),
+                n => format!(" and {n} more equations"),
+            };
+            notices.push(format!(
+                "In {first}{more} no variable is left, and the sides differ by {off:.1e}. GAMS stops here: \"Equation infeasible due to rhs value\". Correct the data, or set {name}.tolInfeas"
+            ));
         }
         for message in notices {
             self.notice(message);

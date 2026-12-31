@@ -132,6 +132,9 @@ pub struct Problem {
     pub branches: Vec<(usize, Vec<usize>)>,
     /// Options of the caller for IPOPT itself.
     pub ipopt: crate::IpoptOptions,
+    /// How many equations without variables are off by more than GAMS allows,
+    /// and the first of them.
+    pub off: Option<(usize, String, f64)>,
     /// Rows that IPOPT does not see in a second search. Every check does.
     pub left_out: Vec<usize>,
 }
@@ -1000,7 +1003,8 @@ impl<'a> Builder<'a> {
                     ));
                 }
                 // An equation without variables is no part of the model. One
-                // that cannot hold stays, so that the solve ends infeasible.
+                // that is off by more than the tolerance of GAMS stays, and
+                // the solution decides.
                 if a.terms.is_empty()
                     && !matched
                     && self.branches.columns.is_empty()
@@ -1009,9 +1013,25 @@ impl<'a> Builder<'a> {
                         return Ok(());
                     }
                     let name = full(&rt.labels, name, &key);
-                    let checked = self.eliminated(expression.clone(), sense, line, &name);
-                    if checked.is_ok() || self.hold {
-                        return checked;
+                    let off = match sense {
+                        "l" => a.constant,
+                        "g" => -a.constant,
+                        _ => a.constant.abs(),
+                    };
+                    let allowed = self.p.options.get("tolinfeas").filter(|&&x| x != 0.);
+                    let even = off <= allowed.copied().unwrap_or(10. * f64::EPSILON);
+                    if even || self.hold {
+                        let checked = self.eliminated(expression.clone(), sense, line, &name);
+                        if checked.is_err() && self.hold {
+                            return checked;
+                        }
+                        if checked.is_ok() && even {
+                            return checked;
+                        }
+                    }
+                    self.p.off.get_or_insert((0, name, off)).0 += 1;
+                    if self.hold {
+                        return Ok(());
                     }
                 }
                 if a.constant == 0.0 { 0.0 } else { -a.constant }

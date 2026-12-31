@@ -41,6 +41,7 @@ fn system(p: &Problem, x: &[f64]) -> Problem {
         options: p.options.clone(),
         ipopt: p.ipopt.clone(),
         left_out: Vec::new(),
+        off: None,
         rows: Vec::with_capacity(p.rows.len()),
     };
     for (col, &value) in q.cols.iter_mut().zip(x) {
