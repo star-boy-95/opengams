@@ -218,9 +218,11 @@ impl System {
         let x = &c.primal;
         let target = sign * x[j];
         let face = self.face(c, at);
-        // The sparse proof covers every tangent direction at once. Small
-        // models keep the dense check, which also searches them.
-        let strict = x.len() > FEW && self.is_strict(c, at, &face);
+        // Where the equations leave no direction, there is no curvature to
+        // check. Otherwise the sparse proof covers every direction at once.
+        // Small models keep the dense check, which also searches them.
+        let strict =
+            x.len() > FEW && (self.is_determined(c, at, &face) || self.is_strict(c, at, &face));
         let mut modes = if strict {
             geometry::Modes::default()
         } else {
