@@ -472,7 +472,9 @@ impl System {
         let same = if p.rows.iter().all(|r| r.sense == "n" || r.affine.is_some()) {
             !crate::proof::changed(p, x)?
         } else {
-            quadratic::unchanged(p, &mut self.graph, x, Claim::Infeasible) == Some(true)
+            let left = self.remaining();
+            quadratic::unchanged_within(p, &mut self.graph, x, Claim::Infeasible, left)
+                == Some(true)
         };
         Ok(if same { (5, 1) } else { (7, 4) })
     }
@@ -555,11 +557,13 @@ impl System {
             let mut unchanged = if p.rows.iter().all(|r| r.sense == "n" || r.affine.is_some()) {
                 Some(!crate::proof::changed(p, &c.primal)?)
             } else {
-                quadratic::unchanged(
+                let left = self.remaining();
+                quadratic::unchanged_within(
                     p,
                     &mut self.graph,
                     &c.primal,
                     Claim::Minimum(&at.tolerances),
+                    left,
                 )
             };
             // A disagreement on feasibility survives an inconclusive

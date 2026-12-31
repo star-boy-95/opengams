@@ -1,6 +1,6 @@
 //! Bound coefficients that rational elimination could only approximate.
 //! These intervals are independent of the collected solver matrix.
-use super::{Atoms, LIMIT, ONE, Poly};
+use super::{Atoms, ONE, Poly, time_limit, work_limit};
 use crate::algebra::Step;
 use crate::arithmetic::Op;
 use crate::generate::Problem;
@@ -114,7 +114,7 @@ pub(crate) fn affine_terms(
 /// Enclose the source separately at the base and along the proposed ray.
 /// An integer search can also supply a different, integral base.
 pub(crate) fn original_ray(p: &Problem, base: &[Q], direction: Option<&[Q]>) -> Option<bool> {
-    let mut budget = LIMIT;
+    let mut budget = work_limit(&p.rows, time_limit(p));
     for row in &p.rows {
         if row.sense == "n" || Exact::with_numbers(&row.expression, decimal).is_some() {
             continue;

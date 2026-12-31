@@ -2,7 +2,7 @@
 //! one by an amount far below the row tolerance, and still decide the
 //! solution once a large marginal multiplies it. Bound that effect for
 //! the returned point. Ordinary rounding of a coefficient is exempt.
-use super::{Atoms, LIMIT, Poly};
+use super::{Atoms, Poly, time_limit, work_limit};
 use crate::generate::{Problem, Row};
 use crate::results::Solution;
 use std::collections::BTreeMap;
@@ -132,7 +132,7 @@ fn check(p: &Problem, out: &Solution) -> Option<bool> {
         crate::nonlinear::compile(p.cols.len(), rows.iter().map(|&(r, _)| r), rows[0].0.line)
             .ok()?;
     for (&(r, limit), &root) in rows.iter().zip(&graph.roots) {
-        let mut budget = LIMIT;
+        let mut budget = work_limit([r], time_limit(p));
         let mut atoms = Atoms::compiled(&graph, root, &mut budget)?;
         let written = Poly::original(&r.expression, p, &mut budget, &mut atoms)?;
         if atoms.used != atoms.pending.len() {
