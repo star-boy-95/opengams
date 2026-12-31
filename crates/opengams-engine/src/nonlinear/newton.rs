@@ -32,6 +32,9 @@ const EXACT: f64 = 1e-14;
 
 pub(crate) struct Root {
     pub x: Vec<f64>,
+    /// Whether the last step went its full length. A shortened one can
+    /// end beside the root.
+    whole: bool,
     pub steps: i32,
     /// The largest residual relative to the slopes of its row.
     residual: f64,
@@ -297,6 +300,7 @@ impl<'a> Equations<'a> {
             return Ok(None);
         };
         let mut last = f64::INFINITY;
+        let mut whole = true;
         loop {
             let Some((matrix, row_scale)) = self.slopes(&mut at) else {
                 return Ok(None);
@@ -305,6 +309,7 @@ impl<'a> Equations<'a> {
             let steps = self.budget.iterations;
             let found = |at: Point, step| Root {
                 x: at.x,
+                whole: whole && step == 0.,
                 steps,
                 residual,
                 step,
@@ -317,6 +322,7 @@ impl<'a> Equations<'a> {
             if residual < RESIDUAL {
                 *best = Some(Root {
                     x: at.x.clone(),
+                    whole,
                     steps,
                     residual,
                     step: 0.,
@@ -358,6 +364,7 @@ impl<'a> Equations<'a> {
                 return Ok(Some(found(at, length)));
             };
             self.budget.count()?;
+            whole = part == 1.;
             at = next;
         }
     }
@@ -415,15 +422,19 @@ pub(crate) fn exact_root<'a>(
         let each = each.map(|(x, s)| (x - s).abs() / s.abs().max(1e-3));
         each.fold(0., f64::max)
     };
-    if let Some(root) = full.as_ref().filter(|root| far(root) <= NEAR) {
+    if let Some(root) = full.as_ref().filter(|r| r.whole && far(r) <= NEAR) {
         return Some((root.x.clone(), root.steps));
     }
-    let better = |near: &Root| {
-        full.as_ref()
-            .is_none_or(|full| near.residual <= full.residual.max(EXACT) && far(near) < far(full))
+    let better = |near: &Root| match &full {
+        None => true,
+        // The full steps ended beside the start without a last whole one.
+        Some(full) if far(full) <= NEAR => far(near) <= NEAR && near.residual < full.residual / 1e3,
+        Some(full) => near.residual <= full.residual.max(EXACT) && far(near) < far(full),
     };
     equations.damped = true;
-    let near = equations.search(start.clone());
+    // What the full steps have gained along a weak direction stays.
+    let from = full.as_ref().filter(|full| far(full) <= NEAR);
+    let near = equations.search(from.map_or(&start, |full| &full.x).clone());
     let near = near.filter(|root| root.residual <= super::TOL && better(root));
     // A limit, or a singular matrix, can also end the last refinement.
     let root = near.or(full).or(best)?;
@@ -448,7 +459,7 @@ pub(crate) fn coarse(p: &Problem, x: &[f64]) -> bool {
 
 /// A step this short makes no difference. A solver ends that near to 0
 /// where 0 is the solution.
-const SPECK: f64 = 1e-13;
+const SPECK: f64 = 1e-12;
 
 /// What the report says about a point that is too rough to count.
 pub(crate) const ROUGH: &str = "The point passes the absolute check, but the values are so small that \
@@ -459,20 +470,27 @@ pub(crate) const ROUGH: &str = "The point passes the absolute check, but the val
 /// by more than a thousandth of the equation's own terms. The refinement
 /// has then found no solution beside it, and there may be none.
 pub(crate) fn rough<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &'a Row>) -> bool {
-    coarse(p, x)
-        && rows.into_iter().any(|r| {
-            // A misfit that binary64 numbers do not show, as in exp(x) - 1
-            // near 0, is none.
-            let Some([lo, hi]) = crate::proof::written_range(p, r, x) else {
-                return false;
-            };
-            r.evaluate(x).is_some_and(|at| {
-                let misfit = hi.max(-lo) - r.hidden(x, [lo, hi]);
-                let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
-                let steepest = at.gradient.values().fold(0f64, |a, g| a.max(g.abs()));
-                misfit > 1e-3 * terms.sum::<f64>() && misfit > SPECK * steepest
-            })
+    coarse(p, x) && misses(p, x, rows)
+}
+
+/// The same for any point, also one where every tiny value is 0.
+pub(crate) fn misses<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &'a Row>) -> bool {
+    // Beside large values, as at a high price level, 0 is less exact.
+    let largest = x.iter().fold(0f64, |a, x| a.max(x.abs()));
+    let speck = SPECK.max(f64::EPSILON * largest);
+    rows.into_iter().any(|r| {
+        // A misfit that binary64 numbers do not show, as in exp(x) - 1
+        // near 0, is none.
+        let Some([lo, hi]) = crate::proof::written_range(p, r, x) else {
+            return false;
+        };
+        r.evaluate(x).is_some_and(|at| {
+            let misfit = hi.max(-lo) - r.hidden(x, [lo, hi]);
+            let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
+            let steepest = at.gradient.values().fold(0f64, |a, g| a.max(g.abs()));
+            misfit > 1e-3 * terms.sum::<f64>() && misfit > speck * steepest
         })
+    })
 }
 
 /// The root from a start next to an accepted point, and the steps to it,

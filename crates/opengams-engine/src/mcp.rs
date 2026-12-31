@@ -505,6 +505,60 @@ mod tests {
     }
 
     #[test]
+    fn an_unused_tax_keeps_its_verdict_at_a_high_price_level() {
+        if !opengams_native::nonlinear::available() {
+            return;
+        }
+        // The government g and the savings sv are 0. IPOPT ends at prices
+        // near 1e4, where 0 is only known to 1e-12.
+        let out = run(&Job {
+            source: "positive variables p1,p2,p3,p4,p5,w,r,x1,x2,x3,x4,x5;
+                     variables y1,y2,g,sv;
+                     equations q_x1,q_x2,q_x3,q_x4,q_x5,q_p1,q_p2,q_p3,q_p4,q_p5,q_w,q_r,q_y1,q_y2,q_g,q_sv;
+                     q_x1.. 1.198*w**0.617*r**0.383-p1*(1-(0.0)) =g= 0;
+                     q_x2.. 0.931*w**0.619*r**0.381-p2*(1-(0.0)) =g= 0;
+                     q_x3.. 0.574*w**0.642*r**0.358-p3*(1-(0.0)) =g= 0;
+                     q_x4.. 1.217*w**0.381*r**0.619-p4*(1-(0.0)) =g= 0;
+                     q_x5.. 1.563*w**0.514*r**0.486-p5*(1-(0.0)) =g= 0;
+                     q_p1.. p1*(x1)-(0.269763529933353*(1-(0.0))*(1-(0.0))*y1+0.2879427484394297*(1-(0.0))*(1-(0.0))*y2+0.1511465602356007*g+0.2053902270266446*sv) =g= 0;
+                     q_p2.. p2*(x2)-(0.228324610909296*(1-(0.0))*(1-(0.0))*y1+0.2603089700727189*(1-(0.0))*(1-(0.0))*y2+0.27409801019678426*g+0.20459590869341307*sv) =g= 0;
+                     q_p3.. p3*(x3)-(0.2949231313805282*(1-(0.0))*(1-(0.0))*y1+0.20437490880543932*(1-(0.0))*(1-(0.0))*y2+0.19879293953570185*g+0.14682344392848476*sv) =g= 0;
+                     q_p4.. p4*(x4)-(0.09907520064006738*(1-(0.0))*(1-(0.0))*y1+0.1435563105441791*(1-(0.0))*(1-(0.0))*y2+0.30773580061409284*g+0.2880213199013512*sv) =g= 0;
+                     q_p5.. p5*(x5)-(0.1079135271367554*(1-(0.0))*(1-(0.0))*y1+0.10381706213823289*(1-(0.0))*(1-(0.0))*y2+0.06822668941782037*g+0.15516910045010635*sv) =g= 0;
+                     q_w.. 0.994*w-(0.617*1.198*w**0.617*r**0.383*x1+0.619*0.931*w**0.619*r**0.381*x2+0.642*0.574*w**0.642*r**0.358*x3+0.381*1.217*w**0.381*r**0.619*x4+0.514*1.563*w**0.514*r**0.486*x5) =g= 0;
+                     q_r.. 0.9570000000000001*r-(0.383*1.198*w**0.617*r**0.383*x1+0.381*0.931*w**0.619*r**0.381*x2+0.358*0.574*w**0.642*r**0.358*x3+0.619*1.217*w**0.381*r**0.619*x4+0.486*1.563*w**0.514*r**0.486*x5) =g= 0;
+                     q_y1.. y1-(0.13999999999999999*w+0.169*r) =e= 0;
+                     q_y2.. y2-(0.854*w+0.788*r) =e= 0;
+                     q_g.. g-((0.0)*p1*x1+(0.0)*p2*x2+(0.0)*p3*x3+(0.0)*p4*x4+(0.0)*p5*x5+(0.0)*y1+(0.0)*y2) =e= 0;
+                     q_sv.. sv-((0.0)*(1-(0.0))*y1+(0.0)*(1-(0.0))*y2) =e= 0;
+                     p1.lo=1e-06;p1.l=1.2896961238520717;p2.lo=1e-06;p2.l=1.0393638674161156;p3.lo=1e-06;p3.l=0.569783489204321;p4.lo=1e-06;p4.l=0.96583797026408;p5.lo=1e-06;p5.l=1.5987136221211466;w.lo=1e-06;w.l=0.9015915956247867;r.lo=1e-06;r.l=0.777395825569189;x1.l=0.447722104380279;x2.l=0.5038210006670962;x3.l=0.6264028286550536;x4.l=0.2677802880650172;x5.l=0.1138659219984538;y1.l=0.2923166618201834;y2.l=1.3133169106060738;g.l=0.15000000000000002;sv.l=0.03;
+                     model m/q_x1.x1,q_x2.x2,q_x3.x3,q_x4.x4,q_x5.x5,q_p1.p1,q_p2.p2,q_p3.p3,q_p4.p4,q_p5.p5,q_w.w,q_r.r,q_y1.y1,q_y2.y2,q_g.g,q_sv.sv/; option reslim=4,mcp=ipopt; solve m using mcp;"
+                .into(),
+            ..Default::default()
+        });
+        assert_eq!(out["solves"][0]["model_status"], 1, "{out}");
+    }
+
+    #[test]
+    fn a_point_at_the_bounds_does_not_count_for_its_small_units() {
+        // Right is x = (1, 2) in units of 1e-11. At 0 the second row is
+        // -6e-12, which only the absolute check accepts.
+        let out = run(&Job {
+            source: "positive variables x1,x2; equations e1,e2; x1.l=1e-11; x2.l=8.83e-12;
+                     e1.. 1.2*x1-2*x2+2.8e-11 =n= 0; e2.. 1.6*x1-0.5*x2-6e-12 =n= 0;
+                     model m/e1.x1,e2.x2/; solve m using mcp;"
+                .into(),
+            ..Default::default()
+        });
+        let s = &out["solves"][0];
+        let x1 = s["primal"][0].as_f64().unwrap_or(0.);
+        assert!(
+            s["model_status"] != 1 || (x1 - 1e-11).abs() < 1e-14,
+            "{out}"
+        );
+    }
+
+    #[test]
     fn a_tiny_row_that_holds_exactly_at_a_bound_does_not_stop_the_refinement() {
         // The row of a column at its bound holds as an equation. Rounding
         // decides on which side it is.

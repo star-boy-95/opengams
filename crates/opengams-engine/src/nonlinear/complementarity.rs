@@ -132,13 +132,17 @@ fn at_bound(cols: &[Column], r: &Row, x: &[f64], at: &Evaluation) -> Option<(usi
 /// Whether a solution is too rough to count in the units of the model.
 /// The rows of the columns at a bound need not be zero.
 pub(crate) fn rough(p: &Problem, x: &[f64]) -> bool {
+    newton::rough(p, x, zero(p, x))
+}
+
+/// The rows that have to be zero at a point.
+fn zero<'a>(p: &'a Problem, x: &'a [f64]) -> impl Iterator<Item = &'a Row> {
     let free = |j: usize| p.cols[j].lo != p.cols[j].up;
-    let zero = |r: &&Row| {
+    p.rows.iter().filter(move |r| {
         r.pair.is_none_or(free)
             && r.evaluate(x)
                 .is_none_or(|at| at_bound(&p.cols, r, x, &at).is_none())
-    };
-    newton::rough(p, x, p.rows.iter().filter(zero))
+    })
 }
 
 /// The bound at which the last choice held the column of this row, if only
@@ -225,7 +229,8 @@ pub(crate) fn refined(p: &Problem, x: &[f64], line: usize) -> Option<(Vec<f64>, 
     // More than one choice can fit, as where any price may be the one at
     // its bound. The first solution in the units of the model counts.
     let mut roots = roots.into_iter().map(inside);
-    let root = roots.find(|at| certificate::solved(p, at) && !rough(p, at))?;
+    let root =
+        roots.find(|at| certificate::solved(p, at) && !newton::misses(p, at, zero(p, at)))?;
     newton::moved(&root, x).then_some((root, steps))
 }
 
