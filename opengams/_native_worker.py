@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
 import signal
 import sys
 import threading
+import time
 import traceback
 from queue import SimpleQueue
 
@@ -40,16 +42,24 @@ def receive(lines, folders):
     """Pass on the caller's messages. Without a caller, a job must not go on writing files."""
     while line := sys.stdin.buffer.readline():
         lines.put(line)
+    # As no_more_files() of the caller, which is gone
+    own = sys.argv[3]
+    with contextlib.suppress(OSError):
+        open(os.path.join(own, "stop"), "wb").close()
+        for _ in range(1000):
+            if not os.path.exists(os.path.join(own, "writing")):
+                break
+            time.sleep(0.005)
     for folder in folders:
         shutil.rmtree(folder, ignore_errors=True)
     os._exit(1)
 
 
-def attempt(job, directory, host, say):
+def attempt(job, directory, *calls):
     """The engine's reply. Nothing has run yet if the folder or an option cannot be used."""
     try:
         os.chdir(directory)
-        return opengams_fast.run(json.dumps(job, allow_nan=False), host, say)
+        return opengams_fast.run(json.dumps(job, allow_nan=False), *calls)
     except OSError as exc:
         why = f"the working folder {directory} cannot be used ({exc.strerror})"
     except ValueError as exc:
@@ -77,6 +87,10 @@ def main():
             result.write(json.dumps({"say": text, "warning": warning}).encode() + b"\n")
             result.flush()
 
+        def solved(record):
+            result.write(b'{"solved":' + record.encode() + b"}\n")
+            result.flush()
+
         while True:
             line = lines.get()
             # The binding creates a new Job with its own runtime on every call.
@@ -87,7 +101,8 @@ def main():
             if request["solver"] and not prepared:
                 prepare_solver()
                 prepared = True
-            reply = attempt(job, request["directory"], host, say if request["say"] else None)
+            calls = (say, solved) if request["say"] else ()
+            reply = attempt(job, request["directory"], host, *calls)
             os.chdir(home)
             result.write(reply.encode())
             result.write(b"\n")

@@ -289,6 +289,7 @@ impl Change {
 impl Undo {
     /// The only way in which the engine writes a file of the user.
     pub(crate) fn write(&self, path: &Path, bytes: &[u8], mode: Mode) -> Result<()> {
+        let _writing = super::files::Writing::start();
         let kept = match &mut *self.0.borrow_mut() {
             Some(log) => log.keep(path, mode),
             None => None,

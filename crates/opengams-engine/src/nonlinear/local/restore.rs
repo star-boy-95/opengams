@@ -4,6 +4,23 @@
 use super::{Candidate, Face, Primal, Result, System, geometry::add_to};
 use opengams_native::dense;
 
+/// Newton steps back to the equations.
+const STEPS: usize = 8;
+/// Beside a root of an equation such as `sqr(x-y) =e= 0` each step only
+/// halves the distance. More steps are worth it as long as they do so.
+const HALVINGS: usize = 40;
+
+/// How to go back to the equations.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Care {
+    Ordinary,
+    /// Rows that are repeated in other words are parallel up to rounding.
+    /// What little remains between them would push the point along the very
+    /// direction that is tried. So correct only within the rank that also
+    /// defines the tangent directions, and take more steps.
+    Parallel,
+}
+
 pub(super) struct Path<'a> {
     pub active: &'a [bool],
     pub pinned: &'a [bool],
@@ -40,10 +57,17 @@ impl System {
         path: &Path<'_>,
         objective: Option<(usize, usize, f64)>,
         c: &Candidate,
+        care: Care,
     ) -> Result<Option<Vec<f64>>> {
         self.clip(&mut x);
         let n = x.len();
-        for _ in 0..8 {
+        let eps = f64::EPSILON * n.max(face.active.len()) as f64;
+        let mut last = f64::INFINITY;
+        for round in 0..if care == Care::Parallel {
+            HALVINGS
+        } else {
+            STEPS
+        } {
             self.time_left()?;
             let Ok(values) = self.residuals(&x) else {
                 return Ok(None);
@@ -132,8 +156,15 @@ impl System {
             rows.truncate(error.len());
             matrix.truncate(n * error.len());
             let old = error.iter().map(|v| v * v).sum::<f64>();
-            let mut delta =
-                dense::least_squares(matrix, error, n).map_err(|why| self.dense(why))?;
+            if round >= STEPS && old > 0.3 * last {
+                return Ok(None);
+            }
+            last = old;
+            let delta = match care {
+                Care::Ordinary => dense::least_squares(matrix, error, n),
+                Care::Parallel => dense::least_squares_within(matrix, error, n, eps.sqrt()),
+            };
+            let mut delta = delta.map_err(|why| self.dense(why))?;
             for (d, s) in delta.iter_mut().zip(&face.scale) {
                 *d *= s;
             }

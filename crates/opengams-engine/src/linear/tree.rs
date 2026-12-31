@@ -6,6 +6,7 @@ use super::{Interface, clean, restore_primal, scaled};
 use crate::algebra::{Affine, Step};
 use crate::arithmetic::Op;
 use crate::ast::Solve;
+use crate::clock::Instant;
 use crate::generate::{Column, Problem};
 use crate::proof::certificate::{
     Certificate, Program, WrittenRow, irrational, limits, written_rows,
@@ -15,7 +16,7 @@ use crate::results::Solution;
 use crate::scaling::Scales;
 use num_traits::{ToPrimitive, Zero};
 use opengams_native::Session;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// What the signed objective of every point has to satisfy.
 pub(super) enum Goal {

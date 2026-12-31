@@ -17,7 +17,7 @@ from opengams.errors import OpenGAMSError
 from opengams.gdx import excel
 from opengams.gdx.binary import GdxFile, write_gdx
 from opengams.gdx.excel import is_gdxxrw, run_gdxxrw
-from opengams.gdx.model import EPS, NA, UNDF, GdxSymbol, is_eps, is_na
+from opengams.gdx.model import ACRONYM, EPS, NA, UNDF, GdxSymbol, is_eps, is_na
 
 HAS_OPENPYXL = importlib.util.find_spec("openpyxl") is not None
 
@@ -82,7 +82,7 @@ class CommandLineTests(_Dir):
         self.text("sub/one.txt", "* comment with ; and '\n  @sub//two.txt\n   par=a rng=S!A1 rDim=1\n")
         self.text("sub/two.txt", "set=b rng=S!C1 RDIM=2 trace=3\n")
         command = excel._parse(r"gdxxrw dir\in.xlsx @sub//one.txt SE=0", lambda p: self.path(os.path.normpath(p)))
-        self.assertEqual(command.opts, {"i": r"dir\in.xlsx"})
+        self.assertEqual(command.opts, {"i": r"dir\in.xlsx", "trace": 3})
         self.assertEqual([(e.kind, e.name) for e in command.entries], [("set", "b"), ("par", "a")])
         self.assertEqual(command.entries[0].opts, {"rng": "S!C1", "rdim": 2})
         self.assertEqual(command.entries[1].opts, {"rng": "S!A1", "rdim": 1, "skipempty": 0})
@@ -100,6 +100,7 @@ class CommandLineTests(_Dir):
         self.text("a.xlsx", "")
         self.assertFails("gdxxrw a.xlsx par=x bogus=1", "unknown or unsupported option 'bogus'")
         self.assertFails("gdxxrw a.xlsx par=x reCalc=y", "reCalc")
+        self.assertFails("gdxxrw a.xlsx runMacros=1 par=x", "runmacros.*Save the values")
         self.assertFails("gdxxrw a.xlsx rdim=1 par=x", "must follow")
         self.assertFails("gdxxrw a.xlsx par=x stray", "unknown argument")
         self.assertFails("gdxxrw a.xlsx 'par=x", "unterminated")
@@ -110,7 +111,17 @@ class CommandLineTests(_Dir):
     def test_missing_openpyxl(self) -> None:
         self.text("a.xlsx", "")
         with mock.patch.dict(sys.modules, {"openpyxl": None}):
-            self.assertFails("gdxxrw a.xlsx par=x rng=S!A1", re.escape("pip install opengams[excel]"))
+            self.assertFails("gdxxrw a.xlsx par=x rng=S!A1", re.escape('pip install "opengams[excel]"'))
+
+    def test_xls_missing_reader_and_refused_output_leave_files_alone(self):
+        self.text("in.xls", "original")
+        self.text("out.gdx", "previous")
+        with mock.patch.dict(sys.modules, {"xlrd": None}):
+            self.assertFails("gdxxrw in.xls o=out.gdx par=p", re.escape('in.xls: reading .xls needs xlrd. Run pip install "opengams[excel]"'))
+        self.assertFails("gdxxrw out.gdx o=in.xls par=p", "in.xls.*read-only.*xlsx")
+        for name, expected in (("in.xls", "original"), ("out.gdx", "previous")):
+            with open(self.path(name), encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), expected)
 
     def test_find_file(self) -> None:
         asked = []
@@ -177,6 +188,157 @@ class _Excel(_Dir):
 
 
 class ReadTests(_Excel):
+    def test_trace_options(self):
+        self.book(S=[["a", 7]])
+        for option in ("trace=2", "trace 2"):
+            self.text("opts.txt", option)
+            for arg in (option, "@opts.txt"):
+                for files in ("in.xlsx o=out.gdx", "out.gdx o=out.xlsx"):
+                    text = self.run_(f"gdxxrw {arg} {files} par=p rng=S!A1 rdim=1")
+                    self.assertIn("par=p rng=S!A1", text)
+        self.assertEqual(self.cells("out.xlsx", "S")["B1"], 7)
+
+    def test_acronyms_survive_reordering(self):
+        from opengams import run_gams
+
+        self.book(S=[["a", "TaxFree"], ["b", "Deferred"], ["c", "taxfree"], ["d", 7], ["e", "NA"]])
+        run_gams("""$call gdxxrw in.xlsx acronyms=1 par=p rng=S!A1 rdim=1
+acronyms Deferred, TaxFree;
+parameter p(*);
+$gdxin in.gdx
+$load p
+$gdxin
+abort$(p('a')<>TaxFree or p('b')<>Deferred) 'wrong acronym';
+""", base_dir=self.dir, allow_exec=True)
+        self.assertFails("gdxxrw in.gdx o=new/out.xlsx par=p rng=S!A1 rdim=1", "TaxFree.*acronyms=1")
+        self.assertFalse(os.path.exists(self.path("new")))
+        self.run_("gdxxrw in.gdx o=out.xlsx par=p rng=S!A1 rdim=1 acronyms=1")
+        values = self.cells("out.xlsx", "S")
+        self.assertEqual([values[f"B{i}"] for i in range(1, 6)], ["TaxFree", "Deferred", "TaxFree", 7, "NA"])
+        write_gdx(self.path("special.gdx"), [GdxSymbol("p", "par", 0, records={(): ACRONYM})], acronyms=["inf"])
+        self.assertFails("gdxxrw special.gdx o=out.xlsx par=p acronyms=1", "acronyms=1.*inf.*Rename")
+        self.assertEqual(self.cells("out.xlsx", "S"), values)
+
+    def test_input_and_output_cannot_be_replaced_by_later_arguments(self):
+        from pathlib import Path
+
+        self.book("m.xlsx", S=[["a", 7]])
+        self.make_gdx("x.gdx", ("p", "par", 1, {("a",): 7}))
+        self.book("report.xlsx", S=[["old", 42]])
+        self.make_gdx("report.gdx", ("p", "par", 1, {("old",): 42}))
+        self.text("opts.txt", "output=report.gdx")
+        before = {p: p.read_bytes() for p in Path(self.dir).iterdir()}
+        for args, kind in (
+            ("o=report new.xlsx i=x.gdx", "input"),
+            ("o=report new.gdx i=m.xlsx", "input"),
+            ("i=m.xlsx i=x.gdx", "input"),
+            ("input=x.gdx i=x.gdx", "input"),
+            ("i=x.gdx o=other.xlsx o=report.xlsx", "output"),
+            ("m.xlsx o=other.gdx @opts.txt", "output"),
+        ):
+            with self.subTest(args=args):
+                self.assertFails(f"gdxxrw {args} par=p", f"two {kind} files.*double quotes")
+                self.assertEqual({p: p.read_bytes() for p in Path(self.dir).iterdir()}, before)
+        self.run_('gdxxrw o="report new.gdx" i=m.xlsx par=p rng=S!A1 rdim=1')
+        self.run_('gdxxrw o="report new.xlsx" i=x.gdx par=p rng=S!A1 rdim=1')
+        self.assertEqual(self.gdx("report new.gdx")["p"], {("a",): 7})
+        self.assertEqual(self.cells("report new.xlsx", "S")["B1"], 7)
+
+    def test_new_output_folders(self):
+        self.book(S=[["a", 7]])
+        self.assertFails("gdxxrw in.xlsx o=tmp/o.gdx par=p rng=NoSheet!A1", "no sheet")
+        self.assertFalse(os.path.exists(self.path("tmp")))
+        self.text("blocked", "old")
+        self.assertFails("gdxxrw in.xlsx o=blocked/o.gdx par=p rng=S!A1 rdim=1", "blocked is a file, not a folder")
+        self.run_("gdxxrw in.xlsx o=tmp/o.gdx par=p rng=S!A1 rdim=1")
+        self.assertFails("gdxxrw tmp/o.gdx o=blocked/sub/o.xlsx par=p rdim=1", "blocked is a file, not a folder")
+        self.run_("gdxxrw tmp/o.gdx o=reports/new/o.xlsx par=p rng=S!A1 rdim=1")
+        self.assertEqual(self.cells("reports/new/o.xlsx", "S")["B1"], 7)
+
+    def test_spaces_in_filenames(self):
+        from opengams import run_gams
+
+        self.book("base year.xlsx", S=[["a", 7]])
+        self.text("tax rates.inc", "scalar tax /3/;")
+        run_gams("""$include "tax rates.inc"
+$call gdxxrw "base year.xlsx" o="trade data.gdx" par=p rng=S!A1 rdim=1 trace 2
+$call gdxxrw "trade data.gdx" o="new report.xlsx" par=p rng=S!A1 rdim=1 trace=2
+execute_unload "tax results.gdx", tax;
+""", base_dir=self.dir, allow_exec=True)
+        self.assertEqual(self.cells("new report.xlsx", "S")["B1"], 7)
+        self.assertEqual(self.gdx("tax results.gdx")["tax"][()], 3)
+        for code in ("$include tax rates.inc", "$call gdxxrw base year.xlsx par=p",
+                     '$call gdxxrw "trade data.gdx" o=new report.xlsx par=p',
+                     "scalar tax; execute_unload tax results.gdx, tax;",
+                     "scalar tax; execute_unload tax results 2025.gdx, tax;",
+                     "scalar tax; execute_unload tax results, tax;"):
+            with self.subTest(code=code), self.assertRaisesRegex(OpenGAMSError, "quotes"):
+                run_gams(code, base_dir=self.dir, allow_exec=True)
+
+    def test_unlabelled_amounts_are_reported_in_the_listing(self):
+        from opengams import run_gams
+        from opengams.reporting.listing import generate_listing
+
+        self.book(Trade=[[None, "y1", None, "y3"], ["a", 1, 45, None], [None, -2], ["b", 3, None, 4]])
+        with self.assertLogs("opengams", "WARNING") as log:
+            ctx = run_gams("$call gdxxrw in.xlsx par=p rng=Trade!A1:D4", base_dir=self.dir, allow_exec=True)
+        for text in ("\n".join(log.output), generate_listing(ctx)):
+            for token in ("in.xlsx", "Trade", "C2", "B3", "2 value(s)", "sum 43"):
+                self.assertIn(token, text)
+            self.assertNotIn("C4", text)
+            self.assertNotIn(self.dir, text)
+        self.assertEqual(len(self.gdx("in.gdx")["p"]), 3)
+
+    def test_no_warning_for_blank_or_zero_amounts_with_labels(self):
+        self.book(S=[[None, "x", None, "y"], ["a", 0], [], ["b", None, None, 0]])
+        self.assertNotIn("warning", self.run_("gdxxrw in.xlsx par=p rng=S!A1:D4"))
+        self.book(S=[[None, "x"]])
+        self.assertIn("no data", self.run_("gdxxrw in.xlsx par=p rng=S!A1:B2"))
+        self.assertFails("gdxxrw in.xlsx par=p rng=Miss!A1", "Choose one of: S")
+
+    def test_empty_rows_and_unlabelled_totals(self):
+        self.book(S=[[None, "x"], ["a", 1], ["b", 2], [None, "=PRODUCT(B2:B3)"], [None, "memo"], ["c", 3]])
+        out = self.run_("gdxxrw in.xlsx par=p rng=S!A1:B5")
+        self.assertIn("S!B4", out)
+        self.assertNotIn("missing row", out)
+        self.assertEqual(self.gdx("in.gdx")["p"], {("a", "x"): 1, ("b", "x"): 2})
+        self.assertIn("Row 6 is the first populated row not read", self.run_("gdxxrw in.xlsx par=p rng=S!A1"))
+        self.book(S=[[None, "x"], ["=NOW()", 2]])
+        self.assertFails("gdxxrw in.xlsx par=p rng=S!A1:B2", "S!A2")
+
+    def test_warning_examples_are_limited_to_five(self):
+        self.book(S=[[None, "x"], ["a", 1]] + [[None, 2]] * 8)
+        out = self.run_("gdxxrw in.xlsx par=p rng=S!A1:B10")
+        self.assertIn("8 value(s), first at B3, B4, B5, B6, B7 (numeric sum 16)", out)
+        self.book(S=[[str(i), "=NOW()"] for i in range(8)])
+        out = self.run_("gdxxrw in.xlsx par=p rng=S!A1 rdim=1")
+        self.assertIn("8 formula cell(s)", out)
+        self.assertNotIn("B6", out + self.logs)
+
+    def test_getting_started_trade_example(self):
+        from pathlib import Path
+
+        from opengams import run_gams
+
+        guide = (Path(__file__).resolve().parents[1] / "docs/GETTING_STARTED.md").read_text(encoding="utf-8")
+        example = guide.split("### A small Excel round trip")[1].split("```gams")[1].split("```")[0]
+        self.book("Trade data.xlsx", Trade=[[None, "sigma", "eta"], ["grain", 1.4, 0.6], ["dairy", 1.6, 0.7]])
+        run_gams(example, base_dir=self.dir, allow_exec=True)
+        self.assertEqual(self.cells("checked.xlsx", "Trade"), self.cells("Trade data.xlsx", "Trade"))
+
+    def test_1904_dates_match_the_workbook_serial(self):
+        import datetime
+
+        import openpyxl
+
+        book = openpyxl.Workbook()
+        book.epoch = openpyxl.utils.datetime.CALENDAR_MAC_1904
+        book.active.append(["date", datetime.date(2025, 1, 1)])
+        book.active.append(["raw", 44196])
+        book.save(self.path("in.xlsx"))
+        self.run_("gdxxrw in.xlsx par=p rng=Sheet!A1:B2 rdim=1")
+        self.assertEqual(self.gdx("in.gdx")["p"], {("date",): 44196, ("raw",): 44196})
+
     def test_labels_trimmed_and_numbers(self) -> None:  # trap 1
         self.book(S=[[None, 2014.0, " x "], [" TOFP", 1, 2], [2014.0, 3, None], [True, 4, None], [2.5, 5, None]])
         self.run_("gdxxrw in.xlsx par=p rng=S!A1")
@@ -195,6 +357,7 @@ class ReadTests(_Excel):
         self.assertEqual((got["k1"], got["k2"], got["k8"]), (math.inf, -math.inf, -1.0))
         for key in ("k4", "k5", "k6", "k7"):  # text is never silently a number
             self.assertTrue(math.isnan(got[key]) and not is_na(got[key]), key)
+        self.assertIn("Use numeric cells in Excel", out)
         self.assertRegex(out, "3 cell.s. are not numbers.*S!B6='12'")
         self.run_("gdxxrw in.xlsx par=p rng=S!A1 rdim=1 squeeze=n")
         self.assertEqual(len(self.gdx("in.gdx")["p"]), 11)
@@ -281,14 +444,59 @@ class ReadTests(_Excel):
         self.assertEqual((got["q"], got["scalar"]), ({("b",): 2}, {(): 1}))
         self.assertIn("no sheet for gone", out)
 
+    @unittest.skipUnless(importlib.util.find_spec("xlrd"), "needs xlrd")
+    def test_xls_notices_and_dates_only_in_the_range(self):
+        from pathlib import Path
+
+        from opengams import run_gams
+        from opengams.reporting.listing import generate_listing
+
+        source = Path(__file__).with_name("fixtures") / "blank-and-date.xls"
+        shutil.copyfile(source, self.path("input.xls"))
+        with self.assertLogs("opengams", "WARNING") as log:
+            ctx = run_gams("$call gdxxrw input.xls par=p rng=S!A1:B8 rdim=1", base_dir=self.dir, allow_exec=True)
+        for text in ("\n".join(log.output), generate_listing(ctx)):
+            self.assertEqual(text.count("7 empty text cell(s)"), 1, text)
+            self.assertIn("B2, B3, B4, B5, B6.", text)
+            self.assertNotIn(self.dir, text)
+        self.assertEqual(self.gdx("input.gdx")["p"], {("base",): 42})
+        self.assertNotIn("empty text", self.run_("gdxxrw input.xls par=p rng=S!A1:B1 rdim=1"))
+        self.assertFails("gdxxrw input.xls par=p rng=S!J10 dim=0", "invalid date at S!J10")
+
+    @unittest.skipUnless(importlib.util.find_spec("xlrd"), "needs xlrd")
+    def test_wrong_excel_extension(self):
+        from pathlib import Path
+
+        self.book("in.xls", S=[["a", 7]])
+        self.assertFails("gdxxrw in.xls par=p", "Rename it to end in .xlsx")
+        shutil.copyfile(Path(__file__).with_name("fixtures") / "trade1900.xls", self.path("in.xlsx"))
+        self.assertFails("gdxxrw in.xlsx par=p", "Rename it to end in .xls")
+
+    @unittest.skipUnless(importlib.util.find_spec("xlrd"), "needs xlrd")
+    def test_xls_dates_and_range(self):
+        from pathlib import Path
+
+        from opengams import run_gams
+
+        for year, serial in [(1900, 45658.5), (1904, 44196.5)]:
+            source = Path(__file__).with_name("fixtures") / f"trade{year}.xls"
+            shutil.copyfile(source, self.path("prix été.XLS"))
+            run_gams('$call gdxxrw "prix été.XLS" o=data.gdx par=p rng="PRIX ÉTÉ!B2:D4" '
+                     'par=q rng=Dates!A1:B2 rdim=1\n', allow_exec=True, base_dir=self.dir)
+            got = self.gdx("data.gdx")
+            self.assertEqual(got["p"], {("café", "rate"): 1.25, ("café", "date"): serial, ("grain", "rate"): -15})
+            self.assertEqual(got["q"], {("2025-01-01",): 45, ("enabled",): -1})
+            self.assertEqual(Path(self.path("prix été.XLS")).read_bytes(), source.read_bytes())
+        self.assertFails('gdxxrw "prix été.XLS" par=p rng=missing!B2', "missing.*Prix été, Dates")
+        self.text("bad.xls", "junk")
+        self.assertFails("gdxxrw bad.xls par=p", "bad.xls.*cannot read .xls")
+
     def test_bad_input(self) -> None:
         self.book(S=[["a", 1]])
         self.assertFails("gdxxrw in.xlsx par=p rng=Nope!A1", "no sheet named 'Nope'")
         self.assertFails("gdxxrw in.xlsx", "no symbols")
         self.assertFails("gdxxrw in.xlsx var=x.l", "cannot be read")
         self.assertFails("gdxxrw in.xlsx par=p o=out.xlsx", "should end in")
-        self.text("old.xls", "")
-        self.assertFails("gdxxrw old.xls par=p", "old .xls format")
         self.text("junk.xlsx", "junk")
         self.assertFails("gdxxrw junk.xlsx par=p", "junk.xlsx.*BadZipFile")
         self.patch_xml("in.xlsx", "xl/worksheets/sheet1.xml", "</sheetData>", '</sheetData><mergeCells><mergeCell ref="C1:XFD1048576"/></mergeCells>')
@@ -350,6 +558,54 @@ class WriteTests(_Excel):
         self.assertEqual(self.cells("d.xlsx", "Z"), {"B2": 0})
         self.run_("gdxxrw d.gdx o=eps.xlsx par=p rng=P!A1 epsOut=0")
         self.assertIn(0, self.cells("eps.xlsx", "P").values())
+
+    def test_locked_workbook_keeps_previous_data(self):
+        from pathlib import Path
+
+        self.book(S=[["a", 1]])
+        self.run_("gdxxrw in.xlsx par=p rng=S!A1 rdim=1")
+        path = Path(self.path("in.xlsx"))
+        before = path.read_bytes()
+        with mock.patch.object(os, "replace", side_effect=PermissionError):
+            self.assertFails("gdxxrw in.gdx o=in.xlsx par=p rng=S!A1 rdim=1", "in.xlsx.*Close the workbook")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(list(path.parent.glob("*.tmp")), [])
+
+    def test_open_range_warns_before_clearing_and_keeps_the_rest(self):
+        import openpyxl
+        from openpyxl.chart import BarChart, Reference
+
+        from opengams import run_gams
+        from opengams.reporting.listing import generate_listing
+
+        book = openpyxl.Workbook()
+        sheet = book.active
+        sheet["A1"] = "=1+2"
+        sheet["H8"] = "=2+3"
+        sheet["J20"] = 0
+        other = book.create_sheet("Notes")
+        other["A1"] = "=1+1"
+        other["A1"].number_format = "0.00%"
+        chart = BarChart()
+        chart.add_data(Reference(other, min_col=1, min_row=1))
+        other.add_chart(chart, "B1")
+        book.save(self.path("out.xlsx"))
+        self.make_gdx("d.gdx", ("p", "par", 2, {("a", "x"): 9}))
+        command = "gdxxrw d.gdx o=out.xlsx par=p rng=Sheet!B2"
+        with self.assertLogs("opengams", "WARNING") as log:
+            ctx = run_gams(f"execute '{command}';", base_dir=self.dir, allow_exec=True)
+        for text in (log.output[0], generate_listing(ctx)):
+            self.assertIn("out.xlsx", text)
+            self.assertIn("Sheet!B2:J20 will clear 2", text)
+        book.save(self.path("out.xlsx"))
+        self.assertIn("Sheet!B2:J21 will clear 2", self.run_(command + ":J21"))
+        result = openpyxl.load_workbook(self.path("out.xlsx"))
+        self.assertEqual(result.active["A1"].value, "=1+2")
+        self.assertIsNone(result.active["H8"].value)
+        self.assertEqual(result["Notes"]["A1"].value, "=1+1")
+        self.assertEqual(result["Notes"]["A1"].number_format, "0.00%")
+        self.assertEqual(len(result["Notes"]._charts), 1)
+        self.assertNotIn("will clear", self.run_(command))
 
     def test_clears_old_cells(self) -> None:  # trap 4
         import openpyxl
@@ -430,6 +686,28 @@ class WriteTests(_Excel):
         workbook = openpyxl.load_workbook(self.path("out.xlsx"))
         self.assertEqual([workbook["Other"][f"B{r}"].value for r in (3, 4)], ["=A3*2", "=A4*2"])
         self.assertEqual(self.cells("out.xlsx", "Other")["B4"], 8)
+
+    def test_uncached_operator_in_an_explicit_range_stops_before_export(self):
+        from opengams import run_gams
+        from opengams.reporting.listing import generate_listing
+
+        self.book(Trade=[["a", 100], ["b", "=B1*(1+5%)"], ["c", "=B1^2"]])
+        command = "gdxxrw in.xlsx par=p rdim=1 rng=Trade!A1"
+        self.run_(command + ":B1")
+        self.assertFails(command + ":B3", "Trade!B2 .*operator '%'.*Trade!B3 .*operator .*Recalculate")
+        self.assertEqual(self.gdx("in.gdx")["p"], {("a",): 100})
+        with self.assertLogs("opengams", "WARNING") as log:
+            ctx = run_gams("$call " + command, base_dir=self.dir, allow_exec=True)
+        for text in ("\n".join(log.output), generate_listing(ctx)):
+            self.assertIn("Trade!B2 (unsupported operator '%')", text)
+            self.assertIn("Trade!B3 (unsupported operator '^')", text)
+
+    def test_only_requested_formulas_and_their_inputs_are_evaluated(self):
+        self.book(S=[["a", "=B3+1"], ["b", "=1/0"], ["c", "=3*2"], ["d", "=B1+2"]])
+        self.run_("gdxxrw in.xlsx par=p rng=S!A1:B1 rdim=1 par=q rng=S!A4:B4 rdim=1")
+        self.assertNotIn("#DIV/0!", self.logs)
+        self.assertEqual(self.gdx("in.gdx")["p"], {("a",): 7})
+        self.assertEqual(self.gdx("in.gdx")["q"], {("d",): 9})
 
     def test_formula_without_result_is_reported(self) -> None:  # trap 5
         self.book(S=[["a", "=NOW()"], ["b", 2], ["=RAND()", 3]])

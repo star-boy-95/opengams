@@ -56,10 +56,7 @@ impl<'a> Target<'a> {
                 "${kind} may only write below the working or scratch directory, not {name}"
             ))
         };
-        let scratch = opts
-            .gams_args
-            .as_ref()
-            .and_then(|args| args.get("scrdir"))
+        let scratch = crate::source::call::value(opts, "scrdir")
             .and_then(|dir| cwd.join(dir).canonicalize().ok());
         let allowed = |path: &std::path::Path| {
             (path.starts_with(&cwd)

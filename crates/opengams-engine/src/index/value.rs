@@ -4,8 +4,39 @@
 //! their original position, including random draws. A nested aggregate
 //! keeps its own plan from one tuple to the next.
 use super::{Domain, Env, Expr, Id, Op, Result, Runtime, Walk, accumulate, neutral, reads::Read};
-use crate::arithmetic::{binary, call, flag, neg, truth};
+use crate::arithmetic::{binary, call, join, neg, truth};
 use crate::error::Diagnostic;
+
+/// The errors of the values that are undecided. On the stack a NaN with the
+/// number of the error stands for each of them. A logical operator may settle
+/// it, and every other use ends the evaluation with the error.
+#[derive(Default)]
+struct Open(Vec<Diagnostic>);
+
+impl Open {
+    const MARK: u64 = 0x7ff8_0be7_0000_0000;
+
+    fn keep(&mut self, x: Result<f64>) -> Result<f64> {
+        match x {
+            Err(why) if why.undecided => {
+                self.0.push(why);
+                Ok(f64::from_bits(Self::MARK + self.0.len() as u64))
+            }
+            x => x,
+        }
+    }
+
+    fn take(&self, x: f64) -> Result<f64> {
+        if !x.is_nan() || self.0.is_empty() {
+            return Ok(x);
+        }
+        let n = x.to_bits().wrapping_sub(Self::MARK + 1);
+        match self.0.get(n as usize) {
+            Some(why) => Err(why.clone()),
+            None => Ok(x),
+        }
+    }
+}
 
 enum Instruction<'a> {
     Number(f64),
@@ -13,10 +44,11 @@ enum Instruction<'a> {
     Evaluate(Id),
     Aggregate(usize),
     Neg,
-    Not,
+    Not(usize),
     Binary(Op, usize),
     Call(&'a str, usize, usize),
-    When(usize),
+    /// Where to go on if the condition is false, and the value behind it.
+    When(usize, Id),
 }
 
 pub(crate) struct Value<'a> {
@@ -82,11 +114,18 @@ impl<'a> Aggregate<'a> {
                 return value;
             }
             let term = &mut plan.term;
-            plan.domain
+            let walked = plan
+                .domain
                 .walk_with(rt, env, &mut plan.walk, &mut |scope| {
-                    total = accumulate(name, total, term.evaluate(rt, scope)?, line)?;
+                    let x = term
+                        .evaluate(rt, scope)
+                        .map_err(|why| rt.unguarded(name, self.body, why))?;
+                    total = accumulate(name, total, x, line)?;
                     Ok(())
-                })?;
+                });
+            if let Err(why) = walked {
+                return rt.settled_sum(name, self.domain, self.body, env, why);
+            }
         }
         Ok(total)
     }
@@ -140,7 +179,7 @@ impl<'a> Value<'a> {
                 self.code.push(if matches!(node.expr, Expr::Neg(_)) {
                     Instruction::Neg
                 } else {
-                    Instruction::Not
+                    Instruction::Not(node.line)
                 });
             }
             Expr::Binary(Op::When, value, guard) => {
@@ -148,11 +187,11 @@ impl<'a> Value<'a> {
                     return false;
                 }
                 let jump = self.code.len();
-                self.code.push(Instruction::When(0));
+                self.code.push(Instruction::When(0, *value));
                 if !self.emit(rt, *value, depth) {
                     return false;
                 }
-                self.code[jump] = Instruction::When(self.code.len());
+                self.code[jump] = Instruction::When(self.code.len(), *value);
             }
             Expr::Binary(op, left, right) => {
                 if !self.emit(rt, *left, depth) || !self.emit(rt, *right, depth) {
@@ -225,6 +264,7 @@ impl<'a> Value<'a> {
         };
         let stack = &mut self.stack;
         stack.clear();
+        let mut open = Open::default();
         let mut pc = 0;
         while let Some(instruction) = self.code.get(pc) {
             pc += 1;
@@ -232,35 +272,57 @@ impl<'a> Value<'a> {
                 Instruction::Number(v) => v,
                 Instruction::Load(i, id) => match self.reads[i].value(rt, env) {
                     Some(v) => v,
-                    None => rt.eval(id, env)?,
+                    None => open.keep(rt.eval(id, env))?,
                 },
-                Instruction::Evaluate(id) => rt.eval(id, env)?,
-                Instruction::Aggregate(i) => self.aggregates[i].evaluate(rt, env)?,
-                Instruction::Not => flag(!truth(stack.pop().ok_or_else(invalid)?)),
-                Instruction::Neg => neg(stack.pop().ok_or_else(invalid)?),
+                Instruction::Evaluate(id) => open.keep(rt.eval(id, env))?,
+                Instruction::Aggregate(i) => {
+                    let aggregate = &mut self.aggregates[i];
+                    let (domain, body) = (aggregate.domain, aggregate.body);
+                    open.keep(
+                        aggregate
+                            .evaluate(rt, env)
+                            .map_err(|why| rt.skips(domain, rt.skips(body, why))),
+                    )?
+                }
+                Instruction::Not(line) => {
+                    let x = open.take(stack.pop().ok_or_else(invalid)?);
+                    open.keep(x.and_then(|x| crate::arithmetic::not(x, line)))?
+                }
+                Instruction::Neg => {
+                    let x = open.take(stack.pop().ok_or_else(invalid)?);
+                    open.keep(x.map(neg))?
+                }
                 Instruction::Binary(op, line) => {
                     let b = stack.pop().ok_or_else(invalid)?;
                     let a = stack.pop().ok_or_else(invalid)?;
-                    binary(op, a, b, line)?
+                    if a.is_nan() || b.is_nan() {
+                        open.keep(join(op, open.take(a), open.take(b), line))?
+                    } else {
+                        binary(op, a, b, line)?
+                    }
                 }
                 Instruction::Call(name, n, line) => {
                     let first = stack.len().checked_sub(n).ok_or_else(invalid)?;
-                    let value = call(name, &stack[first..], line)?;
+                    let args = &stack[first..];
+                    let known = args.iter().try_for_each(|&x| open.take(x).map(|_| ()));
+                    let value = open.keep(known.and_then(|()| call(name, args, line)))?;
                     stack.truncate(first);
                     value
                 }
-                Instruction::When(target) => {
-                    if truth(stack.pop().ok_or_else(invalid)?) {
-                        continue;
-                    }
+                Instruction::When(target, value) => {
+                    let x = match open.take(stack.pop().ok_or_else(invalid)?) {
+                        Ok(guard) if truth(guard) => continue,
+                        Ok(_) => 0.,
+                        Err(why) => open.keep(rt.behind(value, why, env))?,
+                    };
                     pc = target;
-                    0.
+                    x
                 }
             };
             stack.push(x);
         }
         match stack.as_slice() {
-            [value] => Ok(*value),
+            [value] => open.take(*value),
             _ => Err(invalid()),
         }
     }

@@ -5,10 +5,10 @@
 use super::{Certificate, Interface, branch, raw, simplex, small_problem};
 use crate::arithmetic::compensated;
 use crate::ast::Solve;
+use crate::clock::Instant;
 use crate::error::Result;
 use crate::generate::Problem;
 use crate::results::Solution;
-use std::time::Instant;
 
 const NEAR: f64 = 10_000.;
 

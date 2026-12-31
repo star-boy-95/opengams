@@ -150,7 +150,7 @@ mod tests {
                 [true, true],
             ),
             (
-                "e.. (big + 1)*x - big*x =l= 1; f.. u('1') - u('1') + y =l= 1;",
+                "e.. (big + 1)*x - big*x + y =l= 1; f.. u('1') - u('1') + y =l= 1;",
                 [true, true],
             ),
             // A function of constants alone.

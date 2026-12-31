@@ -50,7 +50,7 @@ SESSION_TOKEN_PLACEHOLDER = "__OPENGAMS_MANAGE_TOKEN__"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_SAM_UPLOAD_BYTES = 28 * 1024 * 1024  # 28 MiB (base64 JSON envelope)
-MAX_SAM_FILE_BYTES = 20 * 1024 * 1024  # 20 MiB decoded .xlsx workbook
+MAX_SAM_FILE_BYTES = 20 * 1024 * 1024  # 20 MiB decoded workbook
 _ZIP_MAGIC = b"PK\x03\x04"
 MAX_LOG_LINES = 500
 
@@ -233,12 +233,10 @@ def _sanitize_upload_filename(filename: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", raw)
     if not cleaned or cleaned.startswith("."):
         cleaned = f"sam_{cleaned.lstrip('.')}"
-    if not cleaned.lower().endswith(".xlsx"):
-        raise ValueError("Uploaded SAM workbook must have a .xlsx extension")
-    if len(cleaned) > 100:
-        stem = cleaned[:-5][:95]
-        cleaned = f"{stem}.xlsx"
-    return cleaned
+    suffix = Path(cleaned).suffix.lower()
+    if suffix not in (".xls", ".xlsx"):
+        raise ValueError("Uploaded SAM workbook must have an .xls or .xlsx extension")
+    return Path(cleaned).stem[:100 - len(suffix)] + suffix
 
 
 def _compute_manifest_sha256_fallback(model_dir: Path) -> str:
@@ -1026,7 +1024,10 @@ class ManageWebApp:
                     "ok": False,
                     "error": f"Uploaded SAM workbook exceeds {MAX_SAM_FILE_BYTES} bytes",
                 }
-            if not decoded.startswith(_ZIP_MAGIC):
+            if safe_name.endswith(".xls"):
+                if not decoded.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+                    return 400, {"ok": False, "error": "Expected an Excel 97–2003 .xls file. Save as .xlsx and try again."}
+            elif not decoded.startswith(_ZIP_MAGIC):
                 return 400, {
                     "ok": False,
                     "error": "Uploaded file is not a valid .xlsx workbook (missing OOXML/ZIP header)",
@@ -1036,8 +1037,7 @@ class ManageWebApp:
             uploads_dir.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
             unique = secrets.token_hex(3)
-            stem = safe_name[:-5]
-            stored_name = f"{stamp}-{unique}-{stem}.xlsx"
+            stored_name = f"{stamp}-{unique}-{safe_name}"
             rel = f"inputs/uploads/{stored_name}"
             try:
                 target_path = _resolve_within(self.project_dir, rel)
@@ -1051,10 +1051,10 @@ class ManageWebApp:
                 target_path = _resolve_within(self.project_dir, str(raw_path))
             except ValueError as exc:
                 return 400, {"ok": False, "error": str(exc)}
-            if target_path.suffix.lower() not in (".xlsx", ".gdx"):
+            if target_path.suffix.lower() not in (".xls", ".xlsx", ".gdx"):
                 return 400, {
                     "ok": False,
-                    "error": "SAM file must be an .xlsx or .gdx file inside the project directory",
+                    "error": "SAM file must be an .xls, .xlsx or .gdx file inside the project directory",
                 }
             if not target_path.is_file():
                 return 404, {"ok": False, "error": f"SAM file not found inside project: {raw_path}"}
@@ -1149,10 +1149,10 @@ class ManageWebApp:
                 resolved_sam = _resolve_within(self.project_dir, sam_path_val)
             except ValueError as exc:
                 return (400, {"ok": False, "error": str(exc)}), {}
-            if resolved_sam.suffix.lower() not in (".xlsx", ".gdx"):
+            if resolved_sam.suffix.lower() not in (".xls", ".xlsx", ".gdx"):
                 return (
                     400,
-                    {"ok": False, "error": "'sam_path' must refer to an .xlsx or .gdx file"},
+                    {"ok": False, "error": "'sam_path' must refer to an .xls, .xlsx or .gdx file"},
                 ), {}
             if not resolved_sam.is_file():
                 return (

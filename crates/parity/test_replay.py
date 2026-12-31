@@ -383,5 +383,7 @@ display p;
             )
             expected, _ = replay(job, "python", args)
             actual, _ = replay(job, "rust", args)
+            # Python 0.7.3 does not say that GAMS stops at a new label.
+            self.assertIn("added labels", actual["state"]["log"].pop())
             self.assertEqual(diff(expected, actual), None)
             self.assertEqual(actual["state"]["labels"], ["Late", "Later"])

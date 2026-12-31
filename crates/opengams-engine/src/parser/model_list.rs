@@ -95,6 +95,13 @@ pub(super) fn parse(mut raw: &str, line: usize) -> Result<Vec<ModelEntry>> {
             raw = rest;
             continue;
         }
+        if group(raw).is_some_and(|(_, tail)| tail.trim_start().starts_with(':')) {
+            return Err(Diagnostic::parse(
+                line,
+                0,
+                "A list of equations matched with a list of variables, as in (e1,e2):(x1,x2), is not supported in a Model statement. Write e.x for every pair, or the names of the equations alone: equality rows without a match are matched with the free variables that are left",
+            ));
+        }
         let Some((eq, tail)) = name(raw) else {
             let first = &raw[..raw.chars().next().unwrap().len_utf8()];
             return Err(Diagnostic::parse(

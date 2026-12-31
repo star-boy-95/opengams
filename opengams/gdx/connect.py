@@ -2,10 +2,10 @@
 
 Written from the public documentation. This module has PandasExcelReader, GAMSWriter, ExcelWriter and
 PandasExcelWriter; the other agents are in ``etl.py``. Any other agent or option raises NotSupportedError. Workbooks
-are read and written with the code of ``excel.py`` (openpyxl, no pandas), and instructions are parsed by the YAML
+are read and written with the code of ``excel.py`` (openpyxl and xlrd, no pandas), and instructions are parsed by the YAML
 subset below.
 
-Where pandas would guess, the reader stops: text, truth values, dates and Excel errors in place of a number,
+Where pandas would guess, the reader stops: text, truth values, OOXML dates and Excel errors in place of a number,
 data below a blank column label, and formulas whose result is unknown are errors that name the cell.
 """
 
@@ -413,8 +413,8 @@ class ConnectDatabase:
 
     def workbook(self, agent: str, file: str) -> str:
         path = self.input(agent, file)
-        if os.path.splitext(path)[1].lower() not in (".xlsx", ".xlsm"):
-            raise NotSupportedError(f"Connect: {agent}: {file}: only .xlsx and .xlsm files are supported")
+        if os.path.splitext(path)[1].lower() not in (".xls", ".xlsx", ".xlsm"):
+            raise NotSupportedError(f"Connect: {agent}: {file}: choose an .xls, .xlsx or .xlsm workbook")
         return path
 
     # -- GAMS ----------------------------------------------------------------------------------
@@ -606,6 +606,8 @@ def _read_symbol(book: Any, name: str, options: Options) -> GdxSymbol:
     # without labels in rows or columns, one index row or column stands in their place
     top = row + (columns or 1) + gap
     left = col + (rows or 1)
+    sheet.check_xls(book.display_name, excel._Notes(), (row, col, (last_row or excel._MAX_ROW) if rows else top,
+                                                        (last_col or excel._MAX_COL) if columns else left))
     cells = {(r, c): value for (r, c), value in sheet.values.items()
              if r >= row and c >= col and (last_row is None or r <= last_row) and (last_col is None or c <= last_col)}
     if not columns:
@@ -623,7 +625,7 @@ def _read_symbol(book: Any, name: str, options: Options) -> GdxSymbol:
 
     def label(at: tuple[int, int]) -> str:
         value = cells[at]
-        if isinstance(value, (dt.date, dt.time, dt.timedelta)):
+        if isinstance(value, (dt.date, dt.time, dt.timedelta)) and at not in sheet.serials:
             raise fail(at, "holds a date, which cannot be a label; store it as text")
         if isinstance(value, float) and not math.isfinite(value):
             raise fail(at, "holds a number that is not finite")
@@ -649,6 +651,8 @@ def _read_symbol(book: Any, name: str, options: Options) -> GdxSymbol:
         value = cells.get(at)
         if value is None:
             return blanks[0] if dense else None
+        if kind != "set" and at in sheet.serials:
+            value = sheet.serials[at]
         for old, new in substitutes:
             if type(value) is not bool and value == old:
                 return new

@@ -22,6 +22,7 @@ fn about_run(name: &str) -> bool {
             | "timeexec"
             | "heapsize"
             | "jnow"
+            | "jstart"
             | "jobhandle"
             | "errorlevel"
             | "execseed"
@@ -36,6 +37,8 @@ fn count(name: &str, expected: &str, got: usize, line: usize) -> Diagnostic {
         format!("{name}() expects {expected} argument(s), got {got}"),
     )
 }
+
+mod program;
 
 impl Runtime<'_> {
     /// True only once for every expression that a statement starts with.
@@ -68,6 +71,7 @@ impl Runtime<'_> {
             rt: self,
             scope: env.clone(),
             equation,
+            early: false,
         }
     }
 
@@ -127,6 +131,9 @@ struct Whole<'a> {
     /// The names under control. Their labels are not known yet.
     scope: Env,
     equation: bool,
+    /// Before the first statement runs. Models do not exist yet, and what an
+    /// equation permits depends on the type of the model that contains it.
+    early: bool,
 }
 
 impl Whole<'_> {
@@ -141,8 +148,8 @@ impl Whole<'_> {
         Err(Diagnostic::eval(
             line,
             format!(
-                "Uncontrolled set/index '{}' (quote literal labels like '{}')",
-                r.name, r.name
+                "Uncontrolled set/index '{0}' (quote literal labels like '{0}'; the set {0} needs its own sum or loop here, unless an index of the left side is meant)",
+                r.name
             ),
         ))
     }
@@ -166,6 +173,7 @@ impl Whole<'_> {
     }
 
     fn head(&mut self, target: &Reference, condition: Option<Id>) -> Result<()> {
+        self.target(target)?;
         let plan = Domain::build(self.rt, &target.args, &self.scope, false, target.line)?;
         for cond in self.control(&plan)? {
             self.value(cond)?;
@@ -174,6 +182,27 @@ impl Whole<'_> {
             self.value(cond)?;
         }
         self.key(&target.args, true).map(|_| ())
+    }
+
+    /// What an assignment or a definition is for. The rest of the program
+    /// declares models, files and acronyms.
+    fn target(&self, r: &Reference) -> Result<()> {
+        let (rt, name) = (self.rt, r.name.as_str());
+        if let Some(fields) = rt.field(name) {
+            return fields.which(name, &r.attr, r.line).map(|_| ());
+        }
+        let known = rt.set(name).is_some()
+            || rt.params.contains_key(name)
+            || rt.program.names.contains_key(name)
+            || rt.models.list.contains_key(name)
+            || rt.put.is_file(name);
+        if known || matches!(name, "system" | "execerror" | "execseed") {
+            return Ok(());
+        }
+        Err(Diagnostic::eval(
+            r.line,
+            format!("Cannot assign to undeclared symbol {}", quoted(name)),
+        ))
     }
 
     /// Put the indices of a domain under control and check the relations
@@ -187,14 +216,11 @@ impl Whole<'_> {
                 self.value(id)?;
                 continue;
             };
+            // `e(a(i,t+1))..` is defined for the member (i,t+1) of a, as
+            // `e(t+1)..` is for t+1. It is not documented which member the
+            // name a would then stand for, so that it stays uncontrolled.
             if self.key(&r.args, true)? {
-                return Err(Diagnostic::eval(
-                    r.line,
-                    format!(
-                        "Lag/lead is not supported inside the set filter {}(...)",
-                        r.name
-                    ),
-                ));
+                continue;
             }
             if !self.scope.controls(&r.name) {
                 self.scope.bind(&r.name, Vec::new(), true);
@@ -364,6 +390,9 @@ impl Whole<'_> {
         if attr.is_empty() && rt.params.contains_key(name) {
             return self.key(args, false).map(|_| ());
         }
+        if self.early && rt.program.names.contains_key(name) {
+            return Ok(());
+        }
         let model = !attr.is_empty() && rt.models.list.contains_key(name);
         if model && !args.is_empty() {
             return Err(Diagnostic::eval(
@@ -385,7 +414,10 @@ impl Whole<'_> {
     }
 
     fn field(&mut self, r: &Reference, fields: &Fields) -> Result<()> {
-        if self.equation && r.attr.is_empty() {
+        if self.early && self.equation && r.attr.is_empty() && !fields.equation {
+            return self.key(&r.args, false).map(|_| ());
+        }
+        if self.equation && r.attr.is_empty() && !self.early {
             return Err(crate::generate::endogenous(r));
         }
         self.rt.readable(r, fields)?;
@@ -415,6 +447,9 @@ impl Whole<'_> {
             ("mapval", _) if args.len() != 1 => {
                 return Err(Diagnostic::eval(line, "mapval() expects 1 argument(s)"));
             }
+            _ if self.early && (crate::grid::function(name) || name == "readycollect") => {
+                return Ok(());
+            }
             ("readycollect", _) => {
                 crate::grid::ready_operand(self.rt, args, line)?;
                 if self.equation {
@@ -443,7 +478,7 @@ impl Whole<'_> {
             if args.len() != n {
                 return Err(count(name, &n.to_string(), args.len(), line));
             }
-            if self.equation {
+            if self.equation && !self.early {
                 return Err(Diagnostic::eval(
                     line,
                     format!("{name}() cannot be used in an equation"),
@@ -453,7 +488,7 @@ impl Whole<'_> {
             if !args.is_empty() {
                 return Err(count(name, "0", args.len(), line));
             }
-        } else if name != "ifthen" {
+        } else if name != "ifthen" && !(self.early && arithmetic::without_support(name)) {
             arithmetic::check_arguments(name, args.len(), line)?;
         }
         Ok(())
@@ -467,6 +502,7 @@ impl Whole<'_> {
         if attr == "ts" {
             return match self.rt.symbol_text(name) {
                 Some(_) => Ok(()),
+                None if self.early && self.rt.program.names.contains_key(name) => Ok(()),
                 None => Err(Diagnostic::eval(
                     line,
                     format!("Undeclared symbol '{name}'"),
@@ -554,6 +590,34 @@ impl Whole<'_> {
     }
 
     /// A part of an equation, which may contain variables.
+    /// The first argument of `ifthen`, the only condition with variables.
+    fn condition(&mut self, id: Id, varying: &[bool]) -> Result<()> {
+        use crate::generate::conditions::{Predicate, predicate};
+        let expr = &self.rt.program.exprs[id].expr;
+        if !varying[id] {
+            return self.value(id);
+        }
+        if let Expr::Chain(chain) = expr
+            && chain.logical()
+        {
+            return chain
+                .operands()
+                .try_for_each(|part| self.condition(part, varying));
+        }
+        match predicate(expr) {
+            Some(Predicate::Not(a)) => self.condition(a, varying),
+            Some(Predicate::Logical(_, a, b)) => {
+                self.condition(a, varying)?;
+                self.condition(b, varying)
+            }
+            Some(Predicate::Compare(_, a, b)) => {
+                self.term(a, varying)?;
+                self.term(b, varying)
+            }
+            None => self.term(id, varying),
+        }
+    }
+
     fn term(&mut self, id: Id, varying: &[bool]) -> Result<()> {
         let rt = self.rt;
         let node = &rt.program.exprs[id];
@@ -581,7 +645,7 @@ impl Whole<'_> {
             }
             Expr::Call(name, args) => match (name.as_str(), args.as_slice()) {
                 ("ifthen", &[cond, yes, no]) => {
-                    self.value(cond)?;
+                    self.condition(cond, varying)?;
                     self.term(yes, varying)?;
                     self.term(no, varying)
                 }
@@ -677,7 +741,7 @@ mod tests {
         let out = sample(
             "singleton set c(i)/a/; set r(i,i)/a.b/; parameter v(i,i);
              v(r(i,j)) = p(c); v(r(i,j)) = v(r) + sum(r(j,i), 1);
-             loop(r(i,j), s = s + v(r)); if(0, s = q);",
+             loop(r(i,j), s = s + v(r));",
         );
         assert_eq!(out["state"]["params"]["s"]["records"][0][1], 2., "{out}");
     }

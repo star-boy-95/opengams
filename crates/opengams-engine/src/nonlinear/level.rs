@@ -560,7 +560,7 @@ fn answer(
     let mut found = if s.kind == "mcp" {
         mcp::finish(p, s, x, 1, steps).ok()?
     } else {
-        newton::root_of_system(p, x, steps)
+        newton::root_of_system(p, super::between::Between::plain(x), steps)
     };
     if !matches!(s.kind.as_str(), "mcp" | "cns") {
         let (row, price) = constant_objective(p)?;
@@ -1245,15 +1245,18 @@ mod tests {
     fn one_collapsed_region_of_many_is_found() {
         // Regions with a steady state each, tied by the output of the world.
         // The first one starts far too small, and 0 is a steady state too.
-        for (kind, pairs) in [
-            ("mcp", "m/world.w,make.y,save.k/"),
-            ("cns", "m/world,make,save/"),
+        // With a bound of 0 only its linear row shows that it is not there.
+        for (kind, pairs, bounds) in [
+            ("mcp", "m/world.w,make.y,save.k/", ""),
+            ("mcp", "m/world.w,make.y,save.k/", "y.lo(r)=0; k.lo(r)=0;"),
+            ("cns", "m/world,make,save/", ""),
+            ("cns", "m/world,make,save/", "y.lo(r)=1e-12; k.lo(r)=1e-12;"),
         ] {
             let source = format!(
                 "set r/1*40/; variables w,y(r),k(r); equations world,make(r),save(r);
                  world.. w =e= sum(r, y(r)); make(r).. y(r) =e= k(r)**0.4*100**0.6*(w/7368.063)**0.1;
                  save(r).. 0.2*y(r) =e= 0.08*k(r); k.l(r)=460.504; y.l(r)=184.2016; w.l=7368.063;
-                 k.l('1')=0.46; y.l('1')=0.184; model {pairs}; solve m using {kind};
+                 {bounds} k.l('1')=0.46; y.l('1')=0.184; model {pairs}; solve m using {kind};
                  abort$(smin(r, k.l(r)) < 460 or m.solvestat<>1) 'collapsed', k.l;"
             );
             if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
@@ -1263,7 +1266,7 @@ mod tests {
                 source,
                 ..Default::default()
             });
-            assert!(out["error"].is_null(), "{kind}: {}", out["error"]);
+            assert!(out["error"].is_null(), "{kind} {bounds}: {}", out["error"]);
         }
     }
 

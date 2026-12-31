@@ -6,8 +6,8 @@
 //! equation misses by any amount. Such an answer is right, and a floor can
 //! be meant. So the search only looks once more, from the start, and the
 //! first solution stays unless the second one exists and passes all checks.
-//! A loop over years does not look again if only rows are open for which the
-//! last year found none.
+//! A loop over years only takes the short way again if just those rows are
+//! open for which the last year found none.
 use super::{complementarity, level, newton};
 use crate::ast::Solve;
 use crate::generate::{Problem, Row};
@@ -45,7 +45,7 @@ fn usual(p: &Problem, s: &Solve, start: &[f64]) -> Option<Point> {
     for r in q.rows.iter_mut().filter(equations) {
         r.pair = None;
     }
-    let now = std::time::Instant::now();
+    let now = crate::clock::Instant::now();
     let (point, _, steps, _) = complementarity::candidate(&q, s, start, now, 0).ok()?;
     Some((point, steps))
 }
@@ -60,7 +60,7 @@ pub(crate) fn settled(
 ) -> Solution {
     if s.kind != "mcp"
         || (first.model_status, first.solve_status) != (1, 1)
-        || open(p, &first.reduced).all(|i| p.known.contains(&i))
+        || open(p, &first.reduced).next().is_none()
         || !opengams_native::precise::available()
     {
         return first;
@@ -105,7 +105,10 @@ pub(crate) fn settled(
         let q = rest(p)?;
         near(&q, usual(&q, s, &start)?)
     };
-    let found = direct().or_else(logs).or_else(last);
+    // The long searches have failed for these rows in the last solve.
+    let known = open(p, &first.reduced).all(|i| p.known.contains(&i));
+    let far = || (!known).then(|| logs().or_else(last))?;
+    let found = direct().or_else(far);
     found.unwrap_or(first)
 }
 

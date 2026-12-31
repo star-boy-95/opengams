@@ -21,6 +21,41 @@ pub(crate) fn set_temporary_folder(path: PathBuf) -> bool {
     TEMPORARY.set(path).is_ok()
 }
 
+pub(crate) fn temporary_folder() -> Option<&'static Path> {
+    TEMPORARY.get().map(PathBuf::as_path)
+}
+
+/// A file of the user is being written. The caller that wants to end this
+/// process creates `stop` in the folder for temporary files and waits until
+/// `writing` is gone. No file is then left half written.
+pub(crate) struct Writing(Option<PathBuf>);
+
+impl Writing {
+    pub(crate) fn start() -> Self {
+        let Some(folder) = temporary_folder() else {
+            return Self(None);
+        };
+        let path = folder.join("writing");
+        let marked = std::fs::File::create(&path).is_ok();
+        // The end can have come in between.
+        if folder.join("stop").exists() {
+            let _ = std::fs::remove_file(&path);
+            loop {
+                std::thread::park();
+            }
+        }
+        Self(marked.then_some(path))
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// A run owns its implicit scratch directory from the first expansion
 /// through the last executable statement. An explicit scrdir is always
 /// caller-owned, and so is the directory that a host keeps for several

@@ -17,8 +17,12 @@ impl Runtime<'_> {
             .cols
             .iter()
             .map(|c| (&c.name, &c.key, Some([c.lo, c.up])));
+        let held = problem
+            .held
+            .iter()
+            .flat_map(|(name, all)| all.iter().map(move |(key, &x)| (name, key, Some([x, x]))));
         let rows = problem.rows.iter().map(|r| (&r.name, &r.key, None));
-        for (name, key, bounds) in columns.chain(rows) {
+        for (name, key, bounds) in columns.chain(held).chain(rows) {
             let field = self
                 .field(name)
                 .ok_or_else(|| Diagnostic::gap(line, "unknown solution symbol"))?;

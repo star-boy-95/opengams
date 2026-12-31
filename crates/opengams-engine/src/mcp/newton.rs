@@ -8,6 +8,12 @@ use super::{
 use crate::generate::Problem;
 use crate::random::Generator;
 
+/// A scale from which on the units of the model matter for the search.
+const WIDE: f64 = 1e3;
+
+/// Rounds for the scales. Every round passes them on by one equation.
+const ROUNDS: usize = 5000;
+
 type Search<T> = Result<T, Stop>;
 type Step = Option<Vec<f64>>;
 
@@ -43,6 +49,41 @@ fn transpose(rows: &[Row], values: &[f64]) -> Vec<f64> {
         }
     }
     out
+}
+
+/// J'J + damping I. Assemble one row at a time so a single column
+/// index can locate every update. Visit the contributors in the same
+/// order as in the outer products, including entries that cancel.
+fn normal_matrix(rows: &[Row], damping: f64, budget: &Budget) -> Result<Vec<Row>, Stop> {
+    let n = rows.len();
+    let mut columns = vec![Row::new(); n];
+    for (k, row) in rows.iter().enumerate() {
+        for &(i, a) in row {
+            columns[i].push((k, a));
+        }
+    }
+    let mut normal = Vec::with_capacity(n);
+    let mut at = vec![usize::MAX; n];
+    for (i, column) in columns.into_iter().enumerate() {
+        budget.time()?;
+        let mut row = vec![(i, damping)];
+        at[i] = 0;
+        for (k, a) in column {
+            for &(j, b) in &rows[k] {
+                if at[j] == usize::MAX {
+                    at[j] = row.len();
+                    row.push((j, a * b));
+                } else {
+                    row[at[j]].1 += a * b;
+                }
+            }
+        }
+        for &(j, _) in &row {
+            at[j] = usize::MAX;
+        }
+        normal.push(row);
+    }
+    Ok(normal)
 }
 
 struct Point {
@@ -178,7 +219,7 @@ impl<'a> Newton<'a> {
             if !v.is_finite() {
                 return None;
             }
-            let mut jac = vec![];
+            let mut jac = Vec::with_capacity(eval.gradient.len());
             let mut append = |j: usize, g: f64| -> Option<()> {
                 if !g.is_finite() {
                     return None;
@@ -252,6 +293,52 @@ impl<'a> Newton<'a> {
         }
         Some(())
     }
+    /// Scales with which every slope is near 1 and the largest row value,
+    /// too. The slopes of one column can belong to quantities in dollars and
+    /// to prices per dollar, so the largest one says little. None if no
+    /// column needs them.
+    fn units(&mut self, x: &[f64]) -> Option<()> {
+        let (values, grads) = self.raw(x)?;
+        let n = x.len();
+        let mut place = vec![(0., 0.); n];
+        let mean = |(total, count): (f64, f64)| if count > 0. { total / count } else { 0. };
+        // Logarithms, so that sums stand for products.
+        let (mut cs, mut rs) = (vec![0.; n], vec![0.; n]);
+        for _ in 0..ROUNDS {
+            let mut change = 0f64;
+            place.fill((0., 0.));
+            for (row, s) in grads.iter().zip(&mut rs) {
+                let each = row.iter().map(|&(j, g)| g.abs().ln() + cs[j]);
+                *s = -mean(each.fold((0., 0.), |(sum, k), v| (sum + v, k + 1.)));
+                for &(j, g) in row {
+                    place[j].0 += g.abs().ln() + *s;
+                    place[j].1 += 1.;
+                }
+            }
+            for (c, &p) in cs.iter_mut().zip(&place) {
+                let to = -mean(p);
+                change = change.max((to - *c).abs());
+                *c = to;
+            }
+            if change < 1e-3 {
+                break;
+            }
+        }
+        let largest = |i: f64, (v, s): (&f64, &f64)| i.max(v.abs().ln() + s);
+        let size = values.iter().zip(&rs).fold(f64::NEG_INFINITY, largest);
+        let size = if size.is_finite() { size } else { 0. };
+        let all = || cs.iter().map(|c| c + size);
+        let widest = all().fold(0f64, |m, c| m.max(c.abs()));
+        if widest < WIDE.ln() || !widest.is_finite() {
+            return None;
+        }
+        self.cs = all().map(|c| c.clamp(-300., 300.).exp()).collect();
+        self.rs = rs
+            .iter()
+            .map(|s| (s - size).clamp(-300., 300.).exp())
+            .collect();
+        Some(())
+    }
     fn at(&self, x: Vec<f64>, prox: Option<(f64, &[f64])>) -> Option<Point> {
         let (mut f, mut jac) = self.raw(&x)?;
         let mut phi = Vec::with_capacity(x.len());
@@ -296,17 +383,7 @@ impl<'a> Newton<'a> {
             .collect()
     }
     fn damped(&self, rows: &[Row], gradient: &[f64], damping: f64) -> Search<Step> {
-        let n = rows.len();
-        // Ordered sparse outer products of each Jacobian row.
-        let mut normal = (0..n).map(|k| vec![(k, damping)]).collect::<Vec<_>>();
-        for row in rows {
-            self.budget.time()?;
-            for &(i, a) in row {
-                for &(j, b) in row {
-                    add(&mut normal[i], j, a * b);
-                }
-            }
-        }
+        let normal = normal_matrix(rows, damping, &self.budget)?;
         sparse::solve(normal, gradient.iter().map(|g| -g).collect(), &self.budget)
     }
     fn search(
@@ -400,6 +477,15 @@ impl<'a> Newton<'a> {
         }
         Ok(solution)
     }
+    /// The solution with the columns at a bound that this point has there.
+    fn confirmed(&mut self, x: Vec<f64>) -> Search<Step> {
+        if let Some(y) = self.polish(x)? {
+            return Ok(Some(y));
+        }
+        let near = crate::nonlinear::newton::NEAR;
+        let at = crate::nonlinear::complementarity::settled(self.p, &self.polished, 0, near);
+        Ok(at.map(|at| at.x))
+    }
     fn descend(&mut self, x: &[f64], prox: Option<(f64, &[f64])>) -> Search<(Step, Option<Point>)> {
         let Some(mut p) = self.at(x.to_vec(), prox) else {
             return Ok((None, None));
@@ -414,7 +500,7 @@ impl<'a> Newton<'a> {
                 }
                 if p.merit < (1e-2 * n as f64).min(1e-2 * polished) {
                     polished = p.merit;
-                    if let Some(y) = self.polish(p.x.clone())? {
+                    if let Some(y) = self.confirmed(p.x.clone())? {
                         return Ok((Some(y), Some(p)));
                     }
                     if certificate::undecided(self.p, &self.polished) {
@@ -543,6 +629,27 @@ pub(super) struct End {
     pub violated: bool,
 }
 
+/// The solution that the search finds in units in which the slopes are near
+/// 1, with the number of steps to it. None if the units of the model are as
+/// good, or if it finds none.
+pub(super) fn in_units(p: &Problem, x: &[f64], budget: Budget) -> Option<(Vec<f64>, i32)> {
+    let mut search = Newton::new(p, x.to_vec(), budget)?;
+    let start: Vec<_> = search.cols.iter().map(|&j| x[j]).collect();
+    search.units(&start)?;
+    let found = search.descend(&start, None).ok()?.0?;
+    // What rounding leaves of a quantity that is zero, as in a market
+    // without trade, is large beside the other terms of its equation.
+    let mut clean = found.clone();
+    for (&j, c) in search.cols.iter().zip(&search.cs) {
+        let near = |bound: f64| (found[j] - bound).abs() < 1e-12 * c;
+        if let Some(bound) = [p.cols[j].lo, p.cols[j].up].into_iter().find(|&b| near(b)) {
+            clean[j] = bound;
+        }
+    }
+    let solved = certificate::solved(p, &clean);
+    Some((if solved { clean } else { found }, search.budget.iterations))
+}
+
 pub(super) fn candidate(p: &Problem, x: Vec<f64>, budget: Budget) -> Option<End> {
     let mut search = Newton::new(p, x, budget)?;
     let ended = search.solve();
@@ -563,6 +670,29 @@ pub(super) fn candidate(p: &Problem, x: Vec<f64>, budget: Budget) -> Option<End>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn normal_equations_keep_the_outer_product_order() {
+        use super::{Budget, add, normal_matrix};
+        let rows = vec![
+            vec![(2, 1e16), (0, 1.), (1, -3.)],
+            vec![(0, 1.), (2, 1.)],
+            vec![(2, -1e16), (1, -3.), (0, 1.)],
+            vec![],
+        ];
+        let mut old = (0..rows.len()).map(|i| vec![(i, 0.1)]).collect::<Vec<_>>();
+        for row in &rows {
+            for &(i, a) in row {
+                for &(j, b) in row {
+                    add(&mut old[i], j, a * b);
+                }
+            }
+        }
+        assert_eq!(
+            normal_matrix(&rows, 0.1, &Budget::new(1., 10)).unwrap(),
+            old
+        );
+    }
+
     #[test]
     fn fischer_signs_extreme_scales_and_unbounded_distance() {
         use super::fischer;

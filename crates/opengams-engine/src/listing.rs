@@ -5,6 +5,7 @@ mod expression;
 pub(crate) mod solve;
 use crate::arithmetic::{eps, is_na};
 use crate::runtime::Runtime;
+use serde_json::{Value, json};
 use std::fmt::Write as _;
 
 const RULE: &str = "==============================================================================";
@@ -48,20 +49,89 @@ fn number(value: f64, digits: usize, width: usize, acronyms: &[String]) -> Strin
     value.to_string()
 }
 
+/// How much of a listing the caller has already.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Shown {
+    header: bool,
+    pub(crate) messages: usize,
+    solves: usize,
+    pub(crate) displays: display::Shown,
+}
+
+impl Shown {
+    /// The engine has emptied its text of the solves.
+    pub(crate) fn solves_dropped(&mut self) {
+        self.header = true;
+        self.solves = 0;
+    }
+
+    /// The engine has emptied its list of displays, all of which are shown.
+    pub(crate) fn displays_dropped(&mut self) {
+        self.displays.count = 0;
+    }
+}
+
 impl Runtime<'_> {
-    pub(crate) fn listing_text(&self) -> String {
-        let mut output =
-            format!("{RULE}\nOpenGAMS 0.7.3   Open-Source General Algebraic Modeling System\n");
-        if !self.source.title.is_empty() {
-            let _ = writeln!(output, "Title: {}", self.source.title);
+    fn location(&self, line: usize) -> String {
+        match self.source.origin(line) {
+            Some((file, original, included)) if included || original != line => {
+                let path = std::path::Path::new(file.unwrap_or("<source>"));
+                let shown = if path.is_absolute() {
+                    path.file_name().unwrap_or_default()
+                } else {
+                    path.as_os_str()
+                };
+                format!(" [{}:{original}]", shown.to_string_lossy())
+            }
+            _ => String::new(),
         }
-        let _ = writeln!(output, "{RULE}");
-        output.push_str(&self.solve_listings);
-        if !self.displays.is_empty() {
-            output.push_str("\nE x e c u t i o n\n\n\n");
-            display::append(self, &mut output);
+    }
+
+    /// The listing with this `end`: one text, or in parts if the first ones
+    /// are in files already.
+    pub(crate) fn whole_listing(&self, end: &str) -> Value {
+        let Some(journal) = self.journal.as_ref().filter(|j| j.holds_listing()) else {
+            let [solves, displays] = self.new_listing(&mut Shown::default());
+            return Value::String(solves + &displays + end);
+        };
+        let [solves, displays] = journal.rest_of_listing(self);
+        let [earlier, shown] = journal.listing_files();
+        json!([earlier, solves, shown, displays + end])
+    }
+
+    /// What has come to the solves and to the displays, which follow them.
+    pub(crate) fn new_listing(&self, shown: &mut Shown) -> [String; 2] {
+        let mut output = String::new();
+        if !shown.header {
+            shown.header = true;
+            let _ = writeln!(
+                output,
+                "{RULE}\nOpenGAMS 0.7.3   Open-Source General Algebraic Modeling System"
+            );
+            if !self.source.title.is_empty() {
+                let _ = writeln!(output, "Title: {}", self.source.title);
+            }
+            let _ = writeln!(output, "{RULE}");
         }
-        output
+        for line in self.log.lines[shown.messages..]
+            .iter()
+            .flat_map(|msg| msg.lines())
+        {
+            if line.starts_with("gdxxrw: warning:") {
+                let _ = writeln!(output, "{line}");
+            }
+        }
+        shown.messages = self.log.lines.len();
+        output.push_str(&self.solve_listings[shown.solves..]);
+        shown.solves = self.solve_listings.len();
+        let mut displays = String::new();
+        display::append(self, &mut shown.displays, &mut displays);
+        [output, displays]
+    }
+
+    /// A name as the program declares it.
+    pub(crate) fn spelled<'a>(&'a self, name: &'a str) -> &'a str {
+        self.program.names.get(name).map_or(name, String::as_str)
     }
 }
 

@@ -33,6 +33,7 @@ from opengams.ir import (
     misjudged_rows,
     no_less_feasible,
     residual_interval,
+    unmet,
     validate_problem,
     verify_primal_feasibility,
 )
@@ -1108,6 +1109,14 @@ class SolverRegistry:
         return results[0]
 
     def solve(self, problem: OptimizationProblem, solver_name: Optional[str] = None) -> SolveResult:
+        result = self._solve_and_price(problem, solver_name)
+        # Status 7 is a feasible point, and programs that test it use the levels
+        if result.model_status == ModelStatus.INTERMEDIATE_NONOPTIMAL and (why := unmet(problem, result.primal)):
+            result.model_status = ModelStatus.INTERMEDIATE_INFEASIBLE
+            result.message = f"{result.message}; {why}" if result.message else why
+        return result
+
+    def _solve_and_price(self, problem: OptimizationProblem, solver_name: Optional[str] = None) -> SolveResult:
         timer = SolveTimer()
         result = self._solve_model(problem, solver_name)
         if (result.model_status in _UNSETTLED and not result.rejected

@@ -2,13 +2,15 @@
 //! cannot include equations introduced later.
 #[cfg(feature = "native")]
 mod annual;
+mod branches;
 #[cfg(feature = "native")]
 mod prices;
-mod selection;
+pub(crate) mod selection;
 use crate::arithmetic::number;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
 use crate::fields::MARGINAL;
+use crate::guard;
 use crate::runtime::Runtime;
 use crate::source::Mode;
 pub(crate) use selection::Solver;
@@ -402,13 +404,27 @@ impl Runtime<'_> {
             ("cutoff", "no part of the search is left out"),
             ("defpoint", "solvers start from the current levels"),
             ("prioropt", "solvers choose the branching order themselves"),
-            ("tolinfeas", "rows without variables may be off by 1e-6"),
+            (
+                "tolinfeas",
+                "a row without variables may be off by 1e-6 at most",
+            ),
             ("tolproj", "levels are stored as the solver returns them"),
             ("tryint", "solvers start from the current levels"),
         ] {
-            if option(attr) != 0. {
+            // Below the 1e-6 it decides which rows are named.
+            if option(attr) > if attr == "tolinfeas" { 1e-6 } else { 0. } {
                 notices.push(format!("{name}.{attr} has no effect: {reason}"));
             }
+        }
+        if let Some((count, first, off)) = &p.off {
+            let more = match count - 1 {
+                0 => String::new(),
+                1 => " and one more equation".into(),
+                n => format!(" and {n} more equations"),
+            };
+            notices.push(format!(
+                "In {first}{more} no variable is left, and the sides differ by {off:.1e}. GAMS stops here: \"Equation infeasible due to rhs value\". Correct the data, or set {name}.tolInfeas, which can be 1e-6 at most in OpenGAMS"
+            ));
         }
         for message in notices {
             self.notice(message);
@@ -423,8 +439,11 @@ impl Runtime<'_> {
         }
         self.system.check(stmt.line)?;
         let start = self.system.elapsed();
-        let (mut p, constants) = crate::generate::generate(self, stmt)?;
-        let ready = self.system.elapsed();
+        let (mut p, constants, branches) =
+            crate::generate::generate_at(self, stmt, Default::default())?;
+        self.check_call(&p, stmt.line)?;
+        let generated = self.system.elapsed() - start;
+        let started = crate::clock::Instant::now();
         if let Some(format) = self.options.export {
             self.exported = Some(self.model_text(format, stmt, &p));
         }
@@ -439,6 +458,13 @@ impl Runtime<'_> {
         let ask = self.options.callbacks.solve && !self.check_only;
         let link = p.options.get("solvelink").copied().unwrap_or(2.) as u8;
         let solver = self.select_solver(stmt);
+        let asynchronous = !self.check_only && crate::grid::asynchronous(link);
+        if !p.branches.is_empty() && (self.options.export.is_some() || ask || asynchronous) {
+            return Err(Diagnostic::eval(
+                stmt.line,
+                "ifthen with variables in its condition works only with the solvers of OpenGAMS and with solveLink 0, 1, 2 or 5, not with an export, a solve_callback or a solve in the background. Use min, max or abs where possible",
+            ));
+        }
         let sequence = self
             .models
             .list
@@ -447,8 +473,7 @@ impl Runtime<'_> {
             .copied()
             .unwrap_or_default()
             + 1.;
-        let generated = ready - start;
-        if !self.check_only && crate::grid::asynchronous(link) {
+        if asynchronous {
             let task = crate::grid::Task {
                 s: stmt.clone(),
                 p,
@@ -457,28 +482,26 @@ impl Runtime<'_> {
                 generated,
                 sequence,
             };
+            self.note_solve(stmt, task.solver.requested(), true);
             return self.submit(task, link);
         }
         let mut observed = [generated, 0.];
-        let result = if ask {
+        if !ask && !self.check_only {
+            self.note_solve(stmt, solver.requested(), false);
+        }
+        let (result, p) = if ask {
             let (result, time) = self.ask_solution(stmt, &p, solver.requested())?;
             observed[1] = time;
-            result
+            (result, p)
         } else if self.check_only {
-            crate::results::Solution::checked_model()
+            (crate::results::Solution::checked_model(), p)
         } else {
-            let result = solver.solve(stmt, &mut p, &constants)?;
-            #[cfg(feature = "native")]
-            let result = if self.options.annual_retry {
-                let spent = self.system.elapsed() - ready;
-                self.last_attempt(stmt, &p, &solver, &constants, result, spent)?
-            } else {
-                result
-            };
-            result
+            let solved = self.solve_here(stmt, p, constants, branches, &solver, started);
+            self.note_end();
+            solved?
         };
         if !ask {
-            observed[1] = self.system.elapsed() - ready;
+            observed[1] = started.elapsed().as_secs_f64();
         }
         self.submitted(stmt, 0., sequence)?;
         self.accept(stmt, &p, &result, observed, true, sequence)
@@ -506,6 +529,38 @@ impl Runtime<'_> {
             .collect()
     }
 
+    /// Solve while the program waits. It `started` when the model was ready.
+    fn solve_here(
+        &self,
+        stmt: &Solve,
+        p: crate::generate::Problem,
+        constants: crate::proof::Decisions,
+        branches: crate::generate::branches::Branches,
+        solver: &Solver,
+        started: crate::clock::Instant,
+    ) -> Result<(crate::results::Solution, crate::generate::Problem)> {
+        let Some((result, p, constants)) = guard::solve(solver, stmt, p, constants) else {
+            // The other thread keeps its model. This is the same one.
+            let (p, ..) = crate::generate::generate_at(self, stmt, Default::default())?;
+            return Ok((guard::stopped(solver, &p), p));
+        };
+        let result = result?;
+        #[cfg(feature = "native")]
+        let result = if self.options.annual_retry {
+            let spent = started.elapsed().as_secs_f64();
+            self.last_attempt(stmt, &p, solver, &constants, result, spent)?
+        } else {
+            result
+        };
+        #[cfg(not(feature = "native"))]
+        let _ = (constants, started);
+        if p.branches.is_empty() {
+            Ok((result, p))
+        } else {
+            self.settle(stmt, p, branches, solver, result)
+        }
+    }
+
     pub(crate) fn submitted(&mut self, stmt: &Solve, handle: f64, sequence: f64) -> Result<()> {
         let model = self
             .models
@@ -527,7 +582,7 @@ impl Solver {
         stand_in: bool,
     ) -> Result<crate::results::Solution> {
         #[cfg(feature = "native")]
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let result = self.search(stmt, p, requested, stand_in)?;
         #[cfg(feature = "native")]
         let result = {

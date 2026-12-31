@@ -2,7 +2,7 @@
 //! stores its right hand side and shadow coefficients after its ordinary
 //! columns. Applying the same pivot to both recovers the original duals.
 use super::Form;
-use std::time::Instant;
+use crate::clock::Instant;
 
 const PIVOT: f64 = 1e-11;
 

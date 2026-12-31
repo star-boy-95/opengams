@@ -348,7 +348,7 @@ impl<'a> Runtime<'a> {
         match &node.expr {
             Expr::Number(x) => Some(*x),
             Expr::Neg(x) => Some(arithmetic::neg(self.fixed_value(*x)?)),
-            Expr::Not(x) => Some(flag(!truth(self.fixed_value(*x)?))),
+            Expr::Not(x) => arithmetic::not(self.fixed_value(*x)?, node.line).ok(),
             Expr::Chain(chain) => {
                 chain
                     .links
@@ -376,7 +376,7 @@ impl<'a> Runtime<'a> {
                     .collect::<Option<Vec<_>>>()?;
                 match (name.as_str(), values.as_slice()) {
                     ("ifthen", [cond, a, b]) => Some(if truth(*cond) { *a } else { *b }),
-                    ("bool_not", [a]) => Some(flag(!truth(*a))),
+                    ("bool_not", [a]) => arithmetic::not(*a, node.line).ok(),
                     (n, [a, b]) if n.starts_with("bool_") || n.starts_with("rel_") => {
                         let (_, op) = n.split_once('_')?;
                         arithmetic::binary(Op::parse(op)?.0, *a, *b, node.line).ok()
