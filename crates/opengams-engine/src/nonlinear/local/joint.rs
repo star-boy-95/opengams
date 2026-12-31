@@ -283,13 +283,21 @@ impl System {
         face: &Face,
         modes: Option<&Modes>,
     ) -> Result<(Option<Vec<f64>>, bool)> {
-        let mut work = 0;
-        let (found, all) = self.jointly_in(p, c, at, face, modes, None, &mut work)?;
-        if found.is_some() || face.scale.len() > DENSE {
-            return Ok((found, all));
-        }
         // The search in other units can only refute the point.
         let units = self.bending(c, face);
+        let small = face.scale.len() <= DENSE;
+        // The axes leave the equations, but the modes lie on them.
+        let beside = if modes.is_none() && small && self.is_held(c, at, face, units.as_deref()) {
+            Some(self.modes(p, c, at, face)?).filter(|modes| !modes.sampled)
+        } else {
+            None
+        };
+        let modes = modes.or(beside.as_ref());
+        let mut work = 0;
+        let (found, all) = self.jointly_in(p, c, at, face, modes, None, &mut work)?;
+        if found.is_some() || !small {
+            return Ok((found, all));
+        }
         let again = units.map(|units| {
             let units = Some(units.as_slice());
             self.jointly_in(p, c, at, face, modes, units, &mut work)
@@ -349,33 +357,63 @@ impl System {
         units: &[f64],
     ) -> Vec<Vec<f64>> {
         let n = c.primal.len();
-        let own = self.explicit_objective(at);
-        let mut soft = vec![n <= DENSE; n];
-        for (&[i, j], &v) in self.problem.jacobian.iter().zip(&at.jac) {
-            let (i, j) = (i as usize, j as usize);
-            soft[j] &= v == 0. || !face.near[i] || own.is_some_and(|(r, ..)| r == i);
-        }
-        let Ok(h) = self.hessian(&c.primal, &c.multipliers, &face.pinned) else {
+        if n > DENSE {
             return Vec::new();
-        };
-        let sums = self.sums(&h, units);
-        let mut shared = vec![false; n];
-        for &[i, j] in self.problem.hessian.iter().filter(|[i, j]| i != j) {
-            (shared[i as usize], shared[j as usize]) = (true, true);
         }
-        let axes = (0..n).filter(|&j| {
-            soft[j]
-                && shared[j]
-                && !face.pinned[j]
-                && sums[j] <= WEAK
-                && own.is_none_or(|(_, k, _)| j != k)
-        });
+        let (soft, held) = (self.soft(c, at, face, units), self.held(at, face));
         let axis = |j: usize| {
             let mut d = vec![0.; n];
             d[j] = units[j];
             d
         };
+        let axes = (0..n).filter(|&j| soft[j] && !held[j]);
         axes.map(axis).collect()
+    }
+
+    /// Whether two columns with little curvature share a term, and a binding
+    /// row holds one of them.
+    fn is_held(&mut self, c: &Candidate, at: &Primal, face: &Face, units: Option<&[f64]>) -> bool {
+        let mut soft = self.soft(c, at, face, &face.scale);
+        if let Some(units) = units {
+            let other = self.soft(c, at, face, units);
+            soft.iter_mut().zip(other).for_each(|(a, b)| *a |= b);
+        }
+        let held = self.held(at, face);
+        self.problem.hessian.iter().any(|&[i, j]| {
+            let (i, j) = (i as usize, j as usize);
+            i != j && soft[i] && soft[j] && (held[i] || held[j])
+        })
+    }
+
+    /// The columns with little curvature that share terms with others.
+    fn soft(&mut self, c: &Candidate, at: &Primal, face: &Face, units: &[f64]) -> Vec<bool> {
+        let n = c.primal.len();
+        let mut soft = vec![false; n];
+        let Ok(h) = self.hessian(&c.primal, &c.multipliers, &face.pinned) else {
+            return soft;
+        };
+        for &[i, j] in self.problem.hessian.iter().filter(|[i, j]| i != j) {
+            (soft[i as usize], soft[j as usize]) = (true, true);
+        }
+        let sums = self.sums(&h, units);
+        for (j, soft) in soft.iter_mut().enumerate() {
+            *soft &= !face.pinned[j] && sums[j] <= WEAK;
+        }
+        if let Some((_, k, _)) = self.explicit_objective(at) {
+            soft[k] = false;
+        }
+        soft
+    }
+
+    /// The columns of binding rows, without the one that defines the objective.
+    fn held(&self, at: &Primal, face: &Face) -> Vec<bool> {
+        let own = self.explicit_objective(at).map(|(i, ..)| i);
+        let mut held = vec![false; face.scale.len()];
+        for (&[i, j], &v) in self.problem.jacobian.iter().zip(&at.jac) {
+            let i = i as usize;
+            held[j as usize] |= v != 0. && face.near[i] && own != Some(i);
+        }
+        held
     }
 
     /// The objective with the rows at their prices, and its slopes. An

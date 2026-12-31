@@ -649,6 +649,23 @@ mod tests {
         }
     }
     #[test]
+    fn equations_that_hold_every_flat_column_do_not_hide_a_saddle() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        // IPOPT ends a little beside the saddle, where every column bends up.
+        for (factor, saddle) in [(5, true), (1, false)] {
+            let (status, value) = status(format!(
+                "set i/1*60/; variables x(i),y(i),z; equations o,l(i); x.lo(i)=-9; x.up(i)=9;
+                 x.l(i)=0.02*sin(7*ord(i)); y.l(i)=x.l(i)/2; l(i).. x(i)=e=2*y(i);
+                 o.. z=e=sum(i,power(x(i),4))-{factor}*sqr(x('7'))*x('20')*x('41');
+                 model m/all/; option nlp=ipopt; solve m using nlp min z;"
+            ));
+            let case = format!("{factor}: {status} {value}");
+            assert!(status == 2 && saddle == (value < -1e-3), "{case}");
+        }
+    }
+    #[test]
     fn a_pair_beside_a_flat_saddle_is_found_although_each_column_bends_up() {
         if !opengams_native::precise::available() {
             return;
