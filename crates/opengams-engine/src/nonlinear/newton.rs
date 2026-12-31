@@ -23,6 +23,8 @@ const RESIDUAL: f64 = 1e-9;
 /// No step improves a residual below this one.
 const ROUNDING: f64 = 1e-15;
 const SHORTEST: f64 = 1e-7;
+/// The largest step by a factor, as the logarithm of it.
+const FACTOR: f64 = 3.;
 /// What the square of a scaled step costs beside the squares of the
 /// residuals, if the equations leave a direction open.
 const DAMPING: f64 = 1e-10;
@@ -67,6 +69,9 @@ struct Equations<'a> {
     /// Whether to take the shortest step that meets the equations, which
     /// also exists if they repeat each other.
     damped: bool,
+    /// Whether a positive column moves by a factor. No step then leads past
+    /// zero, however far off the start is.
+    by_factor: bool,
 }
 
 /// Values and slopes at a point.
@@ -174,6 +179,7 @@ impl<'a> Equations<'a> {
             budget,
             rounding: ROUNDING,
             damped: false,
+            by_factor: false,
         })
     }
 
@@ -300,6 +306,9 @@ impl<'a> Equations<'a> {
     fn reach(&self, x: &[f64], step: &[f64]) -> f64 {
         let mut reach = 1f64;
         for (&j, &d) in self.free.iter().zip(step) {
+            if self.multiplies(x, j) {
+                continue;
+            }
             let v = &self.p.cols[j];
             let distance = if d < 0. { x[j] - v.lo } else { v.up - x[j] };
             if d != 0. && distance.is_finite() && distance > 1e-12 {
@@ -307,6 +316,21 @@ impl<'a> Equations<'a> {
             }
         }
         reach
+    }
+
+    fn multiplies(&self, x: &[f64], j: usize) -> bool {
+        self.by_factor && self.p.cols[j].lo >= 0. && x[j] > 0.
+    }
+
+    /// The level of a column after a part of its step.
+    fn moved(&self, x: &[f64], j: usize, d: f64) -> f64 {
+        let v = &self.p.cols[j];
+        let to = if self.multiplies(x, j) {
+            x[j] * (d / x[j]).clamp(-FACTOR, FACTOR).exp()
+        } else {
+            x[j] + d
+        };
+        to.max(v.lo).min(v.up)
     }
 
     /// Follow Newton steps. The next step with the same factors, not the
@@ -377,8 +401,7 @@ impl<'a> Equations<'a> {
                 self.budget.time()?;
                 let mut x = at.x.clone();
                 for (&j, d) in self.free.iter().zip(&step) {
-                    let v = &self.p.cols[j];
-                    x[j] = (x[j] + part * d).max(v.lo).min(v.up);
+                    x[j] = self.moved(&at.x, j, part * d);
                 }
                 if let Some(trial) = self.at(x)
                     && let Some(rest) = linear.step(&trial.values)
@@ -443,6 +466,50 @@ impl Steps {
     }
 }
 
+impl Equations<'_> {
+    /// Prepare another search. First from the same start, but the positive
+    /// columns move by factors. After a large change of the data the old
+    /// solution can be the worse start, so then the columns near 1, such as
+    /// prices, are set to 1, and at last all the positive ones. False if
+    /// there is no search left.
+    fn again(&mut self, p: &Problem, start: &mut [f64]) -> bool {
+        let positive = |j: usize, x: f64| p.cols[j].lo >= 0. && x > 0.;
+        if self.damped || !self.free.iter().any(|&j| positive(j, start[j])) {
+            return false;
+        }
+        let mut more = !self.by_factor;
+        for widest in [100., f64::INFINITY] {
+            if more {
+                break;
+            }
+            for &j in &self.free {
+                let x = &mut start[j];
+                if positive(j, *x) && *x < widest && *x > 1. / widest {
+                    let one = 1f64.max(p.cols[j].lo).min(p.cols[j].up);
+                    more |= *x != one;
+                    *x = one;
+                }
+            }
+        }
+        if !more {
+            return false;
+        }
+        self.by_factor = true;
+        // All the searches share the time of one.
+        self.budget = Budget::new(self.budget.left(), steps(p));
+        true
+    }
+}
+
+fn steps(p: &Problem) -> i32 {
+    let limit = option(p, "iterlim", 100_000.) as i32;
+    if limit < PATIENCE {
+        0
+    } else {
+        STEPS.min(limit / SHARE)
+    }
+}
+
 fn option(p: &Problem, name: &str, default: f64) -> f64 {
     p.options.get(name).copied().unwrap_or(default)
 }
@@ -452,14 +519,8 @@ fn equations<'a>(
     rows: impl IntoIterator<Item = &'a Row>,
     line: usize,
 ) -> Option<Equations<'a>> {
-    let limit = option(p, "iterlim", 100_000.) as i32;
-    let steps = if limit < PATIENCE {
-        0
-    } else {
-        STEPS.min(limit / SHARE)
-    };
     let seconds = option(p, "reslim", 60.) / f64::from(SHARE);
-    Equations::new(p, rows, line, Budget::new(seconds, steps))
+    Equations::new(p, rows, line, Budget::new(seconds, steps(p)))
 }
 
 /// The solution at a root near the start with the number of steps to it.
@@ -471,9 +532,17 @@ pub(crate) fn root<'a>(
     start: &[f64],
     settled: impl Fn(&[f64]) -> Option<Between>,
 ) -> Option<(Vec<f64>, i32)> {
-    let root = equations(p, rows, line)?.search(start.to_vec())?;
-    let at = root.settled(settled)?;
-    Some((at.x, root.steps))
+    let mut system = equations(p, rows, line)?;
+    let mut start = start.to_vec();
+    let mut found = None;
+    loop {
+        if let Some(root) = system.search(start.clone()) {
+            found = root.settled(&settled).map(|at| (at.x, root.steps));
+        }
+        if found.is_some() || !system.again(p, &mut start) {
+            return found;
+        }
+    }
 }
 
 /// The root in tiny units, in which a residual of 1e-15 can be an error.
@@ -616,9 +685,10 @@ pub(super) fn attempt(p: &Problem, s: &Solve) -> Attempt {
         return result;
     };
     let square = cns || crate::proof::constant_objective(p).is_some();
-    let root = system.search(start.clone());
-    result.steps = system.budget.iterations;
-    {
+    let mut from = start.clone();
+    loop {
+        let root = system.search(from.clone());
+        result.steps = system.budget.iterations;
         if let Some(root) = root {
             result.solution = if cns {
                 root.settled(|x| square::settled(p, x, s.line, NEAR))
@@ -630,9 +700,12 @@ pub(super) fn attempt(p: &Problem, s: &Solve) -> Attempt {
                     .minimum(s, &root)
                     .filter(|m| quadratic::supports(p, m))
             };
-            if result.solution.is_none() {
+            if result.solution.is_none() && result.misfit.is_none() {
                 result.misfit = system.misfit(&root, equalities.clone());
             }
+        }
+        if result.solution.is_some() || !square || !system.again(p, &mut from) {
+            break;
         }
     }
     // The check allows an absolute error, which can be large in small
@@ -878,6 +951,24 @@ pub(super) mod tests {
                     "{unit} {k} {share}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gravity_with_resistances_is_solved_from_one_and_from_an_old_solution() {
+        let Some(out) = solve_all(
+            "set i /1*4/; alias(i,j); parameter t(i,j) /1.2 5.3,1.3 4.6,1.4 4.7,2.3 5.7,2.4 3,3.4 3.8/,
+                 s(i) /1 0.01,2 0.12,3 0.11,4 0.76/;
+             t(i,j)=t(i,j)+t(j,i); t(i,i)=1; t(i,j)=t(i,j)**(-2);
+             positive variables a(i),b(i); equations o(i),n(i); a.lo(i)=1e-6; b.lo(i)=1e-6;
+             a.l(i)=1; b.l(i)=1; b.fx('1')=1; o(i).. a(i) =e= sum(j,t(i,j)*s(j)/b(j));
+             n(i)$(ord(i)>1).. b(i) =e= sum(j,t(j,i)*s(j)/a(j));
+             model g /all/; g.reslim=8; solve g using cns; t('1','2')=1; t('2','1')=1; solve g using cns;",
+        ) else {
+            return;
+        };
+        for s in out["solves"].as_array().unwrap() {
+            assert_eq!(s["model_status"], 16, "{out}");
         }
     }
 
