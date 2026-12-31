@@ -763,7 +763,7 @@ fn away(p: &Problem, s: &Solve, first: Solution, start: &[f64], search: Search) 
         return first;
     }
     let good = |y: &[f64]| {
-        accepted(p, s, y) && !empty(p, s, start, y) && (solved(&first) || !bent(p, s, &first, y))
+        accepted(p, s, y) && !empty(p, s, start, y) && (shrunk || !bent(p, s, &first, y))
     };
     let better = |y: Vec<f64>, steps| {
         let (y, more) = if good(&y) {
@@ -1146,6 +1146,19 @@ mod tests {
                 status != 1 || x.iter().filter(|&&v| v > 0.).count() > 20,
                 "{x:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_minimum_wage_keeps_its_unemployment() {
+        // The labour market stays open, as the wage is at its floor.
+        let source = "variables w,l,y; equations foc,pr,mk; foc.. w*l =e= 0.5*y;
+            pr.. y =e= 0.6324555320336758*l**0.5; mk.. 0.06 =e= l;
+            w.lo=2; w.l=2; l.l=0.0025; y.l=0.01;
+            model m/foc.l,pr.y,mk.w/; solve m using mcp;";
+        for (status, x) in values(source) {
+            assert_eq!(status, 1, "{x:?}");
+            assert!(x.iter().any(|l| (l - 0.025).abs() < 1e-6), "{x:?}");
         }
     }
 
