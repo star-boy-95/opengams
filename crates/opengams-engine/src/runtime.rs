@@ -716,10 +716,15 @@ impl<'a> Runtime<'a> {
     /// A value behind a condition that could not be evaluated. If the
     /// condition is undecided and the value 0, the result is 0 either way.
     pub(crate) fn behind(&self, value: Id, why: Diagnostic, env: &Env) -> Result<f64> {
+        let why = self.skips(value, why);
         if why.undecided && self.eval(value, env).is_ok_and(|x| !truth(x)) {
             return Ok(0.);
         }
-        Err(self.skips(value, why))
+        Err(why)
+    }
+    /// The number of random draws so far.
+    pub(crate) fn draws(&self) -> u64 {
+        self.system.random.borrow().draws
     }
     /// An undecided part ends the evaluation of this expression. If that
     /// leaves out a random draw, the error stays, whatever is around it:

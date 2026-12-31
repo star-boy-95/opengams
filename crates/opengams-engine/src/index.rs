@@ -177,12 +177,14 @@ impl Domain {
                 env.bind(&r.name, key, true);
             }
         }
-        every(self.filters.iter().enumerate(), |(i, &cond)| {
-            match guards.get_mut(i) {
+        every(
+            rt,
+            self.filters.iter().enumerate(),
+            |(i, &cond)| match guards.get_mut(i) {
                 Some(guard) => guard.holds(rt, env),
                 None => rt.domain_guard(cond, env),
-            }
-        })
+            },
+        )
     }
     /// A sum's outer dollar conditions select tuples before the term
     /// is evaluated. Other aggregates keep their conditional zero terms.
@@ -678,10 +680,10 @@ impl Runtime<'_> {
                 self.set_lookup(r, env, true).map(truth)
             }
             Expr::Chain(ref chain) if chain.links.first().is_some_and(|s| s.op == Op::And) => {
-                every(chain.operands(), |part| self.domain_guard(part, env))
+                every(self, chain.operands(), |part| self.domain_guard(part, env))
             }
             Expr::Binary(Op::And, first, second) | Expr::Binary(Op::When, second, first) => {
-                every([first, second], |part| self.domain_guard(part, env))
+                every(self, [first, second], |part| self.domain_guard(part, env))
             }
             _ => self.condition(id, env),
         }
@@ -737,7 +739,7 @@ impl Runtime<'_> {
         let conditions = std::mem::take(&mut plan.filters);
         let mut total = neutral(name);
         plan.walk(self, env, &mut |scope| {
-            let x = match every(&conditions, |&id| self.domain_guard(id, scope)) {
+            let x = match every(self, &conditions, |&id| self.domain_guard(id, scope)) {
                 Ok(false) => return Ok(()),
                 Ok(true) => self.eval(body, scope)?,
                 Err(why) => {

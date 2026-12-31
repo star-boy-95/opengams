@@ -949,7 +949,7 @@ impl<'a> Join<'a> {
                     key.extend(from.iter().map(|&n| slots[n]));
                 }
             }
-            if every(guards.iter_mut(), |guard| guard.holds(rt, &frame))? {
+            if every(rt, guards.iter_mut(), |guard| guard.holds(rt, &frame))? {
                 visit(&frame)?;
             }
             Ok(())

@@ -1,6 +1,7 @@
 //! GAMS extended-range arithmetic. Only the storage and execution layers
 //! interpret the sign of zero and the two distinct NaN payloads.
 use crate::error::{Diagnostic, Result, quoted};
+use crate::runtime::Runtime;
 use crate::source::{Mode, Modes, Source};
 use serde_json::{Value, json};
 use std::cmp::Ordering;
@@ -78,18 +79,27 @@ pub(crate) fn join(op: Op, a: Result<f64>, b: Result<f64>, line: usize) -> Resul
     }
 }
 /// Conditions tested in order up to the first that is false. That one also
-/// settles the result after an undecided one.
+/// settles the result after an undecided one, unless a random draw is made
+/// on the way: it would be left out if the undecided one were false.
 pub(crate) fn every<T>(
+    rt: &Runtime<'_>,
     parts: impl IntoIterator<Item = T>,
     mut test: impl FnMut(T) -> Result<bool>,
 ) -> Result<bool> {
-    let mut open = None;
+    let mut open: Option<Diagnostic> = None;
+    let mut draws = 0;
     for part in parts {
-        match test(part) {
+        let found = test(part);
+        if let Some(mut why) = open.take_if(|_| rt.draws() != draws) {
+            why.undecided = false;
+            return Err(why);
+        }
+        match found {
             Ok(true) => {}
             Ok(false) => return Ok(false),
             Err(why) if open.is_none() && !why.undecided => return Err(why),
             Err(why) => {
+                draws = rt.draws();
                 open.get_or_insert(why);
             }
         }

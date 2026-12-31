@@ -207,6 +207,36 @@ class SpecialValueTables(Case):
                 run(f"$onUndf\nscalars a /NA/, b /UNDF/, r /7/, q /7/; r = ({condition}); q$({condition}) = 1;"
                     f"abort$(r <> {result} or q <> {1 if result else 7}) 'wrong', r, q;")
 
+    def test_not_of_a_missing_value_before_a_random_draw(self):
+        """With "not NA" as 0 or as 1 the number of draws differs, so the error stays even if the result is 0."""
+        def results(source, reading):
+            source = "option seed=5; set i /1*3/; scalars cost /NA/, a, b, r; parameter p(i);" + source
+            ctx = run_gams(source.replace("%", reading) + "r = uniform(0,1);")
+            return [ctx.params[name].get(()) for name in "abr"]
+
+        for body in ("(uniform(0,1)<0.2)", "round(uniform(0,0.4))", "(0*uniform(0,1))"):
+            source = f"a = {body}$(%); b = {body}$(not (%));"
+            with self.subTest(source):
+                self.assertEqual(results(source, "0"), results(source, "1"))
+                if RUST:
+                    with self.assertRaisesRegex(EvaluationError, "'not' of NA decides"):
+                        results(source, "not cost")
+                else:
+                    self.assertEqual(results(source, "not cost"), results(source, "0"))
+        for source in (
+                "p(i) = (0*uniform(0,1))$(%);", "p(i)$((%) and uniform(0,1)<0) = 1;",
+                "loop(i$((%) and uniform(0,1)<0), a = 1);", "a = sum(i$((%) and uniform(0,1)<0), 1);",
+                "a = sum(i$(%), 0*uniform(0,1));", "a = sum(i, (0*uniform(0,1))$(%));"):
+            with self.subTest(source):
+                self.assertNotEqual(results(source, "0"), results(source, "1"))
+                if RUST:
+                    with self.assertRaisesRegex(EvaluationError, "'not' of NA decides"):
+                        results(source, "not cost")
+        for source in ("a = (%) and uniform(0,1)<0;", "a = 0$((%) and uniform(0,1)<0.5);"):  # drawn in both readings
+            with self.subTest(source):
+                self.assertEqual(results(source, "not cost"), results(source, "0"))
+                self.assertEqual(results(source, "0"), results(source, "1"))
+
     def test_report_only_available_node_counts(self):
         run("""
             Set i /first, second/;

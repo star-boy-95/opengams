@@ -36,7 +36,7 @@ impl<'a> Guard<'a> {
                 Some(x) => Ok(truth(x)),
                 None => rt.domain_guard(*id, env),
             },
-            Self::All(parts) => every(parts, |part| part.holds(rt, env)),
+            Self::All(parts) => every(rt, parts, |part| part.holds(rt, env)),
             Self::Value(value) => value.evaluate(rt, env).map(truth),
             Self::Plain(id) => rt.domain_guard(*id, env),
         }
