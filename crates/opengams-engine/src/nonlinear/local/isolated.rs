@@ -19,7 +19,7 @@
 //! x*y =e= 0 at the origin, the slopes vanish only at the origin itself,
 //! and a box that misses it looks regular. So a few Newton steps from
 //! the point have to end well inside a box.
-use super::{Candidate, Face, Primal, System, TOL, inertia, signs};
+use super::{Candidate, Face, LARGE, Primal, System, TIME, TOL, inertia, signs};
 
 /// Half the width of the box relative to the columns. Beside a column of
 /// thousands, or one of 1e-6, the slopes change too much over a wide one.
@@ -83,16 +83,27 @@ impl System {
         let columns = face.fixed.iter().filter(|&&f| !f).count();
         equations >= columns
             && !(self.slopes_describe(&c.primal, at, &face)
-                && self.slopes_determine(&c.primal, at, &face))
+                && self.slopes_decide(&c.primal, at, &face))
             && !self.is_isolated(c, &face)
+    }
+
+    /// Without an answer the earlier checks decide, and the solve says so.
+    fn slopes_decide(&mut self, x: &[f64], at: &Primal, face: &Face) -> bool {
+        let answer = self.slopes_determine(x, at, face);
+        if answer.is_none() {
+            let late = self.remaining() <= 0.;
+            self.unchecked = Some(if late { TIME } else { LARGE });
+        }
+        answer.unwrap_or(true)
     }
 
     /// Do the slopes at the point tell every joint step that the equations
     /// allow? The name s in s =e= x*y hides from its row that the slopes of
     /// x*y vanish. After a step that they leave free, the rows must change
     /// as the slopes tell, up to a correction in the other columns. Where
-    /// solutions meet, no correction takes the product back.
-    fn slopes_determine(&mut self, x: &[f64], at: &Primal, face: &Face) -> bool {
+    /// solutions meet, no correction takes the product back. None if a matrix
+    /// is too large to decompose, or the time is over.
+    fn slopes_determine(&mut self, x: &[f64], at: &Primal, face: &Face) -> Option<bool> {
         let mut free = Vec::new();
         let mut columns = vec![None; x.len()];
         for (j, column) in columns.iter_mut().enumerate() {
@@ -125,16 +136,10 @@ impl System {
             let slopes = slopes.iter().map(|&(i, k, g)| (n + i, k, g));
             inertia::factor(n + m, slopes.chain(diagonal), || self.remaining() == 0.)
         };
-        // Without an answer the earlier checks decide.
-        let Some(strong) = factor(1.).map(|f| f.negative == n) else {
-            return true;
-        };
-        if strong {
-            return true;
+        if factor(1.)?.negative == n {
+            return Some(true);
         }
-        let Some(back) = factor(-1.) else {
-            return true;
-        };
+        let back = factor(-1.)?;
         // The columns that take a change of the rows back, as far as the
         // slopes are not weak.
         let back = |rows: &[f64]| {
@@ -208,18 +213,20 @@ impl System {
         for length in ALONG {
             let ways = both(length);
             if ways.contains(&Way::Open) || ways.contains(&Way::Steep) {
-                return true;
+                return Some(true);
             }
             if ways.contains(&Way::Closed) || ways == [Way::Undefined; 2] {
                 if length > ALONG[0] {
-                    return ways == [Way::Undefined; 2];
+                    return Some(ways == [Way::Undefined; 2]);
                 }
                 let short = both(SHORT);
-                return short.contains(&Way::Open)
-                    || ways == [Way::Undefined; 2] && short.contains(&Way::Straight);
+                return Some(
+                    short.contains(&Way::Open)
+                        || ways == [Way::Undefined; 2] && short.contains(&Way::Straight),
+                );
             }
         }
-        true
+        Some(true)
     }
 
     /// Whether the equations alone hold the candidate in place, so that it
@@ -460,7 +467,7 @@ mod tests {
     /// The answer of a check at the levels that the source gives.
     fn at_levels(
         source: &str,
-        check: impl Fn(&System, &Candidate, &Primal, &Face) -> bool,
+        check: impl Fn(&mut System, &Candidate, &Primal, &Face) -> bool,
     ) -> Option<bool> {
         if !opengams_native::precise::available() {
             return None;
@@ -494,7 +501,7 @@ mod tests {
             regularization: 0.,
         };
         let face = system.face(&c, &at);
-        Some(check(&system, &c, &at, &face))
+        Some(check(&mut system, &c, &at, &face))
     }
 
     #[test]
@@ -538,6 +545,27 @@ mod tests {
                 system.is_determined(c, at, face)
             });
             assert_eq!(found.unwrap_or(determined), determined, "{rest}");
+        }
+    }
+
+    #[test]
+    fn a_check_of_the_slopes_without_an_answer_is_named() {
+        // Every x is in every equation, which is too much for n = 400.
+        for (n, seconds, expected) in [
+            (40, 60., None),
+            (40, 0., Some(TIME)),
+            (400, 600., Some(LARGE)),
+        ] {
+            let source = format!(
+                "set i/1*{n}/; alias(i,j); variables z,x(i); equations o,a(i);
+                 x.l(i)=1; o.. z=e=0;
+                 a(i).. sum(j,(1+mod(ord(i)*ord(j),7))*(x(j)-1))+{n}*10*(x(i)-1)=e=0"
+            );
+            let same = at_levels(&source, |system, c, at, face| {
+                system.limit.seconds = seconds;
+                system.slopes_decide(&c.primal, at, face) && system.unchecked == expected
+            });
+            assert_ne!(same, Some(false), "{n} {seconds}");
         }
     }
 

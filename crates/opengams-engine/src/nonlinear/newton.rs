@@ -1123,6 +1123,7 @@ impl Equations<'_> {
         let steps = root.steps.saturating_add(system.iterations);
         let mut answer = super::solution(p, s, c, (2, 1), levels, steps).ok()?;
         answer.message = message(root.steps);
+        answer.unchecked = system.unchecked;
         Some(answer)
     }
 

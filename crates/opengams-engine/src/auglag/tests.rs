@@ -835,7 +835,7 @@ fn a_right_minimum_within_the_tolerances_is_no_saddle() {
 
 #[test]
 fn the_message_names_a_check_for_a_saddle_that_is_not_finished() {
-    let solve = |last: &str| {
+    let solve = |solver: &str, last: &str| {
         let out = crate::run(&crate::Job {
             source: format!(
                 "set i/1*2010/; set q(i)/1*4/; variables x(i),z; equation f;
@@ -843,16 +843,31 @@ fn the_message_names_a_check_for_a_saddle_that_is_not_finished() {
                  model m/f/; solve m using nlp min z;"
             ),
             options: crate::Options {
-                solver: Some("auglag".into()),
+                solver: Some(solver.into()),
                 output: crate::Output::Detailed,
+                listing: true,
                 ..Default::default()
             },
         });
         let r = &out["solves"][0];
         assert_eq!(r["model_status"], 2, "{last}: {}", r["report"]);
-        r["report"]["message"].as_str().unwrap().contains("saddle")
+        let named = |text: &serde_json::Value| {
+            let text = text.as_str().unwrap();
+            text.contains("saddle") && text.contains("more than 2,000 variables")
+        };
+        assert_eq!(named(&r["report"]["message"]), named(&out["listing"]));
+        named(&out["listing"])
     };
-    assert!(solve("sum(q,power(x(q),4))-3*sqr(x('3'))*sqr(x('4'))"));
-    // A strict minimum needs no search.
-    assert!(!solve("sum(q,sqr(x(q)-0.5))"));
+    // IPOPT leaves the saddle, but nobody searches beside this flat minimum.
+    let saddle = "sum(q,power(x(q),4))-3*sqr(x('3'))*sqr(x('4'))";
+    let flat = "sum(i,sqr(x(i)-x(i++1)))-sum(i$(not q(i)),x(i))+sqr(x('1')-x('3'))*sqr(x('4'))";
+    let mut solvers = vec![("auglag", saddle)];
+    if opengams_native::nonlinear::available() && opengams_native::precise::available() {
+        solvers.push(("ipopt", flat));
+    }
+    for (solver, open) in solvers {
+        assert!(solve(solver, open), "{solver}");
+        // A strict minimum needs no search.
+        assert!(!solve(solver, "sum(q,sqr(x(q)-0.5))"), "{solver}");
+    }
 }

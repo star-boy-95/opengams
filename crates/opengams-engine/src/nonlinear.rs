@@ -138,6 +138,8 @@ pub(crate) struct System {
     limit: Options,
     pub(crate) iterations: i32,
     disputed: bool,
+    /// Why the check for a saddle point is not finished at a confirmed point.
+    unchecked: Option<&'static str>,
     weak: bool,
     descent: bool,
     /// A restart beside the solver's point reached a better one.
@@ -249,6 +251,7 @@ impl System {
             limit,
             iterations: 0,
             disputed: false,
+            unchecked: None,
             weak: false,
             descent: false,
             improved: false,
@@ -559,6 +562,7 @@ impl System {
                 );
             }
             self.weak = false;
+            self.unchecked = None;
             let bounded = any_point_will_do(p, &c.primal)
                 || self
                     .dual_bound(p, c, &at.values, &at.jac)
@@ -1208,6 +1212,7 @@ fn optimize(
     if let Some((c, levels)) = dependent::separate(p, s, system, start) {
         let mut result = solution(p, s, c, (2, 1), levels, system.iterations)?;
         result.degenerate = system.weak;
+        result.unchecked = system.unchecked;
         return Ok(result);
     }
     let table = (!stops_early(p))
@@ -1288,6 +1293,7 @@ fn optimize(
             .and_then(|table| table.minimum(p, system, &[&c.primal, start]));
         if let Some((better, levels)) = other {
             c = better;
+            system.unchecked = None;
             (2, 1, levels)
         } else {
             verdict
@@ -1329,6 +1335,7 @@ fn optimize(
     let verdict = (model_status, solve_status);
     let mut result = solution(p, s, c, verdict, levels, system.iterations)?;
     result.degenerate = system.weak && model_status == 2;
+    result.unchecked = system.unchecked;
     result.rejected = system.descent && model_status != 2;
     Ok(result)
 }
