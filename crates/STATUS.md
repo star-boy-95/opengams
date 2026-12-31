@@ -259,7 +259,7 @@ Things that are easy to break and not obvious from one file:
     (`runs_off`): solutions meet there.
   - A verdict in the units of the model does not count if the objective is
     tiny there. All its slopes are below the tolerances.
-  Four more keep the search itself honest:
+  These keep the search itself honest:
   - It does not end while the levels still move and a step helps, however
     short: in a curved valley every step is as short as rounding.
   - What rounding can hide in the objective must be below 1e-6. Only the
@@ -270,15 +270,29 @@ Things that are easy to break and not obvious from one file:
   - Of several equally good points the first one stays (`Found::idle`). A
     level is kept only if its slope at the new point is 0 beside the terms
     of the slope. In balanced units a small slope looks like none.
+  - A row that only defines a quantity for a report has the price 0
+    (`without_price`). Solvers leave 1e-15 there, and units made of that
+    stop the search in climate models. The slope of the column must be a
+    number: one that vanishes at the optimum says nothing about the price.
+  - A search that shrinks its full steps only by a constant factor ends
+    after 40 of them (`ENDLESS`), and no second one starts.
+  - A point that no solver has accepted is not confirmed if the start of
+    the user is feasible and better (`falls_short`).
+  - If the exact point fails the check, but only defined quantities without
+    curvature differ from the accepted point, and by less than 1e-9, the
+    verdict stays with the exact point, provided `stated` holds there. A
+    cost that ends at 0 is such a quantity.
 - The order of the searches in `optimize`: IPOPT stops after 3000 iterations
   or 80 % of the time for `exact::proven` and the table search, and then
   repeats its path from the start. Going on from the interrupted point loses
-  its proof that a table is infeasible. Only quadratic models go on from
+  its proof that a table is infeasible. The iterations of the first path
+  do not count twice. Only quadratic models go on from
   there: a repeated path uses up their iterations. IPOPT also stops with
   `AT_ROUNDING` where levels of 1e10 have no more digits to meet a tolerance
   of 1e-9.
 - The sparse proof in own units comes before the dense search for descent,
-  which takes 20 s for 300 periods.
+  which takes 20 s for 300 periods. Above 2000 rows or columns no dense
+  search follows a regular end of the solver, so there is nothing to put off.
 - The check of a CNS lets a row with zero slopes pass by its absolute
   value. Before a start or a Newton point goes there, its residuals must be
   small relative to the slopes. Otherwise `sqr(x) =e= -1e-8` is solved at 0.
