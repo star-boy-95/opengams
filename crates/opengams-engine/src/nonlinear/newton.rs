@@ -698,12 +698,17 @@ pub(crate) fn unmet<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &
         })
     };
     // How far a point leaves its bounds shows the noise of the solver. Levels
-    // that close to a bound are on it.
+    // that close to a bound are on it. Beside a flow of 1e8 that noise can be
+    // more than all of a small quantity, so a bound other than 0 also needs
+    // its first digits.
     let sides = || p.cols.iter().zip(x);
     let noise = sides().fold(0f64, |a, (v, x)| a.max(v.lo - x).max(x - v.up));
     let on_bounds: Vec<_> = sides()
         .map(|(v, &x)| {
-            let near = |bound: f64| (x - bound).abs() <= 10. * noise;
+            let near = |bound: f64| {
+                let off = (x - bound).abs();
+                off <= 10. * noise && (bound == 0. || off <= 1e-3 * bound.abs())
+            };
             let low = near(v.lo).then_some(v.lo);
             low.or(near(v.up).then_some(v.up)).unwrap_or(x)
         })
@@ -1063,6 +1068,14 @@ pub(super) mod tests {
 
     /// The model `test` of a program.
     pub(in crate::nonlinear) fn problem(source: &str, kind: &str) -> crate::generate::Problem {
+        with_objective(source, kind, "").0
+    }
+
+    pub(in crate::nonlinear) fn with_objective(
+        source: &str,
+        kind: &str,
+        objective: &str,
+    ) -> (crate::generate::Problem, crate::ast::Solve) {
         let job = Job {
             source: source.into(),
             ..Job::default()
@@ -1075,10 +1088,41 @@ pub(super) mod tests {
             name: "test".into(),
             line: 1,
             kind: kind.into(),
-            objective: String::new(),
+            objective: objective.into(),
             maximize: false,
         };
-        crate::generate::generate(&rt, &solve).unwrap().0
+        (crate::generate::generate(&rt, &solve).unwrap().0, solve)
+    }
+
+    #[test]
+    fn the_noise_of_a_large_flow_does_not_excuse_a_small_quantity() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let p = with_objective(
+            "variables z,f,x,g; equations o,a,b; o.. z =e= sqr(f/1e8); f.lo=0; x.lo=0; x.up=1e-6; g.lo=0;
+             a.. f+g =e= 1e8; b.. x =e= 1e-6; model test /all/;",
+            "nlp",
+            "z",
+        )
+        .0;
+        let missed = |f: f64, x: f64| {
+            let at = |v: &crate::generate::Column| match &*v.name {
+                "f" => f,
+                "x" => x,
+                "z" => 0.,
+                _ => 1e8 - f,
+            };
+            let x: Vec<_> = p.cols.iter().map(at).collect();
+            super::unmet(&p, &x, &p.rows)
+        };
+        // Ten times the noise reaches from 0.9e-6 to the upper bound, but not
+        // to the lower one.
+        assert!(missed(-2e-8, 0.9e-6));
+        assert!(missed(-1e-6, 0.9e-6));
+        assert!(missed(-1e-6, 0.));
+        assert!(!missed(-1e-6, 1e-6));
+        assert!(!missed(-1e-6, 1e-6 * (1. - 1e-4)));
     }
 
     #[test]

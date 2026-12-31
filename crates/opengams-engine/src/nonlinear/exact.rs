@@ -817,7 +817,20 @@ impl Report {
         let problem = &system.problem;
         let count = problem.jacobian.len();
         let (mut here, mut aside) = (vec![0.; count], vec![0.; count]);
-        let other: Vec<_> = x.iter().map(|x| x + 1e-3 * x.abs()).collect();
+        // Each column moves by its own factor. A ratio stays the same if all
+        // of them grow alike, and is not constant.
+        let aside_of = |(j, &x): (usize, &f64)| {
+            let part = 1e-3 * (1. + (0.618 * j as f64).fract());
+            let (lo, up) = (problem.lower[j], problem.upper[j]);
+            if lo == up {
+                x
+            } else if x != 0. {
+                x + part * x.abs()
+            } else {
+                part.min(up).max(lo)
+            }
+        };
+        let other: Vec<_> = x.iter().enumerate().map(aside_of).collect();
         if !system.graph.jacobian(x, &mut here) || !system.graph.jacobian(&other, &mut aside) {
             return None;
         }
@@ -1751,6 +1764,25 @@ mod tests {
         let first = 519.78 * (3.7271e-7f64 / 0.4474).powi(2);
         let right = (x[1] / first - 1.).abs() < 1e-3;
         assert!(right || out["model_status"] != 2, "{out}");
+    }
+
+    #[test]
+    fn a_ratio_of_prices_is_no_constant_slope() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // q is defined by a relative price, r by a number.
+        let (p, s) = crate::nonlinear::newton::tests::with_objective(
+            "variables z,a,b,q,r; equations o,e,f; a.l=2; b.l=3; q.l=1; r.l=1; a.lo=1; b.lo=1;
+             o.. z =e= sqr(a-2)+sqr(b-3); e.. q*a/b =e= a; f.. 3*r =e= a*b; model test/all/;",
+            "nlp",
+            "z",
+        );
+        let x: Vec<_> = p.cols.iter().map(|v| v.initial).collect();
+        let mut system = super::System::new(&p, &s).unwrap();
+        let report = super::Report::new(&mut system, &x).unwrap();
+        let names: Vec<_> = report.each().map(|(_, j, _)| &*p.cols[j].name).collect();
+        assert_eq!(names, ["r"]);
     }
 
     /// Stocks above what is needed cost nothing, so the start may stay.
