@@ -10,6 +10,17 @@ const STEPS: usize = 8;
 /// halves the distance. More steps are worth it as long as they do so.
 const HALVINGS: usize = 40;
 
+/// How to go back to the equations.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Care {
+    Ordinary,
+    /// Rows that are repeated in other words are parallel up to rounding.
+    /// What little remains between them would push the point along the very
+    /// direction that is tried. So correct only within the rank that also
+    /// defines the tangent directions, and take more steps.
+    Parallel,
+}
+
 pub(super) struct Path<'a> {
     pub active: &'a [bool],
     pub pinned: &'a [bool],
@@ -39,41 +50,24 @@ impl System {
         (slots.next().is_none() && p.row_lower[i] == p.row_upper[i] && k != 0.).then_some((i, j, k))
     }
 
-    /// Rows that are repeated in other words are parallel up to rounding.
-    /// What little remains between them would push the point along the very
-    /// direction that is tried. So first correct within the rank that also
-    /// defines the tangent directions.
     pub(super) fn restore(
-        &mut self,
-        x: Vec<f64>,
-        face: &Face,
-        path: &Path<'_>,
-        objective: Option<(usize, usize, f64)>,
-        c: &Candidate,
-    ) -> Result<Option<Vec<f64>>> {
-        let eps = f64::EPSILON * x.len().max(face.active.len()) as f64;
-        for cutoff in [eps.sqrt(), eps] {
-            let found = self.corrected(x.clone(), face, path, objective, c, cutoff)?;
-            if found.is_some() {
-                return Ok(found);
-            }
-        }
-        Ok(None)
-    }
-
-    fn corrected(
         &mut self,
         mut x: Vec<f64>,
         face: &Face,
         path: &Path<'_>,
         objective: Option<(usize, usize, f64)>,
         c: &Candidate,
-        cutoff: f64,
+        care: Care,
     ) -> Result<Option<Vec<f64>>> {
         self.clip(&mut x);
         let n = x.len();
+        let eps = f64::EPSILON * n.max(face.active.len()) as f64;
         let mut last = f64::INFINITY;
-        for round in 0..HALVINGS {
+        for round in 0..if care == Care::Parallel {
+            HALVINGS
+        } else {
+            STEPS
+        } {
             self.time_left()?;
             let Ok(values) = self.residuals(&x) else {
                 return Ok(None);
@@ -166,8 +160,11 @@ impl System {
                 return Ok(None);
             }
             last = old;
-            let mut delta = dense::least_squares_within(matrix, error, n, cutoff)
-                .map_err(|why| self.dense(why))?;
+            let delta = match care {
+                Care::Ordinary => dense::least_squares(matrix, error, n),
+                Care::Parallel => dense::least_squares_within(matrix, error, n, eps.sqrt()),
+            };
+            let mut delta = delta.map_err(|why| self.dense(why))?;
             for (d, s) in delta.iter_mut().zip(&face.scale) {
                 *d *= s;
             }
