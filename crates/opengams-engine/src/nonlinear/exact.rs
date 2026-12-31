@@ -532,7 +532,8 @@ impl Search<'_> {
     /// Whether a level that no other row holds back runs off. An asymptote has
     /// no optimum, but far out rounding hides its slope or gives it any sign.
     /// An optimum draws a larger level back, from many distances in a row.
-    fn climbs(&mut self, at: &Point, k: &Matrix, gone: &[bool]) -> bool {
+    fn climbs(&mut self, at: &Point, k: &Matrix, gone: &[bool], nothing: &[bool]) -> bool {
+        let held = self.determined(at, k, nothing);
         let problem = &self.system.problem;
         let mut rows = vec![0; at.x.len()];
         for (&[i, j], g) in problem.jacobian.iter().zip(&at.jacobian) {
@@ -542,7 +543,7 @@ impl Search<'_> {
         for (&j, gone) in k.columns.iter().zip(gone) {
             let most = 2. * at.x[j];
             let inside = problem.lower[j] < most && most < problem.upper[j];
-            if j == 0 || *gone || rows[j] > 1 || !inside {
+            if j == 0 || *gone || rows[j] > 1 || held[j] || !inside {
                 continue;
             }
             let from = self.origin[j];
@@ -558,6 +559,52 @@ impl Search<'_> {
             && doubtful
                 .iter()
                 .any(|one| !self.not_drawn_back(at, &[*one]).is_empty())
+    }
+
+    /// Levels that only equations without a price determine. They count nowhere
+    /// else and gain nothing. Of those that share such rows there are at most
+    /// as many as rows: behind an asymptote one row would have to hold two.
+    fn determined(&self, at: &Point, k: &Matrix, nothing: &[bool]) -> Vec<bool> {
+        let problem = &self.system.problem;
+        let mut alone = vec![false; at.x.len()];
+        for &j in &k.columns {
+            alone[j] = j != 0;
+        }
+        let mut free = vec![Vec::new(); at.prices.len()];
+        for (&[i, j], g) in problem.jacobian.iter().zip(&at.jacobian) {
+            let (i, j) = (i as usize, j as usize);
+            if !nothing[i] && g * at.prices[i] != 0. {
+                alone[j] = false;
+            } else if self.tight[i] && *g != 0. {
+                free[i].push(j);
+            }
+        }
+        fn root(of: &mut [usize], mut j: usize) -> usize {
+            while of[j] != j {
+                of[j] = of[of[j]];
+                j = of[j];
+            }
+            j
+        }
+        let mut of: Vec<_> = (0..at.x.len()).collect();
+        for row in &mut free {
+            row.retain(|j| alone[*j]);
+            for pair in row.windows(2) {
+                let (a, b) = (root(&mut of, pair[0]), root(&mut of, pair[1]));
+                of[a] = b;
+            }
+        }
+        let mut spare = vec![0i64; at.x.len()];
+        for row in &free {
+            if let Some(j) = row.first() {
+                spare[root(&mut of, *j)] += 1;
+            }
+        }
+        for j in (0..at.x.len()).filter(|j| alone[*j]) {
+            spare[root(&mut of, j)] -= 1;
+        }
+        let held = |j: usize| alone[j] && spare[root(&mut of, j)] >= 0;
+        (0..at.x.len()).map(held).collect()
     }
 
     /// Those of the levels that nothing draws back where they are larger. One
@@ -700,7 +747,7 @@ impl Search<'_> {
                 let nothing = self.worthless(&at, &k, &gone);
                 if factors.negative != k.rows.len()
                     || self.runs_off(&at, &k, &step, &noise, &nothing)
-                    || self.climbs(&at, &k, &gone)
+                    || self.climbs(&at, &k, &gone, &nothing)
                 {
                     return None;
                 }
@@ -2563,6 +2610,26 @@ mod tests {
         assert!((least[1] / least[0] - 1.).abs() < 1e-6, "{least:?}");
     }
 
+    /// The last rate stands in one equation only, and that has no price.
+    #[test]
+    fn a_rate_that_only_an_equation_determines_is_no_asymptote() {
+        for unit in [1., 1e-4] {
+            let source = format!(
+                "Set t/1*3/; Parameter rn(t);
+                 rn(t)={unit:e}*(1-1.673739216141195*0.6602665071266978**(ord(t)-1));
+                 Variables x(t),p(t),i(t),loss; Equations is(t),pc(t),obj;
+                 i.lo(t)=-0.2*{unit:e}; i.l(t)=5*{unit:e};
+                 is(t).. x(t)=e=x(t+1)-(i(t)-p(t+1)-rn(t)); pc(t).. p(t)=e=0.9*p(t+1)+0.02*x(t);
+                 obj.. loss=e=sum(t,0.9**(ord(t)-1)*(sqr(p(t))+sqr(x(t))));
+                 Model m/all/; Solve m using qcp minimizing loss;"
+            );
+            let Some(s) = solve(&source) else { return };
+            assert_eq!(s["model_status"], 2, "{unit:e}: {s}");
+            let loss = s["objective"].as_f64().unwrap() / unit / unit;
+            assert!((loss - 0.116_306_7).abs() < 1e-6, "{unit:e}: {s}");
+        }
+    }
+
     /// A level a little below its bound is behind the pole of 1/x, where the
     /// objective looks better than it can be.
     #[test]
@@ -2613,6 +2680,12 @@ mod tests {
                 assert_ne!(s["model_status"], 2, "{solver}: {s}");
             }
         }
+        // Out there neither row has a slope left, and one cannot hold both.
+        let source = "Positive Variable x; Variables z,w; Equations f,g; w.l=1; x.l=100;
+            g.. w=e=(1+x)**0.3; f.. z=e=1e6*w/(1+1e-9*w); Model m/all/;
+            Solve m using nlp maximizing z;";
+        let Some(s) = solve(source) else { return };
+        assert_ne!(s["model_status"], 2, "{s}");
     }
 
     /// Prices that grow without limit belong to no optimum. The rows
