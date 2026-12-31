@@ -2,6 +2,10 @@
 //! `--gams-arg optcr=0.05`. None of them may be dropped silently.
 use crate::error::{Diagnostic, Result};
 use crate::source::modes::Mode;
+use serde::de::{Deserializer, MapAccess, Visitor};
+use std::collections::BTreeMap;
+
+type Read<E, T = Option<BTreeMap<String, String>>> = std::result::Result<T, E>;
 
 /// Options that the option statement knows too; they hold from the start
 /// of the run until the program sets another value.
@@ -141,6 +145,47 @@ fn option(name: &str) -> Option<String> {
 /// The same with one name for both that it may have.
 pub(super) fn key(name: &str) -> Option<String> {
     option(name).map(|name| canonical(&name).to_owned())
+}
+
+/// Read the options in their order: "If an option is specified repeatedly,
+/// the last specification sets the option", under whichever of its names.
+pub(crate) fn read<'de, D: Deserializer<'de>>(input: D) -> Read<D::Error> {
+    struct Last;
+    impl<'de> Visitor<'de> for Last {
+        type Value = BTreeMap<String, String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of options")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Read<A::Error, Self::Value> {
+            let mut last = BTreeMap::new();
+            while let Some((name, value)) = map.next_entry::<String, String>()? {
+                let same = |other: &str| match (key(&name), key(other)) {
+                    (None, None) => name.eq_ignore_ascii_case(other),
+                    (one, two) => one == two,
+                };
+                last.retain(|other: &String, _| !same(other));
+                last.insert(name, value);
+            }
+            Ok(last)
+        }
+    }
+    struct Given;
+    impl<'de> Visitor<'de> for Given {
+        type Value = Option<BTreeMap<String, String>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of options or null")
+        }
+        fn visit_none<E>(self) -> Read<E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> Read<E> {
+            Ok(None)
+        }
+        fn visit_some<D: Deserializer<'de>>(self, input: D) -> Read<D::Error> {
+            input.deserialize_map(Last).map(Some)
+        }
+    }
+    input.deserialize_option(Given)
 }
 
 /// The value that the call gives to an option, by either name.

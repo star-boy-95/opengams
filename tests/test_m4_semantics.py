@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 from opengams import _backend, run_gams
+from opengams.cli import _parse_gams_args
 from opengams.errors import EvaluationError, NotSupportedError, OpenGAMSError, ParseError
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.model import NA, UNDF, GdxSymbol, is_eps, is_na
@@ -1553,6 +1554,28 @@ class CommandLineOptions(unittest.TestCase):
                         run_gams(model.format(text), gams_args=args)
                 else:
                     run_gams(model.format(text), gams_args=args)
+
+    def test_the_last_of_two_counts(self):
+        """"If an option is specified repeatedly, the last specification sets the option", by whichever name."""
+        def shown(name, *pairs):
+            options = _parse_gams_args([f"{key}={value}" for key, value in pairs])
+            return run_gams(f"scalar r; r = %gams.{name}%;", gams_args=options).params["r"].get(())
+
+        for name, one, two in (("user1", "user1", "u1"), ("pw", "pw", "pageWidth"), ("pageWidth", "-pw", "pw")):
+            for first, second in ((one, two), (two, one)):
+                with self.subTest(name=name, first=first):
+                    self.assertEqual(shown(name, (first, 77), (second, 99)), 99)
+        self.assertEqual(shown("user1", ("user1", 7), ("u1", 12), ("user1", 9)), 9)
+        double = _parse_gams_args(["--N=5", "--n=6"])
+        self.assertEqual(run_gams("scalar r / %n% /;", gams_args=double).params["r"].get(()), 6)
+        if RUST:
+            for args in (["optcr=0.9", "-optcr=0.02"], ["-optcr=0.9", "optcr=0.02"]):
+                with self.subTest(args=args):
+                    self.assertEqual(self.values(_parse_gams_args(args))[0][0], 0.02)
+            loop = "scalar n /0/; while(n < 5, n = n + 1);"
+            self.assertEqual(run_gams(loop, gams_args=_parse_gams_args(["forlim=2", "-forlim=6"])).params["n"].get(()), 5)
+            with self.assertRaisesRegex(OpenGAMSError, "(?i)forlim"):
+                run_gams(loop, gams_args=_parse_gams_args(["-forlim=6", "forlim=2"]))
 
     def test_without_effect(self):
         self.assertIn("gdx=all.gdx has no effect in OpenGAMS; use --ogdx all.gdx", self.values({"gdx": "all.gdx"})[1])

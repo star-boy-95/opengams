@@ -90,6 +90,7 @@ def _parse_gams_args(raw_args: Optional[list[str]]) -> dict[str, str]:
         name, sep, value = item.partition("=")
         if not sep or not name.lstrip("-").strip():
             raise OpenGAMSError(f"Invalid --gams-arg format {item!r}; expected option=value or --name=value")
+        args.pop(name.strip(), None)  # the last of several counts, also among the names of one option
         args[name.strip()] = value
     return args
 
@@ -97,7 +98,7 @@ def _parse_gams_args(raw_args: Optional[list[str]]) -> dict[str, str]:
 def _source_options(args: argparse.Namespace, path: Path) -> dict[str, Any]:
     """Preprocessor options shared by run, check and export."""
     gams_args = _parse_gams_args(args.gams_arg)
-    base_dir = Path(next((v for k, v in gams_args.items() if k.lower() == "curdir"), path.parent)).resolve()
+    base_dir = Path(next((v for k, v in reversed(gams_args.items()) if k.lower() == "curdir"), path.parent)).resolve()
     model = path.parent.resolve() / path.name  # a link keeps its own name
     return {
         "base_dir": str(base_dir),

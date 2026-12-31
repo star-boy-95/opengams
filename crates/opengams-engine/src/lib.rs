@@ -124,6 +124,8 @@ pub struct Options {
     /// Shows messages at once. The result then has no `messages`.
     #[serde(skip)]
     pub listener: Option<std::rc::Rc<dyn log::Listener>>,
+    /// The last of two that set the same option counts.
+    #[serde(deserialize_with = "source::call::read")]
     pub gams_args: Option<std::collections::BTreeMap<String, String>>,
     pub solver: Option<String>,
     /// Lower-case names of solvers that only the host has installed. A solve

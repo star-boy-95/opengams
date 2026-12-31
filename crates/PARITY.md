@@ -60,9 +60,13 @@ Since 0.8.0 new language features are only in the Rust engine, which
 follows the public GAMS documentation where Python 0.7.3 does not. A
 comparison with Python 0.7.3 therefore shows these intended differences:
 
-- Equations in which every variable cancels are left out of the model.
-- The whole program is checked before its first statement runs, so a mistake
-  in a branch that never runs is an error, and an error can come earlier.
+- Equations in which every variable cancels are left out of the model. One
+  that its constants do not meet exactly stays if it is off by more than
+  1e-6 or `tolInfeas`; a smaller difference gives a warning.
+- Equations, assignments, names and solves are checked before the first
+  statement runs, so many mistakes are found earlier and also in a branch
+  that never runs. Names in `display`, `put` and `execute_unload` are still
+  checked only when the statement runs.
 - Fixed variables end at their fixed value, now in both engines.
 - `.scale` of a discrete variable is an error, and so is `not` of NA or UNDF.
 - Error messages that say what to write instead, and more notices.

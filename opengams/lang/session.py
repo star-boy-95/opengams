@@ -92,7 +92,7 @@ class Runtime:
 
     def _call_option(self, default: float, least: float, most: float, *names: str) -> float:
         """A number given on the command line (GAMS call options); outside its range, the default counts."""
-        for key, value in (self.gams_args or {}).items():
+        for key, value in reversed(list((self.gams_args or {}).items())):  # the last one counts
             if not key.startswith("--") and key.lstrip("-").lower() in names:
                 with suppress(ValueError):
                     if least <= float(value) <= most:

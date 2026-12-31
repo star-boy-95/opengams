@@ -74,7 +74,8 @@ _UNSUPPORTED = frozenset(
     "version xsave".split()
 )
 # Other names of GAMS call options, with the one used here.
-_LONG_NAMES = {"workdir": "wdir", "sd": "scrdir", "ldir": "libincdir", **{f"u{n}": f"user{n}" for n in range(1, 6)}}
+_LONG_NAMES = {"workdir": "wdir", "sd": "scrdir", "ldir": "libincdir", "pagewidth": "pw", "pagesize": "ps",
+               "logoption": "lo", "logfile": "lf", **{f"u{n}": f"user{n}" for n in range(1, 6)}}
 # GAMS call options that are empty unless given; any other unset %gams.x% is an error.
 _EMPTY_GAMS_OPTIONS = frozenset(
     "docfile gdx restart save user1 user2 user3 user4 user5 lp mip rmip nlp dnlp cns mcp qcp miqcp "
