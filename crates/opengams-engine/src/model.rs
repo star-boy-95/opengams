@@ -8,6 +8,7 @@ mod selection;
 use crate::arithmetic::number;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
+use crate::fields::MARGINAL;
 use crate::runtime::Runtime;
 use crate::source::Mode;
 pub(crate) use selection::Solver;
@@ -434,6 +435,7 @@ impl Runtime<'_> {
             ));
         }
         self.solve_notices(&stmt.name, &p);
+        p.searched = self.searched(stmt, &p);
         let ask = self.options.callbacks.solve && !self.check_only;
         let link = p.options.get("solvelink").copied().unwrap_or(2.) as u8;
         let solver = self.select_solver(stmt);
@@ -482,6 +484,23 @@ impl Runtime<'_> {
         self.accept(stmt, &p, &result, observed, true, sequence)
     }
 
+    /// Whether the last solve of this complementarity problem ended with an
+    /// equation that did not hold, and its column still starts at the bound.
+    fn searched(&self, stmt: &Solve, p: &crate::generate::Problem) -> bool {
+        let model = self.models.list.get(&stmt.name);
+        let count = model.and_then(|m| m.results.get("numredef"));
+        stmt.kind == "mcp"
+            && count.is_some_and(|&n| n > 0.)
+            && p.rows.iter().filter(|r| r.sense == "e").any(|r| {
+                r.pair.is_some_and(|j| {
+                    let v = &p.cols[j];
+                    let bound = v.initial == v.lo || v.initial == v.up;
+                    let slack = || self.vars.get(&v.name).map(|f| f.get(MARGINAL, &v.key));
+                    v.lo != v.up && bound && slack().is_some_and(|m| m.abs() > 1e-6)
+                })
+            })
+    }
+
     pub(crate) fn submitted(&mut self, stmt: &Solve, handle: f64, sequence: f64) -> Result<()> {
         let model = self
             .models
@@ -508,6 +527,8 @@ impl Solver {
         #[cfg(feature = "native")]
         let result = {
             let first = f64::from(result.iterations);
+            // A stand-in for a solver that is not there is our own choice.
+            let named = requested != "auto" && !stand_in;
             // A second search gets what the first left of the limits.
             let rest = |q: &crate::generate::Problem| {
                 let mut q = q.clone();
@@ -528,7 +549,7 @@ impl Solver {
             let again = |q: &crate::generate::Problem| {
                 self.search(stmt, &rest(q)?, requested, stand_in).ok()
             };
-            let result = crate::nonlinear::level::settled(p, stmt, result, &again);
+            let result = crate::nonlinear::level::settled(p, stmt, result, named, &again);
             crate::nonlinear::redefined::settled(p, stmt, result, &rest)
         };
         Ok(result)

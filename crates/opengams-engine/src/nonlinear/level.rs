@@ -766,12 +766,41 @@ pub(super) fn logarithmic(p: &Problem, s: &Solve, start: &[f64]) -> Option<(Vec<
     Some((y, steps))
 }
 
+/// Whether nearly all columns kept the size of their start. Then a few
+/// small values, as in one sector of many, are no collapse of the model,
+/// and a solution costs nothing more.
+fn steady(p: &Problem, start: &[f64], x: &[f64]) -> bool {
+    let taken = |&j: &usize| free(p, j) && start[j] != 0.;
+    let fell = |&j: &usize| x[j].abs() * 10. < start[j].abs();
+    let all = (0..x.len()).filter(taken).count();
+    10 * (0..x.len()).filter(taken).filter(fell).count() <= all
+}
+
+/// Whether a point with small values is only rounded: the exact solution
+/// beside it has values of the same size.
+fn beside(p: &Problem, s: &Solve, start: &[f64], x: &[f64]) -> bool {
+    root(p, s, x.to_vec()).is_some_and(|(y, _)| {
+        let near = |(x, y): (&f64, &f64)| {
+            let ratio = y / x;
+            x == y || (0.5..=2.).contains(&ratio)
+        };
+        let fell = |j: usize| x[j].abs() * 10. < start[j].abs();
+        let mut pairs = x.iter().zip(&y).enumerate();
+        pairs.all(|(j, pair)| !fell(j) || near(pair))
+            && accepted(p, s, &y)
+            && !shrunk(p, s, start, &y)
+    })
+}
+
 /// A solution away from 0, where the search ended at values that are too
 /// small for the check. Without one, no verdict, unless 0 is a solution.
 fn away(p: &Problem, s: &Solve, first: Solution, start: &[f64], search: Search) -> Solution {
     let x = &first.primal;
+    if solved(&first) && steady(p, start, x) {
+        return first;
+    }
     let shrunk = empty(p, s, start, x);
-    if !shrunk && solved(&first) {
+    if solved(&first) && (!shrunk || beside(p, s, start, x)) {
         return first;
     }
     let good = |y: &[f64]| {
@@ -857,7 +886,27 @@ type Search<'a> = &'a dyn Fn(&Problem) -> Option<Solution>;
 /// The same answer at the level of the start, if the equations leave the
 /// level open and the search ended near 0. Without a solution there, no
 /// verdict.
-pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution {
+///
+/// Where the user has named the solver, only its solutions are checked.
+/// Without one, there is no other search.
+pub(crate) fn settled(
+    p: &Problem,
+    s: &Solve,
+    first: Solution,
+    named: bool,
+    search: Search,
+) -> Solution {
+    if named && !solved(&first) {
+        return first;
+    }
+    let mut found = checked(p, s, first, search);
+    if named && !solved(&found) {
+        found.message += " The default solver would search further.";
+    }
+    found
+}
+
+fn checked(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution {
     let kind = s.kind.as_str();
     let square = matches!(kind, "mcp" | "cns") || constant_objective(p).is_some();
     // A search that ends there without a verdict has missed the solution.
@@ -1171,6 +1220,63 @@ mod tests {
         for (status, x) in values(source) {
             assert_eq!(status, 1, "{x:?}");
             assert!(x.iter().any(|l| (l - 0.025).abs() < 1e-6), "{x:?}");
+        }
+    }
+
+    #[test]
+    fn a_small_sector_costs_a_solved_economy_nothing() {
+        // The output of one sector of 30 falls 1,000-fold in the second year.
+        let source = "
+            set i /i1*i30/, t /1*2/;
+            alias(i,j);
+            parameter a(i),b(i),io(i,j),A(i),cap(i);
+            scalar b0,Ls/100/,Ks/100/;
+            a(i)=uniform(.3,.7);
+            b(i)=uniform(.5,1.5);
+            b('i1')=1e-06;
+            b(i)=b(i)/sum(j,b(j));
+            b0=b('i1');
+            io(i,j)=uniform(0,1)*.4/30;
+            io('i1',j)=0;
+            A(i)=1;
+            variables P(i),X(i),L(i),K(i),W,R,Y;
+            P.lo(i)=1e-9;
+            X.lo(i)=1e-15;
+            L.lo(i)=1e-15;
+            K.lo(i)=1e-15;
+            W.lo=1e-6;
+            R.lo=1e-6;
+            equations prod(i),dl(i),dk(i),mkt(i),mk,inc,num;
+            prod(i).. X(i) =e= A(i)*L(i)**a(i)*K(i)**(1-a(i));
+            dl(i).. W*L(i) =e= a(i)*(P(i)-sum(j,io(j,i)*P(j)))*X(i);
+            dk(i).. R*K(i) =e= (1-a(i))*(P(i)-sum(j,io(j,i)*P(j)))*X(i);
+            mkt(i).. X(i)*P(i) =e= b(i)*Y+P(i)*sum(j,io(i,j)*X(j));
+            mk.. Ks =e= sum(i,K(i));
+            inc.. Y =e= W*Ls+R*Ks;
+            num.. W =e= 1;
+            P.l(i)=2;
+            X.l(i)=100/30;
+            L.l(i)=50/30;
+            K.l(i)=50/30;
+            X.l('i1')=1e-06*2;
+            L.l('i1')=1e-06;
+            K.l('i1')=1e-06;
+            W.l=1;
+            R.l=1;
+            Y.l=200;
+            model m/all/;
+            option limrow=0, limcol=0;
+            m.solprint=2;
+            parameter res(t,*);
+            loop(t, Ls=100*1.01**ord(t);
+            b('i1')=b0*(1$(mod(ord(t),2)=1)+0.001$(mod(ord(t),2)=0));
+            solve m using cns;
+            res(t,'ms')=m.modelstat;
+            res(t,'x1')=X.l('i1');
+            res(t,'R')=R.l;);";
+        let solves = solves(source);
+        for s in &solves {
+            assert_eq!(s["model_status_code"], 16, "{s}");
         }
     }
 

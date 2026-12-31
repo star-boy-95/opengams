@@ -6,6 +6,7 @@
 //! equation misses by any amount. Such an answer is right, and a floor can
 //! be meant. So the search only looks once more, from the start, and the
 //! first solution stays unless the second one exists and passes all checks.
+//! A loop over years does not look again where the last year found none.
 use super::{complementarity, level, newton};
 use crate::ast::Solve;
 use crate::generate::{Problem, Row};
@@ -56,6 +57,7 @@ pub(crate) fn settled(
     rest: &dyn Fn(&Problem) -> Option<Problem>,
 ) -> Solution {
     if s.kind != "mcp"
+        || p.searched
         || (first.model_status, first.solve_status) != (1, 1)
         || !open(p, &first.reduced)
         || !opengams_native::precise::available()
@@ -223,6 +225,29 @@ mod tests {
         assert_eq!(s["redefined"], serde_json::json!([0]));
         let message = s["report"]["message"].as_str().unwrap();
         assert!(message.contains("(REDEF): labour with w"), "{message}");
+    }
+
+    #[test]
+    fn a_loop_over_years_looks_only_once() {
+        // The second solve starts from the result of the first.
+        let source = "variables w,l,y; equations foc,pr,mk; foc.. w*l =e= 0.5*y;
+            pr.. y =e= 0.6324555320336758*l**0.5; mk.. 0.06 =e= l;
+            w.lo=2; w.l=2.5; l.l=0.02; y.l=0.08; scalar n1,i1,n2,i2,n3;
+            model m/foc.l,pr.y,mk.w/;
+            solve m using mcp; n1=m.numredef; i1=m.iterusd;
+            solve m using mcp; n2=m.numredef; i2=m.iterusd;
+            mk.m=0; w.m=0; l.l=0.02; w.l=2.5;
+            solve m using mcp; n3=m.numredef;
+            abort$(n1<>1 or n2<>1 or n3<>1) 'a floor that is meant';
+            abort$(i2>=i1) 'the second search again', i1, i2;";
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out = run(&Job {
+            source: source.into(),
+            ..Job::default()
+        });
+        assert!(out["error"].is_null(), "{}", out["error"]);
     }
 
     #[test]
