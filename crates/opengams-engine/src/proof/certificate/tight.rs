@@ -11,7 +11,7 @@ use crate::generate::Problem;
 use std::collections::{BTreeSet, HashMap};
 
 /// Updates of single coefficients.
-const WORK: usize = 400_000_000;
+const WORK: usize = 4_000_000_000;
 /// A slope determines a level if its error is this much smaller, so that
 /// the level is right to about six digits.
 const DIGITS: f64 = 1e6;
