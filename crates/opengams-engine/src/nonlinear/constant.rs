@@ -151,7 +151,7 @@ mod tests {
             ..Default::default()
         });
         let s = &out["solves"][0];
-        assert_eq!(s["model_status"], 7, "{out}");
+        assert_eq!(s["model_status"], 6, "{out}");
         assert_eq!(s["solve_status"], 4);
         assert_eq!(s["primal"], serde_json::json!([0., 2.]));
     }

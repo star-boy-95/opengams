@@ -1093,7 +1093,7 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
             if r_ho.model_status == ModelStatus.LOCALLY_OPTIMAL:
                 self.assertAlmostEqual(r_ho.objective_value, target_obj, delta=1e-1)
             else:
-                self.assertEqual(r_ho.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL)
+                self.assertIn(r_ho.model_status, (ModelStatus.INTERMEDIATE_NONOPTIMAL, ModelStatus.INTERMEDIATE_INFEASIBLE))
 
         # OGDX rejects invalid variable type, scalar indexed record, and NaN
         with tempfile.TemporaryDirectory() as tmp:

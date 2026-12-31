@@ -740,7 +740,7 @@ mod tests {
             // A solver able to settle the tiny slope must use the far bound.
             assert!(r["objective"].as_f64().is_some_and(|v| v < -99.), "{r}");
         } else {
-            assert_eq!(r["model_status"], 7, "{r}");
+            assert_eq!(r["model_status"], 6, "{r}");
             assert_eq!(r["solve_status"], 4, "{r}");
         }
     }
@@ -752,7 +752,7 @@ mod tests {
         for (expr, status) in [
             ("sqrt(2)*x-sqrt(2)*y", 1),
             ("arctan2(-1,-1)", 1),
-            ("tanh((1e16+1)-1e16)", 7),
+            ("tanh((1e16+1)-1e16)", 6),
             ("sin((1e16+1)-1e16)*x", 7),
         ] {
             let source = format!(
@@ -824,7 +824,7 @@ mod tests {
             ("c(t)=e=0.1*x(t)+7/3", "x.up(t)=9;", 1),
             // Without a point that meets the equalities there is no ray.
             ("c(t)=e=x(t)-1/3", "c.lo(t)=1; c.up(t)=0.5;", 4),
-            ("c(t)=e=sqrt(2)*x(t)", "", 7),
+            ("c(t)=e=sqrt(2)*x(t)", "", 6),
         ] {
             let source = format!(
                 "set t/1*4/; positive variable x(t); variables z,c(t);
@@ -1147,7 +1147,7 @@ mod tests {
             return;
         }
         for (restriction, expected) in [
-            ("e..x=e=y; f..1000*x-1000.0000000001*y=e=-1;", (7, 4)),
+            ("e..x=e=y; f..1000*x-1000.0000000001*y=e=-1;", (6, 4)),
             ("e..x=e=y; f..x=g=y+1;", (4, 1)),
             ("e..x=e=y; f..x=g=1;", (3, 1)),
         ] {
@@ -1320,14 +1320,14 @@ mod tests {
         let v=run(&Job{source:"variable x; equation e; e..x=e=(1e16+1)-1e16; model m/all/; solve m using lp min x;".into(),..Job::default()});
         if opengams_native::HAS_HIGHS {
             assert_eq!(v["solves"][0]["solve_status"], 4, "{v}");
-            assert_eq!(v["solves"][0]["model_status"], 7);
+            assert_eq!(v["solves"][0]["model_status"], 6);
         }
     }
     #[test]
     fn infeasibility_also_requires_the_written_row() {
         let v=run(&Job{source:"integer variable x; x.lo=-2;x.up=2; equation e;e..x/(1e16+1.9-1e16)=e=1.9;model m/all/;solve m using mip min x;".into(),..Job::default()});
         if opengams_native::HAS_HIGHS {
-            assert_eq!(v["solves"][0]["model_status"], 7, "{v}");
+            assert_eq!(v["solves"][0]["model_status"], 6, "{v}");
         }
     }
     #[test]

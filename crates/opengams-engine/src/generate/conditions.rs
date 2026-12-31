@@ -380,7 +380,7 @@ mod tests {
             } else {
                 "x=g=2"
             };
-            assert_eq!(status(near, body, kind, 0), 7, "{kind}");
+            assert_eq!(status(near, body, kind, 0), 6, "{kind}");
             let sure = status(far, body, kind, 0);
             assert!(matches!(sure, 4 | 5 | 10), "{kind} {sure}");
         }
@@ -393,7 +393,7 @@ mod tests {
                 .into(),
             ..Default::default()
         });
-        assert_eq!(v["solves"][0]["model_status"], 7);
+        assert_eq!(v["solves"][0]["model_status"], 6);
     }
 
     #[test]

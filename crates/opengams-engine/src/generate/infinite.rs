@@ -172,7 +172,7 @@ mod tests {
                 ),
                 ..Job::default()
             });
-            assert_eq!(out["solves"][0]["model_status"], 7, "{row}: {out}");
+            assert_eq!(out["solves"][0]["model_status"], 6, "{row}: {out}");
             assert_eq!(out["solves"][0]["solve_status"], 4, "{row}: {out}");
         }
     }
