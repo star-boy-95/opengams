@@ -80,7 +80,7 @@ impl System {
             .iter()
             .copied()
             .chain((0..size).map(|i| (i, i, diagonal(i))));
-        let factors = inertia::factor(size, all, || self.remaining() == 0.)?;
+        let factors = inertia::factor(size, all, |_| self.remaining() == 0.)?;
         let mut rhs = vec![0.; n];
         rhs.extend(at.rows.iter().map(|v| -v));
         let mut step = factors.solve(rhs.clone());
@@ -182,7 +182,7 @@ pub(super) fn refined(
     p: &Problem,
     s: &Solve,
     first: Solution,
-    (row, price): (usize, f64),
+    (row, price): (Option<usize>, f64),
     seconds: f64,
 ) -> Solution {
     let Ok(mut system) = System::new(p, s) else {

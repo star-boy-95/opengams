@@ -332,6 +332,7 @@ class SolveResult:
     message: str = ""
     degenerate: bool = False  # a local optimum with directions of no clear curvature, along which descent was only sampled
     rejected: bool = False  # a descent check ruled this point out, even if another check is inconclusive
+    redefined: list[int] = field(default_factory=list)  # rows of an MCP that do not hold, because the variable is at a bound
 
     @property
     def is_optimal(self) -> bool:
@@ -351,6 +352,19 @@ class SolveResult:
             ModelStatus.INTEGER_SOLUTION,
             ModelStatus.SOLVED,
         ) and bool(self.primal)
+
+
+def redefined_rows(problem: OptimizationProblem, result: SolveResult) -> list[int]:
+    """Rows of a solved MCP that hold as complementarity, but not as the =e=, =g= or =l= they are written with."""
+    if problem.problem_type != ProblemType.MCP or not result.has_feasible_solution:
+        return []
+    out = []
+    for eq in problem.equations:
+        if eq.pair_col >= 0:
+            slack = result.reduced_costs[eq.pair_col]
+            if {EqSense.EQ: abs(slack), EqSense.GE: -slack, EqSense.LE: slack}.get(eq.sense, 0) > 1e-6:
+                out.append(eq.row)
+    return out
 
 
 def is_finite(x: float) -> bool:

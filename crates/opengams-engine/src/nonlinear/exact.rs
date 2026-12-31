@@ -277,7 +277,7 @@ impl Matrix {
         let n = self.columns.len();
         let size = n + self.rows.len();
         let more = (0..size).map(|k| (k, k, if k < n { DAMPING } else { -DAMPING }));
-        inertia::factor(size, self.entries.iter().copied().chain(more), late)
+        inertia::factor(size, self.entries.iter().copied().chain(more), |_| late())
     }
 
     /// The step without the damping, by iterative refinement.
@@ -1287,13 +1287,11 @@ pub(super) fn refined(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> 
         Some(fixed) => (super::closest::refined(p, s, first, fixed, seconds), false),
         None => nearest(p, s, first, seconds),
     };
-    // A row that only defines the objective may miss a value near 0.
-    let defines = |r: &crate::generate::Row| fixed.is_none() && r.folded.contains(&Step::Column(0));
-    let x = &found.primal;
-    let equations = p.rows.iter().filter(|r| r.sense == "e");
+    // A row that only defines the objective may miss a value near 0. With a
+    // fixed objective `sharp` decides, which also has Newton's root.
+    let defines = |r: &crate::generate::Row| r.folded.contains(&Step::Column(0));
     let others = p.rows.iter().filter(|r| r.sense != "n" && !defines(r));
-    let rough = !confirmed
-        && (fixed.is_some() && newton::rough(p, x, equations) || newton::unmet(p, x, others));
+    let rough = !confirmed && !super::is_fixed(p) && newton::unmet(p, &found.primal, others);
     if rough {
         (found.model_status, found.solve_status) = (7, 4);
         found.message = newton::ROUGH.into();
@@ -1958,6 +1956,32 @@ mod tests {
             assert!((x[at("v")] / 4e-9 - 1.).abs() < 1e-7, "{solver}: {s}");
             assert!((x[at("y")] - 1.).abs() < 1e-7, "{solver}: {s}");
             assert!((x[at("o")] - 2.).abs() < 1e-3, "{solver}: {s}");
+        }
+    }
+
+    #[test]
+    fn a_refined_tiny_quantity_does_not_hide_a_contradiction_in_large_units() {
+        // The search in own units corrects v, which starts a fifth off. Twice
+        // the equation of x misses the last one by 10 of 1e15.
+        for solver in ["ipopt", "auglag"] {
+            for (right, fits) in [("1220148669186048", true), ("1220148669186058", false)] {
+                let source = format!(
+                    "Variables z,v,y,x,p,g; Equations o,a,b,c,d;
+                     v.lo=1e-12; v.l=5e-9; y.lo=1e-9; y.l=1.2; p.fx=1;
+                     g.fx=29686813949952; x.l=32109175504896; o.. z =e= 1;
+                     a.. v =e= 4e-9*y**0.6; b.. v*y =e= 4e-9;
+                     c.. 19*x+g =e= 639761148542976; d.. -38*x*p =e= -{right};
+                     Model m/all/; m.holdfixed=1; option nlp={solver};
+                     Solve m using nlp minimizing z;"
+                );
+                let Some(s) = solve(&source) else { return };
+                assert_eq!(s["model_status"] == 2, fits, "{solver} {right}: {s}");
+                if fits {
+                    let columns = s["columns"].as_array().unwrap();
+                    let v = columns.iter().position(|c| c[0] == "v").unwrap();
+                    assert!((levels(&s)[v] / 4e-9 - 1.).abs() < 1e-7, "{solver}: {s}");
+                }
+            }
         }
     }
 

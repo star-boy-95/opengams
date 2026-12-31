@@ -9,6 +9,7 @@ pub struct Problem {
     pub upper: Vec<f64>,
     pub row_lower: Vec<f64>,
     pub row_upper: Vec<f64>,
+    /// Linear cost (column, coefficient), or use the evaluator for the cost.
     pub objective: Option<(usize, f64)>,
     pub jacobian: Vec<[i32; 2]>,
     /// Lower triangle only. Repeated entries are summed by IPOPT.
@@ -32,7 +33,24 @@ pub const AT_ROUNDING: i32 = 100;
 pub trait Evaluate {
     fn constraints(&mut self, x: &[f64], values: &mut [f64]) -> bool;
     fn jacobian(&mut self, x: &[f64], values: &mut [f64]) -> bool;
-    // The objective is linear and contributes nothing to this matrix.
+    /// When no linear objective is given the problem is a feasibility
+    /// search, unless this evaluator supplies the objective directly.
+    fn cost(&mut self, _x: &[f64]) -> Option<f64> {
+        Some(0.)
+    }
+    fn gradient(&mut self, _x: &[f64], _out: &mut [f64]) -> bool {
+        true // the caller starts with zeros
+    }
+    /// IPOPT scales the objective separately from the rows.
+    fn lagrangian(
+        &mut self,
+        x: &[f64],
+        _factor: f64,
+        multipliers: &[f64],
+        values: &mut [f64],
+    ) -> bool {
+        self.hessian(x, multipliers, values)
+    }
     fn hessian(&mut self, x: &[f64], multipliers: &[f64], values: &mut [f64]) -> bool;
 }
 
@@ -43,6 +61,8 @@ pub struct Options {
     pub bound_relax: f64,
     /// Preserve a near-bound point during independent confirmation.
     pub near_bound: bool,
+    /// End a feasibility retry if IPOPT stays in restoration without progress.
+    pub stop_stalled_restoration: bool,
     pub local: bool,
     pub strict: bool,
     /// End with [`AT_ROUNDING`] where only rounding keeps the rows from
@@ -58,6 +78,7 @@ impl Default for Options {
             seconds: 60.,
             bound_relax: 1e-10,
             near_bound: false,
+            stop_stalled_restoration: false,
             local: false,
             strict: false,
             hand_over: false,

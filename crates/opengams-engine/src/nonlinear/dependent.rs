@@ -5,9 +5,14 @@
 //!
 //! The option `dependency_detector` of IPOPT would leave them out. It writes
 //! outside its arrays if MUMPS finds a zero pivot in the part of the columns.
-use super::{Candidate, Options, Problem, Result, Solution, Solve, System, ipopt, stops_early};
+pub(super) mod fit;
+use super::{
+    Candidate, Options, Problem, Result, Solution, Solve, System, ipopt, newton, stops_early,
+};
 use crate::IpoptTolerances;
+use crate::clock::Instant;
 use crate::error::decided;
+use crate::proof::only_fixed;
 use opengams_native::dense;
 use opengams_native::nonlinear::Evaluate;
 use std::collections::BTreeMap;
@@ -17,9 +22,11 @@ const LINE: i32 = 16;
 /// Larger dense decompositions would cost more than the solve.
 const ROWS: usize = 500;
 /// The sparse elimination passes over every pair of equations.
-const EQUATIONS: usize = 5000;
+const EQUATIONS: usize = 20_000;
 /// What is left of an equation that follows from others.
 const REST: f64 = 1e-9;
+/// Rounds to bring the slopes of every row and column near one.
+const SCALINGS: usize = 5;
 /// Without the dependent equations a hundred steps were always enough.
 const STEPS: f64 = 300.;
 
@@ -28,7 +35,8 @@ const STEPS: f64 = 300.;
 /// the dependence.
 pub(super) fn wanted(p: &Problem, first: &Solution) -> bool {
     let steep = || first.duals.iter().any(|v| v.abs() > 1e10);
-    !matches!(first.model_status, 1..=5)
+    p.left_out.is_empty()
+        && !matches!(first.model_status, 1..=5)
         && first.solve_status != 3
         && !stops_early(p)
         && crate::proof::constant_objective(p).is_none()
@@ -135,6 +143,7 @@ pub(super) struct Part {
     slopes: Vec<usize>,
     /// The numbers of all rows and slopes.
     all: [usize; 2],
+    loss: Option<fit::Loss>,
 }
 
 impl Part {
@@ -167,6 +176,7 @@ impl Part {
             rows,
             slopes,
             all: [whole.row_lower.len(), whole.jacobian.len()],
+            loss: None,
         }
     }
 
@@ -181,6 +191,9 @@ impl Part {
             .problem
             .solve(x, &mut View { part: self, eval }, options)?;
         c.multipliers = self.spread(&c.multipliers);
+        if let Some(loss) = &self.loss {
+            loss.restore(&mut c, eval);
+        }
         Ok(c)
     }
 
@@ -205,6 +218,34 @@ fn pick(all: &[f64], places: &[usize], values: &mut [f64]) {
 }
 
 impl Evaluate for View<'_> {
+    fn cost(&mut self, x: &[f64]) -> Option<f64> {
+        match &self.part.loss {
+            Some(loss) => loss.value(x, self.eval),
+            None => Some(0.),
+        }
+    }
+
+    fn gradient(&mut self, x: &[f64], out: &mut [f64]) -> bool {
+        self.part
+            .loss
+            .as_ref()
+            .is_none_or(|loss| loss.gradient(x, out, self.eval))
+    }
+
+    fn lagrangian(
+        &mut self,
+        x: &[f64],
+        factor: f64,
+        multipliers: &[f64],
+        values: &mut [f64],
+    ) -> bool {
+        let mut weights = self.part.spread(multipliers);
+        if let Some(loss) = &self.part.loss {
+            weights[loss.row] = -factor;
+        }
+        self.eval.hessian(x, &weights, values)
+    }
+
     fn constraints(&mut self, x: &[f64], values: &mut [f64]) -> bool {
         let mut all = vec![0.; self.part.all[0]];
         let defined = self.eval.constraints(x, &mut all);
@@ -218,7 +259,7 @@ impl Evaluate for View<'_> {
         defined
     }
     fn hessian(&mut self, x: &[f64], multipliers: &[f64], values: &mut [f64]) -> bool {
-        self.eval.hessian(x, &self.part.spread(multipliers), values)
+        self.lagrangian(x, 0., multipliers, values)
     }
 }
 
@@ -338,13 +379,25 @@ pub(super) fn separate(
         return None;
     }
     system.weak = trial.weak;
+    system.unchecked = trial.unchecked;
     Some((c, levels))
 }
 
-/// The equations whose slopes follow from those of earlier ones, beside the
-/// start. This only selects a search and proves nothing: other equations
-/// can depend on each other at one point only, or contradict each other.
-fn following(p: &Problem, s: &Solve, seconds: f64) -> Result<Vec<usize>> {
+/// The equations whose slopes follow from those of earlier ones, at the
+/// start or beside it. This only selects a search and proves nothing: other
+/// equations can depend on each other at one point only, or contradict each
+/// other.
+///
+/// Beside quantities of 1e10 the slopes of prices hide all others unless the
+/// columns are scaled. But that changes which equations of a large model
+/// follow, up to rounding, and can take one that is needed.
+fn following(
+    p: &Problem,
+    s: &Solve,
+    seconds: f64,
+    beside_it: bool,
+    scaled: bool,
+) -> Result<Vec<usize>> {
     let mut system = System::new(p, s)?;
     system.limit.seconds = seconds;
     let mut start: Vec<_> = p.cols.iter().map(|c| c.initial).collect();
@@ -353,7 +406,8 @@ fn following(p: &Problem, s: &Solve, seconds: f64) -> Result<Vec<usize>> {
     let mut beside: Vec<_> = beside.map(|(x, d)| x + 0.1 * d * x.abs().max(1.)).collect();
     let mut slopes = vec![0.; system.problem.jacobian.len()];
     let mut defined = false;
-    for x in [&mut beside, &mut start] {
+    let places = [&mut beside, &mut start];
+    for x in places.into_iter().skip(usize::from(!beside_it)) {
         system.clip(x);
         defined = system.graph.jacobian(x, &mut slopes) && slopes.iter().all(|v| v.is_finite());
         if defined {
@@ -373,6 +427,23 @@ fn following(p: &Problem, s: &Solve, seconds: f64) -> Result<Vec<usize>> {
     if !defined || equations.len() > EQUATIONS {
         return Ok(Vec::new());
     }
+    let mut sizes = vec![1.; p.cols.len()];
+    for _ in 0..if scaled { SCALINGS } else { 0 } {
+        let mut most = vec![0f64; sizes.len()];
+        for (_, row) in &equations {
+            let largest = row
+                .iter()
+                .fold(0f64, |a, (j, v)| a.max((v * sizes[*j]).abs()));
+            for (j, v) in row {
+                most[*j] = most[*j].max((v * sizes[*j]).abs() / largest);
+            }
+        }
+        for (size, most) in sizes.iter_mut().zip(most) {
+            if most > 0. {
+                *size /= most;
+            }
+        }
+    }
     // Each earlier equation is reduced, with the slope one at its pivot.
     let mut pivots = Vec::<(usize, Vec<(usize, f64)>)>::new();
     let mut found = Vec::new();
@@ -381,10 +452,10 @@ fn following(p: &Problem, s: &Solve, seconds: f64) -> Result<Vec<usize>> {
         if system.remaining() == 0. {
             return Ok(Vec::new());
         }
-        let largest = |row: &[(usize, f64)]| row.iter().fold(0f64, |a, e| a.max(e.1.abs()));
-        let size = largest(&row);
+        let scaled = row.iter().map(|&(j, v)| (j, v * sizes[j]));
+        let size = scaled.clone().fold(0f64, |a, e| a.max(e.1.abs()));
         dense.fill(0.);
-        for (j, v) in row {
+        for (j, v) in scaled {
             dense[j] = v / size;
         }
         for (at, row) in &pivots {
@@ -412,6 +483,120 @@ fn following(p: &Problem, s: &Solve, seconds: f64) -> Result<Vec<usize>> {
     Ok(found)
 }
 
+/// Whether a model stays open that has more equations than free columns.
+/// IPOPT refuses it, although some equations may follow from the others.
+pub(super) fn overfull(p: &Problem, s: &Solve, first: &Solution) -> bool {
+    let free = p.cols.iter().filter(|v| v.lo < v.up).count();
+    let equations = p.rows.iter().filter(|r| r.sense == "e");
+    s.kind != "cns"
+        && !stops_early(p)
+        && !matches!(first.model_status, 1..=5)
+        && equations.filter(|r| !only_fixed(p, r)).count() > free
+}
+
+/// Solve such a model without the equations that follow from others. An
+/// optimum of the rest that also meets the equations left out is one of the
+/// whole model, where they have the price zero. Without one the first result
+/// stands.
+///
+/// Balances written as products follow from others at a solution only. If
+/// the slopes beside the start leave no direction, Newton's method first
+/// looks for a point that meets all equations, and the rows are chosen there.
+pub(super) fn reduced(
+    p: &Problem,
+    s: &Solve,
+    second: super::Second,
+    targets: Option<IpoptTolerances>,
+    mut first: Solution,
+    started: Instant,
+) -> Result<Solution> {
+    let whole = p.options.get("reslim").copied().unwrap_or(60.);
+    let left = || whole - started.elapsed().as_secs_f64();
+    let find = |p: &Problem, beside, scaled| -> Result<Vec<usize>> {
+        Ok(decided(following(p, s, left(), beside, scaled))?.unwrap_or_default())
+    };
+    let equations = || p.rows.iter().filter(|r| r.sense == "e");
+    let free = p.cols.iter().filter(|v| v.lo < v.up).count();
+    let mut choices = vec![(false, find(p, true, false)?)];
+    let other = find(p, true, true)?;
+    if other != choices[0].1 {
+        choices.push((true, other));
+    }
+    let mut tries = Vec::new();
+    // This search does not depend on the choice.
+    let meets_all = std::cell::OnceCell::new();
+    let search = || {
+        let start = p.cols.iter().map(|v| v.initial.max(v.lo).min(v.up));
+        newton::feasible(p, equations(), s.line, start.collect())
+    };
+    for (scaled, left_out) in choices {
+        if equations().count() - left_out.len() == free
+            && let Some(x) = meets_all.get_or_init(search)
+        {
+            let mut there = p.clone();
+            for (v, x) in there.cols.iter_mut().zip(x) {
+                v.initial = *x;
+            }
+            let left_out = find(&there, false, scaled)?;
+            tries.push((there, left_out));
+        }
+        tries.push((p.clone(), left_out));
+        // With many products that have to be zero IPOPT can lose its way from
+        // one start and not from the next. Another path is the last attempt
+        // of a choice.
+        let mut other = tries[tries.len() - 1].clone();
+        let path = ("mu_strategy".to_string(), "adaptive".into());
+        other.0.ipopt.insert(0, path);
+        tries.push(other);
+    }
+    let last = tries.len() - 1;
+    for (k, (mut rest, left_out)) in tries.into_iter().enumerate() {
+        // An early attempt leaves half of the limits to the others.
+        let share = if k == last { 1. } else { 0.5 };
+        let steps = ((limit(p) - f64::from(first.iterations)) * share).floor();
+        let seconds = left() * share;
+        if left_out.is_empty() || steps < 1. || seconds <= 0. {
+            continue;
+        }
+        for &i in &left_out {
+            rest.rows[i].sense = "n";
+        }
+        rest.options.insert("iterlim".into(), steps);
+        rest.options.insert("reslim".into(), seconds);
+        let Some(mut found) = decided(super::solve(&rest, s, second, targets))? else {
+            continue;
+        };
+        first.iterations = first.iterations.saturating_add(found.iterations);
+        let fits = matches!(found.model_status, 1 | 2)
+            && if super::is_fixed(p) {
+                // Only the equations confirm such a point, so each of them
+                // has to hold to 1e-6, at the solution beside it if rounding
+                // hides that in large units.
+                let at = newton::root_beside(p, s, &found.primal);
+                at.map(|at| found = at).is_some()
+            } else {
+                decided(super::as_written(p, s, &found.primal))? == Some(true)
+            }
+            && (found.refined || !super::blurred(p, &found.primal));
+        if fits {
+            found.iterations = first.iterations;
+            found.message = format!(
+                "Equations that follow from the others were left out of the search: {}",
+                left_out.len()
+            );
+            let open = (free + left_out.len()).saturating_sub(equations().count());
+            if open > 0 && super::is_fixed(p) {
+                found.message += &format!(
+                    ". The objective is fixed and the equations leave {open} variables open, so \
+                     other solutions may exist"
+                );
+            }
+            return Ok(found);
+        }
+    }
+    Ok(first)
+}
+
 /// Search again from the same start without the dependent equations. The
 /// point passes the same checks of all equations as any other one. Without a
 /// confirmed minimum the first result stands, with the iterations of both.
@@ -426,8 +611,8 @@ pub(super) fn again(
     if steps < 1. || seconds <= 0. {
         return Ok(None);
     }
-    let started = crate::clock::Instant::now();
-    let left_out = decided(following(p, s, seconds))?.unwrap_or_default();
+    let started = Instant::now();
+    let left_out = decided(following(p, s, seconds, true, true))?.unwrap_or_default();
     let seconds = seconds - started.elapsed().as_secs_f64();
     if left_out.is_empty() || seconds <= 0. {
         return Ok(None);
@@ -537,7 +722,7 @@ mod tests {
             let names = rows.iter().map(|&i| p.rows[i].name.to_lowercase());
             names.collect::<Vec<_>>()
         };
-        p.left_out = following(&p, &s, 20.).unwrap();
+        p.left_out = following(&p, &s, 20., true, true).unwrap();
         assert_eq!(names(&p.left_out), ["c", "d"]);
         if opengams_native::nonlinear::available() {
             let mut system = System::new(&p, &s).unwrap();
@@ -549,6 +734,67 @@ mod tests {
                 assert_eq!(found.multipliers[i], 0.);
             }
             assert!(system.primal(&p, &found.primal).is_ok());
+        }
+    }
+
+    #[test]
+    fn more_equations_than_free_columns_are_no_obstacle_if_some_follow() {
+        for (rows, start) in [
+            // Multiples of the first equation.
+            (
+                "a(i).. x(i)+y(i)=e=2; b(i).. 2*x(i)+2*y(i)=e=4+wrong$sameas(i,'7');
+                 c(i).. w(i)*x(i)+w(i)*y(i)=e=2*w(i);",
+                1.,
+            ),
+            // Products, which only follow from the others at a solution.
+            (
+                "a(i).. v(i)=e=x(i)*y(i); b(i).. v(i)*y(i)=e=x(i)*sqr(y(i));
+                 c(i).. x(i)*y(i)=e=w(i)+wrong$sameas(i,'7'); d(i).. v(i)=e=w(i);",
+                1.5,
+            ),
+        ] {
+            for (wrong, solver) in [(0., "ipopt"), (0., "auto"), (0.01, "ipopt")] {
+                let Some(out) = solve(&format!(
+                    "set i /1*200/; scalar wrong /{wrong}/; parameter w(i); w(i)=1+mod(ord(i),7)/10;
+                     variables x(i),y(i),v(i),z; equations a(i),b(i),c(i){},o;
+                     x.l(i)={start}; y.l(i)=2; v.l(i)=1; x.lo(i)=0.01; y.lo(i)=0.01;
+                     {rows} o.. z=e=sum(i,sqr(x(i)-1)+w(i)*sqr(y(i)-2)); model m/all/;
+                     option nlp={solver}; solve m using nlp min z;",
+                    if rows.contains("d(i)..") { ",d(i)" } else { "" }
+                )) else {
+                    return;
+                };
+                let out = &out["solves"][0];
+                if wrong != 0. {
+                    assert_eq!(out["model_status"], 14, "{solver} {rows}");
+                    continue;
+                }
+                assert_eq!(out["model_status"], 2, "{solver} {rows}");
+                let prices = out["duals"].as_array().unwrap();
+                let zero = prices.iter().filter(|v| v.as_f64() == Some(0.)).count();
+                assert!(zero >= 400, "{zero}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fixed_objective_with_open_variables_says_that_solutions_may_differ() {
+        if !super::ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        for objective in ["z=e=0*x('1'); z.fx=0;", "z=e=1;"] {
+            let (p, s) = crate::nonlinear::tests::generated(&format!(
+                "set i /1*200/; variables x(i),y(i),z; equations a(i),b(i),c(i),o;
+                 a(i).. x(i)*y(i)=e=2; b(i).. 2*x(i)*y(i)=e=4; c(i).. 3*x(i)*y(i)=e=6;
+                 x.l(i)=1; y.l(i)=1; x.lo(i)=0.01; y.lo(i)=0.01; o.. {objective}"
+            ));
+            let never = crate::nonlinear::Second::Never;
+            let first = crate::nonlinear::solve(&p, &s, never, None).unwrap();
+            let now = crate::clock::Instant::now();
+            let out = super::reduced(&p, &s, never, None, first, now).unwrap();
+            assert_eq!(out.model_status, 2, "{}", out.message);
+            let said = out.message.contains("leave 200 variables open");
+            assert!(said, "{}", out.message);
         }
     }
 
@@ -579,6 +825,128 @@ mod tests {
         // No feasible value for the block, even though its price is zero.
         let out = solve(&model(501., -1)).unwrap();
         assert_ne!(out["solves"][0]["model_status"], 2);
+    }
+
+    #[test]
+    fn fit_with_a_repeated_equation_and_a_distant_start() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let source = "variables z,x,y,u,v; equations o,a,b,c,d;
+             x.l=1; y.l=1; u.l=30;
+             a.. x=e=exp(u+v); b.. y=e=u+v; c.. u=e=v; d.. v=e=u;
+             o.. z=e=sqr(x-1)+sqr(y-1); model m/all/; option iterlim=3700;";
+        // Exercise the alternate start with 700 steps left. In automatic
+        // mode the original second solver may use all those steps itself.
+        let retry = |source: &str, used| {
+            let job = Job {
+                source: source.into(),
+                ..Job::default()
+            };
+            let input = crate::source::preprocess(&job).unwrap();
+            let program = crate::parser::parse(&input).unwrap();
+            let mut rt = crate::runtime::Runtime::new(&program, &input, &job.options);
+            rt.run().unwrap();
+            let stmt = super::Solve {
+                name: "m".into(),
+                line: 1,
+                kind: "nlp".into(),
+                objective: "z".into(),
+                maximize: false,
+            };
+            let (p, _) = crate::generate::generate(&rt, &stmt).unwrap();
+            let mut result = super::Solution {
+                model_status: 12,
+                solve_status: 2,
+                iterations: used,
+                ..Default::default()
+            };
+            super::fit::retry(&p, &stmt, None, crate::clock::Instant::now(), &mut result);
+            result
+        };
+        let s = retry(source, 3000);
+        assert_eq!((s.model_status, s.solve_status), (2, 1));
+        // With t = u + v, the minimum solves exp(t)*(exp(t)-1) + t - 1 = 0.
+        let t = s.primal[2];
+        assert!((t.exp() * (t.exp() - 1.) + t - 1.).abs() < 1e-7);
+        assert!((s.objective.unwrap() - 0.597277540745).abs() < 1e-7);
+        assert!((s.duals[0] - 1.).abs() < 1e-7);
+        assert!((3001..=3700).contains(&s.iterations));
+        let short = retry(source, 3700);
+        assert_eq!(
+            (short.model_status, short.solve_status, short.iterations),
+            (12, 2, 3700)
+        );
+        // The same Jacobian can hide an inconsistent equation.
+        let bad = retry(&source.replace("v=e=u;", "v=e=u+1;"), 3000);
+        assert_ne!(bad.model_status, 2);
+    }
+
+    #[test]
+    fn a_fit_can_still_recover_after_both_solvers_stop() {
+        let source = "set t /1*8/; parameter q(t),d(t) /1 0.198309, 2 0.398332, 3 0.537984,
+             4 0.464135, 5 0.291173, 6 0.116683, 7 0.028412, 8 0.00556/; q(t)=0.3+0.45*(ord(t)-1);
+             variables z,a,w,v,c,y(t); equations o,e,f,g(t); y.l(t)=d(t);
+             a.l=1; w.l=1; v.l=-6;
+             o.. z=e=sum(t,sqr(y(t)-d(t))); e.. w=e=v; f.. v=e=w;
+             g(t).. y(t)=e=a*exp(-sqr(q(t)-v))+c;
+             model m/all/; option iterlim=3700; solve m using nlp min z;";
+        let Some(out) = solve(source) else {
+            return;
+        };
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"], 2, "{out}");
+        assert_eq!(s["solve_status"], 1);
+        assert!((s["objective"].as_f64().unwrap() - 0.000234335833).abs() < 1e-8);
+        let iterations = &out["state"]["models"]["m"]["results"]["iterusd"];
+        assert!(iterations.as_f64().unwrap() <= 3700.);
+    }
+
+    #[test]
+    fn a_fit_from_another_start_does_not_replace_a_better_one() {
+        // A bell curve with two equal unknowns. The search from the original
+        // point reaches a loss of 0.0078, the one from the middle of the
+        // bounds a loss of 1.85. Preserve the generating order of q:
+        // 0.45*ord(t)-0.15 rounds four points differently and IPOPT
+        // then accepts the worse optimum without ever reaching a retry.
+        let source = "set t/1*12/; parameter q(t),d(t) /1 0.275144, 2 0.741459, 3 1.436993,
+             4 1.56676, 5 1.247543, 6 0.656497, 7 0.22651, 8 0.052886, 9 0.008236,
+             10 0.000855, 11 4.8e-5, 12 3e-6/; q(t)=0.3+0.45*(ord(t)-1);
+             variables z,a,w,v,c,y(t); equations o,e,f,g(t); y.l(t)=d(t);
+             a.l=0.1054449723847426; w.l=0.8197151430106591; v.l=0.47862941006975435;
+             c.l=0.48456828140036534; w.lo=0; w.up=20; a.lo=-10; a.up=10;
+             o.. z=e=sum(t,sqr(y(t)-d(t))); e.. w=e=v; f.. v=e=w;
+             g(t).. y(t)=e=a*exp(-sqr(q(t)-v))+c;
+             model m/all/; solve m using nlp min z;";
+        let Some(out) = solve(source) else {
+            return;
+        };
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"], 2, "{out}");
+        assert!(s["objective"].as_f64().unwrap() < 0.01, "{out}");
+    }
+
+    #[test]
+    fn a_small_difference_in_loss_does_not_displace_the_original_fit() {
+        // The direct start gives 1.1514515913. Comparing after that search
+        // used to discard the original 1.1514502247 within the allowance
+        // for residuals. Keep the confirmed point from the original start.
+        let source = "set t/1*12/; parameter q(t),d(t) /1 0.085245, 2 0.244935, 3 0.583686,
+             4 0.86489, 5 0.83294, 6 0.535029, 7 0.268507, 8 0.056262, 9 0.012483,
+             10 0.001587, 11 0.000119, 12 8e-6/; q(t)=0.3+0.45*(ord(t)-1);
+             variables z,a,w,v,c,y(t); equations o,e,f,g(t); y.l(t)=d(t);
+             a.l=-0.16828328454512542; w.l=0.3489180276862114; v.l=0.04587286010376834;
+             c.l=0.6171456137644007;
+             o.. z=e=sum(t,sqr(y(t)-d(t))); e.. w=e=v; f.. v=e=w;
+             g(t).. y(t)=e=a*exp(-sqr(q(t)-v))+c;
+             model m/all/; option reslim=10; solve m using nlp min z;";
+        let Some(out) = solve(source) else {
+            return;
+        };
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"], 2, "{out}");
+        assert_eq!(s["solve_status"], 1);
+        assert!(s["objective"].as_f64().unwrap() < 1.1514503, "{out}");
     }
 
     #[test]

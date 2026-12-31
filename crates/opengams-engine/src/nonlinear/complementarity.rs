@@ -45,6 +45,7 @@ fn system(p: &Problem, x: &[f64]) -> Problem {
         options: p.options.clone(),
         ipopt: p.ipopt.clone(),
         left_out: Vec::new(),
+        known: Vec::new(),
         off: None,
         rows: Vec::with_capacity(p.rows.len()),
     };
@@ -213,9 +214,7 @@ fn agree(p: &Problem, x: &[f64], to: &[f64], of: impl Fn(usize) -> bool) -> bool
                     (r.accurate(x, &before) - value).abs() <= 1e-3 * value.abs()
                 })
             };
-            let terms = at.gradient.iter().map(|(&j, g)| (g * to[j]).abs());
-            let zero = value.abs() <= 1e-9 * terms.sum::<f64>();
-            holds() || zero && straight(r, x, to, &of)
+            holds() || newton::is_zero(r, to, &at, newton::NOTHING) && straight(r, x, to, &of)
         })
     })
 }
@@ -226,7 +225,7 @@ fn agree(p: &Problem, x: &[f64], to: &[f64], of: impl Fn(usize) -> bool) -> bool
 /// of them. Two columns can leave a solution together, so the row is judged
 /// in all of them. A row that holds its column at the bound at both points
 /// need not be straight, as the cost t*(1 + (x/cap)**4) of a road.
-fn straight(r: &Row, x: &[f64], to: &[f64], of: impl Fn(usize) -> bool) -> bool {
+pub(super) fn straight(r: &Row, x: &[f64], to: &[f64], of: impl Fn(usize) -> bool) -> bool {
     if r.affine.is_some() {
         return true;
     }
@@ -280,6 +279,16 @@ pub(crate) fn refined(p: &Problem, x: &[f64], line: usize) -> Option<(Vec<f64>, 
 
 /// The solution next to a point that need not pass the check.
 pub(super) fn next(p: &Problem, x: Vec<f64>, line: usize) -> Option<(Vec<f64>, i32)> {
+    nearest(p, x, line, false)
+}
+
+/// The same where every `=e=` row counts as an equation, also at a bound.
+pub(super) fn root(p: &Problem, x: Vec<f64>, line: usize) -> Option<(Vec<f64>, i32)> {
+    nearest(p, x, line, true)
+}
+
+fn nearest(p: &Problem, x: Vec<f64>, line: usize, equations: bool) -> Option<(Vec<f64>, i32)> {
+    let equation = |r: &Row| equations && r.sense == "e";
     let free = |j: usize| p.cols[j].lo != p.cols[j].up;
     // The columns at a bound are chosen anew at every point, until the
     // choice agrees with the solution that it leads to.
@@ -303,6 +312,10 @@ pub(super) fn next(p: &Problem, x: Vec<f64>, line: usize) -> Option<(Vec<f64>, i
         let mut held = Vec::new();
         let mut rows = Vec::with_capacity(p.rows.len());
         for r in p.rows.iter().filter(|r| r.pair.is_none_or(free)) {
+            if equation(r) {
+                rows.push(r);
+                continue;
+            }
             let values = r.evaluate(&at)?;
             let bound = at_bound(&p.cols, r, &at, &values);
             // A free choice comes first: a kept column can stand in its way.
@@ -337,7 +350,15 @@ pub(super) fn next(p: &Problem, x: Vec<f64>, line: usize) -> Option<(Vec<f64>, i
             (open.cols[j].lo, open.cols[j].up) = (f64::NEG_INFINITY, f64::INFINITY);
         }
         let root = |q: &Problem| newton::exact_root(q, rows.iter().copied(), line, at.clone());
-        let (root, more) = root(&open).or_else(|| root(&q))?;
+        // The column of an equation has no other place than its range.
+        let ranges = |(at, _): &(Vec<f64>, i32)| {
+            let mut rows = rows.iter().filter(|r| equation(r));
+            rows.all(|r| {
+                r.pair
+                    .is_none_or(|j| (p.cols[j].lo..=p.cols[j].up).contains(&at[j]))
+            })
+        };
+        let (root, more) = root(&open).filter(ranges).or_else(|| root(&q))?;
         at = root;
         steps += more;
         roots.push(at.clone());
@@ -530,6 +551,7 @@ pub(crate) fn candidate(
     x: &[f64],
     started: Instant,
     mut iterations: i32,
+    automatic: bool,
 ) -> Result<(Vec<f64>, u8, i32, bool)> {
     let mut points = vec![x.to_vec()];
     let mut tried = vec![];
@@ -540,6 +562,11 @@ pub(crate) fn candidate(
         session.problem.objective = objective.take().map(|j| (j, 1.));
         session.started = started;
         session.iterations = iterations;
+        // Only a reduced system after a failed gap search. Ending a stalled
+        // repair is no evidence of infeasibility. The first status still
+        // governs failure, and every returned point still needs its checks.
+        session.limit.stop_stalled_restoration =
+            automatic && matches!(first, Some(-2 | 2)) && p.ipopt.is_empty();
         if session.problem.jacobian.is_empty() {
             break;
         }

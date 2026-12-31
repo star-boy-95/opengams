@@ -215,7 +215,7 @@ fn holds_as_written(sense: &str, ops: &[Step], cols: &[Column]) -> bool {
 }
 
 /// Only fixed columns are left in the collected row.
-fn constant(p: &Problem, row: &Row) -> bool {
+pub(crate) fn only_fixed(p: &Problem, row: &Row) -> bool {
     let fixed = |j: usize| p.cols[j].lo == p.cols[j].up;
     if let Some(a) = &row.affine {
         a.terms.keys().all(|&j| fixed(j))
@@ -239,7 +239,7 @@ pub(crate) fn without_constant_rows(p: &Problem) -> Option<Problem> {
     for (row, new) in p.rows.iter().zip(&mut rest.rows) {
         if row.sense == "e"
             && row.pair.is_none()
-            && constant(p, row)
+            && only_fixed(p, row)
             && matches!(
                 holds(row.sense, bounds(&row.expression, &p.cols)),
                 Verdict::Holds(_)
@@ -418,7 +418,7 @@ impl Decisions {
             if row.sense == "n" || row.pair.is_some() {
                 continue;
             }
-            if !constant(p, row) {
+            if !only_fixed(p, row) {
                 continue;
             }
             match holds(row.sense, bounds(&row.expression, &p.cols)) {

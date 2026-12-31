@@ -84,6 +84,17 @@ impl Row {
             ..self.clone()
         }
     }
+    /// Whether the row of a complementarity problem does not hold as it is
+    /// written, because its column is at a bound. GAMS calls it redefined.
+    pub(crate) fn redefined(&self, reduced: &[f64]) -> bool {
+        let value = self.pair.and_then(|j| reduced.get(j));
+        value.is_some_and(|&v| match self.sense {
+            "e" => v.abs() > 1e-6,
+            "g" => v < -1e-6,
+            "l" => v > 1e-6,
+            _ => false,
+        })
+    }
     pub fn residual(&self, x: &[f64]) -> Result<f64> {
         if let Some(a) = &self.affine {
             a.value(x)
@@ -137,6 +148,9 @@ pub struct Problem {
     pub off: Option<(usize, String, f64)>,
     /// Rows that IPOPT does not see in a second search. Every check does.
     pub left_out: Vec<usize>,
+    /// The `=e=` rows that did not hold after the last solve, which looked in
+    /// vain for a solution in which all do, if this one starts from there.
+    pub known: Vec<usize>,
 }
 impl Problem {
     fn hold(&mut self, name: &str, key: &Key, value: f64) {

@@ -570,7 +570,9 @@ pub(crate) fn refined(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> 
     if m.obj.row.is_none() {
         return first;
     }
+    let unchecked = first.unchecked.filter(|_| first.model_status == 2);
     let mut out = m.refine(first.clone(), &clock, limit, s).unwrap_or(first);
+    out.unchecked = unchecked;
     if out.model_status == 2 && m.improving_direction(&out, &clock) {
         out.model_status = 7;
         out.solve_status = 4;

@@ -48,6 +48,7 @@ struct Context<'a> {
     tol: f64,
     iterations: i32,
     regularization: f64,
+    restoration: Option<Restoration>,
     failed: bool,
     rounding: Option<Rounding>,
 }
@@ -94,6 +95,37 @@ impl Rounding {
     }
 }
 
+/// IPOPT can spend the rest of the solve restoring the same infeasible
+/// point. Compare with the start of the interval so small steps accumulate.
+#[derive(Default)]
+struct Restoration {
+    iteration: i32,
+    since: f64,
+    primal: f64,
+    dual: f64,
+}
+
+impl Restoration {
+    fn stalled(&mut self, mode: i32, k: i32, seconds: f64, primal: f64, dual: f64) -> bool {
+        // Only consecutive restoration steps, well away from feasibility.
+        if mode != 1 || !primal.is_finite() || primal < 1e-5 || !dual.is_finite() {
+            *self = Self::default();
+            return false;
+        }
+        if (primal - self.primal).abs() > 1e-8 * self.primal
+            || (dual - self.dual).abs() > 1e-5 * self.dual.abs()
+        {
+            *self = Self {
+                iteration: k,
+                since: seconds,
+                primal,
+                dual,
+            };
+        }
+        seconds - self.since >= 8. && k - self.iteration >= 1000
+    }
+}
+
 // SAFETY invariant shared by the following callbacks: after creation the
 // library calls them synchronously with the unique context passed to
 // IpoptSolve. Check each declared dimension against the Rust object before
@@ -120,7 +152,7 @@ enum Request {
     Gradient,
     Rows,
     Jacobian,
-    Hessian(*const f64),
+    Hessian(*const f64, f64),
 }
 impl Context<'_> {
     unsafe fn values(&mut self, n: i32, x: *const f64, out: *mut f64, request: Request) -> bool {
@@ -132,13 +164,21 @@ impl Context<'_> {
         let x = unsafe { std::slice::from_raw_parts(x, n as usize) };
         let (len, ok) = match request {
             Request::Cost => {
-                self.scratch[0] = p.objective.map_or(0., |(j, sign)| sign * x[j]);
+                self.scratch[0] = match p.objective {
+                    Some((j, sign)) => sign * x[j],
+                    None => match self.eval.cost(x) {
+                        Some(value) => value,
+                        None => return false,
+                    },
+                };
                 (1, true)
             }
             Request::Gradient => {
                 self.scratch[..x.len()].fill(0.);
                 if let Some((j, sign)) = p.objective {
                     self.scratch[j] = sign;
+                } else if !self.eval.gradient(x, &mut self.scratch[..x.len()]) {
+                    return false;
                 }
                 (x.len(), true)
             }
@@ -161,7 +201,7 @@ impl Context<'_> {
                 }
                 (len, ok)
             }
-            Request::Hessian(lambda) => {
+            Request::Hessian(lambda, factor) => {
                 let lambda = if p.row_lower.is_empty() {
                     &[]
                 } else if lambda.is_null() {
@@ -171,7 +211,11 @@ impl Context<'_> {
                     unsafe { std::slice::from_raw_parts(lambda, p.row_lower.len()) }
                 };
                 let len = p.hessian.len();
-                (len, self.eval.hessian(x, lambda, &mut self.scratch[..len]))
+                (
+                    len,
+                    self.eval
+                        .lagrangian(x, factor, lambda, &mut self.scratch[..len]),
+                )
             }
         };
         if !ok || len == 0 {
@@ -259,7 +303,7 @@ unsafe extern "C" fn hessian(
     n: i32,
     x: *mut f64,
     _: bool,
-    _: f64,
+    factor: f64,
     m: i32,
     lambda: *mut f64,
     _: bool,
@@ -282,7 +326,7 @@ unsafe extern "C" fn hessian(
             if v.is_null() {
                 pattern(&p.hessian, row, col)
             } else {
-                c.values(n, x, v, Request::Hessian(lambda))
+                c.values(n, x, v, Request::Hessian(lambda, factor))
             }
         })
     }
@@ -291,8 +335,8 @@ unsafe extern "C" fn progress(
     mode: i32,
     k: i32,
     _: f64,
-    violation: f64,
-    slope: f64,
+    primal: f64,
+    dual: f64,
     barrier: f64,
     _: f64,
     reg: f64,
@@ -307,17 +351,22 @@ unsafe extern "C" fn progress(
             c.iterations = k;
             c.regularization = reg;
             // All that is left to do is out of reach for these levels.
-            let settled = mode == 0 && slope <= c.tol && barrier <= 10. * c.tol;
+            let settled = mode == 0 && dual <= c.tol && barrier <= 10. * c.tol;
             let tol = c.tol;
             if let Some(r) = &mut c.rounding {
-                let here = settled && r.holds(c.problem, violation, tol);
+                let here = settled && r.holds(c.problem, primal, tol);
                 r.count = if here { r.count + 1 } else { 0 };
                 r.reached = r.count == 2;
                 if r.reached {
                     return false;
                 }
             }
-            c.started.elapsed().as_secs_f64() < c.seconds
+            let elapsed = c.started.elapsed().as_secs_f64();
+            elapsed < c.seconds
+                && !c
+                    .restoration
+                    .as_mut()
+                    .is_some_and(|r| r.stalled(mode, k, elapsed, primal, dual))
         })
     }
 }
@@ -392,6 +441,16 @@ struct Constant<'a> {
     rows: usize,
 }
 impl Evaluate for Constant<'_> {
+    fn cost(&mut self, x: &[f64]) -> Option<f64> {
+        self.eval.cost(x)
+    }
+    fn gradient(&mut self, x: &[f64], out: &mut [f64]) -> bool {
+        self.eval.gradient(x, out)
+    }
+    fn lagrangian(&mut self, x: &[f64], factor: f64, _: &[f64], values: &mut [f64]) -> bool {
+        self.eval
+            .lagrangian(x, factor, &vec![0.; self.rows], values)
+    }
     fn constraints(&mut self, _: &[f64], _: &mut [f64]) -> bool {
         true
     }
@@ -517,6 +576,7 @@ pub(super) fn run(
         started: Instant::now(),
         seconds: options.seconds,
         tol: options.tol,
+        restoration: options.stop_stalled_restoration.then(Restoration::default),
         iterations: 0,
         regularization: 0.,
         failed: false,
@@ -550,4 +610,32 @@ pub(super) fn run(
         iterations: ctx.iterations,
         regularization: ctx.regularization,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Restoration;
+
+    #[test]
+    fn a_stalled_repair_needs_both_time_and_iterations() {
+        let mut r = Restoration::default();
+        assert!(!r.stalled(1, 75, 0.1, 0.002898, 47527.));
+        assert!(!r.stalled(1, 975, 9., 0.002898, 47527.));
+        assert!(r.stalled(1, 1075, 10., 0.002898 - 1e-15, 47526.95));
+        assert!(!r.stalled(0, 1076, 11., 0.002898, 47527.));
+        assert!(!r.stalled(1, 1077, 12., 0.002898, 47527.));
+        assert!(!r.stalled(1, 5077, 13., 0.002898, 47527.));
+    }
+
+    #[test]
+    fn progress_in_either_residual_keeps_the_repair_alive() {
+        let mut r = Restoration::default();
+        for i in 0..20 {
+            let primal = 1. - 2e-9 * f64::from(i);
+            assert!(!r.stalled(1, 1000 * i, f64::from(i), primal, 1.));
+        }
+        assert!(!r.stalled(1, 30_000, 30., 1. - 4e-8, 0.5));
+        assert!(!r.stalled(1, 40_000, 40., 1e-8, 0.5));
+        assert!(!r.stalled(1, 50_000, 50., 1e-8, 0.5));
+    }
 }

@@ -1,12 +1,15 @@
 //! Small nonlinear models can be checked by a second solver. All of the
 //! attempts draw from the same time and iteration budgets.
+use super::local::{STEPS, TIME};
 use super::{Problem, Result, Solution, Solve, System, TOL, local};
 use crate::auglag;
 use crate::clock::Instant;
 use crate::error::{Diagnostic, decided};
 
 enum Recheck {
-    Clear,
+    /// Nothing speaks against the point. The reason says why the check for a
+    /// saddle point is not finished, if it is not.
+    Clear(Option<&'static str>),
     Unconfirmed,
     Disputed,
 }
@@ -175,35 +178,33 @@ impl Search<'_> {
         // The built-in solver already checked stationarity. At the
         // iteration boundary still require the independent feasibility
         // and coefficient audit above, but do not launch more solves.
-        if budget.is_none()
-            || session
-                .dual_bound(&c, &at.values, &at.jac)
-                .is_some_and(|gap| gap <= TOL)
-        {
-            return Ok(Recheck::Clear);
+        let bound = session.dual_bound(left, &c, &at.values, &at.jac);
+        if bound.is_some_and(|gap| gap <= TOL) {
+            return Ok(Recheck::Clear(None));
+        }
+        if budget.is_none() {
+            let time = self.seconds() <= 0.;
+            let why = if time { TIME } else { STEPS };
+            return Ok(Recheck::Clear(Some(why)));
         }
         let minimum = session.local_minimum(left, &c, &at)?;
         first.iterations = first.iterations.saturating_add(session.iterations);
-        let rejected = match minimum {
-            local::Minimum::Better(trial) => trial
-                .primal
-                .iter()
-                .zip(&c.primal)
-                .any(|(new, old)| (new - old).abs() > 1e-4 * old.abs().max(1.)),
-            local::Minimum::Rejected(_) => session.descent,
-            local::Minimum::Confirmed => false,
-        };
-        Ok(if rejected {
-            Recheck::Unconfirmed
-        } else {
-            Recheck::Clear
+        let moved = |(new, old): (&f64, &f64)| (new - old).abs() > 1e-4 * old.abs().max(1.);
+        Ok(match minimum {
+            local::Minimum::Better(trial) if trial.primal.iter().zip(&c.primal).any(moved) => {
+                Recheck::Unconfirmed
+            }
+            local::Minimum::Better(_) => Recheck::Clear(None),
+            local::Minimum::Rejected(_) if session.descent => Recheck::Unconfirmed,
+            // Restarts that do not return say nothing about the point.
+            _ => Recheck::Clear(session.unchecked),
         })
     }
 
     /// A small model that IPOPT did not settle can benefit from a
     /// different search. All attempts start from the original point.
     /// Keep a feasible intermediate point in preference to no solution.
-    pub(super) fn retry(&self, mut first: Solution) -> Result<Solution> {
+    pub(super) fn retry(&self, mut first: Solution, fit_pending: &mut bool) -> Result<Solution> {
         let stopped = self.limit() > 3000 && first.iterations >= 3000 && first.model_status != 5;
         let Some(left) = self.remaining(first.iterations, f64::INFINITY) else {
             return Ok(first);
@@ -214,7 +215,7 @@ impl Search<'_> {
         first.iterations = first.iterations.saturating_add(second.iterations);
         if second.model_status == 2 {
             match decided(self.recheck(&mut first, &second))? {
-                Some(Recheck::Clear) => {}
+                Some(Recheck::Clear(why)) => second.unchecked = why,
                 // A feasible point says more than a search without one.
                 None | Some(Recheck::Unconfirmed) => {
                     if !matches!(first.model_status, 5 | 6 | 12 | 14) {
@@ -223,6 +224,7 @@ impl Search<'_> {
                     (second.model_status, second.solve_status) = (7, 4);
                 }
                 Some(Recheck::Disputed) => {
+                    *fit_pending = false;
                     second.model_status = 7;
                     second.solve_status = 4;
                 }
@@ -235,6 +237,19 @@ impl Search<'_> {
             return Ok(second);
         }
 
+        // A retry of IPOPT from the same start can use up the whole budget.
+        // Try the direct loss first only after both solvers failed, with
+        // no feasible intermediate point left to refine.
+        if stopped
+            && first.model_status == 12
+            && second.model_status != 7
+            && std::mem::take(fit_pending)
+        {
+            super::dependent::fit::retry(self.p, self.s, self.targets, self.started, &mut first);
+            if first.model_status == 2 {
+                return Ok(first);
+            }
+        }
         // IPOPT's first attempt is capped to leave room for the second
         // solver. A real user limit still bounds the final attempt.
         if stopped
@@ -291,14 +306,11 @@ impl Search<'_> {
                 return Ok(first);
             }
         }
-        if second.model_status == 2
-            && !matches!(
-                decided(self.recheck(&mut first, &second))?,
-                Some(Recheck::Clear)
-            )
-        {
-            second.model_status = 7;
-            second.solve_status = 4;
+        if second.model_status == 2 {
+            match decided(self.recheck(&mut first, &second))? {
+                Some(Recheck::Clear(why)) => second.unchecked = why,
+                _ => (second.model_status, second.solve_status) = (7, 4),
+            }
         }
         second.iterations = first.iterations;
         Ok(second)
