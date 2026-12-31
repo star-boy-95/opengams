@@ -16,6 +16,8 @@ const ROUNDS: usize = 200;
 const SAME: f64 = 1e-6;
 /// Iterations of the second search in balanced units.
 const AGAIN: i32 = 300;
+/// The part of its own size by which rounding may move a price.
+const LOST: f64 = 0.1;
 /// Seconds for more digits of a point that is accepted already.
 const LONGER: f64 = 10.;
 /// Digits of its levels that any row may miss.
@@ -415,6 +417,23 @@ impl Search<'_> {
         (part, !held.is_empty())
     }
 
+    /// Where the slopes of the rows vanish together no finite prices exist.
+    /// They grow until rounding hides it. What such a row adds to the
+    /// objective is no small part of it.
+    fn runs_off(&self, at: &Point, k: &Matrix, noise: &[f64]) -> bool {
+        let mut size = vec![0f64; at.prices.len()];
+        for (&[i, j], g) in self.system.problem.jacobian.iter().zip(&at.jacobian) {
+            size[i as usize] += (g * at.x[j as usize]).abs();
+        }
+        let weight = |i: usize| (at.prices[i] * size[i]).abs();
+        let most = (0..size.len()).map(weight).fold(0f64, f64::max);
+        let n = k.columns.len();
+        k.rows.iter().enumerate().any(|(q, &i)| {
+            let lost = 8. * noise[n + q] * k.scale[n + q] > LOST * at.prices[i].abs();
+            lost && weight(i) > SAME * most
+        })
+    }
+
     /// Newton's method from the point, with a change of what is held when
     /// a bound is in the way or a price has the wrong sign.
     fn follow(&mut self, x: Vec<f64>, prices: Vec<f64>) -> Option<(Point, Vec<f64>)> {
@@ -453,7 +472,7 @@ impl Search<'_> {
                     at = self.on_bounds(at.x, at.prices)?;
                     continue;
                 }
-                if factors.negative != k.rows.len() {
+                if factors.negative != k.rows.len() || self.runs_off(&at, &k, &noise) {
                     return None;
                 }
                 let mut left = vec![0.; at.x.len()];
@@ -735,7 +754,7 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
 /// The usual check takes steps of about 1, which can leave the domain of
 /// a function where all quantities are tiny. Repeat it with every
 /// quantity counted by its size. The equations count as written.
-fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, brief: bool, seconds: f64) -> bool {
+fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, asked: Asked, seconds: f64) -> bool {
     let Some((mut q, factors, sizes)) = own(p, s, &c.primal, true) else {
         return false;
     };
@@ -793,13 +812,14 @@ fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, brief: bool, seconds: f64
         return false;
     };
     system.limit.seconds = seconds;
-    system.brief = brief;
+    system.brief = asked.brief;
     let before = own.primal.clone();
     let verdict = system.verify(&q, &mut own, None);
     // The check may end at a neighbour that is better in the last digits.
     let moves = own.primal.iter().zip(&before).skip(1);
     let far = moves.map(|(a, b)| (a - b).abs()).fold(0f64, f64::max);
-    matches!(verdict, Ok((2, 1, _))) && far <= SAME && stated(p, s, &c.primal)
+    let flat = asked.strict && system.weak;
+    matches!(verdict, Ok((2, 1, _))) && !flat && far <= SAME && stated(p, s, &c.primal)
 }
 
 /// The model with every column counted in its own unit and every row by the
@@ -967,7 +987,7 @@ fn withheld(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
         let Some(found) = beside(p, s, claim, left()) else {
             continue;
         };
-        if let Some(mut better) = confirmed(p, s, found, left()) {
+        if let Some(mut better) = confirmed(p, s, found, true, left()) {
             better.solver = first.solver.clone();
             return better;
         }
@@ -976,34 +996,63 @@ fn withheld(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
 }
 
 /// The solution at a point of the search, if every check agrees.
-fn confirmed(p: &Problem, s: &Solve, found: Found, seconds: f64) -> Option<Solution> {
+fn confirmed(p: &Problem, s: &Solve, found: Found, strict: bool, seconds: f64) -> Option<Solution> {
     let iterations = found.iterations;
     let started = std::time::Instant::now();
-    let quick = checked(p, s, copy(&found.candidate), true, seconds);
+    let quick = checked(
+        p,
+        s,
+        copy(&found.candidate),
+        Asked {
+            brief: true,
+            strict,
+        },
+        seconds,
+    );
     let (c, levels) = quick.or_else(|| {
         let left = seconds - started.elapsed().as_secs_f64();
-        checked(p, s, found.candidate, false, left)
+        checked(
+            p,
+            s,
+            found.candidate,
+            Asked {
+                brief: false,
+                strict,
+            },
+            left,
+        )
     })?;
     let better = super::solution(p, s, c, (2, 1), levels, iterations).ok()?;
     super::quadratic::supports(p, &better).then_some(better)
+}
+
+/// How much a check has to show.
+#[derive(Clone, Copy)]
+struct Asked {
+    /// Without the dense search for descent, which takes long.
+    brief: bool,
+    /// Not even a flat direction. A solver has not accepted the point.
+    strict: bool,
 }
 
 fn checked(
     p: &Problem,
     s: &Solve,
     mut c: Candidate,
-    brief: bool,
+    asked: Asked,
     seconds: f64,
 ) -> Option<(Candidate, Vec<f64>)> {
     let mut system = System::new(p, s).ok()?;
     system.limit.seconds = seconds;
-    system.brief = brief;
+    system.brief = asked.brief;
     defined(p, &mut c.primal);
     let exact = copy(&c);
-    if let Ok((2, 1, levels)) = system.verify(p, &mut c, None) {
+    if let Ok((2, 1, levels)) = system.verify(p, &mut c, None)
+        && !(asked.strict && system.weak)
+    {
         return Some((c, levels));
     }
-    let own = in_own_units(p, s, &exact, brief, system.remaining());
+    let own = in_own_units(p, s, &exact, asked, system.remaining());
     own.then(|| {
         let levels = super::levels(p, &exact.primal);
         (exact, levels)
@@ -1038,7 +1087,16 @@ pub(super) fn proven(
         return None;
     }
     let iterations = found.iterations;
-    let (c, levels) = checked(p, s, found.candidate, true, system.remaining())?;
+    let (c, levels) = checked(
+        p,
+        s,
+        found.candidate,
+        Asked {
+            brief: true,
+            strict: true,
+        },
+        system.remaining(),
+    )?;
     let better = super::solution(p, s, copy(&c), (2, 1), levels.clone(), iterations).ok()?;
     system.iterations = iterations;
     super::quadratic::supports(p, &better).then_some((c, levels))
@@ -1073,7 +1131,7 @@ fn nearest(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> (Solution, 
     if !as_good(s, &found.candidate.primal, &first.primal) {
         return (first, false);
     }
-    let Some(mut better) = confirmed(p, s, found, seconds.min(LONGER)) else {
+    let Some(mut better) = confirmed(p, s, found, false, seconds.min(LONGER)) else {
         return (first, false);
     };
     better.solver = first.solver.clone();
