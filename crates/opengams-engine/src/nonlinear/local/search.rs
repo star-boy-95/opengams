@@ -1,7 +1,7 @@
 //! Search along weak tangent directions. A positive quadratic direction
 //! can bend into a flat one, so straight-line probes alone miss saddles.
 use super::geometry::{Modes, add_to, dot};
-use super::restore::Path;
+use super::restore::{Care, Path};
 use super::{Candidate, Diagnostic, Face, Primal, Problem, Result, System, TOL, ulp};
 use opengams_native::dense;
 
@@ -9,6 +9,8 @@ use opengams_native::dense;
 pub(super) struct Probe {
     pub descent: Option<Vec<f64>>,
     pub incomplete: bool,
+    /// The way back to the equations failed in some direction.
+    stuck: bool,
 }
 
 fn mix(directions: &[Vec<f64>], weights: impl Iterator<Item = f64>) -> Vec<f64> {
@@ -127,6 +129,8 @@ impl System {
         Ok(bend)
     }
 
+    /// Where the way back to the equations fails, a second round takes more
+    /// care. It can refute the point, but never helps to confirm it.
     pub(super) fn probe(
         &mut self,
         p: &Problem,
@@ -134,6 +138,24 @@ impl System {
         at: &Primal,
         face: &Face,
         modes: &Modes,
+    ) -> Result<Probe> {
+        let mut probe = self.probe_with(p, c, at, face, modes, Care::Ordinary)?;
+        if probe.stuck && probe.descent.is_none() {
+            let again = self.probe_with(p, c, at, face, modes, Care::Parallel);
+            probe.descent = again.ok().and_then(|found| found.descent);
+            self.time_left()?;
+        }
+        Ok(probe)
+    }
+
+    fn probe_with(
+        &mut self,
+        p: &Problem,
+        c: &Candidate,
+        at: &Primal,
+        face: &Face,
+        modes: &Modes,
+        care: Care,
     ) -> Result<Probe> {
         let flat = &modes.flat;
         if flat.is_empty() {
@@ -156,7 +178,7 @@ impl System {
         }
         let mut result = Probe {
             incomplete: flat.len() > 32,
-            descent: None,
+            ..Default::default()
         };
         let explicit = self.explicit_objective(at);
         let (j, sign) = self
@@ -185,7 +207,7 @@ impl System {
                         let mut y = x.clone();
                         add_to(&mut y, d, step);
                         add_to(&mut y, &bend, step * step);
-                        s.restore(y, face, path, explicit, c)
+                        s.restore(y, face, path, explicit, c, care)
                     };
                     let mut previous = start + allowance;
                     let mut valley = None;
@@ -195,7 +217,8 @@ impl System {
                             break;
                         };
                         let value = sign * y[j];
-                        if value > previous + noise {
+                        // Beside a saddle a small rise may come first.
+                        if value > previous + noise && !(modes.lower && power < -3) {
                             complete |= power > -20;
                             if best.is_none() && previous < start {
                                 valley = Some(power);
@@ -232,6 +255,7 @@ impl System {
                         return Ok(result);
                     }
                 }
+                result.stuck |= !complete;
                 result.incomplete |= !complete;
             }
         }
