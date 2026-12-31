@@ -7,6 +7,7 @@
 use super::local::{self, inertia};
 use super::{Candidate, Problem, Solution, Solve, System, newton};
 use crate::arithmetic::compensated as sum;
+use crate::auglag::{ObjectiveScale, ObjectiveUnits, Sizes, change_units};
 
 /// Newton steps, and changes of what is active, at most.
 const ROUNDS: usize = 200;
@@ -50,6 +51,9 @@ struct Search<'a> {
     unit: Vec<f64>,
     /// How often a column, then a row, was in the way of a step.
     blocked: Vec<u8>,
+    /// The row that only defines the objective, and its price, which is
+    /// the same everywhere.
+    definition: Option<(usize, f64)>,
 }
 
 /// A bound that was in the way so often is held from then on.
@@ -496,7 +500,13 @@ impl Search<'_> {
 }
 
 /// The equations and derivatives in other units.
+///
+/// IPOPT estimates the first price of the row `z =e= f(x)` by least squares.
+/// In a log-likelihood it comes out several times too small, and with it
+/// the curvature, so the first steps are as much too long and end where
+/// the function is flat. The true price is known, and used for that row.
 struct Scaled<'a> {
+    definition: Option<(usize, f64)>,
     graph: &'a mut crate::tape::Program,
     jacobian: Vec<f64>,
     hessian: Vec<f64>,
@@ -527,7 +537,10 @@ impl opengams_native::nonlinear::Evaluate for Scaled<'_> {
     }
     fn hessian(&mut self, y: &[f64], prices: &[f64], out: &mut [f64]) -> bool {
         let x = self.plain(y);
-        let prices: Vec<_> = prices.iter().zip(self.row).map(|(m, r)| m * r).collect();
+        let mut prices: Vec<_> = prices.iter().zip(self.row).map(|(m, r)| m * r).collect();
+        if let Some((row, price)) = self.definition {
+            prices[row] = price;
+        }
         let defined = self.graph.hessian(&x, &prices, out);
         out.iter_mut().zip(&self.hessian).for_each(|(v, s)| *v *= s);
         defined
@@ -537,7 +550,12 @@ impl opengams_native::nonlinear::Evaluate for Scaled<'_> {
 /// Search again from an accepted point in units in which slopes,
 /// curvature and most quantities are near 1. In these the tolerances of
 /// the solver are relative ones.
-fn again(system: &mut System, from: &[f64], units: &[f64]) -> Option<Candidate> {
+fn again(
+    system: &mut System,
+    from: &[f64],
+    units: &[f64],
+    definition: Option<(usize, f64)>,
+) -> Option<Candidate> {
     let own = &system.problem;
     let n = from.len();
     let sizes = from.iter().zip(units).skip(1);
@@ -590,6 +608,7 @@ fn again(system: &mut System, from: &[f64], units: &[f64]) -> Option<Candidate> 
         hessian: bends
             .map(|&[i, j]| unit[i as usize] * unit[j as usize])
             .collect(),
+        definition: definition.map(|(i, m)| (i, m * price)),
         graph: &mut system.graph,
         unit: &unit,
         row: &row,
@@ -624,7 +643,11 @@ impl Search<'_> {
         self.tight = vec![true; problem.row_lower.len()];
         self.unit = vec![0.; self.held.len() + self.tight.len()];
         self.blocked = vec![0; self.unit.len()];
-        let at = self.at(c.primal.clone(), c.multipliers.clone())?;
+        let mut prices = c.multipliers.clone();
+        if let Some((row, price)) = self.definition {
+            prices[row] = price;
+        }
+        let at = self.at(c.primal.clone(), prices)?;
         let reduced = c.lower_dual.iter().zip(&c.upper_dual);
         let reduced: Vec<_> = reduced.map(|(l, u)| l - u).collect();
         self.choose(&at, &reduced)?;
@@ -648,16 +671,23 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
         from.upper_dual = vec![0.; n];
         from.multipliers = vec![0.; system.problem.row_lower.len()];
     }
+    defined(p, &mut from.primal);
+    let definition = ObjectiveScale::divided(p, 1.).map(|scale| {
+        let before = p.rows[..scale.row].iter().filter(|r| r.sense != "n");
+        let sign = system.problem.objective.map_or(1., |(_, s)| s);
+        (before.count(), -sign / scale.coef())
+    });
     let mut search = Search {
         system: &mut system,
         held: Vec::new(),
         tight: Vec::new(),
         unit: Vec::new(),
         blocked: Vec::new(),
+        definition,
     };
     let mut end = search.from(&from);
     if end.is_none() && !search.unit.is_empty() {
-        let c = again(search.system, &from.primal, &search.unit)?;
+        let c = again(search.system, &from.primal, &search.unit, search.definition)?;
         end = search.from(&c);
     }
     let (at, noise, rounds) = end?;
@@ -691,7 +721,6 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
 /// a function where all quantities are tiny. Repeat it with every
 /// quantity counted by its size. The equations count as written.
 fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, seconds: f64) -> bool {
-    use crate::auglag::{ObjectiveScale, ObjectiveUnits, Sizes, change_units};
     let mut q = p.clone();
     let each = c.primal.iter().map(|x| x.abs()).enumerate().skip(1);
     let sizes: Sizes = each.filter(|(_, x)| *x > 0.).collect();
@@ -759,7 +788,6 @@ fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, seconds: f64) -> bool {
 /// definition within 1e-6, because its last digit is larger. No other row
 /// depends on it, so there it may miss by a few units of that digit.
 fn stated(p: &Problem, s: &Solve, x: &[f64]) -> bool {
-    use crate::auglag::ObjectiveScale;
     let digits = LAST * crate::generate::residual::ulp(x[0]);
     if digits <= super::TOL {
         return super::as_written(p, s, x).unwrap_or(false);
@@ -776,7 +804,6 @@ fn stated(p: &Problem, s: &Solve, x: &[f64]) -> bool {
 
 /// The objective that its definition gives, to the last digit.
 fn defined(p: &Problem, x: &mut [f64]) {
-    use crate::auglag::ObjectiveScale;
     let Some(scale) = ObjectiveScale::divided(p, 1.) else {
         return;
     };
