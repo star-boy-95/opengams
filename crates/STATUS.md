@@ -270,10 +270,11 @@ Things that are easy to break and not obvious from one file:
   - Of several equally good points the first one stays (`Found::idle`). A
     level is kept only if its slope at the new point is 0 beside the terms
     of the slope. In balanced units a small slope looks like none.
-  - A row that only defines a quantity for a report has the price 0
-    (`without_price`). Solvers leave 1e-15 there, and units made of that
-    stop the search in climate models. The slope of the column must be a
-    number: one that vanishes at the optimum says nothing about the price.
+  - Quantities that only a report asks for (`Report`) stay out and are
+    computed at the end. The prices of their rows are 0, solvers leave 1e-15
+    there, and units made of that stop the search in climate models. The
+    slope of the column must be a number: one that vanishes at the optimum
+    says nothing about the price.
   - A search that shrinks its full steps only by a constant factor ends
     after 40 of them (`ENDLESS`), and no second one starts.
   - A point that no solver has accepted is not confirmed if the start of

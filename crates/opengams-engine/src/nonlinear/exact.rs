@@ -31,6 +31,8 @@ const DIGITS: f64 = 2.;
 const NOTHING: f64 = 1e-16;
 /// Far below the tolerance of every check in the units of the model.
 const UNSEEN: f64 = 1e-3 * super::TOL;
+/// Quantities of a report that are computed one after the other.
+const DEEPEST: usize = 1000;
 /// Keeps dependent rows and flat directions from stopping the search.
 const DAMPING: f64 = 1e-11;
 /// A step that changes a level or price by less than this is no step.
@@ -72,8 +74,6 @@ struct Search<'a> {
     /// The row that only defines the objective, and its price, which is
     /// the same everywhere.
     definition: Option<(usize, f64)>,
-    /// Columns that only a report asks for, with an equation of their own.
-    report: Vec<bool>,
     /// Whether the search only crept on, as another one would.
     endless: bool,
 }
@@ -768,51 +768,6 @@ fn again(
 }
 
 impl Search<'_> {
-    /// Rows that only define a quantity for a report have the price 0. A
-    /// solver leaves some rounding there, which says nothing about units.
-    /// A column inside its bounds needs two rows with a price, or none, if
-    /// its slope is a number and not one that vanishes at the optimum. Its
-    /// equation determines such a quantity.
-    fn without_price(&mut self, x: &[f64], prices: &mut [f64]) {
-        self.report = vec![false; x.len()];
-        let count = self.system.problem.jacobian.len();
-        let (mut here, mut aside) = (vec![0.; count], vec![0.; count]);
-        let other: Vec<_> = x.iter().map(|x| x + 1e-3 * x.abs()).collect();
-        let graph = &mut self.system.graph;
-        if !graph.jacobian(x, &mut here) || !graph.jacobian(&other, &mut aside) {
-            return;
-        }
-        let constant = |k: usize| here[k] != 0. && here[k] == aside[k];
-        let own = self.definition.map(|d| d.0);
-        let problem = &self.system.problem;
-        let inside = |j: usize| {
-            let room = (x[j] - problem.lower[j]).min(problem.upper[j] - x[j]);
-            j > 0 && room > SAME * x[j].abs()
-        };
-        let mut rows = vec![Vec::new(); x.len()];
-        let mut columns = vec![Vec::new(); prices.len()];
-        for (k, &[i, j]) in problem.jacobian.iter().enumerate() {
-            rows[j as usize].push((i as usize, constant(k) && own != Some(i as usize)));
-            columns[i as usize].push(j as usize);
-        }
-        let mut left: Vec<_> = rows.iter().map(Vec::len).collect();
-        let mut open: Vec<_> = (0..x.len()).collect();
-        let mut gone = vec![false; prices.len()];
-        while let Some(j) = open.pop() {
-            if left[j] != 1 || !inside(j) {
-                continue;
-            }
-            let Some(&(i, true)) = rows[j].iter().find(|(i, _)| !gone[*i]) else {
-                continue;
-            };
-            prices[i] = 0.;
-            gone[i] = true;
-            self.report[j] = problem.row_lower[i] == problem.row_upper[i];
-            columns[i].iter().for_each(|&j| left[j] -= 1);
-            open.extend(&columns[i]);
-        }
-    }
-
     /// The optimum that Newton's method finds from the candidate.
     fn from(&mut self, c: &Candidate) -> Option<(Point, Vec<f64>)> {
         let problem = &self.system.problem;
@@ -830,7 +785,6 @@ impl Search<'_> {
         if let Some((row, price)) = self.definition {
             prices[row] = price;
         }
-        self.without_price(&c.primal, &mut prices);
         let at = self.at(c.primal.clone(), prices)?;
         let reduced = c.lower_dual.iter().zip(&c.upper_dual);
         let reduced: Vec<_> = reduced.map(|(l, u)| l - u).collect();
@@ -846,12 +800,143 @@ impl System {
     }
 }
 
+/// Quantities that only a report asks for, each with the equation that
+/// defines it. Nothing else depends on them, so the prices of their rows are
+/// 0. Solvers leave some rounding there, which says nothing about units, and
+/// the curved ones only shorten the steps of all others.
+struct Report {
+    /// Row, column and slope, in the order in which they can be computed.
+    /// Those of one group do not depend on each other.
+    groups: Vec<Vec<(usize, usize, f64)>>,
+}
+
+impl Report {
+    fn new(system: &mut System, x: &[f64]) -> Option<Self> {
+        let problem = &system.problem;
+        let count = problem.jacobian.len();
+        let (mut here, mut aside) = (vec![0.; count], vec![0.; count]);
+        let other: Vec<_> = x.iter().map(|x| x + 1e-3 * x.abs()).collect();
+        if !system.graph.jacobian(x, &mut here) || !system.graph.jacobian(&other, &mut aside) {
+            return None;
+        }
+        // The slope has to be a number. One that vanishes at the optimum
+        // says nothing about the price.
+        let constant = |k: usize| here[k].is_normal() && here[k] == aside[k];
+        let inside = |j: usize| {
+            let room = (x[j] - problem.lower[j]).min(problem.upper[j] - x[j]);
+            j > 0 && room > SAME * x[j].abs()
+        };
+        let mut rows = vec![Vec::new(); x.len()];
+        let mut columns = vec![Vec::new(); problem.row_lower.len()];
+        for (k, &[i, j]) in problem.jacobian.iter().enumerate() {
+            rows[j as usize].push((i as usize, k));
+            columns[i as usize].push(j as usize);
+        }
+        let mut left: Vec<_> = rows.iter().map(Vec::len).collect();
+        let mut open: Vec<_> = (0..x.len()).collect();
+        let mut gone = vec![false; columns.len()];
+        let mut found = Vec::new();
+        while let Some(j) = open.pop() {
+            if left[j] != 1 || !inside(j) {
+                continue;
+            }
+            let Some(&(i, k)) = rows[j].iter().find(|(i, _)| !gone[*i]) else {
+                continue;
+            };
+            if !constant(k) || problem.row_lower[i] != problem.row_upper[i] {
+                continue;
+            }
+            gone[i] = true;
+            found.push((i, j, here[k]));
+            columns[i].iter().for_each(|&j| left[j] -= 1);
+            open.extend(&columns[i]);
+        }
+        // What leaves last depends on nothing that left before.
+        let mut depth = vec![0; x.len()];
+        let mut groups = Vec::new();
+        for one in found.into_iter().rev() {
+            let deepest = columns[one.0].iter().map(|&j| depth[j]).max().unwrap_or(0);
+            depth[one.1] = deepest + 1;
+            if deepest == groups.len() {
+                groups.push(Vec::new());
+            }
+            groups[deepest].push(one);
+        }
+        (!groups.is_empty() && groups.len() <= DEEPEST).then_some(Self { groups })
+    }
+
+    fn each(&self) -> impl Iterator<Item = (usize, usize, f64)> {
+        self.groups.iter().flatten().copied()
+    }
+
+    /// The model without these rows, and with their columns fixed.
+    fn without(&self, p: &Problem, x: &[f64]) -> Problem {
+        let mut q = p.clone();
+        let rows = p.rows.iter().enumerate().filter(|(_, r)| r.sense != "n");
+        let rows: Vec<_> = rows.map(|(i, _)| i).collect();
+        for (i, j, _) in self.each() {
+            q.rows[rows[i]].sense = "n";
+            (q.cols[j].lo, q.cols[j].up) = (x[j], x[j]);
+        }
+        q
+    }
+
+    /// Compute the columns from the others. False if one leaves its bounds.
+    fn fill(&self, system: &mut System, x: &mut [f64]) -> bool {
+        let mut values = vec![0.; system.problem.row_lower.len()];
+        for group in &self.groups {
+            // The second pass removes the rounding of a long way.
+            for _ in 0..2 {
+                if !system.graph.constraints(x, &mut values) {
+                    return false;
+                }
+                for &(i, j, slope) in group {
+                    x[j] -= values[i] / slope;
+                }
+            }
+        }
+        let problem = &system.problem;
+        self.each().all(|(_, j, _)| {
+            x[j].is_finite() && (problem.lower[j]..=problem.upper[j]).contains(&x[j])
+        })
+    }
+}
+
 /// The optimum next to a point that a solver reports.
 fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Found> {
-    let n = p.cols.len();
-    if claim.primal.len() != n || claim.primal.iter().any(|x| !x.is_finite()) {
+    let started = std::time::Instant::now();
+    if claim.primal.len() != p.cols.len() || claim.primal.iter().any(|x| !x.is_finite()) {
         return None;
     }
+    let mut system = System::new(p, s).ok()?;
+    let mut x = claim.primal.clone();
+    defined(p, &mut x);
+    if let Some(report) = Report::new(&mut system, &x) {
+        let mut claim = claim.clone();
+        claim.primal = x;
+        let q = report.without(p, &claim.primal);
+        let mut found = search(&q, s, &claim, seconds)?;
+        if report.fill(&mut system, &mut found.candidate.primal) {
+            let mut gone = vec![false; system.problem.row_lower.len()];
+            for (i, j, _) in report.each() {
+                gone[i] = true;
+                found.idle[j] = false;
+            }
+            let zero = if s.maximize { 0. } else { -0. };
+            let mut rest = std::mem::take(&mut found.candidate.multipliers).into_iter();
+            let each = gone
+                .iter()
+                .map(|gone| if *gone { Some(zero) } else { rest.next() });
+            found.candidate.multipliers = each.collect::<Option<_>>()?;
+            return Some(found);
+        }
+    }
+    let left = seconds - started.elapsed().as_secs_f64();
+    (left > 0.).then(|| search(p, s, claim, left))?
+}
+
+fn search(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Found> {
+    let n = p.cols.len();
     let mut system = System::new(p, s).ok()?;
     system.limit.seconds = seconds;
     system.iterations = claim.iterations;
@@ -875,7 +960,6 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
         tight: Vec::new(),
         unit: Vec::new(),
         blocked: Vec::new(),
-        report: Vec::new(),
         definition,
         endless: false,
     };
@@ -907,7 +991,7 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
     let idle = (0..n)
         .map(|j| match search.held[j] {
             Some(_) => at.slopes[j].abs() <= IDLE * priced[j],
-            None => !search.report[j] && priced[j] * search.unit[j] <= IDLE,
+            None => priced[j] * search.unit[j] <= IDLE,
         })
         .collect();
     let problem = &search.system.problem;
@@ -1475,6 +1559,40 @@ mod tests {
         let Some(s) = solve(source) else { return };
         let cost = s["objective"].as_f64().unwrap();
         assert!(s["model_status"] != 2 || cost < 1.1, "{s}");
+    }
+
+    /// Without p, r and q the right plan is found in a moment. They define
+    /// quantities for a report from it, and may not stand in the way.
+    #[test]
+    fn a_report_does_not_stop_the_search() {
+        let source = "set t/1*120/; positive variables c(t),k(t); variables u,p(t),r(t),q(t);
+             equations o,b(t),e(t),f(t),g(t);
+             c.lo(t)=1e-30; c.l(t)=1; k.l(t)=10; k.fx('1')=100; p.l(t)=1; r.l(t)=1; q.l(t)=1;
+             o.. u =e= sum(t,0.8**ord(t)*log(c(t))); b(t).. k(t+1) =l= k(t)-c(t);
+             e(t).. p(t) =e= 1000*c(t)/7;
+             f(t+1).. r(t+1) =e= (p(t+1)/p('1'))**(-2)*0.8**ord(t);
+             g(t+1).. q(t+1) =e= -log(r(t+1))/ord(t);
+             model m/all/; option nlp=ipopt; solve m using nlp max u;";
+        let Some(s) = solve(source) else { return };
+        assert_eq!(s["model_status"], 2, "{s}");
+        let x = levels(&s);
+        let columns = s["columns"].as_array().unwrap();
+        let mut seen = 0;
+        for (column, x) in columns.iter().zip(x) {
+            let Some(t) = column[1][0].as_str().and_then(|t| t.parse::<i32>().ok()) else {
+                continue;
+            };
+            let share = 0.8f64.powi(t - 1);
+            let want = match column[0].as_str().unwrap() {
+                "c" => 100. * share * 0.2 / (1. - 0.8f64.powi(120)),
+                "r" => 1. / share,
+                "q" => 0.8f64.ln(),
+                _ => continue,
+            };
+            seen += 1;
+            assert!((x / want - 1.).abs() < 1e-6, "{column}: {x} {want}");
+        }
+        assert_eq!(seen, 120 + 119 + 119);
     }
 
     /// Costs that end at 0, and with them all slopes of their rows.
