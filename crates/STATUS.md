@@ -274,7 +274,8 @@ Things that are easy to break and not obvious from one file:
     computed at the end. The prices of their rows are 0, solvers leave 1e-15
     there, and units made of that stop the search in climate models. The
     slope of the column must be a number: one that vanishes at the optimum
-    says nothing about the price.
+    says nothing about the price. To tell constant slopes, every column moves
+    by its own factor. A ratio of prices is constant if both grow alike.
   - A search that shrinks its full steps only by a constant factor ends
     after 40 of them (`ENDLESS`), and no second one starts.
   - A point that no solver has accepted is not confirmed if the start of
@@ -297,7 +298,15 @@ Things that are easy to break and not obvious from one file:
   its own terms. How far the point leaves its bounds shows the noise of the
   solver. Levels within 10 times that noise of a bound count as on it, and
   a row must be missed there as well. Otherwise empty flows of a pooling
-  model at -1e-8 cost a right verdict.
+  model at -1e-8 cost a right verdict. At a bound other than 0 the level must
+  also agree with it to a thousandth, or the noise of a large flow excuses a
+  small quantity.
+- With a fixed objective `exact::refined` withdraws nothing. `sharp` has the
+  last word after every route that calls it: `searched` in `restart.rs`,
+  `solve_auglag`, and the attempts of `dependent.rs` with a check of their own.
+- A model with several optima can end at another one than in 0.7.3, better or
+  worse. An exact point beside the first one of IPOPT is confirmed at once,
+  where the check used to refuse it and a further search went elsewhere.
 - The order of the searches in `optimize`: IPOPT stops after 3000 iterations
   or 80 % of the time for `exact::proven` and the table search, and then
   repeats its path from the start. Going on from the interrupted point loses

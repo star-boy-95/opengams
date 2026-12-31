@@ -271,6 +271,7 @@ Solvers work with tolerances. `1000*x - 1000.0000000001*y` with `x =e= y` falls 
 - A level that should be 0 can be off by 1e-6 of the other terms in its equations.
 - Where the objective is flat, no digit is certain. An example is abatement in the last period of a climate model, whose cost `mu**2.6` has neither slope nor curvature at 0. It can end at 1e-3 or at 1e-12. With money in single dollars, such a model often ends with status 7.
 - A model over 300 periods can reach the time limit if its quantities are above about 1e9. Count them in millions.
+- A model with several optima, such as many curve fits, still ends at only one of them, and 0.8.0 can choose another one than 0.7.3. Try several starts and compare the objective.
 
 **Economies without a fixed price level.** If only relative prices matter and no price is fixed, a model has a whole line of solutions, one for each price level. The Rust engine can then report status 7 for a right solution, for example if a trade balance or an unused tax ends at 1e-13 to 1e-9 instead of 0, or if the data of a model at rest do not balance exactly. If the search ends where all prices are nearly 0, any point passes the check. The engine then gives the solution at the price level of the start. If it finds none, the model ends with status 7. Fix one price, the numeraire: see [Getting Started](GETTING_STARTED.md#if-a-nonlinear-model-does-not-solve).
 
