@@ -938,7 +938,7 @@ pub(crate) fn solve_from(
                 return Ok(Attempt::Rescale {
                     first: result,
                     scale,
-                    held: system.held.filter(local::Held::proves),
+                    held: system.held.and_then(local::Held::in_other_units),
                     limit: if brief {
                         again
                     } else {
