@@ -2,7 +2,9 @@
 //! and no pair of them shows it at a point such as the origin of a sum of
 //! fourth powers less `sqr(x)*y*w`.
 use super::geometry::{Mode, Modes, add_to};
-use super::{Candidate, DENSE, Face, Primal, Problem, Result, SQRT_2, System, ulp};
+use super::{
+    Candidate, DENSE, Face, Found, LONG, MISSING, Primal, Problem, Result, SQRT_2, System, ulp,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Columns whose curvature is no larger may only seem to bend up, a little
@@ -393,20 +395,26 @@ impl System {
     }
 
     /// A better point from a search that no verdict needs: only what it finds
-    /// counts, not its errors, and it may take about as long as the solve.
+    /// counts, or why it did not end. It may take about as long as the solve.
     pub(super) fn briefly(
         &mut self,
         search: impl FnOnce(&mut Self) -> Result<(Option<Vec<f64>>, bool)>,
-    ) -> Option<Vec<f64>> {
+    ) -> Found {
         let (limit, left) = (self.limit.seconds, self.remaining());
         let start = self.started.elapsed().as_secs_f64();
         let own = self.before + start - self.searched;
         let most = own.clamp(LEAST, MOST) - self.searched;
         self.limit.seconds = start + most.min(SHARE * left);
         let found = search(self);
+        let late = self.remaining() <= 0.;
         self.limit.seconds = limit;
         self.searched += self.started.elapsed().as_secs_f64() - start;
-        found.ok()?.0
+        match found {
+            Ok((None, false)) => Err(LONG),
+            Ok((better, _)) => Ok(better),
+            Err(_) if late => Err(LONG),
+            Err(_) => Err(MISSING),
+        }
     }
 
     /// A better point that only several columns together lead to, among the

@@ -338,6 +338,7 @@ pub(super) fn separate(
         return None;
     }
     system.weak = trial.weak;
+    system.unchecked = trial.unchecked;
     Some((c, levels))
 }
 

@@ -14,6 +14,12 @@ use std::f64::consts::SQRT_2;
 
 pub(super) const DENSE: usize = 2000;
 pub(super) const SMALL: usize = 500;
+pub(super) const TIME: &str = "time limit";
+pub(super) const STEPS: &str = "iteration limit";
+const LONG: &str = "it took too long";
+const MISSING: &str = "derivatives or a decomposition are missing";
+const LARGE: &str = "the matrix of the equations could not be factored";
+const COLUMNS: &str = "more than 2,000 variables";
 const FEW: usize = 50;
 /// Most directions along two coupled columns after another solver.
 const COUPLED: usize = 2000;
@@ -196,10 +202,16 @@ impl System {
                 "the slopes of the equations vanish, so other solutions can meet",
             )),
             // The solve ends with its limit and the program goes on.
-            Err(_) if self.remaining() == 0. => Ok(Minimum::Rejected(
-                "time limit reached while checking for descent",
-            )),
-            Err(e) if !e.missing => Ok(Minimum::Rejected("the check for descent failed")),
+            Err(_) if self.remaining() == 0. => {
+                self.unchecked = Some(TIME);
+                Ok(Minimum::Rejected(
+                    "time limit reached while checking for descent",
+                ))
+            }
+            Err(e) if !e.missing => {
+                self.unchecked = Some(MISSING);
+                Ok(Minimum::Rejected("the check for descent failed"))
+            }
             found => found,
         }
     }
@@ -207,6 +219,7 @@ impl System {
     fn descends(&mut self, p: &Problem, c: &Candidate, at: &Primal) -> Result<Minimum> {
         self.time_left()?;
         if self.iterations >= self.limit.iterations {
+            self.unchecked = Some(STEPS);
             return Ok(Minimum::Rejected(
                 "iteration limit before local descent check",
             ));
@@ -246,13 +259,23 @@ impl System {
         let weak = !modes.flat.is_empty();
         let (negative, sampled) = (modes.negative, modes.sampled);
         let endpoint = modes.endpoint.take();
-        let mut joint = None;
+        let mut joint = Ok(None);
         if probe.descent.is_none() && !negative && !sampled {
             let modes = (!strict).then_some(&modes);
             joint = self.briefly(|s| s.jointly(p, c, at, &face, modes));
             self.time_left()?;
         }
         self.weak = weak;
+        // Without a flat direction the point is a minimum, and where only
+        // the objective bends, always in the same way, as well.
+        self.unchecked = match &joint {
+            _ if !weak => None,
+            _ if sampled && x.len() > DENSE => Some(COLUMNS),
+            _ if sampled => Some("more than 2,000 equations"),
+            Err(why) if !self.is_quadratic(p, c, at, &face) => Some(why),
+            _ => None,
+        };
+        let joint = joint.unwrap_or(None);
         let descent = probe.descent.is_some() || joint.is_some();
         self.descent = negative || descent;
         // IPOPT refuses more equations than free columns. So no restart
@@ -355,13 +378,13 @@ pub(super) fn descent(p: &Problem, s: &Solve, claim: &Solution, spent: f64, seco
     if (claim.primal.len(), claim.reduced.len()) != (n, n) || claim.duals.len() != p.rows.len() {
         return Ok(None);
     }
-    let failed = |_| "derivatives or a decomposition are missing";
+    let failed = |_| MISSING;
     let mut system = System::new(p, s).map_err(failed)?;
     system.limit.seconds = seconds;
     system.before = spent;
     let found = system.beside(p, &reported(p, s, claim));
     if system.remaining() <= 0. && !matches!(found, Ok(Ok(Some(_)))) {
-        return Err("time limit");
+        return Err(TIME);
     }
     found.map_err(failed)?
 }
@@ -373,10 +396,10 @@ impl System {
         let face = self.face(c, &at);
         if n > FEW && self.is_strict(c, &at, &face) {
             let better = self.briefly(|s| s.jointly(p, c, &at, &face, None));
-            return Ok(Ok(better));
+            return Ok(Ok(better.unwrap_or(None)));
         }
         if n > DENSE {
-            return Ok(Err("more than 2,000 variables"));
+            return Ok(Err(COLUMNS));
         }
         let mut modes = self.modes(p, c, &at, &face)?;
         modes.lenient = true;
@@ -760,6 +783,80 @@ mod tests {
             let face = system.face(&c, &at);
             let found = system.is_quadratic(&p, &c, &at, &face);
             assert_eq!(found, expected, "{objective} {row}");
+        }
+    }
+    #[test]
+    fn a_search_without_time_is_named_only_beside_a_flat_direction() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        for (term, searched, expected) in [
+            ("power(x(i),4)", 0., None),
+            ("power(x(i),4)", 1e3, Some(LONG)),
+            // No direction is flat here, and none bends down here.
+            ("sqr(x(i))+power(x(i),4)", 1e3, None),
+            ("sqr(x(i)-x(i++1))", 1e3, None),
+        ] {
+            let source = format!(
+                "set i/1*20/; variables x(i),z; equation o; o.. z=e=sum(i,{term}); model m/all/;"
+            );
+            let job = crate::Job {
+                source,
+                ..Default::default()
+            };
+            let input = crate::source::preprocess(&job).unwrap();
+            let program = crate::parser::parse(&input).unwrap();
+            let mut rt = crate::runtime::Runtime::new(&program, &input, &job.options);
+            rt.run().unwrap();
+            let s = Solve {
+                name: "m".into(),
+                line: 1,
+                kind: "nlp".into(),
+                objective: "z".into(),
+                maximize: false,
+            };
+            let (p, _) = crate::generate::generate(&rt, &s).unwrap();
+            let mut system = System::new(&p, &s).unwrap();
+            // The time that such searches may take is used up.
+            system.searched = searched;
+            let n = p.cols.len();
+            let c = Candidate {
+                status: 0,
+                primal: vec![0.; n],
+                lower_dual: vec![0.; n],
+                upper_dual: vec![0.; n],
+                multipliers: vec![-1.],
+                iterations: 1,
+                regularization: 0.,
+            };
+            let at = system.inspect(&p, &c.primal).unwrap().unwrap().at;
+            let found = system.local_minimum(&p, &c, &at).unwrap();
+            assert!(matches!(found, Minimum::Confirmed), "{term}");
+            assert_eq!(system.unchecked, expected, "{term} {searched}");
+        }
+    }
+    #[test]
+    fn a_flat_minimum_with_too_many_rows_for_the_check_is_named() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        for (rows, open) in [(1, false), (2010, true)] {
+            let out = crate::run(&crate::Job {
+                source: format!(
+                    "set i/1*4/, k/1*{rows}/; variables x(i),z; equations f,g(k);
+                     x.lo(i)=-1; x.up(i)=1; x.l(i)=0.3; g(k).. x('1')+x('2')=l=2+ord(k);
+                     f.. z=e=sqr(x('1')-x('2'))+sqr(x('1')-x('3'))*sqr(x('4'));
+                     model m/all/; option nlp=ipopt; solve m using nlp min z;"
+                ),
+                options: crate::Options {
+                    output: crate::Output::Summary,
+                    ..Default::default()
+                },
+            });
+            let solve = &out["solves"][0];
+            assert_eq!(solve["model_status_code"], 2, "{out}");
+            let message = solve["message"].as_str().unwrap();
+            assert_eq!(message.contains("more than 2,000 equations"), open, "{out}");
         }
     }
     #[test]
