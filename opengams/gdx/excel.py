@@ -1185,6 +1185,7 @@ def _xls_sheet(book: Any, name: str, path: str) -> _Sheet:
 class _Book:
     def __init__(self, path: str) -> None:
         self.path = path
+        self.display_name = os.path.basename(path)
         self._sheets: dict[str, _Sheet] = {}
         self._xls = path.lower().endswith(".xls")
         if self._xls:
@@ -1425,11 +1426,11 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
                 total = f"{math.fsum(numbers):.15g}"
             except OverflowError:
                 total = "outside numeric range"
-            notes.notice(f"{book.path}: {entry.name}: missing row or column label on {sheet.name}. "
+            notes.notice(f"{book.display_name}: {entry.name}: missing row or column label on {sheet.name}. "
                        f"Skipped {len(skipped)} value(s) at {', '.join(skipped)} (numeric sum {total}). "
                        "Fill the missing labels or narrow the range.")
         if not populated and not skipped:
-            notes.notice(f"{book.path}: {entry.name}: no data in {sheet.name} at {_a1(row, col)}. Check the range.")
+            notes.notice(f"{book.display_name}: {entry.name}: no data in {sheet.name} at {_a1(row, col)}. Check the range.")
     missing = sorted(
         (r, c) for r, c in sheet.uncached
         if row <= r <= end_row and col <= c <= end_col and ((r, c) in seen or r not in rows or c not in columns)
@@ -1439,7 +1440,7 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
             reason = book._stale().failures.get((sheet.name.lower(), *cell))
             return f"{sheet.name}!{_a1(*cell)}" + (f" ({reason})" if reason else "")
 
-        message = (f"{book.path}: {entry.name}: {len(missing)} formula cell(s) without a stored result that "
+        message = (f"{book.display_name}: {entry.name}: {len(missing)} formula cell(s) without a stored result that "
                    f"OpenGAMS cannot compute, first {', '.join(map(problem, missing))}. "
                    "Recalculate and save the workbook in Excel.")
         if last_row is not None:
@@ -1449,7 +1450,7 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
         notes.warn(f"{entry.name}: {len(bad)} row(s)/column(s) with an Excel error as label skipped, "
                    f"first at {sheet.name}!{bad[0]}")
     if unread:
-        notes.warn(f"{entry.name}: {book.path}: {len(unread)} cell(s) are not numbers, stored as Undf: "
+        notes.warn(f"{entry.name}: {book.display_name}: {len(unread)} cell(s) are not numbers, stored as Undf: "
                    f"{', '.join(unread[:5])}. Use numeric cells in Excel, or NA for missing values.")
     return rdim + cdim, records
 
@@ -1498,6 +1499,8 @@ def _to_gdx(source: str, target: str, command: _Command, notes: _Notes) -> None:
     from .binary import write_gdx
 
     book = _Book(source)
+    if not os.path.isabs(command.opts["i"]):
+        book.display_name = command.opts["i"]
     if "index" in command.opts:
         _index(book, command.opts["index"], command, notes)
     entries = _without_unranged(command.entries, notes)
@@ -1773,6 +1776,8 @@ class _Workbook:
             if os.path.exists(path):
                 shutil.copymode(path, temp)
             os.replace(temp, path)
+        except PermissionError as exc:
+            raise OpenGAMSError(f"Cannot write {path}. Close the workbook in Excel and check write permissions.") from exc
         finally:
             if os.path.exists(temp):
                 os.unlink(temp)
@@ -1951,9 +1956,12 @@ def _to_excel(source: str, target: str, command: _Command, notes: _Notes) -> Non
     book = _Workbook(_parts(target) if exists else _blank_workbook(first))
     needs_labels = any(e.opts.get("merge") or e.opts.get("clear") for e, _ in loaded)
     old = _Book(target) if exists and needs_labels else None
+    shown = command.opts.get("o") or os.path.basename(target)
+    if os.path.isabs(shown):
+        shown = os.path.basename(shown)
     for entry, symbol in loaded:
         sheet = book.sheet(_range(entry.opts["rng"])[0] if "rng" in entry.opts else "")
-        _write_symbol(sheet, old, entry, symbol, order, {**command.opts, **entry.opts}, notes, target)
+        _write_symbol(sheet, old, entry, symbol, order, {**command.opts, **entry.opts}, notes, shown)
     book.save(target)
     notes.append(f"wrote {len(loaded)} symbol(s) from {source} into {target}")
 

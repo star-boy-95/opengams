@@ -1189,7 +1189,7 @@ class Preprocessor:
                 self._fail(f"Cannot read {name}: {exc}")
         if "curdir" in self.gams_args and not self.dry_run:
             self._print(f"${directive} {name}: using {path}")
-        shown = os.path.relpath(path, self.work_dir)
+        shown = os.path.relpath(path, self.work_dir) if os.path.splitdrive(path)[0] == os.path.splitdrive(self.work_dir)[0] else path
         if shown.startswith(".."):
             shown = path
         chain = self.frame.chain + ((self.frame.name, self.frame.line),)

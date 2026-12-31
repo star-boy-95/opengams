@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from itertools import chain, groupby
 from typing import Any, Mapping, Optional, Sequence, TypeVar
 
@@ -102,6 +103,8 @@ def _location(record: DisplayRecord | SolveRecord) -> str:
     if record.origin:
         file, line, included = record.origin
         if included or line != record.line:
+            if file and os.path.isabs(file):
+                file = os.path.basename(file)
             return f" [{file or '<source>'}:{line}]"
     return ""
 

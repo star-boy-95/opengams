@@ -199,6 +199,7 @@ class ReadTests(_Excel):
             for token in ("in.xlsx", "Trade", "C2", "B3", "2 value(s)", "sum 43"):
                 self.assertIn(token, text)
             self.assertNotIn("C4", text)
+            self.assertNotIn(self.dir, text)
         self.assertEqual(len(self.gdx("in.gdx")["p"]), 3)
 
     def test_no_warning_for_blank_or_zero_amounts_with_labels(self):
@@ -423,6 +424,18 @@ class WriteTests(_Excel):
         self.assertEqual(self.cells("d.xlsx", "Z"), {"B2": 0})
         self.run_("gdxxrw d.gdx o=eps.xlsx par=p rng=P!A1 epsOut=0")
         self.assertIn(0, self.cells("eps.xlsx", "P").values())
+
+    def test_locked_workbook_keeps_previous_data(self):
+        from pathlib import Path
+
+        self.book(S=[["a", 1]])
+        self.run_("gdxxrw in.xlsx par=p rng=S!A1 rdim=1")
+        path = Path(self.path("in.xlsx"))
+        before = path.read_bytes()
+        with mock.patch.object(os, "replace", side_effect=PermissionError):
+            self.assertFails("gdxxrw in.gdx o=in.xlsx par=p rng=S!A1 rdim=1", "in.xlsx.*Close the workbook")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(list(path.parent.glob("*.tmp")), [])
 
     def test_open_range_warns_before_clearing_and_keeps_the_rest(self):
         import openpyxl

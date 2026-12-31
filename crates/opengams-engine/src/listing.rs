@@ -52,7 +52,13 @@ impl Runtime<'_> {
     fn location(&self, line: usize) -> String {
         match self.source.origin(line) {
             Some((file, original, included)) if included || original != line => {
-                format!(" [{}:{original}]", file.unwrap_or("<source>"))
+                let path = std::path::Path::new(file.unwrap_or("<source>"));
+                let shown = if path.is_absolute() {
+                    path.file_name().unwrap_or_default()
+                } else {
+                    path.as_os_str()
+                };
+                format!(" [{}:{original}]", shown.to_string_lossy())
             }
             _ => String::new(),
         }

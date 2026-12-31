@@ -38,7 +38,10 @@ class _OutputClosed(Exception):
 def _print_result(text: str, end: str = "\n") -> None:
     """Print to stdout and flush, so that a closed pipe is known to be ours and not, say, a solver's."""
     try:
-        print(text, end=end, flush=True)
+        try:
+            print(text, end=end, flush=True)
+        except UnicodeEncodeError as exc:
+            print(text.encode(exc.encoding, "replace").decode(exc.encoding), end=end, flush=True)
     except OSError as exc:
         closed = isinstance(exc, BrokenPipeError)
         if sys.platform == "win32" and exc.errno == errno.EINVAL:  # a closed pipe on Windows, but also other errors of a file
