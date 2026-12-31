@@ -186,7 +186,7 @@ fn refine(
         rest: vec![0.; x.len()],
     };
     let size = at.approach(rows, &steps, near, None)?;
-    if damped && size <= FOUND {
+    if size <= FOUND && !steps.square() {
         at = at.shared(rows, &steps, near).unwrap_or(at);
     }
     at.finite().then_some((at, size))
@@ -233,10 +233,10 @@ impl Between {
         Some(last)
     }
 
-    /// Without a fixed price level one equation of an economy repeats the
-    /// others, but only up to the rounding of its data. In large units that
-    /// rest is above the tolerance, and the shortest steps leave it in the
-    /// largest equations. Every equation can take a few last digits of its
+    /// Without a fixed price level, or with one and every market kept, one
+    /// equation of an economy repeats the others, but only up to the rounding
+    /// of its data. In large units that rest is above the tolerance, and the
+    /// steps leave it in the largest equations. Every equation can take a few last digits of its
     /// own terms instead, a price equation as well as a market. The point is
     /// then the solution of a model whose numbers differ in the last digit.
     /// None if that is not enough: such equations contradict each other.
@@ -260,8 +260,8 @@ impl Between {
         let mut aim = vec![0.; rows.len()];
         for _ in 0..SHARES {
             let left: Vec<_> = miss.iter().zip(&aim).map(|(r, t)| r - t).collect();
-            // What the shortest steps leave is orthogonal to every slope, so
-            // it tells how the equations repeat each other.
+            // What such steps leave is orthogonal to every slope, so it
+            // tells how the equations repeat each other.
             let weights = steps.repeated(&left);
             let total: f64 = weights.iter().zip(&left).map(|(n, r)| n * r).sum();
             let room = |k: f64, d: f64| (k * d).min(0.5 * super::TOL);
@@ -449,6 +449,20 @@ mod tests {
             let out = solve(&countries(&format!("{names}{model}"), 1e-12)).unwrap();
             let status = out[0]["model_status"].as_i64().unwrap();
             assert!(![1, 2, 16].contains(&status), "{model} {status}");
+        }
+    }
+
+    #[test]
+    fn a_fixed_price_may_leave_every_market_in_the_model() {
+        // One equation more than free columns. The full steps end at the
+        // least squares, where the largest markets miss by more than 1e-6.
+        let fixed = "mk,fm,zp,inc,o/; w.fx('1','lab')=1; w.fx('2','lab')=1; w.fx('3','lab')=1;
+                     solve c using nlp min z";
+        for (leak, right) in [(0., true), (1e-12, false)] {
+            let Some(out) = solve(&countries(fixed, leak)) else {
+                return;
+            };
+            assert_eq!(out[0]["model_status"] == 2, right, "{leak} {}", out[0]);
         }
     }
 

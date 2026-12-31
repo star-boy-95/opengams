@@ -601,8 +601,14 @@ impl Steps {
         &self.linear.sizes
     }
 
-    /// How the equations repeat each other, from what the damped steps leave
-    /// of them: with these weights their slopes add up to zero.
+    /// Whether there are as many equations as free columns, so that a full
+    /// step meets each of them. Other steps meet at the least squares.
+    pub(super) fn square(&self) -> bool {
+        self.linear.square
+    }
+
+    /// How the equations repeat each other, from what such steps leave of
+    /// them: with these weights their slopes add up to zero.
     pub(super) fn repeated(&self, residuals: &[f64]) -> Vec<f64> {
         let mut weights = vec![0.; residuals.len()];
         for (&i, w) in self.rows.iter().zip(&self.linear.row_scale) {
