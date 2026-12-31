@@ -268,6 +268,30 @@ pub(super) fn finish(
 mod tests {
     use crate::{Job, run};
     #[test]
+    fn nearly_parallel_tiny_equations_still_reach_their_solution() {
+        if !opengams_native::nonlinear::available() {
+            return;
+        }
+        // Regular, but the second row differs from the first by 1e-6 only.
+        // Damped steps hardly move along that direction and stay 1 % off.
+        for (unit, off) in [("1e-7", 0.01), ("1e-6", 0.01), ("1e-7", 0.002)] {
+            let source = format!(
+                "variables p1,p2,q; equations e1,e2,e3; e1..{unit}*(4*p1+3*p2)=e={unit}*7;
+                 e2..{unit}*(4*p1+3*(1+1e-6)*p2)=e={unit}*(7+3e-6); e3..q=e={unit}*p1;
+                 p1.l=1+{off}; p2.l=1-{off}*4/3; q.l={unit}; model m/all/; solve m using cns;"
+            );
+            let out = run(&Job {
+                source,
+                ..Default::default()
+            });
+            let s = &out["solves"][0];
+            assert_eq!(s["model_status"], 16, "{out}");
+            let p1 = s["primal"][0].as_f64().unwrap();
+            assert!((p1 - 1.).abs() < 1e-6, "{out}");
+        }
+    }
+
+    #[test]
     fn recheck_bounds_and_remaining_inequalities() {
         for (restriction, expected) in [
             ("x.lo=0;", 16),

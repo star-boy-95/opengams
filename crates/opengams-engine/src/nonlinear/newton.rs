@@ -27,6 +27,8 @@ const SHORTEST: f64 = 1e-7;
 const DAMPING: f64 = 1e-10;
 /// A root this close to an accepted point is the one that it stands for.
 const NEAR: f64 = 1e-3;
+/// Rounding alone can leave this residual in an exact root.
+const EXACT: f64 = 1e-14;
 
 pub(crate) struct Root {
     pub x: Vec<f64>,
@@ -394,7 +396,9 @@ pub(crate) fn root<'a>(
 /// The same in tiny units, in which a residual of 1e-15 can be an error.
 /// Without a fixed price level one equation of an economy repeats the
 /// others. Then a full step does not exist, or leads far away along the
-/// open direction, and the root of damped steps counts.
+/// open direction, and the root of damped steps counts. In equations that
+/// only nearly repeat each other the damped steps stop early, but there
+/// they leave a larger residual than the full ones.
 pub(crate) fn exact_root<'a>(
     p: &'a Problem,
     rows: impl IntoIterator<Item = &'a Row>,
@@ -403,7 +407,8 @@ pub(crate) fn exact_root<'a>(
 ) -> Option<(Vec<f64>, i32)> {
     let mut equations = equations(p, rows, line)?;
     equations.rounding = 0.;
-    let end = equations.follow(start.clone(), &mut None).ok().flatten();
+    let mut best = None;
+    let end = equations.follow(start.clone(), &mut best).ok().flatten();
     let full = end.filter(|root| root.residual <= super::TOL);
     let far = |root: &Root| {
         let each = root.x.iter().zip(&start);
@@ -413,11 +418,15 @@ pub(crate) fn exact_root<'a>(
     if let Some(root) = full.as_ref().filter(|root| far(root) <= NEAR) {
         return Some((root.x.clone(), root.steps));
     }
-    let limit = full.as_ref().map_or(f64::INFINITY, far);
+    let better = |near: &Root| {
+        full.as_ref()
+            .is_none_or(|full| near.residual <= full.residual.max(EXACT) && far(near) < far(full))
+    };
     equations.damped = true;
     let near = equations.search(start.clone());
-    let near = near.filter(|root| root.residual <= super::TOL);
-    let root = near.filter(|root| far(root) < limit).or(full)?;
+    let near = near.filter(|root| root.residual <= super::TOL && better(root));
+    // A limit, or a singular matrix, can also end the last refinement.
+    let root = near.or(full).or(best)?;
     Some((root.x, equations.budget.iterations))
 }
 
