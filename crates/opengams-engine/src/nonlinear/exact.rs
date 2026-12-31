@@ -26,6 +26,8 @@ const IDLE: f64 = 1e-9;
 const LONGER: f64 = 10.;
 /// Digits of its levels that any row may miss.
 const DIGITS: f64 = 2.;
+/// The same in a row with powers, which collect more rounding.
+const CURVED: f64 = 64.;
 /// What stays below this part of the largest, in the units of the steps,
 /// counts as 0. The root of its weight in the objective is as small.
 const NOTHING: f64 = 1e-16;
@@ -1143,7 +1145,8 @@ fn own(p: &Problem, s: &Solve, x: &[f64], small: bool) -> Option<(Problem, Vec<f
     if small {
         let room = room(&system.problem.jacobian, &slopes, &size, x.len());
         for (u, room) in unit.iter_mut().zip(room) {
-            if *u == 0. {
+            // What rounding leaves of 0 has no size either.
+            if *u == 0. || room.is_finite() && *u <= CURVED * f64::EPSILON * room {
                 *u = room;
             }
         }
@@ -1163,13 +1166,14 @@ fn own(p: &Problem, s: &Solve, x: &[f64], small: bool) -> Option<(Problem, Vec<f
         .enumerate()
         .filter(|(_, r)| r.sense != "n");
     for ((i, row), (&size, factor)) in rows.zip(size.iter().zip(&mut factors)) {
-        let miss = DIGITS * f64::EPSILON * size;
+        let digits = if row.affine.is_some() { DIGITS } else { CURVED };
+        let miss = digits * f64::EPSILON * size;
         let wanted = if own == Some(i) || size == 0. {
             1.
+        } else if small {
+            1. / size
         } else if miss > super::TOL {
             super::TOL / miss
-        } else if small && size < 1. {
-            1. / size
         } else {
             1.
         };
@@ -1593,6 +1597,37 @@ mod tests {
             assert!((x / want - 1.).abs() < 1e-6, "{column}: {x} {want}");
         }
         assert_eq!(seen, 120 + 119 + 119);
+    }
+
+    /// An economy with a welfare to maximize, whose equations determine
+    /// everything. The slack of the last balance is 0 up to rounding.
+    #[test]
+    fn an_economy_is_confirmed_in_any_unit() {
+        let mut first = None;
+        for unit in ["1", "1e-6", "1e3", "1e6", "1e8"] {
+            let source = format!(
+                "scalar u /{unit}/; positive variables x,y,a,b,l,k,p,w,r; variables slack,z;
+                 equations fx,fy,sa,sl,wx,wy,rx,ry,mix,wal,ob;
+                 x.l=100*u; y.l=100*u; a.l=50*u; b.l=50*u; l.l=50*u; k.l=50*u; p.l=1; w.l=1; r.l=1;
+                 x.lo=1e-3*u; y.lo=1e-3*u; a.lo=1e-3*u; b.lo=1e-3*u; l.lo=1e-3*u; k.lo=1e-3*u;
+                 p.lo=1e-3; w.lo=1e-3; r.lo=1e-3;
+                 fx.. x =e= 2*(0.5*a**(-0.5)+0.5*l**(-0.5))**(-2);
+                 fy.. y =e= 2*(0.4*b**(-0.5)+0.6*k**(-0.5))**(-2);
+                 sa.. a+b =e= 100*u; sl.. l+k =e= 130*u;
+                 wx.. w =e= a**(-1.5)*(0.5*a**(-0.5)+0.5*l**(-0.5))**(-3);
+                 wy.. w =e= p*0.8*b**(-1.5)*(0.4*b**(-0.5)+0.6*k**(-0.5))**(-3);
+                 rx.. r =e= l**(-1.5)*(0.5*a**(-0.5)+0.5*l**(-0.5))**(-3);
+                 ry.. r =e= p*1.2*k**(-1.5)*(0.4*b**(-0.5)+0.6*k**(-0.5))**(-3);
+                 mix.. x =e= 1.1*y; wal.. x+p*y =e= w*(a+b)+r*(l+k)+slack;
+                 ob.. z =e= (x/(100*u))**0.4*(y/(100*u))**0.6;
+                 model e/all/; option nlp=ipopt; solve e using nlp max z;"
+            );
+            let Some(s) = solve(&source) else { return };
+            assert_eq!(s["model_status"], 2, "{unit}: {s}");
+            let z = s["objective"].as_f64().unwrap();
+            let same = *first.get_or_insert(z);
+            assert!((z / same - 1.).abs() < 1e-7, "{unit}: {z} {same}");
+        }
     }
 
     /// Costs that end at 0, and with them all slopes of their rows.
