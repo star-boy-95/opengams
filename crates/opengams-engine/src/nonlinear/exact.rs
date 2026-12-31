@@ -812,25 +812,33 @@ struct Report {
     groups: Vec<Vec<(usize, usize, f64)>>,
 }
 
+/// The level of a column a little aside. Each one moves by its own factor. A
+/// ratio stays the same if all of them grow alike, and is not constant.
+fn nudged(j: usize, x: f64, lo: f64, up: f64) -> f64 {
+    // The parts of the golden ratio do not repeat.
+    const GOLDEN: f64 = 0.618_033_988_749_894_9;
+    let part = 1e-3 * (1. + (GOLDEN * j as f64).fract());
+    if lo == up {
+        x
+    } else if x != 0. {
+        x + part * x.abs()
+    } else if up > 0. {
+        part.min(up)
+    } else {
+        (-part).max(lo)
+    }
+}
+
 impl Report {
     fn new(system: &mut System, x: &[f64]) -> Option<Self> {
         let problem = &system.problem;
         let count = problem.jacobian.len();
         let (mut here, mut aside) = (vec![0.; count], vec![0.; count]);
-        // Each column moves by its own factor. A ratio stays the same if all
-        // of them grow alike, and is not constant.
-        let aside_of = |(j, &x): (usize, &f64)| {
-            let part = 1e-3 * (1. + (0.618 * j as f64).fract());
-            let (lo, up) = (problem.lower[j], problem.upper[j]);
-            if lo == up {
-                x
-            } else if x != 0. {
-                x + part * x.abs()
-            } else {
-                part.min(up).max(lo)
-            }
-        };
-        let other: Vec<_> = x.iter().enumerate().map(aside_of).collect();
+        let columns = problem.lower.iter().zip(&problem.upper);
+        let each = x.iter().zip(columns).enumerate();
+        let other: Vec<_> = each
+            .map(|(j, (&x, (&lo, &up)))| nudged(j, x, lo, up))
+            .collect();
         if !system.graph.jacobian(x, &mut here) || !system.graph.jacobian(&other, &mut aside) {
             return None;
         }
@@ -1462,7 +1470,10 @@ fn as_good(s: &Solve, new: &[f64], old: &[f64]) -> bool {
 }
 
 /// Whether the levels are a tenth off the start or less, on average. A few
-/// may be new, like a balance that is 0 in the base year.
+/// may be new, like a balance that is 0 in the base year or an investment
+/// that doubles. This is only an estimate: among many data that start as they
+/// are, a few parameters far off do not count. It decides about the order of
+/// the searches, and never about a verdict.
 fn beside_start(x: &[f64], start: &[f64]) -> bool {
     let each = x.iter().zip(start).skip(1).filter(|(a, b)| a != b);
     let change = |(a, b): (&f64, &f64)| (a - b).abs() / a.abs().max(b.abs());
@@ -1786,6 +1797,20 @@ mod tests {
     }
 
     /// Stocks above what is needed cost nothing, so the start may stay.
+    #[test]
+    fn every_column_moves_by_its_own_factor() {
+        let any = |j| super::nudged(j, 1., 0., f64::INFINITY);
+        for near in 1..2000 {
+            assert!(
+                (0..2000).all(|j| (any(j) - any(j + near)).abs() > 1e-9),
+                "{near}"
+            );
+        }
+        assert!(super::nudged(3, 0., -1., 0.) < 0.);
+        assert!(super::nudged(3, 0., 0., 1.) > 0.);
+        assert_eq!(super::nudged(3, 2., 2., 2.), 2.);
+    }
+
     #[test]
     fn of_equally_good_solutions_the_first_one_stays() {
         let source = "Set i/1*2/; Parameter a(i)/1 3e6,2 9e6/;
