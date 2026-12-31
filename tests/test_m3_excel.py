@@ -110,7 +110,7 @@ class CommandLineTests(_Dir):
     def test_missing_openpyxl(self) -> None:
         self.text("a.xlsx", "")
         with mock.patch.dict(sys.modules, {"openpyxl": None}):
-            self.assertFails("gdxxrw a.xlsx par=x rng=S!A1", re.escape("pip install opengams[excel]"))
+            self.assertFails("gdxxrw a.xlsx par=x rng=S!A1", re.escape('pip install "opengams[excel]"'))
 
     def test_find_file(self) -> None:
         asked = []
@@ -239,6 +239,7 @@ class ReadTests(_Excel):
         self.assertEqual((got["k1"], got["k2"], got["k8"]), (math.inf, -math.inf, -1.0))
         for key in ("k4", "k5", "k6", "k7"):  # text is never silently a number
             self.assertTrue(math.isnan(got[key]) and not is_na(got[key]), key)
+        self.assertIn("Use numeric cells in Excel", out)
         self.assertRegex(out, "3 cell.s. are not numbers.*S!B6='12'")
         self.run_("gdxxrw in.xlsx par=p rng=S!A1 rdim=1 squeeze=n")
         self.assertEqual(len(self.gdx("in.gdx")["p"]), 11)

@@ -273,7 +273,7 @@ def require_openpyxl(context: str = "gdxxrw") -> Any:
         import openpyxl
     except ImportError:
         raise OpenGAMSError(
-            f"{context} needs openpyxl for Excel files: pip install opengams[excel] "
+            f'{context} needs openpyxl for Excel files. Run pip install "opengams[excel]" '
             '(or uv tool install "opengams[manage]")'
         ) from None
     return openpyxl
@@ -1373,7 +1373,8 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
         notes.warn(f"{entry.name}: {len(bad)} row(s)/column(s) with an Excel error as label skipped, "
                    f"first at {sheet.name}!{bad[0]}")
     if unread:
-        notes.warn(f"{entry.name}: {len(unread)} cell(s) are not numbers, stored as Undf: {', '.join(unread[:5])}")
+        notes.warn(f"{book.path}: {entry.name}: {len(unread)} cell(s) are not numbers, stored as Undf: "
+                   f"{', '.join(unread[:5])}. Use numeric cells in Excel, or NA for missing values.")
     return rdim + cdim, records
 
 
