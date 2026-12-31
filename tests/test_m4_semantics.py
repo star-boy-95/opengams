@@ -1,6 +1,7 @@
 """Runtime semantics of whole programs, judged by the public GAMS User's Guide."""
 
 import contextlib
+import itertools
 import logging
 import math
 import os
@@ -144,6 +145,98 @@ class SpecialValueTables(Case):
                         run(source)
                 else:  # the Python engine takes it as false without a word
                     run(source)
+
+    # a condition with "not u", the number of labels where it holds, and True if "not NA" decides it
+    NOT_OF_MISSING = [
+        ("mapVal(u(i))=5 or not u(i)", 2, False),
+        ("not u(i) or mapVal(u(i))=5", 2, False),
+        ("mapVal(u(i))<>5 and not u(i)", 1, False),
+        ("not u(i) and mapVal(u(i))<>5", 1, False),
+        ("(not u(i)) -> (mapVal(u(i))=5)", 2, False),
+        ("(mapVal(u(i))<>5) -> not u(i)", 2, False),
+        ("(not u(i))$(mapVal(u(i))<>5)", 1, False),
+        ("(mapVal(u(i))<>5)$(not u(i))", 1, False),
+        ("(u(i)$(mapVal(u(i))=5)) or not u(i)", 2, False),
+        ("not (mapVal(u(i))<>5 and not u(i))", 2, False),
+        ("mapVal(u(i))=5 or (0 xor (mapVal(u(i))<>5 and not u(i)))", 2, False),
+        ("1 or not u(i)", 3, False),
+        ("0 and not u(i)", 0, False),
+        ("bool_or(mapVal(u(i))=5, bool_not(u(i)))", 2, False),
+        ("bool_and(bool_not(u(i)), mapVal(u(i))<>5)", 1, False),
+        ("not u(i)", 1, True),
+        ("mapVal(u(i))=5 and not u(i)", 0, True),
+        ("mapVal(u(i))<>5 or not u(i)", 2, True),
+        ("(mapVal(u(i))=5) xor not u(i)", 2, True),
+        ("(mapVal(u(i))=5) <=> not u(i)", 1, True),
+        ("(mapVal(u(i))=5) -> not u(i)", 2, True),
+    ]
+    NOT_OF_MISSING_USES = [
+        "p(i)$(%) = 1; total = sum(i, p(i));",
+        "p(i) = 1$(%); total = sum(i, p(i));",
+        "total = sum(i$(%), 1);",
+        "total = sum(i, (%));",
+        "total = sum(i, 1$(%));",
+        "loop(i$(%), total = total + 1);",
+        "loop(i, if(%, total = total + 1));",
+        "s(i)$(%) = yes; total = card(s);",
+        "e(i)$(%).. x(i) =e= 1; o.. z =e= sum(i, x(i)); solve m using lp min z; total = m.numEqu - 1;",
+        "e(i).. x(i) =e= 1$(%); o.. z =e= sum(i, x(i)); solve m using lp min z; total = z.l;",
+        "e(i).. x(i) =e= 1; o.. z =e= sum(i$(%), x(i)); solve m using lp min z; total = z.l;",
+        "e(i).. x(i) =e= 1; o.. z =e= sum(i, x(i)$(%)); solve m using lp min z; total = z.l;",
+    ]
+
+    def test_not_of_a_missing_value_counts_where_it_decides(self):
+        """The logical operators in the guide: "or" is 1 with one true side, "and" is 0 with one false side."""
+        few, many = "/a, b, c/", "/a0*a9, b0*b9, c0*c9/"
+        for (condition, count, decides), use in itertools.product(self.NOT_OF_MISSING, self.NOT_OF_MISSING_USES):
+            for labels, data, times in ((few, "a NA, c 9", 1), (many, "(a0*a9) NA, (c0*c9) 9", 10)):
+                with self.subTest(condition, use=use, labels=labels):
+                    source = (
+                        f"set i {labels}, s(i); parameter u(i) /{data}/, p(i); scalar total /0/;"
+                        "variables z, x(i); equations o, e(i); model m /all/;" + use.replace("%", condition))
+                    if decides and RUST:
+                        with self.assertRaisesRegex(EvaluationError, "'not' of NA decides the result here.*if.mapVal"):
+                            run_gams(source)
+                    else:  # the Python engine takes "not NA" as false without a word
+                        self.assertEqual(run_gams(source).params["total"].get(()), count * times)
+
+    def test_not_of_a_missing_scalar(self):
+        for condition, result in (
+                ("mapVal(a)=5 or not a", 1), ("not a or mapVal(a)=5", 1), ("mapVal(a)<>5 and not a", 0),
+                ("mapVal(b)=4 or not b", 1), ("not (not a or 1)", 0), ("(not a and 0) or 1", 1)):
+            with self.subTest(condition):
+                run(f"$onUndf\nscalars a /NA/, b /UNDF/, r /7/, q /7/; r = ({condition}); q$({condition}) = 1;"
+                    f"abort$(r <> {result} or q <> {1 if result else 7}) 'wrong', r, q;")
+
+    def test_not_of_a_missing_value_before_a_random_draw(self):
+        """With "not NA" as 0 or as 1 the number of draws differs, so the error stays even if the result is 0."""
+        def results(source, reading):
+            source = "option seed=5; set i /1*3/; scalars cost /NA/, a, b, r; parameter p(i);" + source
+            ctx = run_gams(source.replace("%", reading) + "r = uniform(0,1);")
+            return [ctx.params[name].get(()) for name in "abr"]
+
+        for body in ("(uniform(0,1)<0.2)", "round(uniform(0,0.4))", "(0*uniform(0,1))"):
+            source = f"a = {body}$(%); b = {body}$(not (%));"
+            with self.subTest(source):
+                self.assertEqual(results(source, "0"), results(source, "1"))
+                if RUST:
+                    with self.assertRaisesRegex(EvaluationError, "'not' of NA decides"):
+                        results(source, "not cost")
+                else:
+                    self.assertEqual(results(source, "not cost"), results(source, "0"))
+        for source in (
+                "p(i) = (0*uniform(0,1))$(%);", "p(i)$((%) and uniform(0,1)<0) = 1;",
+                "loop(i$((%) and uniform(0,1)<0), a = 1);", "a = sum(i$((%) and uniform(0,1)<0), 1);",
+                "a = sum(i$(%), 0*uniform(0,1));", "a = sum(i, (0*uniform(0,1))$(%));"):
+            with self.subTest(source):
+                self.assertNotEqual(results(source, "0"), results(source, "1"))
+                if RUST:
+                    with self.assertRaisesRegex(EvaluationError, "'not' of NA decides"):
+                        results(source, "not cost")
+        for source in ("a = (%) and uniform(0,1)<0;", "a = 0$((%) and uniform(0,1)<0.5);"):  # drawn in both readings
+            with self.subTest(source):
+                self.assertEqual(results(source, "not cost"), results(source, "0"))
+                self.assertEqual(results(source, "0"), results(source, "1"))
 
     def test_report_only_available_node_counts(self):
         run("""

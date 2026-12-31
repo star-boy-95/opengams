@@ -712,23 +712,21 @@ impl<'a> Runtime<'a> {
             Expr::Number(x) => Ok(*x),
             Expr::Neg(x) => Ok(arithmetic::neg(self.eval(*x, env)?)),
             Expr::Not(x) => crate::arithmetic::not(self.eval(*x, env)?, node.line),
-            Expr::Binary(Op::When, x, cond) => {
-                if truth(self.eval(*cond, env)?) {
-                    self.eval(*x, env)
-                } else {
-                    Ok(0.0)
-                }
-            }
-            Expr::Binary(op, a, b) => {
-                arithmetic::binary(*op, self.eval(*a, env)?, self.eval(*b, env)?, line)
-            }
+            Expr::Binary(Op::When, x, cond) => match self.eval(*cond, env) {
+                Ok(guard) if truth(guard) => self.eval(*x, env),
+                Ok(_) => Ok(0.),
+                Err(why) => self.behind(*x, why, env),
+            },
+            Expr::Binary(op, a, b) => self.operator(*op, self.eval(*a, env), *b, env, line),
             Expr::Chain(chain) => chain
                 .links
                 .iter()
-                .try_fold(self.eval(chain.first, env)?, |a, link| {
-                    arithmetic::binary(link.op, a, self.eval(link.right, env)?, link.line)
+                .fold(self.eval(chain.first, env), |a, link| {
+                    self.operator(link.op, a, link.right, env, link.line)
                 }),
-            Expr::Call(name, args) => self.function(name, args, env, line),
+            Expr::Call(name, args) => self
+                .function(name, args, env, line)
+                .map_err(|why| self.skips(id, why)),
             Expr::Ref(r) => self.read(r, env),
             Expr::Text(s) => Err(Diagnostic::eval(
                 line,
@@ -736,6 +734,47 @@ impl<'a> Runtime<'a> {
             )),
             Expr::Tuple(_) => Err(Diagnostic::gap(line, "non-numeric expression")),
         }
+    }
+    fn operator(&self, op: Op, a: Result<f64>, right: Id, env: &Env, line: usize) -> Result<f64> {
+        if a.as_ref().is_err_and(|why| !why.undecided) {
+            return a;
+        }
+        arithmetic::join(op, a, self.eval(right, env), line)
+    }
+    /// A value behind a condition that could not be evaluated. If the
+    /// condition is undecided and the value 0, the result is 0 either way.
+    pub(crate) fn behind(&self, value: Id, why: Diagnostic, env: &Env) -> Result<f64> {
+        let why = self.skips(value, why);
+        if why.undecided && self.eval(value, env).is_ok_and(|x| !truth(x)) {
+            return Ok(0.);
+        }
+        Err(why)
+    }
+    /// The number of random draws so far.
+    pub(crate) fn draws(&self) -> u64 {
+        self.system.random.borrow().draws
+    }
+    /// An undecided part ends the evaluation of this expression. If that
+    /// leaves out a random draw, the error stays, whatever is around it:
+    /// the draws after it would not be those of the program.
+    pub(crate) fn skips(&self, id: Id, mut why: Diagnostic) -> Diagnostic {
+        let mut todo = vec![id];
+        while why.undecided
+            && let Some(id) = todo.pop()
+        {
+            match &self.program.exprs[id].expr {
+                Expr::Number(_) | Expr::Text(_) => {}
+                Expr::Neg(a) | Expr::Not(a) => todo.push(*a),
+                Expr::Binary(_, a, b) => todo.extend([*a, *b]),
+                Expr::Chain(chain) => todo.extend(chain.operands()),
+                Expr::Ref(Reference { args, .. }) | Expr::Tuple(args) => todo.extend(args),
+                Expr::Call(name, args) => {
+                    why.undecided = !crate::random::distribution(name);
+                    todo.extend(args);
+                }
+            }
+        }
+        why
     }
     fn function(&self, name: &str, args: &[Id], env: &Env, line: usize) -> Result<f64> {
         if crate::grid::function(name) {
@@ -749,7 +788,7 @@ impl<'a> Runtime<'a> {
                     && let Some((op, _)) =
                         s.split_once('_').and_then(|(_, name)| Op::parse(name)) =>
             {
-                return arithmetic::binary(op, self.eval(*a, env)?, self.eval(*b, env)?, line);
+                return self.operator(op, self.eval(*a, env), *b, env, line);
             }
             ("ifthen", [c, t, f]) => {
                 return self.eval(if truth(self.eval(*c, env)?) { *t } else { *f }, env);

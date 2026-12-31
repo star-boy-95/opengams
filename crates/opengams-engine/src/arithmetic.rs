@@ -1,6 +1,7 @@
 //! GAMS extended-range arithmetic. Only the storage and execution layers
 //! interpret the sign of zero and the two distinct NaN payloads.
 use crate::error::{Diagnostic, Result, quoted};
+use crate::runtime::Runtime;
 use crate::source::{Mode, Modes, Source};
 use serde_json::{Value, json};
 use std::cmp::Ordering;
@@ -40,18 +41,70 @@ pub fn truth(x: f64) -> bool {
     x.to_bits() != 0
 }
 /// The guide calls every special value true. In published results of GAMS
-/// "not NA" is true as well, so nobody can say what a program expects.
+/// "not NA" is true as well, so nobody can say what a program expects. It is
+/// an error only where it decides the result, see `join`.
 pub fn not(x: f64, line: usize) -> Result<f64> {
     if x.is_nan() {
-        let what = if is_na(x) { "NA" } else { "UNDF" };
-        return Err(Diagnostic::eval(
-            line,
-            format!(
-                "'not' of {what} is not supported: it is not certain what GAMS gives. Check mapVal(x) first: it is 5 for NA and 4 for UNDF"
-            ),
-        ));
+        let (what, code) = if is_na(x) { ("NA", 5) } else { ("UNDF", 4) };
+        return Err(Diagnostic {
+            undecided: true,
+            ..Diagnostic::eval(
+                line,
+                format!(
+                    "'not' of {what} decides the result here, and it is not certain what GAMS gives. Treat the missing value apart: if(mapVal(x)={code}, r = 1; else r = not x;); or leave it out in the condition of the index: sum(i$(mapVal(x(i))<>{code}), not x(i))"
+                ),
+            )
+        });
     }
     Ok(flag(!truth(x)))
+}
+/// The result of a logical operator that one side settles alone.
+pub(crate) fn settled(op: Op, x: f64, left: bool) -> Option<f64> {
+    match (op, truth(x)) {
+        (Op::And, false) => Some(0.),
+        (Op::Or, true) => Some(1.),
+        (Op::Imp, right) if left != right => Some(1.),
+        _ => None,
+    }
+}
+/// Both sides of an operator, of which one may be undecided. An error of
+/// any other kind counts first.
+pub(crate) fn join(op: Op, a: Result<f64>, b: Result<f64>, line: usize) -> Result<f64> {
+    match (a, b) {
+        (Ok(a), Ok(b)) => binary(op, a, b, line),
+        (Err(why), _) | (_, Err(why)) if !why.undecided => Err(why),
+        (Ok(x), Err(why)) => settled(op, x, true).ok_or(why),
+        (Err(why), Ok(x)) => settled(op, x, false).ok_or(why),
+        (Err(why), Err(_)) => Err(why),
+    }
+}
+/// Conditions tested in order up to the first that is false. That one also
+/// settles the result after an undecided one, unless a random draw is made
+/// on the way: it would be left out if the undecided one were false.
+pub(crate) fn every<T>(
+    rt: &Runtime<'_>,
+    parts: impl IntoIterator<Item = T>,
+    mut test: impl FnMut(T) -> Result<bool>,
+) -> Result<bool> {
+    let mut open: Option<Diagnostic> = None;
+    let mut draws = 0;
+    for part in parts {
+        let found = test(part);
+        if let Some(mut why) = open.take_if(|_| rt.draws() != draws) {
+            why.undecided = false;
+            return Err(why);
+        }
+        match found {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(why) if open.is_none() && !why.undecided => return Err(why),
+            Err(why) => {
+                draws = rt.draws();
+                open.get_or_insert(why);
+            }
+        }
+    }
+    open.map_or(Ok(true), Err)
 }
 pub fn flag(b: bool) -> f64 {
     f64::from(b)

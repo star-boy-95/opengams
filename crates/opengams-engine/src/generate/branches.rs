@@ -3,7 +3,7 @@
 //! caller compares the choices at the result with those of the model.
 use super::conditions::{self, Predicate};
 use super::{Builder, Column, Env, Expr, Id, Problem, Result, Runtime, Step};
-use crate::arithmetic::{binary, flag, truth};
+use crate::arithmetic::{binary, flag, join, truth};
 use crate::ast::Key;
 use crate::error::Diagnostic;
 use std::collections::HashMap;
@@ -91,19 +91,25 @@ impl Builder<'_> {
         if let Expr::Chain(chain) = &node.expr
             && chain.logical()
         {
-            let mut left = self.holds(rt, chain.first, env, ops)?;
+            let mut left = self.holds(rt, chain.first, env, ops).map(flag);
             for link in &chain.links {
-                let right = self.holds(rt, link.right, env, ops)?;
-                left = truth(binary(link.op, flag(left), flag(right), link.line)?);
+                if left.as_ref().is_err_and(|why| !why.undecided) {
+                    break;
+                }
+                let right = self.holds(rt, link.right, env, ops).map(flag);
+                left = join(link.op, left, right, link.line);
             }
-            return Ok(left);
+            return left.map(truth);
         }
         match conditions::predicate(&node.expr) {
             Some(Predicate::Not(a)) => Ok(!self.holds(rt, a, env, ops)?),
             Some(Predicate::Logical(op, a, b)) => {
-                let a = self.holds(rt, a, env, ops)?;
-                let b = self.holds(rt, b, env, ops)?;
-                Ok(truth(binary(op, flag(a), flag(b), node.line)?))
+                let a = self.holds(rt, a, env, ops).map(flag);
+                if a.as_ref().is_err_and(|why| !why.undecided) {
+                    return a.map(truth);
+                }
+                let b = self.holds(rt, b, env, ops).map(flag);
+                join(op, a, b, node.line).map(truth)
             }
             Some(Predicate::Compare(op, a, b)) => {
                 let a = self.at_point(rt, a, env, ops)?;
