@@ -229,9 +229,10 @@ class Selection(unittest.TestCase):
 @unittest.skipUnless(WHEEL, "install opengams-fast for integration tests")
 class Native(unittest.TestCase):
     def setUp(self):
-        mode = backend("rust")
-        mode.start()
-        self.addCleanup(mode.stop)
+        # The first start can take a second on a slow computer.
+        for change in (backend("rust"), patch.object(_native_client, "LONG", float("inf"))):
+            change.start()
+            self.addCleanup(change.stop)
         self.addCleanup(_native_client.close)
 
     def test_reuse_resets_job_and_random_state(self):
@@ -253,6 +254,11 @@ class Native(unittest.TestCase):
             worker = _native_client._idle
             opengams.run_gams(LP)
             self.assertIs(worker, _native_client._idle)
+
+    def test_a_long_run_leaves_no_worker(self):
+        with patch.object(_native_client, "LONG", 0):
+            opengams.run_gams("scalar a;")
+        self.assertIsNone(_native_client._idle)
 
     def test_a_solver_that_is_not_there_is_reported_as_in_python(self):
         def message(src):
@@ -581,7 +587,7 @@ class Native(unittest.TestCase):
     def test_interrupt_of_an_idle_worker_is_silent(self):
         # A notebook interrupts the whole process group when its kernel ends.
         code = (
-            "import opengams, os, signal, time; from opengams import _native_client as c\n"
+            "import opengams, os, signal, time; from opengams import _native_client as c; c.LONG = 1e9\n"
             "opengams.run_gams('scalar a;'); p = c._idle.proc; os.kill(p.pid, signal.SIGINT); time.sleep(.3)\n"
             "assert p.poll() is None; opengams.run_gams('scalar a;'); assert c._idle.proc is p"
         )

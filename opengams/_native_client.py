@@ -16,6 +16,8 @@ from pathlib import Path
 
 from opengams.errors import OpenGAMSError
 
+# A longer run may have used much memory, and a new child costs little.
+LONG = 1  # seconds
 _idle = None
 folder = None  # for the temporary folders of the children; None for that of the system
 
@@ -268,7 +270,6 @@ def request(command, payload, decode, host=None, say=None, solved=None):
         reply = decode(raw)
         if isinstance(reply, dict) and isinstance(reply.get("listing"), list):
             reply["listing"] = Listing(reply["listing"], Path(worker.temporary, "running"))
-    # A long run may have used much memory, and a new child costs little.
-    if time.monotonic() - start > 1:
+    if time.monotonic() - start > LONG:
         close()
     return reply
