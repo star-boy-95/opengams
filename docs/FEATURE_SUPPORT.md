@@ -248,7 +248,7 @@ Solvers work with tolerances. `1000*x - 1000.0000000001*y` with `x =e= y` falls 
 |---|---|---|
 | 1 Optimal | The marginals, corrected for rounding, prove that nothing is better by more than `optCa` or `optCr` allow, at most 1e-6 of the objective's size without its constant | Proven if the LP relaxation or a search by `bnb` (small models, 1 second) gives the same value. Otherwise trusted if neither `optCa` nor `optCr` is below its default (1e-9 and 1e-6) and either all variables stay within 1e4, or no better solution has the same integers and no direction leads to infinity |
 | 8 Integer Solution | `bnb`: a gap remains | Also if `optCa` or `optCr` is below its default and the optimum is neither proven nor refuted |
-| 3 Unbounded | A point that satisfies all rows and bounds exactly, and a direction from it that improves the objective and violates none of them | The same |
+| 3 Unbounded | A point that satisfies all rows and bounds exactly, except rows whose variables are all fixed, which may be off by 1e-6, and a direction from it that improves the objective and violates none of them | The same |
 | 4 Infeasible, 10 Integer Infeasible | Multipliers of the rows, or the bounds, prove it | The same for the LP relaxation, or proven by `bnb` (small models). If all variables stay within 1e4, trusted unless `bnb` finds a solution within 1 second |
 | 7 Intermediate Nonoptimal, with solver status 4 | The claim is not confirmed. Bounds on the variables help | The same, or `bnb` contradicts it |
 
