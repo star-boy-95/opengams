@@ -420,7 +420,7 @@ impl Search<'_> {
     /// Where the slopes of the rows vanish together no finite prices exist.
     /// They grow until rounding hides it. What such a row adds to the
     /// objective is no small part of it.
-    fn runs_off(&self, at: &Point, k: &Matrix, noise: &[f64]) -> bool {
+    fn runs_off(&self, at: &Point, k: &Matrix, step: &[f64], noise: &[f64]) -> bool {
         let mut size = vec![0f64; at.prices.len()];
         for (&[i, j], g) in self.system.problem.jacobian.iter().zip(&at.jacobian) {
             size[i as usize] += (g * at.x[j as usize]).abs();
@@ -429,7 +429,8 @@ impl Search<'_> {
         let most = (0..size.len()).map(weight).fold(0f64, f64::max);
         let n = k.columns.len();
         k.rows.iter().enumerate().any(|(q, &i)| {
-            let lost = 8. * noise[n + q] * k.scale[n + q] > LOST * at.prices[i].abs();
+            let moves = step[n + q].abs().max(8. * noise[n + q]) * k.scale[n + q];
+            let lost = moves > LOST * at.prices[i].abs();
             lost && weight(i) > SAME * most
         })
     }
@@ -472,7 +473,7 @@ impl Search<'_> {
                     at = self.on_bounds(at.x, at.prices)?;
                     continue;
                 }
-                if factors.negative != k.rows.len() || self.runs_off(&at, &k, &noise) {
+                if factors.negative != k.rows.len() || self.runs_off(&at, &k, &step, &noise) {
                     return None;
                 }
                 let mut left = vec![0.; at.x.len()];
@@ -725,24 +726,26 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
         end = search.from(&c);
     }
     let (at, noise) = end?;
+    // A price of exactly 0 must not come out as -0.
+    let sign = if s.maximize { -1. } else { 1. };
     let price = |side: f64| -> Vec<f64> {
         let each = search.held.iter().zip(&at.slopes);
-        each.map(|(held, z)| {
-            if held.is_some() {
-                (side * z).max(0.)
-            } else {
-                0.
-            }
+        each.map(|(held, z)| match held {
+            Some(_) if side * z > 0. => side * z,
+            _ if side > 0. => sign * 0.,
+            _ => 0.,
         })
         .collect()
     };
+    let zero = |v: &f64, zero: f64| if *v == 0. { zero } else { *v };
+    let multipliers = at.prices.iter().map(|m| zero(m, -sign * 0.)).collect();
     Some(Found {
         candidate: Candidate {
             status: 0,
             lower_dual: price(1.),
             upper_dual: price(-1.),
-            primal: at.x,
-            multipliers: at.prices,
+            primal: at.x.iter().map(|x| zero(x, 0.)).collect(),
+            multipliers,
             iterations: 1,
             regularization: 0.,
         },
