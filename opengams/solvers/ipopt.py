@@ -326,6 +326,7 @@ class _Session:
         options: dict[str, Any] = {
             "print_level": 0,
             "sb": "yes",
+            "option_file_name": "",  # do not read an ipopt.opt that lies in the current folder
             "tol": 1e-9,
             # The next three apply to the original, unscaled problem
             "constr_viol_tol": 1e-7,

@@ -1,9 +1,12 @@
 //! Model result attributes and output records. Check-only runs leave all
 //! solution fields untouched while recording the generated model.
+mod bounds;
 mod point;
 #[cfg(feature = "native")]
 mod reasons;
 pub(crate) mod report;
+#[cfg(feature = "native")]
+mod unmet;
 mod written;
 use crate::arithmetic::{NA, number};
 use crate::ast::*;
@@ -338,7 +341,11 @@ impl Runtime<'_> {
     }
     fn solve_record(&self, s: &Solve, p: &Problem, result: &Solution, elapsed: f64) -> Value {
         use crate::Output;
-        match self.options.output {
+        let output = match self.options.output {
+            Output::Detailed if !self.options.keep_solves => Output::Summary,
+            other => other,
+        };
+        match output {
             Output::Full => result.record(s, p, &self.labels),
             Output::Summary => {
                 let mut report = result.report(s, p, &self.labels, elapsed);
@@ -375,6 +382,12 @@ impl Runtime<'_> {
         let explained = self.explained(&s.kind, p, result);
         #[cfg(feature = "native")]
         let result = explained.as_ref().unwrap_or(result);
+        let inside = bounds::fixed(p, result);
+        let result = inside.as_ref().unwrap_or(result);
+        #[cfg(feature = "native")]
+        let checked = self.checked(&s.kind, p, result);
+        #[cfg(feature = "native")]
+        let result = checked.as_ref().unwrap_or(result);
         if record && !result.notice.is_empty() {
             self.log.warn(&result.notice);
         }
@@ -406,11 +419,14 @@ impl Runtime<'_> {
                 for (field, values) in [(LEVEL, &result.primal), (MARGINAL, &result.reduced)] {
                     if let Some(&x) = values.get(j) {
                         v.keep(field, col.key.clone(), x + 0.0);
+                    } else if field == LEVEL {
+                        v.reset_level(&col.key, col.lo, col.up);
                     } else {
                         v.reset(field, &col.key);
                     }
                 }
             }
+            self.set_held(p);
             for (i, row) in p.rows.iter().enumerate() {
                 let e = self
                     .eqs
@@ -448,8 +464,33 @@ impl Runtime<'_> {
             };
             self.list_solve(s, p, result, elapsed, &solver, &message);
         }
-        self.solves.push(record);
+        self.keep_solve(record);
         self.save_point(s, p, sequence)
+    }
+
+    /// A program can solve thousands of models, so only what the caller
+    /// wants may stay here.
+    fn keep_solve(&mut self, record: Value) {
+        self.solved += 1;
+        if !self.options.keep_solves {
+            self.solves.clear(); // the next solve may still look at the last one
+        } else if self.options.output == crate::Output::Detailed
+            && let Some(recorder) = &self.options.recorder
+            && recorder.solved(&record)
+        {
+            self.taken.extend(record["line"].as_u64());
+            return;
+        }
+        self.solves.push(record);
+    }
+
+    pub(crate) fn kept_solves(&mut self) -> Vec<Value> {
+        let kept = std::mem::take(&mut self.solves);
+        if self.options.keep_solves {
+            kept
+        } else {
+            Vec::new()
+        }
     }
 }
 

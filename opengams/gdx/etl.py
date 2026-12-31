@@ -758,7 +758,7 @@ def read_raw_excel(db: ConnectDatabase, options: Options) -> None:
     merged = options.get("mergedCells", bool, False)
     options.finish()
     book = excel._Book(db.workbook(options.where, file))
-    titles = [sheet.title for sheet in book._book.worksheets]
+    titles = book.titles
     texts: dict[Key, str] = {}
     uels: dict[Key, str] = {}
     numbers: dict[Key, float] = {}
@@ -766,6 +766,7 @@ def read_raw_excel(db: ConnectDatabase, options: Options) -> None:
     last_row = last_column = 0
     for n, title in enumerate(titles, 1):
         sheet = book.sheet(title)
+        sheet.check_xls(book.display_name, excel._Notes())
 
         def fail(at: tuple[int, int], message: str) -> OpenGAMSError:
             return OpenGAMSError(f"Connect: RawExcelReader: cell {title}!{excel._a1(*at)} {message}")

@@ -68,8 +68,8 @@ impl RowSlack {
 /// A one-sided row leaves the opposite end open. An interval crossing
 /// a finite limit establishes neither feasibility nor a violation.
 pub(crate) struct RowLimits {
-    low: f64,
-    high: f64,
+    pub(crate) low: f64,
+    pub(crate) high: f64,
     pub(crate) peak: f64,
 }
 

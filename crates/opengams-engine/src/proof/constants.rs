@@ -14,6 +14,9 @@ pub(crate) struct Decisions {
     infeasible: Option<String>,
     /// Rows that could not be decided. They can only remove points.
     uncertain: Vec<String>,
+    /// One of them that is off as computed, and by how much. It has left
+    /// the model, so nothing at the solution can show that.
+    missed: Option<(String, f64)>,
     /// A coefficient or constant is a convention such as INF - INF = 0.
     /// No statement about the model can then be proved.
     undefined: bool,
@@ -367,6 +370,8 @@ impl Decisions {
         self.undefined = true;
     }
 
+    /// How far apart the sides of a row without variables are, if it holds
+    /// within the tolerance here.
     pub fn eliminated(
         &mut self,
         ops: &[Step],
@@ -374,9 +379,15 @@ impl Decisions {
         sense: &str,
         line: usize,
         name: &str,
-    ) -> Result<()> {
+    ) -> Result<f64> {
         match holds(sense, bounds(ops, cols)) {
-            Verdict::Holds(_) => (),
+            Verdict::Holds([lo, hi]) => {
+                return Ok(match sense {
+                    "l" => hi,
+                    "g" => -lo,
+                    _ => hi.max(-lo),
+                });
+            }
             _ if holds_as_written(sense, ops, cols) => (),
             // The row itself may be absent. The verdict is withheld later.
             Verdict::Violated(_) if self.condition => (),
@@ -385,7 +396,20 @@ impl Decisions {
             }
             Verdict::Unknown => self.uncertain.push(name.into()),
         }
-        Ok(())
+        Ok(0.)
+    }
+
+    /// The value of a row that `eliminated` could not decide.
+    pub fn computed(&mut self, sense: &str, value: f64, name: &str) {
+        let off = match sense {
+            "l" => value,
+            "g" => -value,
+            _ => value.abs(),
+        };
+        let undecided = self.uncertain.last().is_some_and(|last| last == name);
+        if undecided && off > 1e-6 && self.missed.as_ref().is_none_or(|(_, other)| off > *other) {
+            self.missed = Some((name.into(), off));
+        }
     }
 
     pub fn check(&mut self, p: &Problem, objective: bool, name: impl Fn(&Row) -> String) {
@@ -465,6 +489,17 @@ impl Decisions {
                 out.bound = None;
                 out.gap = None;
             }
+        }
+        if let Some((name, off)) = self.missed.as_ref().filter(|_| out.model_status == 7) {
+            out.model_status = 6;
+            if out.silent() {
+                out.message += out.ending();
+            }
+            out.message += "; ";
+            out.message += &format!(
+                "the point violates {name} by {}",
+                crate::listing::solve::scientific(*off, 3)
+            );
         }
         Ok(out)
     }

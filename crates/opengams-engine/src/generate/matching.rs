@@ -29,6 +29,7 @@ impl Problem {
             .map(|(i, c)| ((c.name.as_str(), &c.key), i))
             .collect();
         let mut missing = Vec::new();
+        let mut held = Vec::new();
         for row in std::mem::take(&mut self.rows) {
             let mut row = row;
             if let Some(pair) = pairs.get(&row.name) {
@@ -57,12 +58,18 @@ impl Problem {
                 if row.pair.is_none() {
                     // With holdFixed a missing column may be fixed. The
                     // corresponding complementarity condition is then vacuous.
-                    if pair.variables.iter().any(|name| {
-                        rt.vars.get(name).is_some_and(|v| {
-                            let (lo, up) = v.bounds(&row.key);
-                            lo == up
+                    let fixed: Vec<_> = pair
+                        .variables
+                        .iter()
+                        .filter_map(|name| {
+                            let (lo, up) = rt.vars.get(name)?.bounds(&row.key);
+                            (lo == up).then_some((name, lo))
                         })
-                    }) {
+                        .collect();
+                    if !fixed.is_empty() {
+                        for (name, value) in fixed {
+                            held.push((name, row.key.clone(), value));
+                        }
                         continue;
                     }
                     missing.push(format!(
@@ -73,6 +80,9 @@ impl Problem {
                 }
             }
             self.rows.push(row);
+        }
+        for (name, key, value) in held {
+            self.hold(name, &key, value);
         }
         if !missing.is_empty() {
             let tail = if missing.len() > 5 { ", ..." } else { "" };

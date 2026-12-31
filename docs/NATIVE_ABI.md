@@ -140,6 +140,16 @@ output is wanted. `ipopt_options` holds pairs of name and value for IPOPT; a
 JSON integer, number or text decides the type. The option `scratch` names
 the caller's folder for `%gams.scrdir%`, which later programs can still read.
 
+A host that passes `solved`, a function for one JSON text, gets the record of
+each solve with the output `detailed` as soon as it exists, and the reply lacks
+them. Python keeps them compressed and builds a problem when somebody reads it.
+It works with and without `say`. Without `keep_solves`, the engine makes no such
+records and keeps displays only until they are in the listing. If a listing exceeds
+1 MB, `listing` is not a text but four parts: solves, more solves, displays,
+more displays. The first of each pair is the name and `size` of a file in the
+folder `running` of the worker's temporary folder, the other one the text that
+follows. The caller reads the files before the next job.
+
 With the option `packed` the records of a symbol are not nested lists but `count`, `keys` (the
 label numbers of all keys, u32) and `values` (f64), both little-endian and
 base64. EPS is -0.0, and NA is told from UNDF by its bits. A set has `texts`,
@@ -188,10 +198,10 @@ CMake, a C++ compiler and maturin 1.x. The script checks the highspy source
 digest and builds static MIT HiGHS 1.16.1 with 32-bit indices and no zlib
 dependency. The wheel contains license notices and a dependency inventory.
 The CI targets are glibc 2.28 on x86-64 and AArch64, macOS 14 on ARM64,
-and Windows x64 with MSVC. A single cp310-abi3 wheel serves standard
+macOS 11 on x86-64 and Windows x64 with MSVC. A single cp310-abi3 wheel serves standard
 CPython 3.10 and later on each target.
 
-All four wheels ship GMP 6.3.0 and MPFR 4.2.2 from digest-pinned
+All five wheels ship GMP 6.3.0 and MPFR 4.2.2 from digest-pinned
 gmpy2 2.3.2 wheels. The libraries stay separate in opengams_fast/_libs.
 Replace them with ABI-compatible files of the same names to use a
 modified version. The binding requires 64-bit limbs and C long for

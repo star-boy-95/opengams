@@ -2,9 +2,10 @@
 //! space of free variables and equality rows. A root of that system
 //! still has to satisfy the bounds and all inequalities of the model.
 use super::{Candidate, System, TOL, newton};
+use crate::algebra::Step;
 use crate::ast::Solve;
 use crate::error::{Result, decided};
-use crate::generate::{Problem, residual::ulp};
+use crate::generate::{Problem, Row, residual::ulp};
 use crate::results::Solution;
 use std::collections::BTreeMap;
 
@@ -21,7 +22,54 @@ pub(super) fn solved(p: &Problem, x: &[f64]) -> Result<bool> {
     Ok(check(p, x)? == Verdict::Solved)
 }
 
+/// What a step of the columns to the next number changes, and what floats
+/// do not show of the residual.
+pub(crate) fn last_digit(
+    p: &Problem,
+    r: &Row,
+    x: &[f64],
+    slopes: &BTreeMap<usize, f64>,
+    range: [f64; 2],
+) -> f64 {
+    slopes
+        .iter()
+        .filter(|(j, _)| p.cols[**j].lo != p.cols[**j].up)
+        .map(|(&j, g)| g.abs() * ulp(x[j]))
+        .sum::<f64>()
+        + r.hidden(x, range)
+}
+
 fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
+    check_rows(p, x, None)
+}
+
+/// The starting point has already passed this same check. Reuse its
+/// verdict only for a row whose inputs have not changed at all.
+struct Refinement<'a> {
+    from: &'a [f64],
+    rough: bool,
+}
+
+impl Refinement<'_> {
+    fn unchanged(&self, row: &crate::generate::Row, x: &[f64]) -> bool {
+        let same = |j: usize| j < x.len() && self.from[j].to_bits() == x[j].to_bits();
+        row.expression
+            .iter()
+            .chain(&row.folded)
+            .all(|step| !matches!(*step, Step::Column(j) if !same(j)))
+            && row
+                .affine
+                .as_ref()
+                .is_none_or(|a| a.terms.keys().all(|&j| same(j)))
+    }
+}
+
+fn check_rows(
+    p: &Problem,
+    x: &[f64],
+    mut refinement: Option<&mut Refinement<'_>>,
+) -> Result<Verdict> {
+    let tiny = refinement.is_some() && newton::coarse(p, x);
     if x.len() != p.cols.len() || !x.iter().all(|v| v.is_finite()) {
         return Ok(Verdict::Undefined);
     }
@@ -62,6 +110,16 @@ fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
         let Some([lo, hi]) = crate::proof::written_range(p, r, x) else {
             return Ok(Verdict::Uncertain);
         };
+        if let Some(step) = &mut refinement {
+            // The separate roughness check needs the very same values
+            // and written bounds, even for an unchanged equation.
+            if tiny && r.sense == "e" && !step.rough {
+                step.rough = newton::rough_row(x, &at, [lo, hi]);
+            }
+            if step.unchanged(r, x) {
+                continue;
+            }
+        }
         let holds = |tol: f64| (r.sense == "l" || lo >= -tol) && (r.sense == "g" || hi <= tol);
         if holds(0.) {
             continue;
@@ -89,13 +147,7 @@ fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
                 most = most.max(grad.terms[&j].abs());
             }
         }
-        let last: f64 = grad
-            .terms
-            .iter()
-            .filter(|(j, _)| p.cols[**j].lo != p.cols[**j].up)
-            .map(|(&j, g)| g.abs() * ulp(x[j]))
-            .sum::<f64>()
-            + r.hidden(x, [lo, hi]);
+        let last = last_digit(p, r, x, &grad.terms, [lo, hi]);
         // Preserve the absolute check for genuine constants and flat
         // points. A spurious nonzero solver slope cannot invoke it.
         let flat = grad.terms.values().all(|g| *g == 0.);
@@ -135,13 +187,21 @@ fn refine(p: &Problem, line: usize, result: &mut Solution) {
     for (x, v) in start.iter_mut().zip(&p.cols) {
         *x = x.max(v.lo).min(v.up);
     }
-    if let Some((root, steps)) = newton::beside(p, rows(), line, start, x)
-        && solved(p, &root).unwrap_or(false)
+    let mut step = Refinement {
+        from: x,
+        rough: false,
+    };
+    let rough = if let Some((root, steps)) = newton::beside(p, rows(), line, start, x)
+        && matches!(check_rows(p, &root, Some(&mut step)), Ok(Verdict::Solved))
     {
+        let rough = step.rough;
         result.primal = root;
         result.iterations = result.iterations.saturating_add(steps);
-    }
-    if newton::rough(p, &result.primal, rows()) {
+        rough
+    } else {
+        newton::rough(p, &result.primal, rows())
+    };
+    if rough {
         (result.model_status, result.solve_status) = (7, 4);
         result.message = newton::ROUGH.into();
     }
@@ -157,12 +217,15 @@ pub(super) fn levels(p: &Problem, x: &[f64]) -> Vec<f64> {
 pub(crate) fn builtin(p: &Problem, s: &Solve, remaining: Option<(i32, f64)>) -> Result<Solution> {
     let mut equations = Problem {
         mcp_columns: Vec::new(),
+        branches: Vec::new(),
+        held: Default::default(),
         omitted: p.omitted.clone(),
         cols: p.cols.clone(),
         rows: p.rows.iter().filter(|r| r.sense == "e").cloned().collect(),
         options: p.options.clone(),
         ipopt: p.ipopt.clone(),
         left_out: Vec::new(),
+        off: None,
     };
     if let Some((iterations, seconds)) = remaining {
         equations
@@ -231,7 +294,9 @@ pub(super) fn finish(
     if automatic
         && model_status != 16
         && solve_status != 3
-        && p.rows.len() <= 500
+        // Large systems get budgeted starts in restart::square instead of
+        // repeating the original start with the size-limited MCP solver.
+        && p.rows.len() <= super::local::SMALL
         && left > 0
         && seconds > 0.
         && let Some(mut next) = decided(builtin(p, s, Some((left, seconds))))?
@@ -268,6 +333,30 @@ pub(super) fn finish(
 #[cfg(test)]
 mod tests {
     use crate::{Job, run};
+
+    #[test]
+    fn a_later_calculation_sees_the_refined_tiny_value() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for row in ["x+y=e=100", "x=e=0", "1e5*x+y=e=100"] {
+            let source = format!(
+                "variables x,y; equations e,f; e..{row}; f..y=e=100;
+                 x.l=1e-13; y.l=100; model m/all/; option cns=mcp; solve m using cns;"
+            );
+            let out = run(&Job {
+                source,
+                ..Job::default()
+            });
+            let solved = &out["solves"][0];
+            assert_eq!(solved["model_status"], 16, "{solved}");
+            assert!(
+                solved["primal"][0].as_f64().unwrap().abs() < 1e-14,
+                "{solved}"
+            );
+        }
+    }
+
     #[test]
     fn nearly_parallel_tiny_equations_still_reach_their_solution() {
         if !opengams_native::nonlinear::available() {
@@ -334,12 +423,12 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            out["solves"][0]["model_status"], 7,
+            out["solves"][0]["model_status"], 6,
             "{}",
             out["unsupported"]
         );
         assert_eq!(out["solves"][0]["solve_status"], 4);
-        assert_eq!(out["state"]["params"]["after"]["records"][0][1], 7.);
+        assert_eq!(out["state"]["params"]["after"]["records"][0][1], 6.);
     }
     #[test]
     fn a_failed_step_leaves_the_model_to_the_next_solver() {

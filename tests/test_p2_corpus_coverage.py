@@ -35,7 +35,7 @@ HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 HAS_IPOPT = IPOPTSolver().is_available()
 NLP_SOLVERS = ("auglag", "ipopt") if HAS_IPOPT else ("auglag",)
 SQUARE_SOLVERS = ("mcp", "ipopt") if HAS_IPOPT else ("mcp",)
-UNDECIDED = (ModelStatus.INTERMEDIATE_NONOPTIMAL,)
+UNDECIDED = (ModelStatus.INTERMEDIATE_NONOPTIMAL, ModelStatus.INTERMEDIATE_INFEASIBLE)
 RUST = _backend.select()[1] is not None  # the engine of run_gams and GAMSRuntime here
 GOOD = (ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL, ModelStatus.INTEGER_SOLUTION, ModelStatus.SOLVED)
 
@@ -916,6 +916,11 @@ class CertificationTests(Case):
             self.assertNotIn(status, GOOD, ctx.solves[-1].result.message)
             if expected is not None:
                 self.assertIn(status, expected, ctx.solves[-1].result.message)
+            if status == ModelStatus.INTERMEDIATE_NONOPTIMAL and not RUST:  # then the point satisfies the equations as written
+                for eq in ctx.solves[-1].problem.equations:
+                    off = exact_residual(eq, ctx.solves[-1].result.primal) or 0.0
+                    off = {EqSense.LE: off, EqSense.GE: -off}.get(eq.sense, abs(off))
+                    self.assertLessEqual(off, 1e-6, ctx.solves[-1].result.message)
 
     def accepted(self, source, value, solvers=(None, *SQUARE_SOLVERS), places=7, delta=None):
         for ctx in self.verdicts(source, solvers):
@@ -1211,7 +1216,7 @@ class CertificationTests(Case):
             for sense, goal in (("=g=", "min"), ("=l=", "max"), ("=e=", "min")):
                 for kind in ("lp", "mip", "rmip", "nlp", "qcp"):
                     self.refused(f"Variable x; Equation e; e.. x {sense} {text}; Model m /all/; Solve m using {kind} {goal} x;",
-                                 (None,), (ModelStatus.INTERMEDIATE_NONOPTIMAL,))
+                                 (None,), UNDECIDED)
             self.refused(f"Variable x; Equations e, f; e.. x =g= {text}; f.. x =e= 0; Model m /all/; Solve m using cns;")
 
     def test_the_builtin_solver_steps_in_for_ipopt(self):
@@ -1234,7 +1239,7 @@ class CertificationTests(Case):
             self.assertEqual(registry.solve(problem, "ipopt").solver_name, "ipopt")
 
     def test_lost_constants_in_other_verdicts(self):
-        doubt = (ModelStatus.INTERMEDIATE_NONOPTIMAL,)
+        doubt = UNDECIDED
         # feasible, but not in floats; and a coefficient whose sign floats change, which does not show at x = 0
         self.refused(f"Variable x; x.lo = 0.5; Equation e; e.. x =l= {self.LOST}; Model m /all/; Solve m using lp min x;", (None,), doubt)
         self.refused(f"Positive Variable x; Variable z; x.up = 9; Equation e; e.. z =e= (0.5 - {self.LOST})*x; Model m /all/; "
@@ -1245,7 +1250,7 @@ class CertificationTests(Case):
 
     def test_lost_coefficients(self):
         """The lost factor is multiplied by 1 - x, which vanishes at x = 1. Coefficients show it, one point need not."""
-        doubt, half = (ModelStatus.INTERMEDIATE_NONOPTIMAL,), 0.5 * math.log(2)
+        doubt, half = UNDECIDED, 0.5 * math.log(2)
         for factor, lost in ((self.LOST, 1.0), (f"signpower({self.LOST},2)", 1.0), (f"entropy({self.LOST}/2)", half)):
             for text, up, value in ((f"{factor}*(1 - x)", 1, lost / (1 + lost)),  # floats: optimal at 0
                                     (f"3 + 3*{factor}*(1 - x)", 2, (3 + 3 * lost) / (1 + 3 * lost))):  # floats: infeasible

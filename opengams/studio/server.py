@@ -22,7 +22,6 @@ from opengams.lang import ast_nodes as ast
 from opengams.lang.session import Runtime
 from opengams.models import get_library_model_source, list_library_models
 from opengams.reporting.listing import context_to_dict
-from opengams.solvers.registry import DEFAULT_REGISTRY
 
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -428,7 +427,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/solvers":
-            self._send_json(200, {"solvers": DEFAULT_REGISTRY.list_solvers()})
+            from opengams._backend import solvers
+
+            engine, available = solvers()
+            self._send_json(200, {"engine": engine or "Python", "solvers": available})
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path}"})

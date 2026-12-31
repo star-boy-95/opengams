@@ -12,6 +12,7 @@ import atexit
 import contextlib
 import errno
 import html
+import importlib.util
 import io
 import json
 import os
@@ -2459,6 +2460,15 @@ class TestProvenance(unittest.TestCase):
         self.assertEqual([s["objective_value"] for s in records[-5:]], [1, 4, 5, 7, 8])
         if not RUST:  # it reports its own residuals
             self.assertEqual(len(checked), sum(len(step.solves) for step in result.steps.values()))
+
+    @unittest.skipUnless(importlib.util.find_spec("xlrd") and importlib.util.find_spec("openpyxl"), "needs Excel readers")
+    def test_xls_sam_keeps_its_name_and_bytes(self):
+        sam = Path(__file__).with_name("fixtures") / "trade1900.xls"
+        result = run_project(self.proj, country="SYN", to_year=2017, scenarios=(), sam_path=sam,
+                             trust_model=True, skip_preflight=True)
+        work = result.run_dir / "workspace"
+        self.assertEqual((work / "inputs" / sam.name).read_bytes(), sam.read_bytes())
+        self.assertIn("$setglobal samFile inputs/trade1900.xls", (work / "fromGuiToRun.gms").read_text(encoding="utf-8"))
 
     def test_provenance_json_completeness_including_custom_sam_hash(self) -> None:
         custom_sam = self.root / "custom_syn_sam.gdx"

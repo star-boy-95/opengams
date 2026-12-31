@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import itertools
 import json
@@ -16,7 +17,7 @@ from fractions import Fraction
 from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import (
-    EvaluationError, ModelError, NotSupportedError, OpenGAMSError, ParseError, SourceError, naming, nesting
+    CallOptionError, EvaluationError, ModelError, NotSupportedError, OpenGAMSError, ParseError, SourceError, naming, nesting
 )
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.connect import run_block
@@ -28,6 +29,7 @@ from opengams.gdx.model import NA, GdxSymbol, Key, equation_bounds, fold_label, 
 from opengams.ir import (
     DISCRETE_TYPES,
     NO_OBJECTIVE_TYPES,
+    STRICT_TOLERANCE,
     EqSense,
     EquationIR,
     ModelStatus,
@@ -59,7 +61,7 @@ from opengams.lang.evaluator import (
 from opengams.lang.parser import MATCH_EXPR, SET_REFERENCE, _split_label_tuple, parse_gams
 from opengams.lang.dimensions import Dimensions
 from opengams.lang.embedded import EmbeddedPython, PythonGlobals
-from opengams.lang.external import ignore_case, run_command, scratch_dir, start_command
+from opengams.lang.external import ignore_case, option_name, run_command, scratch_dir, start_command
 from opengams.lang.grid import ASYNC_LINKS, GRID_TEST, THREADS_TEST, SolveGrid, SolveJob
 from opengams.lang.precise import precise_interval
 from opengams.lang.preprocessor import CompileLoad, ModeLog
@@ -168,6 +170,19 @@ def _nl_preview_stats(root: NLNode, max_nodes: int = 250) -> tuple[int, int]:
 # ---------------------------------------------------------------------------
 
 
+def _at_fixed_values(problem: OptimizationProblem, result: SolveResult) -> SolveResult:
+    """The result with fixed variables at their value.
+
+    "A solve statement will project the activity level within the active bounds" (User's Guide, Variables). Every other
+    level is that of the solver, also where it misses a bound by its tolerance: moving it would disturb the equations.
+    """
+    levels = list(result.primal)
+    for v, _ in zip(problem.variables, result.primal):
+        if v.lower == v.upper:
+            levels[v.col] = v.lower
+    return result if levels == list(result.primal) else dataclasses.replace(result, primal=levels)
+
+
 def _drop_unused(
     variables: list[VariableIR], equations: list[EquationIR], objective: int
 ) -> tuple[int, list[VariableIR]]:
@@ -207,6 +222,7 @@ class Originals:
         self.columns: dict[tuple[str, Key], int] = {}
         self.rows: dict[str, dict[Key, NLNode]] = {}
         self.undecided: list[str] = []  # rows of fixed variables that were left out without knowing if they hold
+        self.missed: list[tuple[float, str]] = []  # those of them that are off as computed, and by how much
         self.doubtful: list[str] = []  # equations with a condition that floats may get wrong
 
     def get(self, equation: str, key: Key) -> Optional[NLNode]:
@@ -296,6 +312,7 @@ class GAMSRuntime(Runtime, Loader):
             filename=self.filename,
             allow_exec=self.allow_exec,
             gams_args=self.gams_args,
+            applied=self.first_options,
         )
         return self._run_program(program)
 
@@ -321,6 +338,11 @@ class GAMSRuntime(Runtime, Loader):
         self._modes = program.modes
         self._env = dict(program.env)
         self.ctx.values_read = program.values_read
+        read = {option_name(name[5:]) for name in program.values_read if name.startswith("gams.")}
+        for name in self.cli_options or ():
+            if name not in read:
+                raise CallOptionError(f"Unsupported --gams-arg {name!r}. This run did not read "
+                                      f"%gams.{name}%. Check the spelling or omit this option for this scenario.")
         self.ctx.names = program.names()
         for low, label in program.labels().items():  # after those of a program that ran before
             self._labels.setdefault(low, label)
@@ -329,6 +351,8 @@ class GAMSRuntime(Runtime, Loader):
             for msg in program.compile_log:
                 self._print(msg)
             return self.ctx
+        self.ctx.log.extend(line for msg in program.compile_log for line in msg.splitlines()
+                            if line.startswith("gdxxrw: warning:"))
         checker = check_program(program, self.ctx, self.param_overrides, self.put.files)
         try:
             self._execute(program, checker)
@@ -449,7 +473,7 @@ class GAMSRuntime(Runtime, Loader):
             if should_abort:
                 if stmt.no_error:
                     if stmt.message:
-                        self.ctx.displays.append(DisplayRecord(stmt.line, "", stmt.message, dim=0))
+                        self.ctx.displays.append(DisplayRecord(stmt.line, "", stmt.message, origin=self._origin(stmt.line)))
                     if stmt.items:
                         self._exec_display(ast.DisplayStmt(stmt.line, stmt.items), env)
                     message = " ".join(
@@ -1333,6 +1357,10 @@ class GAMSRuntime(Runtime, Loader):
                     # A bare redeclaration in a later run preserves the previous run's assignments.
                     if item.has_data or item.name in loaded or item.name not in self.ctx.applied_overrides:
                         declared[item.name] = item
+        if self.cli_options is not None and (unknown := self.param_overrides.keys() - declared.keys()):
+            names = ", ".join(map(repr, sorted(unknown)))
+            available = ", ".join(sorted(declared)) or "(none)"
+            raise CallOptionError(f"Unknown parameter(s) in --param: {names}. Available parameters: {available}")
         for name, value in self.param_overrides.items():
             if name not in declared:
                 continue
@@ -1850,7 +1878,7 @@ class GAMSRuntime(Runtime, Loader):
             filename = stmt.filename or self._gdx.get("gdxout" if stmt.action == "unload" else "gdxin", "")
             if not filename:
                 raise OpenGAMSError(f"execute_{stmt.action} without a file name needs put_utility "
-                                    f"'{'gdxout' if stmt.action == 'unload' else 'gdxin'}' first")
+                                    f"'{'gdxout' if stmt.action == 'unload' else 'gdxin'}' first. Put filenames in quotes.")
             with naming(filename):
                 if stmt.action == "unload":
                     from opengams.gdx.context import unload
@@ -2274,6 +2302,12 @@ class GAMSRuntime(Runtime, Loader):
             if all(self._eval_cond(cond, inner) for cond in conds) and not self._run_body(stmt.body, inner):
                 break
 
+    def _origin(self, line: int) -> tuple[str | None, int, bool] | None:
+        source = self._program.source_map
+        if source and (origin := source.origin(line)):
+            return origin.file, origin.line, bool(origin.include_chain)
+        return None
+
     def _exec_display(self, stmt: ast.DisplayStmt, env: IndexEnv) -> None:
         if stmt.cond is not None and not self._eval_cond(stmt.cond, env):
             return
@@ -2289,6 +2323,7 @@ class GAMSRuntime(Runtime, Loader):
             own = self.ctx.display_formats.get(self.ctx.resolve_set_name(rec.label.partition(".")[0].lower()), ())
             rec.decimals = own[0] if own else shown["decimals"]
             rec.layout, rec.width, rec.follows = own[1:], shown.get("dispwidth", 10), n > 0
+            rec.origin = self._origin(rec.line)
             self.ctx.displays.append(rec)
 
     def _attribute_table(self, symbol: Any, attr: Optional[str], line: int) -> dict[Key, float]:
@@ -2408,6 +2443,7 @@ class GAMSRuntime(Runtime, Loader):
         if hold_fixed and self._model_option(m, "solvelink") in ASYNC_LINKS and not self.ctx.options.get("holdfixedasync"):
             self.notice(f"{m.name}.holdFixed is ignored by asynchronous solves (see option holdFixedAsync)")
             hold_fixed = False
+        held: dict[tuple[str, Key], float] = {}
         for vsym in self.ctx.vars.values():
             vsym.columns.clear()
 
@@ -2415,6 +2451,7 @@ class GAMSRuntime(Runtime, Loader):
             lo, up = vsym.effective_bounds(key)
             if lo == up and hold_fixed and vsym.name != obj_name:
                 vsym.columns[key] = -1  # a constant
+                held[vsym.name, key] = lo
                 return -1
             init_val = vsym.level[key]
             if math.isfinite(lo) and init_val < lo:
@@ -2452,6 +2489,8 @@ class GAMSRuntime(Runtime, Loader):
         if pairs:
             def is_fixed(name: str, key: Key) -> bool:
                 low, up = self.ctx.vars[name].effective_bounds(key)
+                if low == up:
+                    held[name, key] = low
                 return low == up
 
             equations_ir = match_pairs(
@@ -2496,7 +2535,9 @@ class GAMSRuntime(Runtime, Loader):
             variables=var_list,
             equations=equations_ir,
             options=merged_options,
+            held=held,
             undecided=originals.undecided,
+            missed=originals.missed,
             doubtful=originals.doubtful,
         )
         if ptype == ProblemType.MCP:
@@ -2559,6 +2600,10 @@ class GAMSRuntime(Runtime, Loader):
                     verdict = holds(sense, (low, high))
                     if verdict is None:
                         originals.undecided.append(constant[key].full_name)
+                        value = -constant[key].rhs
+                        off = {EqSense.LE: value, EqSense.GE: -value}.get(sense, abs(value))
+                        if off > STRICT_TOLERANCE:
+                            originals.missed.append((off, constant[key].full_name))
                     elif not verdict:
                         raise EvaluationError(f"Equation {constant[key].full_name} has only fixed variables or terms that cancel and is "
                                               f"infeasible by {max(low, -high):g}")
@@ -2633,6 +2678,7 @@ class GAMSRuntime(Runtime, Loader):
         return rows
 
     def _record(self, record: SolveRecord) -> None:
+        record.origin = self._origin(record.line)
         if self.record_solve is None:
             self.ctx.solves.append(record)
         else:
@@ -2707,6 +2753,7 @@ class GAMSRuntime(Runtime, Loader):
     def _load_solution(self, job: SolveJob, result: SolveResult) -> None:
         """Store what a solve returned: levels, marginals and model attributes."""
         problem, msym = job.problem, self.ctx.models[job.model]
+        result = _at_fixed_values(problem, result)
         msym.last_problem, msym.last_result = problem, result
         # another solve may have been submitted meanwhile
         msym.results = {**self._solve_results(job, result), **{k: msym.results[k] for k in ("number", "handle")}}
@@ -2740,11 +2787,16 @@ class GAMSRuntime(Runtime, Loader):
             for v in problem.variables:
                 vsym = self.ctx.vars[v.symbol]
                 vsym.level.reset(v.indices)
+                if not v.lower <= vsym.level[v.indices] <= v.upper:
+                    vsym.level[v.indices] = v.lower if vsym.level[v.indices] < v.lower else v.upper
                 vsym.marginal.reset(v.indices)
             for eq in problem.equations:
                 esym = self.ctx.eqs[eq.symbol]
                 esym.level.reset(eq.indices)
                 esym.marginal.reset(eq.indices)
+
+        for (name, key), value in problem.held.items():
+            self.ctx.vars[name].level[key] = value + 0.0
 
         for eq in problem.equations:
             esym = self.ctx.eqs[eq.symbol]
@@ -2775,17 +2827,23 @@ class GAMSRuntime(Runtime, Loader):
             self.notice(f"savePoint: {name} is not written, because files are disabled in restricted/Studio mode")
             return
         points: dict[str, GdxSymbol] = {}
-        for item in (*job.problem.variables, *job.problem.equations):
-            is_var = isinstance(item, VariableIR)
-            symbol: Any = (self.ctx.vars if is_var else self.ctx.eqs)[item.symbol]
-            if item.symbol not in points:
-                points[item.symbol] = GdxSymbol(
-                    item.symbol, "var" if is_var else "equ", len(item.indices), symbol.description,
-                    ["*"] * len(item.indices), symbol.var_type.value if is_var else symbol.type_letter)
-            key = tuple([self._labels.get(label, label) for label in item.indices])
-            low, up = (item.lower, item.upper) if isinstance(item, VariableIR) else (
-                symbol.lower.get(item.indices, -INF), symbol.upper.get(item.indices, INF))
-            points[item.symbol].records[key] = (symbol.level[item.indices], symbol.marginal[item.indices], low, up, 1.0)
+
+        def add(symbol: str, indices: Key, bounds: Optional[tuple[float, float]]) -> None:
+            info: Any = (self.ctx.eqs if bounds is None else self.ctx.vars)[symbol]
+            if symbol not in points:
+                points[symbol] = GdxSymbol(
+                    symbol, "equ" if bounds is None else "var", len(indices), info.description, ["*"] * len(indices),
+                    info.type_letter if bounds is None else info.var_type.value)
+            key = tuple([self._labels.get(label, label) for label in indices])
+            low, up = bounds or (info.lower.get(indices, -INF), info.upper.get(indices, INF))
+            points[symbol].records[key] = (info.level[indices], info.marginal[indices], low, up, 1.0)
+
+        for v in job.problem.variables:
+            add(v.symbol, v.indices, (v.lower, v.upper))
+        for (symbol, indices), value in sorted(job.problem.held.items()):
+            add(symbol, indices, (value, value))
+        for eq in job.problem.equations:
+            add(eq.symbol, eq.indices, None)
         with self._errors(job.line):
             write_gdx(os.path.join(scratch_dir(), name) if mode > 2 else self._path(name), points.values(),
                       uels=self._labels.values(), compress=wants_compression(self._env))

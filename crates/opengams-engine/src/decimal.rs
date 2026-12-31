@@ -2,6 +2,7 @@
 //! Even a mathematically zero residual can have a nonzero
 //! midpoint after directed decimal rounding. Certification stays on the
 //! independent source enclosure and never uses the reported midpoint.
+mod dot;
 mod number;
 use crate::algebra::Step;
 use crate::arithmetic::Op;
@@ -284,6 +285,9 @@ pub(crate) fn refined_interval(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
 }
 
 pub fn middle(ops: &[Step], x: &[f64]) -> Option<f64> {
+    if let Some(value) = dot::middle(ops, x) {
+        return Some(value);
+    }
     let [a, b] = interval(ops, x)?;
     if !a.is_finite() || !b.is_finite() || a > b || b - a > 1e-9f64.max(4. * ulp(a)) {
         return None;
@@ -357,9 +361,9 @@ mod tests {
             ("0.7265537416203931", 10, 1),
             ("0.7", 10, 1),
             ("1e-16", 1, 1),
-            ("-0.7", 7, 4),
-            ("0.1+0.6", 7, 4),
-            ("1/3", 7, 4),
+            ("-0.7", 6, 4),
+            ("0.1+0.6", 6, 4),
+            ("1/3", 6, 4),
         ] {
             let source = format!(
                 "Integer Variable x; x.lo=-2; x.up=2; Variable z;

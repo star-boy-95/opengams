@@ -1038,6 +1038,16 @@ class TestManageUIFunctionalFlows(unittest.TestCase):
             self.assertIn("agr", val2["issues"][0]["message"])
             self.assertEqual(len(validated_paths), 2)
 
+            data = (Path(__file__).with_name("fixtures") / "trade1900.xls").read_bytes()
+            for raw, expected in ((fake_xlsx, 400), (data, 200)):
+                st, _, resp = srv.json_request("POST", "/api/sam/validate", body={
+                    "filename": "accounts.XLS", "content_base64": base64.b64encode(raw).decode("ascii"),
+                })
+                self.assertEqual(st, expected)
+            uploaded = self.project / resp["validation"]["sam_path"]
+            self.assertEqual(uploaded.suffix, ".xls")
+            self.assertEqual(uploaded.read_bytes(), data)
+
 
 class _DOMNode:
     def __init__(self, tag: str, attrs: dict[str, str], parent: _DOMNode | None = None) -> None:

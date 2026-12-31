@@ -125,7 +125,7 @@ impl System {
         };
         self.limit = limit;
         self.problem.objective = objective;
-        let result = super::optimize(self, p, s, start)?;
+        let result = super::optimize(self, p, s, start, false)?;
         if first.model_status == 5 && result.model_status != 2 {
             first.iterations = self.iterations;
             Ok(first)
@@ -151,7 +151,7 @@ mod tests {
             ..Default::default()
         });
         let s = &out["solves"][0];
-        assert_eq!(s["model_status"], 7, "{out}");
+        assert_eq!(s["model_status"], 6, "{out}");
         assert_eq!(s["solve_status"], 4);
         assert_eq!(s["primal"], serde_json::json!([0., 2.]));
     }
@@ -201,7 +201,7 @@ mod tests {
             let result = &out["solves"][0];
             assert_eq!(result["model_status"], status, "{out}");
             assert_eq!(result["primal"], serde_json::json!([1.]));
-            assert_eq!(result["duals"], serde_json::json!([0., 1.]));
+            assert_eq!(result["duals"], serde_json::json!([1.]));
         }
     }
     #[test]

@@ -4,6 +4,7 @@ use crate::{Job, lexer};
 use condition::{BRANCHES, Branch, Context};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+pub(crate) mod call;
 mod condition;
 mod constants;
 mod echo;
@@ -16,8 +17,23 @@ mod modes;
 pub mod undo;
 pub(crate) use modes::Mode;
 pub use modes::Modes;
-const DIRECTIVES: &str = "set setlocal setglobal drop droplocal dropglobal eval evallocal evalglobal setddlist setenv dropenv setargs shift macro include batinclude libinclude if ifi ife ifthen ifthene iftheni elseif elseifi elseife else endif stop error exit abort label goto ontext offtext title stitle hidden double single eject lines stars remark show showfiles showmacros showvariables use999 maxgoto comment log funclibin eolcom inlinecom onecho onechos onechov offecho echo echon onput onputs onputv offput clear gdxin gdxout gdxload declareandload load loaddc loaddcm loaddcr loadm loadr unload call onembeddedcode onembeddedcodes onembeddedcodev offembeddedcode";
-const REFUSED: &str = "calltool clearerror clearerrors compress decompress dollar encrypt escape expose gdxloadall gdxunload hiddencall hiddencalltool hide kill loadfiltered loadfilteredm loadfilteredr loadidx maxcol mincol offexpand offnestcom onexpand onnestcom phantom prefixpath protect purge save scratchfilename setcomps setnames slice splitoption sysinclude terminate use205 use225 version xsave";
+const DIRECTIVES: &str = "set setlocal setglobal drop droplocal dropglobal eval evallocal evalglobal setddlist setenv dropenv setargs shift macro include batinclude libinclude if ifi ife ifthen ifthene iftheni elseif elseifi elseife else endif stop error exit abort label goto ontext offtext title stitle hidden double single eject lines stars remark show showfiles showmacros showvariables use999 maxgoto comment log funclibin eolcom inlinecom onecho onechos onechov offecho echo echon onput onputs onputv offput clear gdxin gdxout gdxload gdxloadall declareandload load loaddc loaddcm loaddcr loadm loadr unload call onembeddedcode onembeddedcodes onembeddedcodev offembeddedcode";
+/// What to write in place of a directive that economists use.
+fn instead(name: &str, rest: &str) -> &'static str {
+    let file = rest.split_whitespace().next().unwrap_or_default();
+    match name {
+        "sysinclude" if file.to_ascii_lowercase().starts_with("mpsge") => {
+            ". MPS/GE models are not supported: write the model as an MCP, with a zero profit, a market clearing and an income equation, each matched with its variable"
+        }
+        "sysinclude" | "libinclude" => {
+            ". The include files of GAMS are not part of OpenGAMS: put a copy beside the program and use $batInclude"
+        }
+        "calltool" => ". Use executeTool, or embedded Python code, for what the tool computes",
+        "encrypt" | "decrypt" | "compress" | "decompress" => ". Keep the file as plain text",
+        _ => "",
+    }
+}
+const REFUSED: &str = "calltool clearerror clearerrors compress decompress dollar encrypt escape expose gdxunload hiddencall hiddencalltool hide kill loadfiltered loadfilteredm loadfilteredr loadidx maxcol mincol offexpand offnestcom onexpand onnestcom phantom prefixpath protect purge save scratchfilename setcomps setnames slice splitoption sysinclude terminate use205 use225 version xsave";
 
 // The native worker calls this before solver setup adds its own variables.
 // Keep the original order for the case-insensitive fallback.
@@ -124,6 +140,11 @@ impl Source {
         }
         err
     }
+    pub(crate) fn origin(&self, line: usize) -> Option<(Option<&str>, usize, bool)> {
+        let &(id, original) = self.locations.get(line.checked_sub(1)?)?;
+        Some((self.inputs.get(id)?.name.as_deref(), original, id != 0))
+    }
+
     /// Tell the user about a place in the program that is no error.
     pub(crate) fn warn(&self, what: Diagnostic) {
         let at = self.locate(what);
@@ -327,8 +348,8 @@ impl Variables {
                             self.environment(original, line)?
                                 .unwrap_or_else(|| format!("%{name}%"))
                         }
-                        ("gams", "wdir" | "workdir" | "scrdir" | "optdir") => {
-                            let k = if k == "workdir" { "wdir" } else { k };
+                        ("gams", "wdir" | "workdir" | "scrdir" | "sd" | "optdir") => {
+                            let k = call::canonical(k);
                             let dir = if let Some(dir) = self.gams.get(k) {
                                 std::env::current_dir().unwrap_or_default().join(dir)
                             } else {
@@ -345,15 +366,21 @@ impl Variables {
                             }
                             name
                         }
-                        ("gams", k) if self.gams.contains_key(k) => self.gams[k].clone(),
+                        ("gams", k) if let Some(value) = self.gams.get(call::canonical(k)) => {
+                            self.note(&key, value);
+                            value.clone()
+                        }
                         ("gams", k)
                             if listed(
-                                "docfile gdx restart save user1 user2 user3 user4 user5 lp mip rmip nlp dnlp cns mcp qcp miqcp rmiqcp minlp rminlp mpec rmpec emp",
-                                k,
+                                "docfile gdx jt restart save user1 user2 user3 user4 user5 lp mip rmip nlp dnlp cns mcp qcp miqcp rmiqcp minlp rminlp mpec rmpec emp",
+                                call::canonical(k),
                             ) =>
                         {
                             String::new()
                         }
+                        // The default values in the list of all options.
+                        ("gams", "ide" | "ps" | "pagesize") => "0".into(),
+                        ("gams", "pw" | "pagewidth") => "32767".into(),
                         ("gams", k) => {
                             return Err(Diagnostic::lex(
                                 line,
@@ -758,6 +785,11 @@ impl Frame {
 }
 
 impl Source {
+    /// The same about something that GAMS or the program may mean otherwise.
+    fn tell(&mut self, text: String) {
+        self.log.push(text.clone());
+        self.messages.keep(text, true);
+    }
     fn say(&mut self, text: String) {
         self.log.push(text.clone());
         self.messages.push(text);
@@ -805,7 +837,8 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(p))
         });
     let mut vars = Variables {
-        reads: (job.options.output != crate::Output::Full).then(Default::default),
+        reads: (job.options.output != crate::Output::Full || job.options.cli_options.is_some())
+            .then(Default::default),
         scratch: result.scratch.clone(),
         io_root: job.options.io_root.clone(),
         path: path.clone(),
@@ -816,9 +849,15 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
     };
     if let Some(args) = &job.options.gams_args {
         for (k, v) in args {
-            vars.gams.insert(k.to_lowercase(), v.clone());
-            if k.eq_ignore_ascii_case("digit") {
-                modes.switch(Mode::Digit, v.eq_ignore_ascii_case("on"));
+            if let Some(key) = call::key(k) {
+                if let Some((mode, on)) = call::mode(&key, v) {
+                    modes.switch(mode, on);
+                }
+                vars.gams.insert(key, v.clone());
+            }
+            // The command line has checked its options and said which have no effect.
+            if let Some(text) = call::notice(k, v)?.filter(|_| job.options.cli_options.is_none()) {
+                result.tell(text);
             }
             if let Some(name) = k.strip_prefix("--") {
                 vars.scoped.insert(name.to_ascii_lowercase(), v.clone());
@@ -1066,8 +1105,8 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     result.libraries.insert(internal.to_ascii_lowercase());
                     tail = rest;
                 }
-                "gdxin" | "gdxout" | "gdxload" | "declareandload" | "load" | "loaddc" | "loadm"
-                | "loadr" | "loaddcm" | "loaddcr" | "unload" | "clear" => {
+                "gdxin" | "gdxout" | "gdxload" | "gdxloadall" | "declareandload" | "load"
+                | "loaddc" | "loadm" | "loadr" | "loaddcm" | "loaddcr" | "unload" | "clear" => {
                     let ctx = exchange::Directive {
                         line,
                         name: &name,
@@ -1180,6 +1219,13 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         };
                         frame.pos += 1;
                         count += 1;
+                        if comments.line_comment(next) {
+                            return Err(Diagnostic::lex(
+                                frame.pos,
+                                1,
+                                "The documentation does not say what a comment line inside a continued $macro does. Move it above the $macro, or begin the line with a space if it belongs to the macro",
+                            ));
+                        }
                         let part = comments.strip(next, frame.pos, modes);
                         let part = vars.expand(&part, frame.pos, result.locations.len() + 1)?;
                         definition.pop();
@@ -1433,7 +1479,12 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     let lib = (name == "libinclude")
                         .then(|| vars.gams.get("libincdir").map_or("inclib", String::as_str));
                     let Some(path) = files::find(arg, &frame.path, lib, &job.options, false) else {
-                        return Err(fail(&format!("${name} file not found: {arg}")));
+                        let hint = if name == "include" {
+                            r#". Put filenames with spaces in double quotes, e.g. "tax rates.inc"."#
+                        } else {
+                            ""
+                        };
+                        return Err(fail(&format!("${name} file not found: {arg}{hint}")));
                     };
                     let mut args = Vec::new();
                     if name != "include" {
@@ -1455,6 +1506,15 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         && let Some(frame) = frames.last_mut()
                     {
                         frame.pending = Some(governed(after.trim(), line)?);
+                    }
+                    if vars.gams.contains_key("curdir") {
+                        // Without the prefix that Windows adds to resolved paths.
+                        let used = path.display().to_string();
+                        let used = match used.strip_prefix(r"\\?\UNC\") {
+                            Some(share) => format!(r"\\{share}"),
+                            None => used.trim_start_matches(r"\\?\").to_string(),
+                        };
+                        result.say(format!("${name} {arg}: using {used}"));
                     }
                     let shown = files::working_directory()
                         .ok()
@@ -1510,6 +1570,9 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     )?;
                     result.errorlevel = status;
                     result.log.extend(output);
+                    if let Some(hint) = crate::host::utility(status, cmd) {
+                        result.say(hint.into());
+                    }
                 }
                 "include" | "batinclude" | "libinclude" if !job.options.allow_file_io => {
                     return Err(fail(&format!(
@@ -1541,7 +1604,10 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         return Err(Diagnostic::lex(
                             line,
                             col,
-                            format!("Unsupported GAMS directive '${name}'"),
+                            format!(
+                                "Unsupported GAMS directive '${name}'{}",
+                                instead(&name, rest)
+                            ),
                         ));
                     }
                 }
@@ -1827,7 +1893,7 @@ abort$(b <> 6) 'wrong expansion';"
         let v = crate::run(&Job {
             source: r"$onundf
 scalar a /na/, u /undf/;
-abort$(not a or not u or not eps or not inf or not (-inf)) 'missing record';
+abort$(1$a <> 1 or 1$u <> 1 or not eps or not inf or not (-inf)) 'missing record';
 abort$(eps <> 0 or inf <= 5 or -inf >= 5) 'numeric comparison';
 abort$(not (a = na) or not (u = undf) or a = u) 'special equality';"
                 .into(),

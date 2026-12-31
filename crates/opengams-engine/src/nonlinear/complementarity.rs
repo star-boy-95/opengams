@@ -34,11 +34,14 @@ fn equation(r: &Row) -> Row {
 fn system(p: &Problem, x: &[f64]) -> Problem {
     let mut q = Problem {
         mcp_columns: Vec::new(),
+        branches: Vec::new(),
+        held: Default::default(),
         omitted: p.omitted.clone(),
         cols: p.cols.clone(),
         options: p.options.clone(),
         ipopt: p.ipopt.clone(),
         left_out: Vec::new(),
+        off: None,
         rows: Vec::with_capacity(p.rows.len()),
     };
     for (col, &value) in q.cols.iter_mut().zip(x) {
@@ -133,13 +136,18 @@ fn at_bound(cols: &[Column], r: &Row, x: &[f64], at: &Evaluation) -> Option<(usi
 /// Whether a solution is too rough to count in the units of the model.
 /// The rows of the columns at a bound need not be zero.
 pub(crate) fn rough(p: &Problem, x: &[f64]) -> bool {
-    let free = |j: usize| p.cols[j].lo != p.cols[j].up;
-    let zero = |r: &&Row| {
+    newton::rough(p, x, binding(p, x))
+}
+
+/// The rows that must be zero at a point.
+pub(super) fn binding<'a>(p: &'a Problem, x: &'a [f64]) -> impl Iterator<Item = &'a Row> {
+    let free = move |j: usize| p.cols[j].lo != p.cols[j].up;
+    let zero = move |r: &&Row| {
         r.pair.is_none_or(free)
             && r.evaluate(x)
                 .is_none_or(|at| at_bound(&p.cols, r, x, &at).is_none())
     };
-    newton::rough(p, x, p.rows.iter().filter(zero))
+    p.rows.iter().filter(zero)
 }
 
 /// The bound at which the last choice held the column of this row, if only
@@ -160,10 +168,15 @@ pub(crate) fn refined(p: &Problem, x: &[f64], line: usize) -> Option<(Vec<f64>, 
     if !newton::coarse(p, x) {
         return None;
     }
+    next(p, x.to_vec(), line).filter(|(root, _)| newton::moved(root, x))
+}
+
+/// The solution next to a point that need not pass the check.
+pub(super) fn next(p: &Problem, x: Vec<f64>, line: usize) -> Option<(Vec<f64>, i32)> {
     let free = |j: usize| p.cols[j].lo != p.cols[j].up;
     // The columns at a bound are chosen anew at every point, until the
     // choice agrees with the solution that it leads to.
-    let (mut at, mut steps, mut last) = (x.to_vec(), 0, None);
+    let (mut at, mut steps, mut last) = (x, 0, None);
     let mut places = vec![None; p.cols.len()];
     let mut roots = Vec::new();
     // Rounding can leave a column just outside its range.
@@ -193,8 +206,7 @@ pub(crate) fn refined(p: &Problem, x: &[f64], line: usize) -> Option<(Vec<f64>, 
             }
         }
         if last.as_ref() == Some(&held) {
-            let at = inside(at);
-            return newton::moved(&at, x).then_some((at, steps));
+            return Some((inside(at), steps));
         }
         let mut q = Problem {
             cols: p.cols.clone(),
@@ -227,7 +239,37 @@ pub(crate) fn refined(p: &Problem, x: &[f64], line: usize) -> Option<(Vec<f64>, 
     // its bound. The first solution in the units of the model counts.
     let mut roots = roots.into_iter().map(inside);
     let root = roots.find(|at| certificate::solved(p, at) && !rough(p, at))?;
-    newton::moved(&root, x).then_some((root, steps))
+    Some((root, steps))
+}
+
+/// What a row must at least be to hold its column at the bound.
+const SLACK: f64 = 1e-9;
+
+/// Whether the equations of the columns between their bounds determine
+/// these columns at a solution.
+pub(super) fn regular(p: &Problem, x: &[f64], line: usize) -> bool {
+    let mut q = Problem {
+        cols: p.cols.clone(),
+        options: p.options.clone(),
+        ..Problem::default()
+    };
+    let mut rows = Vec::new();
+    for r in &p.rows {
+        if r.pair.is_some_and(|j| p.cols[j].lo == p.cols[j].up) {
+            continue;
+        }
+        let Some(at) = r.evaluate(x) else {
+            return false;
+        };
+        // A row that is 0 at the bound says as much as one between them.
+        let slack = r.accurate(x, &at).abs() > SLACK;
+        if let Some((j, _)) = at_bound(&p.cols, r, x, &at).filter(|_| slack) {
+            (q.cols[j].lo, q.cols[j].up) = (x[j], x[j]);
+        } else {
+            rows.push(r);
+        }
+    }
+    newton::regular(&q, rows, x, line)
 }
 
 fn reduced(p: &Problem, x: &[f64]) -> Option<(Problem, Active)> {

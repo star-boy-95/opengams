@@ -56,10 +56,6 @@ fn quote(label: &str) -> String {
     }
 }
 
-fn spelled<'a>(rt: &'a Runtime<'_>, name: &'a str) -> &'a str {
-    rt.program.names.get(name).map_or(name, String::as_str)
-}
-
 impl Names {
     pub fn new<'a>(rt: &Runtime<'_>, items: impl Iterator<Item = (&'a str, &'a Key)>) -> Self {
         let mut ranks = HashMap::new();
@@ -74,7 +70,7 @@ impl Names {
         order.sort_unstable_by_key(|&i| (items[i].0, items[i].2));
         let render = |i: usize, quoted: bool| {
             let (_, symbol, key) = items[i];
-            let mut s = spelled(rt, symbol).to_owned();
+            let mut s = rt.spelled(symbol).to_owned();
             if !key.is_empty() {
                 s.push('(');
                 for (j, &id) in key.iter().enumerate() {
@@ -192,13 +188,14 @@ impl Runtime<'_> {
     ) {
         let columns = Names::new(self, p.cols.iter().map(|x| (x.name.as_str(), &x.key)));
         let rows = Names::new(self, p.rows.iter().map(|x| (x.name.as_str(), &x.key)));
-        let model = spelled(self, &solve.name).to_owned();
-        let objective = spelled(self, &solve.objective).to_owned();
+        let model = self.spelled(&solve.name).to_owned();
+        let objective = self.spelled(&solve.objective).to_owned();
+        let location = self.location(solve.line);
         let out = &mut self.solve_listings;
         let _ = writeln!(
             out,
-            "\n---- Equation Listing   SOLVE #{} {} (line {})\n",
-            self.solves.len() + 1,
+            "\n---- Equation Listing   SOLVE #{} {} (line {}){location}\n",
+            self.solved + 1,
             solve.name.to_ascii_uppercase(),
             solve.line
         );
@@ -268,7 +265,7 @@ impl Runtime<'_> {
         }
         let _ = writeln!(
             out,
-            "     SOLVER  {:<20} FROM LINE  {}\n",
+            "     SOLVER  {:<20} FROM LINE  {}{location}\n",
             solver.to_ascii_uppercase(),
             solve.line
         );

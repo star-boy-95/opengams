@@ -5,6 +5,7 @@ use super::Solver;
 use crate::ast::Solve;
 use crate::error::Result;
 use crate::generate::Problem;
+use crate::guard;
 use crate::proof::{Decisions, constant_objective};
 use crate::results::{Solution, report::year};
 use crate::runtime::Runtime;
@@ -43,7 +44,10 @@ impl Runtime<'_> {
         let mut p = p.clone();
         p.options.insert("iterlim".into(), 50.);
         p.options.insert("reslim".into(), left);
-        let mut other = solver.strict().solve(s, &mut p, constants)?;
+        let Some((other, ..)) = guard::solve(&solver.strict(), s, p, constants.clone()) else {
+            return Ok(result);
+        };
+        let mut other = other?;
         let retry = Some((other.iterations, other.model_status));
         let iterations = result.iterations + other.iterations;
         if other.optimal() {

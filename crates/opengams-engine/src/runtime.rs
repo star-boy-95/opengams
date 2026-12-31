@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 mod control;
 mod display;
 mod exchange;
+mod inverse;
 pub(crate) mod options;
 mod overrides;
 mod put;
@@ -69,6 +70,10 @@ pub struct Runtime<'a> {
     pub(crate) errorlevel: std::cell::Cell<i32>,
     pub(crate) jobs: crate::host::Jobs,
     pub solves: Vec<Value>,
+    /// How many have been in `solves`, also if the host has taken them.
+    pub(crate) solved: usize,
+    /// Lines of the solves whose records the host has taken.
+    pub(crate) taken: std::collections::BTreeSet<u64>,
     pub(crate) solve_listings: String,
     /// Text of the last model, or why it has none.
     pub(crate) exported: Option<Result<String>>,
@@ -84,6 +89,7 @@ pub struct Runtime<'a> {
     pub(crate) told: crate::callback::Told,
     pub(crate) passes: usize,
     transfer: Option<Transfer>,
+    pub(crate) journal: Option<crate::journal::Journal>,
 }
 
 impl<'a> Runtime<'a> {
@@ -123,6 +129,8 @@ impl<'a> Runtime<'a> {
             grid: crate::grid::Grid::new(options).into(),
             loads: 0,
             solves: Vec::new(),
+            solved: 0,
+            taken: std::collections::BTreeSet::new(),
             solve_listings: String::new(),
             exported: None,
             results_read: Default::default(),
@@ -135,6 +143,7 @@ impl<'a> Runtime<'a> {
             told: Default::default(),
             passes: 0,
             transfer: None,
+            journal: None,
         }
     }
 
@@ -245,12 +254,32 @@ impl<'a> Runtime<'a> {
     }
 
     pub fn run(&mut self) -> Result<()> {
+        for name in self.options.cli_options.iter().flatten() {
+            if !crate::source::call::was_read(&self.source.values_read, name) {
+                return Err(Diagnostic::new(
+                    "CallOptionError",
+                    0,
+                    0,
+                    format!(
+                        "Unsupported --gams-arg '{name}'. This run did not read %gams.{name}%. Check the spelling or omit this option for this scenario."
+                    ),
+                ));
+            }
+        }
         // $abort.noError ends compilation after parsing. Names and
         // labels are visible, but no declarations or writes take effect.
         if self.source.aborted_no_error {
             self.log.lines.clone_from(&self.source.log);
             return Ok(());
         }
+        self.log.lines.extend(
+            self.source
+                .log
+                .iter()
+                .flat_map(|msg| msg.lines())
+                .filter(|line| line.starts_with("gdxxrw: warning:"))
+                .map(str::to_owned),
+        );
         let overrides = self
             .options
             .param_overrides
@@ -286,6 +315,7 @@ impl<'a> Runtime<'a> {
                 .map(|(k, v)| (k.clone(), v.snapshot(&self.labels, self.options.packed)))
                 .collect();
         }
+        self.check_program()?;
         let execution = self.execute_statements();
         // Keep output explaining a runtime error, without replacing the
         // original error if a deferred write itself fails. An engine gap
@@ -345,7 +375,7 @@ impl<'a> Runtime<'a> {
 
     pub(crate) fn notice(&mut self, message: String) {
         if self.notices.insert(message.clone()) {
-            self.log.push(message);
+            self.log.keep(message, true);
         }
     }
 
@@ -364,12 +394,29 @@ impl<'a> Runtime<'a> {
                 command,
                 check,
                 wait,
-            } => self.execute_command(*line, "execute", command, *check, *wait)?,
+            } => {
+                if let Some(call) = inverse::Invert::program(command).filter(|_| *wait) {
+                    self.invert(&call, *line)?;
+                    self.errorlevel.set(0);
+                } else {
+                    self.execute_command(*line, "execute", command, *check, *wait)?
+                }
+            }
             Statement::Tool {
                 line,
                 command,
                 check,
-            } => self.tool(*line, command, *check)?,
+            } => {
+                if let Some(call) = inverse::Invert::tool(command) {
+                    let call = call.map_err(|why| {
+                        Diagnostic::eval(*line, format!("executeTool invert: {why}"))
+                    })?;
+                    self.invert(&call, *line)?;
+                    self.errorlevel.set(0);
+                } else {
+                    self.tool(*line, command, *check)?
+                }
+            }
             Statement::Embedded(line) => self.embedded(*line)?,
             Statement::Put(p) => self.put_statement(p, env)?,
             Statement::Exchange(e) => {
@@ -664,24 +711,22 @@ impl<'a> Runtime<'a> {
         match &node.expr {
             Expr::Number(x) => Ok(*x),
             Expr::Neg(x) => Ok(arithmetic::neg(self.eval(*x, env)?)),
-            Expr::Not(x) => Ok(flag(!truth(self.eval(*x, env)?))),
-            Expr::Binary(Op::When, x, cond) => {
-                if truth(self.eval(*cond, env)?) {
-                    self.eval(*x, env)
-                } else {
-                    Ok(0.0)
-                }
-            }
-            Expr::Binary(op, a, b) => {
-                arithmetic::binary(*op, self.eval(*a, env)?, self.eval(*b, env)?, line)
-            }
+            Expr::Not(x) => crate::arithmetic::not(self.eval(*x, env)?, node.line),
+            Expr::Binary(Op::When, x, cond) => match self.eval(*cond, env) {
+                Ok(guard) if truth(guard) => self.eval(*x, env),
+                Ok(_) => Ok(0.),
+                Err(why) => self.behind(*x, why, env),
+            },
+            Expr::Binary(op, a, b) => self.operator(*op, self.eval(*a, env), *b, env, line),
             Expr::Chain(chain) => chain
                 .links
                 .iter()
-                .try_fold(self.eval(chain.first, env)?, |a, link| {
-                    arithmetic::binary(link.op, a, self.eval(link.right, env)?, link.line)
+                .fold(self.eval(chain.first, env), |a, link| {
+                    self.operator(link.op, a, link.right, env, link.line)
                 }),
-            Expr::Call(name, args) => self.function(name, args, env, line),
+            Expr::Call(name, args) => self
+                .function(name, args, env, line)
+                .map_err(|why| self.skips(id, why)),
             Expr::Ref(r) => self.read(r, env),
             Expr::Text(s) => Err(Diagnostic::eval(
                 line,
@@ -690,19 +735,60 @@ impl<'a> Runtime<'a> {
             Expr::Tuple(_) => Err(Diagnostic::gap(line, "non-numeric expression")),
         }
     }
+    fn operator(&self, op: Op, a: Result<f64>, right: Id, env: &Env, line: usize) -> Result<f64> {
+        if a.as_ref().is_err_and(|why| !why.undecided) {
+            return a;
+        }
+        arithmetic::join(op, a, self.eval(right, env), line)
+    }
+    /// A value behind a condition that could not be evaluated. If the
+    /// condition is undecided and the value 0, the result is 0 either way.
+    pub(crate) fn behind(&self, value: Id, why: Diagnostic, env: &Env) -> Result<f64> {
+        let why = self.skips(value, why);
+        if why.undecided && self.eval(value, env).is_ok_and(|x| !truth(x)) {
+            return Ok(0.);
+        }
+        Err(why)
+    }
+    /// The number of random draws so far.
+    pub(crate) fn draws(&self) -> u64 {
+        self.system.random.borrow().draws
+    }
+    /// An undecided part ends the evaluation of this expression. If that
+    /// leaves out a random draw, the error stays, whatever is around it:
+    /// the draws after it would not be those of the program.
+    pub(crate) fn skips(&self, id: Id, mut why: Diagnostic) -> Diagnostic {
+        let mut todo = vec![id];
+        while why.undecided
+            && let Some(id) = todo.pop()
+        {
+            match &self.program.exprs[id].expr {
+                Expr::Number(_) | Expr::Text(_) => {}
+                Expr::Neg(a) | Expr::Not(a) => todo.push(*a),
+                Expr::Binary(_, a, b) => todo.extend([*a, *b]),
+                Expr::Chain(chain) => todo.extend(chain.operands()),
+                Expr::Ref(Reference { args, .. }) | Expr::Tuple(args) => todo.extend(args),
+                Expr::Call(name, args) => {
+                    why.undecided = !crate::random::distribution(name);
+                    todo.extend(args);
+                }
+            }
+        }
+        why
+    }
     fn function(&self, name: &str, args: &[Id], env: &Env, line: usize) -> Result<f64> {
         if crate::grid::function(name) {
             return self.grid_call(name, args, line, env);
         }
         match (name, args) {
             ("$undf", _) => return Err(Diagnostic::eval(line, "UNDF needs $onUndf")),
-            ("bool_not", [a]) => return Ok(flag(!truth(self.eval(*a, env)?))),
+            ("bool_not", [a]) => return crate::arithmetic::not(self.eval(*a, env)?, line),
             (s, [a, b])
                 if (s.starts_with("bool_") || s.starts_with("rel_"))
                     && let Some((op, _)) =
                         s.split_once('_').and_then(|(_, name)| Op::parse(name)) =>
             {
-                return arithmetic::binary(op, self.eval(*a, env)?, self.eval(*b, env)?, line);
+                return self.operator(op, self.eval(*a, env), *b, env, line);
             }
             ("ifthen", [c, t, f]) => {
                 return self.eval(if truth(self.eval(*c, env)?) { *t } else { *f }, env);
@@ -714,8 +800,11 @@ impl<'a> Runtime<'a> {
             ("errorlevel", []) => return Ok(f64::from(self.errorlevel.get())),
             ("execseed", []) => return Ok(self.system.seed as f64),
             ("execerror", []) => return Ok(self.system.errors()),
-            ("timeelapsed" | "timeexec" | "heapsize" | "jnow", []) => {
+            ("timeelapsed" | "timeexec" | "heapsize" | "jnow" | "jstart", []) => {
                 return self.system_read(name, line);
+            }
+            ("heapfree" | "heaplimit", []) => {
+                return arithmetic::check_arguments(name, 0, line).map(|()| 0.);
             }
             ("gamsrelease", []) => return Ok(55.2),
             ("gamsversion", []) => return Ok(552.0),

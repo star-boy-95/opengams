@@ -13,6 +13,8 @@ pub(crate) struct Failures {
     pub count: usize,
     pub total: f64,
     pub worst: f64,
+    /// The row that misses most.
+    row: Option<(usize, f64)>,
     unsettled: bool,
 }
 impl Failures {
@@ -183,7 +185,7 @@ fn check(p: &Problem, x: &[f64], slack: Slack, first: bool) -> Option<Failures> 
         }
     }
     let mut held = None;
-    for r in &p.rows {
+    for (i, r) in p.rows.iter().enumerate() {
         if r.pair.is_some_and(|j| p.cols[j].lo == p.cols[j].up) {
             continue;
         }
@@ -247,6 +249,9 @@ fn check(p: &Problem, x: &[f64], slack: Slack, first: bool) -> Option<Failures> 
             } else {
                 lo.max(-hi)
             };
+            if gap > failures.row.map_or(0., |(_, worst)| worst) {
+                failures.row = Some((i, gap));
+            }
             failures.record(gap);
             if first {
                 return Some(failures);
@@ -267,6 +272,33 @@ fn check(p: &Problem, x: &[f64], slack: Slack, first: bool) -> Option<Failures> 
 
 pub(crate) fn failures(p: &Problem, x: &[f64]) -> Option<Failures> {
     check(p, x, Slack::None, false)
+}
+/// The row that a point misses most, and by how much, if that is more than
+/// the feasibility tolerance and what floats leave open.
+pub(crate) fn worst(p: &Problem, x: &[f64]) -> Option<(usize, f64)> {
+    let row = match check(p, x, Slack::Unseen, false) {
+        Some(failures) => failures.row,
+        // Some row as written has no value: judge what the solver saw.
+        None => p
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| Some((i, gap(p, r, x)?)))
+            .reduce(|a, b| if b.1 > a.1 { b } else { a }),
+    };
+    row.filter(|&(_, off)| off > TOL)
+}
+/// How far floats see a row from being complementary, infinite if undefined.
+fn gap(p: &Problem, r: &Row, x: &[f64]) -> Option<f64> {
+    let own = r.pair.map(|j| (&p.cols[j], x[j]));
+    if own.is_some_and(|(v, _)| v.lo == v.up) {
+        return None;
+    }
+    let Some(value) = r.residual(x).ok().filter(|v| v.is_finite()) else {
+        return Some(f64::INFINITY);
+    };
+    let room = own.map(|(v, a)| if value > 0. { a - v.lo } else { v.up - a });
+    Some(value.abs().min(room.unwrap_or(f64::INFINITY)))
 }
 pub fn solved(p: &Problem, x: &[f64]) -> bool {
     check(p, x, Slack::None, true).is_some_and(|f| f.clean())

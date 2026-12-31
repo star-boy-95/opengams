@@ -255,14 +255,32 @@ impl<'a> Equations<'a> {
                 *c = 1. / g;
             }
         }
+        let square = m == n && !self.damped && !resting.contains(&Rest::Yes);
+        // On large sparse systems dynamic pivot selection can fill most
+        // of a row. Try a fixed order only when the diagonal permits it.
+        let order = if square && n >= 1_000 {
+            sparse::dominant::order(&matrix)
+        } else {
+            None
+        };
         for (row, w) in matrix.iter_mut().zip(&row_scale) {
             for (j, g) in row.iter_mut() {
                 *g *= w * col_scale[*j];
             }
+        }
+        if let Some(order) = order
+            && let Some(factors) = sparse::dominant::factor(&matrix, &order, &self.budget)?
+        {
+            return Ok(Some(Linear {
+                factors,
+                row_scale,
+                col_scale,
+                square,
+            }));
+        }
+        for row in &mut matrix {
             row.retain(|&(j, g)| g != 0. && resting[j] != Rest::Yes);
         }
-        let rests = resting.contains(&Rest::Yes);
-        let square = m == n && !self.damped && !rests;
         if !square {
             let mut below = vec![Vec::new(); n];
             for (i, row) in matrix.iter_mut().enumerate() {
@@ -534,6 +552,31 @@ pub(super) fn feasible<'a>(
     })
 }
 
+/// Whether the equations determine every free column at a point.
+pub(super) fn regular<'a>(
+    p: &'a Problem,
+    rows: impl IntoIterator<Item = &'a Row>,
+    x: &[f64],
+    line: usize,
+) -> bool {
+    if p.cols.iter().all(|v| v.lo == v.up) {
+        return true;
+    }
+    let slope = || {
+        let mut system = equations(p, rows, line)?;
+        let mut at = system.at(x.to_vec())?;
+        let (matrix, row_scale) = system.slopes(&mut at)?;
+        let resting = vec![Rest::No; system.free.len()];
+        let ones: Vec<_> = row_scale.iter().map(|w| 1. / w).collect();
+        let step = system
+            .linear(&at, matrix, row_scale, &resting)
+            .ok()??
+            .step(&ones)?;
+        Some(norm(&step))
+    };
+    slope().is_some_and(|size| size < 1e14)
+}
+
 /// A root near the start in tiny units, in which a residual of 1e-15 can be
 /// an error. Without a fixed price level one equation of an economy repeats the
 /// others. Then a full step does not exist, or leads far away along the
@@ -614,13 +657,19 @@ pub(crate) fn rough<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &
             let Some([lo, hi]) = crate::proof::written_range(p, r, x) else {
                 return false;
             };
-            r.evaluate(x).is_some_and(|at| {
-                let misfit = hi.max(-lo) - r.hidden(x, [lo, hi]);
-                let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
-                let steepest = at.gradient.values().fold(0f64, |a, g| a.max(g.abs()));
-                misfit > 1e-3 * terms.sum::<f64>() && misfit > SPECK * steepest
-            })
+            r.evaluate(x).is_some_and(|at| rough_row(x, &at, [lo, hi]))
         })
+}
+
+pub(super) fn rough_row(
+    x: &[f64],
+    at: &crate::generate::residual::Evaluation<'_>,
+    [lo, hi]: [f64; 2],
+) -> bool {
+    let misfit = hi.max(-lo) - Row::hidden_at(at.value, [lo, hi]);
+    let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
+    let steepest = at.gradient.values().fold(0f64, |a, g| a.max(g.abs()));
+    misfit > 1e-3 * terms.sum::<f64>() && misfit > SPECK * steepest
 }
 
 /// The root from a start next to an accepted point, and the steps to it,
@@ -697,6 +746,30 @@ pub(super) fn attempt(p: &Problem, s: &Solve) -> Attempt {
         system.budget.iterations += steps;
         root = shortest.filter(|root| !misses(root)).or(root);
     }
+    // A calibration with fixed objective need only solve its equations.
+    // If the steps stall at a bound, try the interior of finite intervals.
+    // Keep the supplied scales of the other columns and share the original
+    // Newton budget. The general solvers still get the author's start.
+    if !cns
+        && root.as_ref().is_none_or(|r| r.residual > super::TOL)
+        && crate::proof::constant_objective(p).is_some()
+    {
+        let mut interior = start.clone();
+        for &j in &system.free {
+            let v = &p.cols[j];
+            if v.lo.is_finite() && v.up.is_finite() {
+                interior[j] = v.lo.midpoint(v.up);
+            }
+        }
+        // Charge the move itself, even if the midpoint is already a root.
+        if interior != start
+            && system.budget.count().is_ok()
+            && let Some(other) = system.search(interior)
+            && other.residual <= super::TOL
+        {
+            root = Some(other);
+        }
+    }
     result.steps = system.budget.iterations;
     if let Some(root) = root {
         result.solution = if root.residual > super::TOL {
@@ -731,7 +804,7 @@ pub(super) fn attempt(p: &Problem, s: &Solve) -> Attempt {
     result
 }
 
-fn root_of_system(p: &Problem, x: Vec<f64>, steps: i32) -> Solution {
+pub(super) fn root_of_system(p: &Problem, x: Vec<f64>, steps: i32) -> Solution {
     Solution {
         solver: "ipopt".into(),
         model_status: 16,
@@ -912,6 +985,36 @@ mod tests {
                     .clone()
             },
         )
+    }
+
+    #[test]
+    fn bounded_calibration_can_leave_a_local_residual_minimum() {
+        // The small valley near 0.1 contains no root. Only -4 solves the row.
+        let source = "variables x,z; equations e,f;
+            x.lo=-8; x.up=0.5;
+            e.. (x+4)*(sqr(x-0.1)+0.001)=e=0;
+            f.. z=e=0;
+            option iterlim=100, nlp=conopt;
+            model m /all/; solve m using nlp min z;";
+        let Some(s) = solve(source) else { return };
+        assert_eq!(s["model_status"], 2, "{s}");
+        assert_eq!(s["solve_status"], 1, "{s}");
+        assert!((s["primal"][1].as_f64().unwrap() + 4.).abs() < 1e-9, "{s}");
+    }
+
+    #[test]
+    fn no_midpoint_move_when_the_newton_budget_is_zero() {
+        let Some(s) = solve(
+            "variables x,z; equations e,f;
+             x.lo=-8.5; x.up=0.5;
+             e.. (x+4)*(sqr(x-0.1)+0.001)=e=0;
+             f.. z=e=0;
+             option iterlim=1, nlp=conopt;
+             model m /all/; solve m using nlp min z;",
+        ) else {
+            return;
+        };
+        assert_ne!(s["model_status"], 2, "{s}");
     }
 
     /// An exchange economy with prices p. Demand spends all income, so the

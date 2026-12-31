@@ -102,7 +102,11 @@ impl Runtime<'_> {
             let mode = if append { Mode::Append } else { Mode::Truncate };
             self.options.undo.write(&path, content.as_bytes(), mode)
         };
-        write().map_err(|why| {
+        let written = write();
+        if let Some(journal) = &mut self.journal {
+            journal.closed(&target);
+        }
+        written.map_err(|why| {
             let text = why.to_string();
             let reason = text.split(" (os error ").next().unwrap_or(&text);
             Diagnostic::eval(
@@ -110,6 +114,20 @@ impl Runtime<'_> {
                 format!("Cannot write put file {}: {reason}", quoted(&name)),
             )
         })
+    }
+
+    /// The files that are still open, and what they would hold if the program ended here.
+    pub(crate) fn open_puts(&self) -> impl Iterator<Item = (&Path, bool, String)> {
+        self.put.files.values().filter_map(|f| {
+            let path = f.target.as_deref().filter(|p| !p.as_os_str().is_empty())?;
+            let text = f.text(self.put.last_line).ok()?;
+            Some((path, f.attrs["ap"] != 0, text))
+        })
+    }
+
+    pub(crate) fn open_put_paths(&self) -> impl Iterator<Item = &Path> {
+        let open = self.put.files.values().filter_map(|f| f.target.as_deref());
+        open.filter(|p| !p.as_os_str().is_empty())
     }
 
     pub(in crate::runtime) fn close_outputs(&mut self) -> Result<()> {

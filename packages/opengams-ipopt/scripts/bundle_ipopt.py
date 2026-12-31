@@ -63,6 +63,12 @@ class PlatformSpec:
 
 
 SUPPORTED_PLATFORMS: dict[str, PlatformSpec] = {
+    "macosx_11_0_x86_64": PlatformSpec(
+        platform_tag="macosx_11_0_x86_64",
+        os_family="darwin",
+        lib_subdirs=("lib",),
+        primary_globs=("libipopt.3.dylib", "libipopt.dylib", "libipopt.*.dylib"),
+    ),
     "macosx_14_0_arm64": PlatformSpec(
         platform_tag="macosx_14_0_arm64",
         os_family="darwin",
@@ -1841,7 +1847,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         required=True,
         help=(
             "Target PEP 425 wheel platform tag "
-            "(e.g. macosx_14_0_arm64, manylinux_2_28_x86_64, manylinux_2_28_aarch64, win_amd64)."
+            "(e.g. macosx_11_0_x86_64, macosx_14_0_arm64, manylinux_2_28_x86_64, manylinux_2_28_aarch64, win_amd64)."
         ),
     )
     parser.add_argument(

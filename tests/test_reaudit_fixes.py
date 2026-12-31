@@ -1093,7 +1093,7 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
             if r_ho.model_status == ModelStatus.LOCALLY_OPTIMAL:
                 self.assertAlmostEqual(r_ho.objective_value, target_obj, delta=1e-1)
             else:
-                self.assertEqual(r_ho.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL)
+                self.assertIn(r_ho.model_status, (ModelStatus.INTERMEDIATE_NONOPTIMAL, ModelStatus.INTERMEDIATE_INFEASIBLE))
 
         # OGDX rejects invalid variable type, scalar indexed record, and NaN
         with tempfile.TemporaryDirectory() as tmp:
@@ -1182,6 +1182,10 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
                 r_cnlp = c_cnlp.solves[0].result
                 if r_cnlp.model_status == ModelStatus.LOCALLY_OPTIMAL:
                     self.assertAlmostEqual(r_cnlp.objective_value, c_target, delta=1e-1)
+                elif r_cnlp.model_status == ModelStatus.INTERMEDIATE_INFEASIBLE:
+                    # power(x, 1e-16) - 1 in floats is off by 0.8 after the factor 1e16
+                    self.assertIn("1e16*(power", c_src)
+                    self.assertIn("the point violates f by 8.21", r_cnlp.message)
                 else:
                     self.assertIn(r_cnlp.model_status, (ModelStatus.INTERMEDIATE_NONOPTIMAL, ModelStatus.ERROR_UNKNOWN))
 

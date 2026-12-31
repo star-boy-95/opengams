@@ -1,6 +1,6 @@
 import unittest
 
-from opengams import run_gams
+from opengams import _backend, run_gams
 from opengams.gdx.model import is_na
 
 
@@ -375,5 +375,6 @@ class SecondRound(unittest.TestCase):
         self.assertAlmostEqual(c.eqs["gain"].marginal[()], 1)
 
     def test_ifthen_with_a_variable_names_the_way_out(self):
-        with self.assertRaisesRegex(Exception, "min, max or abs"):
-            run_gams("variables x,z; equation f; f.. z =e= ifthen(x > 0, x, -x); model p /all/; solve p using dnlp minimizing z;")
+        with self.assertRaisesRegex(Exception, "min, max or abs"):  # the Rust engine solves it as a DNLP
+            run_gams("variables x,z; equation f; f.. z =e= ifthen(x > 0, x, -x); model p /all/; "
+                     f"solve p using {'nlp' if _backend.select()[1] else 'dnlp'} minimizing z;")

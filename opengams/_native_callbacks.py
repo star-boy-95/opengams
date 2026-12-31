@@ -62,6 +62,7 @@ class Callbacks:
         self.solved = {}  # what the callback returned for each request, until it is recorded
         self.asked = 0
         self.latest = {}  # problem and result of each model
+        self.received = []  # records of the finished solves, if the engine sends them here
         self.error = None
         self.failed = {}  # errors of solves in the background by their text
 
@@ -84,7 +85,8 @@ class Callbacks:
 
         def load():
             self.rt.ctx = self.before
-            state = results.context(ask({"get": "*"}), self.rt)
+            reply = ask({"get": "*"})
+            state = results.context(reply | {"solves": self.received + reply["solves"]}, self.rt)
             self.rt.ctx = live
             return state
 
@@ -180,7 +182,7 @@ class Callbacks:
 
     def finish(self, ctx, solves, diagnostic):
         """Leave the caller's own objects in the context, and pass on its error."""
-        for record, item in zip(ctx.solves[len(ctx.solves) - len(solves):], solves):
+        for record, item in zip(ctx.solves[len(ctx.solves) - len(solves):], map(results.read, solves)):
             if "asked" in item:
                 self.latest[item["model"]] = record.problem, record.result = self.solved[item["asked"]]
         for name, (problem, result) in self.latest.items():

@@ -716,6 +716,18 @@ class CustomSamTemplateAndValidatorTests(unittest.TestCase):
             book.save(path)
             self.assertEqual(validate_sam_workbook(path).issues, [])
 
+    @unittest.skipUnless(importlib.util.find_spec("xlrd"), "needs xlrd")
+    def test_xls_sam_is_read_only(self):
+        path = self.dir / "sam.xls"
+        data = (Path(__file__).with_name("fixtures") / "trade1904.xls").read_bytes()
+        path.write_bytes(data)
+        report = validate_sam_workbook(path)
+        self.assertTrue(report.valid, report.format_text())
+        self.assertEqual((report.country_code, report.total_transactions), ("ABC", 90))
+        with self.assertRaisesRegex(OpenGAMSError, "read-only.*xlsx"):
+            create_sam_template(path, overwrite=True)
+        self.assertEqual(path.read_bytes(), data)
+
     def test_valid_synthetic_sam_template_passes_cleanly(self) -> None:
         sam_path = self._create_syn_sam()
         self.assertTrue(sam_path.is_file())

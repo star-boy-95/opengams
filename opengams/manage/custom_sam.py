@@ -274,6 +274,7 @@ def create_sam_template(
     if not clean_sectors:
         raise OpenGAMSError("At least one sector is required to create a SAM template.")
 
+    excel.check_excel_output(str(output_path))
     openpyxl = _require_openpyxl()
     from openpyxl.styles import Alignment, Font, PatternFill
 
@@ -461,6 +462,10 @@ _ROUNDING = 1e-4  # of the total of an account: published tables are rounded
 class _Notes(excel._Notes):
     """What gdxxrw has to say about a workbook, kept for the report instead of logged."""
 
+    def notice(self, message: str) -> None:
+        # Empty optional tables are valid. _check_unread checks the individual amounts.
+        pass
+
     def warn(self, message: str) -> None:
         self.append(message)
 
@@ -550,6 +555,15 @@ def _check_unread(book: Any, entries: Sequence[Any], symbols: Any, places: Any, 
             rows = excel._within(values, top + cdim, last_row, 0, range(left, left + rdim), skip) if rdim else [top]
             columns = excel._within(values, left + rdim, last_column, 1, range(top, top + cdim), skip) if cdim else [left + rdim]
             if entry.kind != "par":
+                if rdim and last_row is None:
+                    end_row = max(rows, default=top + cdim - 1) + skip + 1
+                    first = min(((r, c) for r, c in values if r > end_row and left <= c < left + rdim), default=None)
+                    if first:
+                        issues.append(SamIssue(
+                            "warning", "unread_label", name, _cell_ref(name, *first), None,
+                            f"MANAGE-WB stopped at empty rows in {entry.name}. Row {first[0]} is the first label not read.",
+                            "Remove the empty rows or give an end cell in Layout.",
+                        ))
                 read.update((r, c) for r in (*range(top, top + cdim), *rows) for c in (*range(left, left + rdim), *columns))
                 continue
             end = max(rows, default=top + cdim - 1), max(columns, default=left + rdim - 1)
@@ -582,7 +596,8 @@ def _check_unread(book: Any, entries: Sequence[Any], symbols: Any, places: Any, 
                 ))
 
 
-def _validate_bridge_workbook(path: Path, balance_tol: Optional[float], options: Mapping[str, Any]) -> SamValidationReport:
+def _validate_bridge_workbook(path: Path, balance_tol: Optional[float], options: Mapping[str, Any],
+                              book: excel._Book | None = None) -> SamValidationReport:
     """Check a MANAGE-WB bridge workbook against what ``inc/Base.inc`` of the model stops at."""
     issues: list[SamIssue] = []
     named = re.search(r"BaseBridge_([A-Za-z0-9-]+?)(?:_|$)", path.stem, re.IGNORECASE)
@@ -595,7 +610,7 @@ def _validate_bridge_workbook(path: Path, balance_tol: Optional[float], options:
         issues.append(SamIssue("error", code, sheet, location, account, message, suggestion))
 
     try:
-        book = excel._Book(str(path))
+        book = book or excel._Book(str(path))
         if not book.sheet("Layout").values:
             error("empty_layout_sheet", "Layout", "Layout!A1", f"MANAGE-WB bridge workbook '{path.name}' has an empty 'Layout' sheet.",
                   "Copy the sheet 'Layout' from a bridge workbook that MANAGE-WB made.")
@@ -754,7 +769,7 @@ def validate_sam_workbook(
     balance_tol: Optional[float] = None,
     options: Mapping[str, Any] = MappingProxyType({}),
 ) -> SamValidationReport:
-    """Validate a custom country SAM `.xlsx` workbook with plain-English diagnostics.
+    """Validate a custom country SAM workbook with plain-English diagnostics.
 
     A workbook with a sheet ``Layout`` is a MANAGE-WB bridge workbook: ``summary`` of the report says what is
     checked in it. Checks of the small form of :func:`create_sam_template`:
@@ -797,10 +812,25 @@ def validate_sam_workbook(
         )
 
     try:
-        if "layout" in map(str.lower, excel._sheet_parts(excel.checked_parts(str(path)))[1]):
-            return _validate_bridge_workbook(path, balance_tol, options)
-        wb_values = openpyxl.load_workbook(path, data_only=True)
-        wb_formulas = openpyxl.load_workbook(path, data_only=False)
+        legacy = excel._Book(str(path)) if path.suffix.lower() == ".xls" else None
+        titles = legacy.titles if legacy else excel._sheet_parts(excel.checked_parts(str(path)))[1]
+        if "layout" in map(str.lower, titles):
+            return _validate_bridge_workbook(path, balance_tol, options, legacy)
+        if legacy:
+            # The small-form validator expects worksheets. xlrd supplies only saved values.
+            wb_values = wb_formulas = openpyxl.Workbook()
+            wb_values.remove(wb_values.active)
+            for title in legacy.titles:
+                ws = wb_values.create_sheet(title)
+                if title.strip().lower() in ("accounts", "sam", "macro metadata"):
+                    sheet = legacy.sheet(title)
+                    sheet.check_xls(legacy.display_name, excel._Notes())
+                    for (r, c), value in sheet.values.items():
+                        ws.cell(r, c, value)
+        else:
+            with open(path, "rb") as file:  # openpyxl keeps a damaged file open: locked on Windows
+                wb_values = openpyxl.load_workbook(file, data_only=True)
+                wb_formulas = openpyxl.load_workbook(file, data_only=False)
     except Exception as exc:
         issues.append(
             SamIssue(
@@ -808,8 +838,8 @@ def validate_sam_workbook(
                 code="unreadable_workbook",
                 sheet="Workbook",
                 location=str(path),
-                message=f"Could not open '{path.name}' as an Excel (.xlsx) workbook: {exc}",
-                suggestion="Ensure the file is a valid .xlsx workbook and is not corrupted or password-protected.",
+                message=f"Could not open '{path.name}' as an Excel workbook: {exc}",
+                suggestion="Ensure the file is a valid .xls or .xlsx workbook and is not corrupted or password-protected.",
             )
         )
         return SamValidationReport(

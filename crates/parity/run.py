@@ -531,6 +531,13 @@ def verify_other_optimum(job, folder, args, ref, candidate):
     )
 
 
+def contradicts(entry):
+    """Whether Rust confirms something else than an answer known without the reference."""
+    analytic = (entry.get("analytic") or {}).get("rust")
+    known = (entry.get("known") or {}).get("rust") or {}
+    return analytic == "wrong" or known.get("elsewhere", 0) > 0
+
+
 def summary_row(group, observations):
     results = Counter()
     compared = matches = audited = wrong = measured = users = alternate = 0
@@ -654,7 +661,7 @@ def report(work):
                         "manage": "private invocation",
                     }.get(group, r.get("key", "")[:12])
                     for k, label in [
-                        ("wrong", "unconfirmed optimal or solved"),
+                        ("wrong", "confirmed only here"),
                         ("incumbents", "unconfirmed incumbent"),
                         ("stronger", "global vs local"),
                         ("negative", "unconfirmed infeasible or unbounded"),
@@ -675,7 +682,7 @@ def report(work):
     table.write_text(
         f"""# Engine parity against OpenGAMS {REFERENCE.version}
 
-| Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
+| Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Confirmed only here / audited | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 """
         + "\n".join(rows)
@@ -722,6 +729,19 @@ comparator. Rust reports the origin of malformed embedded values where
 Python can return line 0. Rust's `sameas('a','a ')` ignores the trailing
 blank and returns 1. Python returns 0.
 
+Since 0.8.0 new language features are only in the Rust engine, which
+follows the public GAMS documentation where Python 0.7.3 does not. A
+comparison with Python 0.7.3 therefore shows these intended differences:
+
+- Equations in which every variable cancels are left out of the model.
+- The whole program is checked before its first statement runs, so a mistake
+  in a branch that never runs is an error, and an error can come earlier.
+- Fixed variables end at their fixed value, now in both engines.
+- `.scale` of a discrete variable is an error, and so is `not` of NA or UNDF.
+- Error messages that say what to write instead, and more notices.
+- Functions, solver names, call options and `ifthen` with variables in its
+  condition that Python refuses or ignores.
+
 Tests are distinct source jobs recorded during discovery. Tutorials count
 runnable GAMS blocks. The steel row repeats one program from the public
 corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
@@ -741,7 +761,8 @@ and changes of units. No check may cost one of them its verdict.
         + "\n## Solve claims\n\n"
         + "The audit includes completed solves before a later failure. The table counts\n"
         + "programs claiming an optimum or solved system without corresponding reference\n"
-        + "confirmation, over jobs with observations on both sides. A timeout can hide\n"
+        + "confirmation, over jobs with observations on both sides. Such a claim can be\n"
+        + "right: the reference withholds some correct answers. A timeout can hide\n"
         + "earlier results. The list also flags stronger claims, new\n"
         + "incumbents and infeasible or unbounded verdicts that only Rust states.\n\n"
         + ("\n".join(issues) if issues else "No flags in the audited observations.")
@@ -969,7 +990,7 @@ def main():
             path = args.work / "public-recheck.jsonl"
         stats = Counter()
         users = Counter()
-        audited = wrong = 0
+        audited = wrong = against = 0
         start = time.perf_counter()
         seconds = [0.0, 0.0]
         print(group, len(items), "jobs", flush=True)
@@ -990,13 +1011,14 @@ def main():
                 if entry["claims"] is not None:
                     audited += 1
                     wrong += bool(entry["claims"]["wrong"])
+                against += contradicts(entry)
                 print(json.dumps(entry), file=log, flush=True)
         if users:
             print(
                 group,
                 "user",
                 dict(users),
-                f"wrong claims {wrong}/{audited}",
+                f"confirmed only here {wrong}/{audited}, against a known answer {against}",
                 flush=True,
             )
         print(

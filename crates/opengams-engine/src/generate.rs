@@ -1,6 +1,7 @@
 //! Expand equation domains into ordered rows and assign columns at first
 //! use. The objective, when present, is column zero.
-mod conditions;
+pub(crate) mod branches;
+pub(crate) mod conditions;
 mod infinite;
 mod matching;
 mod order;
@@ -91,6 +92,14 @@ impl Row {
             algebra::activity::gradient(&self.folded, x, self.line).map(|(value, _)| value)
         }
     }
+    fn columns(&self) -> impl Iterator<Item = usize> {
+        let affine = self.affine.iter().flat_map(|a| a.terms.keys().copied());
+        let folded = self.folded.iter().filter(|_| self.affine.is_none());
+        affine.chain(folded.filter_map(|step| match step {
+            Step::Column(j) => Some(*j),
+            _ => None,
+        }))
+    }
     pub fn bounds(&self) -> (f64, f64) {
         (
             if matches!(self.sense, "e" | "g") {
@@ -117,30 +126,40 @@ pub struct Problem {
     /// Presentation order for the free, unmatched MCP columns. The
     /// search continues to use first-appearance order.
     pub mcp_columns: Vec<usize>,
+    /// Fixed variables that holdFixed turned into constants, with their value.
+    pub held: BTreeMap<String, BTreeMap<Key, f64>>,
+    /// The columns of `ifthen` conditions and of both their branches, by row.
+    pub branches: Vec<(usize, Vec<usize>)>,
     /// Options of the caller for IPOPT itself.
     pub ipopt: crate::IpoptOptions,
+    /// How many equations without variables are off by more than GAMS allows,
+    /// and the first of them.
+    pub off: Option<(usize, String, f64)>,
     /// Rows that IPOPT does not see in a second search. Every check does.
     pub left_out: Vec<usize>,
 }
 impl Problem {
+    fn hold(&mut self, name: &str, key: &Key, value: f64) {
+        if self.held.get(name).is_some_and(|all| all.contains_key(key)) {
+            return;
+        }
+        let all = self.held.entry(name.into()).or_default();
+        all.insert(key.clone(), value);
+    }
     pub fn nonzeros(&self) -> usize {
+        let branches: HashMap<_, _> = self.branches.iter().map(|(i, cols)| (*i, cols)).collect();
         self.rows
             .iter()
-            .map(|r| {
-                if let Some(a) = &r.affine {
+            .enumerate()
+            .map(|(i, r)| {
+                if let Some(cols) = branches.get(&i) {
+                    let mut all: HashSet<_> = cols.iter().copied().collect();
+                    all.extend(r.columns());
+                    all.len()
+                } else if let Some(a) = &r.affine {
                     a.terms.len()
                 } else {
-                    r.folded
-                        .iter()
-                        .filter_map(|s| {
-                            if let Step::Column(j) = s {
-                                Some(*j)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect::<HashSet<_>>()
-                        .len()
+                    r.columns().collect::<HashSet<_>>().len()
                 }
             })
             .sum()
@@ -163,6 +182,9 @@ impl Problem {
                 }
             }
         }
+        for &j in self.branches.iter().flat_map(|(_, cols)| cols) {
+            used[j] = true;
+        }
         if used.iter().all(|&x| x) {
             return;
         }
@@ -180,6 +202,11 @@ impl Problem {
             } else {
                 self.omitted.insert(i, [col.lo, col.up]);
                 original.push(Step::Absent(i));
+            }
+        }
+        for (_, cols) in &mut self.branches {
+            for j in cols {
+                *j = place[*j].unwrap_or(*j);
             }
         }
         for r in &mut self.rows {
@@ -237,6 +264,9 @@ struct Builder<'a> {
     planner: order::Planner,
     reductions: Vec<(usize, Reduction)>,
     vanished: vanished::Vanished,
+    branches: branches::Branches,
+    /// Sums without variables that test their conditions term by term.
+    apart: HashSet<Id>,
 }
 impl<'a> Builder<'a> {
     fn truncate(&mut self, ops: &mut Vec<Step>, n: usize) {
@@ -267,9 +297,15 @@ impl<'a> Builder<'a> {
         rt.validate_key(name, &vs.domain, &key, line, true)?;
         let (lo, up) = vs.bounds(&key);
         if self.hold && !objective && !self.zero_term && lo == up {
+            self.p.hold(name, &key, lo);
             return Ok(Step::Number(lo));
         }
         let mut initial = vs.get(LEVEL, &key);
+        if !self.branches.point.is_empty()
+            && let Some(&x) = self.branches.point.get(&(name.to_owned(), key.clone()))
+        {
+            initial = x;
+        }
         if lo.is_finite() && initial < lo {
             initial = lo;
         }
@@ -565,10 +601,14 @@ impl<'a> Builder<'a> {
                 Step::Neg
             }
             Expr::Binary(Op::When, a, c) => {
-                if self.decision(rt, *c, env, ops)? {
+                let holds = self.decision(rt, *c, env, ops);
+                if self.nothing(rt, *a, env, &holds) {
+                    Step::Number(0.0)
+                } else if holds? {
                     return self.expr(rt, *a, env, ops);
+                } else {
+                    Step::Number(0.0)
                 }
-                Step::Number(0.0)
             }
             Expr::Chain(chain) if chain.product() && self.varying[id] => {
                 return self.product(rt, id, env, ops);
@@ -617,7 +657,11 @@ impl<'a> Builder<'a> {
                 } else {
                     args[1]
                 };
-                let checks = conditions::deferred(rt, &mut domain);
+                let checks = if self.apart.contains(&id) {
+                    std::mem::take(&mut domain.filters)
+                } else {
+                    conditions::deferred(rt, &mut domain)
+                };
                 if sum && checks.is_empty() {
                     domain.filter_sum(rt, body, env);
                 }
@@ -641,7 +685,8 @@ impl<'a> Builder<'a> {
                     {
                         return Ok(());
                     }
-                    if !self.all(rt, &checks, scope, ops)? {
+                    let holds = self.all(rt, &checks, scope, ops);
+                    if sum && self.nothing(rt, body, scope, &holds) || !holds? {
                         return Ok(());
                     }
                     let offset = ops.len();
@@ -666,10 +711,18 @@ impl<'a> Builder<'a> {
                     empty = false;
                     Ok(())
                 };
-                if let Some(selection) = selected {
-                    selection.walk(env, &mut visit)?;
+                let walked = if let Some(selection) = selected {
+                    selection.walk(env, &mut visit)
                 } else {
-                    domain.walk(rt, env, &mut visit)?;
+                    domain.walk(rt, env, &mut visit)
+                };
+                if let Err(why) = walked {
+                    if why.undecided && sum && !self.varying[body] && self.apart.insert(id) {
+                        // Look at each term behind an undecided condition.
+                        self.truncate(ops, start);
+                        return self.expr(rt, id, env, ops);
+                    }
+                    return Err(why);
                 }
                 if let Some(original) = original {
                     original.finish(&mut self.vanished, start, ops.len(), op);
@@ -739,6 +792,11 @@ impl<'a> Builder<'a> {
                     ops.push(Step::Number(0.));
                 }
                 Step::SmoothMin(name == "ncpvusin")
+            }
+            Expr::Call(name, args)
+                if name == "ifthen" && args.len() == 3 && self.varying[args[0]] =>
+            {
+                return self.ifthen(rt, args, env, ops);
             }
             Expr::Call(name, args) if name == "ifthen" && args.len() == 3 => {
                 let branch = if self.decision(rt, args[0], env, ops)? {
@@ -895,6 +953,7 @@ impl<'a> Builder<'a> {
             let mut expression = Vec::new();
             self.reductions.clear();
             self.undefined_row = false;
+            self.branches.columns.clear();
             // Drop only the infinite side of a bound. Keep the finite
             // expression for the reported activity and its domain checks.
             let mut sense = eq.relation;
@@ -962,11 +1021,32 @@ impl<'a> Builder<'a> {
                         format!("Overflow in equation {}", full(&rt.labels, name, &key)),
                     ));
                 }
-                if a.terms.is_empty() && self.hold && !matched {
+                // An equation without variables is no part of the model. One
+                // that is off by more than the tolerance of GAMS stays, and
+                // the solution decides.
+                if a.terms.is_empty()
+                    && !matched
+                    && self.branches.columns.is_empty()
+                    && (self.hold || !self.undefined_row) {
                     if sense == "n" || self.undefined_row {
                         return Ok(());
                     }
-                    return self.eliminated(expression, sense, line, &full(&rt.labels, name, &key));
+                    let name = full(&rt.labels, name, &key);
+                    let checked = self.eliminated(expression.clone(), sense, line, &name);
+                    if checked.is_err() && self.hold {
+                        return checked.map(|_| ());
+                    }
+                    self.constants.computed(sense, a.constant, &name);
+                    if let Ok(off) = checked {
+                        let allowed = self.p.options.get("tolinfeas").filter(|&&x| x != 0.);
+                        if off <= allowed.copied().unwrap_or(10. * f64::EPSILON) {
+                            return Ok(());
+                        }
+                        self.p.off.get_or_insert((0, name, off)).0 += 1;
+                        if self.hold {
+                            return Ok(());
+                        }
+                    }
                 }
                 if a.constant == 0.0 { 0.0 } else { -a.constant }
             } else if flip {
@@ -982,6 +1062,7 @@ impl<'a> Builder<'a> {
             if self.p.rows.len() >= 2_000_000 {
                 return Err(Diagnostic::gap(line, "row count limit"));
             }
+            self.finish_branches();
             self.p.rows.push(Row {
                 name: name.clone(),
                 key,
@@ -1011,7 +1092,7 @@ pub(crate) fn endogenous(r: &Reference) -> Diagnostic {
     Diagnostic::eval(
         r.line,
         format!(
-            "Decision variable '{}' cannot appear in an endogenous condition or unsupported function inside an equation. To switch between two formulas, as with ifthen, use min, max or abs where possible",
+            "Decision variable '{}' cannot appear in an endogenous condition or unsupported function inside an equation. To switch between two formulas, use min, max or abs where possible, or ifthen in a DNLP model",
             r.name
         ),
     )
@@ -1023,7 +1104,8 @@ pub(crate) fn symbolic(name: &str, count: usize, line: usize) -> Result<bool> {
         "centropy" => return Ok((2..=3).contains(&count)),
         "poly" => return Ok((4..=22).contains(&count)),
         "edist" => return Ok(count > 0),
-        "div" | "div0" => return Ok(count == 2),
+        "div" | "div0" | "beta" | "logbeta" => return Ok(count == 2),
+        "logit" => return Ok(count == 1),
         "sign" | "floor" | "ceil" | "round" | "trunc" | "frac" | "fact" => return Ok(false),
         "min" | "max" => (1, 99),
         "ncpvupow" | "ncpvusin" => (2, 3),
@@ -1056,7 +1138,16 @@ fn unary(name: &str) -> Option<&'static str> {
     .find(|&n| n == name)
 }
 
+#[cfg(all(test, feature = "native"))]
 pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<(Problem, crate::proof::Decisions)> {
+    generate_at(rt, s, branches::Point::new()).map(|(p, constants, _)| (p, constants))
+}
+/// The model with the branches of `ifthen` that hold at a point.
+pub(crate) fn generate_at(
+    rt: &Runtime<'_>,
+    s: &Solve,
+    point: branches::Point,
+) -> Result<(Problem, crate::proof::Decisions, branches::Branches)> {
     let name = &s.name;
     let m = rt
         .models
@@ -1065,6 +1156,11 @@ pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<(Problem, crate::proof::D
         .ok_or_else(|| model_error(s, format!("Undeclared model '{name}'")))?;
     let mut b = Builder {
         varying: rt.program.exprs.varying(|name| rt.vars.contains_key(name)),
+        branches: branches::Branches {
+            point,
+            refused: (s.kind != "dnlp").then(|| s.kind.to_ascii_uppercase()),
+            ..Default::default()
+        },
         ..Builder::default()
     };
     b.p.options.clone_from(&rt.settings);
@@ -1164,7 +1260,7 @@ pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<(Problem, crate::proof::D
         }
     }
     b.p.validate(rt, s)?;
-    Ok((b.p, b.constants))
+    Ok((b.p, b.constants, b.branches))
 }
 
 impl Problem {
@@ -1495,7 +1591,7 @@ e..{expr};model m/e.x/;solve m using mcp;"
             } else {
                 assert_eq!(
                     out["error"]["message"],
-                    "Decision variable 'z' cannot appear in an endogenous condition or unsupported function inside an equation. To switch between two formulas, as with ifthen, use min, max or abs where possible",
+                    "Decision variable 'z' cannot appear in an endogenous condition or unsupported function inside an equation. To switch between two formulas, use min, max or abs where possible, or ifthen in a DNLP model",
                     "{out}"
                 );
             }

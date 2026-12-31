@@ -170,11 +170,22 @@ pub fn symmetric(mut matrix: Vec<f64>, n: usize) -> Result<Basis> {
 
 /// Return the minimum-norm correction, using the same relative singular
 /// value cutoff as the reference's float64 least-squares solve.
-pub fn least_squares(mut matrix: Vec<f64>, mut rhs: Vec<f64>, n: usize) -> Result<Vec<f64>> {
+pub fn least_squares(matrix: Vec<f64>, rhs: Vec<f64>, n: usize) -> Result<Vec<f64>> {
+    let rcond = f64::EPSILON * rhs.len().max(n) as f64;
+    least_squares_within(matrix, rhs, n, rcond)
+}
+
+/// The same with a cutoff of the caller, so that directions in which the
+/// matrix is almost singular take no part in the correction.
+pub fn least_squares_within(
+    mut matrix: Vec<f64>,
+    mut rhs: Vec<f64>,
+    n: usize,
+    rcond: f64,
+) -> Result<Vec<f64>> {
     let m = rhs.len();
     validate(&matrix, m, n)?;
     finite(&rhs)?;
-    let rcond = f64::EPSILON * m.max(n) as f64;
     let (api, _session) = match library() {
         Ok(found) => found,
         Err(why) => return rotations::least_squares(&matrix, &rhs, n, rcond).ok_or(why),

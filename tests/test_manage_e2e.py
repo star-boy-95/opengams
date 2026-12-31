@@ -1824,9 +1824,19 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
         self.assertTrue(good.valid, good.format_text())
         self.assertEqual((good.country_code, good.base_year, good.account_count), ("GHA", 2014, 4))
         self.assertIn("Not checked:", good.format_text())
+        self.assertNotIn("no data in", good.format_text())
+
+        with unittest.mock.patch.object(runner, "validate_sam_workbook", return_value=good):
+            legacy = runner.check_sam_for_model(self.root / "BaseBridge_GHA_GTAP_9.xls")
+            self.assertFalse(legacy.valid)
+            self.assertIn("Save As", legacy.format_text())
 
         def cell(sheet: str, name: str, value: Any) -> Any:
             return lambda wb: wb[sheet].__setitem__(name, value)
+
+        gap = validate_sam_workbook(_write_bridge_workbook(self.root / "gap.xlsx", cell("is", "A10", "late")))
+        self.assertTrue(gap.valid, gap.format_text())
+        self.assertIn("is!A10", [issue.location for issue in gap.warnings])
 
         for code, text, change in (
             ("imbalance", "'c-agr' does not balance", cell("SAM0", "C2", 101.0)),

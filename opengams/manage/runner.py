@@ -728,6 +728,11 @@ def check_sam_for_model(
     if any(issue.code in ("file_not_found", "unreadable_workbook") for issue in report.issues):
         return report
     if report.workbook_type == "manage_bridge" and (model is None or _model_references_global(model, "bridgeFile")):
+        if Path(sam_path).suffix.lower() == ".xls":
+            report.issues.append(SamIssue("error", "bridge_format", "Workbook", Path(sam_path).name,
+                                          message="The MANAGE-WB bridge expects .xlsx.",
+                                          suggestion="Use Save As in Excel to convert it."))
+            report.valid = False
         return report
     if model is not None and _model_references_global(model, "samFile"):
         return report
@@ -758,9 +763,9 @@ def _validate_and_classify_sam(sam_path: Path, project: _ResolvedProject) -> tup
     Raises :class:`RunnerError` if the workbook is invalid or incompatible with the model.
     """
     model_dir, suffix = project.model_dir, sam_path.suffix.lower()
-    if suffix not in {".xlsx", ".gdx"}:
+    if suffix not in {".xls", ".xlsx", ".gdx"}:
         raise RunnerError(
-            f"Unsupported custom SAM format {sam_path.name!r}: expected an .xlsx workbook or .gdx file."
+            f"Unsupported custom SAM format {sam_path.name!r}: expected an .xls or .xlsx workbook or a .gdx file."
         )
     if suffix == ".gdx":
         if not _model_references_global(model_dir, "samFile"):
@@ -1329,7 +1334,7 @@ def _solver_advice(
         fact += f"\nThe largest gap was in equation {gap[1]} ({amount} in model units)."
         if not steps:
             steps.append("You could check the inputs and starting values for this equation.")
-    if sam and sam.lower().endswith(".xlsx"):
+    if sam and sam.lower().endswith((".xlsx", ".xls")):
         from opengams.cli import _command_line
 
         command = _command_line(["opengams", "manage", "sam-check", sam])

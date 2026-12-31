@@ -10,6 +10,7 @@ impl Parser<'_> {
         head: Reference,
         condition: Option<Id>,
     ) -> Result<Statement> {
+        let start = self.pos;
         let left = self.expr(0, 0)?;
         let token = self.next();
         let relation = match token.text.to_ascii_lowercase().as_str() {
@@ -18,6 +19,14 @@ impl Parser<'_> {
             "=g=" => "g",
             "=n=" => "n",
             _ => {
+                if let Some(bad) = self.tokens[start..self.pos]
+                    .windows(3)
+                    .find(|w| w[0].is("=") && w[1].is("ee") && w[2].is("="))
+                {
+                    return Err(
+                        bad[0].error("Unknown equation relation =ee=. Use =e= for equality.")
+                    );
+                }
                 return Err(token.error(format!(
                     "Expected equation relation (=e=, =l=, =g=, =n=), got {}",
                     quoted(&token.text)
@@ -98,8 +107,13 @@ impl Parser<'_> {
                         key.line,
                         0,
                         format!(
-                            "Models of type {} are not supported",
-                            value.to_ascii_uppercase()
+                            "Models of type {} are not supported. {}",
+                            value.to_ascii_uppercase(),
+                            if value == "emp" {
+                                "Write the first order conditions of every agent as equations and solve them as an MCP"
+                            } else {
+                                "Write each complementary pair f =g= 0 and x >= 0 with f*x =l= 0 and solve an NLP, or an MCP if nothing is optimized"
+                            }
                         ),
                     ));
                 }
