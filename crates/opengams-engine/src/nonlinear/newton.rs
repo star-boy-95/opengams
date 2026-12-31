@@ -6,7 +6,7 @@ use super::between::Between;
 use super::{Candidate, Program, System, schedule, square};
 use crate::arithmetic::compensated as sum;
 use crate::ast::Solve;
-use crate::generate::{Problem, Row};
+use crate::generate::{Problem, Row, residual::Evaluation};
 use crate::mcp::sparse::{self, Factors};
 use crate::mcp::{Budget, Stop};
 use crate::proof::quadratic;
@@ -23,6 +23,8 @@ const RESIDUAL: f64 = 1e-9;
 /// No step improves a residual below this one.
 const ROUNDING: f64 = 1e-15;
 const SHORTEST: f64 = 1e-7;
+/// The largest number of choices which columns rest at a bound in a step.
+const ROUNDS: usize = 10;
 /// The largest step by a factor, as the logarithm of it.
 const FACTOR: f64 = 3.;
 /// What the square of a scaled step costs beside the squares of the
@@ -69,9 +71,28 @@ struct Equations<'a> {
     /// Whether to take the shortest step that meets the equations, which
     /// also exists if they repeat each other.
     damped: bool,
+    /// Whether a column as good as at its bound has shortened a step, and
+    /// whether such columns stop there without holding the others back.
+    held: bool,
+    clamped: bool,
+    /// Whether the check of an equation system judges the root.
+    checked: bool,
+    /// Whether any point that meets the equations will do. Then a smaller
+    /// residual also counts as progress. Along a direction that they hardly
+    /// determine the length of the next step says little.
+    any: bool,
     /// Whether a positive column moves by a factor. No step then leads past
     /// zero, however far off the start is.
     by_factor: bool,
+}
+
+/// Whether a column stays at its bound for one step. Each can be released
+/// once.
+#[derive(Clone, Copy, PartialEq)]
+enum Rest {
+    No,
+    Yes,
+    Released,
 }
 
 /// Values and slopes at a point.
@@ -144,32 +165,40 @@ impl<'a> Equations<'a> {
         line: usize,
         budget: Budget,
     ) -> Option<Self> {
-        let free: Vec<_> = (0..p.cols.len())
-            .filter(|&j| p.cols[j].lo != p.cols[j].up)
-            .collect();
+        let system = Self::open(p, rows, line, budget)?;
+        let free = p.cols.iter().filter(|v| v.lo != v.up).count();
+        (system.rows.len() >= free && system.free.len() == free).then_some(system)
+    }
+
+    /// The equations with the columns that they contain, also if they leave
+    /// some of them open. Then only damped steps exist.
+    fn open<'b>(
+        p: &'a Problem,
+        rows: impl IntoIterator<Item = &'b Row>,
+        line: usize,
+        budget: Budget,
+    ) -> Option<Self> {
         let rows: Vec<_> = rows.into_iter().collect();
-        if free.is_empty() || rows.len() < free.len() {
-            return None;
-        }
         // The size limit can only refuse this attempt, not the model.
         let graph = schedule(p.cols.len(), rows, line, false).ok()?;
+        let mut own = vec![None; graph.rows()];
+        let mut seen = vec![false; p.cols.len()];
+        for &[i, j] in graph.jacobian_pattern() {
+            if p.cols[j as usize].lo != p.cols[j as usize].up {
+                own[i as usize] = Some(0);
+                seen[j as usize] = true;
+            }
+        }
+        let free: Vec<_> = (0..seen.len()).filter(|&j| seen[j]).collect();
         let mut place = vec![None; p.cols.len()];
         for (k, &j) in free.iter().enumerate() {
             place[j] = Some(k);
-        }
-        let mut own = vec![None; graph.rows()];
-        let mut seen = vec![false; free.len()];
-        for &[i, j] in graph.jacobian_pattern() {
-            if let Some(k) = place[j as usize] {
-                own[i as usize] = Some(0);
-                seen[k] = true;
-            }
         }
         let rows: Vec<_> = (0..own.len()).filter(|&i| own[i].is_some()).collect();
         for (k, &i) in rows.iter().enumerate() {
             own[i] = Some(k);
         }
-        (rows.len() >= free.len() && seen.iter().all(|&s| s)).then_some(Self {
+        (!free.is_empty()).then_some(Self {
             p,
             graph,
             free,
@@ -179,6 +208,10 @@ impl<'a> Equations<'a> {
             budget,
             rounding: ROUNDING,
             damped: false,
+            held: false,
+            clamped: false,
+            checked: false,
+            any: false,
             by_factor: false,
         })
     }
@@ -246,6 +279,7 @@ impl<'a> Equations<'a> {
         at: &Point,
         mut matrix: Vec<sparse::Row>,
         row_scale: Vec<f64>,
+        resting: &[Rest],
     ) -> std::result::Result<Option<Linear>, Stop> {
         let (m, n) = (self.rows.len(), self.free.len());
         let sizes = self.sizes(&at.x, &matrix);
@@ -262,7 +296,7 @@ impl<'a> Equations<'a> {
                 *c = 1. / g;
             }
         }
-        let square = m == n && !self.damped;
+        let square = m == n && !self.damped && !resting.contains(&Rest::Yes);
         // On large sparse systems dynamic pivot selection can fill most
         // of a row. Try a fixed order only when the diagonal permits it.
         let order = if square && n >= 1_000 {
@@ -287,7 +321,7 @@ impl<'a> Equations<'a> {
             }));
         }
         for row in &mut matrix {
-            row.retain(|&(_, g)| g != 0.);
+            row.retain(|&(j, g)| g != 0. && resting[j] != Rest::Yes);
         }
         if !square {
             let mut below = vec![Vec::new(); n];
@@ -298,8 +332,10 @@ impl<'a> Equations<'a> {
                 }
                 row.push((i, 1.));
             }
-            if self.damped {
-                for (j, row) in below.iter_mut().enumerate() {
+            for (j, row) in below.iter_mut().enumerate() {
+                if resting[j] == Rest::Yes {
+                    row.push((m + j, 1.));
+                } else if self.damped {
                     row.push((m + j, -DAMPING));
                 }
             }
@@ -329,13 +365,56 @@ impl<'a> Equations<'a> {
             if self.multiplies(x, j) {
                 continue;
             }
-            let v = &self.p.cols[j];
-            let distance = if d < 0. { x[j] - v.lo } else { v.up - x[j] };
+            let distance = self.ahead(x, j, d);
             if d != 0. && distance.is_finite() && distance > 1e-12 {
                 reach = reach.min(0.9 * distance / d.abs());
             }
         }
         reach
+    }
+
+    /// The distance to the bound that the step of this column leads to.
+    fn ahead(&self, x: &[f64], j: usize, d: f64) -> f64 {
+        let v = &self.p.cols[j];
+        if d < 0. { x[j] - v.lo } else { v.up - x[j] }
+    }
+
+    /// Let the columns rest that are as good as at a bound and would leave
+    /// through it, and release those that the equations draw back inside.
+    /// Returns whether there is any change.
+    fn rest(
+        &self,
+        at: &Point,
+        matrix: &[sparse::Row],
+        row_scale: &[f64],
+        step: &[f64],
+        resting: &mut [Rest],
+    ) -> bool {
+        let mut pull = vec![0.; step.len()];
+        if resting.iter().any(|r| *r != Rest::No) {
+            for ((row, w), value) in matrix.iter().zip(row_scale).zip(&at.values) {
+                let rest = value + sum(row.iter().map(|&(j, g)| g * step[j]));
+                for &(j, g) in row {
+                    pull[j] -= w * w * g * rest;
+                }
+            }
+        }
+        let mut change = false;
+        for (k, &j) in self.free.iter().enumerate() {
+            // A step by a factor never reaches the bound.
+            let free = self.multiplies(&at.x, j);
+            let near = |d: f64| !free && self.ahead(&at.x, j, d) < super::TOL;
+            let next = match resting[k] {
+                Rest::No if near(step[k]) && step[k].abs() > self.ahead(&at.x, j, step[k]) => {
+                    Rest::Yes
+                }
+                Rest::Yes if pull[k] != 0. && !near(pull[k]) => Rest::Released,
+                other => other,
+            };
+            change |= next != resting[k];
+            resting[k] = next;
+        }
+        change
     }
 
     fn multiplies(&self, x: &[f64], j: usize) -> bool {
@@ -356,7 +435,41 @@ impl<'a> Equations<'a> {
     /// Follow Newton steps. The next step with the same factors, not the
     /// residual, judges a trial point. So the units of the rows and their
     /// curvature far from the solution do not matter.
+    ///
+    /// A multiplier in mu*x =e= 0 that is nearly zero can shorten each step
+    /// to almost nothing. If no root was found for that reason, a second
+    /// search lets such columns go to their bound.
     fn search(&mut self, start: Vec<f64>) -> Option<Root> {
+        let first = self.once(start.clone());
+        let found = |root: &Option<Root>| root.as_ref().is_some_and(|r| r.residual <= super::TOL);
+        if found(&first) || !self.held {
+            return first.map(|root| self.polished(root));
+        }
+        let steps = std::mem::take(&mut self.budget.iterations);
+        self.clamped = true;
+        let second = self.once(start).filter(|r| r.residual <= super::TOL);
+        let second = second.map(|root| self.polished(root));
+        self.clamped = false;
+        if second.is_none() {
+            self.budget.iterations = steps;
+        }
+        second.or(first)
+    }
+
+    /// Rounding in one equation with large terms can end the search while
+    /// another one still misses its tolerance. Then a few more steps help.
+    fn polished(&mut self, root: Root) -> Root {
+        if !self.checked
+            || root.residual > RESIDUAL
+            || square::solved(self.p, &root.x).unwrap_or(true)
+        {
+            return root;
+        }
+        let more = self.once(root.x.clone());
+        more.filter(|r| r.residual <= RESIDUAL).unwrap_or(root)
+    }
+
+    fn once(&mut self, start: Vec<f64>) -> Option<Root> {
         let mut best = None;
         let end = self.follow(start, &mut best);
         // A limit, or a singular matrix, can also end the last refinement.
@@ -401,18 +514,25 @@ impl<'a> Equations<'a> {
                 });
             }
             last = residual;
-            let Some(linear) = self.linear(&at, matrix, row_scale)? else {
-                return Ok(None);
+            let mut resting = vec![Rest::No; self.free.len()];
+            let mut rounds = 0;
+            let (linear, length, step) = loop {
+                let linear = self.linear(&at, matrix.clone(), row_scale.clone(), &resting)?;
+                let Some(linear) = linear else {
+                    return Ok(None);
+                };
+                let Some(scaled) = linear.step(&at.values) else {
+                    return Ok(None);
+                };
+                let step = scaled.iter().zip(&linear.col_scale);
+                let step: Vec<_> = step.map(|(s, c)| s * c).collect();
+                let change = self.rest(&at, &matrix, &row_scale, &step, &mut resting);
+                self.held |= change;
+                rounds += 1;
+                if !self.clamped || !change || rounds == ROUNDS {
+                    break (linear, norm(&scaled), step);
+                }
             };
-            let Some(scaled) = linear.step(&at.values) else {
-                return Ok(None);
-            };
-            let length = norm(&scaled);
-            let step: Vec<_> = scaled
-                .iter()
-                .zip(&linear.col_scale)
-                .map(|(s, c)| s * c)
-                .collect();
             let mut part = self.reach(&at.x, &step);
             let next = loop {
                 if part <= SHORTEST {
@@ -423,9 +543,15 @@ impl<'a> Equations<'a> {
                 for (&j, d) in self.free.iter().zip(&step) {
                     x[j] = self.moved(&at.x, j, part * d);
                 }
+                let bound = 1. - part / 4.;
+                let missing = |values: &[f64]| {
+                    let each = values.iter().zip(&linear.row_scale);
+                    norm(&each.map(|(v, w)| v * w).collect::<Vec<_>>())
+                };
                 if let Some(trial) = self.at(x)
                     && let Some(rest) = linear.step(&trial.values)
-                    && norm(&rest) <= (1. - part / 4.) * length
+                    && (norm(&rest) <= bound * length
+                        || self.any && missing(&trial.values) <= bound * missing(&at.values))
                 {
                     break Some(trial);
                 }
@@ -461,7 +587,8 @@ impl Steps {
         system.damped = damped;
         let mut at = system.at(x.to_vec())?;
         let (matrix, row_scale) = system.slopes(&mut at)?;
-        let linear = system.linear(&at, matrix, row_scale).ok()??;
+        let none = vec![Rest::No; system.free.len()];
+        let linear = system.linear(&at, matrix, row_scale, &none).ok()??;
         Some(Self {
             linear,
             rows: system.rows,
@@ -576,6 +703,23 @@ pub(crate) fn nearest<'a>(
     (root.residual <= super::TOL || root.step <= RESIDUAL).then_some((root.x, root.steps))
 }
 
+/// A point near the start that meets all rows, also if they leave several.
+pub(super) fn feasible<'a>(
+    p: &'a Problem,
+    rows: impl IntoIterator<Item = &'a Row>,
+    line: usize,
+    start: Vec<f64>,
+) -> Option<Vec<f64>> {
+    let mut equations = equations(p, rows, line)?;
+    equations.checked = true;
+    [false, true].into_iter().find_map(|damped| {
+        (equations.damped, equations.any) = (damped, damped);
+        equations.budget.iterations = 0;
+        let root = equations.search(start.clone())?;
+        (root.residual <= super::TOL).then_some(root.x)
+    })
+}
+
 /// Whether the equations determine every free column at a point.
 pub(super) fn regular<'a>(
     p: &'a Problem,
@@ -590,15 +734,33 @@ pub(super) fn regular<'a>(
         let mut system = equations(p, rows, line)?;
         let mut at = system.at(x.to_vec())?;
         let (matrix, row_scale) = system.slopes(&mut at)?;
+        let resting = vec![Rest::No; system.free.len()];
         let ones: Vec<_> = row_scale.iter().map(|w| 1. / w).collect();
-        let step = system.linear(&at, matrix, row_scale).ok()??.step(&ones)?;
+        let step = system
+            .linear(&at, matrix, row_scale, &resting)
+            .ok()??
+            .step(&ones)?;
         Some(norm(&step))
     };
     slope().is_some_and(|size| size < 1e14)
 }
 
-/// The root in tiny units, in which a residual of 1e-15 can be an error.
-/// Without a fixed price level one equation of an economy repeats the
+/// The nearest point that meets the equations up to rounding, also if they
+/// leave columns open.
+pub(super) fn closest<'a>(
+    p: &'a Problem,
+    rows: impl IntoIterator<Item = &'a Row>,
+    line: usize,
+    start: Vec<f64>,
+) -> Option<Vec<f64>> {
+    let seconds = option(p, "reslim", 60.) / f64::from(SHARE);
+    let mut system = Equations::open(p, rows, line, Budget::new(seconds, steps(p)))?;
+    (system.rounding, system.damped) = (0., true);
+    Some(system.once(start)?.x)
+}
+
+/// The root near the start in tiny units, in which a residual of 1e-15 can be
+/// an error. Without a fixed price level one equation of an economy repeats the
 /// others. Then a full step does not exist, or leads far away along the
 /// open direction, and the root of damped steps counts. In equations that
 /// only nearly repeat each other the damped steps stop early, but there
@@ -675,15 +837,23 @@ pub(crate) fn rough<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &
         })
 }
 
-pub(super) fn rough_row(
-    x: &[f64],
-    at: &crate::generate::residual::Evaluation<'_>,
-    [lo, hi]: [f64; 2],
-) -> bool {
+/// Zero up to rounding, as a part of the terms of a row.
+pub(super) const NOTHING: f64 = 1e-9;
+/// A row that misses by more than this part of its terms is rough.
+pub(super) const ROUGHLY: f64 = 1e-3;
+
+/// Whether a row is zero, measured by its own terms. A small quantity that
+/// it determines is then no zero, in whatever units.
+pub(super) fn is_zero(r: &Row, x: &[f64], at: &Evaluation<'_>, part: f64) -> bool {
+    let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
+    r.accurate(x, at).abs() <= part * terms.sum::<f64>()
+}
+
+pub(super) fn rough_row(x: &[f64], at: &Evaluation<'_>, [lo, hi]: [f64; 2]) -> bool {
     let misfit = hi.max(-lo) - Row::hidden_at(at.value, [lo, hi]);
     let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
     let steepest = at.gradient.values().fold(0f64, |a, g| a.max(g.abs()));
-    misfit > 1e-3 * terms.sum::<f64>() && misfit > SPECK * steepest
+    misfit > ROUGHLY * terms.sum::<f64>() && misfit > SPECK * steepest
 }
 
 /// The root from a start next to an accepted point, and the steps to it,
@@ -750,10 +920,28 @@ pub(super) fn attempt(p: &Problem, s: &Solve) -> Attempt {
     let Some(mut system) = equations(p, equalities.clone(), s.line) else {
         return result;
     };
+    system.checked = true;
     let square = cns || crate::proof::constant_objective(p).is_some();
     let mut from = start.clone();
     loop {
         let mut root = system.search(from.clone());
+        // Equations that repeat each other can leave several points, and the
+        // full step does not exist. With a fixed objective each of them is an
+        // optimum.
+        let misses = |root: &Root| root.residual > super::TOL;
+        if !cns
+            && !system.by_factor
+            && system.place[0].is_none()
+            && system.rows.len() > system.free.len()
+            && root.as_ref().is_none_or(misses)
+        {
+            let steps = std::mem::take(&mut system.budget.iterations);
+            (system.damped, system.any) = (true, true);
+            let shortest = system.search(start.clone());
+            (system.damped, system.any) = (false, false);
+            system.budget.iterations += steps;
+            root = shortest.filter(|root| !misses(root)).or(root);
+        }
         // A calibration with fixed objective need only solve its equations.
         // If the steps stall at a bound, try the interior of finite intervals.
         // Keep the supplied scales of the other columns and share the original
@@ -872,16 +1060,21 @@ impl Equations<'_> {
         }
         let mut at = self.at(root.x.clone())?;
         let (matrix, row_scale) = self.slopes(&mut at)?;
-        if !self.isolated(&at) {
-            return None;
-        }
-        let linear = self.linear(&at, matrix, row_scale).ok()??;
         let sign = if s.maximize { -1. } else { 1. };
-        let mut gradient = vec![0.; self.free.len()];
-        if let Some(k) = self.place[0] {
+        // Every point that meets the rows is as good as any other if the
+        // objective is fixed.
+        let prices = if let Some(k) = self.place[0] {
+            if !self.isolated(&at) {
+                return None;
+            }
+            let none = vec![Rest::No; self.free.len()];
+            let linear = self.linear(&at, matrix, row_scale, &none).ok()??;
+            let mut gradient = vec![0.; self.free.len()];
             gradient[k] = -sign;
-        }
-        let prices = linear.prices(&gradient)?;
+            linear.prices(&gradient)?
+        } else {
+            vec![0.; self.rows.len()]
+        };
         // A fixed column takes what the prices leave of its slope.
         let mut slopes = vec![0.; p.cols.len()];
         slopes[0] = if self.place[0].is_none() { sign } else { 0. };
@@ -1233,6 +1426,79 @@ pub(super) mod tests {
             why.contains("1 more equations") && why.contains("equation "),
             "{out}"
         );
+    }
+
+    /// Newton's method from the levels of a model.
+    fn search(source: &str, act: impl Fn(&mut super::Equations, Vec<f64>)) {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let (p, s) = crate::nonlinear::tests::generated(source);
+        let start = p.cols.iter().map(|v| v.initial).collect();
+        let rows = p.rows.iter().filter(|r| r.sense == "e");
+        act(&mut super::equations(&p, rows, s.line).unwrap(), start);
+    }
+
+    #[test]
+    fn a_column_beside_its_bound_does_not_stop_the_search() {
+        // The slopes at the start take u below zero, where it cannot go.
+        // Its value is zero in the first model, and 0.25 in the second.
+        for (u, v) in [(0f64, 2f64), (0.25, 2.0625)] {
+            let source = format!(
+                "variables z,u,v; equations o,a,b; u.lo=0; u.l=1e-9; v.l=1; o.. z=e=u+v;
+                 a.. u=e=sqr(v)-{}; b.. u+v=e={};",
+                v * v - u,
+                u + v
+            );
+            search(&source, |equations, start| {
+                let first = equations.once(start.clone());
+                assert!(first.is_none_or(|r| r.residual > 1e-6));
+                let root = equations.search(start).unwrap();
+                assert!(root.residual < 1e-9, "{}", root.residual);
+                let near = |v: &str, want: f64| {
+                    let j = equations.p.cols.iter().position(|c| &*c.name == v).unwrap();
+                    (root.x[j] - want).abs() < 1e-6
+                };
+                assert!(near("u", u) && near("v", v), "{:?}", root.x);
+            });
+        }
+    }
+
+    #[test]
+    fn any_point_that_meets_all_equations_answers_a_fixed_objective() {
+        // Three equations for two columns, which leave a curve. The last
+        // two contradict each other in the second model.
+        for (last, status) in [("36", 2), ("36.1", 14)] {
+            let Some(out) = summary(&format!(
+                "set i /1*200/; variables z,x(i),y(i); equations a(i),b(i),c(i); z.fx=0; x.l(i)=1;
+                 y.l(i)=2; a(i).. x(i)*y(i)=e=6; b(i).. 2*x(i)*y(i)=e=12; c(i).. sqr(x(i)*y(i))=e={last};
+                 model m/all/; option nlp=conopt; solve m using nlp min z;"
+            )) else {
+                return;
+            };
+            assert_eq!(out["model_status_code"], status, "{out}");
+        }
+    }
+
+    #[test]
+    fn a_large_equation_does_not_hide_the_error_of_a_small_one() {
+        // Relative to its slope of 3e8 the second equation misses by 2e-12.
+        let source = "variables z,x,q; equations o,a,b; x.l=1590111.7; q.l=2.2415560424e-5;
+             o.. z=e=x; a.. x/3=e=1590111.7/3; b.. q*3.2e8=e=7172.98; z.l=1590111.7;";
+        search(source, |equations, start| {
+            let rough = super::Root {
+                residual: equations.residual(&start).unwrap(),
+                x: start,
+                whole: true,
+                steps: 3,
+                step: 0.,
+            };
+            assert!(rough.residual < super::RESIDUAL);
+            equations.checked = true;
+            assert!(!super::square::solved(equations.p, &rough.x).unwrap());
+            let root = equations.polished(rough);
+            assert!(super::square::solved(equations.p, &root.x).unwrap());
+        });
     }
 
     #[test]

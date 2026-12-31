@@ -213,9 +213,7 @@ fn agree(p: &Problem, x: &[f64], to: &[f64], of: impl Fn(usize) -> bool) -> bool
                     (r.accurate(x, &before) - value).abs() <= 1e-3 * value.abs()
                 })
             };
-            let terms = at.gradient.iter().map(|(&j, g)| (g * to[j]).abs());
-            let zero = value.abs() <= 1e-9 * terms.sum::<f64>();
-            holds() || zero && straight(r, x, to, &of)
+            holds() || newton::is_zero(r, to, &at, newton::NOTHING) && straight(r, x, to, &of)
         })
     })
 }
@@ -226,7 +224,7 @@ fn agree(p: &Problem, x: &[f64], to: &[f64], of: impl Fn(usize) -> bool) -> bool
 /// of them. Two columns can leave a solution together, so the row is judged
 /// in all of them. A row that holds its column at the bound at both points
 /// need not be straight, as the cost t*(1 + (x/cap)**4) of a road.
-fn straight(r: &Row, x: &[f64], to: &[f64], of: impl Fn(usize) -> bool) -> bool {
+pub(super) fn straight(r: &Row, x: &[f64], to: &[f64], of: impl Fn(usize) -> bool) -> bool {
     if r.affine.is_some() {
         return true;
     }
