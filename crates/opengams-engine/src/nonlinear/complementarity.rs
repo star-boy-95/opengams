@@ -190,24 +190,61 @@ pub(crate) fn without_specks(p: &Problem, x: &[f64]) -> Option<Vec<f64>> {
             }
         }
         if noise.len() == before {
-            return (before > 0 && agree(p, &at, |j| noise.contains_key(&j))).then_some(at);
+            let moves = |j| noise.contains_key(&j);
+            return (before > 0 && agree(p, x, &at, moves) && straight(p, x, &at, moves))
+                .then_some(at);
         }
     }
 }
 
-/// Whether the rows of these columns hold them where they are, or are 0 there
-/// up to rounding. A small quantity that its row determines is no 0.
-fn agree(p: &Problem, x: &[f64], of: impl Fn(usize) -> bool) -> bool {
+/// Whether the rows of these columns hold them at the point `to`, or are 0
+/// there up to rounding. A small quantity that its row determines is no 0:
+/// in 1 =g= c*k the column can be 0 or 1/c, and only a row that hardly
+/// notices the way from x says that it was 0 before.
+fn agree(p: &Problem, x: &[f64], to: &[f64], of: impl Fn(usize) -> bool) -> bool {
     let mut rows = p.rows.iter().filter(|r| r.pair.is_some_and(&of));
     rows.all(|r| {
-        r.evaluate(x).is_some_and(|at| {
-            let holds = at_bound(&p.cols, r, x, &at).is_some_and(|(j, lower)| {
-                let v = &p.cols[j];
-                x[j] == if lower { v.lo } else { v.up }
-            });
-            let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
-            holds || r.accurate(x, &at).abs() <= 1e-9 * terms.sum::<f64>()
+        r.evaluate(to).is_some_and(|at| {
+            let value = r.accurate(to, &at);
+            let holds = || {
+                at_bound(&p.cols, r, to, &at).is_some_and(|(j, lower)| {
+                    let v = &p.cols[j];
+                    to[j] == if lower { v.lo } else { v.up }
+                }) && r.evaluate(x).is_some_and(|before| {
+                    (r.accurate(x, &before) - value).abs() <= 1e-3 * value.abs()
+                })
+            };
+            let terms = at.gradient.iter().map(|(&j, g)| (g * to[j]).abs());
+            value.abs() <= 1e-9 * terms.sum::<f64>() || holds()
         })
+    })
+}
+
+/// Whether the rows of these columns are straight lines in them on the way
+/// from x to another point. Otherwise both points can be solutions, as in
+/// k =e= c*k**1.5 for an economy without capital, and the start of the model
+/// has chosen one of them. Two columns can leave a solution together, so
+/// their rows are judged in all of them.
+fn straight(p: &Problem, x: &[f64], to: &[f64], of: impl Fn(usize) -> bool) -> bool {
+    let half: Vec<_> = x.iter().zip(to).map(|(a, b)| a / 2. + b / 2.).collect();
+    let mut rows = p.rows.iter().filter(|r| r.pair.is_some_and(&of));
+    rows.all(|r| {
+        let slopes = |at: &[f64]| Some(r.evaluate(at)?.gradient.into_owned());
+        r.affine.is_some()
+            || slopes(x).is_some_and(|here| {
+                [&half[..], to].into_iter().all(|at| {
+                    slopes(at).is_some_and(|there| {
+                        let slope = |g: &std::collections::BTreeMap<usize, f64>, j| {
+                            g.get(j).copied().unwrap_or(0.)
+                        };
+                        let columns = here.keys().chain(there.keys()).filter(|j| of(**j));
+                        columns.into_iter().all(|j| {
+                            let (a, b) = (slope(&here, j), slope(&there, j));
+                            (a - b).abs() <= 1e-6 * a.abs().max(b.abs())
+                        })
+                    })
+                })
+            })
     })
 }
 
@@ -562,6 +599,72 @@ pub(crate) fn candidate(
 #[cfg(test)]
 mod tests {
     use crate::{Job, run};
+    #[test]
+    fn a_small_quantity_does_not_change_to_another_solution() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        // Every equation also holds at 0, or allows it. The start means the
+        // other solution. In the second model no equation shows this alone.
+        for (rows, pairs, small) in [
+            (
+                "ek.. k =e= 912870.929175*k**1.5; ey.. y =e= 1;",
+                "ek.k,ey.y",
+                [1.2e-12, 1.],
+            ),
+            (
+                "ek.. k =e= 2*y; ey.. y =e= 322748.612*k**1.5;",
+                "ek.k,ey.y",
+                [1.2e-12, 6e-13],
+            ),
+            (
+                "ek.. 1 =g= k/1.2e-12; ey.. y =e= 1;",
+                "ek.k,ey.y",
+                [1.2e-12, 1.],
+            ),
+        ] {
+            let p = crate::nonlinear::newton::tests::problem(
+                &format!(
+                    "variables k,y,b,pb,total; k.lo=0; y.lo=0; pb.lo=0; b.lo=0; equations ek,ey,eb,ep,et;
+                     {rows} eb.. b =e= 1e9*pb**0.3; ep.. pb+b/1e9 =g= 2; et.. total =e= b+1000*k+y;
+                     model test /{pairs},eb.b,ep.pb,et.total/;"
+                ),
+                "mcp",
+            );
+            let each = p.cols.iter().map(|v| match v.name.as_str() {
+                "k" => small[0],
+                "y" => small[1],
+                "b" => 1e9,
+                "pb" => 1.,
+                "total" => 1e9 + 1000. * small[0] + small[1],
+                other => panic!("{other}"),
+            });
+            let x: Vec<_> = each.collect();
+            let to = super::without_specks(&p, &x);
+            assert!(to.is_none(), "{rows} {to:?}");
+        }
+        for solver in ["mcp", "ipopt", "path"] {
+            let out = run(&Job {
+                source: format!(
+                    "variables k,b,pb,total; k.lo=0; pb.lo=0; b.lo=0; k.l=1.2e-12; b.l=1e+09; pb.l=0.99;
+                     equations ek,eb,ep,et; ek.. k =e= 912870.929175*k**1.5; eb.. b =e= 1e+09*pb**0.3;
+                     ep.. pb + b/1e+09 =g= 2; et.. total =e= b + 1000*k;
+                     model m /ek.k,eb.b,ep.pb,et.total/; option mcp={solver}; solve m using mcp;"
+                ),
+                ..Default::default()
+            });
+            let s = &out["solves"][0];
+            let at = s["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|c| c[0] == "k");
+            let k = s["primal"][at.unwrap()].as_f64().unwrap();
+            assert_eq!(s["model_status"], 1, "{solver} {out}");
+            assert!((k / 1.2e-12 - 1.).abs() < 1e-6, "{solver} {k}");
+        }
+    }
+
     #[test]
     fn a_small_quantity_that_its_row_determines_is_no_speck() {
         if !opengams_native::precise::available() {
