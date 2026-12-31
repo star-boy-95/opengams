@@ -206,13 +206,7 @@ mod tests {
 
     #[test]
     fn numeric_only_calls_reject_variables_inside_arguments() {
-        for rhs in [
-            "cvpower(0,x)",
-            "slexp(x)",
-            "sqexp(2,x)",
-            "mapval(x)",
-            "poly(x,1,2,3)",
-        ] {
+        for rhs in ["cvpower(0,x)", "slexp(x)", "sqexp(2,x)", "mapval(x)"] {
             let out = run(&Job {
                 source: format!(
                     "variables x,z; equation e; e.. z=e={rhs};

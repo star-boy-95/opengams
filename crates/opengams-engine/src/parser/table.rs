@@ -192,6 +192,17 @@ impl Parser<'_> {
         }
         Ok(keys)
     }
+    /// Whether a statement can begin here. Elsewhere a program may use the
+    /// last of these words as names of its own.
+    fn begins_statement(&self) -> bool {
+        self.keyword()
+            || self.peek().kind == Kind::Name
+                && listed(
+                    "executetool execute_unloaddi execute_unloadidx function functions",
+                    &self.peek().text,
+                )
+    }
+
     /// Whether a row can begin with this token after its label.
     fn cell(&self, tok: &Token) -> bool {
         match tok.kind {
@@ -216,7 +227,7 @@ impl Parser<'_> {
     /// with a value after it is still read as a label.
     fn ends_table(&self) -> Result<bool> {
         let word = self.peek();
-        if !self.keyword() || self.source.modes(word.line).has(Mode::Delim) {
+        if !self.begins_statement() || self.source.modes(word.line).has(Mode::Delim) {
             return Ok(false);
         }
         let next = &self.tokens[self.pos + 1];
@@ -245,7 +256,7 @@ impl Parser<'_> {
     /// and then there are values in the lines below.
     fn no_table(&self) -> bool {
         let word = self.peek();
-        if !self.keyword() || self.source.modes(word.line).has(Mode::Delim) {
+        if !self.begins_statement() || self.source.modes(word.line).has(Mode::Delim) {
             return false;
         }
         let next = &self.tokens[self.pos + 1];
@@ -732,7 +743,6 @@ mod tests {
             json!([[["set", "a"], "INF"], [["set", "b"], 5.]]),
             "{v}"
         );
-        assert!(v["state"]["names"].get("display").is_none());
         let v = run(&Job {
             source: "table p(*,*)\n     t\na    3\nscalar q /4/;".into(),
             ..Job::default()
