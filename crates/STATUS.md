@@ -283,6 +283,16 @@ Things that are easy to break and not obvious from one file:
     curvature differ from the accepted point, and by less than 1e-9, the
     verdict stays with the exact point, provided `stated` holds there. A
     cost that ends at 0 is such a quantity.
+  - `own` divides every row by its size, large ones too, so that the verdict
+    is the same whatever the unit. Only the row with the objective keeps its
+    scale. A level that rounding leaves instead of 0, below 64 units in the
+    last place of the other terms of its rows, gets their unit.
+    Otherwise it would be a quantity of its own with a missed equation.
+- `newton::unmet` withdraws status 2 where a row is off by a thousandth of
+  its own terms. How far the point leaves its bounds shows the noise of the
+  solver. Levels within 10 times that noise of a bound count as on it, and
+  a row must be missed there as well. Otherwise empty flows of a pooling
+  model at -1e-8 cost a right verdict.
 - The order of the searches in `optimize`: IPOPT stops after 3000 iterations
   or 80 % of the time for `exact::proven` and the table search, and then
   repeats its path from the start. Going on from the interrupted point loses
