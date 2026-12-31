@@ -719,6 +719,17 @@ pub(super) fn attempt(p: &Problem, s: &Solve) -> Attempt {
             break;
         }
     }
+    if square && result.solution.is_none() {
+        let seconds = 0.1 * option(p, "reslim", 60.);
+        let found = super::units::root(p, s, seconds);
+        result.solution = found.and_then(|(at, steps)| {
+            let found = answer(p, s, at, steps)?;
+            Some(Solution {
+                message: "Solution found".into(),
+                ..found
+            })
+        });
+    }
     // The check allows an absolute error, which can be large in small
     // units. So a start that passes only stands if no root is found. A
     // row without slopes there proves nothing, as in sqr(x) =e= -1e-8.
