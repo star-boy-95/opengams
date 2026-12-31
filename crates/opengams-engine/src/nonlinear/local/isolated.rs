@@ -284,7 +284,7 @@ impl System {
 
     /// Whether the equations leave no other point near the candidate.
     /// False only means that this proof does not apply.
-    fn is_isolated(&self, c: &Candidate, face: &Face) -> bool {
+    pub(super) fn is_isolated(&self, c: &Candidate, face: &Face) -> bool {
         REACH.iter().any(|&reach| self.isolated(c, face, reach))
     }
 

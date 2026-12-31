@@ -240,11 +240,17 @@ impl System {
             ));
         }
         // IPOPT refuses more equations than free columns. So no restart
-        // could show that a flat direction leads back to this point.
+        // could show that a flat direction leads back to this point. But a
+        // direction can also seem flat for its unit alone, as a profit of
+        // zero beside a revenue of millions.
         if !modes.flat.is_empty() && self.has_redundant_rows(&face) {
-            return Ok(Minimum::Rejected(
-                "redundant equations preclude restarts near a flat nonlinear point",
-            ));
+            return Ok(if self.is_isolated(c, &face) {
+                Minimum::Confirmed
+            } else {
+                Minimum::Rejected(
+                    "redundant equations preclude restarts near a flat nonlinear point",
+                )
+            });
         }
         let probe = self.probe(p, c, at, &face, &modes)?;
         self.time_left()?;
@@ -502,6 +508,42 @@ mod tests {
         assert_eq!(at_max["state"]["models"]["m"]["results"]["iterusd"], 8.);
         assert!(at_max["solves"][0]["objective"].as_f64().unwrap().abs() <= TOL);
     }
+    #[test]
+    fn a_direction_that_is_flat_for_its_unit_alone_is_none() {
+        if !opengams_native::precise::available()
+            || opengams_native::dense::symmetric(vec![1.], 1).is_err()
+        {
+            return;
+        }
+        // The profit g moves its price by 1/k only, and one equation too
+        // many agrees with the others. In the last model z can fall with x.
+        for (k, last, confirmed) in [
+            ("1e2", "x=e=0", true),
+            ("1e10", "x=e=0", true),
+            ("1e10", "x*g=e=0", false),
+        ] {
+            let (p, s) = crate::nonlinear::tests::generated(&format!(
+                "scalar k/{k}/; variables z,g,p,l,y,x; equations a,b,c,d,e,f,o; p.l=1; l.l=1; y.l=k; z.l=1;
+                 a.. p*y=e=k; b.. y=e=k; c.. l=e=1+g/k; d.. g=e=(p-l)*y; e.. p*y=e=l*y+g; f.. {last};
+                 x.l=0; o.. z=e=p+x; x.lo=-1;"
+            ));
+            let mut system = System::new(&p, &s).unwrap();
+            let x: Vec<_> = p.cols.iter().map(|v| v.initial).collect();
+            let at = system.inspect(&p, &x).unwrap().unwrap().at;
+            let c = Candidate {
+                status: 0,
+                lower_dual: vec![0.; x.len()],
+                upper_dual: vec![0.; x.len()],
+                multipliers: vec![0.; at.values.len()],
+                primal: x,
+                iterations: 1,
+                regularization: 0.,
+            };
+            let found = system.local_minimum(&p, &c, &at).unwrap();
+            assert_eq!(matches!(found, Minimum::Confirmed), confirmed, "{k} {last}");
+        }
+    }
+
     #[test]
     fn an_infinite_curvature_at_a_bound_leaves_the_minimum() {
         if !opengams_native::precise::available()
