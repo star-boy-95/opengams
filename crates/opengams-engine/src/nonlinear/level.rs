@@ -456,6 +456,18 @@ impl Open {
     }
 }
 
+/// The model with one value of every group held at the start, if the
+/// equations leave a level open.
+pub(super) fn pinned(p: &Problem, start: &[f64]) -> Option<Problem> {
+    open(&without_zeros(p, start), start).map(|open| open.pinned(p, start))
+}
+
+/// Whether an accepted point is far below the level of the start.
+pub(super) fn low(p: &Problem, s: &Solve, start: &[f64], x: &[f64]) -> bool {
+    let open = || open(&without_zeros(p, start), start);
+    empty(p, s, start, x) || open().is_some_and(|open| open.shift(p, start, x).fallen)
+}
+
 /// A finite bound other than 0 where a column stands. It holds the level.
 fn held(p: &Problem, x: &[f64], j: usize) -> bool {
     let v = &p.cols[j];
@@ -706,7 +718,7 @@ fn sides(ops: &[Step]) -> Option<Vec<Step>> {
 /// The root from the start in logarithms, of the free columns and, where
 /// both are positive, of the sides of the equations. No step can reach 0
 /// there, and products are linear. All rows count as equations.
-fn logarithmic(p: &Problem, s: &Solve, start: &[f64]) -> Option<(Vec<f64>, i32)> {
+pub(super) fn logarithmic(p: &Problem, s: &Solve, start: &[f64]) -> Option<(Vec<f64>, i32)> {
     let mut q = p.clone();
     let mut from = start.to_vec();
     let inside = |j: usize| free(p, j) && start[j] != 0.;

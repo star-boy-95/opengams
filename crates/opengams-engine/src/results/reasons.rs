@@ -41,9 +41,50 @@ fn misjudged<'a>(p: &'a Problem, x: &'a [f64]) -> impl Iterator<Item = &'a Row> 
 }
 
 impl Runtime<'_> {
+    /// The equations of a complementarity problem that do not hold, though
+    /// their variables could move. A fixed variable is meant to drop one.
+    pub(super) fn missed(&self, p: &Problem, result: &Solution) -> Option<String> {
+        let free = |r: &&Row| {
+            let column = r.pair.map(|j| &p.cols[j]);
+            column.is_some_and(|v| v.lo != v.up)
+        };
+        let rows: Vec<_> = result.redefined("mcp", p).filter(free).collect();
+        let name = |row: &&Row| {
+            let v = &p.cols[row.pair.unwrap_or_default()];
+            format!(
+                "{} with {}",
+                full(&self.labels, &row.name, &row.key),
+                full(&self.labels, &v.name, &v.key)
+            )
+        };
+        let mut names = rows.iter().take(3).map(name).collect::<Vec<_>>().join(", ");
+        if rows.len() > 3 {
+            names += ", ...";
+        }
+        match rows.len() {
+            0 => None,
+            1 => Some(format!(
+                "1 equation is not satisfied, because its variable is at its bound (REDEF): {names}"
+            )),
+            n => Some(format!(
+                "{n} equations are not satisfied, because their variables are at a bound (REDEF): {names}"
+            )),
+        }
+    }
+
     /// The result with the reason why it is no solution, if one is known.
     pub(super) fn explained(&self, kind: &str, p: &Problem, result: &Solution) -> Option<Solution> {
-        if !result.silent() || result.asked.is_some() || matches!(kind, "mcp" | "cns") {
+        if kind == "mcp" {
+            let note = self.missed(p, result)?;
+            let mut result = result.clone();
+            if result.silent() {
+                result.message += result.ending();
+            }
+            result.message += "; ";
+            result.message += &note;
+            return Some(result);
+        }
+        if !result.silent() || result.asked.is_some() || kind == "cns" {
             return None;
         }
         let name = |row: &Row| full(&self.labels, &row.name, &row.key);

@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Newton's method for equation systems (Rust engine).** Where the equations of a model determine every variable, as in most CGE models (`CNS`, `MCP`, and `NLP` with a dummy objective), and the usual solvers find no solution, the Rust engine now uses the one that Newton's method finds. This solves models that were left open until now, among them models with more equations than free variables, such as a CGE model that keeps the redundant equation of Walras' law. These ended with `14 No Solution Returned`. A model that the usual solvers solve keeps exactly that solution, also if it has several. Every solution goes through the same checks as before. To skip this step, name the solver: `option nlp = ipopt;`.
 - **Clarabel in the Rust engine.** `option lp = clarabel;`, `option qcp = clarabel;` and `--solver clarabel` work in the Rust engine without installing another package, for `LP`, `RMIP` and convex `QCP`. GLPK, SCIP and Bonmin stay with the Python engine; with `OPENGAMS_BACKEND=rust`, the message names a solver to choose instead.
 
+- **Equations that do not hold in an `MCP` are shown.** An equation written with `=e=`, `=g=` or `=l=` need not hold if its variable is at a bound; GAMS calls it redefined. The listing now marks it with `REDEF` and counts it in its report summary, and the log and the message of the solve name it. In Python, `SolveResult.redefined` lists the rows. Both engines do this.
+
 ### Changed
 
 - `opengams` now depends on `opengams-fast`. On computers without a ready-made engine, `pip` installs a small package without an engine.
@@ -31,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Economies whose market does not clear (Rust engine).** With a small lower bound on every price, the solver could return a point where a price is at its bound and its market is far from clearing. That is a solution of the `MCP`, but not the economy. The engine now searches once more from the start for a solution in which every `=e=` equation holds, and returns it if there is one. A price floor or a quota that is meant keeps its solution.
 - **The option `dependency_detector` of IPOPT is refused with a message in both engines.** IPOPT 3.14 can write outside its memory with it, which ends the program without a result.
 - **Balancing an accounting matrix no longer depends on the processor (Rust engine).** The balances of such a table depend on each other: one follows from the rest. Rounding decided whether IPOPT noticed. If not, it stopped at a wrong point or went on without end, and the model ended with status 7, on some processors only. If the first search confirms no solution of such a model, the engine now searches once more without the equations that follow from others. The new point goes through the same checks. The Python engine still depends on the processor.
 - **Regression and least squares with many observations (Rust engine).** With about 70 or more observations in one equation, the built-in solver could find the right point and still end with status 7, because the check of the coefficients gave up. That check now needs far less work.

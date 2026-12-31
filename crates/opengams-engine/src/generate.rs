@@ -83,6 +83,17 @@ impl Row {
             ..self.clone()
         }
     }
+    /// Whether the row of a complementarity problem does not hold as it is
+    /// written, because its column is at a bound. GAMS calls it redefined.
+    pub(crate) fn redefined(&self, reduced: &[f64]) -> bool {
+        let value = self.pair.and_then(|j| reduced.get(j));
+        value.is_some_and(|&v| match self.sense {
+            "e" => v.abs() > 1e-6,
+            "g" => v < -1e-6,
+            "l" => v > 1e-6,
+            _ => false,
+        })
+    }
     pub fn residual(&self, x: &[f64]) -> Result<f64> {
         if let Some(a) = &self.affine {
             a.value(x)

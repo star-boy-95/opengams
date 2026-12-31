@@ -299,6 +299,8 @@ With `F = lhs - rhs`, a row matched with a variable `x` in `[lo, up]` holds if `
 | both, or fixed | yes | yes, may be redefined | yes, may be redefined | yes, may be redefined |
 
 - A row is *redefined* if the solution satisfies the complementarity but not the equation as written; `m.numredef` counts these rows.
+  The listing marks them with `REDEF` and counts them in its report summary, the Python result lists them in `redefined`, and the log and the message of the solve name them, unless their variable is fixed. Such a solution is right, but often not the one that is meant: with a small lower bound on every price, for example, a market need not clear if its price is at the bound. To find it, change the start or the bound. If the row is meant, write `=n=`.
+- The Rust engine searches once more from the start if an `=e=` row with a free variable is redefined. If it finds a solution in which all `=e=` rows hold, it returns that one. Otherwise the first one stays.
 - `supply.. 10 =l= price;` with a nonnegative `price` needs the flipped equation, `Model m / -supply.price /`.
 - `- eq` removes an equation, matched or not. `-eq.var` never does: it adds the flipped equation, and is an error if the list already contains `eq`. Write `/ m1 - eq, -eq.var /` to flip an equation of `m1`.
 - `e.x` matches `e(k)` with `x(k)`. Several equations may share a variable (`e.x, f.x`) if no column gets two rows. A matched row whose column does not exist is an error, also if the variable appears in no equation of the model.

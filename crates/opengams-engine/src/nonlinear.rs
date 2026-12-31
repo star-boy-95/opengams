@@ -8,6 +8,7 @@ pub(crate) mod level;
 mod local;
 pub(crate) mod newton;
 mod primal;
+pub(crate) mod redefined;
 mod restart;
 pub(crate) use primal::levels;
 pub(crate) use restart::solve_with_restarts;

@@ -132,7 +132,7 @@ fn header(out: &mut String, label: &str) {
     );
     let _ = writeln!(out, "{:->78}", "");
 }
-fn line(out: &mut String, name: &str, values: [f64; 4], acronyms: &[String]) {
+fn line(out: &mut String, name: &str, values: [f64; 4], acronyms: &[String], mark: &str) {
     let _ = write!(out, "{name:<28}");
     for x in values {
         let text = if x == 0. && !eps(x) {
@@ -142,6 +142,7 @@ fn line(out: &mut String, name: &str, values: [f64; 4], acronyms: &[String]) {
         };
         let _ = write!(out, " {text:>12}");
     }
+    out.push_str(mark);
     out.push('\n');
 }
 
@@ -305,6 +306,8 @@ impl Runtime<'_> {
         out.push('\n');
         header(out, "EQUATION");
         let acronyms = &self.program.acronyms;
+        // A row that only its complementarity satisfies is marked as in GAMS.
+        let marked = solve.kind == "mcp" && r.optimal();
         for &i in &rows.order {
             let row = &p.rows[i];
             let (lo, up) = row.bounds();
@@ -316,6 +319,11 @@ impl Runtime<'_> {
                 &rows.text[i],
                 [lo - shift, level, up - shift, dual],
                 acronyms,
+                if marked && row.redefined(&r.reduced) {
+                    " REDEF"
+                } else {
+                    ""
+                },
             );
         }
         out.push('\n');
@@ -329,7 +337,12 @@ impl Runtime<'_> {
                 &columns.text[j],
                 [var.lo, level, var.up, reduced],
                 acronyms,
+                "",
             );
+        }
+        if marked {
+            let count = r.redefined(&solve.kind, p).count();
+            let _ = writeln!(out, "\n**** REPORT SUMMARY : {count:>8}  REDEFINED");
         }
     }
 }

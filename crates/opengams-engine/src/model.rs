@@ -509,7 +509,7 @@ impl Solver {
         let result = {
             let first = f64::from(result.iterations);
             // A second search gets what the first left of the limits.
-            let again = |q: &crate::generate::Problem| {
+            let rest = |q: &crate::generate::Problem| {
                 let mut q = q.clone();
                 let used = [
                     ("reslim", started.elapsed().as_secs_f64()),
@@ -523,9 +523,13 @@ impl Solver {
                         }
                     }
                 }
-                self.search(stmt, &q, requested, stand_in).ok()
+                Some(q)
             };
-            crate::nonlinear::level::settled(p, stmt, result, &again)
+            let again = |q: &crate::generate::Problem| {
+                self.search(stmt, &rest(q)?, requested, stand_in).ok()
+            };
+            let result = crate::nonlinear::level::settled(p, stmt, result, &again);
+            crate::nonlinear::redefined::settled(p, stmt, result, &rest)
         };
         Ok(result)
     }

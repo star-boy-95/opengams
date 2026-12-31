@@ -8,7 +8,7 @@ from typing import Any, Mapping, Optional, Sequence, TypeVar
 
 from opengams._version import __version__
 from opengams.gdx.model import is_eps, is_na
-from opengams.ir import EqSense, EquationIR, ModelStatus, SolveStatus, VariableIR, distinct, quoted_label
+from opengams.ir import EqSense, EquationIR, ModelStatus, ProblemType, SolveStatus, VariableIR, distinct, quoted_label
 from opengams.lang.arith import acronym_number
 from opengams.lang.context import DisplayRecord, ExecutionContext, SolveRecord
 
@@ -191,6 +191,7 @@ def _format_solve_record(
     # Equations solution report
     lines.append(f"{'EQUATION':<28} {'LOWER':>12} {'LEVEL':>12} {'UPPER':>12} {'MARGINAL':>12}")
     lines.append("-" * 78)
+    redefined = set(res.redefined)
     for eq in equations:
         if eq.sense == EqSense.EQ:
             lo, up = eq.rhs - eq.level_shift, eq.rhs - eq.level_shift
@@ -204,7 +205,7 @@ def _format_solve_record(
         mrg = res.duals[eq.row] if eq.row < len(res.duals) else 0.0
         lines.append(
             f"{eq_names[eq.row]:<28} {_cell(lo, ctx.acronyms):>12} {_cell(lvl, ctx.acronyms):>12} "
-            f"{_cell(up, ctx.acronyms):>12} {_cell(mrg, ctx.acronyms):>12}"
+            f"{_cell(up, ctx.acronyms):>12} {_cell(mrg, ctx.acronyms):>12}{' REDEF' if eq.row in redefined else ''}"
         )
     lines.append("")
 
@@ -219,6 +220,8 @@ def _format_solve_record(
             f"{_cell(v.upper, ctx.acronyms):>12} {_cell(mrg, ctx.acronyms):>12}"
         )
     lines.append("")
+    if prob.problem_type == ProblemType.MCP and res.has_feasible_solution:
+        lines += [f"**** REPORT SUMMARY : {len(redefined):>8}  REDEFINED", ""]
     return lines
 
 
