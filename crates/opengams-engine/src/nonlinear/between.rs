@@ -26,6 +26,7 @@ const SHARES: usize = 10;
 /// Rounding up to this part of the tolerance is left to the usual check.
 const FINE: f64 = 0.1;
 
+#[derive(Clone)]
 pub(crate) struct Between {
     /// The levels to report.
     pub x: Vec<f64>,
@@ -162,9 +163,31 @@ pub(crate) fn beside(
     if full.as_ref().is_some_and(|(_, size)| *size <= FOUND) {
         return full.map(|(at, _)| at);
     }
-    refine(p, rows, line, x, near, true)
-        .or(full)
-        .map(|(at, _)| at)
+    let damped = refine(p, rows, line, x, near, true);
+    let (Some(full), Some(damped)) = (&full, &damped) else {
+        return full.or(damped).map(|(at, _)| at);
+    };
+    let holds = |at: &Between| {
+        let miss = at.residuals(rows);
+        miss.is_some_and(|miss| miss.iter().all(|r| r.abs() <= super::TOL))
+    };
+    let at = if damped_first(holds(&full.0), holds(&damped.0), damped.1) {
+        &damped.0
+    } else {
+        &full.0
+    };
+    Some(at.clone())
+}
+
+/// Damped steps that are still on their way can be anywhere, and where they
+/// end the equations can still miss. Full steps that fell a little short can
+/// be at the solution all the same.
+fn damped_first(full_holds: bool, damped_holds: bool, last: f64) -> bool {
+    if full_holds == damped_holds {
+        last <= FOUND
+    } else {
+        damped_holds
+    }
 }
 
 /// The point that the steps lead to, and the size of the last one.
@@ -446,6 +469,44 @@ mod tests {
             let status = out[0]["model_status"].as_i64().unwrap();
             assert!(![1, 2, 16].contains(&status), "{model} {status}");
         }
+    }
+
+    #[test]
+    fn the_point_that_holds_goes_first() {
+        use super::damped_first;
+        // Arrived or not, a point that misses gives way to one that holds.
+        assert!(!damped_first(true, false, 0.) && damped_first(false, true, 1.));
+        // Otherwise the damped steps count if they have arrived.
+        for holds in [true, false] {
+            assert!(damped_first(holds, holds, 0.) && !damped_first(holds, holds, 1e-6));
+        }
+    }
+
+    #[test]
+    fn damped_steps_that_have_not_arrived_do_not_count() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // Where IPOPT ends, the slope of k is far from the one at its level
+        // of 1.2e-12. The damped steps then stop where b misses by 58,000,
+        // the full ones at the solution.
+        let p = crate::nonlinear::newton::tests::problem(
+            "variables k,b,pb,total; equations ek,eb,ep,et; ek.. k =e= 912870.929175*k**1.5;
+             eb.. b =e= 1e9*pb**0.3; ep.. pb + b/1e9 =g= 2; et.. total =e= b + 1000*k;
+             k.lo=0; b.lo=0; pb.lo=0; model test /ek.k,eb.b,ep.pb,et.total/;",
+            "mcp",
+        );
+        let level = |name: &str| match name {
+            "k" => 1.1467846335871572e-10,
+            "b" => 1000099112.8373783,
+            "pb" => 1.0003304143282115,
+            _ => 1000099112.8373784,
+        };
+        let x: Vec<_> = p.cols.iter().map(|v| level(&v.name)).collect();
+        let rows: Vec<_> = p.rows.iter().collect();
+        let at = super::beside(&p, &rows, 1, &x, 1e-3).unwrap();
+        let miss = at.residuals(&rows).unwrap();
+        assert!(miss.iter().all(|r| r.abs() <= 1e-6), "{miss:?}");
     }
 
     #[test]
