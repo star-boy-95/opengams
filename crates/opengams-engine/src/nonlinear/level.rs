@@ -363,14 +363,20 @@ impl Open {
             logs = small(a, b);
         }
         let factors: Vec<_> = (0..x.len()).map(|j| self.moved(&logs, j).exp()).collect();
-        let below = seen.iter().filter(|&&j| x[j] * start[j] < 0.).count();
-        let gone = !seen.is_empty() && gaps.is_empty();
-        let far = seen
-            .iter()
-            .any(|&j| factors[j] > FALL && x[j].abs() * FALL < start[j].abs());
+        // Below 0 if most of the columns of one level are.
+        let below = (0..self.count).any(|k| {
+            let group = |j: usize| self.parts[j].iter().any(|&(l, _)| l == k);
+            let group: Vec<_> = seen.iter().filter(|&&j| group(j)).collect();
+            let flipped = group.iter().filter(|&&&j| x[j] * start[j] < 0.);
+            2 * flipped.count() > group.len()
+        });
+        let far = |&j: &usize| {
+            x[j].abs() <= NOTHING || factors[j] > FALL && x[j].abs() * FALL < start[j].abs()
+        };
+        let far = seen.iter().any(far);
         Shift {
             fallen: factors.iter().all(|f| f.is_finite())
-                && (gone || far || 2 * below > seen.len())
+                && (far || below)
                 && seen.iter().any(|&j| p.cols[j].lo < p.cols[j].up),
             factors,
         }
@@ -732,14 +738,15 @@ pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -
     let gone: Vec<_> = (0..x.len())
         .map(|j| shift.factors[j] > FALL || x[j].abs() <= NOTHING && !open.parts[j].is_empty())
         .collect();
-    // The other values must have kept their level.
-    let kept = {
-        let (mut from, mut at) = (start.clone(), x.clone());
-        for j in (0..x.len()).filter(|&j| gone[j]) {
+    // The others must have kept their level where some values are 0.
+    let level = |y: &[f64], without: &[bool]| {
+        let (mut from, mut at) = (start.clone(), y.to_vec());
+        for j in (0..y.len()).filter(|&j| without.get(j) == Some(&true)) {
             (from[j], at[j]) = (0., 0.);
         }
-        solved(&first) && gone.contains(&true) && !open.shift(p, &from, &at).fallen
+        !open.shift(p, &from, &at).fallen
     };
+    let kept = solved(&first) && gone.contains(&true) && level(x, &gone);
     if kept && zero(p, s, &open, x, &gone, Determined::All) {
         return first;
     }
@@ -757,7 +764,17 @@ pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -
             y.max(p.cols[j].lo).min(p.cols[j].up)
         })
         .collect();
-    let good = |y: &[f64]| accepted(p, s, y) && !open.shift(p, &start, y).fallen;
+    // A price at its floor holds the level, and the checks count there.
+    // Then no other column may go to a bound.
+    let floor = (0..x.len()).any(|j| !open.parts[j].is_empty() && held(p, x, j));
+    let edge = |y: &[f64], j: usize| {
+        let v = &p.cols[j];
+        let near = |b: f64| (y[j] - b).abs() <= 1e-9 * b.abs().max(1.);
+        near(v.lo) || near(v.up)
+    };
+    let corner = |y: &[f64]| (0..x.len()).any(|j| free(p, j) && edge(y, j) && !edge(x, j));
+    let passes = |y: &[f64]| accepted(p, s, y) && !(floor && corner(y));
+    let good = |y: &[f64]| passes(y) && level(y, &[]);
     let mixed = (0..x.len()).map(|j| {
         if open.parts[j].is_empty() {
             x[j]
@@ -777,7 +794,9 @@ pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -
                 for j in (0..x.len()).filter(|&j| group[j]) {
                     y[j] = 0f64.max(p.cols[j].lo).min(p.cols[j].up);
                 }
-                let fits = |y: &[f64]| good(y) && zero(p, s, &open, y, &group, Determined::All);
+                let fits = |y: &[f64]| {
+                    passes(y) && level(y, &group) && zero(p, s, &open, y, &group, Determined::All)
+                };
                 if fits(&y) {
                     return Some((y, 0));
                 }
@@ -799,8 +818,6 @@ pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -
     {
         return better;
     }
-    // A price at its floor holds the level, and the checks count there.
-    let floor = (0..x.len()).any(|j| !open.parts[j].is_empty() && held(p, x, j));
     if floor || kept && zero(p, s, &open, x, &gone, Determined::Others) {
         return first;
     }
