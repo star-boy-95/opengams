@@ -308,6 +308,37 @@ impl Search<'_> {
 #[cfg(test)]
 mod tests {
     use crate::{Job, run};
+
+    #[test]
+    fn convex_quadratic_on_a_simplex_has_a_confirmed_minimum() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        // Q Q' + 0.01 I is positive definite. At 41 columns the 0.7.3
+        // Rust engine left this problem without a verdict.
+        // Exercise both the dense and sparse curvature checks.
+        for n in [41, 60] {
+            let source = format!(
+                "set i /i1*i{n}/; alias (i,j,k); parameter q(i,j),s(i,j);
+            q(i,j)=0.1*cos(ord(i)*ord(j));
+            s(i,j)=sum(k,q(i,k)*q(j,k))+0.01$(ord(i)=ord(j));
+            positive variables x(i); variable z; equations o,b;
+            o..z=e=sum((i,j),x(i)*s(i,j)*x(j))-sum(i,0.01*ord(i)/{n}*x(i));
+            b..sum(i,x(i))=e=1; model m/all/; solve m using qcp min z;"
+            );
+            let out = run(&Job {
+                source,
+                ..Job::default()
+            });
+            let result = &out["solves"][0];
+            assert_eq!(result["solve_status"], 1, "{result}");
+            assert_eq!(result["model_status"], 2, "{result}");
+            if n == 41 {
+                assert!((result["objective"].as_f64().unwrap() + 0.005827938).abs() < 1e-7);
+            }
+        }
+    }
+
     #[test]
     fn a_second_solver_cannot_override_a_lost_coefficient() {
         if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {

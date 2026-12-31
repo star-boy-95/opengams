@@ -11,6 +11,7 @@ use crate::generate::Problem;
 use crate::proof::certificate::{WrittenRow, project, written_rows};
 use crate::proof::{decimal, outward_pair};
 use crate::rational::Q;
+use crate::results::Solution;
 use num_traits::Signed;
 use std::time::Instant;
 
@@ -18,12 +19,6 @@ use std::time::Instant;
 const STILL: f64 = 1e-6;
 /// The search for a direction and a point ends after so many seconds.
 const SECONDS: f64 = 10.;
-
-/// Whether the objective certainly improves without limit. False only
-/// means that this simple argument does not apply.
-pub(super) fn unbounded(p: &Problem, s: &Solve) -> bool {
-    rate(p, s).is_some()
-}
 
 /// How much the objective improves for each unit of the column that moves
 /// most along a direction without a limit.
@@ -41,7 +36,7 @@ pub(super) fn rate(p: &Problem, s: &Solve) -> Option<f64> {
         let near_zero = search.near_zero();
         near_zero
             .and_then(|start| search.allows(start, &way))
-            .or_else(|| search.allows(search.allowed(&way)?, &way))
+            .or_else(|| search.allowed(&way))
             .map(|()| way.gain)
     })
 }
@@ -119,11 +114,10 @@ impl<'a> Search<'a> {
         (left > 0.).then_some(left)
     }
 
-    /// The point that a solver finds for a model with column 0 as goal.
-    fn solved(&self, mut trial: Problem, integer: bool) -> Option<Vec<f64>> {
+    fn solve(&self, mut trial: Problem, integer: bool) -> Option<Solution> {
         trial.options.insert("reslim".into(), self.left()?);
         let kind = if integer { "mip" } else { "lp" }.into();
-        let found = raw(
+        raw(
             &trial,
             &Solve {
                 kind,
@@ -131,7 +125,10 @@ impl<'a> Search<'a> {
             },
             Interface::Highs,
         )
-        .ok()?;
+        .ok()
+    }
+
+    fn point(&self, found: Solution) -> Option<Vec<f64>> {
         (matches!(found.model_status, 1 | 8) && found.primal.len() == self.p.cols.len())
             .then_some(found.primal)
     }
@@ -175,7 +172,7 @@ impl<'a> Search<'a> {
                 .rows
                 .push(row.replaced(if greater { "g" } else { "l" }, effect));
         }
-        let mut direction = self.solved(trial, false)?;
+        let mut direction = self.point(self.solve(trial, false)?)?;
         // Without a movement the objective cannot improve, and the largest
         // gain of a bounded model is rounding. The exact point below can
         // take long, and would be of no use.
@@ -273,9 +270,8 @@ impl<'a> Search<'a> {
         })
     }
 
-    /// A point for the rows that the direction does not improve, with room
-    /// in the inequalities if there is any.
-    fn allowed(&self, way: &Way) -> Option<Vec<f64>> {
+    /// Find and check a base for the rows the direction does not improve.
+    fn allowed(&self, way: &Way) -> Option<()> {
         let mut trial = self.p.clone();
         trial.rows.clear();
         trial.cols[0].lo = 0.;
@@ -294,7 +290,36 @@ impl<'a> Search<'a> {
             trial.rows.push(row.replaced(row.sense, a));
         }
         let integer = trial.cols.iter().any(|v| v.integer);
-        let mut point = self.solved(trial, integer)?;
+        if integer {
+            // Any feasible base suffices. Fixing the margin at zero keeps
+            // all such points and avoids optimizing over the integers.
+            let mut plain = trial.clone();
+            plain.cols[0].up = 0.;
+            let first = self.solve(plain, true)?;
+            if first.model_status == 10 {
+                // Even with no margin the search found no integer point.
+                // This only withholds the ray, never proves infeasibility.
+                return None;
+            }
+            if self.check(first, way).is_some() {
+                return Some(());
+            }
+            // Projection can fail at a tight inequality. Try a fixed
+            // margin well above rounding, then optimize it as before.
+            let mut roomy = trial.clone();
+            roomy.cols[0].lo = STILL.sqrt();
+            roomy.cols[0].up = STILL.sqrt();
+            if let Some(found) = self.solve(roomy, true)
+                && self.check(found, way).is_some()
+            {
+                return Some(());
+            }
+        }
+        self.check(self.solve(trial, integer)?, way)
+    }
+
+    fn check(&self, found: Solution, way: &Way) -> Option<()> {
+        let mut point = self.point(found)?;
         point[0] = 0.;
         for (x, v) in point.iter_mut().zip(&self.p.cols) {
             if v.integer {
@@ -305,7 +330,7 @@ impl<'a> Search<'a> {
             }
             *x = x.max(v.lo).min(v.up);
         }
-        Some(point)
+        self.allows(point, way)
     }
 
     /// Whether the point next to the start certainly meets every row that

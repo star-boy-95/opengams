@@ -45,6 +45,41 @@ fn transpose(rows: &[Row], values: &[f64]) -> Vec<f64> {
     out
 }
 
+/// J'J + damping I. Assemble one row at a time so a single column
+/// index can locate every update. Visit the contributors in the same
+/// order as in the outer products, including entries that cancel.
+fn normal_matrix(rows: &[Row], damping: f64, budget: &Budget) -> Result<Vec<Row>, Stop> {
+    let n = rows.len();
+    let mut columns = vec![Row::new(); n];
+    for (k, row) in rows.iter().enumerate() {
+        for &(i, a) in row {
+            columns[i].push((k, a));
+        }
+    }
+    let mut normal = Vec::with_capacity(n);
+    let mut at = vec![usize::MAX; n];
+    for (i, column) in columns.into_iter().enumerate() {
+        budget.time()?;
+        let mut row = vec![(i, damping)];
+        at[i] = 0;
+        for (k, a) in column {
+            for &(j, b) in &rows[k] {
+                if at[j] == usize::MAX {
+                    at[j] = row.len();
+                    row.push((j, a * b));
+                } else {
+                    row[at[j]].1 += a * b;
+                }
+            }
+        }
+        for &(j, _) in &row {
+            at[j] = usize::MAX;
+        }
+        normal.push(row);
+    }
+    Ok(normal)
+}
+
 struct Point {
     x: Vec<f64>,
     f: Vec<f64>,
@@ -178,7 +213,7 @@ impl<'a> Newton<'a> {
             if !v.is_finite() {
                 return None;
             }
-            let mut jac = vec![];
+            let mut jac = Vec::with_capacity(eval.gradient.len());
             let mut append = |j: usize, g: f64| -> Option<()> {
                 if !g.is_finite() {
                     return None;
@@ -296,17 +331,7 @@ impl<'a> Newton<'a> {
             .collect()
     }
     fn damped(&self, rows: &[Row], gradient: &[f64], damping: f64) -> Search<Step> {
-        let n = rows.len();
-        // Ordered sparse outer products of each Jacobian row.
-        let mut normal = (0..n).map(|k| vec![(k, damping)]).collect::<Vec<_>>();
-        for row in rows {
-            self.budget.time()?;
-            for &(i, a) in row {
-                for &(j, b) in row {
-                    add(&mut normal[i], j, a * b);
-                }
-            }
-        }
+        let normal = normal_matrix(rows, damping, &self.budget)?;
         sparse::solve(normal, gradient.iter().map(|g| -g).collect(), &self.budget)
     }
     fn search(
@@ -563,6 +588,29 @@ pub(super) fn candidate(p: &Problem, x: Vec<f64>, budget: Budget) -> Option<End>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn normal_equations_keep_the_outer_product_order() {
+        use super::{Budget, add, normal_matrix};
+        let rows = vec![
+            vec![(2, 1e16), (0, 1.), (1, -3.)],
+            vec![(0, 1.), (2, 1.)],
+            vec![(2, -1e16), (1, -3.), (0, 1.)],
+            vec![],
+        ];
+        let mut old = (0..rows.len()).map(|i| vec![(i, 0.1)]).collect::<Vec<_>>();
+        for row in &rows {
+            for &(i, a) in row {
+                for &(j, b) in row {
+                    add(&mut old[i], j, a * b);
+                }
+            }
+        }
+        assert_eq!(
+            normal_matrix(&rows, 0.1, &Budget::new(1., 10)).unwrap(),
+            old
+        );
+    }
+
     #[test]
     fn fischer_signs_extreme_scales_and_unbounded_distance() {
         use super::fischer;

@@ -2,6 +2,7 @@
 //! space of free variables and equality rows. A root of that system
 //! still has to satisfy the bounds and all inequalities of the model.
 use super::{Candidate, System, TOL, newton};
+use crate::algebra::Step;
 use crate::ast::Solve;
 use crate::error::{Result, decided};
 use crate::generate::{Problem, residual::ulp};
@@ -22,6 +23,36 @@ pub(super) fn solved(p: &Problem, x: &[f64]) -> Result<bool> {
 }
 
 fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
+    check_rows(p, x, None)
+}
+
+/// The starting point has already passed this same check. Reuse its
+/// verdict only for a row whose inputs have not changed at all.
+struct Refinement<'a> {
+    from: &'a [f64],
+    rough: bool,
+}
+
+impl Refinement<'_> {
+    fn unchanged(&self, row: &crate::generate::Row, x: &[f64]) -> bool {
+        let same = |j: usize| j < x.len() && self.from[j].to_bits() == x[j].to_bits();
+        row.expression
+            .iter()
+            .chain(&row.folded)
+            .all(|step| !matches!(*step, Step::Column(j) if !same(j)))
+            && row
+                .affine
+                .as_ref()
+                .is_none_or(|a| a.terms.keys().all(|&j| same(j)))
+    }
+}
+
+fn check_rows(
+    p: &Problem,
+    x: &[f64],
+    mut refinement: Option<&mut Refinement<'_>>,
+) -> Result<Verdict> {
+    let tiny = refinement.is_some() && newton::coarse(p, x);
     if x.len() != p.cols.len() || !x.iter().all(|v| v.is_finite()) {
         return Ok(Verdict::Undefined);
     }
@@ -62,6 +93,16 @@ fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
         let Some([lo, hi]) = crate::proof::written_range(p, r, x) else {
             return Ok(Verdict::Uncertain);
         };
+        if let Some(step) = &mut refinement {
+            // The separate roughness check needs the very same values
+            // and written bounds, even for an unchanged equation.
+            if tiny && r.sense == "e" && !step.rough {
+                step.rough = newton::rough_row(x, &at, [lo, hi]);
+            }
+            if step.unchanged(r, x) {
+                continue;
+            }
+        }
         let holds = |tol: f64| (r.sense == "l" || lo >= -tol) && (r.sense == "g" || hi <= tol);
         if holds(0.) {
             continue;
@@ -135,13 +176,21 @@ fn refine(p: &Problem, line: usize, result: &mut Solution) {
     for (x, v) in start.iter_mut().zip(&p.cols) {
         *x = x.max(v.lo).min(v.up);
     }
-    if let Some((root, steps)) = newton::beside(p, rows(), line, start, x)
-        && solved(p, &root).unwrap_or(false)
+    let mut step = Refinement {
+        from: x,
+        rough: false,
+    };
+    let rough = if let Some((root, steps)) = newton::beside(p, rows(), line, start, x)
+        && matches!(check_rows(p, &root, Some(&mut step)), Ok(Verdict::Solved))
     {
+        let rough = step.rough;
         result.primal = root;
         result.iterations = result.iterations.saturating_add(steps);
-    }
-    if newton::rough(p, &result.primal, rows()) {
+        rough
+    } else {
+        newton::rough(p, &result.primal, rows())
+    };
+    if rough {
         (result.model_status, result.solve_status) = (7, 4);
         result.message = newton::ROUGH.into();
     }
@@ -268,6 +317,30 @@ pub(super) fn finish(
 #[cfg(test)]
 mod tests {
     use crate::{Job, run};
+
+    #[test]
+    fn a_later_calculation_sees_the_refined_tiny_value() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for row in ["x+y=e=100", "x=e=0", "1e5*x+y=e=100"] {
+            let source = format!(
+                "variables x,y; equations e,f; e..{row}; f..y=e=100;
+                 x.l=1e-13; y.l=100; model m/all/; option cns=mcp; solve m using cns;"
+            );
+            let out = run(&Job {
+                source,
+                ..Job::default()
+            });
+            let solved = &out["solves"][0];
+            assert_eq!(solved["model_status"], 16, "{solved}");
+            assert!(
+                solved["primal"][0].as_f64().unwrap().abs() < 1e-14,
+                "{solved}"
+            );
+        }
+    }
+
     #[test]
     fn nearly_parallel_tiny_equations_still_reach_their_solution() {
         if !opengams_native::nonlinear::available() {
