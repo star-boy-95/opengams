@@ -666,6 +666,20 @@ mod tests {
         }
     }
     #[test]
+    fn a_search_that_no_verdict_needs_leaves_time_for_the_others() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        let (status, value) = status(
+            "set i/1*300/; variables x(i),y(i),z; equations o,l(i); x.lo(i)=-9; x.up(i)=9;
+             x.l(i)=0.02*sin(7*ord(i)); y.l(i)=x.l(i)/2; l(i).. x(i)=e=2*y(i);
+             o.. z=e=sum(i,power(x(i),4)+sqr(x(i)*x(i++1))); model m/all/;
+             option nlp=ipopt, reslim=3; solve m using nlp min z;"
+                .into(),
+        );
+        assert!(status == 2 && value.abs() < 1e-9, "{status} {value}");
+    }
+    #[test]
     fn a_pair_beside_a_flat_saddle_is_found_although_each_column_bends_up() {
         if !opengams_native::precise::available() {
             return;
