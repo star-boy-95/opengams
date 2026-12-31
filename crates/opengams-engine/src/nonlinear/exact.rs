@@ -266,7 +266,7 @@ impl Search<'_> {
                 }
             }
             let moved = k.solve(factors, &rhs)?;
-            hidden = hidden.max(gain(&rhs, &moved));
+            hidden = hidden.max(gain(k.columns.len(), &rhs, &moved));
             for (n, v) in noise.iter_mut().zip(moved) {
                 *n = n.max(v.abs());
             }
@@ -302,9 +302,11 @@ impl Matrix {
     }
 }
 
-/// What a step changes in the objective, in any units.
-fn gain(misfit: &[f64], step: &[f64]) -> f64 {
-    sum(misfit.iter().zip(step).map(|(m, d)| m * d)).abs() / 2.
+/// What a step of the levels changes in the objective, in any units. The
+/// prices stay out: rounding moves those of dependent rows at will.
+fn gain(levels: usize, misfit: &[f64], step: &[f64]) -> f64 {
+    let each = misfit.iter().zip(step).take(levels);
+    sum(each.map(|(m, d)| m * d)).abs() / 2.
 }
 
 fn norm(x: &[f64]) -> f64 {
@@ -562,7 +564,7 @@ impl Search<'_> {
                 }
                 // In a long valley rounding can hide a slope that still leads
                 // somewhere.
-                if hidden.max(gain(&misfit, &step)) > super::TOL {
+                if hidden.max(gain(k.columns.len(), &misfit, &step)) > super::TOL {
                     return None;
                 }
                 if factors.negative != k.rows.len() || self.runs_off(&at, &k, &step, &noise, &gone)
