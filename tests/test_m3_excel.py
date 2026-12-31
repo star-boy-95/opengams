@@ -383,6 +383,39 @@ class WriteTests(_Excel):
         self.run_("gdxxrw d.gdx o=eps.xlsx par=p rng=P!A1 epsOut=0")
         self.assertIn(0, self.cells("eps.xlsx", "P").values())
 
+    def test_open_range_warns_before_clearing_and_keeps_the_rest(self):
+        import openpyxl
+        from openpyxl.chart import BarChart, Reference
+        from opengams import run_gams
+        from opengams.reporting.listing import generate_listing
+
+        book = openpyxl.Workbook()
+        sheet = book.active
+        sheet["A1"] = "=1+2"
+        sheet["H8"] = "=2+3"
+        sheet["J20"] = 0
+        other = book.create_sheet("Notes")
+        other["A1"] = "=1+1"
+        other["A1"].number_format = "0.00%"
+        chart = BarChart()
+        chart.add_data(Reference(other, min_col=1, min_row=1))
+        other.add_chart(chart, "B1")
+        book.save(self.path("out.xlsx"))
+        self.make_gdx("d.gdx", ("p", "par", 2, {("a", "x"): 9}))
+        command = "gdxxrw d.gdx o=out.xlsx par=p rng=Sheet!B2"
+        with self.assertLogs("opengams", "WARNING") as log:
+            ctx = run_gams(f"execute '{command}';", base_dir=self.dir, allow_exec=True)
+        for text in (log.output[0], generate_listing(ctx)):
+            self.assertIn("out.xlsx", text)
+            self.assertIn("Sheet!B2:J20 will clear 2", text)
+        result = openpyxl.load_workbook(self.path("out.xlsx"))
+        self.assertEqual(result.active["A1"].value, "=1+2")
+        self.assertIsNone(result.active["H8"].value)
+        self.assertEqual(result["Notes"]["A1"].value, "=1+1")
+        self.assertEqual(result["Notes"]["A1"].number_format, "0.00%")
+        self.assertEqual(len(result["Notes"]._charts), 1)
+        self.assertNotIn("will clear", self.run_(command))
+
     def test_clears_old_cells(self) -> None:  # trap 4
         import openpyxl
         from openpyxl.styles import Font

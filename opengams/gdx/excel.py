@@ -1477,7 +1477,8 @@ def _serialize(doc: Any) -> bytes:
 
 
 class _SheetXml:
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, name: str) -> None:
+        self.name = name
         self.doc = minidom.parseString(data)
         self.root = self.doc.documentElement
         self.data = _elements(self.root, "sheetData")[0]
@@ -1609,7 +1610,7 @@ class _Workbook:
             if not part:
                 part = self._new_sheet(name)
         if part not in self.sheets:
-            self.sheets[part] = _SheetXml(self.parts[part])
+            self.sheets[part] = _SheetXml(self.parts[part], name or next(iter(self.names)))
         return self.sheets[part]
 
     def _new_sheet(self, name: str) -> str:
@@ -1732,7 +1733,7 @@ def _cell_value(entry: _Entry, symbol: GdxSymbol, record: Any, opts: dict) -> An
 
 
 def _write_symbol(sheet: _SheetXml, old: Optional[_Book], entry: _Entry, symbol: GdxSymbol, order: dict,
-                  opts: dict, notes: _Notes) -> None:
+                  opts: dict, notes: _Notes, target: str = "") -> None:
     rng = entry.opts.get("rng")
     sheet_name, row, col, last_row, last_col = _range(rng) if rng else ("", 1, 1, None, None)
     rdim, cdim = entry.opts.get("rdim"), entry.opts.get("cdim")
@@ -1798,10 +1799,18 @@ def _write_symbol(sheet: _SheetXml, old: Optional[_Book], entry: _Entry, symbol:
     if bottom > (last_row or _MAX_ROW) or right > (last_col or _MAX_COL):
         raise OpenGAMSError(f"gdxxrw: {symbol.name} does not fit into the range {rng or 'of the sheet'}")
     if rng and not entry.opts.get("overlay"):  # no old rows or columns may survive; without rng that would wipe the first sheet
-        for r, c in sheet.content():
-            if (row <= r <= (last_row or _MAX_ROW) and col <= c <= (last_col or _MAX_COL)
-                    and (r, c) not in sheet.written):
-                sheet.put(r, c, None)
+        clear = [(r, c) for r, c in sheet.content()
+                 if row <= r <= (last_row or _MAX_ROW) and col <= c <= (last_col or _MAX_COL)
+                 and (r, c) not in sheet.written]
+        if last_row is None:
+            extra = [(r, c) for r, c in clear if r > bottom or c > right]
+            if extra:
+                end = _a1(max(r for r, _ in clear), max(c for _, c in clear))
+                notes.warn(f"{target}: {sheet.name}!{_a1(row, col)}:{end} will clear {len(extra)} occupied "
+                           f"cell(s) outside {symbol.name}, including {_a1(*extra[0])}. "
+                           "Give both corners of the output range to protect other cells.")
+        for r, c in clear:
+            sheet.put(r, c, None)
     for j, column_fold in enumerate(columns):
         for k, label in enumerate(column_keys[column_fold]):
             sheet.put(row + k, left + j, label or None)
@@ -1852,7 +1861,7 @@ def _to_excel(source: str, target: str, command: _Command, notes: _Notes) -> Non
     old = _Book(target) if exists and needs_labels else None
     for entry, symbol in loaded:
         sheet = book.sheet(_range(entry.opts["rng"])[0] if "rng" in entry.opts else "")
-        _write_symbol(sheet, old, entry, symbol, order, {**command.opts, **entry.opts}, notes)
+        _write_symbol(sheet, old, entry, symbol, order, {**command.opts, **entry.opts}, notes, target)
     book.save(target)
     notes.append(f"wrote {len(loaded)} symbol(s) from {source} into {target}")
 
