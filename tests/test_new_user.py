@@ -76,6 +76,18 @@ class OutputTests(TempDirTest):
                 self.assertEqual(run_cli("run", *opts)[0], 0)
             self.assertIn(f"using {used.resolve()}", "\n".join(log.output))
 
+    def test_typo_and_decimal_point_hints(self):
+        self.model.write_text("variable x; equation tax;\ntax.. x =ee= 3;")
+        code, err = run_cli("run", str(self.model))
+        self.assertEqual(code, 2)
+        self.assertIn("line 2, col 9", err)
+        self.assertIn("Use =e=", err)
+        self.model.write_text("scalar g /1,25/;")
+        for flags in ((), ("--param", "g=1,25")):
+            code, err = run_cli("run", str(self.model), *flags)
+            self.assertEqual(code, 2)
+            self.assertIn("decimal point", err)
+
     def test_call_options(self):
         self.model.write_text("variable x; equation e; e.. x=g=2; model m /all/; solve m using lp minimizing x; "
                               "display m.iterlim,m.reslim,m.optca,m.optcr,m.nodlim;")

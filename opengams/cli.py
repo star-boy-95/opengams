@@ -64,7 +64,8 @@ def _parse_param_overrides(raw_params: list[str]) -> dict[str, Any]:
         try:
             val = float(rhs.strip())
         except ValueError as exc:
-            raise OpenGAMSError(f"Invalid numeric value for --param {item!r}") from exc
+            hint = ". Use a decimal point, for example 1.25." if "," in rhs else ""
+            raise OpenGAMSError(f"Invalid numeric value for --param {item!r}{hint}") from exc
         if not math.isfinite(val):
             raise OpenGAMSError(f"Invalid non-finite numeric value for --param {item!r}")
         if "." in lhs_clean:

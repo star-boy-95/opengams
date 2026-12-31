@@ -107,8 +107,11 @@ class DoctorReport:
         core_badge = "READY" if self.ok else "NOT READY"
         manage_badge = "READY" if self.ready_for_manage else "NOT READY"
 
+        missing = [c.name for c in self.checks if c.name in ("ipopt", "openpyxl") and c.status != "ok"]
+        advice = (f' | CGE with Excel needs {", ".join(missing)}. Run pip install "opengams[ipopt,excel]"'
+                  if missing else "")
         lines = [
-            f"OpenGAMS Doctor (v{og_ver})",
+            f"OpenGAMS Doctor (v{og_ver}){advice}",
             f"Platform: {sys_name} ({arch}) | Python {py_ver}",
             f"Status: {core_badge} | MANAGE workflows: {manage_badge} | Elapsed: {self.elapsed_seconds:.3f}s",
             "",

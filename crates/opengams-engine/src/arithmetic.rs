@@ -101,7 +101,14 @@ pub fn literal(text: &str, line: usize, modes: Modes, data: bool) -> Result<f64>
         )),
         "undf" => Ok(UNDF),
         _ => {
-            let invalid = || format!("Invalid numeric literal {}", quoted(text));
+            let invalid = || {
+                let hint = if text.contains(',') {
+                    ". Use a decimal point, for example 1.25."
+                } else {
+                    ""
+                };
+                format!("Invalid numeric literal {}{hint}", quoted(text))
+            };
             let x = s
                 .parse::<f64>()
                 .ok()
