@@ -1382,5 +1382,68 @@ class CommandLineOptions(unittest.TestCase):
                 self.values({name: "base"})
 
 
+class LevelsInsideBounds(unittest.TestCase):
+    """User's Guide, Variables: "A solve statement will project the activity level within the active bounds." """
+
+    def levels(self, source, *names):
+        ctx = run_gams(source)
+        return [ctx.vars[name].level.get((), 0.0) for name in names]
+
+    def test_fixed_variables_in_every_model_type(self):
+        types = "cns mcp".split() + [f"{t} min z" for t in "lp mip rmip qcp miqcp rmiqcp nlp dnlp minlp rminlp".split()]
+        for kind in types:
+            for hold in (0, 1):
+                with self.subTest(kind, holdfixed=hold):
+                    self.assertEqual(self.levels(
+                        "variables x, y, z; equations balance, cost; balance.. y =e= x; cost.. z =e= y;"
+                        f"model m /{'all' if 'z' in kind else 'balance'}/; m.holdfixed = {hold};"
+                        f"x.fx = 42; x.l = 10; solve m using {kind};", "x", "y"), [42, 42])
+
+    def test_the_next_scenario_reads_the_fixed_value(self):
+        ctx = run_gams(
+            "set t /1*3/; variables x, y; equation e; e.. y =e= x; model m /all/; m.holdfixed = 1; parameter p(t);"
+            "loop(t, x.fx = ord(t); x.l = 10; solve m using cns; p(t) = x.l);")
+        self.assertEqual(ctx.params["p"].values, {("1",): 1, ("2",): 2, ("3",): 3})
+
+    def test_marginals_stay_and_other_variables_are_not_touched(self):
+        ctx = run_gams(
+            "set i /1, 2/; variables x(i), y, other; equation e; e.. y =e= x('1'); model m /all/; m.holdfixed = 1;"
+            "x.fx(i) = 42; x.l(i) = 10; x.m(i) = 5; other.fx = 3; other.l = 1; solve m using cns;")
+        self.assertEqual(dict(ctx.vars["x"].level.items()), {("1",): 42, ("2",): 10})
+        self.assertEqual(ctx.vars["x"].marginal[("1",)], 5)
+        self.assertEqual(ctx.vars["other"].level[()], 1)
+
+    def test_without_a_solution(self):
+        for hold in (0, 1):
+            with self.subTest(holdfixed=hold):
+                self.assertEqual(self.levels(
+                    "variables x, w, y; equations e, g; e.. y =e= x + w; g.. w =g= 9; model m /all/;"
+                    f"w.lo = 1; w.up = 2; x.fx = 4; x.l = 10; m.holdfixed = {hold}; solve m using lp min y;",
+                    "x", "w"), [4, 1])
+
+    def test_a_matched_variable_that_occurs_nowhere(self):
+        for hold in (0, 1):
+            with self.subTest(holdfixed=hold):
+                self.assertEqual(self.levels(
+                    "variables x, y; equations e, f; e.. x =g= 3; f.. x =e= 5; y.fx = 4; y.l = 10;"
+                    f"model m /e.y, f.x/; m.holdfixed = {hold}; solve m using mcp;", "x", "y"), [5, 4])
+
+    def test_savepoint_and_gdx(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run_gams(
+                "variables x, y; equation e; e.. y =e= x; model m /all/; m.holdfixed = 1; m.savepoint = 1;"
+                "x.fx = 42; x.l = 10; solve m using cns; execute_unload 'all.gdx', x;", base_dir=folder)
+            for load in ("execute_loadpoint 'm_p.gdx';", "execute_load 'all.gdx', x;"):
+                with self.subTest(load):
+                    ctx = run_gams("variables x, y; equation e; e.. y =e= x; " + load, base_dir=folder)
+                    self.assertEqual(ctx.vars["x"].level[()], 42)
+
+    def test_background_solve(self):
+        self.assertEqual(self.levels(
+            "variables x, y; equation e; e.. y =e= x; model m /all/; m.holdfixed = 1; option holdfixedasync = 1;"
+            "x.fx = 42; m.solvelink = 3; solve m using lp min y; x.l = 10; abort$readycollect(m.handle) 'not ready';"
+            "execute_loadhandle m;", "x", "y"), [42, 42])
+
+
 if __name__ == "__main__":
     unittest.main()

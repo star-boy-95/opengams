@@ -126,6 +126,8 @@ pub struct Problem {
     /// Presentation order for the free, unmatched MCP columns. The
     /// search continues to use first-appearance order.
     pub mcp_columns: Vec<usize>,
+    /// Fixed variables that holdFixed turned into constants, with their value.
+    pub held: BTreeMap<String, BTreeMap<Key, f64>>,
     /// The columns of `ifthen` conditions and of both their branches, by row.
     pub branches: Vec<(usize, Vec<usize>)>,
     /// Options of the caller for IPOPT itself.
@@ -134,6 +136,13 @@ pub struct Problem {
     pub left_out: Vec<usize>,
 }
 impl Problem {
+    fn hold(&mut self, name: &str, key: &Key, value: f64) {
+        if self.held.get(name).is_some_and(|all| all.contains_key(key)) {
+            return;
+        }
+        let all = self.held.entry(name.into()).or_default();
+        all.insert(key.clone(), value);
+    }
     pub fn nonzeros(&self) -> usize {
         let branches: HashMap<_, _> = self.branches.iter().map(|(i, cols)| (*i, cols)).collect();
         self.rows
@@ -283,6 +292,7 @@ impl<'a> Builder<'a> {
         rt.validate_key(name, &vs.domain, &key, line, true)?;
         let (lo, up) = vs.bounds(&key);
         if self.hold && !objective && !self.zero_term && lo == up {
+            self.p.hold(name, &key, lo);
             return Ok(Step::Number(lo));
         }
         let mut initial = vs.get(LEVEL, &key);

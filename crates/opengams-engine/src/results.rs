@@ -1,5 +1,6 @@
 //! Model result attributes and output records. Check-only runs leave all
 //! solution fields untouched while recording the generated model.
+mod bounds;
 mod point;
 #[cfg(feature = "native")]
 mod reasons;
@@ -375,6 +376,8 @@ impl Runtime<'_> {
         let explained = self.explained(&s.kind, p, result);
         #[cfg(feature = "native")]
         let result = explained.as_ref().unwrap_or(result);
+        let inside = bounds::inside(p, result);
+        let result = inside.as_ref().unwrap_or(result);
         if record && !result.notice.is_empty() {
             self.log.warn(&result.notice);
         }
@@ -406,11 +409,14 @@ impl Runtime<'_> {
                 for (field, values) in [(LEVEL, &result.primal), (MARGINAL, &result.reduced)] {
                     if let Some(&x) = values.get(j) {
                         v.keep(field, col.key.clone(), x + 0.0);
+                    } else if field == LEVEL {
+                        v.reset_level(&col.key, col.lo, col.up);
                     } else {
                         v.reset(field, &col.key);
                     }
                 }
             }
+            self.set_held(p);
             for (i, row) in p.rows.iter().enumerate() {
                 let e = self
                     .eqs

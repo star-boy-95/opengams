@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import itertools
 import json
@@ -166,6 +167,26 @@ def _nl_preview_stats(root: NLNode, max_nodes: int = 250) -> tuple[int, int]:
 # ---------------------------------------------------------------------------
 # Runtime symbol containers
 # ---------------------------------------------------------------------------
+
+
+_INFEASIBLE = frozenset((
+    ModelStatus.INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.INTERMEDIATE_INFEASIBLE,
+    ModelStatus.INTEGER_INFEASIBLE))
+
+
+def _inside_bounds(problem: OptimizationProblem, result: SolveResult) -> SolveResult:
+    """The result with levels inside the bounds, and fixed variables at their value.
+
+    "A solve statement will project the activity level within the active bounds" (User's Guide, Variables). A solver may
+    miss a bound by its tolerance. A point that is reported as infeasible keeps its other levels.
+    """
+    infeasible = result.model_status in _INFEASIBLE
+    levels = list(result.primal)
+    for v, x in zip(problem.variables, result.primal):
+        bound = v.lower if x < v.lower or v.lower == v.upper else v.upper if x > v.upper else x
+        if v.lower == v.upper or not infeasible and abs(x - bound) <= 1e-6 * max(1.0, abs(bound)):
+            levels[v.col] = bound
+    return result if levels == list(result.primal) else dataclasses.replace(result, primal=levels)
 
 
 def _drop_unused(
@@ -2408,6 +2429,7 @@ class GAMSRuntime(Runtime, Loader):
         if hold_fixed and self._model_option(m, "solvelink") in ASYNC_LINKS and not self.ctx.options.get("holdfixedasync"):
             self.notice(f"{m.name}.holdFixed is ignored by asynchronous solves (see option holdFixedAsync)")
             hold_fixed = False
+        held: dict[tuple[str, Key], float] = {}
         for vsym in self.ctx.vars.values():
             vsym.columns.clear()
 
@@ -2415,6 +2437,7 @@ class GAMSRuntime(Runtime, Loader):
             lo, up = vsym.effective_bounds(key)
             if lo == up and hold_fixed and vsym.name != obj_name:
                 vsym.columns[key] = -1  # a constant
+                held[vsym.name, key] = lo
                 return -1
             init_val = vsym.level[key]
             if math.isfinite(lo) and init_val < lo:
@@ -2452,6 +2475,8 @@ class GAMSRuntime(Runtime, Loader):
         if pairs:
             def is_fixed(name: str, key: Key) -> bool:
                 low, up = self.ctx.vars[name].effective_bounds(key)
+                if low == up:
+                    held[name, key] = low
                 return low == up
 
             equations_ir = match_pairs(
@@ -2496,6 +2521,7 @@ class GAMSRuntime(Runtime, Loader):
             variables=var_list,
             equations=equations_ir,
             options=merged_options,
+            held=held,
             undecided=originals.undecided,
             doubtful=originals.doubtful,
         )
@@ -2707,6 +2733,7 @@ class GAMSRuntime(Runtime, Loader):
     def _load_solution(self, job: SolveJob, result: SolveResult) -> None:
         """Store what a solve returned: levels, marginals and model attributes."""
         problem, msym = job.problem, self.ctx.models[job.model]
+        result = _inside_bounds(problem, result)
         msym.last_problem, msym.last_result = problem, result
         # another solve may have been submitted meanwhile
         msym.results = {**self._solve_results(job, result), **{k: msym.results[k] for k in ("number", "handle")}}
@@ -2740,11 +2767,16 @@ class GAMSRuntime(Runtime, Loader):
             for v in problem.variables:
                 vsym = self.ctx.vars[v.symbol]
                 vsym.level.reset(v.indices)
+                if not v.lower <= vsym.level[v.indices] <= v.upper:
+                    vsym.level[v.indices] = v.lower if vsym.level[v.indices] < v.lower else v.upper
                 vsym.marginal.reset(v.indices)
             for eq in problem.equations:
                 esym = self.ctx.eqs[eq.symbol]
                 esym.level.reset(eq.indices)
                 esym.marginal.reset(eq.indices)
+
+        for (name, key), value in problem.held.items():
+            self.ctx.vars[name].level[key] = value + 0.0
 
         for eq in problem.equations:
             esym = self.ctx.eqs[eq.symbol]
@@ -2775,17 +2807,23 @@ class GAMSRuntime(Runtime, Loader):
             self.notice(f"savePoint: {name} is not written, because files are disabled in restricted/Studio mode")
             return
         points: dict[str, GdxSymbol] = {}
-        for item in (*job.problem.variables, *job.problem.equations):
-            is_var = isinstance(item, VariableIR)
-            symbol: Any = (self.ctx.vars if is_var else self.ctx.eqs)[item.symbol]
-            if item.symbol not in points:
-                points[item.symbol] = GdxSymbol(
-                    item.symbol, "var" if is_var else "equ", len(item.indices), symbol.description,
-                    ["*"] * len(item.indices), symbol.var_type.value if is_var else symbol.type_letter)
-            key = tuple([self._labels.get(label, label) for label in item.indices])
-            low, up = (item.lower, item.upper) if isinstance(item, VariableIR) else (
-                symbol.lower.get(item.indices, -INF), symbol.upper.get(item.indices, INF))
-            points[item.symbol].records[key] = (symbol.level[item.indices], symbol.marginal[item.indices], low, up, 1.0)
+
+        def add(symbol: str, indices: Key, bounds: Optional[tuple[float, float]]) -> None:
+            info: Any = (self.ctx.eqs if bounds is None else self.ctx.vars)[symbol]
+            if symbol not in points:
+                points[symbol] = GdxSymbol(
+                    symbol, "equ" if bounds is None else "var", len(indices), info.description, ["*"] * len(indices),
+                    info.type_letter if bounds is None else info.var_type.value)
+            key = tuple([self._labels.get(label, label) for label in indices])
+            low, up = bounds or (info.lower.get(indices, -INF), info.upper.get(indices, INF))
+            points[symbol].records[key] = (info.level[indices], info.marginal[indices], low, up, 1.0)
+
+        for v in job.problem.variables:
+            add(v.symbol, v.indices, (v.lower, v.upper))
+        for (symbol, indices), value in sorted(job.problem.held.items()):
+            add(symbol, indices, (value, value))
+        for eq in job.problem.equations:
+            add(eq.symbol, eq.indices, None)
         with self._errors(job.line):
             write_gdx(os.path.join(scratch_dir(), name) if mode > 2 else self._path(name), points.values(),
                       uels=self._labels.values(), compress=wants_compression(self._env))

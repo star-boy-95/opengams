@@ -266,6 +266,7 @@ class OptimizationProblem:
     variables: list[VariableIR] = field(default_factory=list)
     equations: list[EquationIR] = field(default_factory=list)
     options: dict[str, object] = field(default_factory=dict)
+    held: dict[tuple[str, tuple[str, ...]], float] = field(default_factory=dict)  # variables that holdfixed made constants
     # Equations left out because all their variables are fixed, although it is not clear whether they hold
     undecided: list[str] = field(default_factory=list)
     doubtful: list[str] = field(default_factory=list)  # equations whose rows depend on a condition that floats may get wrong
@@ -451,7 +452,7 @@ def match_pairs(
                 + ", ".join(v.full_name for v in unfixed))
         if found:
             eq.pair_col = (unfixed or found)[0].col
-        elif any(is_fixed(name, eq.indices) for name in names):
+        elif any([is_fixed(name, eq.indices) for name in names]):
             continue
         elif names:
             unmatched.append(f"{eq.full_name} with {' | '.join(names)}")
