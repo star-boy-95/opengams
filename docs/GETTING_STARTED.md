@@ -24,9 +24,21 @@ Install OpenGAMS in a virtual environment, as shown in the [README](../README.md
 
 Two more solvers are used if their programs are installed on your computer and found on the `PATH`: GLPK (`glpsol`) for linear and integer models, and Bonmin (`bonmin`) for `MINLP` and `MIQCP`.
 
-**The Rust engine:** since 0.8.0, `pip install opengams` also installs `opengams-fast`, an engine written in Rust that runs large models faster, where there is a ready-made package for your computer. Elsewhere the Python engine runs every program. See the [Rust engine guide](RUST_ENGINE.md) for the differences and for the way back to Python.
+### Which computers get which engine
 
-**Where IPOPT installs without extra work:** Windows (64-bit Intel/AMD), macOS 14 or newer on Apple processors, and Linux with glibc 2.28 or newer (64-bit Intel/AMD and ARM). On a Mac with an Intel processor, `pip` installs `cyipopt` instead, which needs the IPOPT library of the system. On older macOS on Apple processors, on older Linux systems and on Alpine Linux the extra cannot be installed: install the IPOPT library (3.12 or newer), then `pip install opengams "cyipopt>=1.4" numpy`.
+`pip install opengams` chooses the engine for your computer. Both engines run the same models; the Rust engine is faster for large ones. `opengams doctor` shows which one you have. You need Python 3.10 or newer.
+
+| Computer | Engine | IPOPT with `opengams[ipopt]` |
+| --- | --- | --- |
+| Windows, 64-bit Intel or AMD | Rust | ready-made |
+| Mac with an Apple processor, macOS 14 or newer | Rust | ready-made |
+| Mac with an Intel processor, macOS 11 or newer | Rust | ready-made |
+| Linux with glibc 2.28 or newer, 64-bit Intel, AMD or ARM (such as Ubuntu 20.04, Debian 10, RHEL 8) | Rust | ready-made |
+| All others, such as Alpine Linux, older systems, Windows on ARM and 32-bit systems | Python | install it yourself, see below |
+
+- **IPOPT yourself:** where there is no ready-made one, the extra cannot be installed. Install the IPOPT library (3.12 or newer), then `pip install opengams "cyipopt>=1.4" numpy`.
+- **Python engine although the table says Rust?** Then `pip` is probably too old. Run `pip install --upgrade pip`, then `pip install --force-reinstall --no-deps opengams-fast`.
+- The [Rust engine guide](RUST_ENGINE.md) explains the differences and the way back to Python.
 
 **From source:** you need [git](https://git-scm.com/). In a virtual environment:
 

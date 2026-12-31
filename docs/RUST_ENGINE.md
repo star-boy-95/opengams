@@ -24,9 +24,9 @@ pip install --upgrade opengams
 
 This installs or updates both packages, `opengams` and `opengams-fast`. They must have the same version. You do not need Rust. For nonlinear models such as CGE models, also run `pip install "opengams[ipopt]"`: **without IPOPT, Rust does not solve nonlinear models with an objective** (`nlp`, `dnlp`, `qcp`, `minlp` and the like). `auto` then runs the program in Python and says that IPOPT is not installed; `rust` stops with that message. This concerns the default choice of the solver: with `--solver auglag`, the built-in solver works in Rust too.
 
-**Supported computers:** Python 3.10 or newer on Windows (64-bit Intel/AMD), macOS 14 or newer on Apple processors, and Linux with glibc 2.28 or newer (64-bit Intel/AMD and ARM). 
+**Supported computers:** see [which computers get which engine](GETTING_STARTED.md#which-computers-get-which-engine).
 
-On other systems, such as Macs with Intel processors, Alpine Linux and 32-bit systems, `pip` installs an `opengams-fast` without an engine, and the Python engine runs every program. The same happens if `pip` is too old to know the packages for your system: run `pip install --upgrade pip`, then `pip install --force-reinstall --no-deps opengams-fast`.
+On other systems, such as Alpine Linux and 32-bit systems, `pip` installs an `opengams-fast` without an engine, and the Python engine runs every program. The same happens if `pip` is too old to know the packages for your system: run `pip install --upgrade pip`, then `pip install --force-reinstall --no-deps opengams-fast`.
 
 ## 2. Choose the engine
 

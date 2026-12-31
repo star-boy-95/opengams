@@ -7,12 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-**OpenGAMS now runs programs in the Rust engine by default.** `pip install --upgrade opengams` installs it along, as `opengams-fast`, on Windows, macOS on Apple processors and most Linux systems. You need not change your models or commands. On other computers, and for the few features that Rust does not have, the Python engine runs the program. To go back, set `OPENGAMS_BACKEND=python`. See the [Rust engine guide](docs/RUST_ENGINE.md).
+**OpenGAMS now runs programs in the Rust engine by default.** `pip install --upgrade opengams` installs it along, as `opengams-fast`, on Windows, macOS and most Linux systems ([which computers](docs/GETTING_STARTED.md#which-computers-get-which-engine)). You need not change your models or commands. On other computers, and for the few features that Rust does not have, the Python engine runs the program. To go back, set `OPENGAMS_BACKEND=python`. See the [Rust engine guide](docs/RUST_ENGINE.md).
 
 ### Added
 
 - **Newton's method for equation systems (Rust engine).** Where the equations of a model determine every variable, as in most CGE models (`CNS`, `MCP`, and `NLP` with a dummy objective), and the usual solvers find no solution, the Rust engine now uses the one that Newton's method finds. This solves models that were left open until now, among them models with more equations than free variables, such as a CGE model that keeps the redundant equation of Walras' law. These ended with `14 No Solution Returned`. A model that the usual solvers solve keeps exactly that solution, also if it has several. Every solution goes through the same checks as before. To skip this step, name the solver: `option nlp = ipopt;`.
 - **Clarabel in the Rust engine.** `option lp = clarabel;`, `option qcp = clarabel;` and `--solver clarabel` work in the Rust engine without installing another package, for `LP`, `RMIP` and convex `QCP`. GLPK, SCIP and Bonmin stay with the Python engine; with `OPENGAMS_BACKEND=rust`, the message names a solver to choose instead.
+- **Macs with an Intel processor** (macOS 11 or newer) also get the Rust engine and a ready-made IPOPT. `pip install --upgrade "opengams[ipopt]"` no longer needs a compiler or an IPOPT library of your own there.
 
 ### Changed
 
