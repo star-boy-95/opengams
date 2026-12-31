@@ -63,12 +63,11 @@ fn searched(
     let started = Instant::now();
     if named {
         let first = general(p, s, second, targets, true)?;
+        let first = super::sharp(p, s, first, || super::newton::attempt(p, s).solution);
         if dependent::overfull(p, s, &first) {
             return dependent::reduced(p, s, second, targets, first, started);
         }
-        return Ok(super::sharp(p, first, || {
-            super::newton::attempt(p, s).solution
-        }));
+        return Ok(first);
     }
     let newton = super::newton::attempt(p, s);
     let seconds = p.options.get("reslim").copied().unwrap_or(60.);
@@ -96,12 +95,12 @@ fn searched(
         return match result {
             // Unbounded is an answer, too.
             Ok(first) if matches!(first.model_status, 1..=3 | 16) => {
-                Ok(super::sharp(p, first, || Some(root)))
+                Ok(super::sharp(p, s, first, || Some(root)))
             }
             _ => Ok(root),
         };
     }
-    let mut result = super::sharp(p, result?, || None);
+    let mut result = super::sharp(p, s, result?, || None);
     if dependent::overfull(p, s, &result) {
         result = dependent::reduced(p, s, second, targets, result, started)?;
     }
