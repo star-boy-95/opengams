@@ -387,7 +387,17 @@ pub(super) fn separate(
 /// start or beside it. This only selects a search and proves nothing: other
 /// equations can depend on each other at one point only, or contradict each
 /// other.
-fn following(p: &Problem, s: &Solve, seconds: f64, beside_it: bool) -> Result<Vec<usize>> {
+///
+/// Beside quantities of 1e10 the slopes of prices hide all others unless the
+/// columns are scaled. But that changes which equations of a large model
+/// follow, up to rounding, and can take one that is needed.
+fn following(
+    p: &Problem,
+    s: &Solve,
+    seconds: f64,
+    beside_it: bool,
+    scaled: bool,
+) -> Result<Vec<usize>> {
     let mut system = System::new(p, s)?;
     system.limit.seconds = seconds;
     let mut start: Vec<_> = p.cols.iter().map(|c| c.initial).collect();
@@ -417,9 +427,8 @@ fn following(p: &Problem, s: &Solve, seconds: f64, beside_it: bool) -> Result<Ve
     if !defined || equations.len() > EQUATIONS {
         return Ok(Vec::new());
     }
-    // Beside quantities of 1e10 the slopes of prices would hide all others.
     let mut sizes = vec![1.; p.cols.len()];
-    for _ in 0..SCALINGS {
+    for _ in 0..if scaled { SCALINGS } else { 0 } {
         let mut most = vec![0f64; sizes.len()];
         for (_, row) in &equations {
             let largest = row
@@ -503,31 +512,43 @@ pub(super) fn reduced(
 ) -> Result<Solution> {
     let whole = p.options.get("reslim").copied().unwrap_or(60.);
     let left = || whole - started.elapsed().as_secs_f64();
-    let find = |p: &Problem, beside| -> Result<Vec<usize>> {
-        Ok(decided(following(p, s, left(), beside))?.unwrap_or_default())
+    let find = |p: &Problem, beside, scaled| -> Result<Vec<usize>> {
+        Ok(decided(following(p, s, left(), beside, scaled))?.unwrap_or_default())
     };
     let equations = || p.rows.iter().filter(|r| r.sense == "e");
     let free = p.cols.iter().filter(|v| v.lo < v.up).count();
-    let left_out = find(p, true)?;
+    let mut choices = vec![(false, find(p, true, false)?)];
+    let other = find(p, true, true)?;
+    if other != choices[0].1 {
+        choices.push((true, other));
+    }
     let mut tries = Vec::new();
-    if equations().count() - left_out.len() == free {
+    // This search does not depend on the choice.
+    let meets_all = std::cell::OnceCell::new();
+    let search = || {
         let start = p.cols.iter().map(|v| v.initial.max(v.lo).min(v.up));
-        if let Some(x) = newton::feasible(p, equations(), s.line, start.collect()) {
+        newton::feasible(p, equations(), s.line, start.collect())
+    };
+    for (scaled, left_out) in choices {
+        if equations().count() - left_out.len() == free
+            && let Some(x) = meets_all.get_or_init(search)
+        {
             let mut there = p.clone();
             for (v, x) in there.cols.iter_mut().zip(x) {
-                v.initial = x;
+                v.initial = *x;
             }
-            let left_out = find(&there, false)?;
+            let left_out = find(&there, false, scaled)?;
             tries.push((there, left_out));
         }
+        tries.push((p.clone(), left_out));
+        // With many products that have to be zero IPOPT can lose its way from
+        // one start and not from the next. Another path is the last attempt
+        // of a choice.
+        let mut other = tries[tries.len() - 1].clone();
+        let path = ("mu_strategy".to_string(), "adaptive".into());
+        other.0.ipopt.insert(0, path);
+        tries.push(other);
     }
-    tries.push((p.clone(), left_out));
-    // With many products that have to be zero IPOPT can lose its way from
-    // one start and not from the next. Another path is the last attempt.
-    let mut other = tries[tries.len() - 1].clone();
-    let path = ("mu_strategy".to_string(), "adaptive".into());
-    other.0.ipopt.insert(0, path);
-    tries.push(other);
     let last = tries.len() - 1;
     for (k, (mut rest, left_out)) in tries.into_iter().enumerate() {
         // An early attempt leaves half of the limits to the others.
@@ -591,7 +612,7 @@ pub(super) fn again(
         return Ok(None);
     }
     let started = Instant::now();
-    let left_out = decided(following(p, s, seconds, true))?.unwrap_or_default();
+    let left_out = decided(following(p, s, seconds, true, true))?.unwrap_or_default();
     let seconds = seconds - started.elapsed().as_secs_f64();
     if left_out.is_empty() || seconds <= 0. {
         return Ok(None);
@@ -701,7 +722,7 @@ mod tests {
             let names = rows.iter().map(|&i| p.rows[i].name.to_lowercase());
             names.collect::<Vec<_>>()
         };
-        p.left_out = following(&p, &s, 20., true).unwrap();
+        p.left_out = following(&p, &s, 20., true, true).unwrap();
         assert_eq!(names(&p.left_out), ["c", "d"]);
         if opengams_native::nonlinear::available() {
             let mut system = System::new(&p, &s).unwrap();

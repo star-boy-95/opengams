@@ -141,7 +141,7 @@ pub(in super::super) fn retry(
     let Some((home, x)) = prepare(p, &trial, &start) else {
         return;
     };
-    let Ok(skip) = following(p, s, trial.remaining(), true) else {
+    let Ok(skip) = following(p, s, trial.remaining(), true, true) else {
         return;
     };
     if skip.is_empty() || trial.remaining() == 0. {
