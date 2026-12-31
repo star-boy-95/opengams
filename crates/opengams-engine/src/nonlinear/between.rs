@@ -15,6 +15,14 @@ use std::borrow::Cow;
 const STEPS: usize = 12;
 /// Below this size a step changes no digit of the rest that counts.
 const DONE: f64 = 1e-24;
+/// Steps up to this size have found the solution, whatever is left.
+const FOUND: f64 = 1e-12;
+/// What the numbers of an equation can be off by, in last digits of the sum
+/// of its terms, if equations that repeat each other are to agree.
+const DIGITS: f64 = 8.;
+/// Rounds to share out a rest, one for each part of the model that repeats
+/// an equation of its own.
+const SHARES: usize = 10;
 /// Rounding up to this part of the tolerance is left to the usual check.
 const FINE: f64 = 0.1;
 
@@ -150,11 +158,16 @@ pub(crate) fn beside(
         return None;
     }
     // Equations that repeat each other have only the damped steps.
-    [false, true]
-        .into_iter()
-        .find_map(|damped| refine(p, rows, line, x, near, damped))
+    let full = refine(p, rows, line, x, near, false);
+    if full.as_ref().is_some_and(|(_, size)| *size <= FOUND) {
+        return full.map(|(at, _)| at);
+    }
+    refine(p, rows, line, x, near, true)
+        .or(full)
+        .map(|(at, _)| at)
 }
 
+/// The point that the steps lead to, and the size of the last one.
 fn refine(
     p: &Problem,
     rows: &[&Row],
@@ -162,36 +175,116 @@ fn refine(
     x: &[f64],
     near: f64,
     damped: bool,
-) -> Option<Between> {
+) -> Option<(Between, f64)> {
     let steps = newton::Steps::new(p, rows, line, x, damped)?;
     let mut at = Between {
         x: x.to_vec(),
         rest: vec![0.; x.len()],
     };
-    let mut last = f64::INFINITY;
-    for _ in 0..STEPS {
-        let step = steps.from(&at.residuals(rows)?)?;
-        let each = step.iter().zip(steps.sizes());
-        let size = each.map(|((_, d), v)| d.abs() / v).fold(0., f64::max);
-        if size > near {
+    let size = at.approach(rows, &steps, near, None)?;
+    if damped && size <= FOUND {
+        at = at.shared(rows, &steps, near).unwrap_or(at);
+    }
+    at.finite().then_some((at, size))
+}
+
+impl Between {
+    fn finite(&self) -> bool {
+        self.x.iter().chain(&self.rest).all(|v| v.is_finite())
+    }
+
+    /// Follow the steps until they gain nothing, to where the equations
+    /// miss by `aim`. The size of the last step that did gain.
+    fn approach(
+        &mut self,
+        rows: &[&Row],
+        steps: &newton::Steps,
+        near: f64,
+        aim: Option<&[f64]>,
+    ) -> Option<f64> {
+        let mut last = f64::INFINITY;
+        for _ in 0..STEPS {
+            let mut miss = self.residuals(rows)?;
+            for (r, t) in miss.iter_mut().zip(aim.unwrap_or_default()) {
+                *r -= t;
+            }
+            let step = steps.from(&miss)?;
+            let each = step.iter().zip(steps.sizes());
+            let size = each.map(|((_, d), v)| d.abs() / v).fold(0., f64::max);
+            if size > near {
+                return None;
+            }
+            // Rounding of the matrix can stop the gain, not turn it around.
+            if size > 0.5 * last {
+                break;
+            }
+            for (j, d) in step {
+                self.advance(j, d);
+            }
+            last = size;
+            if size <= DONE {
+                break;
+            }
+        }
+        Some(last)
+    }
+
+    /// Without a fixed price level one equation of an economy repeats the
+    /// others, but only up to the rounding of its data. In large units that
+    /// rest is above the tolerance, and the shortest steps leave it in the
+    /// largest equations. Every equation can take a few last digits of its
+    /// own terms instead, a price equation as well as a market. The point is
+    /// then the solution of a model whose numbers differ in the last digit.
+    /// None if that is not enough: such equations contradict each other.
+    fn shared(&self, rows: &[&Row], steps: &newton::Steps, near: f64) -> Option<Self> {
+        let mut miss = self.residuals(rows)?;
+        if miss.iter().all(|r| r.abs() <= super::TOL) {
             return None;
         }
-        // Rounding of the matrix can stop the gain, not turn it around.
-        if size > 0.5 * last {
-            break;
+        let digits: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                let at = r.evaluate(&self.x)?;
+                let terms = at.gradient.iter().map(|(&j, g)| (g * self.x[j]).abs());
+                Some(f64::EPSILON * terms.sum::<f64>())
+            })
+            .collect::<Option<_>>()?;
+        let mut at = Self {
+            x: self.x.clone(),
+            rest: self.rest.clone(),
+        };
+        let mut aim = vec![0.; rows.len()];
+        for _ in 0..SHARES {
+            let left: Vec<_> = miss.iter().zip(&aim).map(|(r, t)| r - t).collect();
+            // What the shortest steps leave is orthogonal to every slope, so
+            // it tells how the equations repeat each other.
+            let weights = steps.repeated(&left);
+            let total: f64 = weights.iter().zip(&left).map(|(n, r)| n * r).sum();
+            let room = |k: f64, d: f64| (k * d).min(0.5 * super::TOL);
+            let share = |k: f64| -> f64 {
+                let each = weights.iter().zip(&digits);
+                each.map(|(n, &d)| n.abs() * room(k, d)).sum()
+            };
+            let mut each = std::iter::successors(Some(1.), |k| Some(2. * k));
+            let k = each
+                .by_ref()
+                .take_while(|&k| k <= DIGITS)
+                .find(|&k| share(k) >= total)?;
+            let part = total / share(k);
+            for ((t, n), &d) in aim.iter_mut().zip(&weights).zip(&digits) {
+                if *n != 0. {
+                    *t += part * room(k, d) * n.signum();
+                }
+            }
+            at.approach(rows, steps, near, Some(&aim))?;
+            miss = at.residuals(rows)?;
+            let fits = |(r, d): (&f64, &f64)| r.abs() <= super::TOL.min(DIGITS * d);
+            if at.finite() && miss.iter().zip(&digits).all(fits) {
+                return Some(at);
+            }
         }
-        for (j, d) in step {
-            at.advance(j, d);
-        }
-        if size <= DONE {
-            break;
-        }
-        last = size;
+        None
     }
-    at.x.iter()
-        .chain(&at.rest)
-        .all(|v| v.is_finite())
-        .then_some(at)
 }
 
 /// The point itself if `holds` accepts it, or else the solution beside it.
@@ -305,6 +398,53 @@ mod tests {
                 let status = s["model_status"].as_i64().unwrap();
                 assert!(![1, 2, 16].contains(&status), "{rows} {s}");
             }
+        }
+    }
+
+    /// Three closed countries without a fixed price. Incomes leak by a part.
+    fn countries(model: &str, leak: f64) -> String {
+        format!(
+            "set r/1*3/, i/1*8/, f/lab,cap/; alias(i,j); option seed=1, reslim=20;
+             parameters io(r,i,j),va(r,i),sh(r,f,i),x0(r,i),d0(r,i),e0(r,f),tax(i);
+             va(r,i)=1e9*uniform(5,50); io(r,i,j)=uniform(0,0.3/card(i)); tax(i)=0.1$(ord(i)=1);
+             x0(r,i)=va(r,i)/(1-tax(i)-sum(j,io(r,j,i)));
+             d0(r,i)=x0(r,i)-sum(j,io(r,i,j)*x0(r,j));
+             sh(r,'lab',i)=uniform(0.3,0.8); sh(r,'cap',i)=1-sh(r,'lab',i);
+             e0(r,f)=sum(i,sh(r,f,i)*va(r,i));
+             positive variables p(r,i),w(r,f),x(r,i),y(r); variable z;
+             equations mk,fm,zp,inc,o;
+             p.lo(r,i)=1e-6; w.lo(r,f)=1e-6; p.l(r,i)=2; w.l(r,f)=2; x.l(r,i)=x0(r,i);
+             y.l(r)=2*sum(i,d0(r,i));
+             mk(r,i).. x(r,i)=e=sum(j,io(r,i,j)*x(r,j))+d0(r,i)/sum(j,d0(r,j))*y(r)/p(r,i);
+             fm(r,f).. e0(r,f)=e=sum(i,sh(r,f,i)*va(r,i)/x0(r,i)*x(r,i)
+                 *(w(r,'lab')**sh(r,'lab',i)*w(r,'cap')**sh(r,'cap',i))/w(r,f));
+             zp(r,i).. p(r,i)*(1-tax(i))=e=sum(j,io(r,j,i)*p(r,j))
+                 +va(r,i)/x0(r,i)*w(r,'lab')**sh(r,'lab',i)*w(r,'cap')**sh(r,'cap',i);
+             inc(r).. y(r)*(1+{leak:e})=e=sum(f,w(r,f)*e0(r,f))+sum(i,tax(i)*p(r,i)*x(r,i));
+             o.. z=e=1; e0(r,'cap')=1.25*e0(r,'cap'); model c/{model};"
+        )
+    }
+
+    #[test]
+    fn economies_without_a_fixed_price_are_solved_in_large_units() {
+        // Each country repeats an equation, up to the rounding of its data.
+        // That is more than 1e-6 here, whatever the prices are.
+        let names = "mk,fm,zp,inc";
+        for (model, status) in [
+            (format!("{names}/; solve c using cns"), 16),
+            (format!("{names},o/; solve c using nlp min z"), 2),
+            ("mk.p,fm.w,zp.x,inc.y/; solve c using mcp".into(), 1),
+        ] {
+            let Some(out) = solve(&countries(&model, 0.)) else {
+                return;
+            };
+            assert_eq!(out[0]["model_status"], status, "{model}");
+        }
+        // A leak a thousand times as large as the rounding is none.
+        for model in ["/; solve c using cns", ",o/; solve c using nlp min z"] {
+            let out = solve(&countries(&format!("{names}{model}"), 1e-12)).unwrap();
+            let status = out[0]["model_status"].as_i64().unwrap();
+            assert!(![1, 2, 16].contains(&status), "{model} {status}");
         }
     }
 
