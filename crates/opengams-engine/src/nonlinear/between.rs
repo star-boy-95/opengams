@@ -159,11 +159,25 @@ pub(crate) fn beside(
         return None;
     }
     // Equations that repeat each other have only the damped steps.
-    let full = refine(p, rows, line, x, near, false);
+    let full = refine(p, rows, line, x, near, false, false);
     if full.as_ref().is_some_and(|(_, size)| *size <= FOUND) {
         return full.map(|(at, _)| at);
     }
-    let damped = refine(p, rows, line, x, near, true);
+    let damped = refine(p, rows, line, x, near, true, false);
+    let met = |(at, size): &(Between, f64)| {
+        let miss = at.residuals(rows).filter(|_| *size <= FOUND);
+        miss.is_some_and(|miss| miss.iter().all(|r| r.abs() <= super::TOL))
+    };
+    // The rows count by their slopes. A price of 0.01 beside a quantity of
+    // 1e15 then hides all other columns of its row, which the terms do not.
+    // The terms in turn hide a small one beside large ones.
+    if !damped.as_ref().is_some_and(met)
+        && let Some((at, _)) = refine(p, rows, line, x, near, true, true).filter(met)
+        // Beside 1e13 a level of -1e-11 is not as good as zero.
+        && at.outside(p).is_empty()
+    {
+        return Some(at);
+    }
     let (Some(full), Some(damped)) = (&full, &damped) else {
         return full.or(damped).map(|(at, _)| at);
     };
@@ -198,8 +212,9 @@ fn refine(
     x: &[f64],
     near: f64,
     damped: bool,
+    by_terms: bool,
 ) -> Option<(Between, f64)> {
-    let steps = newton::Steps::new(p, rows, line, x, damped)?;
+    let steps = newton::Steps::new(p, rows, line, x, damped, by_terms)?;
     let mut at = Between {
         x: x.to_vec(),
         rest: vec![0.; x.len()],
@@ -514,6 +529,192 @@ mod tests {
                 };
                 let status = &out[0]["model_status"];
                 assert_eq!(*status == 2, right, "{off} {option} {status}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_price_beside_a_large_quantity_hides_no_other_column() {
+        // The last equation follows from the others. The slope of p is 1e9
+        // times that of x or y, which looked like columns left open.
+        let model = "variables z,x,y,t,q,p; equations a,b,c,d,e; z.fx=0; x.l=7211102.55;
+             t.l=2; t.lo=0.001; y.l=6e6; y.lo=0; q.l=4.97e15; p.l=0.0066; p.lo=0;
+             a.. 5*sqr(x)+13*power(t,3)+20*sqr(y)+16*q*p=e=1508000000000104;
+             b.. 3*sqr(x)+2*sqr(y)+4*q*p=e=3.6e14; c.. 4*sqr(x)-5*sqr(y)=e=2.8e13;
+             d.. 4*power(t,3)=e=32;
+             e.. -4*sqr(x)-power(t,3)-4*sqr(y)-4*q*p=e=-484000000000008; model m/all/;";
+        for (solve_it, status) in [
+            ("option cns=ipopt; solve m using cns;", 16),
+            ("option nlp=ipopt; solve m using nlp min z;", 2),
+        ] {
+            let Some(out) = solve(&format!("{model} {solve_it}")) else {
+                return;
+            };
+            assert_eq!(out[0]["model_status"], status, "{}", out[0]);
+        }
+    }
+
+    #[test]
+    fn a_small_term_beside_large_ones_is_not_hidden() {
+        // Weighed by the terms alone, y*p and t would not count.
+        let Some(out) = solve(
+            "variables z,x,s,y,p,t; equations a,b,c,d,e; z.fx=0; x.l=2901173.62; s.l=14108.69;
+             s.lo=0.001; y.l=90.09; y.lo=0; p.l=1; t.l=2.648;
+             a.. -3*sqr(x)+5*sqr(t)=e=-25199999999965;
+             b.. -3*sqr(x)-2*power(s,3)-3*y*p=e=-30800000000270; c.. -4*y*p+3*sqr(t)=e=-339;
+             d.. -7*sqr(x)+3*y*p+9*sqr(t)=e=-58799999999667;
+             e.. sqr(x)+5*y*p-5*sqr(t)=e=8400000000415; model m/all/; solve m using nlp min z;",
+        ) else {
+            return;
+        };
+        assert_eq!(out[0]["model_status"], 2, "{}", out[0]);
+    }
+
+    #[test]
+    fn a_fixed_objective_leaves_no_equation_a_part_of_its_terms() {
+        // The last equation contradicts the others by 1e-5. From these starts
+        // IPOPT accepts a point that misses it by 6e-6, and 1e-9 of the terms
+        // would allow 0.4.
+        for (last, right) in [("-359999778", true), ("-359999778.00001", false)] {
+            for start in ["x.l=1.2e7; y.l=22.2;", "x.l=4e7; y.l=74;"] {
+                let Some(out) = solve(&format!(
+                    "variables z,x,y,p; equations a,b,c; {start} p.fx=1; z.fx=0;
+                     a.. -4*x*p=e=-1.6e8; b.. -x*p+3*y=e=-39999778;
+                     c.. -9*x*p+3*y=e={last}; model m/all/; option nlp=ipopt;
+                     solve m using nlp min z;"
+                )) else {
+                    return;
+                };
+                let status = &out[0]["model_status"];
+                assert_eq!(*status == 2, right, "{last} {start} {status}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_contradiction_that_auglag_accepts_is_none_either() {
+        // Twice the first equation misses the second by 10. The model has no
+        // free objective and fixed columns are constants, so auglag gets it.
+        for (right, status) in [("1220148669186048", 2), ("1220148669186058", 7)] {
+            let Some(out) = solve(&format!(
+                "variables z,p,g,x; equations o,a,b; p.fx=1; g.fx=29686813949952;
+                 x.l=32109175504896; o.. z=e=1; a.. 19*x+g=e=639761148542976;
+                 b.. -38*x*p=e=-{right}; model m/all/; m.holdfixed=1;
+                 option nlp=auglag; solve m using nlp min z;"
+            )) else {
+                return;
+            };
+            assert_eq!(out[0]["solver"], "auglag", "{}", out[0]);
+            assert_eq!(out[0]["model_status"], status, "{}", out[0]);
+        }
+    }
+
+    #[test]
+    fn a_fixed_column_stays_where_the_equations_are_checked() {
+        // IPOPT gets more equations than free columns and moves p by 1e-11.
+        // With p = 1 the last two contradict each other.
+        for fixed in ["p.fx=1;", "p.lo=1; p.up=1;"] {
+            for (off, right) in [("", true), ("+10", false)] {
+                for option in ["", "option nlp=ipopt;"] {
+                    let Some(out) = solve(&format!(
+                        "variables z,x,y,p; equations o,a,b,c; x.l=1e12; y.l=1e12; {fixed}
+                         o.. z=e=1; a.. x=e=1e12; b.. y=e=x*p; c.. y=e=1e12{off};
+                         model m/all/; {option} solve m using nlp min z;"
+                    )) else {
+                        return;
+                    };
+                    let status = &out[0]["model_status"];
+                    assert_eq!(*status == 2, right, "{fixed} {off} {option} {status}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn levels_beside_a_fixed_column_are_those_of_the_solution() {
+        // With p moved by 1e-10 the level of x was off by 1e5.
+        let Some(out) = solve(
+            "variables z,x,y,p; equations o,a,b,c; y.l=121644.03991146793; y.lo=0.001;
+             x.l=1833333333333333.2; x.lo=0; p.fx=3; a.. 4*x*p=e=1.66e16+3*power(y,3);
+             b.. power(y,3)-4*x*p=e=-2.02e16; c.. power(y,3)=e=1.8e15; o.. z=e=0;
+             model m/all/; option nlp=ipopt; solve m using nlp min z;",
+        ) else {
+            return;
+        };
+        let s = &out[0];
+        assert_eq!(s["model_status"], 2, "{s}");
+        let level = |name: &str| {
+            let names = s["columns"].as_array().unwrap();
+            let j = names.iter().position(|c| c[0] == name).unwrap();
+            s["primal"][j].as_f64().unwrap()
+        };
+        assert_eq!(level("p"), 3.);
+        assert!((level("x") / (2.2e16 / 12.) - 1.).abs() < 1e-15, "{s}");
+        // The equations are listed at this point, too. The constant of a
+        // belongs to its nonlinear part.
+        for (level, right) in s["equation_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip([0., 0., -2.02e16, 1.8e15])
+        {
+            let off = level.as_f64().unwrap_or(0.) - right;
+            assert!(off.abs() <= 1e-15 * 2e16, "{s}");
+        }
+    }
+
+    #[test]
+    fn a_fixed_factor_does_not_move_the_levels_beside_it() {
+        let Some(out) = solve(
+            "variables z,p,g,x,y; equations o,a,b,c; p.fx=4; g.fx=268435456;
+             x.l=525860864; y.l=559480832; o.. z=e=1; a.. 3.25*x*p+y*p=e=11312037888;
+             b.. -x+12*y+g=e=13170114560; c.. 3.5*x*p-2*y*p=e=-1589641216;
+             model m/all/; solve m using nlp min z;",
+        ) else {
+            return;
+        };
+        let s = &out[0];
+        assert_eq!(s["model_status"], 2, "{s}");
+        let names = s["columns"].as_array().unwrap();
+        for (name, level) in [("x", 525860864.), ("y", 1118961664.)] {
+            let j = names.iter().position(|c| c[0] == name).unwrap();
+            let off = s["primal"][j].as_f64().unwrap() - level;
+            assert!(off.abs() < 1e-5, "{name} {off}: {s}");
+        }
+    }
+
+    #[test]
+    fn a_solution_is_found_if_the_equations_leave_a_column_open() {
+        // The first equation follows from the others, and t can have any level.
+        let Some(out) = solve(
+            "variables z,x,y,p,t,q; equations a,b,c; z.fx=0; x.l=28809720.58; y.l=4.7e14;
+             y.lo=0; p.l=1; t.l=5e-6; q.fx=3162277.6601683795;
+             a.. 12*sqr(x)-9*y*p-4*t*q=e=5729999999999936; b.. 4*sqr(x)-y*p=e=2.85e15;
+             c.. -3*y*p-2*t*q=e=-1410000000000032; model m/all/; solve m using nlp min z;",
+        ) else {
+            return;
+        };
+        assert_eq!(out[0]["model_status"], 2, "{}", out[0]);
+    }
+
+    #[test]
+    fn a_solution_on_a_limit_is_found_if_the_equations_leave_a_direction() {
+        // Each x has its share of the total, which only the limits set. The
+        // shares add up to one exactly.
+        for limit in [
+            "c.. x+y=l=K; d.. x+y=g=K;",
+            "c.. t=e=x+y; d.. t=l=K; t.lo=K;",
+        ] {
+            for option in ["", "option nlp=ipopt;"] {
+                let Some(out) = solve(&format!(
+                    "scalar K /765432198765.4321/; positive variables x,y,t; variable z;
+                     equations o,a,b,c,d; x.l=0.5*K; y.l=0.5*K; t.l=K; o.. z=e=1;
+                     a.. x=e=0.375*(x+y); b.. y=e=0.625*(x+y); {limit} model m/all/;
+                     {option} solve m using nlp min z;"
+                )) else {
+                    return;
+                };
+                assert_eq!(out[0]["model_status"], 2, "{limit} {option} {}", out[0]);
             }
         }
     }

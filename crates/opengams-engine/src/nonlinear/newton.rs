@@ -582,11 +582,28 @@ impl Steps {
         line: usize,
         x: &[f64],
         damped: bool,
+        by_terms: bool,
     ) -> Option<Self> {
-        let mut system = equations(p, rows.iter().copied(), line)?;
+        // Only the damped step exists if the equations leave a column open.
+        let rows = rows.iter().copied();
+        let mut system = if damped {
+            Equations::open(p, rows, line, budget(p))?
+        } else {
+            equations(p, rows, line)?
+        };
         system.damped = damped;
         let mut at = system.at(x.to_vec())?;
-        let (matrix, row_scale) = system.slopes(&mut at)?;
+        let (matrix, mut row_scale) = system.slopes(&mut at)?;
+        if by_terms {
+            let sizes = system.sizes(&at.x, &matrix);
+            for (w, row) in row_scale.iter_mut().zip(&matrix) {
+                let terms = row.iter().map(|(j, g)| (g * sizes[*j]).abs());
+                let largest = terms.fold(0., f64::max);
+                if largest > 0. && largest.is_finite() {
+                    *w = 1. / largest;
+                }
+            }
+        }
         let none = vec![Rest::No; system.free.len()];
         let linear = system.linear(&at, matrix, row_scale, &none).ok()??;
         Some(Self {
@@ -682,8 +699,12 @@ fn equations<'a>(
     rows: impl IntoIterator<Item = &'a Row>,
     line: usize,
 ) -> Option<Equations<'a>> {
+    Equations::new(p, rows, line, budget(p))
+}
+
+fn budget(p: &Problem) -> Budget {
     let seconds = option(p, "reslim", 60.) / f64::from(SHARE);
-    Equations::new(p, rows, line, Budget::new(seconds, steps(p)))
+    Budget::new(seconds, steps(p))
 }
 
 /// The solution at a root near the start with the number of steps to it.
@@ -1051,8 +1072,36 @@ fn answer(p: &Problem, s: &Solve, at: Between, steps: i32) -> Option<Solution> {
 /// only rounding keeps it from, if the objective is the same at all of them.
 pub(super) fn root_beside(p: &Problem, s: &Solve, x: &[f64]) -> Option<Solution> {
     crate::proof::constant_objective(p)?;
-    let at = square::settled(p, x, s.line, NEAR)?;
+    let at = square::settled(p, x, s.line, NEAR)
+        .or_else(|| square::settled(&pinned(p, x)?, x, s.line, NEAR))?;
     answer(p, s, at, 0)
+}
+
+/// The model with every limit that x meets as an equation. If the equations
+/// leave a direction open, the way to their solution can lead past such a
+/// limit, although another solution lies on it. None if x meets no limit.
+fn pinned(p: &Problem, x: &[f64]) -> Option<Problem> {
+    const BESIDE: f64 = 1e-9;
+    let mut q = p.clone();
+    let mut some = false;
+    for r in q.rows.iter_mut().filter(|r| matches!(r.sense, "l" | "g")) {
+        let at = r.evaluate(x)?;
+        let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
+        if at.value.abs() <= BESIDE * terms.fold(0., f64::max) {
+            r.sense = "e";
+            some = true;
+        }
+    }
+    for (v, x) in q.cols.iter_mut().zip(x).skip(1) {
+        let near = |b: f64| b != 0. && b.is_finite() && (x - b).abs() <= BESIDE * b.abs();
+        if v.lo < v.up
+            && let Some(bound) = [v.lo, v.up].into_iter().find(|&b| near(b))
+        {
+            (v.lo, v.up) = (bound, bound);
+            some = true;
+        }
+    }
+    some.then_some(q)
 }
 
 pub(super) fn root_of_system(p: &Problem, at: Between, steps: i32) -> Solution {

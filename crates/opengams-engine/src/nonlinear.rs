@@ -289,11 +289,19 @@ impl System {
                 options.iterations = options.iterations.min(LOCAL_STEPS);
             }
             options.seconds = self.remaining();
-            let c = match &self.part {
+            let mut c = match &self.part {
                 Some(part) => part.solve(initial, &mut self.graph, options),
                 None => self.problem.solve(initial, &mut self.graph, options),
             }
             .map_err(|why| Diagnostic::gap(self.line, why))?;
+            // With more equations than free columns IPOPT moves the fixed ones
+            // by 1e-11 or so, to where a contradiction beside 1e12 is gone.
+            // Every check has to see the levels that the program gets.
+            for (x, v) in c.primal.iter_mut().zip(&p.cols) {
+                if v.lo == v.up {
+                    *x = v.lo;
+                }
+            }
             self.iterations = self.iterations.saturating_add(c.iterations);
             if c.status != 0
                 || options.bound_relax == 0.
@@ -918,7 +926,7 @@ pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
     }
     separable::refute(p, s, &mut found, left());
     if found.model_status != 5 {
-        let found = sharp(p, found, || newton::attempt(p, s).solution);
+        let found = sharp(p, s, found, || newton::attempt(p, s).solution);
         return Ok(if is_fixed(p) {
             at_bounds(p, s, found)
         } else {
@@ -928,11 +936,50 @@ pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
     Ok(separable::settle(p, s, found, left()))
 }
 
+/// Whether a row misses its limit by more than the tolerance, however large
+/// its terms are.
+fn misses(p: &Problem, x: &[f64]) -> bool {
+    let rows = p.rows.iter().filter(|r| r.sense != "n");
+    rows.filter_map(|r| Some((r, crate::proof::written_range(p, r, x)?)))
+        .any(|(r, [lo, hi])| r.sense != "g" && lo > TOL || r.sense != "l" && hi < -TOL)
+}
+
 /// With a fixed objective nothing but the equations confirms a point, and a
 /// solver stops where they hold to 1e-6. In tiny units that can be far from
 /// every solution. Then Newton's root counts, or there is no answer.
-fn sharp(p: &Problem, mut found: Solution, root: impl FnOnce() -> Option<Solution>) -> Solution {
-    if found.model_status != 2 || !is_fixed(p) || !blurred(p, &found.primal) {
+/// In large units the solvers also accept a small part of the terms, which
+/// can hide a contradiction. There the solution beside the point counts.
+fn sharp(
+    p: &Problem,
+    s: &Solve,
+    mut found: Solution,
+    root: impl FnOnce() -> Option<Solution>,
+) -> Solution {
+    if found.model_status != 2 || !is_fixed(p) {
+        return found;
+    }
+    // The levels are reported within the bounds. A solver can end a small
+    // part of the bound outside, which hides a contradiction, too.
+    let reported = found.primal.iter().zip(&p.cols);
+    let reported: Vec<_> = reported.map(|(x, v)| x.max(v.lo).min(v.up)).collect();
+    if !found.refined && misses(p, &reported) {
+        if let Some(mut beside) = newton::root_beside(p, s, &reported)
+            && (beside.refined || !blurred(p, &beside.primal))
+        {
+            beside.iterations = found.iterations;
+            return beside;
+        }
+        if let Some(mut root) = root() {
+            root.iterations = root.iterations.saturating_add(found.iterations);
+            return root;
+        }
+        (found.model_status, found.solve_status) = (7, 4);
+        found.message = "The equations hold only to a small part of their terms, \
+                         and no solution was found beside this point"
+            .into();
+        return found;
+    }
+    if found.refined || !blurred(p, &found.primal) {
         return found;
     }
     if let Some(mut root) = root() {
