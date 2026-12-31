@@ -330,6 +330,23 @@ struct Shift {
 }
 
 impl Open {
+    /// The model with one column of every group fixed, as a numeraire.
+    fn pinned(&self, p: &Problem, at: &[f64]) -> Problem {
+        let mut q = p.clone();
+        for k in 0..self.count {
+            let part = |j: &usize| self.parts[*j].iter().any(|&(l, _)| l == k);
+            let fits = |j: &usize| part(j) && at[*j] != 0. && q.cols[*j].lo != q.cols[*j].up;
+            // A column of this group alone, if there is one.
+            let best = (0..at.len())
+                .filter(fits)
+                .min_by_key(|&j| self.parts[j].len());
+            if let Some(j) = best {
+                (q.cols[j].lo, q.cols[j].up) = (at[j], at[j]);
+            }
+        }
+        q
+    }
+
     fn moved(&self, logs: &[f64], j: usize) -> f64 {
         self.parts[j].iter().map(|&(k, v)| v * logs[k]).sum()
     }
@@ -725,14 +742,14 @@ pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -
     let left = |j: usize| {
         free(p, j) && start[j] != 0. && (x[j].abs() * FALL < start[j].abs() || x[j] * start[j] < 0.)
     };
-    if !(0..x.len()).any(left) {
+    if solved(&first) && !(0..x.len()).any(left) {
         return first;
     }
     let Some(open) = open(p, &start) else {
         return away(p, s, first, &start, search);
     };
     let shift = open.shift(p, &start, x);
-    if !shift.fallen {
+    if !shift.fallen && solved(&first) {
         return away(p, s, first, &start, search);
     }
     let gone: Vec<_> = (0..x.len())
@@ -775,14 +792,11 @@ pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -
     let corner = |y: &[f64]| (0..x.len()).any(|j| free(p, j) && edge(y, j) && !edge(x, j));
     let passes = |y: &[f64]| accepted(p, s, y) && !(floor && corner(y));
     let good = |y: &[f64]| passes(y) && level(y, &[]);
-    let mixed = (0..x.len()).map(|j| {
-        if open.parts[j].is_empty() {
-            x[j]
-        } else {
-            start[j]
-        }
-    });
-    let mixed: Vec<_> = mixed.collect();
+    // With one value of every group held, no step can lead along the level.
+    let attempt = |from: &[f64]| {
+        let (y, steps) = root(&open.pinned(p, from), s, from.to_vec())?;
+        good(&y).then_some((y, steps))
+    };
     let found = good(&scaled)
         .then(|| (scaled.clone(), 0))
         .or_else(|| {
@@ -803,16 +817,17 @@ pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -
                 root(p, s, y).filter(|(y, _)| fits(y))
             })
         })
-        .or_else(|| root(p, s, scaled).filter(|(y, _)| good(y)))
-        .or_else(|| root(p, s, mixed).filter(|(y, _)| good(y)))
-        .or_else(|| root(p, s, start.clone()).filter(|(y, _)| good(y)))
+        .or_else(|| attempt(&scaled))
+        .or_else(|| attempt(&start))
         .or_else(|| {
-            let (y, steps) = logarithmic(p, s, &start)?;
+            let (y, steps) = logarithmic(&open.pinned(p, &start), s, &start)?;
             if good(&y) {
                 return Some((y, steps));
             }
             root(p, s, y).filter(|(y, _)| good(y))
-        });
+        })
+        .or_else(|| root(p, s, scaled.clone()).filter(|(y, _)| good(y)))
+        .or_else(|| root(p, s, start.clone()).filter(|(y, _)| good(y)));
     if let Some((y, steps)) = found
         && let Some(better) = answer(p, s, y, &first, steps)
     {
@@ -820,6 +835,9 @@ pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -
     }
     if floor || kept && zero(p, s, &open, x, &gone, Determined::Others) {
         return first;
+    }
+    if !shift.fallen {
+        return away(p, s, first, &start, search);
     }
     withheld(first, OPEN)
 }
