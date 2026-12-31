@@ -29,6 +29,8 @@ const DIGITS: f64 = 2.;
 /// What stays below this part of the largest, in the units of the steps,
 /// counts as 0. The root of its weight in the objective is as small.
 const NOTHING: f64 = 1e-16;
+/// Far below the tolerance of every check in the units of the model.
+const UNSEEN: f64 = 1e-3 * super::TOL;
 /// Keeps dependent rows and flat directions from stopping the search.
 const DAMPING: f64 = 1e-11;
 /// A step that changes a level or price by less than this is no step.
@@ -316,6 +318,8 @@ pub(super) struct Found {
     /// Columns without a price at a bound or in any row. Another level may
     /// be as good.
     idle: Vec<bool>,
+    /// Columns without curvature that an equation can define.
+    linear: Vec<bool>,
     pub iterations: i32,
 }
 
@@ -906,6 +910,14 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
             None => !search.report[j] && priced[j] * search.unit[j] <= IDLE,
         })
         .collect();
+    let problem = &search.system.problem;
+    let mut linear = vec![false; n];
+    for &[i, j] in pattern {
+        linear[j as usize] |= problem.row_lower[i as usize] == problem.row_upper[i as usize];
+    }
+    for &j in problem.hessian.iter().flatten() {
+        linear[j as usize] = false;
+    }
     let multipliers = at.prices.iter().map(|m| zero(m, -sign * 0.)).collect();
     Some(Found {
         candidate: Candidate {
@@ -920,6 +932,7 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
         noise,
         room,
         idle,
+        linear,
         iterations: system.iterations,
     })
 }
@@ -1387,7 +1400,7 @@ fn nearest(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> (Solution, 
         .fold(0f64, |a, x| a.max(x.abs()));
     let each = found.candidate.primal.iter().zip(&first.primal);
     let zeros = found.noise.iter().zip(&found.room);
-    let same = each.zip(zeros).skip(1).all(|((new, old), (noise, room))| {
+    let same = each.zip(zeros).map(|((new, old), (noise, room))| {
         // A quantity that is 0 up to rounding has no size of its own.
         let zero = new.abs() <= 10. * noise;
         let unit = if zero {
@@ -1397,13 +1410,30 @@ fn nearest(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> (Solution, 
         };
         (new - old).abs() <= SAME * unit
     });
-    if same {
+    let same: Vec<_> = same.collect();
+    if same.iter().skip(1).all(|same| *same) {
         return (first, true);
     }
     if !as_good(s, &found.candidate.primal, &first.primal) {
         return (first, false);
     }
-    let Some(mut better) = confirmed(p, s, found, false, seconds.min(LONGER)) else {
+    // A cost of 0 is a sum of rounding at the first point. If only such
+    // defined quantities change, by less than the check can see, its verdict
+    // holds for the exact point as well.
+    let each = found.candidate.primal.iter().zip(&first.primal);
+    let kinds = found.linear.iter().zip(&same);
+    let defined = each.zip(kinds).all(|((new, old), (linear, same))| {
+        let near = (new - old).abs() <= UNSEEN;
+        *same || *linear && near
+    });
+    let point = defined.then(|| (copy(&found.candidate), found.iterations));
+    let better = confirmed(p, s, found, false, seconds.min(LONGER));
+    let Some(mut better) = better.or_else(|| {
+        let (c, iterations) = point.filter(|(c, _)| stated(p, s, &c.primal))?;
+        let levels = super::levels(p, &c.primal);
+        let better = super::solution(p, s, c, (2, 1), levels, iterations).ok()?;
+        super::quadratic::supports(p, &better).then_some(better)
+    }) else {
         return (first, false);
     };
     better.solver = first.solver.clone();
