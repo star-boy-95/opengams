@@ -631,15 +631,12 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
             )));
         }
         "beta" | "logbeta" => {
-            use crate::special::{gamma, log_gamma};
-            // The logarithms lose digits where they are large, the
-            // functions themselves overflow there.
-            let direct = gamma(a) / gamma(a + b) * gamma(b);
-            let log = log_gamma(a) + log_gamma(b) - log_gamma(a + b);
-            match (name, a + b < 150.) {
-                ("beta", true) => direct,
-                ("beta", false) => log.exp(),
-                _ => log,
+            use crate::special::{gamma, log_beta};
+            // The gamma function overflows for large arguments.
+            match name {
+                "beta" if a + b < 150. => gamma(a) / gamma(a + b) * gamma(b),
+                "beta" => log_beta(a, b).exp(),
+                _ => log_beta(a, b),
             }
         }
         "logit" if !(a > 0. && a < 1.) => {

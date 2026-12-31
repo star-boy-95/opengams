@@ -803,6 +803,8 @@ class Functions(Case):
             self.assertAlmostEqual(ctx.params[name].get(()), expected, places=11)
         # A symbol of the program keeps its name, as with gamma
         self.expect(run("Set i / a /; Parameter beta(i) / a 4 /, logit / 3 /; Scalar s; s = beta('a') + logit;"), s=7.0)
+        big = run("Scalar a, b, c, d; a = 1e16*beta(1e16,1); b = logBeta(1e15,1) + log(1e15); c = gyear(jdate(2023,1,1) - 1e-9);")
+        self.expect(big, a=1.0, b=0.0, c=2022.0)
         for wrong in ("beta(0,1)", "logBeta(1,-1)", "logit(1)"):
             with self.subTest(wrong=wrong), self.assertRaises(EvaluationError):
                 run(f"Scalar a; a = {wrong};")

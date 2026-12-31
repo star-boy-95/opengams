@@ -82,12 +82,13 @@ pub(crate) fn evaluate(name: &str, args: &[f64], line: usize) -> Result<f64> {
             "serial day {x} is not between 1, the first of January 1900, and {LAST}, the last day of 9999"
         ));
     }
-    // A sum such as jdate(..) + jtime(..) has rounding errors far below a
-    // millisecond, the smallest unit there is.
-    let time = (x.fract() * DAY as f64).round() as i64;
-    let day = x.trunc() as i64 + time / DAY;
-    let time = time % DAY;
-    let [year, month, day] = date(day);
+    // "Their integer part contains a unique number for each day", so no time
+    // rounds into the next one. Within the day a sum such as jdate(..) +
+    // jtime(..) may be off by the rounding error of the number.
+    let error = 2. * f64::EPSILON * x;
+    let time = ((x.fract() + error) * DAY as f64).floor() as i64;
+    let time = time.min(DAY - 1);
+    let [year, month, day] = date(x.trunc() as i64);
     Ok(match name {
         "gyear" => year,
         "gmonth" => month,
@@ -136,6 +137,9 @@ mod tests {
             assert_eq!(["ghour", "gminute", "gsecond"].map(|f| at(f, &[x])), time);
             assert_eq!(at("gmillisec", &[x]), 0.);
         }
+        let end = at("jdate", &[2023., 1., 1.]) - 1e-9;
+        assert_eq!(["gyear", "ghour"].map(|f| at(f, &[end])), [2022., 23.]);
+        assert_eq!(at("gmillisec", &[46000. + 1.9 / DAY as f64]), 1.);
         assert_eq!(at("gleap", &[1.]), 0.);
         assert_eq!(at("gleap", &[at("jdate", &[2000., 6., 1.])]), 1.);
         for (name, args) in [

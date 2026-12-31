@@ -75,6 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A statement after a table without a semicolon is no longer lost, in both engines.** `loop`, `if`, `while`, `for`, `abort`, `break`, `scalars`, `alias` and others were read as a row without values if a line break, a comment or `[` or `{` followed them, or as column labels if the table had no rows. A keyword at the start of a line now ends the table, as the User's Guide says. An assignment there, and a keyword that may also be a row label, are errors with their line number.
 - **The solver that counts (Rust engine).** `option solver=` in the program counts more than `lp=` and the like on the GAMS call, the last statement of the program counts, and `option lp=default` goes back to the choice of the call. A notice names the solver that is used instead also where `solver=baron` or `option solver=conopt` asks for one.
 - **Options of the GAMS call (Rust engine).** `checkErrorLevel`, `strictSingleton` and `ECImplicitLoad` also set the dollar control option for the start of the program. Both names of an option, with or without a dash, give the same in `%gams.x%`, also for the working and the scratch directory (these in both engines). `intVarUp` and `solveOpt` with an unsupported value stop only a solve that they concern.
+- **beta, logBeta and the calendar functions (Rust engine).** `beta` and `logBeta` keep their digits for large arguments, and a time shortly before midnight belongs to the day that ends.
 
 ## [0.7.3] - 2026-12-30
 

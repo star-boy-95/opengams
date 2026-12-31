@@ -113,6 +113,42 @@ pub fn log_gamma(x: f64) -> f64 {
     lanczos(x).ln() - G + (x - 0.5) * ((x + G - 0.5).ln() - 1.)
 }
 
+/// What Stirling's formula leaves out of `log_gamma(x)`, for x from 10 on.
+fn stirling_rest(x: f64) -> f64 {
+    let q = 1. / (x * x);
+    let terms = [
+        1. / 12.,
+        -1. / 360.,
+        1. / 1260.,
+        -1. / 1680.,
+        1. / 1188.,
+        -691. / 360_360.,
+        1. / 156.,
+    ];
+    terms.iter().rev().fold(0., |sum, c| sum * q + c) / x
+}
+
+/// `log_gamma(a) + log_gamma(b) - log_gamma(a + b)`, without the difference
+/// of large numbers in which all digits can cancel.
+pub fn log_beta(a: f64, b: f64) -> f64 {
+    let (p, q) = (a.min(b), a.max(b));
+    if q < 10. {
+        return log_gamma(p) + log_gamma(q) - log_gamma(p + q);
+    }
+    let share = p / (p + q);
+    let rest = stirling_rest(q) - stirling_rest(p + q);
+    if p < 10. {
+        log_gamma(p) + rest + p - p * (p + q).ln() + (q - 0.5) * (-share).ln_1p()
+    } else {
+        let half_log_tau = 0.5 * std::f64::consts::TAU.ln();
+        half_log_tau - 0.5 * q.ln()
+            + stirling_rest(p)
+            + rest
+            + (p - 0.5) * share.ln()
+            + q * (-share).ln_1p()
+    }
+}
+
 pub fn binomial(n: f64, k: f64) -> f64 {
     if !(n > -1. && k > -1. && k < n + 1.) {
         return f64::NAN;
@@ -194,6 +230,31 @@ pub fn psi(mut x: f64) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn log_beta_of_whole_numbers() {
+        // From 1/beta(a,b) = b*binomial(a+b-1,a-1) in exact arithmetic.
+        for (a, b, exact) in [
+            (3.0, 12.0, -6.9957661563048505),
+            (9.0, 9.0, -12.295867644646389),
+            (9.0, 11.0, -13.630868711378728),
+            (1.0, 10.0, -2.302585092994046),
+            (10.0, 10.0, -13.736229227036555),
+            (12.0, 3000.0, -78.59607490847267),
+            (200.0, 300.0, -337.9801130654647),
+            (2.0, 1000000000000.0, -55.262042231858096),
+            (7.0, 1000000000000000.0, -235.19218355236472),
+            (5000.0, 5000.0, -6934.464865071676),
+        ] {
+            for got in [super::log_beta(a, b), super::log_beta(b, a)] {
+                assert!((got / exact - 1_f64).abs() < 2e-14, "{a} {b} {got} {exact}");
+            }
+        }
+        // Two sides of the limit between the formulas.
+        for p in [0.01, 0.5, 9.999_999_999_999] {
+            let step = super::log_beta(p, 10.) - super::log_beta(p, 9.999_999_999_999);
+            assert!(step.abs() < 1e-11, "{p} {step}");
+        }
+    }
     #[test]
     fn exact_special_values_and_reflection() {
         assert_eq!(gamma(5.), 24.);
