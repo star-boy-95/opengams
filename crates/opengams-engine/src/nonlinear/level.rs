@@ -6,7 +6,7 @@ use super::{System, complementarity, newton, square};
 use crate::algebra::{Affine, Step};
 use crate::arithmetic::Op;
 use crate::ast::Solve;
-use crate::generate::{Problem, Row};
+use crate::generate::{Column, Problem, Row};
 use crate::mcp::{self, certificate};
 use crate::proof::constant_objective;
 use crate::results::Solution;
@@ -245,6 +245,58 @@ struct Open {
 
 fn free(p: &Problem, j: usize) -> bool {
     p.cols[j].lo != p.cols[j].up
+}
+
+/// The model with the columns fixed at 0 that a single equation holds
+/// there, as the income from a tax whose rate is 0. They say nothing
+/// about the levels, wherever they start.
+fn without_zeros(p: &Problem, start: &[f64]) -> Problem {
+    let mut q = p.clone();
+    // A slope that is 0 at one point only is no slope of 0.
+    let other = start.iter().enumerate().map(|(j, x)| {
+        let part = 0.1 + 0.8 * (0.618 * (j + 1) as f64).fract();
+        if free(p, j) {
+            x + part * x.abs().max(0.1)
+        } else {
+            *x
+        }
+    });
+    let mut points = [start.to_vec(), other.collect()];
+    let mut more = true;
+    while more {
+        more = false;
+        for r in p.rows.iter().filter(|r| r.sense == "e") {
+            if r.pair.is_some_and(|j| !free(p, j)) {
+                continue;
+            }
+            let only = |x: &[f64]| {
+                let at = r.evaluate(x)?;
+                let mut moves = at
+                    .gradient
+                    .iter()
+                    .filter(|(j, g)| free(&q, **j) && **g != 0.);
+                let (&j, _) = moves.next()?;
+                moves.next().is_none().then_some(j)
+            };
+            let Some(j) = only(&points[0]).filter(|&j| only(&points[1]) == Some(j)) else {
+                continue;
+            };
+            let none = |x: &mut Vec<f64>| {
+                let old = std::mem::replace(&mut x[j], 0.);
+                let holds = r.evaluate(x).is_some_and(|at| at.value == 0.);
+                if !holds {
+                    x[j] = old;
+                }
+                holds
+            };
+            let v = &mut q.cols[j];
+            if v.lo <= 0. && v.up >= 0. && points.iter_mut().all(none) {
+                (v.lo, v.up) = (0., 0.);
+                more = true;
+            }
+        }
+    }
+    q
 }
 
 fn open(p: &Problem, start: &[f64]) -> Option<Open> {
@@ -529,12 +581,28 @@ fn size(p: &Problem, r: &Row, x: &[f64]) -> Option<(f64, f64)> {
     Some((size, r.accurate(x, &at).abs()))
 }
 
-/// Whether every equation holds well for the size of its own terms. Such
-/// a point is right at any level, as below a cap on a price.
-fn firm(p: &Problem, s: &Solve, x: &[f64]) -> bool {
-    binding(p, s, x)
-        .into_iter()
-        .all(|r| size(p, r, x).is_some_and(|(now, misfit)| now > NOTHING && misfit <= 1e-6 * now))
+/// Whether every equation holds well for the size of its own terms, and no
+/// group of values is 0 as a whole, unless it has to be. Such a point is
+/// right at any level, as below a cap on a price. An unused tax may be 0,
+/// or a trace of it.
+fn firm(p: &Problem, s: &Solve, open: &Open, x: &[f64]) -> bool {
+    let trace = |v: f64| v.abs() < 1e-13;
+    let level = |k: usize| {
+        let group = |j: usize| open.parts[j].iter().any(|&(l, _)| l == k);
+        let group: Vec<_> = (0..x.len()).map(group).collect();
+        (0..x.len()).any(|j| group[j] && !trace(x[j]))
+            || zero(p, s, open, x, &group, Determined::All)
+    };
+    let holds = |at: &[f64]| {
+        let mut rows = binding(p, s, at).into_iter();
+        rows.all(|r| size(p, r, at).is_some_and(|(now, misfit)| misfit <= 1e-6 * now))
+    };
+    let zero = |(&v, c): (&f64, &Column)| {
+        let none = trace(v) && c.lo <= 0. && c.up >= 0.;
+        if none { 0. } else { v }
+    };
+    let rounded: Vec<_> = x.iter().zip(&p.cols).map(zero).collect();
+    (0..open.count).all(level) && (holds(x) || accepted(p, s, &rounded) && holds(&rounded))
 }
 
 /// Whether an equation misses by about the size of its own terms, and only
@@ -775,7 +843,9 @@ pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -
     if solved(&first) && !(0..x.len()).any(left) {
         return first;
     }
-    let Some(open) = open(p, &start) else {
+    // The same with fewer columns, for what the equations say of the levels.
+    let plain = without_zeros(p, &start);
+    let Some(open) = open(&plain, &start) else {
         return away(p, s, first, &start, search);
     };
     let shift = open.shift(p, &start, x);
@@ -794,7 +864,7 @@ pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -
         !open.shift(p, &from, &at).fallen
     };
     let kept = solved(&first) && gone.contains(&true) && level(x, &gone);
-    if kept && zero(p, s, &open, x, &gone, Determined::All) {
+    if kept && zero(&plain, s, &open, x, &gone, Determined::All) {
         return first;
     }
     let scaled: Vec<_> = (0..x.len())
@@ -857,7 +927,7 @@ pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -
                     let fits = |y: &[f64]| {
                         passes(y)
                             && level(y, &group)
-                            && zero(p, s, &open, y, &group, Determined::All)
+                            && zero(&plain, s, &open, y, &group, Determined::All)
                     };
                     if fits(&y) {
                         return Some((y, 0));
@@ -883,13 +953,13 @@ pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, search: Search) -
     {
         return better;
     }
-    if floor || kept && zero(p, s, &open, x, &gone, Determined::Others) {
+    if floor || kept && zero(&plain, s, &open, x, &gone, Determined::Others) {
         return first;
     }
     if !shift.fallen {
         return away(p, s, first, &start, search);
     }
-    if solved(&first) && !shift.below && firm(p, s, x) {
+    if solved(&first) && !shift.below && firm(&plain, s, &open, x) {
         return first;
     }
     withheld(first, OPEN)
@@ -991,9 +1061,27 @@ mod tests {
             c.. y1 =e= 100*p1; d.. y2 =e= 50*p2; p1.lo=1e-5; p2.lo=1e-5; p1.up=1;
             p1.l=300; p2.l=300; y1.l=30000; y2.l=15000;
             model m/a.p1,b.p2,c.y1,d.y2/; solve m using mcp;";
-        for (status, x) in values(source) {
+        // An unused tax is 0 = 0 at every level.
+        let taxed = source
+            .replace(
+                "equations a,b,c,d;",
+                "variables t,z; equations a,b,c,d,e; z.fx=0;",
+            )
+            .replace("model m/", "e.. t =e= 0.1*y1*z; model m/e.t,");
+        // One that starts at 1 ties the prices to a number until it is 0.
+        let started = taxed
+            .replace(
+                "variables t,z;",
+                "variables t,g,z; equation f; t.l=1; g.l=7;",
+            )
+            .replace("model m/", "f.. g =e= t+0.3*t*p1; model m/f.g,");
+        let all = [source, &taxed, &started].map(values);
+        for (status, x) in all.into_iter().flatten() {
             assert_eq!(status, 1, "{x:?}");
-            assert!((x[3] / x[1] - 8. / 3.).abs() < 1e-6, "{x:?}");
+            // The two prices are the smallest values above 0.
+            let mut x: Vec<_> = x.into_iter().filter(|&v| v > 0.).collect();
+            x.sort_by(f64::total_cmp);
+            assert!((x[1] / x[0] - 8. / 3.).abs() < 1e-6, "{x:?}");
         }
     }
 
