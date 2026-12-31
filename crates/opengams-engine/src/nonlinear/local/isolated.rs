@@ -217,6 +217,66 @@ impl System {
         true
     }
 
+    /// Whether the equations alone hold the candidate in place, so that it
+    /// has no tangent direction. False only means that this is not proven.
+    pub(super) fn is_determined(&self, c: &Candidate, at: &Primal, face: &Face) -> bool {
+        self.leaves_no_direction(at, face) && self.is_isolated(c, face)
+    }
+
+    /// The question of the dense check, whether the slopes have full rank
+    /// up to its cutoff, for a sparse matrix. The smallest singular value
+    /// of C exceeds the root of d if [d I, C'; C, I] has one negative
+    /// eigenvalue for each column.
+    fn leaves_no_direction(&self, at: &Primal, face: &Face) -> bool {
+        let (mut columns, mut n) = (vec![None; face.fixed.len()], 0);
+        for (column, _) in columns.iter_mut().zip(&face.fixed).filter(|(_, f)| !**f) {
+            *column = Some(n);
+            n += 1;
+        }
+        let m = at.values.len();
+        if face.equal.iter().filter(|&&e| e).count() < n {
+            return false;
+        }
+        let mut largest = vec![0f64; m];
+        let mut slopes = Vec::new();
+        for (&[i, j], &g) in self.problem.jacobian.iter().zip(&at.jac) {
+            let (i, j) = (i as usize, j as usize);
+            if let Some(k) = columns[j].filter(|_| face.equal[i] && g != 0.) {
+                let g = g * face.scale[j];
+                largest[i] = largest[i].max(g.abs());
+                slopes.push((i, k, g));
+            }
+        }
+        let (mut across, mut down) = (vec![0f64; m], vec![0f64; n]);
+        for (i, k, g) in &mut slopes {
+            *g /= largest[*i];
+            across[*i] += g.abs();
+            down[*k] += g.abs();
+        }
+        let most = |v: &[f64]| v.iter().copied().fold(0., f64::max);
+        // The dense cutoff is the root of this, with the exact norm.
+        let cutoff = f64::EPSILON * m.max(face.fixed.len()) as f64 * most(&across) * most(&down);
+        let mut margin = 4. * cutoff;
+        // A larger margin asks for more, so it may cover the rounding.
+        for _ in 0..2 {
+            let diagonal = (0..n + m).map(|i| (i, i, if i < n { margin } else { 1. }));
+            let slopes = slopes.iter().map(|&(i, k, g)| (n + i, k, g));
+            let entries = slopes.chain(diagonal);
+            let Some(f) = inertia::factor(n + m, entries, || self.remaining() == 0.) else {
+                return false;
+            };
+            let error = most(&f.error);
+            if f.negative != n {
+                return false;
+            }
+            if error < 0.25 && (margin - error) * (1. - error) > cutoff {
+                return true;
+            }
+            margin = margin.max(8. * error);
+        }
+        false
+    }
+
     /// Whether the equations leave no other point near the candidate.
     /// False only means that this proof does not apply.
     fn is_isolated(&self, c: &Candidate, face: &Face) -> bool {
@@ -389,6 +449,14 @@ mod tests {
 
     /// The verdict at the levels that the source gives.
     fn proven(source: &str) -> Option<bool> {
+        at_levels(source, |system, c, _, face| system.is_isolated(c, face))
+    }
+
+    /// The answer of a check at the levels that the source gives.
+    fn at_levels(
+        source: &str,
+        check: impl Fn(&System, &Candidate, &Primal, &Face) -> bool,
+    ) -> Option<bool> {
         if !opengams_native::precise::available() {
             return None;
         }
@@ -421,7 +489,7 @@ mod tests {
             regularization: 0.,
         };
         let face = system.face(&c, &at);
-        Some(system.is_isolated(&c, &face))
+        Some(check(&system, &c, &at, &face))
     }
 
     #[test]
@@ -436,6 +504,35 @@ mod tests {
         ] {
             let source = format!("scalar none/0/; {two} {rest}");
             assert_ne!(proven(&source), Some(false), "{rest}");
+        }
+    }
+
+    #[test]
+    fn only_equations_that_leave_no_direction_replace_the_curvature() {
+        // Each x depends on all the others, as the prices of a CGE model.
+        for (rest, determined) in [
+            ("b.. y=e=sqr(x('1'))", true),
+            // One equation too many that agrees.
+            ("b.. y=e=sqr(x('1')); c.. 2*y=e=2*sqr(x('1'))", true),
+            // An inequality does not hold y, even with no room left.
+            ("b.. y=l=sqr(x('1'))", false),
+            // A slope of zero at the solution, and one close to it. The
+            // dense check finds a direction in both.
+            ("b.. sqr(y-1)=e=0", false),
+            ("b.. sqr(y-1)=e=0; y.l=1+1e-7", false),
+            // Almost the equation of another column.
+            ("b.. (1+1e-9)*x('1')+y=e=2+1e-9; c.. x('1')+y=e=2", true),
+            ("b.. x('1')*y=e=y; c.. sqr(x('1'))*y=e=y", false),
+        ] {
+            let more = if rest.contains("c..") { ",c" } else { "" };
+            let source = format!(
+                "set i/1*60/; alias(i,j); variables z,y,x(i); equations o,a(i),b{more};
+                 x.l(i)=1; y.l=1; o.. z=e=0; a(i).. x(i)=e=sum(j,sqr(x(j)))/240+0.75; {rest}"
+            );
+            let found = at_levels(&source, |system, c, at, face| {
+                system.is_determined(c, at, face)
+            });
+            assert_eq!(found.unwrap_or(determined), determined, "{rest}");
         }
     }
 
