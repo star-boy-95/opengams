@@ -287,6 +287,8 @@ pub(super) struct Found {
     pub candidate: Candidate,
     /// The size of the last step in each column, which is only rounding.
     pub noise: Vec<f64>,
+    /// What counts as large for a level of 0.
+    pub room: Vec<f64>,
     pub iterations: i32,
 }
 
@@ -384,10 +386,7 @@ impl Search<'_> {
     /// solver takes what is below its absolute tolerance for feasible.
     fn tighten(&mut self, at: &Point) -> bool {
         let problem = &self.system.problem;
-        let mut size = vec![0f64; self.tight.len()];
-        for (&[i, j], g) in problem.jacobian.iter().zip(&at.jacobian) {
-            size[i as usize] += (g * at.x[j as usize]).abs();
-        }
+        let size = terms(&problem.jacobian, &at.jacobian, &at.x, self.tight.len());
         // The change of the value that is wanted.
         let wanted: Vec<_> = (0..self.tight.len())
             .map(|i| {
@@ -775,6 +774,9 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
         .collect()
     };
     let zero = |v: &f64, zero: f64| if *v == 0. { zero } else { *v };
+    let pattern = &search.system.problem.jacobian;
+    let size = terms(pattern, &at.jacobian, &at.x, at.values.len());
+    let room = room(pattern, &at.jacobian, &size, n);
     let multipliers = at.prices.iter().map(|m| zero(m, -sign * 0.)).collect();
     Some(Found {
         candidate: Candidate {
@@ -787,6 +789,7 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
             regularization: 0.,
         },
         noise,
+        room,
         iterations: system.iterations,
     })
 }
@@ -866,6 +869,28 @@ fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, asked: Asked, seconds: f6
     matches!(verdict, Ok((2, 1, _))) && !flat && far <= SAME && stated(p, s, &c.primal)
 }
 
+/// The size of every row: its slopes times the levels.
+fn terms(pattern: &[[i32; 2]], slopes: &[f64], x: &[f64], rows: usize) -> Vec<f64> {
+    let mut size = vec![0f64; rows];
+    for (&[i, j], v) in pattern.iter().zip(slopes) {
+        size[i as usize] += (v * x[j as usize]).abs();
+    }
+    size
+}
+
+/// A level of 0 has no size. A change of it counts where it is as large as
+/// the other terms of its rows.
+fn room(pattern: &[[i32; 2]], slopes: &[f64], size: &[f64], columns: usize) -> Vec<f64> {
+    let mut room = vec![f64::INFINITY; columns];
+    for (&[i, j], v) in pattern.iter().zip(slopes) {
+        let (size, j) = (size[i as usize], j as usize);
+        if *v != 0. && size > 0. {
+            room[j] = room[j].min(size / v.abs());
+        }
+    }
+    room
+}
+
 /// The model with every column counted in its own unit and every row by the
 /// size of its terms. The factor of every equation or inequality is there
 /// as well. With powers of two it is the same model, not only nearly.
@@ -881,22 +906,15 @@ fn own(p: &Problem, s: &Solve, x: &[f64], small: bool) -> Option<(Problem, Vec<f
     if !system.graph.jacobian(x, &mut slopes) {
         return None;
     }
-    let slopes = || system.problem.jacobian.iter().zip(&slopes);
-    let mut size = vec![0f64; system.problem.row_lower.len()];
-    for (&[i, j], v) in slopes() {
-        size[i as usize] += (v * x[j as usize]).abs();
-    }
-    // A level of 0 has no size. A change of it counts where it is as large
-    // as the other terms of its rows.
+    let size = terms(
+        &system.problem.jacobian,
+        &slopes,
+        x,
+        system.problem.row_lower.len(),
+    );
     let mut unit: Vec<_> = x.iter().map(|x| x.abs()).collect();
     if small {
-        let mut room = vec![f64::INFINITY; x.len()];
-        for (&[i, j], v) in slopes() {
-            let (size, j) = (size[i as usize], j as usize);
-            if *v != 0. && size > 0. {
-                room[j] = room[j].min(size / v.abs());
-            }
-        }
+        let room = room(&system.problem.jacobian, &slopes, &size, x.len());
         for (u, room) in unit.iter_mut().zip(room) {
             if *u == 0. {
                 *u = room;
@@ -1187,10 +1205,15 @@ fn nearest(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> (Solution, 
         .skip(1)
         .fold(0f64, |a, x| a.max(x.abs()));
     let each = found.candidate.primal.iter().zip(&first.primal);
-    let same = each.zip(&found.noise).skip(1).all(|((new, old), noise)| {
+    let zeros = found.noise.iter().zip(&found.room);
+    let same = each.zip(zeros).skip(1).all(|((new, old), (noise, room))| {
         // A quantity that is 0 up to rounding has no size of its own.
         let zero = new.abs() <= 10. * noise;
-        let unit = if zero { size } else { new.abs().max(old.abs()) };
+        let unit = if zero {
+            size.min(*room)
+        } else {
+            new.abs().max(old.abs())
+        };
         (new - old).abs() <= SAME * unit
     });
     if same {
