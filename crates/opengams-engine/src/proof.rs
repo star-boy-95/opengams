@@ -597,6 +597,12 @@ pub fn slopes(steps: &[Step]) -> Option<Vec<(usize, f64)>> {
         .collect()
 }
 
+/// The constant of an affine expression, rounded from its exact value.
+#[cfg(feature = "native")]
+pub fn constant(steps: &[Step]) -> Option<f64> {
+    outward_pair(&Exact::rebuild(steps)?.offset).map(|[lo, _]| lo)
+}
+
 /// Every operation in an exactly reconstructed affine expression is
 /// defined for all finite inputs, including any removed column. No
 /// particular value is being substituted for that column here.

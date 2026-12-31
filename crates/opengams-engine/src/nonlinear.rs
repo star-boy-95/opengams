@@ -3,6 +3,7 @@
 mod automatic;
 pub(crate) mod complementarity;
 mod constant;
+mod dependent;
 mod local;
 pub(crate) mod newton;
 mod primal;
@@ -732,6 +733,18 @@ pub fn solve(
         return Ok(result);
     }
     let left = || limit - started.elapsed().as_secs_f64();
+    let apart = s.kind != "cns" && dependent::wanted(p, &result);
+    let early = apart && dependent::affordable(p, &result);
+    let mut spare = None;
+    if early {
+        spare = dependent::again(p, s, targets, &mut result, 0.25 * left())?;
+        if spare
+            .as_ref()
+            .is_some_and(|c| dependent::bowl(p, s, &c.primal))
+        {
+            result = spare.take().unwrap_or(result);
+        }
+    }
     if automatic
         && s.kind != "cns"
         && result.solver == "ipopt"
@@ -752,12 +765,24 @@ pub fn solve(
             result = search.retry(result)?;
         }
     }
-    if s.kind != "cns"
+    let small = s.kind != "cns"
         && p.cols.len() <= 16
         && p.rows.len() <= local::SMALL
-        && crate::proof::constant_objective(p).is_none()
-    {
+        && crate::proof::constant_objective(p).is_none();
+    if small {
         result = crate::auglag::refined(p, s, result, left());
+    }
+    if apart && !matches!(result.model_status, 1..=4) {
+        if !early {
+            spare = dependent::again(p, s, targets, &mut result, left())?;
+        }
+        if small {
+            spare = spare.map(|c| crate::auglag::refined(p, s, c, left()));
+        }
+        if let Some(mut found) = spare.filter(|c| c.model_status == 2) {
+            found.iterations = found.iterations.max(result.iterations);
+            result = found;
+        }
     }
     if !stops_early(p) {
         separable::refute(p, s, &mut result, left());
@@ -1082,6 +1107,62 @@ mod tests {
         assert_eq!(out["solves"][0]["solve_status_code"], 6, "{out}");
         assert_eq!(out["solves"][0]["message"], TOO_FEW);
     }
+    #[test]
+    fn dependent_balances_do_not_leave_the_optimum_to_rounding() {
+        if !ipopt::available() || !opengams_native::precise::available() {
+            return;
+        }
+        // Which of these tables IPOPT leaves at a wrong point, with prices
+        // near 1e14, depends on the processor. Each processor had some.
+        let solve = |data: &str| {
+            let source = format!(
+                "set i /agr,ind,food,good,va,hh/, act(i) /agr,ind/; alias(i,j);
+                table t(i,i)
+                       agr  ind  food  good  va   hh
+                agr              60
+                ind                    92
+                food   8    10                    45
+                good   12   30                    48
+                va     41   49
+                hh                           93;
+                {data} parameters total(i),share(i,j); set c(i,j); c(i,j)$t(i,j)=yes;
+                total(j)=sum(i,t(i,j)); share(i,j)$(act(j) and t(i,j))=t(i,j)/total(j);
+                variables x(i,j),a(i,j),y(i),e(i,j),z; equations shr(i,j),flow(i,j),col(j),row(i),gdp,cons,obj;
+                shr(c(i,j))$act(j).. a(i,j)=e=share(i,j)+e(i,j);
+                flow(c(i,j)).. x(i,j)=e=a(i,j)*y(j)$act(j)+(t(i,j)+e(i,j))$(not act(j));
+                col(j).. y(j)=e=sum(c(i,j),x(i,j)); row(i).. y(i)=e=sum(c(i,j),x(i,j));
+                gdp.. x('va','agr')+x('va','ind')=e=90; cons.. x('food','hh')+x('good','hh')=e=90;
+                obj.. z=e=sum(c(i,j),sqr(e(i,j)/(share(i,j)$act(j)+t(i,j)$(not act(j)))));
+                x.l(c)=t(c); a.l(i,j)=share(i,j); y.l(i)=total(i); y.lo(i)=1;
+                model m/all/; m.holdfixed=1; option nlp=ipopt; solve m using nlp min z;"
+            );
+            run(&Job {
+                source,
+                ..Default::default()
+            })
+        };
+        for data in [0, 4, 5, 8, 10, 26, 31, 57].map(|seed| match seed {
+            0 => String::new(),
+            _ => format!("option seed={seed}; t(i,j)$t(i,j)=round(t(i,j)*uniform(0.8,1.25),1);"),
+        }) {
+            let out = solve(&data);
+            let result = &out["solves"][0];
+            assert_eq!(result["model_status"], 2, "{data} {out}");
+            assert_eq!(result["solve_status"], 1);
+            let prices = result["duals"].as_array().unwrap();
+            assert!(
+                prices
+                    .iter()
+                    .all(|v| v.as_f64().is_none_or(|v| v.abs() < 1e4)),
+                "{prices:?}"
+            );
+            if data.is_empty() {
+                let z = result["objective"].as_f64().unwrap();
+                assert!((z - 0.004609261388874).abs() < 1e-10, "{z}");
+            }
+        }
+    }
+
     #[test]
     fn vanishing_step_in_an_ill_scaled_valley_keeps_the_iterate_without_approval() {
         if !ipopt::available() {
