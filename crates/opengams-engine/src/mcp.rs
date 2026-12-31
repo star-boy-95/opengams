@@ -139,6 +139,7 @@ fn finish(p: &Problem, s: &Solve, x: Vec<f64>, status: u8, iterations: i32) -> R
         model_status,
         solve_status,
         iterations,
+        refined: at.refined(),
         primal: at.x,
         reduced,
         levels,
@@ -243,15 +244,27 @@ pub(crate) fn search(p: &Problem, s: &Solve, requested: &str) -> Result<Solution
         .flatten();
     // The searches before this one do not take from its time.
     let budget = Budget::new(if fallback { 0.5 * seconds } else { seconds }, limit);
-    let result = general(p, s, x, started, budget, (direct, fallback));
+    let result = if let Some((found, _)) = &root {
+        let refined = !certificate::solved(p, found);
+        let (most, share) = crate::nonlinear::newton::enough(refined);
+        let budget = Budget::new((0.5 * seconds).min(share * seconds), limit.min(most));
+        let mut brief = p.clone();
+        let steps = f64::from(budget.limit);
+        brief.options.insert("iterlim".into(), steps);
+        let until = started.elapsed().as_secs_f64() + share * seconds;
+        brief.options.insert("reslim".into(), until.min(seconds));
+        general(&brief, s, x, started, budget, (direct, fallback))
+    } else {
+        general(p, s, x, started, budget, (direct, fallback))
+    };
+    let Some((root, steps)) = root else {
+        return result;
+    };
     // With several solutions, the one of the general search stands. Newton's
     // steps ignore the bounds, so they can pass it by.
     if result.as_ref().is_ok_and(|first| first.model_status == 1) {
         return result;
     }
-    let Some((root, steps)) = root else {
-        return result;
-    };
     let mut result = finish(p, s, root, 1, steps)?;
     result.message = crate::nonlinear::newton::message(steps);
     if direct {
@@ -424,6 +437,26 @@ mod tests {
                 assert!((a - b).abs() < 1e-6, "{quantities:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_solution_of_newton_ends_the_search_long_before_the_time_limit() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        // The other solvers find no solution, and went on for a minute.
+        let started = std::time::Instant::now();
+        let source = "set t /1*170/; variables x(t),p(t),i(t); equations is(t),pc(t),rule(t);
+             i.lo(t)=0; i.l(t)=0.01; option reslim=300;
+             is(t).. x(t) =e= x(t+1)-(i(t)-p(t+1)-0.01+0.035*0.8**(ord(t)-1))/1.5;
+             pc(t).. p(t) =e= 0.99*p(t+1)+0.12*x(t); rule(t).. i(t) =g= 0.01+1.6*p(t)+0.125*x(t);
+             model nk /is.x,pc.p,rule.i/; solve nk using mcp;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        assert_eq!(out["solves"][0]["model_status"], 1, "{out}");
+        assert!(started.elapsed().as_secs() < 150);
     }
 
     #[test]

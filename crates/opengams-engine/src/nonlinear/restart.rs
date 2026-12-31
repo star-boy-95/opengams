@@ -53,10 +53,18 @@ pub(crate) fn solve_with_restarts(
     let newton = super::newton::attempt(p, s);
     let seconds = p.options.get("reslim").copied().unwrap_or(60.);
     let used = started.elapsed().as_secs_f64();
-    let result = if used > 0.01 * seconds {
+    let steps = p.options.get("iterlim").copied().unwrap_or(100_000.);
+    let enough = newton.solution.as_ref();
+    let enough = enough.map(|found| super::newton::enough(found.refined));
+    let result = if enough.is_some() || used > 0.01 * seconds {
         let mut rest = p.clone();
-        rest.options
-            .insert("reslim".into(), (seconds - used).max(0.));
+        let mut left = (seconds - used).max(0.);
+        if let Some((most, share)) = enough {
+            left = left.min(share * seconds);
+            let steps = steps.min(f64::from(most));
+            rest.options.insert("iterlim".into(), steps);
+        }
+        rest.options.insert("reslim".into(), left);
         general(&rest, s, second, targets)
     } else {
         general(p, s, second, targets)

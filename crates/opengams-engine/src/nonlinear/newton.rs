@@ -662,6 +662,14 @@ pub(crate) fn moved(new: &[f64], old: &[f64]) -> bool {
     new.iter().zip(old).any(moved)
 }
 
+/// Steps, and the share of the time limit, for the general solvers to find a
+/// solution of their own if there is one from here. They mostly need less
+/// than twenty steps. Where the levels miss the solution by rounding, they
+/// can come to it without noticing, and search on.
+pub(crate) fn enough(refined: bool) -> (i32, f64) {
+    if refined { (100, 0.1) } else { (1000, 1.) }
+}
+
 /// What the report says about a solution from here.
 pub(crate) fn message(steps: i32) -> String {
     match steps {
@@ -767,6 +775,7 @@ fn root_of_system(p: &Problem, at: Between, steps: i32) -> Solution {
         solve_status: 1,
         iterations: steps,
         levels: at.levels(p),
+        refined: at.refined(),
         primal: at.x,
         message: message(steps),
         ..Default::default()

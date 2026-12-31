@@ -207,6 +207,7 @@ pub(crate) fn builtin(p: &Problem, s: &Solve, remaining: Option<(i32, f64)>) -> 
         if let Some(at) = at {
             (result.model_status, result.solve_status) = (16, 1);
             result.levels = at.levels(p);
+            result.refined = at.refined();
             result.primal = at.x;
             return Ok(result);
         }
@@ -238,6 +239,7 @@ pub(super) fn finish(
             solve_status: 1,
             iterations: session.iterations,
             levels: at.levels(p),
+            refined: at.refined(),
             primal: at.x,
             ..Default::default()
         });

@@ -54,6 +54,9 @@ pub struct Solution {
     pub duals: Vec<f64>,
     pub iterations: i32,
     pub nodes: i64,
+    /// The levels miss the equations by their own rounding, and only a
+    /// solution with more digits beside them confirms them.
+    pub refined: bool,
 }
 
 impl Solution {
