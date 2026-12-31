@@ -282,7 +282,7 @@ pub(super) struct Found {
     pub candidate: Candidate,
     /// The size of the last step in each column, which is only rounding.
     pub noise: Vec<f64>,
-    pub rounds: usize,
+    pub iterations: i32,
 }
 
 impl Search<'_> {
@@ -414,13 +414,14 @@ impl Search<'_> {
 
     /// Newton's method from the point, with a change of what is held when
     /// a bound is in the way or a price has the wrong sign.
-    fn follow(&mut self, x: Vec<f64>, prices: Vec<f64>) -> Option<(Point, Vec<f64>, usize)> {
+    fn follow(&mut self, x: Vec<f64>, prices: Vec<f64>) -> Option<(Point, Vec<f64>)> {
         let mut at = self.on_bounds(x, prices)?;
         let mut last = f64::INFINITY;
-        for round in 0..ROUNDS {
-            if self.system.remaining() == 0. {
+        for _ in 0..ROUNDS {
+            if self.system.remaining() == 0. || !self.system.steps_left() {
                 return None;
             }
+            self.system.iterations += 1;
             let k = self.matrix(&at)?;
             let factors = k.factor(|| self.system.remaining() == 0.)?;
             let step = k.solve(&factors, &self.misfit(&at, &k))?;
@@ -454,7 +455,7 @@ impl Search<'_> {
                 for (q, &j) in k.columns.iter().enumerate() {
                     left[j] = step[q].abs().max(noise[q]) * k.scale[q];
                 }
-                return Some((at, left, round));
+                return Some((at, left));
             }
             let mut dx = vec![0.; at.x.len()];
             let mut dm = vec![0.; at.prices.len()];
@@ -596,7 +597,7 @@ fn again(
         return None;
     }
     let mut options = system.limit;
-    options.iterations = AGAIN.min(options.iterations);
+    options.iterations = AGAIN.min(options.iterations.saturating_sub(system.iterations));
     options.seconds = system.remaining();
     options.bound_relax = 0.;
     let slopes = own.jacobian.iter();
@@ -614,6 +615,7 @@ fn again(
         row: &row,
     };
     let mut c = problem.solve(&start, &mut scaled, options).ok()?;
+    system.iterations = system.iterations.saturating_add(c.iterations);
     if !matches!(c.status, 0 | 1) {
         return None;
     }
@@ -631,7 +633,7 @@ fn again(
 
 impl Search<'_> {
     /// The optimum that Newton's method finds from the candidate.
-    fn from(&mut self, c: &Candidate) -> Option<(Point, Vec<f64>, usize)> {
+    fn from(&mut self, c: &Candidate) -> Option<(Point, Vec<f64>)> {
         let problem = &self.system.problem;
         let fixed = |(lo, up): (&f64, &f64)| (lo == up).then_some(true);
         self.held = problem
@@ -655,6 +657,13 @@ impl Search<'_> {
     }
 }
 
+impl System {
+    /// The limit of the user counts all searches together.
+    fn steps_left(&self) -> bool {
+        self.iterations < self.limit.iterations
+    }
+}
+
 /// The optimum next to a point that a solver reports.
 fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Found> {
     let n = p.cols.len();
@@ -663,6 +672,7 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
     }
     let mut system = System::new(p, s).ok()?;
     system.limit.seconds = seconds;
+    system.iterations = claim.iterations;
     let mut from = local::reported(p, s, claim);
     let given = (claim.reduced.len(), claim.duals.len()) == (n, p.rows.len());
     let mut prices = claim.reduced.iter().chain(&claim.duals);
@@ -690,7 +700,7 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
         let c = again(search.system, &from.primal, &search.unit, search.definition)?;
         end = search.from(&c);
     }
-    let (at, noise, rounds) = end?;
+    let (at, noise) = end?;
     let price = |side: f64| -> Vec<f64> {
         let each = search.held.iter().zip(&at.slopes);
         each.map(|(held, z)| {
@@ -713,7 +723,7 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
             regularization: 0.,
         },
         noise,
-        rounds,
+        iterations: system.iterations,
     })
 }
 
@@ -862,6 +872,7 @@ fn withheld(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
     let left = || seconds - started.elapsed().as_secs_f64();
     let initial = Solution {
         primal: p.cols.iter().map(|v| v.initial).collect(),
+        iterations: first.iterations,
         ..Default::default()
     };
     for claim in [&first, &initial] {
@@ -871,7 +882,7 @@ fn withheld(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
         let Some(found) = beside(p, s, claim, left()) else {
             continue;
         };
-        if let Some(mut better) = confirmed(p, s, found, first.iterations, left()) {
+        if let Some(mut better) = confirmed(p, s, found, left()) {
             better.solver = first.solver.clone();
             return better;
         }
@@ -880,7 +891,7 @@ fn withheld(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
 }
 
 /// The solution at a point of the search, if every check agrees.
-fn confirmed(p: &Problem, s: &Solve, found: Found, before: i32, seconds: f64) -> Option<Solution> {
+fn confirmed(p: &Problem, s: &Solve, found: Found, seconds: f64) -> Option<Solution> {
     let mut system = System::new(p, s).ok()?;
     system.limit.seconds = seconds;
     let mut c = found.candidate;
@@ -902,8 +913,7 @@ fn confirmed(p: &Problem, s: &Solve, found: Found, before: i32, seconds: f64) ->
             super::levels(p, &c.primal)
         }
     };
-    let steps = before.saturating_add(found.rounds as i32);
-    let better = super::solution(p, s, c, (2, 1), levels, steps).ok()?;
+    let better = super::solution(p, s, c, (2, 1), levels, found.iterations).ok()?;
     super::quadratic::supports(p, &better).then_some(better)
 }
 
@@ -927,11 +937,178 @@ fn nearest(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> (Solution, 
     if same {
         return (first, true);
     }
-    let Some(mut better) = confirmed(p, s, found, first.iterations, seconds) else {
+    let Some(mut better) = confirmed(p, s, found, seconds) else {
         return (first, false);
     };
     better.solver = first.solver.clone();
     better.message = first.message.clone();
     better.degenerate = first.degenerate;
     (better, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Job, run};
+    use serde_json::Value;
+
+    fn solve(source: &str) -> Option<Value> {
+        let ready = opengams_native::nonlinear::available();
+        if !ready || !opengams_native::precise::available() {
+            return None;
+        }
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        assert!(out["solves"][0].is_object(), "{out}");
+        Some(out["solves"][0].clone())
+    }
+
+    fn levels(solve: &Value) -> Vec<f64> {
+        let each = solve["primal"].as_array().unwrap().iter();
+        each.map(|v| v.as_f64().unwrap_or(0.)).collect()
+    }
+
+    /// The objective is right far earlier than the quantities.
+    #[test]
+    fn a_choice_of_inputs_does_not_depend_on_the_unit() {
+        for unit in [1e-8, 1e-4, 1., 1e4, 1e8] {
+            for solver in ["ipopt", "auglag"] {
+                let source = format!(
+                    "Set i/1*3/; Parameters a(i)/1 0.2,2 0.3,3 0.5/, p(i)/1 1,2 2,3 4/;
+                     Positive Variable x(i); Variable z; Equations o,b;
+                     o.. z =e= sum(i, p(i)*x(i));
+                     b.. prod(i, x(i)**a(i)) =e= {unit:e};
+                     x.lo(i) = {unit:e}*1e-3; x.l(i) = {unit:e};
+                     Model m/all/; option nlp={solver}; Solve m using nlp minimizing z;"
+                );
+                let Some(s) = solve(&source) else { return };
+                assert_eq!(s["model_status"], 2, "{unit:e} {solver}: {s}");
+                // Every input costs its share a(i) of the total.
+                let x = levels(&s);
+                for (j, (a, p)) in [(0.2, 1.), (0.3, 2.), (0.5, 4.)].into_iter().enumerate() {
+                    let share = p * x[j + 1] / x[0];
+                    assert!((share / a - 1.).abs() < 1e-6, "{unit:e} {solver}: {x:?}");
+                }
+            }
+        }
+    }
+
+    /// The last periods weigh 1e-4 of the first and less, but a chart
+    /// shows them all.
+    #[test]
+    fn late_periods_of_a_consumption_plan_are_as_right_as_early_ones() {
+        for (wealth, scale) in [(100., 1.), (1e6, 1.), (1e-3, 1.), (100., 1e-8), (100., 1e8)] {
+            let source = format!(
+                "Set t/1*80/; Positive Variable c(t); Variable w; Equations o,b;
+                 o.. w =e= {scale:e}*sum(t, 0.9**(ord(t)-1)*c(t)**(-1))/(-1);
+                 b.. sum(t, c(t)*1.02**(1-ord(t))) =e= {wealth:e};
+                 c.lo(t) = {wealth:e}*1e-9; c.l(t) = {wealth:e}/80;
+                 Model m/all/; Solve m using nlp maximizing w;"
+            );
+            let Some(s) = solve(&source) else { return };
+            assert_eq!(s["model_status"], 2, "{wealth:e} {scale:e}: {s}");
+            // c(t+1)/c(t) = sqrt(0.9*1.02) everywhere.
+            let c = levels(&s);
+            let growth = (0.9f64 * 1.02).sqrt();
+            for pair in c[1..].windows(2) {
+                let error = pair[1] / pair[0] / growth - 1.;
+                assert!(error.abs() < 1e-7, "{wealth:e} {scale:e}: {pair:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn least_squares_with_incomes_in_single_units_has_a_verdict() {
+        let source = "Set i/1*6/; Parameter y(i)/1 112,2 118,3 131,4 139,5 152,6 158/;
+            Variables a,b,s; Equation o;
+            o.. s =e= sum(i, sqr(y(i)*1e6 - a - b*ord(i)*10));
+            Model m/all/; Solve m using nlp minimizing s;";
+        let Some(s) = solve(source) else { return };
+        assert_eq!(s["model_status"], 2, "{s}");
+        let x = levels(&s);
+        let slope = 34e6 / 35.;
+        assert!((x[2] / slope - 1.).abs() < 1e-9, "{x:?}");
+        assert!((x[1] / 1.01e8 - 1.).abs() < 1e-9, "{x:?}");
+    }
+
+    /// A row other than that of the objective keeps its tolerance.
+    #[test]
+    fn a_large_constraint_may_not_miss_by_its_last_digits() {
+        let source = "Variables x,y,z; Equations o,c;
+            o.. z =e= sqr(x-1) + sqr(y-1);
+            c.. 1e13*sqr(x) + y =e= 1e13*sqr(x) + 2 + 1e-5;
+            Model m/all/; option reslim=2; Solve m using nlp minimizing z;";
+        let Some(s) = solve(source) else { return };
+        if s["model_status"] == 2 {
+            assert!((levels(&s)[2] - 2.00001).abs() < 1e-6, "{s}");
+        }
+    }
+
+    #[test]
+    fn a_log_likelihood_is_solved_from_an_ordinary_start() {
+        // The four groups are fitted exactly by the two parameters.
+        let source = "Set i/1*60/; Parameters x(i),y(i);
+            x(i) = 1$(ord(i) > 30); y(i) = 1$(mod(ord(i),10) < 3 + 4*x(i));
+            Variables a,b,q(i),z; Equations e(i),o;
+            e(i).. q(i) =e= a + b*x(i);
+            o.. z =e= sum(i, y(i)*q(i) - log(1 + exp(q(i))));
+            Model m/all/; Solve m using nlp maximizing z;";
+        let Some(s) = solve(source) else { return };
+        assert_eq!(s["model_status"], 2, "{s}");
+        let columns = s["columns"].as_array().unwrap();
+        let at = |name: &str| columns.iter().position(|c| c[0] == name).unwrap();
+        let x = levels(&s);
+        let odds = (3f64 / 7.).ln();
+        assert!((x[at("a")] - odds).abs() < 1e-8, "{s}");
+        assert!((x[at("b")] + 2. * odds).abs() < 1e-8, "{s}");
+    }
+
+    #[test]
+    fn a_saddle_in_large_units_is_no_optimum() {
+        let source = "Variables x,y,z; Equation o;
+            o.. z =e= 1e6*sqr(x/1e6) - 1e6*sqr(y/1e6) + 1e9;
+            x.lo=-1e9; x.up=1e9; y.lo=-1e9; y.up=1e9; x.l=5e5; y.l=0;
+            Model m/all/; option nlp=ipopt; Solve m using nlp minimizing z;";
+        let Some(s) = solve(source) else { return };
+        if s["model_status"] == 2 {
+            assert!(levels(&s)[2].abs() > 9e8, "{s}");
+        }
+    }
+
+    #[test]
+    fn a_constant_objective_does_not_excuse_a_rough_point() {
+        for solver in ["ipopt", "auglag"] {
+            let source = format!(
+                "Variables v,y,o,z; Equations a,b,c,d;
+                 v.lo=1e-12; v.l=5e-9; y.lo=1e-9; y.l=1.2; o.l=3;
+                 a.. v =e= 4e-9*y**0.6; b.. v*y =e= 4e-9;
+                 c.. sqr(o-2)*sqr(o-2) =e= 0; d.. z =e= 1;
+                 Model m/all/; option nlp={solver}; Solve m using nlp minimizing z;"
+            );
+            let Some(s) = solve(&source) else { return };
+            // The other solver ends at o = 2.004, which is no answer.
+            if s["model_status"] != 2 {
+                assert_eq!((solver, &s["model_status"]), ("ipopt", &7.into()), "{s}");
+                continue;
+            }
+            let columns = s["columns"].as_array().unwrap();
+            let at = |name: &str| columns.iter().position(|c| c[0] == name).unwrap();
+            let x = levels(&s);
+            assert!((x[at("v")] / 4e-9 - 1.).abs() < 1e-7, "{solver}: {s}");
+            assert!((x[at("y")] - 1.).abs() < 1e-7, "{solver}: {s}");
+            assert!((x[at("o")] - 2.).abs() < 1e-3, "{solver}: {s}");
+        }
+    }
+
+    #[test]
+    fn the_limit_on_iterations_counts_every_search() {
+        let source = "Positive Variables c1,c2; Variable u; Equations o,b;
+            o.. u =e= c1**(-2)/(-2) + c2**(-2)/(-2); b.. c1 + c2 =e= 1e5;
+            c1.lo=10; c2.lo=10; c1.l=20; c2.l=99980; option iterlim=5;
+            Model m/all/; Solve m using nlp maximizing u;";
+        let Some(s) = solve(source) else { return };
+        assert_ne!(s["model_status"], 2, "{s}");
+        assert_eq!(s["solve_status"], 2, "{s}");
+    }
 }
