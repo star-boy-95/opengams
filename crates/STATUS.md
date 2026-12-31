@@ -399,7 +399,7 @@ engine does not have them.
   is refined after the solver stops. If an equation is still wrong by more than
   1e-3 of its own terms, there is no verdict. A larger term in the same row can
   hide the error. An NLP with an objective is covered as well, including its
-  inequalities (`newton::violated`), unless `exact.rs` confirms the point.
+  inequalities (`newton::unmet`), unless `exact.rs` confirms the point.
   Users are told in `docs/FEATURE_SUPPORT.md`.
 - **Integer models** (`integer_verdict` in `certificate.rs`). If the own proof
   of a small model fails with the default gap, the result is an integer

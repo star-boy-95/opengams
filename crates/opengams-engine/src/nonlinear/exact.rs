@@ -1031,9 +1031,12 @@ pub(super) fn refined(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> 
     };
     // A row that only defines the objective may miss a value near 0.
     let defines = |r: &crate::generate::Row| fixed.is_none() && r.folded.contains(&Step::Column(0));
-    let mut equations = p.rows.iter().filter(|r| r.sense == "e" && !defines(r));
-    let mut rough = |x: &[f64]| newton::rough(p, x, &mut equations) || newton::violated(p, x);
-    if !confirmed && rough(&found.primal) {
+    let x = &found.primal;
+    let equations = p.rows.iter().filter(|r| r.sense == "e");
+    let others = p.rows.iter().filter(|r| r.sense != "n" && !defines(r));
+    let rough = !confirmed
+        && (fixed.is_some() && newton::rough(p, x, equations) || newton::unmet(p, x, others));
+    if rough {
         (found.model_status, found.solve_status) = (7, 4);
         found.message = newton::ROUGH.into();
     }

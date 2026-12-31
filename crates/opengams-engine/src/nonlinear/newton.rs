@@ -479,14 +479,30 @@ pub(crate) fn rough<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &
             .any(|r| misses(p, r, x, |[lo, hi]| hi.max(-lo)))
 }
 
-/// The same for inequalities, which only miss on one side.
-pub(crate) fn violated(p: &Problem, x: &[f64]) -> bool {
-    coarse(p, x)
-        && p.rows.iter().any(|r| match r.sense {
-            "l" => misses(p, r, x, |[_, hi]| hi),
-            "g" => misses(p, r, x, |[lo, _]| -lo),
-            _ => false,
+/// The same for a model with an objective, with its inequalities. A row
+/// counts only if it asks for something of that size: a constant or a fixed
+/// level. The noise around 0 in `x =g= 0` is all of its terms, but no error.
+pub(crate) fn unmet<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &'a Row>) -> bool {
+    let asked = |r: &Row| {
+        r.evaluate(x).map_or(0., |at| {
+            let free = |j: usize| p.cols[j].lo != p.cols[j].up;
+            let terms = at.gradient.iter().filter(|(j, _)| free(**j));
+            let terms = terms.map(|(&j, g)| -g * x[j]);
+            sum(terms.chain([at.value])).abs()
         })
+    };
+    let missed = |r: &Row| {
+        let side = |[lo, hi]: [f64; 2]| match r.sense {
+            "l" => hi,
+            "g" => -lo,
+            _ => hi.max(-lo),
+        };
+        misses(p, r, x, |range| {
+            let misfit = side(range);
+            if misfit <= 10. * asked(r) { misfit } else { 0. }
+        })
+    };
+    coarse(p, x) && rows.into_iter().any(missed)
 }
 
 fn misses(p: &Problem, r: &Row, x: &[f64], misfit: impl Fn([f64; 2]) -> f64) -> bool {
