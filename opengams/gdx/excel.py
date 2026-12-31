@@ -466,6 +466,7 @@ class _Formulas:
 
     def __init__(self, sheets: dict[str, tuple[dict, dict]]) -> None:
         self.sheets = {k.lower(): v for k, v in sheets.items()}  # lower-case sheet name -> values, formulas
+        self.failures: dict[tuple, str] = {}
         self.done: dict[tuple, Any] = {}  # (sheet, row, column) -> value, or _Unknown
 
     def compute(self, sheet: str, cell: tuple[int, int]) -> Any:
@@ -505,6 +506,7 @@ class _Formulas:
                 _log.warning("gdxxrw: formula at %s!%s evaluated to %s", here[0], _a1(*here[1:]), error)
                 self.done[here] = str(error)
             except _Unknown as exc:
+                self.failures[here] = str(exc)
                 detail = f" ({exc})" if str(exc) else ""
                 _log.warning("gdxxrw: cannot compute formula at %s!%s%s; reading as blank", here[0], _a1(*here[1:]), detail)
                 self.done[here] = _Unknown
@@ -527,7 +529,7 @@ class _Formulas:
         while pos < len(text):
             match = _FORMULA.match(text, pos)
             if not match:
-                raise _Unknown(text[pos:])
+                raise _Unknown(f"unsupported operator {text[pos]!r}")
             tokens.append(match)
             pos = match.end()
         tokens.reverse()  # consumed from the end
@@ -1351,8 +1353,16 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
         if row <= r <= end_row and col <= c <= end_col and ((r, c) in seen or r not in rows or c not in columns)
     )
     if missing:
-        notes.warn(f"{entry.name}: {len(missing)} formula cell(s) without a stored result that OpenGAMS cannot "
-                   f"compute, read as blank (open and save the workbook in Excel), first {sheet.name}!{_a1(*missing[0])}")
+        def problem(cell: tuple[int, int]) -> str:
+            reason = book._stale().failures.get((sheet.name.lower(), *cell))
+            return f"{sheet.name}!{_a1(*cell)}" + (f" ({reason})" if reason else "")
+
+        message = (f"{book.path}: {entry.name}: {len(missing)} formula cell(s) without a stored result that "
+                   f"OpenGAMS cannot compute, first {', '.join(map(problem, missing))}. "
+                   "Recalculate and save the workbook in Excel.")
+        if last_row is not None:
+            raise OpenGAMSError(f"gdxxrw: {message}")
+        notes.warn(f"{message} Uncomputed cells were read as blank.")
     if bad:
         notes.warn(f"{entry.name}: {len(bad)} row(s)/column(s) with an Excel error as label skipped, "
                    f"first at {sheet.name}!{bad[0]}")

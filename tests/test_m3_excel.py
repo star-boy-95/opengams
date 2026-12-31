@@ -496,6 +496,21 @@ class WriteTests(_Excel):
         self.assertEqual([workbook["Other"][f"B{r}"].value for r in (3, 4)], ["=A3*2", "=A4*2"])
         self.assertEqual(self.cells("out.xlsx", "Other")["B4"], 8)
 
+    def test_uncached_operator_in_an_explicit_range_stops_before_export(self):
+        from opengams import run_gams
+        from opengams.reporting.listing import generate_listing
+
+        self.book(Trade=[["a", 100], ["b", "=B1*(1+5%)"], ["c", "=B1^2"]])
+        command = "gdxxrw in.xlsx par=p rdim=1 rng=Trade!A1"
+        self.run_(command + ":B1")
+        self.assertFails(command + ":B3", "Trade!B2 .*operator '%'.*Trade!B3 .*operator .*Recalculate")
+        self.assertEqual(self.gdx("in.gdx")["p"], {("a",): 100})
+        with self.assertLogs("opengams", "WARNING") as log:
+            ctx = run_gams("$call " + command, base_dir=self.dir, allow_exec=True)
+        for text in ("\n".join(log.output), generate_listing(ctx)):
+            self.assertIn("Trade!B2 (unsupported operator '%')", text)
+            self.assertIn("Trade!B3 (unsupported operator '^')", text)
+
     def test_formula_without_result_is_reported(self) -> None:  # trap 5
         self.book(S=[["a", "=NOW()"], ["b", 2], ["=RAND()", 3]])
         out = self.run_("gdxxrw in.xlsx par=p rng=S! rdim=1")
