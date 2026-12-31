@@ -5,7 +5,7 @@ mod annual;
 mod branches;
 #[cfg(feature = "native")]
 mod prices;
-mod selection;
+pub(crate) mod selection;
 use crate::arithmetic::number;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};

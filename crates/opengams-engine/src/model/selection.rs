@@ -46,9 +46,8 @@ const LOCAL: &[&str] = &[
     "oqnlp",
     "lgo",
 ];
-/// Names that count for further model types when a program asks for them,
-/// as in the table of the GAMS solver manuals. A general `option solver`
-/// goes by the lists above.
+/// Further model types of these names, as in the table of the GAMS solver
+/// manuals.
 const NONLINEAR: &[&str] = &[
     "antigone",
     "baron",
@@ -103,11 +102,9 @@ fn proxy(name: &str, kind: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-/// A solver for this type of model that stands in for one asked for by name.
+/// A solver for this type of model that stands in for one asked for.
 fn named(name: &str, kind: &str) -> Option<&'static str> {
     proxy(name, kind).or(match kind {
-        // An explicit request for PATH also covers square systems. A
-        // general `option solver = path` still concerns MCP models only.
         "cns" if matches!(name, "path" | "pathc" | "pathnlp") => Some("auto"),
         "mcp" if name == "knitro" => Some("auto"),
         "lp" | "rmip"
@@ -140,10 +137,12 @@ pub(super) fn supports(name: &str, kind: &str) -> bool {
         _ => false,
     }
 }
-fn applies(name: &str, kind: &str) -> bool {
+/// Whether `option solver = name` concerns models of this type; an unknown
+/// name does, to be reported.
+pub(crate) fn applies(name: &str, kind: &str) -> bool {
     supports(name, kind)
-        || proxy(name, kind).is_some()
-        || ![REGISTERED, LINEAR, LOCAL, MIXED, MCP]
+        || named(name, kind).is_some()
+        || ![REGISTERED, LINEAR, LOCAL, NONLINEAR, DISCRETE, MIXED, MCP]
             .iter()
             .any(|names| names.contains(&name))
 }
@@ -174,12 +173,6 @@ impl Runtime<'_> {
             .as_deref()
             .filter(|s| !s.is_empty())
             .or_else(|| self.solver_names.get(kind).map(String::as_str))
-            .or_else(|| {
-                self.solver_names
-                    .get("solver")
-                    .map(String::as_str)
-                    .filter(|n| applies(n, kind))
-            })
             .unwrap_or("auto");
         let settings = &self.options.ipopt_tolerances;
         let host = |name: &str| {
@@ -382,12 +375,14 @@ mod tests {
     #[test]
     fn applicability_of_general_preferences() {
         assert!(!applies("cplex", "mcp"));
-        assert!(!applies("ipopt", "lp"));
+        assert!(applies("ipopt", "lp"));
+        assert!(applies("baron", "nlp"));
+        assert!(!applies("conopt", "mip"));
+        assert!(!applies("path", "nlp"));
         assert!(applies("cplexx", "lp"));
         assert_eq!(proxy("conopt4", "nlp"), Some("ipopt"));
         assert_eq!(proxy("knitro", "rminlp"), Some("auto"));
         assert_eq!(proxy("path", "mcp"), Some("auto"));
-        // By name for one type of model, but not as the general solver.
         assert_eq!(named("conopt", "lp"), Some("auto"));
         assert_eq!(proxy("conopt", "lp"), None);
         assert_eq!(named("baron", "nlp"), Some("ipopt"));

@@ -71,6 +71,12 @@ fn numeric(key: &str, v: &Setting, line: usize) -> Result<f64> {
     Ok(x)
 }
 
+/// The types of model, each with its own solver.
+const SOLVED: &[&str] = &[
+    "lp", "mip", "rmip", "nlp", "dnlp", "minlp", "qcp", "cns", "mcp", "miqcp", "rminlp", "rmiqcp",
+    "mpec", "rmpec", "emp",
+];
+
 impl Runtime<'_> {
     /// The options of the command line hold as if the program began with
     /// them. A program that goes on after another one has them already.
@@ -83,8 +89,15 @@ impl Runtime<'_> {
         else {
             return Ok(());
         };
-        for (name, value) in args {
-            if let Some(key) = crate::source::call::statement(name) {
+        let keys = |general| {
+            args.iter().filter_map(move |(name, value)| {
+                let key = crate::source::call::statement(name)?;
+                ((key == "solver") == general).then_some((key, value))
+            })
+        };
+        // The solver of a single type counts more than the general one.
+        for general in [true, false] {
+            for (key, value) in keys(general) {
                 let value = value.trim();
                 let value = if value.parse::<f64>().is_ok() {
                     Setting::Number(value.into())
@@ -95,6 +108,44 @@ impl Runtime<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The solver of the command line for one type of model. It is what
+    /// `option lp = default` goes back to.
+    fn called_solver(&self, kind: &str) -> Option<String> {
+        let args = self.options.gams_args.as_ref()?;
+        let choice = |wanted: &str| {
+            args.iter()
+                .filter(|(name, _)| {
+                    crate::source::call::statement(name).is_some_and(|key| key == wanted)
+                })
+                .map(|(_, value)| value.trim().to_ascii_lowercase())
+                .rfind(|value| value != "default")
+        };
+        choice(kind).or_else(|| {
+            choice("solver").filter(|name| crate::model::selection::applies(name, kind))
+        })
+    }
+
+    /// A general choice sets the solver of each type of model that the
+    /// solver can handle, so the last statement counts.
+    fn choose_solver(&mut self, key: &str, solver: &str) {
+        for kind in SOLVED {
+            let general = key == "solver"
+                && (solver == "default" || crate::model::selection::applies(solver, kind));
+            if key != *kind && !general {
+                continue;
+            }
+            let name = if solver == "default" {
+                self.called_solver(kind)
+            } else {
+                Some(solver.into())
+            };
+            match name {
+                Some(name) => self.solver_names.insert((*kind).into(), name),
+                None => self.solver_names.remove(*kind),
+            };
+        }
     }
 
     pub(super) fn settings(&mut self, line: usize, items: &[(String, Setting)]) -> Result<()> {
@@ -128,15 +179,9 @@ impl Runtime<'_> {
                     };
                     self.clear_symbol(&target.to_ascii_lowercase(), key, line)?;
                 }
-                "lp" | "mip" | "rmip" | "nlp" | "dnlp" | "minlp" | "qcp" | "cns" | "mcp"
-                | "miqcp" | "rminlp" | "rmiqcp" | "mpec" | "rmpec" | "emp" | "solver" => {
+                key if key == "solver" || SOLVED.contains(&key) => {
                     if let Setting::Text(solver) = value {
-                        if solver.eq_ignore_ascii_case("default") {
-                            self.solver_names.remove(key);
-                        } else {
-                            self.solver_names
-                                .insert(key.clone(), solver.to_ascii_lowercase());
-                        }
+                        self.choose_solver(key, &solver.to_ascii_lowercase());
                     } else {
                         let shown = if let Setting::Number(s) = value {
                             s

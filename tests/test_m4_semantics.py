@@ -1349,6 +1349,29 @@ class SolverNames(unittest.TestCase):
                     self.assertIn(int(result.model_status), (1, 2, 16))
                     self.assertIn(f"'{name}'", result.message)
 
+    @unittest.skipUnless(RUST, "new features are only in the Rust engine")
+    def test_last_choice_counts(self):
+        """The option "solver" and "default" of https://www.gams.com/latest/docs/UG_GamsCall.html: the program counts more than the call."""
+        loss = self.MODEL.replace("z =e= x;", "z =e= sqr(x);")
+        for args, option, kind, said in (
+            ({"solver": "baron"}, "", "nlp", "baron"),
+            ({"solver": "conopt"}, "", "lp", "conopt"),
+            ({"solver": "cbc"}, "", "nlp", None),
+            ({"lp": "cplex", "solver": "soplex"}, "", "lp", "cplex"),
+            ({"lp": "cplex", "solver": "soplex"}, "", "rmip", "soplex"),
+            ({"lp": "cplex"}, "option solver = cbc;", "lp", "cbc"),
+            ({"lp": "cplex"}, "option lp = cbc; option lp = default;", "lp", "cplex"),
+            ({"solver": "gurobi"}, "option solver = cbc; option solver = default;", "lp", "gurobi"),
+            ({}, "option lp = cbc; option lp = default;", "lp", None),
+            ({}, "option lp = conopt, solver = soplex;", "lp", "soplex"),
+            ({}, "option solver = conopt, solver = cbc;", "mip", "cbc"),
+            ({}, "option solver = conopt, solver = cbc;", "nlp", "conopt"),
+        ):
+            with self.subTest(args=args, option=option, kind=kind):
+                model = loss if kind == "nlp" else self.MODEL
+                message = run_gams(f"{option} {model} solve m using {kind} min z;", gams_args=args).solves[0].result.message
+                self.assertRegex(message, f"'{said}'") if said else self.assertNotIn("Requested solver", message)
+
     def test_misspelled_names(self):
         for kind, name in (("lp", "conoptt"), ("nlp", "cplex"), ("mip", "conopt")):
             with self.subTest(kind=kind, name=name), self.assertRaisesRegex(OpenGAMSError, "Unknown solver"):
