@@ -252,13 +252,11 @@ impl Parser<'_> {
             && (listed(STATEMENTS, &word.text)
                 || !self.prev().is(",")
                     && listed("executetool execute_unloaddi execute_unloadidx", &word.text)
-                    && self.tokens.get(self.pos + 1).is_some_and(|next| {
-                        let after = &self.tokens[self.pos + 2];
-                        next.kind == Kind::Text
+                    && matches!(&self.tokens[self.pos + 1..], [next, after, ..]
+                        if next.kind == Kind::Text
                             && !after.is("/")
                             && !(after.is(",") && word.is("executetool"))
-                            || next.is(".") && after.is("checkerrorlevel")
-                    }))
+                            || next.is(".") && after.is("checkerrorlevel")))
     }
     /// Refuse a complete assignment or equation definition where a list
     /// goes on: it would be lost. In a list of declarations, a name with its
