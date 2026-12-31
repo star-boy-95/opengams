@@ -1,7 +1,7 @@
 //! Options of the GAMS command line that a run is given, as in
 //! `--gams-arg optcr=0.05`. None of them may be dropped silently.
 use crate::error::{Diagnostic, Result};
-use std::collections::HashMap;
+use crate::source::modes::Mode;
 
 /// Options that the option statement knows too; they hold from the start
 /// of the run until the program sets another value.
@@ -51,6 +51,7 @@ const STATEMENTS: &[&str] = &[
     "seed",
     "solprint",
     "solvelink",
+    "solveopt",
     "solver",
     "strictsingleton",
     "sysout",
@@ -105,35 +106,66 @@ const KNOWN: &[&str] = &[
     "workdir",
 ];
 
-/// The two names of an option in `%gams.name%`: "We can either use the short
-/// or long name on the command line and in the compile-time variable."
+/// Other names of an option, with the one used here: "We can either use the
+/// short or long name on the command line and in the compile-time variable."
 const SYNONYMS: &[[&str; 2]] = &[
-    ["jt", "jobtrace"],
-    ["lo", "logoption"],
-    ["lf", "logfile"],
-    ["ps", "pagesize"],
-    ["pw", "pagewidth"],
+    ["cdir", "curdir"],
+    ["jobtrace", "jt"],
+    ["ldir", "libincdir"],
+    ["logoption", "lo"],
+    ["logfile", "lf"],
+    ["pagesize", "ps"],
+    ["pagewidth", "pw"],
     ["sd", "scrdir"],
     ["u1", "user1"],
     ["u2", "user2"],
     ["u3", "user3"],
     ["u4", "user4"],
     ["u5", "user5"],
-    ["wdir", "workdir"],
+    ["workdir", "wdir"],
 ];
 
+/// One name for both that an option may have.
+pub(super) fn canonical(name: &str) -> &str {
+    let pair = SYNONYMS.iter().find(|pair| pair[0] == name);
+    pair.map_or(name, |pair| pair[1])
+}
+
+/// The name of an option, which may follow a dash or a slash; none for a
+/// user-defined `--name`.
+fn option(name: &str) -> Option<String> {
+    let plain = name.strip_prefix(['-', '/']).unwrap_or(name);
+    (!plain.starts_with('-')).then(|| plain.trim().to_ascii_lowercase())
+}
+
+/// The same with one name for both that it may have.
+pub(super) fn key(name: &str) -> Option<String> {
+    option(name).map(|name| canonical(&name).to_owned())
+}
+
 /// The value that the call gives to an option, by either name.
-pub(super) fn value<'a>(given: &'a HashMap<String, String>, name: &str) -> Option<&'a String> {
-    given.get(name).or_else(|| {
-        let pair = SYNONYMS.iter().find(|pair| pair.contains(&name))?;
-        pair.iter().find_map(|other| given.get(*other))
+pub(crate) fn value<'a>(options: &'a crate::Options, name: &str) -> Option<&'a str> {
+    let mut args = options.gams_args.iter().flatten();
+    args.find_map(|(given, value)| {
+        (key(given).as_deref() == Some(canonical(name))).then_some(value.as_str())
     })
 }
 
-/// The name of an option; none for a user-defined `--name`.
-fn option(name: &str) -> Option<String> {
-    let plain = name.strip_prefix('-').unwrap_or(name);
-    (!plain.starts_with('-')).then(|| plain.trim().to_ascii_lowercase())
+/// The dollar control option that an option of the call sets for the start.
+pub(super) fn mode(name: &str, value: &str) -> Option<(Mode, bool)> {
+    let on = match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" => true,
+        "0" | "off" => false,
+        _ => return None,
+    };
+    let mode = match name {
+        "checkerrorlevel" => Mode::CheckErrorLevel,
+        "digit" => Mode::Digit,
+        "ecimplicitload" => Mode::EcImplicitLoad,
+        "strictsingleton" => Mode::StrictSingleton,
+        _ => return None,
+    };
+    Some((mode, on))
 }
 
 /// The option that an option statement can set as well.

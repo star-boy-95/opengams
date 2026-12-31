@@ -1200,10 +1200,20 @@ class SystemVariables(Base):
 
         for name, args, want in (("jt", {}, ""), ("jobTrace", {}, ""), ("ide", {}, "0"), ("ps", {}, "0"),
                                  ("pageWidth", {}, "32767"), ("jt", {"jobTrace": "run 1"}, "run 1"),
-                                 ("jobTrace", {"jt": "run 1"}, "run 1"), ("pageSize", {"PS": "60"}, "60")):
+                                 ("jobTrace", {"jt": "run 1"}, "run 1"), ("pageSize", {"PS": "60"}, "60"),
+                                 ("pw", {"-pw": "123"}, "123"), ("pw", {"-pageWidth": "123"}, "123"), ("jt", {"/JT": "run 1"}, "run 1")):
             with self.subTest(name=name, args=args):
                 self.assertEqual(text(name, **args), want)
         self.assertEqual(run_gams("Scalar a / 1 /;\n$if not x%gams.jt%==x $exit\na = 2;").params["a"].values[()], 2.0)
+
+    def test_directories_by_either_name(self):
+        with tempfile.TemporaryDirectory() as root:
+            for names in (("workDir", "wDir"), ("scrDir", "sd")):
+                for given in (*names, f"-{names[0]}"):
+                    for name in names:
+                        with self.subTest(given=given, name=name):
+                            self.assertEqual(log(f"$log %gams.{name}%\n", base_dir=root, gams_args={given: "sub"}),
+                                             [os.path.join(root, "sub", "")])
 
     def test_unknown_system_and_gams_names_raise(self):
         for ref in ("%system.nosuchthing%", "%gams.nosuchthing%"):

@@ -343,8 +343,8 @@ impl Variables {
                             self.environment(original, line)?
                                 .unwrap_or_else(|| format!("%{name}%"))
                         }
-                        ("gams", "wdir" | "workdir" | "scrdir" | "optdir") => {
-                            let k = if k == "workdir" { "wdir" } else { k };
+                        ("gams", "wdir" | "workdir" | "scrdir" | "sd" | "optdir") => {
+                            let k = call::canonical(k);
                             let dir = if let Some(dir) = self.gams.get(k) {
                                 std::env::current_dir().unwrap_or_default().join(dir)
                             } else {
@@ -361,7 +361,7 @@ impl Variables {
                             }
                             name
                         }
-                        ("gams", k) if let Some(value) = call::value(&self.gams, k) => {
+                        ("gams", k) if let Some(value) = self.gams.get(call::canonical(k)) => {
                             value.clone()
                         }
                         ("gams", k)
@@ -837,12 +837,14 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
     };
     if let Some(args) = &job.options.gams_args {
         for (k, v) in args {
-            vars.gams.insert(k.to_lowercase(), v.clone());
+            if let Some(key) = call::key(k) {
+                if let Some((mode, on)) = call::mode(&key, v) {
+                    modes.switch(mode, on);
+                }
+                vars.gams.insert(key, v.clone());
+            }
             if let Some(text) = call::notice(k, v)? {
                 result.say(text);
-            }
-            if k.eq_ignore_ascii_case("digit") {
-                modes.switch(Mode::Digit, v.eq_ignore_ascii_case("on"));
             }
             if let Some(name) = k.strip_prefix("--") {
                 vars.scoped.insert(name.to_ascii_lowercase(), v.clone());

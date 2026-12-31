@@ -124,7 +124,9 @@ def call_option_notice(name: str, value: str) -> Optional[str]:
     if key in _KNOWN:
         return None
     if key in _STATEMENTS:
-        return f"The GAMS option {key}={value} has no effect with the Python engine; write option {key} = {value}; in the program"
+        switch = {"checkerrorlevel": "CheckErrorLevel", "ecimplicitload": "ECImplicitLoad", "strictsingleton": "StrictSingleton"}.get(key)
+        first = f" and ${'off' if value.lower() in ('0', 'off') else 'on'}{switch} in its first line" if switch else ""
+        return f"The GAMS option {key}={value} has no effect with the Python engine; write option {key} = {value}; in the program{first}"
     instead = {
         "gdx": f"; use --ogdx {value}", "o": f"; use --lst {value}", "output": f"; use --lst {value}",
         "optfile": f"; write m.optFile = {value}; for the model m"}.get(key, "")

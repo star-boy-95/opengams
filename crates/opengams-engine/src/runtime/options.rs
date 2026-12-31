@@ -71,6 +71,22 @@ fn numeric(key: &str, v: &Setting, line: usize) -> Result<f64> {
     Ok(x)
 }
 
+/// Two options that have only their default value here.
+fn unsupported(key: &str, shown: &str, line: usize) -> Diagnostic {
+    let (only, instead) = if key == "solveopt" {
+        (
+            "merge",
+            "Set the .l and .m of what the solve leaves out to 0 yourself",
+        )
+    } else {
+        ("0", "Set the upper bounds with x.up")
+    };
+    Diagnostic::eval(
+        line,
+        format!("Option {key} = {shown} is not supported, only {only}. {instead}"),
+    )
+}
+
 /// The types of model, each with its own solver.
 const SOLVED: &[&str] = &[
     "lp", "mip", "rmip", "nlp", "dnlp", "minlp", "qcp", "cns", "mcp", "miqcp", "rminlp", "rmiqcp",
@@ -148,6 +164,24 @@ impl Runtime<'_> {
         }
     }
 
+    /// Refuse a solve that an unsupported option of the call would change.
+    pub(crate) fn check_call(&self, p: &crate::generate::Problem, line: usize) -> Result<()> {
+        for (key, allowed) in [("solveopt", ["merge", "1"]), ("intvarup", ["0", "0"])] {
+            let Some(value) = crate::source::call::value(self.options, key) else {
+                continue;
+            };
+            let concerned =
+                key == "solveopt" || p.cols.iter().any(|x| x.integer && x.up == f64::INFINITY);
+            if !p.options.contains_key(key)
+                && concerned
+                && !allowed.contains(&value.trim().to_ascii_lowercase().as_str())
+            {
+                return Err(unsupported(key, value, line));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn settings(&mut self, line: usize, items: &[(String, Setting)]) -> Result<()> {
         for (key, value) in items {
             match value {
@@ -201,17 +235,12 @@ impl Runtime<'_> {
                         _ => "True",
                     };
                     if shown != expected && !(key == "solveopt" && shown == "1") {
-                        let instead = if key == "solveopt" {
-                            ". Set the .l and .m of what the solve leaves out to 0 yourself"
-                        } else {
-                            ". Set the upper bounds with x.up"
-                        };
-                        return Err(Diagnostic::eval(
-                            line,
-                            format!(
-                                "Option {key} = {shown} is not supported, only {expected}{instead}"
-                            ),
-                        ));
+                        // The program may still change a choice of the
+                        // call before a solve that it concerns.
+                        if line == 0 {
+                            continue;
+                        }
+                        return Err(unsupported(key, shown, line));
                     }
                     self.settings
                         .insert(key.clone(), f64::from(key == "solveopt"));

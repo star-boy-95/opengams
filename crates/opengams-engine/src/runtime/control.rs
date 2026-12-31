@@ -165,21 +165,11 @@ impl Runtime<'_> {
             .get("forlim")
             .copied()
             .or_else(|| {
-                self.options
-                    .gams_args
-                    .as_ref()?
-                    .iter()
-                    .find_map(|(key, value)| {
-                        // A double dash introduces a preprocessor definition.
-                        if !key
-                            .strip_prefix('-')
-                            .unwrap_or(key)
-                            .eq_ignore_ascii_case("forlim")
-                        {
-                            return None;
-                        }
-                        value.trim().parse::<f64>().ok().filter(|x| *x >= 0.)
-                    })
+                crate::source::call::value(self.options, "forlim")?
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|x| *x >= 0.)
             })
             .unwrap_or(f64::INFINITY);
         // A call option may be fractional. Repeat compares the number of

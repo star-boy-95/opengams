@@ -73,6 +73,8 @@ _UNSUPPORTED = frozenset(
     "slice splitoption sysinclude terminate use205 use225 "
     "version xsave".split()
 )
+# Other names of GAMS call options, with the one used here.
+_LONG_NAMES = {"workdir": "wdir", "sd": "scrdir", "ldir": "libincdir", **{f"u{n}": f"user{n}" for n in range(1, 6)}}
 # GAMS call options that are empty unless given; any other unset %gams.x% is an error.
 _EMPTY_GAMS_OPTIONS = frozenset(
     "docfile gdx restart save user1 user2 user3 user4 user5 lp mip rmip nlp dnlp cns mcp qcp miqcp "
@@ -352,7 +354,8 @@ class Preprocessor:
         self.allow_exec = allow_exec
         self.dry_run = dry_run
         self.env: dict[str, Optional[str]] = {_env_name(k): v for k, v in (env or {}).items()}  # None marks a dropped variable
-        self.gams_args = {k.lower(): str(v) for k, v in (gams_args or {}).items() if not k.startswith("--")}
+        self.gams_args = {_LONG_NAMES.get(name := k.lower().removeprefix("-"), name): str(v)
+                          for k, v in (gams_args or {}).items() if not k.startswith("--")}
         self.double_dash = {k[2:].lower(): str(v) for k, v in (gams_args or {}).items() if k.startswith("--")}
 
         self._dd_pending: set[str] = set()
@@ -747,7 +750,7 @@ class Preprocessor:
         self._fail(f"Unsupported system variable %system.{key}%")
 
     def _gams_option(self, key: str) -> str:
-        key = "wdir" if key == "workdir" else key
+        key = _LONG_NAMES.get(key, key)
         if key in self.gams_args:
             value = self.gams_args[key]
             is_dir = key in ("scrdir", "wdir", "optdir")

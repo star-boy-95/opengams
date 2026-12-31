@@ -1494,6 +1494,39 @@ class CommandLineOptions(unittest.TestCase):
         else:
             self.assertIn("optcr=0.25 has no effect with the Python engine; write option optcr = 0.25;", log)
 
+    def test_dollar_options_of_the_call(self):
+        """checkErrorLevel, strictSingleton and ECImplicitLoad also set the dollar control option for the start."""
+        single = "set i /a,b/; singleton set t(i) /b,a/;"
+        embedded = "set s(*);\n$onEmbeddedCode Python:\ngams.set('s',['fresh','new'])\n$offEmbeddedCode\nscalar n; n=card(s);"
+        if not RUST:
+            for key, word in (("checkErrorLevel", "$onCheckErrorLevel"), ("strictSingleton", "$onStrictSingleton")):
+                with self.assertLogs("opengams") as said:
+                    run_gams("scalar x;", gams_args={key: "1"})
+                self.assertIn(word, "\n".join(said.output))
+            return
+        with self.assertRaisesRegex(OpenGAMSError, "(?i)singleton"):
+            run_gams(single)
+        self.assertEqual(len(run_gams(single, gams_args={"strictSingleton": "0"}).sets["t"].elements), 1)
+        with self.assertRaisesRegex(OpenGAMSError, "ECImplicitLoad"):
+            run_gams(embedded, gams_args={"ECImplicitLoad": "off"}, allow_exec=True)
+        with self.assertRaisesRegex(OpenGAMSError, "(?i)errorlevel|returned"):
+            run_gams("$call false\nscalar used /1/;", gams_args={"-checkErrorLevel": "1"}, allow_exec=True)
+        self.assertIn("used", run_gams("$call false\nscalar used /1/;", allow_exec=True).params)
+
+    @unittest.skipUnless(RUST, "new features are only in the Rust engine")
+    def test_an_unsupported_choice_counts_only_for_a_solve(self):
+        model = "integer variable x; variable z; equation e; e.. z =e= x; {} model m /all/; solve m using mip min z;"
+        for args, text, refused in (
+            ({"intVarUp": "1"}, "", True), ({"intVarUp": "1"}, "x.up = 5;", False), ({"intVarUp": "1"}, "option intVarUp = 0;", False),
+            ({"solveOpt": "replace"}, "", True), ({"solveOpt": "replace"}, "option solveOpt = merge;", False),
+        ):
+            with self.subTest(args=args, text=text):
+                if refused:
+                    with self.assertRaisesRegex(OpenGAMSError, f"(?i)Option {next(iter(args))} = .* is not supported"):
+                        run_gams(model.format(text), gams_args=args)
+                else:
+                    run_gams(model.format(text), gams_args=args)
+
     def test_without_effect(self):
         self.assertIn("gdx=all.gdx has no effect in OpenGAMS; use --ogdx all.gdx", self.values({"gdx": "all.gdx"})[1])
         self.assertEqual(self.values({"lo": "3", "user1": "x", "pageWidth": "100"})[1], "")

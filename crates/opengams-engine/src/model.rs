@@ -436,6 +436,7 @@ impl Runtime<'_> {
         let start = self.system.elapsed();
         let (mut p, constants, branches) =
             crate::generate::generate_at(self, stmt, Default::default())?;
+        self.check_call(&p, stmt.line)?;
         let ready = self.system.elapsed();
         if let Some(format) = self.options.export {
             self.exported = Some(self.model_text(format, stmt, &p));
