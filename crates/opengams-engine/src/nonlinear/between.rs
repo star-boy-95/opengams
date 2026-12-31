@@ -601,6 +601,59 @@ mod tests {
     }
 
     #[test]
+    fn levels_beside_a_fixed_column_are_those_of_the_solution() {
+        // With p moved by 1e-10 the level of x was off by 1e5.
+        let Some(out) = solve(
+            "variables z,x,y,p; equations o,a,b,c; y.l=121644.03991146793; y.lo=0.001;
+             x.l=1833333333333333.2; x.lo=0; p.fx=3; a.. 4*x*p=e=1.66e16+3*power(y,3);
+             b.. power(y,3)-4*x*p=e=-2.02e16; c.. power(y,3)=e=1.8e15; o.. z=e=0;
+             model m/all/; option nlp=ipopt; solve m using nlp min z;",
+        ) else {
+            return;
+        };
+        let s = &out[0];
+        assert_eq!(s["model_status"], 2, "{s}");
+        let level = |name: &str| {
+            let names = s["columns"].as_array().unwrap();
+            let j = names.iter().position(|c| c[0] == name).unwrap();
+            s["primal"][j].as_f64().unwrap()
+        };
+        assert_eq!(level("p"), 3.);
+        assert!((level("x") / (2.2e16 / 12.) - 1.).abs() < 1e-15, "{s}");
+        // The equations are listed at this point, too. The constant of a
+        // belongs to its nonlinear part.
+        for (level, right) in s["equation_levels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip([0., 0., -2.02e16, 1.8e15])
+        {
+            let off = level.as_f64().unwrap_or(0.) - right;
+            assert!(off.abs() <= 1e-15 * 2e16, "{s}");
+        }
+    }
+
+    #[test]
+    fn a_fixed_factor_does_not_move_the_levels_beside_it() {
+        let Some(out) = solve(
+            "variables z,p,g,x,y; equations o,a,b,c; p.fx=4; g.fx=268435456;
+             x.l=525860864; y.l=559480832; o.. z=e=1; a.. 3.25*x*p+y*p=e=11312037888;
+             b.. -x+12*y+g=e=13170114560; c.. 3.5*x*p-2*y*p=e=-1589641216;
+             model m/all/; solve m using nlp min z;",
+        ) else {
+            return;
+        };
+        let s = &out[0];
+        assert_eq!(s["model_status"], 2, "{s}");
+        let names = s["columns"].as_array().unwrap();
+        for (name, level) in [("x", 525860864.), ("y", 1118961664.)] {
+            let j = names.iter().position(|c| c[0] == name).unwrap();
+            let off = s["primal"][j].as_f64().unwrap() - level;
+            assert!(off.abs() < 1e-5, "{name} {off}: {s}");
+        }
+    }
+
+    #[test]
     fn a_solution_is_found_if_the_equations_leave_a_column_open() {
         // The first equation follows from the others, and t can have any level.
         let Some(out) = solve(

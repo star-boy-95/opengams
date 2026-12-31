@@ -277,11 +277,19 @@ impl System {
                 options.iterations = options.iterations.min(LOCAL_STEPS);
             }
             options.seconds = self.remaining();
-            let c = match &self.part {
+            let mut c = match &self.part {
                 Some(part) => part.solve(initial, &mut self.graph, options),
                 None => self.problem.solve(initial, &mut self.graph, options),
             }
             .map_err(|why| Diagnostic::gap(self.line, why))?;
+            // With more equations than free columns IPOPT moves the fixed ones
+            // by 1e-11 or so, to where a contradiction beside 1e12 is gone.
+            // Every check has to see the levels that the program gets.
+            for (x, v) in c.primal.iter_mut().zip(&p.cols) {
+                if v.lo == v.up {
+                    *x = v.lo;
+                }
+            }
             self.iterations = self.iterations.saturating_add(c.iterations);
             if c.status != 0
                 || options.bound_relax == 0.
