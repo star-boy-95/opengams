@@ -124,6 +124,11 @@ impl Source {
         }
         err
     }
+    pub(crate) fn origin(&self, line: usize) -> Option<(Option<&str>, usize, bool)> {
+        let &(id, original) = self.locations.get(line.checked_sub(1)?)?;
+        Some((self.inputs.get(id)?.name.as_deref(), original, id != 0))
+    }
+
     /// Tell the user about a place in the program that is no error.
     pub(crate) fn warn(&self, what: Diagnostic) {
         let at = self.locate(what);

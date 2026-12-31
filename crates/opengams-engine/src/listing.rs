@@ -49,6 +49,15 @@ fn number(value: f64, digits: usize, width: usize, acronyms: &[String]) -> Strin
 }
 
 impl Runtime<'_> {
+    fn location(&self, line: usize) -> String {
+        match self.source.origin(line) {
+            Some((file, original, included)) if included || original != line => {
+                format!(" [{}:{original}]", file.unwrap_or("<source>"))
+            }
+            _ => String::new(),
+        }
+    }
+
     pub(crate) fn listing_text(&self) -> String {
         let mut output =
             format!("{RULE}\nOpenGAMS 0.7.3   Open-Source General Algebraic Modeling System\n");

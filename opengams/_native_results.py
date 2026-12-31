@@ -313,4 +313,7 @@ def context(out, rt):
             display.data = number(display.data)
         ctx.displays.append(display)
     ctx.solves = [solve(ctx, item) for item in out["solves"]]
+    origins = {int(line): tuple(origin) for line, origin in out.get("origins", {}).items()}
+    for record in ctx.solves + ctx.displays:
+        record.origin = origins.get(record.line)
     return follow(rt.ctx, ctx)

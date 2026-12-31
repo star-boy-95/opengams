@@ -451,7 +451,7 @@ class GAMSRuntime(Runtime, Loader):
             if should_abort:
                 if stmt.no_error:
                     if stmt.message:
-                        self.ctx.displays.append(DisplayRecord(stmt.line, "", stmt.message, dim=0))
+                        self.ctx.displays.append(DisplayRecord(stmt.line, "", stmt.message, origin=self._origin(stmt.line)))
                     if stmt.items:
                         self._exec_display(ast.DisplayStmt(stmt.line, stmt.items), env)
                     message = " ".join(
@@ -2276,6 +2276,12 @@ class GAMSRuntime(Runtime, Loader):
             if all(self._eval_cond(cond, inner) for cond in conds) and not self._run_body(stmt.body, inner):
                 break
 
+    def _origin(self, line: int) -> tuple[str | None, int, bool] | None:
+        source = self._program.source_map
+        if source and (origin := source.origin(line)):
+            return origin.file, origin.line, bool(origin.include_chain)
+        return None
+
     def _exec_display(self, stmt: ast.DisplayStmt, env: IndexEnv) -> None:
         if stmt.cond is not None and not self._eval_cond(stmt.cond, env):
             return
@@ -2291,6 +2297,7 @@ class GAMSRuntime(Runtime, Loader):
             own = self.ctx.display_formats.get(self.ctx.resolve_set_name(rec.label.partition(".")[0].lower()), ())
             rec.decimals = own[0] if own else shown["decimals"]
             rec.layout, rec.width, rec.follows = own[1:], shown.get("dispwidth", 10), n > 0
+            rec.origin = self._origin(rec.line)
             self.ctx.displays.append(rec)
 
     def _attribute_table(self, symbol: Any, attr: Optional[str], line: int) -> dict[Key, float]:
@@ -2635,6 +2642,7 @@ class GAMSRuntime(Runtime, Loader):
         return rows
 
     def _record(self, record: SolveRecord) -> None:
+        record.origin = self._origin(record.line)
         if self.record_solve is None:
             self.ctx.solves.append(record)
         else:

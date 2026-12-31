@@ -6,6 +6,7 @@ import contextlib
 import errno
 import importlib.util
 import io
+import json
 import os
 import shutil
 import socket
@@ -87,6 +88,24 @@ class OutputTests(TempDirTest):
             code, err = run_cli("run", str(self.model), *flags)
             self.assertEqual(code, 2)
             self.assertIn("decimal point", err)
+
+    def test_reports_keep_original_and_expanded_lines(self):
+        (self.root / "data.inc").write_text("scalar g /2/;\ndisplay g;\n* end")
+        self.model.write_text("$include data.inc\nvariable x; equation e; e.. x=e=g; model m /all/;\n"
+                              "solve m using cns;\ndisplay x.l;")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(main(["run", str(self.model), "--json"]), 0)
+        report = json.loads(out.getvalue())
+        for rec, file, line in ((report["displays"][0], "data.inc", 2), (report["solves"][0], self.model.name, 3),
+                                (report["displays"][1], self.model.name, 4)):
+            self.assertEqual((rec["source_file"], rec["source_line"]), (file, line))
+            self.assertIn(f"[{file}:{line}]", report["listing"])
+        self.assertGreater(report["solves"][0]["line"], 3)
+        listing = self.root / "out.lst"
+        self.assertEqual(run_cli("run", str(self.model), "--lst", str(listing))[0], 0)
+        self.assertIn("[data.inc:2]", listing.read_text())
+        self.assertIn(f"[{self.model.name}:3]", listing.read_text())
 
     def test_call_options(self):
         self.model.write_text("variable x; equation e; e.. x=g=2; model m /all/; solve m using lp minimizing x; "
