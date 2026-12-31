@@ -4,6 +4,7 @@
 use super::reads::Read;
 use super::value::Value;
 use super::{Env, Expr, Id, Op, Result, Runtime, truth};
+use crate::arithmetic::every;
 
 pub(super) enum Guard<'a> {
     Read(Box<Read<'a>>, Id),
@@ -35,14 +36,7 @@ impl<'a> Guard<'a> {
                 Some(x) => Ok(truth(x)),
                 None => rt.domain_guard(*id, env),
             },
-            Self::All(parts) => {
-                for part in parts {
-                    if !part.holds(rt, env)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
+            Self::All(parts) => every(parts, |part| part.holds(rt, env)),
             Self::Value(value) => value.evaluate(rt, env).map(truth),
             Self::Plain(id) => rt.domain_guard(*id, env),
         }

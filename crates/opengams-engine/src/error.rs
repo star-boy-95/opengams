@@ -19,6 +19,10 @@ pub struct Diagnostic {
     /// or model type is not there at all, and another engine may have it.
     #[serde(skip)]
     pub(crate) missing: bool,
+    /// The value is not known, but either truth value is possible. The other
+    /// side of a logical operator may still settle the result.
+    #[serde(skip)]
+    pub(crate) undecided: bool,
 }
 
 impl Diagnostic {
@@ -32,6 +36,7 @@ impl Diagnostic {
             chain: Vec::new(),
             located: false,
             missing: false,
+            undecided: false,
         }
     }
     pub fn lex(line: usize, col: usize, message: impl Into<String>) -> Self {

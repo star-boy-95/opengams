@@ -2,7 +2,7 @@
 //! their signs before discarding the unselected branches. Once folded,
 //! the chosen branch alone cannot tell whether that choice was valid.
 use super::{Builder, Domain, Env, Expr, Id, Op, Result, Runtime, Step};
-use crate::arithmetic::{binary, flag, truth};
+use crate::arithmetic::{binary, flag, settled, truth};
 
 pub(crate) enum Predicate {
     Not(Id),
@@ -61,6 +61,27 @@ fn computes(rt: &Runtime<'_>, id: Id) -> bool {
     }
 }
 
+/// Whether `not` of a value that may be missing can leave this undecided. A
+/// later test may still settle the result.
+fn missing(rt: &Runtime<'_>, id: Id) -> bool {
+    let node = &rt.program.exprs[id].expr;
+    match predicate(node) {
+        Some(Predicate::Not(a)) => {
+            missing(rt, a)
+                || match &rt.program.exprs[a].expr {
+                    Expr::Ref(r) => rt.set(&r.name).is_none(),
+                    e => !boolean(e),
+                }
+        }
+        Some(Predicate::Logical(_, a, b)) => missing(rt, a) || missing(rt, b),
+        _ => match node {
+            Expr::Chain(chain) => chain.logical() && chain.operands().any(|a| missing(rt, a)),
+            Expr::Binary(Op::When, a, b) => missing(rt, *a) || missing(rt, *b),
+            _ => false,
+        },
+    }
+}
+
 /// Check arithmetic predicates even when they exclude the entire sum.
 /// Preserve subsequent tests in order. A later false must never mask
 /// an earlier domain error such as a zero denominator.
@@ -78,7 +99,7 @@ pub(super) fn deferred(rt: &Runtime<'_>, domain: &mut Domain) -> Vec<Id> {
         } else if let Expr::Binary(Op::And, a, b) = rt.program.exprs[id].expr {
             split(rt, a, keep, check);
             split(rt, b, keep, check);
-        } else if !check.is_empty() || computes(rt, id) {
+        } else if !check.is_empty() || computes(rt, id) || missing(rt, id) {
             check.push(id);
         } else {
             keep.push(id);
@@ -112,9 +133,41 @@ impl Judged {
         }
         Ok(Self { value, certain })
     }
+
+    /// The same if one side may be undecided.
+    fn join(op: Op, a: Result<Self>, b: Result<Self>, line: usize) -> Result<Self> {
+        let alone = |x: Self, left, why| match settled(op, flag(x.value), left) {
+            Some(value) if x.certain => Ok(Self {
+                value: truth(value),
+                certain: true,
+            }),
+            _ => Err(why),
+        };
+        match (a, b) {
+            (Ok(a), Ok(b)) => Self::combine(op, a, b, line),
+            (Err(why), _) | (_, Err(why)) if !why.undecided => Err(why),
+            (Ok(x), Err(why)) => alone(x, true, why),
+            (Err(why), Ok(x)) => alone(x, false, why),
+            (Err(why), Err(_)) => Err(why),
+        }
+    }
 }
 
 impl Builder<'_> {
+    /// Whether the value behind an undecided condition is 0. Then the result
+    /// is 0 with and without it.
+    pub(super) fn nothing(
+        &mut self,
+        rt: &Runtime<'_>,
+        value: Id,
+        env: &Env,
+        holds: &Result<bool>,
+    ) -> bool {
+        holds.as_ref().is_err_and(|why| why.undecided)
+            && !self.varying[value]
+            && self.numeric(rt, value, env).is_ok_and(|x| !truth(x))
+    }
+
     pub(super) fn decision(
         &mut self,
         rt: &Runtime<'_>,
@@ -137,7 +190,18 @@ impl Builder<'_> {
     ) -> Result<bool> {
         let mut open = false;
         for (k, &id) in checks.iter().enumerate() {
-            let found = self.judge(rt, id, env, ops)?;
+            let start = ops.len();
+            let found = match self.judge(rt, id, env, ops) {
+                Err(why) if why.undecided => {
+                    let settled = checks[k + 1..].iter().any(|&id| {
+                        let other = self.judge(rt, id, env, ops);
+                        self.truncate(ops, start);
+                        other.is_ok_and(|v| v.certain && !v.value)
+                    });
+                    return if settled { Ok(false) } else { Err(why) };
+                }
+                found => found?,
+            };
             if found.value {
                 open |= !found.certain;
                 continue;
@@ -173,12 +237,15 @@ impl Builder<'_> {
         if let Expr::Chain(chain) = &node.expr
             && chain.logical()
         {
-            let mut left = self.judge(rt, chain.first, env, ops)?;
+            let mut left = self.judge(rt, chain.first, env, ops);
             for link in &chain.links {
-                let right = self.judge(rt, link.right, env, ops)?;
-                left = Judged::combine(link.op, left, right, link.line)?;
+                if left.as_ref().is_err_and(|why| !why.undecided) {
+                    return left;
+                }
+                let right = self.judge(rt, link.right, env, ops);
+                left = Judged::join(link.op, left, right, link.line);
             }
-            return Ok(left);
+            return left;
         }
         let (op, a, b) = match predicate(&node.expr) {
             Some(Predicate::Not(a)) => {
@@ -192,9 +259,12 @@ impl Builder<'_> {
                 });
             }
             Some(Predicate::Logical(op, a, b)) => {
-                let x = self.judge(rt, a, env, ops)?;
-                let y = self.judge(rt, b, env, ops)?;
-                return Judged::combine(op, x, y, node.line);
+                let x = self.judge(rt, a, env, ops);
+                if x.as_ref().is_err_and(|why| !why.undecided) {
+                    return x;
+                }
+                let y = self.judge(rt, b, env, ops);
+                return Judged::join(op, x, y, node.line);
             }
             Some(Predicate::Compare(op, a, b)) => (op, a, Some(b)),
             None => (Op::Ne, id, None),
@@ -222,6 +292,20 @@ impl Builder<'_> {
                 certain: true,
             });
         }
+        if let Expr::Binary(Op::When, value, guard) = node.expr {
+            // Not 0 if the condition holds and the value is not 0.
+            let guard = self.judge(rt, guard, env, ops);
+            if let Ok(no @ Judged { value: false, .. }) = guard {
+                // The value is not part of the evaluation.
+                let value = self.judge(rt, value, env, ops);
+                return Ok(Judged {
+                    certain: no.certain || value.is_ok_and(|v| v.certain && !v.value),
+                    ..no
+                });
+            }
+            let value = self.judge(rt, value, env, ops);
+            return Judged::join(Op::And, guard, value, node.line);
+        }
         // Its sides may be infinite, unlike operands of the equation.
         let start = ops.len();
         let outer = std::mem::replace(&mut self.inside_data, true);
@@ -237,7 +321,10 @@ impl Builder<'_> {
             }
         });
         self.inside_data = outer;
-        built?;
+        if let Err(why) = built {
+            self.truncate(ops, start);
+            return Err(why);
+        }
         let ordinary =
             crate::proof::ordinary(&ops[start..middle]) && crate::proof::ordinary(&ops[middle..]);
         ops.push(Step::Binary(Op::Sub));

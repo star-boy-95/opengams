@@ -4,7 +4,7 @@
 //! matching records first. This order can be seen in random draws, and in
 //! the first of several errors, so it has to be chosen as documented here.
 use super::{Domain, Env, Expr, Guard, Id, Key, Label, Op, Reference, Result, Runtime};
-use crate::arithmetic::{EPS, neg};
+use crate::arithmetic::{EPS, every, neg};
 use crate::error::Diagnostic;
 use crate::fields::{LEVEL, MARGINAL};
 use crate::sparse::compatible;
@@ -949,12 +949,10 @@ impl<'a> Join<'a> {
                     key.extend(from.iter().map(|&n| slots[n]));
                 }
             }
-            for guard in guards.iter_mut() {
-                if !guard.holds(rt, &frame)? {
-                    return Ok(());
-                }
+            if every(guards.iter_mut(), |guard| guard.holds(rt, &frame))? {
+                visit(&frame)?;
             }
-            visit(&frame)
+            Ok(())
         };
         if !self.sorted {
             return walk(rt, self.line, steps, &mut slots, &mut leaf);

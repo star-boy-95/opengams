@@ -265,6 +265,8 @@ struct Builder<'a> {
     reductions: Vec<(usize, Reduction)>,
     vanished: vanished::Vanished,
     branches: branches::Branches,
+    /// Sums without variables that test their conditions term by term.
+    apart: HashSet<Id>,
 }
 impl<'a> Builder<'a> {
     fn truncate(&mut self, ops: &mut Vec<Step>, n: usize) {
@@ -599,10 +601,14 @@ impl<'a> Builder<'a> {
                 Step::Neg
             }
             Expr::Binary(Op::When, a, c) => {
-                if self.decision(rt, *c, env, ops)? {
+                let holds = self.decision(rt, *c, env, ops);
+                if self.nothing(rt, *a, env, &holds) {
+                    Step::Number(0.0)
+                } else if holds? {
                     return self.expr(rt, *a, env, ops);
+                } else {
+                    Step::Number(0.0)
                 }
-                Step::Number(0.0)
             }
             Expr::Chain(chain) if chain.product() && self.varying[id] => {
                 return self.product(rt, id, env, ops);
@@ -651,7 +657,11 @@ impl<'a> Builder<'a> {
                 } else {
                     args[1]
                 };
-                let checks = conditions::deferred(rt, &mut domain);
+                let checks = if self.apart.contains(&id) {
+                    std::mem::take(&mut domain.filters)
+                } else {
+                    conditions::deferred(rt, &mut domain)
+                };
                 if sum && checks.is_empty() {
                     domain.filter_sum(rt, body, env);
                 }
@@ -675,7 +685,8 @@ impl<'a> Builder<'a> {
                     {
                         return Ok(());
                     }
-                    if !self.all(rt, &checks, scope, ops)? {
+                    let holds = self.all(rt, &checks, scope, ops);
+                    if sum && self.nothing(rt, body, scope, &holds) || !holds? {
                         return Ok(());
                     }
                     let offset = ops.len();
@@ -700,10 +711,18 @@ impl<'a> Builder<'a> {
                     empty = false;
                     Ok(())
                 };
-                if let Some(selection) = selected {
-                    selection.walk(env, &mut visit)?;
+                let walked = if let Some(selection) = selected {
+                    selection.walk(env, &mut visit)
                 } else {
-                    domain.walk(rt, env, &mut visit)?;
+                    domain.walk(rt, env, &mut visit)
+                };
+                if let Err(why) = walked {
+                    if why.undecided && sum && !self.varying[body] && self.apart.insert(id) {
+                        // Look at each term behind an undecided condition.
+                        self.truncate(ops, start);
+                        return self.expr(rt, id, env, ops);
+                    }
+                    return Err(why);
                 }
                 if let Some(original) = original {
                     original.finish(&mut self.vanished, start, ops.len(), op);
