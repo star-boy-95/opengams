@@ -269,6 +269,7 @@ class OptimizationProblem:
     held: dict[tuple[str, tuple[str, ...]], float] = field(default_factory=dict)  # variables that holdfixed made constants
     # Equations left out because all their variables are fixed, although it is not clear whether they hold
     undecided: list[str] = field(default_factory=list)
+    missed: list[tuple[float, str]] = field(default_factory=list)  # those of them that are off as computed, and by how much
     doubtful: list[str] = field(default_factory=list)  # equations whose rows depend on a condition that floats may get wrong
     # Reporting order only. Solvers can pair the remaining free columns in any order.
     mcp_columns: list[int] = field(default_factory=list)
@@ -1381,6 +1382,9 @@ def unmet(problem: OptimizationProblem, x: Sequence[float]) -> Optional[str]:
     """
     if len(x) != problem.num_vars or not all(map(math.isfinite, x)):
         return "the solver returned no point"
+    if problem.missed:  # such a row has left the model, so nothing at the point can show that
+        off, name = max(problem.missed)
+        return f"the point violates {name} by {off:.3e}"
     if problem.problem_type in NO_OBJECTIVE_TYPES:
         # A row that a fixed variable obviates needs no value.
         rows = (eq for eq in problem.equations if eq.pair_col < 0
@@ -1392,7 +1396,10 @@ def unmet(problem: OptimizationProblem, x: Sequence[float]) -> Optional[str]:
             return None
         amount, text = max(failures, default=(0.0, ""))
         if amount <= STRICT_TOLERANCE or solves_mcp(problem, x, last_digit=True):
-            return None
+            # No interval may settle a row without free variables. Then floats decide, as in other models.
+            fixed = (eq for eq in problem.equations if eq.pair_col < 0 and _is_constant(eq, problem.variables))
+            off, name = max(((_missed(problem, eq, x), eq.full_name) for eq in fixed), default=(0.0, ""))
+            return f"the point violates {name} by {off:.3e}" if off > 0.0 else None
         return text
     worst = 0.0, ""
     for eq in problem.equations:

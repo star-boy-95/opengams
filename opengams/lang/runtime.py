@@ -29,6 +29,7 @@ from opengams.gdx.model import NA, GdxSymbol, Key, equation_bounds, fold_label, 
 from opengams.ir import (
     DISCRETE_TYPES,
     NO_OBJECTIVE_TYPES,
+    STRICT_TOLERANCE,
     EqSense,
     EquationIR,
     ModelStatus,
@@ -221,6 +222,7 @@ class Originals:
         self.columns: dict[tuple[str, Key], int] = {}
         self.rows: dict[str, dict[Key, NLNode]] = {}
         self.undecided: list[str] = []  # rows of fixed variables that were left out without knowing if they hold
+        self.missed: list[tuple[float, str]] = []  # those of them that are off as computed, and by how much
         self.doubtful: list[str] = []  # equations with a condition that floats may get wrong
 
     def get(self, equation: str, key: Key) -> Optional[NLNode]:
@@ -2535,6 +2537,7 @@ class GAMSRuntime(Runtime, Loader):
             options=merged_options,
             held=held,
             undecided=originals.undecided,
+            missed=originals.missed,
             doubtful=originals.doubtful,
         )
         if ptype == ProblemType.MCP:
@@ -2597,6 +2600,10 @@ class GAMSRuntime(Runtime, Loader):
                     verdict = holds(sense, (low, high))
                     if verdict is None:
                         originals.undecided.append(constant[key].full_name)
+                        value = -constant[key].rhs
+                        off = {EqSense.LE: value, EqSense.GE: -value}.get(sense, abs(value))
+                        if off > STRICT_TOLERANCE:
+                            originals.missed.append((off, constant[key].full_name))
                     elif not verdict:
                         raise EvaluationError(f"Equation {constant[key].full_name} has only fixed variables or terms that cancel and is "
                                               f"infeasible by {max(low, -high):g}")

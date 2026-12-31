@@ -142,6 +142,26 @@ class ComplementarityPointTests(unittest.TestCase):
                 result = ctx.solves[-1].result
                 self.assertEqual(int(result.model_status), 6, result.message)
 
+    def test_a_row_that_holdfixed_leaves_out(self):
+        lost = "round(1e16 + 1 - 1e16)"
+        for row, expected in ((f"{lost} =e= 1", 6), (f"{lost} =g= 1", 6), (f"-{lost} =l= -1", 6), (f"f + {lost} =g= 1", 6),
+                              (f"{lost} =l= 0", 7)):
+            for fixed in (0, 1):
+                with self.subTest(row=row, holdfixed=fixed):
+                    ctx = run_gams(f"Variables x, f, z; x.lo = 1; f.fx = 0; Equations a, c; a.. z =e= x; c.. {row}; Model m / all /; "
+                                   f"m.holdfixed = {fixed}; Solve m using lp min z;")
+                    result = ctx.solves[-1].result
+                    self.assertEqual(int(result.model_status), expected, result.message)
+
+    def test_a_row_without_variables_that_rounding_leaves_open(self):
+        for row, expected in (("round(1e16 + 1 - 1e16) =g= 1", 6), ("-round(1e16 + 1 - 1e16) =l= -1", 6),
+                              ("f + round(1e16 + 1 - 1e16) =g= 1", 6), ("round(1e16 + 1 - 1e16) =g= 0", 7)):
+            with self.subTest(row=row):
+                ctx = run_gams(f"Variables x, f; x.l = 3; f.fx = 0; Equations a, c; a.. x*x =e= 9; c.. {row}; Model m / a, c /; "
+                               "Solve m using cns;")
+                result = ctx.solves[-1].result
+                self.assertIn(int(result.model_status), (expected, 16) if expected == 7 else (6,), result.message)
+
 
 @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
 class SlowDescentTests(unittest.TestCase):
