@@ -1375,14 +1375,60 @@ class MissingSemicolons(unittest.TestCase):
                     self.assertEqual(ctx.params["x"].values, {("c",): 42})
                     self.assertEqual(ctx.params["total"].values, {(): 42})
 
-    def test_statement_after_an_unterminated_table(self):
-        table = "set i /a/; scalar z /0/;\ntable t(i,*)\n   u\na  1\n"
-        for statement in ("loop(i,z=z+1);", "if(z=0,z=5);", "while(z<3,z=z+1);"):
-            with self.subTest(statement), self.assertRaisesRegex(ParseError, r"line 5.*missing ';' before '\w+'"):
-                run_gams(table + statement)
-        for statement in ("loop(i, z = z + 1);", "loop (i, z = 1);", "for(z = 1 to 3, z = z);"):
-            with self.subTest(statement), self.assertRaisesRegex(ParseError, "line 5"):
-                run_gams(table + statement)
+    def test_statement_after_a_table(self):
+        """The semicolon "can be omitted if a new GAMS keyword follows", and "GAMS keywords may be used as labels if they
+        are quoted": https://www.gams.com/latest/docs/UG_GAMSPrograms.html"""
+        head = "Set i / a, b /; Scalar z / 0 /; Parameter p(i); Variable v; Equation e; e.. v =e= 1; Model m / e /;\n"
+        tables = ("Table t(i,*)\n   u  v\na  1  2", "Table t(i,*)\n   u  v", "Table t(i,*)", "Table t(i,*)\n   u  v\na  1  2\nb\n")
+        statements = [f"{word}@{left}{body}{right}" for left, right in ("()", "[]", "{}") for word, body in (
+            ("loop", "i, z=z+1"), ("if", "z=0, z=5"), ("while", "z<3,\n z=z+1"), ("for", "z=1 to 3, z=z"),
+            ("repeat", "z=z+1; until z>3"))]
+        statements += ["display@z", "display@'x'", "abort@$(z=0) 'x'", "option@limrow = 7", "solve@m using lp min v",
+                       "scalar@q / 7 /", "scalars@q", "parameter@q(i)", "alias@(i,q)", "set@q / c /", "variable@q(i)",
+                       "z@= 5", "p@(i) = 5", "v.l@= 5"]
+
+        def state(source):
+            try:
+                ctx = run_gams(source)
+            except OpenGAMSError as exc:
+                return exc
+            return ({n: p.values for n, p in ctx.params.items()}, {n: len(x.elements) for n, x in ctx.sets.items()},
+                    list(ctx.vars), dict(ctx.aliases), len(ctx.solves), len(ctx.displays))
+
+        ran = 0
+        for table in tables:
+            for statement in statements:
+                for gap in (" ", "\n", "\n* a comment\n"):
+                    text = statement.replace("@", gap)
+                    with self.subTest(table=table, statement=text):
+                        want, got = (state(f"{head}{table}{end}\n{text};\nz = z + 100;") for end in (";", ""))
+                        if not isinstance(got, OpenGAMSError):
+                            self.assertEqual(got, want)
+                            ran += 1
+                        elif not isinstance(want, OpenGAMSError):  # refused, with the line
+                            self.assertGreaterEqual(got.line, 3)
+        self.assertGreater(ran, 240)
+
+    def test_keywords_as_labels_of_a_table(self):
+        ctx = run_gams("Table t(*,*)\n        free  positive  file\nset        1         2\nloop                      3\n"
+                       "'if';\nTable u(*,*)\n   'loop'\n'display'  5\n   ;\nScalar n; n = card(t);")
+        self.assertEqual(ctx.params["n"].values[()], 3.0)
+        self.assertEqual(ctx.params["t"].values[("loop", "file")], 3.0)
+        with self.assertRaises(ParseError) as caught:
+            run_gams("Table t(*,*)\n    u  v\na   1  2\nset\nb   3  4;")
+        self.assertEqual(caught.exception.line, 4)
+        self.assertIn("Quote it", caught.exception.message)
+
+    def test_symbols_after_a_table_are_known_to_load(self):
+        # The scan at compile time must end the table at the same place as the parser
+        with tempfile.TemporaryDirectory() as folder:
+            run_gams("Set k / d /; Parameter x(k) / d 42 /; execute_unload 'e.gdx', x;", base_dir=folder)
+            for table in ("Table t(*,*)\n   u\na  1\n", "Table t(*,*)\n"):
+                for text in ("Set k / d /", "Set\n k / d /", "loop{i, z = 1}; Set k / d /", "display\nz; Set k / d /"):
+                    with self.subTest(table=table, text=text):
+                        ctx = run_gams(f"Set i / a /; Scalar z / 0 /;\n{table}{text}; Parameter x(k);\n$gdxin e.gdx\n$load x\n",
+                                       base_dir=folder)
+                        self.assertEqual(ctx.params["x"].values, {("d",): 42.0})
 
 
 class CommandLineOptions(unittest.TestCase):

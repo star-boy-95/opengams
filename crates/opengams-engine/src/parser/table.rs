@@ -2,11 +2,11 @@
 //! tabs) determine the destination of cells in incomplete rows. Delimited
 //! tables have different label rules, but store the same records.
 mod delimited;
-use super::{DECLARATIONS, Parser, listed, reserved};
+use super::{Parser, listed, reserved};
 use crate::ast::*;
 use crate::data::Data;
 use crate::error::{Diagnostic, Result, quoted};
-use crate::lexer::Kind;
+use crate::lexer::{Kind, Token};
 use crate::source::Mode;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -192,29 +192,78 @@ impl Parser<'_> {
         }
         Ok(keys)
     }
-    // A keyword can also be a row label. In particular a reserved
-    // value or an acronym after it belongs to that row.
-    fn ends_table(&self) -> bool {
-        let word = self.peek();
-        if word.kind != Kind::Name
-            || (!word.is("display") && !listed(DECLARATIONS, &word.text))
-            || self.source.modes(word.line).has(Mode::Delim)
-        {
-            return false;
-        }
-        let name = &self.tokens[self.pos + 1];
-        if name.kind != Kind::Name {
-            return false;
-        }
-        if name.line != word.line {
-            return self.tokens[self.pos + 2].is("(");
-        }
-        !reserved(&name.text.to_ascii_lowercase())
-            && !self
-                .program
-                .acronyms
+    /// Whether a row can begin with this token after its label.
+    fn cell(&self, tok: &Token) -> bool {
+        match tok.kind {
+            Kind::Number => true,
+            Kind::Name => {
+                reserved(&tok.text.to_ascii_lowercase())
+                    || self
+                        .program
+                        .acronyms
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&tok.text))
+            }
+            _ => [".", "+", "-", "*", ":", "=", ".."]
                 .iter()
-                .any(|a| a.eq_ignore_ascii_case(&name.text))
+                .any(|s| tok.is(s)),
+        }
+    }
+
+    /// Whether a line of a table begins the next statement: "The semicolon at
+    /// the end of a statement can be omitted if a new GAMS keyword follows",
+    /// and "GAMS keywords may be used as labels if they are quoted". A keyword
+    /// with a value after it is still read as a label.
+    fn ends_table(&self) -> Result<bool> {
+        let word = self.peek();
+        if !self.keyword() || self.source.modes(word.line).has(Mode::Delim) {
+            return Ok(false);
+        }
+        let next = &self.tokens[self.pos + 1];
+        if next.line == word.line {
+            return Ok(!self.cell(next)
+                || word.is("abort") && next.is(".") && self.tokens[self.pos + 2].is("noerror"));
+        }
+        // The keyword stands alone in its line, as a row without values does.
+        let after = &self.tokens[self.pos + 2];
+        if matches!(next.kind, Kind::Name | Kind::Number)
+            && after.line == next.line
+            && self.cell(after)
+            && !after.is("=")
+            && !after.is(".")
+        {
+            return Err(word.error(format!(
+                "{0} is a GAMS keyword. Quote it if it is a row label of the table, or write ';' before it if it begins a statement",
+                quoted(&word.text)
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Whether the first line after the heading is a statement, and the table
+    /// has no rows. Keywords are also seen as column labels, as in "free  used",
+    /// and then there are values in the lines below.
+    fn no_table(&self) -> bool {
+        let word = self.peek();
+        if !self.keyword() || self.source.modes(word.line).has(Mode::Delim) {
+            return false;
+        }
+        let next = &self.tokens[self.pos + 1];
+        if ["(", "[", "{"].iter().any(|s| next.is(s)) {
+            return listed(
+                "loop if while for repeat abort display alias put",
+                &word.text,
+            );
+        }
+        next.is("$")
+            || !self.tokens[self.pos..]
+                .iter()
+                .take_while(|t| !t.is(";") && t.kind != Kind::End)
+                .any(|t| {
+                    t.line > word.line
+                        && matches!(t.kind, Kind::Name | Kind::Number)
+                        && self.cell(t)
+                })
     }
 
     fn row_width(&self, label: &str, line: usize) -> Result<usize> {
@@ -305,7 +354,12 @@ impl Parser<'_> {
         let mut row = None;
         while !self.at(";") && !self.end() {
             if self.peek().line > self.prev().line {
-                if self.prev().line >= first && self.ends_table() {
+                let ends = if self.prev().line >= first {
+                    self.ends_table()?
+                } else {
+                    self.no_table()
+                };
+                if ends {
                     break;
                 }
                 row = Some(self.pos);

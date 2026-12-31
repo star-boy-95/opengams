@@ -255,8 +255,8 @@ These verdicts are written by hand and kept by the report.
 - **models, 8: Rust runs what Python refuses.** 7 with `4*not(x)`, which Rust
   accepts. `fault.24` is a Python fault: it reports a singular derivative at 0
   for a model that has a solution. It is the wrong claim of this group.
-- **models, 2: a statement after a table without a semicolon.** Python drops
-  `alias(i,j);` or `loop(...);` without a word. Rust refuses the program.
+- **models, 2: a statement after a table without a semicolon.** Python 0.7.3
+  drops `alias(i,j);` or `loop(...);` without a word. Now both engines run it.
 - **models and ordinary, 6: balancing.** The search for tables gives sharper
   values. In `units.22`, `units.25`, `units.30`, `units.37` and `qcp.71` levels or
   marginals that are 0 differ by rounding, in `units.35` the solver's name.

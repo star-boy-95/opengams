@@ -19,7 +19,7 @@ from opengams.lang import ast_nodes as ast
 from opengams.lang.arith import ACRONYM, FUNCTIONS, mul
 from opengams.lang.ctexpr import LOGICAL, WORD_RELATIONS, CTExpr, CTExprError
 from opengams.lang.preprocessor import DataSwitches
-from opengams.lang.symbols import APOSTROPHE, RESERVED_VALUES, TABLE_ENDS
+from opengams.lang.symbols import APOSTROPHE, RESERVED_VALUES, TABLE_ENDS, begins_cell, no_table
 from opengams.lang.lexer import PreprocessedSource, Token, preprocess_gams, tokenize
 
 
@@ -41,7 +41,7 @@ DECL_KEYWORDS = {
     "if",
     "while",
     "for",
-    "abort",
+    "abort", "executetool", "execute_unloaddi", "execute_unloadidx",
     "execute_unload", "execute_load", "execute_loaddc", "execute_loadpoint", "execute_loadhandle", "execute",
     "singleton", "acronym", "acronyms", "file", "files", "repeat", "break", "continue",
     "put", "puttl", "puttitle", "puthd", "putheader", "putclose", "putpage", "put_utility", "put_utilities",
@@ -839,7 +839,8 @@ class GAMSParser:
                 break
             if t.kind == "EOF":
                 break
-            if self.pos == row and rows and self._ends_table():
+            if self.pos == row and t.kind != "NEWLINE" and (self._ends_table() if rows else row and not self.pre.modes.at(
+                    "delim", t.line) and no_table(self.pre.text[t.raw_offset:], self.acronyms)):
                 semi_tok = t
                 break
             self.pos += 1
@@ -885,13 +886,27 @@ class GAMSParser:
         )
 
     def _ends_table(self) -> bool:
-        """Whether a declaration or display starts here, which ends a table without ";": no row has a name after its label."""
-        word, name, after = (self.tokens[min(self.pos + n, len(self.tokens) - 1)] for n in range(3))
+        """Whether a line of a table begins the next statement.
+
+        "The semicolon at the end of a statement can be omitted if a new GAMS keyword follows", and "GAMS keywords may be
+        used as labels if they are quoted". A keyword with a value after it is still read as a label.
+        """
+        word = self.tokens[self.pos]
         if word.kind != "IDENT" or word.value.lower() not in TABLE_ENDS or self.pre.modes.at("delim", word.line):
             return False
-        if name.kind == "NEWLINE":  # a row may be blank, so look for "p(i)"
-            return after.kind == "IDENT" and self.tokens[self.pos + 3].value == "("
-        return name.kind == "IDENT" and name.value.lower() not in {*RESERVED_VALUES, *self.acronyms}
+        after = [t for t in self.tokens[self.pos + 1:self.pos + 40] if t.kind != "NEWLINE"][:2]
+        if not after or after[0].kind == "EOF":
+            return True
+        if after[0].line == word.line:
+            return after[0].kind == "STRING" or not begins_cell(after[0].value, self.acronyms) or (
+                word.value.lower() == "abort" and after[0].value == "." and after[1].value.lower() == "noerror")
+        # The keyword stands alone in its line, as a row without values does
+        if (after[0].kind in ("IDENT", "NUMBER") and after[1].line == after[0].line and after[1].value not in ("=", ".")
+                and after[1].kind != "EOF" and begins_cell(after[1].value, self.acronyms)):
+            raise ParseError(
+                f"{word.value!r} is a GAMS keyword. Quote it if it is a row label of the table, or write ';' before it "
+                "if it begins a statement", word.line, word.col)
+        return True
 
     # ------------------------------------------------------------------
     # Variables & Equations declarations
