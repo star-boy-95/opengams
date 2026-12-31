@@ -16,6 +16,9 @@ use crate::results::Solution;
 /// Rows that the built-in search accepts.
 const SEARCH: usize = 2000;
 
+/// Steps for that search in units that suit the slopes.
+const UNITS: i32 = 200;
+
 /// How far beside the start its solution may lie, relative to the levels.
 /// Data that were rounded to binary64 leave less.
 const START: f64 = 1e-9;
@@ -228,7 +231,15 @@ pub(crate) fn search(p: &Problem, s: &Solve, requested: &str) -> Result<Solution
         return Ok(result);
     }
     let root = (requested == "auto")
-        .then(|| newton_root(p, s.line, &x).or_else(|| complementarity::chosen(p, &x, s.line)))
+        .then(|| {
+            newton_root(p, s.line, &x)
+                .or_else(|| complementarity::chosen(p, &x, s.line))
+                .or_else(|| {
+                    let small = p.rows.len() <= SEARCH;
+                    let part = small.then(|| Budget::new(0.1 * seconds, limit.min(UNITS)))?;
+                    newton::in_units(p, &x, part)
+                })
+        })
         .flatten();
     // The searches before this one do not take from its time.
     let budget = Budget::new(if fallback { 0.5 * seconds } else { seconds }, limit);
@@ -372,6 +383,46 @@ mod tests {
                 ..Default::default()
             });
             assert_eq!(out["solves"][0]["model_status"], status, "{out}");
+        }
+    }
+
+    #[test]
+    fn markets_with_trade_costs_are_solved_in_any_unit() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        // Prices near 50, quantities near 100 units, and slopes per unit.
+        let mut quantities = Vec::new();
+        for unit in ["1", "1e9", "1e14"] {
+            let source = format!(
+                "set i /1*5/, j /1*8/; option seed=5, reslim=30; parameters a(i),b(i),c(j),d(j),t(i,j);
+                 a(i)=uniform(2,20); b(i)=uniform(0.1,1)/{unit}; c(j)=uniform(40,90);
+                 d(j)=uniform(0.5,1.5)/{unit}; t(i,j)=uniform(1,12);
+                 positive variables x(i,j),s(i),q(j),ps(i),pd(j); equations es(i),ed(j),fs(i),fd(j),fx(i,j);
+                 es(i).. s(i) =g= sum(j,x(i,j)); ed(j).. sum(i,x(i,j)) =g= q(j);
+                 fs(i).. a(i)+b(i)*s(i) =g= ps(i); fd(j).. pd(j) =g= c(j)-d(j)*q(j);
+                 fx(i,j).. ps(i)+t(i,j) =g= pd(j); model e /es.ps,ed.pd,fs.s,fd.q,fx.x/;
+                 solve e using mcp;"
+            );
+            let out = run(&Job {
+                source,
+                ..Default::default()
+            });
+            let s = &out["solves"][0];
+            assert_eq!(s["model_status"], 1, "{unit}: {out}");
+            let unit: f64 = unit.parse().unwrap();
+            let each = s["columns"].as_array().unwrap().iter();
+            let each = each.zip(s["primal"].as_array().unwrap());
+            let each = each.filter(|(c, _)| c[0] == "q");
+            quantities.push(
+                each.map(|(_, v)| v.as_f64().unwrap() / unit)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        for other in &quantities[1..] {
+            for (a, b) in quantities[0].iter().zip(other) {
+                assert!((a - b).abs() < 1e-6, "{quantities:?}");
+            }
         }
     }
 
