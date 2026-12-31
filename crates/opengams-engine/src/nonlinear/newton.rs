@@ -1046,6 +1046,20 @@ pub(super) fn root_of_system(p: &Problem, at: Between, steps: i32) -> Solution {
 }
 
 impl Equations<'_> {
+    /// The root itself where the search ends beside it. A quantity that has
+    /// shrunk to 1e-12 over the years can still miss its own equation by a
+    /// multiple of itself, and then nothing shows that a solution is near.
+    fn sharpened(&self, s: &Solve, root: &Root) -> Vec<f64> {
+        let p = self.p;
+        if !super::blurred(p, &root.x) {
+            return root.x.clone();
+        }
+        let equalities = p.rows.iter().filter(|r| r.sense == "e");
+        let exact = exact_root(p, equalities, s.line, root.x.clone());
+        let better = exact.filter(|(x, _)| !super::blurred(p, x));
+        better.map_or_else(|| root.x.clone(), |(x, _)| x)
+    }
+
     /// Equations with independent slopes in every free column leave no
     /// other point nearby. So a root that also satisfies the bounds and
     /// inequalities is a local optimum, with prices from the slopes alone.
@@ -1058,7 +1072,8 @@ impl Equations<'_> {
             let at = root.settled(|x| square::settled(p, x, s.line, NEAR))?;
             return answer(p, s, at, root.steps);
         }
-        let mut at = self.at(root.x.clone())?;
+        let x = self.sharpened(s, root);
+        let mut at = self.at(x.clone())?;
         let (matrix, row_scale) = self.slopes(&mut at)?;
         let sign = if s.maximize { -1. } else { 1. };
         // Every point that meets the rows is as good as any other if the
@@ -1112,7 +1127,7 @@ impl Equations<'_> {
         // Such points get further searches, which belong to the solvers.
         // A better point nearby shows that the root was not the only one.
         if system.weak
-            || c.primal != root.x
+            || c.primal != x
             || !matches!(
                 crate::auglag::ObjectiveScale::detect(p, &c.primal),
                 crate::auglag::ObjectiveUnits::Ordinary
@@ -1215,6 +1230,48 @@ pub(super) mod tests {
             maximize: false,
         };
         crate::generate::generate(&rt, &solve).unwrap().0
+    }
+
+    #[test]
+    fn a_root_that_misses_a_shrunken_quantity_is_sharpened() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The last equation repeats the one before, as in an economy.
+        let p = problem(
+            "variables z,x,y,g,r; equations e1,e2,e3,e4,e5,e6; x.l=1; y.l=1; g.l=1e-7;
+             e1.. x+y =e= 3e5; e2.. x-y =e= 1e5; e3.. g*x =e= 0.02; e4.. r =e= 1e-6*g;
+             e5.. z =e= x*y; e6.. 2*z =e= 2*x*y; model test /all/;",
+            "nlp",
+        );
+        let level = |name: &str| match name {
+            "z" => 2e10,
+            "x" => 2e5,
+            "y" => 1e5,
+            "g" => 1e-7,
+            _ => 1.2e-12,
+        };
+        let x: Vec<_> = p.cols.iter().map(|v| level(&v.name)).collect();
+        assert!(crate::nonlinear::blurred(&p, &x));
+        let root = super::Root {
+            x,
+            steps: 9,
+            residual: 1e-12,
+            step: 0.,
+            whole: true,
+        };
+        let s = crate::ast::Solve {
+            name: "test".into(),
+            line: 1,
+            kind: "nlp".into(),
+            objective: "z".into(),
+            maximize: false,
+        };
+        let system = super::equations(&p, &p.rows, 1).unwrap();
+        let x = system.sharpened(&s, &root);
+        assert!(!crate::nonlinear::blurred(&p, &x));
+        let r = p.cols.iter().position(|v| v.name == "r").unwrap();
+        assert!((x[r] / 1e-13 - 1.).abs() < 1e-3, "{}", x[r]);
     }
 
     #[test]

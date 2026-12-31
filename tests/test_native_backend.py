@@ -1561,10 +1561,17 @@ class PythonModels(unittest.TestCase):
                 os.chdir(before)
 
     def test_a_flat_point_is_marked(self):
-        for power, flat in ((2, False), (4, True)):
-            source = f"Variable x, z; Equation e; e.. z =e= power(x, {power}); Model m /e/; Solve m using nlp min z;"
-            for mode in ("python", "rust"):
-                with self.subTest(power=power, mode=mode), backend(mode):
+        # Rust sees from the expression that x**4 is convex, so nothing was only
+        # sampled there. The other two are flat at 0 and not convex.
+        for cost, python, rust in (
+            ("power(x, 2)", False, False),
+            ("power(x, 4)", True, False),
+            ("power(x, 4)*(2 + sin(x))", True, True),
+            ("1 - exp(-power(x, 4))", True, True),
+        ):
+            source = f"Variable x, z; Equation e; e.. z =e= {cost}; Model m /e/; Solve m using nlp min z;"
+            for mode, flat in (("python", python), ("rust", rust)):
+                with self.subTest(cost=cost, mode=mode), backend(mode):
                     self.assertIs(opengams.run_gams(source).solves[0].result.degenerate, flat)
 
 
