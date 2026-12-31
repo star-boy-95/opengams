@@ -198,9 +198,10 @@ jobs:
           name: test-only-ipopt-macosx_11_0_x86_64
           path: offered
       - name: Let pip choose among all wheels, then solve
+        # This Python has code for both processors. A program started from an Intel shell takes the Intel code.
+        shell: arch -x86_64 /bin/bash {0}
         run: |
           set -euo pipefail
-          [[ "$(uname -m)" == arm64 ]]
           ls offered
           python -m venv "$RUNNER_TEMP/user"
           source "$RUNNER_TEMP/user/bin/activate"
