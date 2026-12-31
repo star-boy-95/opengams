@@ -283,6 +283,59 @@ mod tests {
             assert_eq!(l.validate().is_ok(), valid);
         }
     }
+    /// HiGHS 1.16.1 as published ends the process with a memory error here.
+    #[cfg(has_highs_corrections)]
+    #[test]
+    fn large_entries_reach_the_lp_of_an_integer_model() {
+        let free = f64::INFINITY;
+        let p = Linear {
+            maximize: false,
+            cost: vec![1.0, 0.0, 0.0, 0.0],
+            lower: vec![-free, 0.0, -1.4285714285728571e17, 0.0],
+            upper: vec![free, 1.0, 2.5, 1.0],
+            integer: vec![0, 1, 0, 1],
+            row_lower: vec![0.0, 0.0058333333333333345],
+            row_upper: vec![0.0, 0.0058333333333333345],
+            starts: vec![0, 4, 6],
+            indices: vec![0, 1, 2, 3, 2, 3],
+            values: vec![
+                1.0,
+                -2.00001,
+                2.0,
+                -49.0 / 9.0,
+                0.0023333333333333335,
+                1e15 / 3.0,
+            ],
+        };
+        let limits = Limits {
+            relative_gap: Some(0.0),
+            absolute_gap: Some(0.0),
+            disable_presolve: true,
+            ..Limits::default()
+        };
+        let out = p.solve(&limits).unwrap();
+        assert_eq!(out.status, 7);
+        assert!((out.objective + 5.0).abs() < 1e-6, "{}", out.objective);
+    }
+    /// HiGHS 1.16.1 as published never ends here, whatever its time limit.
+    #[cfg(has_highs_corrections)]
+    #[test]
+    fn a_row_that_rounding_keeps_as_it_is_ends_its_presolve() {
+        let free = f64::INFINITY;
+        let p = Linear {
+            maximize: true,
+            cost: vec![-3e9, 7e-6, 12e-9, 7e3],
+            lower: vec![0.0; 4],
+            upper: vec![4.0, 1.0, 4.0, 2.0],
+            integer: vec![1; 4],
+            row_lower: vec![-free, -0.000004114],
+            row_upper: vec![-17999999999.999974, free],
+            starts: vec![0, 4, 8],
+            indices: vec![0, 1, 2, 3, 0, 1, 2, 3],
+            values: vec![-18e-9, 7e-6, 13e-6, -18e9, 8.0, -9e-3, -7e-9, -4e-6],
+        };
+        p.solve(&Limits::default()).unwrap();
+    }
     #[cfg(has_highs)]
     #[test]
     fn a_session_solves_the_same_model_with_other_bounds() {

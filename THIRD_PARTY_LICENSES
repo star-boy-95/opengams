@@ -86,7 +86,8 @@ authorization of the copyright holder.
 HiGHS (https://github.com/ERGO-Code/HiGHS)
 
 The opengams-fast wheel statically links HiGHS 1.16.1 and highs_extras
-from the highspy source distribution, with zlib disabled in HiGHS.
+from the highspy source distribution, with zlib disabled in HiGHS
+and two corrections by OpenGAMS (packages/opengams-fast/build.py).
 
 MIT License
 
