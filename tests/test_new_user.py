@@ -76,6 +76,28 @@ class OutputTests(TempDirTest):
                 self.assertEqual(run_cli("run", *opts)[0], 0)
             self.assertIn(f"using {used.resolve()}", "\n".join(log.output))
 
+    def test_call_options(self):
+        self.model.write_text("variable x; equation e; e.. x=g=2; model m /all/; solve m using lp minimizing x; "
+                              "display m.iterlim,m.reslim,m.optca,m.optcr,m.nodlim;")
+        out = self.root / "test.lst"
+        args = ["run", str(self.model), "--lst", str(out)]
+        options = ["LP=simplex", "iterLim=11", "reslim=12", "optca=13", "optcr=0.25", "nodlim=15"]
+        self.assertEqual(run_cli(*args, *("--gams-arg=" + x for x in options))[0], 0)
+        text = out.read_text()
+        self.assertIn("SOLVER  SIMPLEX", text)
+        for name, number in (("iterlim", 11), ("reslim", 12), ("optca", 13), ("optcr", 0.25), ("nodlim", 15)):
+            self.assertRegex(text, rf"m[.]{name}\s+=\s+{number:.3f}")
+        for option in ("save=test", "restart=missing", "typo=1", "iterlim=1.5", "reslim=-1", "lp=", "pw=1"):
+            code, err = run_cli(*args, "--gams-arg", option)
+            self.assertEqual(code, 2, option)
+            self.assertIn(option.split("=")[0].replace("pw", "pagewidth"), err)
+
+    def test_check_overrides_and_warns_about_commands(self):
+        self.model.write_text("scalar g /0/; scalar x; x=1/g;")
+        code, err = run_cli("check", str(self.model), "--param", "g=2", "--allow-exec")
+        self.assertEqual(code, 0, err)
+        self.assertIn("$call", err)
+
     def test_bad_parameter_cannot_replace_a_result(self):
         self.model.write_text("$include data.inc\n$echo changed > marker\nexecute_unload 'out.gdx', tax;")
         (self.root / "data.inc").write_text("$if set policy scalar tax /2/;")
