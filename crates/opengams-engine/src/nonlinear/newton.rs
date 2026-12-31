@@ -412,7 +412,8 @@ pub(crate) fn exact_root<'a>(
     line: usize,
     start: Vec<f64>,
 ) -> Option<(Vec<f64>, i32)> {
-    let mut equations = equations(p, rows, line)?;
+    let rows: Vec<_> = rows.into_iter().collect();
+    let mut equations = equations(p, rows.iter().copied(), line)?;
     equations.rounding = 0.;
     let mut best = None;
     let end = equations.follow(start.clone(), &mut best).ok().flatten();
@@ -422,7 +423,9 @@ pub(crate) fn exact_root<'a>(
         let each = each.map(|(x, s)| (x - s).abs() / s.abs().max(1e-3));
         each.fold(0., f64::max)
     };
-    if let Some(root) = full.as_ref().filter(|r| r.whole && far(r) <= NEAR) {
+    // A shortened last step matters only where it leaves the point too rough.
+    let enough = |r: &Root| r.whole || !rough(p, &r.x, rows.iter().copied());
+    if let Some(root) = full.as_ref().filter(|r| far(r) <= NEAR && enough(r)) {
         return Some((root.x.clone(), root.steps));
     }
     let better = |near: &Root| match &full {
