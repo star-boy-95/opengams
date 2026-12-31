@@ -1442,7 +1442,12 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     let lib = (name == "libinclude")
                         .then(|| vars.gams.get("libincdir").map_or("inclib", String::as_str));
                     let Some(path) = files::find(arg, &frame.path, lib, &job.options, false) else {
-                        return Err(fail(&format!("${name} file not found: {arg}")));
+                        let hint = if name == "include" {
+                            r#". Put filenames with spaces in double quotes, e.g. "tax rates.inc"."#
+                        } else {
+                            ""
+                        };
+                        return Err(fail(&format!("${name} file not found: {arg}{hint}")));
                     };
                     let mut args = Vec::new();
                     if name != "include" {
@@ -1466,7 +1471,13 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         frame.pending = Some(governed(after.trim(), line)?);
                     }
                     if vars.gams.contains_key("curdir") {
-                        result.say(format!("${name} {arg}: using {}", path.display()));
+                        // Without the prefix that Windows adds to resolved paths.
+                        let used = path.display().to_string();
+                        let used = match used.strip_prefix(r"\\?\UNC\") {
+                            Some(share) => format!(r"\\{share}"),
+                            None => used.trim_start_matches(r"\\?\").to_string(),
+                        };
+                        result.say(format!("${name} {arg}: using {used}"));
                     }
                     let shown = files::working_directory()
                         .ok()

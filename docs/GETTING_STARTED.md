@@ -170,7 +170,7 @@ opengams run trnsport.gms --gams-arg=--scenario=base
 
 `--gams-arg iterlim=100` sets the initial iteration limit. You can also set `reslim`, `optcr`, `optca`, `nodlim`, `threads`, `holdfixed`, `savepoint`, `decimals`, `dispwidth`, a solver for one model type (`lp=simplex`, `nlp=ipopt`, `mcp=mcp`) or a general `solver`. Options in the program can change those settings.
 
-Use `--gams-arg foo=2` for a program that reads `%gams.foo%`. Options such as `lo`, `limrow`, `limcol` and `optfile` give a notice because they have no effect. Check the spelling if an unrecognised option stops the run.
+Use `--gams-arg foo=2` for a program that reads `%gams.foo%`. Omit it if this scenario skips the branch that reads it. Options such as `lo`, `limrow`, `limcol` and `optfile` give a notice because they have no effect. Check the spelling if an unrecognised option stops the run.
 
 OpenGAMS does not save or restart an entire job. To reuse solution levels and marginals, put `option savepoint=1;` before solving model `m`. In the next program declare the model again and use `execute_loadpoint 'm_p.gdx';` before solving. Save other data separately with `execute_unload` and read it back with `execute_load`.
 
@@ -350,7 +350,7 @@ For safety, only your own computer can reach Studio, and models in it cannot rea
 - **OGDX:** a file name that ends in `.json` gives OGDX, a text format of OpenGAMS with the same content. Files from version 0.4.2 and older can still be read, but [hold less](FEATURE_SUPPORT.md#gdx-and-ogdx-files).
 - **Special values** such as `NA` and `EPS` are kept in GDX, OGDX and `gdxxrw`. With CSV files, GAMS Connect and Python, see the [table](FEATURE_SUPPORT.md#gdx-and-ogdx-files).
 - **A damaged data file** stops the program with an error that names the file.
-- **Excel:** `$call gdxxrw ...` and `execute 'gdxxrw ...'` read `.xls`, `.xlsx` and `.xlsm` files. Run `pip install "opengams[excel]"` and use `--allow-exec`. Write new workbooks as `.xlsx`.
+- **Excel:** `$call gdxxrw ...` and `execute 'gdxxrw ...'` read `.xls`, `.xlsx` and `.xlsm` files. Run `pip install "opengams[excel]"` and use `--allow-exec`. Write new workbooks as `.xlsx`. For a MANAGE-WB bridge, use Save As in Excel to convert an old file to `.xlsx` before running `sam-check`.
 - **Old Excel files** can stay in `.xls` format for input. Keep the original sheet names and ranges. OpenGAMS reads the saved results of formulas and never runs Excel macros. Recalculate and save first. Password-protected workbooks cannot be read.
 - **Formulas in .xlsx and .xlsm files.** If a workbook was saved without the results of its formulas, OpenGAMS computes common formulas itself. Recalculate and save in Excel first. An uncomputed formula needed for a value or label inside an explicit rectangle stops the import. With only a start cell it produces a warning and a blank. Excel errors give UNDF.
 - **GAMS Connect:** `embeddedCode Connect:` works with `--allow-exec`.
@@ -382,6 +382,10 @@ execute 'gdxxrw checked.gdx output=checked.xlsx par=el rng=Trade!A1:C3';
 Run `opengams run trade.gms --allow-exec`. Compare the four numbers in `checked.xlsx` with the input. Here `rdim=1 cdim=1` means one column of row labels and one row of column labels.
 
 Label every populated row and column. Missing labels can leave amounts out. Two empty rows can end a table when you give only the start cell. Check the warnings in the listing and compare totals before calibrating. A blank can become zero. Use `NA` for a missing value. Date labels are ISO text. A date used as a number follows the workbook's date system.
+
+Put filenames with spaces in double quotes, as in `$include "tax rates.inc"` and `execute_unload "tax results.gdx", tax;`. GDXXRW creates missing output folders. Use `trace=2` or `trace 2` to list symbols and ranges. You can also put this option in an `@file`.
+
+If the data cells contain GAMS acronyms, use `acronyms=1` when reading and writing. Declare the names in your model before loading the GDX file. A name such as `Deferred` then stays a name. Use a set for free text.
 
 Close the output workbook before running. Use a new sheet or give both corners of the range. This protects cells outside the range. GDXXRW can clear other values and formulas inside it. With just a start cell, such as `Trade!A1`, the range extends down and to the right. OpenGAMS warns about occupied cells outside the table. A warning does not cancel the write.
 

@@ -24,7 +24,7 @@ from typing import Any, Callable, Optional
 from xml.dom import minidom
 
 from ..errors import OpenGAMSError, naming
-from .model import EPS, FIELDS, NA, UNDF, VAR_DEFAULTS, GdxSymbol, fold_label, is_eps, is_na, written_name
+from .model import ACRONYM, EPS, FIELDS, NA, UNDF, VAR_DEFAULTS, GdxSymbol, fold_label, is_eps, is_na, written_name
 
 _log = logging.getLogger(__name__)
 
@@ -40,9 +40,9 @@ _ERRORS = {"#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A"}
 _BAD_XML = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
 
 _KINDS = ("par", "set", "dset", "var", "equ")
-_IGNORED = {"trace", "log", "logappend", "updlinks", "rwait", "filter"}
+_IGNORED = {"log", "logappend", "updlinks", "rwait", "filter"}
 _FLAGS = {"merge", "clear", "dsettext", "squeeze"}
-_INTS = {"rdim", "cdim", "dim", "skipempty", "cmerge", "maxdupeerrors"}
+_INTS = {"trace", "acronyms", "rdim", "cdim", "dim", "skipempty", "cmerge", "maxdupeerrors"}
 _OUT = {"epsout": "Eps", "naout": "NA", "pinfout": "+Inf", "minfout": "-Inf", "undfout": "Undf", "zeroout": "0"}
 _ALIASES = {"input": "i", "output": "o", "range": "rng", "se": "skipempty", "sq": "squeeze"}
 _VALUES = {"auto": "auto", "yn": "yn", "sparse": "sparse", "dense": "dense", "string": "dense", "all": "dense",
@@ -128,7 +128,7 @@ def _option(key: str, value: str) -> Optional[tuple[str, Any]]:
             number = int(value.strip())
         except ValueError:
             number = -1
-        if number < 0 or (key == "cmerge" and number > 2):
+        if number < 0 or (key == "cmerge" and number > 2) or (key == "trace" and number > 4):
             raise OpenGAMSError(f"gdxxrw: invalid value {value!r} for {key}")
         return key, number
     if key == "values":
@@ -162,12 +162,13 @@ class _Command:
             self.entries.append(_Entry(name, symbol, suffix))
             return
         if not sep and name not in _FLAGS and name not in _IGNORED:
-            raise OpenGAMSError(f"gdxxrw: unknown argument {word!r}")
+            raise OpenGAMSError(f'gdxxrw: unknown argument {word!r}. Put filenames with spaces in double quotes, '
+                                'e.g. "tax results.xlsx".')
         option = _option(key, value)
         if option is None:
             return
         key, parsed = option
-        if key in ("i", "o", "index") or key in _OUT:
+        if key in ("i", "o", "index", "trace", "acronyms") or key in _OUT:
             self.opts[key] = parsed
         elif self.entries:
             self.entries[-1].opts[key] = parsed
@@ -182,8 +183,13 @@ def _parse(command: str, resolve: Callable[[str], str]) -> _Command:
     result = _Command()
 
     def feed(items: list[str], depth: int) -> None:
-        for word in items:
+        tokens = iter(items)
+        for word in tokens:
+            if word.lower() in ("trace", "acronyms"):
+                word += "=" + next(tokens, "")
             if not word.startswith("@"):
+                if "i" not in result.opts and "=" not in word and word.lower() not in _FLAGS | _IGNORED:
+                    word = "i=" + word
                 result.add(word)
                 continue
             if depth >= 8:
@@ -199,10 +205,7 @@ def _parse(command: str, resolve: Callable[[str], str]) -> _Command:
                 if not line.lstrip().startswith("*"):
                     feed(_words(line), depth + 1)
 
-    rest = words[1:]
-    if rest and "=" not in rest[0] and rest[0][:1] != "@" and rest[0].lower() not in _FLAGS | _IGNORED:
-        rest[0] = "i=" + rest[0]
-    feed(rest, 0)
+    feed(words[1:], 0)
     return result
 
 
@@ -300,6 +303,10 @@ def check_excel_output(path: str) -> None:
 def _parts(path: str) -> dict[str, bytes]:
     """All parts of an untrusted workbook; refuses bombs and DTDs (entity expansion)."""
     check_excel_output(path)
+    with open(path, "rb") as stream:
+        if stream.read(8) == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+            raise OpenGAMSError(f"{path}: this looks like an .xls file. Rename it to end in .xls. "
+                                "If the workbook is encrypted, save an unprotected copy instead.")
     with warnings.catch_warnings(), zipfile.ZipFile(path) as archive:
         warnings.simplefilter("ignore")  # about parts that overlap; their checksums tell whether they are damaged
         if sum(i.file_size for i in archive.infolist()) > _MAX_UNZIPPED:
@@ -365,6 +372,27 @@ class _Sheet:
         self.name, self.values, self.merged, self.uncached = name, values, merged, uncached
         self._filled: Optional[dict] = None
         self.serials: dict[tuple[int, int], float] = {}  # exact BIFF dates, before conversion for labels
+        self.empty_text: list[tuple[int, int]] = []
+        self.invalid_dates: dict[tuple[int, int], float] = {}
+
+    def check_xls(self, filename: str, notes: _Notes, bounds: tuple[int, int, int, int] | None = None,
+                  used: set | None = None) -> None:
+        if not self.empty_text and not self.invalid_dates:
+            return
+        top, left, bottom, right = bounds or (1, 1, _MAX_ROW, _MAX_COL)
+        for (r, c), value in self.invalid_dates.items():
+            if top <= r <= bottom and left <= c <= right and (used is None or (r, c) in used):
+                raise OpenGAMSError(f"{filename}: invalid date at {self.name}!{_a1(r, c)}: {value}. "
+                                    "Check the date or change the number format in Excel.")
+        count, first = 0, []
+        for r, c in self.empty_text:
+            if top <= r <= bottom and left <= c <= right:
+                count += 1
+                if count <= 5:
+                    first.append(_a1(r, c))
+        if count:
+            notes.warn(f"{filename}: {self.name}: {count} empty text cell(s) treated as blank, "
+                       f"first at {', '.join(first)}. Recalculate and save any formulas in Excel.")
 
     def filled(self) -> dict:
         """Cells with merged areas taking the value of their top left cell."""
@@ -1152,13 +1180,18 @@ def _open_xls(path: str) -> Any:
         # formatting_info supplies merged ranges. Keep loader diagnostics out of JSON on stdout.
         book = xlrd.open_workbook(path, formatting_info=True, ragged_rows=True, logfile=sys.stderr)
     except Exception as exc:
+        if zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path) as archive:
+                if "xl/workbook.xml" in archive.namelist():
+                    suffix = ".xlsm" if "xl/vbaProject.bin" in archive.namelist() else ".xlsx"
+                    raise OpenGAMSError(f"{path}: this is an {suffix} file. Rename it to end in {suffix}.") from exc
         raise OpenGAMSError(f"{path}: cannot read .xls workbook ({exc}). Check the format and remove any password.") from exc
     if not book.nsheets:
         raise OpenGAMSError(f"{path}: no worksheets in .xls workbook")
     return book
 
 
-def _xls_sheet(book: Any, name: str, path: str) -> _Sheet:
+def _xls_sheet(book: Any, name: str) -> _Sheet:
     import xlrd
 
     ws = book.sheet_by_name(name)
@@ -1171,20 +1204,21 @@ def _xls_sheet(book: Any, name: str, path: str) -> _Sheet:
                 continue
             at = r + 1, c + 1
             if cell.ctype == xlrd.XL_CELL_DATE:
-                sheet.serials[at] = value
                 try:
                     date = xlrd.xldate_as_datetime(value, book.datemode)
-                except (ValueError, OverflowError) as exc:
-                    raise OpenGAMSError(f"{path}: invalid date at {name}!{_a1(*at)}: {value}") from exc
-                value = date.time() if 0 <= value < 1 and not book.datemode else date
+                except (ValueError, OverflowError):
+                    sheet.invalid_dates[at] = value
+                    value = "#VALUE!"
+                else:
+                    sheet.serials[at] = value
+                    value = date.time() if 0 <= value < 1 and not book.datemode else date
             elif cell.ctype == xlrd.XL_CELL_BOOLEAN:
                 value = bool(value)
             elif cell.ctype == xlrd.XL_CELL_ERROR:
                 value = xlrd.error_text_from_code.get(value, "#VALUE!")
             elif cell.ctype == xlrd.XL_CELL_TEXT and not value.strip():
                 if not value:  # xlrd cannot distinguish an empty result from an unsaved formula result
-                    _log.warning("%s: empty text at %s!%s treated as blank. Recalculate and save any formulas in Excel.",
-                                 path, name, _a1(*at))
+                    sheet.empty_text.append(at)
                 continue
             sheet.values[at] = value
     return sheet
@@ -1195,6 +1229,7 @@ class _Book:
         self.path = path
         self.display_name = os.path.basename(path)
         self._sheets: dict[str, _Sheet] = {}
+        self.acronyms: dict[str, tuple[str, float]] = {}
         self._xls = path.lower().endswith(".xls")
         if self._xls:
             self._book = _open_xls(path)
@@ -1225,7 +1260,7 @@ class _Book:
                 raise OpenGAMSError(f"gdxxrw: {self.path}: no sheet named {name!r}. "
                                     f"Choose one of: {', '.join(self.titles)}")
             if self._xls:
-                self._sheets[key] = _xls_sheet(self._book, title, self.path)
+                self._sheets[key] = _xls_sheet(self._book, title)
                 return self._sheets[key]
             ws = self._book[title]
             # _cells holds only cells present in the file, iter_rows() would walk max_row x max_column
@@ -1288,6 +1323,7 @@ def _label(value: Any) -> str:
     return str(value).strip()
 
 
+_ACRONYM_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,62}")
 _SPECIAL = {"eps": EPS, "na": NA, "undf": UNDF, "undef": UNDF, "inf": math.inf, "+inf": math.inf, "-inf": -math.inf}
 
 
@@ -1393,6 +1429,12 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
                     continue
                 populated = True
                 number = _number(sheet.serials.get((r, c), value), book.epoch)
+                if opts.get("acronyms"):
+                    if number is None and _ACRONYM_NAME.fullmatch(str(value).strip()):
+                        name = str(value).strip()
+                        _, number = book.acronyms.setdefault(name.lower(), (name, ACRONYM * (len(book.acronyms) + 1)))
+                    elif number is not None and ACRONYM <= number < math.inf:
+                        raise OpenGAMSError(f"gdxxrw: {sheet.name}!{_a1(r, c)}: number reserved for acronyms")
                 if number is None:
                     unread.append(f"{sheet.name}!{_a1(r, c)}={str(value)[:20]!r}")
                     number = UNDF
@@ -1421,6 +1463,8 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
     # also the rows and columns that ended the block: a label formula without a result looks blank
     end_row = last_row or max(rows, default=top) + skip + 1
     end_col = last_col or max(columns, default=left) + skip + 1
+    sheet.check_xls(book.display_name, notes, (row, col, last_row or (end_row if rdim else top),
+                                               last_col or (end_col if cdim else left)), seen)
     if entry.kind == "par":
         used_rows, used_cols = set(rows), set(columns)
         skipped = []
@@ -1484,6 +1528,7 @@ def _index(book: _Book, where: str, command: _Command, notes: _Notes) -> None:
     """Append the symbols listed on an index sheet to the command."""
     sheet_name, row, col, last_row, _ = _range(where)
     sheet = book.sheet(sheet_name)
+    sheet.check_xls(book.display_name, notes, (row, col, last_row or _MAX_ROW, _MAX_COL))
     lines: dict[int, dict[int, str]] = {}
     for (r, c), value in sheet.values.items():
         if r >= row and c >= col and (last_row is None or r <= last_row):
@@ -1532,7 +1577,7 @@ def _to_gdx(source: str, target: str, command: _Command, notes: _Notes) -> None:
     if not entries:
         raise OpenGAMSError("gdxxrw: no symbols to read (give par=, set=, dset= or index=)")
     symbols = _symbols(book, command, entries, notes)
-    write_gdx(target, symbols)
+    write_gdx(target, symbols, acronyms=[name for name, _ in book.acronyms.values()])
     notes.append(f"read {len(symbols)} symbol(s) from {source} into {target}")
 
 
@@ -1834,6 +1879,11 @@ def _cell_value(entry: _Entry, symbol: GdxSymbol, record: Any, opts: dict) -> An
         default = VAR_DEFAULTS[symbol.subtype or "free"] if symbol.kind == "var" else (0.0, 0.0)
         if opts.get("squeeze", True) and position < len(default) and value == default[position] and not is_eps(value):
             return None
+    if ACRONYM <= value < math.inf and opts.get("acronyms"):
+        name = opts["acronym_names"][round(value / ACRONYM) - 1]
+        if name.lower() in _SPECIAL or not _ACRONYM_NAME.fullmatch(name):
+            raise OpenGAMSError(f"gdxxrw: acronyms=1 cannot preserve {name!r} in Excel. Rename the acronym or use GDX.")
+        return name
     if written_name(value) == "EPS":
         key = "epsout"
     elif is_na(value):
@@ -1958,6 +2008,10 @@ def _to_excel(source: str, target: str, command: _Command, notes: _Notes) -> Non
     if not entries:
         raise OpenGAMSError("gdxxrw: no symbols to write (give par=, set=, var= or equ=)")
     with GdxFile(source) as gdx:
+        if command.opts.get("acronyms"):
+            names = list(gdx._acronyms.values())
+            gdx.acronyms = [name.lower() for name in names]
+            command.opts["acronym_names"] = names
         order = {fold_label(label): i for i, label in enumerate(gdx.uels)}
         loaded = []
         for entry in entries:
@@ -2063,8 +2117,17 @@ def run_gdxxrw(command: str, work_dir: str, find_file: Callable[[str], Optional[
         # only a different spelling of the same path: a finder may search include folders too
         if found and os.path.abspath(found).lower() == os.path.abspath(target).lower():
             target = found
+        os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
         with naming(*files):
             (_to_excel if to_excel else _to_gdx)(source, target, parsed, notes)
+        trace = parsed.opts.get("trace", 1)
+        if trace == 0:
+            notes[:] = [note for note in notes if note.startswith("warning:")]
+        elif trace >= 2:
+            for entry in parsed.entries:
+                notes.append(f"{entry.kind}={entry.name} rng={entry.opts.get('rng', 'A1')}")
+            if trace > 2:
+                notes.warn(f"trace={trace}: OpenGAMS lists symbols and ranges only. Use trace=2.")
     except OpenGAMSError:
         raise
     except Exception as error:  # openpyxl may raise anything on a damaged workbook

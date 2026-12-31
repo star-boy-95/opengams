@@ -1647,6 +1647,15 @@ class GAMSParser:
         cond = self._parse_dollar_cond_expr() if self.match("OP", "$") else None
         name = self.match("STRING")
         fname = name.value if name else ""
+        if not name and kw.value.lower() == "execute_unload":
+            # Without a filename the statement can start with a list of symbols.
+            for i in range(self.pos, len(self.tokens) - 1):
+                part = self.tokens[i]
+                if part.value in (",", ";") or part.kind == "NEWLINE":
+                    break
+                if part.value.endswith(".") and self.tokens[i + 1].value.lower() in ("gdx", "ogdx"):
+                    raise ParseError('Put the filename in quotes, e.g. execute_unload "tax results.gdx", tax;',
+                                     kw.line, kw.col)
         items: list[LoadItem] = []
         while True:  # commas between the symbols are optional
             comma = self.match("PUNCT", ",")
