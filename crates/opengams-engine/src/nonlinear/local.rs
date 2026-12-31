@@ -42,6 +42,7 @@ pub(super) enum Minimum {
     Rejected(&'static str),
 }
 
+#[derive(Clone)]
 struct Face {
     scale: Vec<f64>,
     active: Vec<bool>,

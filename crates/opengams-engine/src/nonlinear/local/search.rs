@@ -145,7 +145,62 @@ impl System {
             probe.descent = again.ok().and_then(|found| found.descent);
             self.time_left()?;
         }
+        if probe.descent.is_none()
+            && let Some(face) = self.in_units_of_rows(at, face)
+        {
+            let mut found = self.probe_with(p, c, at, &face, modes, Care::Ordinary);
+            // A price that is wrong by 1 per million of a column looks small,
+            // but can hide a curvature. So the directions that seem to lead
+            // up are followed as well, as far as they gain a clear amount.
+            if !matches!(
+                &found,
+                Ok(Probe {
+                    descent: Some(_),
+                    ..
+                })
+            ) && modes.positive.len() <= 32
+            {
+                let upward = Modes {
+                    flat: modes.positive.iter().map(|m| m.vector.clone()).collect(),
+                    lenient: true,
+                    ..Default::default()
+                };
+                found = self.probe_with(p, c, at, &face, &upward, Care::Ordinary);
+                if let (Ok(probe), Some((j, sign))) = (&mut found, self.problem.objective) {
+                    let start = sign * c.primal[j];
+                    probe
+                        .descent
+                        .take_if(|y| start - sign * y[j] <= 1e-6 * start.abs().max(1.));
+                }
+            }
+            probe.descent = found.ok().and_then(|found| found.descent);
+            self.time_left()?;
+        }
         Ok(probe)
+    }
+
+    /// A free column at 0 does not show its unit. In `y/1e6 =e= sqr(x)` a
+    /// step of 1 is nothing for `y`, so the way back to the equations would
+    /// move `x`, and undo the step that is tried. There the row shows the unit.
+    fn in_units_of_rows(&self, at: &Primal, face: &Face) -> Option<Face> {
+        let p = &self.problem;
+        let mut slope = vec![0_f64; face.scale.len()];
+        for (&[_, j], v) in p.jacobian.iter().zip(&at.jac) {
+            slope[j as usize] = slope[j as usize].max(v.abs());
+        }
+        let mut scale = face.scale.clone();
+        let mut changed = false;
+        for (j, unit) in scale.iter_mut().enumerate() {
+            let free = !p.lower[j].is_finite() || !p.upper[j].is_finite();
+            if free && slope[j] > 0. && *unit * slope[j] < 1e-2 {
+                *unit = (1. / slope[j]).min(1e12);
+                changed = true;
+            }
+        }
+        changed.then(|| Face {
+            scale,
+            ..face.clone()
+        })
     }
 
     fn probe_with(
@@ -196,6 +251,9 @@ impl System {
                 .sum::<f64>();
         let gain = TOL + if modes.lenient { allowance } else { 0. };
         let noise = 1e-9_f64.max(2. * ulp(start));
+        // Beside a large objective a small gain does not count for all callers.
+        // The way down goes on until it does.
+        let clear = TOL * start.abs().max(1.);
         let paths = face.paths();
         for d in sample.iter().chain(flat).chain(&combinations) {
             self.time_left()?;
@@ -231,7 +289,7 @@ impl System {
                         previous = previous.min(value);
                         if power == 20
                             || power >= 4
-                                && (best.is_some()
+                                && (best.is_some() && start - value > clear
                                     || x.iter().zip(&y).all(|(a, b)| (a - b).abs() < 1e-12))
                         {
                             complete = true;
@@ -274,5 +332,65 @@ mod tests {
         assert_eq!(out.len(), 33);
         assert_eq!(out[0], [-1., 1.]);
         assert!(out[1..].iter().all(|v| (dot(v, v) - 1.).abs() < 1e-14));
+    }
+
+    /// Model status, solve status and objective.
+    fn solved(source: &str) -> (i64, i64, f64) {
+        let result = crate::run(&crate::Job {
+            source: source.into(),
+            options: Default::default(),
+        });
+        let solve = &result["solves"][0];
+        (
+            solve["model_status"].as_i64().unwrap(),
+            solve["solve_status"].as_i64().unwrap(),
+            solve["objective"].as_f64().unwrap_or(0.),
+        )
+    }
+
+    #[test]
+    fn a_column_at_zero_in_large_units_does_not_hide_a_descent() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        // The slopes of y vanish at 0, where its unit cannot be seen.
+        for (solver, unit) in [("auglag", "1e6"), ("ipopt", "1e6"), ("auglag", "1")] {
+            let (model, solve, z) = solved(&format!(
+                "variables z,a,b,y; equations o,e;
+                 o.. z=e=1000*(-0.04*power(y/{unit},3)+3*sqr(a/{unit})-3*(y/{unit})*(b/{unit}));
+                 e.. y/{unit}=e=0.8*(b/{unit})*(a/{unit})+sqr(b/{unit});
+                 a.lo=-{unit}; a.up=2*{unit}; a.l=0.5*{unit}; b.lo=-{unit}; b.up=2*{unit}; b.l=0;
+                 y.up=0.5*{unit}; option nlp={solver}; model m/all/; solve m using nlp min z;"
+            ));
+            assert!(
+                (model, solve) != (2, 1) || z < -1000.,
+                "{solver} {unit}: {z}"
+            );
+        }
+        let (model, solve, z) = solved(
+            "variables z,a,b,y; equations o,e;
+             o.. z=e=5*power(a/1e6,3)+0.9*power(y/1e6,3)+5.7*sqr(y/1e6)-(a/1e6)*(y/1e6)/3;
+             e.. y/1e6=e=-0.03*(a/1e6)*(b/1e6)+0.02*sqr(b/1e6)+8/3*power(a/1e6,3);
+             a.lo=-1e6; a.up=2e6; a.l=3e5; b.lo=-1e6; b.up=2e6; b.l=3e5;
+             option nlp=ipopt; model m/all/; solve m using nlp min z;",
+        );
+        assert!((model, solve) != (2, 1) || z < -0.3, "{z}");
+    }
+
+    #[test]
+    fn a_small_gain_beside_a_large_objective_is_followed() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        let (model, solve, z) = solved(
+            "variables z,a,b,c,y; equations o,e;
+             o.. z=e=1000+1e6*(power(y/1000,3)+9*(b/0.001)*(a/1e6)+0.6*power(y/1000,4));
+             e.. y/1000=e=-6*(b/0.001)*c-4/3*power(a/1e6,3)-b/0.001;
+             a.lo=-1e6; a.up=2e6; a.l=3e5; b.lo=-0.001; b.up=0.002; b.l=5e-4;
+             c.lo=-1; c.up=2; c.l=0.5; y.up=500;
+             option nlp=auglag; model m/all/; solve m using nlp min z;",
+        );
+        // At -17,999,000 the cube of y has its inflection.
+        assert!((model, solve) != (2, 1) || z < -17_999_900., "{z}");
     }
 }
