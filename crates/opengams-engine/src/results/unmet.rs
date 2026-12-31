@@ -160,8 +160,9 @@ mod tests {
             // The solver saw no constant here, so its point is off by 1.
             ("a.. x=e=(1e16+1)-1e16;".into(), "lp min z", 6),
             ("a.. x=g=(1e16+1)-1e16; x.lo=0;".into(), "mip min z", 6),
-            // As close as numbers of this size come.
-            ("a.. x*x=e=2e22; x.l=1e11;".into(), "mcp", 7),
+            // As close as numbers of this size come. More digits show the
+            // solution.
+            ("a.. x*x=e=2e22; x.l=1e11;".into(), "mcp", 1),
         ] {
             let (rows, matched) = if using == "mcp" {
                 ("a", "a.x")

@@ -65,7 +65,11 @@ impl System {
                 &answer.primal,
                 super::Claim::Minimum(&at.tolerances),
             ) == Some(true);
-        answer.levels = at.levels;
+        // A solution between two numbers has its row levels already. At the
+        // rounded point they can be far off in large units.
+        if !answer.refined {
+            answer.levels = at.levels;
+        }
         answer.duals = vec![0.; p.rows.len()];
         answer.duals[row] = price;
         let definition = p.rows[row]
@@ -138,6 +142,28 @@ impl System {
 #[cfg(test)]
 mod tests {
     use crate::{Job, run};
+    #[test]
+    fn rows_are_listed_at_the_solution_and_not_at_its_rounded_levels() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        // The last digit of x moves its square by 1e6 and more.
+        for solver in ["default", "ipopt"] {
+            for square in [3e22, 5e22, 7e22] {
+                let out = run(&Job {
+                    source: format!(
+                        "variables x,z; equations o,e; o.. z=e=1; e.. x*x=e={square:e};
+                         x.l=1e11; model m/all/; option nlp={solver}; solve m using nlp min z;"
+                    ),
+                    ..Default::default()
+                });
+                let s = &out["solves"][0];
+                assert_eq!(s["model_status"], 2, "{solver}: {out}");
+                let level = s["equation_levels"][1].as_f64().unwrap();
+                assert_eq!(level, square, "{solver}");
+            }
+        }
+    }
     #[test]
     fn a_lost_variable_in_a_live_row_must_not_be_set_to_zero() {
         if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {

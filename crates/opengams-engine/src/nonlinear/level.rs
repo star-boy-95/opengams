@@ -548,7 +548,7 @@ fn answer(
     let mut found = if s.kind == "mcp" {
         mcp::finish(p, s, x, 1, steps).ok()?
     } else {
-        newton::root_of_system(p, x, steps)
+        newton::root_of_system(p, super::between::Between::plain(x), steps)
     };
     if !matches!(s.kind.as_str(), "mcp" | "cns") {
         let (row, price) = constant_objective(p)?;

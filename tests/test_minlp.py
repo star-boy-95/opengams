@@ -346,7 +346,7 @@ class HugeConstantTests(Case):
         """1e16 - 1 is no float. The solution is x = 1, and x = 0 looks as good to a solver."""
         for result in self.run_all("y.fx = 1e16;", "y - x =e= 1e16 - 1", holds=(0,)):
             if RUST and result.solver_name == "minlp":  # its search takes no point that floats cannot check
-                self.assertEqual((result.model_status, result.primal), (ModelStatus.INTERMEDIATE_NONOPTIMAL, []), result.message)
+                self.assertEqual((result.model_status, result.primal), (ModelStatus.INTERMEDIATE_INFEASIBLE, []), result.message)
                 continue
             self.assertIn(result.model_status, (OPTIMAL, LOCAL, INTEGER), result.message)
             self.assertAlmostEqual(result.objective_value, 1.0, places=5)

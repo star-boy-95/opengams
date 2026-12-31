@@ -7,12 +7,21 @@ pub(crate) mod sparse;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result, decided};
 use crate::generate::Problem;
+use crate::nonlinear::between::Between;
 use crate::nonlinear::complementarity;
+use crate::nonlinear::newton::NEAR;
 use crate::proof::quadratic;
 use crate::results::Solution;
 
 /// Rows that the built-in search accepts.
 const SEARCH: usize = 2000;
+
+/// Steps for that search in units that suit the slopes.
+const UNITS: i32 = 200;
+
+/// How far beside the start its solution may lie, relative to the levels.
+/// Data that were rounded to binary64 leave less.
+const START: f64 = 1e-9;
 
 #[derive(Debug)]
 pub(crate) enum Stop {
@@ -100,12 +109,16 @@ pub(crate) fn finish(
     status: u8,
     iterations: i32,
 ) -> Result<Solution> {
-    let verified = certificate::solved(p, &x);
-    let unproven = !verified && certificate::unproven(p, &x);
+    let settled = complementarity::settled(p, &x, s.line, NEAR);
+    let verified = settled.is_some();
+    let at = settled.unwrap_or_else(|| Between::plain(x));
+    let model = at.model(p);
+    let x = &at.x;
+    let unproven = !verified && certificate::unproven(p, x);
     let (model_status, solve_status) = if verified {
         (1, 1)
     } else if unproven
-        || status == 1 && (gradient::misled(p, &x) || certificate::within_tolerance(p, &x))
+        || status == 1 && (gradient::misled(p, x) || certificate::within_tolerance(p, x))
     {
         (7, 4)
     } else if status == 1 {
@@ -118,10 +131,10 @@ pub(crate) fn finish(
     let mut reduced = vec![0.; p.cols.len()];
     let mut levels = Vec::with_capacity(p.rows.len());
     let mut duals = Vec::with_capacity(p.rows.len());
-    for (r, j) in p.rows.iter().zip(pairs) {
+    for (r, j) in model.rows.iter().zip(pairs) {
         let f = r
-            .middle(&x)
-            .or_else(|| r.residual(&x).ok())
+            .middle(x)
+            .or_else(|| r.residual(x).ok())
             .unwrap_or(f64::NAN);
         reduced[j] = f;
         levels.push(f + r.rhs);
@@ -132,7 +145,8 @@ pub(crate) fn finish(
         model_status,
         solve_status,
         iterations,
-        primal: x,
+        refined: at.refined(),
+        primal: at.x,
         reduced,
         levels,
         duals,
@@ -165,6 +179,16 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
         };
     }
     if result.model_status == 1 && complementarity::rough(p, &result.primal) {
+        if let Some(at) = complementarity::without_specks(p, &result.primal)
+            && certificate::solved(p, &at)
+            && !complementarity::rough(p, &at)
+        {
+            return Ok(Solution {
+                solver: result.solver,
+                message: result.message,
+                ..finish(p, s, at, 1, result.iterations)?
+            });
+        }
         // The point does not count, so Newton's root may, as where the
         // search finds no point at all.
         if requested == "auto"
@@ -195,9 +219,9 @@ fn start(p: &Problem) -> Vec<f64> {
 fn newton_root(p: &Problem, line: usize, start: &[f64]) -> Option<(Vec<f64>, i32)> {
     let open = |r: &&crate::generate::Row| r.pair.is_none_or(|j| p.cols[j].lo != p.cols[j].up);
     let rows = p.rows.iter().filter(open);
-    let (point, steps) = crate::nonlinear::newton::root(p, rows, line, start.to_vec())?;
-    let point = point.filter(|at| certificate::solved(p, at))?;
-    Some((point, steps))
+    crate::nonlinear::newton::root(p, rows, line, start, |x| {
+        complementarity::settled(p, x, line, NEAR)
+    })
 }
 
 /// The solution as the solvers leave it.
@@ -207,7 +231,6 @@ pub(crate) fn search(p: &Problem, s: &Solve, requested: &str) -> Result<Solution
     let direct = requested == "ipopt" || fallback && p.rows.len() > 500;
     let seconds = p.options.get("reslim").copied().unwrap_or(60.);
     let limit = p.options.get("iterlim").copied().unwrap_or(100000.) as i32;
-    let budget = Budget::new(if fallback { 0.5 * seconds } else { seconds }, limit);
     if p.cols.iter().any(|v| v.lo > v.up) {
         return Ok(Solution {
             solver: if direct { "ipopt" } else { "mcp" }.into(),
@@ -217,25 +240,47 @@ pub(crate) fn search(p: &Problem, s: &Solve, requested: &str) -> Result<Solution
         });
     }
     let x = start(p);
-    if certificate::solved(p, &x) {
-        let mut result = finish(p, s, x, 1, 0)?;
+    if let Some(at) = complementarity::settled(p, &x, s.line, START) {
+        let mut result = finish(p, s, at.x, 1, 0)?;
         if direct {
             result.solver = "ipopt".into();
         }
         return Ok(result);
     }
     let root = (requested == "auto")
-        .then(|| newton_root(p, s.line, &x))
+        .then(|| {
+            newton_root(p, s.line, &x)
+                .or_else(|| complementarity::chosen(p, &x, s.line))
+                .or_else(|| {
+                    let small = p.rows.len() <= SEARCH;
+                    let part = small.then(|| Budget::new(0.1 * seconds, limit.min(UNITS)))?;
+                    newton::in_units(p, &x, part)
+                })
+        })
         .flatten();
-    let result = general(p, s, x, started, budget, (direct, fallback));
+    // The searches before this one do not take from its time.
+    let budget = Budget::new(if fallback { 0.5 * seconds } else { seconds }, limit);
+    let result = if let Some((found, _)) = &root {
+        let refined = !certificate::solved(p, found);
+        let (most, share) = crate::nonlinear::newton::enough(refined);
+        let budget = Budget::new((0.5 * seconds).min(share * seconds), limit.min(most));
+        let mut brief = p.clone();
+        let steps = f64::from(budget.limit);
+        brief.options.insert("iterlim".into(), steps);
+        let until = started.elapsed().as_secs_f64() + share * seconds;
+        brief.options.insert("reslim".into(), until.min(seconds));
+        general(&brief, s, x, started, budget, (direct, fallback))
+    } else {
+        general(p, s, x, started, budget, (direct, fallback))
+    };
+    let Some((root, steps)) = root else {
+        return result;
+    };
     // With several solutions, the one of the general search stands. Newton's
     // steps ignore the bounds, so they can pass it by.
     if result.as_ref().is_ok_and(|first| first.model_status == 1) {
         return result;
     }
-    let Some((root, steps)) = root else {
-        return result;
-    };
     let mut result = finish(p, s, root, 1, steps)?;
     result.message = crate::nonlinear::newton::message(steps);
     if direct {
@@ -274,7 +319,7 @@ fn general(
                 .then(|| newton::candidate(p, from.clone(), left))
                 .flatten();
             if let Some(end) = &end
-                && certificate::solved(p, &end.point)
+                && complementarity::settled(p, &end.point, s.line, NEAR).is_some()
             {
                 let used = result.iterations.saturating_add(end.iterations);
                 result = finish(p, s, end.point.clone(), 1, used)?;
@@ -368,6 +413,66 @@ mod tests {
             });
             assert_eq!(out["solves"][0]["model_status"], status, "{out}");
         }
+    }
+
+    #[test]
+    fn markets_with_trade_costs_are_solved_in_any_unit() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        // Prices near 50, quantities near 100 units, and slopes per unit.
+        let mut quantities = Vec::new();
+        for unit in ["1", "1e9", "1e14"] {
+            let source = format!(
+                "set i /1*5/, j /1*8/; option seed=5, reslim=30; parameters a(i),b(i),c(j),d(j),t(i,j);
+                 a(i)=uniform(2,20); b(i)=uniform(0.1,1)/{unit}; c(j)=uniform(40,90);
+                 d(j)=uniform(0.5,1.5)/{unit}; t(i,j)=uniform(1,12);
+                 positive variables x(i,j),s(i),q(j),ps(i),pd(j); equations es(i),ed(j),fs(i),fd(j),fx(i,j);
+                 es(i).. s(i) =g= sum(j,x(i,j)); ed(j).. sum(i,x(i,j)) =g= q(j);
+                 fs(i).. a(i)+b(i)*s(i) =g= ps(i); fd(j).. pd(j) =g= c(j)-d(j)*q(j);
+                 fx(i,j).. ps(i)+t(i,j) =g= pd(j); model e /es.ps,ed.pd,fs.s,fd.q,fx.x/;
+                 solve e using mcp;"
+            );
+            let out = run(&Job {
+                source,
+                ..Default::default()
+            });
+            let s = &out["solves"][0];
+            assert_eq!(s["model_status"], 1, "{unit}: {out}");
+            let unit: f64 = unit.parse().unwrap();
+            let each = s["columns"].as_array().unwrap().iter();
+            let each = each.zip(s["primal"].as_array().unwrap());
+            let each = each.filter(|(c, _)| c[0] == "q");
+            quantities.push(
+                each.map(|(_, v)| v.as_f64().unwrap() / unit)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        for other in &quantities[1..] {
+            for (a, b) in quantities[0].iter().zip(other) {
+                assert!((a - b).abs() < 1e-6, "{quantities:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_solution_of_newton_ends_the_search_long_before_the_time_limit() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        // The other solvers find no solution, and went on for a minute.
+        let started = std::time::Instant::now();
+        let source = "set t /1*170/; variables x(t),p(t),i(t); equations is(t),pc(t),rule(t);
+             i.lo(t)=0; i.l(t)=0.01; option reslim=300;
+             is(t).. x(t) =e= x(t+1)-(i(t)-p(t+1)-0.01+0.035*0.8**(ord(t)-1))/1.5;
+             pc(t).. p(t) =e= 0.99*p(t+1)+0.12*x(t); rule(t).. i(t) =g= 0.01+1.6*p(t)+0.125*x(t);
+             model nk /is.x,pc.p,rule.i/; solve nk using mcp;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        assert_eq!(out["solves"][0]["model_status"], 1, "{out}");
+        assert!(started.elapsed().as_secs() < 150);
     }
 
     #[test]
@@ -598,6 +703,54 @@ mod tests {
                 });
                 let status = &out["solves"][0]["model_status"];
                 assert!(*status != 1 && *status != 16, "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_market_without_trade_keeps_its_zero_in_large_units() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        // The search leaves a flow of 1e-12 to a market that buys nothing,
+        // beside flows of 1e7. In the last one it comes from a supplier that
+        // sells nothing else.
+        let far = "x.l(i,j)=1e6; s.l(i)=1e6; q.l(j)=1e6; ps.l(i)=20; pd.l(j)=30;";
+        for (suppliers, markets, seed, reserve, start) in [
+            (3, 6, 5654, "15,90", ""),
+            (2, 4, 2427, "15,90", ""),
+            (4, 3, 3785, "15,90", ""),
+            (5, 8, 50, "10,60", far),
+        ] {
+            let program = |unit: f64| {
+                format!(
+                    "set i /1*{suppliers}/, j /1*{markets}/; option seed={seed}, reslim=20;
+                     parameters a(i),b(i),c(j),d(j),t(i,j); a(i)=uniform(2,20);
+                     b(i)=uniform(0.1,1)/{unit:e}; c(j)=uniform({reserve});
+                     d(j)=uniform(0.5,1.5)/{unit:e}; t(i,j)=uniform(1,12);
+                     positive variables x(i,j),s(i),q(j),ps(i),pd(j);
+                     equations es(i),ed(j),fs(i),fd(j),fx(i,j);
+                     es(i).. s(i) =g= sum(j,x(i,j)); ed(j).. sum(i,x(i,j)) =g= q(j);
+                     fs(i).. a(i)+b(i)*s(i) =g= ps(i); fd(j).. pd(j) =g= c(j)-d(j)*q(j);
+                     fx(i,j).. ps(i)+t(i,j) =g= pd(j); model e /es.ps,ed.pd,fs.s,fd.q,fx.x/;
+                     {start} solve e using mcp;"
+                )
+            };
+            let demand = |unit: f64| {
+                let out = run(&Job {
+                    source: program(unit),
+                    ..Default::default()
+                });
+                let s = &out["solves"][0];
+                assert_eq!(s["model_status"], 1, "{unit} {out}");
+                let each = s["columns"].as_array().unwrap().iter();
+                let each = each.zip(s["primal"].as_array().unwrap());
+                each.filter(|(c, _)| c[0] == "q")
+                    .map(|(_, v)| v.as_f64().unwrap() / unit)
+                    .collect::<Vec<_>>()
+            };
+            for (a, b) in demand(1.).iter().zip(demand(1e6)) {
+                assert!((a - b).abs() < 1e-5, "{a} {b}");
             }
         }
     }

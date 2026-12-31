@@ -2,6 +2,7 @@
 //! Its result is only a candidate: every caller applies the check that the
 //! solution of any solver needs, and uses it only if the general solvers
 //! find no solution.
+use super::between::Between;
 use super::{Candidate, Program, System, schedule, square};
 use crate::arithmetic::compensated as sum;
 use crate::ast::Solve;
@@ -13,7 +14,7 @@ use crate::results::Solution;
 
 /// The largest part of the time and of the step limit for this attempt.
 /// The general solvers get the rest of the time, and all of the steps.
-const SHARE: i32 = 4;
+pub(super) const SHARE: i32 = 4;
 const STEPS: i32 = 60;
 /// Below this step limit every step would be missed later.
 const PATIENCE: i32 = 100;
@@ -24,11 +25,13 @@ const ROUNDING: f64 = 1e-15;
 const SHORTEST: f64 = 1e-7;
 /// The largest number of choices which columns rest at a bound in a step.
 const ROUNDS: usize = 10;
+/// The largest step by a factor, as the logarithm of it.
+const FACTOR: f64 = 3.;
 /// What the square of a scaled step costs beside the squares of the
 /// residuals, if the equations leave a direction open.
 const DAMPING: f64 = 1e-10;
 /// A root this close to an accepted point is the one that it stands for.
-const NEAR: f64 = 1e-3;
+pub(crate) const NEAR: f64 = 1e-3;
 /// Rounding alone can leave this residual in an exact root.
 const EXACT: f64 = 1e-14;
 
@@ -42,6 +45,14 @@ pub(crate) struct Root {
     residual: f64,
     /// The size of the last Newton step relative to the columns.
     step: f64,
+}
+
+impl Root {
+    /// The solution that this root stands for. Rounding can leave a large
+    /// residual in large units. Then only a refined point counts.
+    fn settled(&self, settled: impl Fn(&[f64]) -> Option<Between>) -> Option<Between> {
+        settled(&self.x).filter(|at| self.residual <= super::TOL || at.refined())
+    }
 }
 
 struct Equations<'a> {
@@ -70,6 +81,9 @@ struct Equations<'a> {
     /// residual also counts as progress. Along a direction that they hardly
     /// determine the length of the next step says little.
     any: bool,
+    /// Whether a positive column moves by a factor. No step then leads past
+    /// zero, however far off the start is.
+    by_factor: bool,
 }
 
 /// Whether a column stays at its bound for one step. Each can be released
@@ -95,6 +109,8 @@ struct Linear {
     factors: Factors,
     row_scale: Vec<f64>,
     col_scale: Vec<f64>,
+    /// The size of every free column at this point.
+    sizes: Vec<f64>,
     square: bool,
 }
 impl Linear {
@@ -188,6 +204,7 @@ impl<'a> Equations<'a> {
             clamped: false,
             checked: false,
             any: false,
+            by_factor: false,
         })
     }
 
@@ -233,6 +250,22 @@ impl<'a> Equations<'a> {
         Some((matrix, row_scale))
     }
 
+    /// The size of every free column. One at 0, as a trade balance can be,
+    /// counts by the terms that it stands beside.
+    fn sizes(&self, x: &[f64], matrix: &[sparse::Row]) -> Vec<f64> {
+        let mut beside = vec![f64::INFINITY; self.free.len()];
+        for row in matrix {
+            let terms = row.iter().map(|&(k, g)| (g * x[self.free[k]]).abs());
+            let largest = terms.fold(0., f64::max);
+            for &(k, g) in row.iter().filter(|(_, g)| *g != 0.) {
+                beside[k] = beside[k].min(largest / g.abs());
+            }
+        }
+        let each = self.free.iter().zip(beside);
+        each.map(|(&j, b)| x[j].abs().max(b.min(f64::MAX)).max(1e-3))
+            .collect()
+    }
+
     fn linear(
         &self,
         at: &Point,
@@ -241,8 +274,8 @@ impl<'a> Equations<'a> {
         resting: &[Rest],
     ) -> std::result::Result<Option<Linear>, Stop> {
         let (m, n) = (self.rows.len(), self.free.len());
-        let size = |&j: &usize| at.x[j].abs().max(1e-3);
-        let mut col_scale: Vec<_> = self.free.iter().map(size).collect();
+        let sizes = self.sizes(&at.x, &matrix);
+        let mut col_scale = sizes.clone();
         if self.damped {
             // The damping must not hold a column that is small in its rows.
             let mut largest = vec![0f64; n];
@@ -275,6 +308,7 @@ impl<'a> Equations<'a> {
                 factors,
                 row_scale,
                 col_scale,
+                sizes,
                 square,
             }));
         }
@@ -303,6 +337,7 @@ impl<'a> Equations<'a> {
             factors,
             row_scale,
             col_scale,
+            sizes,
             square,
         }))
     }
@@ -319,6 +354,9 @@ impl<'a> Equations<'a> {
     fn reach(&self, x: &[f64], step: &[f64]) -> f64 {
         let mut reach = 1f64;
         for (&j, &d) in self.free.iter().zip(step) {
+            if self.multiplies(x, j) {
+                continue;
+            }
             let distance = self.ahead(x, j, d);
             if d != 0. && distance.is_finite() && distance > 1e-12 {
                 reach = reach.min(0.9 * distance / d.abs());
@@ -355,7 +393,9 @@ impl<'a> Equations<'a> {
         }
         let mut change = false;
         for (k, &j) in self.free.iter().enumerate() {
-            let near = |d: f64| self.ahead(&at.x, j, d) < super::TOL;
+            // A step by a factor never reaches the bound.
+            let free = self.multiplies(&at.x, j);
+            let near = |d: f64| !free && self.ahead(&at.x, j, d) < super::TOL;
             let next = match resting[k] {
                 Rest::No if near(step[k]) && step[k].abs() > self.ahead(&at.x, j, step[k]) => {
                     Rest::Yes
@@ -367,6 +407,21 @@ impl<'a> Equations<'a> {
             resting[k] = next;
         }
         change
+    }
+
+    fn multiplies(&self, x: &[f64], j: usize) -> bool {
+        self.by_factor && self.p.cols[j].lo >= 0. && x[j] > 0.
+    }
+
+    /// The level of a column after a part of its step.
+    fn moved(&self, x: &[f64], j: usize, d: f64) -> f64 {
+        let v = &self.p.cols[j];
+        let to = if self.multiplies(x, j) {
+            x[j] * (d / x[j]).clamp(-FACTOR, FACTOR).exp()
+        } else {
+            x[j] + d
+        };
+        to.max(v.lo).min(v.up)
     }
 
     /// Follow Newton steps. The next step with the same factors, not the
@@ -478,8 +533,7 @@ impl<'a> Equations<'a> {
                 self.budget.time()?;
                 let mut x = at.x.clone();
                 for (&j, d) in self.free.iter().zip(&step) {
-                    let v = &self.p.cols[j];
-                    x[j] = (x[j] + part * d).max(v.lo).min(v.up);
+                    x[j] = self.moved(&at.x, j, part * d);
                 }
                 let bound = 1. - part / 4.;
                 let missing = |values: &[f64]| {
@@ -505,6 +559,96 @@ impl<'a> Equations<'a> {
     }
 }
 
+/// Newton steps with the slopes of one point, for residuals that the caller
+/// knows better than binary64 does.
+pub(super) struct Steps {
+    linear: Linear,
+    rows: Vec<usize>,
+    free: Vec<usize>,
+}
+
+impl Steps {
+    pub(super) fn new(
+        p: &Problem,
+        rows: &[&Row],
+        line: usize,
+        x: &[f64],
+        damped: bool,
+    ) -> Option<Self> {
+        let mut system = equations(p, rows.iter().copied(), line)?;
+        system.damped = damped;
+        let mut at = system.at(x.to_vec())?;
+        let (matrix, row_scale) = system.slopes(&mut at)?;
+        let none = vec![Rest::No; system.free.len()];
+        let linear = system.linear(&at, matrix, row_scale, &none).ok()??;
+        Some(Self {
+            linear,
+            rows: system.rows,
+            free: system.free,
+        })
+    }
+
+    /// The size of every free column.
+    pub(super) fn sizes(&self) -> &[f64] {
+        &self.linear.sizes
+    }
+
+    /// The step of every free column. A row without one has no say.
+    pub(super) fn from(&self, residuals: &[f64]) -> Option<Vec<(usize, f64)>> {
+        let values: Vec<_> = self.rows.iter().map(|&i| residuals[i]).collect();
+        let scaled = self.linear.step(&values)?;
+        let step = scaled
+            .iter()
+            .zip(&self.linear.col_scale)
+            .map(|(s, c)| s * c);
+        Some(self.free.iter().copied().zip(step).collect())
+    }
+}
+
+impl Equations<'_> {
+    /// Prepare another search. First from the same start, but the positive
+    /// columns move by factors. After a large change of the data the old
+    /// solution can be the worse start, so then the columns near 1, such as
+    /// prices, are set to 1, and at last all the positive ones. False if
+    /// there is no search left.
+    fn again(&mut self, p: &Problem, start: &mut [f64]) -> bool {
+        let positive = |j: usize, x: f64| p.cols[j].lo >= 0. && x > 0.;
+        if self.damped || !self.free.iter().any(|&j| positive(j, start[j])) {
+            return false;
+        }
+        let mut more = !self.by_factor;
+        for widest in [100., f64::INFINITY] {
+            if more {
+                break;
+            }
+            for &j in &self.free {
+                let x = &mut start[j];
+                if positive(j, *x) && *x < widest && *x > 1. / widest {
+                    let one = 1f64.max(p.cols[j].lo).min(p.cols[j].up);
+                    more |= *x != one;
+                    *x = one;
+                }
+            }
+        }
+        if !more {
+            return false;
+        }
+        self.by_factor = true;
+        // All the searches share the time of one.
+        self.budget = Budget::new(self.budget.left(), steps(p));
+        true
+    }
+}
+
+fn steps(p: &Problem) -> i32 {
+    let limit = option(p, "iterlim", 100_000.) as i32;
+    if limit < PATIENCE {
+        0
+    } else {
+        STEPS.min(limit / SHARE)
+    }
+}
+
 fn option(p: &Problem, name: &str, default: f64) -> f64 {
     p.options.get(name).copied().unwrap_or(default)
 }
@@ -514,25 +658,41 @@ fn equations<'a>(
     rows: impl IntoIterator<Item = &'a Row>,
     line: usize,
 ) -> Option<Equations<'a>> {
-    let limit = option(p, "iterlim", 100_000.) as i32;
-    let steps = if limit < PATIENCE {
-        0
-    } else {
-        STEPS.min(limit / SHARE)
-    };
     let seconds = option(p, "reslim", 60.) / f64::from(SHARE);
-    Equations::new(p, rows, line, Budget::new(seconds, steps))
+    Equations::new(p, rows, line, Budget::new(seconds, steps(p)))
 }
 
-/// A root near the start with the number of steps to it. It need not be a
-/// solution.
+/// The solution at a root near the start with the number of steps to it.
+/// `settled` finds the solution at a point.
 pub(crate) fn root<'a>(
     p: &'a Problem,
     rows: impl IntoIterator<Item = &'a Row>,
     line: usize,
+    start: &[f64],
+    settled: impl Fn(&[f64]) -> Option<Between>,
+) -> Option<(Vec<f64>, i32)> {
+    let mut system = equations(p, rows, line)?;
+    let mut start = start.to_vec();
+    let mut found = None;
+    loop {
+        if let Some(root) = system.search(start.clone()) {
+            found = root.settled(&settled).map(|at| (at.x, root.steps));
+        }
+        if found.is_some() || !system.again(p, &mut start) {
+            return found;
+        }
+    }
+}
+
+/// The point where Newton's steps converge, solution or not.
+pub(crate) fn nearest<'a>(
+    p: &'a Problem,
+    rows: impl IntoIterator<Item = &'a Row>,
+    line: usize,
     start: Vec<f64>,
-) -> Option<(Option<Vec<f64>>, i32)> {
-    search_from(equations(p, rows, line)?, start)
+) -> Option<(Vec<f64>, i32)> {
+    let root = equations(p, rows, line)?.search(start)?;
+    (root.residual <= super::TOL || root.step <= RESIDUAL).then_some((root.x, root.steps))
 }
 
 /// A point near the start that meets all rows, also if they leave several.
@@ -577,7 +737,7 @@ pub(super) fn regular<'a>(
     slope().is_some_and(|size| size < 1e14)
 }
 
-/// A root near the start in tiny units, in which a residual of 1e-15 can be
+/// The root near the start in tiny units, in which a residual of 1e-15 can be
 /// an error. Without a fixed price level one equation of an economy repeats the
 /// others. Then a full step does not exist, or leads far away along the
 /// open direction, and the root of damped steps counts. In equations that
@@ -619,12 +779,6 @@ pub(crate) fn exact_root<'a>(
     // A limit, or a singular matrix, can also end the last refinement.
     let root = near.or(full).or(best)?;
     Some((root.x, equations.budget.iterations))
-}
-
-fn search_from(mut equations: Equations<'_>, start: Vec<f64>) -> Option<(Option<Vec<f64>>, i32)> {
-    let root = equations.search(start)?;
-    let found = root.residual <= super::TOL;
-    Some((found.then_some(root.x), root.steps))
 }
 
 /// A quantity below this size may miss its solution by more than one
@@ -695,6 +849,14 @@ pub(crate) fn moved(new: &[f64], old: &[f64]) -> bool {
     new.iter().zip(old).any(moved)
 }
 
+/// Steps, and the share of the time limit, for the general solvers to find a
+/// solution of their own if there is one from here. They mostly need less
+/// than twenty steps. Where the levels miss the solution by rounding, they
+/// can come to it without noticing, and search on.
+pub(crate) fn enough(refined: bool) -> (i32, f64) {
+    if refined { (100, 0.1) } else { (1000, 1.) }
+}
+
 /// What the report says about a solution from here.
 pub(crate) fn message(steps: i32) -> String {
     match steps {
@@ -729,63 +891,85 @@ pub(super) fn attempt(p: &Problem, s: &Solve) -> Attempt {
         return result;
     };
     system.checked = true;
-    let mut root = system.search(start.clone());
-    // Equations that repeat each other can leave several points, and the
-    // full step does not exist. With a fixed objective each of them is an
-    // optimum.
-    let misses = |root: &Root| root.residual > super::TOL;
-    if !cns
-        && system.place[0].is_none()
-        && system.rows.len() > system.free.len()
-        && root.as_ref().is_none_or(misses)
-    {
-        let steps = std::mem::take(&mut system.budget.iterations);
-        (system.damped, system.any) = (true, true);
-        let shortest = system.search(start.clone());
-        (system.damped, system.any) = (false, false);
-        system.budget.iterations += steps;
-        root = shortest.filter(|root| !misses(root)).or(root);
-    }
-    // A calibration with fixed objective need only solve its equations.
-    // If the steps stall at a bound, try the interior of finite intervals.
-    // Keep the supplied scales of the other columns and share the original
-    // Newton budget. The general solvers still get the author's start.
-    if !cns
-        && root.as_ref().is_none_or(|r| r.residual > super::TOL)
-        && crate::proof::constant_objective(p).is_some()
-    {
-        let mut interior = start.clone();
-        for &j in &system.free {
-            let v = &p.cols[j];
-            if v.lo.is_finite() && v.up.is_finite() {
-                interior[j] = v.lo.midpoint(v.up);
+    let square = cns || crate::proof::constant_objective(p).is_some();
+    let mut from = start.clone();
+    loop {
+        let mut root = system.search(from.clone());
+        // Equations that repeat each other can leave several points, and the
+        // full step does not exist. With a fixed objective each of them is an
+        // optimum.
+        let misses = |root: &Root| root.residual > super::TOL;
+        if !cns
+            && !system.by_factor
+            && system.place[0].is_none()
+            && system.rows.len() > system.free.len()
+            && root.as_ref().is_none_or(misses)
+        {
+            let steps = std::mem::take(&mut system.budget.iterations);
+            (system.damped, system.any) = (true, true);
+            let shortest = system.search(start.clone());
+            (system.damped, system.any) = (false, false);
+            system.budget.iterations += steps;
+            root = shortest.filter(|root| !misses(root)).or(root);
+        }
+        // A calibration with fixed objective need only solve its equations.
+        // If the steps stall at a bound, try the interior of finite intervals.
+        // Keep the supplied scales of the other columns and share the original
+        // Newton budget. The general solvers still get the author's start.
+        if !cns
+            && square
+            && !system.by_factor
+            && root.as_ref().is_none_or(|r| {
+                r.residual > super::TOL
+                    && r.settled(|x| square::settled(p, x, s.line, NEAR)).is_none()
+            })
+        {
+            let mut interior = start.clone();
+            for &j in &system.free {
+                let v = &p.cols[j];
+                if v.lo.is_finite() && v.up.is_finite() {
+                    interior[j] = v.lo.midpoint(v.up);
+                }
+            }
+            // Charge the move itself, even if the midpoint is already a root.
+            if interior != start
+                && system.budget.count().is_ok()
+                && let Some(other) = system.search(interior)
+                && other.residual <= super::TOL
+            {
+                root = Some(other);
             }
         }
-        // Charge the move itself, even if the midpoint is already a root.
-        if interior != start
-            && system.budget.count().is_ok()
-            && let Some(other) = system.search(interior)
-            && other.residual <= super::TOL
-        {
-            root = Some(other);
+        result.steps = system.budget.iterations;
+        if let Some(root) = root {
+            result.solution = if cns {
+                root.settled(|x| square::settled(p, x, s.line, NEAR))
+                    .map(|at| root_of_system(p, at, root.steps))
+            } else if root.residual > super::TOL && !square {
+                None
+            } else {
+                system
+                    .minimum(s, &root)
+                    .filter(|m| quadratic::supports(p, m))
+            };
+            if result.solution.is_none() && result.misfit.is_none() {
+                result.misfit = system.misfit(&root, equalities.clone());
+            }
+        }
+        if result.solution.is_some() || !square || !system.again(p, &mut from) {
+            break;
         }
     }
-    result.steps = system.budget.iterations;
-    if let Some(root) = root {
-        result.solution = if root.residual > super::TOL {
-            None
-        } else if cns {
-            square::solved(p, &root.x)
-                .unwrap_or(false)
-                .then(|| root_of_system(p, root.x.clone(), root.steps))
-        } else {
-            system
-                .minimum(s, &root)
-                .filter(|m| quadratic::supports(p, m))
-        };
-        if result.solution.is_none() {
-            result.misfit = system.misfit(&root, equalities.clone());
-        }
+    if square && result.solution.is_none() {
+        let seconds = 0.1 * option(p, "reslim", 60.);
+        let found = super::units::root(p, s, seconds);
+        result.solution = found.and_then(|(at, steps)| {
+            let found = answer(p, s, at, steps)?;
+            Some(Solution {
+                message: "Solution found".into(),
+                ..found
+            })
+        });
     }
     // The check allows an absolute error, which can be large in small
     // units. So a start that passes only stands if no root is found. A
@@ -795,23 +979,37 @@ pub(super) fn attempt(p: &Problem, s: &Solve) -> Attempt {
         && system.residual(&start).is_some_and(|r| r <= super::TOL)
         && square::solved(p, &start).unwrap_or(false)
     {
-        result.solution = Some(root_of_system(p, start, 0));
+        result.solution = Some(root_of_system(p, Between::plain(start), 0));
     }
     // The general solvers may still find a better point than a rough one.
-    let square = cns || crate::proof::constant_objective(p).is_some();
     let rough = |found: &mut Solution| rough(p, &found.primal, equalities);
     result.solution = result.solution.take_if(|found| !(square && rough(found)));
     result
 }
 
-pub(super) fn root_of_system(p: &Problem, x: Vec<f64>, steps: i32) -> Solution {
+/// The answer at a solution of the equations, which any objective without
+/// a slope leaves optimal.
+fn answer(p: &Problem, s: &Solve, at: Between, steps: i32) -> Option<Solution> {
+    let mut found = root_of_system(p, at, steps);
+    if s.kind == "cns" {
+        return Some(found);
+    }
+    let (row, price) = crate::proof::constant_objective(p)?;
+    found.objective = found.primal.first().copied();
+    let mut system = System::new(p, s).ok()?;
+    system.fixed_objective(p, s, &mut found, row, price).ok()?;
+    (found.model_status == 2).then_some(found)
+}
+
+pub(super) fn root_of_system(p: &Problem, at: Between, steps: i32) -> Solution {
     Solution {
         solver: "ipopt".into(),
         model_status: 16,
         solve_status: 1,
         iterations: steps,
-        levels: square::levels(p, &x),
-        primal: x,
+        levels: at.levels(p),
+        refined: at.refined(),
+        primal: at.x,
         message: message(steps),
         ..Default::default()
     }
@@ -826,15 +1024,9 @@ impl Equations<'_> {
         if super::undefined_free_row(p, &root.x) {
             return None;
         }
-        if let Some((row, price)) = crate::proof::constant_objective(p) {
-            if !square::solved(p, &root.x).ok()? {
-                return None;
-            }
-            let mut answer = root_of_system(p, root.x.clone(), root.steps);
-            answer.objective = answer.primal.first().copied();
-            let mut system = System::new(p, s).ok()?;
-            system.fixed_objective(p, s, &mut answer, row, price).ok()?;
-            return (answer.model_status == 2).then_some(answer);
+        if crate::proof::constant_objective(p).is_some() {
+            let at = root.settled(|x| square::settled(p, x, s.line, NEAR))?;
+            return answer(p, s, at, root.steps);
         }
         let mut at = self.at(root.x.clone())?;
         let (matrix, row_scale) = self.slopes(&mut at)?;
@@ -955,20 +1147,98 @@ impl Equations<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use crate::{Job, run};
     use serde_json::Value;
 
     fn solve(source: &str) -> Option<Value> {
+        Some(solve_all(source)?["solves"][0].clone())
+    }
+
+    fn solve_all(source: &str) -> Option<Value> {
         (opengams_native::nonlinear::available() && opengams_native::precise::available()).then(
             || {
                 run(&Job {
                     source: source.into(),
                     ..Job::default()
-                })["solves"][0]
-                    .clone()
+                })
             },
         )
+    }
+
+    /// The model `test` of a program.
+    pub(in crate::nonlinear) fn problem(source: &str, kind: &str) -> crate::generate::Problem {
+        let job = Job {
+            source: source.into(),
+            ..Job::default()
+        };
+        let input = crate::source::preprocess(&job).unwrap();
+        let program = crate::parser::parse(&input).unwrap();
+        let mut rt = crate::runtime::Runtime::new(&program, &input, &job.options);
+        rt.run().unwrap();
+        let solve = crate::ast::Solve {
+            name: "test".into(),
+            line: 1,
+            kind: kind.into(),
+            objective: String::new(),
+            maximize: false,
+        };
+        crate::generate::generate(&rt, &solve).unwrap().0
+    }
+
+    #[test]
+    fn a_column_at_zero_does_not_hold_up_the_search_in_large_units() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        // The difference in the first market is 0, up to rounding.
+        for unit in ["1", "1e6", "1e8", "1e10"] {
+            let p = problem(
+                &format!(
+                    "set i /1*6/; parameter e(i), a(i); a(i)=ord(i)/21;
+                     e(i)={unit}*(10*ord(i)+0.37*mod(7*ord(i),5));
+                     positive variables p(i),y,x(i); variable d; equations m(i),q(i),income;
+                     p.lo(i)=1e-4; p.l(i)=1.3; y.l=100*{unit}; x.l(i)={unit}; p.fx('1')=1;
+                     m(i).. x(i) =e= a(i)*y/p(i)+d$(ord(i)=1); q(i).. x(i) =e= e(i);
+                     income.. y =e= sum(i,p(i)*e(i)); model test /all/;"
+                ),
+                "cns",
+            );
+            let start: Vec<_> = p.cols.iter().map(|v| v.initial).collect();
+            let mut system = super::equations(&p, &p.rows, 1).unwrap();
+            let root = system.search(start).unwrap();
+            assert!(root.steps <= 12, "{} steps in units of {unit}", root.steps);
+            // Every price times its supply is the same share of income.
+            let level = |name: &str, k: usize| {
+                let each = p.cols.iter().zip(&root.x).filter(|(v, _)| v.name == name);
+                *each.map(|(_, x)| x).nth(k).unwrap()
+            };
+            for k in 0..6 {
+                let share = level("p", k) * level("x", k) / level("y", 0);
+                assert!(
+                    (share * 21. / (k + 1) as f64 - 1.).abs() < 1e-9,
+                    "{unit} {k} {share}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gravity_with_resistances_is_solved_from_one_and_from_an_old_solution() {
+        let Some(out) = solve_all(
+            "set i /1*4/; alias(i,j); parameter t(i,j) /1.2 5.3,1.3 4.6,1.4 4.7,2.3 5.7,2.4 3,3.4 3.8/,
+                 s(i) /1 0.01,2 0.12,3 0.11,4 0.76/;
+             t(i,j)=t(i,j)+t(j,i); t(i,i)=1; t(i,j)=t(i,j)**(-2);
+             positive variables a(i),b(i); equations o(i),n(i); a.lo(i)=1e-6; b.lo(i)=1e-6;
+             a.l(i)=1; b.l(i)=1; b.fx('1')=1; o(i).. a(i) =e= sum(j,t(i,j)*s(j)/b(j));
+             n(i)$(ord(i)>1).. b(i) =e= sum(j,t(j,i)*s(j)/a(j));
+             model g /all/; g.reslim=8; solve g using cns; t('1','2')=1; t('2','1')=1; solve g using cns;",
+        ) else {
+            return;
+        };
+        for s in out["solves"].as_array().unwrap() {
+            assert_eq!(s["model_status"], 16, "{out}");
+        }
     }
 
     /// The message is part of the summary only.
