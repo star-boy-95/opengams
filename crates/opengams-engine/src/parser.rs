@@ -244,7 +244,17 @@ impl Parser<'_> {
         ))
     }
     fn keyword(&self) -> bool {
-        self.peek().kind == Kind::Name && listed(STATEMENTS, &self.peek().text)
+        let word = self.peek();
+        // The last three may be names of the program. With a text they are
+        // names only after a comma.
+        word.kind == Kind::Name
+            && (listed(STATEMENTS, &word.text)
+                || !self.prev().is(",")
+                    && listed("executetool execute_unloaddi execute_unloadidx", &word.text)
+                    && self.tokens.get(self.pos + 1).is_some_and(|next| {
+                        next.kind == Kind::Text
+                            || next.is(".") && self.tokens[self.pos + 2].is("checkerrorlevel")
+                    }))
     }
     /// Refuse a complete assignment or equation definition where a list
     /// goes on: it would be lost. In a list of declarations, a name with its

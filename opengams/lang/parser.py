@@ -41,7 +41,7 @@ DECL_KEYWORDS = {
     "if",
     "while",
     "for",
-    "abort", "executetool", "execute_unloaddi", "execute_unloadidx",
+    "abort",
     "execute_unload", "execute_load", "execute_loaddc", "execute_loadpoint", "execute_loadhandle", "execute",
     "singleton", "acronym", "acronyms", "file", "files", "repeat", "break", "continue",
     "put", "puttl", "puttitle", "puthd", "putheader", "putclose", "putpage", "put_utility", "put_utilities",
@@ -184,7 +184,7 @@ class GAMSParser:
         if tok.kind != "IDENT" or (self.peek(1).value == "." and tok.value.lower() == "file"):
             return False
         low = tok.value.lower()
-        if low in DECL_KEYWORDS | {"else", "elseif", "until"}:
+        if low in ("else", "elseif", "until") or self._next_statement(tok):
             return True
         return self._on_end(tok.line) and low in END_KEYWORDS
 
@@ -514,7 +514,7 @@ class GAMSParser:
             if tok.kind == "PUNCT" and tok.value == ",":
                 self.advance()
                 continue
-            if tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS and items:
+            if items and self._next_statement(tok):
                 break
 
             name_tok = self._expect_name()
@@ -719,7 +719,7 @@ class GAMSParser:
             if tok.kind == "PUNCT" and tok.value == ",":
                 self.advance()
                 continue
-            if tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS and items:
+            if items and self._next_statement(tok):
                 break
 
             name_tok = self._expect_name()
@@ -771,7 +771,7 @@ class GAMSParser:
             if tok.kind == "PUNCT" and tok.value == ",":
                 self.advance()
                 continue
-            if tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS and items:
+            if items and self._next_statement(tok):
                 break
 
             name_tok = self._expect_name()
@@ -885,6 +885,14 @@ class GAMSParser:
             has_data=has_data,
         )
 
+    def _next_statement(self, tok: Token) -> bool:
+        """Whether a list without ";" ends here. Three of the words may be names of the program, but not with a text."""
+        if tok.kind != "IDENT" or tok.value.lower() not in ("executetool", "execute_unloaddi", "execute_unloadidx"):
+            return tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS
+        before = next((t for t in reversed(self.tokens[:self.pos]) if t.kind != "NEWLINE"), tok)
+        return before.value != "," and (self.peek(1).kind == "STRING"
+                                        or self.peek(1).value == "." and self.peek(2).value.lower() == "checkerrorlevel")
+
     def _ends_table(self) -> bool:
         """Whether a line of a table begins the next statement.
 
@@ -956,7 +964,7 @@ class GAMSParser:
             if tok.kind == "PUNCT" and tok.value == ",":
                 self.advance()
                 continue
-            if tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS and items:
+            if items and self._next_statement(tok):
                 break
 
             name_tok = self._expect_name()
@@ -1039,7 +1047,7 @@ class GAMSParser:
             if tok.kind == "PUNCT" and tok.value == ",":
                 self.advance()
                 continue
-            if tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS and items:
+            if items and self._next_statement(tok):
                 break
 
             name_tok = self._expect_name()
@@ -1662,7 +1670,7 @@ class GAMSParser:
             comma = self.match("PUNCT", ",")
             self.skip_newlines()
             tok = self.peek()
-            if tok.kind != "IDENT" or (not comma and tok.value.lower() in DECL_KEYWORDS):
+            if tok.kind != "IDENT" or (not comma and self._next_statement(tok)):
                 break
             item = self._parse_load_item()
             if kw.value.lower() == "execute_unload" and not item.suffix and self.match("OP", ".", skip_nl=False):

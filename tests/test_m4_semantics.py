@@ -1479,6 +1479,12 @@ class MissingSemicolons(unittest.TestCase):
                                        base_dir=folder)
                         self.assertEqual(ctx.params["x"].values, {("d",): 42.0})
 
+    def test_execute_tool_after_data(self):
+        for data in ("scalar p /1/", "parameter p 'text'", "set p /a/", "table p(*,*)\n    a\nb   1"):
+            for word in ("executeTool", "executeTool.checkErrorLevel", "execute_unloaddi"):
+                with self.subTest(data=data, word=word), self.assertRaises(OpenGAMSError):
+                    run_gams(f"{data}\n{word} 'csvread x';")
+
     def test_a_program_that_ends_after_the_keyword(self):
         for word in ("if", "loop", "abort", "set", "scalar", "putclose", "execute", "function"):
             for end in ("", "\n", " ", "\n\n"):
