@@ -787,9 +787,9 @@ fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
         priced[j as usize] += (g * at.prices[i as usize]).abs();
     }
     let idle = (0..n)
-        .map(|j| {
-            let free = priced[j] * search.unit[j] <= IDLE;
-            free || search.held[j].is_some() && at.slopes[j].abs() <= IDLE * priced[j]
+        .map(|j| match search.held[j] {
+            Some(_) => at.slopes[j].abs() <= IDLE * priced[j],
+            None => priced[j] * search.unit[j] <= IDLE,
         })
         .collect();
     let multipliers = at.prices.iter().map(|m| zero(m, -sign * 0.)).collect();
@@ -1219,18 +1219,24 @@ fn nearest(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> (Solution, 
         return (first, false);
     };
     // Of several equally good solutions the first one stays: these columns
-    // keep their levels, and the others are searched again.
+    // keep their levels, and the others are searched again. That point is
+    // as good if no slope speaks against a level that was kept.
     let same = |j: usize| {
         let (new, old) = (found.candidate.primal[j], first.primal[j]);
         (new - old).abs() <= SAME * new.abs().max(old.abs())
     };
-    let mut kept = None;
-    for j in (1..p.cols.len()).filter(|&j| found.idle[j] && !same(j)) {
-        let q: &mut Problem = kept.get_or_insert_with(|| p.clone());
-        (q.cols[j].lo, q.cols[j].up) = (first.primal[j], first.primal[j]);
-    }
-    if let Some(other) = kept.and_then(|q| beside(&q, s, &first, seconds)) {
-        found = other;
+    let kept = (1..p.cols.len()).filter(|&j| found.idle[j] && !same(j));
+    let kept: Vec<_> = kept.collect();
+    if !kept.is_empty() {
+        let mut q = p.clone();
+        for &j in &kept {
+            (q.cols[j].lo, q.cols[j].up) = (first.primal[j], first.primal[j]);
+        }
+        if let Some(other) = beside(&q, s, &first, seconds)
+            && kept.iter().all(|&j| other.idle[j])
+        {
+            found = other;
+        }
     }
     let size = first
         .primal
