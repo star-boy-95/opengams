@@ -139,12 +139,18 @@ impl Runtime<'_> {
     }
 }
 
-#[cfg(not(feature = "native"))]
+#[cfg(any(
+    not(feature = "native"),
+    all(target_family = "wasm", not(target_os = "wasi"))
+))]
 fn local_time(_: &str) -> Option<String> {
     None
 }
 
-#[cfg(feature = "native")]
+#[cfg(all(
+    feature = "native",
+    any(not(target_family = "wasm"), target_os = "wasi")
+))]
 fn local_time(attr: &str) -> Option<String> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -160,7 +166,13 @@ fn local_time(attr: &str) -> Option<String> {
     }
 }
 
-#[cfg(any(feature = "native", test))]
+#[cfg(any(
+    all(
+        feature = "native",
+        any(not(target_family = "wasm"), target_os = "wasi")
+    ),
+    test
+))]
 fn local_date(days: i64) -> String {
     // The Gregorian calendar repeats every 400 years (146097 days).
     let mut day = days.rem_euclid(146097);

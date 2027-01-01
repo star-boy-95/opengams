@@ -74,7 +74,14 @@ if (unknownSize) {
     const s = out.solves[0];
     assert.deepEqual([s.model_status, s.solve_status], expectStatus, `wasm32-unknown-unknown ${label} status`);
   }
-  console.log('PASS wasm32-unknown-unknown direct execution: LP (1/1), NLP (2/1), CNS/CGE (16/1), MCP (1/1)');
+  for (const attr of ['date', 'time']) {
+    const out = runWasmUnknown(mod, `display system.${attr};`);
+    assert.ok(
+      out.unsupported && /local time unavailable/.test(out.unsupported.message),
+      `wasm32-unknown-unknown system.${attr} expected unsupported diagnostic, got: ${JSON.stringify(out)}`
+    );
+  }
+  console.log('PASS wasm32-unknown-unknown direct execution: LP (1/1), NLP (2/1), CNS/CGE (16/1), MCP (1/1), system.date/time unsupported');
 }
 
 const wasiModule = new WebAssembly.Module(readFileSync(wasmWasi));
