@@ -90,6 +90,10 @@ pub struct Context {
 }
 
 impl Context {
+    /// Whether an earlier program ran. Otherwise the caller only gave data.
+    pub(crate) fn goes_on(&self) -> bool {
+        self.carry.is_some()
+    }
     /// Everything that an earlier program declared.
     pub(crate) fn names(&self) -> BTreeSet<String> {
         let files = self.carry.iter().flat_map(|c| c.put.names());

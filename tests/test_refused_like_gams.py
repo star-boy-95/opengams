@@ -7,6 +7,7 @@ has the rule. The programs next to the refused ones are valid and keep their res
 from __future__ import annotations
 
 import itertools
+import math
 import tempfile
 import threading
 import time
@@ -815,6 +816,40 @@ class AttributeDataTests(Case):
             e = runtime.run_source("Set i /a,b/, skip(i) /b/; Equation e(i); e.l(i)$(not skip(i)) = 0; e.m(i) = 4;\n"
                                    "$onMultiR\nEquation e(i) /a.l 2,b.l 3,a.m 5,b.m 6/;").eqs["e"]
         self.assertEqual([(e.level[k,], e.marginal[k,]) for k in "ab"], [(0, 4), (3, 4)])
+
+    def test_equation_data_after_an_assignment_in_an_earlier_program(self):
+        start = "Set i /a,b/, skip(i) /b/; Equation e(i); "
+        for size, mode in itertools.product((1, 10 ** 5), ("$onMulti", "$onMultiR")):
+            with self.subTest(size=size, mode=mode), unittest.mock.patch("opengams.lang.evaluator.BLANKET_SIZE", size):
+                runtime = GAMSRuntime()
+                runtime.run_source(start + "e.l(i)$(not skip(i)) = 0; e.m(i) = 4;")
+                e = runtime.run_source(f"{mode}\nEquation e(i) /a.l 2,b.l 3,a.m 5,b.m 6/;").eqs["e"]
+                self.assertEqual([(e.level[k,], e.marginal[k,]) for k in "ab"], [(0, 4), (3, 4)])
+        # Over more than 100000 tuples the Rust engine stores such an assignment as a whole
+        for first, expected in (("e.l(i) = 0;", (0, 0)), ("e.l(i)$(not skip(i)) = 0;", (3, 0)), ("e.l(i)$(not skip(i)) = 7;", (3, 7))):
+            with self.subTest(first=first):
+                runtime = GAMSRuntime()
+                runtime.run_source(f"Set i /b,1*100001/, skip(i) /b/; Equation e(i); {first}")
+                e = runtime.run_source("$onMulti\nEquation e(i) /b.l 3, 7.l 2/;").eqs["e"]
+                self.assertEqual((e.level["b",], e.level["7",]), expected)
+
+    def test_equation_data_after_a_solve_or_load_in_an_earlier_program(self):
+        solve = "Variable z; Equation e; e.. z =e= 1; Model m /e/; solve m using lp min z;"
+        with tempfile.TemporaryDirectory() as folder:
+            GAMSRuntime(base_dir=folder).run_source(solve + "e.l = 8; execute_unload 'level.gdx', e;")
+            for first, expected in ((solve, (1, 1, 7)), ("Equation e; execute_load 'level.gdx', e;", (8, 1, 1)),
+                                    ("Equation e; execute_loadpoint 'level.gdx', e;", (8, 1, 7))):
+                with self.subTest(first=first):
+                    runtime = GAMSRuntime(base_dir=folder)
+                    runtime.run_source(first)
+                    e = runtime.run_source("$onMultiR\nEquation e /l 5, m 6, scale 7/;").eqs["e"]
+                    self.assertEqual((e.level[()], e.marginal[()], e.scale[()]), expected)
+
+    def test_bounds_of_an_equation_that_a_later_program_defines(self):
+        runtime = GAMSRuntime()
+        runtime.run_source("Set i /a,b/; Variable x(i); Equation e(i); e.lo('a') = 0;")
+        ctx = runtime.run_source("e(i).. x(i) =l= 4; Parameter r(i); r(i) = e.lo(i);")
+        self.assertEqual([ctx.params["r"].get((k,)) for k in "ab"], [0, -math.inf])
 
     def test_equation_data_fill_only_unloaded_records(self):
         with tempfile.TemporaryDirectory() as folder:

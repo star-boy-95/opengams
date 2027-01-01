@@ -2,6 +2,7 @@
 //! exceptions to the default. Solver records preserve explicit zeroes.
 use crate::arithmetic::{self, Op, number};
 use crate::source::Mode;
+mod assigned;
 mod bulk;
 mod declaration;
 use crate::ast::*;
@@ -37,6 +38,10 @@ pub struct Fields {
     explicit_bounds: BTreeSet<(usize, Key)>,
     equation_data: BTreeMap<Key, [Option<f64>; 5]>,
     loaded: BTreeSet<Key>,
+    /// Rows of an equation with the result of a solve.
+    solved: BTreeSet<Key>,
+    /// Assignments to the fields of an equation.
+    assigned: [assigned::Assigned; 5],
 }
 /// What the snapshot of a symbol does not show.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -48,6 +53,10 @@ pub(crate) struct Note {
     explicit_bounds: Vec<(usize, Vec<String>)>,
     equation_data: Vec<(Vec<String>, [Option<crate::context::Number>; 5])>,
     loaded: Vec<Vec<String>>,
+    #[serde(default)]
+    solved: Vec<Vec<String>>,
+    #[serde(default)]
+    assigned: [assigned::Note; 5],
 }
 
 impl Fields {
@@ -69,6 +78,8 @@ impl Fields {
                 .map(|(k, row)| (key(k), row.map(|x| x.map(crate::context::Number))))
                 .collect(),
             loaded: self.loaded.iter().map(key).collect(),
+            solved: self.solved.iter().map(key).collect(),
+            assigned: std::array::from_fn(|n| self.assigned[n].note(labels)),
         }
     }
     /// The records of an earlier program, with its notes if it had any.
@@ -96,6 +107,8 @@ impl Fields {
             explicit_bounds: Default::default(),
             equation_data: Default::default(),
             loaded: Default::default(),
+            solved: Default::default(),
+            assigned: Default::default(),
             values,
         };
         out.set_type(kind);
@@ -119,6 +132,12 @@ impl Fields {
             for k in &note.loaded {
                 out.loaded.insert(key(k)?);
             }
+            for k in &note.solved {
+                out.solved.insert(key(k)?);
+            }
+            for (new, old) in out.assigned.iter_mut().zip(&note.assigned) {
+                *new = assigned::Assigned::resume(old, key)?;
+            }
         }
         Ok(out)
     }
@@ -138,6 +157,8 @@ impl Fields {
             explicit_bounds: Default::default(),
             equation_data: Default::default(),
             loaded: Default::default(),
+            solved: Default::default(),
+            assigned: Default::default(),
         };
         f.set_type(if item.subtype.is_empty() {
             "free"
@@ -280,6 +301,9 @@ impl Runtime<'_> {
     /// Whether a number can be read from the field that a reference names.
     pub(crate) fn readable(&self, r: &Reference, f: &Fields) -> Result<Option<usize>> {
         let name = &r.name;
+        if r.attr.is_empty() && !f.equation && self.levels.borrow().is_some() {
+            return Ok(Some(LEVEL));
+        }
         let attr = self.attr(r);
         let line = r.line;
         if attr.is_empty() {
@@ -322,6 +346,13 @@ impl Runtime<'_> {
         k: &Key,
     ) -> Result<f64> {
         let name = &r.name;
+        if r.attr.is_empty()
+            && let Some(levels) = &*self.levels.borrow()
+        {
+            let (lo, up) = f.bounds(k);
+            let level = levels.get(&(name.clone(), k.clone())).copied();
+            return Ok(level.unwrap_or_else(|| if lo == up { lo } else { f.get(LEVEL, k) }));
+        }
         let attr = self.attr(r);
         let line = r.line;
         let kind = if f.equation { "equation" } else { "variable" };
@@ -397,7 +428,9 @@ impl Runtime<'_> {
         let mut staged = Vec::new();
         let validate = self.key_check(name, &f.domain, line, f.declared_domain);
         // A default value needs no record, unless there is one to remove.
-        let sparse = which.filter(|_| attr != "scale" && plan.one_to_one(self, &r.args));
+        // For an equation the assignment itself is noted, too.
+        let sparse =
+            which.filter(|_| !f.equation && attr != "scale" && plan.one_to_one(self, &r.args));
         let mut rhs = crate::index::AssignmentValue::prepare(self, &plan, value);
         plan.walk_field(self, env, r, value, &mut |scope| {
             let Some(k) = self.key(&r.args, scope)? else {
@@ -443,6 +476,9 @@ impl Runtime<'_> {
         }
         for (key, x) in staged {
             if let Some(i) = which {
+                if out.equation {
+                    out.assigned[i].add(&key);
+                }
                 out.write(i, key, x);
             } else {
                 out.write(LOWER, key.clone(), x);

@@ -95,14 +95,16 @@ const SOLVED: &[&str] = &[
 
 impl Runtime<'_> {
     /// The options of the command line hold as if the program began with
-    /// them. A program that goes on after another one has them already.
-    pub(crate) fn call_options(&mut self) -> Result<()> {
+    /// them, or right after the data that the caller gave it. A program that
+    /// goes on after another one has them already.
+    pub(crate) fn call_options(&mut self, given: bool) -> Result<()> {
         let options = self.options;
-        let Some(args) = options
-            .gams_args
-            .as_ref()
-            .filter(|_| options.context.is_none())
-        else {
+        let Some(args) = options.gams_args.as_ref().filter(|_| {
+            options
+                .context
+                .as_ref()
+                .map_or(!given, |c| given && !c.goes_on())
+        }) else {
             return Ok(());
         };
         let keys = |general| {

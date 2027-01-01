@@ -456,6 +456,7 @@ impl Runtime<'_> {
                     }
                 }
                 let (lo, up) = row.bounds();
+                e.solve(&row.key);
                 e.keep(LOWER, row.key.clone(), lo - row.level_shift);
                 e.keep(UPPER, row.key.clone(), up - row.level_shift);
             }

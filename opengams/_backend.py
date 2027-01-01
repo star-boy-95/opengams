@@ -219,7 +219,9 @@ def _start(rt):
     if rt.carry is None and (ctx.source or any(eq.definition for eq in ctx.eqs.values())):
         return False
     start = encode(ctx)
-    return start | {"carry": rt.carry} if start != encode(type(ctx)()) else None
+    if rt.carry is not None:  # files, the seed and more, even if there is no symbol yet
+        return start | {"carry": rt.carry}
+    return start if start != encode(type(ctx)()) else None
 
 
 def run(rt, source, *, manage_targets=None, on_report=None, annual_retry=False):
@@ -316,11 +318,10 @@ def _ipopt_options(given):
     return pairs
 
 
-def solve(problem, solver=None, *, written=False):
+def solve(problem, solver=None):
     """Solve a finished problem in Rust, or return None if Python has to do it.
 
-    The result is checked on the equations as the user wrote them. ``written`` says that these are the
-    ones to solve. Otherwise somebody may have changed the finished rows, and then those count."""
+    The result is checked on the equations as the user wrote them, where the problem has them: see ``as_given``."""
     mode, engine = select()
     if engine is None:
         return None
@@ -330,7 +331,7 @@ def solve(problem, solver=None, *, written=False):
     rt = runtime(solver)
     try:
         ipopt_options = _ipopt_options(problem.options.get("ipopt_options"))
-        source = program(problem, rt, written)
+        source = program(problem, rt)
     except NotSupportedError as exc:
         if mode == "auto":
             fallback(exc.message)
@@ -342,7 +343,12 @@ def solve(problem, solver=None, *, written=False):
     if "error" in out:  # its line is one of the generated program
         error = out["error"] | {"message": renamed(out["error"]["message"], problem)}
         raise diagnostic(error | {"line": 0, "col": 0, "file": None, "chain": []})
-    return answer(problem, out["solves"][-1])
+    result = answer(problem, out["solves"][-1])
+    if problem.undecided or problem.doubtful:
+        from opengams.solvers.registry import withhold
+
+        withhold(problem, result)
+    return result
 
 
 def listing(rt, source, wanted=True):
