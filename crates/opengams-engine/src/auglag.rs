@@ -30,12 +30,14 @@ use crate::results::Solution;
 use box_search::Stop;
 pub(crate) use confirm::smooth;
 use objective::Objective;
+pub(crate) use objective::linear_term;
 pub(crate) use offsets::Offsets;
 pub(crate) use refine::escape_plateau;
 use stationarity::Movement;
 pub(crate) use stationarity::least_squares;
 use units::{Coordinates, Point};
-pub(crate) use units::{ObjectiveScale, ObjectiveUnits, Sizes, change_units, large_units};
+pub(crate) use units::{ObjectiveScale, ObjectiveUnits, Sizes, change_units};
+pub(crate) use verify::{supports as verify_supports, unchanged as verify_unchanged};
 
 pub(crate) struct Clock {
     started: Instant,

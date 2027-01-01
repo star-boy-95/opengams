@@ -350,7 +350,7 @@ impl ObjectiveScale {
     /// be scaled alone.
     pub fn divided(p: &Problem, size: f64) -> Option<Self> {
         let objective = super::Objective::eliminate(p, false)?;
-        let factor = (-size.log2().ceil()).exp2();
+        let factor = crate::nonlinear::scaling::radix2_clamped(1. / size, 1022)?;
         Some(Self {
             row: objective.row?,
             coef: objective.coefficient,

@@ -7,7 +7,7 @@
 use super::local::{self, inertia};
 use super::{Candidate, Problem, Solution, Solve, System, newton};
 use crate::algebra::Step;
-use crate::arithmetic::{Op, compensated as sum};
+use crate::arithmetic::compensated as sum;
 use crate::auglag::{ObjectiveScale, ObjectiveUnits, Sizes, change_units};
 
 /// Newton steps, and changes of what is active, at most.
@@ -190,20 +190,8 @@ fn sizes(known: &[f64], entries: &[(usize, usize, f64)], fine: bool) -> Vec<f64>
     scale
 }
 
-fn balance(mut scale: Vec<f64>, entries: &[(usize, usize, f64)]) -> Vec<f64> {
-    let size = scale.len();
-    for _ in 0..12 {
-        let mut largest = vec![0f64; size];
-        for &(i, j, v) in entries {
-            let v = v.abs() * scale[i] * scale[j];
-            largest[i] = largest[i].max(v);
-            largest[j] = largest[j].max(v);
-        }
-        for (s, v) in scale.iter_mut().zip(largest).filter(|(_, v)| *v > 0.) {
-            *s /= v.sqrt();
-        }
-    }
-    scale
+fn balance(scale: Vec<f64>, entries: &[(usize, usize, f64)]) -> Vec<f64> {
+    super::scaling::ruiz_balance(scale, entries, super::scaling::RUIZ_PASSES)
 }
 
 impl Search<'_> {
@@ -2070,7 +2058,7 @@ fn unseen(p: &Problem, system: &System, slopes: &[f64], x: &[f64], size: &[f64])
 /// terms, x*y never meets that row unless one of them is 0. The full slopes
 /// count: a large term that cancels in the row excuses nothing.
 fn own(p: &Problem, s: &Solve, x: &[f64], small: bool) -> Option<(Problem, Vec<f64>, Sizes)> {
-    let power = |v: f64| v.log2().round().exp2();
+    let power = |v: f64| super::scaling::radix2_clamped(v, 1022).unwrap_or(0.);
     let mut system = System::new(p, s).ok()?;
     let mut slopes = vec![0.; system.problem.jacobian.len()];
     if !system.graph.jacobian(x, &mut slopes) {
@@ -2134,20 +2122,14 @@ fn own(p: &Problem, s: &Solve, x: &[f64], small: bool) -> Option<(Problem, Vec<f
         if !factor.is_normal() {
             return None;
         }
-        let times = |steps: &[Step]| -> Vec<Step> {
-            let mut out = vec![Step::Number(*factor)];
-            out.extend(steps);
-            out.push(Step::Binary(Op::Mul));
-            out
-        };
-        row.expression = times(&row.expression);
+        row.expression = super::scaling::scale_row_steps(&row.expression, *factor);
         row.rhs *= *factor;
         row.level_shift *= *factor;
         if let Some(a) = &mut row.affine {
             a.terms.values_mut().for_each(|g| *g *= *factor);
             a.constant *= *factor;
         } else {
-            row.folded = times(&row.folded);
+            row.folded = super::scaling::scale_row_steps(&row.folded, *factor);
         }
     }
     Some((q, factors, sizes))

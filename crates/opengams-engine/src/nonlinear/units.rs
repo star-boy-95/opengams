@@ -4,22 +4,22 @@
 //! the original units, by the same checks as a point found there.
 use super::between::Between;
 use super::newton::NEAR;
+use super::scaling::ProblemScale;
 use super::{Candidate, Problem, Result, Solve, System, square, undefined_free_row};
-use crate::auglag::{Sizes, change_units, large_units};
 
 /// IPOPT's code for a search direction that became too small.
 const TINY_STEP: i32 = 3;
 
 struct Rescaled {
     p: Problem,
-    sizes: Sizes,
+    transform: ProblemScale,
     system: System,
     start: Vec<f64>,
 }
 
 impl Rescaled {
     /// The second search shares the clock and the iterations of the first.
-    fn new(first: &System, p: &Problem, s: &Solve, c: &Candidate) -> Result<Option<Self>> {
+    fn new(first: &mut System, p: &Problem, s: &Solve, c: &Candidate) -> Result<Option<Self>> {
         if c.status != TINY_STEP
             || first.iterations >= first.limit.iterations
             || first.remaining() <= 0.
@@ -28,11 +28,30 @@ impl Rescaled {
             return Ok(None);
         }
         let objective = first.problem.objective;
-        let sizes = large_units(p, &c.primal, usize::from(objective.is_some()));
-        let mut scaled = p.clone();
-        if sizes.is_empty() || change_units(&mut scaled, &c.primal, &sizes).is_none() {
-            return Ok(None);
+        let has_obj = objective.is_some();
+        let mut transform = ProblemScale::from_large_units(p, &c.primal, has_obj);
+        if has_obj && transform.as_ref().is_none_or(ProblemScale::is_identity) {
+            let mut jac = vec![0.; first.problem.jacobian.len()];
+            if first.graph.jacobian(&c.primal, &mut jac) && jac.iter().all(|v| v.is_finite()) {
+                let act: Vec<_> = (0..p.rows.len())
+                    .filter(|&i| p.rows[i].sense != "n")
+                    .collect();
+                let entries: Vec<_> = first
+                    .problem
+                    .jacobian
+                    .iter()
+                    .zip(&jac)
+                    .filter_map(|(&[i, j], &v)| Some((*act.get(i as usize)?, j as usize, v)))
+                    .collect();
+                transform = ProblemScale::from_jacobian_ruiz(p, &c.primal, &entries, true);
+            }
         }
+        let Some((transform, scaled)) = transform
+            .filter(|t| !t.is_identity())
+            .and_then(|t| Some((t.clone(), t.scale(p, &c.primal)?)))
+        else {
+            return Ok(None);
+        };
         let mut system = System::new(&scaled, s)?;
         system.problem.objective = objective;
         system.started = first.started;
@@ -41,26 +60,22 @@ impl Rescaled {
         let start = scaled.cols.iter().map(|v| v.initial).collect();
         Ok(Some(Self {
             p: scaled,
-            sizes,
+            transform,
             system,
             start,
         }))
     }
 
-    fn restore(&self, p: &Problem, mut c: Candidate) -> Candidate {
-        for (&j, &size) in &self.sizes {
-            c.primal[j] *= size;
-            c.lower_dual[j] /= size;
-            c.upper_dual[j] /= size;
-        }
-        for (x, v) in c.primal.iter_mut().zip(&p.cols) {
+    fn restore(&self, p: &Problem, c: Candidate) -> Option<Candidate> {
+        let mut restored = self.transform.unscale_candidate(p, &c)?;
+        for (x, v) in restored.primal.iter_mut().zip(&p.cols) {
             *x = x.max(v.lo).min(v.up);
         }
-        Candidate {
+        Some(Candidate {
             status: 0,
             iterations: 0,
-            ..c
-        }
+            ..restored
+        })
     }
 }
 
@@ -77,18 +92,18 @@ pub(super) fn root(p: &Problem, s: &Solve, seconds: f64) -> Option<(Between, i32
     if !start.iter().any(|x| x.abs() >= LARGE) {
         return None;
     }
-    let sizes = large_units(p, &start, 0);
-    let mut scaled = p.clone();
-    change_units(&mut scaled, &start, &sizes)?;
+    let transform = ProblemScale::from_large_units(p, &start, false)?;
+    if transform.is_identity() {
+        return None;
+    }
+    let scaled = transform.scale(p, &start)?;
     let mut system = System::new(&scaled, s).ok()?;
     system.problem.objective = None;
     system.limit.seconds = seconds;
     system.limit.iterations = system.limit.iterations.min(STEPS);
     let start: Vec<_> = scaled.cols.iter().map(|v| v.initial).collect();
-    let mut found = system.candidate(&scaled, &start, false).ok()?.primal;
-    for (&j, &size) in &sizes {
-        *found.get_mut(j)? *= size;
-    }
+    let found = system.candidate(&scaled, &start, false).ok()?.primal;
+    let mut found = transform.unscale_primal(&found)?;
     for (x, v) in found.iter_mut().zip(&p.cols) {
         *x = x.max(v.lo).min(v.up);
     }
@@ -117,11 +132,12 @@ impl System {
         let solved = |p: &Problem, c: &Candidate| square::solved(p, &c.primal).unwrap_or(false);
         if interrupted(found.status) {
             c.status = found.status;
-        } else if matches!(found.status, 0 | 1 | 6) && solved(&other.p, &found) {
-            let found = other.restore(p, found);
-            if square::settled(p, &found.primal, s.line, NEAR).is_some() {
-                return Ok(found);
-            }
+        } else if matches!(found.status, 0 | 1 | 6)
+            && solved(&other.p, &found)
+            && let Some(found) = other.restore(p, found)
+            && square::settled(p, &found.primal, s.line, NEAR).is_some()
+        {
+            return Ok(found);
         }
         Ok(c)
     }
@@ -156,7 +172,9 @@ impl System {
             }
             return Ok(None);
         }
-        let mut found = other.restore(p, found);
+        let Some(mut found) = other.restore(p, found) else {
+            return Ok(None);
+        };
         self.elsewhere = true;
         let verdict = self.verify(p, &mut found, None);
         self.elsewhere = false;
