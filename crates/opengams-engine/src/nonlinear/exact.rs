@@ -570,15 +570,11 @@ impl Search<'_> {
             };
             wrong.push((j, (price * self.unit[j]).max(least)));
         }
-        for i in 0..self.tight.len() {
+        for (i, counts) in counts.into_iter().enumerate() {
             if self.tight[i] && problem.row_lower[i] != problem.row_upper[i] {
                 let upper = problem.row_lower[i].is_infinite();
                 let price = if upper { -at.prices[i] } else { at.prices[i] };
-                let least = if price > 0. && counts[i] {
-                    2. * WRONG
-                } else {
-                    0.
-                };
+                let least = if price > 0. && counts { 2. * WRONG } else { 0. };
                 wrong.push((n + i, (price / self.unit[n + i]).max(least)));
             }
         }
@@ -2972,11 +2968,10 @@ fn nearest(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
     // it can still be far from the optimum.
     let alone = |first: Solution| {
         let small = p.cols.len() <= 16 && p.rows.len() <= local::SMALL;
-        if small && left() > 0. {
-            carried_on(p, s, first, left())
-        } else {
-            first
-        }
+        let better = (small && left() > 0.).then(|| carried_on(p, s, first.clone(), left()));
+        better
+            .filter(|better| better.model_status == 2)
+            .unwrap_or(first)
     };
     let Some(mut found) = beside(p, s, &first, seconds) else {
         return alone(first);
