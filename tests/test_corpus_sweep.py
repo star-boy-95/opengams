@@ -135,12 +135,55 @@ class TestUnavailableSolversAndCleanRoom(unittest.TestCase):
             {"name": "scip", "description": "SCIP", "available": False, "builtin": False, "supported_types": ["LP", "MIP", "MINLP"]},
             {"name": "clarabel", "description": "Clarabel", "available": False, "builtin": False, "supported_types": ["LP", "QCP"]},
         ]
-        with mock.patch("opengams.solvers.registry.DEFAULT_REGISTRY.list_solvers", return_value=fake_list):
+        with (
+            mock.patch.dict(os.environ, {"OPENGAMS_BACKEND": "python"}),
+            mock.patch("opengams.solvers.registry.DEFAULT_REGISTRY.list_solvers", return_value=fake_list),
+        ):
             info, skipped = cs.discover_solvers(["simplex", "highs", "bonmin", "scip", "clarabel", "not_a_solver"])
         self.assertEqual([s["name"] for s in info], ["simplex", "highs", "scip", "clarabel", "bonmin"])
         self.assertEqual(skipped, ["highs", "bonmin", "scip", "clarabel", "not_a_solver"])
         selected = [s["name"] for s in info if s["selected"]]
         self.assertEqual(selected, ["simplex"])
+
+    def test_backend_flag_and_engine_rss_reporting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            json_path = Path(tmp) / "py.json"
+            md_path = Path(tmp) / "py.md"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cs.main([
+                    "--backend",
+                    "python",
+                    "--compare-solvers",
+                    "--builtin",
+                    "--only",
+                    "trnsport",
+                    "--solvers",
+                    "simplex",
+                    "--json-out",
+                    str(json_path),
+                    "--markdown-out",
+                    str(md_path),
+                ])
+            self.assertEqual(rc, 0)
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["backend"], "python")
+            self.assertIn("Python", data["engine"])
+            self.assertIn("Peak RSS (MiB)", md_path.read_text(encoding="utf-8"))
+            self.assertIn("- **Engine:**", md_path.read_text(encoding="utf-8"))
+            if os.name == "posix":
+                rss = data["models"][0]["results"]["simplex"]["peak_rss_mb"]
+                self.assertIsNotNone(rss)
+                self.assertGreater(rss, 0.0)
+
+    def test_report_includes_engine_time_and_rss_summary(self) -> None:
+        rendered = cs.report(
+            [{"repo": "r/a", "file": "r/a/m1.gms", "stage": "ok", "errors": [], "seconds": 1.25, "peak_rss_mb": 42.5}],
+            skipped=0,
+        )
+        self.assertIn("Engine:", rendered)
+        self.assertIn("Total program time: 1.2 s", rendered)
+        self.assertIn("Max peak RSS: 42.5 MiB", rendered)
 
     def test_cli_skips_unavailable_requested_solvers_gracefully(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

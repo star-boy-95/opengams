@@ -32,6 +32,10 @@ import math
 import os
 import platform
 import re
+try:
+    import resource
+except ImportError:  # pragma: no cover - Windows
+    resource = None  # type: ignore[assignment]
 import shutil
 import signal
 import stat
@@ -210,6 +214,44 @@ def _finite_or_none(value: Any) -> Optional[float]:
     return f if math.isfinite(f) else None
 
 
+def _active_engine() -> dict[str, str]:
+    """Return metadata describing the active OpenGAMS execution engine."""
+    from opengams import __version__, _backend
+
+    mode = _backend.choice()
+    _, engine = _backend.select()
+    setting = _backend.chosen()
+    suffix = f" (OPENGAMS_BACKEND={mode})" if setting else ""
+    if engine is not None:
+        return {
+            "backend": "rust",
+            "mode": mode,
+            "label": f"Rust {engine.__version__}{suffix}",
+        }
+    return {
+        "backend": "python",
+        "mode": mode,
+        "label": f"Python {__version__}{suffix}",
+    }
+
+
+def _peak_rss_mb() -> Optional[float]:
+    """Return peak resident set size (MiB) across this worker and any reaped child engine process."""
+    if resource is None:
+        return None
+    native_client = sys.modules.get("opengams._native_client")
+    if native_client is not None:
+        with contextlib.suppress(Exception):
+            native_client.close()
+    self_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    child_rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    peak = max(self_rss, child_rss)
+    if peak <= 0:
+        return None
+    divisor = 1024.0 * 1024.0 if sys.platform == "darwin" else 1024.0
+    return round(peak / divisor, 2)
+
+
 # ---------------------------------------------------------------------------
 # One program, in a process of its own (standard sweep mode)
 # ---------------------------------------------------------------------------
@@ -247,12 +289,17 @@ def check(path: str) -> dict[str, Any]:
                 print(json.dumps({"stage": "solve", "errors": ["time limit of the sweep"]}), flush=True)
             context = run_gams(source, base_dir=str(file.parent), filename=file.name)
             stage = "ok"
-            return {"stage": stage, "errors": [], "solves": [str(s.result.model_status) for s in context.solves]}
+            return {
+                "stage": stage,
+                "errors": [],
+                "solves": [str(s.result.model_status) for s in context.solves],
+                "peak_rss_mb": _peak_rss_mb(),
+            }
     except (OpenGAMSError, RecursionError) as exc:
         errors.append(str(exc) or type(exc).__name__)
     except Exception as exc:  # a crash of OpenGAMS is a finding, too
         errors.append(f"CRASH {type(exc).__name__}: {exc}")
-    return {"stage": stage, "errors": errors}
+    return {"stage": stage, "errors": errors, "peak_rss_mb": _peak_rss_mb()}
 
 
 def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
@@ -388,9 +435,9 @@ def discover_solvers(requested: Optional[Iterable[str]] = None) -> tuple[list[di
     backend and ``skipped_requested`` lists any user-requested solvers that are unavailable or
     unregistered (never raising on unavailable optional backends).
     """
-    from opengams.solvers.registry import DEFAULT_REGISTRY
+    from opengams import _backend
 
-    raw = DEFAULT_REGISTRY.list_solvers()
+    _, raw = _backend.solvers()
     by_name: dict[str, dict[str, Any]] = {}
     for entry in raw:
         name = str(entry["name"]).lower()
@@ -553,13 +600,20 @@ def benchmark_source(
     """Execute a GAMS program forcing ``solver_name`` for compatible solves and collect metrics."""
     from opengams.errors import OpenGAMSError
     from opengams.ir import ModelStatus
+    from opengams.lang.parser import parse_gams
     from opengams.lang.runtime import GAMSRuntime
     from opengams.solvers.registry import DEFAULT_REGISTRY
 
     t0 = time.perf_counter()
-    try:
-        backend = DEFAULT_REGISTRY.get(solver_name)
-    except OpenGAMSError as exc:
+    solvers_info, _ = discover_solvers([solver_name])
+    solver_key = solver_name.strip().lower()
+    solver_meta = next((s for s in solvers_info if s["name"] == solver_key), None)
+    if solver_meta is None or not solver_meta["available"]:
+        err_detail = (
+            f"Unknown solver {solver_name!r}"
+            if solver_meta is None
+            else f"Solver {solver_name!r} is registered but not installed/available on this machine."
+        )
         return {
             "solver": solver_name,
             "passed": False,
@@ -572,23 +626,40 @@ def benchmark_source(
             "max_violation": None,
             "feasible": None,
             "seconds": round(time.perf_counter() - t0, 6),
+            "peak_rss_mb": _peak_rss_mb(),
             "solve_time": 0.0,
             "iterations": 0,
-            "error": str(exc),
+            "error": err_detail,
             "solves": [],
         }
 
-    def solve_cb(problem: Any, requested: Optional[str]) -> Any:
-        target = solver_name if backend.supports(problem.problem_type) else requested
-        return DEFAULT_REGISTRY.solve(problem, solver_name=target)
+    supported_types = set(solver_meta["supported_types"])
+    mixed_types = False
+    with contextlib.suppress(Exception):
+        program = parse_gams(source, base_dir=base_dir, filename=filename, allow_exec=False)
+        ptypes = _extract_solve_types(program.statements)
+        mixed_types = bool(ptypes) and any(pt not in supported_types for pt in ptypes)
 
-    rt = GAMSRuntime(
-        solve_callback=solve_cb,
-        base_dir=base_dir,
-        allow_file_io=True,
-        allow_exec=False,
-        filename=filename,
-    )
+    if mixed_types:
+        def solve_cb(problem: Any, requested: Optional[str]) -> Any:
+            target = solver_key if problem.problem_type.value.upper() in supported_types else requested
+            return DEFAULT_REGISTRY.solve(problem, solver_name=target)
+
+        rt = GAMSRuntime(
+            solve_callback=solve_cb,
+            base_dir=base_dir,
+            allow_file_io=True,
+            allow_exec=False,
+            filename=filename,
+        )
+    else:
+        rt = GAMSRuntime(
+            forced_solver=solver_key,
+            base_dir=base_dir,
+            allow_file_io=True,
+            allow_exec=False,
+            filename=filename,
+        )
     try:
         ctx = rt.run_source(source)
     except (OpenGAMSError, RecursionError) as exc:
@@ -604,6 +675,7 @@ def benchmark_source(
             "max_violation": None,
             "feasible": None,
             "seconds": round(time.perf_counter() - t0, 6),
+            "peak_rss_mb": _peak_rss_mb(),
             "solve_time": 0.0,
             "iterations": 0,
             "error": str(exc) or type(exc).__name__,
@@ -622,6 +694,7 @@ def benchmark_source(
             "max_violation": None,
             "feasible": None,
             "seconds": round(time.perf_counter() - t0, 6),
+            "peak_rss_mb": _peak_rss_mb(),
             "solve_time": 0.0,
             "iterations": 0,
             "error": f"CRASH {type(exc).__name__}: {exc}",
@@ -695,6 +768,7 @@ def benchmark_source(
         "max_violation": overall_max_viol,
         "feasible": all_feasible,
         "seconds": wall_seconds,
+        "peak_rss_mb": _peak_rss_mb(),
         "solve_time": total_solve_time,
         "iterations": total_iters,
         "error": err_msg,
@@ -822,7 +896,9 @@ def _summarize_comparison(
 ) -> dict[str, Any]:
     import opengams
 
+    engine_info = _active_engine()
     by_solver: dict[str, dict[str, Any]] = {}
+    all_rss: list[float] = []
     for info in solvers_info:
         if not info.get("selected"):
             continue
@@ -832,6 +908,8 @@ def _summarize_comparison(
         passed = sum(1 for r in runs if r.get("passed"))
         total_sec = round(sum(float(r.get("seconds", 0.0)) for r in runs), 6)
         viols = [float(r["max_violation"]) for r in runs if r.get("max_violation") is not None]
+        rss_vals = [float(r["peak_rss_mb"]) for r in runs if r.get("peak_rss_mb") is not None]
+        all_rss.extend(rss_vals)
         by_solver[sname] = {
             "builtin": info["builtin"],
             "supported_types": info["supported_types"],
@@ -840,6 +918,7 @@ def _summarize_comparison(
             "failed": attempted - passed,
             "pass_rate": round(passed / attempted, 6) if attempted else None,
             "total_seconds": total_sec,
+            "max_peak_rss_mb": round(max(rss_vals), 2) if rss_vals else None,
             "max_violation": max(viols) if viols else None,
         }
 
@@ -853,6 +932,9 @@ def _summarize_comparison(
         "mode": "compare_solvers",
         "scope": scope,
         "opengams_version": opengams.__version__,
+        "engine": engine_info["label"],
+        "backend": engine_info["backend"],
+        "backend_mode": engine_info["mode"],
         "python_version": platform.python_version(),
         "git_sha": _current_git_sha(),
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -871,6 +953,7 @@ def _summarize_comparison(
             "total_passed": total_passed,
             "overall_pass_rate": round(total_passed / total_runs, 6) if total_runs else None,
             "total_seconds": total_seconds,
+            "max_peak_rss_mb": round(max(all_rss), 2) if all_rss else None,
             "objective_mismatches": mismatches,
             "by_solver": by_solver,
         },
@@ -1630,9 +1713,17 @@ def category(message: str) -> str:
 def report(results: Iterable[dict[str, Any]], skipped: int, baseline_diff: Optional[dict[str, Any]] = None) -> str:
     results = list(results)
     reached = collections.Counter(r["stage"] for r in results)
+    total_sec = sum(float(r.get("seconds", 0.0)) for r in results)
+    rss_vals = [float(r["peak_rss_mb"]) for r in results if r.get("peak_rss_mb") is not None]
+    meta_parts = [f"Engine: {_active_engine()['label']}"]
+    if total_sec > 0:
+        meta_parts.append(f"Total program time: {total_sec:.1f} s")
+    if rss_vals:
+        meta_parts.append(f"Max peak RSS: {max(rss_vals):.1f} MiB")
     lines = [
         f"Programs: {len(results)} from {len({r['repo'] for r in results})} repositories "
         f"({skipped} GAMS Model Library copies left out)",
+        " | ".join(meta_parts),
         "",
         "| Outcome | Programs |",
         "|---|---:|",
@@ -1730,9 +1821,12 @@ def render_comparison_markdown(data: dict[str, Any]) -> str:
         f"- **Scope:** `{data['scope']}` ({summary['total_models']} model(s), {summary['total_runs']} solver run(s), "
         f"{summary['total_passed']}/{summary['total_runs']} passed, {pass_rate_s})",
         f"- **Environment:** OpenGAMS `{data['opengams_version']}` (`{data['git_sha']}`), Python `{data['python_version']}`",
+        f"- **Engine:** `{data.get('engine') or _active_engine()['label']}`",
         f"- **Available solvers:** {avail}",
         f"- **Unavailable optional solvers:** {unavail}",
     ]
+    if summary.get("max_peak_rss_mb") is not None:
+        lines.append(f"- **Max peak RSS:** {summary['max_peak_rss_mb']:.1f} MiB")
     if data.get("skipped_solvers"):
         skipped = ", ".join(f"`{s}`" for s in data["skipped_solvers"])
         lines.append(f"- **Requested but skipped (unavailable):** {skipped}")
@@ -1743,17 +1837,18 @@ def render_comparison_markdown(data: dict[str, Any]) -> str:
         "",
         "## Solver Summary",
         "",
-        "| Solver | Kind | Supported Types | Attempted | Passed | Pass Rate | Total Time (s) | Max Residual |",
-        "|---|---|---|---:|---:|---:|---:|---:|",
+        "| Solver | Kind | Supported Types | Attempted | Passed | Pass Rate | Total Time (s) | Peak RSS (MiB) | Max Residual |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|",
     ]
     by_solver = summary.get("by_solver", {})
     for sname, stats in by_solver.items():
         kind = "built-in" if stats["builtin"] else "optional"
         types_s = ", ".join(stats["supported_types"])
         pr = f"{100.0 * stats['pass_rate']:.1f}%" if stats["pass_rate"] is not None else "—"
+        rss_s = f"{stats['max_peak_rss_mb']:.1f}" if stats.get("max_peak_rss_mb") is not None else "—"
         lines.append(
             f"| `{sname}` | {kind} | {types_s} | {stats['attempted']} | {stats['passed']} "
-            f"| {pr} | {stats['total_seconds']:.4f} | {_fmt_viol(stats['max_violation'])} |"
+            f"| {pr} | {stats['total_seconds']:.4f} | {rss_s} | {_fmt_viol(stats['max_violation'])} |"
         )
 
     lines += [
@@ -1851,6 +1946,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     cli.add_argument("--jobs", type=int, default=4, help="parallel workers for corpus runs")
     cli.add_argument("--limit", "--timeout", dest="limit", type=float, default=5.0, help="seconds per program/solve")
     cli.add_argument(
+        "--backend", choices=("auto", "rust", "python"), default=None,
+        help="OpenGAMS execution backend (sets OPENGAMS_BACKEND; default: inherit environment / auto)",
+    )
+    cli.add_argument(
         "--compare-solvers", action="store_true",
         help="compare all compatible available solver backends per model",
     )
@@ -1890,6 +1989,20 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     args = cli.parse_args(argv)
 
+    prev_backend = os.environ.get("OPENGAMS_BACKEND")
+    if args.backend is not None:
+        os.environ["OPENGAMS_BACKEND"] = args.backend
+    try:
+        return _run_cli(cli, args)
+    finally:
+        if args.backend is not None:
+            if prev_backend is None:
+                os.environ.pop("OPENGAMS_BACKEND", None)
+            else:
+                os.environ["OPENGAMS_BACKEND"] = prev_backend
+
+
+def _run_cli(cli: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     if args.check:
         print("\n" + json.dumps(check(args.check), allow_nan=False))
         return 0

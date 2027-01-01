@@ -5,13 +5,17 @@ This page is for developers. In short: OpenGAMS accepts about half of 304 public
 `scripts/corpus_sweep.py` runs OpenGAMS over public GAMS models of economics, energy, climate and operations research and ranks what stops them ([#20](https://github.com/star-boy-95/opengams/issues/20)). The ranking decided which features were added.
 
 ```bash
-# Public corpus failure-ranking sweep (47 repositories, 304 programs)
-python3 -I scripts/corpus_sweep.py --cache ~/corpus --json after.json --markdown after.md
+# Public corpus failure-ranking sweep (47 repositories, 304 programs, default Rust engine vs Python fallback)
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3 -I scripts/corpus_sweep.py \
+    --backend rust --cache-dir ~/corpus --timeout 5 --json-out rust.json --markdown-out rust.md
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3 -I scripts/corpus_sweep.py \
+    --backend python --cache-dir ~/corpus --timeout 5 --json-out python.json --markdown-out python.md
 python3 -I scripts/corpus_sweep.py --cache ~/corpus --only DICE     # one repository
 
-# Built-in 7-model solver comparison (instant, zero downloads, < 1s)
-python3 -I scripts/corpus_sweep.py --compare-solvers --builtin \
-    --json-out /tmp/builtin.json --markdown-out /tmp/builtin.md
+# Built-in 7-model solver comparison (wall-clock + peak RSS, instant, zero downloads, < 2s)
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3 -I scripts/corpus_sweep.py \
+    --backend rust --compare-solvers --builtin \
+    --json-out /tmp/builtin-rust.json --markdown-out /tmp/builtin-rust.md
 
 # Multi-solver comparison across the 47-repo public corpus
 python3 -I scripts/corpus_sweep.py --compare-solvers --cache-dir ~/corpus \
@@ -39,14 +43,33 @@ A full 47-repository sweep takes one to two minutes (the first run also download
 - **After P2 (`c9bd303`):** P2 checkpoint prior to P3 `MINLP`/`MIQCP` and rational verification (Python 3.15, zero optional packages).
 - **`v0.4.0` (`3dd9917`):** pre-release checkpoint with `MINLP`/`MIQCP`, rational duality verification, smooth/special AD, and `#44`–`#55` (Python 3.14.10, zero optional packages, 5 s per-program timeout).
 - **`v0.6.2` (`d4549ca`):** the release (Python 3.13.5 on Linux, zero optional packages, 5 s per-program timeout).
+- **`v0.8.0` Python (`40aa8a08`):** `OPENGAMS_BACKEND=python` (`--backend python`, Python 3.12.15 on Linux x86\_64, single-threaded BLAS/OpenMP, with IPOPT, HiGHS and SciPy, 5 s per-program timeout, `--jobs 4`).
+- **`v0.8.0` Rust (`40aa8a08`):** `OPENGAMS_BACKEND=rust` (`--backend rust`, `opengams-fast` `0.8.0` with bundled HiGHS, Clarabel and MPFR/GMP plus IPOPT, same host and 5 s timeout, `--jobs 4`).
 
-| Outcome | Before (`c1f88d1`) | After P2 (`c9bd303`) | `v0.4.0` (`3dd9917`) | `v0.6.2` (`d4549ca`) |
-|---|---:|---:|---:|---:|
-| runs to the end | 77 | 98 | 95 | 99 |
-| is accepted; a solve or a later statement needs more time | 23 | 60 | 60 | 64 |
-| stops in run | 76 | 54 | 58 | 50 |
-| stops in parse | 39 | 13 | 12 | 12 |
-| stops in preprocess | 89 | 79 | 79 | 79 |
+| Outcome | Before (`c1f88d1`) | After P2 (`c9bd303`) | `v0.4.0` (`3dd9917`) | `v0.6.2` (`d4549ca`) | `v0.8.0` Python | `v0.8.0` Rust (`opengams-fast`) |
+|---|---:|---:|---:|---:|---:|---:|
+| runs to the end | 77 | 98 | 95 | 99 | 134 | **145** |
+| is accepted; a solve or a later statement needs more time | 23 | 60 | 60 | 64 | 30 | **24** |
+| stops in run | 76 | 54 | 58 | 50 | 52 | **47** |
+| stops in parse | 39 | 13 | 12 | 12 | 12 | **12** |
+| stops in preprocess | 89 | 79 | 79 | 79 | 76 | **76** |
+| **Timeouts under 5 s cutoff** | 25 | 76 | 85 | — | 49 | **41** *(40 in `auto`)* |
+| **Sweep wall time (`--jobs 4`)** | — | — | — | — | 89.7 s | **76.8 s** *(75.2 s in `auto`)* |
+| **Sum of per-program times (all 304)** | — | — | — | — | 349.5 s | **296.6 s** |
+| **Sum on 132 common passing programs** | — | — | — | — | 83.4 s | **44.5 s (1.87× faster)** |
+| **Median peak RSS (passing programs)** | — | — | — | — | 80.0 MiB | **79.9 MiB** |
+
+### `v0.8.0` Python vs Rust (`opengams-fast`) Corpus Comparison
+
+Under the 5-second per-program cutoff on the same host and solver stack (`OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1`), switching from the pure-Python fallback (`--backend python`) to the default Rust engine (`--backend rust` / `auto`):
+
+- **Increases passing programs from 134 to 145 (+11 net; +50 vs `v0.4.0` zero-dependency):**
+  - **10 programs move from 5 s timeout to full completion:** `SuCCESsIAM/CLASH/Ecological module/EcologicalModule.gms` (1.67 s), `SuCCESsIAM/SuCCESsIAM/CLASH/Ecological module/EcologicalModule.gms` (1.61 s), `datejada/generation-expansion-planning-models/Stochastic-GEP-Benders.gms` (3.31 s) and `Stochastic-GEP-Benders-Multicut.gms` (3.76 s), `demigod-ares/Microgrid-Basics-GAMS-codes/5 Unit Commitment/UCcost&DR.gms` (3.42 s) and `6 Optimal Power Flow/6MultiperiodDC-OPF33busWindLoadSheddingComplex.gms` (4.46 s), `maranasgroup/Optimization_Methods_in_Metabolic_Networks` (`3.5_Flux_tradeoff.gms` 2.73 s, `flux_tradeoff.gms` 2.73 s, `single_level_ko.gms` 4.57 s), and `tommytommytommy/electricity-models/fuel_constrained_unit_commitment/dispatch.gms` (2.28 s).
+  - **3 programs execute built-in matrix inversion (`executeTool 'linalg.invert'`) without `--allow-exec`:** `TEP_GShF.gms` (0.16 s), `TEP_GShF_lineOutage.gms` (0.16 s), and `PTDF_PSDF_LODF_calculation.gms` (0.17 s).
+  - **2 programs finish in Python but hit the 5 s cutoff in Rust** (`Stochastic-GEP-Multistage.gms`, `AC-OPFwindESSloadShed.gms`), reflecting `0.8.0`'s expanded post-solve verification and optimum refinement checks (see [Whom it helps](RUST_ENGINE.md#whom-it-helps)).
+- **Cuts 5 s timeouts from 49 (15 repositories) to 41 (13 repositories)** in strict `rust` mode (and **40** across 12 repositories in default `auto` mode, where one 223k-line `SOS1` file finishes parsing within 5 s and stops with an explicit `SOS1 variables are not supported` error). Compared with `v0.4.0`'s 85 timeouts, total timeouts drop by **52%**.
+- **Speeds up the 132 programs passing in both engines by 1.87×** (sum of per-program wall times drops from `83.35 s` to `44.51 s`; full sweep wall-clock drops from `89.7 s` to `76.8 s` in `rust` and `75.2 s` in `auto`).
+- **Peak RSS across the sweep:** median passing-program peak RSS is ~`80 MiB` in both engines (`check()` retains `ctx.solves` in Python); the single largest memory consumer in both runs is `NumIntegration.gms` (`332.5 MiB` Python, `387.3 MiB` Rust). For CLI runs (`opengams run --quiet`, which does not retain `ctx.solves` in Python), Rust uses substantially less memory — see the built-in and synthetic CLI comparisons below.
 
 In a second run with IPOPT, HiGHS, SciPy and 60 seconds per program, 152 programs run to the end. All values of their sets, parameters, variables and equations agree between 0.6.1 and 0.6.2, 128 programs stop with the same message in both, and 24 need more time. In one integer model HiGHS proves the optimum in some runs only, with both versions.
 
@@ -132,6 +155,48 @@ Most of what is left is not about the language: data that the repository does no
 | `maximize`, `minimum`, `us`; `display` without commas; `File log / '' /`; `$ifE set x`; a parameter called `pi`; `RMINLP` | 1 or 2 repositories each | Supported |
 
 Requested in [#20](https://github.com/star-boy-95/opengams/issues/20) and subsequently implemented: implicit sets `i<`, the matching operator `:`, `$onEnd`, `$onPut`, and `abort.noError` ([#48](https://github.com/star-boy-95/opengams/issues/48), [#49](https://github.com/star-boy-95/opengams/issues/49)), and `sllog10`, `slrec`, `sqlog10`, `sqrec` ([#44](https://github.com/star-boy-95/opengams/issues/44)).
+
+## Built-in Model Library & Public Synthetic Benchmarks (`v0.8.0`)
+
+Measured on `40aa8a08` (`v0.8.0`, Linux x86\_64 16-core AMD EPYC, Python `3.12.15`, single-threaded `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1`, with `opengams-fast` `0.8.0`, `opengams-ipopt`, `highspy` `1.16.1`, `scipy` `1.18.1`).
+
+### Reproducing Locally (Single Commands)
+
+```bash
+# Built-in 7-model multi-solver wall-clock + peak RSS comparison (Rust default vs Python fallback)
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3 -I scripts/corpus_sweep.py --backend rust --compare-solvers --builtin
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3 -I scripts/corpus_sweep.py --backend python --compare-solvers --builtin
+
+# Public 9,200-equation x 3-year nonlinear CNS benchmark (IPOPT) and CLI startup benchmark
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OPENGAMS_BACKEND=rust /usr/bin/time -v opengams run --quiet scripts/benchmarks/synthetic.gms
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OPENGAMS_BACKEND=python /usr/bin/time -v opengams run --quiet scripts/benchmarks/synthetic.gms
+```
+
+### Built-in 7-Model Multi-Solver Comparison: `v0.8.0` Python vs Rust (`opengams-fast`)
+
+All **19/19** compatible solver runs in Python (`6` active solvers) and **22/22** compatible solver runs in Rust (`7` active solvers — including bundled `clarabel` with zero extra Python packages) passed with **0 objective mismatches** (max cross-solver spread `Δ ≤ 2.04e-7`).
+
+| Solver | Kind (Python / Rust) | Supported Types | Runs | Python Time (s) | Python Peak RSS (MiB) | Rust Time (s) | Rust Peak RSS (MiB) | Max Residual |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `simplex` | built-in / built-in | LP, RMIP | 3 | 0.0707 | 44.0 | 0.1803 | 51.9 | 1.42e-14 |
+| `bnb` | built-in / built-in | MIP | 2 | 0.1221 | 61.5 | 0.1193 | 51.8 | 7.11e-15 |
+| `auglag` | built-in / built-in | NLP, QCP, DNLP, RMINLP, RMIQCP | 2 | 0.0637 | 44.1 | 0.1208 | 51.8 | 1.21e-08 |
+| `highs` | optional / built-in | LP, MIP, RMIP | 5 | 0.3108 | 63.7 | 0.3055 | 51.9 | 4.26e-14 |
+| `scipy` | optional / built-in | LP, MIP, RMIP | 5 | 1.1401 | 102.2 | 0.3128 | 52.0 | 4.26e-14 |
+| `clarabel` | optional / built-in | LP, RMIP, QCP | 3 | *(not installed)* | — | 0.1764 | 51.9 | 9.05e-09 |
+| `ipopt` | optional / optional | NLP, QCP, DNLP, RMINLP, RMIQCP, MCP, CNS | 2 | 0.1239 | 60.9 | 0.1222 | 51.8 | 4.44e-16 |
+| **Total / Max** | — | — | **19 / 22** | **1.8313** | **102.2** | **1.3373** | **52.0** | **1.21e-08** |
+
+*Each `(model, solver)` pair runs in a fresh isolated worker subprocess. For sub-10 ms built-in models, Rust's ~60 ms per-run time reflects starting the native worker process (`_native_worker.py`), while avoiding Python solver imports cuts `scipy` time by **3.6×** and max peak RSS across the suite from **102.2 MiB** to **52.0 MiB** (**2.0×** lower).*
+
+### Public CLI Benchmarks: Startup, Small LP, and 9,200-Equation 3-Year CNS (`opengams run --quiet`)
+
+Median of 3 paired single-threaded runs measured with `/usr/bin/time` on `v0.8.0` (`40aa8a08`):
+
+| Public Benchmark | Problem Size & Type | `v0.8.0` Python Wall | `v0.8.0` Rust Wall | Speedup | Python Peak RSS | Rust Peak RSS | Memory Reduction |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `opengams/models/trnsport.gms` | 6 vars, 6 eqs (`LP`, CLI startup + solve) | 0.19 s | **0.13 s** | **1.5×** | 48.5 MiB | **40.9 MiB** | **16% less** |
+| `scripts/benchmarks/synthetic.gms` | 9,200 vars, 9,200 eqs × 3 yrs (`CNS`, IPOPT) | 2.66 s | **0.48 s** | **5.5×** | 179.2 MiB | **80.7 MiB** | **2.2× less** |
 
 ## Built-in Model Library Multi-Solver Baseline (`075aec9` / `v0.4.0` pre-release)
 
