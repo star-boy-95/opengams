@@ -235,8 +235,83 @@ def _active_engine() -> dict[str, str]:
     }
 
 
+_PROC_VMHWM_RE = re.compile(r"^VmHWM:\s+(\d+)\s+kB\b", re.MULTILINE)
+_NATIVE_CHILD_PEAK_RSS_MB: float = 0.0
+_NATIVE_STOP_HOOKED: bool = False
+
+
+def _parse_proc_status_vmhwm_mb(status_text: str) -> Optional[float]:
+    """Parse peak resident set size (MiB) from Linux ``/proc/<pid>/status`` text."""
+    match = _PROC_VMHWM_RE.search(status_text)
+    if match is None:
+        return None
+    kb = int(match.group(1))
+    return round(kb / 1024.0, 2) if kb > 0 else None
+
+
+def _read_proc_vmhwm_mb(pid: int | str = "self") -> Optional[float]:
+    """Read Linux ``VmHWM`` (reset on ``execve``) for ``pid`` or ``'self'``."""
+    try:
+        text = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return _parse_proc_status_vmhwm_mb(text)
+
+
+def _install_native_rss_hook() -> None:
+    """Record ``VmHWM`` of any out-of-process Rust worker immediately before it is stopped."""
+    global _NATIVE_STOP_HOOKED
+    if _NATIVE_STOP_HOOKED or sys.platform != "linux":
+        return
+    try:
+        from opengams import _native_client
+    except Exception:
+        return
+    orig_stop = _native_client.Worker.stop
+
+    def _recording_stop(self: Any) -> Any:
+        global _NATIVE_CHILD_PEAK_RSS_MB
+        proc = getattr(self, "proc", None)
+        if proc is not None and getattr(proc, "pid", None):
+            mb = _read_proc_vmhwm_mb(proc.pid)
+            if mb is not None and mb > _NATIVE_CHILD_PEAK_RSS_MB:
+                _NATIVE_CHILD_PEAK_RSS_MB = mb
+        return orig_stop(self)
+
+    _native_client.Worker.stop = _recording_stop
+    _NATIVE_STOP_HOOKED = True
+
+
+def _reset_native_rss_tracker() -> None:
+    global _NATIVE_CHILD_PEAK_RSS_MB
+    _NATIVE_CHILD_PEAK_RSS_MB = 0.0
+    _install_native_rss_hook()
+
+
 def _peak_rss_mb() -> Optional[float]:
-    """Return peak resident set size (MiB) across this worker and any reaped child engine process."""
+    """Return peak resident set size (MiB) across this worker and any child engine process.
+
+    On Linux, reads ``/proc/<pid>/status`` ``VmHWM`` (reset on ``execve``) instead of
+    ``ru_maxrss``, which preserves the parent sweep driver's high-water mark across ``fork``+``exec``.
+    """
+    global _NATIVE_CHILD_PEAK_RSS_MB
+    if sys.platform == "linux":
+        native_client = sys.modules.get("opengams._native_client")
+        if native_client is not None:
+            with contextlib.suppress(Exception):
+                idle = getattr(native_client, "_idle", None)
+                proc = getattr(idle, "proc", None)
+                if proc is not None and getattr(proc, "pid", None):
+                    mb = _read_proc_vmhwm_mb(proc.pid)
+                    if mb is not None and mb > _NATIVE_CHILD_PEAK_RSS_MB:
+                        _NATIVE_CHILD_PEAK_RSS_MB = mb
+                native_client.close()
+        candidates = [
+            v for v in (_read_proc_vmhwm_mb("self"), _NATIVE_CHILD_PEAK_RSS_MB or None)
+            if v is not None
+        ]
+        return round(max(candidates), 2) if candidates else None
+
     if resource is None:
         return None
     native_client = sys.modules.get("opengams._native_client")
@@ -264,6 +339,7 @@ def check(path: str) -> dict[str, Any]:
     from opengams.lang.lexer import preprocess_gams, tokenize
     from opengams.lang.parser import GAMSParser, _reject_unsupported
 
+    _reset_native_rss_tracker()
     file = Path(path)
     source = file.read_text(encoding="utf-8", errors="replace")
     stage, errors = "preprocess", []
@@ -561,7 +637,7 @@ def _extract_solve_types(statements: Iterable[Any]) -> list[str]:
                 if pt not in seen:
                     seen.add(pt)
                     found.append(pt)
-            for attr in ("body", "else_body", "statements"):
+            for attr in ("body", "then_body", "else_body", "statements"):
                 child = getattr(stmt, attr, None)
                 if isinstance(child, list):
                     walk(child)
@@ -602,8 +678,9 @@ def benchmark_source(
     from opengams.ir import ModelStatus
     from opengams.lang.parser import parse_gams
     from opengams.lang.runtime import GAMSRuntime
-    from opengams.solvers.registry import DEFAULT_REGISTRY
+    from opengams.solvers.registry import solve_problem
 
+    _reset_native_rss_tracker()
     t0 = time.perf_counter()
     solvers_info, _ = discover_solvers([solver_name])
     solver_key = solver_name.strip().lower()
@@ -643,7 +720,7 @@ def benchmark_source(
     if mixed_types:
         def solve_cb(problem: Any, requested: Optional[str]) -> Any:
             target = solver_key if problem.problem_type.value.upper() in supported_types else requested
-            return DEFAULT_REGISTRY.solve(problem, solver_name=target)
+            return solve_problem(problem, solver_name=target)
 
         rt = GAMSRuntime(
             solve_callback=solve_cb,

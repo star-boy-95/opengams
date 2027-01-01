@@ -839,6 +839,77 @@ class TestProbeAndResidualHelpers(unittest.TestCase):
             self.assertEqual(probe["problem_types"], ["LP", "MIP"])
             self.assertIsNone(probe["error"])
 
+    def test_extract_solve_types_traverses_if_then_body_and_mixed_dispatch(self) -> None:
+        mixed_src = (
+            "Variables z1, z2, x, y;\n"
+            "Positive Variable x;\n"
+            "y.lo = 0; y.up = 5;\n"
+            "Equations e1, c1, e2, c2;\n"
+            "e1.. z1 =e= x;\n"
+            "c1.. x =g= 2;\n"
+            "e2.. z2 =e= sqr(y - 1.5);\n"
+            "c2.. y =g= 1;\n"
+            "Model m_lp /e1, c1/;\n"
+            "Model m_nlp /e2, c2/;\n"
+            "Solve m_lp using LP minimizing z1;\n"
+            "if(1,\n"
+            "  Solve m_nlp using NLP minimizing z2;\n"
+            ");\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            gms = Path(tmp) / "cond_mixed.gms"
+            gms.write_text(mixed_src, encoding="utf-8")
+            probe = cs.probe_problem_types(str(gms))
+            self.assertEqual(probe["stage"], "parsed")
+            self.assertEqual(probe["problem_types"], ["LP", "NLP"])
+
+        # Forcing simplex on a mixed LP + conditional NLP must not force simplex onto the NLP
+        res = cs.benchmark_source(mixed_src, solver_name="simplex")
+        self.assertTrue(res["passed"], res)
+        self.assertEqual(len(res["solves"]), 2)
+        self.assertEqual(res["solves"][0]["problem_type"], "LP")
+        self.assertEqual(res["solves"][0]["solver_used"].lower(), "simplex")
+        self.assertEqual(res["solves"][1]["problem_type"], "NLP")
+
+        # Mixed-type callback must route through backend-aware solve_problem (so Rust-bundled clarabel works)
+        solvers_info, _ = cs.discover_solvers(["clarabel"])
+        if any(s["name"] == "clarabel" and s["available"] for s in solvers_info):
+            res_cl = cs.benchmark_source(mixed_src, solver_name="clarabel")
+            self.assertTrue(res_cl["passed"], res_cl)
+            self.assertEqual(res_cl["solves"][0]["solver_used"].lower(), "clarabel")
+            self.assertEqual(res_cl["solves"][1]["problem_type"], "NLP")
+
+    def test_mixed_type_callback_calls_solve_problem(self) -> None:
+        mixed_src = (
+            "Variables z1, z2, x, y;\n"
+            "Positive Variable x; y.lo = 0; y.up = 5;\n"
+            "Equations e1, c1, e2, c2;\n"
+            "e1.. z1 =e= x; c1.. x =g= 2;\n"
+            "e2.. z2 =e= sqr(y - 1.5); c2.. y =g= 1;\n"
+            "Model m_lp /e1, c1/; Model m_nlp /e2, c2/;\n"
+            "Solve m_lp using LP minimizing z1;\n"
+            "Solve m_nlp using NLP minimizing z2;\n"
+        )
+        from opengams.solvers import registry as reg
+
+        with mock.patch.object(reg, "solve_problem", wraps=reg.solve_problem) as spy:
+            res = cs.benchmark_source(mixed_src, solver_name="simplex")
+        self.assertTrue(res["passed"], res)
+        self.assertEqual(spy.call_count, 2)
+        self.assertEqual(spy.call_args_list[0].kwargs.get("solver_name"), "simplex")
+        self.assertIsNone(spy.call_args_list[1].kwargs.get("solver_name"))
+
+    def test_parse_proc_status_vmhwm_mb(self) -> None:
+        sample = (
+            "Name:\tpython3\n"
+            "VmPeak:\t  210000 kB\n"
+            "VmHWM:\t   53248 kB\n"
+            "VmRSS:\t   49152 kB\n"
+        )
+        self.assertEqual(cs._parse_proc_status_vmhwm_mb(sample), 52.0)
+        self.assertIsNone(cs._parse_proc_status_vmhwm_mb("Name:\tpython3\nVmRSS:\t 1024 kB\n"))
+        self.assertIsNone(cs._parse_proc_status_vmhwm_mb("VmHWM:\t 0 kB\n"))
+
     def test_compute_primal_max_violation_reports_violation(self) -> None:
         from opengams import run_gams
         from opengams.models import MODELS_DIR, get_library_model_source

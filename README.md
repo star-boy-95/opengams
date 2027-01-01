@@ -45,13 +45,14 @@ Single-threaded (`OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1`) Linux x86\_64 compa
 | Benchmark | Pure-Python (`OPENGAMS_BACKEND=python`) | Rust default (`opengams-fast` `0.8.0`) | Speedup / Gain |
 | --- | ---: | ---: | --- |
 | Small LP CLI (`trnsport.gms`) | 0.19 s / 48.5 MiB | **0.13 s / 40.9 MiB** | **1.5× faster**, 16% less RAM |
-| Built-in 7-model multi-solver suite | 19/19 pass, 1.83 s, 102.2 MiB | **22/22 pass (+Clarabel), 1.34 s, 52.0 MiB** | **1.4× faster** (3.6× on `scipy`), **2.0× less RAM** |
+| Built-in 7-model multi-solver suite | 19/19 pass, 1.68 s, 102.6 MiB | **22/22 pass (+Clarabel), 1.17 s, 52.4 MiB** | **1.4× faster** (4.0× on `scipy`), **2.0× less RAM** |
 | Synthetic 9,200-eq × 3-yr `CNS` (IPOPT) | 2.66 s / 179.2 MiB | **0.48 s / 80.7 MiB** | **5.5× faster**, **2.2× less RAM** |
-| 47-repo / 304-program corpus (5 s cutoff) | 134 pass, 49 timeouts, 83.4 s\* | **145 pass, 41 timeouts, 44.5 s\*** | **+11 passing**, **16% fewer timeouts**, **1.87× faster\*** |
+| 47-repo / 304-program corpus (5 s cutoff) | 136 pass, 46 timeouts, 83.1 s\*, 58.5 MiB† | **145 pass, 40 timeouts, 40.5 s\*, 43.7 MiB†** | **+9 passing**, **13% fewer timeouts**, **2.05× faster\***, **25% less RAM†** |
 | MANAGE-WB Ghana baseline (`run.gms`, 39 solves) | 2 min 7 s (127 s) | **1 min 20 s (80 s)** | **1.6× faster** (**3.0×** vs `v0.4.1`) |
-| MANAGE-WB Ghana full suite (114 solves) | 5 min 58 s (`-j 1`), 1,440 MiB | **3 min 38 s (`-j 1`) / 2 min 41 s (`-j 2`), 918 MiB** | **1.6×–2.2× faster** (**3.9×** vs `v0.4.1`), **36% less RAM** |
+| MANAGE-WB Ghana full suite (114 solves, `-j 1`) | 5 min 58 s (358 s), 1,440 MiB | **3 min 38 s (218 s), 918 MiB** | **1.6× faster** (**2.9×** vs `v0.4.1`), **36% less RAM** |
+| MANAGE-WB Ghana full suite (parallel `-j 2`) | — | **2 min 41 s (161 s), 934 MiB** | **2.2× faster** vs Python `-j 1` (**3.9×** vs `v0.4.1` `-j 1`) |
 
-*\*Sum of per-program wall times across the 132 public corpus programs that complete under 5 s in both engines.* See the [corpus sweep & public benchmark report](https://github.com/star-boy-95/opengams/blob/main/docs/CORPUS_SWEEP.md) (with single-command reproduction instructions), the [`v0.4` → `v0.8` MANAGE trajectory](https://github.com/star-boy-95/opengams/blob/main/docs/ROADMAP.md#v04--v08-speed--parity-trajectory-manage-wb-ghana-20152050), and the [Rust engine guide](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md).
+*\*Sum of per-program wall times across the 133 public corpus programs that complete under 5 s in both engines; †median peak RSS (`VmHWM`) across passing corpus programs.* See the [corpus sweep & public benchmark report](https://github.com/star-boy-95/opengams/blob/main/docs/CORPUS_SWEEP.md) (with single-command reproduction instructions), the [`v0.4` → `v0.8` MANAGE trajectory](https://github.com/star-boy-95/opengams/blob/main/docs/ROADMAP.md#v04--v08-speed--parity-trajectory-manage-wb-ghana-20152050), and the [Rust engine guide](https://github.com/star-boy-95/opengams/blob/main/docs/RUST_ENGINE.md).
 
 ## Run a model
 
