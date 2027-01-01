@@ -8,7 +8,7 @@ mod descent;
 mod escape;
 mod identity;
 mod joint;
-mod objective;
+pub(crate) mod objective;
 mod offsets;
 mod prices;
 mod ray;
