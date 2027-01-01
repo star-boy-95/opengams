@@ -18,6 +18,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "astro-float-num"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc7f6a0312e8f5845f84241b21bd2394d49940b6bc333c6a84f992e6dc9ebb85"
+dependencies = [
+ "itertools 0.10.5",
+ "lazy_static",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -45,7 +55,7 @@ dependencies = [
  "cfg-if",
  "derive_builder",
  "enum_dispatch",
- "itertools",
+ "itertools 0.11.0",
  "lazy_static",
  "num-traits",
  "serde",
@@ -180,6 +190,15 @@ name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
+
+[[package]]
+name = "itertools"
+version = "0.10.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b0fd2260e829bddf4cb6ea802289de2f86d6a7a690192fbe91b3f46e0f2c8473"
+dependencies = [
+ "either",
+]
 
 [[package]]
 name = "itertools"
@@ -322,6 +341,25 @@ dependencies = [
  "clarabel",
  "libc",
  "libloading",
+ "opengams-precise",
+]
+
+[[package]]
+name = "opengams-precise"
+version = "0.0.0"
+dependencies = [
+ "astro-float-num",
+ "num-bigint",
+ "num-integer",
+ "opengams-native",
+]
+
+[[package]]
+name = "opengams-web"
+version = "0.0.0"
+dependencies = [
+ "opengams-engine",
+ "serde_json",
 ]
 
 [[package]]

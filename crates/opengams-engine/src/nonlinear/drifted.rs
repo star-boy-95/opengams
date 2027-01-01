@@ -247,7 +247,7 @@ fn determined(
         let each: Vec<_> = each.collect();
         (!each.is_empty()).then_some(each)
     });
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let in_time = || started.elapsed().as_secs_f64() < seconds;
     let free = local::null_space(slopes.collect(), among, in_time);
     let Some(free) = free else { return Vec::new() };

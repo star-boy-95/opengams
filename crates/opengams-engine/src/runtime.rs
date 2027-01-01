@@ -113,7 +113,10 @@ impl<'a> Runtime<'a> {
                 ("optcr".into(), 1e-6),
                 ("optca".into(), 1e-9),
                 ("iterlim".into(), 100_000.),
-                ("reslim".into(), 60.),
+                (
+                    "reslim".into(),
+                    f64::from(options.default_reslim.unwrap_or(60)),
+                ),
             ]),
             formats: BTreeMap::new(),
             solver_names: BTreeMap::new(),
@@ -153,6 +156,24 @@ impl<'a> Runtime<'a> {
 
     pub fn snapshot(&self) -> Value {
         let p = self.program;
+        // Avoid duplicating large stores as a JSON tree on bounded hosts.
+        if let Some(limit) = self.options.display_limit {
+            let count = self
+                .params
+                .iter()
+                .map(|(_, p)| p.values.len())
+                .chain(self.sets.iter().map(|(_, s)| s.elements.len()))
+                .chain(
+                    self.vars
+                        .iter()
+                        .chain(self.eqs.iter())
+                        .flat_map(|(_, f)| f.values.iter().map(|v| v.len())),
+                )
+                .fold(0usize, usize::saturating_add);
+            if count > limit.saturating_mul(20) {
+                return json!({"title":self.source.title,"displays":self.displays,"log":self.log,"symbols_omitted":true});
+            }
+        }
         let packed = self.options.packed;
         // Move each table into the result. Serializing an already assembled
         // Value through json! would duplicate every record and label.

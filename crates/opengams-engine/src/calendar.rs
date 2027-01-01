@@ -3,6 +3,10 @@
 use crate::error::{Diagnostic, Result};
 
 /// Serial number of 1 January 1970.
+#[cfg(all(
+    feature = "native",
+    any(not(target_family = "wasm"), target_os = "wasi")
+))]
 pub(crate) const EPOCH: f64 = 25568.;
 /// 31 December 9999, after which a year has more than four digits.
 const LAST: f64 = 2958464.;

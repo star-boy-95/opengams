@@ -636,7 +636,7 @@ impl Solver {
         if stmt.kind == "cns"
             && (requested == "mcp"
                 || requested == "auto"
-                    && p.rows.len() <= 500
+                    && (cfg!(target_family = "wasm") || p.rows.len() <= 500)
                     && !opengams_native::nonlinear::available())
         {
             return crate::nonlinear::square::builtin(p, stmt, None);

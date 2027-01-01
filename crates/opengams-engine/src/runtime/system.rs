@@ -5,11 +5,14 @@ use crate::error::{Diagnostic, Result};
 use std::cell::Cell;
 
 pub(crate) struct System {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
     start: std::time::Instant,
     #[cfg(feature = "native")]
     cpu: Option<f64>,
-    #[cfg(feature = "native")]
+    #[cfg(all(
+        feature = "native",
+        any(not(target_family = "wasm"), target_os = "wasi")
+    ))]
     began: Cell<Option<f64>>,
     next: Cell<usize>,
     errors: Cell<i64>,
@@ -20,11 +23,14 @@ pub(crate) struct System {
 impl Default for System {
     fn default() -> Self {
         Self {
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
             start: std::time::Instant::now(),
             #[cfg(feature = "native")]
             cpu: opengams_native::clock::cpu_seconds(),
-            #[cfg(feature = "native")]
+            #[cfg(all(
+                feature = "native",
+                any(not(target_family = "wasm"), target_os = "wasi")
+            ))]
             began: Cell::new(None),
             next: Cell::new(0),
             errors: Cell::new(0),
@@ -58,11 +64,11 @@ impl System {
         Ok(())
     }
     pub(crate) fn elapsed(&self) -> f64 {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
         {
             self.start.elapsed().as_secs_f64()
         }
-        #[cfg(target_family = "wasm")]
+        #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
         {
             0.
         }
@@ -71,13 +77,16 @@ impl System {
         #[cfg(feature = "native")]
         use opengams_native::clock;
         match name {
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
             "timeelapsed" => Some(self.start.elapsed().as_secs_f64()),
             #[cfg(feature = "native")]
             "timeexec" => Some(clock::cpu_seconds()? - self.cpu?),
             #[cfg(feature = "native")]
             "heapsize" => clock::peak_megabytes(),
-            #[cfg(feature = "native")]
+            #[cfg(all(
+                feature = "native",
+                any(not(target_family = "wasm"), target_os = "wasi")
+            ))]
             "jnow" => {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -89,12 +98,14 @@ impl System {
                 )
             }
             // One number for the whole job.
-            #[cfg(feature = "native")]
+            #[cfg(all(
+                feature = "native",
+                any(not(target_family = "wasm"), target_os = "wasi")
+            ))]
             "jstart" => {
                 if self.began.get().is_none() {
                     let now = self.sample("jnow")?;
-                    self.began
-                        .set(Some(now - self.start.elapsed().as_secs_f64() / 86400.));
+                    self.began.set(Some(now - self.elapsed() / 86400.));
                 }
                 self.began.get()
             }

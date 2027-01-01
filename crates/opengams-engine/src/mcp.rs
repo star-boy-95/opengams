@@ -128,6 +128,19 @@ pub(crate) fn finish(
     };
     let pairs =
         matching(p, true).ok_or_else(|| Diagnostic::gap(s.line, "incomplete MCP matching"))?;
+    // The CNS caller clears both price vectors and recomputes levels using
+    // all original rows. Keep the certificate and matching checks above.
+    if cfg!(target_family = "wasm") && s.kind == "cns" {
+        return Ok(Solution {
+            solver: "mcp".into(),
+            model_status,
+            solve_status,
+            iterations,
+            refined: at.refined(),
+            primal: at.x,
+            ..Default::default()
+        });
+    }
     let mut reduced = vec![0.; p.cols.len()];
     let mut levels = Vec::with_capacity(p.rows.len());
     let mut duals = Vec::with_capacity(p.rows.len());
@@ -337,7 +350,7 @@ fn general(
     if direct {
         return attempt(budget.iterations);
     }
-    if p.rows.len() > SEARCH {
+    if p.rows.len() > SEARCH && !(cfg!(target_family = "wasm") && s.kind == "cns") {
         return Err(Diagnostic::missing(
             s.line,
             "built-in MCP search size limit",

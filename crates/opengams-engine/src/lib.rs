@@ -100,6 +100,12 @@ pub enum Output {
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
     pub output: Output,
+    /// Optional host limit on output materialization, never on evaluation.
+    #[serde(skip)]
+    pub display_limit: Option<usize>,
+    /// Host default in seconds. Program and model options take precedence.
+    #[serde(skip)]
+    pub default_reslim: Option<u32>,
     /// Render a text listing as well as the requested structured output.
     pub listing: bool,
     /// Give the records of all symbols as packed arrays instead of nested lists.
@@ -170,6 +176,8 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             output: Output::Full,
+            display_limit: None,
+            default_reslim: None,
             listing: false,
             packed: false,
             keep_solves: true,
@@ -211,11 +219,20 @@ pub fn set_temporary_folder(path: std::path::PathBuf) -> bool {
 }
 
 pub fn run(job: &Job) -> Value {
+    run_with_gdx(job, None)
+}
+
+/// Optionally capture final symbols in memory, independently of display limits.
+/// A failed export leaves the ordinary result available with a diagnostic.
+pub fn run_with_gdx(job: &Job, mut output: Option<&mut Vec<u8>>) -> Value {
+    if let Some(bytes) = output.as_mut() {
+        bytes.clear();
+    }
     let system = runtime::System::default();
     let mut source = source::Source::default();
     source.messages.listener.clone_from(&job.options.listener);
     let mut out = match source::read(job, &mut source) {
-        Ok(()) => execute(job, &source, system),
+        Ok(()) => execute(job, &source, system, output),
         Err(e) => failure(job, e, None),
     };
     if job.options.reports() && job.options.listener.is_none() {
@@ -229,7 +246,12 @@ pub fn run(job: &Job) -> Value {
     out
 }
 
-fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value {
+fn execute(
+    job: &Job,
+    source: &source::Source,
+    system: runtime::System,
+    output: Option<&mut Vec<u8>>,
+) -> Value {
     let program = match parser::parse_after(source, job.options.context.as_ref()) {
         Ok(x) => x,
         Err(e) => return failure(job, source.locate(e), None),
@@ -252,6 +274,12 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
     {
         Ok(exported) => {
             let mut out = json!({});
+            if let Some(bytes) = output {
+                match rt.export(&[], false, false).and_then(|d| rt.encode_gdx(&d)) {
+                    Ok(data) => *bytes = data,
+                    Err(message) => out["gdx_error"] = Value::String(message),
+                }
+            }
             if let Some(text) = exported {
                 out["export"] = json!(text);
             }

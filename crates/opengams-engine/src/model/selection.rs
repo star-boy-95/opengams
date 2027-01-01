@@ -94,6 +94,8 @@ const MCP: &[&str] = &["path", "pathc", "pathnlp", "miles", "nlpec"];
 fn proxy(name: &str, kind: &str) -> Option<&'static str> {
     match kind {
         "minlp" | "miqcp" | "rminlp" | "rmiqcp" if MIXED.contains(&name) => Some("auto"),
+        #[cfg(target_family = "wasm")]
+        "nlp" | "qcp" if LOCAL.contains(&name) => Some("auglag"),
         "nlp" | "qcp" | "dnlp" | "cns" | "rminlp" | "rmiqcp" if LOCAL.contains(&name) => {
             Some("ipopt")
         }
