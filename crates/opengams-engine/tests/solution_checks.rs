@@ -340,6 +340,59 @@ fn nlp_certification_counterexamples() {
     assert!(chain["objective"].as_f64().unwrap().abs() < 1e-8);
 }
 
+/// Right optima the certifier once withdrew. All of these programs are convex.
+#[test]
+fn right_optima_with_more_limits_than_columns_stay_confirmed() {
+    if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+        return;
+    }
+    let solves = |source: &str| {
+        run(&Job {
+            source: source.into(),
+            ..Job::default()
+        })["solves"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    // The need takes every plant to its limit. Only one point is left.
+    let full = solves(
+        "set g /1*6/; variables q(g), z; q.lo(g) = 10; q.up(g) = 50 + 10*ord(g);
+         equations o, need;
+         o.. z =e= sum(g, (1 + 0.5*ord(g))*sqr(q(g)) + 20*q(g));
+         need.. sum(g, q(g)) =g= 510;
+         model m /all/; solve m using qcp min z;",
+    );
+    assert_eq!(full[0]["model_status"], 2, "every limit: {full:?}");
+    let z = full[0]["objective"].as_f64().unwrap();
+    assert!((z - 149_100.).abs() < 1e-3, "{z}");
+
+    // No ramp at all ties the periods together, and a ceiling on a second sum of
+    // squares of 1e6 binds. The solver leaves that sum open by more than 1e-6.
+    let tied = solves(
+        "set g /1*3/, t /1*6/, k /1*5/; scalar cap /inf/, low, high;
+         variables q(g,t), r, z; q.lo(g,t) = 20; q.up(g,t) = 260 - 30*ord(g);
+         equations o, rise(g,t), fall(g,t), need(t), d, top;
+         o.. z =e= sum((g,t), (0.1 + 0.03*ord(g))*sqr(q(g,t)) + (14 + ord(g))*q(g,t));
+         rise(g,t)$(ord(t) < 6).. q(g,t+1) - q(g,t) =l= 0;
+         fall(g,t)$(ord(t) < 6).. q(g,t) - q(g,t+1) =l= 0;
+         need(t).. sum(g, q(g,t)) =g= 400 + 25*ord(t);
+         d.. r =e= sum((g,t), (9 - 2*ord(g))*sqr(q(g,t)) - 3*q(g,t));
+         top.. r =l= cap;
+         model m /all/;
+         solve m using qcp min z; high = r.l; solve m using qcp min r; low = r.l;
+         loop(k, cap = low + (high - low)*ord(k)/5; solve m using qcp min z;);",
+    );
+    assert_eq!(tied.len(), 7);
+    for (n, s) in tied.iter().enumerate() {
+        assert_eq!(s["model_status"], 2, "tied periods, solve {}: {s}", n + 1);
+    }
+    let cost = |n: usize| tied[n]["objective"].as_f64().unwrap();
+    // A higher ceiling costs less, down to the cost without one.
+    assert!((3..7).all(|n| cost(n) < cost(n - 1)));
+    assert!((cost(6) - cost(0)).abs() < 1e-6 * cost(0));
+}
+
 #[test]
 fn power_of_two_scaling_and_permutation_metamorphic() {
     if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
