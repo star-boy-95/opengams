@@ -611,7 +611,10 @@ impl Solver {
             };
             let until = crate::nonlinear::level::Deadline::new(p, started);
             let result = crate::nonlinear::level::settled(p, stmt, result, named, (&again, until));
-            crate::nonlinear::redefined::settled(p, stmt, result, &rest)
+            let result = crate::nonlinear::redefined::settled(p, stmt, result, &rest);
+            let limit = p.options.get("reslim").copied().unwrap_or(60.);
+            let left = limit - started.elapsed().as_secs_f64();
+            crate::nonlinear::drifted::settled(p, stmt, result, left)
         };
         Ok(result)
     }

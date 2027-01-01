@@ -6,6 +6,7 @@ mod closest;
 pub(crate) mod complementarity;
 mod constant;
 mod dependent;
+pub(crate) mod drifted;
 mod exact;
 pub(crate) mod level;
 mod local;
