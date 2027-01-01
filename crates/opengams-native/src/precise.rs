@@ -193,16 +193,27 @@ pub fn available() -> bool {
 }
 
 /// MPFR keeps constants such as log(2) for each thread until asked to
-/// release them.
-struct Cache(&'static Api);
-impl Drop for Cache {
+/// release them. Reuse 448-bit limb allocations on the same thread to avoid
+/// repeated mpfr_init2/mpfr_clear heap churn during row verification.
+const POOLED_BITS: c_long = 448;
+const POOL_LIMIT: usize = 256;
+
+struct Pool {
+    api: &'static Api,
+    free: Vec<Raw>,
+}
+impl Drop for Pool {
     fn drop(&mut self) {
+        for mut raw in self.free.drain(..) {
+            // SAFETY: every pooled Raw was initialized with this api and is uniquely owned.
+            unsafe { (self.api.clear)(&mut raw) }
+        }
         // SAFETY: the library stays loaded. Later calls refill the cache.
-        unsafe { (self.0.free_cache)() }
+        unsafe { (self.api.free_cache)() }
     }
 }
 thread_local! {
-    static CACHE: std::cell::OnceCell<Cache> = const { std::cell::OnceCell::new() };
+    static POOL: std::cell::RefCell<Option<Pool>> = const { std::cell::RefCell::new(None) };
 }
 
 pub struct Real {
@@ -212,6 +223,24 @@ pub struct Real {
 
 impl Drop for Real {
     fn drop(&mut self) {
+        if self.value.precision == POOLED_BITS
+            && POOL
+                .try_with(|cell| {
+                    let Ok(mut slot) = cell.try_borrow_mut() else {
+                        return false;
+                    };
+                    if let Some(pool) = slot.as_mut()
+                        && pool.free.len() < POOL_LIMIT
+                    {
+                        pool.free.push(Raw { ..self.value });
+                        return true;
+                    }
+                    false
+                })
+                .unwrap_or(false)
+        {
+            return;
+        }
         // SAFETY: only init constructs Real. It uniquely owns the limbs.
         unsafe { (self.api.clear)(&mut self.value) }
     }
@@ -219,14 +248,30 @@ impl Drop for Real {
 
 impl Real {
     fn init(api: &'static Api, precision: c_long) -> Self {
-        // During the exit of a thread there is nothing left to register.
-        let _ = CACHE.try_with(|c| {
-            c.get_or_init(|| Cache(api));
-        });
+        let reused = POOL
+            .try_with(|cell| {
+                let Ok(mut slot) = cell.try_borrow_mut() else {
+                    return None;
+                };
+                let pool = slot.get_or_insert_with(|| Pool {
+                    api,
+                    free: Vec::with_capacity(64),
+                });
+                if precision == POOLED_BITS {
+                    pool.free.pop()
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten();
+        if let Some(value) = reused {
+            return Self { value, api };
+        }
         let mut raw = MaybeUninit::uninit();
         // SAFETY: raw has the correct size and alignment. The precision
         // was checked in new. init2 initializes the object, including its
-        // limb allocation, and the destructor calls clear exactly once.
+        // limb allocation, and the destructor clears or pools it exactly once.
         unsafe {
             (api.init)(raw.as_mut_ptr(), precision);
             Self {
@@ -300,6 +345,30 @@ impl Real {
         }
         Some([lo, hi.finite()?])
     }
+    /// Return `(lo, None)` when the operation is exact, avoiding a second
+    /// allocation and copy, or `(lo, Some(hi))` when inexact.
+    fn exact_or_pair((lo, inexact): (Self, c_int)) -> Option<(Self, Option<Self>)> {
+        let lo = lo.finite()?;
+        if inexact == 0 {
+            return Some((lo, None));
+        }
+        let mut hi = Self::init(lo.api, lo.value.precision);
+        // SAFETY: both values are initialized and hi is exclusively owned.
+        // The precisions agree, so the copy is exact.
+        unsafe {
+            (lo.api.copy)(&mut hi.value, &lo.value, 0);
+            (lo.api.next_above)(&mut hi.value);
+        }
+        Some((lo, Some(hi.finite()?)))
+    }
+    pub fn duplicate(&self) -> Self {
+        let mut out = Self::init(self.api, self.value.precision);
+        // SAFETY: both values are initialized with identical precision.
+        unsafe {
+            (self.api.copy)(&mut out.value, &self.value, 0);
+        }
+        out
+    }
     pub fn unary(&self, op: Unary, direction: Direction) -> Option<Self> {
         self.apply_unary(op, direction).0.finite()
     }
@@ -310,10 +379,18 @@ impl Real {
     pub fn unary_bounds(&self, op: Unary) -> Option<[Self; 2]> {
         Self::both(self.apply_unary(op, Direction::Down))
     }
+    /// Exact point or outward pair for one unary evaluation.
+    pub fn unary_exact(&self, op: Unary) -> Option<(Self, Option<Self>)> {
+        Self::exact_or_pair(self.apply_unary(op, Direction::Down))
+    }
     /// The results rounded down and up. An exact zero has the sign of
     /// the first, which can differ from rounding a sum or difference up.
     pub fn binary_bounds(&self, op: Binary, rhs: &Self) -> Option<[Self; 2]> {
         Self::both(self.apply_binary(op, rhs, Direction::Down))
+    }
+    /// Exact point or outward pair for one binary evaluation.
+    pub fn binary_exact(&self, op: Binary, rhs: &Self) -> Option<(Self, Option<Self>)> {
+        Self::exact_or_pair(self.apply_binary(op, rhs, Direction::Down))
     }
 }
 

@@ -60,7 +60,7 @@ impl Program {
             place.insert((i as usize, j as usize), k);
         }
         let mut start = inputs;
-        for (i, &root) in self.roots.iter().enumerate() {
+        for (i, &root) in self.topology.roots.iter().enumerate() {
             let end = if root < inputs { start } else { root + 1 };
             let actions = self.actions.get(start..end)?;
             if *wanted.get(i)? {

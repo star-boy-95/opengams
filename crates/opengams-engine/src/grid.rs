@@ -26,12 +26,16 @@ pub(crate) fn asynchronous(link: u8) -> bool {
     matches!(link, 3 | 4 | 6 | 7)
 }
 
-pub(crate) fn ignore_fixed(p: &Problem) -> bool {
-    p.options.get("holdfixed").is_some_and(|&n| n != 0.)
-        && p.options
+pub(crate) fn ignore_fixed_options(options: &std::collections::BTreeMap<String, f64>) -> bool {
+    options.get("holdfixed").is_some_and(|&n| n != 0.)
+        && options
             .get("solvelink")
             .is_some_and(|&n| asynchronous(n as u8))
-        && p.options.get("holdfixedasync").is_none_or(|&n| n == 0.)
+        && options.get("holdfixedasync").is_none_or(|&n| n == 0.)
+}
+
+pub(crate) fn ignore_fixed(p: &Problem) -> bool {
+    ignore_fixed_options(&p.options)
 }
 
 #[derive(Clone)]

@@ -51,6 +51,8 @@ pub struct Runtime<'a> {
     pub eqs: Table<Fields>,
     pub models: crate::model::Models<'a>,
     pub(crate) symbolic_orders: crate::generate::Orders,
+    pub(crate) model_cache: crate::generate::template::ModelCache,
+    pub(crate) defs_version: u64,
     pub settings: BTreeMap<String, f64>,
     pub(crate) formats: BTreeMap<String, Vec<u32>>,
     pub solver_names: BTreeMap<String, String>,
@@ -108,6 +110,8 @@ impl<'a> Runtime<'a> {
             eqs: Table::default(),
             models: Default::default(),
             symbolic_orders: Default::default(),
+            model_cache: Default::default(),
+            defs_version: 0,
             settings: BTreeMap::from([
                 ("decimals".into(), 3.),
                 ("optcr".into(), 1e-6),
@@ -359,6 +363,8 @@ impl<'a> Runtime<'a> {
             match stmt {
                 Statement::Declare(items) => {
                     self.symbolic_orders.invalidate();
+                    self.model_cache.invalidate();
+                    self.defs_version = self.defs_version.wrapping_add(1);
                     for item in items {
                         if item.kind == SymbolKind::Eq && !self.models.order.contains(&item.name) {
                             self.models.order.push(item.name.clone());
@@ -366,6 +372,8 @@ impl<'a> Runtime<'a> {
                     }
                 }
                 Statement::Models(items) => {
+                    self.model_cache.invalidate();
+                    self.defs_version = self.defs_version.wrapping_add(1);
                     // A caller sees the models after an error: all of them or none.
                     let before = self.models.list.clone();
                     for item in items {
@@ -379,6 +387,8 @@ impl<'a> Runtime<'a> {
                     if let Some(&old) = self.models.definitions.get(&e.head.name)
                         && !std::ptr::eq(old, e)
                     {
+                        self.model_cache.invalidate();
+                        self.defs_version = self.defs_version.wrapping_add(1);
                         self.install_equation(e)?;
                     }
                 }

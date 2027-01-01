@@ -166,6 +166,15 @@ fn enclosed(row: &Row, x: &[f64]) -> Option<BTreeMap<usize, Option<f64>>> {
     Some(slopes.collect())
 }
 
+/// Sound outward value enclosure and written slopes for purely IEEE-754
+/// algebraic expressions (`+`, `-`, `*`, `/`, `sqr`, `sqrt`, `abs`, `min`, `max`).
+pub(crate) fn algebraic_enclosure(
+    row: &Row,
+    x: &[f64],
+) -> Option<([f64; 2], BTreeMap<usize, f64>)> {
+    certain::algebraic(&row.expression, x)
+}
+
 /// Every slope of the row as written, for a search that needs them all.
 pub(crate) fn written(row: &Row, x: &[f64]) -> Option<BTreeMap<usize, f64>> {
     enclosed(row, x)?

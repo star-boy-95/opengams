@@ -26,7 +26,69 @@ pub(super) struct Path<'a> {
     pub pinned: &'a [bool],
 }
 
+/// Cached base-point pseudoinverse for chord-Newton restoration along a path.
+pub(super) struct BaseRestore {
+    rows: Vec<usize>,
+    matrix: Vec<f64>,
+    pinv: dense::PseudoInverse,
+}
+
 impl System {
+    pub(super) fn prepare_restore(
+        &self,
+        at: &Primal,
+        face: &Face,
+        path: &Path<'_>,
+        objective: Option<(usize, usize, f64)>,
+        care: Care,
+    ) -> Option<BaseRestore> {
+        let n = face.scale.len();
+        let mut rows = Vec::new();
+        let mut slots = vec![None; at.values.len()];
+        for (i, slot) in slots.iter_mut().enumerate() {
+            if objective.is_some_and(|(r, _, _)| i == r) {
+                continue;
+            }
+            if path.active[i] {
+                *slot = Some(rows.len());
+                rows.push(i);
+            }
+        }
+        if rows.is_empty()
+            || rows.len().max(n) > super::DENSE
+            || rows.len().saturating_mul(n) > super::DENSE * super::DENSE
+        {
+            return None;
+        }
+        let mut matrix = vec![0.; n * rows.len()];
+        for (&[i, j], &d) in self.problem.jacobian.iter().zip(&at.jac) {
+            let j = j as usize;
+            if let Some(r) = slots[i as usize]
+                && !path.pinned[j]
+            {
+                let v = d * face.scale[j];
+                if !v.is_finite() {
+                    return None;
+                }
+                matrix[r * n + j] = v;
+            }
+        }
+        for row in matrix.chunks_mut(n) {
+            let magnitude = row.iter().map(|x| x.abs()).fold(0., f64::max);
+            if magnitude != 0. {
+                for v in row.iter_mut() {
+                    *v /= magnitude;
+                }
+            }
+        }
+        let eps = f64::EPSILON * n.max(face.active.len()) as f64;
+        let rcond = match care {
+            Care::Ordinary => f64::EPSILON * rows.len().max(n) as f64,
+            Care::Parallel => eps.sqrt(),
+        };
+        let pinv = dense::PseudoInverse::new(matrix.clone(), rows.len(), n, rcond).ok()?;
+        Some(BaseRestore { rows, matrix, pinv })
+    }
     pub(super) fn explicit_objective(&self, at: &Primal) -> Option<(usize, usize, f64)> {
         let row @ (_, j, _) = self.objective_equation(at)?;
         (!self.problem.lower[j].is_finite() && !self.problem.upper[j].is_finite()).then_some(row)
@@ -53,8 +115,7 @@ impl System {
     pub(super) fn restore(
         &mut self,
         mut x: Vec<f64>,
-        face: &Face,
-        path: &Path<'_>,
+        (face, path, base): (&Face, &Path<'_>, Option<&BaseRestore>),
         objective: Option<(usize, usize, f64)>,
         c: &Candidate,
         care: Care,
@@ -160,6 +221,39 @@ impl System {
                 return Ok(None);
             }
             last = old;
+            if let Some(cached) = base
+                && rows == cached.rows
+                && matrix
+                    .iter()
+                    .zip(&cached.matrix)
+                    .all(|(&a, &b)| (a - b).abs() <= 1e-3)
+            {
+                let mut delta = cached.pinv.apply(&error);
+                for (d, s) in delta.iter_mut().zip(&face.scale) {
+                    *d *= s;
+                }
+                let mut accepted = false;
+                for step in [1., 0.5, 0.25] {
+                    let mut y = x.clone();
+                    add_to(&mut y, &delta, -step);
+                    self.clip(&mut y);
+                    if let Ok(trial) = self.residuals(&y) {
+                        let next = rows
+                            .iter()
+                            .zip(&norm)
+                            .map(|(&i, &s)| (trial[i] / s).powi(2))
+                            .sum::<f64>();
+                        if next < 0.25 * old {
+                            x = y;
+                            accepted = true;
+                            break;
+                        }
+                    }
+                }
+                if accepted {
+                    continue;
+                }
+            }
             let delta = match care {
                 Care::Ordinary => dense::least_squares(matrix, error, n),
                 Care::Parallel => dense::least_squares_within(matrix, error, n, eps.sqrt()),

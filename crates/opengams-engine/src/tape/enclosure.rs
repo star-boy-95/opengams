@@ -320,8 +320,8 @@ impl Program {
             start: inputs,
             saved: Vec::new(),
         };
-        let mut result = Vec::with_capacity(self.roots.len());
-        for &root in &self.roots {
+        let mut result = Vec::with_capacity(self.topology.roots.len());
+        for &root in &self.topology.roots {
             if root >= inputs {
                 for &op in self.actions.get(row.start..=root)? {
                     row.saved.push(row.evaluate(op, &self.terms)?);
