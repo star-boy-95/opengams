@@ -5,7 +5,8 @@ import {extname,sep} from 'node:path';
 
 export const headers = JSON.parse(readFileSync('headers.json'));
 const types = {'.html':'text/html; charset=utf-8','.css':'text/css',
-  '.js':'text/javascript','.mjs':'text/javascript','.wasm':'application/wasm','.txt':'text/plain'};
+  '.js':'text/javascript','.mjs':'text/javascript','.wasm':'application/wasm',
+  '.txt':'text/plain','.webmanifest':'application/manifest+json','.svg':'image/svg+xml'};
 
 export async function origin(intercept = () => {}) {
   const files = new Set(readdirSync('dist',{recursive:true}).map(f => f.split(sep).join('/')));

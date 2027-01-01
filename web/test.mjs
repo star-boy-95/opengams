@@ -1,8 +1,32 @@
-import {cge} from './cge.mjs';
+import {cge, dynamicCge} from './cge.mjs';
 import {chromium,firefox,webkit} from 'playwright-core';
 import assert from 'node:assert/strict';
 import {origin,headers} from './server.mjs';
-import {readFileSync} from 'node:fs';
+import {readFileSync, readdirSync} from 'node:fs';
+import {join, relative, sep} from 'node:path';
+import {gzipSync, brotliCompressSync, constants} from 'node:zlib';
+
+// Verify compressed bundle size budgets before launching the browser.
+{
+  const engineRaw = readFileSync('dist/engine.wasm');
+  const engineGz = gzipSync(engineRaw, {level: 9}).length;
+  const engineBr = brotliCompressSync(engineRaw, {params: {[constants.BROTLI_PARAM_QUALITY]: 11}}).length;
+  const allFiles = readdirSync('dist', {recursive: true, withFileTypes: true})
+    .filter(e => e.isFile())
+    .map(e => relative('dist', join(e.parentPath, e.name)).split(sep).join('/'));
+  let totalRaw = 0, totalGz = 0, totalBr = 0;
+  for (const f of allFiles) {
+    const buf = readFileSync('dist/' + f);
+    totalRaw += buf.length;
+    totalGz += gzipSync(buf, {level: 9}).length;
+    totalBr += brotliCompressSync(buf, {params: {[constants.BROTLI_PARAM_QUALITY]: 11}}).length;
+  }
+  const mib = n => (n / (1024 * 1024)).toFixed(3);
+  console.log(`Bundle sizes: engine.wasm raw=${mib(engineRaw.length)} MiB, gz=${mib(engineGz)} MiB, br=${mib(engineBr)} MiB | full dist raw=${mib(totalRaw)} MiB, gz=${mib(totalGz)} MiB, br=${mib(totalBr)} MiB`);
+  assert.ok(engineGz <= 3 * 1024 * 1024, `engine.wasm gzip exceeds 3 MiB (${engineGz} B)`);
+  assert.ok(engineBr <= 3 * 1024 * 1024, `engine.wasm brotli exceeds 3 MiB (${engineBr} B)`);
+  assert.ok(totalBr <= 3 * 1024 * 1024, `full dist brotli exceeds 3 MiB (${totalBr} B)`);
+}
 
 const requests = [];
 const server = await origin(name => { requests.push(name); });
@@ -18,18 +42,30 @@ try {
     window.Worker = class extends Worker {
       constructor(...args) {
         super(...args);
-        this.addEventListener('message', e => { window.engineBytes = e.data.engineBytes; });
+        this.addEventListener('message', e => {
+          if (e.data && typeof e.data.engineBytes === 'number') window.engineBytes = e.data.engineBytes;
+        });
       }
     };
   });
-  page.on('pageerror',console.error);
-  page.on('console',m=>{ if (m.type()==='error') console.error(m.text()); });
+  const pageErrors = [];
+  const consoleErrors = [];
+  const externalRequests = [];
+  const baseOrigin = 'http://127.0.0.1:' + server.address().port + '/';
+  page.on('pageerror', err => { pageErrors.push(String(err)); console.error(err); });
+  page.on('console', m => { if (m.type() === 'error') { consoleErrors.push(m.text()); console.error(m.text()); } });
+  page.on('request', req => {
+    const url = req.url();
+    if (!url.startsWith(baseOrigin) && !url.startsWith('blob:') && !url.startsWith('data:')) {
+      externalRequests.push(url);
+    }
+  });
   page.setDefaultTimeout(10000);
   const ready = async () => {
-    await page.waitForFunction(()=>!document.querySelector('#run').disabled);
-    return page.evaluate(()=>performance.now());
+    await page.waitForFunction(() => !document.querySelector('#run').disabled);
+    return page.evaluate(() => performance.now());
   };
-  const response = await page.goto('http://127.0.0.1:'+server.address().port+'/');
+  const response = await page.goto(baseOrigin);
   for (const [key,value] of Object.entries(headers))
     assert.equal(response.headers()[key.toLowerCase()],value);
   console.log('Cold ready ms', await ready());
@@ -41,29 +77,71 @@ try {
   // Shut down the origin before reload so no network fallback can succeed.
   if (server.listening) server.close();
   await page.reload();
-  console.log('Offline ready ms', await ready());
+  const offlineReadyMs = await ready();
+  console.log('Offline ready ms', offlineReadyMs);
+  if (engine === chromium) {
+    assert.ok(offlineReadyMs < 500, `Cached offline boot exceeded 500 ms target: ${offlineReadyMs.toFixed(1)} ms`);
+  }
   const count = requests.length;
+  const offlineNetworkRequests = [];
+  page.on('request', req => {
+    const url = req.url();
+    if (!url.startsWith('blob:') && !url.startsWith('data:') && !url.startsWith(baseOrigin)) {
+      offlineNetworkRequests.push(url);
+    }
+  });
   const cdp = engine === chromium && await page.context().newCDPSession(page);
   async function memory(stage) {
-    if (!cdp) return;
+    if (!cdp) return null;
     const {usedSize,embedderHeapUsedSize,backingStorageSize} = await cdp.send('Runtime.getHeapUsage');
     console.log(stage, 'page heap bytes', {usedSize,embedderHeapUsedSize,backingStorageSize});
+    return {usedSize,embedderHeapUsedSize,backingStorageSize};
   }
   await memory('Ready');
   async function solve() {
     await page.click('#run');
     await ready();
     const text = await page.locator('#results').innerText();
-    assert.equal(await page.innerText('#status'), 'Done',text);
+    assert.equal(await page.innerText('#status'), 'Done', text);
     return text;
   }
   assert.match(await solve(), /Objective 40/);
-  assert.equal(await page.locator('#status').getAttribute('role'),'status');
+  assert.equal(await page.locator('#status').getAttribute('role'), 'status');
   const table = page.getByRole('region',{name:'factory · Solve 1',exact:true});
   await table.focus();
   assert.ok(await table.evaluate(el=>el === document.activeElement));
   assert.equal(await table.getByRole('columnheader').count(),3);
   assert.match(await page.getByRole('region',{name:'factory · Solve 1 · Equations'}).innerText(),/labour/i);
+
+  // --- WAI-ARIA tablist keyboard navigation + Worker progress streaming ---
+  await page.locator('#tab-btn-results').focus();
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'tab-btn-compare');
+  assert.equal(await page.locator('#tab-btn-compare').getAttribute('aria-selected'), 'true');
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'tab-btn-progress');
+  assert.match(await page.locator('#progressLog').innerText(), /factory/i);
+  await page.keyboard.press('Home');
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'tab-btn-results');
+
+  // --- Parameter shock inputs (auto-discovered) & Baseline vs Shocked comparison ---
+  // Empty discovered parameter input must be rejected (never coerced to 0).
+  await page.locator('#og-param-labour_limit').fill('');
+  await page.click('#run');
+  await page.getByText(/Enter a numeric value for labour_limit/).waitFor();
+  assert.equal(await page.locator('#comparison a').count(), 0);
+
+  await page.locator('#og-param-labour_limit').fill('180');
+  await page.click('#run-compare');
+  await ready();
+  assert.equal(await page.locator('#tab-btn-compare').getAttribute('aria-selected'), 'true');
+  const cmpText = await page.locator('#comparison').innerText();
+  assert.match(cmpText, /Baseline/);
+  assert.match(cmpText, /Shocked/);
+  assert.match(cmpText, /40/);
+  assert.match(cmpText, /60/);
+  assert.match(cmpText, /\+50\.00%/);
+  assert.ok(!/Max residual/i.test(cmpText), 'Should not fabricate Max residual');
   const input = (name, body) => ({name, mimeType:'text/plain',buffer:Buffer.from(body)});
   async function textDownload(name) {
     const [download] = await Promise.all([
@@ -71,6 +149,118 @@ try {
     ]);
     return readFileSync(await download.path(),'utf8');
   }
+  const cmpCsv = await textDownload('comparison.csv');
+  assert.match(cmpCsv, /"Objective","factory",40,60,20,50/);
+  assert.match(cmpCsv, /"Variable \(\.l\)","units",40,60,20,50/);
+  assert.ok(!cmpCsv.includes('NaN'));
+  await page.click('#reset-shocks');
+
+  // --- Unknown parameter override must fail with CallOptionError and clear stale comparison ---
+  await page.click('#add-shock');
+  await page.getByRole('textbox', {name: 'Parameter name for shock 1'}).fill('labor_limit');
+  await page.getByRole('textbox', {name: 'Value for shock 1'}).fill('180');
+  await page.click('#run');
+  await page.getByText('Declined').waitFor();
+  assert.match(await page.locator('#results').innerText(), /Unknown parameter\(s\) in --param.*labor_limit/i);
+  assert.equal(await page.locator('#comparison a').count(), 0, 'Stale comparison must clear on error');
+  await page.click('#reset-shocks');
+
+  // --- Overwritten parameter warning when model reassigns an overridden scalar ---
+  await page.fill('#source', `scalar cap /100/;
+cap = 120;
+positive variable x; equation e; e.. 3*x =l= cap;
+model m /all/; option lp=simplex; solve m using lp max x;`);
+  await page.click('#add-shock');
+  await page.getByRole('textbox', {name: 'Parameter name for shock 2'}).fill('cap');
+  await page.getByRole('textbox', {name: 'Value for shock 2'}).fill('180');
+  const warnText = await solve();
+  assert.match(warnText, /differed from the final parameter value \(120\)/);
+  await page.click('#reset-shocks');
+
+  // --- Quoted comma index a('a,b') + --macro override ---
+  await page.fill('#source', `$if not set tax $set tax 1.0
+set i /'a,b', c/;
+parameter rate(i) /'a,b' 4, c 5/;
+scalar cap /100/;
+positive variable x(i); variable z;
+equations obj, lim;
+obj.. z =e= sum(i, x(i) * %tax%);
+lim.. sum(i, rate(i) * x(i)) =l= cap;
+model m /all/; option lp=simplex; solve m using lp max z;`);
+  await page.click('#add-shock');
+  await page.getByRole('textbox', {name: 'Parameter name for shock 3'}).fill("rate('a,b')");
+  await page.getByRole('textbox', {name: 'Value for shock 3'}).fill('2');
+  await page.click('#add-shock');
+  await page.getByRole('textbox', {name: 'Parameter name for shock 4'}).fill('--tax');
+  await page.getByRole('textbox', {name: 'Value for shock 4'}).fill('1.5');
+  assert.match(await solve(), /Objective 75/);
+  await page.click('#reset-shocks');
+
+  // --- 501+ variable comparison: DOM preview bounded to 500, full comparison.csv untruncated ---
+  await page.fill('#source', `set i /i1*i520/;
+scalar cap /10/;
+positive variable x(i); variable z;
+equations obj, lim(i);
+obj.. z =e= sum(i, x(i));
+lim(i).. x(i) =l= cap;
+model big /all/; option lp=simplex; solve big using lp max z;`);
+  await page.click('#add-shock');
+  await page.getByRole('textbox', {name: 'Parameter name for shock 5'}).fill('cap');
+  await page.getByRole('textbox', {name: 'Value for shock 5'}).fill('12');
+  await page.click('#run-compare');
+  await ready();
+  const bigCmpText = await page.locator('#comparison').innerText();
+  assert.match(bigCmpText, /First 500 of 521 variables shown/);
+  const bigCmpCsv = await textDownload('comparison.csv');
+  const bigVarRows = bigCmpCsv.split('\r\n').filter(l => l.startsWith('"Variable (.l)"'));
+  assert.equal(bigVarRows.length, 521, 'comparison.csv must export all 521 variables');
+  assert.match(bigCmpCsv, /"Variable \(\.l\)","x\(i520\)",10,12,2,20/);
+  await page.click('#reset-shocks');
+  await page.click('#tab-btn-results');
+
+  // --- Multi-year synthetic CNS: post-execution solve summary + CNS omits dual comparison ---
+  await page.fill('#source', dynamicCge(6, 3, 5));
+  await page.click('#add-shock');
+  await page.getByRole('textbox', {name: 'Parameter name for shock 6'}).fill('tfp_shock');
+  await page.getByRole('textbox', {name: 'Value for shock 6'}).fill('1.05');
+  await page.click('#run-compare');
+  await ready();
+  const cnsCmpText = await page.locator('#comparison').innerText();
+  assert.match(cnsCmpText, /No equation duals were returned/);
+  const cnsCmpCsv = await textDownload('comparison.csv');
+  assert.ok(!cnsCmpCsv.includes('"Equation (.m)"'), 'CNS comparison.csv must not fabricate equation duals');
+  await page.click('#tab-btn-progress');
+  const dynLog = await page.locator('#progressLog').innerText();
+  assert.match(dynLog, /Solve summary \(10\)/);
+  assert.match(dynLog, /5\/5/);
+  assert.match(dynLog, /trade_dyn/);
+  assert.match(dynLog, /M16 \/ S1/);
+  assert.ok(!/Max residual/i.test(dynLog), 'Progress log must not fabricate Max residual');
+  await page.click('#reset-shocks');
+  await page.click('#tab-btn-results');
+
+  // --- Include-file change must invalidate cached baseline & clear stale discovered inputs ---
+  await page.setInputFiles('#includes', input('inc_base.inc', 'scalar base_cap /8/;'));
+  await page.fill('#source', `$include inc_base.inc
+scalar mult /1/;
+positive variable x; equation e; e.. x =l= base_cap * mult;
+model m /all/; option lp=simplex; solve m using lp max x;`);
+  assert.match(await solve(), /Objective 8/);
+  assert.equal(await page.locator('#discoveredBox').isHidden(), false);
+  assert.equal(await page.locator('#og-param-mult').count(), 1);
+  // Change include file content: stale discovered inputs must clear immediately so they cannot be edited and silently ignored.
+  await page.setInputFiles('#includes', input('inc_base.inc', 'scalar base_cap /20/;'));
+  assert.equal(await page.locator('#discoveredBox').isHidden(), true, 'Changing include file must hide stale discovered parameters');
+  assert.equal(await page.locator('#discoveredParams input').count(), 0, 'Changing include file must clear stale discovered inputs');
+  assert.equal(await page.innerText('#paramCount'), '0 parameters');
+  await page.click('#add-shock');
+  await page.getByRole('textbox', {name: 'Parameter name for shock 7'}).fill('mult');
+  await page.getByRole('textbox', {name: 'Value for shock 7'}).fill('2');
+  assert.match(await solve(), /Objective 40/);
+  assert.equal(await page.locator('#comparison a').count(), 0, 'Changing include file must invalidate cached baseline');
+  await page.click('#reset-shocks');
+  await page.setInputFiles('#includes', []);
+
   await page.setInputFiles('#program',[
     input('cap.inc','scalar cap /8/;'),
     input('first.gms', '$include cap.inc\npositive variable x; equation e; e.. x=l=cap; model m/all/; solve m using lp max x; x.up=4; solve m using lp max x;'),
@@ -157,9 +347,12 @@ try {
   for (const [name,key] of columns) {
     if (name === 'q') assert.ok(Math.abs(prices.get('p'+key)*prices.get('q'+key)-1) < 1e-8);
   }
-  await memory('After 2010 rows');
+  const heap2010 = await memory('After 2010 rows');
   const bytes = await page.evaluate(() => window.engineBytes);
-  assert.ok(bytes > 0 && bytes <= 512 * 1024 * 1024);
+  assert.ok(bytes > 0 && bytes <= 150 * 1024 * 1024, `Engine Wasm heap exceeded 150 MiB target: ${bytes}`);
+  if (heap2010) {
+    assert.ok(bytes + heap2010.usedSize < 150 * 1024 * 1024, `Total Wasm + JS heap exceeded 150 MiB target`);
+  }
   console.log('Engine Wasm bytes at 2010 rows',bytes);
   page.setDefaultTimeout(10000);
   await page.fill('#source','positive variable x; equation e; e.. x=g=2; model m/e.x/; solve m using mcp;');
@@ -196,18 +389,28 @@ try {
   assert.match(await solve(), /\b300\b/);
   await page.fill('#source',limits.replace('seconds=m.reslim','m.reslim=17; seconds=m.reslim'));
   assert.match(await solve(), /\b17\b/);
+
+  // --- Cancel button cleanly terminates & respawns Web Worker without stale UI state ---
+  const genBefore = await page.evaluate(() => Number(document.documentElement.dataset.workerGen));
   await page.fill('#source','set i /i1*i10000/; scalar x /0/; while(1, x=sum(i,sin(x+ord(i))););');
   await page.click('#run');
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert.equal(await page.innerText('#status'), 'Running…', await page.innerText('#results'));
+  assert.equal(await page.locator('#main-content').getAttribute('aria-busy'), 'true');
   const stopStart = Date.now();
   await page.click('#stop');
   await page.getByText('Stopped').waitFor();
-  assert.equal(await page.evaluate(()=>document.activeElement.id),'run');
-  console.log('Stop ms',Date.now()-stopStart);
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'run');
+  const genAfter = await page.evaluate(() => Number(document.documentElement.dataset.workerGen));
+  assert.equal(genAfter, genBefore + 1, 'Expected Web Worker to terminate and respawn cleanly on Cancel');
+  assert.equal(await page.locator('#main-content').getAttribute('aria-busy'), null);
+  assert.equal(await page.locator('#results').innerText(), '');
+  assert.equal(await page.locator('#comparison a').count(), 0, 'Stale comparison must clear on cancel');
+  console.log('Stop + worker respawn ms', Date.now() - stopStart);
   await page.selectOption('#seconds','60');
   await page.fill('#source','scalar y /12/; display y;');
   assert.match(await solve(),/12/);
+
   await page.fill('#source','set i /i1*i10500/; parameter p(i); p(i)=ord(i); display p,i;');
   await page.check('#gdx');
   const large = await solve();
@@ -252,15 +455,22 @@ try {
     const worker = new Worker('./worker.js', {type:'module'});
     try {
       return await new Promise((resolve,reject) => {
-        worker.onmessage = e => resolve(e.data.result.error.message);
+        worker.onmessage = e => {
+          if (e.data?.type === 'progress') return;
+          resolve(e.data.result.error.message);
+        };
         worker.onerror = reject;
         worker.postMessage({source:'',files:[],modules:[module]});
       });
     } finally { worker.terminate(); }
   });
   assert.match(trap, /512 MiB.*No results were accepted/);
-  assert.deepEqual(requests.slice(count),[]);
-  console.log('Offline run, include, download, output, error, refusal, cancellation and restart passed');
+  assert.deepEqual(requests.slice(count), [], 'Unexpected server requests after going offline');
+  assert.deepEqual(externalRequests, [], 'Unexpected external network requests');
+  assert.deepEqual(offlineNetworkRequests, [], 'Unexpected non-origin requests while offline');
+  assert.deepEqual(pageErrors, [], 'Unexpected page errors');
+  assert.deepEqual(consoleErrors, [], 'Unexpected console errors');
+  console.log('Offline run, progress streaming, scenario shocks/comparison, include, download, output, error, refusal, cancellation/respawn, and zero-network checks passed');
 } finally {
   await browser?.close();
   if (server.listening) server.close();
