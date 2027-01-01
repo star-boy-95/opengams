@@ -210,6 +210,32 @@ impl System {
         self.factor(t.diagonal.len(), entries)
     }
 
+    /// An equation that bends in a linear column holds the others back only
+    /// here, not along that column: with `t =e= v*w` and `w =e= sqr(v)` the
+    /// level of t can follow v at no cost. It has no price, or the column would
+    /// have curvature. Without its weight the proof has to hold as well.
+    fn release_bent(&mut self, x: &[f64], at: &Primal, face: &Face, t: &mut Tangent) -> Option<()> {
+        if !t.linear.contains(&true) {
+            return Some(());
+        }
+        let mut other = vec![0.; at.jac.len()];
+        let y = self.aside(x, face, 1., |_| true);
+        if !self.graph.jacobian(&y, &mut other) {
+            return None;
+        }
+        let entries = self.problem.jacobian.iter().zip(at.jac.iter().zip(&other));
+        for (&[i, j], (a, b)) in entries {
+            let free = t.columns[j as usize].is_some_and(|k| t.linear[k]);
+            if let Some(row) = t.rows[i as usize]
+                && free
+                && (a - b).abs() > 1e-12 * a.abs().max(b.abs())
+            {
+                t.diagonal[row] = 1. / SOFT;
+            }
+        }
+        Some(())
+    }
+
     /// Whether the candidate is a strict local minimum up to TOL. False
     /// only means that this proof does not apply.
     pub(super) fn is_strict(&mut self, c: &Candidate, at: &Primal, face: &Face) -> bool {
@@ -283,6 +309,7 @@ impl System {
             t.linear[k] = *a == 0. && *b == 0.;
             t.weak[k] = !t.linear[k] && *a <= 4. * floor;
         }
+        self.release_bent(x, at, face, &mut t)?;
         let factors = self.definite(at, face, &t, &h, floor)?;
 
         // One Newton step in the scaled columns.
