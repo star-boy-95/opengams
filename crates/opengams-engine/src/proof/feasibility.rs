@@ -7,7 +7,10 @@ use crate::generate::{Problem, Row, residual::Evaluation};
 /// column, an integer or a constant offset can never create room.
 pub(crate) struct RowSlack {
     pub peak: f64,
+    /// The largest slope of a column that can move, or of any if none can.
     norm: f64,
+    /// What rounding leaves of the fixed terms. No level can remove it.
+    rounding: f64,
     largest: f64,
     room: [f64; 2],
 }
@@ -27,9 +30,11 @@ impl RowSlack {
         let mut size = Self {
             peak: rhs.abs(),
             norm: 0.,
+            rounding: 0.,
             largest: 1.,
             room: [0.; 2],
         };
+        let mut fixed = 0f64;
         for (j, g) in terms {
             let v = p.cols.get(j)?;
             let a = *x.get(j)?;
@@ -39,8 +44,13 @@ impl RowSlack {
             }
             size.peak = size.peak.max(term);
             size.largest = size.largest.max(a.abs());
+            if v.lo == v.up {
+                fixed = fixed.max(g.abs());
+                size.rounding += f64::EPSILON * term;
+                continue;
+            }
             size.norm = size.norm.max(g.abs());
-            if (integer && v.integer) || v.lo == v.up {
+            if integer && v.integer {
                 continue;
             }
             let radius = 1e-9 * a.abs();
@@ -50,6 +60,10 @@ impl RowSlack {
             size.room[sign] += g.abs() * down;
             size.room[1 - sign] += g.abs() * up;
         }
+        if size.norm == 0. {
+            size.norm = fixed;
+            size.rounding = 0.;
+        }
         Some(size)
     }
 
@@ -58,7 +72,7 @@ impl RowSlack {
         let absolute = base.max(room.min(1e-9 * self.peak));
         if self.norm > 0. && self.norm < 1. {
             let scaled = base.max((room / self.norm).min(1e-9 * self.largest));
-            absolute.min(scaled * self.norm)
+            absolute.min(scaled * self.norm + self.rounding)
         } else {
             absolute
         }
@@ -127,6 +141,41 @@ mod tests {
             }],
             ..Problem::default()
         }
+    }
+
+    #[test]
+    fn a_fixed_column_does_not_widen_the_tolerance() {
+        let mut p = point(f64::NEG_INFINITY, f64::INFINITY);
+        p.cols.push(point(0., 0.).cols.remove(0));
+        let allowed = |p: &Problem, x: [f64; 2], terms: [(usize, f64); 2]| {
+            let slack = RowSlack::from_gradient(p, 0., &x, false, terms).unwrap();
+            slack.allowed(1e-6, true)
+        };
+        // Alone the slope of 1e-7 allows 1e-13.
+        assert!(allowed(&p, [1., 0.], [(0, 1e-7), (1, 1e3)]) <= 1.1e-13);
+        // What rounding leaves of a large fixed term is allowed.
+        (p.cols[1].lo, p.cols[1].up) = (1e6, 1e6);
+        let large = allowed(&p, [1., 1e6], [(0, 1e-7), (1, 1.)]);
+        assert!((2e-10..1e-9).contains(&large), "{large}");
+        // If no column can move, all of them count.
+        (p.cols[0].lo, p.cols[0].up) = (1., 1.);
+        assert!(allowed(&p, [1., 1e6], [(0, 1e-7), (1, 1.)]) >= 1e-6);
+    }
+
+    #[test]
+    fn a_fixed_shock_hides_no_contradiction_from_a_dummy_objective() {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return;
+        }
+        let out = crate::run(&crate::Job {
+            source: "variables p,q,t,z; equations a,b,o; t.fx=0; p.l=2; q.l=2;
+                a.. 1e-7*(p+q-1) + 1e3*t =e= 0; b.. p+q =e= 1.5; o.. z =e= 1;
+                model m/all/; solve m using nlp min z;"
+                .into(),
+            ..Default::default()
+        });
+        let status = out["solves"][0]["model_status"].as_i64();
+        assert!(!matches!(status, Some(1 | 2)), "{out}");
     }
 
     #[test]

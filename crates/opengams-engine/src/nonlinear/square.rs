@@ -138,24 +138,37 @@ fn check_rows(
         let Some(mut grad) = crate::mcp::gradient::slopes(r, x) else {
             return Ok(Verdict::UnverifiedSlope);
         };
+        // How far the residual moves with one column. The slope of one and
+        // the size of another say nothing together, and neither does a
+        // fixed column, unless the row has no other.
+        let free = |j: usize| p.cols[j].lo != p.cols[j].up;
+        let wide = |j: usize, g: f64| g.abs() * TOL.max(1e-9 * x[j].abs());
         let allowed = |terms: &BTreeMap<usize, f64>| {
-            let norm = terms.values().fold(0f64, |m, g| m.max(g.abs()));
-            let unit = terms.keys().fold(TOL, |m, &j| m.max(1e-9 * x[j].abs()));
-            if norm > 0. && norm < 1. {
-                TOL.min(norm * unit)
+            let moves = terms.iter().any(|(&j, g)| free(j) && *g != 0.);
+            let counts = terms.iter().filter(|(j, _)| !moves || free(**j));
+            let widest = counts.fold(0f64, |m, (&j, &g)| m.max(wide(j, g)));
+            // No level can remove the rounding of a fixed term.
+            let fixed = terms.iter().filter(|(j, _)| moves && !free(**j));
+            let rounding: f64 = fixed.map(|(&j, g)| f64::EPSILON * (g * x[j]).abs()).sum();
+            if widest > 0. {
+                TOL.min(widest + rounding)
             } else {
                 TOL
             }
         };
         let seen = allowed(&at.gradient);
-        // Only a slope of the written row widens the tolerance. From one
-        // on, a larger slope changes nothing.
+        // Only a slope of the written row widens the tolerance, and only up
+        // to the absolute one.
         let sure = grad.terms.iter().filter(|(j, _)| !grad.unsure.contains(j));
-        let mut most = sure.fold(0f64, |m, (_, g)| m.max(g.abs()));
+        let mut most = sure
+            .filter(|(j, _)| free(**j))
+            .fold(0f64, |m, (&j, &g)| m.max(wide(j, g)));
         for j in grad.unsure.clone() {
-            if most < 1. && grad.terms[&j].abs() > most {
+            if most < TOL && wide(j, grad.terms[&j]) > most {
                 grad.settle(r, x, j);
-                most = most.max(grad.terms[&j].abs());
+                if free(j) {
+                    most = most.max(wide(j, grad.terms[&j]));
+                }
             }
         }
         let last = last_digit(p, r, x, &grad.terms, [lo, hi]);
@@ -420,6 +433,69 @@ mod tests {
             assert_eq!(s["model_status"], 16, "{out}");
             let p1 = s["primal"][0].as_f64().unwrap();
             assert!((p1 - 1.).abs() < 1e-6, "{out}");
+        }
+    }
+
+    /// Status and levels of a CNS.
+    fn cns(source: &str) -> Option<(i64, Vec<f64>)> {
+        if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+            return None;
+        }
+        let out = run(&Job {
+            source: format!("{source} solve m using cns;"),
+            ..Default::default()
+        });
+        let s = &out["solves"][0];
+        let levels = s["primal"].as_array()?.iter();
+        let levels = levels.map(|v| v.as_f64().unwrap_or(0.)).collect();
+        Some((s["model_status"].as_i64()?, levels))
+    }
+
+    #[test]
+    fn a_large_quantity_does_not_widen_the_row_of_a_rate() {
+        // The first asks for p = 1 and p = 1.1, the second has c = 2 only.
+        let none =
+            "variables p,q,r; equations a,b,c; p.l=1; q.l=1e9; r.l=1; p.lo=0.1; q.lo=1e3; r.lo=0.1;
+            a.. p =e= 1; b.. 1e-5*p =e= 1.1e-5*(q/1e9)**0.01; c.. q*r =e= 1e9*r; model m/all/;";
+        if let Some((status, x)) = cns(none) {
+            assert_ne!(status, 16, "{x:?}");
+        }
+        let one = "variables c,q; equations e,g; c.lo=1e-3; c.l=1.2; q.lo=1; q.l=1e9;
+            e.. 2e-6/c =e= 1e-6*(q/1e9)**0.01; g.. q =e= 1e9; model m/all/;";
+        if let Some((status, x)) = cns(one) {
+            assert!(status == 16 && (x[0] - 2.).abs() < 1e-6, "{status} {x:?}");
+        }
+    }
+
+    #[test]
+    fn a_fixed_shock_does_not_widen_its_row() {
+        for (row, right) in [
+            ("1e-9/c =e= 0.5e-9 + 0.01*s", 2.),
+            ("1e-6/c =e= 0.5e-6 + s", 2.),
+            ("1e-7*c =e= 2e-7*c**0.3 + s", 2f64.powf(1. / 0.7)),
+        ] {
+            let source = format!(
+                "variables c,s; equation e; s.fx=0; c.lo=1e-3; c.l=1.2; e.. {row}; model m/all/;"
+            );
+            if let Some((status, x)) = cns(&source) {
+                assert!(
+                    status == 16 && (x[0] - right).abs() < 1e-6,
+                    "{row} {status} {x:?}"
+                );
+            }
+        }
+        // The rounding of a large fixed term is no miss of the equation.
+        for level in ["0.1", "0.3", "0.7"] {
+            let source = format!(
+                "variables p,t; equation e; t.fx={level}; p.l=2;
+                 e.. 1e-7*(p-1) + 1e6*t =e= 1e6*{level}; model m/all/;"
+            );
+            if let Some((status, x)) = cns(&source) {
+                assert!(
+                    status == 16 && (x[0] - 1.).abs() < 1e-3,
+                    "{level} {status} {x:?}"
+                );
+            }
         }
     }
 
