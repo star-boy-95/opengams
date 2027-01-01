@@ -339,6 +339,29 @@ fn says_more(s: &Solve, second: &Solution, first: &Solution) -> bool {
 mod tests {
     use crate::{Job, run};
 
+    /// The built-in search stops between the rows of this blend. Taken for a
+    /// feasible point, that end would keep IPOPT from its next attempt.
+    #[test]
+    fn an_unproven_miss_of_the_other_solver_is_not_a_feasible_point() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let (p, mut s) = super::super::newton::tests::with_objective(
+            "set i/1*3/;parameters a(i)/1 -.67,2 -.96,3 -.27/,c(i)/1 .99,2 .08,3 -.75/,
+             m(i)/1 12.9e6,2 19e6,3 11.2e6/;
+             positive variables x(i),q(i);variable z;x.up(i)=m(i);q.up(i)=1e7;q.l(i)=5e6;
+             x.l(i)=1e6;x.l('3')=1e7;equations o,e,f,g;
+             o..z=e=sum(i,a(i)*(x(i)/1e7)*(q(i)/1e7)+c(i)*(x(i)/1e7)-.3*(q(i)/1e7));
+             e..sum(i,x(i)/1e7)=l=1.71;f..sum(i,(x(i)/1e7)*(q(i)/1e7))=e=.9057;
+             g..sum(i,q(i)/1e7)=g=1.22;model test/all/;",
+            "nlp",
+            "z",
+        );
+        s.maximize = true;
+        let found = super::auglag::probe(&p, &s).unwrap();
+        assert_eq!((found.model_status, found.solve_status), (6, 4));
+    }
+
     #[test]
     fn a_limit_does_not_hide_the_better_point_of_the_other_solver() {
         let end = |model_status, solve_status, objective| super::Solution {

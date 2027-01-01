@@ -429,7 +429,9 @@ fn empty(model_status: u8, solve_status: u8, iterations: i32) -> Solution {
 }
 
 impl Model<'_> {
-    fn finish(&self, out: Outcome, clock: &Clock, line: usize) -> Result<Solution> {
+    /// An unproven miss stays open. `goes_on` marks it as a point from which
+    /// this solver searches on. IPOPT would take that for a feasible one.
+    fn finish(&self, out: Outcome, clock: &Clock, line: usize, goes_on: bool) -> Result<Solution> {
         let failed = || empty(12, 5, out.iterations);
         if out.interrupt == Some(Stop::Undefined) {
             return Ok(failed());
@@ -512,12 +514,10 @@ impl Model<'_> {
         } else if movement.is_none() {
             stopped(4)
         } else if !evidence.feasible {
-            // An unproven miss is withheld below. The other solvers go on
-            // from an open end.
             if !evidence.agrees || self.contradict(x, &rows, clock) == Some(true) {
                 (5, 1)
             } else {
-                (7, 4)
+                (if goes_on { 7 } else { 6 }, 4)
             }
         } else if out.inner != Stop::Converged && !(out.inner == Stop::Stalled && out.norm <= 1e-5)
         {
@@ -677,7 +677,7 @@ fn solve_inner(p: &Problem, s: &Solve, refine: bool) -> Result<Solution> {
     let Some(out) = model.run(&clock, limit) else {
         return Ok(empty(12, 5, 0));
     };
-    let first = model.finish(out, &clock, s.line)?;
+    let first = model.finish(out, &clock, s.line, refine)?;
     let mut solution = if refine {
         match decided(model.refine(first.clone(), &clock, limit, s))? {
             Some(refined) => refined,
