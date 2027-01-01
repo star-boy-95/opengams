@@ -194,7 +194,7 @@ impl Refinement<'_> {
         } else {
             let mut scaled = retry.solver(m)?;
             let out = scaled.run(self.clock, left)?;
-            scaled.finish(out, self.clock, self.solve.line).ok()?
+            scaled.finish(out, self.clock, self.solve.line, true).ok()?
         };
         self.used = self.used.saturating_add(solution.iterations);
         if solution.primal.is_empty()

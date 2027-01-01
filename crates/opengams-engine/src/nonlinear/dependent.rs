@@ -597,6 +597,41 @@ pub(super) fn reduced(
     Ok(first)
 }
 
+/// The same for the built-in solver, if it left a model open in which linear
+/// equations follow from others. An optimum of the rest that also meets the
+/// equations left out is one of the whole model.
+pub(super) fn built_in(p: &Problem, s: &Solve, first: &Solution, seconds: f64) -> Option<Solution> {
+    let started = Instant::now();
+    let steps = limit(p) - f64::from(first.iterations);
+    let open = matches!(first.model_status, 6 | 7) && first.solve_status != 3;
+    if !open
+        || steps < 1.
+        || seconds <= 0.
+        || stops_early(p)
+        || crate::proof::constant_objective(p).is_some()
+        || !dependent(p)
+    {
+        return None;
+    }
+    let left_out = following(p, s, seconds, true, true).ok()?;
+    let seconds = seconds - started.elapsed().as_secs_f64();
+    if left_out.is_empty() || seconds <= 0. {
+        return None;
+    }
+    let mut rest = p.clone();
+    for &i in &left_out {
+        rest.rows[i].sense = "n";
+    }
+    rest.options.insert("iterlim".into(), steps);
+    rest.options.insert("reslim".into(), seconds);
+    let mut found = super::solve_auglag(&rest, s).ok()?;
+    found.iterations = found.iterations.saturating_add(first.iterations);
+    let fits = found.model_status == 2
+        && super::as_written(p, s, &found.primal).unwrap_or(false)
+        && (found.refined || !super::blurred(p, &found.primal));
+    fits.then_some(found)
+}
+
 /// Search again from the same start without the dependent equations. The
 /// point passes the same checks of all equations as any other one. Without a
 /// confirmed minimum the first result stands, with the iterations of both.
@@ -949,6 +984,25 @@ mod tests {
         assert_eq!(s["solve_status"], 1);
         let loss = s["objective"].as_f64().unwrap();
         assert!((loss - 1.1514515913).abs() < 2e-6, "{out}");
+    }
+
+    #[test]
+    fn the_built_in_solver_balances_an_accounting_matrix() {
+        // One balance always follows from the others.
+        let out = solve(
+            "set i/1*4/; alias(i,j); table t(i,j)
+                      1        2        3        4
+             1             0.0695   0.0403   0.1156
+             2    0.1122            0.0477
+             3    0.0490   0.0438            0.0377
+             4    0.0829   0.0436   0.0476           ;
+             variables x(i,j),z; equations o,b(i); x.l(i,j)=t(i,j);
+             o.. z=e=sum((i,j)$t(i,j),sqr(x(i,j)/t(i,j)-1));
+             b(i).. sum(j$t(i,j),x(i,j))=e=sum(j$t(j,i),x(j,i));
+             option nlp=auglag; model m/all/; solve m using nlp min z;",
+        );
+        let Some(out) = out else { return };
+        assert_eq!(out["solves"][0]["model_status"], 2, "{out}");
     }
 
     #[test]

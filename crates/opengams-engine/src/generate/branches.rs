@@ -19,6 +19,9 @@ pub(crate) struct Branches {
     /// Whether a condition is so close to its switch that the other branch
     /// holds within the usual tolerances.
     pub close: bool,
+    /// Whether a condition has another value at the point if it is computed
+    /// in the order in which it is written, as in an assignment.
+    pub contradicted: bool,
     /// The type of the model if it cannot have such conditions.
     pub(super) refused: Option<String>,
     /// Columns of the conditions and of both branches in the present row.
@@ -52,7 +55,22 @@ impl Builder<'_> {
             ops.push(Step::Column(0));
             return Ok(());
         }
-        let value = self.holds(rt, args[0], env, ops)?;
+        let seen = self.branches.columns.len();
+        let mut value = self.holds(rt, args[0], env, ops)?;
+        let held = !self.zero_term && self.branches.columns.len() == seen;
+        if held || !self.branches.point.is_empty() {
+            // Generation collects constant factors, which can round otherwise.
+            // Nothing checks the branch later if all variables are held.
+            let outer = rt
+                .levels
+                .replace(Some(std::mem::take(&mut self.branches.point)));
+            let written = rt.eval(args[0], env);
+            self.branches.point = rt.levels.replace(outer).unwrap_or_default();
+            if let Ok(x) = written {
+                self.branches.contradicted |= !held && truth(x) != value;
+                value = truth(x);
+            }
+        }
         let (branch, other) = if value {
             (args[1], args[2])
         } else {

@@ -318,6 +318,27 @@ mod tests {
         assert_eq!(out.status, 7);
         assert!((out.objective + 5.0).abs() < 1e-6, "{}", out.objective);
     }
+    /// Scaling turns the row side into 2e20 here, which HiGHS 1.16.1 takes
+    /// for infinite. As published it ends with a memory error.
+    #[cfg(has_highs_corrections)]
+    #[test]
+    fn a_large_row_side_reaches_the_lp_of_an_integer_model() {
+        let p = Linear {
+            maximize: true,
+            cost: vec![0.0, 1.0, -1.0],
+            lower: vec![0.0; 3],
+            upper: vec![1.0, 10.0, 1.0],
+            integer: vec![1, 0, 1],
+            row_lower: vec![2e13],
+            row_upper: vec![f64::INFINITY],
+            starts: vec![0, 2],
+            indices: vec![0, 1],
+            values: vec![2e13, 1e-7],
+        };
+        let out = p.solve(&Limits::default()).unwrap();
+        assert_eq!(out.status, 7);
+        assert!((out.objective - 10.0).abs() < 1e-6, "{}", out.objective);
+    }
     /// HiGHS 1.16.1 as published never ends here, whatever its time limit.
     #[cfg(has_highs_corrections)]
     #[test]

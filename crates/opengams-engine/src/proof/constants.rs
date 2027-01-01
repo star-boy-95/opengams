@@ -8,6 +8,17 @@ use crate::generate::{Column, Problem, Row};
 use crate::results::Solution;
 use num_traits::{Signed, ToPrimitive, Zero};
 
+/// Doubts about a generated model that its rows do not show.
+#[derive(Clone, Default, Debug)]
+pub struct Open {
+    /// Rows that were left out without knowing if they hold.
+    pub undecided: Vec<String>,
+    /// One of them that is off as computed, and by how much.
+    pub missed: Option<(String, f64)>,
+    /// The first equation with a condition or value that nobody can trust.
+    pub doubtful: Option<String>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Decisions {
     /// The first row that no point can satisfy, and by how much.
@@ -17,12 +28,17 @@ pub(crate) struct Decisions {
     /// One of them that is off as computed, and by how much. It has left
     /// the model, so nothing at the solution can show that.
     missed: Option<(String, f64)>,
+    /// The last row that does not hold, if an uncertain condition decided
+    /// whether it is there and what it says.
+    broken: Option<String>,
     /// A coefficient or constant is a convention such as INF - INF = 0.
     /// No statement about the model can then be proved.
     undefined: bool,
     /// The sign of a written condition is unknown, so rows or terms may
     /// be missing from the generated model or wrongly included in it.
     condition: bool,
+    /// The first equation that made one of these two true.
+    doubtful: Option<String>,
     free: Vec<(usize, &'static str)>,
 }
 
@@ -370,6 +386,22 @@ impl Decisions {
         self.undefined = true;
     }
 
+    /// Call it after each equation.
+    pub fn name_doubt(&mut self, equation: &str) {
+        if self.doubtful.is_none() && (self.condition || self.undefined) {
+            self.doubtful = Some(equation.into());
+        }
+    }
+
+    /// The doubts about rows that have left the model.
+    pub fn open(&self) -> Open {
+        Open {
+            undecided: self.uncertain.clone(),
+            missed: self.missed.clone(),
+            doubtful: self.doubtful.clone(),
+        }
+    }
+
     /// How far apart the sides of a row without variables are, if it holds
     /// within the tolerance here.
     pub fn eliminated(
@@ -390,7 +422,7 @@ impl Decisions {
             }
             _ if holds_as_written(sense, ops, cols) => (),
             // The row itself may be absent. The verdict is withheld later.
-            Verdict::Violated(_) if self.condition => (),
+            Verdict::Violated(_) if self.condition => self.broken = Some(name.into()),
             Verdict::Violated(gap) => {
                 return Err(Diagnostic::eval(line, violated(name, gap)));
             }
@@ -406,7 +438,10 @@ impl Decisions {
             "g" => -value,
             _ => value.abs(),
         };
-        let undecided = self.uncertain.last().is_some_and(|last| last == name);
+        let broken = self.broken.as_ref();
+        let undecided = broken
+            .or(self.uncertain.last())
+            .is_some_and(|last| last == name);
         if undecided && off > 1e-6 && self.missed.as_ref().is_none_or(|(_, other)| off > *other) {
             self.missed = Some((name.into(), off));
         }

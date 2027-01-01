@@ -83,7 +83,7 @@ fn main() {
         // Only the library of packages/opengams-fast/build.py has them.
         if header
             .lines()
-            .any(|line| line.trim() == "#define OPENGAMS_CORRECTIONS 1")
+            .any(|line| line.trim() == "#define OPENGAMS_CORRECTIONS 2")
         {
             println!("cargo:rustc-cfg=has_highs_corrections");
         }

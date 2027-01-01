@@ -274,7 +274,7 @@ pub(super) fn mode(name: &str, value: &str) -> Option<(Mode, bool)> {
 
 /// The option that an option statement can set as well.
 pub(crate) fn statement(name: &str) -> Option<String> {
-    option(name).filter(|key| STATEMENTS.contains(&key.as_str()))
+    key(name).filter(|key| STATEMENTS.contains(&key.as_str()))
 }
 
 /// What to tell about an option that does nothing here.
@@ -306,4 +306,28 @@ pub(super) fn notice(name: &str, value: &str) -> Result<Option<String>> {
     Ok(Some(format!(
         "The GAMS option {key}={value} has no effect in OpenGAMS{instead}"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Job, Options, run};
+
+    #[test]
+    fn both_names_of_an_option_do_the_same() {
+        for (short, long) in super::SYNONYMS.iter().map(|[a, b]| (a, b)) {
+            assert_eq!(super::statement(short), super::statement(long), "{short}");
+        }
+        for name in ["sl", "solveLink"] {
+            let v = run(&Job {
+                source:
+                    "variable z; equation e; e.. z =g= 1; model m/all/; scalar r; r = m.solveLink;"
+                        .into(),
+                options: Options {
+                    gams_args: Some([(name.into(), "5".into())].into()),
+                    ..Default::default()
+                },
+            });
+            assert_eq!(v["state"]["params"]["r"]["records"][0][1], 5., "{v}");
+        }
+    }
 }

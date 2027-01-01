@@ -144,7 +144,9 @@ def problem(ctx, item):
     objective = data["objective"]
     out = OptimizationProblem(
         item["model"], ProblemType(item["type"]), ObjSense.MAX if data["maximize"] else ObjSense.MIN,
-        objective, 0 if objective else -1, options=data["options"],
+        objective, 0 if objective else -1, options=data["options"], one_branch=data.get("one_branch", False),
+        undecided=data.get("undecided", []), doubtful=data.get("doubtful", []),
+        missed=[(number(off), name) for off, name in data.get("missed", ())],
     )
     for j, ((name, key), col) in enumerate(zip(item["columns"], data["columns"], strict=True)):
         kind = VarType(col["type"])
@@ -171,6 +173,7 @@ def problem(ctx, item):
             eq.expr_text = "<nonlinear expression>"
         if "written" in row:  # only where the finished row has lost digits or a variable
             eq.exact = partial(expression, row["written"])
+            eq.finish(partial(expression, row["steps"]) if "steps" in row else None)
         out.equations.append(eq)
     return out
 

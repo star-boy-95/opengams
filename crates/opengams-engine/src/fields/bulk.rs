@@ -111,6 +111,9 @@ pub(super) fn prepare(
 impl Update {
     pub fn apply(self, out: &mut Fields) {
         for n in self.fields {
+            if out.equation {
+                out.assigned[n].cover(&self.exceptions);
+            }
             let keep_base = self.value.to_bits() != out.base[n].to_bits();
             out.values[n] = self
                 .exceptions

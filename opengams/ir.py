@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import operator
 import sys
 from collections import Counter
 from dataclasses import dataclass, field, replace
@@ -12,8 +13,8 @@ from fractions import Fraction
 from functools import cached_property
 from typing import Any, Callable, Container, Iterable, Iterator, Mapping, Optional, Sequence, TypeVar, Union
 
-from opengams.errors import ModelError, OpenGAMSError
-from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, additive_constant, remap_columns
+from opengams.errors import ModelError, NotSupportedError, OpenGAMSError
+from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, additive_constant, remap_columns, shape_of
 from opengams.lang.limits import has_limit
 from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_gradient, precise_interval, precise_row, seen_slopes
 
@@ -166,6 +167,27 @@ class EquationIR:
     exact: Optional[Callable[[], Any]] = field(default=None, repr=False, compare=False)
     # GAMS collects additive constants on the right, including terms scaled by constants.
     level_shift: float = 0.0
+    # The row that belongs to ``exact``: right side, coefficients, and the shape of the expression or a function that builds it again
+    made: Any = field(default=None, repr=False, compare=False)
+
+    def finish(self, expression: Any = None) -> EquationIR:
+        """Note the row as it is now. Whoever changes it later means the changed one, not ``exact``."""
+        self.made = self.rhs, tuple(self.linear_coeffs.items()), expression or shape_of(self.nl_node)
+        return self
+
+    def evaluates_itself(self) -> bool:
+        """Whether the values of the row come from its coefficients or expression, and not from a function of the caller."""
+        return self.nl_eval is None or (
+            getattr(self.nl_eval, "__self__", None) is self.nl_node and getattr(self.nl_eval, "__func__", None) is NLNode.eval_and_grad)
+
+    def is_as_made(self) -> bool:
+        """Whether nobody has changed the row since ``finish``."""
+        if self.made is None or not self.evaluates_itself():
+            return False
+        rhs, terms, shape = self.made
+        if (rhs, terms) != (self.rhs, tuple(self.linear_coeffs.items())):
+            return False
+        return (shape_of(shape()) if callable(shape) else shape) == shape_of(self.nl_node)
 
     @cached_property
     def solver_shift(self) -> float:
@@ -271,6 +293,8 @@ class OptimizationProblem:
     undecided: list[str] = field(default_factory=list)
     missed: list[tuple[float, str]] = field(default_factory=list)  # those of them that are off as computed, and by how much
     doubtful: list[str] = field(default_factory=list)  # equations whose rows depend on a condition that floats may get wrong
+    # Whether an ``ifthen`` with variables in its condition is only here with one branch: no solver may get such a model
+    one_branch: bool = False
     # Reporting order only. Solvers can pair the remaining free columns in any order.
     mcp_columns: list[int] = field(default_factory=list)
 
@@ -371,8 +395,22 @@ def is_finite(x: float) -> bool:
     return math.isfinite(x)
 
 
+def check_complete(problem: OptimizationProblem) -> None:
+    if problem.one_branch:
+        raise NotSupportedError(
+            f"Model {problem.model_name} has an ifthen with variables in its condition. This problem holds only the branch for the starting "
+            "levels, so it cannot be solved or exported on its own. Run the GAMS program instead, or use min, max or abs where possible")
+
+
+def as_given(problem: OptimizationProblem) -> OptimizationProblem:
+    """The problem without the exact form of every row that is not provably as it was made: then only the finished row counts."""
+    rows = [eq if eq.exact is None or eq.is_as_made() else replace(eq, exact=None) for eq in problem.equations]
+    return problem if all(map(operator.is_, rows, problem.equations)) else replace(problem, equations=rows)
+
+
 def validate_problem(problem: OptimizationProblem) -> None:
     """Centralized pre-solve model validation shared by GAMS runtime and Python API."""
+    check_complete(problem)
     ptype = problem.problem_type
 
     if ptype not in SUPPORTED_PROBLEM_TYPES:

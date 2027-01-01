@@ -25,6 +25,8 @@ from opengams.ir import (
     SolveStatus,
     VarType,
     accurate_residual,
+    as_given,
+    check_complete,
     check_constant_rows,
     constant_objective,
     exact_residual,
@@ -1379,18 +1381,7 @@ class SolverRegistry:
             result.message += (
                 f"; {', '.join(rows[:5])}: constants cancel or are rounded away, so the solver did not see the equation as "
                 "written: scale the model, or give its variables bounds")
-        if problem.doubtful and result.model_status in _DEFINITE:
-            result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
-            result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
-            result.message += (
-                f"; terms cancel in the condition of {', '.join(problem.doubtful[:5])}, so rounding may have left out a row or added "
-                "one: compare with a small tolerance instead of 0")
-        if undecided and (result.is_optimal or result.model_status in (ModelStatus.INTEGER_SOLUTION, ModelStatus.UNBOUNDED)):
-            result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
-            result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
-            result.message += (
-                f"; {', '.join(undecided[:5])} with only fixed variables or terms that cancel cannot be checked to 1e-6, because terms are too "
-                "large or cancel, or a function jumps: scale the model")
+        _leave_open(problem, undecided, result)
         if (result.model_status == ModelStatus.OPTIMAL and problem.problem_type in (ProblemType.MIP, ProblemType.MINLP, ProblemType.MIQCP)
                 and problem.is_linear and problem.has_discrete_vars and result.primal):
             mip = replace(problem, problem_type=ProblemType.MIP)
@@ -1880,8 +1871,34 @@ class SolverRegistry:
 DEFAULT_REGISTRY = SolverRegistry()
 
 
+def _leave_open(problem: OptimizationProblem, undecided: list[str], result: SolveResult) -> None:
+    """Confirm nothing that depends on a row or a condition which could not be decided."""
+    if problem.doubtful and result.model_status in _DEFINITE:
+        result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
+        result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
+        result.message += (
+            f"; terms cancel in the condition of {', '.join(problem.doubtful[:5])}, so rounding may have left out a row or added "
+            "one: compare with a small tolerance instead of 0")
+    if undecided and (result.is_optimal or result.model_status in (ModelStatus.INTEGER_SOLUTION, ModelStatus.UNBOUNDED)):
+        result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
+        result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
+        result.message += (
+            f"; {', '.join(undecided[:5])} with only fixed variables or terms that cancel cannot be checked to 1e-6, because terms are too "
+            "large or cancel, or a function jumps: scale the model")
+
+
+def withhold(problem: OptimizationProblem, result: SolveResult) -> None:
+    """The same for a result of the Rust engine, which does not see what the problem says about rows that were left out."""
+    _leave_open(problem, problem.undecided, result)
+    if result.model_status == ModelStatus.INTERMEDIATE_NONOPTIMAL and problem.missed:
+        result.model_status = ModelStatus.INTERMEDIATE_INFEASIBLE
+        result.message += f"; {unmet(problem, result.primal)}"
+
+
 def solve_problem(problem: OptimizationProblem, solver_name: Optional[str] = None) -> SolveResult:
     from opengams import _backend
 
+    check_complete(problem)
+    problem = as_given(problem)
     result = _backend.solve(problem, solver_name)
     return DEFAULT_REGISTRY.solve(problem, solver_name=solver_name) if result is None else result

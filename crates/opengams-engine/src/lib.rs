@@ -246,7 +246,7 @@ fn execute(job: &Job, source: &source::Source, system: runtime::System) -> Value
     }
     rt.log.listener.clone_from(&job.options.listener);
     let mut out = match rt
-        .call_options()
+        .call_options(false)
         .and_then(|()| rt.run())
         .and_then(|()| rt.exported.take().transpose())
     {

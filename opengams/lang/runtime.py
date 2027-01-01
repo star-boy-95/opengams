@@ -2594,7 +2594,7 @@ class GAMSRuntime(Runtime, Loader):
                     row.rhs = rhs or 0.0 if isinstance(rhs, float) else 0.0
                     row.level_shift = additive_constant(diff, row.rhs, scaled=True)
                     row.expr_text = "<nonlinear expression>"
-                rows.append(row)
+                rows.append(row.finish())
             if constant and sense != EqSense.FREE:
                 for key, node in self.original_rows(esym.name, {}, match, set(constant)).items():
                     low, high = precise_interval(node, ())

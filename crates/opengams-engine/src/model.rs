@@ -609,8 +609,12 @@ impl Solver {
             let again = |q: &crate::generate::Problem| {
                 self.search(stmt, &rest(q)?, requested, stand_in).ok()
             };
-            let result = crate::nonlinear::level::settled(p, stmt, result, named, &again);
-            crate::nonlinear::redefined::settled(p, stmt, result, &rest)
+            let until = crate::nonlinear::level::Deadline::new(p, started);
+            let result = crate::nonlinear::level::settled(p, stmt, result, named, (&again, until));
+            let result = crate::nonlinear::redefined::settled(p, stmt, result, &rest);
+            let limit = p.options.get("reslim").copied().unwrap_or(60.);
+            let left = limit - started.elapsed().as_secs_f64();
+            crate::nonlinear::drifted::settled(p, stmt, result, left)
         };
         Ok(result)
     }

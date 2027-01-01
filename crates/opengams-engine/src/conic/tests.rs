@@ -105,7 +105,7 @@ fn limits_leave_the_last_point_without_a_claim() {
         return;
     }
     let rows = "f..z=e=sqr(x-1)+sqr(y-2)+x*y; g..x+y=l=2;";
-    for (limit, status) in [("iterlim=2", 2), ("reslim=0", 3)] {
+    for (limit, status) in [("iterlim=0", 2), ("iterlim=2", 2), ("reslim=0", 3)] {
         let out = run_with(&format!(
             "{FREE} {rows} model m/all/; m.{limit}; solve m using qcp min z;"
         ));

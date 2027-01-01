@@ -29,7 +29,7 @@ pub(crate) use feasibility::{RowLimits, RowSlack};
 pub(crate) mod uncertainty;
 
 mod constants;
-pub(crate) use constants::{Decisions, ordinary, settles, sign};
+pub(crate) use constants::{Decisions, Open, ordinary, settles, sign};
 #[cfg(feature = "native")]
 pub(crate) use constants::{only_fixed, without_constant_rows};
 

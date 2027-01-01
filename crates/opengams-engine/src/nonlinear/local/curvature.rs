@@ -58,7 +58,7 @@ fn entries<'a>(
 }
 
 impl System {
-    fn tangent_space(&self, c: &Candidate, at: &Primal, face: &Face) -> Tangent {
+    fn tangent_space(&self, c: &Candidate, prices: &[f64], at: &Primal, face: &Face) -> Tangent {
         let p = &self.problem;
         // The objective column follows from its own equation.
         let own = self.explicit_objective(at);
@@ -89,7 +89,7 @@ impl System {
             let w = if face.equal[i] {
                 1. / SOFT
             } else {
-                weight(c.multipliers[i].abs() * norm, at.values[i].abs() / norm)
+                weight(prices[i].abs() * norm, at.values[i].abs() / norm)
             };
             // Below this the row holds nothing back.
             if w > TOL {
@@ -210,6 +210,32 @@ impl System {
         self.factor(t.diagonal.len(), entries)
     }
 
+    /// An equation that bends in a linear column holds the others back only
+    /// here, not along that column: with `t =e= v*w` and `w =e= sqr(v)` the
+    /// level of t can follow v at no cost. It has no price, or the column would
+    /// have curvature. Without its weight the proof has to hold as well.
+    fn release_bent(&mut self, x: &[f64], at: &Primal, face: &Face, t: &mut Tangent) -> Option<()> {
+        if !t.linear.contains(&true) {
+            return Some(());
+        }
+        let mut other = vec![0.; at.jac.len()];
+        let y = self.aside(x, face, 1., |_| true);
+        if !self.graph.jacobian(&y, &mut other) {
+            return None;
+        }
+        let entries = self.problem.jacobian.iter().zip(at.jac.iter().zip(&other));
+        for (&[i, j], (a, b)) in entries {
+            let free = t.columns[j as usize].is_some_and(|k| t.linear[k]);
+            if let Some(row) = t.rows[i as usize]
+                && free
+                && (a - b).abs() > 1e-12 * a.abs().max(b.abs())
+            {
+                t.diagonal[row] = 1. / SOFT;
+            }
+        }
+        Some(())
+    }
+
     /// Whether the candidate is a strict local minimum up to TOL. False
     /// only means that this proof does not apply.
     pub(super) fn is_strict(&mut self, c: &Candidate, at: &Primal, face: &Face) -> bool {
@@ -219,26 +245,31 @@ impl System {
     fn strict(&mut self, c: &Candidate, at: &Primal, face: &Face) -> Option<bool> {
         let x = &c.primal;
         let (objective, sign) = self.problem.objective?;
-        // A multiplier of the wrong side, or one that costs something at
-        // a distance from its bound, belongs to no such lower bound.
-        for (i, &m) in c.multipliers.iter().enumerate() {
+        // The bound below holds for any prices of the right sign, so also
+        // for 0 instead of one of the wrong side. A solver leaves -1e-15 at
+        // a row that is far from its limit. What the slopes then miss counts
+        // in the decrement. A price that costs something at a distance from
+        // its limit belongs to no such bound.
+        let mut prices = c.multipliers.clone();
+        for (i, m) in prices.iter_mut().enumerate() {
             let sides = (self.problem.row_lower[i], self.problem.row_upper[i]);
-            if !m.is_finite()
-                || sides.0.is_infinite() && m < 0.
-                || sides.1.is_infinite() && m > 0.
-                || !face.equal[i] && (m * at.values[i]).abs() > TOL
-            {
+            if !m.is_finite() {
+                return Some(false);
+            }
+            if sides.0.is_infinite() && *m < 0. || sides.1.is_infinite() && *m > 0. {
+                *m = 0.;
+            }
+            if !face.equal[i] && (*m * at.values[i]).abs() > TOL {
                 return Some(false);
             }
         }
-        let mut t = self.tangent_space(c, at, face);
+        let mut t = self.tangent_space(c, &prices, at, face);
         if t.free == 0 {
             return None;
         }
-        // The bound holds for any price of the right sign. A row that
-        // holds nothing back gets none, and brings no curvature.
+        // A row that holds nothing back gets no price, and brings no
+        // curvature.
         let own = self.explicit_objective(at).map(|(i, _, _)| i);
-        let mut prices = c.multipliers.clone();
         for (i, m) in prices.iter_mut().enumerate() {
             if t.rows[i].is_none() && !face.equal[i] && own != Some(i) {
                 *m = 0.;
@@ -278,6 +309,7 @@ impl System {
             t.linear[k] = *a == 0. && *b == 0.;
             t.weak[k] = !t.linear[k] && *a <= 4. * floor;
         }
+        self.release_bent(x, at, face, &mut t)?;
         let factors = self.definite(at, face, &t, &h, floor)?;
 
         // One Newton step in the scaled columns.
@@ -350,6 +382,40 @@ mod tests {
         );
         assert_eq!(result["model_status"], 2, "{result}");
         assert_eq!(result["solve_status"], 1);
+    }
+
+    #[test]
+    fn a_stock_above_its_requirement_does_not_need_the_dense_search() {
+        if !native() {
+            return;
+        }
+        // IPOPT serves one solve at a time, so beside other tests most of the
+        // time here could be waiting. A process of its own has no others.
+        const ALONE: &str = "OPENGAMS_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+            let run = test.args(["--exact", &name]).env(ALONE, "1").output();
+            let run = run.unwrap();
+            let said = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        // No stock has a price. The dense search follows each of them alone
+        // and took 20 seconds for 100 years.
+        for limit in ["", "s.up(t)=1e6;"] {
+            let started = std::time::Instant::now();
+            let result = solve(&format!(
+                "set t/1*100/; positive variables c(t),k(t),s(t); variable u;
+                 equations o,b(t),h(t); c.lo(t)=1e-6; k.lo(t)=1e-6; k.fx('1')=3;
+                 c.l(t)=1; k.l(t)=3; s.l(t)=5; {limit}
+                 o.. u=e=sum(t,0.98**ord(t)*log(c(t)));
+                 b(t).. k(t+1)=l=1.03*k(t)**0.9-c(t)+1; h(t).. s(t)=g=0.1*c(t);
+                 model m/all/; option reslim=40; solve m using nlp max u;"
+            ));
+            assert_eq!(result["model_status"], 2, "{result}");
+            assert!(started.elapsed().as_secs() < 10, "{limit}");
+        }
     }
 
     /// Whether the sparse proof accepts x = y = u = 0, where only x has a

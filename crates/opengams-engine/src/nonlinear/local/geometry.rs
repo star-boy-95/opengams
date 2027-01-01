@@ -9,7 +9,7 @@ pub(super) struct Mode {
     pub vector: Vec<f64>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Modes {
     pub positive: Vec<Mode>,
     pub flat: Vec<Vec<f64>>,

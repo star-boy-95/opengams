@@ -134,7 +134,7 @@ impl Conic {
         if let Some(seconds) = limits.time {
             settings.time_limit = seconds;
         }
-        if let Some(steps) = limits.iterations.filter(|&n| n > 0) {
+        if let Some(steps) = limits.iterations.filter(|&n| n >= 0) {
             settings.max_iter = steps as u32;
         }
         let mut solver =

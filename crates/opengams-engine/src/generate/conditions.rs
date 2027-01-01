@@ -474,7 +474,8 @@ mod tests {
             let sure = status(far, body, kind, 0);
             assert!(matches!(sure, 4 | 5 | 10), "{kind} {sure}");
         }
-        assert_eq!(status(near, "b=g=2", "mip", 1), 7);
+        // Without the row in the model its miss is still named.
+        assert_eq!(status(near, "b=g=2", "mip", 1), 6);
         // Decimals that agree with the branch taken settle it.
         assert_eq!(status("0.1*10=1", "x=l=0.5", "mip", 0), 1);
         let v = run(&Job {

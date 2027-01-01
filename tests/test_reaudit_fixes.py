@@ -35,7 +35,6 @@ from opengams.solvers.external import (
 )
 from opengams.studio.server import handle_export_request
 
-RUST = _backend.select()[1] is not None  # the engine of run_gams here
 
 
 class TestReAuditSolvers(unittest.TestCase):
@@ -560,8 +559,8 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
                 solver=backend.name,
             )
             self.assertEqual(ctx_off_ext.solves[0].result.model_status, ModelStatus.OPTIMAL)
-            # y = 0.2 is exact in both engines. Rust rounds 1e10 + 1e-5*y to the next float above the nearest one.
-            self.assertAlmostEqual(ctx_off_ext.solves[0].result.objective_value, 1e10 + (4e-6 if RUST else 2e-6), places=9)
+            # 1e10 + 2e-6 is the nearest float. The one above it is as good.
+            self.assertIn(ctx_off_ext.solves[0].result.objective_value, (1e10 + 2e-6, math.nextafter(1e10 + 2e-6, math.inf)))
 
         glpk = GLPKCliSolver()
         if glpk.is_available():
@@ -750,12 +749,12 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
             "Positive Variable x; Variable z; Equation f; f.. z =e= 100*log(1+x)/(1+log(1+x)); Model m /all/; Solve m using NLP maximizing z;",
             "Positive Variable x; Variable z; Equation f; f.. z =e= 100*log(1+x)/(500+log(1+x)); Model m /all/; Solve m using NLP maximizing z;",
             "Positive Variable x; Variable z; Equation f; f.. z =e= 100*log(1+x)/(10000+log(1+x)); Model m /all/; Solve m using NLP maximizing z;",
-            "Positive Variable x; Variable z; Equation f; f.. z =e= 10*(1-power(1+x,-0.0001)); Model m /all/; Solve m using NLP maximizing z;",
+            "Positive Variable x; Variable z; Equation f; f.. z =e= 10*(1-(1+x)**(-0.0001)); Model m /all/; Solve m using NLP maximizing z;",
             "Positive Variable x; Variable z; Equation f; f.. z =e= x - exp(x/1e18); Model m /all/; Solve m using NLP maximizing z;",
             "Positive Variable x; Variable z; Equation f; f.. z =e= power(log(2+x),5)/(1+power(log(2+x)/1000,5)); Model m /all/; Solve m using NLP maximizing z;",
             "Positive Variable x; Variable z; Equation f; f.. z =e= x - power(x/1e299, 100); Model m /all/; Solve m using NLP maximizing z;",
-            "Positive Variable x; Variable z; Equation f; f.. z =e= x - 0.5*power(1+x, 1.0000000000005); Model m /all/; Solve m using NLP maximizing z;",
-            "Positive Variable x; Variable z; Equation f; f.. z =e= ((power(1+x,0.1)*power(1+x,0.2))*power(1+x,0.3))/(1+1e-12*power(1+x,0.1)*(power(1+x,0.2)*power(1+x,0.3))); Model m /all/; Solve m using NLP maximizing z;",
+            "Positive Variable x; Variable z; Equation f; f.. z =e= x - 0.5*(1+x)**1.0000000000005; Model m /all/; Solve m using NLP maximizing z;",
+            "Positive Variable x; Variable z; Equation f; f.. z =e= (((1+x)**0.1*(1+x)**0.2)*(1+x)**0.3)/(1+1e-12*(1+x)**0.1*((1+x)**0.2*(1+x)**0.3)); Model m /all/; Solve m using NLP maximizing z;",
             "Positive Variable x; Variable z; Equation f; f.. z =e= x - 2*x*power(0.5*((1+20*x)/(1+10*x)), 1e16); Model m /all/; Solve m using NLP maximizing z;",
             "Positive Variable x; Variable y, z; y.fx = 1; Equation f; f.. z =e= x - ((sqr(y)+1e16)-1e16)*sqr(x); Model m /all/; Solve m using NLP maximizing z;",
         ):
@@ -1036,7 +1035,7 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
         self.assertIn("BV BND1         b", mps_txt)
         self.assertNotIn("UP BND1         b            2.0", mps_txt)
 
-        # AD derivative of 1e16*(power(x, 1e-16) - 1) at x=1 must equal 1.0
+        # AD derivative of 1e16*(x**1e-16 - 1) at x=1 must equal 1.0
         node_pow = NLBinOp("*", NLConst(1e16), NLBinOp("-", NLBinOp("**", NLVar(0), NLConst(1e-16)), NLConst(1.0)))
         _, grad_pow = node_pow.eval_and_grad([1.0])
         self.assertAlmostEqual(grad_pow.get(0, 0.0), 1.0, places=9)
@@ -1088,10 +1087,10 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
         self.assertEqual(c_canc_mip.solves[0].result.model_status, ModelStatus.OPTIMAL)
         self.assertAlmostEqual(c_canc_mip.solves[0].result.objective_value, 1.0, places=6)
 
-        # max 1e14 + log(x), x.up=1e12 and max 1e16*(power(x, 1e-16) - 1), x.up=1e12
+        # max 1e14 + log(x), x.up=1e12 and max 1e16*(x**1e-16 - 1), x.up=1e12
         for huge_off_src, target_obj in (
             ("Positive Variable x; x.up = 1e12; Variable z; Equation f; f.. z =e= 1e14 + log(x); Model m /all/; Solve m using NLP maximizing z;", 1e14 + math.log(1e12)),
-            ("Positive Variable x; x.up = 1e12; Variable z; Equation f; f.. z =e= 1e16*(power(x, 1e-16) - 1); Model m /all/; Solve m using NLP maximizing z;", math.log(1e12)),
+            ("Positive Variable x; x.up = 1e12; Variable z; Equation f; f.. z =e= 1e16*(x**1e-16 - 1); Model m /all/; Solve m using NLP maximizing z;", math.log(1e12)),
         ):
             c_ho = run_gams(huge_off_src)
             r_ho = c_ho.solves[0].result
@@ -1172,7 +1171,7 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
                 ),
                 (
                     f"Positive Variable x; x.l = 1e10; Variable z; Equations f, c; "
-                    f"f.. z =e= 1e16*(power(x, 1e-16) - 1); c.. x =l= {cap_val}; "
+                    f"f.. z =e= 1e16*(x**1e-16 - 1); c.. x =l= {cap_val}; "
                     f"Model m /all/; Solve m using NLP maximizing z;",
                     math.log(cap_val),
                 ),
@@ -1188,7 +1187,7 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
                 if r_cnlp.model_status == ModelStatus.LOCALLY_OPTIMAL:
                     self.assertAlmostEqual(r_cnlp.objective_value, c_target, delta=1e-1)
                 elif r_cnlp.model_status == ModelStatus.INTERMEDIATE_INFEASIBLE:
-                    # power(x, 1e-16) - 1 in floats is off by 0.8 after the factor 1e16
+                    # x**1e-16 - 1 in floats is off by 0.8 after the factor 1e16
                     self.assertIn("1e16*(power", c_src)
                     self.assertIn("the point violates f by 8.21", r_cnlp.message)
                 else:

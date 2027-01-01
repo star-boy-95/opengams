@@ -2060,7 +2060,7 @@ def _build_tilted_problem(
         new_eq = replace(
             orig_eq,
             nl_node=new_nl,
-            nl_eval=lambda xv, n=new_nl: n.eval_and_grad(xv),
+            nl_eval=new_nl.eval_and_grad,
             exact=None,
         )
     equations[obj_eq_idx] = new_eq

@@ -10,6 +10,7 @@ use crate::generate::{Column, Problem, Row};
 use crate::mcp::{self, certificate};
 use crate::proof::constant_objective;
 use crate::results::Solution;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// How far a level may fall below the start before the absolute check is
@@ -37,6 +38,12 @@ const SMALL: &str = "The equations also hold, within their tolerance, where all 
 const OPEN: &str = "The equations determine only relative values, such as relative prices, and no level: \
      every multiple of a solution is one too. The search ended near level 0, where any point passes the \
      check. Fix one of these values, for example one price (the numeraire).";
+
+const FLOOR: &str = "No solution was found. The search ended with values at or near their lower bounds, far \
+     below the start, where any point passes the check, but the equations do not hold there for the size of \
+     their own terms. Perhaps they do not hold together: check that the accounts balance, for example that \
+     income equals spending in the data. If they do, fix one value, for example one price (the \
+     numeraire).";
 
 /// How a quantity changes with the logarithms of the open levels.
 type Degree = BTreeMap<usize, f64>;
@@ -523,7 +530,39 @@ fn accepted(p: &Problem, s: &Solve, x: &[f64]) -> bool {
     }
 }
 
-fn root(p: &Problem, s: &Solve, from: Vec<f64>) -> Option<(Vec<f64>, i32)> {
+/// The one deadline of all searches here. They come after the solver, in the
+/// time that is left of its limit.
+#[derive(Clone, Copy)]
+pub(crate) struct Deadline {
+    started: crate::clock::Instant,
+    seconds: f64,
+}
+
+impl Deadline {
+    pub(crate) fn new(p: &Problem, started: crate::clock::Instant) -> Self {
+        let seconds = p.options.get("reslim").copied().unwrap_or(60.);
+        Self { started, seconds }
+    }
+
+    /// The model for the next search, which takes a share of its limit.
+    /// None if the time is over.
+    fn limited<'a>(&self, p: &'a Problem) -> Option<Cow<'a, Problem>> {
+        let left = self.seconds - self.started.elapsed().as_secs_f64();
+        let most = left * f64::from(newton::SHARE);
+        if left <= 0. {
+            None
+        } else if most >= self.seconds {
+            Some(Cow::Borrowed(p))
+        } else {
+            let mut q = p.clone();
+            q.options.insert("reslim".into(), most);
+            Some(Cow::Owned(q))
+        }
+    }
+}
+
+fn root(p: &Problem, s: &Solve, until: Deadline, from: Vec<f64>) -> Option<(Vec<f64>, i32)> {
+    let p = &*until.limited(p)?;
     if s.kind == "mcp" {
         complementarity::next(p, from, s.line)
     } else {
@@ -562,6 +601,12 @@ fn zero(p: &Problem, s: &Solve, open: &Open, x: &[f64], gone: &[bool], what: Det
             held[k] = true;
             (v.lo, v.up) = (x[j], x[j]);
         }
+    }
+    // At a least price other than 0 the terms are small but not 0, so that
+    // the check alone says nothing.
+    let least = (0..x.len()).any(|j| gone[j] && at[j] != 0. && free(p, j));
+    if least && !holds(p, s, &at) && !holds(p, s, x) {
+        return false;
     }
     let linear = || {
         let gone = |op: &Step| matches!(op, Step::Column(j) if gone[*j]);
@@ -630,6 +675,12 @@ fn size(p: &Problem, r: &Row, x: &[f64]) -> Option<(f64, f64)> {
     Some((size, r.accurate(x, &at).abs()))
 }
 
+/// Whether every equation holds well for the size of its own terms.
+fn holds(p: &Problem, s: &Solve, x: &[f64]) -> bool {
+    let mut rows = binding(p, s, x).into_iter();
+    rows.all(|r| size(p, r, x).is_some_and(|(now, misfit)| misfit <= 1e-6 * now))
+}
+
 /// Whether every equation holds well for the size of its own terms, and no
 /// group of values is 0 as a whole, unless it has to be. Such a point is
 /// right at any level, as below a cap on a price. An unused tax may be 0,
@@ -648,10 +699,6 @@ fn firm(p: &Problem, s: &Solve, open: &Open, x: &[f64], factors: &[f64]) -> bool
         let group: Vec<_> = (0..x.len()).map(group).collect();
         (0..x.len()).any(|j| group[j] && counts[j]) || zero(p, s, open, x, &group, Determined::All)
     };
-    let holds = |at: &[f64]| {
-        let mut rows = binding(p, s, at).into_iter();
-        rows.all(|r| size(p, r, at).is_some_and(|(now, misfit)| misfit <= 1e-6 * now))
-    };
     // Prices far below their least value are no solution at a level that may
     // be chosen: with the level they would come back to it.
     let short = |j: usize| {
@@ -666,7 +713,7 @@ fn firm(p: &Problem, s: &Solve, open: &Open, x: &[f64], factors: &[f64]) -> bool
     let rounded: Vec<_> = x.iter().zip(&p.cols).map(zero).collect();
     !(0..x.len()).any(short)
         && (0..open.count).all(level)
-        && (holds(x) || accepted(p, s, &rounded) && holds(&rounded))
+        && (holds(p, s, x) || accepted(p, s, &rounded) && holds(p, s, &rounded))
 }
 
 /// Whether an equation misses by about the size of its own terms, and only
@@ -848,8 +895,8 @@ pub(super) fn logarithmic(p: &Problem, s: &Solve, start: &[f64]) -> Option<(Vec<
 /// beside it has values of the same size. From a collapsed economy the
 /// steps lead to 0 or far away. So this decides without a count, for one
 /// region of many as for a whole model, and spares a solution the search.
-fn beside(p: &Problem, s: &Solve, start: &[f64], x: &[f64]) -> bool {
-    root(p, s, x.to_vec()).is_some_and(|(y, _)| {
+fn beside(p: &Problem, s: &Solve, until: Deadline, start: &[f64], x: &[f64]) -> bool {
+    root(p, s, until, x.to_vec()).is_some_and(|(y, _)| {
         let near = |(x, y): (&f64, &f64)| {
             let ratio = y / x;
             x == y || (0.5..=2.).contains(&ratio)
@@ -872,10 +919,10 @@ fn away(
     first: Solution,
     start: &[f64],
     level: &dyn Fn(&[f64]) -> bool,
-    search: Search,
+    (search, until): (Search, Deadline),
 ) -> Solution {
     let x = &first.primal;
-    if solved(&first) && (!shrunk(p, s, start, x, false) || beside(p, s, start, x)) {
+    if solved(&first) && (!shrunk(p, s, start, x, false) || beside(p, s, until, start, x)) {
         return first;
     }
     let shrunk = empty(p, s, start, x);
@@ -892,12 +939,12 @@ fn away(
         let (y, more) = if good(&y) {
             (y, 0)
         } else {
-            root(p, s, y).filter(|(y, _)| good(y))?
+            root(p, s, until, y).filter(|(y, _)| good(y))?
         };
         answer(p, s, start, y, &first, steps + more)
     };
     let logs = || {
-        let (y, steps) = logarithmic(p, s, start)?;
+        let (y, steps) = logarithmic(&*until.limited(p)?, s, start)?;
         better(y, steps)
     };
     let second = |least: &f64| {
@@ -926,7 +973,7 @@ fn away(
     // The exact solution near the point, if its small values were only wrong.
     let sign = |y: &[f64]| (0..y.len()).all(|j| y[j] * start[j] >= 0. || x[j] * start[j] < 0.);
     let near = || {
-        let (y, steps) = root(p, s, x.clone())?;
+        let (y, steps) = root(p, s, until, x.clone())?;
         (sign(&y) && good(&y)).then(|| answer(p, s, start, y, &first, steps))?
     };
     if let Some(found) = near().or_else(|| LEAST.iter().find_map(second)) {
@@ -994,7 +1041,7 @@ pub(crate) fn settled(
     s: &Solve,
     first: Solution,
     named: bool,
-    search: Search,
+    (search, until): (Search, Deadline),
 ) -> Solution {
     let refusable = named && solved(&first);
     let fell = |(x, v): (&f64, &Column)| {
@@ -1007,14 +1054,14 @@ pub(crate) fn settled(
             return first;
         }
     }
-    let mut found = checked(p, s, first, search);
+    let mut found = checked(p, s, first, search, until);
     if refusable && !solved(&found) {
         found.message += " The default solver would search further.";
     }
     found
 }
 
-fn checked(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution {
+fn checked(p: &Problem, s: &Solve, first: Solution, search: Search, until: Deadline) -> Solution {
     let kind = s.kind.as_str();
     let square = matches!(kind, "mcp" | "cns") || constant_objective(p).is_some();
     // A search that ends there without a verdict has missed the solution.
@@ -1042,12 +1089,12 @@ fn checked(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution 
     // The same with fewer columns, for what the equations say of the levels.
     let plain = without_zeros(p, &start);
     let Some(open) = open(&plain, &start) else {
-        return away(p, s, first, &start, &|_| true, search);
+        return away(p, s, first, &start, &|_| true, (search, until));
     };
     let shift = open.shift(p, &start, x);
     let kept_level = |y: &[f64]| open.kept(p, &start, y);
     if !shift.fallen && solved(&first) {
-        return away(p, s, first, &start, &kept_level, search);
+        return away(p, s, first, &start, &kept_level, (search, until));
     }
     let gone: Vec<_> = (0..x.len())
         .map(|j| shift.factors[j] > FALL || x[j].abs() <= NOTHING && !open.parts[j].is_empty())
@@ -1104,7 +1151,7 @@ fn checked(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution 
         let good = |y: &[f64]| passes(y) && level(y, &[]);
         // With one value of every group held, no step can lead along the level.
         let attempt = |from: &[f64]| {
-            let (y, steps) = root(&open.pinned(p, from), s, from.to_vec())?;
+            let (y, steps) = root(&open.pinned(p, from), s, until, from.to_vec())?;
             good(&y).then_some((y, steps))
         };
 
@@ -1127,20 +1174,20 @@ fn checked(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution 
                     if fits(&y) {
                         return Some((y, 0));
                     }
-                    root(p, s, y).filter(|(y, _)| fits(y))
+                    root(p, s, until, y).filter(|(y, _)| fits(y))
                 })
             })
             .or_else(|| attempt(&scaled))
             .or_else(|| attempt(&start))
             .or_else(|| {
-                let (y, steps) = logarithmic(&open.pinned(p, &start), s, &start)?;
+                let (y, steps) = logarithmic(&*until.limited(&open.pinned(p, &start))?, s, &start)?;
                 if good(&y) {
                     return Some((y, steps));
                 }
-                root(p, s, y).filter(|(y, _)| good(y))
+                root(p, s, until, y).filter(|(y, _)| good(y))
             })
-            .or_else(|| root(p, s, scaled.clone()).filter(|(y, _)| good(y)))
-            .or_else(|| root(p, s, start.clone()).filter(|(y, _)| good(y)))
+            .or_else(|| root(p, s, until, scaled.clone()).filter(|(y, _)| good(y)))
+            .or_else(|| root(p, s, until, start.clone()).filter(|(y, _)| good(y)))
     };
     let found = any(true).or_else(|| solved(&first).then(|| any(false))?);
     if let Some((y, steps)) = found
@@ -1148,16 +1195,35 @@ fn checked(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution 
     {
         return better;
     }
-    if floor || kept && zero(&plain, s, &open, x, &gone, Determined::Others) {
+    // Far below the start any point passes the check at a floor of 1e-6, so
+    // the equations have to hold for the size of their own terms.
+    let hollow = solved(&first) && shift.fallen && !holds(p, s, x);
+    if floor && !hollow {
+        return first;
+    }
+    // The solution may be right beside, and the search only rough.
+    if floor
+        && let Some((y, steps)) = root(p, s, until, x.clone()).filter(|(y, _)| holds(p, s, y))
+        && let Some(better) = answer(p, s, &start, y, &first, steps)
+    {
+        return better;
+    }
+    if kept && zero(&plain, s, &open, x, &gone, Determined::Others) {
         return first;
     }
     if !shift.fallen {
-        return away(p, s, first, &start, &kept_level, search);
+        return away(p, s, first, &start, &kept_level, (search, until));
     }
     if solved(&first) && !shift.below && firm(&plain, s, &open, x, &shift.factors) {
         return first;
     }
-    withheld(first, OPEN)
+    let least = |j: usize| gone[j] && free(p, j) && (p.cols[j].lo > 0. || p.cols[j].up < 0.);
+    let message = if hollow && (0..x.len()).any(least) {
+        FLOOR
+    } else {
+        OPEN
+    };
+    withheld(first, message)
 }
 
 #[cfg(test)]
@@ -1200,6 +1266,26 @@ mod tests {
         a.. 0.3*y =e= 10*p1; b.. 0.7*y =e= 20*p2; c.. y =e= 10*p1+20*p2;";
 
     #[test]
+    fn all_searches_share_one_deadline() {
+        let mut p = crate::generate::Problem::default();
+        p.options.insert("reslim".into(), 40.);
+        let until = |seconds| super::Deadline {
+            started: crate::clock::Instant::now(),
+            seconds,
+        };
+        let limit = |seconds: f64| Some(until(seconds).limited(&p)?.options["reslim"]);
+        // One search takes a quarter of its limit, here at most what is left.
+        assert_eq!(limit(40.), Some(40.));
+        assert_eq!(limit(0.), None);
+        let started = crate::clock::Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        p.options.insert("reslim".into(), 0.1);
+        let late = super::Deadline::new(&p, started);
+        let left = late.limited(&p).map_or(0., |q| q.options["reslim"]);
+        assert!(left < 0.0801, "{left}");
+    }
+
+    #[test]
     fn prices_without_a_numeraire_keep_the_level_of_the_start() {
         // From a start near 0 any point passes the check.
         for (declare, solve) in [
@@ -1213,6 +1299,58 @@ mod tests {
                 assert!(matches!(status, 1 | 16), "{status} {x:?}");
                 assert!(x.iter().all(|&v| v > 0.1), "{x:?}");
             }
+        }
+    }
+
+    #[test]
+    fn prices_at_their_floors_do_not_hide_an_economy_without_a_solution() {
+        // Income is a little too low or too high. Only 0 fits, and the floors
+        // exclude it. IPOPT stops a little above a floor of 1e-7.
+        for (share, right) in [
+            ("0.9998", false),
+            ("0.997", false),
+            ("1.0002", false),
+            ("1", true),
+        ] {
+            for floor in ["1e-7", "1e-6", "1e-4"] {
+                let source = format!(
+                    "variables p1,p2,y,z; equations a,b,c,o; p1.lo={floor}; p2.lo={floor};
+                     a.. 0.3*y =e= 10*p1; b.. 0.7*y =e= 20*p2;
+                     c.. y =e= {share}*(10*p1+20*p2); o.. z =e= 1;
+                     p1.l=1; p2.l=1; y.l=30; model m/a,b,c/; solve m using cns;
+                     p1.l=1; p2.l=1; y.l=30; model n/a,b,c,o/; solve n using nlp min z;
+                     p1.l=1; p2.l=1; y.l=30; model q/a.p1,b.p2,c.y/; solve q using mcp;"
+                );
+                for solve in solves(&source) {
+                    // With too much income an MCP can have excess supply at
+                    // a price on its floor.
+                    if share == "1.0002" && solve["problem_type"] == "MCP" {
+                        continue;
+                    }
+                    let solved = matches!(solve["model_status_code"].as_i64(), Some(1 | 2 | 16));
+                    assert_eq!(solved, right, "{share} {floor}: {solve}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_leak_in_the_accounts_is_named() {
+        // Demand for one good is all of the income but 0.1 %.
+        let source = "variables P0,X0,L0,K0,P1,X1,L1,K1,W,R,Y,z;
+            equations qx0,ql0,qk0,qp0,qx1,ql1,qk1,qp1,qw,qr,qy,o;
+            P0.lo=1e-7; P1.lo=1e-7; W.lo=1e-7; R.lo=1e-7; X0.lo=0; X1.lo=0; L0.lo=0; L1.lo=0; K0.lo=0;
+            K1.lo=0; Y.lo=0; P0.l=1; P1.l=1; W.l=1; R.l=1; X0.l=10; X1.l=10; L0.l=5; L1.l=5; K0.l=5; K1.l=5;
+            Y.l=20;
+            qx0.. X0 =e= 2*L0**0.3*K0**0.7; ql0.. W*L0 =e= 0.3*P0*X0; qk0.. R*K0 =e= 0.7*P0*X0;
+            qx1.. X1 =e= 2*L1**0.6*K1**0.4; ql1.. W*L1 =e= 0.6*P1*X1; qk1.. R*K1 =e= 0.4*P1*X1;
+            qp0.. P0*X0 =e= 0.5*Y; qp1.. P1*X1 =e= 0.5*Y;
+            qw.. L0+L1 =e= 10; qr.. K0+K1 =e= 10; qy.. Y*1.001 =e= 10*W+10*R; o.. z =e= 1;
+            model m/all/; solve m using nlp min z;";
+        for solve in solves(source) {
+            assert_eq!(solve["model_status_code"], 7, "{solve}");
+            let message = solve["message"].as_str().unwrap();
+            assert!(message.contains("accounts balance"), "{message}");
         }
     }
 

@@ -267,7 +267,7 @@ impl Search<'_> {
         roots.next().is_none().then_some(true)
     }
 
-    pub(super) fn confirmed(&mut self, primal: &[f64], local: bool) -> Option<bool> {
+    pub(super) fn confirmed(&mut self, primal: &[f64]) -> Option<bool> {
         let start: Vec<_> = self
             .p
             .cols
@@ -278,28 +278,33 @@ impl Search<'_> {
             })
             .collect();
         let x = if primal.is_empty() { &start } else { primal };
+        // The same room as at the acceptance of the point.
+        let rounded = primal.first().and_then(|z| self.last_digits(self.sign * z));
         let mut tolerances = Vec::with_capacity(self.graph.rows());
-        for r in self.p.rows.iter().filter(|r| r.sense != "n") {
+        for (i, r) in self.p.rows.iter().enumerate() {
+            if r.sense == "n" {
+                continue;
+            }
             if r.affine.is_none() && !point::agrees(r, &start) {
                 return Some(false);
             }
             let norm = r.affine.as_ref().map_or(1., |line| {
                 line.terms.values().fold(0f64, |v, c| v.max(c.abs()))
             });
-            tolerances.push(if norm > 0. && norm < 1. {
+            let tolerance = if norm > 0. && norm < 1. {
                 TOL * norm
             } else {
                 TOL
+            };
+            tolerances.push(match rounded {
+                Some((row, room)) if row == i => tolerance.max(room),
+                _ => tolerance,
             });
         }
         use crate::proof::quadratic::{Claim, unchanged};
         // Lost terms count over the whole box. Ordinary rounding of the
         // compiled coefficients matters there only if they are the proof.
-        let claim = if local {
-            Claim::Minimum(&tolerances)
-        } else {
-            Claim::Infeasible
-        };
+        let claim = Claim::Minimum(&tolerances);
         unchanged(self.p, &mut self.graph, x, claim).or_else(|| self.compare_forms(&tolerances))
     }
 }

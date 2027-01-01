@@ -81,6 +81,9 @@ pub struct Runtime<'a> {
     pub(crate) results_read: std::cell::RefCell<std::collections::BTreeSet<String>>,
     pub before: Option<Value>,
     pub initial_params: Value,
+    /// Levels that stand for the variables of a condition of `ifthen`, when
+    /// it is evaluated like the right side of an assignment.
+    pub(crate) levels: std::cell::RefCell<Option<crate::generate::branches::Point>>,
     pub(crate) card_expansions: std::cell::RefCell<BTreeMap<String, usize>>,
     pub(crate) inferred_sets: std::cell::RefCell<BTreeMap<String, usize>>,
     /// Which expressions have been checked as a whole.
@@ -136,6 +139,7 @@ impl<'a> Runtime<'a> {
             results_read: Default::default(),
             before: None,
             initial_params: Value::Null,
+            levels: Default::default(),
             card_expansions: Default::default(),
             inferred_sets: Default::default(),
             checked: Default::default(),
@@ -300,6 +304,7 @@ impl<'a> Runtime<'a> {
         self.given = checks.given();
         if let Some(context) = &self.options.context {
             self.resume(context)?;
+            self.call_options(true)?;
         }
         // First definitions take effect at compile time. Replacements
         // and model lists must wait for their own position in the run.

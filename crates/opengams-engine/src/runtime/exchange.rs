@@ -663,6 +663,9 @@ impl Runtime<'_> {
             if f.domain.is_empty() && dim != 0 {
                 f.domain = vec!["*".into(); dim];
             }
+            if f.equation {
+                f.load(symbol, replace, point);
+            }
             if f.equation
                 && (replace || !f.loaded_type)
                 && !self.models.definitions.contains_key(name)

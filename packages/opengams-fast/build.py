@@ -26,14 +26,17 @@ SHA256 = "09d0f85d61ca8b1caa0b7bcaa02e75a51d11aaa5ff789b9d19637a99db6c56d4"
 # Two faults of HiGHS 1.16.1 with badly scaled integer models. In all other
 # cases the search stays the same, to the last digit.
 PATCHES = [
-    # HiGHS scales the rows of a MIP. An entry can then pass the largest value
-    # that an LP of the user may have. HiGHS rejects its own LP, goes on with
-    # an empty one, and ends with a memory error or a wrong optimum.
+    # HiGHS scales the rows of a MIP. An entry, a row side or a cost can then
+    # pass the largest value that an LP of the user may have. HiGHS rejects its
+    # own LP, goes on with an empty one, and ends with a memory error or a
+    # wrong optimum.
     (
         "highs/mip/HighsLpRelaxation.cpp",
         '  lpsolver.setOptionValue("random_seed", mipsolver.options_mip_->random_seed);\n',
         '  lpsolver.setOptionValue("random_seed", mipsolver.options_mip_->random_seed);\n'
-        '  lpsolver.setOptionValue("large_matrix_value", kHighsInf);\n',
+        '  lpsolver.setOptionValue("large_matrix_value", kHighsInf);\n'
+        '  lpsolver.setOptionValue("infinite_bound", kHighsInf);\n'
+        '  lpsolver.setOptionValue("infinite_cost", kHighsInf);\n',
     ),
     # Rounding can keep this loop from getting on, and it does not look at the
     # time. The row then stays as it is. Usually a few passes per entry do.
@@ -107,7 +110,7 @@ def highs(work):
     (work / "highs").mkdir()
     config = (build / "HConfig.h").read_text(encoding="utf-8")
     # Tells build.rs to test the corrections.
-    config += "\n#define OPENGAMS_CORRECTIONS 1\n"
+    config += "\n#define OPENGAMS_CORRECTIONS 2\n"
     (work / "highs/HConfig.h").write_text(config, encoding="utf-8")
     for lib in ("highs", "highs_extras"):
         filename = f"{lib}.lib" if os.name == "nt" else f"lib{lib}.a"
