@@ -2588,12 +2588,11 @@ impl<'a> Ctx<'a> {
             let col_curv = h_diag[j].abs() * t.scale[j] * t.scale[j];
             let skip = !inward_bound[j]
                 && ((self.x[j].abs() <= 1e-18 * ls.max(1e-12) && d.abs() <= 1e-18 * ls.max(1e-12))
-                    || (xn.abs() <= 1e-2 * d.abs()
-                        && ((decrement <= z_ulp
-                            && ((grad_ulp[j] > 0.
-                                && grad[j].abs()
-                                    <= 1e-12 * (grad_ulp[j] / (64. * f64::EPSILON)))
-                                || decrement <= 1e-10 * curv_scale))
+                    || ((xn.abs() <= 1e-2 * d.abs() || xn.abs() <= 64. * f64::EPSILON)
+                        && ((h_diag[j] > 0.
+                            && 0.5 * h_diag[j] * d * d <= z_ulp
+                            && d.abs() <= 1e-6 * self.row_scale[j].max(1.0))
+                            || (decrement <= z_ulp && decrement <= 1e-10 * curv_scale)
                             || (decrement <= 1e-20 * curv_scale
                                 && (v.up - v.lo).is_finite()
                                 && d.abs() <= 1e-10 * (v.up - v.lo))))
@@ -2609,7 +2608,14 @@ impl<'a> Ctx<'a> {
                                 && (v.up - self.x[j]) <= 1e-4 * bd_ref(v.up))))
                     || (!is_unsettled
                         && (t.linear[k]
-                            || (grad_ulp[j] > 0. && grad[j].abs() <= grad_ulp[j])
+                            || (grad_ulp[j] > 0.
+                                && grad[j].abs() <= grad_ulp[j]
+                                && (xn.abs() <= 1e-2 * d.abs()
+                                    || xn.abs() <= 64. * f64::EPSILON)
+                                && h_diag[j] > 0.
+                                && 0.5 * h_diag[j] * d * d <= z_ulp
+                                && d.abs()
+                                    <= 1e-6 * self.x[j].abs().max(self.row_scale[j]).max(1.0))
                             || (grad[j].abs() <= 1e-11 * denom[j]
                                 && d.abs() <= 1e-12 * t.scale[j].max(self.row_scale[j]))
                             || (grad[j].abs() <= 1e-9 * denom[j]
@@ -2814,9 +2820,15 @@ impl<'a> Ctx<'a> {
         }
         // If gradient cancellation noise (`grad_ulp[j]`) masks `grad[j]` and implies a
         // material Newton uncertainty step `u_step = grad_ulp[j] / H_jj`, verify that
-        // diagonal curvature persists across `x ± u_step` (catches nonlinear cancellation
-        // hiding an asymptote whose float64 gradient rounds to 0).
+        // diagonal curvature persists in [0.5, 2.0]*H_jj across `x ± u_step` and (when `j`
+        // appears only in the explicit objective row) verify via 448-bit MPFR that neither
+        // `x ± 4*u_step` yields strict descent.
         if !graph.quadratic() {
+            let obj_base = self.own_obj.and_then(|(obj_ci, coef)| {
+                let row = self.constrained[obj_ci].1;
+                let r0 = enclosure::original(&row.folded, self.x)?;
+                Some((obj_ci, row, -(self.sign / coef), r0))
+            });
             for (j, pos) in t.columns.iter().enumerate() {
                 let Some(k) = *pos else { continue };
                 if t.linear[k]
@@ -2827,8 +2839,7 @@ impl<'a> Ctx<'a> {
                     continue;
                 }
                 let u_step = grad_ulp[j] / h_diag[j];
-                let ref_s = self.x[j].abs().max(self.row_scale[j]).max(t.scale[j]);
-                if !u_step.is_finite() || u_step <= 1e-7 * ref_s {
+                if !u_step.is_finite() || u_step <= 64. * f64::EPSILON * self.x[j].abs() {
                     continue;
                 }
                 let v = &self.p.cols[j];
@@ -2852,11 +2863,42 @@ impl<'a> Ctx<'a> {
                             break;
                         }
                     }
-                    if !hjj.is_finite() || hjj < 0.1 * h_diag[j] {
+                    if !hjj.is_finite() || hjj < 0.5 * h_diag[j] {
                         return Err(RejectReason::NewtonStepOrAsymptote(format!(
-                            "curvature collapses across gradient-uncertainty step on {}",
+                            "curvature unstable across gradient-uncertainty step on {}",
                             v.name
                         )));
+                    }
+                }
+                if let Some((obj_ci, obj_row, obj_dir, [r0_lo, r0_hi])) = obj_base {
+                    let in_other_row = self
+                        .jac_pat
+                        .iter()
+                        .any(|&[ci, col]| ci as usize != obj_ci && col as usize == j);
+                    if !in_other_row {
+                        let probe_d = (4.0 * u_step).max(4.0 * dx[j].abs());
+                        for side in [1.0f64, -1.0] {
+                            let target = self.x[j] + side * probe_d;
+                            if !target.is_finite() || target < v.lo || target > v.up {
+                                continue;
+                            }
+                            let mut yu = self.x.to_vec();
+                            yu[j] = target;
+                            if let Some([r1_lo, r1_hi]) = enclosure::original(&obj_row.folded, &yu)
+                            {
+                                let strict_descent = if obj_dir > 0. {
+                                    r1_hi < r0_lo
+                                } else {
+                                    r1_lo > r0_hi
+                                };
+                                if strict_descent {
+                                    return Err(RejectReason::NewtonStepOrAsymptote(format!(
+                                        "directed MPFR objective decreases across gradient-uncertainty step on {}",
+                                        v.name
+                                    )));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -4076,5 +4118,70 @@ mod tests {
             certify(&p, &s, &x),
             CertVerdict::BudgetUnfinished(_)
         ));
+
+        // 8. Cancelling quadratics inflating grad_ulp must not bypass a material Newton step.
+        let (p, s) = generated(
+            "variables x, y, z; equation o;
+             o.. z =e= sqr(x - 1) + sqr(y - 1024)
+                 + 35184372088832*sqr(x) - 8796093022208*sqr(2*x);",
+        );
+        let mut x = vec![0.; p.cols.len()];
+        (x[at(&p, "z")], x[at(&p, "x")], x[at(&p, "y")]) = (1.0, 2.0, 1024.0);
+        assert!(matches!(
+            certify(&p, &s, &x),
+            CertVerdict::FeasibleNonoptimal(_)
+        ));
+
+        // 9. Unbounded zero-minima across tiny off-zero residuals must remain Certified.
+        type ZeroCase = (&'static str, fn(f64) -> f64);
+        let zero_cases: &[ZeroCase] = &[
+            ("sqrt(1 + sqr(x))", |v| (1.0 + v * v).sqrt()),
+            ("exp(x) - x", |v| v.exp() - v),
+            ("exp(x) + exp(-x)", |v| v.exp() + (-v).exp()),
+            ("log(1 + exp(x)) - 0.5*x", |v| {
+                (1.0 + v.exp()).ln() - 0.5 * v
+            }),
+            ("power(2, -20)*(exp(x) - x)", |v| {
+                2f64.powi(-20) * (v.exp() - v)
+            }),
+        ];
+        for &(expr, eval_z) in zero_cases {
+            let (p, s) = generated(&format!("variables x, z; equation o; o.. z =e= {expr};"));
+            for &xv in &[-5.55e-17_f64, 3e-12, -2e-9, 1e-8] {
+                let mut x = vec![0.; p.cols.len()];
+                (x[at(&p, "z")], x[at(&p, "x")]) = (eval_z(xv), xv);
+                assert!(
+                    matches!(certify(&p, &s, &x), CertVerdict::Certified(_)),
+                    "{expr} at {xv:e}"
+                );
+            }
+        }
+        let (p, s) =
+            generated("variables x, y, z; equation o; o.. z =e= 1000*(exp(x) - x) + sqr(y - 1e3);");
+        for &xv in &[-5.55e-17_f64, 3e-12, -2e-9, 1e-8] {
+            let mut x = vec![0.; p.cols.len()];
+            (x[at(&p, "z")], x[at(&p, "x")], x[at(&p, "y")]) = (1000.0 * (xv.exp() - xv), xv, 1e3);
+            assert!(
+                matches!(certify(&p, &s, &x), CertVerdict::Certified(_)),
+                "1000*(exp(x)-x)+sqr(y-1e3) at {xv:e}"
+            );
+        }
+
+        // 10. Nonlinear-cancellation asymptote window 1e8 + 28.0..30.0 must be rejected.
+        let (p, s) = generated(
+            "variables x, z; equation o;
+             o.. z =e= exp(-(x - 1e8)) + sqr(x - 1e8) - sqr(x - 1e8);",
+        );
+        for step in 280..=300 {
+            let off = f64::from(step) / 10.0;
+            let xv = 1e8 + off;
+            assert!(
+                matches!(
+                    certify(&p, &s, &[(-off).exp(), xv]),
+                    CertVerdict::FeasibleNonoptimal(_)
+                ),
+                "nonlinear-cancel asymptote at 1e8+{off:.1}"
+            );
+        }
     }
 }

@@ -127,14 +127,32 @@ fn nlp_certification_counterexamples() {
                 "asymptote+cancel 1e8+{off} ({solver}): {s}"
             );
         }
+        // Nonlinear cancelling asymptote window (1e8 + 25.75..26.25 and 0..40).
+        for off in [0.0, 25.75, 26.0, 26.25, 28.5, 29.0, 33.0, 40.0] {
+            let s = run_nlp(&format!(
+                "variables x, z; x.l = 1e8 + {off}; equation o;
+                 o.. z =e= exp(-(x - 1e8)) + sqr(x - 1e8) - sqr(x - 1e8);
+                 model m /all/; option nlp = {solver}; solve m using nlp min z;"
+            ));
+            let ms = s["model_status"].as_i64().unwrap();
+            assert!(
+                !matches!(ms, 1 | 2),
+                "asymptote+sqrcancel 1e8+{off} ({solver}): {s}"
+            );
+        }
     }
 
-    // 1b. Valid smooth minima at x* = 0 across 16 starts must confirm 2/1 with both solvers.
-    for (expr, want_z) in [("exp(x) - x", 1.0), ("exp(x) + exp(-x)", 2.0)] {
+    // 1b. Valid smooth unbounded minima at x* = 0 must confirm 2/1 with both solvers.
+    for (expr, want_z) in [
+        ("exp(x) - x", 1.0),
+        ("exp(x) + exp(-x)", 2.0),
+        ("sqrt(1 + sqr(x))", 1.0),
+        ("power(2, -20)*(exp(x) - x)", 2f64.powi(-20)),
+    ] {
         for solver in ["ipopt", "auglag"] {
             for start in [
-                -50.0, -20.0, -10.0, -5.0, -1.0, -0.1, -1e-6, 0.0, 1e-6, 0.1, 1.0, 5.0, 10.0, 20.0,
-                50.0, 100.0,
+                -50.0, -20.0, -10.0, -5.0, -1.0, -0.5, -0.1, -1e-6, 0.0, 1e-6, 0.1, 0.5, 1.0, 5.0,
+                10.0, 20.0, 50.0, 100.0,
             ] {
                 let s = run_nlp(&format!(
                     "variables x, z; x.l = {start}; equation o; o.. z =e= {expr};
@@ -143,6 +161,20 @@ fn nlp_certification_counterexamples() {
                 assert_eq!(s["model_status"], 2, "{expr} start={start} ({solver}): {s}");
                 assert!((s["objective"].as_f64().unwrap() - want_z).abs() < 1e-6);
             }
+        }
+    }
+    for solver in ["ipopt", "auglag"] {
+        for start in [-10.0, -1.0, -0.5, -0.1, 0.1, 0.5, 1.0, 10.0] {
+            let s = run_nlp(&format!(
+                "variables x, y, z; x.l = {start}; y.l = 1e3; equation o;
+                 o.. z =e= 1000*(exp(x) - x) + sqr(y - 1e3);
+                 model m /all/; option nlp = {solver}; solve m using nlp min z;"
+            ));
+            assert_eq!(
+                s["model_status"], 2,
+                "1000*(exp(x)-x)+sqr(y-1e3) start={start} ({solver}): {s}"
+            );
+            assert!((s["objective"].as_f64().unwrap() - 1000.0).abs() < 1e-4);
         }
     }
 
