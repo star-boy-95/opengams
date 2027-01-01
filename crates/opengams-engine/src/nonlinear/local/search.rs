@@ -6,6 +6,9 @@ use super::{Candidate, Diagnostic, Face, Primal, Problem, Result, System, TOL, u
 use opengams_native::dense;
 use std::f64::consts::SQRT_2;
 
+/// How often a way down may begin at a step that is a million times shorter.
+const NEARER: usize = 2;
+
 /// Rounds in which a unit can follow from that of another column.
 const UNITS: usize = 3;
 /// Common steps of all columns that show how far a row moves.
@@ -342,14 +345,19 @@ impl System {
             .ok_or_else(|| Diagnostic::gap(self.line, "no objective for descent check"))?;
         let x = &c.primal;
         let start = sign * x[j];
-        let allowance = self.leak(c)?
-            + at.values
-                .iter()
-                .zip(&c.multipliers)
-                .zip(&face.equal)
-                .filter_map(|((&v, &m), &e)| e.then_some((v * m).abs()))
-                .sum::<f64>();
+        // What the equations still miss is worth this much.
+        let owed = |values: &[f64]| {
+            let rows = values.iter().zip(&c.multipliers).zip(&face.equal);
+            rows.filter_map(|((&v, &m), &e)| e.then_some((v * m).abs()))
+                .sum::<f64>()
+        };
+        let allowance = self.leak(c)? + owed(&at.values);
         let gain = TOL + if modes.lenient { allowance } else { 0. };
+        // A gain that the equations still owe is none.
+        let better = |s: &mut Self, y: &Vec<f64>| {
+            let won = start - sign * y[j] - gain;
+            won > 0. && s.residuals(y).is_ok_and(|v| won > owed(&v)) && s.primal(p, y).is_ok()
+        };
         let noise = 1e-9_f64.max(2. * ulp(start));
         // Beside a large objective a small gain does not count for all callers.
         // The way down goes on until it does.
@@ -384,7 +392,7 @@ impl System {
                             }
                             break;
                         }
-                        if value < previous && start - value > gain && self.primal(p, &y).is_ok() {
+                        if value < previous && better(self, &y) {
                             best = Some(y.clone());
                         }
                         previous = previous.min(value);
@@ -404,12 +412,46 @@ impl System {
                         for i in 1..16 {
                             let step = side * 2f64.powf(power as f64 - i as f64 / 8.);
                             if let Some(y) = attempt(self, step, path)?
-                                && start - sign * y[j] > gain
-                                && self.primal(p, &y).is_ok()
+                                && better(self, &y)
                             {
                                 best = Some(y);
                                 break;
                             }
+                        }
+                    }
+                    // In other units the first step can already lead past a rise.
+                    // Then the point is no saddle, at least not on this way.
+                    if best.is_some() && !modes.lower {
+                        let usual = |(v, x): (&f64, &f64)| v.abs() / x.abs().max(1.);
+                        let length = d.iter().zip(x).map(usual).fold(1., f64::max);
+                        let mut first = -20 - length.log2().floor().min(60.) as i32;
+                        for _ in 0..NEARER {
+                            let y = attempt(self, side * 2f64.powi(first), path)?;
+                            if y.is_none_or(|y| start - sign * y[j] <= noise) {
+                                break;
+                            }
+                            first -= 20;
+                        }
+                        let mut previous = start + allowance;
+                        for power in first..-20 {
+                            let Some(y) = attempt(self, side * 2f64.powi(power), path)? else {
+                                continue;
+                            };
+                            if better(self, &y) {
+                                break;
+                            }
+                            let value = sign * y[j];
+                            // What the way back to the equations left is no rise.
+                            if value > previous + noise
+                                && self
+                                    .residuals(&y)
+                                    .is_ok_and(|v| value > previous + noise + owed(&v))
+                            {
+                                best = None;
+                                complete = true;
+                                break;
+                            }
+                            previous = previous.min(value);
                         }
                     }
                     if best.is_some() {
@@ -505,6 +547,48 @@ mod tests {
             ));
             assert!((model, solve) != (2, 1) || z < -0.99, "{row}: {z}");
         }
+    }
+
+    #[test]
+    fn a_step_in_large_units_does_not_jump_over_a_rise() {
+        // The bounds of y say that x could go far. Beside the minimum at
+        // 0.366 the objective rises by 0.35, and then falls without end.
+        let (model, solve, z) = solved(
+            "variables z,x,y; equations o,e;
+             o.. z =e= 3*sqr(x) - 2*x - power(x,4); e.. y =e= 1e-6*x;
+             x.l=0.3; y.lo=-1e12; y.up=1e12;
+             model m/all/; solve m using nlp min z;",
+        );
+        assert!(
+            (model, solve) == (2, 1) && (z + 0.348076211).abs() < 1e-8,
+            "{z}"
+        );
+        // In units of 1e-6 that first step is as long as the range of a column.
+        let (model, solve, z) = solved(
+            "variables z,a,b,c,y; equations o,e,g,h;
+             o.. z =e= 7/3*power(a/1e-6,3) + (c/1e-6)*(y/1e-6)*(b/1e-6)
+                     + (y/1e-6)*(a/1e-6) + 2*sqr(b/1e-6) + 0.5*sqr(c/1e-6)
+                     + 0.5*sqr(a/1e-6) + 0.5*(y/1e-6);
+             e.. y/1e-6 =e= 2*sqr(a/1e-6) + 7*(c/1e-6)*(b/1e-6)*(a/1e-6);
+             g.. 0.8*(y/1e-6)*(b/1e-6) - 9*sqr(y/1e-6) =l= 0;
+             h.. -0.08*(c/1e-6) =l= 0.5;
+             a.lo=-1e-6; b.lo=-1e-3; b.up=1e-3; c.lo=-1e-6; a.l=0; b.l=0; c.l=0;
+             option nlp=auglag; model m/all/; solve m using nlp min z;",
+        );
+        assert!((model, solve) == (2, 1) && z.abs() < 1e-8, "{z}");
+    }
+
+    #[test]
+    fn a_gain_that_an_equation_owes_is_none() {
+        // At a price of 3e7 a miss of 6e-14 in e is worth 2e-6.
+        let (model, solve, z) = solved(
+            "variables z,a,b,c,y; equations o,e;
+             o.. z =e= -0.04*(b/1e-7)*(a/1e-7) + 0.5*sqr(a/1e-7) + sqr(b/1e-7) + 3*(y/1e-7);
+             e.. y/1e-7 =e= 0.05*power(c/1e-7,3) - 0.09*sqr(b/1e-7);
+             a.lo=-1e-7; a.up=2e-7; c.lo=-1e-7; y.up=2e-7;
+             model m/all/; solve m using nlp min z;",
+        );
+        assert!((model, solve) == (2, 1) && (z + 0.15).abs() < 1e-6, "{z}");
     }
 
     #[test]
