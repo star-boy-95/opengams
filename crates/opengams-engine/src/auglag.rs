@@ -37,7 +37,6 @@ use stationarity::Movement;
 pub(crate) use stationarity::least_squares;
 use units::{Coordinates, Point};
 pub(crate) use units::{ObjectiveScale, ObjectiveUnits, Sizes, change_units};
-pub(crate) use verify::{supports as verify_supports, unchanged as verify_unchanged};
 
 pub(crate) struct Clock {
     started: Instant,

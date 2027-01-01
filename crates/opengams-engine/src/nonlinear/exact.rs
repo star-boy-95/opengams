@@ -2330,65 +2330,6 @@ fn is_sharp(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> bool {
         && stated(p, s, &c.primal)
 }
 
-/// Whether an optimum of the presolved model is one of the model itself.
-/// Presolve has proven that only some levels matter together, and holds one
-/// of each such group. So these stay where they are, and every other direction
-/// has to lead up. That the reduced search ended is no evidence: where exp(-x)
-/// is rounded to 0, every slope of it is 0 as well. So Newton's method has to
-/// stay beside the point, too. It does not take an asymptote for an optimum,
-/// unless rounding hides it.
-pub(super) fn unreduced(
-    p: &Problem,
-    s: &Solve,
-    claim: &Solution,
-    held: impl Iterator<Item = usize>,
-    seconds: f64,
-) -> bool {
-    let started = crate::clock::Instant::now();
-    let mut q = p.clone();
-    for j in held {
-        (q.cols[j].lo, q.cols[j].up) = (claim.primal[j], claim.primal[j]);
-    }
-    let close = |(a, b): (&f64, &f64)| (a - b).abs() <= super::TOL * a.abs().max(b.abs()).max(1.);
-    all_count(&q, s, claim)
-        && beside(&q, s, claim, seconds).is_some_and(|found| {
-            found.candidate.primal.iter().zip(&claim.primal).all(close)
-                && !falls_short(&q, s, &found.candidate)
-                && is_sharp(&q, s, claim, seconds - started.elapsed().as_secs_f64())
-        })
-}
-
-/// Whether every free column that enters a priced row other than linearly has
-/// curvature that counts beside the largest term of the objective, when the
-/// column moves by its own size. What is less than rounding proves nothing.
-fn all_count(p: &Problem, s: &Solve, claim: &Solution) -> bool {
-    let c = local::reported(p, s, claim);
-    let Ok(mut system) = System::new(p, s) else {
-        return false;
-    };
-    let pattern = system.problem.hessian.clone();
-    let mut weight = vec![0.; pattern.len()];
-    if !(system.graph).hessian(&c.primal, &c.multipliers, &mut weight) {
-        return false;
-    }
-    let size = |j: i32| c.primal[j as usize].abs().max(1.);
-    for (w, &[i, j]) in weight.iter_mut().zip(&pattern) {
-        *w = w.abs() * size(i) * size(j);
-    }
-    let least = EQUAL * weight.iter().fold(c.primal[0].abs(), |a, w| a.max(*w));
-    let free = |j: i32| p.cols[j as usize].lo < p.cols[j as usize].up;
-    let mut hidden = vec![false; p.cols.len()];
-    for &j in pattern.iter().flatten() {
-        hidden[j as usize] = free(j);
-    }
-    for (at, _) in pattern.iter().zip(&weight).filter(|(_, w)| **w > least) {
-        at.iter().for_each(|&j| hidden[j as usize] = false);
-    }
-    let rows = p.rows.iter().filter(|r| r.sense != "n");
-    let mut priced = rows.zip(&c.multipliers).filter(|(_, m)| **m != 0.);
-    priced.all(|(r, _)| r.affine.is_some() || !r.columns().any(|j| hidden[j]))
-}
-
 /// The same right after the first search, for quantities far from 1 as
 /// written. Every direction seems flat there, and the usual search for a
 /// saddle tries them all until the time is over. A point only counts if it is

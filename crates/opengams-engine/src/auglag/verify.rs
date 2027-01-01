@@ -129,7 +129,7 @@ pub(super) fn strictly(p: &Problem, x: &[f64]) -> Option<bool> {
     Some(true)
 }
 
-pub(crate) fn supports(p: &Problem, x: &[f64]) -> bool {
+pub(super) fn supports(p: &Problem, x: &[f64]) -> bool {
     let Some(rows) = p
         .rows
         .iter()
@@ -189,7 +189,7 @@ fn disagreement(p: &Problem, r: &Row, x: &[f64], tolerance: f64, local: bool) ->
 /// Agreement at a single point cannot spot a lost curvature or derivative.
 /// Check affine coefficients using exact arithmetic. For a changed tree,
 /// expand the original and the folded expression independently.
-pub(crate) fn unchanged(p: &Problem, x: &[f64], local: bool, line: usize) -> Result<bool> {
+pub(super) fn unchanged(p: &Problem, x: &[f64], local: bool, line: usize) -> Result<bool> {
     if p.rows.iter().all(|r| r.affine.is_some()) {
         return proof::changed(p, x).map(|changed| !changed);
     }

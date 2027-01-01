@@ -12,7 +12,6 @@ mod exact;
 pub(crate) mod level;
 mod local;
 pub(crate) mod newton;
-pub(crate) mod presolve;
 mod primal;
 pub(crate) mod redefined;
 mod restart;
@@ -933,102 +932,10 @@ fn undefined_free_row(p: &Problem, x: &[f64]) -> bool {
 /// How often the built-in solver goes on from a better point than its own.
 const RESTARTS: usize = 4;
 
-/// Verify a postsolved candidate on the original, unreduced problem `p`. The
-/// verdict of the reduced search does not count: the point has to be feasible
-/// and a strict optimum here, except along what presolve has proven to have
-/// no effect.
-fn verify_presolved(
-    p: &Problem,
-    s: &Solve,
-    pr: &presolve::Presolve,
-    restored: &mut Solution,
-    seconds: f64,
-) -> Result<bool> {
-    let x = &restored.primal;
-    let ok = restored.model_status == 2
-        && restored.solve_status == 1
-        && x.len() == p.cols.len()
-        && x.iter().all(|v| v.is_finite())
-        && !undefined_free_row(p, x)
-        && crate::auglag::verify_supports(p, x)
-        && decided(crate::auglag::verify_unchanged(p, x, true, s.line))? == Some(true)
-        && quadratic::supports(p, restored)
-        && (!ipopt::available() || decided(as_written(p, s, x))? == Some(true))
-        && seconds > 0.
-        && exact::unreduced(
-            p,
-            s,
-            restored,
-            pr.pins.iter().map(|v| v.pinned_col),
-            seconds,
-        );
-    if ok {
-        restored.levels = levels(p, x);
-        restored.objective = restored.objective.map(|_| x[0]);
-    }
-    Ok(ok)
-}
-
-/// Candidate-generation fallback: solve the structurally presolved problem with
-/// remaining budget, postsolve back, and always verify on the original `p`.
-/// The first search keeps its result if that fails, and counts the iterations.
-fn try_presolved(
-    p: &Problem,
-    s: &Solve,
-    pr: &presolve::Presolve,
-    started: Instant,
-    mut first: Solution,
-    mut run_solver: impl FnMut(&Problem) -> Result<Solution>,
-) -> Result<Solution> {
-    let left = || p.options.get("reslim").copied().unwrap_or(60.) - started.elapsed().as_secs_f64();
-    let rem_s = left();
-    let rem_it =
-        p.options.get("iterlim").copied().unwrap_or(100_000.) - f64::from(first.iterations);
-    if rem_s <= 0. || rem_it < 1. {
-        return Ok(first);
-    }
-    let mut reduced = pr.reduced.clone();
-    reduced.options.insert("reslim".into(), rem_s);
-    reduced.options.insert("iterlim".into(), rem_it);
-    let Some(red) = decided(run_solver(&reduced))? else {
-        return Ok(first);
-    };
-    first.iterations = first.iterations.saturating_add(red.iterations);
-    if let Some(mut restored) = pr.postsolve_solution(p, &red)
-        && verify_presolved(p, s, pr, &mut restored, left())?
-    {
-        restored.iterations = first.iterations;
-        return Ok(restored);
-    }
-    Ok(first)
-}
-
-/// Whether a search without a verdict leaves something to a presolved one.
-fn is_open(p: &Problem, found: &Solution) -> bool {
-    !matches!(found.model_status, 1..=5)
-        && found.solve_status != 3
-        && !is_fixed(p)
-        && crate::proof::constant_objective(p).is_none()
-}
-
 /// The built-in solver, where a program asks for it by name or there is no
 /// other. Its search cannot tell a table it did not balance from one without
 /// a solution, and it may end at a saddle of several variables.
 pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
-    let started = Instant::now();
-    let found = solve_auglag_core(p, s)?;
-    if is_open(p, &found) {
-        let pr = presolve::Presolve::extract(p, true);
-        let orig_n = p.rows.iter().filter(|r| r.sense != "n").count();
-        let red_n = pr.reduced.rows.iter().filter(|r| r.sense != "n").count();
-        if !pr.is_empty() && (!pr.pins.is_empty() || orig_n <= 1 || red_n > 1) {
-            return try_presolved(p, s, &pr, started, found, |q| solve_auglag_core(q, s));
-        }
-    }
-    Ok(found)
-}
-
-fn solve_auglag_core(p: &Problem, s: &Solve) -> Result<Solution> {
     let started = Instant::now();
     let limit = p.options.get("reslim").copied().unwrap_or(60.);
     let steps = p.options.get("iterlim").copied().unwrap_or(100_000.);
@@ -1216,6 +1123,7 @@ pub fn solve(
     second: Second,
     targets: Option<crate::IpoptTolerances>,
 ) -> Result<Solution> {
+    let automatic = second != Second::Never;
     // IPOPT cannot construct a problem with an empty interval. There
     // is no iterate or objective to write back when this happens.
     if let Some(v) = p.cols.iter().find(|v| v.lo > v.up) {
@@ -1232,26 +1140,6 @@ pub fn solve(
             ..Solution::default()
         });
     }
-    let started = Instant::now();
-    let result = solve_core(p, s, second, targets)?;
-    if s.kind != "cns" && !stops_early(p) && is_open(p, &result) {
-        let pr = presolve::Presolve::extract(p, true);
-        if !pr.is_empty() {
-            return try_presolved(p, s, &pr, started, result, |q| {
-                solve_core(q, s, second, targets)
-            });
-        }
-    }
-    Ok(result)
-}
-
-fn solve_core(
-    p: &Problem,
-    s: &Solve,
-    second: Second,
-    targets: Option<crate::IpoptTolerances>,
-) -> Result<Solution> {
-    let automatic = second != Second::Never;
     let started = Instant::now();
     let limit = p.options.get("reslim").copied().unwrap_or(60.);
     let scaling::Decision {

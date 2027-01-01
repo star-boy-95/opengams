@@ -2,7 +2,7 @@
 //! and structural GAMS objective-chain extraction with bounded objective scaling.
 //!
 //! Used for candidate generation only; every final solution is unscaled and
-//! verified on the original, unreduced problem.
+//! verified on the original problem.
 use super::{
     Attempt, Candidate, Claim, Diagnostic, Problem, Result, Solution, Solve, System, quadratic,
 };
@@ -134,7 +134,7 @@ pub(crate) struct ObjectiveChain {
     pub links: Vec<ObjectiveLink>,
 }
 
-pub(crate) fn row_linear_coef(r: &Row, col: usize) -> Option<f64> {
+fn row_linear_coef(r: &Row, col: usize) -> Option<f64> {
     if r.sense != "e" || r.pair.is_some() {
         return None;
     }
@@ -154,7 +154,7 @@ pub(crate) fn row_linear_coef(r: &Row, col: usize) -> Option<f64> {
     Some(coef)
 }
 
-pub(crate) fn blocked_sets(p: &Problem) -> (BTreeSet<usize>, BTreeSet<usize>) {
+fn blocked_sets(p: &Problem) -> (BTreeSet<usize>, BTreeSet<usize>) {
     let mut b_rows = BTreeSet::new();
     let mut b_cols = BTreeSet::new();
     for (i, cs) in &p.branches {
@@ -165,7 +165,7 @@ pub(crate) fn blocked_sets(p: &Problem) -> (BTreeSet<usize>, BTreeSet<usize>) {
     (b_rows, b_cols)
 }
 
-pub(crate) fn row_all_cols(r: &Row) -> BTreeSet<usize> {
+fn row_all_cols(r: &Row) -> BTreeSet<usize> {
     let mut cols: BTreeSet<_> = r.columns().collect();
     for &op in &r.expression {
         if let Step::Column(j) = op {
@@ -175,7 +175,7 @@ pub(crate) fn row_all_cols(r: &Row) -> BTreeSet<usize> {
     cols
 }
 
-pub(crate) fn col_incidence(p: &Problem) -> Vec<Vec<usize>> {
+fn col_incidence(p: &Problem) -> Vec<Vec<usize>> {
     let mut col_rows = vec![Vec::new(); p.cols.len()];
     for (i, r) in p.rows.iter().enumerate() {
         for j in row_all_cols(r) {
@@ -188,13 +188,10 @@ pub(crate) fn col_incidence(p: &Problem) -> Vec<Vec<usize>> {
 }
 
 impl ObjectiveChain {
-    pub(crate) fn extract(p: &Problem, require_free_root: bool) -> Option<Self> {
+    pub(crate) fn extract(p: &Problem) -> Option<Self> {
         let root = p.cols.first()?;
         let (b_rows, blocked) = blocked_sets(p);
-        if root.integer
-            || blocked.contains(&0)
-            || (require_free_root && (root.lo.is_finite() || root.up.is_finite()))
-        {
+        if root.integer || blocked.contains(&0) {
             return None;
         }
         let col_rows = col_incidence(p);
@@ -424,9 +421,7 @@ impl ProblemScale {
             return None;
         }
         let (rs, cs) = ruiz_equilibrate_jacobian(p.rows.len(), p.cols.len(), entries, RUIZ_PASSES);
-        let chain = has_objective
-            .then(|| ObjectiveChain::extract(p, false))
-            .flatten();
+        let chain = has_objective.then(|| ObjectiveChain::extract(p)).flatten();
         let obj = chain.as_ref().map_or(1., |c| c.bounded_factor(p, x));
         Self::from_units(p, cs, rs, obj, chain.as_ref(), has_objective)
     }
@@ -471,30 +466,6 @@ impl ProblemScale {
 
     pub(crate) fn unscale_primal(&self, x: &[f64]) -> Option<Vec<f64>> {
         Self::map_vec(x, &self.col_units, |u| u)
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn scale_duals(&self, d: &[f64], r: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
-        let s = self.obj_scale;
-        Some((
-            Self::map_vec(d, &self.row_scales, |rs| s / rs)?,
-            Self::map_vec(r, &self.col_units, |u| s * u)?,
-        ))
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn unscale(
-        &self,
-        p: &[f64],
-        d: &[f64],
-        r: &[f64],
-    ) -> Option<(Vec<f64>, Vec<f64>, Vec<f64>)> {
-        let s = self.obj_scale;
-        Some((
-            self.unscale_primal(p)?,
-            Self::map_vec(d, &self.row_scales, |rs| rs / s)?,
-            Self::map_vec(r, &self.col_units, |u| 1. / (s * u))?,
-        ))
     }
 
     pub(crate) fn unscale_candidate(&self, p: &Problem, c: &Candidate) -> Option<Candidate> {
@@ -813,6 +784,19 @@ mod tests {
         assert_eq!(solve["solve_status"], 4);
     }
 
+    /// A point with the same reduced costs at both bounds.
+    fn candidate(primal: &[f64], multipliers: &[f64], reduced: &[f64]) -> super::Candidate {
+        super::Candidate {
+            status: 0,
+            primal: primal.to_vec(),
+            lower_dual: reduced.to_vec(),
+            upper_dual: reduced.to_vec(),
+            multipliers: multipliers.to_vec(),
+            iterations: 0,
+            regularization: 0.,
+        }
+    }
+
     #[test]
     fn power_of_two_scaling_round_trips_bits_without_mantissa_distortion() {
         use super::{ObjectiveChain, ProblemScale, is_power_of_two, pow2, radix2};
@@ -830,7 +814,7 @@ mod tests {
              o.. z=e=sqr(x-1.5)+0.375*y; c1.. 3.141592653589793*x+2.718281828459045*y=e=1.4142135623730951;
              c2.. x-0.3*y=l=5.2;",
         );
-        let chain = ObjectiveChain::extract(&p, true).unwrap();
+        let chain = ObjectiveChain::extract(&p).unwrap();
         let u = vec![1., pow2(19).unwrap(), pow2(-17).unwrap()];
         let r = vec![1., pow2(-11).unwrap(), pow2(13).unwrap()];
         let sc = ProblemScale::from_units(&p, u, r, pow2(20).unwrap(), Some(&chain), true).unwrap();
@@ -846,14 +830,20 @@ mod tests {
                 .all(|(&j, &c)| (c.to_bits() & mask) == (t1[&j].to_bits() & mask))
         );
         let ps = sc.scale_primal(&primal).unwrap();
-        let (ds, rs) = sc.scale_duals(&duals, &red).unwrap();
-        let (pb, db, rb) = sc.unscale(&ps, &ds, &rs).unwrap();
-        for (a, b) in primal
-            .iter()
-            .chain(&duals)
-            .chain(&red)
-            .zip(pb.iter().chain(&db).chain(&rb))
-        {
+        let to = |v: &[f64], units: &[f64], f: fn(f64, f64) -> f64| -> Vec<f64> {
+            let each = v.iter().zip(units);
+            each.map(|(v, &s)| v * f(sc.obj_scale, s)).collect()
+        };
+        let ds = to(&duals, &sc.row_scales, |s, r| s / r);
+        let rs = to(&red, &sc.col_units, |s, u| s * u);
+        let back = sc.unscale_candidate(&p, &candidate(&ps, &ds, &rs)).unwrap();
+        for (a, b) in primal.iter().chain(&duals).chain(&red).chain(&red).zip(
+            back.primal
+                .iter()
+                .chain(&back.multipliers)
+                .chain(&back.lower_dual)
+                .chain(&back.upper_dual),
+        ) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
     }
@@ -901,13 +891,13 @@ mod tests {
         let (p, _) = crate::nonlinear::tests::generated(
             "variables z,w,x; x.l=1; equations f,h; f.. z=e=w; h.. w=e=1e6+1e-18*sqr(x);",
         );
-        let chain = ObjectiveChain::extract(&p, true).unwrap();
+        let chain = ObjectiveChain::extract(&p).unwrap();
         let x: Vec<_> = p.cols.iter().map(|c| c.initial).collect();
         assert_eq!((chain.links.len(), chain.links[0].col), (2, 0));
         assert_eq!(chain.bounded_factor(&p, &x), 1.);
         let bad =
             crate::nonlinear::tests::generated("variables z,x; equation f; f.. sqr(z)=e=x;").0;
-        assert!(ObjectiveChain::extract(&bad, true).is_none());
+        assert!(ObjectiveChain::extract(&bad).is_none());
     }
 
     #[test]
@@ -1056,10 +1046,13 @@ mod tests {
         let scale = make(&p, 300, -300).unwrap();
         let tiny = above(two(-750));
         assert!(scale.scale_primal(&[0., tiny, 0.]).is_none());
-        assert!(scale.scale_duals(&[0., tiny], &[0.; 3]).is_some());
-        assert!(scale.scale_duals(&[0., two(800)], &[0.; 3]).is_none());
-        assert!(scale.unscale(&[0.; 3], &[0., tiny], &[0.; 3]).is_none());
-        assert!(scale.unscale(&[0.; 3], &[0.; 2], &[0., tiny, 0.]).is_none());
+        let returns = |multiplier: f64, reduced: f64| {
+            let c = candidate(&[0.; 3], &[0., multiplier], &[0., reduced, 0.]);
+            scale.unscale_candidate(&p, &c).is_some()
+        };
+        assert!(returns(two(-700), two(-700)));
+        assert!(!returns(tiny, 0.));
+        assert!(!returns(0., tiny));
         let back = make(&p, -300, 0).unwrap();
         assert!(back.unscale_primal(&[0., tiny, 0.]).is_none());
     }
