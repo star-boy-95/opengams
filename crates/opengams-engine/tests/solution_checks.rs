@@ -97,7 +97,8 @@ fn nlp_certification_counterexamples() {
         return;
     }
 
-    // 1. Live v0.8.0 bug: asymptote without minimum (both IPOPT and auglag).
+    // 1. Live v0.8.0 bug: asymptote without minimum (both IPOPT and auglag),
+    //    plus coupled asymptote+quartic and canceling-additive-term variants.
     for solver in ["ipopt", "auglag"] {
         let s = run_nlp(&format!(
             "variables x, z; x.l = 1e8; equation o; o.. z =e= exp(-(x - 1e8));
@@ -105,6 +106,22 @@ fn nlp_certification_counterexamples() {
         ));
         let ms = s["model_status"].as_i64().unwrap();
         assert!(!matches!(ms, 1 | 2), "asymptote ({solver}): {s}");
+
+        let s = run_nlp(&format!(
+            "variables x, y, z; x.l = 1e4; y.l = 1; equation o;
+             o.. z =e= 1e-5*exp(-(x - 1e4)) + power(y - 3, 4);
+             model m /all/; option nlp = {solver}; solve m using nlp min z;"
+        ));
+        let ms = s["model_status"].as_i64().unwrap();
+        assert!(!matches!(ms, 1 | 2), "asymptote+quartic ({solver}): {s}");
+
+        let s = run_nlp(&format!(
+            "variables x, z; x.l = 1e8; equation o;
+             o.. z =e= exp(-(x - 1e8)) + (x - 1e8) - (x - 1e8);
+             model m /all/; option nlp = {solver}; solve m using nlp min z;"
+        ));
+        let ms = s["model_status"].as_i64().unwrap();
+        assert!(!matches!(ms, 1 | 2), "asymptote+cancel ({solver}): {s}");
     }
 
     // 2. Smooth non-minimizer: min y - x + a^2*x + a*x^2 + x^3 s.t. y - x = 1, a = 2^-24.
