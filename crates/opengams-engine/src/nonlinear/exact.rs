@@ -2561,6 +2561,63 @@ fn withheld(p: &Problem, s: &Solve, first: Solution, last: bool, seconds: f64) -
     first
 }
 
+/// The optimum beside a point at which some levels are only one split of
+/// their sum. Every other split is as good, so no check finds them strictly
+/// best. That only the others have to be, with these held where they are.
+pub(super) fn from_split(
+    p: &Problem,
+    s: &Solve,
+    first: &Solution,
+    x: Vec<f64>,
+    held: &[usize],
+    seconds: f64,
+) -> Option<Solution> {
+    let started = std::time::Instant::now();
+    let left = || (seconds - started.elapsed().as_secs_f64()).max(0.);
+    if crate::proof::constant_objective(p).is_some() || seconds <= 0. {
+        return None;
+    }
+    let mut q = p.clone();
+    for &j in held {
+        (q.cols[j].lo, q.cols[j].up) = (x[j], x[j]);
+    }
+    let agrees = |mut c: Candidate, iterations: i32| {
+        if falls_short(p, s, &c) {
+            return None;
+        }
+        let asked = |strict: bool| Asked {
+            brief: false,
+            strict,
+            moved: false,
+        };
+        checked(&q, s, copy(&c), asked(true), left())?;
+        for &j in held {
+            (c.lower_dual[j], c.upper_dual[j]) = (0., 0.);
+        }
+        let (c, levels) = checked(p, s, c, asked(false), left())?;
+        let better = super::solution(p, s, c, (2, 1), levels, iterations).ok()?;
+        holds(p, &better).then_some(better)
+    };
+    // The prices of the search can be right, although its point is none.
+    let priced = (first.reduced.len(), first.duals.len()) == (p.cols.len(), p.rows.len());
+    if priced
+        && let Some(found) = {
+            let mut c = local::reported(p, s, first);
+            c.primal.clone_from(&x);
+            agrees(c, first.iterations)
+        }
+    {
+        return Some(found);
+    }
+    let claim = Solution {
+        primal: x,
+        iterations: first.iterations,
+        ..Default::default()
+    };
+    let found = beside(&q, s, &claim, left())?;
+    agrees(found.candidate, found.iterations)
+}
+
 /// The solution at a point whose slopes and curvature alone prove it. The usual
 /// check tries weak directions with IPOPT, which can be missing.
 fn sharp(p: &Problem, s: &Solve, c: Candidate, steps: i32, seconds: f64) -> Option<Solution> {
