@@ -1280,6 +1280,13 @@ class InvertTests(unittest.TestCase):
                 run_gams(data + f"executeTool '{command}';")
             self.assertIn(message, str(caught.exception))
 
+    def test_a_set_of_pairs_counts_as_two_dimensions(self):
+        data = """Set i / a, b /, pair(i,i) / a.a, b.b /; Parameter d(i,i) / a.a 1, b.b 2 /, out(i,i), wide(pair,i) / a.a.a 9 /,
+            m(pair,i) / a.a.a 1, a.a.b 5, b.b.a 2, b.b.b 4 /, none(pair,i);\n"""
+        for command in ("i m out", "i none out", "i d wide"):
+            with self.subTest(command), self.assertRaisesRegex(EvaluationError, "two dimensions"):
+                run_gams(data + f"executeTool.checkErrorLevel 'linalg.invert {command}';")
+
 
 if __name__ == "__main__":
     unittest.main()

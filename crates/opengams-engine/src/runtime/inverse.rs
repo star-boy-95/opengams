@@ -202,7 +202,8 @@ impl Runtime<'_> {
                 quoted(&call.inverse)
             )));
         };
-        if !(p.domain.len() == 2 || p.domain.is_empty() && !p.scalar) {
+        let plain = p.domain.len() == 2 && self.dimension(&p.domain) == 2;
+        if !(plain || p.domain.is_empty() && !p.scalar) {
             return Err(fail(format!(
                 "{} needs two dimensions",
                 quoted(&call.inverse)
@@ -276,7 +277,8 @@ impl Runtime<'_> {
             let matrix = self
                 .params
                 .get(&call.matrix.to_ascii_lowercase())
-                .filter(|p| p.domain.len() == 2 || p.values.keys().all(|k| k.len() == 2))
+                .filter(|p| p.values.keys().all(|k| k.len() == 2))
+                .filter(|p| p.domain.is_empty() || self.dimension(&p.domain) == 2)
                 .ok_or_else(|| not(&call.matrix, "parameter with two dimensions"))?;
             cells.extend(matrix.values.iter().map(|(k, &x)| (k.clone(), x)));
         }
