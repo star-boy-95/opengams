@@ -19,7 +19,7 @@ enum Term {
 /// Prove linearity structurally, even when the start happens to have
 /// derivative zero. The expression with column zero removed can then be
 /// evaluated independently of its initial or reported level.
-pub(super) fn linear_term(steps: &[Step], target: usize) -> Option<f64> {
+pub(crate) fn linear_term(steps: &[Step], target: usize) -> Option<f64> {
     use Term::*;
     let mut stack = Vec::new();
     for &step in steps {

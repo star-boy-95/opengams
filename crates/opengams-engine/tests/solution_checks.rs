@@ -72,3 +72,360 @@ fn no_claim_without_a_proof() {
         }
     }
 }
+
+fn run_nlp(source: &str) -> serde_json::Value {
+    run(&Job {
+        source: source.into(),
+        ..Job::default()
+    })["solves"][0]
+        .clone()
+}
+
+fn col_level(solve: &serde_json::Value, name: &str) -> f64 {
+    let idx = solve["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|c| c[0] == name)
+        .unwrap_or_else(|| panic!("missing column {name}: {solve}"));
+    solve["primal"][idx].as_f64().unwrap()
+}
+
+#[test]
+fn nlp_certification_counterexamples() {
+    if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+        return;
+    }
+
+    // 1. Live v0.8.0 bug: asymptote without minimum (both IPOPT and auglag),
+    //    plus coupled asymptote+quartic and canceling-additive-term variants.
+    for solver in ["ipopt", "auglag"] {
+        let s = run_nlp(&format!(
+            "variables x, z; x.l = 1e8; equation o; o.. z =e= exp(-(x - 1e8));
+             model m /all/; option nlp = {solver}; solve m using nlp min z;"
+        ));
+        let ms = s["model_status"].as_i64().unwrap();
+        assert!(!matches!(ms, 1 | 2), "asymptote ({solver}): {s}");
+
+        let s = run_nlp(&format!(
+            "variables x, y, z; x.l = 1e4; y.l = 1; equation o;
+             o.. z =e= 1e-5*exp(-(x - 1e4)) + power(y - 3, 4);
+             model m /all/; option nlp = {solver}; solve m using nlp min z;"
+        ));
+        let ms = s["model_status"].as_i64().unwrap();
+        assert!(!matches!(ms, 1 | 2), "asymptote+quartic ({solver}): {s}");
+
+        for off in [0, 30, 33, 40] {
+            let s = run_nlp(&format!(
+                "variables x, z; x.l = 1e8 + {off}; equation o;
+                 o.. z =e= exp(-(x - 1e8)) + (x - 1e8) - (x - 1e8);
+                 model m /all/; option nlp = {solver}; solve m using nlp min z;"
+            ));
+            let ms = s["model_status"].as_i64().unwrap();
+            assert!(
+                !matches!(ms, 1 | 2),
+                "asymptote+cancel 1e8+{off} ({solver}): {s}"
+            );
+        }
+        // Nonlinear cancelling asymptote window (1e8 + 25.75..26.25 and 0..40).
+        for off in [0.0, 25.75, 26.0, 26.25, 28.5, 29.0, 33.0, 40.0] {
+            let s = run_nlp(&format!(
+                "variables x, z; x.l = 1e8 + {off}; equation o;
+                 o.. z =e= exp(-(x - 1e8)) + sqr(x - 1e8) - sqr(x - 1e8);
+                 model m /all/; option nlp = {solver}; solve m using nlp min z;"
+            ));
+            let ms = s["model_status"].as_i64().unwrap();
+            assert!(
+                !matches!(ms, 1 | 2),
+                "asymptote+sqrcancel 1e8+{off} ({solver}): {s}"
+            );
+        }
+    }
+
+    // 1b. Valid smooth unbounded minima at x* = 0 must confirm 2/1 with both solvers.
+    for (expr, want_z) in [
+        ("exp(x) - x", 1.0),
+        ("exp(x) + exp(-x)", 2.0),
+        ("sqrt(1 + sqr(x))", 1.0),
+        ("power(2, -20)*(exp(x) - x)", 2f64.powi(-20)),
+    ] {
+        for solver in ["ipopt", "auglag"] {
+            for start in [
+                -50.0, -20.0, -10.0, -5.0, -1.0, -0.5, -0.1, -1e-6, 0.0, 1e-6, 0.1, 0.5, 1.0, 5.0,
+                10.0, 20.0, 50.0, 100.0,
+            ] {
+                let s = run_nlp(&format!(
+                    "variables x, z; x.l = {start}; equation o; o.. z =e= {expr};
+                     model m /all/; option nlp = {solver}; solve m using nlp min z;"
+                ));
+                assert_eq!(s["model_status"], 2, "{expr} start={start} ({solver}): {s}");
+                assert!((s["objective"].as_f64().unwrap() - want_z).abs() < 1e-6);
+            }
+        }
+    }
+    for solver in ["ipopt", "auglag"] {
+        for start in [-10.0, -1.0, -0.5, -0.1, 0.1, 0.5, 1.0, 10.0] {
+            let s = run_nlp(&format!(
+                "variables x, y, z; x.l = {start}; y.l = 1e3; equation o;
+                 o.. z =e= 1000*(exp(x) - x) + sqr(y - 1e3);
+                 model m /all/; option nlp = {solver}; solve m using nlp min z;"
+            ));
+            assert_eq!(
+                s["model_status"], 2,
+                "1000*(exp(x)-x)+sqr(y-1e3) start={start} ({solver}): {s}"
+            );
+            assert!((s["objective"].as_f64().unwrap() - 1000.0).abs() < 1e-4);
+        }
+    }
+
+    // 2. Smooth non-minimizer: min y - x + a^2*x + a*x^2 + x^3 s.t. y - x = 1, a = 2^-24.
+    for solver in ["ipopt", "auglag"] {
+        let s = run_nlp(&format!(
+            "scalar a; a = power(2, -24); variables x, y, z; x.l = 0; y.l = 1;
+             equations o, c;
+             o.. z =e= y - x + sqr(a)*x + a*sqr(x) + power(x, 3);
+             c.. y - x =e= 1;
+             model m /all/; option nlp = {solver}; solve m using nlp min z;"
+        ));
+        let ms = s["model_status"].as_i64().unwrap();
+        assert!(!matches!(ms, 1 | 2), "smooth non-minimizer ({solver}): {s}");
+    }
+
+    // 3. Loose-bound scale trap: min sqr(x - 1e-3), 0 <= x <= 1e6.
+    for solver in ["ipopt", "auglag"] {
+        let s = run_nlp(&format!(
+            "variables x, z; x.lo = 0; x.up = 1e6; x.l = 0; equation o;
+             o.. z =e= sqr(x - 1e-3);
+             model m /all/; option nlp = {solver}; solve m using nlp min z;"
+        ));
+        let ms = s["model_status"].as_i64().unwrap();
+        if CLAIMS.contains(&ms) {
+            assert_eq!(ms, 2, "loose-bound ({solver}): {s}");
+            let x = col_level(&s, "x");
+            assert!((x - 1e-3).abs() < 1e-6, "loose-bound ({solver}): x={x}");
+        }
+    }
+
+    // 4. Tiny-target scale trap: min sqr(x - 1e-9).
+    for solver in ["ipopt", "auglag"] {
+        let s = run_nlp(&format!(
+            "variables x, z; x.l = 0; equation o; o.. z =e= sqr(x - 1e-9);
+             model m /all/; option nlp = {solver}; solve m using nlp min z;"
+        ));
+        let ms = s["model_status"].as_i64().unwrap();
+        if CLAIMS.contains(&ms) {
+            assert_eq!(ms, 2, "tiny-target ({solver}): {s}");
+            let x = col_level(&s, "x");
+            assert!((x - 1e-9).abs() < 1e-11, "tiny-target ({solver}): x={x}");
+        }
+    }
+
+    // 5. Non-smooth kink at x = 0: min sqr(x) + x - abs(x) (true minimum at x = -1).
+    for solver in ["ipopt", "auglag"] {
+        let s = run_nlp(&format!(
+            "variables x, z; x.l = 0; equation o; o.. z =e= sqr(x) + x - abs(x);
+             model m /all/; option dnlp = {solver}; solve m using dnlp min z;"
+        ));
+        let ms = s["model_status"].as_i64().unwrap();
+        if CLAIMS.contains(&ms) {
+            assert_eq!(ms, 2, "kink ({solver}): {s}");
+            let x = col_level(&s, "x");
+            assert!(
+                (x + 1.).abs() < 1e-5,
+                "kink ({solver}) false claim at x={x}"
+            );
+        }
+    }
+
+    // 6. Wrong-sign bound multiplier: min sqr(x) - 1e-12*x, x >= 0 (min at x = 5e-13).
+    for solver in ["ipopt", "auglag"] {
+        let s = run_nlp(&format!(
+            "positive variable x; variable z; x.l = 0; equation o;
+             o.. z =e= sqr(x) - 1e-12*x;
+             model m /all/; option nlp = {solver}; solve m using nlp min z;"
+        ));
+        let ms = s["model_status"].as_i64().unwrap();
+        if CLAIMS.contains(&ms) {
+            assert_eq!(ms, 2, "wrong-sign bound ({solver}): {s}");
+            let x = col_level(&s, "x");
+            assert!(
+                (x - 5e-13).abs() < 1e-14,
+                "wrong-sign bound ({solver}) false claim at x={x}"
+            );
+        }
+    }
+
+    // 7. Cancellation-infeasible pair at 1e11: u - v <= x and u - v >= x + 7.
+    for solver in ["ipopt", "auglag"] {
+        let s = run_nlp(&format!(
+            "variables x, u, v, z; u.lo = 0; v.lo = 0; u.l = 1e11; v.l = 1e11; x.l = 0;
+             equations o, a, b;
+             o.. z =e= sqr(x - 4000000); a.. u - v =l= x; b.. u - v =g= x + 7;
+             model m /all/; option nlp = {solver}; solve m using nlp min z;"
+        ));
+        let ms = s["model_status"].as_i64().unwrap();
+        assert!(
+            !matches!(ms, 1 | 2 | 7),
+            "cancellation-infeasible ({solver}) claimed feasible/optimal: {s}"
+        );
+    }
+
+    // 8. Large-stock carry-forward (valid NLP optimum — must confirm 2/1).
+    let stock = run_nlp(
+        "set t /1*5/; variables s(t), f(t), z; s.fx('1') = 1e12;
+         s.l(t) = 1e12; f.l(t) = 1;
+         equations bal(t), o;
+         bal(t)$(ord(t) < card(t)).. s(t+1) =e= s(t) + f(t);
+         o.. z =e= sum(t, sqr(f(t) - 1));
+         model m /all/; option nlp = ipopt; solve m using nlp min z;",
+    );
+    assert_eq!(stock["model_status"], 2, "large-stock: {stock}");
+    assert!(stock["objective"].as_f64().unwrap().abs() < 1e-8);
+
+    // 9. Isolated singular minimum: min -sqr(x) s.t. sqr(x) = 0.
+    for solver in ["ipopt", "auglag"] {
+        let s = run_nlp(&format!(
+            "variables x, z; x.l = 0; equations o, c;
+             o.. z =e= -sqr(x); c.. sqr(x) =e= 0;
+             model m /all/; option nlp = {solver}; solve m using nlp min z;"
+        ));
+        let ms = s["model_status"].as_i64().unwrap();
+        assert!(
+            !matches!(ms, 4..=6),
+            "isolated singular ({solver}) falsely infeasible: {s}"
+        );
+        if CLAIMS.contains(&ms) {
+            assert_eq!(ms, 2, "isolated singular ({solver}): {s}");
+            assert!(col_level(&s, "x").abs() < 1e-6);
+        }
+    }
+
+    // 10. Historical / #116 cases: ZLB policy in decimals, debt ceiling, coupled scales.
+    let zlb = run_nlp(
+        "scalar u /1e-4/; set t /1*15/; parameter rn(t);
+         rn(t) = u*(1 - 3.5*0.75**(ord(t)-1));
+         variables i(t), x(t), p(t), loss; i.lo(t) = 0;
+         equations is(t), pc(t), obj;
+         is(t).. x(t) =e= x(t+1) - (i(t) - p(t+1) - rn(t));
+         pc(t).. p(t) =e= 0.99*p(t+1) + 0.05*x(t);
+         obj.. loss =e= sum(t, 0.99**(ord(t)-1)*(sqr(p(t)) + 0.05*sqr(x(t))));
+         model m /all/; solve m using nlp min loss;",
+    );
+    assert_eq!(zlb["model_status"], 2, "ZLB decimals: {zlb}");
+
+    let mut debt_losses = Vec::new();
+    for scale in [1.0, 1e4] {
+        let s = run_nlp(&format!(
+            "set t /1*30/; parameter g(t); g(t) = 0.2 + 0.01*0.75**(ord(t)-1);
+             variables tau(t), b(t), loss; equations bud(t), obj, fin;
+             bud(t).. b(t) =e= 1.03/1.02*(b(t-1) + 0.6$(ord(t)=1)) + g(t) - tau(t);
+             fin.. b('30') =l= 0.6; b.up(t) = 0.63; tau.l(t) = 0.2; b.l(t) = 0.6;
+             obj.. loss =e= {scale}*sum(t, 0.9709**(ord(t)-1)
+                 *sqr(tau(t) - tau(t-1) - 0.2$(ord(t)=1)));
+             model m /all/; solve m using nlp min loss;"
+        ));
+        assert_eq!(s["model_status"], 2, "debt ({scale}): {s}");
+        debt_losses.push(s["objective"].as_f64().unwrap() / scale);
+    }
+    assert!((debt_losses[0] - debt_losses[1]).abs() < 1e-8 * debt_losses[0].max(1e-12));
+
+    let chain = run_nlp(
+        "variables z, x, y; equations o, c; x.lo = 1e-12; y.lo = 1e-12;
+         x.l = 1e-9; y.l = 1e9;
+         o.. z =e= sqr(x/1e-9 - 2) + sqr(y/1e9 - 3);
+         c.. x/1e-9 + y/1e9 =e= 5;
+         model m /all/; solve m using nlp min z;",
+    );
+    assert_eq!(chain["model_status"], 2, "coupled chain #116: {chain}");
+    assert!(chain["objective"].as_f64().unwrap().abs() < 1e-8);
+}
+
+#[test]
+fn power_of_two_scaling_and_permutation_metamorphic() {
+    if !opengams_native::nonlinear::available() || !opengams_native::precise::available() {
+        return;
+    }
+    let scales = [2f64.powi(-10), 1.0, 2f64.powi(10)];
+
+    // A. Valid constrained nonlinear optimum under column, row, objective 2^k
+    //    scaling and declaration permutation: no contradictory claims.
+    let mut ref_xy: Option<(f64, f64)> = None;
+    for &cs in &scales {
+        for &rs in &scales {
+            for &os in &scales {
+                for perm in [false, true] {
+                    let decl = if perm {
+                        "positive variables y, x; variable z; equations c, o;"
+                    } else {
+                        "positive variables x, y; variable z; equations o, c;"
+                    };
+                    let s = run_nlp(&format!(
+                        "{decl}
+                         o.. z =e= ({os:.17e})*(sqr(({cs:.17e})*x - 2) + sqr(({cs:.17e})*y - 3) + 0.1*power(({cs:.17e})*x, 4));
+                         c.. ({rs:.17e})*(({cs:.17e})*x + 2*({cs:.17e})*y) =e= ({rs:.17e})*5;
+                         model m /all/; solve m using nlp min z;"
+                    ));
+                    let ms = s["model_status"].as_i64().unwrap();
+                    assert!(
+                        !matches!(ms, 3..=5 | 10),
+                        "contradictory claim (cs={cs}, rs={rs}, os={os}, perm={perm}): {s}"
+                    );
+                    if ms == 2 {
+                        let x = col_level(&s, "x") * cs;
+                        let y = col_level(&s, "y") * cs;
+                        if let Some((rx, ry)) = ref_xy {
+                            assert!(
+                                (x - rx).abs() < 1e-5 && (y - ry).abs() < 1e-5,
+                                "inconsistent optimum: ({x},{y}) vs ({rx},{ry})"
+                            );
+                        } else {
+                            ref_xy = Some((x, y));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(ref_xy.is_some(), "expected at least one confirmed optimum");
+
+    // B. Asymptote counterexample: power-of-2 rescaling never promotes to 2/1.
+    for &os in &scales {
+        for &cs in &[2f64.powi(-6), 1.0, 2f64.powi(6)] {
+            let x0 = 1e8 / cs;
+            let s = run_nlp(&format!(
+                "variables x, z; x.l = {x0:.17e}; equation o;
+                 o.. z =e= ({os:.17e})*exp(-(({cs:.17e})*x - 1e8));
+                 model m /all/; solve m using nlp min z;"
+            ));
+            let ms = s["model_status"].as_i64().unwrap();
+            assert!(
+                !matches!(ms, 1 | 2),
+                "asymptote promoted under 2^k scaling (os={os}, cs={cs}): {s}"
+            );
+        }
+    }
+
+    // C. Smooth non-minimizer: power-of-2 row/obj scaling & permutation never promotes.
+    for &rs in &scales {
+        for &os in &scales {
+            for perm in [false, true] {
+                let decl = if perm {
+                    "variables y, x, z; equations c, o;"
+                } else {
+                    "variables x, y, z; equations o, c;"
+                };
+                let s = run_nlp(&format!(
+                    "scalar a; a = power(2, -24); {decl} x.l = 0; y.l = 1;
+                     o.. z =e= ({os:.17e})*(y - x + sqr(a)*x + a*sqr(x) + power(x, 3));
+                     c.. ({rs:.17e})*(y - x) =e= ({rs:.17e});
+                     model m /all/; solve m using nlp min z;"
+                ));
+                let ms = s["model_status"].as_i64().unwrap();
+                assert!(
+                    !matches!(ms, 1 | 2),
+                    "smooth non-minimizer promoted (rs={rs}, os={os}, perm={perm}): {s}"
+                );
+            }
+        }
+    }
+}

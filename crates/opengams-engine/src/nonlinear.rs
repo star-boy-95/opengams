@@ -2,6 +2,7 @@
 //! units. The solver sees a flat constraint graph, never the source tape.
 mod automatic;
 pub(crate) mod between;
+pub(crate) mod certify;
 mod closest;
 pub(crate) mod complementarity;
 mod constant;
