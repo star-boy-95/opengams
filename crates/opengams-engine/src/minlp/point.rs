@@ -395,7 +395,7 @@ impl Search<'_> {
     /// value are worth there. Its column is free and in no other row, so a
     /// change that small meets the row. The terms do not count: they can
     /// cancel and be far larger than their sum.
-    fn last_digits(&self, value: f64) -> Option<(usize, f64)> {
+    pub(super) fn last_digits(&self, value: f64) -> Option<(usize, f64)> {
         let def = self.definition.as_ref()?;
         Some((def.row, def.factor.abs() * self.rounding(value)))
     }
