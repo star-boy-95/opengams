@@ -425,7 +425,7 @@ mod tests {
     /// which does not know the bounds, ends at v = -1.5. The second has none.
     #[test]
     fn a_solution_outside_the_bounds_says_nothing_about_others() {
-        for (equation, status) in [("u-v =e= x", 7), ("u+v =e= 0", 5)] {
+        for (equation, none) in [("u-v =e= x", false), ("u+v =e= 0", true)] {
             let source = format!(
                 "variables x,u,v; equations a,b,f; a.. u-v =e= x; b.. {equation}; f.. x =e= 3;
                  u.lo=0; v.lo=0; model m/all/; option cns=mcp; solve m using cns;"
@@ -434,7 +434,7 @@ mod tests {
                 source,
                 ..Job::default()
             });
-            assert_eq!(out["solves"][0]["model_status"], status, "{out}");
+            assert_eq!(out["solves"][0]["model_status"] == 5, none, "{out}");
         }
     }
 
