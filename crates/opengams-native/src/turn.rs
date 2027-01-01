@@ -2,8 +2,10 @@
 //! time that a solve waits for its turn is not its own, so a caller with a
 //! time limit can ask for it here.
 use std::cell::{Cell, RefCell};
+#[cfg(any(unix, windows, has_highs, test))]
+use std::sync::LockResult;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LockResult, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 thread_local! {
@@ -65,13 +67,13 @@ impl Turns {
 }
 
 /// A library that a solve has until this is dropped.
-#[cfg(any(unix, windows, test))]
+#[cfg(any(unix, windows, has_highs, test))]
 pub(crate) struct Turn<T> {
     turns: Option<Arc<Turns>>,
     _lock: T,
 }
 
-#[cfg(any(unix, windows, test))]
+#[cfg(any(unix, windows, has_highs, test))]
 impl<T> Drop for Turn<T> {
     fn drop(&mut self) {
         if let Some(turns) = &self.turns {
@@ -85,7 +87,7 @@ impl<T> Drop for Turn<T> {
 }
 
 /// Call `lock`, which waits for a library.
-#[cfg(any(unix, windows, test))]
+#[cfg(any(unix, windows, has_highs, test))]
 pub(crate) fn wait<T>(lock: impl FnOnce() -> LockResult<T>) -> LockResult<Turn<T>> {
     let turns = CURRENT.with_borrow(Clone::clone);
     let start = Instant::now();

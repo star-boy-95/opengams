@@ -248,7 +248,7 @@ fn leaves_open(p: &Problem, x: &[f64]) -> bool {
         return true;
     };
     slopes.retain(|row| !row.is_empty());
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let in_time = || started.elapsed().as_secs_f64() < 5.;
     super::local::null_space(slopes, &free, in_time).is_none_or(|free| !free.is_empty())
 }

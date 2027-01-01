@@ -5,9 +5,9 @@ use std::ops::Add;
 use std::time::Duration;
 
 /// Without a clock on this system, no time passes.
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 type Time = Duration;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
 type Time = std::time::Instant;
 
 /// Like `std::time::Instant`, but each thread has its own time.
@@ -16,9 +16,9 @@ pub(crate) struct Instant(Time, PhantomData<*const ()>);
 
 impl Instant {
     pub fn now() -> Self {
-        #[cfg(target_family = "wasm")]
+        #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
         let now = Duration::ZERO;
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
         let now = std::time::Instant::now();
         #[cfg(feature = "native")]
         let now = now - opengams_native::turn::waited();

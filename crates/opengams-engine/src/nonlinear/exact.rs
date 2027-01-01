@@ -1703,7 +1703,7 @@ impl Report {
 
 /// The optimum next to a point that a solver reports.
 fn beside(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Found> {
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     if claim.primal.len() != p.cols.len() || claim.primal.iter().any(|x| !x.is_finite()) {
         return None;
     }
@@ -1980,7 +1980,7 @@ fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, asked: Asked, seconds: f6
     system.brief = asked.brief;
     // A small level hides the curvature of its column, and then the check
     // below stays open. The numbers as written can prove it for all at once.
-    let until = std::time::Instant::now();
+    let until = crate::clock::Instant::now();
     let late = || until.elapsed().as_secs_f64() > 0.25 * seconds;
     system.convex = !super::shape::convex(&q, &own)
         && crate::proof::curvature::convex_objective(p, s.maximize, late);
@@ -2207,7 +2207,7 @@ pub(super) fn refined(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> 
     if seconds <= 0. {
         return first;
     }
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let left = || seconds - started.elapsed().as_secs_f64();
     let fixed = crate::proof::constant_objective(p);
     if fixed.is_none() && open(&first) {
@@ -2353,7 +2353,7 @@ fn is_sharp(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> bool {
 /// saddle tries them all until the time is over. A point only counts if it is
 /// confirmed in every direction.
 pub(super) fn at_once(p: &Problem, s: &Solve, first: &Solution, seconds: f64) -> Option<Solution> {
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let left = || seconds - started.elapsed().as_secs_f64();
     if !matches!(
         (first.model_status, first.solve_status),
@@ -2400,7 +2400,7 @@ pub(super) fn at_once(p: &Problem, s: &Solve, first: &Solution, seconds: f64) ->
 /// point is no optimum: the better one counts if it is confirmed as written,
 /// and otherwise there is no claim.
 pub(super) fn carried_on(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let left = || seconds - started.elapsed().as_secs_f64();
     let steps = p.options.get("iterlim").copied().unwrap_or(100_000.) - f64::from(first.iterations);
     if !matches!(
@@ -2556,7 +2556,7 @@ pub(super) fn early(p: &Problem, s: &Solve, first: Solution, last: bool, seconds
 /// A point without a claim, often because the units of the model do not
 /// fit the absolute checks. In balanced units it can still be confirmed.
 fn withheld(p: &Problem, s: &Solve, first: Solution, last: bool, seconds: f64) -> Solution {
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let left = || seconds - started.elapsed().as_secs_f64();
     let initial = Solution {
         primal: p.cols.iter().map(|v| v.initial).collect(),
@@ -2594,7 +2594,7 @@ pub(super) fn from_split(
     held: &[usize],
     seconds: f64,
 ) -> Option<Solution> {
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let left = || (seconds - started.elapsed().as_secs_f64()).max(0.);
     let priced = (first.reduced.len(), first.duals.len()) == (p.cols.len(), p.rows.len());
     if !priced || crate::proof::constant_objective(p).is_some() || seconds <= 0. {
@@ -2638,7 +2638,7 @@ fn sharp(p: &Problem, s: &Solve, c: Candidate, steps: i32, seconds: f64) -> Opti
 /// The solution at a point of the search, if every check agrees.
 fn confirmed(p: &Problem, s: &Solve, found: Found, strict: bool, seconds: f64) -> Option<Solution> {
     let iterations = found.iterations;
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let quick = checked(
         p,
         s,
@@ -2913,7 +2913,7 @@ fn falls_short(p: &Problem, s: &Solve, new: &Candidate) -> bool {
 /// The optimum beside the start, if the start was better than the end of the
 /// search. In a tiny unit a solver can stop anywhere, also behind it.
 fn from_start(p: &Problem, s: &Solve, found: &Solution, seconds: f64) -> Option<Solution> {
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let start = plan(p)?;
     let mut end = found.primal.clone();
     defined(p, &mut end);
@@ -2939,7 +2939,7 @@ fn from_start(p: &Problem, s: &Solve, found: &Solution, seconds: f64) -> Option<
 
 /// The exact optimum beside an accepted one, if the check covers it.
 fn nearest(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
-    let started = std::time::Instant::now();
+    let started = crate::clock::Instant::now();
     let left = || seconds - started.elapsed().as_secs_f64();
     // Without an exact optimum beside it, the point stands by itself. In a
     // valley as flat as its slopes are small, both of them rounding as written,
@@ -3601,7 +3601,7 @@ mod tests {
                  k.fx('1') = 24*{unit:e}; c.lo(t) = 1e-4*{unit:e}; c.l(t) = 3*{unit:e}; k.l(t) = 24*{unit:e};
                  Model m/all/; Solve m using nlp maximizing w;"
             );
-            let started = std::time::Instant::now();
+            let started = crate::clock::Instant::now();
             let Some(s) = solve(&source) else { return };
             assert_eq!(s["model_status"], 2, "{unit:e}: {}", s["message"]);
             assert!(started.elapsed().as_secs() < 50, "{unit:e}");

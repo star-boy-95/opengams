@@ -4,7 +4,7 @@ use crate::arithmetic::number;
 use crate::ast::{Expr, Id, Reference};
 use crate::error::{Diagnostic, Result};
 use crate::fields::{Fields, LOWER, UPPER};
-use crate::store::{record, records};
+use crate::store::{first_records, record};
 use serde_json::{Value, json};
 
 pub(super) fn message(line: usize, text: &str) -> Value {
@@ -59,6 +59,8 @@ impl Runtime<'_> {
     }
 
     fn display_symbol(&self, line: usize, r: &Reference) -> Result<Value> {
+        let limit = self.options.display_limit.unwrap_or(usize::MAX);
+        let mut count = 0;
         let name = &r.name;
         let mut label = name.clone();
         if !r.attr.is_empty() {
@@ -70,7 +72,7 @@ impl Runtime<'_> {
         let (kind, data) = if let Some(f) = self.field(name) {
             dim = self.dimension(&f.domain);
             let kind = if f.equation { "EQUATION" } else { "VARIABLE" };
-            let (data, base) = self.display_field(r, f, line)?;
+            let (data, base) = self.display_field(r, f, line, &mut count)?;
             default = base;
             (kind, data)
         } else if let Some(p) = self.params.get(name) {
@@ -78,7 +80,8 @@ impl Runtime<'_> {
             let data = if dim == 0 {
                 number(p.get(&[]))
             } else {
-                Value::Array(records(&self.labels, &p.values))
+                count = p.values.len();
+                Value::Array(first_records(&self.labels, &p.values, limit))
             };
             ("PARAMETER", data)
         } else if !r.attr.is_empty() && self.models.list.contains_key(name) {
@@ -90,11 +93,13 @@ impl Runtime<'_> {
             )
         } else if let Some(s) = self.sets.get(self.root(name)) {
             dim = s.dim;
+            count = s.elements.len();
             (
                 "SET",
                 json!(
                     s.elements
                         .keys()
+                        .take(limit)
                         .map(|k| self.labels.key(k))
                         .collect::<Vec<_>>()
                 ),
@@ -109,12 +114,22 @@ impl Runtime<'_> {
         let mut shown =
             json!({"line":line,"label":label,"kind":kind,"dim":dim,"text":text,"default":default});
         shown["data"] = data;
+        if count > limit {
+            shown["total_rows"] = json!(count);
+        }
         Ok(shown)
     }
 
     /// Return the sparse table and the value of an unassigned record. A
     /// scalar with a value always uses a zero display default.
-    fn display_field(&self, r: &Reference, f: &Fields, line: usize) -> Result<(Value, Value)> {
+    fn display_field(
+        &self,
+        r: &Reference,
+        f: &Fields,
+        line: usize,
+        count: &mut usize,
+    ) -> Result<(Value, Value)> {
+        let limit = self.options.display_limit.unwrap_or(usize::MAX);
         let attr = if r.attr.is_empty() { "l" } else { &r.attr };
         let scalar = f.domain.is_empty();
         let (lo, up) = if f.equation {
@@ -141,7 +156,10 @@ impl Runtime<'_> {
                     if scalar {
                         return Ok((number(lower), number(0.)));
                     }
-                    rows.push(record(&self.labels, k, lower));
+                    *count += 1;
+                    if *count <= limit {
+                        rows.push(record(&self.labels, k, lower));
+                    }
                 }
             }
             return Ok((Value::Array(rows), Value::Null));
@@ -155,7 +173,10 @@ impl Runtime<'_> {
             for key in f.keys() {
                 let x = f.derived(attr, key, line)?;
                 if default != 0. || x != 0. {
-                    rows.push(record(&self.labels, key, x));
+                    *count += 1;
+                    if *count <= limit {
+                        rows.push(record(&self.labels, key, x));
+                    }
                 }
             }
             return Ok((Value::Array(rows), number(default)));
@@ -179,8 +200,9 @@ impl Runtime<'_> {
             UPPER => up,
             _ => f.base[n],
         };
+        *count = f.values[n].len();
         Ok((
-            Value::Array(records(&self.labels, &f.values[n])),
+            Value::Array(first_records(&self.labels, &f.values[n], limit)),
             number(default),
         ))
     }

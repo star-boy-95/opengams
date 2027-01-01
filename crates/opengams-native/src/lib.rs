@@ -13,6 +13,9 @@ mod ipopt;
 mod library;
 pub mod memory;
 pub mod nonlinear;
+#[cfg(target_family = "wasm")]
+pub use opengams_precise as precise;
+#[cfg(not(target_family = "wasm"))]
 pub mod precise;
 pub mod turn;
 pub mod vector_math;

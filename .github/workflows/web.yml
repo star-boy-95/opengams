@@ -1,0 +1,44 @@
+name: Offline browser
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/web.yml', 'web/**', 'crates/**', 'Cargo.toml', 'Cargo.lock']
+  pull_request:
+    paths: ['.github/workflows/web.yml', 'web/**', 'crates/**', 'Cargo.toml', 'Cargo.lock']
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: rustup target add wasm32-wasip1
+      - run: cargo test --locked --release -j 2 -p opengams-precise --test recorded -- --nocapture
+      - working-directory: web
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export CHROMIUM='C:/Program Files/Google/Chrome/Application/chrome.exe'
+            if [[ ! -f "$CHROMIUM" ]]; then
+              export CHROMIUM='C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'
+            fi
+          else
+            export CHROMIUM=/usr/bin/google-chrome
+          fi
+          npm test

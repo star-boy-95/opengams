@@ -314,6 +314,18 @@ pub(crate) fn resolve_target(path: &Path) -> Option<PathBuf> {
         }
         first = first.parent()?;
     }
+    // WASI preview 1 lacks realpath. Only accept normalized paths with
+    // no links in any existing component of the preopened directory.
+    #[cfg(target_os = "wasi")]
+    let real = {
+        for part in first.ancestors() {
+            if part.symlink_metadata().ok()?.is_symlink() {
+                return None;
+            }
+        }
+        first.to_path_buf()
+    };
+    #[cfg(not(target_os = "wasi"))]
     let real = first.canonicalize().ok()?;
     let suffix = path.strip_prefix(first).ok()?;
     if suffix.as_os_str().is_empty() {
