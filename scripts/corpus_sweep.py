@@ -44,7 +44,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Iterator, Optional
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -237,7 +237,6 @@ def _active_engine() -> dict[str, str]:
 
 _PROC_VMHWM_RE = re.compile(r"^VmHWM:\s+(\d+)\s+kB\b", re.MULTILINE)
 _NATIVE_CHILD_PEAK_RSS_MB: float = 0.0
-_NATIVE_STOP_HOOKED: bool = False
 
 
 def _parse_proc_status_vmhwm_mb(status_text: str) -> Optional[float]:
@@ -258,14 +257,18 @@ def _read_proc_vmhwm_mb(pid: int | str = "self") -> Optional[float]:
     return _parse_proc_status_vmhwm_mb(text)
 
 
-def _install_native_rss_hook() -> None:
-    """Record ``VmHWM`` of any out-of-process Rust worker immediately before it is stopped."""
-    global _NATIVE_STOP_HOOKED
-    if _NATIVE_STOP_HOOKED or sys.platform != "linux":
+@contextlib.contextmanager
+def _track_native_rss() -> Iterator[None]:
+    """Scope Linux ``VmHWM`` tracking for out-of-process Rust workers and restore ``Worker.stop``."""
+    global _NATIVE_CHILD_PEAK_RSS_MB
+    _NATIVE_CHILD_PEAK_RSS_MB = 0.0
+    if sys.platform != "linux":
+        yield
         return
     try:
         from opengams import _native_client
     except Exception:
+        yield
         return
     orig_stop = _native_client.Worker.stop
 
@@ -279,13 +282,10 @@ def _install_native_rss_hook() -> None:
         return orig_stop(self)
 
     _native_client.Worker.stop = _recording_stop
-    _NATIVE_STOP_HOOKED = True
-
-
-def _reset_native_rss_tracker() -> None:
-    global _NATIVE_CHILD_PEAK_RSS_MB
-    _NATIVE_CHILD_PEAK_RSS_MB = 0.0
-    _install_native_rss_hook()
+    try:
+        yield
+    finally:
+        _native_client.Worker.stop = orig_stop
 
 
 def _peak_rss_mb() -> Optional[float]:
@@ -339,43 +339,43 @@ def check(path: str) -> dict[str, Any]:
     from opengams.lang.lexer import preprocess_gams, tokenize
     from opengams.lang.parser import GAMSParser, _reject_unsupported
 
-    _reset_native_rss_tracker()
-    file = Path(path)
-    source = file.read_text(encoding="utf-8", errors="replace")
-    stage, errors = "preprocess", []
-    try:
-        pre = preprocess_gams(source, base_dir=str(file.parent), filename=file.name)
-        stage = "parse"
-        _reject_unsupported(pre)
-        parser = GAMSParser(tokenize(pre), pre)
-        while parser.peek_non_nl().kind != "EOF" and len(errors) < 50:
-            start = parser.pos
-            try:
-                if not parser.match("PUNCT", ";"):
-                    parser.parse_statement()
-            except OpenGAMSError as exc:
-                errors.append(str(exc))
-                parser.pos = max(parser.pos, start + 1)
-                while not (parser.peek().kind == "EOF" or parser.match("PUNCT", ";", skip_nl=False)):
-                    parser.advance()
-        if not errors:
-            stage = "run"
-            with contextlib.suppress(OpenGAMSError):  # without solutions, a program may well divide by zero
-                run_gams(source, base_dir=str(file.parent), filename=file.name, check_only=True)
-                print(json.dumps({"stage": "solve", "errors": ["time limit of the sweep"]}), flush=True)
-            context = run_gams(source, base_dir=str(file.parent), filename=file.name)
-            stage = "ok"
-            return {
-                "stage": stage,
-                "errors": [],
-                "solves": [str(s.result.model_status) for s in context.solves],
-                "peak_rss_mb": _peak_rss_mb(),
-            }
-    except (OpenGAMSError, RecursionError) as exc:
-        errors.append(str(exc) or type(exc).__name__)
-    except Exception as exc:  # a crash of OpenGAMS is a finding, too
-        errors.append(f"CRASH {type(exc).__name__}: {exc}")
-    return {"stage": stage, "errors": errors, "peak_rss_mb": _peak_rss_mb()}
+    with _track_native_rss():
+        file = Path(path)
+        source = file.read_text(encoding="utf-8", errors="replace")
+        stage, errors = "preprocess", []
+        try:
+            pre = preprocess_gams(source, base_dir=str(file.parent), filename=file.name)
+            stage = "parse"
+            _reject_unsupported(pre)
+            parser = GAMSParser(tokenize(pre), pre)
+            while parser.peek_non_nl().kind != "EOF" and len(errors) < 50:
+                start = parser.pos
+                try:
+                    if not parser.match("PUNCT", ";"):
+                        parser.parse_statement()
+                except OpenGAMSError as exc:
+                    errors.append(str(exc))
+                    parser.pos = max(parser.pos, start + 1)
+                    while not (parser.peek().kind == "EOF" or parser.match("PUNCT", ";", skip_nl=False)):
+                        parser.advance()
+            if not errors:
+                stage = "run"
+                with contextlib.suppress(OpenGAMSError):  # without solutions, a program may well divide by zero
+                    run_gams(source, base_dir=str(file.parent), filename=file.name, check_only=True)
+                    print(json.dumps({"stage": "solve", "errors": ["time limit of the sweep"]}), flush=True)
+                context = run_gams(source, base_dir=str(file.parent), filename=file.name)
+                stage = "ok"
+                return {
+                    "stage": stage,
+                    "errors": [],
+                    "solves": [str(s.result.model_status) for s in context.solves],
+                    "peak_rss_mb": _peak_rss_mb(),
+                }
+        except (OpenGAMSError, RecursionError) as exc:
+            errors.append(str(exc) or type(exc).__name__)
+        except Exception as exc:  # a crash of OpenGAMS is a finding, too
+            errors.append(f"CRASH {type(exc).__name__}: {exc}")
+        return {"stage": stage, "errors": errors, "peak_rss_mb": _peak_rss_mb()}
 
 
 def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
@@ -680,177 +680,177 @@ def benchmark_source(
     from opengams.lang.runtime import GAMSRuntime
     from opengams.solvers.registry import solve_problem
 
-    _reset_native_rss_tracker()
-    t0 = time.perf_counter()
-    solvers_info, _ = discover_solvers([solver_name])
-    solver_key = solver_name.strip().lower()
-    solver_meta = next((s for s in solvers_info if s["name"] == solver_key), None)
-    if solver_meta is None or not solver_meta["available"]:
-        err_detail = (
-            f"Unknown solver {solver_name!r}"
-            if solver_meta is None
-            else f"Solver {solver_name!r} is registered but not installed/available on this machine."
-        )
-        return {
-            "solver": solver_name,
-            "passed": False,
-            "stage": "unavailable",
-            "model_status": None,
-            "model_status_code": None,
-            "solve_status": None,
-            "solve_status_code": None,
-            "objective": None,
-            "max_violation": None,
-            "feasible": None,
-            "seconds": round(time.perf_counter() - t0, 6),
-            "peak_rss_mb": _peak_rss_mb(),
-            "solve_time": 0.0,
-            "iterations": 0,
-            "error": err_detail,
-            "solves": [],
+    with _track_native_rss():
+        t0 = time.perf_counter()
+        solvers_info, _ = discover_solvers([solver_name])
+        solver_key = solver_name.strip().lower()
+        solver_meta = next((s for s in solvers_info if s["name"] == solver_key), None)
+        if solver_meta is None or not solver_meta["available"]:
+            err_detail = (
+                f"Unknown solver {solver_name!r}"
+                if solver_meta is None
+                else f"Solver {solver_name!r} is registered but not installed/available on this machine."
+            )
+            return {
+                "solver": solver_name,
+                "passed": False,
+                "stage": "unavailable",
+                "model_status": None,
+                "model_status_code": None,
+                "solve_status": None,
+                "solve_status_code": None,
+                "objective": None,
+                "max_violation": None,
+                "feasible": None,
+                "seconds": round(time.perf_counter() - t0, 6),
+                "peak_rss_mb": _peak_rss_mb(),
+                "solve_time": 0.0,
+                "iterations": 0,
+                "error": err_detail,
+                "solves": [],
+            }
+
+        supported_types = set(solver_meta["supported_types"])
+        mixed_types = False
+        with contextlib.suppress(Exception):
+            program = parse_gams(source, base_dir=base_dir, filename=filename, allow_exec=False)
+            ptypes = _extract_solve_types(program.statements)
+            mixed_types = bool(ptypes) and any(pt not in supported_types for pt in ptypes)
+
+        if mixed_types:
+            def solve_cb(problem: Any, requested: Optional[str]) -> Any:
+                target = solver_key if problem.problem_type.value.upper() in supported_types else requested
+                return solve_problem(problem, solver_name=target)
+
+            rt = GAMSRuntime(
+                solve_callback=solve_cb,
+                base_dir=base_dir,
+                allow_file_io=True,
+                allow_exec=False,
+                filename=filename,
+            )
+        else:
+            rt = GAMSRuntime(
+                forced_solver=solver_key,
+                base_dir=base_dir,
+                allow_file_io=True,
+                allow_exec=False,
+                filename=filename,
+            )
+        try:
+            ctx = rt.run_source(source)
+        except (OpenGAMSError, RecursionError) as exc:
+            return {
+                "solver": solver_name,
+                "passed": False,
+                "stage": "run",
+                "model_status": None,
+                "model_status_code": None,
+                "solve_status": None,
+                "solve_status_code": None,
+                "objective": None,
+                "max_violation": None,
+                "feasible": None,
+                "seconds": round(time.perf_counter() - t0, 6),
+                "peak_rss_mb": _peak_rss_mb(),
+                "solve_time": 0.0,
+                "iterations": 0,
+                "error": str(exc) or type(exc).__name__,
+                "solves": [],
+            }
+        except Exception as exc:
+            return {
+                "solver": solver_name,
+                "passed": False,
+                "stage": "run",
+                "model_status": None,
+                "model_status_code": None,
+                "solve_status": None,
+                "solve_status_code": None,
+                "objective": None,
+                "max_violation": None,
+                "feasible": None,
+                "seconds": round(time.perf_counter() - t0, 6),
+                "peak_rss_mb": _peak_rss_mb(),
+                "solve_time": 0.0,
+                "iterations": 0,
+                "error": f"CRASH {type(exc).__name__}: {exc}",
+                "solves": [],
+            }
+
+        wall_seconds = round(time.perf_counter() - t0, 6)
+        acceptable_statuses = {
+            ModelStatus.OPTIMAL,
+            ModelStatus.LOCALLY_OPTIMAL,
+            ModelStatus.INTEGER_SOLUTION,
+            ModelStatus.SOLVED,
         }
 
-    supported_types = set(solver_meta["supported_types"])
-    mixed_types = False
-    with contextlib.suppress(Exception):
-        program = parse_gams(source, base_dir=base_dir, filename=filename, allow_exec=False)
-        ptypes = _extract_solve_types(program.statements)
-        mixed_types = bool(ptypes) and any(pt not in supported_types for pt in ptypes)
+        solve_records: list[dict[str, Any]] = []
+        all_passed = bool(ctx.solves)
+        overall_max_viol: Optional[float] = 0.0 if ctx.solves else None
+        all_feasible: Optional[bool] = True if ctx.solves else None
 
-    if mixed_types:
-        def solve_cb(problem: Any, requested: Optional[str]) -> Any:
-            target = solver_key if problem.problem_type.value.upper() in supported_types else requested
-            return solve_problem(problem, solver_name=target)
+        for rec in ctx.solves:
+            res = rec.result
+            is_feas, max_viol, feas_msg = compute_primal_max_violation(rec.problem, res.primal)
+            status_ok = res.model_status in acceptable_statuses
+            solve_ok = status_ok and is_feas
+            if not solve_ok:
+                all_passed = False
+            if not is_feas:
+                all_feasible = False
+            if max_viol is None:
+                overall_max_viol = None
+            elif overall_max_viol is not None:
+                overall_max_viol = max(overall_max_viol, max_viol)
 
-        rt = GAMSRuntime(
-            solve_callback=solve_cb,
-            base_dir=base_dir,
-            allow_file_io=True,
-            allow_exec=False,
-            filename=filename,
-        )
-    else:
-        rt = GAMSRuntime(
-            forced_solver=solver_key,
-            base_dir=base_dir,
-            allow_file_io=True,
-            allow_exec=False,
-            filename=filename,
-        )
-    try:
-        ctx = rt.run_source(source)
-    except (OpenGAMSError, RecursionError) as exc:
+            solve_records.append({
+                "model_name": rec.model_name,
+                "problem_type": rec.problem.problem_type.value.upper(),
+                "solver_used": res.solver_name,
+                "passed": solve_ok,
+                "model_status": res.model_status.name,
+                "model_status_code": int(res.model_status.value),
+                "solve_status": res.solve_status.name,
+                "solve_status_code": int(res.solve_status.value),
+                "objective": _finite_or_none(res.objective_value),
+                "max_violation": max_viol,
+                "feasible": is_feas,
+                "feasibility_message": feas_msg or None,
+                "solve_time": round(float(res.solve_time), 6),
+                "iterations": int(res.iterations),
+                "nodes": int(res.nodes),
+                "message": res.message or None,
+            })
+
+        primary = solve_records[-1] if solve_records else None
+        total_solve_time = round(sum(s["solve_time"] for s in solve_records), 6)
+        total_iters = sum(s["iterations"] for s in solve_records)
+        err_msg = None
+        if not ctx.solves:
+            err_msg = "Program completed without executing any Solve statement"
+        elif not all_passed and primary is not None:
+            err_msg = primary.get("feasibility_message") or primary.get("message") or primary["model_status"]
+
         return {
             "solver": solver_name,
-            "passed": False,
-            "stage": "run",
-            "model_status": None,
-            "model_status_code": None,
-            "solve_status": None,
-            "solve_status_code": None,
-            "objective": None,
-            "max_violation": None,
-            "feasible": None,
-            "seconds": round(time.perf_counter() - t0, 6),
+            "passed": all_passed,
+            "stage": "ok",
+            "model_status": primary["model_status"] if primary else None,
+            "model_status_code": primary["model_status_code"] if primary else None,
+            "solve_status": primary["solve_status"] if primary else None,
+            "solve_status_code": primary["solve_status_code"] if primary else None,
+            "objective": primary["objective"] if primary else None,
+            "max_violation": overall_max_viol,
+            "feasible": all_feasible,
+            "seconds": wall_seconds,
             "peak_rss_mb": _peak_rss_mb(),
-            "solve_time": 0.0,
-            "iterations": 0,
-            "error": str(exc) or type(exc).__name__,
-            "solves": [],
+            "solve_time": total_solve_time,
+            "iterations": total_iters,
+            "error": err_msg,
+            "solves": solve_records,
         }
-    except Exception as exc:
-        return {
-            "solver": solver_name,
-            "passed": False,
-            "stage": "run",
-            "model_status": None,
-            "model_status_code": None,
-            "solve_status": None,
-            "solve_status_code": None,
-            "objective": None,
-            "max_violation": None,
-            "feasible": None,
-            "seconds": round(time.perf_counter() - t0, 6),
-            "peak_rss_mb": _peak_rss_mb(),
-            "solve_time": 0.0,
-            "iterations": 0,
-            "error": f"CRASH {type(exc).__name__}: {exc}",
-            "solves": [],
-        }
-
-    wall_seconds = round(time.perf_counter() - t0, 6)
-    acceptable_statuses = {
-        ModelStatus.OPTIMAL,
-        ModelStatus.LOCALLY_OPTIMAL,
-        ModelStatus.INTEGER_SOLUTION,
-        ModelStatus.SOLVED,
-    }
-
-    solve_records: list[dict[str, Any]] = []
-    all_passed = bool(ctx.solves)
-    overall_max_viol: Optional[float] = 0.0 if ctx.solves else None
-    all_feasible: Optional[bool] = True if ctx.solves else None
-
-    for rec in ctx.solves:
-        res = rec.result
-        is_feas, max_viol, feas_msg = compute_primal_max_violation(rec.problem, res.primal)
-        status_ok = res.model_status in acceptable_statuses
-        solve_ok = status_ok and is_feas
-        if not solve_ok:
-            all_passed = False
-        if not is_feas:
-            all_feasible = False
-        if max_viol is None:
-            overall_max_viol = None
-        elif overall_max_viol is not None:
-            overall_max_viol = max(overall_max_viol, max_viol)
-
-        solve_records.append({
-            "model_name": rec.model_name,
-            "problem_type": rec.problem.problem_type.value.upper(),
-            "solver_used": res.solver_name,
-            "passed": solve_ok,
-            "model_status": res.model_status.name,
-            "model_status_code": int(res.model_status.value),
-            "solve_status": res.solve_status.name,
-            "solve_status_code": int(res.solve_status.value),
-            "objective": _finite_or_none(res.objective_value),
-            "max_violation": max_viol,
-            "feasible": is_feas,
-            "feasibility_message": feas_msg or None,
-            "solve_time": round(float(res.solve_time), 6),
-            "iterations": int(res.iterations),
-            "nodes": int(res.nodes),
-            "message": res.message or None,
-        })
-
-    primary = solve_records[-1] if solve_records else None
-    total_solve_time = round(sum(s["solve_time"] for s in solve_records), 6)
-    total_iters = sum(s["iterations"] for s in solve_records)
-    err_msg = None
-    if not ctx.solves:
-        err_msg = "Program completed without executing any Solve statement"
-    elif not all_passed and primary is not None:
-        err_msg = primary.get("feasibility_message") or primary.get("message") or primary["model_status"]
-
-    return {
-        "solver": solver_name,
-        "passed": all_passed,
-        "stage": "ok",
-        "model_status": primary["model_status"] if primary else None,
-        "model_status_code": primary["model_status_code"] if primary else None,
-        "solve_status": primary["solve_status"] if primary else None,
-        "solve_status_code": primary["solve_status_code"] if primary else None,
-        "objective": primary["objective"] if primary else None,
-        "max_violation": overall_max_viol,
-        "feasible": all_feasible,
-        "seconds": wall_seconds,
-        "peak_rss_mb": _peak_rss_mb(),
-        "solve_time": total_solve_time,
-        "iterations": total_iters,
-        "error": err_msg,
-        "solves": solve_records,
-    }
 
 
 def _run_file_with_solver(

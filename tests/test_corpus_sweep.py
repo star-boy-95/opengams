@@ -910,6 +910,34 @@ class TestProbeAndResidualHelpers(unittest.TestCase):
         self.assertIsNone(cs._parse_proc_status_vmhwm_mb("Name:\tpython3\nVmRSS:\t 1024 kB\n"))
         self.assertIsNone(cs._parse_proc_status_vmhwm_mb("VmHWM:\t 0 kB\n"))
 
+    def test_track_native_rss_restores_worker_stop(self) -> None:
+        from opengams import _native_client
+
+        orig_stop = _native_client.Worker.stop
+        lp_src = (
+            "Variables z, x; Positive Variable x;\n"
+            "Equations obj, cap; obj.. z =e= x; cap.. x =g= 1;\n"
+            "Model m /all/; Solve m using LP minimizing z;\n"
+        )
+        with mock.patch.object(cs.sys, "platform", "linux"):
+            # Normal benchmark_source completion restores Worker.stop
+            res_ok = cs.benchmark_source(lp_src, solver_name="simplex")
+            self.assertTrue(res_ok["passed"], res_ok)
+            self.assertIs(_native_client.Worker.stop, orig_stop)
+
+            # Unavailable solver early return also restores Worker.stop
+            res_unavail = cs.benchmark_source(lp_src, solver_name="nonexistent_solver_xyz")
+            self.assertEqual(res_unavail["stage"], "unavailable")
+            self.assertIs(_native_client.Worker.stop, orig_stop)
+
+            # check() also restores Worker.stop
+            with tempfile.TemporaryDirectory() as tmp:
+                gms = Path(tmp) / "tiny.gms"
+                gms.write_text(lp_src, encoding="utf-8")
+                chk = cs.check(str(gms))
+            self.assertEqual(chk["stage"], "ok", chk)
+            self.assertIs(_native_client.Worker.stop, orig_stop)
+
     def test_compute_primal_max_violation_reports_violation(self) -> None:
         from opengams import run_gams
         from opengams.models import MODELS_DIR, get_library_model_source
