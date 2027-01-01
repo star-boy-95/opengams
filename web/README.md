@@ -1,4 +1,6 @@
-# OpenGAMS offline prototype
+# OpenGAMS offline scenario runner
+
+See [docs/BROWSER_WASM.md](../docs/BROWSER_WASM.md) for the full architecture overview, measured bundle sizes, offline boot times, constrained-hardware benchmarks, and self-hosting guide.
 
 Build with Rust stable (including the wasm32-wasip1 target), Node 22 and npm.
 From this directory run
@@ -8,6 +10,7 @@ rustup target add wasm32-wasip1
 npm ci --ignore-scripts
 npm run build
 npm test
+npm run benchmark
 ```
 
 The test uses /usr/bin/chromium or the executable in CHROMIUM and a temporary
@@ -25,8 +28,9 @@ screen readers, real zoom or storage policies on Windows.
 The static site is in `dist/`. It requires HTTPS or localhost and the
 application/wasm MIME type. Opening index.html directly cannot install a
 service worker. Use a dedicated origin. Copy every header value from
-`headers.json` onto every response, including the service worker and
-module workers. Serve .js and .mjs as text/javascript. The loopback
+`headers.json` onto every response, including the service worker, PWA manifest,
+and module workers. Serve .js and .mjs as text/javascript, .webmanifest as
+application/manifest+json, and .svg as image/svg+xml. The loopback
 test server in `server.mjs` applies this configuration, including a
 response-only restriction against embedding. No isolation headers,
 backend, accounts or external assets are required.
@@ -52,8 +56,23 @@ files have separate downloads. Edits to input files and nested output paths
 are not exported. The page stops a run after one minute by default. Choose five
 minutes before Run for a larger model. This also sets the default solver
 reslim to 300 seconds. A program can set its own solver limit. The page
-timer still covers the entire job and Stop remains available. Keep your own copy
-of edits and results before refreshing.
+timer still covers the entire job and Cancel (`Escape`) terminates and respawns
+the Web Worker cleanly without leaving stale UI state. Use `Ctrl/Cmd + Enter`
+to run from the keyboard. Keep your own copy of edits and results before refreshing.
+
+## Scenarios, Parameter Shocks & Progress Streaming
+
+Use **Scenario & parameter shocks** to override scalar parameters (`labour_limit`),
+indexed parameters (`a('seattle')`), or compile-time macros (`--tax`) without editing
+the model source. After a baseline run, scalar and 1D model parameters are also
+auto-discovered with a live filter so you can adjust values directly.
+
+Click **Run baseline vs shocked** to run the unshocked baseline and shocked scenario
+sequentially inside the Web Worker, inspect side-by-side primal (`.l`) and dual (`.m`)
+delta tables in the **Scenario comparison** tab, and export `comparison.csv` locally
+as a `Blob` download with zero network requests. Structured worker phases and
+solve-by-solve status, objective, and max residual updates stream into the live
+progress indicator and the **Worker progress** tab.
 
 ## Results
 

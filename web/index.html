@@ -1,48 +1,147 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
-<title>OpenGAMS · Local runner</title>
+<meta name="theme-color" content="#173946">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self'; manifest-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>OpenGAMS · Offline Scenario Runner</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
 <script type="module" src="app.js"></script>
-<header><strong>OpenGAMS</strong><span id="offline" role="status">Preparing offline files…</span></header>
-<main>
-<h1>Run a model</h1>
-<p>LP, MIP, CNS, MCP, NLP, QCP and small MINLP/MIQCP prototype. Your files stay on this computer.</p>
-<section>
-<label>Program and related files <input type="file" id="program" multiple></label>
-<label id="entryLabel" hidden>Run file <select id="entry"></select></label>
-<label>Include files <input type="file" id="includes" multiple></label>
-</section>
-<details>
-<summary>Open a project folder</summary>
-<label>Folder <input type="file" id="folder" webkitdirectory multiple></label>
-<label>Main program <select id="main"><option value="">Use editor</option></select></label>
-</details>
-<details>
-<summary>Paste include files</summary>
-<div id="pasted"></div>
-<button id="add">Add include</button>
-</details>
-<label for="source">Source</label>
-<textarea spellcheck="false" id="source" rows="12">* Maximize production with a limited supply of labour.
+</head>
+<body>
+<a href="#source" class="skip-link">Skip to model editor</a>
+<header>
+  <div class="brand">
+    <img src="icon.svg" alt="" width="28" height="28" aria-hidden="true">
+    <strong>OpenGAMS</strong>
+  </div>
+  <span id="offline" role="status" aria-live="polite" aria-atomic="true">Preparing offline files…</span>
+</header>
+<main id="main-content">
+  <h1>Run a model</h1>
+  <p>LP, MIP, CNS, MCP, NLP, QCP and small MINLP/MIQCP local runner. All calculations and exports stay on this computer with zero network requests.</p>
+
+  <section aria-labelledby="inputsHeading">
+    <h2 id="inputsHeading" class="sr-only">Model files and examples</h2>
+    <label for="preset">Example model
+      <select id="preset">
+        <option value="factory">Factory LP (default)</option>
+        <option value="transport">Transport LP (scalar &amp; 1D parameters)</option>
+        <option value="dynamic-cns">Multi-year Trade CNS (5-year dynamic CGE)</option>
+      </select>
+    </label>
+    <button type="button" id="load-preset">Load example</button>
+    <label for="program">Program and related files <input type="file" id="program" multiple></label>
+    <label id="entryLabel" for="entry" hidden>Run file <select id="entry"></select></label>
+    <label for="includes">Include files <input type="file" id="includes" multiple></label>
+  </section>
+
+  <details>
+    <summary>Open a project folder</summary>
+    <div class="details-body">
+      <label for="folder">Folder <input type="file" id="folder" webkitdirectory multiple></label>
+      <label for="main">Main program <select id="main"><option value="">Use editor</option></select></label>
+    </div>
+  </details>
+
+  <details>
+    <summary>Paste include files</summary>
+    <div class="details-body">
+      <div id="pasted"></div>
+      <button type="button" id="add">Add include</button>
+    </div>
+  </details>
+
+  <section aria-labelledby="editorHeading" class="editor-section">
+    <div class="section-head">
+      <label id="editorHeading" for="source">Source</label>
+      <span id="shortcutHint" class="hint">Ctrl/Cmd + Enter to run · Escape to cancel</span>
+    </div>
+    <textarea spellcheck="false" id="source" rows="12" aria-describedby="shortcutHint">* Maximize production with a limited supply of labour.
+scalar labour_limit /120/, labour_per_unit /3/;
 positive variable units;
 equation labour;
-labour.. 3 * units =l= 120;
+labour.. labour_per_unit * units =l= labour_limit;
 model factory /all/;
 solve factory using lp maximizing units;
 display units.l;</textarea>
-<h2>Settings</h2>
-<label>Run limit <select id="seconds">
-<option value="60">1 minute</option>
-<option value="300">5 minutes</option>
-</select></label>
-<label><input id="listing" type="checkbox"> Create a text listing</label>
-<label><input id="gdx" type="checkbox"> Include full final symbols in results.gdx (uses more memory)</label>
-<section><button id="run" disabled>Run</button><button id="stop" disabled>Stop</button>
-<span id="status" role="status" aria-atomic="true" tabindex="-1">Loading engine…</span></section>
-<div id="results"></div>
-<footer><a href="licenses.txt">Licences</a></footer>
+  </section>
+
+  <details id="shocksPanel" open>
+    <summary id="shocksHeading">Scenario &amp; parameter shocks (--param / overrides)</summary>
+    <div class="details-body">
+      <p class="hint">Override scalars (<code>labour_limit</code>), indexed parameters (<code>a('seattle')</code>), or compile-time macros (<code>--tax</code>) locally without editing the model source.</p>
+      <div id="shocks" class="shock-list" role="group" aria-label="Manual parameter shocks"></div>
+      <div class="button-row">
+        <button type="button" id="add-shock">Add parameter shock</button>
+        <button type="button" id="reset-shocks">Reset shocks</button>
+      </div>
+      <div id="discoveredBox" class="discovered-box" hidden>
+        <div class="section-head">
+          <h3 id="discoveredHeading">Discovered model parameters</h3>
+          <span id="paramCount" class="badge" role="status" aria-live="polite" aria-atomic="true">0 parameters</span>
+        </div>
+        <label for="paramFilter" class="sr-only">Filter discovered parameters</label>
+        <input type="search" id="paramFilter" placeholder="Filter parameters…">
+        <div id="discoveredParams" class="param-grid" role="group" aria-labelledby="discoveredHeading"></div>
+      </div>
+    </div>
+  </details>
+
+  <section aria-labelledby="settingsHeading" class="settings-section">
+    <h2 id="settingsHeading">Settings</h2>
+    <div class="settings-row">
+      <label for="seconds">Run limit <select id="seconds">
+        <option value="60">1 minute</option>
+        <option value="300">5 minutes</option>
+      </select></label>
+      <label for="listing"><input id="listing" type="checkbox"> Create a text listing</label>
+      <label for="gdx"><input id="gdx" type="checkbox"> Include full final symbols in results.gdx (uses more memory)</label>
+    </div>
+    <div class="action-row" role="group" aria-label="Run controls">
+      <button type="button" id="run" disabled aria-keyshortcuts="Meta+Enter Control+Enter">Run</button>
+      <button type="button" id="run-compare" disabled>Run baseline vs shocked</button>
+      <button type="button" id="stop" disabled aria-label="Cancel running job" aria-keyshortcuts="Escape">Cancel</button>
+      <span id="status" role="status" aria-live="polite" aria-atomic="true" tabindex="-1">Loading engine…</span>
+    </div>
+    <div id="liveProgress" class="progress-box" hidden>
+      <div class="progress-head">
+        <span id="progressText" role="status" aria-live="polite" aria-atomic="true">Idle</span>
+        <span id="progressElapsed" class="hint"></span>
+      </div>
+      <progress id="progressBar" max="100" value="0" aria-label="Worker execution progress"></progress>
+    </div>
+  </section>
+
+  <section aria-labelledby="outputHeading" class="output-section">
+    <h2 id="outputHeading" class="sr-only">Output and scenario comparison</h2>
+    <div class="tablist" role="tablist" aria-label="Output views">
+      <button type="button" role="tab" id="tab-btn-results" class="tab" data-tab="results" aria-selected="true" aria-controls="tab-results" tabindex="0">Results</button>
+      <button type="button" role="tab" id="tab-btn-compare" class="tab" data-tab="compare" aria-selected="false" aria-controls="tab-compare" tabindex="-1">Scenario comparison</button>
+      <button type="button" role="tab" id="tab-btn-progress" class="tab" data-tab="progress" aria-selected="false" aria-controls="tab-progress" tabindex="-1">Worker progress</button>
+    </div>
+
+    <div id="tab-results" role="tabpanel" aria-labelledby="tab-btn-results" tabindex="0" class="tabpanel">
+      <div id="results"></div>
+    </div>
+
+    <div id="tab-compare" role="tabpanel" aria-labelledby="tab-btn-compare" tabindex="0" class="tabpanel" hidden>
+      <div id="comparison">
+        <p class="hint">Run a baseline and a shocked scenario (using parameter shocks above) to compare objectives, primal levels, and equation duals side by side.</p>
+      </div>
+    </div>
+
+    <div id="tab-progress" role="tabpanel" aria-labelledby="tab-btn-progress" tabindex="0" class="tabpanel" hidden>
+      <div id="progressLog">
+        <p class="hint">Structured Web Worker phases and solve-by-solve status updates appear here when a model runs.</p>
+      </div>
+    </div>
+  </section>
+
+  <footer><a href="licenses.txt">Licences</a></footer>
 </main>
+</body>
 </html>

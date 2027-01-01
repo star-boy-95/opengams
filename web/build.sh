@@ -10,5 +10,5 @@ cp "${CARGO_TARGET_DIR:-../target}/wasm32-wasip1/release/opengams_web.wasm" dist
 cp node_modules/@bjorn3/browser_wasi_shim/dist/*.js dist/wasi/
 cp node_modules/highs/build/highs.mjs node_modules/highs/build/highs.wasm dist/
 cp ../THIRD_PARTY_LICENSES dist/licenses.txt
-cp index.html app.js records.js style.css highs.js worker.js dist/
+cp index.html app.js records.js style.css highs.js worker.js manifest.webmanifest icon.svg dist/
 node assets.mjs
