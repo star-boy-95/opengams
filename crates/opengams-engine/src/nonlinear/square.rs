@@ -191,19 +191,28 @@ fn check_rows(
         // contains the one of 448 bits. A row that holds on all of it holds
         // below as well, with the very same allowance. Any other row, and one
         // with an operation that has no such enclosure, is left to MPFR.
+        // Without an exact range behind it, the row also needs certain slopes.
+        let early = crate::mcp::gradient::value_enclosure(&r.expression, x)
+            .map(|wide| (wide, None))
+            .or_else(|| {
+                let (wide, grad) = crate::mcp::gradient::algebraic(r, x)?;
+                Some((wide, Some(grad)))
+            });
         let mut slopes = None;
-        if let Some(wide) = crate::mcp::gradient::value_enclosure(&r.expression, x)
+        if let Some((wide, certain)) = early
             && !(need_rough && newton::rough_upper_bound(x, &at, wide))
         {
             if holds(r, wide, 0.) {
                 continue;
             }
-            slopes = crate::mcp::gradient::slopes(r, x);
-            if let Some(grad) = &mut slopes
+            let exact = certain.is_none();
+            let mut grad = certain.or_else(|| crate::mcp::gradient::slopes(r, x));
+            if let Some(grad) = &mut grad
                 && holds(r, wide, allowance(r, &at.gradient, grad))
             {
                 continue;
             }
+            slopes = grad.filter(|_| exact);
         }
         // Only the interval of the equation as written judges a root. A
         // large cancelled offset can leave the solver's reported activity
