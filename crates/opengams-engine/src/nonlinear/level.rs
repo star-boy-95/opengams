@@ -38,6 +38,11 @@ const OPEN: &str = "The equations determine only relative values, such as relati
      every multiple of a solution is one too. The search ended near level 0, where any point passes the \
      check. Fix one of these values, for example one price (the numeraire).";
 
+const FLOOR: &str = "No solution was found. The search ended with values at or near their lower bounds, far \
+     below the start, where any point passes the check, but the equations do not hold there for the size of \
+     their own terms. Perhaps they do not hold together: check that the accounts balance, for example that \
+     income equals spending in the data. If they do, fix one price (the numeraire).";
+
 /// How a quantity changes with the logarithms of the open levels.
 type Degree = BTreeMap<usize, f64>;
 
@@ -563,6 +568,12 @@ fn zero(p: &Problem, s: &Solve, open: &Open, x: &[f64], gone: &[bool], what: Det
             (v.lo, v.up) = (x[j], x[j]);
         }
     }
+    // At a least price other than 0 the terms are small but not 0, so that
+    // the check alone says nothing.
+    let least = (0..x.len()).any(|j| gone[j] && at[j] != 0. && free(p, j));
+    if least && !holds(p, s, &at) && !holds(p, s, x) {
+        return false;
+    }
     let linear = || {
         let gone = |op: &Step| matches!(op, Step::Column(j) if gone[*j]);
         let mut rows = p.rows.iter();
@@ -630,6 +641,12 @@ fn size(p: &Problem, r: &Row, x: &[f64]) -> Option<(f64, f64)> {
     Some((size, r.accurate(x, &at).abs()))
 }
 
+/// Whether every equation holds well for the size of its own terms.
+fn holds(p: &Problem, s: &Solve, x: &[f64]) -> bool {
+    let mut rows = binding(p, s, x).into_iter();
+    rows.all(|r| size(p, r, x).is_some_and(|(now, misfit)| misfit <= 1e-6 * now))
+}
+
 /// Whether every equation holds well for the size of its own terms, and no
 /// group of values is 0 as a whole, unless it has to be. Such a point is
 /// right at any level, as below a cap on a price. An unused tax may be 0,
@@ -648,10 +665,6 @@ fn firm(p: &Problem, s: &Solve, open: &Open, x: &[f64], factors: &[f64]) -> bool
         let group: Vec<_> = (0..x.len()).map(group).collect();
         (0..x.len()).any(|j| group[j] && counts[j]) || zero(p, s, open, x, &group, Determined::All)
     };
-    let holds = |at: &[f64]| {
-        let mut rows = binding(p, s, at).into_iter();
-        rows.all(|r| size(p, r, at).is_some_and(|(now, misfit)| misfit <= 1e-6 * now))
-    };
     // Prices far below their least value are no solution at a level that may
     // be chosen: with the level they would come back to it.
     let short = |j: usize| {
@@ -666,7 +679,7 @@ fn firm(p: &Problem, s: &Solve, open: &Open, x: &[f64], factors: &[f64]) -> bool
     let rounded: Vec<_> = x.iter().zip(&p.cols).map(zero).collect();
     !(0..x.len()).any(short)
         && (0..open.count).all(level)
-        && (holds(x) || accepted(p, s, &rounded) && holds(&rounded))
+        && (holds(p, s, x) || accepted(p, s, &rounded) && holds(p, s, &rounded))
 }
 
 /// Whether an equation misses by about the size of its own terms, and only
@@ -1148,7 +1161,20 @@ fn checked(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution 
     {
         return better;
     }
-    if floor || kept && zero(&plain, s, &open, x, &gone, Determined::Others) {
+    // Far below the start any point passes the check at a floor of 1e-6, so
+    // the equations have to hold for the size of their own terms.
+    let hollow = solved(&first) && shift.fallen && !holds(p, s, x);
+    if floor && !hollow {
+        return first;
+    }
+    // The solution may be right beside, and the search only rough.
+    if floor
+        && let Some((y, steps)) = root(p, s, x.clone()).filter(|(y, _)| holds(p, s, y))
+        && let Some(better) = answer(p, s, &start, y, &first, steps)
+    {
+        return better;
+    }
+    if kept && zero(&plain, s, &open, x, &gone, Determined::Others) {
         return first;
     }
     if !shift.fallen {
@@ -1157,7 +1183,13 @@ fn checked(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution 
     if solved(&first) && !shift.below && firm(&plain, s, &open, x, &shift.factors) {
         return first;
     }
-    withheld(first, OPEN)
+    let least = |j: usize| gone[j] && free(p, j) && (p.cols[j].lo > 0. || p.cols[j].up < 0.);
+    let message = if hollow && (0..x.len()).any(least) {
+        FLOOR
+    } else {
+        OPEN
+    };
+    withheld(first, message)
 }
 
 #[cfg(test)]
@@ -1213,6 +1245,58 @@ mod tests {
                 assert!(matches!(status, 1 | 16), "{status} {x:?}");
                 assert!(x.iter().all(|&v| v > 0.1), "{x:?}");
             }
+        }
+    }
+
+    #[test]
+    fn prices_at_their_floors_do_not_hide_an_economy_without_a_solution() {
+        // Income is a little too low or too high. Only 0 fits, and the floors
+        // exclude it. IPOPT stops a little above a floor of 1e-7.
+        for (share, right) in [
+            ("0.9998", false),
+            ("0.997", false),
+            ("1.0002", false),
+            ("1", true),
+        ] {
+            for floor in ["1e-7", "1e-6", "1e-4"] {
+                let source = format!(
+                    "variables p1,p2,y,z; equations a,b,c,o; p1.lo={floor}; p2.lo={floor};
+                     a.. 0.3*y =e= 10*p1; b.. 0.7*y =e= 20*p2;
+                     c.. y =e= {share}*(10*p1+20*p2); o.. z =e= 1;
+                     p1.l=1; p2.l=1; y.l=30; model m/a,b,c/; solve m using cns;
+                     p1.l=1; p2.l=1; y.l=30; model n/a,b,c,o/; solve n using nlp min z;
+                     p1.l=1; p2.l=1; y.l=30; model q/a.p1,b.p2,c.y/; solve q using mcp;"
+                );
+                for solve in solves(&source) {
+                    // With too much income an MCP can have excess supply at
+                    // a price on its floor.
+                    if share == "1.0002" && solve["problem_type"] == "MCP" {
+                        continue;
+                    }
+                    let solved = matches!(solve["model_status_code"].as_i64(), Some(1 | 2 | 16));
+                    assert_eq!(solved, right, "{share} {floor}: {solve}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_leak_in_the_accounts_is_named() {
+        // Demand for one good is all of the income but 0.1 %.
+        let source = "variables P0,X0,L0,K0,P1,X1,L1,K1,W,R,Y,z;
+            equations qx0,ql0,qk0,qp0,qx1,ql1,qk1,qp1,qw,qr,qy,o;
+            P0.lo=1e-7; P1.lo=1e-7; W.lo=1e-7; R.lo=1e-7; X0.lo=0; X1.lo=0; L0.lo=0; L1.lo=0; K0.lo=0;
+            K1.lo=0; Y.lo=0; P0.l=1; P1.l=1; W.l=1; R.l=1; X0.l=10; X1.l=10; L0.l=5; L1.l=5; K0.l=5; K1.l=5;
+            Y.l=20;
+            qx0.. X0 =e= 2*L0**0.3*K0**0.7; ql0.. W*L0 =e= 0.3*P0*X0; qk0.. R*K0 =e= 0.7*P0*X0;
+            qx1.. X1 =e= 2*L1**0.6*K1**0.4; ql1.. W*L1 =e= 0.6*P1*X1; qk1.. R*K1 =e= 0.4*P1*X1;
+            qp0.. P0*X0 =e= 0.5*Y; qp1.. P1*X1 =e= 0.5*Y;
+            qw.. L0+L1 =e= 10; qr.. K0+K1 =e= 10; qy.. Y*1.001 =e= 10*W+10*R; o.. z =e= 1;
+            model m/all/; solve m using nlp min z;";
+        for solve in solves(source) {
+            assert_eq!(solve["model_status_code"], 7, "{solve}");
+            let message = solve["message"].as_str().unwrap();
+            assert!(message.contains("accounts balance"), "{message}");
         }
     }
 
