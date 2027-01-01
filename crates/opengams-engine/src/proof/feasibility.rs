@@ -1,5 +1,21 @@
 //! Feasibility tolerances for exact linear and nonlinear residuals.
 //! Magnitudes and directions are local to the row under consideration.
+//!
+//! One rule holds for every kind of model. A row may miss its limit by the
+//! absolute tolerance of 1e-6, and where its slopes are small by no more than
+//! a move of 1e-6 in one of its own columns gives. The slope of one column and
+//! the level of another say nothing together, and a fixed column says nothing
+//! at all. Beyond that only rounding counts: a part of 1e-9 of a level that
+//! can move, and the last digits of a fixed term.
+//!
+//! - Here: rows of LP, NLP and MCP. `nonlinear::square`: the same for systems.
+//! - `minlp::point`: the absolute tolerance only, and for the row that sets the
+//!   objective the last digits of its value.
+//! - `nonlinear::drifted`: the last word for all continuous kinds. Terms that
+//!   only cancel each other can make any miss look like rounding, so it has to
+//!   be small beside the row at the start as well.
+//! - `nonlinear::level` and `newton::unmet` ask for more in tiny units: a row
+//!   has to hold for a part of its own terms.
 use crate::generate::{Problem, Row, residual::Evaluation};
 
 /// Relative roundoff is local to one row and one direction. For a
