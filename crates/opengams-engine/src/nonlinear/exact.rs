@@ -1318,8 +1318,9 @@ impl Search<'_> {
     /// and a price can be left at 0. Curvature by such prices hides a saddle.
     /// Only a slope counts that another price could balance and that is large
     /// beside its curvature as well: in a sum of squares it is a rest of terms
-    /// that cancel, and only rounding. These are the columns where it does not.
-    fn unbalanced(&mut self, at: &Point) -> Option<Vec<usize>> {
+    /// that cancel, and only rounding. These are the columns where it does not,
+    /// then the same among those that no price could balance.
+    fn unbalanced(&mut self, at: &Point) -> Option<[Vec<usize>; 2]> {
         let n = at.x.len();
         let mut all = self.parts(at, &vec![false; at.prices.len()]);
         let problem = &self.system.problem;
@@ -1347,12 +1348,13 @@ impl Search<'_> {
         for (&[_, j], g) in problem.jacobian.iter().zip(&at.jacobian) {
             size[j as usize] = size[j as usize].max(g.abs());
         }
-        let free = (0..n).filter(|&j| self.held[j].is_none() && priced[j]);
+        let free = (0..n).filter(|&j| self.held[j].is_none());
         let open = free.filter(|&j| {
             let slope = at.slopes[j].abs();
             slope > newton::ROUGHLY * all[j] && slope > SAME * size[j] * most
         });
-        Some(open.collect())
+        let (open, other) = open.partition(|&j| priced[j]);
+        Some([open, other])
     }
 
     /// The point if its prices balance the slopes, if need be with the prices
@@ -1361,7 +1363,7 @@ impl Search<'_> {
     /// no row may notice the difference. The point stays, for at 0 a fourth
     /// power would seem flat.
     fn balanced(&mut self, mut at: Point) -> Option<Point> {
-        if self.unbalanced(&at)?.is_empty() {
+        if self.unbalanced(&at)?[0].is_empty() {
             return Some(at);
         }
         let passed = self.passed_on(&at.jacobian);
@@ -1371,35 +1373,58 @@ impl Search<'_> {
         if !self.price(&mut at) {
             return None;
         }
-        let open = self.unbalanced(&at)?;
-        if open.is_empty() {
-            return Some(at);
-        }
-        let problem = &self.system.problem;
-        let inside = |j: usize| (problem.lower[j]..=problem.upper[j]).contains(&0.);
-        let most = at.x.iter().skip(1).fold(0f64, |a, x| a.max(x.abs()));
-        let speck = |x: f64| x.abs() <= f64::EPSILON.powi(2) * most;
-        let mut x = at.x.clone();
-        for (j, x) in x.iter_mut().enumerate().skip(1) {
-            if open.contains(&j) && !inside(j) {
+        // Without the largest of them, the others can lose their balance.
+        let (mut x, mut there) = (at.x.clone(), None);
+        loop {
+            let end = there.as_ref().unwrap_or(&at);
+            let [mut open, other] = self.unbalanced(end)?;
+            if open.is_empty() {
+                break;
+            }
+            // One that is at 0 can wait for another that pulls at it.
+            if open.iter().all(|&j| x[j] == 0.) {
+                open.extend(other);
+            }
+            let problem = &self.system.problem;
+            let inside = |j: usize| (problem.lower[j]..=problem.upper[j]).contains(&0.);
+            let most = at.x.iter().skip(1).fold(0f64, |a, x| a.max(x.abs()));
+            let speck = |x: f64| x.abs() <= f64::EPSILON.powi(2) * most;
+            if open.iter().all(|&j| x[j] == 0.) || !open.iter().all(|&j| inside(j)) {
                 return None;
             }
-            if open.contains(&j) || speck(*x) && inside(j) {
-                *x = 0.;
+            for (j, x) in x.iter_mut().enumerate().skip(1) {
+                if open.contains(&j) || speck(*x) && inside(j) {
+                    *x = 0.;
+                }
             }
+            there = Some(self.at(x.clone(), at.prices.clone())?);
         }
-        let size = terms(&problem.jacobian, &at.jacobian, &at.x, at.values.len());
-        let there = self.at(x, at.prices.clone())?;
+        let Some(there) = there else {
+            return Some(at);
+        };
         // A row between levels that all stand for 0 can only get better.
         let problem = &self.system.problem;
+        let size = terms(&problem.jacobian, &at.jacobian, &at.x, at.values.len());
         let holds = |i: usize| {
             let (lo, up) = (problem.row_lower[i], problem.row_upper[i]);
             let miss = |v: f64| (lo - v).max(v - up);
             (there.values[i] - at.values[i]).abs() <= EQUAL * size[i]
                 || miss(there.values[i]) <= miss(at.values[i])
         };
-        let holds = (0..size.len()).all(holds);
-        (holds && self.unbalanced(&there)?.is_empty()).then_some(at)
+        (0..size.len()).all(holds).then_some(at)
+    }
+
+    /// Whether all rows with a price are at their limit. Where every column of
+    /// a limit stands at 0, no step brings it there, and it keeps a price that
+    /// hides a slope.
+    fn is_at_limits(&self, at: &Point) -> bool {
+        let problem = &self.system.problem;
+        let size = terms(&problem.jacobian, &at.jacobian, &at.x, at.values.len());
+        (0..size.len()).all(|i| {
+            let (v, cost) = (at.values[i].abs(), (at.prices[i] * at.values[i]).abs());
+            let one_sided = problem.row_lower[i] != problem.row_upper[i];
+            !one_sided || v <= SAME * size[i] || cost <= SAME * at.x[0].abs()
+        })
     }
 
     /// By how much the equations miss at most, as a part of their terms.
@@ -1407,7 +1432,8 @@ impl Search<'_> {
         let pattern = &self.system.problem.jacobian;
         let size = terms(pattern, &at.jacobian, &at.x, at.values.len());
         let rows = at.values.iter().zip(size).zip(&self.tight);
-        let rows = rows.filter(|((_, size), tight)| **tight && *size > 0.);
+        // Without any terms only a row that asks for 0 holds.
+        let rows = rows.filter(|((v, _), tight)| **tight && **v != 0.);
         rows.fold(0., |a, ((v, size), _)| a.max(v.abs() / size))
     }
 
@@ -1808,7 +1834,7 @@ fn search(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
         end.0 = search.without_specks(end.0, &end.1);
     }
     let (at, noise) = end;
-    let at = search.balanced(at)?;
+    let at = search.balanced(at).filter(|at| search.is_at_limits(at))?;
     // A price of exactly 0 must not come out as -0.
     let sign = if s.maximize { -1. } else { 1. };
     let price = |side: f64| -> Vec<f64> {
@@ -2444,7 +2470,8 @@ pub(super) fn carried_on(p: &Problem, s: &Solve, first: Solution, seconds: f64) 
         ..Default::default()
     };
     if let Some(found) = beside(p, s, &claim, left())
-        && (open || gain(&found.candidate.primal) > 0.)
+        && (gain(&found.candidate.primal) > 0.
+            || open && (off(p, &first.primal) || as_good(p, s, &found.candidate, &first.primal)))
         && !falls_short(p, s, &found.candidate)
     {
         refuted |= better(&found.candidate.primal);
@@ -4340,7 +4367,27 @@ mod tests {
              b.. y1/1e6 =e= -0.06*power(x0/1e-6,3) + 0.6*power(y0/1e-9,3);
              x0.lo=-1e-6; x0.up=2e-6; x0.l=5e-7; x1.lo=-1; x1.up=2; x1.l=1; y1.up=1e6;
              option nlp=auglag; Model m/all/; Solve m using nlp min z;";
-        for (source, right) in [(square, -293.967211), (fourth, 1e6)] {
+        // The start is the minimum, and several levels fade together.
+        let start = "Variables z,x0,x1,y0,y1,y2; Equations o,a,b,c;
+             o.. z =e= 1000 + 4.08*y2/0.001*x1 + 1/3*x1*x0 + 2*sqr(x1) + 0.5*sqr(x0) - y2/0.001;
+             a.. y0/1000 =e= 0.04*x0*x1 + 2*power(x0,3);
+             b.. y1 =e= -power(x1,3) + 0.8*x0*y0/1000*x1;
+             c.. y2/0.001 =e= -0.09*power(y0/1000,4) - 2/3*power(y1,4); y2.up=0.0005;
+             Model m/all/; Solve m using nlp min z;";
+        // Here x0 is in no other equation once x1 is 0. There are two minima,
+        // and the search from the start finds the better one.
+        let pair = "Variables z,x0,x1,y0,y1; Equations o,a,b;
+             o.. z =e= 1e6 - x1*x0 + 0.1*y1/0.001 + 8/3*x1*x0*y1/0.001 + sqr(x0) + sqr(x1);
+             a.. 0.001*(y0/0.001 - (5*power(x1,3) + 0.07*x1*x0)) =e= 0;
+             b.. 0.001*(y1/0.001 - 1/3*x1*y0/0.001) =e= 0;
+             x0.lo=-1000; x0.up=1000; x1.lo=-1; x1.up=1; y0.lo=-0.002; x0.l=0.5; x1.l=0.5;
+             option nlp=auglag; Model m/all/; Solve m using nlp min z;";
+        for (source, right) in [
+            (square, -293.967211),
+            (fourth, 1e6),
+            (start, 1e3),
+            (pair, 999998.370576),
+        ] {
             let Some(s) = solve(source) else { return };
             assert_eq!(s["model_status"], 2, "{s}");
             let z = s["objective"].as_f64().unwrap();
@@ -4375,5 +4422,21 @@ mod tests {
         let Some(s) = solve(source) else { return };
         assert_eq!(s["model_status"], 2, "{s}");
         assert_eq!(s["duals"][1].as_f64(), Some(0.), "{s}");
+    }
+
+    /// At x0 = 0 nothing holds x0 back. The limit on sulphur has all its room
+    /// left there, and no column that could bring it to its limit.
+    #[test]
+    fn a_limit_that_is_not_reached_hides_no_way_up() {
+        let source = "Variable z; Positive Variables x0,x1,q0,q1; Equations o,a,b,c;
+             o.. z =e= 0.635147*x0/1e5*q0/1e5 - 0.42437*x0/1e5 - 0.3*q0/1e5
+                 - 0.6865*x1/1e5*q1/1e5 + 0.165216*x1/1e5 - 0.3*q1/1e5;
+             a.. x0/1e5 + x1/1e5 =l= 1.6; b.. x0/1e5*q0/1e5 + x1/1e5*q1/1e5 =l= 0.6;
+             c.. q0/1e5 + q1/1e5 =g= 1; x0.up=169436; x1.up=137455; q0.up=1e5; q1.up=1e5;
+             x0.l=5e4; x1.l=5e4; q0.l=5e4; q1.l=5e4;
+             option nlp=auglag; Model m/all/; Solve m using nlp max z;";
+        let Some(s) = solve(source) else { return };
+        let z = s["objective"].as_f64().unwrap();
+        assert!(s["model_status"] != 2 || z > -0.00832, "{s}");
     }
 }
