@@ -1704,7 +1704,7 @@ class Evaluator:
             def whole(f: Frame) -> SymExpr:
                 n = parts[1](f)
                 if isinstance(n, float) and n != round(n):
-                    raise EvaluationError(f"power(x,{n}): the exponent must be an integer. For other exponents write x**{n}", line)
+                    raise EvaluationError(f"power(x,{n}): the exponent must be an integer. For other exponents write x**({n})", line)
                 return sym_pow(parts[0](f), n)
 
             return whole

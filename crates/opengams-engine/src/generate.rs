@@ -836,7 +836,7 @@ impl<'a> Builder<'a> {
                         return Err(Diagnostic::eval(
                             line,
                             format!(
-                                "power(x,{n:?}): the exponent must be an integer. For other exponents write x**{n:?}"
+                                "power(x,{n:?}): the exponent must be an integer. For other exponents write x**({n:?})"
                             ),
                         ));
                     }

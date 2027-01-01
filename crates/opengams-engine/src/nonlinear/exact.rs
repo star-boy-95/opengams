@@ -3923,7 +3923,7 @@ mod tests {
                 ("(1+x)**0.6", 1e-12),
                 ("(1+x)**0.6", 1e-6),
                 ("(1e-6+x)**2", 1e-12),
-                ("(power(1+x,0.1)*power(1+x,0.2))*power(1+x,0.3)", 1e-12),
+                ("((1+x)**0.1*(1+x)**0.2)*(1+x)**0.3", 1e-12),
             ] {
                 let source = format!(
                     "Positive Variable x; Variable z; Equation f;
