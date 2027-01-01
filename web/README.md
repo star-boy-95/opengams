@@ -69,10 +69,12 @@ auto-discovered with a live filter so you can adjust values directly.
 
 Click **Run baseline vs shocked** to run the unshocked baseline and shocked scenario
 sequentially inside the Web Worker, inspect side-by-side primal (`.l`) and dual (`.m`)
-delta tables in the **Scenario comparison** tab, and export `comparison.csv` locally
-as a `Blob` download with zero network requests. Structured worker phases and
-solve-by-solve status, objective, and max residual updates stream into the live
-progress indicator and the **Worker progress** tab.
+delta tables in the **Scenario comparison** tab (first 500 rows shown in the page),
+and export the full untruncated `comparison.csv` locally as a `Blob` download with
+zero network requests. Lifecycle phases (`init`, `solver-load`, `execute`, `validate`,
+`export`) stream live from the Web Worker while per-solve summary rows (model, solver,
+status, objective, and problem size) are emitted during post-execution verification
+after synchronous `execute()` returns.
 
 ## Results
 

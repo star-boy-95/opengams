@@ -125,6 +125,12 @@ try {
   assert.equal(await page.evaluate(() => document.activeElement.id), 'tab-btn-results');
 
   // --- Parameter shock inputs (auto-discovered) & Baseline vs Shocked comparison ---
+  // Empty discovered parameter input must be rejected (never coerced to 0).
+  await page.locator('#og-param-labour_limit').fill('');
+  await page.click('#run');
+  await page.getByText(/Enter a numeric value for labour_limit/).waitFor();
+  assert.equal(await page.locator('#comparison a').count(), 0);
+
   await page.locator('#og-param-labour_limit').fill('180');
   await page.click('#run-compare');
   await ready();
@@ -135,6 +141,7 @@ try {
   assert.match(cmpText, /40/);
   assert.match(cmpText, /60/);
   assert.match(cmpText, /\+50\.00%/);
+  assert.ok(!/Max residual/i.test(cmpText), 'Should not fabricate Max residual');
   const input = (name, body) => ({name, mimeType:'text/plain',buffer:Buffer.from(body)});
   async function textDownload(name) {
     const [download] = await Promise.all([
@@ -145,13 +152,35 @@ try {
   const cmpCsv = await textDownload('comparison.csv');
   assert.match(cmpCsv, /"Objective","factory",40,60,20,50/);
   assert.match(cmpCsv, /"Variable \(\.l\)","units",40,60,20,50/);
+  assert.ok(!cmpCsv.includes('NaN'));
   await page.click('#reset-shocks');
-  await page.click('#tab-btn-results');
 
-  // --- Manual --param macro + indexed parameter shock ---
+  // --- Unknown parameter override must fail with CallOptionError and clear stale comparison ---
+  await page.click('#add-shock');
+  await page.getByRole('textbox', {name: 'Parameter name for shock 1'}).fill('labor_limit');
+  await page.getByRole('textbox', {name: 'Value for shock 1'}).fill('180');
+  await page.click('#run');
+  await page.getByText('Declined').waitFor();
+  assert.match(await page.locator('#results').innerText(), /Unknown parameter\(s\) in --param.*labor_limit/i);
+  assert.equal(await page.locator('#comparison a').count(), 0, 'Stale comparison must clear on error');
+  await page.click('#reset-shocks');
+
+  // --- Overwritten parameter warning when model reassigns an overridden scalar ---
+  await page.fill('#source', `scalar cap /100/;
+cap = 120;
+positive variable x; equation e; e.. 3*x =l= cap;
+model m /all/; option lp=simplex; solve m using lp max x;`);
+  await page.click('#add-shock');
+  await page.getByRole('textbox', {name: 'Parameter name for shock 2'}).fill('cap');
+  await page.getByRole('textbox', {name: 'Value for shock 2'}).fill('180');
+  const warnText = await solve();
+  assert.match(warnText, /differed from the final parameter value \(120\)/);
+  await page.click('#reset-shocks');
+
+  // --- Quoted comma index a('a,b') + --macro override ---
   await page.fill('#source', `$if not set tax $set tax 1.0
-set i /a, b/;
-parameter rate(i) /a 4, b 5/;
+set i /'a,b', c/;
+parameter rate(i) /'a,b' 4, c 5/;
 scalar cap /100/;
 positive variable x(i); variable z;
 equations obj, lim;
@@ -159,24 +188,73 @@ obj.. z =e= sum(i, x(i) * %tax%);
 lim.. sum(i, rate(i) * x(i)) =l= cap;
 model m /all/; option lp=simplex; solve m using lp max z;`);
   await page.click('#add-shock');
-  await page.getByRole('textbox', {name: 'Parameter name for shock 1'}).fill("rate('a')");
-  await page.getByRole('textbox', {name: 'Value for shock 1'}).fill('2');
+  await page.getByRole('textbox', {name: 'Parameter name for shock 3'}).fill("rate('a,b')");
+  await page.getByRole('textbox', {name: 'Value for shock 3'}).fill('2');
   await page.click('#add-shock');
-  await page.getByRole('textbox', {name: 'Parameter name for shock 2'}).fill('--tax');
-  await page.getByRole('textbox', {name: 'Value for shock 2'}).fill('1.5');
+  await page.getByRole('textbox', {name: 'Parameter name for shock 4'}).fill('--tax');
+  await page.getByRole('textbox', {name: 'Value for shock 4'}).fill('1.5');
   assert.match(await solve(), /Objective 75/);
   await page.click('#reset-shocks');
 
-  // --- Multi-year synthetic CNS with solve-by-solve progress streaming ---
+  // --- 501+ variable comparison: DOM preview bounded to 500, full comparison.csv untruncated ---
+  await page.fill('#source', `set i /i1*i520/;
+scalar cap /10/;
+positive variable x(i); variable z;
+equations obj, lim(i);
+obj.. z =e= sum(i, x(i));
+lim(i).. x(i) =l= cap;
+model big /all/; option lp=simplex; solve big using lp max z;`);
+  await page.click('#add-shock');
+  await page.getByRole('textbox', {name: 'Parameter name for shock 5'}).fill('cap');
+  await page.getByRole('textbox', {name: 'Value for shock 5'}).fill('12');
+  await page.click('#run-compare');
+  await ready();
+  const bigCmpText = await page.locator('#comparison').innerText();
+  assert.match(bigCmpText, /First 500 of 521 variables shown/);
+  const bigCmpCsv = await textDownload('comparison.csv');
+  const bigVarRows = bigCmpCsv.split('\r\n').filter(l => l.startsWith('"Variable (.l)"'));
+  assert.equal(bigVarRows.length, 521, 'comparison.csv must export all 521 variables');
+  assert.match(bigCmpCsv, /"Variable \(\.l\)","x\(i520\)",10,12,2,20/);
+  await page.click('#reset-shocks');
+  await page.click('#tab-btn-results');
+
+  // --- Multi-year synthetic CNS: post-execution solve summary + CNS omits dual comparison ---
   await page.fill('#source', dynamicCge(6, 3, 5));
-  assert.match(await solve(), /Model status 16/);
+  await page.click('#add-shock');
+  await page.getByRole('textbox', {name: 'Parameter name for shock 6'}).fill('tfp_shock');
+  await page.getByRole('textbox', {name: 'Value for shock 6'}).fill('1.05');
+  await page.click('#run-compare');
+  await ready();
+  const cnsCmpText = await page.locator('#comparison').innerText();
+  assert.match(cnsCmpText, /No equation duals were returned/);
+  const cnsCmpCsv = await textDownload('comparison.csv');
+  assert.ok(!cnsCmpCsv.includes('"Equation (.m)"'), 'CNS comparison.csv must not fabricate equation duals');
   await page.click('#tab-btn-progress');
   const dynLog = await page.locator('#progressLog').innerText();
-  assert.match(dynLog, /Solve progress \(5\)/);
+  assert.match(dynLog, /Solve summary \(10\)/);
   assert.match(dynLog, /5\/5/);
   assert.match(dynLog, /trade_dyn/);
   assert.match(dynLog, /M16 \/ S1/);
+  assert.ok(!/Max residual/i.test(dynLog), 'Progress log must not fabricate Max residual');
+  await page.click('#reset-shocks');
   await page.click('#tab-btn-results');
+
+  // --- Include-file change must invalidate cached baseline ---
+  await page.setInputFiles('#includes', input('inc_base.inc', 'scalar base_cap /8/;'));
+  await page.fill('#source', `$include inc_base.inc
+scalar mult /1/;
+positive variable x; equation e; e.. x =l= base_cap * mult;
+model m /all/; option lp=simplex; solve m using lp max x;`);
+  assert.match(await solve(), /Objective 8/);
+  // Change include file content; a subsequent shocked run must NOT compare against old baseline.
+  await page.setInputFiles('#includes', input('inc_base.inc', 'scalar base_cap /20/;'));
+  await page.click('#add-shock');
+  await page.getByRole('textbox', {name: 'Parameter name for shock 7'}).fill('mult');
+  await page.getByRole('textbox', {name: 'Value for shock 7'}).fill('2');
+  assert.match(await solve(), /Objective 40/);
+  assert.equal(await page.locator('#comparison a').count(), 0, 'Changing include file must invalidate cached baseline');
+  await page.click('#reset-shocks');
+  await page.setInputFiles('#includes', []);
 
   await page.setInputFiles('#program',[
     input('cap.inc','scalar cap /8/;'),
@@ -322,6 +400,7 @@ model m /all/; option lp=simplex; solve m using lp max z;`);
   assert.equal(genAfter, genBefore + 1, 'Expected Web Worker to terminate and respawn cleanly on Cancel');
   assert.equal(await page.locator('#main-content').getAttribute('aria-busy'), null);
   assert.equal(await page.locator('#results').innerText(), '');
+  assert.equal(await page.locator('#comparison a').count(), 0, 'Stale comparison must clear on cancel');
   console.log('Stop + worker respawn ms', Date.now() - stopStart);
   await page.selectOption('#seconds','60');
   await page.fill('#source','scalar y /12/; display y;');

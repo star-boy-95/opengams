@@ -1,4 +1,4 @@
-import {records, comparisonCsv} from './records.js';
+import {records, parseShockTarget, compareSolveVectors, comparisonCsv} from './records.js';
 const byId = id => document.getElementById(id);
 const runBtn = byId('run'), compareBtn = byId('run-compare'), stopBtn = byId('stop');
 const statusEl = byId('status'), resultsEl = byId('results'), sourceEl = byId('source');
@@ -6,6 +6,9 @@ const comparisonEl = byId('comparison'), progressLogEl = byId('progressLog');
 const liveProgressEl = byId('liveProgress'), progressTextEl = byId('progressText');
 const progressElapsedEl = byId('progressElapsed'), progressBarEl = byId('progressBar');
 const mainEl = byId('main-content');
+
+const COMPARE_PREVIEW_LIMIT = 500;
+const COMPARISON_EMPTY_HINT = 'Run a baseline and a shocked scenario (using parameter shocks above) to compare objectives, primal levels, and equation duals side by side.';
 
 const PRESETS = {
   factory: `* Maximize production with a limited supply of labour.
@@ -62,7 +65,7 @@ display real_out, price_idx;`
 
 let modules, worker = null, timeout = null, ticker = null;
 let workerGen = 0, runSeq = 0, busy = false;
-let baselineRun = null, lastRunSource = null, discoveredForSource = null;
+let baselineRun = null, discoveredForFingerprint = null;
 const resultUrls = [];
 const compareUrls = [];
 let progressEvents = [];
@@ -74,8 +77,8 @@ function show(tag, text, parent = resultsEl) {
   return node;
 }
 
-function fmtNum(value) {
-  if (value == null || value === '') return '—';
+function fmtCell(value) {
+  if (value === null || value === undefined || value === '') return '—';
   if (typeof value !== 'number') return String(value);
   if (!Number.isFinite(value)) return String(value);
   if (value === 0) return '0';
@@ -83,10 +86,8 @@ function fmtNum(value) {
   return Number(value.toPrecision(8)).toString();
 }
 
-function fmtPct(base, next) {
-  if (typeof base !== 'number' || typeof next !== 'number' || !Number.isFinite(base) || !Number.isFinite(next)) return '—';
-  if (Math.abs(base) <= 1e-12) return Math.abs(next - base) <= 1e-12 ? '0.00%' : '—';
-  const pct = ((next - base) / Math.abs(base)) * 100;
+function fmtPctValue(pct) {
+  if (typeof pct !== 'number' || !Number.isFinite(pct)) return '—';
   return (pct >= 0 ? '+' : '') + pct.toFixed(2) + '%';
 }
 
@@ -96,6 +97,45 @@ function download(name, data, parent = resultsEl, pool = resultUrls) {
   link.href = URL.createObjectURL(data instanceof Blob ? data : new Blob([data]));
   pool.push(link.href);
   return link;
+}
+
+function clearComparison() {
+  compareUrls.splice(0).forEach(url => URL.revokeObjectURL(url));
+  comparisonEl.replaceChildren();
+  const hint = show('p', COMPARISON_EMPTY_HINT, comparisonEl);
+  hint.className = 'hint';
+}
+
+function invalidateBaseline() {
+  baselineRun = null;
+  discoveredForFingerprint = null;
+  clearComparison();
+}
+
+async function digestBytes(bytes) {
+  if (globalThis.crypto?.subtle) {
+    const hash = await crypto.subtle.digest('SHA-256', bytes);
+    return [...new Uint8Array(hash)].map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+  let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
+  for (let i = 0; i < bytes.length; i++) {
+    h1 = Math.imul(h1 ^ bytes[i], 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ bytes[i], 0x85ebca6b) >>> 0;
+  }
+  return `${bytes.length}:${h1.toString(16)}:${h2.toString(16)}`;
+}
+
+async function fingerprintInputs(entry, program, files) {
+  const enc = new TextEncoder();
+  const parts = [
+    'entry:' + entry,
+    'source:' + program.length + ':' + await digestBytes(enc.encode(program))
+  ];
+  const sorted = [...files].sort((a, b) => a[0].localeCompare(b[0]));
+  for (const [name, bytes] of sorted) {
+    parts.push('file:' + name + ':' + bytes.byteLength + ':' + await digestBytes(bytes));
+  }
+  return parts.join('\n');
 }
 
 function resultTable(label, headings, parent = resultsEl, captionText = '') {
@@ -156,18 +196,18 @@ tablist.addEventListener('keydown', event => {
   switchTab(tabs[next].dataset.tab, true);
 });
 
-// --- Progress streaming view ---
+// --- Progress view ---
 function renderProgressLog() {
   progressLogEl.replaceChildren();
   if (!progressEvents.length) {
-    const empty = show('p', 'Structured Web Worker phases and solve-by-solve status updates appear here when a model runs.', progressLogEl);
+    const empty = show('p', 'Structured Web Worker lifecycle phases and post-execution solve summaries appear here when a model runs.', progressLogEl);
     empty.className = 'hint';
     return;
   }
   const solves = progressEvents.filter(e => e.phase === 'solve');
   if (solves.length) {
-    show('h3', `Solve progress (${solves.length})`, progressLogEl);
-    const tbody = resultTable('Worker solve progress', ['Scenario', 'Solve', 'Model', 'Type', 'Solver', 'Status', 'Objective', 'Max residual', 'Elapsed (ms)'], progressLogEl);
+    show('h3', `Solve summary (${solves.length})`, progressLogEl);
+    const tbody = resultTable('Worker solve summary', ['Scenario', 'Solve', 'Model', 'Type', 'Solver', 'Status', 'Objective', 'Vars', 'Eqs', 'Elapsed (ms)'], progressLogEl);
     for (const s of solves) {
       const row = show('tr', '', tbody);
       show('td', s.scenario || 'Run', row);
@@ -176,8 +216,9 @@ function renderProgressLog() {
       show('td', String(s.modelType || '').toUpperCase(), row);
       show('td', s.solver || '—', row);
       show('td', `M${s.model_status} / S${s.solve_status}`, row);
-      show('td', fmtNum(s.objective), row);
-      show('td', fmtNum(s.max_residual), row);
+      show('td', fmtCell(s.objective), row);
+      show('td', String(s.cols ?? '—'), row);
+      show('td', String(s.rows ?? '—'), row);
       show('td', String(s.elapsedMs ?? 0), row);
     }
   }
@@ -311,46 +352,34 @@ byId('reset-shocks').onclick = () => {
   statusEl.textContent = 'Shocks reset';
 };
 
-function parseShockTarget(rawName) {
-  const name = rawName.trim();
-  if (!name) throw Error('Enter a parameter name for each shock row.');
-  if (name.startsWith('--')) {
-    if (name.length < 3 || /\s/.test(name)) throw Error('Invalid macro name: ' + name);
-    return {kind: 'macro', key: name};
+function addIndexedOverride(paramOverrides, param, keys, num) {
+  if (paramOverrides[param] !== undefined && !Array.isArray(paramOverrides[param])) {
+    throw Error(`Conflicting scalar and indexed overrides for '${param}'.`);
   }
-  const paren = /^([A-Za-z_][A-Za-z0-9_]*)\s*\((.+)\)$/.exec(name);
-  if (paren) {
-    const param = paren[1].toLowerCase();
-    const parts = paren[2].split(',').map(p => p.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean);
-    if (!parts.length) throw Error('Missing index in parameter override: ' + name);
-    return {kind: 'indexed', param, index: parts.join('.')};
-  }
-  if (name.includes('.')) {
-    const [param, ...rest] = name.split('.');
-    const index = rest.join('.').trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(param) || !index) throw Error('Invalid parameter override: ' + name);
-    return {kind: 'indexed', param: param.toLowerCase(), index};
-  }
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw Error('Invalid parameter name: ' + name);
-  return {kind: 'scalar', param: name.toLowerCase()};
+  if (!Array.isArray(paramOverrides[param])) paramOverrides[param] = [];
+  paramOverrides[param].push([keys, num]);
 }
 
-function collectShocks() {
+function collectShocks(currentFingerprint) {
   const paramOverrides = {};
   const gamsArgs = {};
   const labels = [];
 
-  if (discoveredForSource === sourceEl.value) {
+  if (discoveredForFingerprint && discoveredForFingerprint === currentFingerprint) {
     for (const inp of byId('discoveredParams').querySelectorAll('input')) {
-      const val = Number(inp.value);
+      const raw = inp.value.trim();
+      const displayName = inp.dataset.index ? `${inp.dataset.param}('${inp.dataset.index}')` : inp.dataset.param;
+      if (raw === '') {
+        throw Error(`Enter a numeric value for ${displayName} (or click Reset shocks).`);
+      }
+      const val = Number(raw);
       const orig = Number(inp.dataset.orig);
-      if (!Number.isFinite(val)) throw Error(`Enter a finite number for ${inp.dataset.param}.`);
+      if (!Number.isFinite(val)) throw Error(`Enter a finite number for ${displayName}.`);
       if (Math.abs(val - orig) <= 1e-12) continue;
-      const p = inp.dataset.param;
+      const p = inp.dataset.param.toLowerCase();
       const idx = inp.dataset.index;
       if (idx) {
-        if (typeof paramOverrides[p] !== 'object' || paramOverrides[p] === null) paramOverrides[p] = {};
-        paramOverrides[p][idx] = val;
+        addIndexedOverride(paramOverrides, p, [idx], val);
         labels.push(`${p}('${idx}')=${val}`);
       } else {
         paramOverrides[p] = val;
@@ -373,92 +402,103 @@ function collectShocks() {
       const num = Number(rawVal);
       if (!rawVal || !Number.isFinite(num)) throw Error(`Enter a numeric value for ${rawName}.`);
       if (target.kind === 'scalar') {
+        if (Array.isArray(paramOverrides[target.param])) {
+          throw Error(`Conflicting scalar and indexed overrides for '${target.param}'.`);
+        }
         paramOverrides[target.param] = num;
         labels.push(`${target.param}=${num}`);
       } else {
-        if (typeof paramOverrides[target.param] !== 'object' || paramOverrides[target.param] === null) {
-          paramOverrides[target.param] = {};
-        }
-        paramOverrides[target.param][target.index] = num;
-        labels.push(`${target.param}('${target.index}')=${num}`);
+        addIndexedOverride(paramOverrides, target.param, target.keys, num);
+        labels.push(`${target.param}(${target.keys.map(k => `'${k}'`).join(', ')})=${num}`);
       }
     }
   }
   return {paramOverrides, gamsArgs, labels};
 }
 
+function renderWarnings(warnings, parent) {
+  if (!Array.isArray(warnings) || !warnings.length) return;
+  for (const msg of warnings) {
+    const box = show('p', msg, parent);
+    box.className = 'alert-warn';
+    box.setAttribute('role', 'status');
+  }
+}
+
 // --- Scenario comparison rendering ---
-function renderComparison(baseline, shocked, shockLabels) {
+function renderComparison(baseline, shocked, shockLabels, warnings = []) {
   compareUrls.splice(0).forEach(url => URL.revokeObjectURL(url));
   comparisonEl.replaceChildren();
-  const bSolve = baseline?.result?.solves?.at(-1);
-  const sSolve = shocked?.result?.solves?.at(-1);
+  const bSolve = baseline?.solve;
+  const sSolve = shocked?.solve;
   if (!bSolve || !sSolve) {
     show('p', 'Both baseline and shocked runs must complete with at least one solve to compare.', comparisonEl);
     return;
   }
 
+  renderWarnings(warnings, comparisonEl);
+
+  const cmp = compareSolveVectors(bSolve, sSolve);
   const bar = show('div', '', comparisonEl);
   bar.className = 'export-bar';
   show('span', 'Local export:', bar);
-  download('comparison.csv', comparisonCsv(baseline.result, shocked.result), bar, compareUrls);
+  download('comparison.csv', comparisonCsv(bSolve, sSolve), bar, compareUrls);
 
   show('h3', 'Scenario summary', comparisonEl);
-  const summaryBody = resultTable('Scenario summary', ['Scenario', 'Shocks', 'Model', 'Status', 'Objective', 'Delta', 'Delta (%)', 'Max residual', 'Time (ms)'], comparisonEl);
-  const addSummary = (name, shocks, solve, elapsedMs, refObj) => {
+  const summaryBody = resultTable('Scenario summary', ['Scenario', 'Shocks', 'Model', 'Status', 'Objective', 'Delta', 'Delta (%)', 'Time (ms)'], comparisonEl);
+  const addSummary = (name, shocks, solve, elapsedMs, diffObj) => {
     const row = show('tr', '', summaryBody);
     show('td', name, row);
     show('td', shocks, row);
     show('td', solve.model, row);
     show('td', `M${solve.model_status} / S${solve.solve_status}`, row);
-    show('td', fmtNum(solve.objective), row);
-    show('td', refObj == null || solve.objective == null ? '—' : fmtNum(solve.objective - refObj), row);
-    show('td', refObj == null ? '—' : fmtPct(refObj, solve.objective), row);
-    show('td', fmtNum(solve.max_residual), row);
+    show('td', fmtCell(solve.objective), row);
+    show('td', diffObj ? fmtCell(diffObj.delta) : '—', row);
+    show('td', diffObj ? fmtPctValue(diffObj.pct) : '—', row);
     show('td', String(elapsedMs ?? 0), row);
   };
   addSummary('Baseline', 'None', bSolve, baseline.elapsedMs, null);
-  addSummary('Shocked', shockLabels.join(', ') || 'None', sSolve, shocked.elapsedMs, bSolve.objective);
+  addSummary('Shocked', shockLabels.join(', ') || 'None', sSolve, shocked.elapsedMs, cmp.objective);
 
-  const labelKey = ([name, keys]) => keys.length ? `${name}(${keys.join(', ')})` : name;
-  const bVars = new Map(bSolve.columns.map((c, i) => [labelKey(c), bSolve.primal[i]]));
-  const sVars = new Map(sSolve.columns.map((c, i) => [labelKey(c), sSolve.primal[i]]));
-  const varKeys = [...new Set([...bVars.keys(), ...sVars.keys()])];
-  show('h3', `Primal comparison (${varKeys.length} variables shown)`, comparisonEl);
+  const shownVars = cmp.variables.slice(0, COMPARE_PREVIEW_LIMIT);
+  show('h3', `Primal comparison (${cmp.variables.length} total variables)`, comparisonEl);
   const varBody = resultTable('Primal scenario comparison', ['Variable', 'Baseline (.l)', 'Shocked (.l)', 'Delta', 'Delta (%)'], comparisonEl);
-  for (const k of varKeys) {
-    const bv = bVars.get(k) ?? 0;
-    const sv = sVars.get(k) ?? 0;
+  for (const item of shownVars) {
     const row = show('tr', '', varBody);
-    show('td', k, row);
-    show('td', fmtNum(bv), row);
-    show('td', fmtNum(sv), row);
-    show('td', fmtNum(sv - bv), row);
-    show('td', fmtPct(bv, sv), row);
+    show('td', item.key, row);
+    show('td', fmtCell(item.baseline), row);
+    show('td', fmtCell(item.shocked), row);
+    show('td', fmtCell(item.delta), row);
+    show('td', fmtPctValue(item.pct), row);
+  }
+  if (cmp.variables.length > shownVars.length) {
+    show('p', `First ${shownVars.length} of ${cmp.variables.length} variables shown. Download comparison.csv for all rows.`, comparisonEl);
   }
 
-  if (bSolve.rowCount || sSolve.rowCount) {
-    const bEqs = new Map(bSolve.rows.map((r, i) => [labelKey(r), bSolve.duals[i]]));
-    const sEqs = new Map(sSolve.rows.map((r, i) => [labelKey(r), sSolve.duals[i]]));
-    const eqKeys = [...new Set([...bEqs.keys(), ...sEqs.keys()])];
-    show('h3', `Dual comparison (${eqKeys.length} equations shown)`, comparisonEl);
+  if (cmp.hasDuals) {
+    const shownEqs = cmp.equations.slice(0, COMPARE_PREVIEW_LIMIT);
+    show('h3', `Dual comparison (${cmp.equations.length} total equations)`, comparisonEl);
     const eqBody = resultTable('Dual scenario comparison', ['Equation', 'Baseline (.m)', 'Shocked (.m)', 'Delta', 'Delta (%)'], comparisonEl);
-    for (const k of eqKeys) {
-      const bv = bEqs.get(k) ?? 0;
-      const sv = sEqs.get(k) ?? 0;
+    for (const item of shownEqs) {
       const row = show('tr', '', eqBody);
-      show('td', k, row);
-      show('td', fmtNum(bv), row);
-      show('td', fmtNum(sv), row);
-      show('td', fmtNum(sv - bv), row);
-      show('td', fmtPct(bv, sv), row);
+      show('td', item.key, row);
+      show('td', fmtCell(item.baseline), row);
+      show('td', fmtCell(item.shocked), row);
+      show('td', fmtCell(item.delta), row);
+      show('td', fmtPctValue(item.pct), row);
     }
+    if (cmp.equations.length > shownEqs.length) {
+      show('p', `First ${shownEqs.length} of ${cmp.equations.length} equations shown. Download comparison.csv for all rows.`, comparisonEl);
+    }
+  } else {
+    const note = show('p', 'No equation duals were returned by these solves (for example, CNS solves do not report duals).', comparisonEl);
+    note.className = 'hint';
   }
 }
 
 // --- Primary results rendering ---
 function report(reply) {
-  const {result, files, json, gdx, csv, listing, listingPreview, listingTruncated} = reply;
+  const {result, files, json, gdx, csv, listing, listingPreview, listingTruncated, overrideWarnings} = reply;
   if (listing) {
     const bar = show('div', '', resultsEl);
     bar.className = 'export-bar';
@@ -470,6 +510,7 @@ function report(reply) {
   }
   const error = result.error || result.unsupported;
   if (error) {
+    clearComparison();
     statusEl.textContent = 'Declined';
     const where = [error.file, error.line && 'Line ' + error.line].filter(Boolean).join(' ');
     const diagnostic = show('p', [where, error.message].filter(Boolean).join(' — '), resultsEl);
@@ -481,6 +522,7 @@ function report(reply) {
     return false;
   }
   statusEl.textContent = 'Done';
+  renderWarnings(overrideWarnings, resultsEl);
   const exportsBar = show('div', '', resultsEl);
   exportsBar.className = 'export-bar';
   exportsBar.setAttribute('role', 'region');
@@ -499,7 +541,6 @@ function report(reply) {
     if (s.objective != null) parts.push('Objective ' + s.objective);
     parts.push('Solve status ' + s.solve_status);
     parts.push('Model status ' + s.model_status);
-    if (s.max_residual != null) parts.push('Max residual ' + fmtNum(s.max_residual));
     if (s.solver) parts.push('Solver ' + s.solver);
     show('p', parts.join(' · '));
     const label = s.model + ' · Solve ' + (i + 1);
@@ -539,18 +580,21 @@ function report(reply) {
 // --- Pasted includes ---
 let includeNumber = 0;
 byId('add').onclick = () => {
+  invalidateBaseline();
   const block = show('div', '', byId('pasted'));
   const name = show('input', '', show('label', 'File name', block));
   const number = ++includeNumber;
   name.setAttribute('aria-label', 'File name for include ' + number);
   name.placeholder = 'data.inc';
+  name.oninput = invalidateBaseline;
   const text = show('textarea', '', show('label', 'Contents', block));
   text.spellcheck = false;
   text.setAttribute('aria-label', 'Contents for include ' + number);
+  text.oninput = invalidateBaseline;
   const remove = show('button', 'Remove', block);
   remove.type = 'button';
   remove.setAttribute('aria-label', 'Remove include ' + number);
-  remove.onclick = () => { block.remove(); byId('add').focus(); };
+  remove.onclick = () => { block.remove(); invalidateBaseline(); byId('add').focus(); };
   name.focus();
 };
 
@@ -618,6 +662,7 @@ async function finish(message, {respawn = false} = {}) {
 stopBtn.onclick = () => {
   if (!busy) return;
   resultsEl.replaceChildren();
+  clearComparison();
   progressEvents = [];
   renderProgressLog();
   finish('Stopped', {respawn: true});
@@ -626,15 +671,19 @@ stopBtn.onclick = () => {
 // --- Files, folders & presets ---
 const mainSelect = byId('main');
 const folderInput = byId('folder');
+const includesInput = byId('includes');
 const relative = f => f.webkitRelativePath.split('/').slice(1).join('/');
 folderInput.onchange = () => {
+  invalidateBaseline();
   mainSelect.replaceChildren(new Option('Use editor', ''));
   for (const file of folderInput.files) {
     if (/\.gms$/i.test(file.name)) mainSelect.add(new Option(relative(file), relative(file)));
   }
 };
+includesInput.onchange = () => invalidateBaseline();
 const programFiles = byId('program'), entryFile = byId('entry');
 mainSelect.onchange = () => {
+  invalidateBaseline();
   if (mainSelect.value) {
     programFiles.value = '';
     entryFile.replaceChildren();
@@ -644,6 +693,7 @@ mainSelect.onchange = () => {
 };
 entryFile.onchange = () => loadProgram(programFiles.files[entryFile.selectedIndex]);
 programFiles.onchange = () => {
+  invalidateBaseline();
   mainSelect.value = '';
   folderInput.value = '';
   folderInput.onchange();
@@ -658,8 +708,7 @@ byId('load-preset').onclick = () => {
   const key = byId('preset').value;
   if (!PRESETS[key]) return;
   sourceEl.value = PRESETS[key];
-  baselineRun = null;
-  lastRunSource = null;
+  invalidateBaseline();
   byId('shocks').replaceChildren();
   renderDiscoveredParams({items: [], total: 0});
   statusEl.textContent = 'Ready';
@@ -676,8 +725,7 @@ async function loadProgram(file) {
     const text = await file.text();
     if (request !== generation) return;
     sourceEl.value = text;
-    baselineRun = null;
-    lastRunSource = null;
+    invalidateBaseline();
     renderDiscoveredParams({items: [], total: 0});
   } catch {
     if (request === generation) finish('Cannot read program');
@@ -688,7 +736,7 @@ async function loadProgram(file) {
 
 async function gatherInputFiles() {
   const selected = [
-    ...byId('includes').files,
+    ...includesInput.files,
     ...[...programFiles.files].filter((_, i) => i !== entryFile.selectedIndex)
   ];
   for (const block of byId('pasted').children) {
@@ -741,28 +789,38 @@ function runWorkerJob(activeId, job, stepIndex, stepCount) {
 
 async function executeRun({compare = false} = {}) {
   if (busy || !modules) return;
-  resultsEl.replaceChildren();
-  resultUrls.splice(0).forEach(url => URL.revokeObjectURL(url));
-  progressEvents = [];
-  renderProgressLog();
-
-  let shocks;
-  try {
-    shocks = collectShocks();
-  } catch (e) {
-    finish(e.message);
-    return;
-  }
-  if (compare && !shocks.labels.length) {
-    finish('Add or edit at least one parameter shock to compare against baseline.');
-    return;
-  }
-
   busy = true;
   const activeId = ++runSeq;
   runBtn.disabled = true;
   compareBtn.disabled = true;
   stopBtn.disabled = false;
+  resultsEl.replaceChildren();
+  resultUrls.splice(0).forEach(url => URL.revokeObjectURL(url));
+  clearComparison();
+  progressEvents = [];
+  renderProgressLog();
+
+  const program = sourceEl.value;
+  const entry = mainSelect.value;
+  let files, currentFingerprint, shocks;
+  try {
+    files = await gatherInputFiles();
+    if (activeId !== runSeq) return;
+    currentFingerprint = await fingerprintInputs(entry, program, files);
+    if (activeId !== runSeq) return;
+    if (baselineRun && baselineRun.fingerprint !== currentFingerprint) {
+      baselineRun = null;
+    }
+    shocks = collectShocks(currentFingerprint);
+  } catch (e) {
+    if (activeId === runSeq) await finish(e.message);
+    return;
+  }
+  if (compare && !shocks.labels.length) {
+    await finish('Add or edit at least one parameter shock to compare against baseline.');
+    return;
+  }
+
   setControlsDisabled(true);
   mainEl.setAttribute('aria-busy', 'true');
   statusEl.textContent = compare ? 'Running baseline vs shocked…' : 'Running…';
@@ -786,13 +844,10 @@ async function executeRun({compare = false} = {}) {
     timeout = setTimeout(() => {
       if (activeId !== runSeq) return;
       resultsEl.replaceChildren();
+      clearComparison();
       finish('Stopped after ' + (compare ? seconds * 2 : seconds) + ' seconds', {respawn: true});
     }, budgetMs);
 
-    const program = sourceEl.value;
-    const entry = mainSelect.value;
-    const files = await gatherInputFiles();
-    if (activeId !== runSeq) return;
     const baseJob = {
       source: program,
       files,
@@ -812,9 +867,12 @@ async function executeRun({compare = false} = {}) {
         report(baseReply);
         return;
       }
-      baselineRun = {result: baseReply.result, elapsedMs: baseReply.elapsedMs};
-      lastRunSource = program;
-      discoveredForSource = program;
+      baselineRun = {
+        solve: baseReply.comparisonSolve,
+        elapsedMs: baseReply.elapsedMs,
+        fingerprint: currentFingerprint
+      };
+      discoveredForFingerprint = currentFingerprint;
       if (baseReply.parameters) renderDiscoveredParams(baseReply.parameters);
 
       const shockReply = await runWorkerJob(
@@ -827,7 +885,12 @@ async function executeRun({compare = false} = {}) {
       await finish('');
       const ok = report(shockReply);
       if (ok) {
-        renderComparison(baseReply, shockReply, shocks.labels);
+        renderComparison(
+          baselineRun,
+          {solve: shockReply.comparisonSolve, elapsedMs: shockReply.elapsedMs},
+          shocks.labels,
+          shockReply.overrideWarnings
+        );
         switchTab('compare');
       }
       return;
@@ -850,16 +913,25 @@ async function executeRun({compare = false} = {}) {
     const ok = report(reply);
     if (ok) {
       if (!hasShocks) {
-        baselineRun = {result: reply.result, elapsedMs: reply.elapsedMs};
-        lastRunSource = program;
-        discoveredForSource = program;
+        baselineRun = {
+          solve: reply.comparisonSolve,
+          elapsedMs: reply.elapsedMs,
+          fingerprint: currentFingerprint
+        };
+        discoveredForFingerprint = currentFingerprint;
         if (reply.parameters) renderDiscoveredParams(reply.parameters);
-      } else if (baselineRun && lastRunSource === program) {
-        renderComparison(baselineRun, reply, shocks.labels);
+      } else if (baselineRun && baselineRun.fingerprint === currentFingerprint) {
+        renderComparison(
+          baselineRun,
+          {solve: reply.comparisonSolve, elapsedMs: reply.elapsedMs},
+          shocks.labels,
+          reply.overrideWarnings
+        );
       }
     }
   } catch (e) {
     if (activeId === runSeq) {
+      clearComparison();
       await finish(e.message, {respawn: true});
     }
   }

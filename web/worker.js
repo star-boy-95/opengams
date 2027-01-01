@@ -76,16 +76,58 @@ function extractParameters(result, limit = 200) {
   return {items, total, truncated: total > items.length};
 }
 
-function computeMaxResidual(solve, index, solves, models) {
-  const isLastForModel = !solves.slice(index + 1).some(other => other.model === solve.model);
-  const modelRes = models?.[solve.model]?.results;
-  if (isLastForModel && modelRes && typeof modelRes.maxinfes === 'number' && Number.isFinite(modelRes.maxinfes)) {
-    return modelRes.maxinfes;
+function checkOverrideWarnings(paramOverrides, state) {
+  if (!paramOverrides || !state?.params || state.symbols_omitted) return [];
+  const warnings = [];
+  for (const [rawParam, rawSpec] of Object.entries(paramOverrides)) {
+    const param = rawParam.toLowerCase();
+    const info = state.params[param];
+    if (!info || !Array.isArray(info.records)) continue;
+    const byKey = new Map();
+    for (const rec of info.records) {
+      if (!Array.isArray(rec) || !Array.isArray(rec[0])) continue;
+      const k = JSON.stringify(rec[0].map(part => String(part).toLowerCase()));
+      byKey.set(k, rec[1]);
+    }
+    const entries = [];
+    if (typeof rawSpec === 'number') {
+      entries.push({keys: [], requested: rawSpec, label: rawParam});
+    } else if (Array.isArray(rawSpec)) {
+      for (const pair of rawSpec) {
+        if (!Array.isArray(pair) || pair.length !== 2) continue;
+        const [k, v] = pair;
+        const keys = Array.isArray(k) ? k.map(String) : [String(k)];
+        entries.push({
+          keys,
+          requested: Number(v),
+          label: `${rawParam}(${keys.map(s => `'${s}'`).join(', ')})`
+        });
+      }
+    } else if (rawSpec && typeof rawSpec === 'object') {
+      for (const [k, v] of Object.entries(rawSpec)) {
+        const keys = k ? k.split('.') : [];
+        entries.push({
+          keys,
+          requested: Number(v),
+          label: keys.length ? `${rawParam}(${keys.map(s => `'${s}'`).join(', ')})` : rawParam
+        });
+      }
+    }
+    for (const {keys, requested, label} of entries) {
+      if (!Number.isFinite(requested)) continue;
+      const lookup = JSON.stringify(keys.map(part => part.toLowerCase()));
+      // Sparse GAMS parameters omit zero records.
+      const actual = byKey.has(lookup) ? byKey.get(lookup) : 0;
+      const matches = typeof actual === 'number' && Number.isFinite(actual) &&
+        Math.abs(actual - requested) <= 1e-9 * Math.max(1, Math.abs(requested));
+      if (!matches) {
+        warnings.push(
+          `Override '${label} = ${requested}' differed from the final parameter value (${actual}). The model may have reassigned it during execution.`
+        );
+      }
+    }
   }
-  if ([1, 2, 16].includes(solve.model_status) && solve.solve_status === 1) {
-    return 0;
-  }
-  return null;
+  return warnings;
 }
 
 async function run(job, solver, emit) {
@@ -112,7 +154,11 @@ async function run(job, solver, emit) {
   wasi.initialize(instance);
   const e = instance.exports;
   const options = {listing, filename:filename || null};
-  if (param_overrides && Object.keys(param_overrides).length) options.param_overrides = param_overrides;
+  if (param_overrides && Object.keys(param_overrides).length) {
+    options.param_overrides = param_overrides;
+    // Enable strict engine validation so unknown parameter names fail with CallOptionError.
+    options.cli_options = [];
+  }
   if (gams_args && Object.keys(gams_args).length) options.gams_args = gams_args;
   const data = new TextEncoder().encode(JSON.stringify({source, options}));
   const start = e.reserve(data.length);
@@ -130,18 +176,14 @@ async function run(job, solver, emit) {
     return {type:'complete', runId:job.runId ?? 0, result:{error}, files:[], ...listingFiles(result.listing)};
   }
   const solves = result.solves || [];
-  const models = result.state?.models || {};
   if (solves.length) {
     emit('validate', {
       total: solves.length,
       message: `Verifying ${solves.length} solve${solves.length === 1 ? '' : 's'}…`
     });
   }
-  const residuals = [];
   for (let i = 0; i < solves.length; i++) {
     const s = solves[i];
-    const maxResidual = computeMaxResidual(s, i, solves, models);
-    residuals.push(maxResidual);
     emit('solve', {
       index: i + 1,
       total: solves.length,
@@ -151,7 +193,6 @@ async function run(job, solver, emit) {
       model_status: s.model_status,
       solve_status: s.solve_status,
       objective: s.objective,
-      max_residual: maxResidual,
       rows: s.rows.length,
       cols: s.columns.length,
       message: `Solve ${i + 1}/${solves.length}: ${s.model} (${s.type.toUpperCase()}, model ${s.model_status}, solve ${s.solve_status})`
@@ -185,23 +226,47 @@ async function run(job, solver, emit) {
     if (file instanceof File && !inputs.has(cwd ? cwd+'/'+name : name)) outputs.push([name,file.data]);
   }
   emit('export', {message: 'Preparing local results and downloads…'});
-  const reply = {type:'complete', runId:job.runId ?? 0, result, files:outputs, engineBytes:e.memory.buffer.byteLength};
+  const reply = {
+    type:'complete',
+    runId:job.runId ?? 0,
+    result,
+    files:outputs,
+    engineBytes:e.memory.buffer.byteLength,
+    overrideWarnings: checkOverrideWarnings(param_overrides, result.state)
+  };
   if (gdx && e.gdx_length()) {
     reply.gdx = new Blob([new Uint8Array(e.memory.buffer,e.gdx_data(),e.gdx_length())]);
   }
   if (preview) {
     reply.csv = csv(result);
     Object.assign(reply,listingFiles(result.listing));
-    // Snapshot the original JSON in the worker. Only clone the visible rows.
+    // Snapshot the original JSON in the worker. Only clone the visible rows
+    // for the primary DOM tables, while keeping full last-solve primal/dual
+    // arrays for exact scenario comparison and comparison.csv export.
     reply.json = new Blob([bytes],{type:'application/json'});
     reply.parameters = extractParameters(result);
     const {state,before,solves:rawSolves,gdx_error} = result;
+    const lastSolve = rawSolves.at(-1);
+    if (lastSolve) {
+      reply.comparisonSolve = {
+        model: lastSolve.model,
+        type: lastSolve.type,
+        solver: lastSolve.solver,
+        model_status: lastSolve.model_status,
+        solve_status: lastSolve.solve_status,
+        objective: lastSolve.objective,
+        columns: lastSolve.columns,
+        primal: lastSolve.primal,
+        rows: lastSolve.rows,
+        duals: lastSolve.duals
+      };
+    }
     reply.result = {gdx_error, state:{displays:state.displays,
       symbols_omitted:state.symbols_omitted || before?.symbols_omitted},
-      solves:rawSolves.map((s, i) => ({
+      solves:rawSolves.map(s => ({
         model:s.model, type:s.type, solver:s.solver,
         model_status:s.model_status, solve_status:s.solve_status,
-        objective:s.objective, max_residual:residuals[i],
+        objective:s.objective,
         total:s.columns.length, columns:s.columns.slice(0,500),
         rowCount:s.rows.length, rows:s.rows.slice(0,500),
         levels:s.equation_levels.slice(0,500), duals:s.duals.slice(0,500),

@@ -1,8 +1,9 @@
 // Reproducible offline Chromium benchmark for OpenGAMS WASM (#103 & #36).
 // Measures bundle sizes (raw, gzip, brotli), cold boot, offline cached reload,
-// solve latency, and peak Wasm + JS heap memory across built-in models and
-// multi-year synthetic CNS models, including a 4x CPU-throttled pass modeling
-// older dual/quad-core 4-8 GB Windows laptops.
+// solve latency, engine Wasm linear memory, and post-run main-thread page JS
+// heap on the host machine (plus a 4x main-thread CDP CPU-throttled pass).
+// Note: This script runs on the host OS/CPU (e.g. Linux headless Chromium);
+// it does NOT replace a native constrained-Windows hardware measurement.
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import {readdirSync, readFileSync} from 'node:fs';
@@ -159,9 +160,8 @@ try {
       name: tc.name,
       wallMs: +wallMs.toFixed(1),
       workerMs: +(workerMs || wallMs).toFixed(1),
-      wasmMiB: mib(engineBytes),
-      jsHeapMiB: mib(usedSize),
-      totalMiB: mib(engineBytes + usedSize),
+      engineWasmLinearMiB: mib(engineBytes),
+      postRunPageJsHeapMiB: mib(usedSize),
     };
   }
 
@@ -180,7 +180,8 @@ try {
   await page.click('#reset-shocks');
   await page.click('#tab-btn-results');
 
-  // Constrained hardware simulation: Chromium 4x CPU slowdown (dual/quad-core older laptop model).
+  // Main-thread 4x CPU throttling via Chromium CDP (throttles the page main
+  // thread, not the dedicated Web Worker thread).
   await cdp.send('Emulation.setCPUThrottlingRate', {rate: 4});
   const throttledBoots = [];
   for (let i = 0; i < 3; i++) {
@@ -201,6 +202,8 @@ try {
       cpus: os.cpus().length,
       cpuModel: os.cpus()[0]?.model || 'unknown',
       totalRamGiB: +(os.totalmem() / (1024 ** 3)).toFixed(1),
+      memoryNote: 'engineWasmLinearMiB is engine.wasm linear memory only (excludes lazy highs.wasm linear memory); postRunPageJsHeapMiB is main-thread page JS heap after completion (excludes Web Worker JS heap and browser process overhead).',
+      throttlingNote: 'Chromium CDP Emulation.setCPUThrottlingRate(4) throttles the page main thread only, not the dedicated Web Worker thread, and is not a substitute for native constrained Windows hardware measurements.',
     },
     bundle: {
       core: {rawMiB: mib(bundle.core.raw), gzipMiB: mib(bundle.core.gzip), brotliMiB: mib(bundle.core.brotli)},

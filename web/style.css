@@ -104,4 +104,8 @@ button.tab[aria-selected="true"] {
   padding: .7rem .9rem; border-radius: .3rem;
   background: #fdf2f2; border: 1px solid #b42318; color: #7a1c15; font-weight: 600;
 }
+.alert-warn {
+  padding: .65rem .85rem; border-radius: .3rem; margin: .5rem 0;
+  background: #fef8e7; border: 1px solid #9a6700; color: #5c3c00; font-weight: 600;
+}
 :focus-visible { outline: 3px solid #774200; outline-offset: 2px }
