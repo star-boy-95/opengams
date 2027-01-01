@@ -13,6 +13,7 @@ use super::{
     Candidate, Diagnostic, Instant, Primal, Problem, Result, Solution, Solve, System, TOL,
 };
 pub(crate) use isolated::Held;
+pub(super) use joint::null_space;
 use std::f64::consts::SQRT_2;
 
 pub(super) const DENSE: usize = 2000;

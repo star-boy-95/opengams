@@ -2161,8 +2161,13 @@ fn stated(p: &Problem, s: &Solve, x: &[f64]) -> bool {
     super::as_written(&q, s, &y).unwrap_or(false)
 }
 
+/// The row that defines the objective.
+pub(super) fn definition(p: &Problem) -> Option<usize> {
+    ObjectiveScale::divided(p, 1.).map(|scale| scale.row)
+}
+
 /// The objective that its definition gives, to the last digit.
-fn defined(p: &Problem, x: &mut [f64]) -> bool {
+pub(super) fn defined(p: &Problem, x: &mut [f64]) -> bool {
     let Some(scale) = ObjectiveScale::divided(p, 1.) else {
         return true;
     };
@@ -2574,48 +2579,35 @@ pub(super) fn from_split(
 ) -> Option<Solution> {
     let started = std::time::Instant::now();
     let left = || (seconds - started.elapsed().as_secs_f64()).max(0.);
-    if crate::proof::constant_objective(p).is_some() || seconds <= 0. {
+    let priced = (first.reduced.len(), first.duals.len()) == (p.cols.len(), p.rows.len());
+    if !priced || crate::proof::constant_objective(p).is_some() || seconds <= 0. {
+        return None;
+    }
+    // Only the split changes. The prices of the search can be right, although
+    // its point is none.
+    let mut there = local::reported(p, s, first);
+    there.primal = x;
+    // A tiny slope can hold a level far away, and no check of slopes sees it.
+    // The objective does.
+    if falls_short(p, s, &there) || !as_good(p, s, &there, &first.primal) {
         return None;
     }
     let mut q = p.clone();
     for &j in held {
-        (q.cols[j].lo, q.cols[j].up) = (x[j], x[j]);
+        (q.cols[j].lo, q.cols[j].up) = (there.primal[j], there.primal[j]);
     }
-    let agrees = |mut c: Candidate, iterations: i32| {
-        if falls_short(p, s, &c) {
-            return None;
-        }
-        let asked = |strict: bool| Asked {
-            brief: false,
-            strict,
-            moved: false,
-        };
-        checked(&q, s, copy(&c), asked(true), left())?;
-        for &j in held {
-            (c.lower_dual[j], c.upper_dual[j]) = (0., 0.);
-        }
-        let (c, levels) = checked(p, s, c, asked(false), left())?;
-        let better = super::solution(p, s, c, (2, 1), levels, iterations).ok()?;
-        holds(p, &better).then_some(better)
+    let asked = |strict: bool| Asked {
+        brief: false,
+        strict,
+        moved: false,
     };
-    // The prices of the search can be right, although its point is none.
-    let priced = (first.reduced.len(), first.duals.len()) == (p.cols.len(), p.rows.len());
-    if priced
-        && let Some(found) = {
-            let mut c = local::reported(p, s, first);
-            c.primal.clone_from(&x);
-            agrees(c, first.iterations)
-        }
-    {
-        return Some(found);
+    checked(&q, s, copy(&there), asked(true), left())?;
+    for &j in held {
+        (there.lower_dual[j], there.upper_dual[j]) = (0., 0.);
     }
-    let claim = Solution {
-        primal: x,
-        iterations: first.iterations,
-        ..Default::default()
-    };
-    let found = beside(&q, s, &claim, left())?;
-    agrees(found.candidate, found.iterations)
+    let (there, levels) = checked(p, s, there, asked(false), left())?;
+    let better = super::solution(p, s, there, (2, 1), levels, first.iterations).ok()?;
+    holds(p, &better).then_some(better)
 }
 
 /// The solution at a point whose slopes and curvature alone prove it. The usual
@@ -2780,7 +2772,7 @@ fn near(a: f64, b: f64) -> bool {
 /// The search may not end at another optimum that is worse. In a tiny unit,
 /// or beside a constant of 1e10, no usual limit shows that. So it may only
 /// be behind by what the other point owes to what it misses.
-fn as_good(p: &Problem, s: &Solve, new: &Candidate, old: &[f64]) -> bool {
+pub(super) fn as_good(p: &Problem, s: &Solve, new: &Candidate, old: &[f64]) -> bool {
     // What a level gains beyond its bounds is no gain, for example behind the
     // pole of 1/x. Where the bound is the pole there is nothing to defend.
     let cols = p.cols.iter().zip(old);

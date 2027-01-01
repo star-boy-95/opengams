@@ -33,7 +33,7 @@ const SHARE: f64 = 0.25;
 const FOUND: usize = 4;
 
 /// The entries of a direction that are not zero.
-type Sparse = Vec<(usize, f64)>;
+pub(in crate::nonlinear) type Sparse = Vec<(usize, f64)>;
 
 /// The directions with little or no curvature in these units, and the modes
 /// with more. A search ends a little beside a saddle, where a column on its
@@ -107,7 +107,7 @@ fn orthogonal(flat: Vec<Sparse>, units: &[f64], in_time: impl Fn() -> bool) -> O
 
 /// The directions along which the rows, sparse and in units, do not change.
 /// None if the time is over.
-fn null_space(
+pub(in crate::nonlinear) fn null_space(
     mut rows: Vec<Sparse>,
     columns: &[usize],
     in_time: impl Fn() -> bool,
