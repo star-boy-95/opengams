@@ -551,6 +551,7 @@ impl Search<'_> {
     /// the worst one changes, until less is wrong than ever before.
     fn exchange(&mut self, at: &Point) -> bool {
         let n = self.held.len();
+        let all = self.parts(at, &vec![false; at.prices.len()]);
         let problem = &self.system.problem;
         let mut wrong = Vec::new();
         for j in (1..n).filter(|&j| problem.lower[j] != problem.upper[j]) {
@@ -559,7 +560,14 @@ impl Search<'_> {
                 Some(false) => at.slopes[j],
                 None => continue,
             };
-            wrong.push((j, price * self.unit[j]));
+            // In small units a price can count although it is small in those of
+            // the steps. What is rounding depends on the parts of the slope.
+            let least = if price > SAME * all[j] {
+                2. * WRONG
+            } else {
+                0.
+            };
+            wrong.push((j, (price * self.unit[j]).max(least)));
         }
         for i in 0..self.tight.len() {
             if self.tight[i] && problem.row_lower[i] != problem.row_upper[i] {
@@ -1835,6 +1843,16 @@ fn search(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
     }
     let (at, noise) = end;
     let at = search.balanced(at).filter(|at| search.is_at_limits(at))?;
+    // Nothing may be held against its price, apart from rounding.
+    let all = search.parts(&at, &vec![false; at.prices.len()]);
+    let against = |j: usize| {
+        let slope = at.slopes[j];
+        let wrong = search.held[j].map_or(0., |lower| if lower { -slope } else { slope });
+        p.cols[j].lo < p.cols[j].up && wrong > SAME * all[j]
+    };
+    if (1..n).any(against) {
+        return None;
+    }
     // A price of exactly 0 must not come out as -0.
     let sign = if s.maximize { -1. } else { 1. };
     let price = |side: f64| -> Vec<f64> {
@@ -3032,6 +3050,22 @@ mod tests {
         let Some(s) = solve(source) else { return };
         let cost = s["objective"].as_f64().unwrap();
         assert!(s["model_status"] != 2 || cost < 1.1, "{s}");
+    }
+
+    /// The prices are about 1e-10 in such units. A stock at its ceiling against
+    /// its price gave 7.95e-18.
+    #[test]
+    fn a_tiny_price_still_releases_a_bound() {
+        let source = "set t/1*6/; parameter d(t)/1 2.8671e-08, 2 2.1524329184e-08,
+             3 2.13071428824832e-08, 4 2.0383849765737697e-08, 5 2.0004481315483585e-08,
+             6 2.04354171863004e-08/, w(t); w(t)=0.96**(ord(t)-1); variables x(t),y(t),z;
+             equations e(t),o; e(t).. y(t)=e=1.00164*(y(t-1)+4e-08$(ord(t)=1))+d(t)-x(t);
+             o.. z=e=sum(t,w(t)*sqr(x(t)-x(t-1)-2e-08$(ord(t)=1))); y.up(t)=4.6774e-08;
+             y.up('6')=3.1242e-08; x.l(t)=2e-08; option nlp=ipopt; model m/all/;
+             solve m using nlp min z;";
+        let Some(s) = solve(source) else { return };
+        let loss = s["objective"].as_f64().unwrap();
+        assert!(s["model_status"] != 2 || loss < 5.45e-18, "{s}");
     }
 
     /// Without p, r and q the right plan is found in a moment. They define
