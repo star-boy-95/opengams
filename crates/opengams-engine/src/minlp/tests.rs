@@ -548,3 +548,65 @@ fn a_convex_switch_is_proven_without_an_allowed_gap() {
         assert!(gap.abs() <= 1e-9 * best, "{result}");
     }
 }
+
+#[test]
+fn an_objective_in_large_units_is_solved_and_never_called_infeasible() {
+    if !available() {
+        return;
+    }
+    // x is 0, or 4.4 or 9 units at a fixed cost. Rounding of z alone is
+    // more than 1e-6 from about 1e10 on.
+    for e in [0, 3, 6, 9] {
+        for (goal, sense, sign) in [("z", "min", 1.), ("-z", "max", -1.)] {
+            let out = run_model(&format!(
+                "positive variable x;binary variable b;variable z;equations o,e;
+                 o..{goal}=e=8.8*sqr(x-47e{e})+800e{}*b;e..x=l=4.4e{e}*b;
+                 model m/all/;solve m using miqcp {sense} z;",
+                2 * e
+            ));
+            let sol = &out["solves"][0];
+            let unit = 10f64.powi(e);
+            let z = sign * (8.8 * 42.6 * 42.6 + 800.) * unit * unit;
+            assert_eq!(sol["model_status"], 1, "{sol}");
+            assert!(
+                (sol["objective"].as_f64().unwrap() / z - 1.).abs() < 1e-6,
+                "{sol}"
+            );
+            assert_eq!(sol["primal"][2], 1., "{sol}");
+        }
+    }
+}
+
+#[test]
+fn large_terms_that_cancel_earn_no_room_in_the_objective_row() {
+    if !available() {
+        return;
+    }
+    // z is at most 0, but its terms are about 1e18. What their rounding
+    // leaves of z must not become an optimum.
+    let out = run_model(
+        "variables x,y,z;binary variable b;equations o,e;x.lo=1e9;x.up=2e9;x.l=1.5e9;
+         o..z=e=sqr(x)-sqr(y)+b;e..y=e=x;model m/all/;solve m using miqcp min z;",
+    );
+    let sol = &out["solves"][0];
+    if let (Some(1 | 2 | 8), Some(z)) = (sol["model_status"].as_i64(), sol["objective"].as_f64()) {
+        let [x, y, b] = [1, 2, 3].map(|j| sol["primal"][j].as_f64().unwrap());
+        assert!((z - ((x - y) * (x + y) + b)).abs() < 1e-5, "{sol}");
+    }
+}
+
+#[test]
+fn a_run_along_an_unbounded_direction_is_no_integer_solution() {
+    if !available() {
+        return;
+    }
+    let out = run_model(
+        "variables x,y,z;binary variable b;equations o,e;o..z=e=sqr(x)-y-b;e..y=g=x;
+         model m/all/;solve m using miqcp min z;",
+    );
+    let sol = &out["solves"][0];
+    assert!(
+        matches!(sol["model_status"].as_i64(), Some(3 | 6 | 7)),
+        "{sol}"
+    );
+}

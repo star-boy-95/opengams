@@ -391,6 +391,15 @@ impl Search<'_> {
         value.is_finite().then_some(value)
     }
 
+    /// The row that sets the objective, and what the last digits of this
+    /// value are worth there. Its column is free and in no other row, so a
+    /// change that small meets the row. The terms do not count: they can
+    /// cancel and be far larger than their sum.
+    fn last_digits(&self, value: f64) -> Option<(usize, f64)> {
+        let def = self.definition.as_ref()?;
+        Some((def.row, def.factor.abs() * self.rounding(value)))
+    }
+
     /// Make a point the incumbent if it satisfies the model and is better.
     pub(super) fn accept(&mut self, mut point: Trial, gain: f64) -> bool {
         let better = |value: f64, best: &Option<Incumbent>| {
@@ -405,7 +414,7 @@ impl Search<'_> {
                     return None;
                 }
             }
-            let levels = verify(self.p, &self.graph, &x)?;
+            let levels = verify(self.p, &self.graph, &x, self.last_digits(value))?;
             Some((value, x, levels))
         });
         let (value, levels) = if let Some((value, x, levels)) = settled {
@@ -422,7 +431,8 @@ impl Search<'_> {
             if !better(value, &self.best) {
                 return false;
             }
-            let Some(levels) = verify(self.p, &self.graph, &point.x) else {
+            let Some(levels) = verify(self.p, &self.graph, &point.x, self.last_digits(value))
+            else {
                 return false;
             };
             (value, levels)
@@ -507,8 +517,14 @@ pub(super) fn agrees(row: &Row, x: &[f64]) -> bool {
 
 /// Verify the original expression, its collected version, and the actual
 /// solver graph at the same point. No integer tolerance or bound projection
-/// is permitted here. Free rows still have to be defined.
-fn verify(p: &Problem, graph: &Program, x: &[f64]) -> Option<Vec<f64>> {
+/// is permitted here. Free rows still have to be defined. `rounded` is a
+/// row that may also miss by the given rounding of its own free column.
+fn verify(
+    p: &Problem,
+    graph: &Program,
+    x: &[f64],
+    rounded: Option<(usize, f64)>,
+) -> Option<Vec<f64>> {
     if p.cols.len() != x.len()
         || p.cols
             .iter()
@@ -519,7 +535,7 @@ fn verify(p: &Problem, graph: &Program, x: &[f64]) -> Option<Vec<f64>> {
     }
     let mut compiled = graph.enclosures(x)?.into_iter();
     let mut levels = Vec::with_capacity(p.rows.len());
-    for r in &p.rows {
+    for (i, r) in p.rows.iter().enumerate() {
         let original = r.interval(x)?;
         let folded = if r.affine.is_none() {
             Some(enclosure::original(&r.folded, x)?)
@@ -543,7 +559,11 @@ fn verify(p: &Problem, graph: &Program, x: &[f64]) -> Option<Vec<f64>> {
             // Match it here. Opposite free columns can be arbitrarily
             // large and still sum to zero, so a relative test alone can
             // turn an infeasible point into a spurious optimum.
-            let (neg, pos) = (neg.min(TOL), pos.min(TOL));
+            let room = match rounded {
+                Some((row, size)) if row == i => size,
+                _ => 0.,
+            };
+            let (neg, pos) = (neg.min(TOL).max(room), pos.min(TOL).max(room));
             let holds = |[lo, hi]: [f64; 2]| {
                 lo.is_finite()
                     && hi.is_finite()
@@ -609,20 +629,25 @@ mod tests {
         });
         let compile = |p: &Problem| crate::nonlinear::compile(2, &p.rows, 1).unwrap();
         let correct = compile(&p);
-        assert!(verify(&p, &correct, &[4., 2.]).is_some());
+        assert!(verify(&p, &correct, &[4., 2.], None).is_some());
         // A near integer, a wrong objective, and a bound violation are
         // separate failures even when the polynomial is evaluated exactly.
         for point in [[4., 2f64.next_up()], [4.1, 2.], [16., 4.], [f64::NAN, 0.]] {
-            assert!(verify(&p, &correct, &point).is_none());
+            assert!(verify(&p, &correct, &point, None).is_none());
         }
+        // The rounding of a free column counts in its own row only.
+        assert!(verify(&p, &correct, &[4. + 2e-6, 2.], None).is_none());
+        assert!(verify(&p, &correct, &[4. + 2e-6, 2.], Some((0, 3e-6))).is_some());
+        assert!(verify(&p, &correct, &[4. + 2e-6, 2.], Some((0, 1e-6))).is_none());
+        assert!(verify(&p, &correct, &[4. + 2e-6, 2.], Some((1, 3e-6))).is_none());
         let extra = [Number(1.), Binary(Op::Add)];
         p.rows[0].expression.extend(extra);
-        assert!(verify(&p, &correct, &[4., 2.]).is_none());
+        assert!(verify(&p, &correct, &[4., 2.], None).is_none());
         p.rows[0].expression = expression.clone();
         p.rows[0].folded.extend(extra);
-        assert!(verify(&p, &correct, &[4., 2.]).is_none());
+        assert!(verify(&p, &correct, &[4., 2.], None).is_none());
         let stale = compile(&p);
         p.rows[0].folded = expression;
-        assert!(verify(&p, &stale, &[4., 2.]).is_none());
+        assert!(verify(&p, &stale, &[4., 2.], None).is_none());
     }
 }
