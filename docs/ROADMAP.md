@@ -32,18 +32,20 @@
 | Corrections | 0.7.1 | The Python engine needs less time for large square systems (`CNS`) than in 0.7.0; newer library between Rust and Python | [#193](https://github.com/star-boy-95/opengams/pull/193), [#194](https://github.com/star-boy-95/opengams/pull/194) |
 | Corrections | 0.7.2 | Faults found with models that others have published: IFPRI's standard CGE model runs in the Rust engine, and poorly scaled linear programs get a second attempt with HiGHS | [#197](https://github.com/star-boy-95/opengams/pull/197), [#198](https://github.com/star-boy-95/opengams/pull/198), [#199](https://github.com/star-boy-95/opengams/pull/199) |
 | Corrections | 0.7.3 | The check of linear and mixed-integer linear programs uses the allowed gap of the corrected solution; the Rust engine reads the environment variables of the computer | [#202](https://github.com/star-boy-95/opengams/pull/202) |
-| M11 | 0.8.0 | The Rust engine runs programs by default | [#184](https://github.com/star-boy-95/opengams/issues/184) |
+| M11 | 0.8.0 | The Rust engine runs programs by default (including Intel Mac wheels for `opengams-fast` and `opengams-ipopt`, released 1 January 2027) | [#184](https://github.com/star-boy-95/opengams/issues/184), [#206](https://github.com/star-boy-95/opengams/pull/206) |
 
 [#22](https://github.com/star-boy-95/opengams/issues/22) is the tracking issue of these milestones. The [changelog](../CHANGELOG.md) lists all changes.
 
-## Next: speed, and OpenGAMS in the browser
+## Next: NLP certification, speed, and OpenGAMS in the browser
 
-Issue [#104](https://github.com/star-boy-95/opengams/issues/104) has the complete plan and its reasons.
+Issue [#104](https://github.com/star-boy-95/opengams/issues/104) has the complete plan and its reasons. The post-`0.8.0` nonlinear architecture plan is detailed in [NLP_CERTIFICATION_PLAN.md](NLP_CERTIFICATION_PLAN.md) and tracked in [#211](https://github.com/star-boy-95/opengams/issues/211).
 
 | Milestone | Planned for | Content | Issues |
 |---|---|---|---|
-| Speed | after 0.8.0 | Data and equation building as fast as GAMS (target: 30 seconds or less for the baseline). Not reached in 0.8.0, and not measured against GAMS | [#92](https://github.com/star-boy-95/opengams/issues/92), [#93](https://github.com/star-boy-95/opengams/issues/93), [#101](https://github.com/star-boy-95/opengams/issues/101) |
-| M12 | 0.9.0 | OpenGAMS in the browser, without installation and without internet | [#102](https://github.com/star-boy-95/opengams/issues/102), [#103](https://github.com/star-boy-95/opengams/issues/103), [#36](https://github.com/star-boy-95/opengams/issues/36) |
+| NLP Certification | 0.8.1 | Independent post-solve NLP verifier (`nonlinear/certify.rs`, shadow → downgrade-only, zero new dependencies) and counterexample regression suite | [#211](https://github.com/star-boy-95/opengams/issues/211), [#116](https://github.com/star-boy-95/opengams/issues/116) |
+| Reversible Scaling & Presolve | 0.8.2 | Extract bounded objective scaling, radix-2 units, and structurally proven affine report peeling / invariant pinning; controlled retirement of legacy heuristics | [#211](https://github.com/star-boy-95/opengams/issues/211) |
+| Speed | after 0.8.0 | Data and equation building as fast as GAMS (target: 30 seconds or less for the baseline), plus the `v0.4` → `v0.8` parity & speed report | [#92](https://github.com/star-boy-95/opengams/issues/92), [#93](https://github.com/star-boy-95/opengams/issues/93), [#101](https://github.com/star-boy-95/opengams/issues/101) |
+| M12 | 0.9.0 | OpenGAMS in the browser, without installation and without internet (pure-Rust directed-rounding enclosure backend + measured fallback solver) | [#102](https://github.com/star-boy-95/opengams/issues/102), [#103](https://github.com/star-boy-95/opengams/issues/103), [#36](https://github.com/star-boy-95/opengams/issues/36) |
 
 On computers without a ready-made Rust package, `pip install opengams` still works, with the Python engine. No milestone may weaken the checks of the results.
 
