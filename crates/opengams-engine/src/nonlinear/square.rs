@@ -237,6 +237,7 @@ pub(crate) fn builtin(p: &Problem, s: &Solve, remaining: Option<(i32, f64)>) -> 
         ipopt: p.ipopt.clone(),
         left_out: Vec::new(),
         known: Vec::new(),
+        open: Default::default(),
         off: None,
     };
     if let Some((iterations, seconds)) = remaining {

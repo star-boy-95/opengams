@@ -34,6 +34,10 @@ impl Runtime<'_> {
             let (next, constants, chosen) = generate_at(self, s, found.clone())?;
             if chosen.chosen == used.chosen {
                 result.iterations = iterations;
+                if chosen.contradicted {
+                    let why = "at the result, rounding decides a condition of ifthen: computed in the order in which it is written, it chooses the other branch. Compare with a small tolerance";
+                    return Ok((lost(result, why), p));
+                }
                 return Ok((local(result, chosen.close), p));
             }
             // On a return to earlier branches go only half the way.
@@ -168,6 +172,26 @@ mod tests {
              model m/all/; solve m using dnlp min z;",
         );
         assert_eq!(status(&jump), [14, 4], "{jump}");
+    }
+
+    #[test]
+    fn a_condition_that_only_regrouping_fulfils_is_not_confirmed() {
+        // 49/49 is 1, but 1/49*49 is less.
+        for (level, expected) in [(49, [14, 4]), (50, [2, 1]), (40, [2, 1])] {
+            let v = solve(&format!(
+                "variables z, x; equation e; e.. z =e= ifthen((1 - x/49)*1e15 > 0.05, 10, 20) + 0*sqr(x); x.fx = {level};
+                 model m/all/; solve m using dnlp min z; scalar r; r = ifthen((1 - x.l/49)*1e15 > 0.05, 10, 20) - z.l;"
+            ));
+            assert_eq!(status(&v), expected, "{v}");
+            if expected == [2, 1] {
+                let r = &v["state"]["params"]["r"]["records"];
+                assert!(
+                    r.as_array()
+                        .is_none_or(|r| r.iter().all(|r| r[1].as_f64() == Some(0.))),
+                    "{v}"
+                );
+            }
+        }
     }
 
     #[test]

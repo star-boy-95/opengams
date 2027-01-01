@@ -1700,6 +1700,14 @@ class Evaluator:
         if fn in ("arctan2", "binomial"):
             build = _located(sym_binary_func, line)
             return lambda f: build(fn, parts[0](f), parts[1](f))
+        if fn == "power" and not self.has_variable(args[1]):
+            def whole(f: Frame) -> SymExpr:
+                n = parts[1](f)
+                if isinstance(n, float) and n != round(n):
+                    raise EvaluationError(f"power(x,{n}): the exponent must be an integer. For other exponents write x**{n}", line)
+                return sym_pow(parts[0](f), n)
+
+            return whole
         if len(parts) == 2:
             return lambda f: sym_pow(parts[0](f), parts[1](f))
         only = parts[0]

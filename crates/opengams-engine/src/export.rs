@@ -410,6 +410,12 @@ impl Runtime<'_> {
             let message = format!("Cannot export {kind} problem to {what} format");
             Diagnostic::new("SolverError", 0, 0, message)
         };
+        if let Some((row, _)) = &p.open.missed {
+            let message = format!(
+                "Cannot export to {what} format: {row} has only fixed variables and does not hold, and the file would not show that"
+            );
+            return Err(Diagnostic::new("SolverError", 0, 0, message));
+        }
         if p.rows.iter().any(|r| r.affine.is_none()) {
             return Err(refuse("nonlinear"));
         }

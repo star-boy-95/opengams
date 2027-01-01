@@ -46,6 +46,7 @@ fn system(p: &Problem, x: &[f64]) -> Problem {
         ipopt: p.ipopt.clone(),
         left_out: Vec::new(),
         known: Vec::new(),
+        open: Default::default(),
         off: None,
         rows: Vec::with_capacity(p.rows.len()),
     };

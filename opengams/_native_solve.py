@@ -6,7 +6,7 @@ import math
 import re
 
 from opengams import _native_results as results
-from opengams.errors import NotSupportedError, OpenGAMSError
+from opengams.errors import NotSupportedError
 from opengams.ir import ProblemType, VarType
 from opengams.lang.ad import NLAbsent, NLBinOp, NLConst, NLFunction, NLSmoothMin, NLSmoothUnary, NLUnaryOp, NLVar
 from opengams.lang.session import Runtime
@@ -60,8 +60,6 @@ def _text(root, names):
 
 def _equation(eq, root, names):
     if root is None:
-        if eq.nl_eval is not None:
-            raise NotSupportedError(f"Equation {eq.full_name} is only known as a Python function")
         terms = [f"{'-' if a < 0 else '+'} {_constant(abs(a))}*{names[j]}" for j, a in eq.linear_coeffs.items()]
         return " ".join(terms) or "0", _constant(eq.rhs)
     if isinstance(root, NLBinOp) and root.op == "-":
@@ -69,28 +67,9 @@ def _equation(eq, root, names):
     return _text(root, names)[0], "0"
 
 
-def _unchanged(eq, root, start):
-    """Whether the finished row still stems from the equation as written. A caller may have changed one of the two."""
-    for shift in (0.0, 0.7):
-        x = {col: value + shift for col, value in start.items()}
-        x.update((node.col, min(max(shift, node.lower), node.upper)) for node in root._post_order() if isinstance(node, NLAbsent))
-        try:
-            nodes, values = root._sweep(x)
-            found, _ = eq.eval_residual(x)
-        except LookupError:  # another variable
-            return False
-        except (ArithmeticError, ValueError, OpenGAMSError):  # outside the domain of a function
-            continue
-        size = max(map(abs, values.values()))
-        if math.isfinite(size) and abs(values[id(root)] - found) > 1e-11 * size:  # more than rounding
-            return False
-    return True
-
-
-def program(problem, rt, written):
+def program(problem, rt):
     """The equations as source text. Column j is called vj and row i is called ri: any user name would need care.
     The variables go into ``rt.ctx``, with their exact bounds and levels."""
-    start = {v.col: v.initial for v in problem.variables}
     names = {v.col: f"v{v.col}" for v in problem.variables}
 
     def declare(name, kind, lower, upper, level):
@@ -101,9 +80,12 @@ def program(problem, rt, written):
         declare(names[v.col], v.var_type, v.lower, v.upper, v.initial)
     lines = [f"Equations {', '.join(f'r{eq.row}' for eq in problem.equations)};"] if problem.equations else []
     for eq in problem.equations:
+        if not eq.evaluates_itself():
+            raise NotSupportedError(
+                f"Equation {eq.full_name} is evaluated by a Python function of its own. After a change of nl_node, set nl_eval = nl_node.eval_and_grad")
         root = eq.nl_node
         exact = eq.exact() if eq.exact is not None else None
-        if exact is not None and (written or _unchanged(eq, exact, start)):
+        if exact is not None:
             root = exact
             for node in root._post_order():
                 if isinstance(node, NLAbsent) and node.col not in names:  # it cancels out, but not in the equation as written

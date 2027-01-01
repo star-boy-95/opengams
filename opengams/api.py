@@ -919,7 +919,7 @@ class Model:
                         is_linear=True,
                         description=eq.description,
                         exact=exact,
-                    )
+                    ).finish()
                 )
             else:
                 assert isinstance(diff, NLNode)
@@ -941,7 +941,7 @@ class Model:
                         description=eq.description,
                         expr_text=f"{spec.lhs.gams_text} {spec.sense.value} {spec.rhs.gams_text}",
                         exact=exact,
-                    )
+                    ).finish()
                 )
 
         if self.problem_type == ProblemType.MCP:
@@ -985,7 +985,7 @@ class Model:
         prob = self.build_ir(options=options)
         from opengams import _backend
 
-        res = _backend.solve(prob, solver, written=True)
+        res = _backend.solve(prob, solver)
         if res is None:
             from opengams.solvers.registry import DEFAULT_REGISTRY
 

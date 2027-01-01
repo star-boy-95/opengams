@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import importlib.util
 import io
 import json
 import logging
@@ -34,6 +35,7 @@ from opengams.errors import (
 from opengams.gdx.model import is_na
 from opengams.gdx.ogdx import export_symbol_csv
 from opengams.lang.storage import ParamSymbol
+from opengams.solvers.external import export_cplex_lp, export_mps
 from opengams.studio.server import handle_run_request
 
 WHEEL = _backend.installed()
@@ -1324,6 +1326,142 @@ loop(i, d(i) = d(i) + 1; solve m using lp minimizing z;); scalar q; q = z.l;"""
         self.assertIsNotNone(row.exact)
         problem.equations[1] = replace(row, rhs=row.rhs + 3)
         self.assertAlmostEqual(opengams.solve_problem(problem).objective_value, 3.000001)
+
+    def test_a_changed_problem_is_solved_as_it_was_given(self):
+        source = """variables z, x, y; equations cost, fixx, fixy; cost.. z =e= %s; fixx.. x =e= 1; fixy.. y =e= 4;
+            model m / all /; solve m using %s min z;"""
+
+        def made(text, kind="lp"):
+            problem = opengams.run_gams(source % (text, kind), check_only=True).solves[0].problem
+            row = next(eq for eq in problem.equations if eq.symbol == "cost")
+            return problem, row, {v.symbol: v.col for v in problem.variables}
+
+        for mode in ("rust", "python"):
+            for again in ("rust", "python"):
+                with self.subTest(made=mode, solved=again):
+                    with backend(mode):
+                        problem, row, at = made("x + x + y")
+                        curved, square, where = made("x*x + y - y + 1e16 - 1e16", "nlp")
+                    self.assertTrue(row.is_as_made())
+                    self.assertTrue(copy.deepcopy(curved).equations[square.row].is_as_made())
+                    row.linear_coeffs[at["x"]], row.linear_coeffs[at["y"]] = -1.0, -2.0
+                    self.assertFalse(row.is_as_made())
+                    with backend(again):
+                        result = opengams.solve_problem(problem)
+                        self.assertEqual((result.model_status.value, result.objective_value), (1, 9))
+                        if importlib.util.find_spec("opengams_ipopt"):
+                            self.assertAlmostEqual(opengams.solve_problem(curved).objective_value, 1, 6)
+                    # A function of the caller counts more than the expression
+                    z, x = where["z"], where["x"]
+                    square.nl_eval = lambda t: (t[z] - 2 * t[x] ** 2, {z: 1.0, x: -4 * t[x]})
+                    self.assertFalse(square.is_as_made())
+                    if again == "rust":
+                        with backend(again), self.assertRaisesRegex(NotSupportedError, "cost is evaluated by a Python function of its own"):
+                            opengams.solve_problem(curved)
+                    else:
+                        with backend(again):
+                            self.assertNotIn(opengams.solve_problem(curved).model_status.value, (1, 2))
+
+        for mode in ("rust", "python"):  # a number within the expression
+            with self.subTest(made=mode), backend(mode):
+                problem, row, at = made("3*sqr(x + y) + y - y", "nlp")
+                self.assertTrue(row.is_as_made())
+                number = next(node for node in row.nl_node._post_order() if type(node).__name__ == "NLConst" and node.value == 3)
+                number.value = 4
+                self.assertFalse(row.is_as_made())
+                with backend("rust"):
+                    self.assertAlmostEqual(opengams.solve_problem(problem).objective_value, 100)
+
+    def test_a_problem_with_one_branch_of_ifthen_is_refused(self):
+        source = """variables z, x; equations e, f; e.. z =e= ifthen(x > 0.5, 10, 20); f.. x =e= 1;
+            model m / all /; solve m using dnlp min z;"""
+        with backend("rust"):
+            problem = opengams.run_gams(source, check_only=True).solves[0].problem
+        for action in (opengams.solve_problem, opengams.DEFAULT_REGISTRY.solve, export_cplex_lp, export_mps):
+            for mode in ("rust", "python"):
+                with backend(mode), self.assertRaisesRegex(NotSupportedError, "only the branch for the starting levels"):
+                    action(copy.deepcopy(problem))
+
+    def test_a_doubt_about_a_row_that_was_left_out_stays_with_the_problem(self):
+        source = """variables z, x; equations e, f; e.. z =e= 3; f.. x =e= %s; x.fx = 1;
+            model m / all /; m.holdfixed = 1; solve m using lp min z;"""
+        for text, expected in (("ifthen(1e16 + 1 - 1e16 > 0, 2, 3)", 6), ("ifthen(1e16 + 1 - 1e16 > 0, 1, 1)", 7)):
+            for mode in ("rust", "python"):
+                with backend(mode):
+                    record = opengams.run_gams(source % text).solves[0]
+                statuses = [record.result.model_status.value]
+                for again in ("rust", "python"):
+                    with backend(again):
+                        statuses.append(opengams.solve_problem(record.problem).model_status.value)
+                with self.subTest(text, mode=mode):
+                    self.assertEqual(statuses, [expected] * 3)
+                    for export in (export_cplex_lp, export_mps) if expected == 6 else ():
+                        with self.assertRaisesRegex(SolverError, "f has only fixed variables and does not hold"):
+                            export(record.problem)
+
+    def test_a_fixed_price_takes_the_branch_that_an_assignment_takes(self):
+        source = """variables z, x; equations e; e.. z =e= ifthen((1 - x/49)*1e15 > 0.05, 10, 20); x.fx = 49;
+            model m / all /; m.holdfixed = 1; solve m using dnlp min z; scalar r; r = ifthen((1 - x.l/49)*1e15 > 0.05, 10, 20);"""
+        with backend("rust"):
+            for text in (source, source.replace("x/49", "x*(1/49)").replace("x.l/49", "x.l*(1/49)")):
+                ctx = opengams.run_gams(text)
+                self.assertEqual(ctx.vars["z"].level[()], ctx.params["r"].get(()))
+
+    def test_fixed_values_in_functions_with_holdfixed(self):
+        source = """variables x, y, z; equations e, o; x.fx = -2; y.l = 1; e.. y =e= %s; o.. z =e= sqr(y - 1);
+            model m / all /; m.holdfixed = %d; solve m using dnlp min z;"""
+        for text, expected in (
+            ("power(x, 2)", 4), ("power(x, 3)", -8), ("power(x, -3)", -0.125), ("power(x, 0)", 1), ("0.5*power(0.5*x, 3)", -0.5), ("sqr(x)", 4),
+            ("x**2", 4), ("x**3", -8), ("rPower(x, 2)", 4), ("signpower(x, 3)", -8), ("rPower(-x, 3)", 8), ("abs(x)", 2), ("max(x, -3)", -2), ("min(x, 1)", -2), ("x*x", 4), ("2**x", 0.25),
+        ):
+            for hold in (0, 1):
+                for mode in ("rust", "python"):
+                    with self.subTest(text, hold=hold, mode=mode), backend(mode):
+                        self.assertAlmostEqual(opengams.run_gams(source % (text, hold)).vars["y"].level[()], expected)
+        for mode in ("rust", "python"):
+            for hold in (0, 1):
+                with self.subTest(hold=hold, mode=mode), backend(mode):
+                    for base in ("x", "-x", "y"):
+                        with self.assertRaisesRegex(EvaluationError, r"power\(x,0.5\): the exponent must be an integer"):
+                            opengams.run_gams(source % (f"power({base}, 0.5)", hold))
+                    try:  # no value at all
+                        status = opengams.run_gams(source % ("x**2.5", hold)).solves[0].result.model_status.value
+                    except EvaluationError as error:
+                        self.assertIn("negative base", str(error))
+                    else:
+                        self.assertNotIn(status, (1, 2, 7))
+
+    def test_an_earlier_program_without_symbols_counts(self):
+        def after(first, second):
+            with tempfile.TemporaryDirectory() as folder:
+                rt = opengams.GAMSRuntime(base_dir=folder)
+                rt.run_source(first)
+                ctx = rt.run_source(second)
+                out = Path(folder, "out.txt")
+                return {k: p.values for k, p in ctx.params.items()}, ctx.options, out.read_text() if out.exists() else ""
+
+        for first, second in (
+            ("execseed = 123;", "scalar r, s; r = execseed; s = uniform(0, 1);"),
+            ("file f / out.txt /; f.nd = 5; put f; put 1.5 /;", "put 2.5 /; putclose;"), ("option seed = 7;", "scalar r; r = uniform(0, 1);"),
+            ("option optcr = 0.3, decimals = 1;", "scalar r; r = 1;"), ("acronym low;", "scalar r; r = low; r = (r = low);"),
+        ):
+            with self.subTest(first):
+                with backend("python"):
+                    expected = after(first, second)
+                with backend("rust"):
+                    self.assertEqual(after(first, second), expected)
+
+    def test_data_before_the_first_program_keep_the_options_of_the_call(self):
+        for given in (False, True):
+            with self.subTest(given=given), tempfile.TemporaryDirectory() as folder:
+                rt = opengams.GAMSRuntime(base_dir=folder, gams_args={"sp": "1", "optcr": "0.025"})
+                if given:
+                    rt.ctx.params["p"] = ParamSymbol("p", [], values={(): 3.0})
+                ctx = rt.run_source(("" if given else "scalar p / 3 /;") + LP.replace("3", "p"))
+                self.assertEqual(ctx.options["optcr"], 0.025)
+                self.assertTrue(Path(folder, "m_p.gdx").exists())
+                rt.run_source("option optcr = 0.5;")  # from here on the program decides
+                self.assertEqual(rt.run_source("scalar q; q = 1;").options["optcr"], 0.5)
 
     def test_an_error_of_the_callers_function_reaches_the_caller(self):
         class Own(Exception):

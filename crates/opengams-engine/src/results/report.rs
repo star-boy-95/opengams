@@ -253,8 +253,21 @@ pub(crate) fn problem(rt: &crate::runtime::Runtime<'_>, s: &Solve, p: &Problem) 
             row
         })
         .collect::<Vec<_>>();
-    json!({"objective":s.objective,"maximize":s.maximize,"options":p.options,
-        "columns":columns,"rows":rows})
+    let mut out = json!({"objective":s.objective,"maximize":s.maximize,"options":p.options,
+        "columns":columns,"rows":rows});
+    if !p.branches.is_empty() {
+        out["one_branch"] = json!(true);
+    }
+    if !p.open.undecided.is_empty() {
+        out["undecided"] = json!(p.open.undecided);
+    }
+    if let Some((name, off)) = &p.open.missed {
+        out["missed"] = json!([[number(*off), name]]);
+    }
+    if let Some(name) = &p.open.doubtful {
+        out["doubtful"] = json!([name]);
+    }
+    out
 }
 
 #[cfg(test)]

@@ -141,6 +141,8 @@ pub struct Problem {
     pub held: BTreeMap<String, BTreeMap<Key, f64>>,
     /// The columns of `ifthen` conditions and of both their branches, by row.
     pub branches: Vec<(usize, Vec<usize>)>,
+    /// What a caller who solves this model again has to know about it.
+    pub open: crate::proof::Open,
     /// Options of the caller for IPOPT itself.
     pub ipopt: crate::IpoptOptions,
     /// How many equations without variables are off by more than GAMS allows,
@@ -828,6 +830,17 @@ impl<'a> Builder<'a> {
                 ) && args.len() == 2 =>
             {
                 self.expr(rt, args[0], env, ops)?;
+                if name == "power" && !self.varying[args[1]] {
+                    let n = self.numeric(rt, args[1], env)?;
+                    if n.is_finite() && n.fract() != 0. {
+                        return Err(Diagnostic::eval(
+                            line,
+                            format!(
+                                "power(x,{n:?}): the exponent must be an integer. For other exponents write x**{n:?}"
+                            ),
+                        ));
+                    }
+                }
                 self.expr(rt, args[1], env, ops)?;
                 Step::Binary(match name.as_str() {
                     "signpower" => Op::SignPow,
@@ -1236,7 +1249,9 @@ pub(crate) fn generate_at(
         };
         let pair = m.pairs.get(eq).filter(|_| s.kind == "mcp");
         b.equation(rt, def, pair.is_some_and(|p| p.flipped), pair.is_some())?;
+        b.constants.name_doubt(eq);
     }
+    b.p.open = b.constants.open();
     b.restore_columns(s.line)?;
     let objective = !s.objective.is_empty();
     if s.kind != "mcp" && !rt.check_only {

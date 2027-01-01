@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass, field
 from typing import Mapping, Optional, Union
@@ -203,6 +204,19 @@ class NLNode:
         grad: dict[int, float],
     ) -> None:
         raise NotImplementedError
+
+
+def shape_of(root: Optional[NLNode]) -> Optional[bytes]:
+    """A short text for the operations, numbers and variables of an expression in their places. Any later change of a node changes it."""
+    if root is None:
+        return None
+    place: dict[int, int] = {}
+    text = hashlib.blake2b(digest_size=16)
+    for count, node in enumerate(root._post_order()):
+        place[id(node)] = count
+        own = [getattr(node, name) for name in ("op", "name", "value", "col", "lower", "upper", "s", "mu") if hasattr(node, name)]
+        text.update(repr((type(node).__name__, own, [place[id(child)] for child in node.children()])).encode())
+    return text.digest()
 
 
 class NLConst(NLNode):
