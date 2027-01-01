@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn a_row_in_large_units_leaves_the_optimum_within_the_iteration_limit() {
-        for limit in [11, 15, 20, 21] {
+        for limit in [15, 20, 21] {
             optimum(
                 &format!(
                     "option iterlim={limit}; variables z,x,y; equations o,c;

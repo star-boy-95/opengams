@@ -364,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn tiny_unit_quadratic_plan_and_ill_scaled_cases_stay_exact() {
+    fn a_plan_in_tiny_units_is_solved_and_a_vanishing_slope_gets_no_wrong_optimum() {
         if !available() {
             return;
         }
@@ -382,8 +382,9 @@ mod tests {
              r(t).. rep(t) =e= 2*x(t) + u(t); u.lo(t) = -1; u.up(t) = 1.5e-5;
              model m/all/; solve m using nlp min loss;",
         );
+        let loss = s["objective"].as_f64().unwrap();
         assert!(
-            s["model_status"] == 2 && s["objective"].as_f64().unwrap() < 1e-8,
+            s["model_status"] == 2 && (loss / 3.1390060053e-9 - 1.).abs() < 1e-5,
             "{s}"
         );
         let ill = go("variables z,x; x.l=1; x.lo=-10; x.up=10; equation o;
