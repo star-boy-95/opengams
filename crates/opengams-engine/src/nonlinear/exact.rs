@@ -1318,15 +1318,15 @@ impl Search<'_> {
     /// and a price can be left at 0. Curvature by such prices hides a saddle.
     /// Only a slope counts that another price could balance and that is large
     /// beside its curvature as well: in a sum of squares it is a rest of terms
-    /// that cancel, and only rounding.
-    fn is_balanced(&mut self, at: &Point) -> bool {
+    /// that cancel, and only rounding. These are the columns where it does not.
+    fn unbalanced(&mut self, at: &Point) -> Option<Vec<usize>> {
         let n = at.x.len();
         let mut all = self.parts(at, &vec![false; at.prices.len()]);
         let problem = &self.system.problem;
         let mut curvature = vec![0.; problem.hessian.len()];
         let graph = &mut self.system.graph;
         if !graph.hessian(&at.x, &at.prices, &mut curvature) {
-            return false;
+            return None;
         }
         for (&[i, j], v) in problem.hessian.iter().zip(&curvature) {
             let (i, j) = (i as usize, j as usize);
@@ -1347,11 +1347,59 @@ impl Search<'_> {
         for (&[_, j], g) in problem.jacobian.iter().zip(&at.jacobian) {
             size[j as usize] = size[j as usize].max(g.abs());
         }
-        let mut free = (0..n).filter(|&j| self.held[j].is_none() && priced[j]);
-        free.all(|j| {
+        let free = (0..n).filter(|&j| self.held[j].is_none() && priced[j]);
+        let open = free.filter(|&j| {
             let slope = at.slopes[j].abs();
-            slope <= newton::ROUGHLY * all[j] || slope <= SAME * size[j] * most
-        })
+            slope > newton::ROUGHLY * all[j] && slope > SAME * size[j] * most
+        });
+        Some(open.collect())
+    }
+
+    /// The point if its prices balance the slopes, if need be with the prices
+    /// that are known. A level of 1e-27 that stands for 0 never does: each step
+    /// halves it, and its slope too. At 0 itself the slope has to be gone, and
+    /// no row may notice the difference. The point stays, for at 0 a fourth
+    /// power would seem flat.
+    fn balanced(&mut self, mut at: Point) -> Option<Point> {
+        if self.unbalanced(&at)?.is_empty() {
+            return Some(at);
+        }
+        let passed = self.passed_on(&at.jacobian);
+        for (price, known) in at.prices.iter_mut().zip(passed.prices) {
+            *price = known.unwrap_or(*price);
+        }
+        if !self.price(&mut at) {
+            return None;
+        }
+        let open = self.unbalanced(&at)?;
+        if open.is_empty() {
+            return Some(at);
+        }
+        let problem = &self.system.problem;
+        let inside = |j: usize| (problem.lower[j]..=problem.upper[j]).contains(&0.);
+        let most = at.x.iter().skip(1).fold(0f64, |a, x| a.max(x.abs()));
+        let speck = |x: f64| x.abs() <= f64::EPSILON.powi(2) * most;
+        let mut x = at.x.clone();
+        for (j, x) in x.iter_mut().enumerate().skip(1) {
+            if open.contains(&j) && !inside(j) {
+                return None;
+            }
+            if open.contains(&j) || speck(*x) && inside(j) {
+                *x = 0.;
+            }
+        }
+        let size = terms(&problem.jacobian, &at.jacobian, &at.x, at.values.len());
+        let there = self.at(x, at.prices.clone())?;
+        // A row between levels that all stand for 0 can only get better.
+        let problem = &self.system.problem;
+        let holds = |i: usize| {
+            let (lo, up) = (problem.row_lower[i], problem.row_upper[i]);
+            let miss = |v: f64| (lo - v).max(v - up);
+            (there.values[i] - at.values[i]).abs() <= EQUAL * size[i]
+                || miss(there.values[i]) <= miss(at.values[i])
+        };
+        let holds = (0..size.len()).all(holds);
+        (holds && self.unbalanced(&there)?.is_empty()).then_some(at)
     }
 
     /// By how much the equations miss at most, as a part of their terms.
@@ -1759,16 +1807,8 @@ fn search(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
         end = search.with_all_rows(end);
         end.0 = search.without_specks(end.0, &end.1);
     }
-    let (mut at, noise) = end;
-    if !search.is_balanced(&at) {
-        let passed = search.passed_on(&at.jacobian);
-        for (price, known) in at.prices.iter_mut().zip(passed.prices) {
-            *price = known.unwrap_or(*price);
-        }
-        if !search.price(&mut at) || !search.is_balanced(&at) {
-            return None;
-        }
-    }
+    let (at, noise) = end;
+    let at = search.balanced(at)?;
     // A price of exactly 0 must not come out as -0.
     let sign = if s.maximize { -1. } else { 1. };
     let price = |side: f64| -> Vec<f64> {
@@ -2204,12 +2244,20 @@ fn elsewhere(x: &[f64], from: &[f64]) -> bool {
 
 /// A price that is rounding beside the largest one, and that the first search
 /// has found to be 0, is 0.
-fn settle(prices: &mut [f64], first: &[f64]) {
-    let most = prices.iter().fold(0f64, |a, m| a.max(m.abs()));
-    if prices.len() == first.len() {
-        for (price, first) in prices.iter_mut().zip(first) {
-            if *first == 0. && price.abs() <= EQUAL * most {
-                *price = *first;
+fn settle(better: &mut Solution, first: &Solution) {
+    let largest = |prices: &[f64]| prices.iter().fold(0f64, |a, m| a.max(m.abs()));
+    // All come from the same equations, and share their rounding.
+    let all = largest(&better.reduced).max(largest(&better.duals));
+    for (prices, first) in [
+        (&mut better.reduced, &first.reduced),
+        (&mut better.duals, &first.duals),
+    ] {
+        let rounding = (EQUAL * largest(prices)).max(f64::EPSILON * all);
+        if prices.len() == first.len() {
+            for (price, first) in prices.iter_mut().zip(first) {
+                if *first == 0. && price.abs() <= rounding {
+                    *price = *first;
+                }
             }
         }
     }
@@ -2276,8 +2324,7 @@ pub(super) fn at_once(p: &Problem, s: &Solve, first: &Solution, seconds: f64) ->
         && let Some(mut better) = confirmed(p, s, found, true, left().max(0.))
     {
         if first.model_status == 2 {
-            settle(&mut better.reduced, &first.reduced);
-            settle(&mut better.duals, &first.duals);
+            settle(&mut better, first);
         }
         if !elsewhere(&better.primal, &first.primal) || !is_sharp(p, s, first, 0.5 * left()) {
             better.solver = first.solver.clone();
@@ -4274,5 +4321,59 @@ mod tests {
             let saddle = z.is_none_or(|z| z.abs() < 1.);
             assert!(s["model_status"] != 2 || !saddle, "{solver}: {s}");
         }
+    }
+
+    /// The level of x1 is 0, and every step only halves it, or takes a third
+    /// away under a fourth power.
+    #[test]
+    fn a_level_that_fades_to_zero_does_not_open_a_minimum() {
+        let square = "Variables z,x0,x1,y0,y1; Equations o,a,b;
+             o.. z =e= 1e6*(3*power(y1/1000,3) + 4/3*power(x0/1e-9,3) + 4/3*power(y1/1000,4)
+                 + 6*power(x0/1e-9,4) + 3*power(y1/1000,2));
+             a.. y0/1e9 =e= 0.2*x0/1e-9 - 4*power(x0/1e-9,2);
+             b.. y1/1000 =e= 4*power(y0/1e9,2) + 2*power(x1,2);
+             x0.lo=-1e-9; x0.up=2e-9; x0.l=5e-10; x1.lo=-1; x1.up=2; y0.up=1e9; y1.up=1000;
+             Model m/all/; Solve m using nlp min z;";
+        let fourth = "Variables z,x0,x1,y0,y1; Equations o,a,b;
+             o.. z =e= 1e6 + 1000*(5/3*power(y1/1e6,2) + 0.55*power(x1,4) + 2*(x0/1e-6)*(y0/1e-9));
+             a.. y0/1e-9 =e= 0.4*x1*(x0/1e-6) + 3*x0/1e-6 + 0.01*power(x0/1e-6,2);
+             b.. y1/1e6 =e= -0.06*power(x0/1e-6,3) + 0.6*power(y0/1e-9,3);
+             x0.lo=-1e-6; x0.up=2e-6; x0.l=5e-7; x1.lo=-1; x1.up=2; x1.l=1; y1.up=1e6;
+             option nlp=auglag; Model m/all/; Solve m using nlp min z;";
+        for (source, right) in [(square, -293.967211), (fourth, 1e6)] {
+            let Some(s) = solve(source) else { return };
+            assert_eq!(s["model_status"], 2, "{s}");
+            let z = s["objective"].as_f64().unwrap();
+            assert!((z - right).abs() < 1e-3, "{z}");
+        }
+    }
+
+    /// At v=s, w=s**2, t=s**3 and y=t/2 the objective falls by 0.25*s**6. The
+    /// equations of t and w hold nothing back along v.
+    #[test]
+    fn a_column_that_only_bends_equations_without_a_price_hides_no_saddle() {
+        for n in [0, 60] {
+            let source = format!(
+                "Set i/0*{n}/; Positive Variable x; Variables z,y,t,v,w,u(i); Equations o,b,h,g;
+                     o.. z =e= 0.0003*x + sqr(y) - y*t + sum(i, sqr(u(i)-1)); b.. x =g= 1 + sqr(t);
+                     h.. t =e= v*w; g.. w =e= sqr(v); x.l=1; u.l(i)=1; v.lo=-1; v.up=1;
+                     option nlp=auglag; Model m/all/; Solve m using nlp min z;"
+            );
+            let Some(s) = solve(&source) else { return };
+            let z = s["objective"].as_f64();
+            let saddle = z.is_none_or(|z| z > -0.2);
+            assert!(s["model_status"] != 2 || !saddle, "{n}: {s}");
+        }
+    }
+
+    /// The first search finds a price of exactly 0, the exact one 9e-11.
+    #[test]
+    fn a_price_of_zero_stays_zero() {
+        let source = "Positive Variables x,y; Variable z; Equations o,g; o.. z =e= 1e9*log(x);
+             g.. x + 2*y =e= 1; x.up=1e-4; x.lo=1e-10; x.l=1e-4; y.l=(1-1e-4)/2;
+             option nlp=auglag; Model m/all/; Solve m using nlp max z;";
+        let Some(s) = solve(source) else { return };
+        assert_eq!(s["model_status"], 2, "{s}");
+        assert_eq!(s["duals"][1].as_f64(), Some(0.), "{s}");
     }
 }
