@@ -17,7 +17,7 @@ pub(crate) mod redefined;
 mod restart;
 pub(crate) use primal::levels;
 pub(crate) use restart::solve_with_restarts;
-pub(crate) mod scaling;
+mod scaling;
 mod separable;
 mod shape;
 pub(crate) mod square;

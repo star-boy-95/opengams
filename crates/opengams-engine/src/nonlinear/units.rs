@@ -4,22 +4,22 @@
 //! the original units, by the same checks as a point found there.
 use super::between::Between;
 use super::newton::NEAR;
-use super::scaling::ProblemScale;
 use super::{Candidate, Problem, Result, Solve, System, square, undefined_free_row};
+use crate::auglag::{Sizes, change_units, large_units};
 
 /// IPOPT's code for a search direction that became too small.
 const TINY_STEP: i32 = 3;
 
 struct Rescaled {
     p: Problem,
-    transform: ProblemScale,
+    sizes: Sizes,
     system: System,
     start: Vec<f64>,
 }
 
 impl Rescaled {
     /// The second search shares the clock and the iterations of the first.
-    fn new(first: &mut System, p: &Problem, s: &Solve, c: &Candidate) -> Result<Option<Self>> {
+    fn new(first: &System, p: &Problem, s: &Solve, c: &Candidate) -> Result<Option<Self>> {
         if c.status != TINY_STEP
             || first.iterations >= first.limit.iterations
             || first.remaining() <= 0.
@@ -28,30 +28,11 @@ impl Rescaled {
             return Ok(None);
         }
         let objective = first.problem.objective;
-        let has_obj = objective.is_some();
-        let mut transform = ProblemScale::from_large_units(p, &c.primal, has_obj);
-        if has_obj && transform.as_ref().is_none_or(ProblemScale::is_identity) {
-            let mut jac = vec![0.; first.problem.jacobian.len()];
-            if first.graph.jacobian(&c.primal, &mut jac) && jac.iter().all(|v| v.is_finite()) {
-                let act: Vec<_> = (0..p.rows.len())
-                    .filter(|&i| p.rows[i].sense != "n")
-                    .collect();
-                let entries: Vec<_> = first
-                    .problem
-                    .jacobian
-                    .iter()
-                    .zip(&jac)
-                    .filter_map(|(&[i, j], &v)| Some((*act.get(i as usize)?, j as usize, v)))
-                    .collect();
-                transform = ProblemScale::from_jacobian_ruiz(p, &c.primal, &entries, true);
-            }
-        }
-        let Some((transform, scaled)) = transform
-            .filter(|t| !t.is_identity())
-            .and_then(|t| Some((t.clone(), t.scale(p, &c.primal)?)))
-        else {
+        let sizes = large_units(p, &c.primal, usize::from(objective.is_some()));
+        let mut scaled = p.clone();
+        if sizes.is_empty() || change_units(&mut scaled, &c.primal, &sizes).is_none() {
             return Ok(None);
-        };
+        }
         let mut system = System::new(&scaled, s)?;
         system.problem.objective = objective;
         system.started = first.started;
@@ -60,22 +41,26 @@ impl Rescaled {
         let start = scaled.cols.iter().map(|v| v.initial).collect();
         Ok(Some(Self {
             p: scaled,
-            transform,
+            sizes,
             system,
             start,
         }))
     }
 
-    fn restore(&self, p: &Problem, c: Candidate) -> Option<Candidate> {
-        let mut restored = self.transform.unscale_candidate(p, &c)?;
-        for (x, v) in restored.primal.iter_mut().zip(&p.cols) {
+    fn restore(&self, p: &Problem, mut c: Candidate) -> Candidate {
+        for (&j, &size) in &self.sizes {
+            c.primal[j] *= size;
+            c.lower_dual[j] /= size;
+            c.upper_dual[j] /= size;
+        }
+        for (x, v) in c.primal.iter_mut().zip(&p.cols) {
             *x = x.max(v.lo).min(v.up);
         }
-        Some(Candidate {
+        Candidate {
             status: 0,
             iterations: 0,
-            ..restored
-        })
+            ..c
+        }
     }
 }
 
@@ -92,18 +77,18 @@ pub(super) fn root(p: &Problem, s: &Solve, seconds: f64) -> Option<(Between, i32
     if !start.iter().any(|x| x.abs() >= LARGE) {
         return None;
     }
-    let transform = ProblemScale::from_large_units(p, &start, false)?;
-    if transform.is_identity() {
-        return None;
-    }
-    let scaled = transform.scale(p, &start)?;
+    let sizes = large_units(p, &start, 0);
+    let mut scaled = p.clone();
+    change_units(&mut scaled, &start, &sizes)?;
     let mut system = System::new(&scaled, s).ok()?;
     system.problem.objective = None;
     system.limit.seconds = seconds;
     system.limit.iterations = system.limit.iterations.min(STEPS);
     let start: Vec<_> = scaled.cols.iter().map(|v| v.initial).collect();
-    let found = system.candidate(&scaled, &start, false).ok()?.primal;
-    let mut found = transform.unscale_primal(&found)?;
+    let mut found = system.candidate(&scaled, &start, false).ok()?.primal;
+    for (&j, &size) in &sizes {
+        *found.get_mut(j)? *= size;
+    }
     for (x, v) in found.iter_mut().zip(&p.cols) {
         *x = x.max(v.lo).min(v.up);
     }
@@ -132,12 +117,11 @@ impl System {
         let solved = |p: &Problem, c: &Candidate| square::solved(p, &c.primal).unwrap_or(false);
         if interrupted(found.status) {
             c.status = found.status;
-        } else if matches!(found.status, 0 | 1 | 6)
-            && solved(&other.p, &found)
-            && let Some(found) = other.restore(p, found)
-            && square::settled(p, &found.primal, s.line, NEAR).is_some()
-        {
-            return Ok(found);
+        } else if matches!(found.status, 0 | 1 | 6) && solved(&other.p, &found) {
+            let found = other.restore(p, found);
+            if square::settled(p, &found.primal, s.line, NEAR).is_some() {
+                return Ok(found);
+            }
         }
         Ok(c)
     }
@@ -172,9 +156,7 @@ impl System {
             }
             return Ok(None);
         }
-        let Some(mut found) = other.restore(p, found) else {
-            return Ok(None);
-        };
+        let mut found = other.restore(p, found);
         self.elsewhere = true;
         let verdict = self.verify(p, &mut found, None);
         self.elsewhere = false;
@@ -299,5 +281,68 @@ mod tests {
                 assert!((a / b - 1.).abs() < 1e-8, "{levels:?}");
             }
         }
+    }
+
+    /// The model has to be solved to this local optimum.
+    fn optimum(source: &str, objective: f64) {
+        let Some(out) = solve(source) else { return };
+        assert_eq!(out["model_status"], 2, "{source}: {out}");
+        assert_eq!(out["solve_status"], 1, "{source}: {out}");
+        let found = out["objective"].as_f64().unwrap();
+        assert!((found / objective - 1.).abs() < 1e-8, "{source}: {found}");
+    }
+
+    #[test]
+    fn a_row_in_large_units_does_not_hide_the_optimum() {
+        optimum(
+            "variables z,x,y; equations o,c; x.lo=0.001; y.lo=0.001; x.l=2; y.l=1;
+             o.. z=e=1/x+y; c.. 5e8*(sqr(x)+y)=e=11.5e8;
+             model m/all/; solve m using nlp min z;",
+            0.66052386374,
+        );
+    }
+
+    #[test]
+    fn a_row_in_large_units_leaves_the_optimum_within_the_iteration_limit() {
+        for limit in [11, 15, 20, 21] {
+            optimum(
+                &format!(
+                    "option iterlim={limit}; variables z,x,y; equations o,c;
+                     x.lo=0.001; y.lo=0.001; x.l=1; y.l=1;
+                     o.. z=e=sqr(x-1)+y; c.. 1e10*(x*y)=e=1.7e10;
+                     model m/all/; solve m using nlp min z;"
+                ),
+                1.37358160365,
+            );
+        }
+    }
+
+    #[test]
+    fn an_objective_and_a_row_in_large_units_keep_the_optimum() {
+        optimum(
+            "variables z,x,y; equations o,c; x.lo=0.001; y.lo=0.001; x.l=0.5; y.l=2;
+             o.. z=e=7e7*(x+sqr(y-1)); c.. 2e8*(sqr(x)+y)=e=4.1*2e8;
+             model m/all/; solve m using nlp min z;",
+            121802530.64,
+        );
+    }
+
+    /// With each level counted by the nearest power of two instead of its
+    /// size, the search for this economy runs into its time limit.
+    #[test]
+    fn levels_counted_by_their_size_lead_to_the_solution() {
+        let Some(out) = solve(
+            "set s /1*6/; alias(s,r); parameters a(s,r),k(s); option seed=7674;
+             a(s,r)=round(uniform(0,0.3)/card(s),3); k(s)=1e9*uniformint(20,90);
+             variables x(s),p(s),y; x.l(s)=k(s)*0.3; p.l(s)=4; p.lo(s)=1e-3;
+             y.l=10*1e9; equations q(s),m(s),i; q(s).. x(s) =e= k(s)*p(s)**0.5;
+             m(s).. x(s) =e= sum(r,a(s,r)*x(r))+y/(card(s)*p(s));
+             i.. y =e= 0.5*sum(s,p(s)*x(s))+10*1e9; model c /all/; c.reslim=20;
+             solve c using cns;",
+        ) else {
+            return;
+        };
+        assert_eq!(out["model_status"], 16, "{out}");
+        assert_eq!(out["solve_status"], 1, "{out}");
     }
 }
