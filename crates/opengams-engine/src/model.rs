@@ -609,7 +609,8 @@ impl Solver {
             let again = |q: &crate::generate::Problem| {
                 self.search(stmt, &rest(q)?, requested, stand_in).ok()
             };
-            let result = crate::nonlinear::level::settled(p, stmt, result, named, &again);
+            let until = crate::nonlinear::level::Deadline::new(p, started);
+            let result = crate::nonlinear::level::settled(p, stmt, result, named, (&again, until));
             crate::nonlinear::redefined::settled(p, stmt, result, &rest)
         };
         Ok(result)

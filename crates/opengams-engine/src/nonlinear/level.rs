@@ -10,6 +10,7 @@ use crate::generate::{Column, Problem, Row};
 use crate::mcp::{self, certificate};
 use crate::proof::constant_objective;
 use crate::results::Solution;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// How far a level may fall below the start before the absolute check is
@@ -528,7 +529,39 @@ fn accepted(p: &Problem, s: &Solve, x: &[f64]) -> bool {
     }
 }
 
-fn root(p: &Problem, s: &Solve, from: Vec<f64>) -> Option<(Vec<f64>, i32)> {
+/// The one deadline of all searches here. They come after the solver, in the
+/// time that is left of its limit.
+#[derive(Clone, Copy)]
+pub(crate) struct Deadline {
+    started: crate::clock::Instant,
+    seconds: f64,
+}
+
+impl Deadline {
+    pub(crate) fn new(p: &Problem, started: crate::clock::Instant) -> Self {
+        let seconds = p.options.get("reslim").copied().unwrap_or(60.);
+        Self { started, seconds }
+    }
+
+    /// The model for the next search, which takes a share of its limit.
+    /// None if the time is over.
+    fn limited<'a>(&self, p: &'a Problem) -> Option<Cow<'a, Problem>> {
+        let left = self.seconds - self.started.elapsed().as_secs_f64();
+        let most = left * f64::from(newton::SHARE);
+        if left <= 0. {
+            None
+        } else if most >= self.seconds {
+            Some(Cow::Borrowed(p))
+        } else {
+            let mut q = p.clone();
+            q.options.insert("reslim".into(), most);
+            Some(Cow::Owned(q))
+        }
+    }
+}
+
+fn root(p: &Problem, s: &Solve, until: Deadline, from: Vec<f64>) -> Option<(Vec<f64>, i32)> {
+    let p = &*until.limited(p)?;
     if s.kind == "mcp" {
         complementarity::next(p, from, s.line)
     } else {
@@ -861,8 +894,8 @@ pub(super) fn logarithmic(p: &Problem, s: &Solve, start: &[f64]) -> Option<(Vec<
 /// beside it has values of the same size. From a collapsed economy the
 /// steps lead to 0 or far away. So this decides without a count, for one
 /// region of many as for a whole model, and spares a solution the search.
-fn beside(p: &Problem, s: &Solve, start: &[f64], x: &[f64]) -> bool {
-    root(p, s, x.to_vec()).is_some_and(|(y, _)| {
+fn beside(p: &Problem, s: &Solve, until: Deadline, start: &[f64], x: &[f64]) -> bool {
+    root(p, s, until, x.to_vec()).is_some_and(|(y, _)| {
         let near = |(x, y): (&f64, &f64)| {
             let ratio = y / x;
             x == y || (0.5..=2.).contains(&ratio)
@@ -885,10 +918,10 @@ fn away(
     first: Solution,
     start: &[f64],
     level: &dyn Fn(&[f64]) -> bool,
-    search: Search,
+    (search, until): (Search, Deadline),
 ) -> Solution {
     let x = &first.primal;
-    if solved(&first) && (!shrunk(p, s, start, x, false) || beside(p, s, start, x)) {
+    if solved(&first) && (!shrunk(p, s, start, x, false) || beside(p, s, until, start, x)) {
         return first;
     }
     let shrunk = empty(p, s, start, x);
@@ -905,12 +938,12 @@ fn away(
         let (y, more) = if good(&y) {
             (y, 0)
         } else {
-            root(p, s, y).filter(|(y, _)| good(y))?
+            root(p, s, until, y).filter(|(y, _)| good(y))?
         };
         answer(p, s, start, y, &first, steps + more)
     };
     let logs = || {
-        let (y, steps) = logarithmic(p, s, start)?;
+        let (y, steps) = logarithmic(&*until.limited(p)?, s, start)?;
         better(y, steps)
     };
     let second = |least: &f64| {
@@ -939,7 +972,7 @@ fn away(
     // The exact solution near the point, if its small values were only wrong.
     let sign = |y: &[f64]| (0..y.len()).all(|j| y[j] * start[j] >= 0. || x[j] * start[j] < 0.);
     let near = || {
-        let (y, steps) = root(p, s, x.clone())?;
+        let (y, steps) = root(p, s, until, x.clone())?;
         (sign(&y) && good(&y)).then(|| answer(p, s, start, y, &first, steps))?
     };
     if let Some(found) = near().or_else(|| LEAST.iter().find_map(second)) {
@@ -1007,7 +1040,7 @@ pub(crate) fn settled(
     s: &Solve,
     first: Solution,
     named: bool,
-    search: Search,
+    (search, until): (Search, Deadline),
 ) -> Solution {
     let refusable = named && solved(&first);
     let fell = |(x, v): (&f64, &Column)| {
@@ -1020,14 +1053,14 @@ pub(crate) fn settled(
             return first;
         }
     }
-    let mut found = checked(p, s, first, search);
+    let mut found = checked(p, s, first, search, until);
     if refusable && !solved(&found) {
         found.message += " The default solver would search further.";
     }
     found
 }
 
-fn checked(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution {
+fn checked(p: &Problem, s: &Solve, first: Solution, search: Search, until: Deadline) -> Solution {
     let kind = s.kind.as_str();
     let square = matches!(kind, "mcp" | "cns") || constant_objective(p).is_some();
     // A search that ends there without a verdict has missed the solution.
@@ -1055,12 +1088,12 @@ fn checked(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution 
     // The same with fewer columns, for what the equations say of the levels.
     let plain = without_zeros(p, &start);
     let Some(open) = open(&plain, &start) else {
-        return away(p, s, first, &start, &|_| true, search);
+        return away(p, s, first, &start, &|_| true, (search, until));
     };
     let shift = open.shift(p, &start, x);
     let kept_level = |y: &[f64]| open.kept(p, &start, y);
     if !shift.fallen && solved(&first) {
-        return away(p, s, first, &start, &kept_level, search);
+        return away(p, s, first, &start, &kept_level, (search, until));
     }
     let gone: Vec<_> = (0..x.len())
         .map(|j| shift.factors[j] > FALL || x[j].abs() <= NOTHING && !open.parts[j].is_empty())
@@ -1117,7 +1150,7 @@ fn checked(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution 
         let good = |y: &[f64]| passes(y) && level(y, &[]);
         // With one value of every group held, no step can lead along the level.
         let attempt = |from: &[f64]| {
-            let (y, steps) = root(&open.pinned(p, from), s, from.to_vec())?;
+            let (y, steps) = root(&open.pinned(p, from), s, until, from.to_vec())?;
             good(&y).then_some((y, steps))
         };
 
@@ -1140,20 +1173,20 @@ fn checked(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution 
                     if fits(&y) {
                         return Some((y, 0));
                     }
-                    root(p, s, y).filter(|(y, _)| fits(y))
+                    root(p, s, until, y).filter(|(y, _)| fits(y))
                 })
             })
             .or_else(|| attempt(&scaled))
             .or_else(|| attempt(&start))
             .or_else(|| {
-                let (y, steps) = logarithmic(&open.pinned(p, &start), s, &start)?;
+                let (y, steps) = logarithmic(&*until.limited(&open.pinned(p, &start))?, s, &start)?;
                 if good(&y) {
                     return Some((y, steps));
                 }
-                root(p, s, y).filter(|(y, _)| good(y))
+                root(p, s, until, y).filter(|(y, _)| good(y))
             })
-            .or_else(|| root(p, s, scaled.clone()).filter(|(y, _)| good(y)))
-            .or_else(|| root(p, s, start.clone()).filter(|(y, _)| good(y)))
+            .or_else(|| root(p, s, until, scaled.clone()).filter(|(y, _)| good(y)))
+            .or_else(|| root(p, s, until, start.clone()).filter(|(y, _)| good(y)))
     };
     let found = any(true).or_else(|| solved(&first).then(|| any(false))?);
     if let Some((y, steps)) = found
@@ -1169,7 +1202,7 @@ fn checked(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution 
     }
     // The solution may be right beside, and the search only rough.
     if floor
-        && let Some((y, steps)) = root(p, s, x.clone()).filter(|(y, _)| holds(p, s, y))
+        && let Some((y, steps)) = root(p, s, until, x.clone()).filter(|(y, _)| holds(p, s, y))
         && let Some(better) = answer(p, s, &start, y, &first, steps)
     {
         return better;
@@ -1178,7 +1211,7 @@ fn checked(p: &Problem, s: &Solve, first: Solution, search: Search) -> Solution 
         return first;
     }
     if !shift.fallen {
-        return away(p, s, first, &start, &kept_level, search);
+        return away(p, s, first, &start, &kept_level, (search, until));
     }
     if solved(&first) && !shift.below && firm(&plain, s, &open, x, &shift.factors) {
         return first;
@@ -1230,6 +1263,26 @@ mod tests {
     /// shares of 0.3 and 0.7. The right price ratio is 6/7.
     const MARKETS: &str = "p1.l=1; p2.l=1; y.l=30;
         a.. 0.3*y =e= 10*p1; b.. 0.7*y =e= 20*p2; c.. y =e= 10*p1+20*p2;";
+
+    #[test]
+    fn all_searches_share_one_deadline() {
+        let mut p = crate::generate::Problem::default();
+        p.options.insert("reslim".into(), 40.);
+        let until = |seconds| super::Deadline {
+            started: crate::clock::Instant::now(),
+            seconds,
+        };
+        let limit = |seconds: f64| Some(until(seconds).limited(&p)?.options["reslim"]);
+        // One search takes a quarter of its limit, here at most what is left.
+        assert_eq!(limit(40.), Some(40.));
+        assert_eq!(limit(0.), None);
+        let started = crate::clock::Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        p.options.insert("reslim".into(), 0.1);
+        let late = super::Deadline::new(&p, started);
+        let left = late.limited(&p).map_or(0., |q| q.options["reslim"]);
+        assert!(left < 0.0801, "{left}");
+    }
 
     #[test]
     fn prices_without_a_numeraire_keep_the_level_of_the_start() {
