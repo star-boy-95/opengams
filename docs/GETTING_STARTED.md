@@ -433,7 +433,7 @@ Usually you need not choose. OpenGAMS takes the first solver in this table that 
 - **Use suitable units.** Choose units in which most values are near 1: state large quantities in thousands or millions, and interest and tax rates in percent (`5` instead of `0.05`, with `/100` in the equations). Very small units [can still cause wrong results](RUST_ENGINE.md#known-limits). OpenGAMS stores `.scale` but does not pass it to the solver. The built-in `auglag` often stops without a solution on models in large units; IPOPT handles more of them.
 - **Fix one price in an equilibrium model** (`w.fx = 1;`), if only relative prices matter. Without this numeraire every price level is a solution, and OpenGAMS sometimes reports `7 Intermediate Nonoptimal` for a right one. **Do this above all if your accounts are rounded:** income and spending then differ a little, and without a fixed price no exact solution with normal prices exists. In an `MCP`, the equation paired with the fixed price is then not used. In a `CNS`, or an `NLP` with a dummy objective, set `m.holdfixed = 1;` (`m` is the model) and leave out the equation of one market, if the other equations imply it (Walras' law). Check after the solve that this market clears. [Tutorial 4](tutorials/04_mcp_equilibrium.md#2-general-equilibrium-with-a-tax) shows an example.
 - **Start every scenario from the base solution.** After a scenario without a solution, the next solve starts from its bad levels and can fail too. Solve the base once with `m.savepoint = 1;`, set it back to 0, and write `execute_loadpoint 'm_p.gdx';` before each scenario (`m` is the model).
-- **Raise the limits.** If the solver status is 3, the solve has reached its time limit: [raise `resLim`](#time-limit). If it is 2, raise `option iterLim`.
+- **Raise the limits.** If the solver status is 2, raise `option iterLim`. If it is 3, the solve has reached its time limit, or in an integer model its limit of nodes: read the solver message, then [raise `resLim`](#time-limit) or `option nodLim`.
 - **Do not read a level that plays no role.** A variable that changes neither the objective nor another result can end at any value that the equations and bounds allow, also a very large one. Give it a small cost or fix it if you report it.
 
 How IPOPT and `auglag` work together, and how OpenGAMS checks an optimum, is described in the [feature list](FEATURE_SUPPORT.md#how-the-automatic-choice-solves-nonlinear-models).
@@ -450,7 +450,7 @@ It holds for each solve that follows. For one model, write `m.resLim = 1000;`, a
 
 ### Large linear models
 
-`LP` and `MIP` models with thousands of rows solve best with coefficients between about 0.001 and 10,000. If a row is written in very small or very large units, such as 0.00001 or 100 million, the solver can end without an answer. Multiply or divide the whole row; its marginal then changes by the same factor. Or choose other units for the goods.
+`LP` and `MIP` models with thousands of rows solve best with coefficients between about 0.001 and 10,000. If a row is written in very small or very large units, such as 0.00001 or 100 million, the solver can end without an answer. Multiply or divide the whole row. Its marginal then changes the other way: if you multiply the row by 10, multiply the new marginal by 10 to get the old one. Or choose other units for the goods.
 
 ### What the model status means
 
