@@ -292,6 +292,7 @@ struct Builder<'a> {
     slots: Vec<template::SlotSource>,
     slot_map: HashMap<template::SlotSource, usize>,
     row_slots: Vec<(usize, usize)>,
+    row_zero_guards: Vec<(usize, usize, bool)>,
     row_templates: Vec<template::RowTemplate>,
     held_slots: Vec<(String, Key, usize)>,
     params_struct_read: HashSet<String>,
@@ -328,6 +329,7 @@ impl<'a> Builder<'a> {
             .truncate(self.reductions.partition_point(|&(i, _)| i < n));
         self.row_slots
             .truncate(self.row_slots.partition_point(|&(i, _)| i < n));
+        self.row_zero_guards.retain(|&(_, e, _)| e <= n);
     }
     fn collect(&self, ops: &[Step], start: usize, line: usize) -> Result<Option<Affine>> {
         algebra::fold_marked(ops, line, &self.reductions, start).map(|(affine, _)| affine)
@@ -480,6 +482,9 @@ impl<'a> Builder<'a> {
                     }
                 }
                 if crate::proof::exactly_zero(&ops[start..]) {
+                    if self.row_slots.iter().any(|&(pos, _)| pos >= start) {
+                        self.template_ok = false;
+                    }
                     self.zero_term = within;
                     self.truncate(ops, start);
                     ops.push(Step::Number(0.));
@@ -488,6 +493,16 @@ impl<'a> Builder<'a> {
                 // The solver's coefficient may vanish even when the exact
                 // coefficient does not. In that case build both forms.
                 omitted = Some(self.p.cols.len());
+            } else if variable
+                && self.template_ok
+                && !self.checking_omitted
+                && ops.len() > start + 1
+                && self.row_slots.iter().any(|&(pos, _)| pos >= start)
+            {
+                let guard = (start, ops.len(), false);
+                if !self.row_zero_guards.contains(&guard) {
+                    self.row_zero_guards.push(guard);
+                }
             }
             for &(op, term) in factors.iter().rev() {
                 if self.varying[term] != variable {
@@ -518,8 +533,24 @@ impl<'a> Builder<'a> {
                             .is_some_and(|a| a.constant == 0. && a.terms.is_empty())
                         && crate::proof::exactly_zero(&ops[start..])
                     {
+                        if self.row_slots.iter().any(|&(pos, _)| pos >= start) {
+                            self.template_ok = false;
+                        }
                         self.truncate(ops, start);
                         ops.push(Step::Number(0.));
+                    } else if possible_zero
+                        && self.template_ok
+                        && !self.checking_omitted
+                        && ops.len() > offset + 2
+                        && !ops[offset..ops.len() - 1]
+                            .iter()
+                            .any(|op| matches!(op, Step::Column(_) | Step::Absent(_)))
+                        && self.row_slots.iter().any(|&(pos, _)| pos >= offset)
+                    {
+                        let guard = (offset, ops.len() - 1, false);
+                        if !self.row_zero_guards.contains(&guard) {
+                            self.row_zero_guards.push(guard);
+                        }
                     }
                 }
             }
@@ -586,25 +617,25 @@ impl<'a> Builder<'a> {
         {
             if self.template_ok && !self.checking_omitted {
                 if read.is_parameter() {
-                    if x.is_finite() {
+                    if !x.is_finite() {
+                        self.template_ok = false;
+                    } else if let Some(key) = read.last_key() {
                         slot_source = Some(template::SlotSource::Param {
                             name: r.name.clone(),
-                            key: read.last_key().to_vec(),
+                            key: key.to_vec(),
                             was_zero: x == 0.0,
                         });
-                    } else {
-                        self.template_ok = false;
                     }
                 } else if let Some((name, field)) = read.field_slot() {
-                    if x.is_finite() && rt.vars.contains_key(name) {
+                    if !x.is_finite() || !rt.vars.contains_key(name) {
+                        self.template_ok = false;
+                    } else if let Some(key) = read.last_key() {
                         slot_source = Some(template::SlotSource::VarField {
                             name: name.to_owned(),
                             field,
-                            key: read.last_key().to_vec(),
+                            key: key.to_vec(),
                             was_zero: x == 0.0,
                         });
-                    } else {
-                        self.template_ok = false;
                     }
                 } else if !read.is_relation() {
                     self.template_ok = false;
@@ -661,7 +692,7 @@ impl<'a> Builder<'a> {
             [Step::Number(a), Step::Number(b)] | [Step::Number(a), Step::Number(b), Step::Neg]
                 if a.is_finite() && b.is_infinite() =>
             {
-                ops.truncate(start);
+                self.truncate(ops, start);
                 ops.push(Step::Number(0.));
             }
             _ => {
@@ -726,6 +757,14 @@ impl<'a> Builder<'a> {
                 self.settle_infinite(ops, start, value);
                 if ops.len() != before_len {
                     self.template_ok = false;
+                } else if self.template_ok
+                    && ops.len() > start + 1
+                    && self.row_slots.iter().any(|&(pos, _)| pos >= start)
+                {
+                    let guard = (start, ops.len(), value == 0.0);
+                    if !self.row_zero_guards.contains(&guard) {
+                        self.row_zero_guards.push(guard);
+                    }
                 }
             }
             return Ok(());
@@ -1182,6 +1221,13 @@ impl<'a> Builder<'a> {
                     todo.push((args[1], frame, in_cond));
                     todo.push((args[0], frame, true));
                 }
+                Expr::Call(name, args) if name == "power" && args.len() == 2 => {
+                    todo.push((args[1], frame, true));
+                    todo.push((args[0], frame, in_cond));
+                }
+                Expr::Call(_, args) if conditions::boolean(&node.expr) => {
+                    todo.extend(args.iter().rev().map(|&a| (a, frame, true)));
+                }
                 Expr::Tuple(args) | Expr::Call(_, args) => {
                     todo.extend(args.iter().rev().map(|&a| (a, frame, in_cond)))
                 }
@@ -1259,6 +1305,7 @@ impl<'a> Builder<'a> {
             let mut expression = Vec::new();
             self.reductions.clear();
             self.row_slots.clear();
+            self.row_zero_guards.clear();
             self.undefined_row = false;
             self.branches.columns.clear();
             // Drop only the infinite side of a bound. Keep the finite
@@ -1321,6 +1368,12 @@ impl<'a> Builder<'a> {
                         *pos += 1;
                     }
                 }
+                for (g_start, g_end, _) in &mut self.row_zero_guards {
+                    if *g_start >= split {
+                        *g_start += 1;
+                        *g_end += 1;
+                    }
+                }
                 expression.push(Step::Neg);
             }
             expression.push(Step::Binary(Op::Sub));
@@ -1343,7 +1396,9 @@ impl<'a> Builder<'a> {
                 if a.terms.is_empty()
                     && !matched
                     && self.branches.columns.is_empty()
-                    && (self.hold || !self.undefined_row) {
+                    && (self.hold || !self.undefined_row)
+                {
+                    self.template_ok = false;
                     if sense == "n" || self.undefined_row {
                         return Ok(());
                     }
@@ -1392,6 +1447,7 @@ impl<'a> Builder<'a> {
                     affine_terms: affine.as_ref().map_or(0, |a| a.terms.len()),
                     expression: expression.clone(),
                     slot_positions: std::mem::take(&mut self.row_slots),
+                    zero_guards: std::mem::take(&mut self.row_zero_guards),
                     reductions: self.reductions.clone(),
                 });
             }
@@ -1499,7 +1555,11 @@ pub(crate) fn generate_at(
     let should_capture = if can_cache {
         let (hit, capture) = rt.model_cache.try_instantiate(rt, s, hold, &options);
         if let Some(p) = hit {
-            return Ok((p, Default::default(), Default::default()));
+            let mut constants = crate::proof::Decisions::default();
+            constants.check(&p, !s.objective.is_empty(), |r| {
+                full(&rt.labels, &r.name, &r.key)
+            });
+            return Ok((p, constants, Default::default()));
         }
         capture
     } else {

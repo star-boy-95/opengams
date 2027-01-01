@@ -252,6 +252,17 @@ impl Fields {
         self.field_value_version[field] = self.field_value_version[field].wrapping_add(1);
         self.field_structure_version[field] = self.field_structure_version[field].wrapping_add(1);
     }
+    fn clip_bound(&self, field: usize, v: f64) -> f64 {
+        if self.kind == "binary" {
+            match field {
+                LOWER => v.max(0.0),
+                UPPER => v.min(1.0),
+                _ => v,
+            }
+        } else {
+            v
+        }
+    }
     pub(crate) fn note_point_write(
         &mut self,
         field: usize,
@@ -259,32 +270,14 @@ impl Fields {
         old_val: f64,
         new_val: f64,
     ) {
-        self.field_value_version[field] = self.field_value_version[field].wrapping_add(1);
-        let old_zero_or_spec = !old_val.is_finite() || old_val == 0.0;
-        let new_zero_or_spec = !new_val.is_finite() || new_val == 0.0;
-        if old_zero_or_spec || new_zero_or_spec {
-            self.field_structure_version[field] =
-                self.field_structure_version[field].wrapping_add(1);
-        }
-        if self.equation {
-            return;
-        }
-        if field == SCALE {
-            if old_val.to_bits() != new_val.to_bits() {
-                self.fixed_version = self.fixed_version.wrapping_add(1);
-            }
-        } else if matches!(field, LOWER | UPPER) {
+        let needs_fixed = !self.equation && matches!(field, LOWER | UPPER);
+        let other_val = if needs_fixed {
             let other = if field == LOWER { UPPER } else { LOWER };
-            let other_val = self.get(other, key);
-            let was_fixed = old_val == other_val;
-            let now_fixed = new_val == other_val;
-            if was_fixed != now_fixed
-                || !old_val.is_finite() != !new_val.is_finite()
-                || (now_fixed && !new_val.is_finite())
-            {
-                self.fixed_version = self.fixed_version.wrapping_add(1);
-            }
-        }
+            self.get(other, key)
+        } else {
+            0.0
+        };
+        self.note_write_known(field, old_val, new_val, needs_fixed, other_val);
     }
     pub fn write(&mut self, field: usize, key: Key, x: f64) {
         let needs_fixed = !self.equation && matches!(field, LOWER | UPPER);
@@ -325,8 +318,16 @@ impl Fields {
         needs_fixed: bool,
         other_val: f64,
     ) {
+        let old_eff = self.clip_bound(field, old_val);
+        let new_eff = self.clip_bound(field, new_val);
         self.field_value_version[field] = self.field_value_version[field].wrapping_add(1);
-        if !old_val.is_finite() || old_val == 0.0 || !new_val.is_finite() || new_val == 0.0 {
+        if !old_eff.is_finite()
+            || old_eff == 0.0
+            || !new_eff.is_finite()
+            || new_eff == 0.0
+            || !old_val.is_finite()
+            || !new_val.is_finite()
+        {
             self.field_structure_version[field] =
                 self.field_structure_version[field].wrapping_add(1);
         }
@@ -338,11 +339,14 @@ impl Fields {
                 self.fixed_version = self.fixed_version.wrapping_add(1);
             }
         } else if needs_fixed {
-            let was_fixed = old_val == other_val;
-            let now_fixed = new_val == other_val;
+            let other_field = if field == LOWER { UPPER } else { LOWER };
+            let other_eff = self.clip_bound(other_field, other_val);
+            let was_fixed = old_eff == other_eff;
+            let now_fixed = new_eff == other_eff;
             if was_fixed != now_fixed
-                || !old_val.is_finite() != !new_val.is_finite()
-                || (now_fixed && !new_val.is_finite())
+                || (was_fixed && now_fixed && (old_eff == 0.0) != (new_eff == 0.0))
+                || !old_eff.is_finite() != !new_eff.is_finite()
+                || (now_fixed && !new_eff.is_finite())
             {
                 self.fixed_version = self.fixed_version.wrapping_add(1);
             }

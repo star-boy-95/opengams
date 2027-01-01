@@ -20,6 +20,7 @@ pub(crate) struct Read<'a> {
     // Storage only. Every position is filled from the current frame
     // before consulting either table.
     key: Key,
+    resolved: bool,
 }
 
 pub(super) enum Part<'a> {
@@ -141,6 +142,7 @@ impl<'a> Read<'a> {
             source,
             key: vec![0; parts.len()],
             parts,
+            resolved: false,
         })
     }
 
@@ -148,8 +150,8 @@ impl<'a> Read<'a> {
         matches!(self.source, Source::Field(..))
     }
 
-    pub(crate) fn last_key(&self) -> &[Label] {
-        &self.key
+    pub(crate) fn last_key(&self) -> Option<&[Label]> {
+        self.resolved.then_some(self.key.as_slice())
     }
 
     pub(crate) fn field_slot(&self) -> Option<(&'a str, usize)> {
@@ -168,6 +170,7 @@ impl<'a> Read<'a> {
     }
 
     pub(crate) fn value(&mut self, rt: &Runtime<'_>, env: &Env) -> Option<f64> {
+        self.resolved = false;
         for (slot, part) in self.key.iter_mut().zip(&self.parts) {
             *slot = match part {
                 Part::Shift(name, set, shift, domain) => {
@@ -188,6 +191,7 @@ impl<'a> Read<'a> {
                 _ => part.bound(env)?,
             };
         }
+        self.resolved = true;
         let key = &self.key;
         Some(match self.source {
             Source::Parameter(p) => p.get(key),

@@ -13,7 +13,7 @@
 use super::{Column, Problem, Row};
 use crate::algebra::{self, Reduction, Step};
 use crate::ast::{Key, Solve};
-use crate::fields::LEVEL;
+use crate::fields::{LEVEL, LOWER, UPPER};
 use crate::runtime::Runtime;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -59,6 +59,7 @@ pub(super) struct RowTemplate {
     pub affine_terms: usize,
     pub expression: Vec<Step>,
     pub slot_positions: Vec<(usize, usize)>,
+    pub zero_guards: Vec<(usize, usize, bool)>,
     pub reductions: Vec<(usize, Reduction)>,
 }
 
@@ -172,7 +173,12 @@ impl ModelTemplate {
                     key,
                     was_zero,
                 } => {
-                    let v = rt.vars.get(name)?.get(*field, key);
+                    let vs = rt.vars.get(name)?;
+                    let v = match *field {
+                        LOWER => vs.bounds(key).0,
+                        UPPER => vs.bounds(key).1,
+                        f => vs.get(f, key),
+                    };
                     if !v.is_finite() || (v == 0.0) != *was_zero {
                         return None;
                     }
@@ -230,6 +236,13 @@ impl ModelTemplate {
             let mut expression = rtmpl.expression.clone();
             for &(op_idx, slot_idx) in &rtmpl.slot_positions {
                 expression[op_idx] = Step::Number(slot_values[slot_idx]);
+            }
+            for &(g_start, g_end, was_zero) in &rtmpl.zero_guards {
+                let v =
+                    algebra::activity::constant(&expression[g_start..g_end], rtmpl.line).ok()?;
+                if !v.is_finite() || (v == 0.0) != was_zero {
+                    return None;
+                }
             }
             let right_slice = if rtmpl.flip {
                 &expression[rtmpl.split + 1..expression.len() - 2]
@@ -718,5 +731,435 @@ loop(t,
             let x2 = csolves[1]["primal"][0].as_f64().unwrap();
             assert!((x2 + 0.25).abs() < 1e-10, "expected -0.25, got {x2}");
         }
+    }
+
+    #[test]
+    fn loop_compound_zero_coefficients_both_directions() {
+        // 1a. z =e= x + (1-a)*x across a = 1 (zero), 0.5 (nonzero), 0.25 (hit), 1.0 (back to zero)
+        let s1 = r#"
+set t /t1*t4/;
+parameter aval(t) /t1 1, t2 0.5, t3 0.25, t4 1/;
+scalar a /1/;
+parameter res(t);
+positive variable x;
+variable z;
+x.lo = 2;
+equation obj;
+obj.. z =e= x + (1 - a) * x;
+model m /all/;
+loop(t,
+    a = aval(t);
+    solve m using lp min z;
+    res(t) = z.l;
+);
+"#;
+        let out = run_gams(s1);
+        assert!(out.get("error").is_none(), "{out}");
+        let recs: std::collections::HashMap<String, f64> = out["state"]["params"]["res"]["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r[0][0].as_str().unwrap().into(), r[1].as_f64().unwrap()))
+            .collect();
+        // z = (2 - a) * 2 = (2.0, 3.0, 3.5, 2.0)
+        assert!((recs["t1"] - 2.0).abs() < 1e-8, "{recs:?}");
+        assert!((recs["t2"] - 3.0).abs() < 1e-8, "{recs:?}");
+        assert!((recs["t3"] - 3.5).abs() < 1e-8, "{recs:?}");
+        assert!((recs["t4"] - 2.0).abs() < 1e-8, "{recs:?}");
+
+        // 1b. max(0, a - b(i)) * x(i) crossing zero in both directions
+        let s2 = r#"
+set t /t1*t4/;
+set i /i1, i2/;
+parameter b(i) /i1 1, i2 3/;
+parameter aval(t) /t1 0.5, t2 2, t3 4, t4 2/;
+scalar a /0.5/;
+parameter res(t);
+positive variable x(i);
+variable z;
+x.lo(i) = 1;
+x.up(i) = 5;
+equation obj;
+obj.. z =e= sum(i, max(0, a - b(i)) * x(i)) + sum(i, x(i));
+model m /all/;
+loop(t,
+    a = aval(t);
+    solve m using lp min z;
+    res(t) = z.l;
+);
+"#;
+        let out2 = run_gams(s2);
+        assert!(out2.get("error").is_none(), "{out2}");
+        let recs2: std::collections::HashMap<String, f64> =
+            out2["state"]["params"]["res"]["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| (r[0][0].as_str().unwrap().into(), r[1].as_f64().unwrap()))
+                .collect();
+        // x.l = (1, 1) always; z = 2 + max(0, a-1) + max(0, a-3) = (2, 3, 6, 3)
+        assert!((recs2["t1"] - 2.0).abs() < 1e-8, "{recs2:?}");
+        assert!((recs2["t2"] - 3.0).abs() < 1e-8, "{recs2:?}");
+        assert!((recs2["t3"] - 6.0).abs() < 1e-8, "{recs2:?}");
+        assert!((recs2["t4"] - 3.0).abs() < 1e-8, "{recs2:?}");
+
+        // 1c. CNS p*p + (tax - sub)*p =e= 1 crossing zero in both directions
+        let s3 = r#"
+set t /t1*t4/;
+parameter taxv(t) /t1 0.2, t2 0.5, t3 0.8, t4 0.3/;
+parameter subv(t) /t1 0.2, t2 0.2, t3 0.2, t4 0.3/;
+scalar tax /0.2/, sub /0.2/;
+parameter psol(t);
+positive variable p;
+p.l = 1;
+equation eq;
+eq.. p * p + (tax - sub) * p =e= 1;
+model m /eq/;
+loop(t,
+    tax = taxv(t);
+    sub = subv(t);
+    solve m using cns;
+    psol(t) = p.l;
+);
+"#;
+        let out3 = run_gams(s3);
+        assert!(out3.get("error").is_none(), "{out3}");
+        let recs3: std::collections::HashMap<String, f64> =
+            out3["state"]["params"]["psol"]["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| (r[0][0].as_str().unwrap().into(), r[1].as_f64().unwrap()))
+                .collect();
+        for (k, d) in [("t1", 0.0_f64), ("t2", 0.3), ("t3", 0.6), ("t4", 0.0)] {
+            let expected = (-d + (d * d + 4.0).sqrt()) / 2.0;
+            assert!(
+                (recs3[k] - expected).abs() < 1e-8,
+                "{k}: got {}, expected {expected}",
+                recs3[k]
+            );
+        }
+
+        // 1d. (1 - a)*log(x) flipping nonzero -> zero must omit column x identically to fresh build
+        let s4 = r#"
+set t /t1*t2/;
+scalar a /0.5/;
+variable z, x, y;
+x.l = 2; y.l = 2;
+equation e, b;
+e.. z =e= y + (1 - a) * log(x);
+b.. y =g= 1;
+model m /all/;
+loop(t,
+    if(ord(t) = 2, a = 1;);
+    solve m using nlp min z;
+);
+"#;
+        let out4 = run_gams(s4);
+        assert!(out4.get("error").is_none(), "{out4}");
+        let solves = out4["solves"].as_array().unwrap();
+        assert_eq!(solves[0]["columns"].as_array().unwrap().len(), 3, "{out4}");
+        assert_eq!(solves[1]["columns"].as_array().unwrap().len(), 2, "{out4}");
+    }
+
+    #[test]
+    fn loop_dropped_variable_free_constant_rows_rechecked() {
+        // 2a. Direct scalar constant row `c.. p =e= q`
+        let s1 = r#"
+set t /t1, t2/;
+scalar p /2/, q /2/;
+variable z, x;
+equation obj, c;
+obj.. z =e= x;
+c.. p =e= q;
+x.lo = 1;
+model m /all/;
+loop(t,
+    if(ord(t) = 2, q = 5;);
+    solve m using lp min z;
+);
+"#;
+        let out1 = run_gams(s1);
+        assert!(out1.get("error").is_none(), "{out1}");
+        let solves1 = out1["solves"].as_array().unwrap();
+        assert_eq!(solves1[0]["model_status"].as_u64(), Some(1), "{out1}");
+        assert_eq!(solves1[1]["model_status"].as_u64(), Some(4), "{out1}");
+
+        // 2b. Sum constant inequality `sum(i, s(i)) =g= sum(i, d(i))`
+        let s2 = r#"
+set t /t1, t2/;
+set i /a, b/;
+parameter s(i) /a 3, b 4/;
+parameter d(i) /a 2, b 3/;
+variable z, x;
+equation obj, c;
+obj.. z =e= x;
+c.. sum(i, s(i)) =g= sum(i, d(i));
+x.lo = 1;
+model m /all/;
+loop(t,
+    if(ord(t) = 2, d('b') = 10;);
+    solve m using lp min z;
+);
+"#;
+        let out2 = run_gams(s2);
+        assert!(out2.get("error").is_none(), "{out2}");
+        let solves2 = out2["solves"].as_array().unwrap();
+        assert_eq!(solves2[0]["model_status"].as_u64(), Some(1), "{out2}");
+        assert_eq!(solves2[1]["model_status"].as_u64(), Some(4), "{out2}");
+
+        // 2c. holdfixed = 1 with fixed-only row `y.fx = 2; c.. y =e= q`
+        let s3 = r#"
+set t /t1, t2/;
+scalar q /2/;
+variable z, x, y;
+y.fx = 2;
+x.lo = 1;
+equation obj, c;
+obj.. z =e= x;
+c.. y =e= q;
+model m /all/;
+m.holdfixed = 1;
+loop(t,
+    if(ord(t) = 2, q = 9;);
+    solve m using lp min z;
+);
+"#;
+        let out3 = run_gams(s3);
+        let fresh3 = run_gams(
+            &s3.replace("set t /t1, t2/;", "set t /t2/;")
+                .replace("ord(t) = 2", "1"),
+        );
+        assert_eq!(
+            out3["error"]["message"], fresh3["error"]["message"],
+            "{out3}"
+        );
+        assert!(
+            out3["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("infeasible by 7"),
+            "{out3}"
+        );
+    }
+
+    #[test]
+    fn loop_power_integer_exponent_revalidated() {
+        let source = r#"
+set t /t1*t3/;
+parameter nv(t) /t1 2, t2 3, t3 2.5/;
+scalar n /2/;
+variable z, x;
+x.lo = 2;
+equation obj;
+obj.. z =e= power(x, n);
+model m /all/;
+loop(t,
+    n = nv(t);
+    solve m using nlp min z;
+);
+"#;
+        let out = run_gams(source);
+        let msg = out["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("the exponent must be an integer"),
+            "expected integer exponent error on iter 3, got: {out}"
+        );
+    }
+
+    #[test]
+    fn loop_fixed_only_row_runs_constants_check() {
+        let source = r#"
+set t /t1*t3/;
+parameter qv(t) /t1 1, t2 1.0000001, t3 2/;
+scalar q /1/;
+variable z, x, y;
+y.fx = 1;
+x.lo = 3;
+equation obj, eq;
+obj.. z =e= x;
+eq.. y =e= q;
+model m /all/;
+loop(t,
+    q = qv(t);
+    solve m using lp min z;
+);
+"#;
+        let out = run_gams(source);
+        assert!(out.get("error").is_none(), "{out}");
+        let solves = out["solves"].as_array().unwrap();
+        assert_eq!(solves.len(), 3);
+        assert_eq!(solves[0]["model_status"].as_u64(), Some(1), "{out}");
+        assert_eq!(solves[0]["solve_status"].as_u64(), Some(1), "{out}");
+        // q = 1.0000001 is within 1e-6 -> constants.check must free the fixed-only row so status stays 1/1 (not 7/4).
+        assert_eq!(solves[1]["model_status"].as_u64(), Some(1), "{out}");
+        assert_eq!(solves[1]["solve_status"].as_u64(), Some(1), "{out}");
+        // q = 2.0 violates y =e= q -> infeasible (4/1).
+        assert_eq!(solves[2]["model_status"].as_u64(), Some(4), "{out}");
+    }
+
+    #[test]
+    fn loop_division_by_literal_infinity_keeps_zero_literal() {
+        let source = r#"
+set t /t1*t3/;
+parameter pv(t) /t1 5, t2 99, t3 123/;
+parameter qv(t) /t1 2, t2 7, t3 11/;
+scalar p /5/, q /2/;
+parameter out_x(t);
+variable z, x;
+equation obj, e;
+obj.. z =e= x;
+e.. x =e= p / inf + q;
+model m /all/;
+loop(t,
+    p = pv(t);
+    q = qv(t);
+    solve m using lp min z;
+    out_x(t) = x.l;
+);
+"#;
+        let out = run_gams(source);
+        assert!(out.get("error").is_none(), "{out}");
+        let recs: std::collections::HashMap<String, f64> =
+            out["state"]["params"]["out_x"]["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| (r[0][0].as_str().unwrap().into(), r[1].as_f64().unwrap()))
+                .collect();
+        assert!((recs["t1"] - 2.0).abs() < 1e-8, "{recs:?}");
+        assert!((recs["t2"] - 7.0).abs() < 1e-8, "{recs:?}");
+        assert!((recs["t3"] - 11.0).abs() < 1e-8, "{recs:?}");
+    }
+
+    #[test]
+    fn loop_boolean_predicate_call_invalidates_on_argument_change() {
+        let source = r#"
+set t /t1*t3/;
+parameter pv(t) /t1 1, t2 2, t3 0.5/;
+scalar p /1/;
+parameter out_x(t);
+variable z, x;
+equation obj, e;
+obj.. z =e= x;
+e.. x =e= rel_gt(p, 1) + 2;
+model m /all/;
+loop(t,
+    p = pv(t);
+    solve m using lp min z;
+    out_x(t) = x.l;
+);
+"#;
+        let out = run_gams(source);
+        assert!(out.get("error").is_none(), "{out}");
+        let recs: std::collections::HashMap<String, f64> =
+            out["state"]["params"]["out_x"]["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| (r[0][0].as_str().unwrap().into(), r[1].as_f64().unwrap()))
+                .collect();
+        assert!((recs["t1"] - 2.0).abs() < 1e-8, "{recs:?}");
+        assert!((recs["t2"] - 3.0).abs() < 1e-8, "{recs:?}");
+        assert!((recs["t3"] - 2.0).abs() < 1e-8, "{recs:?}");
+    }
+
+    #[test]
+    fn loop_binary_variable_bound_slot_respects_clipping() {
+        let source = r#"
+set t /t1*t3/;
+parameter pv(t) /t1 1, t2 2, t3 3/;
+scalar p /1/;
+parameter out_x(t);
+binary variable b;
+b.up = 2;
+variable z, x;
+equation obj, e;
+obj.. z =e= x + b;
+e.. x =e= b.up + p;
+model m /all/;
+loop(t,
+    p = pv(t);
+    solve m using mip min z;
+    out_x(t) = x.l;
+);
+"#;
+        let out = run_gams(source);
+        assert!(out.get("error").is_none(), "{out}");
+        let recs: std::collections::HashMap<String, f64> =
+            out["state"]["params"]["out_x"]["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| (r[0][0].as_str().unwrap().into(), r[1].as_f64().unwrap()))
+                .collect();
+        // b.up is clipped to 1 for binary variable b (never raw 2).
+        assert!((recs["t1"] - 2.0).abs() < 1e-8, "{recs:?}");
+        assert!((recs["t2"] - 3.0).abs() < 1e-8, "{recs:?}");
+        assert!((recs["t3"] - 4.0).abs() < 1e-8, "{recs:?}");
+    }
+
+    #[test]
+    fn loop_out_of_range_lead_does_not_reuse_previous_slot_key() {
+        let source = r#"
+set t /t1*t3/;
+set i /a, b/;
+parameter pv(t) /t1 1, t2 2, t3 2/;
+scalar p /1/;
+parameter out_x(t, i);
+variable z, x(i), y(i);
+y.scale('b') = 3;
+equation obj, e(i);
+obj.. z =e= sum(i, x(i));
+e(i).. x(i) =e= y.scale(i+1) + p;
+model m /all/;
+loop(t,
+    p = pv(t);
+    if(ord(t) = 3, y.scale('b') = 5;);
+    solve m using lp min z;
+    out_x(t, i) = x.l(i);
+);
+"#;
+        let out = run_gams(source);
+        assert!(out.get("error").is_none(), "{out}");
+        let recs: std::collections::HashMap<(String, String), f64> =
+            out["state"]["params"]["out_x"]["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    let k = r[0].as_array().unwrap();
+                    (
+                        (k[0].as_str().unwrap().into(), k[1].as_str().unwrap().into()),
+                        r[1].as_f64().unwrap(),
+                    )
+                })
+                .collect();
+        // x('a') = y.scale('b') + p -> (4, 5, 7)
+        assert!(
+            (recs[&("t1".into(), "a".into())] - 4.0).abs() < 1e-8,
+            "{recs:?}"
+        );
+        assert!(
+            (recs[&("t2".into(), "a".into())] - 5.0).abs() < 1e-8,
+            "{recs:?}"
+        );
+        assert!(
+            (recs[&("t3".into(), "a".into())] - 7.0).abs() < 1e-8,
+            "{recs:?}"
+        );
+        // x('b') = out-of-range default (1.0) + p -> (2, 3, 3), NEVER stale y.scale('b')!
+        assert!(
+            (recs[&("t1".into(), "b".into())] - 2.0).abs() < 1e-8,
+            "{recs:?}"
+        );
+        assert!(
+            (recs[&("t2".into(), "b".into())] - 3.0).abs() < 1e-8,
+            "{recs:?}"
+        );
+        assert!(
+            (recs[&("t3".into(), "b".into())] - 3.0).abs() < 1e-8,
+            "{recs:?}"
+        );
     }
 }
