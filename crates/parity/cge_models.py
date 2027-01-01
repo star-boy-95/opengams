@@ -1,8 +1,11 @@
 """Economic equilibrium models of the usual kind, with a known solution.
 
 Every program calibrates a small open economy from generated base data and
-solves it under three closures, so the base solves each of them, and once more
-after a change of taxes. Some goods and factors do not exist, and
+solves it three times so that the base stays the solution: with mobile factors,
+with capital fixed by sector, and again from other starting levels with new
+bounds on the exchange rate. CPI stays the numeraire in all of them: the
+comment "another numeraire" in the programs is wrong, and stays because a
+test keeps their text. A last solve follows a change of taxes. Some goods and factors do not exist, and
 holdfixed = 1 drops their prices from the model. The first solve starts near
 the base. A check of solutions has to confirm these points, and a wrong one
 shows as a confirmed point away from the base.
@@ -297,6 +300,8 @@ def note(data):
         for name, t in (("Python", total["python"]), ("Rust", total["rust"]))
     )
     return (
-        "The cge group holds calibrated equilibrium models whose base solves the\n"
-        "first three of four closures, mostly with holdfixed = 1. " + lines
+        "The cge group holds calibrated equilibrium models, mostly with holdfixed = 1.\n"
+        "The base solves the first three of four solves: mobile factors, capital fixed\n"
+        "by sector, and the second again from another start with other bounds on the\n"
+        "exchange rate. The numeraire (CPI) is the same in all of them. " + lines
     )

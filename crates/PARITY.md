@@ -91,8 +91,10 @@ Withholding a Python verdict still counts as a comparison difference.
 In 2 ordinary programs only Rust states a verdict. Python confirms
 each of them once the conditions of the model are computed beforehand
 as data, or without a gap. These are not flagged as claims.
-The cge group holds calibrated equilibrium models whose base solves the
-first three of four closures, mostly with holdfixed = 1. Python confirms 2000 solves, 1496 of them at the known base and 7 elsewhere.
+The cge group holds calibrated equilibrium models, mostly with holdfixed = 1.
+The base solves the first three of four solves: mobile factors, capital fixed
+by sector, and the second again from another start with other bounds on the
+exchange rate. The numeraire (CPI) is the same in all of them. Python confirms 2000 solves, 1496 of them at the known base and 7 elsewhere.
 Rust confirms 2037 solves, 1524 of them at the known base and 7 elsewhere.
 Of 175 published steel percentages, 58 are within half a unit of the last
 printed digit and 0 are missing. The largest absolute deviation is
