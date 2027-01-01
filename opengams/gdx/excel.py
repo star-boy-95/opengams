@@ -18,6 +18,7 @@ import shutil
 import sys
 import warnings
 import zipfile
+from collections import Counter
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from pathlib import Path
@@ -1425,6 +1426,12 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
     heads = sheet.filled() if cmerge else sheet.values
     data = sheet.filled() if cmerge == 2 else sheet.values
     top, left = row + cdim, col + rdim  # first data cell
+    # Without labels in columns (rows) the data stand in one column (row), which the range may leave out.
+    beyond = max(0, 0 if cdim else left - (last_col or _MAX_COL), 0 if rdim else top - (last_row or _MAX_ROW))
+    if beyond > 1 or beyond == 1 and entry.kind == "par":
+        raise OpenGAMSError(f"gdxxrw: {entry.name}: the range {entry.opts['rng']} ends before the "
+                            + (f"numbers, which start at {_a1(top, left)}" if beyond == 1 else "labels do")
+                            + ". Extend the range, or check rdim and cdim.")
     header_rows, label_cols = range(row, top), range(col, left)
     columns = _within(heads, left, last_col, 1, header_rows, skip) if cdim else [left]
     rows = _within(heads, top, last_row, 0, label_cols, skip) if rdim else [top]
@@ -1456,6 +1463,9 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
             if row_key is None or column_key is None:
                 continue
             key = row_key + column_key
+            if beyond:  # labels alone
+                records.append((key, ""))
+                continue
             value = data.get((r, c))
             if entry.kind != "dset" and mode != "nodata" or opts.get("dsettext"):
                 seen.add((r, c))
@@ -1790,6 +1800,8 @@ class _SheetXml:
         for ref in self.arrays:
             _, r1, c1, r2, c2 = _range(ref)
             area = r1, c1, r2 or r1, c2 or c1
+            if any(whole[0] <= area[0] and whole[1] <= area[1] and area[2] <= whole[2] and area[3] <= whole[3] for whole in self.covered):
+                continue
             if any(inside(at, area) for at in self.touched) and not all(
                 (r, c) in self.touched or any(inside((r, c), whole) for whole in self.covered)
                 for r in range(area[0], area[2] + 1) for c in range(area[1], area[3] + 1)
@@ -2014,8 +2026,14 @@ def _write_symbol(sheet: _SheetXml, old: Optional[_Book], entry: _Entry, symbol:
             cells, skip = found.filled() if opts.get("cmerge") else found.values, opts.get("skipempty", 1)
             columns = _within(cells, left, last_col, 1, range(row, top), skip) if cdim else [left]
             rows = _within(cells, top, last_row, 0, range(col, left), skip) if rdim else [top]
-            rows_at = {tuple(fold_label(_label(cells.get((r, c)))) for c in range(col, left)): r for r in rows}
-            columns_at = {tuple(fold_label(_label(cells.get((r, c)))) for r in range(row, top)): c for c in columns}
+            row_labels = [tuple(fold_label(_label(cells.get((r, c)))) for c in range(col, left)) for r in rows]
+            column_labels = [tuple(fold_label(_label(cells.get((r, c)))) for r in range(row, top)) for c in columns]
+            rows_at, columns_at = dict(zip(row_labels, rows)), dict(zip(column_labels, columns))
+            for labels, used, line in ((row_labels, row_keys, "row"), (column_labels, column_keys, "column")):
+                for key, count in Counter(labels).items() if len(set(labels)) < len(labels) else ():
+                    if count > 1 and key in used:
+                        notes.warn(f"{symbol.name}: {count} {line}s have the label '{'.'.join(used[key])}'. Only the last one gets the new value, "
+                                   f"the others {'are empty now' if clear else 'keep their old one'}")
             if clear:
                 for r in rows:
                     for c in columns:
