@@ -42,7 +42,8 @@ const OPEN: &str = "The equations determine only relative values, such as relati
 const FLOOR: &str = "No solution was found. The search ended with values at or near their lower bounds, far \
      below the start, where any point passes the check, but the equations do not hold there for the size of \
      their own terms. Perhaps they do not hold together: check that the accounts balance, for example that \
-     income equals spending in the data. If they do, fix one price (the numeraire).";
+     income equals spending in the data. If they do, fix one value, for example one price (the \
+     numeraire).";
 
 /// How a quantity changes with the logarithms of the open levels.
 type Degree = BTreeMap<usize, f64>;
