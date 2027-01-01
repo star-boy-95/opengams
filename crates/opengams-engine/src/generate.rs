@@ -103,7 +103,8 @@ impl Row {
             algebra::activity::gradient(&self.folded, x, self.line).map(|(value, _)| value)
         }
     }
-    fn columns(&self) -> impl Iterator<Item = usize> {
+    /// Every column that the row contains, also where its slope is 0.
+    pub(crate) fn columns(&self) -> impl Iterator<Item = usize> {
         let affine = self.affine.iter().flat_map(|a| a.terms.keys().copied());
         let folded = self.folded.iter().filter(|_| self.affine.is_none());
         affine.chain(folded.filter_map(|step| match step {
