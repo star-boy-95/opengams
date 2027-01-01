@@ -231,6 +231,28 @@ fn refine(p: &Problem, line: usize, result: &mut Solution) {
     }
 }
 
+/// Whether the equations have other solutions beside this one, as where one of
+/// them is there twice. That it is outside the bounds then says nothing about
+/// the others.
+fn leaves_open(p: &Problem, x: &[f64]) -> bool {
+    let free: Vec<_> = (0..x.len())
+        .filter(|&j| p.cols[j].lo < p.cols[j].up)
+        .collect();
+    let equations = p.rows.iter().filter(|r| r.sense == "e");
+    let slopes = equations.map(|r| {
+        let at = r.with_all_slopes(x, |_| {})?;
+        let each = at.gradient.iter().filter(|(_, g)| **g != 0.);
+        Some(each.map(|(&j, &g)| (j, g)).collect::<Vec<_>>())
+    });
+    let Some(mut slopes) = slopes.collect::<Option<Vec<_>>>() else {
+        return true;
+    };
+    slopes.retain(|row| !row.is_empty());
+    let started = std::time::Instant::now();
+    let in_time = || started.elapsed().as_secs_f64() < 5.;
+    super::local::null_space(slopes, &free, in_time).is_none_or(|free| !free.is_empty())
+}
+
 pub(super) fn levels(p: &Problem, x: &[f64]) -> Vec<f64> {
     p.rows
         .iter()
@@ -280,6 +302,7 @@ pub(crate) fn builtin(p: &Problem, s: &Solve, remaining: Option<(i32, f64)>) -> 
         (result.model_status, result.solve_status) = match check(p, &result.primal)? {
             Verdict::Solved => (16, 1),
             Verdict::Uncertain | Verdict::UnverifiedSlope => (7, 4),
+            Verdict::Violated if leaves_open(p, &result.primal) => (7, 4),
             Verdict::Violated => (5, 1),
             Verdict::Undefined => (12, 5),
         };
@@ -409,6 +432,23 @@ mod tests {
                 solved["primal"][0].as_f64().unwrap().abs() < 1e-14,
                 "{solved}"
             );
+        }
+    }
+
+    /// The first system has the solution u = 3, v = 0, although the search,
+    /// which does not know the bounds, ends at v = -1.5. The second has none.
+    #[test]
+    fn a_solution_outside_the_bounds_says_nothing_about_others() {
+        for (equation, none) in [("u-v =e= x", false), ("u+v =e= 0", true)] {
+            let source = format!(
+                "variables x,u,v; equations a,b,f; a.. u-v =e= x; b.. {equation}; f.. x =e= 3;
+                 u.lo=0; v.lo=0; model m/all/; option cns=mcp; solve m using cns;"
+            );
+            let out = run(&Job {
+                source,
+                ..Job::default()
+            });
+            assert_eq!(out["solves"][0]["model_status"] == 5, none, "{out}");
         }
     }
 

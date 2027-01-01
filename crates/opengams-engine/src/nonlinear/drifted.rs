@@ -10,28 +10,46 @@ use crate::generate::{Problem, Row};
 use crate::mcp;
 use crate::results::Solution;
 
-/// Beyond this multiple of its start, and of 1, a level can have drifted.
+/// A larger level can have drifted, if it is also this many times its start.
 const FAR: f64 = 1e6;
+const LEFT: f64 = 100.;
 /// It had if a solution has the others, and only this part of it.
 const PART: f64 = 1e-3;
 /// More levels than these are not asked whether the rows determine them.
 const MANY: usize = 500;
+/// A miss below this part of the terms at the start is rounding.
+const ROUNDING: f64 = 1e-9;
+/// This part of the other terms of a row is the most that is excused.
+const EXCUSED: f64 = 1e-4;
 /// Inequalities that the nearest point does not meet become equations.
 const PASSES: usize = 4;
 
 const MESSAGE: &str = "An equation is missed by more than the tolerance: levels of which only the \
      sum counts have run far off and lost its digits. Give one of them bounds, or fix it";
 
+/// Whether a level is large and far from its start.
+fn left(x: f64, start: f64) -> bool {
+    x.abs() > FAR.max(LEFT * start.abs())
+}
+
 /// The size of a row by its constant, its value and its terms at the start.
-fn ordinary(p: &Problem, r: &Row, start: &[f64]) -> f64 {
+/// The start of a level that has left it is no size of anything.
+fn ordinary(p: &Problem, r: &Row, x: &[f64], start: &[f64]) -> f64 {
     let at = r.with_all_slopes(start, |_| {});
     let terms = at.map_or(0., |at| {
         let each = at.gradient.iter().filter(|(j, _)| **j < p.cols.len());
-        each.map(|(&j, g)| (g * start[j]).abs())
+        each.filter(|(j, _)| !left(x[**j], start[**j]))
+            .map(|(&j, g)| (g * start[j]).abs())
             .filter(|term| term.is_finite())
             .fold(at.value.abs(), f64::max)
     });
     terms.max(r.rhs.abs()).max(1.)
+}
+
+/// The miss of a row that is none. Beside large terms at the start it is the
+/// same part of them as in the one rule for the misses of a row.
+fn allowed(p: &Problem, r: &Row, x: &[f64], start: &[f64]) -> f64 {
+    super::TOL.max(ROUNDING * ordinary(p, r, x, start))
 }
 
 /// How far the written row is off its limit.
@@ -68,13 +86,33 @@ fn digits(r: &Row, x: &[f64], counts: impl Fn(usize) -> bool) -> f64 {
     })
 }
 
+/// The most that last digits can excuse, whatever holds the large levels: a
+/// small part of everything else in the row. A row of large levels alone, or
+/// beside columns at their bounds, has no other size than theirs.
+fn excuse(p: &Problem, r: &Row, x: &[f64], start: &[f64]) -> f64 {
+    let small = |j: &usize| {
+        let (v, x) = (&p.cols[*j], x[*j]);
+        x != v.lo && x != v.up && !left(x, start[*j])
+    };
+    if r.rhs == 0. && !r.columns().any(|j| small(&j)) {
+        return f64::INFINITY;
+    }
+    let at = r.with_all_slopes(x, |_| {});
+    let most = at.map_or(0., |at| {
+        let each = at.gradient.iter().filter(|(j, _)| small(j));
+        each.map(|(&j, g)| (g * x[j]).abs()).fold(0., f64::max)
+    });
+    EXCUSED * most.max(r.rhs.abs()).max(1.)
+}
+
 /// Whether a row is missed by more than rounding. Levels that are as large as
 /// they have to be excuse their last digits. Others do not.
 fn misses(p: &Problem, x: &[f64], start: &[f64], held: &[usize]) -> bool {
     let mut rows = p.rows.iter().filter(|r| asked(p, r, x));
     rows.any(|r| {
         let miss = miss(p, r, x);
-        miss > super::TOL * ordinary(p, r, start) && miss > digits(r, x, |j| held.contains(&j))
+        miss > allowed(p, r, x, start)
+            && (miss > digits(r, x, |j| held.contains(&j)) || miss > excuse(p, r, x, start))
     })
 }
 
@@ -116,21 +154,91 @@ fn within(
     None
 }
 
+/// Whether the row limits the point: an equation, or an inequality at its
+/// limit.
+fn binds(p: &Problem, r: &Row, x: &[f64], start: &[f64]) -> bool {
+    let room = || allowed(p, r, x, start) + digits(r, x, |_| true);
+    asked(p, r, x)
+        && (r.sense == "e"
+            || crate::proof::written_range(p, r, x)
+                .is_some_and(|[lo, up]| lo.abs().max(up.abs()) <= room()))
+}
+
+/// The columns that only report others, with their equations: no other row
+/// that binds has them, and the objective has not. Such a one may report a
+/// reported one. They follow the levels that are far off and hold none.
+fn reports(p: &Problem, s: &Solve, x: &[f64], start: &[f64]) -> Vec<(usize, usize)> {
+    let far = far(p, s, x, start);
+    let first = first_column(s);
+    let definition = exact::definition(p).filter(|_| first == 1);
+    let mut can: Vec<_> = (0..p.cols.len())
+        .map(|j| j >= first && p.cols[j].lo < p.cols[j].up && !p.cols[j].integer)
+        .collect();
+    far.iter().for_each(|&j| can[j] = false);
+    let mut rows = vec![Vec::new(); p.cols.len()];
+    let mut columns = vec![Vec::new(); p.rows.len()];
+    for (i, r) in p.rows.iter().enumerate() {
+        if r.sense == "n" || Some(i) == definition {
+            r.columns().for_each(|j| can[j] = false);
+        } else if binds(p, r, x, start) {
+            let each: std::collections::BTreeSet<_> = r.columns().collect();
+            each.iter().for_each(|&j| rows[j].push(i));
+            columns[i] = each.into_iter().collect();
+        }
+    }
+    let mut left: Vec<_> = rows.iter().map(Vec::len).collect();
+    let mut gone = vec![false; p.rows.len()];
+    let mut next: Vec<_> = (0..p.cols.len())
+        .filter(|&j| can[j] && left[j] == 1)
+        .collect();
+    let mut found = Vec::new();
+    while let Some(j) = next.pop() {
+        let row = rows[j]
+            .iter()
+            .find(|&&i| !gone[i] && p.rows[i].sense == "e");
+        let Some(&i) = row else { continue };
+        gone[i] = true;
+        found.push((j, i));
+        for &k in &columns[i] {
+            left[k] -= 1;
+            if can[k] && left[k] == 1 {
+                next.push(k);
+            }
+        }
+    }
+    found
+}
+
+/// These columns, and those that report them.
+fn with_reports(p: &Problem, moved: &[usize], reports: &[(usize, usize)]) -> Vec<usize> {
+    let mut all = moved.to_vec();
+    // One that reports a reported one was found before it.
+    for &(j, i) in reports.iter().rev() {
+        if p.rows[i].columns().any(|k| k != j && all.contains(&k)) {
+            all.push(j);
+        }
+    }
+    all
+}
+
 /// The columns among these that the rows determine: no direction along which
-/// all rows stay as they are changes them. Only inequalities at their limit
-/// count. None are named where the question is too large.
-fn determined(p: &Problem, x: &[f64], start: &[f64], among: &[usize], seconds: f64) -> Vec<usize> {
+/// all rows stay as they are changes them. Only rows that bind and do more
+/// than report count. None are named where the question is too large.
+fn determined(
+    p: &Problem,
+    x: &[f64],
+    start: &[f64],
+    among: &[usize],
+    reports: &[(usize, usize)],
+    seconds: f64,
+) -> Vec<usize> {
     if among.is_empty() || among.len() > MANY {
         return Vec::new();
     }
-    let holds = |r: &&Row| {
-        let room = || super::TOL * ordinary(p, r, start) + digits(r, x, |_| true);
-        asked(p, r, x)
-            && (r.sense == "e"
-                || crate::proof::written_range(p, r, x)
-                    .is_some_and(|[lo, up]| lo.abs().max(up.abs()) <= room()))
-    };
-    let slopes = p.rows.iter().filter(holds).filter_map(|r| {
+    let rows = p.rows.iter().enumerate();
+    let rows = rows.filter(|(i, _)| reports.iter().all(|(_, row)| row != i));
+    let rows = rows.filter(|(_, r)| binds(p, r, x, start));
+    let slopes = rows.filter_map(|(_, r)| {
         let at = r.with_all_slopes(x, |_| {})?;
         let each = among.iter().filter_map(|&j| {
             let slope = at.gradient.get(&j)? * x[j];
@@ -168,7 +276,7 @@ fn first_column(s: &Solve) -> usize {
 fn far(p: &Problem, s: &Solve, x: &[f64], start: &[f64]) -> Vec<usize> {
     let far = |j: &usize| {
         let v = &p.cols[*j];
-        v.lo < v.up && !v.integer && x[*j].abs() > FAR * start[*j].abs().max(1.)
+        v.lo < v.up && !v.integer && left(x[*j], start[*j])
     };
     (first_column(s)..p.cols.len()).filter(far).collect()
 }
@@ -186,11 +294,12 @@ fn nearest(p: &Problem, s: &Solve, x: &[f64], start: &[f64], mut held: Vec<usize
         if !misses(p, x, start, &held) {
             return Split::Sound;
         }
+        let all = with_reports(p, &moved, &reports(p, s, x, start));
         // With its definition, a level that the objective determines comes
         // back. Without, the objective there says whether it is as good.
-        let found = split(p, s, x, start, &moved, None).or_else(|| {
+        let found = split(p, s, x, start, &all, None).or_else(|| {
             let definition = exact::definition(p).filter(|_| first == 1)?;
-            split(p, s, x, start, &moved, Some(definition))
+            split(p, s, x, start, &all, Some(definition))
         });
         let Some(y) = found else {
             return Split::Lost(None, held);
@@ -198,7 +307,7 @@ fn nearest(p: &Problem, s: &Solve, x: &[f64], start: &[f64], mut held: Vec<usize
         let (determined, free): (Vec<_>, Vec<_>) =
             moved.iter().partition(|&&j| y[j].abs() > PART * x[j].abs());
         if determined.is_empty() {
-            return Split::Lost(Some((y, moved)), held);
+            return Split::Lost(Some((y, all)), held);
         }
         held.extend(determined);
         moved = free;
@@ -332,7 +441,7 @@ fn moved(
 /// the misses do not show that the model has no solution.
 fn blurred(p: &Problem, x: &[f64], start: &[f64]) -> bool {
     let mut rows = p.rows.iter().filter(|r| asked(p, r, x));
-    rows.all(|r| miss(p, r, x) <= (super::TOL * ordinary(p, r, start)).max(digits(r, x, |_| true)))
+    rows.all(|r| miss(p, r, x) <= allowed(p, r, x, start).max(digits(r, x, |_| true)))
 }
 
 /// The answer with the levels that have drifted beside their start. Without
@@ -391,7 +500,9 @@ pub(crate) fn settled(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> 
     }
     let mut others = far(p, s, &first.primal, &start);
     others.retain(|j| !held.contains(j));
-    held.extend(determined(p, &first.primal, &start, &others, seconds));
+    let reports = reports(p, s, &first.primal, &start);
+    let determined = determined(p, &first.primal, &start, &others, &reports, seconds);
+    held.extend(determined);
     if !misses(p, &first.primal, &start, &held) {
         return first;
     }
@@ -564,7 +675,9 @@ mod tests {
                     source
                 };
                 let Some(s) = find(&source) else { return };
-                assert_eq!(s["model_status"], 2, "{solver} {size}: {s}");
+                // At 1e13 the last digit is more than is excused beside 3.
+                let open = size == "1e13" && s["model_status"] == 7;
+                assert!(open || s["model_status"] == 2, "{solver} {size}: {s}");
                 let names = s["columns"].as_array().unwrap().iter();
                 let each = names.zip(s["primal"].as_array().unwrap());
                 let each = each.map(|(c, x)| (c[0].as_str().unwrap(), x.as_f64().unwrap_or(0.)));
@@ -634,6 +747,59 @@ mod tests {
                 "{more} {x:?}: {:?}",
                 found.primal
             );
+        }
+    }
+
+    /// Where two open levels start does not matter: no split of them has x and
+    /// x + 7 at once.
+    #[test]
+    fn a_large_start_excuses_no_miss() {
+        for start in ["0", "1e11"] {
+            let source = format!(
+                "variables x,u,v,z; equations a,b,o; o.. z =e= sqr(x-4000000); a.. u-v =l= x;
+                 b.. u-v =g= x+7; u.lo=0; v.lo=0; u.l={start}; v.l={start};
+                 option qcp=ipopt; model m/all/; solve m using qcp min z;"
+            );
+            let Some(s) = find(&source) else { return };
+            assert_ne!(s["model_status"], 2, "{start}: {s}");
+        }
+    }
+
+    /// A column that only reports one of two open levels in another unit does
+    /// not determine it, also through a second report.
+    #[test]
+    fn a_report_of_a_level_does_not_hold_it() {
+        let model = |more: &str| {
+            crate::nonlinear::tests::generated(&format!(
+                "Variables z,c,a,d,r,q; Equations o,e,g,h; o.. z =e= sqr(c-3); e.. a - d =e= c; {more}"
+            ))
+        };
+        for (more, held) in [
+            ("g.. r =e= 1e-16*a; h.. q =e= 2*r;", false),
+            ("g.. r =e= 1e-16*a; h.. q =e= 2*r + c;", false),
+            ("g.. r =e= 1e-16*a; h.. r =e= 1;", true),
+            ("g.. r =e= 1e-16*a; h.. r =l= 5;", false),
+        ] {
+            let (p, s) = model(more);
+            let at = |name: &str| p.cols.iter().position(|v| v.name == name);
+            let mut x = vec![0.; p.cols.len()];
+            for (name, value) in [("a", 1e16), ("d", 1e16), ("c", 3.), ("r", 1.), ("q", 2.)] {
+                if let Some(j) = at(name) {
+                    x[j] = value;
+                }
+            }
+            let start = vec![0.; p.cols.len()];
+            let among = super::far(&p, &s, &x, &start);
+            let reports = super::reports(&p, &s, &x, &start);
+            let found = super::determined(&p, &x, &start, &among, &reports, 10.);
+            assert_eq!(!found.is_empty(), held, "{more}: {found:?} {reports:?}");
+            let (a, d) = (at("a").unwrap(), at("d").unwrap());
+            match super::nearest(&p, &s, &x, &start, Vec::new()) {
+                super::Split::Lost(Some((y, _)), _) => {
+                    assert!(!held && (y[a] - y[d] - 3.).abs() < 1e-6, "{more}: {y:?}");
+                }
+                _ => assert!(held, "{more}"),
+            }
         }
     }
 }
