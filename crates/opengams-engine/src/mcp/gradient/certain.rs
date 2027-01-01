@@ -36,6 +36,22 @@ const ZERO: Pair = [0., 0.];
 fn neg(a: Pair) -> Pair {
     [-a[1], -a[0]]
 }
+fn abs(a: Pair) -> Pair {
+    if a[0] >= 0. {
+        a
+    } else if a[1] <= 0. {
+        neg(a)
+    } else {
+        [0., (-a[0]).max(a[1])]
+    }
+}
+fn extremum(minimum: bool, a: Pair, b: Pair) -> Pair {
+    if minimum {
+        [a[0].min(b[0]), a[1].min(b[1])]
+    } else {
+        [a[0].max(b[0]), a[1].max(b[1])]
+    }
+}
 fn add(a: Pair, b: Pair) -> Option<Pair> {
     if a == ZERO {
         Some(b)
@@ -86,8 +102,25 @@ struct Node {
     column: bool,
 }
 
+/// Evaluate an exact IEEE-754 algebraic expression (`+`, `-`, `*`, `/`, `sqr`,
+/// `sqrt`, `abs`, `min`, `max`) with outward binary64 rounding, returning both
+/// the sound outward value enclosure `[lo, hi]` and certain written slopes.
+/// Returns `None` if any transcendental/other operation, domain boundary, or
+/// uncertain slope is encountered (caller falls back to 448-bit MPFR).
+pub(super) fn algebraic(ops: &[Step], x: &[f64]) -> Option<(Pair, BTreeMap<usize, f64>)> {
+    eval_certain(ops, x, false)
+}
+
 /// The slope of every column in the row, or None if one is uncertain.
 pub(super) fn slopes(ops: &[Step], x: &[f64]) -> Option<BTreeMap<usize, f64>> {
+    eval_certain(ops, x, true).map(|(_, g)| g)
+}
+
+fn eval_certain(
+    ops: &[Step],
+    x: &[f64],
+    allow_transcendental: bool,
+) -> Option<(Pair, BTreeMap<usize, f64>)> {
     let mut nodes: Vec<Node> = Vec::with_capacity(ops.len());
     let mut stack: Vec<usize> = Vec::new();
     for &step in ops {
@@ -108,11 +141,13 @@ pub(super) fn slopes(ops: &[Step], x: &[f64]) -> Option<BTreeMap<usize, f64>> {
             Step::Binary(Op::Sub) => add(of(0), neg(of(1)))?,
             Step::Binary(Op::Mul) => mul(of(0), of(1))?,
             Step::Binary(Op::Div) => div(of(0), of(1))?,
-            Step::Binary(Op::Pow) => pow(of(0), of(1))?,
+            Step::Binary(Op::Pow) if allow_transcendental => pow(of(0), of(1))?,
             Step::Function("sqr") => mul(of(0), of(0))?,
             Step::Function("sqrt") if of(0)[0] > 0. => outward(of(0).map(f64::sqrt))?,
-            Step::Function("exp") => library(of(0).map(f64::exp))?,
-            Step::Function("log") => log(of(0))?,
+            Step::Function("abs") => abs(of(0)),
+            Step::Extremum(minimum) => extremum(minimum, of(0), of(1)),
+            Step::Function("exp") if allow_transcendental => library(of(0).map(f64::exp))?,
+            Step::Function("log") if allow_transcendental => log(of(0))?,
             _ => return None,
         };
         let column =
@@ -128,6 +163,7 @@ pub(super) fn slopes(ops: &[Step], x: &[f64]) -> Option<BTreeMap<usize, f64>> {
     if stack.len() != 1 {
         return None;
     }
+    let root_value = nodes.last()?.value;
     // Each value has one use, so its slope is complete when it is reached.
     let mut slope = vec![ZERO; nodes.len()];
     *slope.last_mut()? = [1., 1.];
@@ -162,13 +198,36 @@ pub(super) fn slopes(ops: &[Step], x: &[f64]) -> Option<BTreeMap<usize, f64>> {
                 Step::Binary(Op::Pow) => mul(g, mul(node.value, log(of(0))?)?)?,
                 Step::Function("sqr") => mul(g, mul(of(0), [2., 2.])?)?,
                 Step::Function("sqrt") => div(g, mul(node.value, [2., 2.])?)?,
+                Step::Function("abs") => {
+                    let a = of(0);
+                    if a[0] > 0. {
+                        g
+                    } else if a[1] < 0. {
+                        neg(g)
+                    } else {
+                        return None;
+                    }
+                }
+                Step::Extremum(minimum) => {
+                    let (a, b) = (of(0), of(1));
+                    let left_wins = if minimum { a[1] < b[0] } else { a[0] > b[1] };
+                    let right_wins = if minimum { b[1] < a[0] } else { b[0] > a[1] };
+                    if left_wins {
+                        if i == 0 { g } else { ZERO }
+                    } else if right_wins {
+                        if i == 1 { g } else { ZERO }
+                    } else {
+                        return None;
+                    }
+                }
                 Step::Function("exp") => mul(g, node.value)?,
                 Step::Function("log") => div(g, of(0))?,
                 _ => return None,
             };
         }
     }
-    out.into_iter()
+    let grad: BTreeMap<usize, f64> = out
+        .into_iter()
         .map(|(j, [lo, hi])| {
             let least = if lo > 0. {
                 lo
@@ -179,7 +238,8 @@ pub(super) fn slopes(ops: &[Step], x: &[f64]) -> Option<BTreeMap<usize, f64>> {
             };
             (hi - lo <= WIDTH * least.abs()).then_some((j, least))
         })
-        .collect()
+        .collect::<Option<_>>()?;
+    Some((root_value, grad))
 }
 
 #[cfg(test)]
@@ -231,5 +291,44 @@ mod tests {
         assert!(slopes(&lost, &[1.]).is_none());
         assert!(slopes(&[Column(0), Function("exp")], &[1e3]).is_none());
         assert!(slopes(&[Number(0.), Column(0), Binary(Op::Div)], &[0.]).is_none());
+    }
+
+    #[test]
+    fn abs_extremum_and_algebraic_enclosure_are_sound() {
+        // abs(x - 1) - y
+        let abs_row = [
+            Column(0),
+            Number(1.),
+            Binary(Op::Sub),
+            Function("abs"),
+            Column(1),
+            Binary(Op::Sub),
+        ];
+        let ([lo, hi], g) = algebraic(&abs_row, &[3., 2.]).unwrap();
+        assert!(lo <= 0. && hi >= 0. && g[&0] == 1. && g[&1] == -1.);
+        let ([lo, hi], g) = algebraic(&abs_row, &[-2., 3.]).unwrap();
+        assert!(lo <= 0. && hi >= 0. && g[&0] == -1. && g[&1] == -1.);
+        // At the kink x = 1, both slopes and algebraic must defer to exact MPFR.
+        assert!(slopes(&abs_row, &[1., 0.]).is_none());
+        assert!(algebraic(&abs_row, &[1., 0.]).is_none());
+
+        // min(x, y) - 2
+        let min_row = [
+            Column(0),
+            Column(1),
+            Step::Extremum(true),
+            Number(2.),
+            Binary(Op::Sub),
+        ];
+        let ([lo, hi], g) = algebraic(&min_row, &[2., 5.]).unwrap();
+        assert!(lo <= 0. && hi >= 0. && g[&0] == 1. && g[&1] == 0.);
+        let ([lo, hi], g) = algebraic(&min_row, &[5., 2.]).unwrap();
+        assert!(lo <= 0. && hi >= 0. && g[&0] == 0. && g[&1] == 1.);
+        assert!(algebraic(&min_row, &[2., 2.]).is_none());
+
+        // Transcendentals and Step::Absent must be rejected by algebraic().
+        assert!(algebraic(&[Column(0), Number(2.5), Binary(Op::Pow)], &[2.]).is_none());
+        assert!(algebraic(&[Column(0), Function("exp")], &[1.]).is_none());
+        assert!(algebraic(&[Step::Absent(0)], &[1.]).is_none());
     }
 }

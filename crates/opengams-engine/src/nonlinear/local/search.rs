@@ -363,17 +363,21 @@ impl System {
         // The way down goes on until it does.
         let clear = TOL * start.abs().max(1.);
         let paths = face.paths();
+        let bases: Vec<_> = paths
+            .iter()
+            .map(|path| self.prepare_restore(at, face, path, explicit, care))
+            .collect();
         for d in sample.iter().chain(flat).chain(&combinations) {
             self.time_left()?;
             let bend = self.bend(c, at, modes, d)?;
             for side in [1., -1.] {
                 let mut complete = false;
-                for path in &paths {
+                for (path, base) in paths.iter().zip(&bases) {
                     let attempt = |s: &mut System, step: f64, path: &Path<'_>| {
                         let mut y = x.clone();
                         add_to(&mut y, d, step);
                         add_to(&mut y, &bend, step * step);
-                        s.restore(y, face, path, explicit, c, care)
+                        s.restore(y, (face, path, base.as_ref()), explicit, c, care)
                     };
                     let mut previous = start + allowance;
                     let mut valley = None;

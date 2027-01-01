@@ -7,6 +7,7 @@ use crate::runtime::Runtime;
 
 impl Fields {
     pub(crate) fn drop_keys(&mut self, keys: &std::collections::HashSet<Key>) {
+        self.bump_all_structure();
         for field in &mut self.values {
             field.retain(|k, _| !keys.contains(k));
         }
@@ -21,6 +22,7 @@ impl Fields {
         self.explicit_bounds.retain(|(_, k)| !keys.contains(k));
     }
     pub fn define_equation(&mut self, relation: &str) {
+        self.bump_all_structure();
         for (index, key) in std::mem::take(&mut self.explicit_bounds) {
             self.values[index].entry(key).or_insert(0.);
         }
@@ -84,6 +86,7 @@ impl Fields {
     /// Replacing a compile-time load drops the old file records, but
     /// leaves the equation's own declarations behind the new records.
     fn declaration_load(&mut self, symbol: &crate::gdx::Symbol, replace: bool, clear: bool) {
+        self.bump_all_structure();
         if clear {
             self.equation_data.clear();
         }

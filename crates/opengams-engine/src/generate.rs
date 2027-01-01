@@ -11,6 +11,7 @@ pub(crate) use order::Orders;
 mod read_tests;
 pub(crate) mod residual;
 mod rewrites;
+pub(crate) mod template;
 mod vanished;
 use crate::algebra::{self, Affine, Reduction, Step};
 use crate::arithmetic::Op;
@@ -263,9 +264,11 @@ fn model_error(s: &Solve, message: impl Into<String>) -> Diagnostic {
 #[derive(Default)]
 struct Builder<'a> {
     reads: HashMap<Id, reads::Read<'a>>,
+    var_reads: HashMap<Id, reads::VarRead<'a>>,
+    var_ids: HashMap<String, usize>,
+    var_lookup: Vec<HashMap<Key, usize>>,
     p: Problem,
     constants: crate::proof::Decisions,
-    lookup: HashMap<String, HashMap<Key, usize>>,
     hold: bool,
     checking_omitted: bool,
     /// Within a term with the coefficient 0. A fixed variable in it stays a
@@ -284,42 +287,92 @@ struct Builder<'a> {
     branches: branches::Branches,
     /// Sums without variables that test their conditions term by term.
     apart: HashSet<Id>,
+    /// Parametric template capture state (#92).
+    template_ok: bool,
+    slots: Vec<template::SlotSource>,
+    slot_map: HashMap<template::SlotSource, usize>,
+    row_slots: Vec<(usize, usize)>,
+    row_templates: Vec<template::RowTemplate>,
+    held_slots: Vec<(String, Key, usize)>,
+    params_struct_read: HashSet<String>,
+    params_value_read: HashSet<String>,
+    vars_fixed_read: HashSet<String>,
+    var_fields_struct_read: HashSet<(String, usize)>,
+    var_fields_value_read: HashSet<(String, usize)>,
 }
 impl<'a> Builder<'a> {
+    fn var_id(&mut self, name: &str) -> usize {
+        if let Some(&id) = self.var_ids.get(name) {
+            return id;
+        }
+        let id = self.var_lookup.len();
+        self.var_ids.insert(name.to_owned(), id);
+        self.var_lookup.push(HashMap::new());
+        id
+    }
+
+    fn slot(&mut self, source: template::SlotSource) -> usize {
+        if let Some(&idx) = self.slot_map.get(&source) {
+            return idx;
+        }
+        let idx = self.slots.len();
+        self.slot_map.insert(source.clone(), idx);
+        self.slots.push(source);
+        idx
+    }
+
     fn truncate(&mut self, ops: &mut Vec<Step>, n: usize) {
         ops.truncate(n);
         self.vanished.truncate(n);
         self.reductions
             .truncate(self.reductions.partition_point(|&(i, _)| i < n));
+        self.row_slots
+            .truncate(self.row_slots.partition_point(|&(i, _)| i < n));
     }
     fn collect(&self, ops: &[Step], start: usize, line: usize) -> Result<Option<Affine>> {
         algebra::fold_marked(ops, line, &self.reductions, start).map(|(affine, _)| affine)
     }
 
-    fn column(
+    fn column_at(
         &mut self,
-        rt: &Runtime<'_>,
+        var_id: usize,
         name: &str,
-        key: Key,
+        key: &[Label],
+        vs: &crate::fields::Fields,
         objective: bool,
-        line: usize,
+        (line, op_pos): (usize, usize),
     ) -> Result<Step> {
-        if let Some(&j) = self.lookup.get(name).and_then(|keys| keys.get(&key)) {
+        if let Some(&j) = self.var_lookup[var_id].get(key) {
             return Ok(Step::Column(j));
         }
-        let vs = rt
-            .vars
-            .get(name)
-            .ok_or_else(|| Diagnostic::gap(line, "undeclared column"))?;
-        rt.validate_key(name, &vs.domain, &key, line, true)?;
-        let (lo, up) = vs.bounds(&key);
+        let (lo, up) = vs.bounds(key);
         if self.hold && !objective && !self.zero_term && lo == up {
-            self.p.hold(name, &key, lo);
+            let owned = key.to_vec();
+            let is_new = !self
+                .p
+                .held
+                .get(name)
+                .is_some_and(|all| all.contains_key(&owned));
+            self.p.hold(name, &owned, lo);
+            if self.template_ok && !self.checking_omitted {
+                if !lo.is_finite() {
+                    self.template_ok = false;
+                } else {
+                    let slot = self.slot(template::SlotSource::HeldVar {
+                        name: name.to_owned(),
+                        key: owned.clone(),
+                    });
+                    if is_new {
+                        self.held_slots.push((name.to_owned(), owned, slot));
+                    }
+                    self.row_slots.push((op_pos, slot));
+                }
+            }
             return Ok(Step::Number(lo));
         }
-        let mut initial = vs.get(LEVEL, &key);
+        let mut initial = vs.get(LEVEL, key);
         if !self.branches.point.is_empty()
-            && let Some(&x) = self.branches.point.get(&(name.to_owned(), key.clone()))
+            && let Some(&x) = self.branches.point.get(&(name.to_owned(), key.to_vec()))
         {
             initial = x;
         }
@@ -329,24 +382,43 @@ impl<'a> Builder<'a> {
         if up.is_finite() && initial > up {
             initial = up;
         }
-        let integer = vs.discrete() && vs.get(SCALE, &key) != f64::INFINITY;
+        let integer = vs.discrete() && vs.get(SCALE, key) != f64::INFINITY;
         let j = self.p.cols.len();
         if j >= 2_000_000 {
             return Err(Diagnostic::gap(line, "column count limit"));
         }
-        self.lookup
-            .entry(name.into())
-            .or_default()
-            .insert(key.clone(), j);
+        let owned = key.to_vec();
+        self.var_lookup[var_id].insert(owned.clone(), j);
         self.p.cols.push(Column {
             name: name.into(),
-            key,
+            key: owned,
             lo,
             up,
             initial,
             integer,
         });
         Ok(Step::Column(j))
+    }
+
+    fn column(
+        &mut self,
+        rt: &Runtime<'_>,
+        name: &str,
+        key: Key,
+        objective: bool,
+        line: usize,
+        op_pos: usize,
+    ) -> Result<Step> {
+        let var_id = self.var_id(name);
+        if let Some(&j) = self.var_lookup[var_id].get(&key) {
+            return Ok(Step::Column(j));
+        }
+        let vs = rt
+            .vars
+            .get(name)
+            .ok_or_else(|| Diagnostic::gap(line, "undeclared column"))?;
+        rt.validate_key(name, &vs.domain, &key, line, true)?;
+        self.column_at(var_id, name, &key, vs, objective, (line, op_pos))
     }
     /// Fold the constant factors of a product before allocating columns.
     /// A zero coefficient must not reserve a place in the column order.
@@ -403,8 +475,8 @@ impl<'a> Builder<'a> {
                     }
                 }
                 for v in self.p.cols.drain(cols..) {
-                    if let Some(keys) = self.lookup.get_mut(&v.name) {
-                        keys.remove(&v.key);
+                    if let Some(&vid) = self.var_ids.get(&v.name) {
+                        self.var_lookup[vid].remove(&v.key);
                     }
                 }
                 if crate::proof::exactly_zero(&ops[start..]) {
@@ -500,6 +572,88 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn numeric_ref(
+        &mut self,
+        rt: &Runtime<'_>,
+        id: Id,
+        r: &Reference,
+        env: &Env,
+        op_pos: usize,
+    ) -> Result<f64> {
+        let mut slot_source = None;
+        let value = if let Some(read) = self.reads.get_mut(&id)
+            && let Some(x) = read.value(rt, env)
+        {
+            if self.template_ok && !self.checking_omitted {
+                if read.is_parameter() {
+                    if x.is_finite() {
+                        slot_source = Some(template::SlotSource::Param {
+                            name: r.name.clone(),
+                            key: read.last_key().to_vec(),
+                            was_zero: x == 0.0,
+                        });
+                    } else {
+                        self.template_ok = false;
+                    }
+                } else if let Some((name, field)) = read.field_slot() {
+                    if x.is_finite() && rt.vars.contains_key(name) {
+                        slot_source = Some(template::SlotSource::VarField {
+                            name: name.to_owned(),
+                            field,
+                            key: read.last_key().to_vec(),
+                            was_zero: x == 0.0,
+                        });
+                    } else {
+                        self.template_ok = false;
+                    }
+                } else if !read.is_relation() {
+                    self.template_ok = false;
+                }
+            }
+            x
+        } else {
+            let x = rt.eval(id, env)?;
+            if self.template_ok && !self.checking_omitted {
+                if !x.is_finite() {
+                    self.template_ok = false;
+                } else if r.attr.is_empty() && rt.params.contains_key(&r.name) {
+                    if let Ok(Some(key)) = rt.key(&r.args, env) {
+                        slot_source = Some(template::SlotSource::Param {
+                            name: r.name.clone(),
+                            key,
+                            was_zero: x == 0.0,
+                        });
+                    } else {
+                        self.template_ok = false;
+                    }
+                } else if !r.attr.is_empty()
+                    && let Some(vs) = rt.vars.get(&r.name)
+                    && let Ok(Some(field)) = vs.which(&r.name, &r.attr, r.line)
+                    && let Ok(Some(key)) = rt.key(&r.args, env)
+                {
+                    slot_source = Some(template::SlotSource::VarField {
+                        name: r.name.clone(),
+                        field,
+                        key,
+                        was_zero: x == 0.0,
+                    });
+                } else if !(r.attr.is_empty()
+                    && (rt.set(&r.name).is_some()
+                        || rt.aliases.contains_key(&r.name)
+                        || rt.program.acronyms.contains(&r.name)))
+                {
+                    self.template_ok = false;
+                }
+            }
+            x
+        };
+        if let Some(source) = slot_source {
+            let idx = self.slot(source);
+            self.row_slots.push((op_pos, idx));
+        }
+        Ok(value)
+    }
+
     fn quotient(&mut self, ops: &mut Vec<Step>, start: usize) {
         // A finite data leaf divided by either infinity is exactly zero in
         // both forms. Keep compound numerators intact for the original check.
@@ -565,7 +719,14 @@ impl<'a> Builder<'a> {
                 self.truncate(ops, start);
                 ops.push(Step::Number(value));
             } else {
+                if !value.is_finite() {
+                    self.template_ok = false;
+                }
+                let before_len = ops.len();
                 self.settle_infinite(ops, start, value);
+                if ops.len() != before_len {
+                    self.template_ok = false;
+                }
             }
             return Ok(());
         }
@@ -588,16 +749,37 @@ impl<'a> Builder<'a> {
             }
             Expr::Number(n) => Step::Number(*n),
             Expr::Ref(r) if self.varying[id] => {
-                if let Some(key) = rt.key(&r.args, env)? {
-                    self.column(rt, &r.name, key, false, line)?
-                } else {
-                    Step::Number(0.0)
+                let op_pos = ops.len();
+                let fast = self
+                    .var_reads
+                    .get_mut(&id)
+                    .and_then(|vr| vr.fill_key(env).map(|ok| (ok, vr.var_id, vr.fields)));
+                match fast {
+                    Some((true, var_id, vs)) => {
+                        let key_slice = self.var_reads[&id].key.as_slice();
+                        // Fast path: check lookup without cloning key.
+                        if let Some(&j) = self.var_lookup[var_id].get(key_slice) {
+                            Step::Column(j)
+                        } else {
+                            let key = key_slice.to_vec();
+                            self.column_at(var_id, &r.name, &key, vs, false, (line, op_pos))?
+                        }
+                    }
+                    Some((false, _, _)) => Step::Number(0.0),
+                    None => {
+                        if let Some(key) = rt.key(&r.args, env)? {
+                            self.column(rt, &r.name, key, false, line, op_pos)?
+                        } else {
+                            Step::Number(0.0)
+                        }
+                    }
                 }
             }
             Expr::Ref(r)
                 if r.attr == "range"
                     && let Some(field) = rt.field(&r.name) =>
             {
+                self.template_ok = false;
                 let mut bound = r.clone();
                 bound.attr = "up".into();
                 let up = rt.field_value(&bound, field, env)?;
@@ -606,7 +788,10 @@ impl<'a> Builder<'a> {
                 ops.extend([Step::Number(up), Step::Number(lo)]);
                 Step::Binary(Op::Sub)
             }
-            Expr::Ref(_) => Step::Number(self.numeric(rt, id, env)?),
+            Expr::Ref(r) => {
+                let op_pos = ops.len();
+                Step::Number(self.numeric_ref(rt, id, r, env, op_pos)?)
+            }
             expression if conditions::boolean(expression) => {
                 Step::Number(crate::arithmetic::flag(self.decision(rt, id, env, ops)?))
             }
@@ -823,7 +1008,15 @@ impl<'a> Builder<'a> {
                 };
                 return self.expr(rt, branch, env, ops);
             }
-            Expr::Call(name, args) if self.expand(rt, env, name, args, line, ops)? => return Ok(()),
+            Expr::Call(name, args) if self.expand(rt, env, name, args, line, ops)? => {
+                if crate::arithmetic::DataFunction::from_call(name, args.len()).is_some()
+                    || crate::calendar::arguments(name).is_some()
+                    || name == "mapval"
+                {
+                    self.template_ok = false;
+                }
+                return Ok(());
+            }
             Expr::Call(name, args)
                 if matches!(
                     name.as_str(),
@@ -870,6 +1063,7 @@ impl<'a> Builder<'a> {
                     return Err(self.endogenous(rt, arg));
                 }
                 if name == "poly" {
+                    self.template_ok = false;
                     return rt.eval(id, env).map(|n| ops.push(Step::Number(n)));
                 }
                 return Err(Diagnostic::gap(
@@ -877,7 +1071,15 @@ impl<'a> Builder<'a> {
                     format!("unfolded equation function {name}"),
                 ));
             }
-            _ => Step::Number(rt.eval(id, env)?),
+            _ => {
+                if !matches!(
+                    &node.expr,
+                    Expr::Call(name, _) if matches!(name.as_str(), "ord" | "card" | "sameas" | "diag")
+                ) {
+                    self.template_ok = false;
+                }
+                Step::Number(rt.eval(id, env)?)
+            }
         };
         ops.push(step);
         Ok(())
@@ -889,6 +1091,7 @@ impl<'a> Builder<'a> {
         let mut head = Domain::build(rt, &eq.head.args, &Env::new(), false, eq.head.line)?;
         head.filters.extend(eq.condition);
         self.reads.clear();
+        self.var_reads.clear();
         // Only explicit controls prevent a nested relation from binding
         // the same name. Planning needs their names, never actual labels.
         let scope = |outer: &Env, domain: &Domain| {
@@ -899,18 +1102,55 @@ impl<'a> Builder<'a> {
             env
         };
         let mut scopes = vec![scope(&Env::new(), &head)];
-        let mut todo = vec![(eq.right, 0), (eq.left, 0)];
-        while let Some((id, frame)) = todo.pop() {
+        let mut todo: Vec<(Id, usize, bool)> = vec![(eq.right, 0, false), (eq.left, 0, false)];
+        if let Some(cond) = eq.condition {
+            todo.push((cond, 0, true));
+        }
+        todo.extend(eq.head.args.iter().rev().map(|&a| (a, 0, true)));
+        while let Some((id, frame, in_cond)) = todo.pop() {
             let node = &rt.program.exprs[id];
             match &node.expr {
                 Expr::Call(name, _) if name == "$undf" => {
                     return Err(Diagnostic::eval(node.line, "UNDF needs $onUndf"));
                 }
                 Expr::Ref(r) => {
-                    if let Some(read) = reads::Read::resolve(rt, r) {
-                        self.reads.insert(id, read);
+                    if self.varying[id] {
+                        let vid = self.var_id(&r.name);
+                        if let Some(vr) = reads::VarRead::resolve(rt, r, vid) {
+                            self.var_reads.insert(id, vr);
+                        }
+                        if self.template_ok {
+                            self.vars_fixed_read.insert(r.name.clone());
+                        }
+                    } else {
+                        if let Some(read) = reads::Read::resolve(rt, r) {
+                            self.reads.insert(id, read);
+                        }
+                        if self.template_ok {
+                            if r.attr.is_empty() && rt.params.contains_key(&r.name) {
+                                self.params_struct_read.insert(r.name.clone());
+                                if in_cond {
+                                    self.params_value_read.insert(r.name.clone());
+                                }
+                            } else if let Some(vs) = rt.vars.get(&r.name) {
+                                if let Ok(Some(field)) = vs.which(&r.name, &r.attr, node.line) {
+                                    self.var_fields_struct_read.insert((r.name.clone(), field));
+                                    if in_cond {
+                                        self.var_fields_value_read.insert((r.name.clone(), field));
+                                    }
+                                } else {
+                                    self.template_ok = false;
+                                }
+                            } else if !(r.attr.is_empty()
+                                && (rt.set(&r.name).is_some()
+                                    || rt.aliases.contains_key(&r.name)
+                                    || rt.program.acronyms.contains(&r.name)))
+                            {
+                                self.template_ok = false;
+                            }
+                        }
                     }
-                    todo.extend(r.args.iter().rev().map(|&a| (a, frame)));
+                    todo.extend(r.args.iter().rev().map(|&a| (a, frame, true)));
                 }
                 Expr::Call(name, args)
                     if self.varying[id]
@@ -927,14 +1167,52 @@ impl<'a> Builder<'a> {
                     let child = scopes.len();
                     scopes.push(scope(&scopes[frame], &domain));
                     self.planner.prepare(rt, id, name, domain, args[1]);
-                    todo.extend(args.iter().rev().map(|&a| (a, child)));
+                    todo.push((args[1], child, in_cond));
+                    todo.push((args[0], child, true));
+                }
+                Expr::Call(name, args)
+                    if args.len() == 2
+                        && matches!(name.as_str(), "sum" | "prod" | "smin" | "smax") =>
+                {
+                    todo.push((args[1], frame, in_cond));
+                    todo.push((args[0], frame, true));
+                }
+                Expr::Call(name, args) if name == "ifthen" && args.len() == 3 => {
+                    todo.push((args[2], frame, in_cond));
+                    todo.push((args[1], frame, in_cond));
+                    todo.push((args[0], frame, true));
                 }
                 Expr::Tuple(args) | Expr::Call(_, args) => {
-                    todo.extend(args.iter().rev().map(|&a| (a, frame)))
+                    todo.extend(args.iter().rev().map(|&a| (a, frame, in_cond)))
                 }
-                Expr::Neg(a) | Expr::Not(a) => todo.push((*a, frame)),
-                Expr::Binary(_, a, b) => todo.extend([(*b, frame), (*a, frame)]),
-                Expr::Chain(chain) => todo.extend(chain.operands().rev().map(|a| (a, frame))),
+                Expr::Neg(a) => todo.push((*a, frame, in_cond)),
+                Expr::Not(a) => todo.push((*a, frame, true)),
+                Expr::Binary(Op::When, a, c) => {
+                    todo.push((*c, frame, true));
+                    todo.push((*a, frame, in_cond));
+                }
+                Expr::Binary(op, a, b) => {
+                    let cond = in_cond
+                        || matches!(
+                            op,
+                            Op::Eq
+                                | Op::Ne
+                                | Op::Lt
+                                | Op::Le
+                                | Op::Gt
+                                | Op::Ge
+                                | Op::And
+                                | Op::Or
+                                | Op::Xor
+                                | Op::Imp
+                                | Op::Eqv
+                        );
+                    todo.extend([(*b, frame, cond), (*a, frame, cond)]);
+                }
+                Expr::Chain(chain) => {
+                    let cond = in_cond || chain.logical();
+                    todo.extend(chain.operands().rev().map(|a| (a, frame, cond)));
+                }
                 _ => (),
             }
         }
@@ -980,6 +1258,7 @@ impl<'a> Builder<'a> {
             }
             let mut expression = Vec::new();
             self.reductions.clear();
+            self.row_slots.clear();
             self.undefined_row = false;
             self.branches.columns.clear();
             // Drop only the infinite side of a bound. Keep the finite
@@ -1037,9 +1316,18 @@ impl<'a> Builder<'a> {
                         *pos += 1;
                     }
                 }
+                for (pos, _) in &mut self.row_slots {
+                    if *pos >= split {
+                        *pos += 1;
+                    }
+                }
                 expression.push(Step::Neg);
             }
             expression.push(Step::Binary(Op::Sub));
+            let had_vanished = self.vanished.from(0);
+            if had_vanished || sense == "n" || self.undefined_row {
+                self.template_ok = false;
+            }
             let (affine, folded) = algebra::fold_marked(&expression, line, &self.reductions, 0)?;
             let expression = self.vanished.restore(expression, 0);
             let rhs = if let Some(a) = &affine {
@@ -1091,6 +1379,22 @@ impl<'a> Builder<'a> {
                 return Err(Diagnostic::gap(line, "row count limit"));
             }
             self.finish_branches();
+            if self.template_ok {
+                self.row_templates.push(template::RowTemplate {
+                    name: name.clone(),
+                    key: key.clone(),
+                    sense,
+                    line,
+                    split,
+                    right_is_const: !self.varying[eq.right],
+                    flip,
+                    was_affine: affine.is_some(),
+                    affine_terms: affine.as_ref().map_or(0, |a| a.terms.len()),
+                    expression: expression.clone(),
+                    slot_positions: std::mem::take(&mut self.row_slots),
+                    reductions: self.reductions.clone(),
+                });
+            }
             self.p.rows.push(Row {
                 name: name.clone(),
                 key,
@@ -1182,6 +1486,25 @@ pub(crate) fn generate_at(
         .list
         .get(name)
         .ok_or_else(|| model_error(s, format!("Undeclared model '{name}'")))?;
+    let mut options = rt.settings.clone();
+    options.extend(m.options.clone());
+    // Zero cancels an inherited node limit. Preserve the setting on
+    // the model, but every solver and independent retry sees no limit.
+    if options.get("nodlim") == Some(&0.) {
+        options.remove("nodlim");
+    }
+    let hold = options.get("holdfixed").is_some_and(|&v| v != 0.0)
+        && !crate::grid::ignore_fixed_options(&options);
+    let can_cache = point.is_empty() && !rt.check_only && s.kind != "mcp";
+    let should_capture = if can_cache {
+        let (hit, capture) = rt.model_cache.try_instantiate(rt, s, hold, &options);
+        if let Some(p) = hit {
+            return Ok((p, Default::default(), Default::default()));
+        }
+        capture
+    } else {
+        false
+    };
     let mut b = Builder {
         varying: rt.program.exprs.varying(|name| rt.vars.contains_key(name)),
         branches: branches::Branches {
@@ -1189,17 +1512,11 @@ pub(crate) fn generate_at(
             refused: (s.kind != "dnlp").then(|| s.kind.to_ascii_uppercase()),
             ..Default::default()
         },
+        template_ok: should_capture,
         ..Builder::default()
     };
-    b.p.options.clone_from(&rt.settings);
-    b.p.options.extend(m.options.clone());
-    // Zero cancels an inherited node limit. Preserve the setting on
-    // the model, but every solver and independent retry sees no limit.
-    if b.p.options.get("nodlim") == Some(&0.) {
-        b.p.options.remove("nodlim");
-    }
-    b.hold =
-        b.p.options.get("holdfixed").is_some_and(|&v| v != 0.0) && !crate::grid::ignore_fixed(&b.p);
+    b.p.options = options;
+    b.hold = hold;
     if !s.objective.is_empty() {
         let obj = &s.objective;
         let Some(v) = rt.vars.get(obj) else {
@@ -1214,7 +1531,10 @@ pub(crate) fn generate_at(
                 format!("Objective variable '{obj}' must be a scalar variable"),
             ));
         }
-        b.column(rt, obj, vec![], true, s.line)?;
+        if b.template_ok {
+            b.vars_fixed_read.insert(obj.clone());
+        }
+        b.column(rt, obj, vec![], true, s.line, 0)?;
     }
     for eq in &m.excluded {
         if !rt.eqs.contains_key(eq) {
@@ -1259,7 +1579,11 @@ pub(crate) fn generate_at(
         b.constants
             .check(&b.p, objective, |r| full(&rt.labels, &r.name, &r.key));
     }
+    let cols_before_drop = b.p.cols.len();
     b.p.drop_unused(objective);
+    if b.p.cols.len() != cols_before_drop {
+        b.template_ok = false;
+    }
     if matches!(s.kind.as_str(), "rmip" | "rminlp" | "rmiqcp") {
         for col in &mut b.p.cols {
             col.integer = false;
@@ -1290,6 +1614,79 @@ pub(crate) fn generate_at(
         }
     }
     b.p.validate(rt, s)?;
+    if b.template_ok
+        && b.p.branches.is_empty()
+        && b.p.omitted.is_empty()
+        && b.p.off.is_none()
+        && b.constants.is_clean()
+        && b.row_templates.len() == b.p.rows.len()
+    {
+        let sets = rt
+            .sets
+            .iter()
+            .map(|(n, set)| (n.clone(), set.version))
+            .collect();
+        let params_struct = b
+            .params_struct_read
+            .iter()
+            .filter_map(|n| Some((n.clone(), rt.params.get(n)?.structure_version)))
+            .collect();
+        let params_value = b
+            .params_value_read
+            .iter()
+            .filter_map(|n| Some((n.clone(), rt.params.get(n)?.value_version)))
+            .collect();
+        let vars_fixed = b
+            .vars_fixed_read
+            .iter()
+            .filter_map(|n| Some((n.clone(), rt.vars.get(n)?.fixed_version)))
+            .collect();
+        let var_fields_struct = b
+            .var_fields_struct_read
+            .iter()
+            .filter_map(|(n, f)| Some((n.clone(), *f, rt.vars.get(n)?.field_structure_version[*f])))
+            .collect();
+        let var_fields_value = b
+            .var_fields_value_read
+            .iter()
+            .filter_map(|(n, f)| Some((n.clone(), *f, rt.vars.get(n)?.field_value_version[*f])))
+            .collect();
+        let cols =
+            b.p.cols
+                .iter()
+                .map(|c| template::ColTemplate {
+                    name: c.name.clone(),
+                    key: c.key.clone(),
+                    integer: c.integer,
+                })
+                .collect();
+        let key = template::CacheKey {
+            model: s.name.clone(),
+            kind: s.kind.clone(),
+            objective: s.objective.clone(),
+            maximize: s.maximize,
+            line: s.line,
+            hold: b.hold,
+        };
+        rt.model_cache.insert(
+            key,
+            template::ModelTemplate {
+                options: b.p.options.clone(),
+                defs_version: rt.defs_version,
+                labels_len: rt.labels.spelling.len(),
+                sets,
+                params_struct,
+                params_value,
+                vars_fixed,
+                var_fields_struct,
+                var_fields_value,
+                slots: b.slots,
+                cols,
+                held: b.held_slots,
+                rows: b.row_templates,
+            },
+        );
+    }
     Ok((b.p, b.constants, b.branches))
 }
 

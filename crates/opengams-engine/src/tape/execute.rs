@@ -1,7 +1,8 @@
 //! Evaluate a scheduled graph. First derivatives propagate forward.
 //! An adjoint sweep weights the second partials of each operation by
 //! their contribution to the requested linear combination of rows.
-use super::{Schedule, compile::Action};
+use super::{Degree, Schedule, compile::Action, kernel::Kernel};
+use std::sync::Arc;
 
 /// Match the reference's float64 add.reduceat. The first product seeds
 /// the accumulator. The remaining products are reduced pairwise in
@@ -51,32 +52,130 @@ fn propagate(grad: &mut [f64], partials: &[f64], edges: &[[usize; 3]]) {
     }
 }
 
-pub struct Program {
-    n: usize,
-    pub(crate) actions: Vec<Action>,
-    pub(crate) terms: Vec<(usize, f64)>,
+/// Immutable structural shape of one tape action (independent of numeric values).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ActionShape {
+    Input,
+    Constant,
+    Sum {
+        start: usize,
+        end: usize,
+    },
+    Op {
+        left: usize,
+        right: Option<usize>,
+        second: u8,
+        degree: Degree,
+    },
+}
+
+impl ActionShape {
+    pub(crate) fn of(action: Action) -> Self {
+        match action {
+            Action::Input => Self::Input,
+            Action::Constant(_) => Self::Constant,
+            Action::Sum { start, end, .. } => Self::Sum { start, end },
+            Action::Apply(k, left, right) => {
+                let (second, degree) = k.structure();
+                Self::Op {
+                    left,
+                    right,
+                    second,
+                    degree,
+                }
+            }
+        }
+    }
+}
+
+fn action_numeric_valid(action: Action) -> bool {
+    match action {
+        Action::Input => true,
+        Action::Constant(c) | Action::Sum { constant: c, .. } => c.is_finite(),
+        Action::Apply(k, _, _) => match k {
+            Kernel::FixedPow(p) => p.is_finite(),
+            Kernel::SignPow(p) => p.is_finite() && p > 0.,
+            Kernel::Smooth(_, s) => s.is_finite() && s > 0.,
+            Kernel::SmoothMin(_, mu) => mu.is_finite() && mu >= 0.,
+            _ => true,
+        },
+    }
+}
+
+fn hash_u64(state: &mut u64, value: u64) {
+    *state ^= value;
+    *state = state.wrapping_mul(0x1000_0000_01b3);
+}
+
+/// Immutable compiled derivative schedule shared across structurally identical
+/// loop solves without re-running symbolic Jacobian/Hessian scheduling.
+pub(crate) struct Topology {
+    pub(crate) n: usize,
+    pub(crate) second: bool,
+    pub(crate) hash: u64,
+    shapes: Vec<ActionShape>,
+    term_nodes: Vec<usize>,
     pub(crate) roots: Vec<usize>,
     schedule: Schedule,
     jac: Vec<[i32; 2]>,
     hess: Vec<[i32; 2]>,
     destinations: Vec<usize>,
-    values: Vec<f64>,
-    first: Vec<f64>,
-    second: Vec<f64>,
-    grad: Vec<f64>,
-    adj: Vec<f64>,
-    cached: bool,
-    gradients: bool,
 }
-impl Program {
-    pub(super) fn new(
+
+impl Topology {
+    pub(crate) fn hash_of(
         n: usize,
-        actions: Vec<Action>,
-        terms: Vec<(usize, f64)>,
+        second: bool,
+        actions: &[Action],
+        terms: &[(usize, f64)],
+        roots: &[usize],
+    ) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        hash_u64(&mut h, n as u64);
+        hash_u64(&mut h, u64::from(second));
+        hash_u64(&mut h, actions.len() as u64);
+        hash_u64(&mut h, terms.len() as u64);
+        hash_u64(&mut h, roots.len() as u64);
+        for &action in actions {
+            match ActionShape::of(action) {
+                ActionShape::Input => hash_u64(&mut h, 1),
+                ActionShape::Constant => hash_u64(&mut h, 2),
+                ActionShape::Sum { start, end } => {
+                    hash_u64(&mut h, 3);
+                    hash_u64(&mut h, start as u64);
+                    hash_u64(&mut h, end as u64);
+                }
+                ActionShape::Op {
+                    left,
+                    right,
+                    second,
+                    degree,
+                } => {
+                    hash_u64(&mut h, 4);
+                    hash_u64(&mut h, left as u64);
+                    hash_u64(&mut h, right.map_or(u64::MAX, |r| r as u64));
+                    hash_u64(&mut h, ((second as u64) << 8) | (degree as u64));
+                }
+            }
+        }
+        for &(node, _) in terms {
+            hash_u64(&mut h, node as u64);
+        }
+        for &r in roots {
+            hash_u64(&mut h, r as u64);
+        }
+        h
+    }
+
+    pub(crate) fn new(
+        n: usize,
+        second: bool,
+        hash: u64,
+        actions: &[Action],
+        terms: &[(usize, f64)],
         roots: Vec<usize>,
         mut schedule: Schedule,
     ) -> Self {
-        let size = actions.len();
         let jac = schedule
             .jacobian
             .iter()
@@ -91,19 +190,87 @@ impl Program {
             .iter()
             .map(|p| hess.partition_point(|&k| k < key(p)))
             .collect();
-        let mut first = vec![0.; 2 * size];
-        first.append(&mut schedule.coefficients);
-        let mut grad = vec![0.; schedule.slots];
-        grad[..n].fill(1.);
+        // Coefficients live in Program::first[2*size..] so Topology stays
+        // independent of numeric parameter values.
+        schedule.coefficients.clear();
+        let shapes = actions.iter().copied().map(ActionShape::of).collect();
+        let term_nodes = terms.iter().map(|&(node, _)| node).collect();
         Self {
             n,
-            actions,
-            terms,
+            second,
+            hash,
+            shapes,
+            term_nodes,
             roots,
             schedule,
             jac,
             hess,
             destinations,
+        }
+    }
+
+    pub(crate) fn matches(
+        &self,
+        n: usize,
+        second: bool,
+        hash: u64,
+        actions: &[Action],
+        terms: &[(usize, f64)],
+        roots: &[usize],
+    ) -> bool {
+        self.hash == hash
+            && self.n == n
+            && self.second == second
+            && self.roots == roots
+            && self.shapes.len() == actions.len()
+            && self.term_nodes.len() == terms.len()
+            && self
+                .shapes
+                .iter()
+                .zip(actions)
+                .all(|(&s, &a)| s == ActionShape::of(a))
+            && self
+                .term_nodes
+                .iter()
+                .zip(terms)
+                .all(|(&u, &(v, _))| u == v)
+    }
+}
+
+pub struct Program {
+    n: usize,
+    pub(crate) actions: Vec<Action>,
+    pub(crate) terms: Vec<(usize, f64)>,
+    pub(crate) roots: Vec<usize>,
+    pub(crate) topology: Arc<Topology>,
+    values: Vec<f64>,
+    first: Vec<f64>,
+    second: Vec<f64>,
+    grad: Vec<f64>,
+    adj: Vec<f64>,
+    cached: bool,
+    gradients: bool,
+}
+impl Program {
+    pub(super) fn from_topology(
+        topology: Arc<Topology>,
+        actions: Vec<Action>,
+        terms: Vec<(usize, f64)>,
+    ) -> Self {
+        let n = topology.n;
+        let size = actions.len();
+        let mut first = Vec::with_capacity(2 * size + terms.len());
+        first.resize(2 * size, 0.);
+        first.extend(terms.iter().map(|&(_, c)| c));
+        let mut grad = vec![0.; topology.schedule.slots];
+        grad[..n].fill(1.);
+        let roots = topology.roots.clone();
+        Self {
+            n,
+            actions,
+            terms,
+            roots,
+            topology,
             first,
             second: vec![0.; 3 * size],
             grad,
@@ -113,17 +280,85 @@ impl Program {
             gradients: false,
         }
     }
+
+    /// Update numeric constants, linear coefficients, and kernel parameters
+    /// in-place from another compiled program with matching structure, without
+    /// re-running derivative scheduling. Returns `false` if the structural
+    /// topology differs or any updated value is non-finite.
+    pub fn update_from(&mut self, other: &Program) -> bool {
+        self.update_numeric(&other.actions, &other.terms, &other.roots)
+    }
+
+    pub(crate) fn update_numeric(
+        &mut self,
+        actions: &[Action],
+        terms: &[(usize, f64)],
+        roots: &[usize],
+    ) -> bool {
+        let hash = Topology::hash_of(self.n, self.topology.second, actions, terms, roots);
+        if !self
+            .topology
+            .matches(self.n, self.topology.second, hash, actions, terms, roots)
+        {
+            return false;
+        }
+        if !actions.iter().copied().all(action_numeric_valid)
+            || !terms.iter().all(|&(_, c)| c.is_finite())
+        {
+            return false;
+        }
+        self.actions.copy_from_slice(actions);
+        self.terms.copy_from_slice(terms);
+        let offset = 2 * self.actions.len();
+        for (dst, &(_, c)) in self.first[offset..].iter_mut().zip(terms) {
+            *dst = c;
+        }
+        self.cached = false;
+        self.gradients = false;
+        true
+    }
+
+    /// Update a linear sum coefficient at `term_index` in-place (preserving
+    /// exact zero derivatives on `0.0` flips and rejecting non-finite values).
+    pub fn update_term_coefficient(&mut self, term_index: usize, value: f64) -> bool {
+        if !value.is_finite() || term_index >= self.terms.len() {
+            return false;
+        }
+        self.terms[term_index].1 = value;
+        let offset = 2 * self.actions.len();
+        self.first[offset + term_index] = value;
+        self.cached = false;
+        self.gradients = false;
+        true
+    }
+
+    /// Update a constant offset on a `Constant` or `Sum` action node in-place.
+    pub fn update_action_constant(&mut self, action_index: usize, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        match self.actions.get_mut(action_index) {
+            Some(Action::Constant(c)) | Some(Action::Sum { constant: c, .. }) => {
+                *c = value;
+                self.cached = false;
+                self.gradients = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn quadratic(&self) -> bool {
-        self.schedule.quadratic
+        self.topology.schedule.quadratic
     }
     pub fn jacobian_pattern(&self) -> &[[i32; 2]] {
-        &self.jac
+        &self.topology.jac
     }
     pub fn hessian_pattern(&self) -> &[[i32; 2]] {
-        &self.hess
+        &self.topology.hess
     }
     pub fn rows(&self) -> usize {
-        self.roots.len()
+        self.topology.roots.len()
     }
 
     /// Return a nonnegative diagonal lower bound for the Lagrangian
@@ -134,13 +369,13 @@ impl Program {
         if !self.quadratic() {
             return None;
         }
-        let mut h = vec![0.; self.hess.len()];
+        let mut h = vec![0.; self.topology.hess.len()];
         if !self.hessian(x, weights, &mut h) || h.iter().any(|v| !v.is_finite()) {
             return None;
         }
         let mut margin = vec![0.; self.n];
         let mut off = false;
-        for (&[i, j], &v) in self.hess.iter().zip(&h) {
+        for (&[i, j], &v) in self.topology.hess.iter().zip(&h) {
             if i == j {
                 margin[i as usize] += v;
             } else if v != 0. {
@@ -205,7 +440,7 @@ impl Program {
             return false;
         }
         if !self.gradients {
-            for group in self.schedule.forward.values() {
+            for group in self.topology.schedule.forward.values() {
                 propagate(&mut self.grad, &self.first, group);
             }
             self.gradients = true;
@@ -213,10 +448,10 @@ impl Program {
         true
     }
     pub fn constraints(&mut self, x: &[f64], out: &mut [f64]) -> bool {
-        if out.len() != self.roots.len() || !self.prepare(x) {
+        if out.len() != self.topology.roots.len() || !self.prepare(x) {
             return false;
         }
-        for (v, &i) in out.iter_mut().zip(&self.roots) {
+        for (v, &i) in out.iter_mut().zip(&self.topology.roots) {
             *v = self.values[i];
         }
         true
@@ -239,29 +474,38 @@ impl Program {
         })
     }
     pub fn jacobian(&mut self, x: &[f64], out: &mut [f64]) -> bool {
-        if out.len() != self.jac.len() || !self.forward(x) {
+        if out.len() != self.topology.jac.len() || !self.forward(x) {
             return false;
         }
-        for (v, &[_, _, slot]) in out.iter_mut().zip(&self.schedule.jacobian) {
+        for (v, &[_, _, slot]) in out.iter_mut().zip(&self.topology.schedule.jacobian) {
             *v = self.grad[slot];
         }
         true
     }
     pub fn hessian(&mut self, x: &[f64], weights: &[f64], out: &mut [f64]) -> bool {
-        if out.len() != self.hess.len() || weights.len() != self.roots.len() || !self.forward(x) {
+        if out.len() != self.topology.hess.len()
+            || weights.len() != self.topology.roots.len()
+            || !self.forward(x)
+        {
             return false;
         }
         self.adj.fill(0.);
-        for (&root, &w) in self.roots.iter().zip(weights) {
+        for (&root, &w) in self.topology.roots.iter().zip(weights) {
             self.adj[root] += w;
         }
-        for group in self.schedule.reverse.values().rev() {
+        for group in self.topology.schedule.reverse.values().rev() {
             for &[node, coef, child] in group {
                 self.adj[child] += self.adj[node] * self.first[coef];
             }
         }
         out.fill(0.);
-        for (&[node, d2, a, b, _, _], &slot) in self.schedule.pairs.iter().zip(&self.destinations) {
+        for (&[node, d2, a, b, _, _], &slot) in self
+            .topology
+            .schedule
+            .pairs
+            .iter()
+            .zip(&self.topology.destinations)
+        {
             out[slot] += self.adj[node] * self.second[d2] * self.grad[a] * self.grad[b];
         }
         true
@@ -390,5 +634,125 @@ mod tests {
         for (v, expected) in h.into_iter().zip([-0.75, 0.5, 0.]) {
             assert!((v - expected).abs() < 1e-14);
         }
+    }
+
+    #[test]
+    fn parametric_update_and_topology_reuse_match_fresh_compilation() {
+        let build = |a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, p: f64| {
+            let mut builder = Builder::new(2).unwrap();
+            // Row 0: a * x^p + b * y * exp(c * x) + d
+            builder
+                .expression(&[
+                    Number(a),
+                    Column(0),
+                    Number(p),
+                    Binary(Op::Pow),
+                    Binary(Op::Mul),
+                    Number(b),
+                    Column(1),
+                    Binary(Op::Mul),
+                    Number(c),
+                    Column(0),
+                    Binary(Op::Mul),
+                    Function("exp"),
+                    Binary(Op::Mul),
+                    Binary(Op::Add),
+                    Number(d),
+                    Binary(Op::Add),
+                ])
+                .unwrap();
+            // Row 1: affine e*x + f*y + g
+            builder.affine(g, [(0, e), (1, f)]).unwrap();
+            builder.finish().unwrap()
+        };
+
+        let mut reused = build(1.5, 2.0, 0.3, -1.0, 4.0, -2.5, 0.7, 2.5);
+        // Sweep pseudo-random parameters including exact 0.0 flips on coefficients/constants.
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64) * 4.0 - 2.0
+        };
+        let mut cases = vec![
+            (0.0, 1.2, 0.4, 0.0, 0.0, 3.0, 0.0, 2.5),
+            (2.3, 0.0, 0.0, 1.7, 5.1, 0.0, -4.2, 3.25),
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.75),
+        ];
+        for _ in 0..16 {
+            let p = 2.1 + next().abs(); // General non-integer exponent (same ActionShape)
+            cases.push((
+                next(),
+                next(),
+                next() * 0.2,
+                next(),
+                next(),
+                next(),
+                next(),
+                p,
+            ));
+        }
+
+        for &(a, b, c, d, e, f, g, p) in &cases {
+            let mut fresh = build(a, b, c, d, e, f, g, p);
+            // Non-zero constant-folded shape changes (e.g. a==0 or e==0) are handled cleanly:
+            // when the compiled graph shape matches, Topology is shared and update_from succeeds.
+            let same_shape = reused.update_from(&fresh);
+            if a != 0. && b != 0. && c != 0. && d != 0. && e != 0. && f != 0. {
+                assert!(same_shape, "expected matching topology for nonzero sweep");
+                assert!(std::sync::Arc::ptr_eq(&reused.topology, &fresh.topology));
+            }
+            if !same_shape {
+                reused = build(a, b, c, d, e, f, g, p);
+            }
+            for x in [[1.3, -0.7], [2.4, 3.1], [0.6, 0.0]] {
+                let mut c1 = [0.; 2];
+                let mut c2 = [0.; 2];
+                assert!(reused.constraints(&x, &mut c1));
+                assert!(fresh.constraints(&x, &mut c2));
+                for (u, v) in c1.iter().zip(&c2) {
+                    assert!((u - v).abs() < 1e-14, "constraint mismatch: {u} vs {v}");
+                }
+                let mut j1 = vec![0.; reused.jacobian_pattern().len()];
+                let mut j2 = vec![0.; fresh.jacobian_pattern().len()];
+                assert_eq!(reused.jacobian_pattern(), fresh.jacobian_pattern());
+                assert!(reused.jacobian(&x, &mut j1));
+                assert!(fresh.jacobian(&x, &mut j2));
+                for (u, v) in j1.iter().zip(&j2) {
+                    assert!((u - v).abs() < 1e-14, "jacobian mismatch: {u} vs {v}");
+                }
+                let mut h1 = vec![0.; reused.hessian_pattern().len()];
+                let mut h2 = vec![0.; fresh.hessian_pattern().len()];
+                assert_eq!(reused.hessian_pattern(), fresh.hessian_pattern());
+                assert!(reused.hessian(&x, &[1.7, -0.4], &mut h1));
+                assert!(fresh.hessian(&x, &[1.7, -0.4], &mut h2));
+                for (u, v) in h1.iter().zip(&h2) {
+                    assert!((u - v).abs() < 1e-14, "hessian mismatch: {u} vs {v}");
+                }
+            }
+        }
+
+        // Structural mismatch: quadratic exponent 2.0 vs general 2.5 must NOT match.
+        let quad = build(1.5, 2.0, 0.3, -1.0, 4.0, -2.5, 0.7, 2.0);
+        let general = build(1.5, 2.0, 0.3, -1.0, 4.0, -2.5, 0.7, 2.5);
+        assert!(!std::sync::Arc::ptr_eq(&quad.topology, &general.topology));
+        let mut target = quad;
+        assert!(!target.update_from(&general));
+
+        // Direct in-place coefficient & constant updates (including exact 0.0 flips & non-finite rejection).
+        let mut lin = Builder::new(2).unwrap();
+        lin.affine(3.0, [(0, 2.0), (1, -5.0)]).unwrap();
+        let mut prog = lin.finish().unwrap();
+        assert!(!prog.update_term_coefficient(0, f64::INFINITY));
+        assert!(!prog.update_term_coefficient(0, f64::NAN));
+        assert!(!prog.update_action_constant(2, f64::NEG_INFINITY));
+        assert!(prog.update_term_coefficient(0, 0.0));
+        assert!(prog.update_term_coefficient(1, 7.25));
+        assert!(prog.update_action_constant(2, -1.5));
+        let mut out = [0.; 1];
+        let mut jac = [0.; 2];
+        assert!(prog.constraints(&[10.0, 4.0], &mut out));
+        assert!((out[0] - (7.25 * 4.0 - 1.5)).abs() < 1e-14);
+        assert!(prog.jacobian(&[10.0, 4.0], &mut jac));
+        assert_eq!(jac, [0.0, 7.25]);
     }
 }

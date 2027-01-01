@@ -378,6 +378,17 @@ fn violated(name: &str, gap: f64) -> String {
 }
 
 impl Decisions {
+    pub(crate) fn is_clean(&self) -> bool {
+        self.infeasible.is_none()
+            && self.uncertain.is_empty()
+            && self.missed.is_none()
+            && self.broken.is_none()
+            && !self.undefined
+            && !self.condition
+            && self.doubtful.is_none()
+            && self.free.is_empty()
+    }
+
     pub(crate) fn uncertain_condition(&mut self) {
         self.condition = true;
     }

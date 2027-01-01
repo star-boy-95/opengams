@@ -148,6 +148,25 @@ impl<'a> Read<'a> {
         matches!(self.source, Source::Field(..))
     }
 
+    pub(crate) fn last_key(&self) -> &[Label] {
+        &self.key
+    }
+
+    pub(crate) fn field_slot(&self) -> Option<(&'a str, usize)> {
+        match self.source {
+            Source::Field(r, _, Some(which)) => Some((&r.name, which)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_parameter(&self) -> bool {
+        matches!(self.source, Source::Parameter(_))
+    }
+
+    pub(crate) fn is_relation(&self) -> bool {
+        matches!(self.source, Source::Relation(_))
+    }
+
     pub(crate) fn value(&mut self, rt: &Runtime<'_>, env: &Env) -> Option<f64> {
         for (slot, part) in self.key.iter_mut().zip(&self.parts) {
             *slot = match part {
@@ -175,6 +194,92 @@ impl<'a> Read<'a> {
             Source::Relation(s) => crate::arithmetic::flag(s.contains(key)),
             Source::Field(r, f, which) => rt.field_at(r, f, which, key).ok()?,
         })
+    }
+}
+
+/// Pre-resolved decision variable lookup avoiding `Vec<Label>` heap
+/// allocation and string hashing on repeated appearances across rows.
+pub(crate) struct VarRead<'a> {
+    pub(crate) var_id: usize,
+    pub(crate) fields: &'a Fields,
+    parts: Vec<Part<'a>>,
+    pub(crate) key: Key,
+}
+
+impl<'a> VarRead<'a> {
+    pub(crate) fn resolve(rt: &'a Runtime<'_>, r: &'a Reference, var_id: usize) -> Option<Self> {
+        if !r.attr.is_empty() || r.args.len() > 20 {
+            return None;
+        }
+        let fields = rt.vars.get(&r.name)?;
+        if fields.domain.len() != r.args.len() {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(r.args.len());
+        for (&id, name) in r.args.iter().zip(&fields.domain) {
+            let domain = if rt.root(name) == "*" {
+                None
+            } else {
+                let set = rt.set(name)?;
+                if set.dim != 1 {
+                    return None;
+                }
+                Some(set)
+            };
+            parts.push(match &rt.program.exprs[id].expr {
+                Expr::Text(text) => {
+                    let label = rt.labels.find(text)?;
+                    if domain.is_some_and(|s| !s.contains(&[label])) {
+                        return None;
+                    }
+                    Part::Literal(label)
+                }
+                Expr::Ref(index) if index.args.is_empty() && index.attr.is_empty() => {
+                    Part::Index(&index.name, domain)
+                }
+                &Expr::Binary(op @ (Op::Add | Op::Sub | Op::Lead | Op::Lag), base, offset)
+                    if let Expr::Ref(index) = &rt.program.exprs[base].expr
+                        && index.args.is_empty()
+                        && index.attr.is_empty() =>
+                {
+                    let set = rt.set(&index.name)?;
+                    let shift = Shift::resolve(rt, set, op, offset, rt.program.exprs[id].line)?;
+                    Part::Shift(&index.name, set, shift, domain)
+                }
+                _ => return None,
+            });
+        }
+        Some(Self {
+            var_id,
+            fields,
+            parts,
+            key: vec![0; r.args.len()],
+        })
+    }
+
+    /// Fill `self.key` in-place. Returns:
+    /// - `Some(true)`: key is valid and within all declared 1D domains.
+    /// - `Some(false)`: a lag/lead shifted out of bounds (evaluates to `0.0`).
+    /// - `None`: fall back to `rt.key` for full diagnostics.
+    pub(crate) fn fill_key(&mut self, env: &Env) -> Option<bool> {
+        for (slot, part) in self.key.iter_mut().zip(&self.parts) {
+            *slot = match part {
+                Part::Shift(name, set, shift, domain) => {
+                    let &[label] = env.get(name)?.as_slice() else {
+                        return None;
+                    };
+                    let Some(label) = shift.apply(set, label) else {
+                        return Some(false);
+                    };
+                    if domain.is_some_and(|s| !s.contains(&[label])) {
+                        return None;
+                    }
+                    label
+                }
+                _ => part.bound(env)?,
+            };
+        }
+        Some(true)
     }
 }
 

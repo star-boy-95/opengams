@@ -23,6 +23,12 @@ pub(super) fn solved(p: &Problem, x: &[f64]) -> Result<bool> {
     Ok(check(p, x)? == Verdict::Solved)
 }
 
+/// Single-pass check for both CNS feasibility and non-roughness (used by `level::accepted`).
+pub(super) fn solved_and_smooth(p: &Problem, x: &[f64]) -> Result<bool> {
+    let mut rough = false;
+    Ok(check_rows(p, x, None, Some(&mut rough))? == Verdict::Solved && !rough)
+}
+
 /// What a step of the columns to the next number changes, and what floats
 /// do not show of the residual.
 pub(crate) fn last_digit(
@@ -51,7 +57,7 @@ fn hidden(p: &Problem, x: &[f64], line: usize, near: f64) -> Option<Between> {
 }
 
 fn check(p: &Problem, x: &[f64]) -> Result<Verdict> {
-    check_rows(p, x, None)
+    check_rows(p, x, None, None)
 }
 
 /// The starting point has already passed this same check. Reuse its
@@ -79,8 +85,9 @@ fn check_rows(
     p: &Problem,
     x: &[f64],
     mut refinement: Option<&mut Refinement<'_>>,
+    mut smooth_rough: Option<&mut bool>,
 ) -> Result<Verdict> {
-    let tiny = refinement.is_some() && newton::coarse(p, x);
+    let tiny = (refinement.is_some() || smooth_rough.is_some()) && newton::coarse(p, x);
     if x.len() != p.cols.len() || !x.iter().all(|v| v.is_finite()) {
         return Ok(Verdict::Undefined);
     }
@@ -91,6 +98,21 @@ fn check_rows(
     {
         return Ok(Verdict::Violated);
     }
+    let free = |j: usize| p.cols[j].lo != p.cols[j].up;
+    let wide = |j: usize, g: f64| g.abs() * TOL.max(1e-9 * x[j].abs());
+    let allowed_of = |terms: &BTreeMap<usize, f64>| {
+        let moves = terms.iter().any(|(&j, g)| free(j) && *g != 0.);
+        let counts = terms.iter().filter(|(j, _)| !moves || free(**j));
+        let widest = counts.fold(0f64, |m, (&j, &g)| m.max(wide(j, g)));
+        // No level can remove the rounding of a fixed term.
+        let fixed = terms.iter().filter(|(j, _)| moves && !free(**j));
+        let rounding: f64 = fixed.map(|(&j, g)| f64::EPSILON * (g * x[j]).abs()).sum();
+        if widest > 0. {
+            TOL.min(widest + rounding)
+        } else {
+            TOL
+        }
+    };
     let mut verdict = Verdict::Solved;
     for r in &p.rows {
         if r.sense == "n" {
@@ -112,15 +134,60 @@ fn check_rows(
             }
             continue;
         }
+        if let Some(step) = &refinement
+            && (!tiny || step.rough || r.sense != "e")
+            && step.unchanged(r, x)
+        {
+            continue;
+        }
         let Some(at) = r.evaluate(x) else {
             return Ok(Verdict::Undefined);
         };
+        // Sound IEEE-754 algebraic outward-interval fast path: since every
+        // included op (`+`, `-`, `*`, `/`, `sqr`, `sqrt`, `abs`, `min`, `max`)
+        // is rounded strictly outward and rejects `Step::Absent`,
+        // `[lo_exact, hi_exact] ⊆ [lo, hi]`, and every slope is bounded toward
+        // zero, so passing here mathematically implies passing 448-bit MPFR.
+        // Any failure or unsupported op falls straight through to full 448-bit MPFR below.
+        if let Some(([lo, hi], grad_terms)) = crate::mcp::gradient::algebraic_enclosure(r, x) {
+            let holds_fast =
+                |tol: f64| (r.sense == "l" || lo >= -tol) && (r.sense == "g" || hi <= tol);
+            let need_rough = tiny
+                && r.sense == "e"
+                && (refinement.as_ref().is_some_and(|s| !s.rough)
+                    || smooth_rough.as_ref().is_some_and(|r| !**r));
+            let fast_not_rough = !need_rough || !newton::rough_upper_bound(x, &at, [lo, hi]);
+            if fast_not_rough {
+                if holds_fast(0.) {
+                    continue;
+                }
+                let flat = grad_terms.values().all(|g| *g == 0.);
+                let lim = if crate::mcp::certificate::constant(p, &r.expression) {
+                    TOL
+                } else if flat && !at.gradient.is_empty() {
+                    0.
+                } else {
+                    allowed_of(&grad_terms)
+                };
+                if holds_fast(lim) {
+                    continue;
+                }
+            }
+        }
         // Only the interval of the equation as written judges a root. A
         // large cancelled offset can leave the solver's reported activity
         // far from zero.
         let Some([lo, hi]) = crate::proof::written_range(p, r, x) else {
             return Ok(Verdict::Uncertain);
         };
+        if let Some(rough_flag) = &mut smooth_rough
+            && tiny
+            && r.sense == "e"
+            && !**rough_flag
+            && let Some(all) = r.with_all_slopes(x, |_| {})
+        {
+            **rough_flag = newton::rough_row(x, &all, [lo, hi]);
+        }
         if let Some(step) = &mut refinement {
             // The separate roughness check needs the very same values
             // and written bounds, even for an unchanged equation.
@@ -138,25 +205,7 @@ fn check_rows(
         let Some(mut grad) = crate::mcp::gradient::slopes(r, x) else {
             return Ok(Verdict::UnverifiedSlope);
         };
-        // How far the residual moves with one column. The slope of one and
-        // the size of another say nothing together, and neither does a
-        // fixed column, unless the row has no other.
-        let free = |j: usize| p.cols[j].lo != p.cols[j].up;
-        let wide = |j: usize, g: f64| g.abs() * TOL.max(1e-9 * x[j].abs());
-        let allowed = |terms: &BTreeMap<usize, f64>| {
-            let moves = terms.iter().any(|(&j, g)| free(j) && *g != 0.);
-            let counts = terms.iter().filter(|(j, _)| !moves || free(**j));
-            let widest = counts.fold(0f64, |m, (&j, &g)| m.max(wide(j, g)));
-            // No level can remove the rounding of a fixed term.
-            let fixed = terms.iter().filter(|(j, _)| moves && !free(**j));
-            let rounding: f64 = fixed.map(|(&j, g)| f64::EPSILON * (g * x[j]).abs()).sum();
-            if widest > 0. {
-                TOL.min(widest + rounding)
-            } else {
-                TOL
-            }
-        };
-        let seen = allowed(&at.gradient);
+        let seen = allowed_of(&at.gradient);
         // Only a slope of the written row widens the tolerance, and only up
         // to the absolute one.
         let sure = grad.terms.iter().filter(|(j, _)| !grad.unsure.contains(j));
@@ -181,7 +230,7 @@ fn check_rows(
         } else if flat && !at.gradient.is_empty() {
             0.
         } else {
-            allowed(&grad.terms)
+            allowed_of(&grad.terms)
         };
         if !holds(allowed) {
             // The solver converged on a slope that the row as written does
@@ -215,13 +264,18 @@ fn refine(p: &Problem, line: usize, result: &mut Solution) {
         from: x,
         rough: false,
     };
-    let rough = if let Some((root, steps)) = newton::beside(p, rows(), line, start, x)
-        && matches!(check_rows(p, &root, Some(&mut step)), Ok(Verdict::Solved))
-    {
-        let rough = step.rough;
-        result.primal = root;
-        result.iterations = result.iterations.saturating_add(steps);
-        rough
+    let rough = if let Some((root, steps)) = newton::beside(p, rows(), line, start, x) {
+        if matches!(
+            check_rows(p, &root, Some(&mut step), None),
+            Ok(Verdict::Solved)
+        ) {
+            let rough = step.rough;
+            result.primal = root;
+            result.iterations = result.iterations.saturating_add(steps);
+            rough
+        } else {
+            newton::rough(p, &result.primal, rows())
+        }
     } else {
         newton::rough(p, &result.primal, rows())
     };

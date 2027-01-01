@@ -949,6 +949,16 @@ pub(super) fn rough_row(x: &[f64], at: &Evaluation<'_>, [lo, hi]: [f64; 2]) -> b
     rough_by(x, at, [lo, hi], hi.max(-lo))
 }
 
+/// Conservative upper-bound roughness test for an outward enclosure `[lo, hi]`:
+/// returns `false` only when the exact residual is mathematically guaranteed
+/// not to be rough (even without subtracting `hidden_at`).
+pub(super) fn rough_upper_bound(x: &[f64], at: &Evaluation<'_>, [lo, hi]: [f64; 2]) -> bool {
+    let misfit = hi.max(-lo);
+    let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());
+    let steepest = at.gradient.values().fold(0f64, |a, g| a.max(g.abs()));
+    misfit > ROUGHLY * terms.sum::<f64>() && misfit > SPECK * steepest
+}
+
 fn rough_by(x: &[f64], at: &Evaluation<'_>, range: [f64; 2], misfit: f64) -> bool {
     let misfit = misfit - Row::hidden_at(at.value, range);
     let terms = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs());

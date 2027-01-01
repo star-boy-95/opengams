@@ -124,6 +124,7 @@ impl Update {
                 })
                 .collect();
             out.defaults[n] = self.value;
+            out.bump_field_structure(n);
         }
     }
 }
@@ -136,13 +137,17 @@ impl Fields {
         self.defaults[n] = self.base[n];
         self.nonfinite[n] = false;
         self.values[n].clear();
+        self.bump_field_structure(n);
     }
     pub fn reset(&mut self, n: usize, key: &Key) {
+        let old = self.get(n, key);
         if self.covered(n) {
             self.values[n].insert(key.clone(), self.base[n]);
         } else {
             self.values[n].remove(key);
         }
+        let new = self.get(n, key);
+        self.note_point_write(n, key, old, new);
     }
 }
 
@@ -253,6 +258,7 @@ impl Runtime<'_> {
         for n in covered {
             out.defaults[n] = out.base[n];
             out.values[n].retain(|_, x| x.to_bits() != out.base[n].to_bits());
+            out.bump_field_structure(n);
         }
         Ok(())
     }

@@ -214,6 +214,10 @@ pub struct Parameter {
     pub inferred: bool,
     // Conservative after overwrites. A full reset makes it exact again.
     pub special: bool,
+    /// Bumped on any value write.
+    pub(crate) value_version: u64,
+    /// Bumped when key presence, zero/EPS status, or finiteness changes.
+    pub(crate) structure_version: u64,
 }
 
 impl Parameter {
@@ -224,6 +228,8 @@ impl Parameter {
         self.reverse.invalidate();
         self.values.clear();
         self.special = false;
+        self.value_version = self.value_version.wrapping_add(1);
+        self.structure_version = self.structure_version.wrapping_add(1);
     }
     pub fn replace(&mut self, mut values: BTreeMap<Key, f64>) {
         self.reverse.invalidate();
@@ -231,14 +237,25 @@ impl Parameter {
         self.special = values.values().any(|x| !x.is_finite());
         self.values = values;
         self.given = true;
+        self.value_version = self.value_version.wrapping_add(1);
+        self.structure_version = self.structure_version.wrapping_add(1);
     }
     pub fn set(&mut self, key: Key, value: f64) {
-        self.reverse.update(&key, truth(value));
+        self.value_version = self.value_version.wrapping_add(1);
+        let present = truth(value);
+        self.reverse.update(&key, present);
         self.special |= !value.is_finite();
-        if truth(value) {
-            self.values.insert(key, value);
+        let structural = if present {
+            let new_special = !value.is_finite() || value == 0.0;
+            match self.values.insert(key, value) {
+                Some(old) => new_special || !old.is_finite() || old == 0.0,
+                None => true,
+            }
         } else {
-            self.values.remove(&key);
+            self.values.remove(&key).is_some()
+        };
+        if structural {
+            self.structure_version = self.structure_version.wrapping_add(1);
         }
     }
     pub fn snapshot(&self, labels: &Labels, packed: bool) -> Value {
@@ -360,6 +377,8 @@ pub struct Set {
     /// Goes up with every change that can add members, by which a loop
     /// notices that more tuples may meet its condition.
     pub(crate) grown: u64,
+    /// Goes up on every membership change (addition, removal, or replacement).
+    pub(crate) version: u64,
 }
 
 impl Set {
@@ -383,6 +402,7 @@ impl Set {
     pub fn invalidate(&mut self) {
         self.reverse.invalidate();
         self.grown += 1;
+        self.version = self.version.wrapping_add(1);
         self.renumber();
     }
     fn renumber(&mut self) {
@@ -398,6 +418,7 @@ impl Set {
         }
         self.renumber();
         self.reverse.update(&key, member);
+        self.version = self.version.wrapping_add(1);
         if member {
             self.grown += 1;
             self.elements.insert(key, String::new());

@@ -1,8 +1,19 @@
 //! Compile postfix rows to a flat graph. Collapse linear combinations
 //! before scheduling so the gradient storage of a long sum is linear.
-use super::{LIMIT, Node, Part as Kind, Program, Room, Step, kernel::Kernel, schedule};
+use super::{
+    LIMIT, Node, Part as Kind, Program, Room, Step, execute::Topology, kernel::Kernel, schedule,
+};
 use crate::arithmetic::Op;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+const TOPOLOGY_CACHE_MAX: usize = 8;
+const TOPOLOGY_CACHE_MAX_NODES: usize = 250_000;
+
+fn topology_cache() -> &'static Mutex<Vec<Arc<Topology>>> {
+    static CACHE: OnceLock<Mutex<Vec<Arc<Topology>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Action {
@@ -280,6 +291,32 @@ impl Builder {
     }
     /// The program, without a Hessian unless `second` asks for it.
     pub(crate) fn plan(&mut self, second: bool) -> Option<Program> {
+        let hash = Topology::hash_of(self.n, second, &self.actions, &self.terms, &self.roots);
+        if let Ok(mut cache) = topology_cache().lock()
+            && let Some(pos) = cache.iter().position(|t| {
+                t.matches(
+                    self.n,
+                    second,
+                    hash,
+                    &self.actions,
+                    &self.terms,
+                    &self.roots,
+                )
+            })
+        {
+            let topology = cache.remove(pos);
+            let shared = Arc::clone(&topology);
+            cache.push(topology);
+            drop(cache);
+            self.nodes.clear();
+            self.level.clear();
+            self.roots.clear();
+            return Some(Program::from_topology(
+                shared,
+                std::mem::take(&mut self.actions),
+                std::mem::take(&mut self.terms),
+            ));
+        }
         let plan = schedule(
             self.n,
             &self.nodes,
@@ -290,13 +327,21 @@ impl Builder {
         )?;
         self.nodes.clear();
         self.level.clear();
-        Some(Program::new(
-            self.n,
-            std::mem::take(&mut self.actions),
-            std::mem::take(&mut self.terms),
-            std::mem::take(&mut self.roots),
-            plan,
-        ))
+        let actions = std::mem::take(&mut self.actions);
+        let terms = std::mem::take(&mut self.terms);
+        let roots = std::mem::take(&mut self.roots);
+        let topology = Arc::new(Topology::new(
+            self.n, second, hash, &actions, &terms, roots, plan,
+        ));
+        if actions.len() <= TOPOLOGY_CACHE_MAX_NODES
+            && let Ok(mut cache) = topology_cache().lock()
+        {
+            if cache.len() >= TOPOLOGY_CACHE_MAX {
+                cache.remove(0);
+            }
+            cache.push(Arc::clone(&topology));
+        }
+        Some(Program::from_topology(topology, actions, terms))
     }
 }
 

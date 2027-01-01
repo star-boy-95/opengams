@@ -168,6 +168,83 @@ pub fn symmetric(mut matrix: Vec<f64>, n: usize) -> Result<Basis> {
     })
 }
 
+/// Precomputed Moore-Penrose pseudoinverse `P = V * S^+ * U^T` (row-major `n × m`)
+/// for repeated chord-Newton least-squares solves against the same base Jacobian.
+pub struct PseudoInverse {
+    m: usize,
+    n: usize,
+    data: Vec<f64>,
+}
+
+impl PseudoInverse {
+    pub fn new(mut matrix: Vec<f64>, m: usize, n: usize, rcond: f64) -> Result<Self> {
+        validate(&matrix, m, n)?;
+        let (api, _session) = library()?;
+        let r = m.min(n);
+        let mut values = vec![0.; r];
+        let mut u = vec![0.; m * m];
+        let mut vt = vec![0.; n * n];
+        let (mi, ni) = (m as i32, n as i32);
+        // SAFETY: all dimensions were validated and fit LP64 lapack_int.
+        let code = unsafe {
+            (api.gesdd)(
+                ROW_MAJOR,
+                b'A' as c_char,
+                mi,
+                ni,
+                matrix.as_mut_ptr(),
+                ni,
+                values.as_mut_ptr(),
+                u.as_mut_ptr(),
+                mi,
+                vt.as_mut_ptr(),
+                ni,
+            )
+        };
+        if code != 0 {
+            return Err("singular value decomposition failed");
+        }
+        finite(&values)?;
+        finite(&u)?;
+        finite(&vt)?;
+        let cutoff = values.first().copied().unwrap_or(0.) * rcond;
+        let mut data = vec![0.; n * m];
+        for (k, &s) in values.iter().enumerate() {
+            if s <= cutoff {
+                break;
+            }
+            let inv = 1. / s;
+            let v_row = &vt[k * n..(k + 1) * n];
+            for j in 0..n {
+                let vj = v_row[j] * inv;
+                if vj == 0. {
+                    continue;
+                }
+                let out_row = &mut data[j * m..(j + 1) * m];
+                for i in 0..m {
+                    out_row[i] += vj * u[i * m + k];
+                }
+            }
+        }
+        finite(&data)?;
+        Ok(Self { m, n, data })
+    }
+
+    pub fn apply(&self, rhs: &[f64]) -> Vec<f64> {
+        debug_assert_eq!(rhs.len(), self.m);
+        let mut out = vec![0.; self.n];
+        for (j, dst) in out.iter_mut().enumerate() {
+            let row = &self.data[j * self.m..(j + 1) * self.m];
+            let mut sum = 0.;
+            for (&a, &b) in row.iter().zip(rhs) {
+                sum += a * b;
+            }
+            *dst = sum;
+        }
+        out
+    }
+}
+
 /// Return the minimum-norm correction, using the same relative singular
 /// value cutoff as the reference's float64 least-squares solve.
 pub fn least_squares(matrix: Vec<f64>, rhs: Vec<f64>, n: usize) -> Result<Vec<f64>> {

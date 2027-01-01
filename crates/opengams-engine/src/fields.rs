@@ -42,6 +42,12 @@ pub struct Fields {
     solved: BTreeSet<Key>,
     /// Assignments to the fields of an equation.
     assigned: [assigned::Assigned; 5],
+    /// Bumped when variable fixedness (`lo == up`), finiteness, type, or scale changes.
+    pub(crate) fixed_version: u64,
+    /// Per-field monotonic write counters.
+    pub(crate) field_value_version: [u64; 5],
+    /// Per-field structural counters (zero/EPS/finiteness or default changes).
+    pub(crate) field_structure_version: [u64; 5],
 }
 /// What the snapshot of a symbol does not show.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -109,6 +115,9 @@ impl Fields {
             loaded: Default::default(),
             solved: Default::default(),
             assigned: Default::default(),
+            fixed_version: 0,
+            field_value_version: [0; 5],
+            field_structure_version: [0; 5],
             values,
         };
         out.set_type(kind);
@@ -159,6 +168,9 @@ impl Fields {
             loaded: Default::default(),
             solved: Default::default(),
             assigned: Default::default(),
+            fixed_version: 0,
+            field_value_version: [0; 5],
+            field_structure_version: [0; 5],
         };
         f.set_type(if item.subtype.is_empty() {
             "free"
@@ -176,9 +188,12 @@ impl Fields {
             _ => (f64::NEG_INFINITY, f64::INFINITY),
         };
         self.kind = kind.into();
+        self.fixed_version = self.fixed_version.wrapping_add(1);
         for (n, x) in [(LOWER, lo), (UPPER, up)] {
             if !self.covered(n) {
                 self.defaults[n] = x;
+                self.field_value_version[n] = self.field_value_version[n].wrapping_add(1);
+                self.field_structure_version[n] = self.field_structure_version[n].wrapping_add(1);
             }
             self.base[n] = x;
         }
@@ -223,17 +238,115 @@ impl Fields {
             (lo, up)
         }
     }
-    pub fn write(&mut self, field: usize, key: Key, x: f64) {
-        if x.to_bits() == self.defaults[field].to_bits() {
-            self.values[field].remove(&key);
-        } else {
-            self.keep(field, key, x);
+    pub(crate) fn bump_all_structure(&mut self) {
+        self.fixed_version = self.fixed_version.wrapping_add(1);
+        for n in 0..5 {
+            self.field_value_version[n] = self.field_value_version[n].wrapping_add(1);
+            self.field_structure_version[n] = self.field_structure_version[n].wrapping_add(1);
         }
+    }
+    pub(crate) fn bump_field_structure(&mut self, field: usize) {
+        if matches!(field, LOWER | UPPER | SCALE) {
+            self.fixed_version = self.fixed_version.wrapping_add(1);
+        }
+        self.field_value_version[field] = self.field_value_version[field].wrapping_add(1);
+        self.field_structure_version[field] = self.field_structure_version[field].wrapping_add(1);
+    }
+    pub(crate) fn note_point_write(
+        &mut self,
+        field: usize,
+        key: &[Label],
+        old_val: f64,
+        new_val: f64,
+    ) {
+        self.field_value_version[field] = self.field_value_version[field].wrapping_add(1);
+        let old_zero_or_spec = !old_val.is_finite() || old_val == 0.0;
+        let new_zero_or_spec = !new_val.is_finite() || new_val == 0.0;
+        if old_zero_or_spec || new_zero_or_spec {
+            self.field_structure_version[field] =
+                self.field_structure_version[field].wrapping_add(1);
+        }
+        if self.equation {
+            return;
+        }
+        if field == SCALE {
+            if old_val.to_bits() != new_val.to_bits() {
+                self.fixed_version = self.fixed_version.wrapping_add(1);
+            }
+        } else if matches!(field, LOWER | UPPER) {
+            let other = if field == LOWER { UPPER } else { LOWER };
+            let other_val = self.get(other, key);
+            let was_fixed = old_val == other_val;
+            let now_fixed = new_val == other_val;
+            if was_fixed != now_fixed
+                || !old_val.is_finite() != !new_val.is_finite()
+                || (now_fixed && !new_val.is_finite())
+            {
+                self.fixed_version = self.fixed_version.wrapping_add(1);
+            }
+        }
+    }
+    pub fn write(&mut self, field: usize, key: Key, x: f64) {
+        let needs_fixed = !self.equation && matches!(field, LOWER | UPPER);
+        let other_val = if needs_fixed {
+            let other = if field == LOWER { UPPER } else { LOWER };
+            self.get(other, &key)
+        } else {
+            0.0
+        };
+        let default = self.defaults[field];
+        let old_val = if x.to_bits() == default.to_bits() {
+            self.values[field].remove(&key).unwrap_or(default)
+        } else {
+            self.nonfinite[field] |= !x.is_finite();
+            self.values[field].insert(key, x).unwrap_or(default)
+        };
+        self.note_write_known(field, old_val, x, needs_fixed, other_val);
     }
     /// Keep a record even if it equals the default.
     pub(crate) fn keep(&mut self, field: usize, key: Key, x: f64) {
+        let needs_fixed = !self.equation && matches!(field, LOWER | UPPER);
+        let other_val = if needs_fixed {
+            let other = if field == LOWER { UPPER } else { LOWER };
+            self.get(other, &key)
+        } else {
+            0.0
+        };
+        let default = self.defaults[field];
         self.nonfinite[field] |= !x.is_finite();
-        self.values[field].insert(key, x);
+        let old_val = self.values[field].insert(key, x).unwrap_or(default);
+        self.note_write_known(field, old_val, x, needs_fixed, other_val);
+    }
+    fn note_write_known(
+        &mut self,
+        field: usize,
+        old_val: f64,
+        new_val: f64,
+        needs_fixed: bool,
+        other_val: f64,
+    ) {
+        self.field_value_version[field] = self.field_value_version[field].wrapping_add(1);
+        if !old_val.is_finite() || old_val == 0.0 || !new_val.is_finite() || new_val == 0.0 {
+            self.field_structure_version[field] =
+                self.field_structure_version[field].wrapping_add(1);
+        }
+        if self.equation {
+            return;
+        }
+        if field == SCALE {
+            if old_val.to_bits() != new_val.to_bits() {
+                self.fixed_version = self.fixed_version.wrapping_add(1);
+            }
+        } else if needs_fixed {
+            let was_fixed = old_val == other_val;
+            let now_fixed = new_val == other_val;
+            if was_fixed != now_fixed
+                || !old_val.is_finite() != !new_val.is_finite()
+                || (now_fixed && !new_val.is_finite())
+            {
+                self.fixed_version = self.fixed_version.wrapping_add(1);
+            }
+        }
     }
     pub(crate) fn special(&self, field: usize) -> bool {
         self.nonfinite[field] || !self.defaults[field].is_finite()

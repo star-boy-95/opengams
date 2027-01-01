@@ -136,9 +136,12 @@ impl Runtime<'_> {
                 } else if let Some(p) = self.params.get_mut(other) {
                     p.reverse.invalidate();
                     p.values.retain(|k, _| !gone.contains(k));
+                    p.value_version = p.value_version.wrapping_add(1);
+                    p.structure_version = p.structure_version.wrapping_add(1);
                 } else if let Some(f) = self.vars.get_mut(other).or_else(|| self.eqs.get_mut(other))
                 {
                     f.drop_keys(&gone);
+                    f.bump_all_structure();
                 }
             }
         }

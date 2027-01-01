@@ -678,7 +678,7 @@ impl Runtime<'_> {
                 if let Value::Fields(data) = v {
                     for (n, &x) in data.iter().take(if point { 2 } else { 5 }).enumerate() {
                         if point || f.equation && matches!(n, 2 | 3) {
-                            f.values[n].insert(key.clone(), x);
+                            f.keep(n, key.clone(), x);
                         } else {
                             f.write(n, key.clone(), x);
                         }

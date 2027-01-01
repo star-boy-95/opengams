@@ -526,7 +526,7 @@ fn accepted(p: &Problem, s: &Solve, x: &[f64]) -> bool {
     if s.kind == "mcp" {
         certificate::solved(p, x) && !complementarity::rough(p, x)
     } else {
-        square::solved(p, x).unwrap_or(false) && !newton::rough(p, x, equations(p))
+        square::solved_and_smooth(p, x).unwrap_or(false)
     }
 }
 
@@ -636,6 +636,17 @@ fn answer(
     if !accepted(p, s, &x) || empty(p, s, start, &x) {
         return None;
     }
+    answer_checked(p, s, x, first, steps)
+}
+
+/// Build the solution after the caller has already verified `accepted` and `!empty`.
+fn answer_checked(
+    p: &Problem,
+    s: &Solve,
+    x: Vec<f64>,
+    first: &Solution,
+    steps: i32,
+) -> Option<Solution> {
     let steps = first.iterations.saturating_add(steps);
     let mut found = if s.kind == "mcp" {
         mcp::finish(p, s, x, 1, steps).ok()?
@@ -922,10 +933,14 @@ fn away(
     (search, until): (Search, Deadline),
 ) -> Solution {
     let x = &first.primal;
-    if solved(&first) && (!shrunk(p, s, start, x, false) || beside(p, s, until, start, x)) {
+    let is_shrunk = shrunk(p, s, start, x, false);
+    if solved(&first) && !is_shrunk {
         return first;
     }
-    let shrunk = empty(p, s, start, x);
+    if solved(&first) && beside(p, s, until, start, x) {
+        return first;
+    }
+    let shrunk = is_shrunk && !nothing(p, s, start, x, true);
     if solved(&first) && !shrunk {
         return first;
     }
@@ -941,7 +956,7 @@ fn away(
         } else {
             root(p, s, until, y).filter(|(y, _)| good(y))?
         };
-        answer(p, s, start, y, &first, steps + more)
+        answer_checked(p, s, y, &first, steps + more)
     };
     let logs = || {
         let (y, steps) = logarithmic(&*until.limited(p)?, s, start)?;

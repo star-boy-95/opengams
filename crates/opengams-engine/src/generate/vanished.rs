@@ -68,8 +68,8 @@ impl Builder<'_> {
             return Err(Diagnostic::gap(line, "original column count limit"));
         }
         for var in self.p.cols.drain(columns..) {
-            if let Some(keys) = self.lookup.get_mut(&var.name) {
-                keys.remove(&var.key);
+            if let Some(&vid) = self.var_ids.get(&var.name) {
+                self.var_lookup[vid].remove(&var.key);
             }
             self.vanished.columns.push(var);
         }
@@ -125,9 +125,11 @@ impl Builder<'_> {
         if self.vanished.columns.is_empty() {
             return Ok(());
         }
-        let mut indices = Vec::with_capacity(self.vanished.columns.len());
-        for var in self.vanished.columns.drain(..) {
-            let keys = self.lookup.entry(var.name.clone()).or_default();
+        let columns = std::mem::take(&mut self.vanished.columns);
+        let mut indices = Vec::with_capacity(columns.len());
+        for var in columns {
+            let vid = self.var_id(&var.name);
+            let keys = &mut self.var_lookup[vid];
             let index = if let Some(&j) = keys.get(&var.key) {
                 j
             } else {
