@@ -23,6 +23,7 @@ from decimal import ROUND_HALF_UP, Decimal, localcontext
 from pathlib import Path
 from typing import Any, Callable, Optional
 from xml.dom import minidom
+from xml.etree import ElementTree
 
 from ..errors import OpenGAMSError, naming
 from .model import ACRONYM, EPS, FIELDS, NA, UNDF, VAR_DEFAULTS, GdxSymbol, fold_label, is_eps, is_na, written_name
@@ -377,8 +378,13 @@ class _Sheet:
         self.name, self.values, self.merged, self.uncached = name, values, merged, uncached
         self._filled: Optional[dict] = None
         self.serials: dict[tuple[int, int], float] = {}  # exact BIFF dates, before conversion for labels
+        self.stored: dict[tuple[int, int], float] = {}  # numbers that an .xlsx file only shows as dates
         self.empty_text: list[tuple[int, int]] = []
         self.invalid_dates: dict[tuple[int, int], float] = {}
+
+    def number(self, at: tuple[int, int], value: Any, epoch: dt.datetime) -> Optional[float]:
+        """The parameter value of a cell. A date format must not round it."""
+        return _number(self.serials.get(at, self.stored.get(at, value)), epoch)
 
     def check_xls(self, filename: str, notes: _Notes, bounds: tuple[int, int, int, int] | None = None,
                   used: set | None = None) -> None:
@@ -414,7 +420,11 @@ class _Sheet:
                 if budget < 0:
                     raise OpenGAMSError(f"gdxxrw: sheet {self.name}: merged areas are implausibly large")
                 if value is not None:
-                    self._filled.update({(r, c): value for r in range(r1, r2 + 1) for c in range(c1, c2 + 1)})
+                    area = [(r, c) for r in range(r1, r2 + 1) for c in range(c1, c2 + 1)]
+                    self._filled.update(dict.fromkeys(area, value))
+                    for numbers in (self.serials, self.stored):
+                        if (r1, c1) in numbers:
+                            numbers.update(dict.fromkeys(area, numbers[r1, c1]))
         return self._filled
 
 
@@ -1273,7 +1283,10 @@ class _Book:
                       if c.value is not None and not (isinstance(c.value, str) and not c.value.strip())}
             uncached = self._uncached(self._names[ws.title])
             merged = [m.bounds for m in ws.merged_cells.ranges]
-            self._sheets[key] = _Sheet(ws.title, values, merged, uncached)
+            sheet = self._sheets[key] = _Sheet(ws.title, values, merged, uncached)
+            shown = {k for k, v in values.items() if v == "#VALUE!" or isinstance(v, (dt.date, dt.time, dt.timedelta))}
+            if shown:
+                sheet.stored = _stored_numbers(self._parts[self._names[ws.title]], shown)
         sheet = self._sheets[key]
         # Leave unrelated formulas for later ranges. compute follows references across the workbook.
         for cell in sorted(sheet.uncached):
@@ -1312,6 +1325,23 @@ class _Book:
                 if ref:
                     found.add(_cell(ref.group(1)))
         return found
+
+
+def _stored_numbers(xml: bytes, wanted: set[tuple[int, int]]) -> dict[tuple[int, int], float]:
+    """The numbers in the cells ``wanted`` as the file has them: openpyxl rounds those with a date format."""
+    found = {}
+    r = c = 0
+    for event, node in ElementTree.iterparse(io.BytesIO(xml), ("start", "end")):
+        tag = node.tag.rpartition("}")[2]
+        if event == "start" and tag == "row":
+            r, c = int(node.get("r") or r + 1), 0
+        elif event == "end" and tag == "c":
+            r, c = _cell(node.get("r")) if node.get("r") else (r, c + 1)
+            if (r, c) in wanted and node.get("t", "n") == "n":
+                found[r, c] = float(next(part.text for part in node if part.tag.endswith("}v")))
+        elif event == "end" and tag == "row":
+            node.clear()
+    return found
 
 
 def _label(value: Any) -> str:
@@ -1433,7 +1463,7 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
                 if value is None:
                     continue
                 populated = True
-                number = _number(sheet.serials.get((r, c), value), book.epoch)
+                number = sheet.number((r, c), value, book.epoch)
                 if opts.get("acronyms"):
                     if number is None and _ACRONYM_NAME.fullmatch(str(value).strip()):
                         name = str(value).strip()
@@ -1481,7 +1511,7 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
                     after_gap = r
             elif (top <= r <= (end_row if rdim else top) and left <= c <= (end_col if cdim else left)
                   and (r not in used_rows or c not in used_cols)):
-                number = _number(sheet.serials.get((r, c), value), book.epoch)
+                number = sheet.number((r, c), value, book.epoch)
                 if number is not None:
                     numbers.append(number)
                     if len(skipped) < 5:
@@ -1667,10 +1697,11 @@ class _SheetXml:
         self.prefix = f"{self.data.prefix}:" if self.data.prefix else ""
         self.rows: dict[int, Any] = {}
         self.cells: dict[tuple[int, int], Any] = {}
-        self.arrays: list[tuple[tuple[int, int], str]] = []
+        self.arrays: list[str] = []  # the cells of each formula that fills several
         self._shared: Optional[dict[str, list]] = None  # shared formula index -> cells copying it
         self.written: set[tuple[int, int]] = set()  # holds a value from this run
         self.touched: set[tuple[int, int]] = set()
+        self.covered: list[tuple[int, int, int, int]] = []  # areas that a table replaces as a whole
         r = 0
         for row in _children(self.data, "row"):
             r = int(row.getAttribute("r") or r + 1)
@@ -1683,7 +1714,7 @@ class _SheetXml:
                 self.cells[r, c] = cell
                 for formula in _children(cell, "f"):
                     if formula.getAttribute("t") in ("array", "dataTable") and formula.getAttribute("ref"):
-                        self.arrays.append(((r, c), formula.getAttribute("ref")))
+                        self.arrays.append(formula.getAttribute("ref"))
         self.styles = [(int(c.getAttribute("min")), int(c.getAttribute("max")), c.getAttribute("style"))
                        for c in _elements(self.root, "col") if c.getAttribute("style")]
 
@@ -1712,6 +1743,7 @@ class _SheetXml:
 
     def put(self, r: int, c: int, value: Any) -> None:
         """Set a cell to a str, a float or nothing, keeping its format."""
+        self.touched.add((r, c))
         cell = self.cells.get((r, c))
         if cell is None:
             if value is None:
@@ -1736,7 +1768,6 @@ class _SheetXml:
         for name in ("t", "cm", "vm"):
             if cell.hasAttribute(name):
                 cell.removeAttribute(name)
-        self.touched.add((r, c))
         if value is None:
             return
         self.written.add((r, c))
@@ -1751,13 +1782,31 @@ class _SheetXml:
         else:
             cell.appendChild(self._element("v")).appendChild(self.doc.createTextNode(repr(float(value))))
 
-    def save(self) -> bytes:
-        for anchor, ref in self.arrays:
+    def _check_areas(self) -> None:
+        """Refuse what would destroy a formula of several cells in part, or write where Excel shows nothing."""
+        def inside(at: tuple[int, int], area: tuple[int, int, int, int]) -> bool:
+            return area[0] <= at[0] <= area[2] and area[1] <= at[1] <= area[3]
+
+        for ref in self.arrays:
             _, r1, c1, r2, c2 = _range(ref)
-            if anchor not in self.touched and any(
-                r1 <= r <= (r2 or r1) and c1 <= c <= (c2 or c1) for r, c in self.touched
+            area = r1, c1, r2 or r1, c2 or c1
+            if any(inside(at, area) for at in self.touched) and not all(
+                (r, c) in self.touched or any(inside((r, c), whole) for whole in self.covered)
+                for r in range(area[0], area[2] + 1) for c in range(area[1], area[3] + 1)
             ):
-                raise OpenGAMSError(f"gdxxrw: cannot overwrite part of the array formula in {ref}")
+                raise OpenGAMSError(f"gdxxrw: {self.name}!{ref} holds one formula for all its cells, and the output covers "
+                                    "only part of them. Choose a range beside them, or one that covers them all.")
+        for merge in _elements(self.root, "mergeCell"):
+            _, r1, c1, r2, c2 = _range(merge.getAttribute("ref"))
+            area = r1, c1, r2 or r1, c2 or c1
+            lost = min((at for at in self.written if at != (r1, c1) and inside(at, area)), default=None)
+            if lost:
+                raise OpenGAMSError(f"gdxxrw: cannot write to {self.name}!{_a1(*lost)}: it belongs to the merged cells "
+                                    f"{merge.getAttribute('ref')}, and Excel shows only {_a1(r1, c1)}. "
+                                    "Unmerge the cells in Excel or choose another range.")
+
+    def save(self) -> bytes:
+        self._check_areas()
         by_row: dict[int, list[int]] = {}
         for r, c in self.cells:
             by_row.setdefault(r, []).append(c)
@@ -1956,6 +2005,8 @@ def _write_symbol(sheet: _SheetXml, old: Optional[_Book], entry: _Entry, symbol:
 
     merge, clear = entry.opts.get("merge"), entry.opts.get("clear")
     if merge or clear:
+        if not cdim and left > (last_col or _MAX_COL) or not rdim and top > (last_row or _MAX_ROW):
+            raise OpenGAMSError(f"gdxxrw: {symbol.name} does not fit into the range {rng}")
         rows_at: dict[tuple, int] = {}
         columns_at: dict[tuple, int] = {}
         if old is not None and old.has(sheet_name):
@@ -1989,7 +2040,9 @@ def _write_symbol(sheet: _SheetXml, old: Optional[_Book], entry: _Entry, symbol:
     right = left + (len(columns) if cdim else 1) - 1
     if bottom > (last_row or _MAX_ROW) or right > (last_col or _MAX_COL):
         raise OpenGAMSError(f"gdxxrw: {symbol.name} does not fit into the range {rng or 'of the sheet'}")
-    if rng and not entry.opts.get("overlay"):  # no old rows or columns may survive; without rng that would wipe the first sheet
+    if rng and not entry.opts.get("overlay"):
+        sheet.covered.append((row, col, last_row or _MAX_ROW, last_col or _MAX_COL))
+        # no old rows or columns may survive; without rng that would wipe the first sheet
         clear = [(r, c) for r, c in sheet.content()
                  if row <= r <= (last_row or _MAX_ROW) and col <= c <= (last_col or _MAX_COL)
                  and (r, c) not in sheet.written]

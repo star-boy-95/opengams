@@ -173,6 +173,11 @@ class _Excel(_Dir):
         book = openpyxl.load_workbook(self.path(name), data_only=True)
         return {c.coordinate: c.value for row in book[sheet].iter_rows() for c in row if c.value is not None}
 
+    def formulas(self, name: str, sheet: str) -> dict:
+        import openpyxl
+
+        return {c.coordinate: c.value for row in openpyxl.load_workbook(self.path(name))[sheet].iter_rows() for c in row}
+
     def patch_xml(self, name: str, part: str, old: str, new: str) -> None:
         with zipfile.ZipFile(self.path(name)) as archive:
             parts = {n: archive.read(n) for n in archive.namelist()}
@@ -401,6 +406,22 @@ execute_unload "tax results.gdx", tax;
             self.run_(f"gdxxrw in.xlsx par=p rng=S!A1 rdim=1 {option}")
             self.assertEqual("".join(k[0] for k in self.gdx("in.gdx")["p"]), expected, option)
 
+    def test_a_date_format_does_not_change_numbers(self) -> None:
+        import openpyxl
+
+        numbers = [60.0, 59.0, 0.0, 1e-9, 1 / 3, 45300.123456789, 2.4e-6, -5.5, 1e10]
+        for form in ("0.00%", "yyyy-mm-dd", "hh:mm:ss", "[h]:mm"):
+            with self.subTest(form):
+                self.book(S=[[f"r{i}", x] for i, x in enumerate(numbers)])
+                book = openpyxl.load_workbook(self.path("in.xlsx"))
+                for (cell,) in book["S"]["B1:B9"]:
+                    cell.number_format = form
+                book["S"].merge_cells("B1:C1")
+                book.save(self.path("in.xlsx"))
+                self.run_("gdxxrw in.xlsx par=p rng=S! rdim=1 squeeze=n par=q rng=S!C1 dim=0 cmerge=2")
+                self.assertEqual(list(self.gdx("in.gdx")["p"].values()), numbers)
+                self.assertEqual(self.gdx("in.gdx")["q"], {(): 60})
+
     def test_merged_cells(self) -> None:
         import openpyxl
 
@@ -624,6 +645,72 @@ class WriteTests(_Excel):
         self.assertEqual(self.cells("out.xlsx", "T"), {**keep, **new, "D2": "old", "D3": 2, "B4": "old", "C4": 3, "D4": 4})
         self.assertTrue(openpyxl.load_workbook(self.path("out.xlsx"))["S"]["D4"].font.bold)
         self.assertFails("gdxxrw d.gdx o=out.xlsx par=p rng=S!B2:B3", "does not fit")
+
+    def sheet_with_areas(self) -> bytes:
+        """A1:A3 with numbers, B1:B3 one formula over them, D1:E2 merged."""
+        import openpyxl
+        from openpyxl.worksheet.formula import ArrayFormula
+
+        book = openpyxl.Workbook()
+        sheet = book.active
+        sheet.title = "S"
+        for r in (1, 2, 3):
+            sheet.cell(r, 1, r)
+            sheet.cell(r, 2, 0)
+        sheet["B1"] = ArrayFormula("B1:B3", "=2*A1:A3")
+        sheet["D1"] = "heading"
+        sheet.merge_cells("D1:E2")
+        book.save(self.path("out.xlsx"))
+        with open(self.path("out.xlsx"), "rb") as file:
+            return file.read()
+
+    def test_part_of_an_array_formula_is_never_overwritten(self) -> None:
+        before = self.sheet_with_areas()
+        self.make_gdx("d.gdx", ("s", "par", 0, {(): 7}), ("p", "par", 1, {("a",): 5, ("b",): 6}),
+                      ("q", "par", 1, {("a",): 5, ("b",): 6, ("c",): 7}))
+        for what in ("s rng=S!B1:B1 dim=0", "s rng=S!B2:B2 dim=0", "s rng=S!B3 dim=0", "p rng=S!A1:B2 rdim=1", "p rng=S!B3:C4 rdim=1",
+                     "p rng=S!A3:B4 cdim=1", "p rng=S!A1:B2 rdim=1 merge", "p rng=S!A1:B2 rdim=1 clear"):
+            with self.subTest(what):
+                if "merge" in what or "clear" in what:
+                    self.sheet_with_areas()
+                    self.patch_xml("out.xlsx", "xl/worksheets/sheet1.xml", '<c r="A1"[^>]*><v>1</v></c>',
+                                   '<c r="A1" t="inlineStr"><is><t>a</t></is></c>')
+                    with open(self.path("out.xlsx"), "rb") as file:
+                        before = file.read()
+                self.assertFails(f"gdxxrw d.gdx o=out.xlsx par={what}", "S!B1:B3 holds one formula for all its cells")
+                with open(self.path("out.xlsx"), "rb") as file:
+                    self.assertEqual(file.read(), before)
+        for what in ("q rng=S!A1:B3 rdim=1", "p rng=S!A1:B3 rdim=1", "p rng=S!A1 rdim=1"):  # the formula goes as a whole
+            self.sheet_with_areas()
+            self.run_(f"gdxxrw d.gdx o=out.xlsx par={what}")
+            self.assertEqual(self.cells("out.xlsx", "S")["B2"], 6, what)
+        self.sheet_with_areas()
+        self.run_("gdxxrw d.gdx o=out.xlsx par=p rng=S!G1:H3 rdim=1")
+        self.assertIn("ArrayFormula", str(self.formulas("out.xlsx", "S")["B1"]))
+
+    def test_no_value_goes_into_the_inside_of_merged_cells(self) -> None:
+        before = self.sheet_with_areas()
+        self.make_gdx("d.gdx", ("s", "par", 0, {(): 7}), ("p", "par", 1, {("a",): 5, ("b",): 6}))
+        for what, cell in (("s rng=S!E1:E1 dim=0", "E1"), ("s rng=S!D2:D2 dim=0", "D2"), ("p rng=S!C1:D2 rdim=1", "D2"),
+                           ("p rng=S!D1:E2 rdim=1", "E1"), ("p rng=S!D2:E3 rdim=1", "D2")):
+            with self.subTest(what):
+                self.assertFails(f"gdxxrw d.gdx o=out.xlsx par={what}", f"cannot write to S!{cell}: .*merged cells D1:E2")
+                with open(self.path("out.xlsx"), "rb") as file:
+                    self.assertEqual(file.read(), before)
+        self.run_("gdxxrw d.gdx o=out.xlsx par=s rng=S!D1:D1 dim=0")
+        self.assertEqual(self.cells("out.xlsx", "S")["D1"], 7)
+
+    def test_merge_and_clear_stay_within_the_range(self) -> None:
+        self.make_gdx("d.gdx", ("p", "par", 1, {("a",): 5}))
+        for what, rows in (("rng=S!A1:A2 rdim=1", [["a", "=1+2"], ["b", "=3+4"]]), ("rng=S!A1:B1 cdim=1", [["a", "b"], ["=1+2", "=3+4"]])):
+            for option in ("merge", "clear"):
+                with self.subTest(what, option=option):
+                    self.book("out.xlsx", S=rows)
+                    with open(self.path("out.xlsx"), "rb") as file:
+                        before = file.read()
+                    self.assertFails(f"gdxxrw d.gdx o=out.xlsx par=p {what} {option}", "p does not fit into the range")
+                    with open(self.path("out.xlsx"), "rb") as file:
+                        self.assertEqual(file.read(), before)
 
     def test_merge_and_clear(self) -> None:
         old = [[None, "x", "y"], ["a", 1, 2], ["b", 3, 4]]
