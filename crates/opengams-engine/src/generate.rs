@@ -542,14 +542,18 @@ impl<'a> Builder<'a> {
                         && self.template_ok
                         && !self.checking_omitted
                         && ops.len() > offset + 2
-                        && !ops[offset..ops.len() - 1]
-                            .iter()
-                            .any(|op| matches!(op, Step::Column(_) | Step::Absent(_)))
                         && self.row_slots.iter().any(|&(pos, _)| pos >= offset)
                     {
-                        let guard = (offset, ops.len() - 1, false);
-                        if !self.row_zero_guards.contains(&guard) {
-                            self.row_zero_guards.push(guard);
+                        if ops[offset..ops.len() - 1]
+                            .iter()
+                            .any(|op| matches!(op, Step::Column(_) | Step::Absent(_)))
+                        {
+                            self.template_ok = false;
+                        } else {
+                            let guard = (offset, ops.len() - 1, false);
+                            if !self.row_zero_guards.contains(&guard) {
+                                self.row_zero_guards.push(guard);
+                            }
                         }
                     }
                 }

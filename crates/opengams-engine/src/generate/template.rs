@@ -293,6 +293,16 @@ impl ModelTemplate {
             held,
             ..Problem::default()
         };
+        let mut used = vec![false; p.cols.len()];
+        if objective && let Some(x) = used.first_mut() {
+            *x = true;
+        }
+        for j in p.rows.iter().flat_map(Row::columns) {
+            used[j] = true;
+        }
+        if used.contains(&false) {
+            return None;
+        }
         if p.validate(rt, s).is_err() {
             return None;
         }
@@ -1161,5 +1171,171 @@ loop(t,
             (recs[&("t3".into(), "b".into())] - 3.0).abs() < 1e-8,
             "{recs:?}"
         );
+    }
+
+    #[test]
+    fn loop_cns_cancelling_columns_in_nonlinear_rows_match_fresh() {
+        // Case A: slotted possible_zero factor containing Step::Column:
+        // e.. sqr(y) + x*((y+a)-(y+1)) =e= 1; f.. y =e= 1; as a changes 2 -> 1.
+        let src_a = r#"
+set t /t1, t2/;
+parameter av(t) /t1 2, t2 1/;
+scalar a /2/;
+variable x, y;
+x.l = 0; y.l = 1;
+equation e, f;
+e.. sqr(y) + x * ((y + a) - (y + 1)) =e= 1;
+f.. y =e= 1;
+model m /e, f/;
+loop(t,
+    a = av(t);
+    solve m using cns;
+);
+"#;
+        let out_a = run_gams(src_a);
+        let fresh_a = run_gams(
+            r#"
+scalar a /1/;
+variable x, y;
+x.l = 0; y.l = 1;
+equation e, f;
+e.. sqr(y) + x * ((y + a) - (y + 1)) =e= 1;
+f.. y =e= 1;
+model m /e, f/;
+solve m using cns;
+"#,
+        );
+        assert_eq!(
+            out_a["error"]["message"], fresh_a["error"]["message"],
+            "{out_a} vs {fresh_a}"
+        );
+        assert_eq!(
+            out_a["solves"][0]["model_status"].as_u64(),
+            Some(16),
+            "{out_a}"
+        );
+        if out_a.get("error").is_none() {
+            assert_eq!(
+                out_a["solves"][1]["columns"],
+                fresh_a["solves"][0]["columns"]
+            );
+            assert_eq!(
+                out_a["solves"][1]["model_status"],
+                fresh_a["solves"][0]["model_status"]
+            );
+        }
+
+        // Case B: linear cancellation inside a nonlinear row dropping column x:
+        // e.. sqr(y) + (a*x - b*x) =e= 4; f.. y =e= 2; across (2,1) -> (3,1) -> (2,2).
+        let src_b = r#"
+set t /t1*t3/;
+parameter av(t) /t1 2, t2 3, t3 2/;
+parameter bv(t) /t1 1, t2 1, t3 2/;
+scalar a /2/, b /1/;
+variable x, y;
+x.l = 0; y.l = 2;
+equation e, f;
+e.. sqr(y) + (a * x - b * x) =e= 4;
+f.. y =e= 2;
+model m /e, f/;
+loop(t,
+    a = av(t);
+    b = bv(t);
+    solve m using cns;
+);
+"#;
+        let out_b = run_gams(src_b);
+        let fresh_b = run_gams(
+            r#"
+scalar a /2/, b /2/;
+variable x, y;
+x.l = 0; y.l = 2;
+equation e, f;
+e.. sqr(y) + (a * x - b * x) =e= 4;
+f.. y =e= 2;
+model m /e, f/;
+solve m using cns;
+"#,
+        );
+        assert_eq!(
+            out_b["error"]["message"], fresh_b["error"]["message"],
+            "{out_b} vs {fresh_b}"
+        );
+        assert_eq!(
+            out_b["solves"][0]["model_status"].as_u64(),
+            Some(16),
+            "{out_b}"
+        );
+        assert_eq!(
+            out_b["solves"][1]["model_status"].as_u64(),
+            Some(16),
+            "{out_b}"
+        );
+        if out_b.get("error").is_none() {
+            assert_eq!(
+                out_b["solves"][2]["columns"],
+                fresh_b["solves"][0]["columns"]
+            );
+            assert_eq!(
+                out_b["solves"][2]["model_status"],
+                fresh_b["solves"][0]["model_status"]
+            );
+        }
+
+        // Case C: sum(i, c(i)*x) cancelling to zero inside a nonlinear row:
+        let src_c = r#"
+set t /t1*t3/;
+set i /i1, i2/;
+parameter c(i) /i1 2, i2 -1/;
+variable x, y;
+x.l = 0; y.l = 2;
+equation e, f;
+e.. sqr(y) + sum(i, c(i) * x) =e= 4;
+f.. y =e= 2;
+model m /e, f/;
+loop(t,
+    if(ord(t) = 2, c('i1') = 3;);
+    if(ord(t) = 3, c('i1') = 1;);
+    solve m using cns;
+);
+"#;
+        let out_c = run_gams(src_c);
+        let fresh_c = run_gams(
+            r#"
+set i /i1, i2/;
+parameter c(i) /i1 1, i2 -1/;
+variable x, y;
+x.l = 0; y.l = 2;
+equation e, f;
+e.. sqr(y) + sum(i, c(i) * x) =e= 4;
+f.. y =e= 2;
+model m /e, f/;
+solve m using cns;
+"#,
+        );
+        assert_eq!(
+            out_c["error"]["message"], fresh_c["error"]["message"],
+            "{out_c} vs {fresh_c}"
+        );
+        assert_eq!(
+            out_c["solves"][0]["model_status"].as_u64(),
+            Some(16),
+            "{out_c}"
+        );
+        assert_eq!(
+            out_c["solves"][1]["model_status"].as_u64(),
+            Some(16),
+            "{out_c}"
+        );
+        if out_c.get("error").is_none() {
+            assert_eq!(
+                out_c["solves"][2]["columns"],
+                fresh_c["solves"][0]["columns"]
+            );
+            assert_eq!(
+                out_c["solves"][2]["model_status"],
+                fresh_c["solves"][0]["model_status"]
+            );
+        }
     }
 }
