@@ -37,7 +37,7 @@ source the pin of the verified 0.7.3 archive as `$WORK/ref073b/half.sh` does,
 and set `TMPDIR=$WORK/tmp`, `PYTHONDONTWRITEBYTECODE=1`,
 `PYTHONHASHSEED=0`, `OMP_NUM_THREADS=1` and `OPENBLAS_NUM_THREADS=1`.
 For native HiGHS testing export
-`OPENGAMS_HIGHS_DIR=$WORK/highs-corrected` before building. It holds
+`OPENGAMS_HIGHS_DIR=$WORK/highs-corrected-2` before building. It holds
 HiGHS 1.16.1 built from source with the two corrections that
 `packages/opengams-fast/build.py` applies, as in the released packages.
 `$WORK/highs` holds the unmodified library from the upstream 1.16.1 x86_64
