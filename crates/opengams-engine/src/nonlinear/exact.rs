@@ -2967,8 +2967,19 @@ fn from_start(p: &Problem, s: &Solve, found: &Solution, seconds: f64) -> Option<
 fn nearest(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
     let started = std::time::Instant::now();
     let left = || seconds - started.elapsed().as_secs_f64();
+    // Without an exact optimum beside it, the point stands by itself. In a
+    // valley as flat as its slopes are small, both of them rounding as written,
+    // it can still be far from the optimum.
+    let alone = |first: Solution| {
+        let small = p.cols.len() <= 16 && p.rows.len() <= local::SMALL;
+        if small && left() > 0. {
+            carried_on(p, s, first, left())
+        } else {
+            first
+        }
+    };
     let Some(mut found) = beside(p, s, &first, seconds) else {
-        return first;
+        return alone(first);
     };
     // Of several equally good solutions the first one stays: these columns
     // keep their levels, and the others are searched again. That point is
@@ -3015,7 +3026,7 @@ fn nearest(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
     }
     // A first point that misses an equation has no objective to defend.
     if !as_good(p, s, &found.candidate, &first.primal) && !off(p, &first.primal) {
-        return first;
+        return alone(first);
     }
     // A cost of 0 is a sum of rounding at the first point. If only such
     // defined quantities change, by less than the check can see, its verdict
@@ -3091,6 +3102,23 @@ mod tests {
         let Some(s) = solve(source) else { return };
         let loss = s["objective"].as_f64().unwrap();
         assert!(s["model_status"] != 2 || loss < 5.45e-18, "{s}");
+    }
+
+    /// Both the slopes and the curvature along the valley between the two rates
+    /// are rounding as written. The level was 28 % off with one of the builds.
+    #[test]
+    fn the_end_of_a_flat_valley_is_no_optimum() {
+        let source = "set h/h0*h20/; parameter irf(h)/h0 1.8e-05, h1 -0.000399, h2 -0.000239,
+             h3 -0.000338, h4 -0.000513, h5 -0.000517, h6 -0.000373, h7 -0.000269, h8 -0.000164,
+             h9 -0.000113, h10 -0.00012, h11 -0.000257, h12 -6.5e-05, h13 1.4e-05, h14 -0.000293,
+             h15 0.000136, h16 -0.000157, h17 -0.000139, h18 -0.000134, h19 0.00014, h20 5.2e-05/;
+             variables a,r1,r2,loss; equation o;
+             o.. loss =e= sum(h, sqr(a*(r1**(ord(h)-1) - r2**(ord(h)-1)) - irf(h)));
+             r1.lo=0.7; r1.up=0.99; r2.lo=0.01; r2.up=0.7; r1.l=0.8; r2.l=0.3; a.l=-0.01;
+             option nlp=ipopt; model m/all/; solve m using nlp min loss;";
+        let Some(s) = solve(source) else { return };
+        let loss = s["objective"].as_f64().unwrap();
+        assert!(s["model_status"] != 2 || loss < 2.73094e-7, "{s}");
     }
 
     /// Without p, r and q the right plan is found in a moment. They define
