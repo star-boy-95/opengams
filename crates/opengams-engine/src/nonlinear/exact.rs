@@ -22,6 +22,8 @@ const BESIDE: f64 = 1e-2;
 const AGAIN: i32 = 300;
 /// The part of its own size by which rounding may move a price.
 const LOST: f64 = 0.1;
+/// The part of a slope by which rounding may move it through one price.
+const UNFELT: f64 = 1e-2;
 /// Rounding of a sum, as a part of its terms.
 const ROUNDING: f64 = 4. * f64::EPSILON;
 /// The part of the terms of a slope that is no price of a bound.
@@ -80,8 +82,23 @@ struct Search<'a> {
     /// The row that only defines the objective, and its price, which is
     /// the same everywhere.
     definition: Option<(usize, f64)>,
+    /// Hold only levels that are near their bounds, whatever their prices are.
+    near: bool,
+    /// What the searches inside the bounds held at first, and where.
+    tried: Vec<(Vec<Option<bool>>, Vec<f64>)>,
+    /// Take whole steps, also beyond the bounds, and correct all that is held
+    /// at the end of each search.
+    beyond: bool,
+    /// The least that was wrong then, and how often it was no less since.
+    fewest: (usize, usize),
+    /// Count prices that are only rounding as 0 in the units of the steps.
+    bare: bool,
+    /// Take the units of the next step from slopes and curvature alone.
+    plain: bool,
     /// Whether the search only crept on, as another one would.
     endless: bool,
+    /// Whether a price of the wrong sign, and no rounding, was left at the end.
+    doubtful: bool,
     /// The parts of every slope where the search began.
     began: Vec<f64>,
     /// The sizes of the levels before the search and before any solver.
@@ -93,6 +110,16 @@ const HELD: u8 = 3;
 /// One that was let go. It is held again if in the way, but not let go
 /// a second time.
 const FREED: u8 = 9;
+
+/// The prices of the rows that only pass the objective on, and these rows in
+/// order, each with the column that it defines and its slope.
+struct Passed {
+    prices: Vec<Option<f64>>,
+    order: Vec<(usize, usize, f64)>,
+}
+
+/// So often everything that is wrong changes at once, without less of it.
+const TOGETHER: usize = 10;
 
 /// An optimum draws a level back from so many distances in a row, each
 /// twice as far as the one before.
@@ -137,6 +164,11 @@ fn sizes(known: &[f64], entries: &[(usize, usize, f64)]) -> Vec<f64> {
     for _ in 0..3 {
         let mut most = vec![0f64; scale.len()];
         for &(i, j, v) in entries {
+            // Its own curvature gives a unit as well. A slope that is only
+            // rounding would give one in which that is infinite.
+            if i == j && scale[j] == 0. {
+                most[j] = most[j].max(v.abs().sqrt());
+            }
             most[i] = most[i].max((v * scale[j]).abs());
             most[j] = most[j].max((v * scale[i]).abs());
         }
@@ -185,19 +217,25 @@ impl Search<'_> {
         if !defined {
             return None;
         }
-        let mut terms = vec![Vec::new(); x.len()];
-        terms[0].push(self.sign());
-        for (&[i, j], g) in self.system.problem.jacobian.iter().zip(&jacobian) {
-            terms[j as usize].push(g * prices[i as usize]);
-        }
-        let slopes: Vec<_> = terms.into_iter().map(|t| sum(t.into_iter())).collect();
-        slopes.iter().all(|v| v.is_finite()).then_some(Point {
+        let mut at = Point {
             x,
             prices,
             values,
-            slopes,
+            slopes: Vec::new(),
             jacobian,
-        })
+        };
+        self.price(&mut at).then_some(at)
+    }
+
+    /// Compute the slopes from the prices. False if one is no number.
+    fn price(&self, at: &mut Point) -> bool {
+        let mut terms = vec![Vec::new(); at.x.len()];
+        terms[0].push(self.sign());
+        for (&[i, j], g) in self.system.problem.jacobian.iter().zip(&at.jacobian) {
+            terms[j as usize].push(g * at.prices[i as usize]);
+        }
+        at.slopes = terms.into_iter().map(|t| sum(t.into_iter())).collect();
+        at.slopes.iter().all(|v| v.is_finite())
     }
 
     fn matrix(&mut self, at: &Point) -> Option<Matrix> {
@@ -232,7 +270,17 @@ impl Search<'_> {
             }
         }
         let known = columns.iter().map(|&j| at.x[j]);
-        let known: Vec<_> = known.chain(rows.iter().map(|&i| at.prices[i])).collect();
+        let mut known: Vec<_> = known.chain(rows.iter().map(|&i| at.prices[i])).collect();
+        // A price that is only rounding says nothing about the unit of its row.
+        // With that one the row would hardly count, and stay unsolved.
+        let bends = bends(columns.len(), &entries, &known);
+        let still = vec![0.; known.len()];
+        let vanished = vanished(columns.len(), &entries, &bends, &known, &still);
+        for (known, vanished) in known.iter_mut().zip(vanished) {
+            if vanished && self.bare || self.plain {
+                *known = 0.;
+            }
+        }
         let scale = balance(sizes(&known, &entries), &entries);
         let mut alone = vec![true; known.len()];
         for (i, j, v) in &mut entries {
@@ -273,6 +321,9 @@ impl Search<'_> {
         let columns = k.columns.iter().map(|&j| slopes[j]);
         let each = columns.chain(k.rows.iter().map(|&i| rows[i])).zip(&k.scale);
         let size: Vec<_> = each.map(|(v, s)| ROUNDING * v * s).collect();
+        let known = k.columns.iter().zip(&k.scale).map(|(&j, s)| at.x[j] / s);
+        let known: Vec<_> = known.collect();
+        let bends = bends(known.len(), &k.entries, &known);
         let mut noise = vec![0f64; size.len()];
         let mut hidden = 0f64;
         let mut bits = 0x9e37_79b9_7f4a_7c15u64;
@@ -286,12 +337,49 @@ impl Search<'_> {
             let rhs: Vec<_> = size.iter().map(|v| either(*v)).collect();
             let moved = k.solve(factors, &rhs)?;
             hidden = hidden.max(gain(k.columns.len(), &rhs, &moved));
-            for (n, v) in noise.iter_mut().zip(moved) {
-                *n = n.max(v.abs());
+            // The rounding of the levels moves several slopes together. Along a
+            // narrow valley it hides less than this, so it does not count there.
+            let rhs = size.iter().enumerate();
+            let rhs = rhs.map(|(q, v)| either(v + bends.get(q).unwrap_or(&0.)));
+            let other = k.solve(factors, &rhs.collect::<Vec<_>>())?;
+            for (n, (v, w)) in noise.iter_mut().zip(moved.iter().zip(other)) {
+                *n = n.max(v.abs()).max(w.abs());
             }
         }
         Some((noise, hidden))
     }
+}
+
+/// The rounding of every slope that comes from the levels. A slope such as
+/// x - y has that of x and y, however small it is itself. Curvature says by how
+/// much. The levels and prices are in the units of the entries.
+fn bends(levels: usize, entries: &[(usize, usize, f64)], known: &[f64]) -> Vec<f64> {
+    let mut size = vec![0f64; levels];
+    for &(i, j, v) in entries.iter().filter(|e| e.0 < levels && e.1 < levels) {
+        size[i] += ROUNDING * (v * known[j]).abs();
+        if i != j {
+            size[j] += ROUNDING * (v * known[i]).abs();
+        }
+    }
+    size
+}
+
+/// Prices that vanish in the rounding of a slope, before a step and after it.
+/// Where nothing binds any more they are 0, and Newton's method only finds
+/// other rounding.
+fn vanished(
+    levels: usize,
+    entries: &[(usize, usize, f64)],
+    bends: &[f64],
+    known: &[f64],
+    step: &[f64],
+) -> Vec<bool> {
+    let mut gone = vec![false; known.len()];
+    for &(i, j, v) in entries.iter().filter(|e| e.0 >= levels && e.1 < levels) {
+        let most = known[i].abs().max((known[i] + step[i]).abs());
+        gone[i] |= bends[j] > 0. && v.abs() * most <= bends[j];
+    }
+    gone
 }
 
 impl Matrix {
@@ -360,9 +448,15 @@ impl Search<'_> {
             self.unit[n + i] = *s;
         }
         let problem = &self.system.problem;
+        let size = terms(&problem.jacobian, &at.jacobian, &at.x, self.tight.len());
+        let room = room(&problem.jacobian, &at.jacobian, &size, n);
         for (j, &z) in reduced.iter().enumerate().skip(1) {
             let (lo, up) = (problem.lower[j], problem.upper[j]);
             if self.held[j].is_some() {
+                continue;
+            }
+            let off = (at.x[j] - lo).min(up - at.x[j]);
+            if self.near && off > BESIDE * room[j] {
                 continue;
             }
             let push = z.abs() * self.unit[j].powi(2);
@@ -396,15 +490,17 @@ impl Search<'_> {
         let prices = tight
             .map(|(m, tight)| if *tight { m } else { 0. })
             .collect();
-        self.at(x, prices)
+        self.priced(x, prices)
     }
 
     /// Let go what a price of the wrong sign speaks against. None if one
     /// that was let go before is held against its price again.
     fn release(&mut self, at: &Point) -> Option<bool> {
         let n = self.held.len();
+        let all = self.parts(at, &vec![false; at.prices.len()]);
         let problem = &self.system.problem;
         let mut changed = false;
+        self.doubtful = false;
         for j in (1..n).filter(|&j| problem.lower[j] != problem.upper[j]) {
             let wrong = match self.held[j] {
                 Some(true) => -at.slopes[j],
@@ -417,6 +513,8 @@ impl Search<'_> {
                 changed = true;
             } else if wrong * self.unit[j] > WRONG {
                 return None;
+            } else if wrong > IDLE * all[j] {
+                self.doubtful = true;
             }
         }
         for i in 0..self.tight.len() {
@@ -434,6 +532,66 @@ impl Search<'_> {
             }
         }
         Some(changed)
+    }
+
+    /// Let go everything with a price of the wrong sign. If there is nothing,
+    /// hold every column that is beyond a bound. A plan with a ceiling may
+    /// touch it in two years only. Where a solver holds it in fifteen, a search
+    /// that stays inside meets the ceiling again after every one it lets go.
+    /// All at once can go in circles. When it does not get less any more, only
+    /// the worst one changes, until less is wrong than ever before.
+    fn exchange(&mut self, at: &Point) -> bool {
+        let n = self.held.len();
+        let problem = &self.system.problem;
+        let mut wrong = Vec::new();
+        for j in (1..n).filter(|&j| problem.lower[j] != problem.upper[j]) {
+            let price = match self.held[j] {
+                Some(true) => -at.slopes[j],
+                Some(false) => at.slopes[j],
+                None => continue,
+            };
+            wrong.push((j, price * self.unit[j]));
+        }
+        for i in 0..self.tight.len() {
+            if self.tight[i] && problem.row_lower[i] != problem.row_upper[i] {
+                let upper = problem.row_lower[i].is_infinite();
+                let price = if upper { -at.prices[i] } else { at.prices[i] };
+                wrong.push((n + i, price / self.unit[n + i]));
+            }
+        }
+        wrong.retain(|(_, price)| *price > WRONG);
+        let free = (1..n).filter(|&j| self.held[j].is_none());
+        let beyond = free
+            .map(|j| {
+                let beyond = (problem.lower[j] - at.x[j]).max(at.x[j] - problem.upper[j]);
+                let unit = if self.unit[j] > 0. { self.unit[j] } else { 1. };
+                (j, beyond / unit)
+            })
+            .filter(|(_, beyond)| *beyond > 0.);
+        let beyond: Vec<_> = beyond.collect();
+        let all = wrong.len() + beyond.len();
+        self.fewest = match self.fewest {
+            (fewest, _) if all < fewest => (all, 0),
+            (fewest, since) => (fewest, since + 1),
+        };
+        let release = !wrong.is_empty();
+        if !release {
+            wrong = beyond;
+        }
+        if self.fewest.1 >= TOGETHER {
+            let worst = wrong.into_iter().max_by(|a, b| a.1.total_cmp(&b.1));
+            wrong = worst.into_iter().collect();
+        }
+        for &(k, _) in &wrong {
+            if k >= n {
+                self.tight[k - n] = false;
+            } else if release {
+                self.held[k] = None;
+            } else {
+                self.held[k] = Some(at.x[k] < problem.lower[k]);
+            }
+        }
+        !wrong.is_empty()
     }
 
     /// Hold the rows that are missed by more than rounding, and let go the
@@ -570,6 +728,11 @@ impl Search<'_> {
         for &j in &k.columns {
             alone[j] = j != 0;
         }
+        // Curvature draws a level back even where its slope is exactly 0.
+        let levels = k.columns.len();
+        for &(i, j, _) in k.entries.iter().filter(|e| e.0 < levels && e.1 < levels) {
+            (alone[k.columns[i]], alone[k.columns[j]]) = (false, false);
+        }
         let mut free = vec![Vec::new(); at.prices.len()];
         for (&[i, j], g) in problem.jacobian.iter().zip(&at.jacobian) {
             let (i, j) = (i as usize, j as usize);
@@ -653,6 +816,81 @@ impl Search<'_> {
         each.map(|(nothing, needed)| *nothing && !needed).collect()
     }
 
+    /// The rows that only pass the price of the objective on, such as
+    /// `loss =e= a + b` and `a =e= sum(t, sqr(x(t)))`. Every column that does so
+    /// is free and linear, and all its other prices are known. These prices are
+    /// numbers like 0.5, however small the levels are: never rounding.
+    fn passed_on(&self, jacobian: &[f64]) -> Passed {
+        let problem = &self.system.problem;
+        let mut fixed: Vec<_> = self.held.iter().map(Option::is_some).collect();
+        for &j in problem.hessian.iter().flatten() {
+            fixed[j as usize] = true;
+        }
+        let mut rows = vec![Vec::new(); fixed.len()];
+        let mut columns = vec![Vec::new(); self.tight.len()];
+        for (&[i, j], &g) in problem.jacobian.iter().zip(jacobian) {
+            let (i, j) = (i as usize, j as usize);
+            if self.tight[i] && g != 0. {
+                rows[j].push((i, g));
+                columns[i].push(j);
+            }
+        }
+        let mut left: Vec<_> = rows.iter().map(Vec::len).collect();
+        let mut passed: Vec<Option<f64>> = vec![None; columns.len()];
+        let mut order = Vec::new();
+        let mut open = vec![0];
+        while let Some(j) = open.pop() {
+            if left[j] != 1 || fixed[j] {
+                continue;
+            }
+            if let Some(&(i, slope)) = rows[j].iter().find(|(i, _)| passed[*i].is_none()) {
+                let others = rows[j].iter().filter_map(|(i, g)| Some(g * passed[*i]?));
+                let own = if j == 0 { self.sign() } else { 0. };
+                passed[i] = Some(-sum(others.chain([own])) / slope);
+                order.push((i, j, slope));
+                columns[i].iter().for_each(|&j| left[j] -= 1);
+                open.extend(&columns[i]);
+            }
+        }
+        Passed {
+            prices: passed,
+            order,
+        }
+    }
+
+    /// The point with the prices that are known. A step would also find them, but
+    /// only up to rounding. Where all levels go to 0, so do their units, and in
+    /// those 1e8 instead of 0.04 is no error at all. The levels that these rows
+    /// define are computed as well. After a whole step a loss of squares is off
+    /// by the square of the step, and measured by a loss of 1e-9 a step that is
+    /// right would look like a wrong one.
+    fn priced(&mut self, x: Vec<f64>, prices: Vec<f64>) -> Option<Point> {
+        let mut at = self.at(x, prices)?;
+        let passed = self.passed_on(&at.jacobian);
+        for (price, known) in at.prices.iter_mut().zip(passed.prices) {
+            *price = known.unwrap_or(*price);
+        }
+        let problem = &self.system.problem;
+        let mut entries = vec![Vec::new(); at.x.len()];
+        for (&[i, j], &g) in problem.jacobian.iter().zip(&at.jacobian) {
+            entries[j as usize].push((i as usize, g));
+        }
+        // The last ones are made of no other.
+        let (mut x, mut rest) = (at.x.clone(), at.values.clone());
+        for &(i, j, slope) in passed.order.iter().rev() {
+            let new = x[j] - rest[i] / slope;
+            if problem.lower[j] <= new && new <= problem.upper[j] {
+                let moved = new - x[j];
+                x[j] = new;
+                entries[j].iter().for_each(|(i, g)| rest[*i] += g * moved);
+            }
+        }
+        if x != at.x && self.system.graph.constraints(&x, &mut rest) {
+            (at.x, at.values) = (x, rest);
+        }
+        self.price(&mut at).then_some(at)
+    }
+
     /// Where the slopes of the rows vanish together no finite prices exist.
     /// They grow until rounding hides it, but they still balance a part of
     /// the slope of some column that is no rounding.
@@ -665,16 +903,36 @@ impl Search<'_> {
         nothing: &[bool],
     ) -> bool {
         let n = k.columns.len();
-        let mut lost = vec![false; at.prices.len()];
+        let passed = self.passed_on(&at.jacobian).prices;
+        // By how much rounding may move a price that has no digit left. One
+        // whose columns are all held has none to lose.
+        let mut lost = vec![0f64; at.prices.len()];
         for (q, &i) in k.rows.iter().enumerate() {
             let moves = step[n + q].abs().max(8. * noise[n + q]) * k.scale[n + q];
-            lost[i] = !nothing[i] && moves > LOST * at.prices[i].abs();
+            if !nothing[i]
+                && passed[i].is_none()
+                && !k.alone[n + q]
+                && moves > LOST * at.prices[i].abs()
+            {
+                lost[i] = moves;
+            }
         }
         let all = self.parts(at, &vec![false; lost.len()]);
+        // Rounding spreads through all rows, and is as small as the largest
+        // slopes make it. In the units of the start they can be compared. When
+        // the gaps of a policy are closed, its last prices are nothing else. One
+        // that runs off is among the largest.
+        let sized = self.began.iter().zip(&self.unit).skip(1);
+        let most = sized.fold(0f64, |a, (v, u)| a.max(v * u));
         let mut slopes = self.system.problem.jacobian.iter().zip(&at.jacobian);
         slopes.any(|(&[i, j], g)| {
             let (i, j) = (i as usize, j as usize);
-            lost[i] && (g * at.prices[i]).abs() > SAME * all[j]
+            let part = (g * at.prices[i]).abs();
+            let real = part * self.unit[j] > IDLE * most || self.unit[j] == 0.;
+            // A price can also be small by chance, where its sign changes.
+            // Rounding that no slope feels is no loss.
+            let felt = (g * lost[i]).abs() > UNFELT * all[j];
+            self.held[j].is_none() && real && felt && part > SAME * all[j]
         })
     }
 
@@ -686,9 +944,17 @@ impl Search<'_> {
         let mut last = f64::INFINITY;
         let mut stuck = false;
         let mut slow = 0;
+        let mut plain = 0;
         // Where the search could have ended, and by how much that may move.
         let mut first: Option<(Point, Vec<f64>)> = None;
-        for _ in 0..ROUNDS {
+        // One year of a plan that is let go may only show that the next one has
+        // to go as well, and every one takes a few rounds.
+        let rounds = if self.beyond {
+            ROUNDS.max(4 * at.x.len()).min(10 * ROUNDS)
+        } else {
+            ROUNDS
+        };
+        for _ in 0..rounds {
             if self.system.remaining() == 0. || !self.system.steps_left() {
                 return None;
             }
@@ -703,9 +969,20 @@ impl Search<'_> {
             let known: Vec<_> = known.zip(&k.scale).map(|(v, s)| v / s).collect();
             let sized = known.iter().zip(&k.alone).filter(|(_, alone)| !**alone);
             let least = NOTHING * sized.fold(0f64, |a, (v, _)| a.max(v.abs()));
+            if !least.is_finite() {
+                return None;
+            }
             // A level or price that goes to 0 has no size to compare with.
             let gone = |(d, v): (&f64, &f64)| v.abs().max((v + d).abs()) <= least;
-            let gone: Vec<_> = step.iter().zip(&known).map(gone).collect();
+            let levels = k.columns.len();
+            let bends = bends(levels, &k.entries, &known);
+            let vanished = vanished(levels, &k.entries, &bends, &known, &step);
+            let gone = step.iter().zip(&known).map(gone).zip(vanished);
+            let mut gone: Vec<_> = gone.map(|(a, b)| a || b).collect();
+            let passed = self.passed_on(&at.jacobian).prices;
+            for (gone, &i) in gone[levels..].iter_mut().zip(&k.rows) {
+                *gone &= passed[i].is_none();
+            }
             let mut noise = vec![0.; step.len()];
             let mut hidden = 0f64;
             let settled = |part: f64, noise: &[f64]| {
@@ -731,9 +1008,17 @@ impl Search<'_> {
             let mut left = vec![0.; at.x.len()];
             for (q, &j) in k.columns.iter().enumerate() {
                 left[j] = step[q].abs().max(noise[q]) * k.scale[q];
+                if gone[q] {
+                    left[j] = left[j].max(at.x[j].abs());
+                }
             }
             if done && (stuck || !moves) {
-                if self.tighten(&at) || self.release(&at)? {
+                let changed = if self.beyond {
+                    self.exchange(&at) || self.tighten(&at)
+                } else {
+                    self.tighten(&at) || self.release(&at)?
+                };
+                if changed {
                     (last, stuck, first) = (f64::INFINITY, false, None);
                     at = self.on_bounds(at.x, at.prices)?;
                     continue;
@@ -750,6 +1035,11 @@ impl Search<'_> {
                     || self.climbs(&at, &k, &gone, &nothing)
                 {
                     return None;
+                }
+                if first.is_none()
+                    && let Some(last) = self.last_step(&at, &k, &factors, &step)
+                {
+                    at = last;
                 }
                 for (price, _) in at.prices.iter_mut().zip(&nothing).filter(|p| *p.1) {
                     *price = 0.;
@@ -775,7 +1065,11 @@ impl Search<'_> {
                     None => dm[k.rows[q - k.columns.len()]] = d,
                 }
             }
-            let (mut part, held) = self.room(&at, &dx, length <= NEAR);
+            let (mut part, held) = if self.beyond {
+                (1., false)
+            } else {
+                self.room(&at, &dx, length <= NEAR)
+            };
             if held {
                 (last, first) = (f64::INFINITY, None);
                 at = self.on_bounds(at.x, at.prices)?;
@@ -789,7 +1083,7 @@ impl Search<'_> {
                 let along = |v: &[f64], d: &[f64]| -> Vec<f64> {
                     v.iter().zip(d).map(|(v, d)| v + part * d).collect()
                 };
-                if let Some(trial) = self.at(along(&at.x, &dx), along(&at.prices, &dm))
+                if let Some(trial) = self.priced(along(&at.x, &dx), along(&at.prices, &dm))
                     && let Some(rest) = k.solve(&factors, &self.misfit(&trial, &k))
                     && norm(&rest) <= (1. - part / 10.) * length
                 {
@@ -797,7 +1091,7 @@ impl Search<'_> {
                 }
                 part /= 2.;
             };
-            let creeps = part == 1. && length <= NEAR && length > 0.3 * last;
+            let creeps = part == 1. && (length <= NEAR || self.beyond) && length > 0.3 * last;
             slow = if creeps { slow + 1 } else { 0 };
             if slow > ENDLESS {
                 self.endless = true;
@@ -805,10 +1099,20 @@ impl Search<'_> {
             }
             last = length;
             match next {
+                Some(next) if self.plain => {
+                    (at, last) = (next, f64::INFINITY);
+                    self.plain = false;
+                }
                 Some(next) => at = next,
                 // Nothing better in double precision: the next round says
                 // whether this is near enough.
                 None if settled(SAME / 10., &noise) => (last, stuck) = (0., true),
+                // What is held has changed, and a price can be a rest of what it
+                // was before. Its rows then hardly count in such a unit.
+                None if self.beyond && !self.plain && plain < TOGETHER => {
+                    (self.plain, last) = (true, f64::INFINITY);
+                    plain += 1;
+                }
                 None => return None,
             }
         }
@@ -961,6 +1265,8 @@ impl Search<'_> {
         self.tight = vec![true; problem.row_lower.len()];
         self.unit = vec![0.; self.held.len() + self.tight.len()];
         self.blocked = vec![0; self.unit.len()];
+        self.fewest = (usize::MAX, 0);
+        self.plain = false;
         let mut prices = c.multipliers.clone();
         if let Some((row, price)) = self.definition {
             prices[row] = price;
@@ -969,7 +1275,142 @@ impl Search<'_> {
         let reduced = c.lower_dual.iter().zip(&c.upper_dual);
         let reduced: Vec<_> = reduced.map(|(l, u)| l - u).collect();
         self.choose(&at, &reduced)?;
+        if !self.beyond {
+            // The same search would fail again.
+            let here = (self.held.clone(), c.primal.clone());
+            if self.tried.contains(&here) {
+                return None;
+            }
+            self.tried.push(here);
+        }
         self.follow(at.x, at.prices)
+    }
+}
+
+impl Search<'_> {
+    /// By how much the equations miss at most, as a part of their terms.
+    fn missed(&self, at: &Point) -> f64 {
+        let pattern = &self.system.problem.jacobian;
+        let size = terms(pattern, &at.jacobian, &at.x, at.values.len());
+        let rows = at.values.iter().zip(size).zip(&self.tight);
+        let rows = rows.filter(|((_, size), tight)| **tight && *size > 0.);
+        rows.fold(0., |a, ((v, size), _)| a.max(v.abs() / size))
+    }
+
+    /// The point after the step that is small enough to end with, if the next
+    /// one is clearly shorter. It brings the last digits. The gaps of a policy
+    /// fade to 1e-20, and such a step is no shorter than the one before, but the
+    /// equations between them hold only after it.
+    fn last_step(
+        &mut self,
+        at: &Point,
+        k: &Matrix,
+        factors: &inertia::Factors,
+        step: &[f64],
+    ) -> Option<Point> {
+        let (mut x, mut prices) = (at.x.clone(), at.prices.clone());
+        for (q, (d, s)) in step.iter().zip(&k.scale).enumerate() {
+            match k.columns.get(q) {
+                Some(&j) => x[j] += d * s,
+                None => prices[k.rows[q - k.columns.len()]] += d * s,
+            }
+        }
+        let problem = &self.system.problem;
+        let mut sides = x.iter().zip(problem.lower.iter().zip(&problem.upper));
+        if !sides.all(|(x, (lo, up))| lo <= x && x <= up) {
+            return None;
+        }
+        let there = self.priced(x, prices)?;
+        let rest = k.solve(factors, &self.misfit(&there, k))?;
+        let shorter = norm(&rest) < norm(step) / 10.;
+        let missed = self.missed(at);
+        let needed = missed > EQUAL && self.missed(&there) < missed / 10.;
+        (shorter || needed).then_some(there)
+    }
+
+    /// A row whose price is 0 up to rounding hardly counts in the units of the
+    /// steps, and can stay unsolved. With units of its own the same search
+    /// goes on from there.
+    fn with_all_rows(&mut self, end: (Point, Vec<f64>)) -> (Point, Vec<f64>) {
+        let at = &end.0;
+        let problem = &self.system.problem;
+        let size = terms(&problem.jacobian, &at.jacobian, &at.x, at.values.len());
+        let mut rows = at.values.iter().zip(size).zip(&self.tight);
+        if self.bare || !rows.any(|((v, size), tight)| *tight && v.abs() > EQUAL * size) {
+            return end;
+        }
+        self.bare = true;
+        self.follow(at.x.clone(), at.prices.clone()).unwrap_or(end)
+    }
+
+    /// Levels that are only rounding are 0, if all rows hold as well with that.
+    /// The change of a rate that stays at its bound comes out as 1e-240, and
+    /// beside that no equation holds in its own units. The terms of one row
+    /// have to vanish together, so a wider limit can fit where a narrow one
+    /// does not. What is no number with all digits once squared goes in any case.
+    /// The same holds for what is nothing beside the square of all rounding, as
+    /// long as the objective gets no worse without it.
+    fn without_specks(&mut self, at: Point, noise: &[f64]) -> Point {
+        let size = {
+            let pattern = &self.system.problem.jacobian;
+            terms(pattern, &at.jacobian, &at.x, at.values.len())
+        };
+        let gain = |s: &Self, a: &Point| {
+            let (row, price) = s.definition?;
+            Some(s.sign() * a.x[0] + a.values[row] * price)
+        };
+        let most = at.x.iter().skip(1).fold(0f64, |a, x| a.max(x.abs()));
+        let far = f64::EPSILON.powi(2) * most;
+        let limits = [2., 10., 100., 0.];
+        let before = gain(self, &at);
+        let wide = limits
+            .iter()
+            .filter(|_| before.is_some())
+            .map(|v| (*v, far));
+        for (limit, floor) in wide
+            .chain(limits.iter().map(|v| (*v, 0.)))
+            .collect::<Vec<_>>()
+        {
+            // A rate that weighs nothing in the objective has no digit there,
+            // and is still no speck: its row needs it.
+            let mut needed = vec![false; at.x.len()];
+            for _ in 0..3 {
+                let problem = &self.system.problem;
+                let mut x = at.x.clone();
+                for (j, x) in x.iter_mut().enumerate() {
+                    let inside = (problem.lower[j]..=problem.upper[j]).contains(&0.);
+                    let least = (limit * noise[j]).max(f64::MIN_POSITIVE.sqrt()).max(floor);
+                    if inside && !needed[j] && x.abs() <= least {
+                        *x = 0.;
+                    }
+                }
+                if x == at.x {
+                    break;
+                }
+                let Some(there) = self.at(x, at.prices.clone()) else {
+                    break;
+                };
+                let problem = &self.system.problem;
+                let holds = |i: usize| {
+                    let (lo, up) = (problem.row_lower[i], problem.row_upper[i]);
+                    let miss = |v: f64| (lo - v).max(v - up);
+                    miss(there.values[i]) <= miss(at.values[i]).max(ROUNDING * size[i])
+                };
+                let holds: Vec<_> = (0..size.len()).map(holds).collect();
+                let worse = floor > 0. && gain(self, &there) > before;
+                if worse {
+                    break;
+                }
+                if holds.iter().all(|holds| *holds) {
+                    return there;
+                }
+                for (&[i, j], g) in problem.jacobian.iter().zip(&at.jacobian) {
+                    let (i, j) = (i as usize, j as usize);
+                    needed[j] |= !holds[i] && (g * at.x[j]).abs() > SAME * size[i];
+                }
+            }
+        }
+        at
     }
 }
 
@@ -1169,24 +1610,64 @@ fn search(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
         unit: Vec::new(),
         blocked: Vec::new(),
         definition,
+        near: false,
+        tried: Vec::new(),
+        beyond: false,
+        fewest: (usize::MAX, 0),
+        bare: false,
         endless: false,
+        doubtful: false,
+        plain: false,
         began: Vec::new(),
         origin: (p.cols.iter().zip(&from.primal))
             .map(|(v, x)| x.abs().min(v.initial.abs()))
             .collect(),
     };
+    // A solver leaves a price at every bound. Beside a tiny objective those
+    // can hold far too much, such as all rates of a policy at 0, and from
+    // there no step may lead back. Only there the 1e-6 of a solver is a
+    // part of the objective that matters.
+    let tiny = super::TOL > SAME * from.primal[0].abs();
     let mut end = search.from(&from);
     if end.is_none() && !search.unit.is_empty() && !search.endless {
-        let c = again(search.system, &from.primal, &search.unit, search.definition)?;
-        end = search.from(&c);
+        let units = search.unit.clone();
+        let c = again(search.system, &from.primal, &units, search.definition);
+        end = c.as_ref().and_then(|c| search.from(c));
+        for beyond in [false, true] {
+            if end.is_none() && tiny && !search.endless {
+                (search.near, search.beyond, search.bare) = (true, beyond, beyond);
+                let there = c.as_ref().and_then(|c| search.from(c));
+                end = there.or_else(|| search.from(&from));
+            }
+        }
     }
-    let (at, noise) = end?;
+    // A level that was let go once is held again, and not let go a second time.
+    // So it can stay at its bound against its price. Where that matters, all
+    // that is held is looked at once more.
+    if tiny && search.doubtful && end.is_some() {
+        let before = (
+            search.held.clone(),
+            search.tight.clone(),
+            search.unit.clone(),
+        );
+        (search.near, search.beyond, search.bare) = (true, true, true);
+        match search.from(&from) {
+            Some(other) => end = Some(other),
+            None => (search.held, search.tight, search.unit) = before,
+        }
+    }
+    let (at, noise) = search.with_all_rows(end?);
+    let at = search.without_specks(at, &noise);
     // A price of exactly 0 must not come out as -0.
     let sign = if s.maximize { -1. } else { 1. };
     let price = |side: f64| -> Vec<f64> {
-        let each = search.held.iter().zip(&at.slopes);
-        each.map(|(held, z)| match held {
-            Some(_) if side * z > 0. => side * z,
+        let problem = &search.system.problem;
+        let fixed = |j: usize| problem.lower[j] == problem.upper[j];
+        let each = search.held.iter().zip(&at.slopes).enumerate();
+        // A little of the wrong sign is no price of the other bound, which can
+        // be infinite.
+        each.map(|(j, (held, z))| match held {
+            Some(lower) if side * z > 0. && (fixed(j) || *lower == (side > 0.)) => side * z,
             _ if side > 0. => sign * 0.,
             _ => 0.,
         })
@@ -1299,6 +1780,7 @@ fn in_own_units(p: &Problem, s: &Solve, c: &Candidate, asked: Asked, seconds: f6
     system.limit.seconds = seconds;
     system.brief = asked.brief;
     system.tiny = tiny;
+    system.settled = true;
     let before = own.primal.clone();
     let verdict = system.verify(&q, &mut own, None);
     // The check may end at a neighbour that is better in the last digits.
@@ -1334,6 +1816,47 @@ fn room(pattern: &[[i32; 2]], slopes: &[f64], size: &[f64], columns: usize) -> V
     room
 }
 
+/// What each linear row can miss without a trace: one of its columns makes up
+/// for it by a move that is rounding in all other rows. The gaps of a policy
+/// fade to 1e-40, and the equation between them has no digits left. The moves
+/// of the columns are there as well.
+fn unseen(p: &Problem, system: &System, slopes: &[f64], x: &[f64], size: &[f64]) -> [Vec<f64>; 2] {
+    let problem = &system.problem;
+    let rows = p.rows.iter().filter(|r| r.sense != "n");
+    let linear: Vec<_> = rows.map(|r| r.affine.is_some()).collect();
+    // The smallest room of a column, in which row, and the next one.
+    let mut rooms = vec![(f64::INFINITY, usize::MAX, f64::INFINITY); x.len()];
+    let each = || {
+        problem
+            .jacobian
+            .iter()
+            .zip(slopes)
+            .filter(|(_, v)| **v != 0.)
+    };
+    for (&[i, j], v) in each() {
+        let (i, room) = (i as usize, &mut rooms[j as usize]);
+        let here = size[i] / v.abs();
+        if here < room.0 {
+            *room = (here, i, room.0);
+        } else {
+            room.2 = room.2.min(here);
+        }
+    }
+    let mut miss = vec![0f64; size.len()];
+    let mut most = vec![0f64; x.len()];
+    for (&[i, j], v) in each() {
+        let (i, j) = (i as usize, j as usize);
+        let (first, row, second) = rooms[j];
+        let moves = f64::EPSILON * if row == i { second } else { first };
+        let free = problem.lower[j] < x[j] - moves && x[j] + moves < problem.upper[j];
+        if j > 0 && linear[i] && moves.is_finite() && free {
+            miss[i] = miss[i].max(moves * v.abs());
+            most[j] = most[j].max(moves);
+        }
+    }
+    [miss, most]
+}
+
 /// The model with every column counted in its own unit and every row by the
 /// size of its terms. The factor of every equation or inequality is there
 /// as well. With powers of two it is the same model, not only nearly.
@@ -1355,6 +1878,7 @@ fn own(p: &Problem, s: &Solve, x: &[f64], small: bool) -> Option<(Problem, Vec<f
         x,
         system.problem.row_lower.len(),
     );
+    let [least, moves] = unseen(p, &system, &slopes, x, &size);
     let mut unit: Vec<_> = x.iter().map(|x| x.abs()).collect();
     if small {
         let room = room(&system.problem.jacobian, &slopes, &size, x.len());
@@ -1362,13 +1886,14 @@ fn own(p: &Problem, s: &Solve, x: &[f64], small: bool) -> Option<(Problem, Vec<f
         for j in system.problem.hessian.iter().flatten() {
             bent[*j as usize] = true;
         }
-        for ((u, room), bent) in unit.iter_mut().zip(room).zip(bent) {
+        for (((u, room), bent), moves) in unit.iter_mut().zip(room).zip(bent).zip(moves) {
             // What rounding leaves of 0 has no size either. Under a root or
             // a logarithm even the smallest quantity has its own.
             let speck = CURVED * f64::EPSILON * room;
             if *u == 0. || !bent && room.is_finite() && *u <= speck {
                 *u = room;
             }
+            *u = u.max(moves);
         }
     }
     let units = unit.into_iter().enumerate().skip(1);
@@ -1385,13 +1910,14 @@ fn own(p: &Problem, s: &Solve, x: &[f64], small: bool) -> Option<(Problem, Vec<f
         .iter_mut()
         .enumerate()
         .filter(|(_, r)| r.sense != "n");
-    for ((i, row), (&size, factor)) in rows.zip(size.iter().zip(&mut factors)) {
+    let each = size.iter().zip(least).zip(&mut factors);
+    for ((i, row), ((&size, least), factor)) in rows.zip(each) {
         let digits = if row.affine.is_some() { DIGITS } else { CURVED };
         let miss = digits * f64::EPSILON * size;
         let wanted = if own == Some(i) || size == 0. {
             1.
         } else if small {
-            1. / size
+            1. / size.max(least)
         } else if miss > super::TOL {
             super::TOL / miss
         } else {
@@ -1848,7 +2374,10 @@ fn nearest(p: &Problem, s: &Solve, first: Solution, seconds: f64) -> Solution {
     // keep their levels, and the others are searched again. That point is
     // as good if no slope speaks against a level that was kept. An equation
     // can also determine a level that weighs nothing.
-    let same = |j: usize| near(found.candidate.primal[j], first.primal[j]);
+    let same = |j: usize| {
+        let (new, old) = (found.candidate.primal[j], first.primal[j]);
+        near(new, old) || (new - old).abs() <= f64::EPSILON * found.room[j]
+    };
     let kept = (1..p.cols.len()).filter(|&j| found.idle[j] && !same(j));
     let kept: Vec<_> = kept.collect();
     if !kept.is_empty() && left() > 0. {
@@ -2626,6 +3155,376 @@ mod tests {
             least.push(s["objective"].as_f64().unwrap() / unit / unit);
         }
         assert!((least[1] / least[0] - 1.).abs() < 1e-6, "{least:?}");
+    }
+
+    /// The rates of a policy with a lower bound, in units of the unit.
+    /// `rn`: the natural rate. `q`: its slope in the demand, the discount and
+    /// the slope of the supply. `loss`: the equation of the loss, `with` its own
+    /// equations and variables.
+    fn rates(unit: f64, terms: [&str; 9]) -> Option<Vec<f64>> {
+        let [years, low, rn, s, b, k, names, more, loss] = terms;
+        let (declared, rows) = names.split_once('|').unwrap();
+        let s = solve(&format!(
+            "scalar u/{unit:e}/; set t/1*{years}/; parameter rn(t); rn(t)=u*{rn};
+             variables i(t),x(t),p(t),loss{declared}; equations is,pc,obj{rows};
+             i.lo(t)={low}*u; is(t).. x(t)=e=x(t+1)-{s}*(i(t)-p(t+1)-rn(t));
+             pc(t).. p(t)=e={b}*p(t+1)+{k}*x(t); {more} obj.. loss=e={loss};
+             model m/all/; option reslim=30; solve m using nlp min loss;"
+        ))?;
+        assert_eq!(s["model_status"], 2, "{unit:e} {rn}: {s}");
+        let columns = s["columns"].as_array().unwrap().iter();
+        let rates = columns.zip(levels(&s)).filter(|(c, _)| c[0] == "i");
+        Some(rates.map(|(_, v)| v / unit).collect())
+    }
+
+    /// In decimals the whole loss is below the tolerance of a solver, which
+    /// can stop far from the optimum. All rates have to be those in percent.
+    #[test]
+    fn a_policy_with_a_bound_is_the_same_in_decimals() {
+        let change = ",d(t)|,dd";
+        let policies = [
+            // A solver leaves a price at every bound, and with those nearly
+            // all rates start at 0.
+            [
+                "100",
+                "0",
+                "0.5*(1-1.9415*0.51518**(ord(t)-1))",
+                "0.5",
+                "0.99",
+                "0.05",
+                ",lp,lx|,dp,dx",
+                "dp.. lp=e=sum(t,0.99**(ord(t)-1)*sqr(p(t)));
+              dx.. lx=e=sum(t,0.99**(ord(t)-1)*(0.05*sqr(x(t))));",
+                "1/100*(lp+lx)",
+            ],
+            // The last prices are rounding, and do not run off.
+            [
+                "25",
+                "0",
+                "(1-4.27118*0.81829**(ord(t)-1))",
+                "1",
+                "0.995",
+                "0.05",
+                "|",
+                "",
+                "sum(t,0.995**(ord(t)-1)*(sqr(p(t))+0.05*sqr(x(t))))",
+            ],
+            // One price is small by chance.
+            [
+                "100",
+                "0",
+                "0.5*(1-4.71037*0.903**(ord(t)-1))",
+                "0.5",
+                "0.96",
+                "0.3",
+                change,
+                "dd(t).. d(t)=e=i(t)-i(t-1)-0.5*u$(ord(t)=1);",
+                "sum(t,0.96**(ord(t)-1)*(sqr(p(t))+0.25*sqr(x(t))+0.1*sqr(d(t))))",
+            ],
+            // A rate that stays at 0 changes by 1e-178, whose square is 0.
+            [
+                "25",
+                "0",
+                "0.5*(1-1.9573972822312073*0.7017652859136012**(ord(t)-1))",
+                "0.5",
+                "0.96",
+                "0.3",
+                change,
+                "dd(t).. d(t)=e=i(t)-i(t-1)-0.5*u$(ord(t)=1);",
+                "0.5*sum(t,0.96**(ord(t)-1)*(sqr(p(t))+sqr(x(t))+0.1*sqr(d(t))))",
+            ],
+            // Beside a change of 1e-240 no equation holds in its own units.
+            [
+                "25",
+                "0",
+                "0.5*(1-4.007670054173986*0.5996379827257764**(ord(t)-1))",
+                "0.5",
+                "0.99",
+                "0.3",
+                change,
+                "i.l(t)=max(0,rn(t)); dd(t).. d(t)=e=i(t)-i(t-1)-0.5*u$(ord(t)=1);",
+                "0.5*sum(t,0.99**(ord(t)-1)*(sqr(p(t))+0.05*sqr(x(t))+0.1*sqr(d(t))))",
+            ],
+            // The gaps fade to 1e-40, and the equation between them too.
+            [
+                "100",
+                "-0.5",
+                "0.5*(1-4.52912*0.61586**(ord(t)-1))",
+                "0.5",
+                "0.99",
+                "0.3",
+                change,
+                "i.l(t)=0.5*u; dd(t).. d(t)=e=i(t)-i(t-1)-0.5*u$(ord(t)=1);",
+                "0.5*sum(t,0.99**(ord(t)-1)*(sqr(p(t))+0.05*sqr(x(t))))",
+            ],
+        ];
+        for policy in policies {
+            let Some(percent) = rates(1., policy) else {
+                return;
+            };
+            for unit in [1e-2, 1e-3, 1e-4] {
+                let rates = rates(unit, policy).unwrap();
+                for (a, b) in percent.iter().zip(&rates) {
+                    assert!((a - b).abs() < 1e-3, "{unit:e} {}: {a} {b}", policy[2]);
+                }
+            }
+        }
+    }
+
+    /// Debt touches its ceiling in two years only. A solver holds it there in
+    /// fifteen, and prices of 0 come out as rounding.
+    /// Rates, output gaps and inflation of a policy that closes all gaps where
+    /// the bound allows it, in the given unit.
+    fn closed(years: usize, source: &str, unit: f64) -> Option<(f64, Vec<f64>)> {
+        let source = format!(
+            "scalar u/{unit:e}/; set t/1*{years}/; parameter rn(t),cp(t); cp(t)=0;
+             variables x(t),p(t),i(t),loss; equations is(t),pc(t); i.lo(t)=0;
+             {source}
+             model m/all/; option reslim=30; solve m using nlp min loss;"
+        );
+        let s = solve(&source)?;
+        assert_eq!(s["model_status"], 2, "{s}");
+        let names = s["columns"].as_array().unwrap().iter();
+        let rates = names.zip(levels(&s)).filter(|(name, _)| name[0] == "i");
+        let loss = levels(&s)[0] / unit / unit;
+        Some((loss, rates.map(|(_, x)| x / unit).collect()))
+    }
+
+    #[test]
+    fn a_policy_that_closes_all_gaps_has_no_loss_in_decimals() {
+        // In the first one two sums with prices of 0.5 pass the loss on. All
+        // levels vanish, and these prices do not. In the second one the rates
+        // weigh nothing, and are still no rounding of 0.
+        let sums = "variables lp,lx; equations obj,dp,dx;
+            is(t).. x(t)=e=x(t+1)-1*(i(t)-p(t+1)-rn(t));
+            pc(t).. p(t)=e=0.96*p(t+1)+0.1*x(t)+cp(t);
+            dp.. lp=e=sum(t,0.96**(ord(t)-1)*sqr(p(t)));
+            dx.. lx=e=sum(t,0.96**(ord(t)-1)*(0.25*sqr(x(t))));
+            obj.. loss=e=0.5*(lp+lx);";
+        let mean = "equation obj; i.l(t)=u;
+            is(t).. x(t)=e=x(t+1)-2*(i(t)-p(t+1)-rn(t));
+            pc(t).. p(t)=e=0.96*p(t+1)+0.1*x(t)+cp(t);
+            obj.. loss=e=1/40*sum(t,0.96**(ord(t)-1)*((p(t))**2+0.05*(x(t))**2));";
+        for (years, most, gap, less, source) in [
+            (10, 2., 0.5853800347140637, 0.6942969192445155, sums),
+            (40, 1., 0.3965097968961815, 0.6893317480435455f64, mean),
+        ] {
+            let source = format!("rn(t)={most}*u*(1-{gap}*{less}**(ord(t)-1)); {source}");
+            for unit in [1e-2, 1e-3, 1e-4] {
+                let Some((loss, rates)) = closed(years, &source, unit) else {
+                    return;
+                };
+                assert!(loss.abs() < 1e-12, "{unit}: {loss}");
+                for (t, rate) in rates.iter().enumerate() {
+                    let natural = most * (1. - gap * less.powi(t as i32));
+                    assert!((rate - natural).abs() < 1e-5, "{unit}: {rate} {natural}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn late_prices_of_a_long_policy_fade_and_do_not_run_off() {
+        // In the second one two rates stay at the bound, and the change
+        // between them is a rest of 1e-248.
+        // In the third one the gaps fade to 1e-20, and the last step brings no
+        // more than the last digits of the equations between them.
+        let policies = [
+            "rn(t)=2*u*(1-0.15167096941128771*0.7736414218787562**(ord(t)-1));
+             i.l(t)=max(0,rn(t)); equation obj;
+             is(t).. x(t)=e=x(t+1)-2*(i(t)-p(t+1)-rn(t));
+             pc(t).. p(t)=e=0.995*p(t+1)+0.3*x(t)+cp(t);
+             obj.. loss=e=1/100*sum(t,1**(ord(t)-1)*(sqr(p(t))+0.05*sqr(x(t))
+                 +0.5*sqr(i(t)-i(t-1)-2*u$(ord(t)=1))));",
+            "rn(t)=2*u*(1-3.694226847284118*0.5113447127324867**(ord(t)-1));
+             cp(t)=-0.3*u*0.431867098282107**(ord(t)-1); i.l(t)=2*u;
+             variable di(t); equations obj,dd(t);
+             is(t).. x(t)=e=x(t+1)-2*(i(t)-p(t+1)-rn(t));
+             pc(t).. p(t)=e=0.96*p(t+1)+0.1*x(t)+cp(t);
+             dd(t).. di(t)=e=i(t)-i(t-1)-2*u$(ord(t)=1);
+             obj.. loss=e=0.5*sum(t,0.96**(ord(t)-1)*(sqr(p(t))+0.05*sqr(x(t))
+                 +0.1*sqr(di(t))));",
+            "rn(t)=0.5*u*(1-0.10439627568021531*0.5288094907735592**(ord(t)-1));
+             i.l(t)=0.5*u; equation obj;
+             is(t).. x(t)=e=x(t+1)-2*(i(t)-p(t+1)-rn(t));
+             pc(t).. p(t)=e=0.99*p(t+1)+0.3*x(t)+cp(t);
+             obj.. loss=e=1/100*sum(t,0.99**(ord(t)-1)*(sqr(p(t))+0.05*sqr(x(t))
+                 +0.5*sqr(i(t)-i(t-1)-0.5*u$(ord(t)=1))));",
+        ];
+        for source in policies {
+            let Some((loss, rates)) = closed(100, source, 1.) else {
+                return;
+            };
+            for unit in [1e-2, 1e-3, 1e-4] {
+                let (other, others) = closed(100, source, unit).unwrap();
+                assert!((loss - other).abs() < 1e-6 * loss, "{unit}: {other} {loss}");
+                for (a, b) in rates.iter().zip(&others) {
+                    assert!((a - b).abs() < 1e-5, "{unit}: {b} {a}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_known_price_and_a_rest_do_not_hide_that_all_gaps_are_closed() {
+        // In the first one two sums pass a price of 1/25 on. Where all levels
+        // go to 0 a step could make 1e7 of it. In the second one the gaps are
+        // rests of 1e-55, and no equation holds between those.
+        let sums = "variables lp,lx; equations obj,dp,dx;
+            is(t).. x(t)=e=x(t+1)-1*(i(t)-p(t+1)-rn(t));
+            pc(t).. p(t)=e=0.99*p(t+1)+0.02*x(t)+cp(t);
+            dp.. lp=e=sum(t,0.99**(ord(t)-1)*sqr(p(t)));
+            dx.. lx=e=sum(t,0.99**(ord(t)-1)*(0.25*sqr(x(t))));
+            obj.. loss=e=1/25*(lp+lx);";
+        let change = "variable di(t); equations obj,dd(t); i.lo(t)=-0.5*u; i.l(t)=2*u;
+            is(t).. x(t)=e=x(t+1)-0.5*(i(t)-p(t+1)-rn(t));
+            pc(t).. p(t)=e=0.96*p(t+1)+0.1*x(t)+cp(t);
+            dd(t).. di(t)=e=i(t)-i(t-1)-2*u$(ord(t)=1);
+            obj.. loss=e=1/100*sum(t,0.96**(ord(t)-1)*(sqr(p(t))+0.05*sqr(x(t))));";
+        for (years, most, gap, less, source) in [
+            (25, 0.5, 0.883067899867643, 0.8238062007300371, sums),
+            (100, 2., 0.7205499567340591, 0.6044264058544726f64, change),
+        ] {
+            let source = format!("rn(t)={most}*u*(1-{gap}*{less}**(ord(t)-1)); {source}");
+            for unit in [1e-2, 1e-3, 1e-4] {
+                let Some((loss, rates)) = closed(years, &source, unit) else {
+                    return;
+                };
+                assert!(loss.abs() < 1e-12, "{unit}: {loss}");
+                for (t, rate) in rates.iter().enumerate() {
+                    let natural = most * (1. - gap * less.powi(t as i32));
+                    assert!((rate - natural).abs() < 1e-6, "{unit}: {rate} {natural}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_rate_that_is_held_again_is_looked_at_once_more() {
+        // The bound holds in the first 14 periods, and not in the 15th. One
+        // that was let go too early was held again, against its price.
+        let source = "rn(t)=2*u*(1-3.376929348277401*0.9146453035307736**(ord(t)-1));
+            cp(t)=-0.3*u*0.37646739629255327**(ord(t)-1);
+            variable di(t); equations obj,dd(t);
+            is(t).. x(t)=e=x(t+1)-2*(i(t)-p(t+1)-rn(t));
+            pc(t).. p(t)=e=0.96*p(t+1)+0.3*x(t)+cp(t);
+            dd(t).. di(t)=e=i(t)-i(t-1)-2*u$(ord(t)=1);
+            obj.. loss=e=1/100*sum(t,0.96**(ord(t)-1)*(sqr(p(t))+0.25*sqr(x(t))
+                +0.1*sqr(di(t))));";
+        for unit in [1., 1e-2, 1e-3, 1e-4] {
+            let Some((loss, rates)) = closed(100, source, unit) else {
+                return;
+            };
+            assert!((loss - 0.6395889889401369).abs() < 1e-7, "{unit}: {loss}");
+            assert!(rates[..14].iter().all(|rate| rate.abs() < 1e-6), "{unit}");
+            for (rate, right) in rates[14..].iter().zip([0.0007388287, 0.2120591713]) {
+                assert!((rate - right).abs() < 1e-6, "{unit}: {rate} {right}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_price_holds_a_decay_at_its_bound() {
+        // Responses of output to an interest rate. In own units the price of
+        // the bound of r2 is small, and restarts end a little off it.
+        let source = "set h/h0*h14/; parameter irf(h)/h0 0.000346, h1 -0.001908,
+            h2 -0.00184, h3 -0.001271, h4 -0.001315, h5 -0.001166, h6 -0.000908,
+            h7 -0.001255, h8 -0.000989, h9 -0.000954, h10 -0.000779,
+            h11 -0.000503, h12 -0.000404, h13 -0.000302, h14 -0.00028/;
+            variables a,r1,r2,m(h),loss; equations em(h),obj;
+            em(h).. m(h)=e=a*(r1**(ord(h)-1)-r2**(ord(h)-1));
+            obj.. loss=e=sum(h,sqr(m(h)-irf(h)))/card(h);
+            r1.lo=0.7; r1.up=0.99; r2.lo=0.01; r2.up=0.7;
+            r1.l=0.9; r2.l=0.3; a.l=-0.001;
+            m.l(h)=a.l*(r1.l**(ord(h)-1)-r2.l**(ord(h)-1));
+            model fit/all/; option reslim=20; solve fit using nlp min loss;";
+        let Some(s) = solve(source) else { return };
+        assert_eq!(s["model_status"], 2, "{s}");
+        let names = s["columns"].as_array().unwrap().iter();
+        let decay = names.zip(levels(&s)).find(|(name, _)| name[0] == "r2");
+        assert!((decay.unwrap().1 - 0.01).abs() < 1e-9, "{s}");
+    }
+
+    #[test]
+    fn debt_as_a_share_leaves_its_ceiling_as_in_percent() {
+        // The second one goes in circles if everything changes at once, and
+        // in the third one the years become free one after the other.
+        for (years, growth, debt, weight, room, more, less) in [
+            (110, 1.02, 0.6, 0.9709, 0.03, 0.01, 0.75),
+            (120, 1.02, 0.6, 0.9709, 0.03, 0.01, 0.75),
+            (
+                150,
+                1.01,
+                0.4,
+                0.99,
+                0.1,
+                0.024365869081691048,
+                0.6468037862873939,
+            ),
+        ] {
+            let mut ends: Vec<Vec<f64>> = Vec::new();
+            for times in [1, 10_000] {
+                let source = format!(
+                    "set t/1*{years}/; parameter g(t); g(t)=0.2+{more}*{less}**(ord(t)-1);
+                     variables tau(t),b(t),loss; equations bud(t),obj,fin;
+                     bud(t).. b(t)=e=1.03/{growth}*(b(t-1)+{debt}$(ord(t)=1))+g(t)-tau(t);
+                     fin.. b('{years}')=l={debt}; b.up(t)={debt}+{room}; tau.l(t)=0.2; b.l(t)={debt};
+                     obj.. loss=e={times}*sum(t,{weight}**(ord(t)-1)
+                         *sqr(tau(t)-tau(t-1)-0.2$(ord(t)=1)));
+                     model m/all/; option reslim=20; solve m using nlp min loss;"
+                );
+                let Some(s) = solve(&source) else { return };
+                assert_eq!(s["model_status"], 2, "{s}");
+                ends.push(levels(&s));
+            }
+            let loss = ends[1][0] / 1e4;
+            assert!(
+                (ends[0][0] - loss).abs() < 1e-9 * loss,
+                "{} {loss}",
+                ends[0][0]
+            );
+            for (a, b) in ends[0].iter().zip(&ends[1]).skip(1) {
+                assert!((a - b).abs() < 1e-6, "{years}: {a} {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_price_from_before_sets_no_unit() {
+        // The debt leaves its ceiling in the last year, and the limit of that
+        // year takes over. The loss is almost 0, as no tax has to change.
+        let source = "set t/1*60/; parameter g(t);
+            g(t)=0.2+0.0038330678799331497*0.5197885415764079**(ord(t)-1);
+            variables tau(t),b(t),loss; equations bud(t),obj,fin;
+            bud(t).. b(t)=e=b(t-1)+0.4$(ord(t)=1)+g(t)-tau(t); fin.. b('60')=l=0.42;
+            b.up(t)=0.41; tau.l(t)=0.2; b.l(t)=0.4;
+            obj.. loss=e=sum(t,0.98**(ord(t)-1)*sqr(tau(t)-tau(t-1)-0.2$(ord(t)=1)));
+            model m/all/; option reslim=20; solve m using nlp min loss;";
+        let Some(s) = solve(source) else { return };
+        assert_eq!(s["model_status"], 2, "{s}");
+        // A tax of 0.2 in all years keeps the debt below 0.408.
+        assert!(levels(&s)[0].abs() < 1e-15, "{s}");
+        let names = s["columns"].as_array().unwrap().iter();
+        for (name, tax) in names.zip(levels(&s)).filter(|(name, _)| name[0] == "tau") {
+            assert!((tax - 0.2).abs() < 1e-7, "{name}: {tax}");
+        }
+    }
+
+    /// Two moments and two parameters: the loss is 0, and so are all prices.
+    #[test]
+    fn moments_in_decimals_are_met_exactly() {
+        let source = "set h/h0,h1/; parameter m(h)/h0 3.87764e-05,h1 1.37387e-05/;
+             variables rho,sig,mom(h),loss; equations em(h),obj;
+             em(h).. mom(h)=e=sqr(sig)/(1-sqr(rho))*rho**(ord(h)-1);
+             obj.. loss=e=sum(h,sqr(mom(h)-m(h))); rho.lo=0.001; rho.up=0.999;
+             sig.lo=0.0001; sig.up=1; rho.l=0.86; sig.l=0.05;
+             mom.l(h)=sqr(sig.l)/(1-sqr(rho.l))*rho.l**(ord(h)-1);
+             model cal/all/; option reslim=20; solve cal using nlp min loss;";
+        let Some(s) = solve(source) else { return };
+        assert_eq!(s["model_status"], 2, "{s}");
+        let columns = s["columns"].as_array().unwrap().iter();
+        let rho = columns.zip(levels(&s)).find(|(c, _)| c[0] == "rho");
+        assert!((rho.unwrap().1 - 1.37387 / 3.87764).abs() < 1e-6, "{s}");
     }
 
     /// The last rate stands in one equation only, and that has no price.

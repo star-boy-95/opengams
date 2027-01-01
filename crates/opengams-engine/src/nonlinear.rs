@@ -165,6 +165,8 @@ pub(crate) struct System {
     hand_over: bool,
     /// The place among the equations of an objective in a tiny unit.
     tiny: Option<usize>,
+    /// The point is the end of the exact search, so nothing better follows.
+    settled: bool,
     line: usize,
 }
 
@@ -282,6 +284,7 @@ impl System {
             postponed: false,
             hand_over: false,
             tiny: None,
+            settled: false,
             line: s.line,
         })
     }

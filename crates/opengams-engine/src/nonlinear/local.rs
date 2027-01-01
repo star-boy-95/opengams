@@ -363,6 +363,7 @@ impl System {
         starts.extend(last);
         let mut solved = false;
         let mut unresolved = false;
+        let mut lower = false;
         let mut starts = std::collections::VecDeque::from(starts);
         let mut onward = ONWARD;
         while let Some(start) = starts.pop_front() {
@@ -390,6 +391,7 @@ impl System {
                     self.improved = true;
                     return Ok(Minimum::Better(trial));
                 }
+                lower = true;
                 // On a flat way down a search stops early, where the
                 // equations hold less exactly. Go on from there.
                 if trial.status == 0 && onward > 0 {
@@ -404,6 +406,13 @@ impl System {
             return Ok(Minimum::Rejected(
                 "nonlinear stationary point has a feasible descent or negative curvature",
             ));
+        }
+        // A price can be too small to hold its column in this check, and large
+        // enough to leave no way down. A solver then ends a little off the
+        // bound, at no better point. The sparse proof counts such prices.
+        let open = self.settled && incomplete && !self.elsewhere && !returned && !lower;
+        if open && solved && !unresolved && !(large && !inertia) && self.is_strict(c, at, &face) {
+            return Ok(Minimum::Confirmed);
         }
         if unresolved
             || !solved && (weak || !inertia)
