@@ -895,7 +895,7 @@ fn undefined_free_row(p: &Problem, x: &[f64]) -> bool {
 }
 
 /// How often the built-in solver goes on from a better point than its own.
-const RESTARTS: usize = 2;
+const RESTARTS: usize = 4;
 
 /// The built-in solver, where a program asks for it by name or there is no
 /// other. Its search cannot tell a table it did not balance from one without
@@ -906,10 +906,11 @@ pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
     let steps = p.options.get("iterlim").copied().unwrap_or(100_000.);
     let left = || limit - started.elapsed().as_secs_f64();
     let mut found = crate::auglag::solve(p, s)?;
+    let beats = |y: &Vec<f64>, found: &Solution| crate::auglag::beats(p, s, y, &found.primal);
+    let mut best = None;
     let mut next = p.clone();
     // The last pass only checks the point of the last restart.
-    for pass in 0..=RESTARTS {
-        let beats = |y: &Vec<f64>| crate::auglag::beats(p, s, y, &found.primal);
+    'passes: for pass in 0..=RESTARTS {
         let small = p.cols.len() <= local::DENSE;
         let better = match (found.model_status, found.solve_status) {
             (2, _) => None,
@@ -917,48 +918,86 @@ pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
             _ => break,
         };
         let mut unchecked = None;
-        let better = better.or_else(|| {
+        let mut ways = if let Some(better) = better {
+            vec![better]
+        } else {
             let spent = started.elapsed().as_secs_f64();
-            let found = local::descent(p, s, &found, spent, left());
-            found
-                .map_err(|why| unchecked = Some(why))
-                .ok()?
-                .filter(beats)
-        });
-        // Columns that hardly moved only make the next search longer.
-        let better = better.map(|y| {
-            let moves = y.iter().zip(&found.primal).map(|(a, b)| (a - b).abs());
-            let most = moves.clone().fold(0., f64::max);
-            let kept = moves.map(|d| d <= 1e-2 * most);
-            let calm = kept.zip(y.iter().zip(&found.primal));
-            let calm = calm.map(|(kept, (&a, &b))| if kept { b } else { a });
-            Some(calm.collect()).filter(beats).unwrap_or(y)
-        });
-        let Some(better) = better else {
+            let ways = local::descent(p, s, &found, spent, left());
+            ways.unwrap_or_else(|why| {
+                unchecked = Some(why);
+                Vec::new()
+            })
+        };
+        if ways.is_empty() {
             found.unchecked = unchecked;
             break;
-        };
+        }
         (found.model_status, found.solve_status) = (7, 4);
-        let rest = steps - f64::from(found.iterations);
-        if pass == RESTARTS || rest < 1. || left() <= 0. {
+        if pass == RESTARTS {
             break;
         }
-        for (v, x) in next.cols.iter_mut().zip(better) {
-            v.initial = x;
+        // The nearest points may bring it on by little each time. The last
+        // search begins at the farthest one.
+        if pass + 1 == RESTARTS {
+            ways.reverse();
         }
-        next.options.insert("iterlim".into(), rest);
-        next.options.insert("reslim".into(), left());
-        let mut second = crate::auglag::solve(&next, s)?;
-        second.iterations += found.iterations;
-        if !matches!(second.model_status, 2 | 7) {
+        let mut elsewhere = None;
+        for better in ways {
+            let rest = steps - f64::from(found.iterations);
+            if rest < 1. || left() <= 0. {
+                break 'passes;
+            }
+            // Columns that hardly moved only make the next search longer.
+            let moves = better.iter().zip(&found.primal);
+            let moves = moves.map(|(a, b)| (a - b).abs());
+            let most = moves.clone().fold(0., f64::max);
+            let kept = moves.map(|d| d <= 1e-2 * most);
+            let calm = kept.zip(better.iter().zip(&found.primal));
+            let calm = calm.map(|(kept, (&a, &b))| if kept { b } else { a });
+            let calm = Some(calm.collect()).filter(|y| beats(y, &found));
+            for (v, x) in next.cols.iter_mut().zip(calm.unwrap_or(better)) {
+                v.initial = x;
+            }
+            next.options.insert("iterlim".into(), rest);
+            next.options.insert("reslim".into(), left());
+            let mut second = crate::auglag::solve(&next, s)?;
+            second.iterations += found.iterations;
+            // From a point far down the search can end nowhere.
+            if second.model_status == 2 || second.model_status == 7 && beats(&second.primal, &found)
+            {
+                found = second;
+                continue 'passes;
+            }
             found.iterations = second.iterations;
-            break;
+            if second.model_status == 7 {
+                elsewhere.get_or_insert(second);
+            }
         }
-        found = second;
+        // No search came back with a better point. Then the exact one counts,
+        // and if that does not help either, the next may come back from there.
+        let Some(elsewhere) = elsewhere else {
+            break;
+        };
+        if best.is_none() {
+            found = exact::refined(p, s, found, left());
+            if found.model_status == 2 {
+                break;
+            }
+            best = Some(std::mem::replace(&mut found, elsewhere));
+        } else {
+            found = elsewhere;
+        }
     }
     separable::refute(p, s, &mut found, left());
     if found.model_status != 5 {
-        let found = exact::refined(p, s, found, left());
+        let mut found = exact::refined(p, s, found, left());
+        if let Some(mut best) = best
+            && found.model_status != 2
+            && !beats(&found.primal, &best)
+        {
+            best.iterations = found.iterations;
+            found = best;
+        }
         let found = sharp(p, s, found, || newton::attempt(p, s).solution);
         return Ok(if is_fixed(p) {
             at_bounds(p, s, found)

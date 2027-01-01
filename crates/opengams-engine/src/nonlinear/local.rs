@@ -342,20 +342,30 @@ impl System {
         if x.len() > SMALL && inertia && !self.descent && (large || !weak) {
             return Ok(Minimum::Confirmed);
         }
+        let incomplete = probe.incomplete;
         let mut starts = self.nearby(x);
         if let (Some(last), Some(endpoint)) = (starts.last_mut(), endpoint) {
             *last = endpoint;
         }
         let mut returned = starts.len() == 2 && !descent;
-        if let Some(y) = probe.descent {
-            starts.insert(0, y);
-        }
+        let other_units = probe.other_units;
+        let ways = probe.ways();
+        let last = if other_units {
+            ways.collect()
+        } else {
+            starts.splice(0..0, ways);
+            Vec::new()
+        };
         // It lies exactly in the middle of the other columns. The point
         // that a search beside it finds is easier to confirm.
         starts.extend(joint);
+        // What the usual search finds goes first.
+        starts.extend(last);
         let mut solved = false;
         let mut unresolved = false;
-        for start in starts {
+        let mut starts = std::collections::VecDeque::from(starts);
+        let mut onward = ONWARD;
+        while let Some(start) = starts.pop_front() {
             if self.remaining() == 0. || self.iterations >= self.limit.iterations {
                 returned = false;
                 break;
@@ -364,7 +374,7 @@ impl System {
             solved |= trial.status == 0;
             returned &= trial.status == 0;
             let moved = self.moved(x, &trial.primal);
-            if probe.incomplete && moved {
+            if incomplete && moved {
                 returned &= (target - sign * trial.primal[j]).abs() <= TOL
                     && self.graph.same_nonlinear_inputs(x, &trial.primal)
                     && self.primal(p, &trial.primal).is_ok();
@@ -380,6 +390,12 @@ impl System {
                     self.improved = true;
                     return Ok(Minimum::Better(trial));
                 }
+                // On a flat way down a search stops early, where the
+                // equations hold less exactly. Go on from there.
+                if trial.status == 0 && onward > 0 {
+                    onward -= 1;
+                    starts.push_back(trial.primal);
+                }
             } else if drop + 64. * ulp(target) > TOL && moved {
                 unresolved = true;
             }
@@ -391,7 +407,7 @@ impl System {
         }
         if unresolved
             || !solved && (weak || !inertia)
-            || (probe.incomplete || self.elsewhere || large && !inertia) && !returned
+            || (incomplete || self.elsewhere || large && !inertia) && !returned
         {
             return Ok(Minimum::Rejected(
                 "inconclusive restarts near nonlinear point",
@@ -422,34 +438,47 @@ pub(super) fn reported(p: &Problem, s: &Solve, other: &Solution) -> Candidate {
 /// A better point or none, or why the search is not finished.
 type Found = std::result::Result<Option<Vec<f64>>, &'static str>;
 
-/// A better point than the claimed minimum of another solver, along a
+/// Better points on one way down, the nearest first, or why the search is
+/// not finished.
+type Ways = std::result::Result<Vec<Vec<f64>>, &'static str>;
+
+/// Searches that go on from a better point that is not exact enough.
+const ONWARD: usize = 3;
+
+/// Passes over the equations that correct their prices.
+const PRICES: usize = 5;
+
+/// Better points than the claimed minimum of another solver, along a
 /// direction in which the curvature is negative or zero. An error says
 /// why the search is not finished, so that a saddle may be left.
 /// The solve has already taken the time `spent`.
-pub(super) fn descent(p: &Problem, s: &Solve, claim: &Solution, spent: f64, seconds: f64) -> Found {
+pub(super) fn descent(p: &Problem, s: &Solve, claim: &Solution, spent: f64, seconds: f64) -> Ways {
     let n = p.cols.len();
     if (claim.primal.len(), claim.reduced.len()) != (n, n) || claim.duals.len() != p.rows.len() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let failed = |_| MISSING;
     let mut system = System::new(p, s).map_err(failed)?;
     system.limit.seconds = seconds;
     system.before = spent;
-    let found = system.beside(p, &reported(p, s, claim));
-    if system.remaining() <= 0. && !matches!(found, Ok(Ok(Some(_)))) {
+    let found = system.beside(p, reported(p, s, claim));
+    if system.remaining() <= 0. && !matches!(&found, Ok(Ok(ways)) if !ways.is_empty()) {
         return Err(TIME);
     }
-    found.map_err(failed)?
+    let mut ways = found.map_err(failed)??;
+    ways.retain(|y| crate::auglag::beats(p, s, y, &claim.primal));
+    Ok(ways)
 }
 
 impl System {
-    fn beside(&mut self, p: &Problem, c: &Candidate) -> Result<Found> {
+    fn beside(&mut self, p: &Problem, c: Candidate) -> Result<Ways> {
         let n = p.cols.len();
         let at = self.primal(p, &c.primal)?;
+        let c = &self.priced(c, &at);
         let face = self.face(c, &at);
         if n > FEW && self.is_strict(c, &at, &face) {
             let better = self.briefly(|s| s.jointly(p, c, &at, &face, None));
-            return Ok(Ok(better.unwrap_or(None)));
+            return Ok(Ok(better.unwrap_or(None).into_iter().collect()));
         }
         if n > DENSE {
             return Ok(Err(COLUMNS));
@@ -457,14 +486,16 @@ impl System {
         let mut modes = self.modes(p, c, &at, &face)?;
         modes.lenient = true;
         let probe = self.probe(p, c, &at, &face, &modes)?;
-        if probe.descent.is_some() || modes.endpoint.is_some() {
-            return Ok(Ok(probe.descent.or(modes.endpoint)));
+        let ways = probe.ways().chain(modes.endpoint.take());
+        let ways = ways.collect::<Vec<_>>();
+        if !ways.is_empty() {
+            return Ok(Ok(ways));
         }
         if modes.sampled {
             return Ok(Err("too many equations"));
         }
         if self.is_quadratic(p, c, &at, &face) {
-            return Ok(Ok(None));
+            return Ok(Ok(Vec::new()));
         }
         // Pairs first, and then more columns together.
         let mut all = true;
@@ -481,14 +512,70 @@ impl System {
             };
             let probe = self.probe(p, c, &at, &face, &modes)?;
             if probe.descent.is_some() {
-                return Ok(Ok(probe.descent));
+                return Ok(Ok(probe.ways().collect()));
             }
         }
         let (better, tried) = self.jointly(p, c, &at, &face, Some(&modes))?;
         Ok(match better {
             None if !(all && tried) => Err("too many products of variables"),
-            better => Ok(better),
+            better => Ok(better.into_iter().collect()),
         })
+    }
+
+    /// The built-in solver gives an equation the price 0 if it holds from the
+    /// start. But a column that only the equation ties down fixes its price,
+    /// and without it the equation's curvature is missing.
+    pub(super) fn priced(&self, mut c: Candidate, at: &Primal) -> Candidate {
+        let face = self.face(&c, at);
+        let Some((objective, sign)) = self.problem.objective else {
+            return c;
+        };
+        let inside = |j: usize| {
+            let (lo, up) = (self.problem.lower[j], self.problem.upper[j]);
+            let edge = 1e-7 * face.scale[j];
+            !face.pinned[j] && c.primal[j] - lo > edge && up - c.primal[j] > edge
+        };
+        let inside: Vec<_> = (0..c.primal.len()).map(inside).collect();
+        // It reports the slope of such a column as a reduced cost.
+        for (j, _) in inside.iter().enumerate().filter(|(_, inside)| **inside) {
+            (c.lower_dual[j], c.upper_dual[j]) = (0., 0.);
+        }
+        let mut rows = vec![Vec::new(); at.values.len()];
+        let duals = c.upper_dual.iter().zip(&c.lower_dual);
+        let mut slopes: Vec<_> = duals.map(|(up, lo)| up - lo).collect();
+        slopes[objective] += sign;
+        for (&[i, j], &g) in self.problem.jacobian.iter().zip(&at.jac) {
+            rows[i as usize].push((j as usize, g));
+            slopes[j as usize] += g * c.multipliers[i as usize];
+        }
+        let missing = |(i, _): &(usize, _)| face.equal[*i] && c.multipliers[*i] == 0.;
+        let missing: Vec<_> = rows.iter().enumerate().filter(missing).collect();
+        for _ in 0..PRICES {
+            let mut changed = false;
+            for &(i, row) in &missing {
+                let weight = |&(j, g): &(usize, f64)| (g * face.scale[j]).abs();
+                let free = row.iter().filter(|(j, _)| inside[*j]);
+                let Some(&(j, g)) = free.max_by(|a, b| weight(a).total_cmp(&weight(b))) else {
+                    continue;
+                };
+                let price = -slopes[j] / g;
+                let moved = |&(k, g): &(usize, f64)| slopes[k] + g * price;
+                let before = row.iter().map(|&(k, _)| slopes[k].abs() * face.scale[k]);
+                let after = row.iter().map(|e| moved(e).abs() * face.scale[e.0]);
+                if !price.is_normal() || after.sum::<f64>() > 0.5 * before.sum::<f64>() {
+                    continue;
+                }
+                for &(k, g) in row {
+                    slopes[k] += g * price;
+                }
+                c.multipliers[i] += price;
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+        c
     }
 
     /// Whether only the objective is nonlinear, and its curvature is the same

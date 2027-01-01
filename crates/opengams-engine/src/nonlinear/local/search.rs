@@ -4,13 +4,31 @@ use super::geometry::{Modes, add_to, dot};
 use super::restore::{Care, Path};
 use super::{Candidate, Diagnostic, Face, Primal, Problem, Result, System, TOL, ulp};
 use opengams_native::dense;
+use std::f64::consts::SQRT_2;
+
+/// Rounds in which a unit can follow from that of another column.
+const UNITS: usize = 3;
+/// Common steps of all columns that show how far a row moves.
+const PATTERNS: usize = 3;
 
 #[derive(Default)]
 pub(super) struct Probe {
     pub descent: Option<Vec<f64>>,
+    /// The first point on the way there that is clearly better. A search from
+    /// far down can end at another optimum, or nowhere.
+    pub near: Option<Vec<f64>>,
+    /// Only other units of the columns showed the way.
+    pub other_units: bool,
     pub incomplete: bool,
     /// The way back to the equations failed in some direction.
     stuck: bool,
+}
+
+impl Probe {
+    /// The better points, the nearest first.
+    pub fn ways(self) -> impl Iterator<Item = Vec<f64>> {
+        self.near.into_iter().chain(self.descent)
+    }
 }
 
 fn mix(directions: &[Vec<f64>], weights: impl Iterator<Item = f64>) -> Vec<f64> {
@@ -142,60 +160,142 @@ impl System {
         let mut probe = self.probe_with(p, c, at, face, modes, Care::Ordinary)?;
         if probe.stuck && probe.descent.is_none() {
             let again = self.probe_with(p, c, at, face, modes, Care::Parallel);
-            probe.descent = again.ok().and_then(|found| found.descent);
+            if let Ok(again) = again {
+                (probe.near, probe.descent) = (again.near, again.descent);
+            }
             self.time_left()?;
         }
         if probe.descent.is_none()
-            && let Some(face) = self.in_units_of_rows(at, face)
+            && let Some(face) = self.in_units_of_rows(c, at, face)
         {
-            let mut found = self.probe_with(p, c, at, &face, modes, Care::Ordinary);
-            // A price that is wrong by 1 per million of a column looks small,
-            // but can hide a curvature. So the directions that seem to lead
-            // up are followed as well, as far as they gain a clear amount.
-            if !matches!(
-                &found,
-                Ok(Probe {
-                    descent: Some(_),
-                    ..
-                })
-            ) && modes.positive.len() <= 32
-            {
-                let upward = Modes {
-                    flat: modes.positive.iter().map(|m| m.vector.clone()).collect(),
-                    lenient: true,
-                    ..Default::default()
-                };
-                found = self.probe_with(p, c, at, &face, &upward, Care::Ordinary);
-                if let (Ok(probe), Some((j, sign))) = (&mut found, self.problem.objective) {
-                    let start = sign * c.primal[j];
-                    probe
-                        .descent
-                        .take_if(|y| start - sign * y[j] <= 1e-6 * start.abs().max(1.));
-                }
+            // The steps begin at the length of the direction, so far from the
+            // units of these columns they end too early.
+            let whole = |v: &[f64]| {
+                let parts = v.iter().zip(&face.scale).map(|(v, unit)| (v / unit).abs());
+                let most = parts.fold(0., f64::max);
+                let length = if most > 0. { 1. / most } else { 1. };
+                v.iter().map(|v| v * length).collect()
+            };
+            let found = self
+                .probe_in(p, c, at, &face, modes, |v| v.to_vec())
+                .or_else(|| self.probe_in(p, c, at, &face, modes, whole));
+            if let Some(found) = found {
+                (probe.near, probe.descent) = (found.near, found.descent);
+                probe.other_units = true;
             }
-            probe.descent = found.ok().and_then(|found| found.descent);
             self.time_left()?;
         }
         Ok(probe)
     }
 
-    /// A free column at 0 does not show its unit. In `y/1e6 =e= sqr(x)` a
-    /// step of 1 is nothing for `y`, so the way back to the equations would
-    /// move `x`, and undo the step that is tried. There the row shows the unit.
-    fn in_units_of_rows(&self, at: &Primal, face: &Face) -> Option<Face> {
-        let p = &self.problem;
-        let mut slope = vec![0_f64; face.scale.len()];
-        for (&[_, j], v) in p.jacobian.iter().zip(&at.jac) {
-            slope[j as usize] = slope[j as usize].max(v.abs());
+    /// A descent in the units of the rows, along directions of the given length.
+    fn probe_in(
+        &mut self,
+        p: &Problem,
+        c: &Candidate,
+        at: &Primal,
+        face: &Face,
+        modes: &Modes,
+        length: impl Fn(&[f64]) -> Vec<f64>,
+    ) -> Option<Probe> {
+        let flat = Modes {
+            flat: modes.flat.iter().map(|v| length(v)).collect(),
+            ..modes.clone()
+        };
+        let found = self.probe_with(p, c, at, face, &flat, Care::Ordinary);
+        if let Ok(found) = found
+            && found.descent.is_some()
+        {
+            return Some(found);
         }
+        // A price that is wrong by 1 per million of a column looks small, but
+        // can hide a curvature. So the directions that seem to lead up are
+        // followed as well, as far as they gain a clear amount.
+        if modes.positive.len() > 32 {
+            return None;
+        }
+        let upward = Modes {
+            flat: modes.positive.iter().map(|m| length(&m.vector)).collect(),
+            lenient: true,
+            // Without mixtures, which would take long.
+            sampled: true,
+            ..Default::default()
+        };
+        let found = self.probe_with(p, c, at, face, &upward, Care::Ordinary);
+        let (j, sign) = self.problem.objective?;
+        let start = sign * c.primal[j];
+        let least = 1e-6 * start.abs().max(1.);
+        let mut found = found.ok()?;
+        let clear = |y: &Vec<f64>| start - sign * y[j] > least;
+        found.near = found.near.filter(clear);
+        found.descent.as_ref().is_some_and(clear).then_some(found)
+    }
+
+    /// A column near 0 does not show its unit, and very wide bounds do not
+    /// either. In `y =e= 1e6*sqr(x)` a step of 1 is nothing for `y`, so the way
+    /// back to the equations would move `x`, and undo the step that is tried.
+    /// The unit is how far `y` has to go when the other columns of its
+    /// equation move by theirs, however the equation is written.
+    fn in_units_of_rows(&mut self, c: &Candidate, at: &Primal, face: &Face) -> Option<Face> {
+        let n = face.scale.len();
+        let x = &c.primal;
+        let objective = self.problem.objective.map(|(j, _)| j);
         let mut scale = face.scale.clone();
+        // The steps of the other columns grow up to their bounds.
+        let bounds = self.problem.lower.iter().zip(&self.problem.upper);
+        let mut steps: Vec<_> = bounds
+            .zip(&scale)
+            .map(|((lo, up), unit)| {
+                let span = (up - lo) / 2.;
+                if span.is_finite() {
+                    span.clamp(0., 1e12)
+                } else {
+                    *unit
+                }
+            })
+            .collect();
         let mut changed = false;
-        for (j, unit) in scale.iter_mut().enumerate() {
-            let free = !p.lower[j].is_finite() || !p.upper[j].is_finite();
-            if free && slope[j] > 0. && *unit * slope[j] < 1e-2 {
-                *unit = (1. / slope[j]).min(1e12);
-                changed = true;
+        // A unit can depend on that of another such column.
+        for _ in 0..UNITS {
+            let mut most = vec![0_f64; n];
+            for turn in 0..PATTERNS {
+                let part = |j: usize| {
+                    let angle = (turn * n + j + 1) as f64 * SQRT_2;
+                    angle.sin().signum() * (0.5 + 0.5 * angle.fract())
+                };
+                let mut y: Vec<_> = (0..n).map(|j| x[j] + part(j) * steps[j]).collect();
+                self.clip(&mut y);
+                let mut slopes = vec![0.; at.jac.len()];
+                let Ok(values) = self.residuals(&y) else {
+                    continue;
+                };
+                if !self.graph.jacobian(&y, &mut slopes) {
+                    continue;
+                }
+                for (k, &[i, j]) in self.problem.jacobian.iter().enumerate() {
+                    let (i, j, g) = (i as usize, j as usize, at.jac[k]);
+                    let linear = g != 0. && (slopes[k] - g).abs() <= 1e-9 * g.abs();
+                    if linear && face.equal[i] && !face.pinned[j] && Some(j) != objective {
+                        let others = values[i] - at.values[i] - g * (y[j] - x[j]);
+                        most[j] = most[j].max((others / g).abs());
+                    }
+                }
             }
+            let mut again = false;
+            for (j, (unit, most)) in scale.iter_mut().zip(most).enumerate() {
+                let span = self.problem.upper[j] - self.problem.lower[j];
+                let wanted = most.min(span / 2.).min(1e12);
+                let apart = wanted > 100. * *unit || wanted < 0.01 * *unit;
+                if wanted.is_normal() && apart && x[j].abs() <= 0.01 * wanted {
+                    *unit = wanted;
+                    steps[j] = wanted;
+                    again = true;
+                }
+            }
+            if !again {
+                break;
+            }
+            changed = true;
         }
         changed.then(|| Face {
             scale,
@@ -270,6 +370,7 @@ impl System {
                     let mut previous = start + allowance;
                     let mut valley = None;
                     let mut best = None;
+                    let mut near = None;
                     for power in -20..=20 {
                         let Some(y) = attempt(self, side * 2f64.powi(power), path)? else {
                             break;
@@ -287,6 +388,9 @@ impl System {
                             best = Some(y.clone());
                         }
                         previous = previous.min(value);
+                        if power >= 4 && near.is_none() {
+                            near.clone_from(&best);
+                        }
                         if power == 20
                             || power >= 4
                                 && (best.is_some() && start - value > clear
@@ -309,6 +413,7 @@ impl System {
                         }
                     }
                     if best.is_some() {
+                        result.near = near.filter(|near| Some(near) != best.as_ref());
                         result.descent = best;
                         return Ok(result);
                     }
@@ -375,6 +480,92 @@ mod tests {
              option nlp=ipopt; model m/all/; solve m using nlp min z;",
         );
         assert!((model, solve) != (2, 1) || z < -0.3, "{z}");
+    }
+
+    #[test]
+    fn the_form_of_an_equation_does_not_hide_a_descent() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        let (model, solve, z) = solved(
+            "variables z,a,b,y; equations o,e;
+             o.. z=e=5*power(a/1e6,3)+0.9*power(y/1e6,3)+5.7*sqr(y/1e6)-(a/1e6)*(y/1e6)/3;
+             e.. y=e=1e6*(-0.03*(a/1e6)*(b/1e6)+0.02*sqr(b/1e6)+8/3*power(a/1e6,3));
+             a.lo=-1e6; a.up=2e6; a.l=3e5; b.lo=-1e6; b.up=2e6; b.l=3e5;
+             option nlp=ipopt; model m/all/; solve m using nlp min z;",
+        );
+        assert!((model, solve) != (2, 1) || z < -0.3, "{z}");
+        // The bounds say more about the unit of x than its level of 0.
+        for row in ["y/1e9 =e= sqr(x/1e9)", "y =e= 1e9*sqr(x/1e9)"] {
+            let (model, solve, z) = solved(&format!(
+                "variables z,x,y; equations o,e;
+                 o.. z =e= (y/1e9)*(x/1e9); e.. {row};
+                 x.lo=-1e9; x.up=2e9; option nlp=auglag;
+                 model m/all/; solve m using nlp min z;"
+            ));
+            assert!((model, solve) != (2, 1) || z < -0.99, "{row}: {z}");
+        }
+    }
+
+    #[test]
+    fn a_missing_price_does_not_hide_a_saddle() {
+        // The price of e is 2e-6, and then x bends down.
+        for (more, bounds) in [("", ""), ("- x*w", "w.lo=-1000; w.up=1000;")] {
+            let (model, solve, z) = solved(&format!(
+                "variables z,x,w,y; equations o,e;
+                 o.. z =e= 2*sqr(x) + sqr(w) - 2*y/1e6 {more};
+                 e.. y =e= 1e6*(5*sqr(x) - 3*sqr(w)); {bounds}
+                 option nlp=auglag; model m/all/; solve m using nlp min z;"
+            ));
+            assert!((model, solve) != (2, 1), "{more}: {z}");
+        }
+    }
+
+    #[test]
+    fn the_nearest_better_point_is_tried_first() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        // From the point far down the search does not come back to a minimum.
+        for (source, best) in [
+            (
+                "variables z,x0,x1,y0;
+                 equations o,ey0;
+                 o..z=e=0+1.0*((-1.6666666666666667)*(y0/1000000.0)*(x1/1.0)+(2.0)*power(y0/1000000.0,2)+(-0.02)*power(x1/1.0,3));
+                 ey0..y0/1000000.0=e=(0.6666666666666666)*power(x0/1.0,3);
+                 x0.lo=-1.0;
+                 x0.up=2.0;
+                 x1.lo=-1000.0;
+                 x1.up=1000.0;
+                 y0.up=2000000.0;
+                 x0.l=0.0;
+                 x1.l=0.0;
+                 option reslim=3;
+                 model m/all/;
+                 solve m using nlp min z;",
+                -20003325.3,
+            ),
+            (
+                "variables z,x0,x1,y0,y1;
+                 equations o,ey0,ey1;
+                 o..z=e=0+1.0*((1.0)*power(y1/1000.0,4)+(1.0)*(x1/1000.0)*(y1/1000.0)+(-0.9)*power(y1/1000.0,3)+(-2.0)*(y1/1000.0));
+                 ey0..y0=e=1000000.0*((1.3333333333333333)*(x1/1000.0)*(x0/0.001));
+                 ey1..y1=e=1000.0*((-0.3)*(x1/1000.0)*(x0/0.001)+(-0.6)*(x0/0.001)*(y0/1000000.0)*(x1/1000.0)+(0.01)*(x0/0.001)*(y0/1000000.0)*(x1/1000.0));
+                 x1.lo=-1000.0;
+                 x1.up=2000.0;
+                 y0.up=500000.0;
+                 x0.l=0.0;
+                 x1.l=0.0;
+                 option reslim=3;
+                 model m/all/;
+                 solve m using nlp min z;",
+                -0.0858254735,
+            ),
+        ] {
+            let (model, solve, z) = solved(source);
+            assert_eq!((model, solve), (2, 1), "{z}");
+            assert!((z - best).abs() < 1e-7 * best.abs(), "{z}");
+        }
     }
 
     #[test]

@@ -175,6 +175,7 @@ impl Search<'_> {
         } else {
             left
         };
+        let c = session.priced(c, &at);
         // The built-in solver already checked stationarity. At the
         // iteration boundary still require the independent feasibility
         // and coefficient audit above, but do not launch more solves.
