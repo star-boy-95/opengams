@@ -76,16 +76,28 @@ fn number(q: &Q) -> Result<f64> {
 
 impl<'a> Model<'a> {
     fn new(p: &'a Problem, s: &Solve, bounds: Vec<(f64, f64)>) -> Result<Self> {
-        let mut polys = Vec::with_capacity(p.rows.len());
+        // Build the column bounds slice once (O(N)) rather than per row (O(M*N)).
+        let cols: Vec<_> = bounds
+            .iter()
+            .map(|&(lo, up)| crate::generate::Column {
+                lo,
+                up,
+                ..crate::generate::Column::default()
+            })
+            .collect();
+        let mut polys: Vec<Option<Poly>> = vec![None; p.rows.len()];
         let mut reading = Reading::Exact;
-        for r in &p.rows {
-            polys.push(if r.sense == "n" {
-                None
-            } else {
-                let (poly, found) = Poly::read(p, r, &bounds)?;
+        // Read nonlinear rows first so unsupported operations bail out in O(1)
+        // before scanning thousands of linear rows.
+        for nonlinear in [true, false] {
+            for (i, r) in p.rows.iter().enumerate() {
+                if r.sense == "n" || r.affine.is_none() != nonlinear {
+                    continue;
+                }
+                let (poly, found) = Poly::read(p, r, &bounds, &cols)?;
                 reading = reading.max(found);
-                Some(poly)
-            });
+                polys[i] = Some(poly);
+            }
         }
         let sign = if s.maximize { -1. } else { 1. };
         let mut uses = polys
@@ -166,10 +178,10 @@ impl<'a> Model<'a> {
         &self.p.rows[row].name
     }
 
-    /// The conic model, and the place of every constraint in it. Columns
-    /// keep their numbers: one without a use costs nothing and stays at a
-    /// bound or at zero.
-    fn compile(&self, clock: &Clock) -> Result<(Conic, Vec<Place>)> {
+    /// The conic model, the place of every constraint in it, and any power-of-two
+    /// scaling applied to a tiny objective. Columns keep their numbers: one
+    /// without a use costs nothing and stays at a bound or at zero.
+    fn compile(&self, clock: &Clock) -> Result<(Conic, Vec<Place>, f64)> {
         let n = self.bounds.len();
         let mut out = Conic {
             cost: vec![0.; n],
@@ -190,6 +202,34 @@ impl<'a> Model<'a> {
         for (&j, c) in &self.objective.linear {
             out.cost[j] = number(c)?;
         }
+        // Scale a tiny objective by an exact power of two so Clarabel's
+        // absolute gap tolerance (1e-10) does not stop far from the optimum.
+        // Dual prices are divided back by `obj_scale` before rational verification.
+        let obj_max = out
+            .quadratic
+            .iter()
+            .map(|&(_, v)| v.abs())
+            .chain(out.cost.iter().map(|v| v.abs()))
+            .fold(0f64, f64::max);
+        let obj_scale = if obj_max > 0. && obj_max < 1e-3 {
+            let exp = (-obj_max.log2().ceil() as i32).clamp(1, 100);
+            let factor = 2f64.powi(exp);
+            let fits = out.quadratic.iter().all(|&(_, v)| (v * factor).is_finite())
+                && out.cost.iter().all(|&v| (v * factor).is_finite());
+            if fits {
+                for (_, v) in &mut out.quadratic {
+                    *v *= factor;
+                }
+                for v in &mut out.cost {
+                    *v *= factor;
+                }
+                factor
+            } else {
+                1.
+            }
+        } else {
+            1.
+        };
         let entries = |q: &Poly| -> Result<Vec<(usize, f64)>> {
             q.linear.iter().map(|(&j, c)| Ok((j, number(c)?))).collect()
         };
@@ -286,11 +326,11 @@ impl<'a> Model<'a> {
             .into_iter()
             .collect::<Option<_>>()
             .ok_or_else(|| refused("Clarabel lost a constraint".into()))?;
-        Ok((out, places))
+        Ok((out, places, obj_scale))
     }
 
     /// The multiplier of every constraint, in the units of the model.
-    fn prices(&self, places: &[Place], z: &[f64]) -> Vec<f64> {
+    fn prices(&self, places: &[Place], z: &[f64], obj_scale: f64) -> Vec<f64> {
         self.constraints
             .iter()
             .zip(places)
@@ -298,7 +338,7 @@ impl<'a> Model<'a> {
                 let u = match at.cone {
                     None => z[at.first],
                     Some(scale) => (z[at.first] + z[at.first + 1]) / scale,
-                };
+                } / obj_scale;
                 if c.equality { u } else { u.max(0.) }
             })
             .collect()
@@ -444,7 +484,7 @@ pub(crate) fn linear(p: &Problem, s: &Solve) -> Result<Solution> {
         return Ok(verdict(4, 1, BOUNDS.into()));
     };
     let m = Model::new(p, s, bounds)?;
-    let (conic, places) = m.compile(&clock)?;
+    let (conic, places, obj_scale) = m.compile(&clock)?;
     let found = conic
         .solve(&limits(p, &clock))
         .map_err(|why| Diagnostic::gap(s.line, why))?;
@@ -466,7 +506,7 @@ pub(crate) fn linear(p: &Problem, s: &Solve) -> Result<Solution> {
         return Ok(out);
     };
     if ms == 1 {
-        let prices = m.prices(&places, &found.prices);
+        let prices = m.prices(&places, &found.prices, obj_scale);
         let Some((duals, reduced)) = m.marginals(&x, &prices) else {
             (out.model_status, out.solve_status) = (12, 4);
             return Ok(out);
@@ -478,6 +518,177 @@ pub(crate) fn linear(p: &Problem, s: &Solve) -> Result<Solution> {
     Ok(out)
 }
 
+/// Every column referenced in a row (including cancelled columns in `expression`).
+fn row_columns(r: &crate::generate::Row) -> Vec<usize> {
+    let mut cols = Vec::new();
+    for j in r.columns() {
+        cols.push(j);
+    }
+    for step in &r.expression {
+        if let crate::algebra::Step::Column(j) = *step {
+            cols.push(j);
+        }
+    }
+    cols.sort_unstable();
+    cols.dedup();
+    cols
+}
+
+/// Remap column indices of a row into a connected subproblem.
+fn remap_row(r: &crate::generate::Row, col_map: &[usize]) -> crate::generate::Row {
+    let remap_steps = |steps: &[crate::algebra::Step]| -> Vec<crate::algebra::Step> {
+        steps
+            .iter()
+            .map(|&step| match step {
+                crate::algebra::Step::Column(j) => crate::algebra::Step::Column(col_map[j]),
+                other => other,
+            })
+            .collect()
+    };
+    let affine = r.affine.as_ref().map(|a| {
+        let mut out = crate::algebra::Affine::default();
+        out.constant = a.constant;
+        for (j, v) in a.ordered() {
+            out = out.add(crate::algebra::Affine::column(col_map[j]).scaled(v), false);
+        }
+        out
+    });
+    crate::generate::Row {
+        expression: remap_steps(&r.expression),
+        folded: remap_steps(&r.folded),
+        affine,
+        pair: r.pair.map(|j| col_map[j]),
+        ..r.clone()
+    }
+}
+
+/// A QCP can bundle two independent blocks (such as primal and dual SVM
+/// formulations in the same `Model / all /`), where only one block contains
+/// the objective and the inactive block has a quadratic equality that is
+/// already satisfied at its initial values or at zero.
+///
+/// Separate the connected component of column 0 only when a verified feasible
+/// point exists for every inactive column and row.
+struct Split {
+    sub: Problem,
+    active_cols: Vec<usize>,
+    active_rows: Vec<usize>,
+    inactive_point: Vec<f64>,
+    inactive_rows: Vec<usize>,
+}
+
+fn separate_connected(p: &Problem) -> Option<Split> {
+    let n = p.cols.len();
+    let m = p.rows.len();
+    if n <= 1 || m <= 1 {
+        return None;
+    }
+    let mut adj = vec![Vec::<usize>::new(); n + m];
+    let mut row_cols = Vec::with_capacity(m);
+    for (i, r) in p.rows.iter().enumerate() {
+        let cols = row_columns(r);
+        if r.sense != "n" {
+            for &j in &cols {
+                adj[n + i].push(j);
+                adj[j].push(n + i);
+            }
+        }
+        row_cols.push(cols);
+    }
+    let mut seen = vec![false; n + m];
+    let mut stack = vec![0usize];
+    while let Some(node) = stack.pop() {
+        if !std::mem::replace(&mut seen[node], true) {
+            stack.extend(&adj[node]);
+        }
+    }
+    let (active_col, active_row) = seen.split_at(n);
+    let mut inactive_rows = Vec::new();
+    let mut inactive_nonlinear = false;
+    for (i, r) in p.rows.iter().enumerate() {
+        if r.sense != "n" && !active_row[i] {
+            inactive_rows.push(i);
+            inactive_nonlinear |= r.affine.is_none();
+        }
+    }
+    if inactive_rows.is_empty() || (!inactive_nonlinear && inactive_rows.len() <= 200) {
+        return None;
+    }
+    // Check whether initial values or zero satisfy all inactive bounds and rows.
+    let fits = |x: &[f64]| -> bool {
+        let bounds_ok = p
+            .cols
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| !active_col[*j])
+            .all(|(j, v)| v.lo <= x[j] && x[j] <= v.up);
+        if !bounds_ok {
+            return false;
+        }
+        p.rows.iter().enumerate().all(|(i, r)| {
+            if active_row[i] {
+                return true;
+            }
+            if r.sense == "n" {
+                return row_cols[i].iter().any(|&j| active_col[j]) || r.evaluate(x).is_some();
+            }
+            r.residual(x).is_ok_and(|v| match r.sense {
+                "e" => v.abs() <= 1e-9,
+                "l" => v <= 1e-9,
+                "g" => v >= -1e-9,
+                _ => true,
+            })
+        })
+    };
+    let mut initial: Vec<f64> = p.cols.iter().map(|c| c.initial).collect();
+    for (j, v) in p.cols.iter().enumerate() {
+        if active_col[j] {
+            initial[j] = 0f64.clamp(v.lo, v.up);
+        }
+    }
+    let inactive_point = if fits(&initial) {
+        initial
+    } else {
+        let zero: Vec<f64> = p.cols.iter().map(|c| 0f64.clamp(c.lo, c.up)).collect();
+        if fits(&zero) {
+            zero
+        } else {
+            return None;
+        }
+    };
+    // Build the reduced active subproblem with column 0 staying at index 0.
+    let mut active_cols = Vec::new();
+    let mut col_map = vec![usize::MAX; n];
+    for j in 0..n {
+        if active_col[j] {
+            col_map[j] = active_cols.len();
+            active_cols.push(j);
+        }
+    }
+    let mut active_rows = Vec::new();
+    let mut sub_rows = Vec::new();
+    for (i, r) in p.rows.iter().enumerate() {
+        if active_row[i] || (r.sense == "n" && row_cols[i].iter().all(|&j| active_col[j])) {
+            active_rows.push(i);
+            sub_rows.push(remap_row(r, &col_map));
+        }
+    }
+    let sub = Problem {
+        cols: active_cols.iter().map(|&j| p.cols[j].clone()).collect(),
+        rows: sub_rows,
+        options: p.options.clone(),
+        omitted: p.omitted.clone(),
+        ..Problem::default()
+    };
+    Some(Split {
+        sub,
+        active_cols,
+        active_rows,
+        inactive_point,
+        inactive_rows,
+    })
+}
+
 pub(crate) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
     if !opengams_native::precise::available() {
         return Err(Diagnostic::missing(
@@ -485,12 +696,102 @@ pub(crate) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
             "the checks of a quadratic solution need system MPFR",
         ));
     }
-    let clock = clock(p);
     let Some(bounds) = limits_of(p, s)? else {
         return Ok(verdict(4, 1, BOUNDS.into()));
     };
+    if let Some(split) = separate_connected(p) {
+        let sub_out = solve_connected(&split.sub, s)?;
+        if sub_out.model_status == 4 {
+            return Ok(sub_out);
+        }
+        if sub_out.model_status == 3 {
+            // Confirm the inactive feasible point as written before reporting unbounded.
+            let inactive_only = Problem {
+                cols: p.cols.clone(),
+                rows: split
+                    .inactive_rows
+                    .iter()
+                    .map(|&i| p.rows[i].clone())
+                    .collect(),
+                options: p.options.clone(),
+                omitted: p.omitted.clone(),
+                ..Problem::default()
+            };
+            if decided(crate::nonlinear::as_written(
+                &inactive_only,
+                s,
+                &split.inactive_point,
+            ))? == Some(true)
+            {
+                return Ok(sub_out);
+            }
+            let mut doubted = verdict(7, 4, sub_out.message);
+            doubted.iterations = sub_out.iterations;
+            doubt(&mut doubted.message, 3);
+            return Ok(doubted);
+        }
+        let mut out = Solution {
+            solver: sub_out.solver,
+            model_status: sub_out.model_status,
+            solve_status: sub_out.solve_status,
+            message: sub_out.message,
+            objective: sub_out.objective,
+            iterations: sub_out.iterations,
+            ..Solution::default()
+        };
+        if !sub_out.primal.is_empty() {
+            let mut primal = split.inactive_point;
+            for (&orig_j, &val) in split.active_cols.iter().zip(&sub_out.primal) {
+                primal[orig_j] = val;
+            }
+            if !sub_out.duals.is_empty() {
+                let mut duals = vec![0.; p.rows.len()];
+                for (&orig_i, &val) in split.active_rows.iter().zip(&sub_out.duals) {
+                    duals[orig_i] = val;
+                }
+                out.duals = duals;
+            }
+            if !sub_out.reduced.is_empty() {
+                let mut reduced = vec![0.; p.cols.len()];
+                for (&orig_j, &val) in split.active_cols.iter().zip(&sub_out.reduced) {
+                    reduced[orig_j] = val;
+                }
+                out.reduced = reduced;
+            }
+            out.levels = crate::nonlinear::levels(p, &primal);
+            out.primal = primal;
+            let agrees = decided(crate::nonlinear::as_written(p, s, &out.primal))?;
+            if out.model_status == 2
+                && (agrees != Some(true) || !crate::proof::quadratic::supports(p, &out))
+            {
+                (out.model_status, out.solve_status) = (7, 4);
+                out.message += "; the equations as written do not confirm the point";
+            }
+        }
+        return Ok(out);
+    }
+    solve_with_bounds(p, s, bounds)
+}
+
+/// Try Clarabel automatically for a large QCP. Returns `Some(solution)` only
+/// when Clarabel proves the model convex and confirms optimality with full
+/// exact rational verification; returns `None` otherwise so IPOPT takes over.
+pub(crate) fn try_auto(p: &Problem, s: &Solve) -> Option<Solution> {
+    let sol = solve(p, s).ok()?;
+    (sol.model_status == 2 && sol.solve_status == 1).then_some(sol)
+}
+
+fn solve_connected(p: &Problem, s: &Solve) -> Result<Solution> {
+    let Some(bounds) = limits_of(p, s)? else {
+        return Ok(verdict(4, 1, BOUNDS.into()));
+    };
+    solve_with_bounds(p, s, bounds)
+}
+
+fn solve_with_bounds(p: &Problem, s: &Solve, bounds: Vec<(f64, f64)>) -> Result<Solution> {
+    let clock = clock(p);
     let m = Model::new(p, s, bounds)?;
-    let (conic, places) = m.compile(&clock)?;
+    let (conic, places, obj_scale) = m.compile(&clock)?;
     let gap = |why| Diagnostic::gap(s.line, why);
     let found = conic.solve(&limits(p, &clock)).map_err(gap)?;
     let status = status_of(p, &m, &found);
@@ -504,7 +805,7 @@ pub(crate) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
                 End::Iterations => (7, 2),
                 _ => (7, 3),
             };
-            let prices = m.prices(&places, &found.prices);
+            let prices = m.prices(&places, &found.prices, obj_scale);
             let mut out = verdict(ms, ss, status);
             if ms == 2 {
                 if let Some(why) = m.refuted(&x, &prices, s, &clock) {
@@ -522,7 +823,7 @@ pub(crate) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
         }
         End::Infeasible => {
             let proven = m.reading < Reading::Rounded
-                && m.empty(&m.prices(&places, &found.prices), s, &clock);
+                && m.empty(&m.prices(&places, &found.prices, obj_scale), s, &clock);
             let (ms, ss) = if proven { (4, 1) } else { (7, 4) };
             let mut out = verdict(ms, ss, status);
             if !proven {
@@ -546,7 +847,11 @@ pub(crate) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
                 {
                     (3, 1)
                 }
-                End::Infeasible if m.empty(&m.prices(&places, &start.prices), s, &clock) => (4, 1),
+                End::Infeasible
+                    if m.empty(&m.prices(&places, &start.prices, obj_scale), s, &clock) =>
+                {
+                    (4, 1)
+                }
                 _ => (7, 4),
             };
             let mut out = verdict(ms, ss, status);

@@ -87,10 +87,14 @@ impl Model<'_> {
     /// A lower bound of the objective over all feasible points.
     fn bound(&self, objective: &Poly, x: &[f64], prices: &[f64], clock: &Clock) -> Option<Q> {
         let e = self.expand(objective, x, prices)?;
+        self.bound_from(&e, x, clock)
+    }
+
+    fn bound_from(&self, e: &Expansion, x: &[f64], clock: &Clock) -> Option<Q> {
         // d'Hd/2 >= d'Hw - w'Hw/2 holds for every w. The best one cancels
         // the slopes that no bound can hold.
         let step = e.completion(clock)?;
-        let mut bound = e.value;
+        let mut bound = e.value.clone();
         let mut twice = Q::zero();
         for (j, (g, &(lo, up))) in e.slopes.iter().zip(&self.bounds).enumerate() {
             let mut slope = g.clone();
@@ -126,6 +130,255 @@ impl Model<'_> {
             bound -= slope.abs() * Q::from_integer(1_000_000_000.into());
         }
         Some(bound - twice / Q::from_integer(2.into()))
+    }
+
+    /// Fast dual-feasible price repair for open-sided linear columns.
+    /// First clamps prices for 1-constraint slack columns (e.g. delta(i) >= 0)
+    /// so their slope points to the finite bound in exact rational arithmetic,
+    /// then projects any remaining open-side uncurved columns via a small dense
+    /// normal system over constraints with interior price room.
+    fn repair_open_sides(
+        &self,
+        objective: &Poly,
+        x: &[f64],
+        prices: &[f64],
+        e: &Expansion,
+    ) -> Option<Vec<f64>> {
+        let n = self.bounds.len();
+        let m = self.constraints.len();
+        // Count how many constraints reference each column (linearly or quadratically).
+        // Track the unique constraint index when count == 1 and the occurrence is linear.
+        let mut count = vec![0u32; n];
+        let mut single = vec![usize::MAX; n];
+        let mut curved_col = vec![false; n];
+        for &[i, j] in objective.quadratic.keys() {
+            curved_col[i] = true;
+            curved_col[j] = true;
+        }
+        for (idx, c) in self.constraints.iter().enumerate() {
+            for &j in c.poly.linear.keys() {
+                count[j] = count[j].saturating_add(1);
+                if count[j] == 1 {
+                    single[j] = idx;
+                }
+            }
+            for &[i, j] in c.poly.quadratic.keys() {
+                curved_col[i] = true;
+                curved_col[j] = true;
+                count[i] = count[i].saturating_add(2);
+                count[j] = count[j].saturating_add(2);
+            }
+        }
+        let mut p_lo: Vec<f64> = self
+            .constraints
+            .iter()
+            .map(|c| if c.equality { f64::NEG_INFINITY } else { 0. })
+            .collect();
+        let mut p_hi = vec![f64::INFINITY; m];
+        let mut clamped_col = vec![false; n];
+        let zero = Q::zero();
+        for (j, &(lo, up)) in self.bounds.iter().enumerate() {
+            if lo == up
+                || (lo.is_finite() && up.is_finite())
+                || curved_col[j]
+                || e.curvature.contains_key(&j)
+                || count[j] != 1
+            {
+                continue;
+            }
+            let i = single[j];
+            let Some(a) = self.constraints[i].poly.linear.get(&j) else {
+                continue;
+            };
+            if a.is_zero() {
+                continue;
+            }
+            let c_j = objective.linear.get(&j).unwrap_or(&zero);
+            let ratio = -(c_j / a);
+            let Some(r_f64) = float(&ratio) else {
+                continue;
+            };
+            let rounded_down = |v: f64| {
+                if Q::from_float(v).is_some_and(|q| q > ratio) {
+                    v.next_down()
+                } else {
+                    v
+                }
+            };
+            let rounded_up = |v: f64| {
+                if Q::from_float(v).is_some_and(|q| q < ratio) {
+                    v.next_up()
+                } else {
+                    v
+                }
+            };
+            let mut bounded = false;
+            if up.is_infinite() {
+                if a.is_negative() {
+                    p_hi[i] = p_hi[i].min(rounded_down(r_f64));
+                    bounded = true;
+                } else {
+                    p_lo[i] = p_lo[i].max(rounded_up(r_f64));
+                    bounded = true;
+                }
+            }
+            if lo.is_infinite() {
+                if a.is_positive() {
+                    p_hi[i] = p_hi[i].min(rounded_down(r_f64));
+                    bounded = true;
+                } else {
+                    p_lo[i] = p_lo[i].max(rounded_up(r_f64));
+                    bounded = true;
+                }
+            }
+            if bounded && p_lo[i] <= p_hi[i] {
+                clamped_col[j] = true;
+            }
+        }
+        let mut out = prices.to_vec();
+        let mut changed = false;
+        for i in 0..m {
+            if p_lo[i] <= p_hi[i] {
+                let target = out[i].clamp(p_lo[i], p_hi[i]);
+                if target != out[i] && (target - out[i]).abs() <= 1e-2 * out[i].abs().max(1.) + 1e-6
+                {
+                    out[i] = target;
+                    changed = true;
+                }
+            }
+        }
+        // Collect remaining uncurved columns with at least one infinite bound.
+        let open_cols: Vec<usize> = (0..n)
+            .filter(|&j| {
+                let (lo, up) = self.bounds[j];
+                lo != up
+                    && (lo.is_infinite() || up.is_infinite())
+                    && !curved_col[j]
+                    && !e.curvature.contains_key(&j)
+                    && !clamped_col[j]
+            })
+            .collect();
+        if !open_cols.is_empty() && open_cols.len() <= 64 {
+            let k = open_cols.len();
+            let pos: BTreeMap<usize, usize> =
+                open_cols.iter().enumerate().map(|(p, &j)| (j, p)).collect();
+            // Gather constraints that touch any column in open_cols.
+            type TouchingRow = (usize, Vec<(usize, Q, f64)>);
+            let mut touching: Vec<TouchingRow> = Vec::new();
+            for (i, c) in self.constraints.iter().enumerate() {
+                if !c.poly.quadratic.is_empty() {
+                    continue;
+                }
+                let mut entries = Vec::new();
+                for (&j, a) in &c.poly.linear {
+                    if let Some(&p) = pos.get(&j)
+                        && let Some(af) = float(a)
+                    {
+                        entries.push((p, a.clone(), af));
+                    }
+                }
+                if !entries.is_empty() {
+                    touching.push((i, entries));
+                }
+            }
+            for _ in 0..4 {
+                let mut slopes = vec![Q::zero(); k];
+                let mut sizes = vec![0f64; k];
+                for (p, &j) in open_cols.iter().enumerate() {
+                    if let Some(c) = objective.linear.get(&j) {
+                        sizes[p] += c.to_f64().map_or(f64::INFINITY, f64::abs);
+                        slopes[p] += c;
+                    }
+                }
+                for (i, entries) in &touching {
+                    let u = Q::from_float(out[*i])?;
+                    if u.is_zero() {
+                        continue;
+                    }
+                    for (p, a, _) in entries {
+                        let term = &u * a;
+                        sizes[*p] += term.to_f64().map_or(f64::INFINITY, f64::abs);
+                        slopes[*p] += term;
+                    }
+                }
+                // Identify which open_cols currently violate an open side.
+                let mut active_u = Vec::new();
+                let mut rhs = Vec::new();
+                for (p, &j) in open_cols.iter().enumerate() {
+                    let (lo, up) = self.bounds[j];
+                    let g = float(&slopes[p])?;
+                    let bad = (g > 0. && lo.is_infinite()) || (g < 0. && up.is_infinite());
+                    let both_open = lo.is_infinite() && up.is_infinite();
+                    if (bad || both_open) && g.abs() > 1e-15 * sizes[p].max(1.) {
+                        active_u.push(p);
+                        rhs.push(g);
+                    }
+                }
+                if active_u.is_empty() {
+                    break;
+                }
+                let r = active_u.len();
+                let mut u_map = vec![usize::MAX; k];
+                for (idx, &p) in active_u.iter().enumerate() {
+                    u_map[p] = idx;
+                }
+                let mut gram = vec![0.; r * r];
+                type Mover = (usize, f64, Vec<(usize, f64)>);
+                let mut movers: Vec<Mover> = Vec::new();
+                for (i, entries) in &touching {
+                    let c = &self.constraints[*i];
+                    if !c.equality && active(&c.poly, x) != Some(true) {
+                        continue;
+                    }
+                    if p_lo[*i] > p_hi[*i] {
+                        continue;
+                    }
+                    let cap = out[*i].abs().max(1.);
+                    let down = (out[*i] - p_lo[*i]).max(0.).min(cap);
+                    let up_room = (p_hi[*i] - out[*i]).max(0.).min(cap);
+                    let w = down.min(up_room);
+                    if w <= 1e-12 * cap {
+                        continue;
+                    }
+                    let row: Vec<(usize, f64)> = entries
+                        .iter()
+                        .filter_map(|&(p, _, af)| {
+                            let idx = u_map[p];
+                            (idx != usize::MAX).then_some((idx, af))
+                        })
+                        .collect();
+                    if row.is_empty() {
+                        continue;
+                    }
+                    for &(a_idx, av) in &row {
+                        for &(b_idx, bv) in &row {
+                            gram[a_idx * r + b_idx] += w * av * bv;
+                        }
+                    }
+                    movers.push((*i, w, row));
+                }
+                let Some(mu) = solve_dense(gram, rhs, r) else {
+                    break;
+                };
+                let mut step_changed = false;
+                for (i, w, row) in movers {
+                    let delta: f64 = w * row.iter().map(|&(idx, av)| av * mu[idx]).sum::<f64>();
+                    if !delta.is_finite() || delta.abs() > 1e-2 * out[i].abs().max(1.) + 1e-6 {
+                        return None;
+                    }
+                    let next = (out[i] - delta).clamp(p_lo[i], p_hi[i]);
+                    if next != out[i] {
+                        out[i] = next;
+                        step_changed = true;
+                        changed = true;
+                    }
+                }
+                if !step_changed {
+                    break;
+                }
+            }
+        }
+        changed.then_some(out)
     }
 
     /// Remove what is left of the gradient by small changes of the prices.
@@ -203,17 +456,65 @@ impl Model<'_> {
     }
 
     /// The best bound that the prices give, before and after refinement.
-    fn best_bound(&self, objective: &Poly, x: &[f64], prices: &[f64], clock: &Clock) -> Option<Q> {
-        let mut best = self.bound(objective, x, prices, clock);
+    /// Returns early once `satisfied` accepts a verified rational bound.
+    fn best_bound(
+        &self,
+        objective: &Poly,
+        x: &[f64],
+        prices: &[f64],
+        clock: &Clock,
+        satisfied: impl Fn(&Q) -> bool,
+    ) -> Option<Q> {
+        let initial = self.expand(objective, x, prices)?;
+        let mut best = self.bound_from(&initial, x, clock);
+        if best.as_ref().is_some_and(&satisfied) {
+            return best;
+        }
         let mut prices = prices.to_vec();
+        if let Some(repaired) = self.repair_open_sides(objective, x, &prices, &initial) {
+            let next_bound = self.bound(objective, x, &repaired, clock);
+            if next_bound.as_ref().is_some_and(&satisfied) {
+                return next_bound;
+            }
+            if next_bound > best {
+                best = next_bound;
+                prices = repaired;
+            }
+        }
         for _ in 0..2 {
             let Some(next) = self.refined(objective, x, &prices, clock) else {
                 break;
             };
-            best = best.max(self.bound(objective, x, &next, clock));
+            let candidate = self.bound(objective, x, &next, clock);
+            if candidate > best {
+                best = candidate;
+            }
+            if best.as_ref().is_some_and(&satisfied) {
+                return best;
+            }
             prices = next;
         }
         best
+    }
+
+    /// Magnitude of the variable part of the objective at `x`, ignoring any
+    /// additive constant. Returns None for a constant objective.
+    fn objective_scale(&self, x: &[f64]) -> Option<f64> {
+        if self.objective.linear.is_empty() && self.objective.quadratic.is_empty() {
+            return None;
+        }
+        let mut scale = 0f64;
+        for (&j, c) in &self.objective.linear {
+            if let Some(v) = float(c) {
+                scale = scale.max(v.abs() * x[j].abs().max(1.));
+            }
+        }
+        for (&[i, j], c) in &self.objective.quadratic {
+            if let Some(v) = float(c) {
+                scale = scale.max(v.abs() * x[i].abs().max(1.) * x[j].abs().max(1.));
+            }
+        }
+        Some(scale)
     }
 
     /// Why the point is not a proven optimum. The model is convex, so its
@@ -231,19 +532,44 @@ impl Model<'_> {
             None => return Some("the check for an unlimited objective was inconclusive".into()),
         }
         let value = self.sign * x[0];
-        let size = value.abs().max(1.);
-        let option = |name: &str, default: f64| {
-            let given = self.p.options.get(name).copied();
-            given.map_or(default, |v| v.max(0.))
-        };
-        let (absolute, relative) = (option("optca", 1e-9), option("optcr", 1e-6));
+        let mut size = value.abs().max(1.);
+        let mut tiny_unit = 1.0_f64;
+        if let Some(var_scale) = self.objective_scale(x) {
+            let detected = match crate::auglag::ObjectiveScale::detect(self.p, x) {
+                crate::auglag::ObjectiveUnits::Plateau => {
+                    return Some("the objective is too flat to confirm the point".into());
+                }
+                crate::auglag::ObjectiveUnits::Small(unit) => 1. / unit.factor,
+                crate::auglag::ObjectiveUnits::Ordinary => 1.,
+            };
+            let small = var_scale.min(detected);
+            if small < 1. {
+                tiny_unit = small;
+                size = small;
+            }
+        }
+        let given_optca = self.p.options.get("optca").copied();
+        let absolute = given_optca.map_or(1e-9 * tiny_unit, |v| v.max(0.));
+        let relative = self
+            .p
+            .options
+            .get("optcr")
+            .copied()
+            .map_or(1e-6, |v| v.max(0.));
         let allowed = if absolute == 0. && relative == 0. {
             1e-8 * size
         } else {
             absolute.max(relative.max(1e-5) * size)
         };
+        let value_q = Q::from_float(value);
+        let ok = |b: &Q| {
+            value_q
+                .as_ref()
+                .and_then(|v| (v - b).to_f64())
+                .is_some_and(|g| g.abs() <= allowed)
+        };
         // Without a defining row the objective is a column of the model.
-        let bound = self.best_bound(&self.objective, x, prices, clock);
+        let bound = self.best_bound(&self.objective, x, prices, clock, ok);
         let gap = bound.and_then(|b| (Q::from_float(value)? - b).to_f64());
         if gap.is_some_and(|gap| gap.abs() <= allowed)
             || gap.is_none_or(|gap| gap > 0.) && self.unbeaten(x, allowed, s, clock) == Some(true)
@@ -286,9 +612,11 @@ impl Model<'_> {
         };
         // The rows may be violated by the tolerance of a solution.
         let slack: f64 = prices.iter().map(|u| u.abs()).sum::<f64>() * 1e-6;
-        self.best_bound(&nothing, &x, &prices, clock)
-            .and_then(|b| b.to_f64())
-            .is_some_and(|b| b > slack)
+        self.best_bound(&nothing, &x, &prices, clock, |b| {
+            b.to_f64().is_some_and(|v| v > slack)
+        })
+        .and_then(|b| b.to_f64())
+        .is_some_and(|b| b > slack)
     }
 
     /// Whether the point satisfies the rows exactly as written. Floats
@@ -324,11 +652,8 @@ impl Model<'_> {
     /// linear model finds one.
     pub(super) fn improves(&self, s: &Solve, clock: &Clock) -> Option<bool> {
         let n = self.bounds.len();
-        let mut still: Vec<_> = self
-            .bounds
-            .iter()
-            .map(|&(lo, up)| lo.is_finite() && up.is_finite())
-            .collect();
+        let mut can_down: Vec<_> = self.bounds.iter().map(|&(lo, _)| !lo.is_finite()).collect();
+        let mut can_up: Vec<_> = self.bounds.iter().map(|&(_, up)| !up.is_finite()).collect();
         let mut equal: Vec<BTreeMap<usize, Q>> = Vec::new();
         let mut below: Vec<BTreeMap<usize, Q>> = Vec::new();
         equal.extend(hessian(&self.objective.quadratic).into_values());
@@ -340,29 +665,95 @@ impl Model<'_> {
                 below.push(c.poly.linear.clone());
             }
         }
-        // A row with one column that can still move stops that column.
+        // Exact sign propagation on the recession cone: a single-column row
+        // or a row whose nonzero terms all share one sign forces its columns.
         loop {
             let mut changed = false;
             equal.retain_mut(|row| {
-                row.retain(|&j, c| !still[j] && !c.is_zero());
+                row.retain(|&j, c| (can_down[j] || can_up[j]) && !c.is_zero());
                 if row.len() == 1 {
-                    still[*row.keys().next().unwrap_or(&0)] = true;
+                    let j = *row.keys().next().unwrap_or(&0);
+                    can_down[j] = false;
+                    can_up[j] = false;
                     changed = true;
+                    return false;
+                }
+                if !row.is_empty() {
+                    let all_nonneg = row.iter().all(|(&j, c)| {
+                        if c.is_positive() {
+                            !can_down[j]
+                        } else {
+                            !can_up[j]
+                        }
+                    });
+                    let all_nonpos = row.iter().all(|(&j, c)| {
+                        if c.is_positive() {
+                            !can_up[j]
+                        } else {
+                            !can_down[j]
+                        }
+                    });
+                    if all_nonneg || all_nonpos {
+                        for &j in row.keys() {
+                            can_down[j] = false;
+                            can_up[j] = false;
+                        }
+                        changed = true;
+                        return false;
+                    }
                 }
                 row.len() > 1
+            });
+            below.retain_mut(|row| {
+                row.retain(|&j, c| (can_down[j] || can_up[j]) && !c.is_zero());
+                if row.len() == 1 {
+                    let (&j, c) = row.iter().next().unwrap();
+                    if c.is_positive() && can_up[j] {
+                        can_up[j] = false;
+                        changed = true;
+                    } else if c.is_negative() && can_down[j] {
+                        can_down[j] = false;
+                        changed = true;
+                    }
+                    return false;
+                }
+                if !row.is_empty()
+                    && row.iter().all(|(&j, c)| {
+                        if c.is_positive() {
+                            !can_down[j]
+                        } else {
+                            !can_up[j]
+                        }
+                    })
+                {
+                    for &j in row.keys() {
+                        can_down[j] = false;
+                        can_up[j] = false;
+                    }
+                    changed = true;
+                    return false;
+                }
+                !row.is_empty()
             });
             if !changed {
                 break;
             }
         }
-        for row in &mut below {
-            row.retain(|&j, c| !still[j] && !c.is_zero());
+        let mut cost = self.objective.linear.clone();
+        cost.retain(|&j, c| (can_down[j] || can_up[j]) && !c.is_zero());
+        // If every cost term is non-negative over the recession cone bounds,
+        // no improving direction exists.
+        if cost.iter().all(|(&j, c)| {
+            if c.is_positive() {
+                !can_down[j]
+            } else {
+                !can_up[j]
+            }
+        }) {
+            return Some(false);
         }
-        below.retain(|row| !row.is_empty());
         equal.sort();
         equal.dedup();
-        let mut cost = self.objective.linear.clone();
-        cost.retain(|&j, c| !still[j] && !c.is_zero());
         // Remove exactly what the equalities say about the slopes. A tiny
         // slope beside large ones would vanish in the linear model.
         let used: BTreeSet<_> = equal.iter().flat_map(|r| r.keys()).collect();
@@ -391,10 +782,18 @@ impl Model<'_> {
             // once their coefficients are rounded.
             equal = pivots.into_iter().map(|(_, row)| row).collect();
         }
-        if cost.is_empty() {
+        if cost.is_empty()
+            || cost.iter().all(|(&j, c)| {
+                if c.is_positive() {
+                    !can_down[j]
+                } else {
+                    !can_up[j]
+                }
+            })
+        {
             return Some(false);
         }
-        self.direction(&cost, &equal, &below, &still, n, s, clock)
+        self.direction(&cost, &equal, &below, &can_down, &can_up, n, s, clock)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -403,7 +802,8 @@ impl Model<'_> {
         cost: &BTreeMap<usize, Q>,
         equal: &[BTreeMap<usize, Q>],
         below: &[BTreeMap<usize, Q>],
-        still: &[bool],
+        can_down: &[bool],
+        can_up: &[bool],
         n: usize,
         s: &Solve,
         clock: &Clock,
@@ -418,9 +818,11 @@ impl Model<'_> {
             cols: vec![column(f64::NEG_INFINITY, f64::INFINITY)],
             ..Problem::default()
         };
-        for (&(lo, up), &still) in self.bounds.iter().zip(still) {
-            let open = |side: f64| if side.is_finite() || still { 0. } else { 1. };
-            trial.cols.push(column(-open(lo), open(up)));
+        for (&down, &up) in can_down.iter().zip(can_up) {
+            trial.cols.push(column(
+                if down { -1. } else { 0. },
+                if up { 1. } else { 0. },
+            ));
         }
         let template = self.p.rows.first()?;
         let line = |row: &BTreeMap<usize, Q>| {
@@ -476,6 +878,62 @@ impl Model<'_> {
         let gain = -along(cost)?;
         Some(gain > 0. && (wrong == 0. || gain > (100. * wrong).max(1e-12)))
     }
+}
+
+/// Solve a small symmetric positive-semidefinite dense linear system A x = b
+/// by Gaussian elimination with partial pivoting.
+fn solve_dense(mut a: Vec<f64>, mut b: Vec<f64>, n: usize) -> Option<Vec<f64>> {
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    let scale = (0..n).map(|i| a[i * n + i].abs()).fold(0f64, f64::max);
+    if !scale.is_finite() || scale == 0. {
+        return None;
+    }
+    let cutoff = 1e-14 * scale;
+    for k in 0..n {
+        let mut pivot_row = k;
+        let mut best = a[k * n + k].abs();
+        for i in (k + 1)..n {
+            let v = a[i * n + k].abs();
+            if v > best {
+                best = v;
+                pivot_row = i;
+            }
+        }
+        if !best.is_finite() || best <= cutoff {
+            return None;
+        }
+        if pivot_row != k {
+            for j in k..n {
+                a.swap(k * n + j, pivot_row * n + j);
+            }
+            b.swap(k, pivot_row);
+        }
+        let pivot = a[k * n + k];
+        for i in (k + 1)..n {
+            let factor = a[i * n + k] / pivot;
+            if factor != 0. {
+                for j in (k + 1)..n {
+                    a[i * n + j] -= factor * a[k * n + j];
+                }
+                b[i] -= factor * b[k];
+            }
+        }
+    }
+    let mut x = vec![0.; n];
+    for i in (0..n).rev() {
+        let mut sum = b[i];
+        for j in (i + 1)..n {
+            sum -= a[i * n + j] * x[j];
+        }
+        let v = sum / a[i * n + i];
+        if !v.is_finite() {
+            return None;
+        }
+        x[i] = v;
+    }
+    Some(x)
 }
 
 fn largest(row: &BTreeMap<usize, Q>) -> Q {

@@ -290,3 +290,177 @@ fn rounding_leaves_the_verdicts_of_open_columns() {
         assert_eq!(out["solves"][0]["model_status"], status, "{source} {out}");
     }
 }
+
+#[test]
+fn tiny_objectives_are_solved_accurately_and_guarded() {
+    if !ready() {
+        return;
+    }
+    // Scaling a tiny objective by a power of two lets Clarabel reach full accuracy,
+    // while the tightened gap guard prevents confirming an inaccurate tiny-objective point.
+    for (source, expected_obj, expected_x) in [
+        (
+            "variables x,z; x.lo=-100; x.up=100; equation f; f.. z=e=1e-12*sqr(x-10);
+             model m/all/; solve m using qcp min z;",
+            0.,
+            10.,
+        ),
+        (
+            "variables x,z; x.lo=-100; x.up=100; equation f; f.. z=e=1000+1e-12*sqr(x-10);
+             model m/all/; solve m using qcp min z;",
+            1000.,
+            10.,
+        ),
+        (
+            "positive variables x,y; x.up=1000; y.up=1000; variable z; equations f,g;
+             f.. z=e=1e-10*(x+y); g.. x+y=g=1; model m/all/; solve m using qcp min z;",
+            1e-10,
+            f64::NAN,
+        ),
+    ] {
+        let out = run_with(source);
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"], 2, "{source} {out}");
+        assert_eq!(s["solve_status"], 1, "{source} {out}");
+        let obj = s["objective"].as_f64().unwrap();
+        assert!(
+            (obj - expected_obj).abs() <= 1e-8 * expected_obj.abs().max(1e-10),
+            "{source}: obj={obj} expected={expected_obj}"
+        );
+        if expected_x.is_finite() {
+            let x = s["primal"][1].as_f64().unwrap();
+            assert!((x - expected_x).abs() < 1e-7, "{source}: x={x}");
+        }
+    }
+    // An ultra-flat plateau must never be confirmed at an inaccurate point.
+    let plateau = run_with(
+        "variables x,z; x.lo=-100; x.up=100; equation f; f.. z=e=1e-150*sqr(x-10);
+         model m/all/; solve m using qcp min z;",
+    );
+    let s = &plateau["solves"][0];
+    let x = s["primal"][1].as_f64().unwrap_or(f64::NAN);
+    assert!(
+        s["model_status"] != 2 || (x - 10.).abs() < 1e-5,
+        "plateau confirmed wrong point x={x}: {plateau}"
+    );
+}
+
+#[test]
+fn disconnected_feasible_block_with_quadratic_equality_confirms() {
+    if !ready() {
+        return;
+    }
+    // Primal and dual SVM blocks in the same `model / all /` (hw9-1 pattern).
+    // Solving primal leaves `defdual` inactive and feasible at zero; solving dual
+    // leaves `defobj` inactive and feasible at the previous solution.
+    let source = "
+        set i /i1*i40/, j /j1*j3/;
+        parameter a(i,j), y(i);
+        a(i,j) = sin(ord(i)*0.73 + ord(j)*1.31);
+        y(i) = -1 + 2$(mod(ord(i), 2) = 0);
+        scalar C / 2 /;
+        positive variable delta(i), alpha(i);
+        variables obj, w(j), gamma, dual_obj, v(j);
+        equations defobj, cons(i), defdual, cons_v(j), cons_a, cons_u(i);
+        cons(i).. y(i)*(sum(j, a(i,j)*w(j)) - gamma) + delta(i) =g= 1;
+        defobj.. obj =e= C*sum(i, delta(i)) + 0.5*sum(j, sqr(w(j)));
+        defdual.. dual_obj =e= sum(i, alpha(i)) - 0.5*sum(j, sqr(v(j)));
+        cons_v(j).. v(j) =e= sum(i, alpha(i)*y(i)*a(i,j));
+        cons_a.. sum(i, y(i)*alpha(i)) =e= 0;
+        cons_u(i).. C =g= alpha(i);
+        model svm /all/;
+        solve svm using qcp minimize obj;
+        solve svm using qcp maximize dual_obj;
+    ";
+    let out = run_with(source);
+    let p_solve = &out["solves"][0];
+    let d_solve = &out["solves"][1];
+    assert_eq!(
+        (
+            p_solve["model_status"].as_u64(),
+            p_solve["solve_status"].as_u64()
+        ),
+        (Some(2), Some(1)),
+        "{p_solve}"
+    );
+    assert_eq!(
+        (
+            d_solve["model_status"].as_u64(),
+            d_solve["solve_status"].as_u64()
+        ),
+        (Some(2), Some(1)),
+        "{d_solve}"
+    );
+    let p_obj = p_solve["objective"].as_f64().unwrap();
+    let d_obj = d_solve["objective"].as_f64().unwrap();
+    assert!((p_obj - d_obj).abs() < 1e-5, "primal={p_obj} dual={d_obj}");
+
+    // If the disconnected inactive block is infeasible, Clarabel must NOT confirm optimal.
+    let bad_inactive = run_with(
+        "variables x, z, u; equations o, bad;
+         o.. z =e= sqr(x - 1); bad.. sqr(u) + 1 =e= 0;
+         model m /all/; solve m using qcp min z;",
+    );
+    assert!(
+        bad_inactive["error"]["kind"] == "SolverError"
+            || bad_inactive["solves"][0]["model_status"] != 2,
+        "{bad_inactive}"
+    );
+}
+
+#[test]
+fn large_sparse_convex_qcp_confirms_via_clarabel_under_auto_and_rejects_nonconvex() {
+    if !ready() {
+        return;
+    }
+    // 600-row sparse convex SVM QCP (> 500 rows): auto routes to Clarabel and confirms (2, 1).
+    let convex_src = "
+        set i /i1*i600/, j /j1*j5/;
+        parameter a(i,j), y(i);
+        a(i,j) = sin(ord(i)*0.73 + ord(j)*1.31);
+        y(i) = -1 + 2$(mod(ord(i), 2) = 0);
+        positive variable delta(i);
+        variables obj, w(j), gamma;
+        equations defobj, cons(i);
+        cons(i).. y(i)*(sum(j, a(i,j)*w(j)) - gamma) + delta(i) =g= 1;
+        defobj.. obj =e= 10*sum(i, delta(i)) + 0.5*sum(j, sqr(w(j)));
+        model m /all/;
+        solve m using qcp minimize obj;
+    ";
+    let out = run(&Job {
+        source: convex_src.into(),
+        ..Job::default()
+    });
+    let s = &out["solves"][0];
+    assert_eq!(s["solver"], "clarabel", "{out}");
+    assert_eq!(s["model_status"], 2, "{out}");
+    assert_eq!(s["solve_status"], 1, "{out}");
+    let obj = s["objective"].as_f64().unwrap();
+    assert!(obj > 5000. && obj < 7000., "unexpected obj={obj}");
+
+    // A large (> 500 rows) nonconvex QCP must NOT be confirmed by Clarabel;
+    // under auto it falls back cleanly to IPOPT.
+    if opengams_native::nonlinear::available() {
+        let nonconvex_src = "
+            set i /i1*i510/;
+            variables x(i), z;
+            x.lo(i) = -1; x.up(i) = 1;
+            equations defobj, bound(i);
+            bound(i).. x(i) =l= 1;
+            defobj.. z =e= x('i1')*x('i2') + sum(i, 0.01*sqr(x(i)));
+            model m /all/;
+            solve m using qcp minimize z;
+        ";
+        let out = run(&Job {
+            source: nonconvex_src.into(),
+            ..Job::default()
+        });
+        let s = &out["solves"][0];
+        assert_ne!(s["solver"], "clarabel", "{out}");
+        assert_eq!(s["model_status"], 2, "{out}");
+        assert!(
+            (s["objective"].as_f64().unwrap() + 0.98).abs() < 1e-4,
+            "{out}"
+        );
+    }
+}

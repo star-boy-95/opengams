@@ -44,6 +44,10 @@ fn order(symbols: &[Symbol]) -> Vec<usize> {
     result
 }
 
+fn own_domain(s: &Symbol, name: &str) -> bool {
+    s.kind == Kind::Set && s.domain.len() == 1 && s.domain[0].eq_ignore_ascii_case(name)
+}
+
 fn compatible(rt: &Runtime<'_>, name: &str, s: &Symbol, roots: &HashMap<String, String>) -> bool {
     if rt.aliases.contains_key(name) {
         return false;
@@ -54,11 +58,17 @@ fn compatible(rt: &Runtime<'_>, name: &str, s: &Symbol, roots: &HashMap<String, 
     if kind != s.kind || dimensions(rt, name, previous).is_some_and(|n| n != s.domain.len()) {
         return false;
     }
+    let own = own_domain(s, name);
     if !previous.is_empty()
         && (previous.len() != s.domain.len()
             || previous.iter().zip(&s.domain).any(|(a, b)| {
                 let b = b.to_ascii_lowercase();
-                rt.root(a) != roots.get(&b).map_or_else(|| rt.root(&b), String::as_str)
+                let expected = if own {
+                    "*"
+                } else {
+                    roots.get(&b).map_or_else(|| rt.root(&b), String::as_str)
+                };
+                rt.root(a) != expected
             }))
     {
         return false;
@@ -107,11 +117,20 @@ fn declarations<'a>(
     for i in order(symbols) {
         let s = &symbols[i];
         let name = s.name.to_ascii_lowercase();
+        let own = own_domain(s, &name);
         for d in domain(s) {
             let key = d.to_ascii_lowercase();
+            let self_ref = key == name || (s.kind == Kind::Set && rt.root(&key) == name);
+            if self_ref && !own {
+                return Err(ctx.fail(format!(
+                    "$declareAndLoad: unknown or circular domain {} of {}",
+                    quoted(d),
+                    quoted(&s.name)
+                )));
+            }
             let universe = rt.root(&key) == "*";
-            let known = universe || roots.contains_key(&key) || rt.set(&key).is_some();
-            if !known && !(s.kind == Kind::Set && s.domain.len() == 1 && key == name) {
+            let known = own || universe || roots.contains_key(&key) || rt.set(&key).is_some();
+            if !known {
                 return Err(ctx.fail(format!(
                     "$declareAndLoad: unknown or circular domain {} of {}",
                     quoted(d),
@@ -245,8 +264,8 @@ pub(super) fn from_file(
             let indices = if s.domain.is_empty() {
                 String::new()
             } else {
-                // A set that is its own domain has any label.
-                let own = s.kind == Kind::Set && s.domain[0].eq_ignore_ascii_case(name);
+                // A 1D set that is its own domain has any label.
+                let own = own_domain(s, name);
                 format!("({})", if own { "*".into() } else { s.domain.join(",") })
             };
             let description = s
@@ -375,13 +394,107 @@ mod tests {
         for (symbols, head) in [
             (vec![p.clone(), i.clone(), u.clone()], ""),
             (vec![p.clone(), i.clone()], "alias (*,u);"),
-            (vec![p, i, u], "set i; alias (*,u);"),
+            (vec![p.clone(), i.clone(), u.clone()], "set i; alias (*,u);"),
+            (
+                vec![p.clone(), i.clone(), u.clone()],
+                "set i(*); alias (*,u);",
+            ),
+            (
+                vec![p.clone(), i.clone(), u.clone()],
+                "set i(i); alias (*,u);",
+            ),
+            (vec![p.clone(), i.clone()], "alias (*,u); set i(u);"),
         ] {
             let out = execute(symbols, head);
             assert_eq!(
                 out["state"]["params"]["r"]["records"][0][1],
                 json!(2.),
                 "{head}: {out}"
+            );
+        }
+        // Multi-hop alias of the universe (Alias(*, u), Alias(u, v)) and singleton self-domain.
+        let mut v = Symbol::new("v", Kind::Alias, vec![]);
+        v.alias_of = Some("u".into());
+        let mut s = Symbol::new("s", Kind::Set, vec!["s".into()]);
+        s.subtype = "singleton".into();
+        s.records = vec![(vec![0], Value::Text(String::new()))];
+        let mut q = Symbol::new("q", Kind::Parameter, vec!["s".into(), "v".into()]);
+        q.records = vec![(vec![0, 1], Value::Number(5.))];
+        let dataset = Dataset {
+            labels: vec!["a".into(), "b".into()],
+            symbols: vec![u.clone(), v, q, s],
+            acronyms: vec![],
+        };
+        fs::write(
+            folder.join("hop.gdx"),
+            gdx::encode(&dataset, false).unwrap(),
+        )
+        .unwrap();
+        let out = run(&Job {
+            source: format!(
+                "$declareAndLoad '{}'\nscalar r; r=sum((s,v),q(s,v));",
+                folder.join("hop.gdx").to_string_lossy()
+            ),
+            options: Options {
+                io_root: Some(folder.canonicalize().unwrap()),
+                ..Default::default()
+            },
+        });
+        assert_eq!(
+            out["state"]["params"]["r"]["records"][0][1],
+            json!(5.),
+            "{out}"
+        );
+
+        // Previously declared incompatible domain and circular self-domains must still fail.
+        let incompatible = execute(
+            vec![p.clone(), i.clone(), u.clone()],
+            "set k /a/; set i(k);",
+        );
+        assert!(
+            incompatible["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("incompatible declaration")),
+            "{incompatible}"
+        );
+        for (bad_symbols, head) in [
+            (
+                vec![
+                    Symbol::new("j", Kind::Set, vec!["*".into()]),
+                    Symbol::new("i", Kind::Set, vec!["i".into(), "j".into()]),
+                ],
+                "set i;",
+            ),
+            (
+                vec![Symbol::new("i", Kind::Set, vec!["a".into()])],
+                "set i; alias(i, a);",
+            ),
+        ] {
+            let dataset = Dataset {
+                labels: vec!["a".into()],
+                symbols: bad_symbols,
+                acronyms: vec![],
+            };
+            fs::write(
+                folder.join("bad.gdx"),
+                gdx::encode(&dataset, false).unwrap(),
+            )
+            .unwrap();
+            let err = run(&Job {
+                source: format!(
+                    "{head}\n$declareAndLoad '{}'",
+                    folder.join("bad.gdx").to_string_lossy()
+                ),
+                options: Options {
+                    io_root: Some(folder.canonicalize().unwrap()),
+                    ..Default::default()
+                },
+            });
+            assert!(
+                err["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("circular domain")),
+                "{head}: {err}"
             );
         }
         fs::remove_dir_all(folder).unwrap();
@@ -400,10 +513,13 @@ mod tests {
         let set = |name: &str, domain: &str| Symbol::new(name, Kind::Set, vec![domain.into()]);
         let mut var = Symbol::new("v", Kind::Variable, vec![]);
         var.subtype = "positive; set wrong;".into();
+        let mut self_alias = Symbol::new("i", Kind::Alias, vec![]);
+        self_alias.alias_of = Some("i".into());
         for (symbols, message) in [
             (vec![set("i", "*"), set("x;execute", "i")], "invalid name"),
             (vec![set("i", "*"), set("x", "i);")], "invalid name"),
             (vec![set("i", "j"), set("j", "i")], "circular domain"),
+            (vec![self_alias], "circular domain"),
             (vec![var], "not supported"),
         ] {
             let mut source = Source::default();

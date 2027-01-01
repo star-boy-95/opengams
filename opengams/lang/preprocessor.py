@@ -1574,8 +1574,14 @@ class Preprocessor:
             key = item.target.lower()
             s = file.symbols[key]
             domain = domains[key]
+            own = s.kind == "set" and len(domain) == 1 and domain[0].lower() == key
             for d in domain:
-                if d != "*" and table.kinds.get(d.lower()) != "set":
+                d_key = d.lower()
+                self_ref = d_key == key or (s.kind == "set" and table.resolve(d_key) == key)
+                if self_ref and not own:
+                    self._fail(f"$declareAndLoad: unknown or circular domain {d!r} of {s.name!r}")
+                universe = table.resolve(d_key) == "*"
+                if not own and not universe and table.kinds.get(d_key) != "set":
                     self._fail(f"$declareAndLoad: unknown or circular domain {d!r} of {s.name!r}")
             old = table.kinds.get(key)
             if s.kind == "alias":
@@ -1585,11 +1591,12 @@ class Preprocessor:
                     self._emit(f"Alias ({s.alias_of},{s.name});")
                     table = self.symbols
                 continue
+            effective = ["*"] if own else domain
             if old:
                 previous = table.domains.get(key)
                 subtype = table.types.get(key) or table.loaded_types.get(key)
                 if (old != s.kind or table.resolve(key) != key or table.dimension(key) not in (None, s.dim)
-                        or previous and list(map(table.resolve, previous)) != list(map(table.resolve, domain))
+                        or previous and list(map(table.resolve, previous)) != list(map(table.resolve, effective))
                         or s.kind == "var" and subtype not in (None, "free", s.subtype)
                         or s.kind == "equ" and subtype not in (None, s.subtype)
                         or s.kind == "set" and (key in table.singletons) != (s.subtype == "singleton")):
@@ -1597,7 +1604,7 @@ class Preprocessor:
             kind = {"set": "Set", "par": "Parameter" if domain else "Scalar", "var": "Variable", "equ": "Equation"}[s.kind]
             if s.kind == "var" or s.kind == "set" and s.subtype == "singleton":
                 kind = f"{s.subtype} {kind}"
-            indices = f"({','.join(domain)})" if domain else ""
+            indices = f"({','.join(effective)})" if domain else ""
             description = " ".join(s.text.splitlines()).replace('"', '""')
             self._emit(f'{kind} {s.name}{indices} "{description}";')
             table = self.symbols
@@ -1771,7 +1778,7 @@ class Preprocessor:
         table = self.symbols
         members: list[Optional[tuple[int, Collection[Key]]]] = []
         for domain in () if self.modes.get("uni") else table.domains.get(name, ()):
-            if domain == "*" or table.resolve(domain) in skip:
+            if table.resolve(domain) == "*" or table.resolve(domain) in skip:
                 members.append(None)
                 continue
             content = table.content(domain)

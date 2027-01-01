@@ -645,6 +645,36 @@ impl Solver {
         if requested == "clarabel" && stmt.kind == "qcp" {
             return crate::conic::solve(p, stmt);
         }
+        // For large convex QCPs under automatic selection, try Clarabel first
+        // and adopt its point only when exact rational verification confirms it.
+        #[cfg(feature = "native")]
+        let fallback_problem = if requested == "auto"
+            && !stand_in
+            && stmt.kind == "qcp"
+            && p.rows.len() > 500
+            && p.ipopt.is_empty()
+            && self.targets.is_none()
+            && opengams_native::precise::available()
+        {
+            let started = crate::clock::Instant::now();
+            if let Some(confirmed) = crate::conic::try_auto(p, stmt) {
+                return Ok(confirmed);
+            }
+            let elapsed = started.elapsed().as_secs_f64();
+            if elapsed > 0.01 {
+                let mut rest = p.clone();
+                let limit = rest.options.get("reslim").copied().unwrap_or(60.);
+                rest.options
+                    .insert("reslim".into(), (limit - elapsed).max(0.01));
+                Some(rest)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(feature = "native")]
+        let p = fallback_problem.as_ref().unwrap_or(p);
         // Without IPOPT the built-in solver takes the models it can.
         #[cfg(feature = "native")]
         if requested == "auto"
