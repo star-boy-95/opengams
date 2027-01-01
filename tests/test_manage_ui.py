@@ -1332,12 +1332,19 @@ class TestManagePageInBrowser(unittest.TestCase):
         errors = Path(tmp.name, "chrome.txt")
         with mock.patch("opengams.manage.web.STATIC_DIR", static), _RunningServer(project, app=app) as srv, open(
             errors, "wb") as stderr:
-            page = subprocess.Popen(
-                [browser, "--headless=new", "--no-sandbox", "--disable-gpu", f"--user-data-dir={tmp.name}/profile",
-                 f"http://127.0.0.1:{srv.port}/"], stdout=subprocess.DEVNULL, stderr=stderr, env=env,
-            )
+            def start(profile: str) -> subprocess.Popen[bytes]:
+                return subprocess.Popen(
+                    [browser, "--headless=new", "--no-sandbox", "--disable-gpu", f"--user-data-dir={tmp.name}/{profile}",
+                     f"http://127.0.0.1:{srv.port}/"], stdout=subprocess.DEVNULL, stderr=stderr, env=env,
+                )
+
+            page = start("profile")
             try:
-                # The start of the browser is not the page's time.
+                # The start of the browser is not the page's time. It can crash before it opens the page: one more try.
+                if not opened.wait(60):
+                    page.kill()
+                    page.wait()
+                    page = start("profile2")
                 if not opened.wait(120):
                     self.fail("the browser did not open the page: " + errors.read_text(errors="replace")[-3000:])
                 seen = told.get(timeout=60)  # it comes as soon as the page is through

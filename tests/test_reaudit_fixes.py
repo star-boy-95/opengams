@@ -1188,7 +1188,7 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
                     self.assertAlmostEqual(r_cnlp.objective_value, c_target, delta=1e-1)
                 elif r_cnlp.model_status == ModelStatus.INTERMEDIATE_INFEASIBLE:
                     # x**1e-16 - 1 in floats is off by 0.8 after the factor 1e16
-                    self.assertIn("1e16*(power", c_src)
+                    self.assertIn("1e16*(x**", c_src)
                     self.assertIn("the point violates f by 8.21", r_cnlp.message)
                 else:
                     self.assertIn(r_cnlp.model_status, (ModelStatus.INTERMEDIATE_NONOPTIMAL, ModelStatus.ERROR_UNKNOWN))
