@@ -92,8 +92,9 @@ impl System {
         let mut written = Ok(true);
         let mut collected = true;
         for r in &p.rows {
-            let original = crate::proof::written_range(p, r, x);
             if r.sense == "n" {
+                let original = crate::mcp::gradient::value_enclosure(&r.expression, x)
+                    .or_else(|| crate::proof::written_range(p, r, x));
                 if original.is_none() && !crate::proof::defined_affine(&r.expression) {
                     return Err(Diagnostic::gap(r.line, "undefined original free row"));
                 }
@@ -102,7 +103,9 @@ impl System {
                 if !free.constraints(x, &mut v)
                     || !v[0].is_finite()
                     || free.enclosures(x).is_none()
-                    || (r.affine.is_none() && enclosure::original(&r.folded, x).is_none())
+                    || (r.affine.is_none()
+                        && crate::mcp::gradient::value_enclosure(&r.folded, x).is_none()
+                        && enclosure::original(&r.folded, x).is_none())
                 {
                     return Err(Diagnostic::gap(r.line, "undefined free row"));
                 }
@@ -128,9 +131,12 @@ impl System {
                     .max(uncertainty::peak(r, x).ok_or_else(unknown)?)
                 > TOL;
             written = written.and_then(|prior| {
-                let interval = original.ok_or_else(|| {
-                    Diagnostic::gap(r.line, "cannot enclose original nonlinear residual")
-                })?;
+                let interval = match crate::mcp::gradient::value_enclosure(&r.expression, x) {
+                    Some(fast) if limits.holds(fast) => fast,
+                    _ => crate::proof::written_range(p, r, x).ok_or_else(|| {
+                        Diagnostic::gap(r.line, "cannot enclose original nonlinear residual")
+                    })?,
+                };
                 let tested = if large {
                     uncertainty::interval(r, x).ok_or_else(unknown)?
                 } else {
@@ -142,7 +148,10 @@ impl System {
             // evaluation loses the last digits of a large term.
             collected &= limits.holds(folded[i]) && (large || limits.holds([values[i]; 2]));
             if r.affine.is_none() {
-                let tree = enclosure::original(&r.folded, x).ok_or_else(unknown)?;
+                let tree = match crate::mcp::gradient::value_enclosure(&r.folded, x) {
+                    Some(fast) if limits.holds(fast) => fast,
+                    _ => enclosure::original(&r.folded, x).ok_or_else(unknown)?,
+                };
                 collected &= limits.holds(tree);
             }
             levels.push(at.value + r.rhs);

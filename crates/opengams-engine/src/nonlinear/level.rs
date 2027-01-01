@@ -276,16 +276,25 @@ fn without_zeros(p: &Problem, start: &[f64]) -> Problem {
             if r.pair.is_some_and(|j| !free(p, j)) {
                 continue;
             }
-            let only = |x: &[f64]| {
-                let at = r.evaluate(x)?;
-                let mut moves = at
-                    .gradient
-                    .iter()
-                    .filter(|(j, g)| free(&q, **j) && **g != 0.);
-                let (&j, _) = moves.next()?;
+            let Some(j) = (if let Some(a) = &r.affine {
+                let mut moves = a.terms.iter().filter(|(j, g)| free(&q, **j) && **g != 0.);
+                let (&j, _) = match moves.next() {
+                    Some(pair) => pair,
+                    None => continue,
+                };
                 moves.next().is_none().then_some(j)
-            };
-            let Some(j) = only(&points[0]).filter(|&j| only(&points[1]) == Some(j)) else {
+            } else {
+                let only = |x: &[f64]| {
+                    let at = r.evaluate(x)?;
+                    let mut moves = at
+                        .gradient
+                        .iter()
+                        .filter(|(j, g)| free(&q, **j) && **g != 0.);
+                    let (&j, _) = moves.next()?;
+                    moves.next().is_none().then_some(j)
+                };
+                only(&points[0]).filter(|&j| only(&points[1]) == Some(j))
+            }) else {
                 continue;
             };
             let none = |x: &mut Vec<f64>| {
@@ -686,6 +695,14 @@ fn size(p: &Problem, r: &Row, x: &[f64]) -> Option<(f64, f64)> {
     Some((size, r.accurate(x, &at).abs()))
 }
 
+/// Only the size of the terms of a row that can change (avoids `accurate` when
+/// the misfit is unused, e.g. at `start`).
+fn term_size(p: &Problem, r: &Row, x: &[f64]) -> Option<f64> {
+    let at = r.evaluate(x)?;
+    let terms = at.gradient.iter().filter(|(j, _)| free(p, **j));
+    Some(terms.map(|(&j, g)| (g * x[j]).abs()).sum())
+}
+
 /// Whether every equation holds well for the size of its own terms.
 fn holds(p: &Problem, s: &Solve, x: &[f64]) -> bool {
     let mut rows = binding(p, s, x).into_iter();
@@ -749,13 +766,20 @@ fn shrunk(p: &Problem, s: &Solve, start: &[f64], x: &[f64], zeros: bool) -> bool
         };
         misfit > 1e-3 * now
             && !(zeros && now == 0. && r.affine.is_some())
-            && size(p, r, start).is_some_and(|(then, _)| now.max(misfit) * FALL < then)
+            && term_size(p, r, start).is_some_and(|then| now.max(misfit) * FALL < then)
     })
 }
 
 /// Whether the smallest values stand for 0, and the equations hold there.
 /// Beside the other values they may also have to be the only ones.
-fn nothing(p: &Problem, s: &Solve, start: &[f64], x: &[f64], only: bool) -> bool {
+fn nothing(
+    p: &Problem,
+    s: &Solve,
+    start: &[f64],
+    x: &[f64],
+    only: bool,
+    known_meets: bool,
+) -> bool {
     let small = |least: f64| {
         let each = x.iter().zip(&p.cols);
         let zero = |(y, v): (&f64, &Column)| y.abs() < least && v.lo <= 0. && v.up >= 0.;
@@ -764,14 +788,22 @@ fn nothing(p: &Problem, s: &Solve, start: &[f64], x: &[f64], only: bool) -> bool
     let mcp = s.kind == "mcp";
     // Far above the level of the start, rounding is more than the check
     // allows. There no row may get worse.
-    let far = !meets(p, s, x);
+    let meets_x = known_meets || meets(p, s, x);
+    let far = !meets_x;
     let no_worse = |at: &[f64]| {
         p.rows.iter().all(|r| {
             let miss = |x: &[f64]| r.residual(x).map_or(f64::INFINITY, f64::abs);
             miss(at) <= miss(x).max(1e-6)
         })
     };
-    let holds = |at: &[f64]| meets(p, s, at) || far && no_worse(at);
+    let holds = |at: &[f64]| {
+        let ok = if meets_x && !mcp && at.len() == p.cols.len() {
+            square::solved_from(p, x, at).unwrap_or(false)
+        } else {
+            meets(p, s, at)
+        };
+        ok || far && no_worse(at)
+    };
     let mut sizes = vec![1e-4, 1e-6, 1e-8, 1e-10, 1e-13];
     sizes.dedup_by_key(|least| small(*least));
     sizes.iter().any(|&least| {
@@ -801,7 +833,7 @@ fn nothing(p: &Problem, s: &Solve, start: &[f64], x: &[f64], only: bool) -> bool
 /// Whether a point only passes the check because its values are too small
 /// for it, and 0 is not what they stand for.
 fn empty(p: &Problem, s: &Solve, start: &[f64], x: &[f64]) -> bool {
-    shrunk(p, s, start, x, false) && !nothing(p, s, start, x, true)
+    shrunk(p, s, start, x, false) && !nothing(p, s, start, x, true, false)
 }
 
 /// A linear row as the difference of two sums that are positive at the start.
@@ -940,7 +972,7 @@ fn away(
     if solved(&first) && beside(p, s, until, start, x) {
         return first;
     }
-    let shrunk = is_shrunk && !nothing(p, s, start, x, true);
+    let shrunk = is_shrunk && !nothing(p, s, start, x, true, solved(&first));
     if solved(&first) && !shrunk {
         return first;
     }
@@ -994,7 +1026,7 @@ fn away(
     if let Some(found) = near().or_else(|| LEAST.iter().find_map(second)) {
         return found;
     }
-    if solved(&first) && nothing(p, s, start, x, false) {
+    if solved(&first) && nothing(p, s, start, x, false, true) {
         return first;
     }
     withheld(first, SMALL)

@@ -58,6 +58,7 @@ impl Root {
 struct Equations<'a> {
     p: &'a Problem,
     graph: Program,
+    qdldl_sym: std::cell::RefCell<Option<sparse::qdldl::QdldlSymbolic>>,
     /// Free columns, and the place of every column among them.
     free: Vec<usize>,
     place: Vec<Option<usize>>,
@@ -102,11 +103,31 @@ struct Point {
     slopes: Vec<f64>,
 }
 
+enum SolverFactors {
+    Lu(Factors),
+    Qdldl(sparse::qdldl::Qdldl),
+}
+
+impl SolverFactors {
+    fn solve(&self, rhs: Vec<f64>) -> Option<Vec<f64>> {
+        match self {
+            Self::Lu(f) => f.solve(rhs),
+            Self::Qdldl(f) => f.solve(&rhs),
+        }
+    }
+    fn solve_transposed(&self, rhs: Vec<f64>) -> Option<Vec<f64>> {
+        match self {
+            Self::Lu(f) => f.solve_transposed(rhs),
+            Self::Qdldl(f) => f.solve(&rhs),
+        }
+    }
+}
+
 /// A factored Jacobian with rows and columns near one. More rows than
 /// columns meet at the least squares, through the augmented system
 /// [I B; B' 0]. With a damped step the last block is -DAMPING * I.
 struct Linear {
-    factors: Factors,
+    factors: SolverFactors,
     row_scale: Vec<f64>,
     col_scale: Vec<f64>,
     /// The size of every free column at this point.
@@ -201,6 +222,7 @@ impl<'a> Equations<'a> {
         (!free.is_empty()).then_some(Self {
             p,
             graph,
+            qdldl_sym: std::cell::RefCell::new(None),
             free,
             place,
             rows,
@@ -313,7 +335,7 @@ impl<'a> Equations<'a> {
             && let Some(factors) = sparse::dominant::factor(&matrix, &order, &self.budget)?
         {
             return Ok(Some(Linear {
-                factors,
+                factors: SolverFactors::Lu(factors),
                 row_scale,
                 col_scale,
                 sizes,
@@ -340,9 +362,26 @@ impl<'a> Equations<'a> {
                 }
             }
             matrix.append(&mut below);
+            // A damped augmented system [I, B; B^T, -eps*I] (with decoupled +1
+            // diagonals for resting columns) is symmetric quasi-definite and
+            // factors directly via AMD + QDLDL without fill-heavy Markowitz LU.
+            if self.damped && m + n >= 128 {
+                let mut sym = self.qdldl_sym.borrow_mut();
+                if let Some(factors) =
+                    sparse::qdldl::Qdldl::factor(&mut matrix, &self.budget, &mut sym)?
+                {
+                    return Ok(Some(Linear {
+                        factors: SolverFactors::Qdldl(factors),
+                        row_scale,
+                        col_scale,
+                        sizes,
+                        square,
+                    }));
+                }
+            }
         }
         Ok(sparse::factor(matrix, &self.budget)?.map(|factors| Linear {
-            factors,
+            factors: SolverFactors::Lu(factors),
             row_scale,
             col_scale,
             sizes,
@@ -767,8 +806,14 @@ pub(super) fn regular<'a>(
     if p.cols.iter().all(|v| v.lo == v.up) {
         return true;
     }
+    // Rows without any free column cannot contribute to the free-column
+    // Jacobian; pre-filtering avoids compiling thousands of fixed rows.
+    let active = rows.into_iter().filter(|r| {
+        r.columns()
+            .any(|j| p.cols.get(j).is_some_and(|v| v.lo != v.up))
+    });
     let slope = || {
-        let mut system = equations(p, rows, line)?;
+        let mut system = equations(p, active, line)?;
         let mut at = system.at(x.to_vec())?;
         let (matrix, row_scale) = system.slopes(&mut at)?;
         let resting = vec![Rest::No; system.free.len()];
@@ -924,6 +969,31 @@ pub(crate) fn unmet<'a>(p: &Problem, x: &[f64], rows: impl IntoIterator<Item = &
 }
 
 fn misses(p: &Problem, r: &Row, x: &[f64], misfit: impl Fn([f64; 2]) -> f64) -> bool {
+    // Sound IEEE-754 outward fast reject before 448-bit MPFR: if even the
+    // outward upper bound on |residual| cannot exceed the roughness thresholds
+    // (ignoring hidden_at >= 0), the row is guaranteed not rough.
+    if let Some([lo, hi]) = crate::mcp::gradient::value_enclosure(&r.expression, x) {
+        let upper = hi.max(-lo).next_up();
+        if let Some(a) = &r.affine {
+            let terms: f64 = a.terms.iter().map(|(&j, g)| (g * x[j]).abs()).sum();
+            let steepest = a.terms.values().fold(0f64, |m, g| m.max(g.abs()));
+            if !(upper > ROUGHLY * terms && upper > SPECK * steepest) {
+                return false;
+            }
+        } else if let Some(at) = r.with_all_slopes(x, |_| {}) {
+            let terms: f64 = at.gradient.iter().map(|(&j, g)| (g * x[j]).abs()).sum();
+            let steepest = at.gradient.values().fold(0f64, |m, g| m.max(g.abs()));
+            if !(upper > ROUGHLY * terms && upper > SPECK * steepest) {
+                return false;
+            }
+            let Some(range) = crate::proof::written_range(p, r, x) else {
+                return false;
+            };
+            return rough_by(x, &at, range, misfit(range));
+        } else {
+            return false;
+        }
+    }
     // A misfit that binary64 numbers do not show, as in exp(x) - 1
     // near 0, is none.
     let Some(range) = crate::proof::written_range(p, r, x) else {
@@ -1846,5 +1916,49 @@ pub(super) mod tests {
             assert_eq!(out["model_status"], 1, "{out}");
             assert!((out["primal"][0].as_f64().unwrap() - want).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn rough_fast_path_matches_exact_mpfr_on_tiny_pow_and_affine_rows() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        use super::{Problem, Row, rough};
+        use crate::algebra::Step::{Binary, Column, Number};
+        use crate::arithmetic::Op;
+        use crate::generate::Column as Col;
+        let p = Problem {
+            cols: vec![Col {
+                name: "x".into(),
+                key: vec![],
+                lo: 0.,
+                up: 1.,
+                initial: 1e-5,
+                integer: false,
+            }],
+            ..Problem::default()
+        };
+        let pow_ops = vec![
+            Column(0),
+            Number(1.5),
+            Binary(Op::Pow),
+            Number(1e-5_f64.powf(1.5)),
+            Binary(Op::Sub),
+        ];
+        let row = Row {
+            name: "e".into(),
+            key: vec![],
+            sense: "e",
+            expression: pow_ops.clone(),
+            folded: pow_ops,
+            level_shift: 0.,
+            affine: None,
+            rhs: 1e-5_f64.powf(1.5),
+            line: 1,
+            pair: None,
+        };
+        // Exact root is smooth; 1% relative miss on tiny x = 1e-5 is rough.
+        assert!(!rough(&p, &[1e-5], [&row]));
+        assert!(rough(&p, &[1.01e-5], [&row]));
     }
 }

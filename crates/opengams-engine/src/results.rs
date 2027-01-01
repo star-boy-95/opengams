@@ -426,39 +426,52 @@ impl Runtime<'_> {
             record
         };
         if !self.check_only {
-            for (j, col) in p.cols.iter().enumerate() {
+            let mut j = 0;
+            while j < p.cols.len() {
+                let name = &p.cols[j].name;
                 let v = self
                     .vars
-                    .get_mut(&col.name)
+                    .get_mut(name)
                     .ok_or_else(|| Diagnostic::gap(s.line, "unknown result column"))?;
-                for (field, values) in [(LEVEL, &result.primal), (MARGINAL, &result.reduced)] {
-                    if let Some(&x) = values.get(j) {
-                        v.keep(field, col.key.clone(), x + 0.0);
-                    } else if field == LEVEL {
-                        v.reset_level(&col.key, col.lo, col.up);
-                    } else {
-                        v.reset(field, &col.key);
+                while j < p.cols.len() && p.cols[j].name == *name {
+                    let col = &p.cols[j];
+                    for (field, values) in [(LEVEL, &result.primal), (MARGINAL, &result.reduced)] {
+                        if let Some(&x) = values.get(j) {
+                            v.keep(field, col.key.clone(), x + 0.0);
+                        } else if field == LEVEL {
+                            v.reset_level(&col.key, col.lo, col.up);
+                        } else {
+                            v.reset(field, &col.key);
+                        }
                     }
+                    j += 1;
                 }
             }
             self.set_held(p);
-            for (i, row) in p.rows.iter().enumerate() {
+            let mut i = 0;
+            while i < p.rows.len() {
+                let name = &p.rows[i].name;
+                let line = p.rows[i].line;
                 let e = self
                     .eqs
-                    .get_mut(&row.name)
-                    .ok_or_else(|| Diagnostic::gap(row.line, "unknown result row"))?;
-                for (field, values) in [(LEVEL, &result.levels), (MARGINAL, &result.duals)] {
-                    if let Some(&x) = values.get(i) {
-                        let shift = if field == LEVEL { row.level_shift } else { 0. };
-                        e.keep(field, row.key.clone(), x - shift + 0.0);
-                    } else {
-                        e.reset(field, &row.key);
+                    .get_mut(name)
+                    .ok_or_else(|| Diagnostic::gap(line, "unknown result row"))?;
+                while i < p.rows.len() && p.rows[i].name == *name {
+                    let row = &p.rows[i];
+                    for (field, values) in [(LEVEL, &result.levels), (MARGINAL, &result.duals)] {
+                        if let Some(&x) = values.get(i) {
+                            let shift = if field == LEVEL { row.level_shift } else { 0. };
+                            e.keep(field, row.key.clone(), x - shift + 0.0);
+                        } else {
+                            e.reset(field, &row.key);
+                        }
                     }
+                    let (lo, up) = row.bounds();
+                    e.solve(&row.key);
+                    e.keep(LOWER, row.key.clone(), lo - row.level_shift);
+                    e.keep(UPPER, row.key.clone(), up - row.level_shift);
+                    i += 1;
                 }
-                let (lo, up) = row.bounds();
-                e.solve(&row.key);
-                e.keep(LOWER, row.key.clone(), lo - row.level_shift);
-                e.keep(UPPER, row.key.clone(), up - row.level_shift);
             }
         }
         model(self)?;

@@ -166,13 +166,20 @@ fn enclosed(row: &Row, x: &[f64]) -> Option<BTreeMap<usize, Option<f64>>> {
     Some(slopes.collect())
 }
 
-/// Sound outward value enclosure and written slopes for purely IEEE-754
-/// algebraic expressions (`+`, `-`, `*`, `/`, `sqr`, `sqrt`, `abs`, `min`, `max`).
-pub(crate) fn algebraic_enclosure(
+/// Sound outward value enclosure and written slopes using thread-local scratch
+/// buffers (zero per-row heap allocations).
+pub(crate) fn with_enclosure<R>(
     row: &Row,
     x: &[f64],
-) -> Option<([f64; 2], BTreeMap<usize, f64>)> {
-    certain::algebraic(&row.expression, x)
+    f: impl FnOnce([f64; 2], &[(usize, f64)]) -> R,
+) -> Option<R> {
+    certain::with_enclosure(&row.expression, x, f)
+}
+
+/// Sound outward value-only enclosure for pure-IEEE-754 algebraic + proved
+/// range-reduced `pow`/`exp`/`log` expressions.
+pub(crate) fn value_enclosure(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
+    certain::value_only(ops, x)
 }
 
 /// Every slope of the row as written, for a search that needs them all.

@@ -23,6 +23,13 @@ pub(super) fn solved(p: &Problem, x: &[f64]) -> Result<bool> {
     Ok(check(p, x)? == Verdict::Solved)
 }
 
+/// Check feasibility of `x` when `from` has already passed `solved(p, from)`,
+/// skipping rows whose referenced columns are bit-identical between `from` and `x`.
+pub(super) fn solved_from(p: &Problem, from: &[f64], x: &[f64]) -> Result<bool> {
+    let mut step = Refinement { from, rough: true };
+    Ok(check_rows(p, x, Some(&mut step), None)? == Verdict::Solved)
+}
+
 /// Single-pass check for both CNS feasibility and non-roughness (used by `level::accepted`).
 pub(super) fn solved_and_smooth(p: &Problem, x: &[f64]) -> Result<bool> {
     let mut rough = false;
@@ -140,40 +147,92 @@ fn check_rows(
         {
             continue;
         }
-        let Some(at) = r.evaluate(x) else {
-            return Ok(Verdict::Undefined);
-        };
-        // Sound IEEE-754 algebraic outward-interval fast path: since every
-        // included op (`+`, `-`, `*`, `/`, `sqr`, `sqrt`, `abs`, `min`, `max`)
-        // is rounded strictly outward and rejects `Step::Absent`,
-        // `[lo_exact, hi_exact] ⊆ [lo, hi]`, and every slope is bounded toward
-        // zero, so passing here mathematically implies passing 448-bit MPFR.
-        // Any failure or unsupported op falls straight through to full 448-bit MPFR below.
-        if let Some(([lo, hi], grad_terms)) = crate::mcp::gradient::algebraic_enclosure(r, x) {
+        let need_rough = tiny
+            && r.sense == "e"
+            && (refinement.as_ref().is_some_and(|s| !s.rough)
+                || smooth_rough.as_ref().is_some_and(|r| !**r));
+        // Sound IEEE-754 outward-interval fast path: since every included op
+        // (`+`, `-`, `*`, `/`, `sqr`, `sqrt`, `abs`, `min`, `max`, plus proved
+        // range-reduced `pow`, `exp`, `log`) is rounded strictly outward and
+        // rejects `Step::Absent`, `[lo_exact, hi_exact] ⊆ [lo, hi]`, and every
+        // slope is bounded toward zero, so passing here mathematically implies
+        // passing 448-bit MPFR. Avoids allocating a gradient `BTreeMap` via
+        // `r.evaluate(x)` when the fast path certifies the row directly.
+        let mut cached_at = None;
+        if let Some(passed) = crate::mcp::gradient::with_enclosure(r, x, |[lo, hi], grad_terms| {
             let holds_fast =
                 |tol: f64| (r.sense == "l" || lo >= -tol) && (r.sense == "g" || hi <= tol);
-            let need_rough = tiny
-                && r.sense == "e"
-                && (refinement.as_ref().is_some_and(|s| !s.rough)
-                    || smooth_rough.as_ref().is_some_and(|r| !**r));
-            let fast_not_rough = !need_rough || !newton::rough_upper_bound(x, &at, [lo, hi]);
-            if fast_not_rough {
-                if holds_fast(0.) {
-                    continue;
-                }
-                let flat = grad_terms.values().all(|g| *g == 0.);
-                let lim = if crate::mcp::certificate::constant(p, &r.expression) {
-                    TOL
-                } else if flat && !at.gradient.is_empty() {
-                    0.
-                } else {
-                    allowed_of(&grad_terms)
+            let defined_ok = if need_rough {
+                let Some(at) = r.evaluate(x) else {
+                    return Some(Err(Verdict::Undefined));
                 };
-                if holds_fast(lim) {
-                    continue;
+                let ok = !newton::rough_upper_bound(x, &at, [lo, hi]);
+                cached_at = Some(at);
+                if !ok {
+                    return None;
                 }
+                true
+            } else if r.affine.is_some() {
+                r.affine
+                    .as_ref()
+                    .and_then(|a| a.value(x))
+                    .is_some_and(f64::is_finite)
+            } else if crate::mcp::gradient::value_enclosure(&r.folded, x).is_some() {
+                // `value_enclosure` already proved every op in `r.folded` strictly inside its smooth domain.
+                true
+            } else {
+                let Some(at) = r.evaluate(x) else {
+                    return Some(Err(Verdict::Undefined));
+                };
+                cached_at = Some(at);
+                true
+            };
+            if !defined_ok {
+                return Some(Err(Verdict::Undefined));
+            }
+            if holds_fast(0.) {
+                return Some(Ok(()));
+            }
+            let flat = grad_terms.iter().all(|&(_, g)| g == 0.);
+            let lim = if crate::mcp::certificate::constant(p, &r.expression) {
+                TOL
+            } else if flat {
+                let at = match &cached_at {
+                    Some(at) => at,
+                    None => match r.evaluate(x) {
+                        Some(at) => cached_at.insert(at),
+                        None => return Some(Err(Verdict::Undefined)),
+                    },
+                };
+                if !at.gradient.is_empty() { 0. } else { TOL }
+            } else {
+                let moves = grad_terms.iter().any(|&(j, g)| free(j) && g != 0.);
+                let widest = grad_terms
+                    .iter()
+                    .filter(|&&(j, _)| !moves || free(j))
+                    .fold(0f64, |m, &(j, g)| m.max(wide(j, g)));
+                let rounding: f64 = grad_terms
+                    .iter()
+                    .filter(|&&(j, _)| moves && !free(j))
+                    .map(|&(j, g)| f64::EPSILON * (g * x[j]).abs())
+                    .sum();
+                if widest > 0. {
+                    TOL.min(widest + rounding)
+                } else {
+                    TOL
+                }
+            };
+            holds_fast(lim).then_some(Ok(()))
+        }) && let Some(outcome) = passed
+        {
+            match outcome {
+                Ok(()) => continue,
+                Err(v) => return Ok(v),
             }
         }
+        let Some(at) = cached_at.or_else(|| r.evaluate(x)) else {
+            return Ok(Verdict::Undefined);
+        };
         // Only the interval of the equation as written judges a root. A
         // large cancelled offset can leave the solver's reported activity
         // far from zero.

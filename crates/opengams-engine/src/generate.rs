@@ -166,21 +166,37 @@ impl Problem {
     }
     pub fn nonzeros(&self) -> usize {
         let branches: HashMap<_, _> = self.branches.iter().map(|(i, cols)| (*i, cols)).collect();
-        self.rows
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                if let Some(cols) = branches.get(&i) {
-                    let mut all: HashSet<_> = cols.iter().copied().collect();
-                    all.extend(r.columns());
-                    all.len()
-                } else if let Some(a) = &r.affine {
-                    a.terms.len()
-                } else {
-                    r.columns().collect::<HashSet<_>>().len()
+        let mut seen = vec![0u32; self.cols.len()];
+        let mut stamp = 0u32;
+        let mut total = 0usize;
+        for (i, r) in self.rows.iter().enumerate() {
+            if let Some(cols) = branches.get(&i) {
+                stamp += 1;
+                for &j in cols.iter() {
+                    if j < seen.len() && seen[j] != stamp {
+                        seen[j] = stamp;
+                        total += 1;
+                    }
                 }
-            })
-            .sum()
+                for j in r.columns() {
+                    if j < seen.len() && seen[j] != stamp {
+                        seen[j] = stamp;
+                        total += 1;
+                    }
+                }
+            } else if let Some(a) = &r.affine {
+                total += a.terms.len();
+            } else {
+                stamp += 1;
+                for j in r.columns() {
+                    if j < seen.len() && seen[j] != stamp {
+                        seen[j] = stamp;
+                        total += 1;
+                    }
+                }
+            }
+        }
+        total
     }
     fn drop_unused(&mut self, objective: bool) {
         let mut used = vec![false; self.cols.len()];
@@ -266,7 +282,7 @@ struct Builder<'a> {
     reads: HashMap<Id, reads::Read<'a>>,
     var_reads: HashMap<Id, reads::VarRead<'a>>,
     var_ids: HashMap<String, usize>,
-    var_lookup: Vec<HashMap<Key, usize>>,
+    var_lookup: Vec<crate::store::FastMap<usize>>,
     p: Problem,
     constants: crate::proof::Decisions,
     hold: bool,
@@ -308,7 +324,7 @@ impl<'a> Builder<'a> {
         }
         let id = self.var_lookup.len();
         self.var_ids.insert(name.to_owned(), id);
-        self.var_lookup.push(HashMap::new());
+        self.var_lookup.push(crate::store::FastMap::default());
         id
     }
 
@@ -390,7 +406,7 @@ impl<'a> Builder<'a> {
             return Err(Diagnostic::gap(line, "column count limit"));
         }
         let owned = key.to_vec();
-        self.var_lookup[var_id].insert(owned.clone(), j);
+        self.var_lookup[var_id].insert(crate::store::InlineKey::from_slice(&owned), j);
         self.p.cols.push(Column {
             name: name.into(),
             key: owned,
@@ -412,7 +428,7 @@ impl<'a> Builder<'a> {
         op_pos: usize,
     ) -> Result<Step> {
         let var_id = self.var_id(name);
-        if let Some(&j) = self.var_lookup[var_id].get(&key) {
+        if let Some(&j) = self.var_lookup[var_id].get(key.as_slice()) {
             return Ok(Step::Column(j));
         }
         let vs = rt
@@ -478,7 +494,7 @@ impl<'a> Builder<'a> {
                 }
                 for v in self.p.cols.drain(cols..) {
                     if let Some(&vid) = self.var_ids.get(&v.name) {
-                        self.var_lookup[vid].remove(&v.key);
+                        self.var_lookup[vid].remove(v.key.as_slice());
                     }
                 }
                 if crate::proof::exactly_zero(&ops[start..]) {
@@ -1288,7 +1304,14 @@ impl<'a> Builder<'a> {
         // model, so its sign needs the same proof as one in a sum.
         let checks = conditions::deferred(rt, &mut plan);
         let validate = rt.key_check(name, &f.domain, line, true);
-        let mut seen = HashSet::new();
+        let has_lags = head.args.iter().any(|&a| {
+            matches!(
+                rt.program.exprs[a].expr,
+                Expr::Binary(Op::Add | Op::Sub | Op::Lead | Op::Lag, ..)
+            )
+        });
+        let check_dups = has_lags || !plan.one_to_one(rt, &head.args);
+        let mut seen = crate::store::FastSet::default();
         plan.walk(rt, &Env::new(), &mut |env| {
             if !self.all(rt, &checks, env, &mut Vec::new())? {
                 return Ok(());
@@ -1297,7 +1320,7 @@ impl<'a> Builder<'a> {
                 return Ok(());
             };
             validate(&key)?;
-            if !seen.insert(key.clone()) {
+            if check_dups && !seen.insert(crate::store::InlineKey::from_slice(&key)) {
                 return Err(Diagnostic::eval(
                     line,
                     format!(
@@ -1306,7 +1329,7 @@ impl<'a> Builder<'a> {
                     ),
                 ));
             }
-            let mut expression = Vec::new();
+            let mut expression = Vec::with_capacity(16);
             self.reductions.clear();
             self.row_slots.clear();
             self.row_zero_guards.clear();
