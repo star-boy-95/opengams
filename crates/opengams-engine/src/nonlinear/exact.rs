@@ -701,6 +701,7 @@ impl Search<'_> {
     /// An optimum draws a larger level back, from many distances in a row.
     fn climbs(&mut self, at: &Point, k: &Matrix, gone: &[bool], nothing: &[bool]) -> bool {
         let held = self.determined(at, k, nothing);
+        let idle = self.idle();
         let problem = &self.system.problem;
         let mut rows = vec![0; at.x.len()];
         for (&[i, j], g) in problem.jacobian.iter().zip(&at.jacobian) {
@@ -710,7 +711,7 @@ impl Search<'_> {
         for (&j, gone) in k.columns.iter().zip(gone) {
             let most = 2. * at.x[j];
             let inside = problem.lower[j] < most && most < problem.upper[j];
-            if j == 0 || *gone || rows[j] > 1 || held[j] || !inside {
+            if j == 0 || *gone || rows[j] > 1 || held[j] || idle[j] || !inside {
                 continue;
             }
             let from = self.origin[j];
@@ -726,6 +727,22 @@ impl Search<'_> {
             && doubtful
                 .iter()
                 .any(|one| !self.not_drawn_back(at, &[*one]).is_empty())
+    }
+
+    /// Levels that are linear and only part of inequalities with room left, such
+    /// as a stock without a cost that only has to be large enough. A solver can
+    /// leave one anywhere. No slope and no equation changes with it, so the
+    /// others are at their optimum wherever it is.
+    fn idle(&self) -> Vec<bool> {
+        let problem = &self.system.problem;
+        let mut idle = vec![true; problem.lower.len()];
+        for &j in problem.hessian.iter().flatten() {
+            idle[j as usize] = false;
+        }
+        for &[i, j] in &problem.jacobian {
+            idle[j as usize] &= !self.tight[i as usize];
+        }
+        idle
     }
 
     /// Levels that only equations without a price determine. They count nowhere
@@ -4183,6 +4200,46 @@ mod tests {
             Solve m using nlp maximizing z;";
         let Some(s) = solve(source) else { return };
         assert_ne!(s["model_status"], 2, "{s}");
+    }
+
+    /// IPOPT leaves the stock at 1e5, as it costs nothing. That says nothing
+    /// about the rates, which have to be exactly at their bound.
+    #[test]
+    fn an_idle_stock_does_not_decide_about_the_others() {
+        let source = "Set t/1*20/; Variables z,x(t),y(t),r(t),s; Equations o,e(t),f(t),g;
+             o.. z =e= sum(t, 0.99**(ord(t)-1)*(sqr(x(t)) + 0.25*sqr(y(t)) + 0.1*sqr(r(t))));
+             e(t).. x(t) =e= 0.2*y(t) + 0.99*x(t+1);
+             f(t).. y(t) =e= y(t+1) - r(t) + x(t+1) - 0.04*0.7**(ord(t)-1);
+             g.. s =g= 0.1*x('3'); r.lo(t) = -0.01; s.l = 0.02;
+             Model m/all/; Solve m using nlp minimizing z;";
+        let Some(s) = solve(source) else { return };
+        assert_eq!(s["model_status"], 2, "{s}");
+        // The same model without the stock.
+        let z = s["objective"].as_f64().unwrap();
+        assert!((z / 0.000482763593490057 - 1.).abs() < 1e-9, "{s}");
+        let names = s["columns"].as_array().unwrap().iter();
+        let each = names.zip(levels(&s)).filter(|(c, _)| c[0] == "r");
+        let rates: Vec<_> = each.map(|(_, r)| r).take(5).collect();
+        assert_eq!(rates, [-0.01; 5], "{s}");
+    }
+
+    /// A level that runs off is no optimum, with an idle one beside it and
+    /// also where a linear level carries it.
+    #[test]
+    fn an_idle_level_does_not_hide_one_that_runs_off() {
+        for solver in ["ipopt", "auglag"] {
+            for rows in ["f.. z=e=x/(1+x);", "f.. z=e=c/(1+c); h.. c=l=x;"] {
+                let source = format!(
+                    "Positive Variables x,c; Variables z,s; Equations f,g,h; {rows}
+                     g.. s=g=0.1*x; x.l=100; c.l=100; s.l=1; Model m/f,g{}/; option nlp={solver};
+                     Solve m using nlp maximizing z;",
+                    if rows.contains("h..") { ",h" } else { "" }
+                );
+                let Some(s) = solve(&source) else { return };
+                let z = s["objective"].as_f64().unwrap();
+                assert!(s["model_status"] != 2 || z > 1. - 1e-6, "{solver}: {s}");
+            }
+        }
     }
 
     /// Prices that grow without limit belong to no optimum. The rows
