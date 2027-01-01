@@ -453,6 +453,24 @@ impl System {
         gap.is_finite().then_some(gap)
     }
 
+    /// Whether every price belongs to a limit that is reached. Otherwise it
+    /// hides a slope that leads on. The price times the distance counts in the
+    /// units of the objective, and a solver leaves a little of it everywhere.
+    fn prices_hold(&self, c: &Candidate, at: &Primal) -> bool {
+        let problem = &self.problem;
+        let size = problem.objective.map_or(0., |(j, _)| c.primal[j].abs());
+        let little = |cost: f64| cost == 0. || cost.abs() <= 10. * TOL * size.max(1.);
+        let mut rows = c.multipliers.iter().zip(&at.values).enumerate();
+        let sides = |j: usize| {
+            let x = c.primal[j];
+            let cost = |z: f64, side: f64| if z == 0. { 0. } else { z * (x - side) };
+            little(cost(c.lower_dual[j], problem.lower[j]))
+                && little(cost(c.upper_dual[j], problem.upper[j]))
+        };
+        rows.all(|(i, (m, v))| problem.row_lower[i] == problem.row_upper[i] || little(m * v))
+            && (0..c.primal.len()).all(sides)
+    }
+
     /// A row like z =e= f(x) constrains nothing if z occurs in no other
     /// row and may take the value. Where only such rows are violated,
     /// return the feasible point beside x.
@@ -641,6 +659,14 @@ impl System {
                         solver,
                         at.levels,
                         "large prices hide the slopes of the objective",
+                    );
+                }
+                if !proven && !self.prices_hold(c, &at) {
+                    return self.rejected(
+                        p,
+                        solver,
+                        at.levels,
+                        "a limit has a price, but is not reached",
                     );
                 }
                 let minimum = if proven {
