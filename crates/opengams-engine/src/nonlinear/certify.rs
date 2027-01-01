@@ -442,8 +442,10 @@ fn check_range_limits(
 /// them all together tells the two apart. Newton steps lead there. The last step is
 /// smaller than the spacing of the numbers, so its effect is added to the exact
 /// values of the rows at the point before it. What is left then is rounding of the
-/// second order. A contradiction does not get below rounding of the first.
-fn feasible_beside(p: &Problem, x: &[f64]) -> bool {
+/// second order. A contradiction does not get below rounding of the first. Bounds and
+/// the size of the move hold for the point with that last step too, which a level of
+/// 1e12 cannot show: its spacing is 1e-4.
+fn feasible_beside(p: &Problem, x: &[f64], late: &impl Fn(usize) -> bool) -> bool {
     let n = x.len();
     let cap = |j: usize| TOL.min(1e-9 * x[j].abs());
     let fixed = |j: usize| p.cols[j].lo == p.cols[j].up;
@@ -453,12 +455,15 @@ fn feasible_beside(p: &Problem, x: &[f64]) -> bool {
     for (yj, v) in y.iter_mut().zip(&p.cols) {
         *yj = yj.clamp(v.lo, v.up);
     }
-    let moved_far = |y: &[f64]| (0..n).any(|j| (y[j] - x[j]).abs() > cap(j));
+    // `y - x` is exact, as the two are close.
+    let moved_far =
+        |y: &[f64], step: &[f64]| (0..n).any(|j| ((y[j] - x[j]) + step[j]).abs() > cap(j));
+    let none = vec![0.; n];
     let rows: Vec<&Row> = p.rows.iter().filter(|r| r.sense != "n").collect();
     // Rows the step has to close. An inequality joins once it is broken.
     let mut closing: Vec<bool> = rows.iter().map(|r| r.sense == "e").collect();
     for _ in 0..24 {
-        if moved_far(&y) {
+        if late(0) || moved_far(&y, &none) {
             return false;
         }
         let mut at = Vec::with_capacity(rows.len());
@@ -509,8 +514,7 @@ fn feasible_beside(p: &Problem, x: &[f64]) -> bool {
             entries.push((i, i, -LSQ_REG));
             target.push(-value / unit);
         }
-        let too_much = |work: usize| work > FACTOR_WORK_LIMIT;
-        let Some(f) = inertia::factor(target.len(), entries.iter().copied(), too_much) else {
+        let Some(f) = inertia::factor(target.len(), entries.iter().copied(), late) else {
             return false;
         };
         let mut step = f.solve(target.clone());
@@ -546,6 +550,26 @@ fn feasible_beside(p: &Problem, x: &[f64]) -> bool {
         }
         let last = (0..n).all(|j| step[j].abs() <= 4. * f64::EPSILON * y[j].abs());
         if last {
+            // A column this step would take over its bound stops there, held like the
+            // others. Near a bound the distance to it is exact.
+            let mut crossed = false;
+            for (j, yj) in y.iter_mut().enumerate() {
+                let v = &p.cols[j];
+                let stop = if step[j] > v.up - *yj {
+                    v.up
+                } else if step[j] < v.lo - *yj {
+                    v.lo
+                } else {
+                    continue;
+                };
+                (*yj, room[j], crossed) = (stop, 0., true);
+            }
+            if crossed {
+                continue;
+            }
+            if moved_far(&y, &step) {
+                return false;
+            }
             let mut all = true;
             for (ci, (value, peak, gradient)) in at.iter().enumerate() {
                 let after = value + sum(gradient.iter().map(|(&j, &g)| g * step[j]));
@@ -745,20 +769,26 @@ struct TangentSpace {
 /// float rounding although a feasible point lies beside. Whatever it confirms was a
 /// refusal before, so it has to rest on proof where the first look accepts a
 /// tolerance: a feasible point beside `x`, and a convex problem or strictly rising
-/// curvature in every direction that no price above rounding blocks.
+/// curvature in every direction that no price above rounding blocks. Out of time, the
+/// refusal stays.
 pub(crate) fn certify(p: &Problem, s: &Solve, x: &[f64]) -> CertVerdict {
     let started = Instant::now();
+    let late = |work: usize| work > FACTOR_WORK_LIMIT || out_of_time(p, started);
     let first = certify_inner(p, s, x, true, false, started);
     if matches!(
         first,
         CertVerdict::FeasibleNonoptimal(_) | CertVerdict::Infeasible(_)
     ) {
         let second = certify_inner(p, s, x, true, true, started);
-        if matches!(second, CertVerdict::Certified(_)) && feasible_beside(p, x) {
+        if matches!(second, CertVerdict::Certified(_)) && feasible_beside(p, x, &late) {
             return second;
         }
     }
     first
+}
+
+fn out_of_time(p: &Problem, started: Instant) -> bool {
+    started.elapsed().as_secs_f64() > p.options.get("reslim").copied().unwrap_or(1000.)
 }
 
 fn certify_inner(
@@ -769,10 +799,9 @@ fn certify_inner(
     again: bool,
     started: Instant,
 ) -> CertVerdict {
-    let reslim = p.options.get("reslim").copied().unwrap_or(1000.);
     let budget_reason: Cell<Option<&'static str>> = Cell::new(None);
     let late = |work: usize| {
-        if started.elapsed().as_secs_f64() > reslim {
+        if out_of_time(p, started) {
             budget_reason.set(Some("time limit"));
             true
         } else if work > FACTOR_WORK_LIMIT {
@@ -1304,8 +1333,6 @@ impl<'a> Ctx<'a> {
             }
         }
         let free = |j: usize| !self.is_elim(j) && z_lo[j] == 0. && z_up[j] == 0.;
-        // A limit of its own: running out of it must leave the verdict as it was.
-        let costly = |work: usize| work > FACTOR_WORK_LIMIT;
         if self.again
             && (0..n).any(|j| free(j) && left[j].abs() > DUAL_REL_TOL * size[j])
             && let Some((fit, bounds)) = self.signed_multipliers(
@@ -1315,7 +1342,7 @@ impl<'a> Ctx<'a> {
                 &touching,
                 active_rows,
                 active_bound,
-                &costly,
+                late,
             )
         {
             row_lam = fit.row_lam;
@@ -1589,6 +1616,9 @@ impl<'a> Ctx<'a> {
         let size = n + cand_rows.len() + self.jac_pat.len();
         let (mut fewest, mut patience) = (usize::MAX, 3);
         for _ in 0..(SIGN_PIVOT_WORK / size).clamp(8, 400) {
+            if late(0) {
+                return None;
+            }
             let fit = self
                 .fit_multipliers(
                     f_eff,
@@ -4744,7 +4774,7 @@ mod tests {
                 !matches!(found, CertVerdict::Certified(_)),
                 "{rows}: {found:?}"
             );
-            assert!(!feasible_beside(&p, &w), "{rows}");
+            assert!(!feasible_beside(&p, &w, &|_| false), "{rows}");
         }
         // A repair that changes the objective by more than 1e-6 is none.
         let (p, s) = generated(
@@ -4755,6 +4785,91 @@ mod tests {
         (v[at(&p, "x")], v[at(&p, "y")]) = (1e6 - 3e-6, 1000.);
         v[at(&p, "z")] = 1e4 * v[at(&p, "x")];
         assert!(matches!(certify(&p, &s, &v), CertVerdict::Infeasible(_)));
+    }
+
+    #[test]
+    fn the_last_step_to_a_feasible_point_keeps_bounds_and_the_size_of_the_move() {
+        if !available() {
+            return;
+        }
+        // w <= top and w >= top + gap, by less than the spacing of the levels. In the
+        // rows, half a spacing more on w hides that. Mirrored, w >= -top.
+        let two = |k| 2_f64.powi(k);
+        for (top, gap, unit, need, right) in [
+            (1e12, two(-13), 1., two(-13), false),
+            (two(40), two(-12), 1., two(-12), false),
+            (two(36), two(-16), 1., two(-16), false),
+            // Here the move is small enough and only the bound forbids it.
+            (two(30), two(-22), 1024., two(-22), false),
+            // The bound itself holds all rows, one spacing away.
+            (two(30), two(-22), 1024., 0., true),
+            (two(36), two(-16), 1., 0., false),
+        ] {
+            for (side, cost, maximize) in [
+                (1., 0., false),
+                (1., 1e-20, false),
+                (-1., 0., false),
+                (-1., 1e-20, false),
+                (1., 0., true),
+                (1., 1e-20, true),
+                (-1., 0., true),
+                (-1., 1e-20, true),
+            ] {
+                let (bound, sense) = if side > 0. { ("up", "g") } else { ("lo", "l") };
+                let (p, mut s) = generated(&format!(
+                    "variables w, u, v, z; equations o, a, b; w.l = 1; u.l = 1; v.l = 1;
+                     w.{bound} = {:?}; o.. z =e= {cost:e}*w;
+                     a.. {unit}*w =e= {unit}*u - {unit}*v; b.. u - v ={sense}= {:?};",
+                    side * top,
+                    side * (top + need),
+                ));
+                s.maximize = maximize;
+                let x: Vec<f64> = p
+                    .cols
+                    .iter()
+                    .map(|c| match c.name.as_str() {
+                        "w" => side * (top - gap),
+                        "u" => side * 2. * top,
+                        "v" => side * top,
+                        _ => cost * side * (top - gap),
+                    })
+                    .collect();
+                let main = certify_inner(&p, &s, &x, true, false, Instant::now());
+                let case = format!("{top:e} {gap:e} {need:e} {side} {cost} {maximize}");
+                assert!(!matches!(main, CertVerdict::Certified(_)), "{case}");
+                assert_eq!(feasible_beside(&p, &x, &|_| false), right, "{case}");
+                // Out of time it says no.
+                assert!(!feasible_beside(&p, &x, &|_| true), "{case}");
+                let verdict = certify(&p, &s, &x);
+                if right {
+                    assert!(matches!(verdict, CertVerdict::Certified(_)), "{case}");
+                } else {
+                    assert_eq!(format!("{verdict:?}"), format!("{main:?}"), "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn out_of_time_the_second_look_leaves_the_refusal() {
+        if !available() {
+            return;
+        }
+        // The report r misses by 3e-6 of 5e6, which the first look refuses.
+        let (mut p, s) =
+            generated("variables y, r, z; equations o, d; o.. z =e= 0*y; d.. r =e= 5*sqr(y);");
+        let x: Vec<f64> = p
+            .cols
+            .iter()
+            .map(|c| match c.name.as_str() {
+                "y" => 1000.,
+                "r" => 5e6 + 3e-6,
+                _ => 0.,
+            })
+            .collect();
+        assert!(matches!(certify(&p, &s, &x), CertVerdict::Certified(_)));
+        p.options.insert("reslim".into(), -1.);
+        assert!(matches!(certify(&p, &s, &x), CertVerdict::Infeasible(_)));
     }
 
     #[test]
