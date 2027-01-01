@@ -1,0 +1,3016 @@
+//! Independent NLP certification gate (Phase 1, shadow & downgrade-only).
+//!
+//! Consumes ONLY the original, unreduced problem `p`, solve statement `s`,
+//! and final post-processed primal vector `x` (after `results/bounds.rs` and
+//! all solver reconstruction). Never reads solver tolerances, solver scaling
+//! vectors, solver-chosen active sets, or solver-supplied dual multipliers.
+//!
+//! Downgrade-only contract: `2/1` may be downgraded to `7/4` (verified feasible,
+//! nonoptimal/uncertified) or `6/4` (primal violated or indeterminate), and `7/4`
+//! may be downgraded to `6/4` when primal feasibility is violated or indeterminate.
+use super::local::inertia::{self, Factors};
+use super::{Candidate, TOL, compile, shape};
+use crate::algebra::Step;
+use crate::arithmetic::{Op, compensated as sum};
+use crate::ast::Solve;
+use crate::clock::Instant;
+use crate::generate::{Problem, Row};
+use crate::proof::{RowLimits, constant_objective, defined_affine, uncertainty, written_range};
+use crate::results::Solution;
+use crate::tape::Program;
+use crate::tape::enclosure::{self, Range};
+use std::borrow::Cow;
+use std::fmt;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::sync::Mutex;
+
+/// Private token proving `certify` completed all verification gates.
+#[derive(Debug)]
+pub(crate) struct Certified(());
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PrimalVerdict {
+    VerifiedFeasible,
+    Violated { row: Option<usize>, detail: String },
+    Indeterminate { row: Option<usize>, detail: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RejectReason {
+    PrimalViolated(String),
+    PrimalIndeterminate(String),
+    InvalidCandidate(String),
+    KinkInEnclosure(String),
+    DualUnrecovered(String),
+    MultiplierSign(String),
+    Complementarity(String),
+    DualStationarity(String),
+    UnderflowOrAsymptote(String),
+    CurvatureOrDescent(String),
+    FlatUnchecked(String),
+    NewtonStepOrAsymptote(String),
+}
+
+impl fmt::Display for RejectReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PrimalViolated(s)
+            | Self::PrimalIndeterminate(s)
+            | Self::InvalidCandidate(s)
+            | Self::KinkInEnclosure(s)
+            | Self::DualUnrecovered(s)
+            | Self::MultiplierSign(s)
+            | Self::Complementarity(s)
+            | Self::DualStationarity(s)
+            | Self::UnderflowOrAsymptote(s)
+            | Self::CurvatureOrDescent(s)
+            | Self::FlatUnchecked(s)
+            | Self::NewtonStepOrAsymptote(s) => f.write_str(s),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum CertVerdict {
+    Certified(Certified),
+    FeasibleNonoptimal(RejectReason),
+    Infeasible(RejectReason),
+    Indeterminate(RejectReason),
+}
+
+const SOFT: f64 = 1e-9;
+const NEAR: f64 = 1e-3;
+const LSQ_REG: f64 = 1e-14;
+const DUAL_REL_TOL: f64 = 1e-4;
+const STEP_REL_TOL: f64 = 1e-3;
+const COMP_REL_TOL: f64 = 1e-4;
+const FACTOR_WORK_LIMIT: usize = 40_000_000;
+const CERT_TIME_CAP: f64 = 15.0;
+const DENSE_LIMIT: usize = 500;
+const MAX_FLAT_DENSE: usize = 16;
+
+static LOG_LOCK: Mutex<()> = Mutex::new(());
+
+fn log_event(target: &str, line: &str) {
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if target == "stderr" || target == "1" {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    } else if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(target) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn shadow_config() -> (Option<(String, bool)>, bool) {
+    for (var, shadow_only) in [
+        ("OPENGAMS_CERTIFY_SHADOW", true),
+        ("OPENGAMS_CERTIFY_LOG", false),
+    ] {
+        if let Ok(val) = std::env::var(var)
+            && !val.is_empty()
+            && val != "0"
+        {
+            let (all, path) = val
+                .strip_prefix("all:")
+                .map_or((false, val.as_str()), |p| (true, p));
+            return (Some((path.to_owned(), all)), shadow_only);
+        }
+    }
+    (None, false)
+}
+
+/// Downgrade-only gate invoked after all solver post-processing and `results/bounds.rs`.
+pub(crate) fn gate(p: &Problem, s: &Solve, result: &Solution) -> Option<Solution> {
+    if !opengams_native::precise::available()
+        || result.asked.is_some()
+        || !matches!(
+            s.kind.as_str(),
+            "nlp" | "dnlp" | "qcp" | "rminlp" | "rmiqcp"
+        )
+        || result.solver == "clarabel"
+        || !matches!(result.model_status, 2 | 7)
+    {
+        return None;
+    }
+    let (log_cfg, shadow_only) = shadow_config();
+    let (after_ms, after_ss, label, detail) = if result.model_status == 2 {
+        match certify(p, s, &result.primal) {
+            CertVerdict::Certified(_) => (2, result.solve_status, "certified", None),
+            CertVerdict::FeasibleNonoptimal(RejectReason::FlatUnchecked(_))
+                if result.unchecked.is_some() =>
+            {
+                (2, result.solve_status, "flat_unchecked_passthrough", None)
+            }
+            CertVerdict::FeasibleNonoptimal(r) => {
+                (7, 4, "feasible_nonoptimal", Some(r.to_string()))
+            }
+            CertVerdict::Infeasible(r) => (6, 4, "infeasible", Some(r.to_string())),
+            CertVerdict::Indeterminate(r) => (6, 4, "indeterminate", Some(r.to_string())),
+        }
+    } else {
+        match check_primal_with(p, &result.primal, false) {
+            PrimalVerdict::VerifiedFeasible => (7, result.solve_status, "verified_feasible", None),
+            PrimalVerdict::Violated { detail, .. } => (6, 4, "primal_violated", Some(detail)),
+            PrimalVerdict::Indeterminate { detail, .. } => {
+                (6, 4, "primal_indeterminate", Some(detail))
+            }
+        }
+    };
+    let disagreed = after_ms != result.model_status;
+    if let Some((target, all)) = log_cfg
+        && (disagreed || all)
+    {
+        let rec = serde_json::json!({
+            "model": s.name, "line": s.line, "kind": s.kind, "solver": result.solver,
+            "before": [result.model_status, result.solve_status], "after": [after_ms, after_ss],
+            "verdict": label, "reason": detail, "cols": p.cols.len(), "rows": p.rows.len(),
+            "shadow_only": shadow_only,
+        });
+        log_event(&target, &rec.to_string());
+    }
+    if shadow_only || !disagreed {
+        return None;
+    }
+    let mut out = result.clone();
+    out.model_status = after_ms;
+    out.solve_status = after_ss;
+    if let Some(why) = detail {
+        if out.silent() {
+            out.message += out.ending();
+        }
+        if !out.message.is_empty() {
+            out.message += "; ";
+        }
+        out.message += &why;
+    }
+    Some(out)
+}
+
+/// Three-way primal feasibility verification using 448-bit directed MPFR enclosures.
+pub(crate) fn check_primal(p: &Problem, x: &[f64]) -> PrimalVerdict {
+    check_primal_with(p, x, true)
+}
+
+fn check_primal_with(p: &Problem, x: &[f64], strict: bool) -> PrimalVerdict {
+    if x.len() != p.cols.len() || x.iter().any(|v| !v.is_finite()) {
+        return PrimalVerdict::Violated {
+            row: None,
+            detail: "candidate primal vector is missing or non-finite".into(),
+        };
+    }
+    let mut projected = Cow::Borrowed(x);
+    if strict {
+        for (j, (&a, v)) in x.iter().zip(&p.cols).enumerate() {
+            if v.lo > v.up {
+                return PrimalVerdict::Violated {
+                    row: None,
+                    detail: format!("conflicting bounds on {}", v.name),
+                };
+            }
+            let limit = a.clamp(v.lo, v.up);
+            let dist = (limit - a).abs();
+            if dist > TOL {
+                if v.lo == v.up || dist > 1e-9 * limit.abs().max(a.abs()) {
+                    return PrimalVerdict::Violated {
+                        row: None,
+                        detail: format!("column {} violates its bounds by {dist:.3e}", v.name),
+                    };
+                }
+                projected.to_mut()[j] = limit;
+            }
+        }
+    }
+    let first = check_rows_primal(p, x, strict);
+    if !matches!(first, PrimalVerdict::VerifiedFeasible) {
+        return first;
+    }
+    if let Cow::Owned(on_bound) = projected {
+        return check_rows_primal(p, &on_bound, true);
+    }
+    PrimalVerdict::VerifiedFeasible
+}
+
+fn guaranteed_miss(sense: &str, [lo, hi]: [f64; 2]) -> f64 {
+    match sense {
+        "l" => lo.max(0.),
+        "g" => (-hi).max(0.),
+        "e" => lo.max(-hi).max(0.),
+        _ => 0.,
+    }
+}
+
+fn check_range_limits(
+    i: usize,
+    name: &str,
+    tag: &str,
+    limits: &RowLimits,
+    range: [f64; 2],
+) -> Option<PrimalVerdict> {
+    if limits.violated(range) {
+        Some(PrimalVerdict::Violated {
+            row: Some(i),
+            detail: format!(
+                "{tag} row {name} violates feasibility ([{:.3e}, {:.3e}])",
+                range[0], range[1]
+            ),
+        })
+    } else if !limits.holds(range) {
+        Some(PrimalVerdict::Indeterminate {
+            row: Some(i),
+            detail: format!("{tag} row {name} enclosure straddles feasibility limit"),
+        })
+    } else {
+        None
+    }
+}
+
+fn check_rows_primal(p: &Problem, x: &[f64], strict: bool) -> PrimalVerdict {
+    let default_limits = |r: &Row| RowLimits {
+        low: if r.sense == "l" {
+            f64::NEG_INFINITY
+        } else {
+            -TOL
+        },
+        high: if r.sense == "g" { f64::INFINITY } else { TOL },
+        peak: r.rhs.abs(),
+    };
+    for (i, r) in p.rows.iter().enumerate() {
+        if r.sense == "n" {
+            if !strict {
+                continue;
+            }
+            if (written_range(p, r, x).is_none() && !defined_affine(&r.expression))
+                || (r.affine.is_none() && enclosure::original(&r.folded, x).is_none())
+            {
+                return PrimalVerdict::Indeterminate {
+                    row: Some(i),
+                    detail: format!("free row {} cannot be enclosed", r.name),
+                };
+            }
+            continue;
+        }
+        let Some(written) = written_range(p, r, x) else {
+            return PrimalVerdict::Indeterminate {
+                row: Some(i),
+                detail: format!("row {} cannot be enclosed in directed arithmetic", r.name),
+            };
+        };
+        let limits = match (strict, r.with_all_slopes(x, |_| {})) {
+            (true, Some(at)) => match RowLimits::new(p, r, &at, x, TOL) {
+                Some(l) => l,
+                None => {
+                    return PrimalVerdict::Indeterminate {
+                        row: Some(i),
+                        detail: format!("row {} limits are non-finite", r.name),
+                    };
+                }
+            },
+            (true, None) => default_limits(r),
+            (false, at) => match at.and_then(|a| RowLimits::new(p, r, &a, x, TOL)) {
+                Some(l) => RowLimits {
+                    low: if r.sense == "l" {
+                        f64::NEG_INFINITY
+                    } else {
+                        l.low.min(-TOL)
+                    },
+                    high: if r.sense == "g" {
+                        f64::INFINITY
+                    } else {
+                        l.high.max(TOL)
+                    },
+                    peak: l.peak,
+                },
+                None => default_limits(r),
+            },
+        };
+        if limits.violated(written) {
+            return PrimalVerdict::Violated {
+                row: Some(i),
+                detail: format!(
+                    "row {} violates feasibility (enclosure [{:.3e}, {:.3e}])",
+                    r.name, written[0], written[1]
+                ),
+            };
+        }
+        // Cancellation / ULP guard: guaranteed residuals above TOL must be
+        // explainable by binary64 rounding of non-drifted row terms.
+        let miss = guaranteed_miss(r.sense, written);
+        if miss > TOL {
+            let eff_peak = if let Some(aff) = &r.affine {
+                aff.terms.iter().fold(r.rhs.abs(), |acc, (&j, &g)| {
+                    let v = &p.cols[j];
+                    let drifted = v.lo != v.up
+                        && v.initial != 0.
+                        && x[j].abs() > 1e6_f64.max(100. * v.initial.abs());
+                    if drifted {
+                        acc
+                    } else {
+                        acc.max((g * x[j]).abs())
+                    }
+                })
+            } else {
+                limits.peak
+            };
+            let ulp_guard = TOL.max(24. * f64::EPSILON * eff_peak.min(limits.peak));
+            if miss > ulp_guard {
+                return PrimalVerdict::Violated {
+                    row: Some(i),
+                    detail: format!(
+                        "row {} residual {miss:.3e} exceeds rounding bound {ulp_guard:.3e}",
+                        r.name
+                    ),
+                };
+            }
+        }
+        if !limits.holds(written) {
+            if !strict
+                && !p.omitted.is_empty()
+                && written[0] <= limits.high
+                && written[1] >= limits.low
+            {
+                continue;
+            }
+            return PrimalVerdict::Indeterminate {
+                row: Some(i),
+                detail: format!(
+                    "row {} enclosure [{:.3e}, {:.3e}] straddles feasibility limit",
+                    r.name, written[0], written[1]
+                ),
+            };
+        }
+        if !strict {
+            continue;
+        }
+        let Some(upeak) = uncertainty::peak(r, x) else {
+            return PrimalVerdict::Indeterminate {
+                row: Some(i),
+                detail: format!("row {} interior peak cannot be bounded", r.name),
+            };
+        };
+        if 1e-13 * limits.peak.max(upeak) > TOL {
+            let Some(tested) = uncertainty::interval(r, x) else {
+                return PrimalVerdict::Indeterminate {
+                    row: Some(i),
+                    detail: format!("row {} library-uncertainty interval is undefined", r.name),
+                };
+            };
+            if let Some(v) = check_range_limits(i, &r.name, "uncertainty", &limits, tested) {
+                return v;
+            }
+        }
+        if r.affine.is_none() {
+            let Some(tree) = enclosure::original(&r.folded, x) else {
+                return PrimalVerdict::Indeterminate {
+                    row: Some(i),
+                    detail: format!("folded row {} cannot be enclosed", r.name),
+                };
+            };
+            if let Some(v) = check_range_limits(i, &r.name, "folded", &limits, tree) {
+                return v;
+            }
+        }
+    }
+    PrimalVerdict::VerifiedFeasible
+}
+
+struct Ctx<'a> {
+    p: &'a Problem,
+    sign: f64,
+    x: &'a [f64],
+    constrained: Vec<(usize, &'a Row)>,
+    values: Vec<f64>,
+    jac_pat: Vec<[i32; 2]>,
+    jac: Vec<f64>,
+    hess_pat: Vec<[i32; 2]>,
+    row_peak: Vec<f64>,
+    row_norm: Vec<f64>,
+    phys_scale: Vec<f64>,
+    row_scale: Vec<f64>,
+    rhs_scale: Vec<f64>,
+    fixed: Vec<bool>,
+    own_obj: Option<(usize, f64)>,
+}
+
+struct RecoveredDuals {
+    lambda: Vec<f64>,
+    z_lo: Vec<f64>,
+    z_up: Vec<f64>,
+}
+
+struct TangentSpace {
+    columns: Vec<Option<usize>>,
+    rows: Vec<Option<usize>>,
+    norms: Vec<f64>,
+    linear: Vec<bool>,
+    weak: Vec<bool>,
+    diagonal: Vec<f64>,
+    free: usize,
+    scale: Vec<f64>,
+    curv_unit: f64,
+}
+
+/// Independent NLP local-optimality certification from `(p, s, x)` alone.
+pub(crate) fn certify(p: &Problem, s: &Solve, x: &[f64]) -> CertVerdict {
+    let started = Instant::now();
+    let budget = p
+        .options
+        .get("reslim")
+        .copied()
+        .unwrap_or(60.)
+        .min(CERT_TIME_CAP);
+    let late = |work: usize| work > FACTOR_WORK_LIMIT || started.elapsed().as_secs_f64() > budget;
+
+    match check_primal(p, x) {
+        PrimalVerdict::VerifiedFeasible => {}
+        PrimalVerdict::Violated { detail, .. } => {
+            return CertVerdict::Infeasible(RejectReason::PrimalViolated(detail));
+        }
+        PrimalVerdict::Indeterminate { detail, .. } => {
+            return CertVerdict::Indeterminate(RejectReason::PrimalIndeterminate(detail));
+        }
+    }
+    let n = p.cols.len();
+    let fixed: Vec<bool> = p.cols.iter().map(|v| v.lo == v.up).collect();
+    if n == 0 || fixed.iter().all(|&f| f) || constant_objective(p).is_some() {
+        return CertVerdict::Certified(Certified(()));
+    }
+
+    let constrained: Vec<(usize, &Row)> = p
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.sense != "n")
+        .collect();
+    let m = constrained.len();
+    let Ok(mut graph) = compile(n, constrained.iter().map(|(_, r)| *r), s.line) else {
+        return CertVerdict::Indeterminate(RejectReason::InvalidCandidate(
+            "cannot compile nonlinear verification graph".into(),
+        ));
+    };
+    let mut values = vec![0.; m];
+    if !graph.constraints(x, &mut values) || values.iter().any(|v| !v.is_finite()) {
+        return CertVerdict::Indeterminate(RejectReason::InvalidCandidate(
+            "non-finite constraint evaluation in verifier".into(),
+        ));
+    }
+    let jac_pat = graph.jacobian_pattern().to_vec();
+    let hess_pat = graph.hessian_pattern().to_vec();
+    let mut jac = vec![0.; jac_pat.len()];
+    if !graph.jacobian(x, &mut jac) || jac.iter().any(|g| !g.is_finite()) {
+        return CertVerdict::Indeterminate(RejectReason::InvalidCandidate(
+            "undefined Jacobian at candidate".into(),
+        ));
+    }
+    let mut row_peak: Vec<f64> = constrained.iter().map(|(_, r)| r.rhs.abs()).collect();
+    let mut row_norm = vec![0f64; m];
+    for (&[i, j], &g) in jac_pat.iter().zip(&jac) {
+        let (ci, j) = (i as usize, j as usize);
+        row_peak[ci] = row_peak[ci].max((g * x[j]).abs());
+        if !fixed[j] {
+            row_norm[ci] = row_norm[ci].max(g.abs());
+        }
+    }
+    let own_obj = explicit_objective_row(p, &constrained);
+    let (phys_scale, row_scale, rhs_scale) =
+        physical_scales(p, x, &constrained, &jac_pat, &jac, &row_peak, &fixed);
+    let ctx = Ctx {
+        p,
+        sign: if s.maximize { -1. } else { 1. },
+        x,
+        constrained,
+        values,
+        jac_pat,
+        jac,
+        hess_pat,
+        row_peak,
+        row_norm,
+        phys_scale,
+        row_scale,
+        rhs_scale,
+        fixed,
+        own_obj,
+    };
+
+    let dual = match ctx.recover_multipliers(&late) {
+        Ok(rec) => rec,
+        Err(reason) => return CertVerdict::FeasibleNonoptimal(reason),
+    };
+    let is_convex = is_proven_convex(p, &mut graph, x, &dual.lambda);
+    if let Some(msg) = ctx.check_kinks(&dual.lambda, is_convex) {
+        return CertVerdict::FeasibleNonoptimal(RejectReason::KinkInEnclosure(msg));
+    }
+    let mut grad = vec![0.; n];
+    let mut denom = vec![0.; n];
+    if let Some(reason) = ctx.check_dual_and_complementarity(&dual, &mut grad, &mut denom) {
+        return CertVerdict::FeasibleNonoptimal(reason);
+    }
+
+    // Binary64 roundoff of grad(x) at nonzero x: 32 * eps * sum_k |H_{jk} * x_k|
+    // (identically 0 when x == 0 so it never masks wrong-sign bounds or tiny linear terms).
+    let mut grad_ulp = vec![0.0f64; n];
+    if let Some(h_ulp) = ctx.hessian_at(&mut graph, x, &dual.lambda) {
+        for (&[i, j], &v) in ctx.hess_pat.iter().zip(&h_ulp) {
+            let (a, b) = (i as usize, j as usize);
+            grad_ulp[a] += (v * x[b]).abs();
+            if a != b {
+                grad_ulp[b] += (v * x[a]).abs();
+            }
+        }
+        grad_ulp.iter_mut().for_each(|u| *u *= 32. * f64::EPSILON);
+    }
+    let mut unsettled = Vec::new();
+    let mut inward_bound = vec![false; n];
+    for j in 0..n {
+        if ctx.fixed[j] {
+            continue;
+        }
+        let (r, d) = (grad[j], denom[j]);
+        if r.abs() > DUAL_REL_TOL * d && r.abs() > grad_ulp[j] && r != 0. {
+            unsettled.push(j);
+            let v = &p.cols[j];
+            if v.lo.is_finite()
+                && (x[j] - v.lo) <= 1e-6 * v.lo.abs().max(ctx.row_scale[j])
+                && r < 0.
+            {
+                inward_bound[j] = true;
+            }
+            if v.up.is_finite()
+                && (v.up - x[j]) <= 1e-6 * v.up.abs().max(ctx.row_scale[j])
+                && r > 0.
+            {
+                inward_bound[j] = true;
+            }
+        }
+    }
+
+    let has_underflow = ctx.check_underflow(&dual.lambda);
+    if !has_underflow && ctx.equations_determine(&late) {
+        return CertVerdict::Certified(Certified(()));
+    }
+    match ctx.check_curvature_and_step(
+        &mut graph,
+        &dual,
+        &grad,
+        &denom,
+        &unsettled,
+        &inward_bound,
+        is_convex,
+        has_underflow,
+        &late,
+    ) {
+        Ok(()) => CertVerdict::Certified(Certified(())),
+        Err(reason) => CertVerdict::FeasibleNonoptimal(reason),
+    }
+}
+
+/// Physical variable scales from `|x_j|` and affine row terms only (never loose bounds or fixed 1.0).
+fn physical_scales(
+    p: &Problem,
+    x: &[f64],
+    constrained: &[(usize, &Row)],
+    jac_pat: &[[i32; 2]],
+    jac: &[f64],
+    row_peak: &[f64],
+    fixed: &[bool],
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let n = p.cols.len();
+    let (mut rhs_imp, mut hom_imp, mut any_imp) = (
+        vec![0.0f64; n],
+        vec![f64::INFINITY; n],
+        vec![f64::INFINITY; n],
+    );
+    for (&[i, j], &g) in jac_pat.iter().zip(jac) {
+        let (ci, j) = (i as usize, j as usize);
+        if fixed[j] || g == 0. || row_peak[ci] == 0. {
+            continue;
+        }
+        let s = row_peak[ci] / g.abs();
+        if !(s.is_finite() && s > 0.) {
+            continue;
+        }
+        any_imp[j] = any_imp[j].min(s);
+        let r = constrained[ci].1;
+        if r.sense == "e" {
+            if r.affine.is_some() {
+                if r.rhs != 0. {
+                    let rs = r.rhs.abs() / g.abs();
+                    if rs.is_finite() && rs > 0. {
+                        rhs_imp[j] = rhs_imp[j].max(rs);
+                    }
+                } else {
+                    hom_imp[j] = hom_imp[j].min(s);
+                }
+            } else if crate::auglag::objective::linear_term(&r.folded, j).is_some() {
+                hom_imp[j] = hom_imp[j].min(s);
+            }
+        }
+    }
+    for _ in 0..2 {
+        let mut next = rhs_imp.clone();
+        for &(_, r) in constrained {
+            let Some(aff) = r.affine.as_ref().filter(|_| r.sense == "e") else {
+                continue;
+            };
+            let peak = aff.terms.iter().fold(r.rhs.abs(), |acc, (&j, &g)| {
+                if !fixed[j] && rhs_imp[j] > 0. {
+                    acc.max((g * rhs_imp[j]).abs())
+                } else {
+                    acc
+                }
+            });
+            if peak > 0. {
+                for (&j, &g) in &aff.terms {
+                    if !fixed[j] && g != 0. {
+                        let s = peak / g.abs();
+                        if s.is_finite() && s > 0. {
+                            next[j] = next[j].max(s);
+                        }
+                    }
+                }
+            }
+        }
+        rhs_imp = next;
+    }
+    let (mut phys, mut row_s) = (vec![0.; n], vec![0.; n]);
+    for j in 0..n {
+        let ax = x[j].abs();
+        let aff = if rhs_imp[j] > 0. {
+            rhs_imp[j]
+        } else if hom_imp[j].is_finite() {
+            hom_imp[j]
+        } else {
+            0.
+        };
+        let any = if any_imp[j].is_finite() {
+            any_imp[j]
+        } else {
+            0.
+        };
+        row_s[j] = if ax > 0. { ax.max(aff) } else { aff.max(any) };
+        phys[j] = if ax > 0. { ax } else { aff.max(any) };
+    }
+    (phys, row_s, rhs_imp)
+}
+
+fn explicit_objective_row(p: &Problem, constrained: &[(usize, &Row)]) -> Option<(usize, f64)> {
+    let v = p.cols.first()?;
+    if v.lo.is_finite() || v.up.is_finite() {
+        return None;
+    }
+    let mut uses = constrained
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, r))| match &r.affine {
+            Some(a) => a.terms.contains_key(&0),
+            None => r.folded.contains(&Step::Column(0)),
+        });
+    let (ci, (_, r)) = uses.next()?;
+    if r.sense != "e" || uses.next().is_some() {
+        return None;
+    }
+    let coef = match &r.affine {
+        Some(a) => *a.terms.get(&0)?,
+        None => crate::auglag::objective::linear_term(&r.folded, 0)?,
+    };
+    (coef.is_finite() && coef.abs() > 1e-12).then_some((ci, coef))
+}
+
+impl<'a> Ctx<'a> {
+    fn is_elim(&self, j: usize) -> bool {
+        self.fixed[j] || (self.own_obj.is_some() && j == 0)
+    }
+
+    fn is_obj_row(&self, ci: usize) -> bool {
+        self.own_obj.is_some_and(|(o, _)| o == ci)
+    }
+
+    fn recover_multipliers(
+        &self,
+        late: &impl Fn(usize) -> bool,
+    ) -> Result<RecoveredDuals, RejectReason> {
+        let (n, m) = (self.p.cols.len(), self.constrained.len());
+        let mut lambda = vec![0.; m];
+        let mut f_eff = vec![0.; n];
+        if let Some((ci, coef)) = self.own_obj {
+            lambda[ci] = -self.sign / coef;
+            for (&[i, j], &g) in self.jac_pat.iter().zip(&self.jac) {
+                if i as usize == ci && j != 0 {
+                    f_eff[j as usize] += lambda[ci] * g;
+                }
+            }
+        } else {
+            f_eff[0] = self.sign;
+        }
+
+        let mut row_entries: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m];
+        for (&[i, j], &g) in self.jac_pat.iter().zip(&self.jac) {
+            let (ci, j) = (i as usize, j as usize);
+            if !self.is_obj_row(ci) && g != 0. && !self.is_elim(j) {
+                row_entries[ci].push((j, g));
+            }
+        }
+        let mut cand_rows = Vec::new();
+        for (ci, &(_, r)) in self.constrained.iter().enumerate() {
+            if self.is_obj_row(ci) || row_entries[ci].is_empty() {
+                continue;
+            }
+            if r.sense == "e" {
+                cand_rows.push((ci, true, 0.0f64));
+            } else {
+                let slack = if r.sense == "l" {
+                    -self.values[ci]
+                } else {
+                    self.values[ci]
+                }
+                .max(0.);
+                if slack <= 1e-4 * self.row_peak[ci].max(self.row_norm[ci]).max(TOL) {
+                    cand_rows.push((ci, false, if r.sense == "l" { 1. } else { -1. }));
+                }
+            }
+        }
+
+        let mut row_imp = vec![f64::INFINITY; n];
+        for (ci, entries) in row_entries.iter().enumerate() {
+            if self.row_peak[ci] > 0. {
+                for &(j, g) in entries {
+                    let s = self.row_peak[ci] / g.abs();
+                    if s.is_finite() && s > 0. {
+                        row_imp[j] = row_imp[j].min(s);
+                    }
+                }
+            }
+        }
+        let mut active_bound = vec![0i8; n];
+        for j in 0..n {
+            if self.is_elim(j) {
+                continue;
+            }
+            let v = &self.p.cols[j];
+            let rimp = if row_imp[j].is_finite() {
+                row_imp[j].min(1.0)
+            } else {
+                0.0
+            };
+            let btol = |bound: f64| {
+                let bref = bound.abs().max(self.rhs_scale[j]).max(rimp);
+                let rel = 1e-5 * bref;
+                if bref >= 1e-2 { rel.max(1e-7) } else { rel }
+            };
+            let lo_act = v.lo.is_finite() && (self.x[j] - v.lo) <= btol(v.lo);
+            let up_act = v.up.is_finite() && (v.up - self.x[j]) <= btol(v.up);
+            active_bound[j] = match (lo_act, up_act) {
+                (true, false) => -1,
+                (false, true) => 1,
+                (true, true) => {
+                    if (self.x[j] - v.lo).abs() <= (v.up - self.x[j]).abs() {
+                        -1
+                    } else {
+                        1
+                    }
+                }
+                (false, false) => 0,
+            };
+        }
+
+        let mut active_rows = vec![true; cand_rows.len()];
+        let mut row_lam = vec![0.; cand_rows.len()];
+        let (mut z_lo, mut z_up) = (vec![0.; n], vec![0.; n]);
+        let mut seen: Vec<(Vec<bool>, Vec<i8>)> = Vec::new();
+
+        for _ in 0..32 {
+            let mut col_pos = vec![None; n];
+            let mut free_cols = Vec::new();
+            for j in 0..n {
+                if !self.is_elim(j) && active_bound[j] == 0 {
+                    col_pos[j] = Some(free_cols.len());
+                    free_cols.push(j);
+                }
+            }
+            let n_free = free_cols.len();
+            let act_idx: Vec<usize> = (0..cand_rows.len())
+                .filter(|&k| {
+                    active_rows[k]
+                        && row_entries[cand_rows[k].0]
+                            .iter()
+                            .any(|&(j, g)| col_pos[j].is_some() && g != 0.)
+                })
+                .collect();
+            let m_act = act_idx.len();
+            row_lam.fill(0.);
+            let mut rhs_scale = 1.0f64;
+
+            if m_act > 0 && n_free > 0 {
+                let max_rs = free_cols
+                    .iter()
+                    .map(|&j| self.row_scale[j])
+                    .fold(0.0f64, f64::max);
+                let mut jmax = vec![0.0f64; n_free];
+                for &k in &act_idx {
+                    for &(j, g) in &row_entries[cand_rows[k].0] {
+                        if let Some(pos) = col_pos[j] {
+                            jmax[pos] = jmax[pos].max(g.abs());
+                        }
+                    }
+                }
+                let col_s: Vec<f64> = free_cols
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, &j)| {
+                        let s = self.row_scale[j];
+                        let c = if s > 0. && s.is_finite() && (max_rs == 0. || s >= 1e-24 * max_rs)
+                        {
+                            s
+                        } else if jmax[pos] > 0. && jmax[pos].is_finite() {
+                            1.0 / jmax[pos]
+                        } else if s > 0. && s.is_finite() {
+                            s
+                        } else {
+                            1.0
+                        };
+                        c.log2().round().exp2()
+                    })
+                    .collect();
+                let row_s: Vec<f64> = act_idx
+                    .iter()
+                    .map(|&k| {
+                        let rmax = row_entries[cand_rows[k].0]
+                            .iter()
+                            .filter_map(|&(j, g)| Some((g * col_s[col_pos[j]?]).abs()))
+                            .fold(0.0f64, f64::max);
+                        if rmax > 0. && rmax.is_finite() {
+                            1.0 / rmax.log2().round().exp2()
+                        } else {
+                            1.0
+                        }
+                    })
+                    .collect();
+                let rnorm = free_cols
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, &j)| (f_eff[j] * col_s[pos]).abs())
+                    .fold(0.0f64, f64::max);
+                rhs_scale = if rnorm > 0. && rnorm.is_finite() {
+                    rnorm.log2().round().exp2()
+                } else {
+                    1.0
+                };
+
+                let size = n_free + m_act;
+                let mut entries = Vec::with_capacity(size + self.jac_pat.len());
+                for j in 0..n_free {
+                    entries.push((j, j, 1.0));
+                }
+                for (r, &k) in act_idx.iter().enumerate() {
+                    entries.push((n_free + r, n_free + r, -LSQ_REG));
+                    for &(j, g) in &row_entries[cand_rows[k].0] {
+                        if let Some(pos) = col_pos[j] {
+                            entries.push((n_free + r, pos, g * col_s[pos] * row_s[r]));
+                        }
+                    }
+                }
+                let Some(fac) = inertia::factor(size, entries.into_iter(), late) else {
+                    return Err(RejectReason::DualUnrecovered(
+                        "sparse multiplier recovery factorization failed".into(),
+                    ));
+                };
+                let mut rhs = vec![0.; size];
+                for (pos, &j) in free_cols.iter().enumerate() {
+                    rhs[pos] = -(f_eff[j] * col_s[pos]) / rhs_scale;
+                }
+                let mut sol = fac.solve(rhs.clone());
+                if sol.iter().all(|v| v.is_finite()) {
+                    let mut res = rhs;
+                    for j in 0..n_free {
+                        res[j] -= sol[j];
+                    }
+                    for (r, &k) in act_idx.iter().enumerate() {
+                        let y = sol[n_free + r];
+                        res[n_free + r] += LSQ_REG * y;
+                        for &(j, g) in &row_entries[cand_rows[k].0] {
+                            if let Some(pos) = col_pos[j] {
+                                let a = g * col_s[pos] * row_s[r];
+                                res[pos] -= a * y;
+                                res[n_free + r] -= a * sol[pos];
+                            }
+                        }
+                    }
+                    let corr = fac.solve(res);
+                    if corr.iter().all(|v| v.is_finite()) {
+                        for (s, c) in sol.iter_mut().zip(corr) {
+                            *s += c;
+                        }
+                    }
+                }
+                for (r, &k) in act_idx.iter().enumerate() {
+                    let v = sol[n_free + r] * rhs_scale * row_s[r];
+                    if !v.is_finite() {
+                        return Err(RejectReason::DualUnrecovered(
+                            "recovered multiplier is non-finite".into(),
+                        ));
+                    }
+                    row_lam[k] = v;
+                }
+                // Trim pure float roundoff on zero-price rows without worsening any touched column.
+                let mut rg: Vec<f64> = free_cols.iter().map(|&j| f_eff[j]).collect();
+                for &k in &act_idx {
+                    let l = row_lam[k];
+                    if l != 0. {
+                        for &(j, g) in &row_entries[cand_rows[k].0] {
+                            if let Some(pos) = col_pos[j] {
+                                rg[pos] += l * g;
+                            }
+                        }
+                    }
+                }
+                for (r, &k) in act_idx.iter().enumerate() {
+                    let l = row_lam[k];
+                    if l == 0. || sol[n_free + r].abs() > 1e-12 {
+                        continue;
+                    }
+                    let ci = cand_rows[k].0;
+                    let harmless = row_entries[ci].iter().all(|&(j, g)| {
+                        col_pos[j].is_none_or(|pos| {
+                            let after = (rg[pos] - l * g).abs();
+                            after <= rg[pos].abs() || after <= 1e-13 * f_eff[j].abs()
+                        })
+                    });
+                    if harmless {
+                        for &(j, g) in &row_entries[ci] {
+                            if let Some(pos) = col_pos[j] {
+                                rg[pos] -= l * g;
+                            }
+                        }
+                        row_lam[k] = 0.;
+                    }
+                }
+            }
+
+            z_lo.fill(0.);
+            z_up.fill(0.);
+            let mut col_grad = f_eff.clone();
+            let mut col_scale: Vec<f64> = f_eff.iter().map(|v| v.abs()).collect();
+            for (k, &(ci, _, _)) in cand_rows.iter().enumerate() {
+                let l = row_lam[k];
+                if l != 0. {
+                    for &(j, g) in &row_entries[ci] {
+                        col_grad[j] += l * g;
+                        col_scale[j] += (l * g).abs();
+                    }
+                }
+            }
+            let mut worst_ineq: Option<(f64, usize)> = None;
+            for (k, &(ci, is_eq, want_sign)) in cand_rows.iter().enumerate() {
+                if !active_rows[k] || is_eq {
+                    continue;
+                }
+                let wrong = -want_sign * row_lam[k];
+                let tol = 1e-11 * (rhs_scale / self.row_norm[ci].max(1e-300));
+                if wrong > tol && worst_ineq.is_none_or(|(w, _)| wrong > w) {
+                    worst_ineq = Some((wrong, k));
+                }
+            }
+            let mut wrong_bounds = Vec::new();
+            for j in 0..n {
+                if active_bound[j] == 0 {
+                    continue;
+                }
+                let z = if active_bound[j] == -1 {
+                    col_grad[j]
+                } else {
+                    -col_grad[j]
+                };
+                if z < -1e-11 * col_scale[j] {
+                    let w_j = if self.phys_scale[j] > 0. {
+                        self.phys_scale[j]
+                    } else {
+                        1.
+                    };
+                    wrong_bounds.push((j, -z * w_j));
+                } else if active_bound[j] == -1 {
+                    z_lo[j] = z.max(0.);
+                } else {
+                    z_up[j] = z.max(0.);
+                }
+            }
+            if worst_ineq.is_none() && wrong_bounds.is_empty() {
+                for (k, &(_, is_eq, want_sign)) in cand_rows.iter().enumerate() {
+                    if !is_eq && want_sign * row_lam[k] < 0. {
+                        row_lam[k] = 0.;
+                    }
+                }
+                break;
+            }
+            seen.push((active_rows.clone(), active_bound.clone()));
+            if !wrong_bounds.is_empty() {
+                if wrong_bounds.len() <= 4 {
+                    let &(j, _) = wrong_bounds
+                        .iter()
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                        .unwrap();
+                    active_bound[j] = 0;
+                } else {
+                    for (j, _) in wrong_bounds {
+                        active_bound[j] = 0;
+                    }
+                }
+            } else if let Some((_, k)) = worst_ineq {
+                active_rows[k] = false;
+            }
+            if seen
+                .iter()
+                .any(|(r, b)| *r == active_rows && *b == active_bound)
+            {
+                break;
+            }
+        }
+        for (k, &(ci, is_eq, want_sign)) in cand_rows.iter().enumerate() {
+            let l = row_lam[k];
+            lambda[ci] = if !is_eq && want_sign * l < 0. { 0. } else { l };
+        }
+        Ok(RecoveredDuals { lambda, z_lo, z_up })
+    }
+
+    fn check_dual_and_complementarity(
+        &self,
+        dual: &RecoveredDuals,
+        grad: &mut [f64],
+        denom: &mut [f64],
+    ) -> Option<RejectReason> {
+        let n = self.p.cols.len();
+        for (&(_, r), &l) in self.constrained.iter().zip(&dual.lambda) {
+            if !l.is_finite() || (r.sense == "l" && l < 0.) || (r.sense == "g" && l > 0.) {
+                return Some(RejectReason::MultiplierSign(format!(
+                    "invalid multiplier {l:.3e} on row {}",
+                    r.name
+                )));
+            }
+        }
+        for (j, v) in self.p.cols.iter().enumerate() {
+            if !self.fixed[j]
+                && (!dual.z_lo[j].is_finite()
+                    || !dual.z_up[j].is_finite()
+                    || dual.z_lo[j] < 0.
+                    || dual.z_up[j] < 0.)
+            {
+                return Some(RejectReason::MultiplierSign(format!(
+                    "invalid bound multiplier on {}",
+                    v.name
+                )));
+            }
+        }
+
+        // Unaugmented dual denominator D_j = |f_j| + sum |lam_i J_ij| + |z_L,j| + |z_U,j|.
+        let mut terms: Vec<Vec<f64>> = vec![Vec::new(); n];
+        terms[0].push(self.sign);
+        denom[0] += self.sign.abs();
+        for (&[i, j], &g) in self.jac_pat.iter().zip(&self.jac) {
+            let t = dual.lambda[i as usize] * g;
+            if t != 0. {
+                terms[j as usize].push(t);
+                denom[j as usize] += t.abs();
+            }
+        }
+        for (ci, &(_, r)) in self.constrained.iter().enumerate() {
+            if dual.lambda[ci] != 0. && r.affine.is_none() {
+                add_additive_term_slopes(r, self.x, dual.lambda[ci].abs(), denom);
+            }
+        }
+        for (j, t_j) in terms.iter_mut().enumerate() {
+            if !self.fixed[j] {
+                if dual.z_lo[j] != 0. {
+                    t_j.push(-dual.z_lo[j]);
+                    denom[j] += dual.z_lo[j].abs();
+                }
+                if dual.z_up[j] != 0. {
+                    t_j.push(dual.z_up[j]);
+                    denom[j] += dual.z_up[j].abs();
+                }
+            }
+            grad[j] = sum(t_j.iter().copied());
+            if !grad[j].is_finite() || !denom[j].is_finite() {
+                return Some(RejectReason::DualStationarity(format!(
+                    "non-finite stationarity residual on {}",
+                    self.p.cols[j].name
+                )));
+            }
+        }
+
+        let obj_scale = self.x[0].abs().max(
+            (0..n)
+                .filter(|&j| !self.fixed[j])
+                .map(|j| denom[j] * self.phys_scale[j])
+                .fold(0f64, f64::max),
+        );
+        for (ci, (&(_, r), &l)) in self.constrained.iter().zip(&dual.lambda).enumerate() {
+            if r.sense == "e" || l == 0. {
+                continue;
+            }
+            let slack = if r.sense == "l" {
+                -self.values[ci]
+            } else {
+                self.values[ci]
+            }
+            .max(0.);
+            let comp = l.abs() * slack;
+            let limit = (10. * TOL * obj_scale.max(1.))
+                .min(COMP_REL_TOL * (l.abs() * self.row_peak[ci].max(TOL)).max(obj_scale));
+            if slack > 1e-4 * self.row_peak[ci].max(TOL) && comp > limit {
+                return Some(RejectReason::Complementarity(format!(
+                    "inequality {} fails complementarity (|lam*s| = {comp:.3e})",
+                    r.name
+                )));
+            }
+        }
+        for (j, v) in self.p.cols.iter().enumerate() {
+            if self.fixed[j] {
+                continue;
+            }
+            let limit = COMP_REL_TOL * (denom[j] * self.row_scale[j]).max(obj_scale).max(TOL);
+            for (z, bound, slack, side) in [
+                (dual.z_lo[j], v.lo, (self.x[j] - v.lo).max(0.), "lower"),
+                (dual.z_up[j], v.up, (v.up - self.x[j]).max(0.), "upper"),
+            ] {
+                if z <= 0. {
+                    continue;
+                }
+                if !bound.is_finite() {
+                    return Some(RejectReason::Complementarity(format!(
+                        "{side} multiplier on unbounded column {}",
+                        v.name
+                    )));
+                }
+                if slack > 1e-4 * bound.abs().max(self.row_scale[j]).max(TOL) && z * slack > limit {
+                    return Some(RejectReason::Complementarity(format!(
+                        "{side} bound on {} fails complementarity (z*s = {:.3e})",
+                        v.name,
+                        z * slack
+                    )));
+                }
+            }
+        }
+        None
+    }
+
+    fn check_kinks(&self, lambda: &[f64], is_convex: bool) -> Option<String> {
+        if is_convex {
+            return None;
+        }
+        for (ci, &(_, r)) in self.constrained.iter().enumerate() {
+            if r.affine.is_some()
+                || !(r.sense == "e" || self.is_obj_row(ci) || lambda[ci] != 0.)
+                || !has_nonsmooth_op(&r.folded)
+            {
+                continue;
+            }
+            let mut kink: Option<&'static str> = None;
+            let _ = enclosure::original_with(&r.folded, self.x, |step, args| {
+                match step {
+                    Step::Column(j) if !self.fixed[j] => {
+                        let rad = 1e-6
+                            * if self.phys_scale[j] > 0. {
+                                self.phys_scale[j]
+                            } else {
+                                1e-3
+                            };
+                        let v = &self.p.cols[j];
+                        let lo = (self.x[j] - rad).max(v.lo);
+                        let hi = (self.x[j] + rad).min(v.up);
+                        return Some(Some(Range::number(lo)?.hull(Range::number(hi)?)));
+                    }
+                    Step::Function("abs") => {
+                        if let Some([a, b]) = args.first().and_then(Range::ends)
+                            && a <= 0.
+                            && b >= 0.
+                        {
+                            kink = Some("abs");
+                        }
+                    }
+                    Step::Extremum(is_min) => {
+                        if let (Some([a, b]), Some([c, d])) = (
+                            args.first().and_then(Range::ends),
+                            args.get(1).and_then(Range::ends),
+                        ) && !(b < c || d < a)
+                        {
+                            kink = Some(if is_min { "min/smin" } else { "max/smax" });
+                        }
+                    }
+                    Step::SmoothMin(_) => {
+                        if let (Some([a, b]), Some([c, d]), Some([mlo, _])) = (
+                            args.first().and_then(Range::ends),
+                            args.get(1).and_then(Range::ends),
+                            args.get(2).and_then(Range::ends),
+                        ) && mlo <= 0.
+                            && !(b < c || d < a)
+                        {
+                            kink = Some("smoothMin");
+                        }
+                    }
+                    s if s.discontinuous() => {
+                        if let Some([a, b]) = args.first().and_then(Range::ends)
+                            && a != b
+                        {
+                            kink = Some("discontinuous");
+                        }
+                    }
+                    _ => {}
+                }
+                Some(None)
+            });
+            if let Some(op) = kink {
+                return Some(format!(
+                    "row {} touches a non-smooth {op} kink inside the verification enclosure",
+                    r.name
+                ));
+            }
+        }
+        None
+    }
+
+    fn check_underflow(&self, lambda: &[f64]) -> bool {
+        for (ci, &(_, r)) in self.constrained.iter().enumerate() {
+            if r.affine.is_some() || !(r.sense == "e" || self.is_obj_row(ci) || lambda[ci] != 0.) {
+                continue;
+            }
+            let mut stack: Vec<f64> = Vec::new();
+            for &step in &r.folded {
+                match step {
+                    Step::Number(v) => stack.push(v),
+                    Step::Column(j) => stack.push(self.x.get(j).copied().unwrap_or(0.)),
+                    Step::Absent(_) => stack.push(0.),
+                    Step::Neg => {
+                        if let Some(v) = stack.last_mut() {
+                            *v = -*v;
+                        }
+                    }
+                    Step::Function(name) => {
+                        let Some(a) = stack.pop() else { break };
+                        if name == "exp" && a < -700.0 && a.is_finite() {
+                            return true;
+                        }
+                        stack.push(crate::arithmetic::call(name, &[a], r.line).unwrap_or(f64::NAN));
+                    }
+                    Step::Binary(op) => {
+                        let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else {
+                            break;
+                        };
+                        if matches!(op, Op::Pow)
+                            && a > 1.
+                            && b < 0.
+                            && b.is_finite()
+                            && b * a.ln() < -700.0
+                        {
+                            return true;
+                        }
+                        stack.push(crate::arithmetic::binary(op, a, b, r.line).unwrap_or(f64::NAN));
+                    }
+                    Step::Extremum(is_min) => {
+                        let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else {
+                            break;
+                        };
+                        stack.push(if is_min { a.min(b) } else { a.max(b) });
+                    }
+                    Step::SmoothMin(_) => {
+                        let (Some(_), Some(b), Some(a)) = (stack.pop(), stack.pop(), stack.pop())
+                        else {
+                            break;
+                        };
+                        stack.push(a.min(b));
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn equations_determine(&self, late: &impl Fn(usize) -> bool) -> bool {
+        let (n, m) = (self.p.cols.len(), self.constrained.len());
+        let mut col_pos = vec![None; n];
+        let mut n_free = 0usize;
+        for (j, &f) in self.fixed.iter().enumerate() {
+            if !f {
+                col_pos[j] = Some(n_free);
+                n_free += 1;
+            }
+        }
+        if n_free == 0 {
+            return true;
+        }
+        if self
+            .constrained
+            .iter()
+            .filter(|(_, r)| r.sense == "e")
+            .count()
+            < n_free
+        {
+            return false;
+        }
+        let mut largest = vec![0f64; m];
+        let mut slopes = Vec::new();
+        for (&[i, j], &g) in self.jac_pat.iter().zip(&self.jac) {
+            let (ci, j) = (i as usize, j as usize);
+            if self.constrained[ci].1.sense == "e"
+                && g != 0.
+                && let Some(k) = col_pos[j]
+            {
+                let s = if self.row_scale[j] > 0. {
+                    self.row_scale[j]
+                } else {
+                    1.
+                };
+                let v = g * s;
+                largest[ci] = largest[ci].max(v.abs());
+                slopes.push((ci, k, v));
+            }
+        }
+        let (mut across, mut down) = (vec![0f64; m], vec![0f64; n_free]);
+        for (ci, k, v) in &mut slopes {
+            if largest[*ci] > 0. {
+                *v /= largest[*ci];
+                across[*ci] += v.abs();
+                down[*k] += v.abs();
+            }
+        }
+        let max_a = across.iter().copied().fold(0., f64::max);
+        let max_d = down.iter().copied().fold(0., f64::max);
+        let cutoff = f64::EPSILON * m.max(n) as f64 * max_a * max_d;
+        let mut margin = 4. * cutoff.max(1e-14);
+        for _ in 0..2 {
+            let diag = (0..n_free + m).map(|i| (i, i, if i < n_free { margin } else { 1. }));
+            let off = slopes.iter().map(|&(ci, k, v)| (n_free + ci, k, v));
+            let Some(f) = inertia::factor(n_free + m, off.chain(diag), late) else {
+                return false;
+            };
+            if f.negative != n_free {
+                return false;
+            }
+            let err = f.error.iter().copied().fold(0., f64::max);
+            if err < 0.25 && (margin - err) * (1. - err) > cutoff {
+                return true;
+            }
+            margin = margin.max(8. * err);
+        }
+        false
+    }
+
+    fn hessian_at(&self, graph: &mut Program, x: &[f64], lambda: &[f64]) -> Option<Vec<f64>> {
+        let mut h = vec![0.; self.hess_pat.len()];
+        let ok = graph.hessian(x, lambda, &mut h);
+        for (v, &[i, j]) in h.iter_mut().zip(&self.hess_pat) {
+            if self.fixed[i as usize] || self.fixed[j as usize] {
+                *v = 0.;
+            }
+        }
+        (ok && h.iter().all(|v| v.is_finite())).then_some(h)
+    }
+
+    fn build_tangent(&self, h: &[f64], dual: &RecoveredDuals) -> TangentSpace {
+        let (n, m) = (self.p.cols.len(), self.constrained.len());
+        let (mut h_diag_abs, mut h_row_max) = (vec![0.0f64; n], vec![0.0f64; n]);
+        for (&[i, j], &v) in self.hess_pat.iter().zip(h) {
+            let av = v.abs();
+            if i == j {
+                h_diag_abs[i as usize] = av;
+            }
+            h_row_max[i as usize] = h_row_max[i as usize].max(av);
+            h_row_max[j as usize] = h_row_max[j as usize].max(av);
+        }
+        let mut jac_col_max = vec![0.0f64; n];
+        for (&[i, j], &g) in self.jac_pat.iter().zip(&self.jac) {
+            if !self.is_obj_row(i as usize) {
+                jac_col_max[j as usize] = jac_col_max[j as usize].max(g.abs());
+            }
+        }
+        let base_scale = |j: usize| {
+            if h_row_max[j] > 0. {
+                self.x[j].abs().max(self.rhs_scale[j])
+            } else {
+                self.row_scale[j].max(self.phys_scale[j])
+            }
+        };
+        let mut curv_active = 0.0f64;
+        let mut curv_all = 0.0f64;
+        for j in 0..n {
+            if self.is_elim(j) {
+                continue;
+            }
+            let s = base_scale(j);
+            if h_diag_abs[j] > 0.
+                && h_diag_abs[j].is_finite()
+                && h_diag_abs[j] >= 1e-6 * h_row_max[j]
+                && s >= 1e-24
+                && s.is_finite()
+            {
+                let c = h_diag_abs[j] * s * s;
+                if c > 0. && c.is_finite() {
+                    curv_all = curv_all.max(c);
+                    let ax = self.x[j].abs();
+                    if ax >= 1e-24 && ax >= 1e-3 * self.rhs_scale[j] {
+                        curv_active = curv_active.max(c);
+                    }
+                }
+            }
+        }
+        let curv_ref = if curv_active > 0. {
+            curv_active
+        } else if curv_all > 0. {
+            curv_all
+        } else {
+            1.0
+        };
+        let scale: Vec<f64> = (0..n)
+            .map(|j| {
+                let s = base_scale(j);
+                let h_ok = h_diag_abs[j] > 0.
+                    && h_diag_abs[j].is_finite()
+                    && h_diag_abs[j] >= 1e-6 * h_row_max[j];
+                if h_ok && s >= 1e-24 {
+                    let c = h_diag_abs[j] * s * s;
+                    if c > 1e5 * curv_ref {
+                        let target = (curv_ref / h_diag_abs[j]).sqrt();
+                        if target.is_finite() && target > 0. && target < s {
+                            return target;
+                        }
+                    }
+                }
+                if s >= 1e-24 && s.is_finite() {
+                    return s;
+                }
+                let h_s = if h_ok {
+                    (curv_ref / h_diag_abs[j]).sqrt()
+                } else if h_row_max[j] > 0. && h_row_max[j].is_finite() {
+                    (curv_ref / h_row_max[j]).sqrt()
+                } else {
+                    f64::INFINITY
+                };
+                let j_s = if jac_col_max[j] > 0. && jac_col_max[j].is_finite() {
+                    1.0 / jac_col_max[j]
+                } else {
+                    f64::INFINITY
+                };
+                let best = h_s.min(j_s);
+                if best.is_finite() && best > 0. {
+                    s.max(best)
+                } else if s > 0. && s.is_finite() {
+                    s
+                } else {
+                    1.
+                }
+            })
+            .collect();
+
+        let mut norms = vec![0f64; m];
+        for (&[i, j], &g) in self.jac_pat.iter().zip(&self.jac) {
+            let j = j as usize;
+            if !self.is_elim(j) {
+                norms[i as usize] = norms[i as usize].max((g * scale[j]).abs());
+            }
+        }
+        let mut max_curv = 0.0f64;
+        for (&[i, j], &v) in self.hess_pat.iter().zip(h) {
+            let (a, b) = (i as usize, j as usize);
+            if !self.is_elim(a) && !self.is_elim(b) {
+                max_curv = max_curv.max((v * scale[a] * scale[b]).abs());
+            }
+        }
+        for (j, &s) in scale.iter().enumerate() {
+            if !self.is_elim(j) {
+                max_curv = max_curv
+                    .max((dual.z_lo[j] * s).abs())
+                    .max((dual.z_up[j] * s).abs());
+            }
+        }
+        for (ci, &norm) in norms.iter().enumerate() {
+            if !self.is_obj_row(ci) && self.constrained[ci].1.sense != "e" {
+                max_curv = max_curv.max((dual.lambda[ci] * norm).abs());
+            }
+        }
+        let curv_unit = if max_curv > 0. && max_curv.is_finite() {
+            max_curv.log2().round().exp2()
+        } else {
+            1.0
+        };
+        let eq_w = 1. / SOFT;
+        let mut columns = vec![None; n];
+        let mut diagonal = Vec::new();
+        for j in 0..n {
+            if self.is_elim(j) {
+                continue;
+            }
+            columns[j] = Some(diagonal.len());
+            let s = scale[j];
+            let s_bd = s.max(self.row_scale[j]);
+            let v = &self.p.cols[j];
+            let bw = |z: f64, bound: f64| {
+                if bound.is_finite() {
+                    bound_weight(
+                        (z * s * s) / (curv_unit * s_bd),
+                        (self.x[j] - bound).abs() / s_bd,
+                        eq_w,
+                    )
+                } else {
+                    0.
+                }
+            };
+            diagonal.push(bw(dual.z_lo[j], v.lo).max(bw(dual.z_up[j], v.up)));
+        }
+        let free = diagonal.len();
+        let mut rows = vec![None; m];
+        for (ci, &norm) in norms.iter().enumerate() {
+            if norm == 0. || self.is_obj_row(ci) {
+                continue;
+            }
+            let w = if self.constrained[ci].1.sense == "e" {
+                eq_w
+            } else {
+                bound_weight(
+                    (dual.lambda[ci].abs() * norm) / curv_unit,
+                    self.values[ci].abs() / norm,
+                    eq_w,
+                )
+            };
+            if w > 0. {
+                rows[ci] = Some(diagonal.len());
+                diagonal.push(1. / w);
+            }
+        }
+        TangentSpace {
+            columns,
+            rows,
+            norms,
+            linear: vec![true; free],
+            weak: vec![false; free],
+            diagonal,
+            free,
+            scale,
+            curv_unit,
+        }
+    }
+
+    fn abs_hessian_sums(&self, t: &TangentSpace, h: &[f64]) -> Vec<f64> {
+        let mut sums = vec![0.; t.free];
+        for (&[i, j], &v) in self.hess_pat.iter().zip(h) {
+            if v == 0. {
+                continue;
+            }
+            let (i, j) = (i as usize, j as usize);
+            let scaled = (v * t.scale[i] * t.scale[j]).abs() / t.curv_unit;
+            for k in [Some(i), (i != j).then_some(j)].into_iter().flatten() {
+                if let Some(pos) = t.columns[k] {
+                    sums[pos] += scaled;
+                }
+            }
+        }
+        sums
+    }
+
+    fn aside_point(&self, t: &TangentSpace, side: f64, chosen: impl Fn(usize) -> bool) -> Vec<f64> {
+        let mut y = self.x.to_vec();
+        for (j, s) in super::local::signs(self.x.len()).enumerate() {
+            if !chosen(j) {
+                continue;
+            }
+            let v = &self.p.cols[j];
+            let step_s = if self.phys_scale[j] > 0. && self.phys_scale[j] < t.scale[j] {
+                self.phys_scale[j]
+            } else {
+                t.scale[j]
+            };
+            let d = side * 10. * NEAR * step_s * s;
+            let inside = v.lo <= self.x[j] + d && self.x[j] + d <= v.up;
+            y[j] = (self.x[j] + if inside { d } else { -d }).clamp(v.lo, v.up);
+        }
+        y
+    }
+
+    fn factor_tangent(
+        &self,
+        t: &TangentSpace,
+        h: &[f64],
+        margin: &[f64],
+        add_margin: bool,
+        late: &impl Fn(usize) -> bool,
+    ) -> Option<Factors> {
+        let pos = |j: i32| Some((t.columns[j as usize]?, t.scale[j as usize]));
+        let hess = self.hess_pat.iter().zip(h).filter_map(|(&[i, j], &v)| {
+            if v == 0. {
+                return None;
+            }
+            let ((a, s), (b, u)) = (pos(i)?, pos(j)?);
+            Some((a, b, (v * s * u) / t.curv_unit))
+        });
+        let jaco = self
+            .jac_pat
+            .iter()
+            .zip(&self.jac)
+            .filter_map(|(&[i, j], &v)| {
+                if v == 0. {
+                    return None;
+                }
+                let (r, (b, s)) = (t.rows[i as usize]?, pos(j)?);
+                Some((r, b, v * s / t.norms[i as usize]))
+            });
+        let diag = t
+            .diagonal
+            .iter()
+            .zip(margin)
+            .enumerate()
+            .map(|(i, (&v, &m))| match t.linear.get(i) {
+                Some(true) => (i, i, v + m),
+                Some(false) => (i, i, if add_margin { v + m } else { v - m }),
+                None => (i, i, -m),
+            });
+        inertia::factor(t.diagonal.len(), hess.chain(jaco).chain(diag), late)
+    }
+
+    fn factor_definite(
+        &self,
+        t: &TangentSpace,
+        h: &[f64],
+        floor: f64,
+        late: &impl Fn(usize) -> bool,
+    ) -> Option<Factors> {
+        let size = t.diagonal.len();
+        let mut margin = t.diagonal.clone();
+        for (k, &sum) in self.abs_hessian_sums(t, h).iter().enumerate() {
+            margin[k] = match (t.linear[k], t.weak[k]) {
+                (true, _) => floor / size as f64,
+                (_, true) if sum > 0. => floor.min(0.1 * sum),
+                _ => floor,
+            };
+        }
+        for _ in 0..2 {
+            let f = self.factor_tangent(t, h, &margin, false, late)?;
+            if f.negative != size - t.free {
+                return None;
+            }
+            if f.error.iter().zip(&margin).all(|(e, m)| *e <= 0.5 * m) {
+                return Some(f);
+            }
+            for (m, e) in margin.iter_mut().zip(&f.error) {
+                *m = m.max(4. * e);
+            }
+            if margin
+                .iter()
+                .zip(&t.linear)
+                .any(|(m, &lin)| lin && *m > floor)
+            {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn lagrangian_grad(
+        &self,
+        graph: &mut Program,
+        x: &[f64],
+        lambda: &[f64],
+        dual: &RecoveredDuals,
+    ) -> Option<Vec<f64>> {
+        let mut jv = vec![0.; self.jac_pat.len()];
+        if !graph.jacobian(x, &mut jv) || jv.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let mut g = vec![0.; x.len()];
+        g[0] = self.sign;
+        for (&[i, j], &v) in self.jac_pat.iter().zip(&jv) {
+            g[j as usize] += lambda[i as usize] * v;
+        }
+        for (j, gj) in g.iter_mut().enumerate() {
+            if !self.fixed[j] {
+                *gj += dual.z_up[j] - dual.z_lo[j];
+            }
+        }
+        g.iter().all(|v| v.is_finite()).then_some(g)
+    }
+
+    fn eval_lagrangian(
+        &self,
+        graph: &mut Program,
+        y: &[f64],
+        lambda: &[f64],
+    ) -> Option<(f64, f64)> {
+        let mut v = vec![0.; self.constrained.len()];
+        if !graph.constraints(y, &mut v) {
+            return None;
+        }
+        let mut val = self.sign * y[0];
+        let mut peak = val.abs();
+        for (&l, &vi) in lambda.iter().zip(&v) {
+            let term = l * vi;
+            val += term;
+            peak = peak.max(term.abs());
+        }
+        (val.is_finite() && peak.is_finite()).then_some((val, peak))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_curvature_and_step(
+        &self,
+        graph: &mut Program,
+        dual: &RecoveredDuals,
+        grad: &[f64],
+        denom: &[f64],
+        unsettled: &[usize],
+        inward_bound: &[bool],
+        is_convex: bool,
+        has_underflow: bool,
+        late: &impl Fn(usize) -> bool,
+    ) -> Result<(), RejectReason> {
+        let n = self.p.cols.len();
+        let Some(h) = self.hessian_at(graph, self.x, &dual.lambda) else {
+            return Err(RejectReason::CurvatureOrDescent(
+                "undefined Hessian at candidate".into(),
+            ));
+        };
+        let mut t = self.build_tangent(&h, dual);
+        if t.free == 0 {
+            return if unsettled.is_empty() {
+                Ok(())
+            } else {
+                Err(RejectReason::DualStationarity(
+                    "nonzero dual residual with no free tangent columns".into(),
+                ))
+            };
+        }
+
+        let y_aside = self.aside_point(&t, 1., |_| true);
+        let sums = self.abs_hessian_sums(&t, &h);
+        let other_sums = self
+            .hessian_at(graph, &y_aside, &dual.lambda)
+            .map(|ha| self.abs_hessian_sums(&t, &ha))
+            .unwrap_or_else(|| sums.clone());
+        let norm = sums.iter().copied().fold(0., f64::max);
+        let floor = (2. * TOL).max(f64::EPSILON * t.diagonal.len() as f64 * norm);
+        let mut nl_free = vec![false; t.free];
+        for &[i, j] in &self.hess_pat {
+            for k in [i as usize, j as usize] {
+                if let Some(pos) = t.columns[k] {
+                    nl_free[pos] = true;
+                }
+            }
+        }
+        for (k, (&a, &b)) in sums.iter().zip(&other_sums).enumerate() {
+            t.linear[k] = !(has_underflow && nl_free[k]) && a == 0. && b == 0.;
+            t.weak[k] = !t.linear[k] && a <= 4. * floor;
+        }
+        let mut h_diag = vec![0.0f64; n];
+        for (&[i, j], &v) in self.hess_pat.iter().zip(&h) {
+            if i == j {
+                h_diag[i as usize] = v;
+            }
+        }
+        if has_underflow && (0..t.free).any(|k| nl_free[k] && (sums[k] == 0. || t.weak[k])) {
+            return Err(RejectReason::UnderflowOrAsymptote(
+                "active nonlinear expression underflowed in float64 on curved column".into(),
+            ));
+        }
+        if t.linear.contains(&true) {
+            let mut other_j = vec![0.; self.jac.len()];
+            if graph.jacobian(&y_aside, &mut other_j) {
+                for (&[i, j], (&a, &b)) in self.jac_pat.iter().zip(self.jac.iter().zip(&other_j)) {
+                    let lin = t.columns[j as usize].is_some_and(|k| t.linear[k]);
+                    if let Some(row) = t.rows[i as usize]
+                        && lin
+                        && (a - b).abs() > 1e-12 * a.abs().max(b.abs())
+                    {
+                        t.diagonal[row] = 1. / SOFT;
+                    }
+                }
+            }
+        }
+
+        let cone_dir: Vec<i8> = (0..n)
+            .map(|j| {
+                if self.fixed[j] {
+                    return 0;
+                }
+                let v = &self.p.cols[j];
+                let lo = v.lo.is_finite()
+                    && (self.x[j] - v.lo) <= 1e-12 * v.lo.abs().max(self.row_scale[j]);
+                let up = v.up.is_finite()
+                    && (v.up - self.x[j]) <= 1e-12 * v.up.abs().max(self.row_scale[j]);
+                match (lo, up) {
+                    (true, false) => 1,
+                    (false, true) => -1,
+                    _ => 0,
+                }
+            })
+            .collect();
+        let copositive_h = |h_in: &[f64]| -> Option<Vec<f64>> {
+            let mut changed = false;
+            let out: Vec<f64> = self
+                .hess_pat
+                .iter()
+                .zip(h_in)
+                .map(|(&[i, j], &v)| {
+                    let (a, b) = (i as usize, j as usize);
+                    if a != b
+                        && cone_dir[a] != 0
+                        && cone_dir[b] != 0
+                        && f64::from(cone_dir[a]) * f64::from(cone_dir[b]) * v > 0.
+                    {
+                        changed = true;
+                        0.
+                    } else {
+                        v
+                    }
+                })
+                .collect();
+            changed.then_some(out)
+        };
+
+        let h_copos = copositive_h(&h);
+        let fine_floor = (1e-9 * norm).max(f64::EPSILON * t.diagonal.len() as f64 * norm);
+        let active_factors = self
+            .factor_definite(&t, &h, floor, late)
+            .or_else(|| {
+                h_copos
+                    .as_ref()
+                    .and_then(|hc| self.factor_definite(&t, hc, floor, late))
+            })
+            .or_else(|| {
+                (fine_floor < floor)
+                    .then(|| self.factor_definite(&t, &h, fine_floor, late))
+                    .flatten()
+            });
+
+        if let Some(factors) = active_factors {
+            return self.check_definite_step(
+                graph,
+                dual,
+                grad,
+                denom,
+                unsettled,
+                inward_bound,
+                is_convex,
+                has_underflow,
+                &t,
+                &h,
+                h_copos.as_deref(),
+                &h_diag,
+                floor,
+                &factors,
+                &copositive_h,
+                late,
+            );
+        }
+
+        // Not strictly positive definite at `floor`: check flat / PSD vs negative curvature.
+        if has_underflow {
+            return Err(RejectReason::UnderflowOrAsymptote(
+                "active nonlinear expression underflowed in float64 at flat point".into(),
+            ));
+        }
+        let size = t.diagonal.len();
+        let reg = (1e-6 * norm).max(1e-9);
+        let mut reg_margin = t.diagonal.clone();
+        reg_margin.iter_mut().take(t.free).for_each(|m| *m = reg);
+        let f_reg = self.factor_tangent(
+            &t,
+            h_copos.as_deref().unwrap_or(&h),
+            &reg_margin,
+            true,
+            late,
+        );
+        if f_reg.as_ref().is_some_and(|f| f.negative > size - t.free) {
+            return Err(RejectReason::CurvatureOrDescent(
+                "strictly negative reduced curvature detected".into(),
+            ));
+        }
+        let reg_psd = f_reg.as_ref().is_some_and(|f| f.negative == size - t.free);
+        let pure_qp_psd = graph.quadratic()
+            && reg_psd
+            && (is_convex
+                || self
+                    .constrained
+                    .iter()
+                    .enumerate()
+                    .all(|(ci, (_, r))| self.is_obj_row(ci) || r.affine.is_some()));
+
+        let obj_scale = self.x[0].abs().max(1.);
+        let material_unsettled: Vec<usize> = unsettled
+            .iter()
+            .copied()
+            .filter(|&j| {
+                if inward_bound[j] {
+                    return true;
+                }
+                if grad[j].abs() <= 1e-24 * t.curv_unit.max(1.)
+                    || (self.x[j].abs() <= 1e-18 && grad[j].abs() <= 1e-18 * t.curv_unit.max(1.))
+                {
+                    return false;
+                }
+                if pure_qp_psd && is_convex {
+                    if h_diag[j] > 0. {
+                        let dj = -grad[j] / h_diag[j];
+                        let xn = self.x[j] + dj;
+                        let gap = 0.5 * grad[j] * grad[j] / h_diag[j];
+                        let pure_z = xn.abs() <= 1e-2 * dj.abs() && dj.abs() <= 1e-7;
+                        let ds = self.x[j].abs().max(xn.abs()).max(self.row_scale[j]);
+                        if gap <= TOL * obj_scale
+                            && (pure_z || (ds > 0. && dj.abs() <= STEP_REL_TOL * ds))
+                        {
+                            return false;
+                        }
+                    } else if grad[j].abs() * self.row_scale[j].max(self.x[j].abs())
+                        <= 1e-10 * t.curv_unit.max(1.)
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        // For small/medium PSD problems where sparse factorization had a weak/flat
+        // nullspace mode, check the exact dense reduced Hessian on the critical cone.
+        if reg_psd
+            && !inward_bound.contains(&true)
+            && t.free <= DENSE_LIMIT
+            && self.constrained.len() <= DENSE_LIMIT
+            && self.dense_reduced_check(graph, dual, grad, denom, &t, &h, obj_scale)
+        {
+            return Ok(());
+        }
+        if !material_unsettled.is_empty() {
+            return Err(RejectReason::DualStationarity(format!(
+                "unsettled dual stationarity on {} without strict positive curvature",
+                self.p.cols[material_unsettled[0]].name
+            )));
+        }
+        if is_convex
+            || pure_qp_psd
+            || t.linear.iter().all(|&l| l)
+            || (self.x[0].abs() <= 1e-24
+                && self.own_obj.is_some_and(|(ci, coef)| {
+                    is_sum_of_squares_objective(self.constrained[ci].1, -self.sign / coef)
+                }))
+        {
+            return Ok(());
+        }
+        self.check_flat_higher_order(graph, dual, &t, &sums, floor, late)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_definite_step(
+        &self,
+        graph: &mut Program,
+        dual: &RecoveredDuals,
+        grad: &[f64],
+        denom: &[f64],
+        unsettled: &[usize],
+        inward_bound: &[bool],
+        is_convex: bool,
+        has_underflow: bool,
+        t: &TangentSpace,
+        h: &[f64],
+        h_copos: Option<&[f64]>,
+        h_diag: &[f64],
+        floor: f64,
+        factors: &Factors,
+        copositive_h: &impl Fn(&[f64]) -> Option<Vec<f64>>,
+        late: &impl Fn(usize) -> bool,
+    ) -> Result<(), RejectReason> {
+        let n = self.p.cols.len();
+        if has_underflow && t.weak.contains(&true) {
+            return Err(RejectReason::UnderflowOrAsymptote(
+                "active nonlinear expression underflowed in float64 on weak-curvature column"
+                    .into(),
+            ));
+        }
+        let mut slope = vec![0.; t.diagonal.len()];
+        for (j, pos) in t.columns.iter().enumerate() {
+            if let Some(k) = *pos {
+                slope[k] = (grad[j] * t.scale[j]) / t.curv_unit;
+            }
+        }
+        let unshifted: Vec<f64> = (0..t.diagonal.len())
+            .map(|i| match t.linear.get(i) {
+                Some(true) => floor / t.diagonal.len() as f64,
+                Some(false) => 0.,
+                None => t.diagonal[i],
+            })
+            .collect();
+        let step_fac = self.factor_tangent(t, h_copos.unwrap_or(h), &unshifted, false, late);
+        let solver = step_fac.as_ref().unwrap_or(factors);
+        let mut step = solver.solve(slope.iter().map(|g| -g).collect());
+        if step.iter().any(|v| !v.is_finite()) {
+            return Err(RejectReason::NewtonStepOrAsymptote(
+                "non-finite Newton step in tangent space".into(),
+            ));
+        }
+        let obj_scale = self.x[0].abs().max(1.);
+        let mut decrement =
+            -0.5 * t.curv_unit * step.iter().zip(&slope).map(|(d, g)| d * g).sum::<f64>();
+        let mut convex_box = vec![false; n];
+        if is_convex && (!decrement.is_finite() || decrement > TOL * obj_scale) {
+            let (mut capped, mut all_ok) = (0.0f64, true);
+            for (j, pos) in t.columns.iter().enumerate() {
+                let Some(k) = *pos else { continue };
+                let d = step[k] * t.scale[j];
+                let raw_j = -0.5 * grad[j] * d;
+                let v = &self.p.cols[j];
+                let cap = if grad[j] > 0. && v.lo.is_finite() && self.x[j] + d < v.lo {
+                    Some(grad[j] * (self.x[j] - v.lo).max(0.))
+                } else if grad[j] < 0. && v.up.is_finite() && self.x[j] + d > v.up {
+                    Some((-grad[j]) * (v.up - self.x[j]).max(0.))
+                } else {
+                    None
+                };
+                if let Some(c) = cap {
+                    capped += c.min(raw_j.max(0.));
+                    if c <= 0.1 * TOL * obj_scale && !inward_bound[j] {
+                        convex_box[j] = true;
+                    }
+                } else if raw_j.is_finite() {
+                    capped += raw_j;
+                } else {
+                    all_ok = false;
+                }
+            }
+            if all_ok {
+                decrement = capped;
+            }
+        }
+        if convex_box.contains(&true) {
+            let mut adj_slope = slope;
+            for (j, pos) in t.columns.iter().enumerate() {
+                if convex_box[j]
+                    && let Some(k) = *pos
+                {
+                    adj_slope[k] = 0.;
+                }
+            }
+            let adj = solver.solve(adj_slope.iter().map(|g| -g).collect());
+            if adj.iter().all(|v| v.is_finite()) {
+                step = adj;
+            }
+        }
+        if !decrement.is_finite() || decrement > TOL * obj_scale {
+            return Err(RejectReason::NewtonStepOrAsymptote(format!(
+                "Newton decrement {decrement:.3e} exceeds tolerance"
+            )));
+        }
+
+        let max_x = self.x.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+        let mut dx = vec![0.; n];
+        for (j, pos) in t.columns.iter().enumerate() {
+            let Some(k) = *pos else { continue };
+            let d = step[k] * t.scale[j];
+            dx[j] = d;
+            if d == 0. || convex_box[j] {
+                continue;
+            }
+            let is_unsettled = unsettled.contains(&j);
+            let xn = self.x[j] + d;
+            let v = &self.p.cols[j];
+            let skip = !inward_bound[j]
+                && ((self.x[j].abs() <= 1e-18 && d.abs() <= 1e-18)
+                    || (xn.abs() <= 1e-2 * d.abs() && d.abs() <= 1e-7)
+                    || (decrement <= 1e-8 * obj_scale
+                        && ((v.lo.is_finite()
+                            && xn <= v.lo
+                            && (self.x[j] - v.lo) <= 1e-5 * v.lo.abs().max(1.))
+                            || (v.up.is_finite()
+                                && xn >= v.up
+                                && (v.up - self.x[j]) <= 1e-5 * v.up.abs().max(1.))))
+                    || (!is_unsettled
+                        && (t.linear[k]
+                            || (grad[j].abs() <= 1e-9 * denom[j]
+                                && (d.abs() <= 1e-18
+                                    || d.abs() <= 1e-9 * self.row_scale[j].max(1e-3 * max_x)))))
+                    || (is_unsettled
+                        && self.x[j] != 0.
+                        && xn.abs() < self.x[j].abs()
+                        && d.abs() <= 1e-3
+                        && decrement <= 1e-10 * obj_scale
+                        && h_diag[j].abs() <= 1e-3 * obj_scale));
+            if skip {
+                continue;
+            }
+            let ds = self.x[j].abs().max(xn.abs()).max(self.row_scale[j]);
+            if ds == 0. || d.abs() > STEP_REL_TOL * ds {
+                return Err(RejectReason::NewtonStepOrAsymptote(format!(
+                    "relative Newton step {:.3e} on {} is too large",
+                    d.abs() / ds.max(f64::MIN_POSITIVE),
+                    v.name
+                )));
+            }
+        }
+        for &j in unsettled {
+            if inward_bound[j] && dx[j] != 0. {
+                let ds = self.x[j].abs().max((self.x[j] + dx[j]).abs());
+                if ds == 0. || dx[j].abs() > 1e-6 * ds {
+                    return Err(RejectReason::DualStationarity(format!(
+                        "wrong-sign bound multiplier allows inward descent on {}",
+                        self.p.cols[j].name
+                    )));
+                }
+            }
+        }
+
+        // Multi-step neighborhood check at y4 = clip(x + 4 * dx).
+        let mut y4 = self.x.to_vec();
+        let mut moved = false;
+        let mut clamped = vec![false; n];
+        for j in 0..n {
+            if dx[j] != 0. {
+                let raw = self.x[j] + 4. * dx[j];
+                y4[j] = raw.clamp(self.p.cols[j].lo, self.p.cols[j].up);
+                clamped[j] = y4[j] != raw;
+                moved |= y4[j] != self.x[j];
+            }
+        }
+        if moved {
+            let mut h4 = self.hessian_at(graph, &y4, &dual.lambda);
+            if h4.is_none() {
+                let mut pulled = false;
+                for (j, yj) in y4.iter_mut().enumerate() {
+                    let v = &self.p.cols[j];
+                    if (*yj == v.lo && self.x[j] > v.lo) || (*yj == v.up && self.x[j] < v.up) {
+                        *yj = 0.5 * (self.x[j] + *yj);
+                        pulled = true;
+                    }
+                }
+                if pulled {
+                    h4 = self.hessian_at(graph, &y4, &dual.lambda);
+                }
+            }
+            let Some(h4) = h4 else {
+                return Err(RejectReason::CurvatureOrDescent(
+                    "Hessian undefined at 4x Newton step".into(),
+                ));
+            };
+            let soft_floor = (2. * SOFT).min(floor);
+            let ok_at = |hm: &[f64]| {
+                self.factor_definite(t, hm, floor, late).is_some()
+                    || self.factor_definite(t, hm, soft_floor, late).is_some()
+            };
+            if !(graph.quadratic() || ok_at(&h4) || copositive_h(&h4).is_some_and(|hc| ok_at(&hc)))
+            {
+                return Err(RejectReason::CurvatureOrDescent(
+                    "reduced curvature fails to stay positive 4 Newton steps away".into(),
+                ));
+            }
+            let bound_stopped = unsettled.iter().all(|&j| {
+                !inward_bound[j]
+                    && (clamped[j] || convex_box[j] || grad[j] * (y4[j] - self.x[j]) >= 0.)
+            });
+            if !unsettled.is_empty() && !bound_stopped {
+                let mut lam4 = dual.lambda.clone();
+                for (ci, pos) in t.rows.iter().enumerate() {
+                    if let Some(r) = *pos {
+                        lam4[ci] += 4. * step[r] * t.curv_unit / t.norms[ci];
+                    }
+                }
+                let dir0: f64 = (0..n).map(|j| grad[j] * (y4[j] - self.x[j])).sum();
+                if dir0 < 0. {
+                    let Some(g4) = self.lagrangian_grad(graph, &y4, &lam4, dual) else {
+                        return Err(RejectReason::NewtonStepOrAsymptote(
+                            "gradient undefined at 4x Newton step".into(),
+                        ));
+                    };
+                    if (0..n).map(|j| g4[j] * (y4[j] - self.x[j])).sum::<f64>() < 0. {
+                        return Err(RejectReason::NewtonStepOrAsymptote(
+                            "gradient does not reverse sign along 4x Newton step (asymptote or non-minimizer)".into(),
+                        ));
+                    }
+                }
+            }
+        } else if unsettled.iter().any(|&j| dx[j].abs() > 1e-6) {
+            return Err(RejectReason::NewtonStepOrAsymptote(
+                "unsettled gradient has macroscopic step below float resolution".into(),
+            ));
+        }
+        if t.weak.contains(&true) {
+            let is_weak = |j: usize| t.columns[j].is_some_and(|k| t.weak[k]);
+            for side in [1., -1.] {
+                let ys = self.aside_point(t, side, is_weak);
+                let Some(hs) = self.hessian_at(graph, &ys, &dual.lambda) else {
+                    return Err(RejectReason::CurvatureOrDescent(
+                        "Hessian undefined beside weak column".into(),
+                    ));
+                };
+                if self.factor_definite(t, &hs, floor, late).is_none() {
+                    return Err(RejectReason::CurvatureOrDescent(
+                        "weak-curvature column loses PD nearby".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Exact dense reduced-Hessian check on the critical cone for small/medium PSD problems.
+    #[allow(clippy::too_many_arguments)]
+    fn dense_reduced_check(
+        &self,
+        graph: &mut Program,
+        dual: &RecoveredDuals,
+        grad: &[f64],
+        denom: &[f64],
+        t: &TangentSpace,
+        h: &[f64],
+        obj_scale: f64,
+    ) -> bool {
+        if !opengams_native::dense::available() {
+            return false;
+        }
+        let n = self.p.cols.len();
+        let unpinned: Vec<usize> = (0..n)
+            .filter(|&j| !self.is_elim(j) && dual.z_lo[j] == 0. && dual.z_up[j] == 0.)
+            .collect();
+        let nu = unpinned.len();
+        if nu == 0 {
+            return true;
+        }
+        let mut upos = vec![None; n];
+        for (k, &j) in unpinned.iter().enumerate() {
+            upos[j] = Some(k);
+        }
+        let phys: Vec<f64> = (0..n)
+            .map(|j| self.x[j].abs().max(self.row_scale[j]).max(1e-24))
+            .collect();
+        let act_rows: Vec<usize> = (0..self.constrained.len())
+            .filter(|&ci| {
+                !self.is_obj_row(ci)
+                    && (self.constrained[ci].1.sense == "e" || dual.lambda[ci] != 0.)
+                    && t.norms[ci] > 0.
+            })
+            .collect();
+        let me = act_rows.len();
+        // Compute null space of active constraints using power-of-2 Ruiz-equilibrated A
+        // so tiny/huge variable units cannot drop numerical rank in SVD.
+        let mut dc: Vec<f64> = unpinned.iter().map(|&j| phys[j]).collect();
+        let (dim, basis_x) = if me == 0 {
+            let mut z = vec![0.; nu * nu];
+            for k in 0..nu {
+                z[k * nu + k] = dc[k];
+            }
+            (nu, z)
+        } else {
+            let mut a = vec![0.; me * nu];
+            for (r, &ci) in act_rows.iter().enumerate() {
+                for (&[i, j], &g) in self.jac_pat.iter().zip(&self.jac) {
+                    if i as usize == ci
+                        && let Some(k) = upos[j as usize]
+                    {
+                        a[r * nu + k] = g * dc[k];
+                    }
+                }
+            }
+            for _ in 0..8 {
+                for r in 0..me {
+                    let rn = a[r * nu..(r + 1) * nu]
+                        .iter()
+                        .map(|v| v.abs())
+                        .fold(0.0f64, f64::max);
+                    if rn > 0. && rn.is_finite() {
+                        let inv = (-rn.log2().round()).exp2();
+                        for v in &mut a[r * nu..(r + 1) * nu] {
+                            *v *= inv;
+                        }
+                    }
+                }
+                for k in 0..nu {
+                    let cn = (0..me).map(|r| a[r * nu + k].abs()).fold(0.0f64, f64::max);
+                    if cn > 0. && cn.is_finite() {
+                        let inv = (-cn.log2().round()).exp2();
+                        for r in 0..me {
+                            a[r * nu + k] *= inv;
+                        }
+                        dc[k] *= inv;
+                    }
+                }
+            }
+            let Ok(svd) = opengams_native::dense::right_singular(a, me, nu) else {
+                return false;
+            };
+            let cutoff = (f64::EPSILON * me.max(nu) as f64).sqrt() * svd.values[0];
+            let rank = svd.values.iter().filter(|&&s| s > cutoff).count();
+            if rank >= nu {
+                return true;
+            }
+            let dim = nu - rank;
+            let mut z = vec![0.; dim * nu];
+            for i in 0..dim {
+                let u = &svd.vectors[(rank + i) * nu..(rank + i + 1) * nu];
+                let mut rel_max = 0.0f64;
+                for k in 0..nu {
+                    let val = dc[k] * u[k];
+                    z[i * nu + k] = val;
+                    rel_max = rel_max.max(val.abs() / phys[unpinned[k]]);
+                }
+                if rel_max > 0. && rel_max.is_finite() {
+                    for k in 0..nu {
+                        z[i * nu + k] /= rel_max;
+                    }
+                }
+            }
+            (dim, z)
+        };
+        // Form exact reduced Hessian R = Z^T H Z in physical null-space coordinates,
+        // then apply Sylvester diagonal congruence D R D so wide curvature scales
+        // stay well-conditioned without changing inertia.
+        let mut h_un = vec![0.; nu * nu];
+        for (&[i, j], &v) in self.hess_pat.iter().zip(h) {
+            if let (Some(a), Some(b)) = (upos[i as usize], upos[j as usize]) {
+                h_un[a * nu + b] = v;
+                h_un[b * nu + a] = v;
+            }
+        }
+        let mut raw = vec![0.; dim * dim];
+        let mut tmp = vec![0.; nu];
+        for i in 0..dim {
+            let u = &basis_x[i * nu..(i + 1) * nu];
+            for r in 0..nu {
+                tmp[r] = (0..nu).map(|c| h_un[r * nu + c] * u[c]).sum();
+            }
+            for j in 0..=i {
+                let v = &basis_x[j * nu..(j + 1) * nu];
+                let val: f64 = tmp.iter().zip(v).map(|(x, y)| x * y).sum();
+                raw[i * dim + j] = val;
+                raw[j * dim + i] = val;
+            }
+        }
+        let r_max = raw.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+        let d_con: Vec<f64> = if r_max > 0. && r_max.is_finite() {
+            (0..dim)
+                .map(|i| {
+                    let diag = raw[i * dim + i];
+                    if diag < -2. * TOL * r_max {
+                        return f64::NAN;
+                    }
+                    if diag > 1e-14 * r_max {
+                        1.0 / diag.sqrt()
+                    } else {
+                        1.0 / r_max.sqrt()
+                    }
+                })
+                .collect()
+        } else {
+            vec![1.0; dim]
+        };
+        if d_con.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
+        let mut red = vec![0.; dim * dim];
+        for i in 0..dim {
+            for j in 0..=i {
+                let val = d_con[i] * raw[i * dim + j] * d_con[j];
+                red[i * dim + j] = val;
+                red[j * dim + i] = val;
+            }
+        }
+        let red_norm = red
+            .chunks(dim)
+            .map(|r| r.iter().map(|v| v.abs()).sum::<f64>())
+            .fold(0.0f64, f64::max);
+        let floor_d = (2. * TOL).max(f64::EPSILON * dim as f64 * red_norm);
+        let Ok(eig) = opengams_native::dense::symmetric(red, dim) else {
+            return false;
+        };
+        if eig.values[0] < -floor_d {
+            return false;
+        }
+        let mut pos_modes = Vec::new();
+        let mut flat_modes = Vec::new();
+        let mut dx = vec![0.; n];
+        let mut dec = 0.0f64;
+        for (&lam, weights) in eig.values.iter().zip(eig.vectors.chunks(dim)) {
+            let mut v = vec![0.; n];
+            for ((&w, &dc_i), row) in weights.iter().zip(&d_con).zip(basis_x.chunks(nu)) {
+                let coef = w * dc_i;
+                for (&j, &a) in unpinned.iter().zip(row) {
+                    v[j] += coef * a;
+                }
+            }
+            let gv: f64 = v.iter().zip(grad).map(|(a, b)| a * b).sum();
+            if lam > floor_d {
+                // In Sylvester coordinates, v^T H v == lam directly.
+                dec += 0.5 * gv * gv / lam;
+                let step = -gv / lam;
+                for j in 0..n {
+                    dx[j] += step * v[j];
+                }
+                pos_modes.push(v);
+            } else {
+                let rel_max = unpinned
+                    .iter()
+                    .map(|&j| v[j].abs() / phys[j])
+                    .fold(0.0f64, f64::max);
+                let mut gv_n = gv;
+                if rel_max > 0. && rel_max.is_finite() {
+                    for xj in &mut v {
+                        *xj /= rel_max;
+                    }
+                    gv_n /= rel_max;
+                }
+                let dv: f64 = v.iter().zip(denom).map(|(a, b)| a.abs() * b).sum();
+                if gv_n.abs() > DUAL_REL_TOL * dv && gv_n.abs() > TOL * obj_scale.max(r_max) {
+                    return false;
+                }
+                flat_modes.push((v, gv_n));
+            }
+        }
+        if !dec.is_finite() || dec > TOL * obj_scale || flat_modes.len() > MAX_FLAT_DENSE {
+            return false;
+        }
+        for &j in &unpinned {
+            let d = dx[j];
+            let xn = self.x[j] + d;
+            if d == 0.
+                || (self.x[j].abs() <= 1e-18 && d.abs() <= 1e-18)
+                || (xn.abs() <= 1e-2 * d.abs() && d.abs() <= 1e-7)
+            {
+                continue;
+            }
+            let ds = self.x[j].abs().max(xn.abs()).max(self.row_scale[j]);
+            if ds == 0. || d.abs() > STEP_REL_TOL * ds {
+                return false;
+            }
+        }
+        let quad_form = |hm: &[f64], v: &[f64]| -> f64 {
+            self.hess_pat
+                .iter()
+                .zip(hm)
+                .map(|(&[i, j], &val)| {
+                    val * v[i as usize] * v[j as usize] * if i == j { 1. } else { 2. }
+                })
+                .sum()
+        };
+        let quad_abs = |hm: &[f64], v: &[f64]| -> f64 {
+            self.hess_pat
+                .iter()
+                .zip(hm)
+                .map(|(&[i, j], &val)| {
+                    (val * v[i as usize] * v[j as usize]).abs() * if i == j { 1. } else { 2. }
+                })
+                .sum()
+        };
+        if !pos_modes.is_empty() && dx.iter().any(|&d| d != 0.) {
+            let mut y4: Vec<f64> = (0..n)
+                .map(|j| (self.x[j] + 4. * dx[j]).clamp(self.p.cols[j].lo, self.p.cols[j].up))
+                .collect();
+            let mut h4 = self.hessian_at(graph, &y4, &dual.lambda);
+            for _ in 0..3 {
+                if h4.is_some() {
+                    break;
+                }
+                for (yj, &xj) in y4.iter_mut().zip(self.x) {
+                    *yj = 0.5 * (xj + *yj);
+                }
+                h4 = self.hessian_at(graph, &y4, &dual.lambda);
+            }
+            let Some(h4) = h4 else { return false };
+            if pos_modes.iter().any(|v| quad_form(&h4, v) <= 0.) {
+                return false;
+            }
+        }
+        // Verify flat/weak modes do not descend or turn concave nearby.
+        if !flat_modes.is_empty() {
+            let Some((base_l, base_peak)) = self.eval_lagrangian(graph, self.x, &dual.lambda)
+            else {
+                return false;
+            };
+            let eps_l = 16. * f64::EPSILON * base_peak.max(obj_scale);
+            enum Side {
+                Out,
+                Undef,
+                Ok(f64, f64, bool),
+            }
+            let eval_side = |g: &mut Program, dir: &[f64], step_t: f64| -> Side {
+                let mut y = self.x.to_vec();
+                let mut moved = false;
+                for j in 0..n {
+                    if dir[j] != 0. {
+                        let target = self.x[j] + step_t * dir[j];
+                        if target < self.p.cols[j].lo || target > self.p.cols[j].up {
+                            return Side::Out;
+                        }
+                        y[j] = target;
+                        moved |= y[j] != self.x[j];
+                    }
+                }
+                if !moved {
+                    return Side::Out;
+                }
+                let Some((val, pk)) = self.eval_lagrangian(g, &y, &dual.lambda) else {
+                    return Side::Undef;
+                };
+                let Some(hy) = self.hessian_at(g, &y, &dual.lambda) else {
+                    return Side::Undef;
+                };
+                let curv_ref = quad_abs(&hy, dir).max(r_max).max(1e-12 * obj_scale);
+                let curv_ok = quad_form(&hy, dir) >= -floor_d * curv_ref;
+                Side::Ok(val, pk, curv_ok)
+            };
+            let check_pair = |g: &mut Program, dir: &[f64], gv: f64, step_t: f64| -> bool {
+                let p = eval_side(g, dir, step_t);
+                let m = eval_side(g, dir, -step_t);
+                let lin_pad = step_t * gv.abs();
+                for s in [&p, &m] {
+                    match *s {
+                        Side::Undef => return false,
+                        Side::Ok(v, pk, ok)
+                            if !ok || v < base_l - lin_pad - eps_l.max(16. * f64::EPSILON * pk) =>
+                        {
+                            return false;
+                        }
+                        _ => {}
+                    }
+                }
+                if let (Side::Ok(vp, pkp, _), Side::Ok(vm, pkm, _)) = (p, m) {
+                    let eps_2 = 32. * f64::EPSILON * base_peak.max(pkp).max(pkm).max(obj_scale);
+                    if (vp - base_l) + (vm - base_l) < -eps_2 {
+                        return false;
+                    }
+                }
+                true
+            };
+            for (v, gv) in &flat_modes {
+                for step_t in [1e-4, 1e-3] {
+                    if !check_pair(graph, v, *gv, step_t) {
+                        return false;
+                    }
+                }
+            }
+            for a in 0..flat_modes.len() {
+                for b in a + 1..flat_modes.len() {
+                    for s in [1., -1.] {
+                        let comb: Vec<f64> = flat_modes[a]
+                            .0
+                            .iter()
+                            .zip(&flat_modes[b].0)
+                            .map(|(x, y)| x + s * y)
+                            .collect();
+                        let gv = flat_modes[a].1 + s * flat_modes[b].1;
+                        if !check_pair(graph, &comb, gv, 1e-3) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn check_flat_higher_order(
+        &self,
+        graph: &mut Program,
+        dual: &RecoveredDuals,
+        t: &TangentSpace,
+        sums: &[f64],
+        floor: f64,
+        late: &impl Fn(usize) -> bool,
+    ) -> Result<(), RejectReason> {
+        let n = self.p.cols.len();
+        let flat_cols = |j: usize| {
+            t.columns[j].is_some_and(|k| !t.linear[k] && (t.weak[k] || sums[k] <= 4. * floor))
+        };
+        if (0..n).any(flat_cols) {
+            let soft_floor = (2. * SOFT).min(floor);
+            if [1., -1.].into_iter().all(|side| {
+                let ys = self.aside_point(t, side, flat_cols);
+                self.hessian_at(graph, &ys, &dual.lambda)
+                    .is_some_and(|hs| self.factor_definite(t, &hs, soft_floor, late).is_some())
+            }) {
+                return Ok(());
+            }
+            let flat_list: Vec<usize> = (0..n).filter(|&j| flat_cols(j)).collect();
+            let nl_touches = self.jac_pat.iter().zip(&self.jac).any(|(&[i, j], &g)| {
+                let (ci, j) = (i as usize, j as usize);
+                g != 0.
+                    && !self.is_obj_row(ci)
+                    && t.rows[ci].is_some()
+                    && self.constrained[ci].1.affine.is_none()
+                    && flat_list.contains(&j)
+            });
+            if !nl_touches && flat_list.len() <= 64 {
+                let mut entries: Vec<(usize, usize, f64)> =
+                    (0..t.free).map(|k| (k, k, 1.0)).collect();
+                for (ci, pos) in t.rows.iter().enumerate() {
+                    if let Some(r) = *pos {
+                        entries.push((r, r, -LSQ_REG));
+                        let rn = t.norms[ci];
+                        if rn > 0. {
+                            for (&[i, j], &g) in self.jac_pat.iter().zip(&self.jac) {
+                                if i as usize == ci
+                                    && g != 0.
+                                    && let Some(k) = t.columns[j as usize]
+                                {
+                                    entries.push((r, k, g * t.scale[j as usize] / rn));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some((base_l, _)), Some(pf)) = (
+                    self.eval_lagrangian(graph, self.x, &dual.lambda),
+                    inertia::factor(t.diagonal.len(), entries.into_iter(), late),
+                ) {
+                    let probe = |g: &mut Program, raw: &[(usize, f64)]| -> Option<bool> {
+                        let mut rhs = vec![0.; t.diagonal.len()];
+                        for &(j, v) in raw {
+                            if let Some(k) = t.columns[j] {
+                                rhs[k] = v;
+                            }
+                        }
+                        let sol = pf.solve(rhs);
+                        let mut y = self.x.to_vec();
+                        let mut moved = false;
+                        for (j, pos) in t.columns.iter().enumerate() {
+                            if let Some(k) = *pos {
+                                let d = sol[k] * t.scale[j];
+                                if d != 0. {
+                                    let target = self.x[j] + d;
+                                    if target < self.p.cols[j].lo || target > self.p.cols[j].up {
+                                        return None;
+                                    }
+                                    y[j] = target;
+                                    moved = true;
+                                }
+                            }
+                        }
+                        moved.then(|| {
+                            self.eval_lagrangian(g, &y, &dual.lambda)
+                                .is_some_and(|(v, _)| v > base_l)
+                        })
+                    };
+                    let (mut all_up, mut saw_rise) = (true, false);
+                    for &j in &flat_list {
+                        for side in [1e-3, -1e-3] {
+                            if let Some(ok) = probe(graph, &[(j, side)]) {
+                                saw_rise |= ok;
+                                all_up &= ok;
+                            }
+                        }
+                    }
+                    if all_up {
+                        for &[i, j] in &self.hess_pat {
+                            let (a, b) = (i as usize, j as usize);
+                            if a != b && flat_list.contains(&a) && flat_list.contains(&b) {
+                                for (sa, sb) in
+                                    [(1e-3, 1e-3), (1e-3, -1e-3), (-1e-3, 1e-3), (-1e-3, -1e-3)]
+                                {
+                                    if let Some(ok) = probe(graph, &[(a, sa), (b, sb)]) {
+                                        saw_rise |= ok;
+                                        all_up &= ok;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if all_up && saw_rise {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err(RejectReason::FlatUnchecked(
+            "indeterminate or flat nonconvex curvature without existence proof".into(),
+        ))
+    }
+}
+
+fn bound_weight(price: f64, slack: f64, max_w: f64) -> f64 {
+    if price > 0. && slack <= NEAR {
+        (price / NEAR).min(max_w)
+    } else {
+        0.
+    }
+}
+
+fn add_additive_term_slopes(r: &Row, x: &[f64], weight: f64, denom: &mut [f64]) {
+    let mut slices: Vec<&[Step]> = vec![&r.folded];
+    let mut leaves: Vec<&[Step]> = Vec::new();
+    while let Some(ops) = slices.pop() {
+        match ops.last() {
+            Some(Step::Binary(Op::Add | Op::Sub)) => {
+                let body = &ops[..ops.len() - 1];
+                if let Some(right) = crate::algebra::suffix(body) {
+                    slices.push(&body[..body.len() - right.len()]);
+                    slices.push(right);
+                } else {
+                    leaves.push(ops);
+                }
+            }
+            Some(Step::Neg) => slices.push(&ops[..ops.len() - 1]),
+            _ => leaves.push(ops),
+        }
+    }
+    if leaves.len() <= 1 {
+        return;
+    }
+    let mut term_sum = vec![0.0f64; denom.len()];
+    for leaf in leaves {
+        if let Ok((_, g)) = crate::algebra::activity::gradient(leaf, x, r.line) {
+            for (j, dv) in g {
+                if dv.is_finite() {
+                    term_sum[j] += weight * dv.abs();
+                }
+            }
+        }
+    }
+    for (d, s) in denom.iter_mut().zip(term_sum) {
+        *d = d.max(s);
+    }
+}
+
+fn has_nonsmooth_op(ops: &[Step]) -> bool {
+    ops.iter().any(|&s| {
+        matches!(
+            s,
+            Step::Function("abs") | Step::Extremum(_) | Step::SmoothMin(_)
+        ) || s.discontinuous()
+    })
+}
+
+fn is_proven_convex(p: &Problem, graph: &mut Program, x: &[f64], lambda: &[f64]) -> bool {
+    if graph.convex_curvature(x, lambda).is_some() {
+        return true;
+    }
+    let dummy = Candidate {
+        status: 0,
+        primal: x.to_vec(),
+        lower_dual: vec![0.; x.len()],
+        upper_dual: vec![0.; x.len()],
+        multipliers: lambda.to_vec(),
+        iterations: 0,
+        regularization: 0.,
+    };
+    shape::convex(p, &dummy)
+}
+
+/// Structurally prove `lam * (r(x) - coef * z) >= 0` as a sum of squares so `z == 0` is global.
+fn is_sum_of_squares_objective(r: &Row, lam: f64) -> bool {
+    if r.affine.is_some() || r.rhs != 0. {
+        return false;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Sign {
+        Zero,
+        NonNeg,
+        NonPos,
+        Unknown,
+    }
+    let mut stack = Vec::new();
+    for &step in &r.folded {
+        let res = match step {
+            Step::Number(0.) => Sign::Zero,
+            Step::Number(v) if v > 0. => Sign::NonNeg,
+            Step::Number(_) => Sign::NonPos,
+            Step::Column(0) => Sign::Zero,
+            Step::Column(_) | Step::Absent(_) => Sign::Unknown,
+            Step::Neg => match stack.pop() {
+                Some(Sign::Zero) => Sign::Zero,
+                Some(Sign::NonNeg) => Sign::NonPos,
+                Some(Sign::NonPos) => Sign::NonNeg,
+                _ => Sign::Unknown,
+            },
+            Step::Function("sqr") => {
+                let _ = stack.pop();
+                Sign::NonNeg
+            }
+            Step::Function(_) => {
+                let _ = stack.pop();
+                Sign::Unknown
+            }
+            Step::Binary(op) => {
+                let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else {
+                    return false;
+                };
+                match (op, a, b) {
+                    (Op::Add, Sign::Zero, s)
+                    | (Op::Add, s, Sign::Zero)
+                    | (Op::Sub, s, Sign::Zero) => s,
+                    (Op::Add, Sign::NonNeg, Sign::NonNeg)
+                    | (Op::Sub, Sign::NonNeg, Sign::NonPos)
+                    | (Op::Sub, Sign::Zero, Sign::NonPos) => Sign::NonNeg,
+                    (Op::Add, Sign::NonPos, Sign::NonPos)
+                    | (Op::Sub, Sign::NonPos, Sign::NonNeg)
+                    | (Op::Sub, Sign::Zero, Sign::NonNeg) => Sign::NonPos,
+                    (Op::Mul | Op::Div, Sign::Zero, _) => Sign::Zero,
+                    (Op::Mul, _, Sign::Zero) => Sign::Zero,
+                    (Op::Mul | Op::Div, Sign::NonNeg, Sign::NonNeg)
+                    | (Op::Mul | Op::Div, Sign::NonPos, Sign::NonPos) => Sign::NonNeg,
+                    (Op::Mul | Op::Div, Sign::NonNeg, Sign::NonPos)
+                    | (Op::Mul | Op::Div, Sign::NonPos, Sign::NonNeg) => Sign::NonPos,
+                    _ => Sign::Unknown,
+                }
+            }
+            Step::Extremum(_) => {
+                let _ = (stack.pop(), stack.pop());
+                Sign::Unknown
+            }
+            Step::SmoothMin(_) => {
+                let _ = (stack.pop(), stack.pop(), stack.pop());
+                Sign::Unknown
+            }
+        };
+        stack.push(res);
+    }
+    matches!(
+        stack.as_slice(),
+        [Sign::Zero] | [Sign::NonNeg] if stack[0] == Sign::Zero || lam > 0.
+    ) || matches!(stack.as_slice(), [Sign::NonPos] if lam < 0.)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nonlinear::tests::generated;
+
+    fn available() -> bool {
+        opengams_native::precise::available()
+    }
+
+    #[test]
+    fn rejects_asymptote_candidates_directly() {
+        if !available() {
+            return;
+        }
+        let (p, s) = generated("variable x, z; equation o; o.. z =e= exp(-(x - 1e8));");
+        assert!(matches!(
+            certify(&p, &s, &[(-21f64).exp(), 1e8 + 21.]),
+            CertVerdict::FeasibleNonoptimal(_)
+        ));
+        assert!(matches!(
+            certify(&p, &s, &[0.0, 100005923.19918826]),
+            CertVerdict::FeasibleNonoptimal(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_smooth_non_minimizer_directly() {
+        if !available() {
+            return;
+        }
+        let (p, s) = generated(
+            "scalar a; a = power(2, -24); variables x, y, z; equations o, c;
+             o.. z =e= y - x + sqr(a)*x + a*sqr(x) + power(x, 3); c.. y - x =e= 1;",
+        );
+        let at = |name: &str| p.cols.iter().position(|c| c.name == name).unwrap();
+        let mut x = vec![0.; p.cols.len()];
+        (x[at("z")], x[at("y")], x[at("x")]) = (1.0, 1.0, 0.0);
+        assert!(matches!(
+            certify(&p, &s, &x),
+            CertVerdict::FeasibleNonoptimal(_)
+        ));
+    }
+
+    #[test]
+    fn rejects_kink_and_wrong_sign_bound_and_scale_traps_directly() {
+        if !available() {
+            return;
+        }
+        let (p, s) = generated("variable x, z; equation o; o.. z =e= sqr(x) + x - abs(x);");
+        assert!(matches!(
+            certify(&p, &s, &[0.0, 0.0]),
+            CertVerdict::FeasibleNonoptimal(RejectReason::KinkInEnclosure(_))
+        ));
+        assert!(matches!(
+            certify(&p, &s, &[-1.0, -1.0]),
+            CertVerdict::Certified(_)
+        ));
+
+        let (p, s) =
+            generated("positive variable x; variable z; equation o; o.. z =e= sqr(x) - 1e-12*x;");
+        assert!(matches!(
+            certify(&p, &s, &[0.0, 0.0]),
+            CertVerdict::FeasibleNonoptimal(_)
+        ));
+        assert!(matches!(
+            certify(&p, &s, &[-2.5e-25, 5e-13]),
+            CertVerdict::Certified(_)
+        ));
+
+        let (p, s) =
+            generated("variable x, z; x.lo = 0; x.up = 1e6; equation o; o.. z =e= sqr(x - 1e-3);");
+        assert!(matches!(
+            certify(&p, &s, &[1e-6, 2e-3]),
+            CertVerdict::FeasibleNonoptimal(_)
+        ));
+        assert!(matches!(
+            certify(&p, &s, &[0.0, 1e-3]),
+            CertVerdict::Certified(_)
+        ));
+
+        let (p, s) = generated("variable x, z; equation o; o.. z =e= sqr(x - 1e-9);");
+        assert!(matches!(
+            certify(&p, &s, &[1e-18, 0.0]),
+            CertVerdict::FeasibleNonoptimal(_)
+        ));
+        assert!(matches!(
+            certify(&p, &s, &[0.0, 1e-9]),
+            CertVerdict::Certified(_)
+        ));
+    }
+
+    #[test]
+    fn cancellation_infeasible_is_violated_while_large_stock_is_certified() {
+        if !available() {
+            return;
+        }
+        let (p, s) = generated(
+            "variables x, u, v, z; u.lo=0; v.lo=0; equations a, b, o;
+             o.. z =e= sqr(x - 4000000); a.. u - v =l= x; b.. u - v =g= x + 7;",
+        );
+        let at = |name: &str| p.cols.iter().position(|c| c.name == name).unwrap();
+        let mut x = vec![0.; p.cols.len()];
+        (x[at("z")], x[at("u")], x[at("v")], x[at("x")]) =
+            (0.0, 100002000000.25601, 99997999999.74399, 4000000.0);
+        assert!(matches!(
+            check_primal(&p, &x),
+            PrimalVerdict::Violated { .. }
+        ));
+        assert!(matches!(certify(&p, &s, &x), CertVerdict::Infeasible(_)));
+
+        let (p, s) =
+            generated("variables x, z; equations o, c; o.. z =e= -sqr(x); c.. sqr(x) =e= 0;");
+        assert_eq!(
+            check_primal(&p, &[0.0, 0.0]),
+            PrimalVerdict::VerifiedFeasible
+        );
+        assert!(matches!(
+            certify(&p, &s, &[0.0, 0.0]),
+            CertVerdict::FeasibleNonoptimal(_)
+        ));
+    }
+
+    #[test]
+    fn direct_certify_is_invariant_under_power_of_two_scaling_and_permutation() {
+        if !available() {
+            return;
+        }
+        let scales = [2f64.powi(-10), 1.0, 2f64.powi(10)];
+        for &cs in &scales {
+            for &rs in &scales {
+                for &os in &scales {
+                    for perm in [false, true] {
+                        let decl = if perm {
+                            "positive variables y, x; variable z; equations c, o;"
+                        } else {
+                            "positive variables x, y; variable z; equations o, c;"
+                        };
+                        let (p, s) = generated(&format!(
+                            "{decl}
+                             o.. z =e= ({os:.17e})*(sqr(({cs:.17e})*x - 2) + sqr(({cs:.17e})*y - 3));
+                             c.. ({rs:.17e})*(({cs:.17e})*x + 2*({cs:.17e})*y) =e= ({rs:.17e})*5;"
+                        ));
+                        let at = |name: &str| p.cols.iter().position(|c| c.name == name).unwrap();
+                        let mut x = vec![0.; p.cols.len()];
+                        (x[at("x")], x[at("y")], x[at("z")]) = (1.4 / cs, 1.8 / cs, 1.8 * os);
+                        assert!(matches!(certify(&p, &s, &x), CertVerdict::Certified(_)));
+                        (x[at("x")], x[at("y")], x[at("z")]) = (1.0 / cs, 2.0 / cs, 2.0 * os);
+                        assert!(matches!(
+                            certify(&p, &s, &x),
+                            CertVerdict::FeasibleNonoptimal(_)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
