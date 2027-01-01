@@ -267,7 +267,7 @@ impl Search<'_> {
         roots.next().is_none().then_some(true)
     }
 
-    pub(super) fn confirmed(&mut self, primal: &[f64], local: bool) -> Option<bool> {
+    pub(super) fn confirmed(&mut self, primal: &[f64]) -> Option<bool> {
         let start: Vec<_> = self
             .p
             .cols
@@ -295,11 +295,7 @@ impl Search<'_> {
         use crate::proof::quadratic::{Claim, unchanged};
         // Lost terms count over the whole box. Ordinary rounding of the
         // compiled coefficients matters there only if they are the proof.
-        let claim = if local {
-            Claim::Minimum(&tolerances)
-        } else {
-            Claim::Infeasible
-        };
+        let claim = Claim::Minimum(&tolerances);
         unchanged(self.p, &mut self.graph, x, claim).or_else(|| self.compare_forms(&tolerances))
     }
 }

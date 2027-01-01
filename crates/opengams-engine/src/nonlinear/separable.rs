@@ -703,21 +703,24 @@ pub(super) fn refute(p: &Problem, s: &Solve, found: &mut Solution, seconds: f64)
     }
 }
 
-/// The last word on a claim of another solver, or on infeasibility: the
-/// result, a proven better one, or the result without its claim.
+/// The last word on a claim of another solver, or on a search without a
+/// feasible point: the result, a proven better one, or the result without
+/// its claim.
 pub(super) fn settle(p: &Problem, s: &Solve, mut first: Solution, seconds: f64) -> Solution {
-    if s.kind == "cns" || !matches!(first.model_status, 1 | 2 | 5) {
+    let missed = first.model_status == 5
+        || first.model_status == 7 && first.primal.len() == p.cols.len() && !hold(p, &first.primal);
+    if s.kind == "cns" || !missed && !matches!(first.model_status, 1 | 2) {
         return first;
     }
     // A claim of IPOPT has been through all of this.
-    if first.solver == "ipopt" && first.model_status != 5 {
+    if first.solver == "ipopt" && !missed {
         return first;
     }
     let Ok(mut system) = System::new(p, s) else {
         return first;
     };
     system.limit.seconds = seconds;
-    if first.model_status == 5 {
+    if missed {
         // IPOPT has made this search before it said so.
         if first.solver != "ipopt"
             && let Some(table) = Table::new(p, &system)
@@ -728,7 +731,7 @@ pub(super) fn settle(p: &Problem, s: &Solve, mut first: Solution, seconds: f64) 
             better.solver = first.solver;
             return better;
         }
-        if feasible(p, s, &system, seconds) {
+        if first.model_status == 5 && feasible(p, s, &system, seconds) {
             (first.model_status, first.solve_status) = (6, 4);
         }
         return first;
