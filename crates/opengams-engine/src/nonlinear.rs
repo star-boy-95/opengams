@@ -932,8 +932,17 @@ fn undefined_free_row(p: &Problem, x: &[f64]) -> bool {
 /// How often the built-in solver goes on from a better point than its own.
 const RESTARTS: usize = 4;
 
-/// Verify a postsolved candidate on the original, unreduced problem `p`.
-fn verify_presolved(p: &Problem, s: &Solve, restored: &mut Solution) -> Result<bool> {
+/// Verify a postsolved candidate on the original, unreduced problem `p`. The
+/// verdict of the reduced search does not count: the point has to be feasible
+/// and a strict optimum here, except along what presolve has proven to have
+/// no effect.
+fn verify_presolved(
+    p: &Problem,
+    s: &Solve,
+    pr: &presolve::Presolve,
+    restored: &mut Solution,
+    seconds: f64,
+) -> Result<bool> {
     let x = &restored.primal;
     let ok = restored.model_status == 2
         && restored.solve_status == 1
@@ -943,7 +952,15 @@ fn verify_presolved(p: &Problem, s: &Solve, restored: &mut Solution) -> Result<b
         && crate::auglag::verify_supports(p, x)
         && decided(crate::auglag::verify_unchanged(p, x, true, s.line))? == Some(true)
         && quadratic::supports(p, restored)
-        && (!ipopt::available() || decided(as_written(p, s, x))? == Some(true));
+        && (!ipopt::available() || decided(as_written(p, s, x))? == Some(true))
+        && seconds > 0.
+        && exact::unreduced(
+            p,
+            s,
+            restored,
+            pr.pins.iter().map(|v| v.pinned_col),
+            seconds,
+        );
     if ok {
         restored.levels = levels(p, x);
         restored.objective = restored.objective.map(|_| x[0]);
@@ -953,50 +970,61 @@ fn verify_presolved(p: &Problem, s: &Solve, restored: &mut Solution) -> Result<b
 
 /// Candidate-generation fallback: solve the structurally presolved problem with
 /// remaining budget, postsolve back, and always verify on the original `p`.
+/// The first search keeps its result if that fails, and counts the iterations.
 fn try_presolved(
     p: &Problem,
     s: &Solve,
     pr: &presolve::Presolve,
     started: Instant,
-    used_iters: i32,
+    mut first: Solution,
     mut run_solver: impl FnMut(&Problem) -> Result<Solution>,
-) -> Result<Option<Solution>> {
-    let rem_s = p.options.get("reslim").copied().unwrap_or(60.) - started.elapsed().as_secs_f64();
-    let rem_it = p.options.get("iterlim").copied().unwrap_or(100_000.) - f64::from(used_iters);
+) -> Result<Solution> {
+    let left = || p.options.get("reslim").copied().unwrap_or(60.) - started.elapsed().as_secs_f64();
+    let rem_s = left();
+    let rem_it =
+        p.options.get("iterlim").copied().unwrap_or(100_000.) - f64::from(first.iterations);
     if rem_s <= 0. || rem_it < 1. {
-        return Ok(None);
+        return Ok(first);
     }
     let mut reduced = pr.reduced.clone();
     reduced.options.insert("reslim".into(), rem_s);
     reduced.options.insert("iterlim".into(), rem_it);
     let Some(red) = decided(run_solver(&reduced))? else {
-        return Ok(None);
+        return Ok(first);
     };
+    first.iterations = first.iterations.saturating_add(red.iterations);
     if let Some(mut restored) = pr.postsolve_solution(p, &red)
-        && verify_presolved(p, s, &mut restored)?
+        && verify_presolved(p, s, pr, &mut restored, left())?
     {
-        restored.iterations = restored.iterations.saturating_add(used_iters);
-        return Ok(Some(restored));
+        restored.iterations = first.iterations;
+        return Ok(restored);
     }
-    Ok(None)
+    Ok(first)
+}
+
+/// Whether a search without a verdict leaves something to a presolved one.
+fn is_open(p: &Problem, found: &Solution) -> bool {
+    !matches!(found.model_status, 1..=5)
+        && found.solve_status != 3
+        && !is_fixed(p)
+        && crate::proof::constant_objective(p).is_none()
 }
 
 /// The built-in solver, where a program asks for it by name or there is no
 /// other. Its search cannot tell a table it did not balance from one without
 /// a solution, and it may end at a saddle of several variables.
 pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
-    if !is_fixed(p) && crate::proof::constant_objective(p).is_none() {
+    let started = Instant::now();
+    let found = solve_auglag_core(p, s)?;
+    if is_open(p, &found) {
         let pr = presolve::Presolve::extract(p, true);
         let orig_n = p.rows.iter().filter(|r| r.sense != "n").count();
         let red_n = pr.reduced.rows.iter().filter(|r| r.sense != "n").count();
         if !pr.is_empty() && (!pr.pins.is_empty() || orig_n <= 1 || red_n > 1) {
-            let started = Instant::now();
-            if let Some(sol) = try_presolved(p, s, &pr, started, 0, |q| solve_auglag_core(q, s))? {
-                return Ok(sol);
-            }
+            return try_presolved(p, s, &pr, started, found, |q| solve_auglag_core(q, s));
         }
     }
-    solve_auglag_core(p, s)
+    Ok(found)
 }
 
 fn solve_auglag_core(p: &Problem, s: &Solve) -> Result<Solution> {
@@ -1205,20 +1233,12 @@ pub fn solve(
     }
     let started = Instant::now();
     let result = solve_core(p, s, second, targets)?;
-    if !matches!(result.model_status, 1..=5)
-        && result.solve_status != 3
-        && s.kind != "cns"
-        && !stops_early(p)
-        && !is_fixed(p)
-        && crate::proof::constant_objective(p).is_none()
-    {
+    if s.kind != "cns" && !stops_early(p) && is_open(p, &result) {
         let pr = presolve::Presolve::extract(p, true);
-        if !pr.is_empty()
-            && let Some(sol) = try_presolved(p, s, &pr, started, result.iterations, |q| {
+        if !pr.is_empty() {
+            return try_presolved(p, s, &pr, started, result, |q| {
                 solve_core(q, s, second, targets)
-            })?
-        {
-            return Ok(sol);
+            });
         }
     }
     Ok(result)

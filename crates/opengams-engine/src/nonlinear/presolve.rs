@@ -64,6 +64,35 @@ fn is_total_polynomial(ops: &[Step]) -> bool {
     nz_const.len() == 1
 }
 
+/// The exact coefficient of a column that the steps contain only linearly.
+fn exact_coef(ops: &[Step], col: usize, number: fn(f64) -> Option<Q>) -> Option<Q> {
+    let mut mask = vec![false; col + 1];
+    mask[col] = true;
+    let mut forms = Vec::new();
+    let mut whole = linear_form(ops, &mask, number, &mut forms)?;
+    // Any other form is an argument, a factor or a divisor.
+    if forms.is_empty() {
+        whole.remove(&col)
+    } else {
+        None
+    }
+}
+
+/// Whether the written row defines the column with the coefficient that its
+/// collected form has. What rounding leaves of 0 does not: with
+/// 1234567.1*y - 1234567*y - 0.1*y the row says nothing about y. Neither the
+/// numbers as written in decimals nor their binary values may cancel.
+fn defines(r: &Row, col: usize, coef: f64) -> bool {
+    r.expression.is_empty()
+        || [crate::proof::decimal, Q::from_float]
+            .into_iter()
+            .all(|number| {
+                exact_coef(&r.expression, col, number)
+                    .and_then(|c| c.to_f64())
+                    .is_some_and(|c| c != 0. && (c - coef).abs() <= 1e-9 * coef.abs())
+            })
+}
+
 fn eligible_free(p: &Problem, has_obj: bool) -> (Vec<bool>, BTreeSet<usize>) {
     let (b_rows, blocked) = blocked_sets(p);
     let first = usize::from(has_obj);
@@ -99,11 +128,13 @@ fn extract_reports(
             continue;
         };
         let r = &p.rows[i];
-        let poly = r.affine.is_some()
-            || (is_total_polynomial(&r.folded)
-                && (r.expression.is_empty() || is_total_polynomial(&r.expression)));
+        // Folding can cancel a term that has a domain, as the logarithm in
+        // log(1e16*x+x-1e16*x+1). So what is written has to be total itself.
+        let written = r.expression.is_empty() || is_total_polynomial(&r.expression);
+        let collected = r.affine.is_some() || is_total_polynomial(&r.folded);
         if b_rows.contains(&i)
-            || !poly
+            || !written
+            || !collected
             || r.expression
                 .iter()
                 .chain(&r.folded)
@@ -111,7 +142,7 @@ fn extract_reports(
         {
             continue;
         }
-        let Some(coef) = row_linear_coef(r, j) else {
+        let Some(coef) = row_linear_coef(r, j).filter(|&c| defines(r, j, c)) else {
             continue;
         };
         (p_row[i], p_col[j]) = (true, true);
@@ -148,6 +179,23 @@ fn lin_axpy(mut a: LinForm, b: &LinForm, c: &Q) -> LinForm {
 
 /// Collect exact rational linear forms in `eligible` variables across `ops`.
 fn collect_forms_steps(ops: &[Step], eligible: &[bool], forms: &mut Vec<LinForm>) -> bool {
+    let whole = linear_form(ops, eligible, Q::from_float, forms);
+    whole.is_some_and(|m| {
+        if !m.is_empty() {
+            forms.push(m);
+        }
+        true
+    })
+}
+
+/// The linear part of the whole of `ops` in the `eligible` variables. The
+/// forms on which its other parts depend are added to `forms`.
+fn linear_form(
+    ops: &[Step],
+    eligible: &[bool],
+    number: fn(f64) -> Option<Q>,
+    forms: &mut Vec<LinForm>,
+) -> Option<LinForm> {
     enum V {
         Num(Q),
         Lin(LinForm),
@@ -168,7 +216,7 @@ fn collect_forms_steps(ops: &[Step], eligible: &[bool], forms: &mut Vec<LinForm>
     let mut s = Vec::new();
     for &op in ops {
         let next = match op {
-            Step::Number(x) => Q::from_float(x).map_or(Bad, Num),
+            Step::Number(x) => number(x).map_or(Bad, Num),
             Step::Column(j) => Lin(if eligible.get(j) == Some(&true) {
                 BTreeMap::from([(j, one.clone())])
             } else {
@@ -181,9 +229,7 @@ fn collect_forms_steps(ops: &[Step], eligible: &[bool], forms: &mut Vec<LinForm>
                 _ => Bad,
             },
             Step::Binary(bop @ (Op::Add | Op::Sub | Op::Mul | Op::Div)) => {
-                let (Some(b), Some(a)) = (s.pop(), s.pop()) else {
-                    return false;
-                };
+                let (b, a) = (s.pop()?, s.pop()?);
                 match (bop, a, b) {
                     (Op::Add, Num(x), Num(y)) => Num(x + y),
                     (Op::Sub, Num(x), Num(y)) => Num(x - y),
@@ -212,7 +258,7 @@ fn collect_forms_steps(ops: &[Step], eligible: &[bool], forms: &mut Vec<LinForm>
             _ => {
                 let a = op.arity();
                 if s.len() < a {
-                    return false;
+                    return None;
                 }
                 let ok = s.drain(s.len() - a..).fold(true, |acc, v| acc & emit(v));
                 if ok { Lin(LinForm::new()) } else { Bad }
@@ -220,7 +266,11 @@ fn collect_forms_steps(ops: &[Step], eligible: &[bool], forms: &mut Vec<LinForm>
         };
         s.push(next);
     }
-    s.len() == 1 && emit(s.pop().unwrap())
+    match (s.pop()?, s.is_empty()) {
+        (Num(_), true) => Some(LinForm::new()),
+        (Lin(m), true) => Some(m),
+        _ => None,
+    }
 }
 
 fn collect_row_forms(r: &Row, eligible: &[bool], forms: &mut Vec<LinForm>) -> bool {
@@ -419,6 +469,20 @@ fn remap_steps(ops: &[Step], map: &[Option<usize>]) -> Option<Vec<Step>> {
         .collect()
 }
 
+/// The point `x + t * direction`, if floats hold every level of it. A rounded
+/// one is another point: 1 is lost in x + y if both go from 1e0 to 5e17.
+fn moved_exactly(x: &[f64], direction: &[(usize, f64)], t: f64) -> Option<Vec<f64>> {
+    let mut to = x.to_vec();
+    for &(j, v) in direction {
+        to[j] = x[j] + t * v;
+        let step = Q::from_float(t)? * Q::from_float(v)?;
+        if Q::from_float(to[j])? != Q::from_float(x[j])? + step {
+            return None;
+        }
+    }
+    Some(to)
+}
+
 impl Presolve {
     pub(crate) fn extract(p: &Problem, has_obj: bool) -> Self {
         let (orig_cols, orig_rows) = (p.cols.len(), p.rows.len());
@@ -527,10 +591,11 @@ impl Presolve {
             if pin.direction.len() < 2 || !(n2 > 0. && t.is_finite() && t != 0.) {
                 continue;
             }
-            let mut sh = x.clone();
-            pin.direction
-                .iter()
-                .for_each(|&(j, v)| sh[j] = x[j] + t * v);
+            // A step with half of the digits leaves room to add it exactly.
+            // Only then are the forms, and with them the optimum, the same.
+            let Some(sh) = moved_exactly(&x, &pin.direction, f64::from(t as f32)) else {
+                continue;
+            };
             let supp: BTreeSet<_> = pin.direction.iter().map(|&(j, _)| j).collect();
             let res = |pt: &[f64]| {
                 self.row_map
@@ -546,8 +611,7 @@ impl Presolve {
                         }))
                     })
             };
-            if sh.iter().all(|v| v.is_finite())
-                && let (Some(b), Some(a)) = (res(&x), res(&sh))
+            if let (Some(b), Some(a)) = (res(&x), res(&sh))
                 && a <= b.max(1e-12)
             {
                 x = sh;
@@ -715,5 +779,169 @@ mod tests {
         };
         assert!((val("x") - 4.).abs() < 1e-7 && (val("a") + val("b") - 6.).abs() < 1e-7);
         assert!((val("r1") - 14.).abs() < 1e-7 && (val("r2") - 37.).abs() < 1e-7);
+    }
+
+    /// The model status, the objective and the levels of z, x and y.
+    fn solved(source: &str, solver: &str) -> (i64, f64, Vec<f64>) {
+        let out = run(&Job {
+            source: format!("option nlp={solver}; {source} model m/all/; solve m using nlp min z;"),
+            ..Default::default()
+        });
+        let s = &out["solves"][0];
+        let x = s["primal"].as_array().unwrap();
+        (
+            s["model_status"].as_i64().unwrap(),
+            s["objective"].as_f64().unwrap(),
+            x.iter().map(|v| v.as_f64().unwrap()).collect(),
+        )
+    }
+
+    /// t*(t-1)**2 for t = x + y, with its minimum at 1 and a slope of 1 at 0.
+    const CUBIC: &str = "variables z,x,y; equations o,c; x.l=1;
+        o.. z=e=(x+y)*sqr(x+y-1); c.. x+y=g=-1e-3;";
+
+    #[test]
+    fn a_start_far_away_does_not_round_the_invariant_sum_away() {
+        for start in ["y.l=0;", "y.l=1e18;", "y.l=-1e18;", "x.l=1e17; y.l=3;"] {
+            let source = format!("{CUBIC} {start}");
+            let p = build(&source);
+            let pr = Presolve::extract(&p, true);
+            assert_eq!(pr.pins.len(), 1);
+            let held = pr.pins[0].pinned_col;
+            let mut rx = vec![0., 1., 1.];
+            rx[held] = pr.reduced.cols[held].lo;
+            rx[3 - held] = 1. - rx[held];
+            let x = pr.postsolve_primal(&p, &rx).unwrap();
+            assert_eq!(x[1] + x[2], 1., "{start} {x:?}");
+            if !opengams_native::precise::available() {
+                continue;
+            }
+            for solver in ["auglag", "ipopt"] {
+                if solver == "ipopt" && !opengams_native::nonlinear::available() {
+                    continue;
+                }
+                let (status, z, x) = solved(&source, solver);
+                let t = x[1] + x[2];
+                assert!(
+                    status != 2 || (t - 1.).abs() < 1e-6 || (t + 1e-3).abs() < 1e-6,
+                    "{solver} {start} {z} {x:?}"
+                );
+                assert!(status == 2 || start != "y.l=0;", "{solver} {status}");
+            }
+        }
+    }
+
+    /// None of these has a minimum. Without the reports and pins the search
+    /// ends far out, where rounding hides the slope or the first value is 0.
+    #[test]
+    fn an_asymptote_of_the_reduced_model_is_no_optimum() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let both = ["ipopt", "auglag"].as_slice();
+        // From here IPOPT stops at such a point of the model itself, as with
+        // exp(-x) alone. That is no matter of the presolve.
+        let builtin = ["auglag"].as_slice();
+        let pinned =
+            |c: &str| format!("variables z,x,y; equation o; x.l={c}; o.. z=e=exp(-(x+y-{c}));");
+        let cases = [
+            (
+                "variables z,x,r; equations o,e; o.. z=e=exp(-x); e.. r=e=sqr(x);".into(),
+                both,
+            ),
+            (
+                "variables z,x,r; equations o,e; o.. z=e=exp(-x); e.. r=e=sqr(x);
+                 x.l=21; r.l=441;"
+                    .into(),
+                both,
+            ),
+            (
+                "variables z,x,y,r; equations o,e; o.. z=e=exp(-x)+exp(-y); e.. r=e=x*y;".into(),
+                both,
+            ),
+            (
+                "variables z,x0,x2,x3,r; equations o,e; x0.l=2.5; x2.l=2.5; x3.l=1;
+                 o.. z=e=0.5*sqr(x0+2*x2-1)+exp(0.5*x3+0.5*x0); e.. r=e=1-x3;"
+                    .into(),
+                builtin,
+            ),
+            (
+                "variables z,x0,x1,r0,r1; equations o,e0,e1; x0.l=-1; x1.l=-1;
+                 o.. z=e=0.5*exp(-3*x0)+3*exp(-3*x0+x1+2);
+                 e0.. r0=e=sqr(x1)-x0; e1.. r1=e=x0*x0;"
+                    .into(),
+                both,
+            ),
+            (
+                "variables z,x0,x1,r0,r1,w; equations o,d,e0,e1; x0.l=-1; x1.l=-1;
+                 o.. z=e=w; d.. w=e=0.5*exp(-3*x0)+3*exp(-3*x0+x1+2);
+                 e0.. r0=e=sqr(x1)-x0; e1.. r1=e=x0*x0;"
+                    .into(),
+                both,
+            ),
+            (
+                "variables z,x,y,c; equation o; c.l=1;
+                 o.. z=e=1/(1+exp(2*x+y))+sqr(c*c-1);"
+                    .into(),
+                builtin,
+            ),
+            (pinned("1e4"), builtin),
+            (pinned("1e5"), builtin),
+            (pinned("1e6"), builtin),
+            (pinned("1e8"), builtin),
+        ];
+        for (source, solvers) in cases {
+            for solver in solvers {
+                if *solver == "ipopt" && !opengams_native::nonlinear::available() {
+                    continue;
+                }
+                let (status, z, x) = solved(&source, solver);
+                assert_ne!(status, 2, "{solver}: {source} {z} {x:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_attempt_counts_in_the_limits_of_the_solve() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let source = "variables z,x,y; equation o; x.l=1e4; o.. z=e=exp(-(x+y-1e4));";
+        let (mut p, s) = crate::nonlinear::tests::generated(source);
+        let alone = crate::nonlinear::solve_auglag_core(&p, &s).unwrap();
+        let all = crate::nonlinear::solve_auglag(&p, &s).unwrap();
+        assert_eq!(
+            (all.model_status, &all.primal),
+            (alone.model_status, &alone.primal)
+        );
+        assert!(
+            all.iterations > alone.iterations,
+            "{} {}",
+            all.iterations,
+            alone.iterations
+        );
+        let limit = alone.iterations + 2;
+        p.options.insert("iterlim".into(), f64::from(limit));
+        let all = crate::nonlinear::solve_auglag(&p, &s).unwrap();
+        assert!(all.iterations <= limit, "{} {limit}", all.iterations);
+    }
+
+    #[test]
+    fn a_report_needs_a_total_definition_as_written() {
+        for (row, peeled) in [
+            // Both sides collect to a multiple of y alone.
+            ("y=e=log(1e16*x+x-1e16*x+1)", 0),
+            ("y=e=1/(1e16*x+x-1e16*x+1)", 0),
+            // In decimals y has no coefficient, in binary numbers 9e-11.
+            ("1234567.1*y-1234567*y-0.1*y=e=x-5", 0),
+            ("1e16*y+y-1e16*y=e=x-5", 0),
+            ("0.3*y-0.1*y=e=2*x-5", 1),
+            ("y=e=sqr(x)+x/3-5", 1),
+        ] {
+            let p = build(&format!(
+                "variables z,x,y; equations o,e; o.. z=e=sqr(x-3); e.. {row};"
+            ));
+            assert_eq!(Presolve::extract(&p, true).peeled.len(), peeled, "{row}");
+        }
     }
 }

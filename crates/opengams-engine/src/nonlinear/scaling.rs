@@ -323,6 +323,20 @@ fn scale_col_steps(ops: &[Step], u: &[f64]) -> Vec<Step> {
     out
 }
 
+/// A value in other units, if it can be taken back without the loss of a bit.
+/// Near the ends of the range even a power of two rounds, or gives 0. An
+/// infinite bound stays one.
+fn exactly(v: f64, factor: f64) -> Option<f64> {
+    let y = v * factor;
+    (!y.is_nan() && y.is_finite() == v.is_finite() && (y / factor).to_bits() == v.to_bits())
+        .then_some(y)
+}
+
+/// The same for a number that has to be finite.
+fn finitely(v: f64, factor: f64) -> Option<f64> {
+    exactly(v, factor).filter(|y| y.is_finite())
+}
+
 /// Strictly reversible exact power-of-2 NLP scaling transform (`x = u * x_s`,
 /// `r_s(x_s) = r * row(x)`, `f_s = s_f * f`).
 #[derive(Clone, Debug)]
@@ -374,21 +388,16 @@ impl ProblemScale {
         } else if has_obj && !u.is_empty() {
             u[0] = 1.;
         }
-        let ok = u.iter().chain(&rs).all(|&v| is_power_of_two(v))
-            && p.cols.iter().zip(&u).all(|(v, &x)| {
-                (v.initial / x).is_finite()
-                    && (!v.lo.is_finite() || (v.lo / x).is_finite())
-                    && (!v.up.is_finite() || (v.up / x).is_finite())
-            })
-            && p.rows
-                .iter()
-                .zip(&rs)
-                .all(|(r, &s)| (r.rhs * s).is_finite() && (r.level_shift * s).is_finite());
-        ok.then_some(Self {
+        if !u.iter().chain(&rs).all(|&v| is_power_of_two(v)) {
+            return None;
+        }
+        let units = Self {
             col_units: u,
             row_scales: rs,
             obj_scale: if has_obj { obj } else { 1. },
-        })
+        };
+        let start: Vec<_> = p.cols.iter().map(|v| v.initial).collect();
+        units.scale(p, &start).is_some().then_some(units)
     }
 
     pub(crate) fn from_large_units(p: &Problem, x: &[f64], has_objective: bool) -> Option<Self> {
@@ -429,16 +438,17 @@ impl ProblemScale {
         }
         let mut q = p.clone();
         for ((v, &u), &init) in q.cols.iter_mut().zip(&self.col_units).zip(&scaled_start) {
-            (v.initial, v.lo, v.up) = (init, v.lo / u, v.up / u);
+            v.initial = init;
+            (v.lo, v.up) = (exactly(v.lo, 1. / u)?, exactly(v.up, 1. / u)?);
         }
         for (r, &rs) in q.rows.iter_mut().zip(&self.row_scales) {
             r.expression = scale_row_steps(&scale_col_steps(&r.expression, &self.col_units), rs);
-            (r.rhs, r.level_shift) = (r.rhs * rs, r.level_shift * rs);
+            (r.rhs, r.level_shift) = (finitely(r.rhs, rs)?, finitely(r.level_shift, rs)?);
             if let Some(a) = &mut r.affine {
                 for (&j, c) in &mut a.terms {
-                    *c *= self.col_units[j] * rs;
+                    *c = finitely(*c, self.col_units[j] * rs)?;
                 }
-                a.constant *= rs;
+                a.constant = finitely(a.constant, rs)?;
             } else {
                 r.folded = scale_row_steps(&scale_col_steps(&r.folded, &self.col_units), rs);
             }
@@ -446,28 +456,29 @@ impl ProblemScale {
         Some(q)
     }
 
-    fn map_vec(xs: &[f64], fs: &[f64], f: impl Fn(f64, f64) -> f64) -> Option<Vec<f64>> {
+    /// Every value in the units `f`, or none if one of them cannot go back.
+    fn map_vec(xs: &[f64], fs: &[f64], f: impl Fn(f64) -> f64) -> Option<Vec<f64>> {
         if xs.len() != fs.len() {
             return None;
         }
-        let out: Vec<_> = xs.iter().zip(fs).map(|(&x, &s)| f(x, s)).collect();
-        out.iter().all(|v| v.is_finite()).then_some(out)
+        let each = xs.iter().zip(fs);
+        each.map(|(&x, &s)| finitely(x, f(s))).collect()
     }
 
     pub(crate) fn scale_primal(&self, x: &[f64]) -> Option<Vec<f64>> {
-        Self::map_vec(x, &self.col_units, |v, u| v / u)
+        Self::map_vec(x, &self.col_units, |u| 1. / u)
     }
 
     pub(crate) fn unscale_primal(&self, x: &[f64]) -> Option<Vec<f64>> {
-        Self::map_vec(x, &self.col_units, |v, u| v * u)
+        Self::map_vec(x, &self.col_units, |u| u)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn scale_duals(&self, d: &[f64], r: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
         let s = self.obj_scale;
         Some((
-            Self::map_vec(d, &self.row_scales, |v, rs| v * (s / rs))?,
-            Self::map_vec(r, &self.col_units, |v, u| v * (s * u))?,
+            Self::map_vec(d, &self.row_scales, |rs| s / rs)?,
+            Self::map_vec(r, &self.col_units, |u| s * u)?,
         ))
     }
 
@@ -481,8 +492,8 @@ impl ProblemScale {
         let s = self.obj_scale;
         Some((
             self.unscale_primal(p)?,
-            Self::map_vec(d, &self.row_scales, |v, rs| v * (rs / s))?,
-            Self::map_vec(r, &self.col_units, |v, u| v / (s * u))?,
+            Self::map_vec(d, &self.row_scales, |rs| rs / s)?,
+            Self::map_vec(r, &self.col_units, |u| 1. / (s * u))?,
         ))
     }
 
@@ -496,9 +507,9 @@ impl ProblemScale {
             .collect();
         Some(Candidate {
             primal: self.unscale_primal(&c.primal)?,
-            lower_dual: Self::map_vec(&c.lower_dual, &self.col_units, |z, u| z / (s * u))?,
-            upper_dual: Self::map_vec(&c.upper_dual, &self.col_units, |z, u| z / (s * u))?,
-            multipliers: Self::map_vec(&c.multipliers, &act, |m, rs| m * (rs / s))?,
+            lower_dual: Self::map_vec(&c.lower_dual, &self.col_units, |u| 1. / (s * u))?,
+            upper_dual: Self::map_vec(&c.upper_dual, &self.col_units, |u| 1. / (s * u))?,
+            multipliers: Self::map_vec(&c.multipliers, &act, |rs| rs / s)?,
             ..*c
         })
     }
@@ -986,5 +997,70 @@ mod tests {
             ill["model_status"] != 2 || (ill["primal"][1].as_f64().unwrap() - 3.).abs() < 1e-3,
             "{ill}"
         );
+    }
+
+    #[test]
+    fn units_that_lose_a_bit_or_the_range_are_refused() {
+        use super::{ProblemScale, pow2};
+        let two = |e: i32| 2f64.powi(e);
+        let above = |v: f64| f64::from_bits(v.to_bits() + 1);
+        let p = crate::nonlinear::tests::generated(
+            "variables z,x,y; equations o,c; o.. z=e=sqr(x)+y; c.. 3*x+y=l=5;",
+        )
+        .0;
+        let units = |u: i32, r: i32| (vec![1., pow2(u).unwrap(), 1.], vec![1., pow2(r).unwrap()]);
+        let make = |p: &_, u, r| {
+            let (u, r) = units(u, r);
+            ProblemScale::from_units(p, u, r, 1., None, true)
+        };
+        let start = [0., 1., 1.];
+        assert!(make(&p, 300, 0).unwrap().scale(&p, &start).is_some());
+        // Bounds: 2^-800 becomes 0, and 2^-750 loses its last bit.
+        for (lo, kept) in [
+            (two(-800), false),
+            (above(two(-750)), false),
+            (two(-750), true),
+            (0., true),
+            (f64::NEG_INFINITY, true),
+        ] {
+            let mut q = p.clone();
+            q.cols[1].lo = lo;
+            assert_eq!(make(&q, 300, 0).is_some(), kept, "{lo}");
+            // The fields are open, so the transform checks its data itself.
+            let (col_units, row_scales) = units(300, 0);
+            let scale = ProblemScale {
+                col_units,
+                row_scales,
+                obj_scale: 1.,
+            };
+            assert_eq!(scale.scale(&q, &start).is_some(), kept, "{lo}");
+        }
+        // Coefficients and right-hand sides, in both directions.
+        for (coef, u, r, kept) in [
+            (two(800), 300, 0, false),
+            (two(-800), -300, 0, false),
+            (two(800), 300, -300, true),
+            (two(-1000), -300, 300, true),
+        ] {
+            let mut q = p.clone();
+            let terms = &mut q.rows[1].affine.as_mut().unwrap().terms;
+            *terms.get_mut(&1).unwrap() = coef;
+            assert_eq!(make(&q, u, r).is_some(), kept, "{coef}");
+        }
+        for (rhs, r) in [(above(two(-750)), -300), (two(800), 300)] {
+            let mut q = p.clone();
+            q.rows[1].rhs = rhs;
+            assert!(make(&q, 0, r).is_none(), "{rhs}");
+        }
+        // Levels and prices on both ways.
+        let scale = make(&p, 300, -300).unwrap();
+        let tiny = above(two(-750));
+        assert!(scale.scale_primal(&[0., tiny, 0.]).is_none());
+        assert!(scale.scale_duals(&[0., tiny], &[0.; 3]).is_some());
+        assert!(scale.scale_duals(&[0., two(800)], &[0.; 3]).is_none());
+        assert!(scale.unscale(&[0.; 3], &[0., tiny], &[0.; 3]).is_none());
+        assert!(scale.unscale(&[0.; 3], &[0.; 2], &[0., tiny, 0.]).is_none());
+        let back = make(&p, -300, 0).unwrap();
+        assert!(back.unscale_primal(&[0., tiny, 0.]).is_none());
     }
 }
