@@ -226,7 +226,8 @@ impl Interface {
             1..=5 | 15 => (7, 4),
             _ if scipy && integer && !feasible => (14, 4),
             _ if scipy => (12, 4),
-            _ => (14, 1),
+            // It stopped without a status.
+            _ => (14, 4),
         }
     }
 }
