@@ -322,7 +322,7 @@ class SymbolScanner:
         return out
 
     def names(self) -> list[str]:
-        return [self.spelled[n] for n in self.kinds if self.kinds[self.resolve(n)] in ("set", "par", "var", "equ")]
+        return [self.spelled[n] for n in self.kinds if self.kinds.get(self.resolve(n)) in ("set", "par", "var", "equ")]
 
     # -- data statements ------------------------------------------------
 

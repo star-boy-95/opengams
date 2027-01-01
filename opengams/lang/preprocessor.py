@@ -1604,7 +1604,7 @@ class Preprocessor:
             kind = {"set": "Set", "par": "Parameter" if domain else "Scalar", "var": "Variable", "equ": "Equation"}[s.kind]
             if s.kind == "var" or s.kind == "set" and s.subtype == "singleton":
                 kind = f"{s.subtype} {kind}"
-            indices = f"({','.join(effective)})" if domain else ""
+            indices = f"({','.join(domain)})" if domain else ""
             description = " ".join(s.text.splitlines()).replace('"', '""')
             self._emit(f'{kind} {s.name}{indices} "{description}";')
             table = self.symbols

@@ -395,16 +395,176 @@ fn disconnected_feasible_block_with_quadratic_equality_confirms() {
     let d_obj = d_solve["objective"].as_f64().unwrap();
     assert!((p_obj - d_obj).abs() < 1e-5, "primal={p_obj} dual={d_obj}");
 
-    // If the disconnected inactive block is infeasible, Clarabel must NOT confirm optimal.
-    let bad_inactive = run_with(
-        "variables x, z, u; equations o, bad;
-         o.. z =e= sqr(x - 1); bad.. sqr(u) + 1 =e= 0;
+    // If the disconnected inactive block is infeasible (even with tiny residual
+    // 1e-10 and zero gradient), neither Clarabel nor auto may confirm optimal.
+    for bad in ["bad.. sqr(u) + 1 =e= 0;", "bad.. 1e-10*(sqr(u) + 1) =e= 0;"] {
+        let src = format!(
+            "variables x, z, u; equations o, bad; o.. z =e= sqr(x - 1); {bad}
+             model m /all/; solve m using qcp min z;"
+        );
+        let c_out = run_with(&src);
+        assert!(
+            c_out["error"]["kind"] == "SolverError" || c_out["solves"][0]["model_status"] != 2,
+            "{bad} (clarabel): {c_out}"
+        );
+        let a_out = run(&Job {
+            source: src,
+            ..Job::default()
+        });
+        assert_ne!(
+            a_out["solves"][0]["model_status"], 2,
+            "{bad} (auto): {a_out}"
+        );
+    }
+
+    // Reversed bounds within 1e-9 must never panic in disconnected separation.
+    let rev_active = run_with(
+        "variables x, z, u, v; x.lo = 1; x.up = 0.9999999999;
+         equations o, d; o.. z =e= sqr(x); d.. u =e= sqr(v);
          model m /all/; solve m using qcp min z;",
     );
     assert!(
-        bad_inactive["error"]["kind"] == "SolverError"
-            || bad_inactive["solves"][0]["model_status"] != 2,
-        "{bad_inactive}"
+        rev_active["solves"][0]["model_status"].is_u64(),
+        "{rev_active}"
+    );
+    let rev_inactive = run_with(
+        "variables x, z, u, v; u.lo = 1; u.up = 0.9999999999;
+         equations o, d; o.. z =e= sqr(x); d.. u =e= sqr(v);
+         model m /all/; solve m using qcp min z;",
+    );
+    assert!(
+        rev_inactive["error"]["kind"] == "SolverError"
+            || rev_inactive["solves"][0]["model_status"].is_u64(),
+        "{rev_inactive}"
+    );
+}
+
+#[test]
+fn tiny_gap_and_open_side_duals_are_verified_rationally() {
+    if !ready() {
+        return;
+    }
+    use super::{Model, clock, limits_of};
+    use crate::algebra::Step::{Binary as B, Column as C, Function as F, Number as N};
+    use crate::arithmetic::Op::{Add, Mul, Sub};
+    use crate::ast::Solve;
+    use crate::generate::{Column, Problem, Row};
+
+    let col = |name: &str, lo, up| Column {
+        name: name.into(),
+        lo,
+        up,
+        ..Column::default()
+    };
+    let row = |name: &str, sense: &'static str, expr: Vec<crate::algebra::Step>| Row {
+        name: name.into(),
+        key: Vec::new(),
+        sense,
+        folded: expr.clone(),
+        expression: expr,
+        level_shift: 0.,
+        affine: None,
+        rhs: 0.,
+        line: 1,
+        pair: None,
+    };
+    let s = Solve {
+        name: "m".into(),
+        kind: "qcp".into(),
+        maximize: false,
+        objective: "z".into(),
+        line: 1,
+    };
+    let (inf, ninf) = (f64::INFINITY, f64::NEG_INFINITY);
+
+    // 1) z =e= 1 + 1e-60*sqr(x - 10) on [-100, 100]: float obj(0) == 1.0 == lb,
+    //    but exact rational gap at x=0 is 1e-58 and must be refuted even with optca=1e-9.
+    let mut p_tiny = Problem {
+        cols: vec![col("z", ninf, inf), col("x", -100., 100.)],
+        rows: vec![row(
+            "o",
+            "e",
+            vec![
+                C(0),
+                N(1.),
+                N(1e-60),
+                C(1),
+                N(10.),
+                B(Sub),
+                F("sqr"),
+                B(Mul),
+                B(Add),
+                B(Sub),
+            ],
+        )],
+        ..Problem::default()
+    };
+    p_tiny.options.insert("optca".into(), 1e-9);
+    let m_tiny = Model::new(&p_tiny, &s, limits_of(&p_tiny, &s).unwrap().unwrap()).unwrap();
+    let clk = clock(&p_tiny);
+    assert!(m_tiny.refuted(&[1., 0.], &[], &s, &clk).is_some());
+    assert!(m_tiny.refuted(&[1., 10.], &[], &s, &clk).is_none());
+    let out_tiny = run_with(
+        "variables x, z; x.lo=-100; x.up=100; equation o; o.. z =e= 1 + 1e-60*sqr(x - 10);
+         model m /all/; solve m using qcp min z;",
+    );
+    let st = &out_tiny["solves"][0];
+    assert_eq!(st["model_status"], 2, "{out_tiny}");
+    assert!(
+        (st["primal"][1].as_f64().unwrap() - 10.).abs() < 1e-6,
+        "{out_tiny}"
+    );
+
+    // 2) min x - 1.000000000000001*y + sqr(w) s.t. x - y = 0, y <= 1e13 (free cols):
+    //    at 0, prices (-1, 0) leave adverse slope -1e-15 on open column y while true
+    //    optimum is -0.01 at x=y=1e13. Must refute 0 and confirm true optimum.
+    let p_open = Problem {
+        cols: vec![
+            col("z", ninf, inf),
+            col("x", ninf, inf),
+            col("y", ninf, inf),
+            col("w", ninf, inf),
+        ],
+        rows: vec![
+            row(
+                "o",
+                "e",
+                vec![
+                    C(0),
+                    C(1),
+                    N(1.000000000000001),
+                    C(2),
+                    B(Mul),
+                    B(Sub),
+                    C(3),
+                    F("sqr"),
+                    B(Add),
+                    B(Sub),
+                ],
+            ),
+            row("eq1", "e", vec![C(1), C(2), B(Sub)]),
+            row("lim", "l", vec![C(2), N(1e13), B(Sub)]),
+        ],
+        ..Problem::default()
+    };
+    let m_open = Model::new(&p_open, &s, limits_of(&p_open, &s).unwrap().unwrap()).unwrap();
+    let clk = clock(&p_open);
+    for bad_prices in [&[-1., 0.][..], &[-1.000000000000001, 0.][..]] {
+        assert!(
+            m_open
+                .refuted(&[0., 0., 0., 0.], bad_prices, &s, &clk)
+                .is_some()
+        );
+    }
+    assert!(
+        m_open
+            .refuted(&[-0.01, 1e13, 1e13, 0.], &[-1., 1e-15], &s, &clk)
+            .is_none()
+    );
+    let sol_open = super::solve(&p_open, &s).unwrap();
+    assert!(
+        sol_open.model_status != 2 || (sol_open.objective.unwrap_or(0.) + 0.01).abs() < 1e-4,
+        "must not confirm wrong objective at 0: {sol_open:?}"
     );
 }
 

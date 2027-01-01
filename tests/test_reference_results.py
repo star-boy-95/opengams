@@ -342,6 +342,14 @@ class DeclareAndLoad(unittest.TestCase):
                         base_dir=self.root,
                     )
                     self.assertEqual(c.params["r"].values[()], 3.0)
+            # Preserving self-domain `Set i(i)` keeps domain checks 170/171 intact.
+            for head in ("", "set i;"):
+                for body in (
+                    "set j /j1/; parameter q(j); q('j1')$i('j1') = 1;",
+                    "set j /j1/; parameter q(j); q(j)$i(j) = 1;",
+                ):
+                    with self.subTest(head=head, body=body), self.assertRaises(OpenGAMSError):
+                        run_gams(f"{head}\n$declareAndLoad own.gdx\n{body}\n", base_dir=self.root)
 
         write_gdx(Path(self.root, "cycle.gdx"), [
             GdxSymbol("a", "set", 1, domain=["b"], records={("x",): ""}),

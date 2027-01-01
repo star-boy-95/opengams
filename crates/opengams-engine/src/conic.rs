@@ -212,7 +212,7 @@ impl<'a> Model<'a> {
             .chain(out.cost.iter().map(|v| v.abs()))
             .fold(0f64, f64::max);
         let obj_scale = if obj_max > 0. && obj_max < 1e-3 {
-            let exp = (-obj_max.log2().ceil() as i32).clamp(1, 100);
+            let exp = (-obj_max.log2().ceil() as i32).clamp(1, 900);
             let factor = 2f64.powi(exp);
             let fits = out.quadratic.iter().all(|&(_, v)| (v * factor).is_finite())
                 && out.cost.iter().all(|&v| (v * factor).is_finite());
@@ -577,85 +577,242 @@ struct Split {
     inactive_rows: Vec<usize>,
 }
 
-fn separate_connected(p: &Problem) -> Option<Split> {
-    let n = p.cols.len();
-    let m = p.rows.len();
+/// Exact directed-interval check that an inactive row holds at `x`.
+fn exact_inactive_row(p: &Problem, r: &crate::generate::Row, x: &[f64]) -> bool {
+    if r.sense == "n" {
+        return r.evaluate(x).is_some();
+    }
+    let Some([lo, hi]) = crate::proof::written_range(p, r, x) else {
+        return false;
+    };
+    match r.sense {
+        "e" => lo == 0. && hi == 0.,
+        "l" => hi <= 0.,
+        "g" => lo >= 0.,
+        _ => false,
+    }
+}
+
+/// Prove an inactive polynomial equality has an exact real root in `[lo, up]`
+/// of its uniquely-occurring column `col` via directed-interval IVT.
+fn exact_ivt_equality(p: &Problem, r: &crate::generate::Row, x: &mut [f64], col: usize) -> bool {
+    use crate::algebra::Step;
+    use crate::arithmetic::Op;
+    if exact_inactive_row(p, r, x) {
+        return true;
+    }
+    let continuous = r.expression.iter().enumerate().all(|(k, step)| match step {
+        Step::Number(_) | Step::Column(_) | Step::Absent(_) | Step::Neg | Step::Function("sqr")
+        | Step::Binary(Op::Add | Op::Sub | Op::Mul) => true,
+        Step::Binary(Op::Div) => matches!(r.expression.get(k.saturating_sub(1)), Some(Step::Number(v)) if *v != 0. && v.is_finite()),
+        Step::Binary(Op::Pow) => matches!(r.expression.get(k.saturating_sub(1)), Some(Step::Number(v)) if matches!(*v, 0. | 1. | 2.)),
+        _ => false,
+    });
+    let v = &p.cols[col];
+    if !continuous || v.lo >= v.up {
+        return false;
+    }
+    let bracket = |x: &mut [f64]| -> bool {
+        let base = x[col];
+        let eps = (1e-8 * base.abs().max(1.)).max(1e-12);
+        let (x_lo, x_hi) = ((base - eps).max(v.lo), (base + eps).min(v.up));
+        if x_lo >= x_hi {
+            return false;
+        }
+        x[col] = x_lo;
+        let r1 = crate::proof::written_range(p, r, x);
+        x[col] = x_hi;
+        let r2 = crate::proof::written_range(p, r, x);
+        x[col] = base;
+        matches!((r1, r2), (Some([lo1, hi1]), Some([lo2, hi2])) if (hi1 <= 0. && lo2 >= 0.) || (lo1 >= 0. && hi2 <= 0.))
+    };
+    if bracket(x) {
+        return true;
+    }
+    if let Some(at) = r.evaluate(x)
+        && let Some(&g) = at.gradient.get(&col).filter(|g| **g != 0. && g.is_finite())
+    {
+        let next = (x[col] - at.value / g).clamp(v.lo, v.up);
+        if next.is_finite() && (next - x[col]).abs() <= 1e-4 * x[col].abs().max(1.) + 1e-6 {
+            x[col] = next;
+        }
+    }
+    exact_inactive_row(p, r, x) || bracket(x)
+}
+
+fn separate_connected(p: &Problem, bounds: &[(f64, f64)]) -> Option<Split> {
+    let (n, m) = (p.cols.len(), p.rows.len());
     if n <= 1 || m <= 1 {
         return None;
     }
     let mut adj = vec![Vec::<usize>::new(); n + m];
-    let mut row_cols = Vec::with_capacity(m);
-    for (i, r) in p.rows.iter().enumerate() {
-        let cols = row_columns(r);
-        if r.sense != "n" {
-            for &j in &cols {
-                adj[n + i].push(j);
-                adj[j].push(n + i);
+    let row_cols: Vec<Vec<usize>> = p
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let cols = row_columns(r);
+            if r.sense != "n" {
+                for &j in &cols {
+                    adj[n + i].push(j);
+                    adj[j].push(n + i);
+                }
             }
-        }
-        row_cols.push(cols);
-    }
-    let mut seen = vec![false; n + m];
-    let mut stack = vec![0usize];
+            cols
+        })
+        .collect();
+    let (mut seen, mut stack) = (vec![false; n + m], vec![0usize]);
     while let Some(node) = stack.pop() {
         if !std::mem::replace(&mut seen[node], true) {
             stack.extend(&adj[node]);
         }
     }
     let (active_col, active_row) = seen.split_at(n);
-    let mut inactive_rows = Vec::new();
-    let mut inactive_nonlinear = false;
-    for (i, r) in p.rows.iter().enumerate() {
-        if r.sense != "n" && !active_row[i] {
-            inactive_rows.push(i);
-            inactive_nonlinear |= r.affine.is_none();
-        }
-    }
+    let inactive_rows: Vec<usize> = (0..m)
+        .filter(|&i| p.rows[i].sense != "n" && !active_row[i])
+        .collect();
+    let inactive_nonlinear = inactive_rows.iter().any(|&i| p.rows[i].affine.is_none());
     if inactive_rows.is_empty() || (!inactive_nonlinear && inactive_rows.len() <= 200) {
         return None;
     }
-    // Check whether initial values or zero satisfy all inactive bounds and rows.
-    let fits = |x: &[f64]| -> bool {
-        let bounds_ok = p
+    // Decline separation if any inactive column has reversed raw bounds.
+    if p.cols
+        .iter()
+        .enumerate()
+        .any(|(j, v)| !active_col[j] && v.lo > v.up)
+    {
+        return None;
+    }
+    let clamped_zero = |j: usize| 0f64.clamp(bounds[j].0, bounds[j].1);
+    let inactive_bounds_ok = |x: &[f64]| {
+        p.cols
+            .iter()
+            .enumerate()
+            .all(|(j, v)| active_col[j] || (v.lo <= x[j] && x[j] <= v.up))
+    };
+    let all_exact = |x: &[f64]| {
+        inactive_bounds_ok(x)
+            && p.rows.iter().enumerate().all(|(i, r)| {
+                active_row[i]
+                    || (r.sense == "n" && row_cols[i].iter().any(|&j| active_col[j]))
+                    || exact_inactive_row(p, r, x)
+            })
+    };
+    let try_init = || -> Option<Vec<f64>> {
+        let mut init: Vec<f64> = p
             .cols
             .iter()
             .enumerate()
-            .filter(|(j, _)| !active_col[*j])
-            .all(|(j, v)| v.lo <= x[j] && x[j] <= v.up);
-        if !bounds_ok {
-            return false;
-        }
-        p.rows.iter().enumerate().all(|(i, r)| {
-            if active_row[i] {
-                return true;
-            }
-            if r.sense == "n" {
-                return row_cols[i].iter().any(|&j| active_col[j]) || r.evaluate(x).is_some();
-            }
-            r.residual(x).is_ok_and(|v| match r.sense {
-                "e" => v.abs() <= 1e-9,
-                "l" => v <= 1e-9,
-                "g" => v >= -1e-9,
-                _ => true,
+            .map(|(j, c)| {
+                if active_col[j] {
+                    clamped_zero(j)
+                } else {
+                    c.initial
+                }
             })
-        })
-    };
-    let mut initial: Vec<f64> = p.cols.iter().map(|c| c.initial).collect();
-    for (j, v) in p.cols.iter().enumerate() {
-        if active_col[j] {
-            initial[j] = 0f64.clamp(v.lo, v.up);
-        }
-    }
-    let inactive_point = if fits(&initial) {
-        initial
-    } else {
-        let zero: Vec<f64> = p.cols.iter().map(|c| 0f64.clamp(c.lo, c.up)).collect();
-        if fits(&zero) {
-            zero
-        } else {
+            .collect();
+        if !inactive_bounds_ok(&init) {
             return None;
         }
+        if all_exact(&init) {
+            return Some(init);
+        }
+        let mut use_count = vec![0usize; n];
+        for &i in &inactive_rows {
+            for &j in &row_cols[i] {
+                use_count[j] += 1;
+            }
+        }
+        let mut defining_col = vec![None::<usize>; m];
+        for &i in &inactive_rows {
+            let r = &p.rows[i];
+            if r.sense == "e"
+                && let Some(at) = r.evaluate(&init)
+                && let Some(&col) = row_cols[i].iter().find(|&&j| {
+                    !active_col[j]
+                        && use_count[j] == 1
+                        && p.cols[j].lo < p.cols[j].up
+                        && at
+                            .gradient
+                            .get(&j)
+                            .is_some_and(|g| *g != 0. && g.is_finite())
+                })
+            {
+                defining_col[i] = Some(col);
+            }
+        }
+        let mut non_def_count = vec![0usize; n];
+        for &i in &inactive_rows {
+            if defining_col[i].is_none() {
+                for &j in &row_cols[i] {
+                    non_def_count[j] += 1;
+                }
+            }
+        }
+        for &i in &inactive_rows {
+            if defining_col[i].is_some() || exact_inactive_row(p, &p.rows[i], &init) {
+                continue;
+            }
+            let r = &p.rows[i];
+            if !matches!(r.sense, "l" | "g") {
+                return None;
+            }
+            let [lo, hi] = crate::proof::written_range(p, r, &init)?;
+            let miss = if r.sense == "l" { hi } else { -lo };
+            if !miss.is_finite() || miss <= 0. || miss > 1e-6 {
+                return None;
+            }
+            let at = r.evaluate(&init)?;
+            let sign = if r.sense == "l" { -1. } else { 1. };
+            let repaired = row_cols[i].iter().any(|&j| {
+                if active_col[j] || non_def_count[j] != 1 {
+                    return false;
+                }
+                let Some(&g) = at.gradient.get(&j).filter(|g| **g != 0. && g.is_finite()) else {
+                    return false;
+                };
+                let step = sign * (miss / g) * 2.;
+                let next = init[j] + step;
+                if step.abs() <= 1e-6 * init[j].abs().max(1.)
+                    && p.cols[j].lo <= next
+                    && next <= p.cols[j].up
+                {
+                    let old = init[j];
+                    init[j] = next;
+                    if exact_inactive_row(p, r, &init) {
+                        return true;
+                    }
+                    init[j] = old;
+                }
+                false
+            });
+            if !repaired {
+                return None;
+            }
+        }
+        for (i, r) in p.rows.iter().enumerate() {
+            if active_row[i] {
+                continue;
+            }
+            if r.sense == "n" {
+                if !row_cols[i].iter().any(|&j| active_col[j]) && r.evaluate(&init).is_none() {
+                    return None;
+                }
+            } else if let Some(col) = defining_col[i] {
+                if !exact_ivt_equality(p, r, &mut init, col) {
+                    return None;
+                }
+            } else if !exact_inactive_row(p, r, &init) {
+                return None;
+            }
+        }
+        Some(init)
     };
+    // Preserve a proven feasible start on disconnected blocks; otherwise fall back to zero.
+    let inactive_point = try_init().or_else(|| {
+        let zero: Vec<f64> = (0..n).map(clamped_zero).collect();
+        all_exact(&zero).then_some(zero)
+    })?;
     // Build the reduced active subproblem with column 0 staying at index 0.
     let mut active_cols = Vec::new();
     let mut col_map = vec![usize::MAX; n];
@@ -699,7 +856,7 @@ pub(crate) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
     let Some(bounds) = limits_of(p, s)? else {
         return Ok(verdict(4, 1, BOUNDS.into()));
     };
-    if let Some(split) = separate_connected(p) {
+    if let Some(split) = separate_connected(p, &bounds) {
         let sub_out = solve_connected(&split.sub, s)?;
         if sub_out.model_status == 4 {
             return Ok(sub_out);

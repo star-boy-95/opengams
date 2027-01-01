@@ -264,9 +264,9 @@ pub(super) fn from_file(
             let indices = if s.domain.is_empty() {
                 String::new()
             } else {
-                // A 1D set that is its own domain has any label.
-                let own = own_domain(s, name);
-                format!("({})", if own { "*".into() } else { s.domain.join(",") })
+                // Preserve self-domain (Set i(i)) so compile-time domain checks (domain01)
+                // still validate references against i, while runtime normalizes i's own load.
+                format!("({})", s.domain.join(","))
             };
             let description = s
                 .description
@@ -445,6 +445,41 @@ mod tests {
             json!(5.),
             "{out}"
         );
+
+        // Preserving self-domain `Set i(i)` keeps domain-violation checks (170/171) intact.
+        let own_only = Dataset {
+            labels: vec!["a".into()],
+            symbols: vec![i.clone()],
+            acronyms: vec![],
+        };
+        fs::write(
+            folder.join("self_only.gdx"),
+            gdx::encode(&own_only, false).unwrap(),
+        )
+        .unwrap();
+        for head in ["", "set i;"] {
+            for body in [
+                "set j /j1/; parameter q(j); q('j1')$i('j1') = 1;",
+                "set j /j1/; parameter q(j); q(j)$i(j) = 1;",
+            ] {
+                let err = run(&Job {
+                    source: format!(
+                        "{head}\n$declareAndLoad '{}'\n{body}",
+                        folder.join("self_only.gdx").to_string_lossy()
+                    ),
+                    options: Options {
+                        io_root: Some(folder.canonicalize().unwrap()),
+                        ..Default::default()
+                    },
+                });
+                assert!(
+                    err["error"]["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("Domain violation") || m.contains("not in")),
+                    "{head} | {body}: {err}"
+                );
+            }
+        }
 
         // Previously declared incompatible domain and circular self-domains must still fail.
         let incompatible = execute(

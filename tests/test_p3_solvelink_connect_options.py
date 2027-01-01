@@ -899,6 +899,17 @@ class Pipelines(ConnectCase):
         self.write("bad.gdx", "text")
         self.refused("- GDXReader: {file: bad.gdx}", "neither a GDX")
 
+    def test_read_all_with_universe_alias(self):
+        import os
+        from unittest.mock import patch
+
+        head = "set i /a/; alias(*,u); alias(u,v); scalar r /1/;"
+        for env in ({}, {"OPENGAMS_BACKEND": "python"}):
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                got = self.gdx("- GAMSReader: {readAll: true}", head)
+                self.assertEqual(got["i"].records, {("a",): ""})
+                self.assertEqual(got["r"].records, {(): 1.0})
+
     PIPELINE = """- CSVReader:
     file: in.csv
     name: raw
