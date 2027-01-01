@@ -2,6 +2,7 @@
 //! models. The inner solver works only with box constraints.
 mod box_search;
 mod confirm;
+mod contradiction;
 mod curvature;
 mod descent;
 mod escape;
@@ -511,7 +512,13 @@ impl Model<'_> {
         } else if movement.is_none() {
             stopped(4)
         } else if !evidence.feasible {
-            (5, 1)
+            // An unproven miss is withheld below. The other solvers go on
+            // from an open end.
+            if !evidence.agrees || self.contradict(x, &rows, clock) == Some(true) {
+                (5, 1)
+            } else {
+                (7, 4)
+            }
         } else if out.inner != Stop::Converged && !(out.inner == Stop::Stalled && out.norm <= 1e-5)
         {
             (7, 1)

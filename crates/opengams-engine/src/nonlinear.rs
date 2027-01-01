@@ -999,25 +999,28 @@ pub(crate) fn solve_auglag(p: &Problem, s: &Solve) -> Result<Solution> {
         }
     }
     separable::refute(p, s, &mut found, left());
-    if found.model_status != 5 {
-        let mut found = exact::refined(p, s, found, left());
-        if let Some(mut best) = best
-            && found.model_status != 2
-            && !beats(&found.primal, &best)
-        {
-            best.iterations = found.iterations;
-            found = best;
+    if found.model_status != 2 {
+        found = separable::settle(p, s, found, left());
+        if matches!(found.model_status, 2 | 5) {
+            return Ok(found);
         }
-        let found = dependent::built_in(p, s, &found, left()).unwrap_or(found);
-        let found = exact::carried_on(p, s, found, left());
-        let found = sharp(p, s, found, || newton::attempt(p, s).solution);
-        return Ok(if is_fixed(p) {
-            at_bounds(p, s, found)
-        } else {
-            found
-        });
     }
-    Ok(separable::settle(p, s, found, left()))
+    let mut found = exact::refined(p, s, found, left());
+    if let Some(mut best) = best
+        && found.model_status != 2
+        && !beats(&found.primal, &best)
+    {
+        best.iterations = found.iterations;
+        found = best;
+    }
+    let found = dependent::built_in(p, s, &found, left()).unwrap_or(found);
+    let found = exact::carried_on(p, s, found, left());
+    let found = sharp(p, s, found, || newton::attempt(p, s).solution);
+    Ok(if is_fixed(p) {
+        at_bounds(p, s, found)
+    } else {
+        found
+    })
 }
 
 /// Whether a row misses its limit by more than the tolerance, however large
@@ -1196,7 +1199,7 @@ pub fn solve(
     if !stops_early(p) {
         separable::refute(p, s, &mut result, left());
     }
-    if matches!(result.model_status, 1 | 2 | 5) && !stops_early(p) {
+    if !stops_early(p) {
         result = separable::settle(p, s, result, left());
     }
     if s.kind != "cns" && !quadratic::supports(p, &result) {
