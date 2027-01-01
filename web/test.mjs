@@ -239,15 +239,20 @@ model big /all/; option lp=simplex; solve big using lp max z;`);
   await page.click('#reset-shocks');
   await page.click('#tab-btn-results');
 
-  // --- Include-file change must invalidate cached baseline ---
+  // --- Include-file change must invalidate cached baseline & clear stale discovered inputs ---
   await page.setInputFiles('#includes', input('inc_base.inc', 'scalar base_cap /8/;'));
   await page.fill('#source', `$include inc_base.inc
 scalar mult /1/;
 positive variable x; equation e; e.. x =l= base_cap * mult;
 model m /all/; option lp=simplex; solve m using lp max x;`);
   assert.match(await solve(), /Objective 8/);
-  // Change include file content; a subsequent shocked run must NOT compare against old baseline.
+  assert.equal(await page.locator('#discoveredBox').isHidden(), false);
+  assert.equal(await page.locator('#og-param-mult').count(), 1);
+  // Change include file content: stale discovered inputs must clear immediately so they cannot be edited and silently ignored.
   await page.setInputFiles('#includes', input('inc_base.inc', 'scalar base_cap /20/;'));
+  assert.equal(await page.locator('#discoveredBox').isHidden(), true, 'Changing include file must hide stale discovered parameters');
+  assert.equal(await page.locator('#discoveredParams input').count(), 0, 'Changing include file must clear stale discovered inputs');
+  assert.equal(await page.innerText('#paramCount'), '0 parameters');
   await page.click('#add-shock');
   await page.getByRole('textbox', {name: 'Parameter name for shock 7'}).fill('mult');
   await page.getByRole('textbox', {name: 'Value for shock 7'}).fill('2');

@@ -109,6 +109,7 @@ function clearComparison() {
 function invalidateBaseline() {
   baselineRun = null;
   discoveredForFingerprint = null;
+  renderDiscoveredParams({items: [], total: 0});
   clearComparison();
 }
 
@@ -293,6 +294,7 @@ function renderDiscoveredParams(paramInfo) {
   const items = paramInfo?.items || [];
   if (!items.length) {
     box.hidden = true;
+    filter.value = '';
     grid.replaceChildren();
     updateParamCount(0, 0);
     return;
@@ -680,6 +682,7 @@ folderInput.onchange = () => {
     if (/\.gms$/i.test(file.name)) mainSelect.add(new Option(relative(file), relative(file)));
   }
 };
+sourceEl.oninput = () => invalidateBaseline();
 includesInput.onchange = () => invalidateBaseline();
 const programFiles = byId('program'), entryFile = byId('entry');
 mainSelect.onchange = () => {
@@ -710,7 +713,6 @@ byId('load-preset').onclick = () => {
   sourceEl.value = PRESETS[key];
   invalidateBaseline();
   byId('shocks').replaceChildren();
-  renderDiscoveredParams({items: [], total: 0});
   statusEl.textContent = 'Ready';
   sourceEl.focus();
 };
@@ -726,7 +728,6 @@ async function loadProgram(file) {
     if (request !== generation) return;
     sourceEl.value = text;
     invalidateBaseline();
-    renderDiscoveredParams({items: [], total: 0});
   } catch {
     if (request === generation) finish('Cannot read program');
     return;
@@ -810,6 +811,10 @@ async function executeRun({compare = false} = {}) {
     if (activeId !== runSeq) return;
     if (baselineRun && baselineRun.fingerprint !== currentFingerprint) {
       baselineRun = null;
+    }
+    if (discoveredForFingerprint && discoveredForFingerprint !== currentFingerprint) {
+      discoveredForFingerprint = null;
+      renderDiscoveredParams({items: [], total: 0});
     }
     shocks = collectShocks(currentFingerprint);
   } catch (e) {
