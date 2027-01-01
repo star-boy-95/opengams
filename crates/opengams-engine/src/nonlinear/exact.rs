@@ -552,6 +552,7 @@ impl Search<'_> {
     fn exchange(&mut self, at: &Point) -> bool {
         let n = self.held.len();
         let all = self.parts(at, &vec![false; at.prices.len()]);
+        let counts = self.counts(at, &all);
         let problem = &self.system.problem;
         let mut wrong = Vec::new();
         for j in (1..n).filter(|&j| problem.lower[j] != problem.upper[j]) {
@@ -573,7 +574,12 @@ impl Search<'_> {
             if self.tight[i] && problem.row_lower[i] != problem.row_upper[i] {
                 let upper = problem.row_lower[i].is_infinite();
                 let price = if upper { -at.prices[i] } else { at.prices[i] };
-                wrong.push((n + i, price / self.unit[n + i]));
+                let least = if price > 0. && counts[i] {
+                    2. * WRONG
+                } else {
+                    0.
+                };
+                wrong.push((n + i, (price / self.unit[n + i]).max(least)));
             }
         }
         wrong.retain(|(_, price)| *price > WRONG);
@@ -702,6 +708,17 @@ impl Search<'_> {
             }
         }
         all
+    }
+
+    /// The rows whose price counts in the slope of a column. What is rounding
+    /// depends on its parts, for in small units every price is small.
+    fn counts(&self, at: &Point, all: &[f64]) -> Vec<bool> {
+        let mut counts = vec![false; at.prices.len()];
+        for (&[i, j], g) in self.system.problem.jacobian.iter().zip(&at.jacobian) {
+            let (i, j) = (i as usize, j as usize);
+            counts[i] |= (g * at.prices[i]).abs() > SAME * all[j];
+        }
+        counts
     }
 
     /// Whether a level that no other row holds back runs off. An asymptote has
@@ -1850,7 +1867,15 @@ fn search(p: &Problem, s: &Solve, claim: &Solution, seconds: f64) -> Option<Foun
         let wrong = search.held[j].map_or(0., |lower| if lower { -slope } else { slope });
         p.cols[j].lo < p.cols[j].up && wrong > SAME * all[j]
     };
-    if (1..n).any(against) {
+    let counts = search.counts(&at, &all);
+    let problem = &search.system.problem;
+    let pulls = |i: usize| {
+        let upper = problem.row_lower[i].is_infinite();
+        let wrong = if upper { -at.prices[i] } else { at.prices[i] };
+        let equal = problem.row_lower[i] == problem.row_upper[i];
+        search.tight[i] && !equal && wrong > 0. && counts[i]
+    };
+    if (1..n).any(against) || (0..at.prices.len()).any(pulls) {
         return None;
     }
     // A price of exactly 0 must not come out as -0.
