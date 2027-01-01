@@ -135,12 +135,55 @@ class TestUnavailableSolversAndCleanRoom(unittest.TestCase):
             {"name": "scip", "description": "SCIP", "available": False, "builtin": False, "supported_types": ["LP", "MIP", "MINLP"]},
             {"name": "clarabel", "description": "Clarabel", "available": False, "builtin": False, "supported_types": ["LP", "QCP"]},
         ]
-        with mock.patch("opengams.solvers.registry.DEFAULT_REGISTRY.list_solvers", return_value=fake_list):
+        with (
+            mock.patch.dict(os.environ, {"OPENGAMS_BACKEND": "python"}),
+            mock.patch("opengams.solvers.registry.DEFAULT_REGISTRY.list_solvers", return_value=fake_list),
+        ):
             info, skipped = cs.discover_solvers(["simplex", "highs", "bonmin", "scip", "clarabel", "not_a_solver"])
         self.assertEqual([s["name"] for s in info], ["simplex", "highs", "scip", "clarabel", "bonmin"])
         self.assertEqual(skipped, ["highs", "bonmin", "scip", "clarabel", "not_a_solver"])
         selected = [s["name"] for s in info if s["selected"]]
         self.assertEqual(selected, ["simplex"])
+
+    def test_backend_flag_and_engine_rss_reporting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            json_path = Path(tmp) / "py.json"
+            md_path = Path(tmp) / "py.md"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cs.main([
+                    "--backend",
+                    "python",
+                    "--compare-solvers",
+                    "--builtin",
+                    "--only",
+                    "trnsport",
+                    "--solvers",
+                    "simplex",
+                    "--json-out",
+                    str(json_path),
+                    "--markdown-out",
+                    str(md_path),
+                ])
+            self.assertEqual(rc, 0)
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["backend"], "python")
+            self.assertIn("Python", data["engine"])
+            self.assertIn("Peak RSS (MiB)", md_path.read_text(encoding="utf-8"))
+            self.assertIn("- **Engine:**", md_path.read_text(encoding="utf-8"))
+            if os.name == "posix":
+                rss = data["models"][0]["results"]["simplex"]["peak_rss_mb"]
+                self.assertIsNotNone(rss)
+                self.assertGreater(rss, 0.0)
+
+    def test_report_includes_engine_time_and_rss_summary(self) -> None:
+        rendered = cs.report(
+            [{"repo": "r/a", "file": "r/a/m1.gms", "stage": "ok", "errors": [], "seconds": 1.25, "peak_rss_mb": 42.5}],
+            skipped=0,
+        )
+        self.assertIn("Engine:", rendered)
+        self.assertIn("Total program time: 1.2 s", rendered)
+        self.assertIn("Max peak RSS: 42.5 MiB", rendered)
 
     def test_cli_skips_unavailable_requested_solvers_gracefully(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -795,6 +838,105 @@ class TestProbeAndResidualHelpers(unittest.TestCase):
             self.assertEqual(probe["stage"], "parsed")
             self.assertEqual(probe["problem_types"], ["LP", "MIP"])
             self.assertIsNone(probe["error"])
+
+    def test_extract_solve_types_traverses_if_then_body_and_mixed_dispatch(self) -> None:
+        mixed_src = (
+            "Variables z1, z2, x, y;\n"
+            "Positive Variable x;\n"
+            "y.lo = 0; y.up = 5;\n"
+            "Equations e1, c1, e2, c2;\n"
+            "e1.. z1 =e= x;\n"
+            "c1.. x =g= 2;\n"
+            "e2.. z2 =e= sqr(y - 1.5);\n"
+            "c2.. y =g= 1;\n"
+            "Model m_lp /e1, c1/;\n"
+            "Model m_nlp /e2, c2/;\n"
+            "Solve m_lp using LP minimizing z1;\n"
+            "if(1,\n"
+            "  Solve m_nlp using NLP minimizing z2;\n"
+            ");\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            gms = Path(tmp) / "cond_mixed.gms"
+            gms.write_text(mixed_src, encoding="utf-8")
+            probe = cs.probe_problem_types(str(gms))
+            self.assertEqual(probe["stage"], "parsed")
+            self.assertEqual(probe["problem_types"], ["LP", "NLP"])
+
+        # Forcing simplex on a mixed LP + conditional NLP must not force simplex onto the NLP
+        res = cs.benchmark_source(mixed_src, solver_name="simplex")
+        self.assertTrue(res["passed"], res)
+        self.assertEqual(len(res["solves"]), 2)
+        self.assertEqual(res["solves"][0]["problem_type"], "LP")
+        self.assertEqual(res["solves"][0]["solver_used"].lower(), "simplex")
+        self.assertEqual(res["solves"][1]["problem_type"], "NLP")
+
+        # Mixed-type callback must route through backend-aware solve_problem (so Rust-bundled clarabel works)
+        solvers_info, _ = cs.discover_solvers(["clarabel"])
+        if any(s["name"] == "clarabel" and s["available"] for s in solvers_info):
+            res_cl = cs.benchmark_source(mixed_src, solver_name="clarabel")
+            self.assertTrue(res_cl["passed"], res_cl)
+            self.assertEqual(res_cl["solves"][0]["solver_used"].lower(), "clarabel")
+            self.assertEqual(res_cl["solves"][1]["problem_type"], "NLP")
+
+    def test_mixed_type_callback_calls_solve_problem(self) -> None:
+        mixed_src = (
+            "Variables z1, z2, x, y;\n"
+            "Positive Variable x; y.lo = 0; y.up = 5;\n"
+            "Equations e1, c1, e2, c2;\n"
+            "e1.. z1 =e= x; c1.. x =g= 2;\n"
+            "e2.. z2 =e= sqr(y - 1.5); c2.. y =g= 1;\n"
+            "Model m_lp /e1, c1/; Model m_nlp /e2, c2/;\n"
+            "Solve m_lp using LP minimizing z1;\n"
+            "Solve m_nlp using NLP minimizing z2;\n"
+        )
+        from opengams.solvers import registry as reg
+
+        with mock.patch.object(reg, "solve_problem", wraps=reg.solve_problem) as spy:
+            res = cs.benchmark_source(mixed_src, solver_name="simplex")
+        self.assertTrue(res["passed"], res)
+        self.assertEqual(spy.call_count, 2)
+        self.assertEqual(spy.call_args_list[0].kwargs.get("solver_name"), "simplex")
+        self.assertIsNone(spy.call_args_list[1].kwargs.get("solver_name"))
+
+    def test_parse_proc_status_vmhwm_mb(self) -> None:
+        sample = (
+            "Name:\tpython3\n"
+            "VmPeak:\t  210000 kB\n"
+            "VmHWM:\t   53248 kB\n"
+            "VmRSS:\t   49152 kB\n"
+        )
+        self.assertEqual(cs._parse_proc_status_vmhwm_mb(sample), 52.0)
+        self.assertIsNone(cs._parse_proc_status_vmhwm_mb("Name:\tpython3\nVmRSS:\t 1024 kB\n"))
+        self.assertIsNone(cs._parse_proc_status_vmhwm_mb("VmHWM:\t 0 kB\n"))
+
+    def test_track_native_rss_restores_worker_stop(self) -> None:
+        from opengams import _native_client
+
+        orig_stop = _native_client.Worker.stop
+        lp_src = (
+            "Variables z, x; Positive Variable x;\n"
+            "Equations obj, cap; obj.. z =e= x; cap.. x =g= 1;\n"
+            "Model m /all/; Solve m using LP minimizing z;\n"
+        )
+        with mock.patch.object(cs.sys, "platform", "linux"):
+            # Normal benchmark_source completion restores Worker.stop
+            res_ok = cs.benchmark_source(lp_src, solver_name="simplex")
+            self.assertTrue(res_ok["passed"], res_ok)
+            self.assertIs(_native_client.Worker.stop, orig_stop)
+
+            # Unavailable solver early return also restores Worker.stop
+            res_unavail = cs.benchmark_source(lp_src, solver_name="nonexistent_solver_xyz")
+            self.assertEqual(res_unavail["stage"], "unavailable")
+            self.assertIs(_native_client.Worker.stop, orig_stop)
+
+            # check() also restores Worker.stop
+            with tempfile.TemporaryDirectory() as tmp:
+                gms = Path(tmp) / "tiny.gms"
+                gms.write_text(lp_src, encoding="utf-8")
+                chk = cs.check(str(gms))
+            self.assertEqual(chk["stage"], "ok", chk)
+            self.assertIs(_native_client.Worker.stop, orig_stop)
 
     def test_compute_primal_max_violation_reports_violation(self) -> None:
         from opengams import run_gams

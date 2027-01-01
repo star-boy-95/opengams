@@ -44,10 +44,35 @@ Issue [#104](https://github.com/star-boy-95/opengams/issues/104) has the complet
 |---|---|---|---|
 | NLP Certification | 0.8.1 | Independent post-solve NLP verifier (`nonlinear/certify.rs`, shadow → downgrade-only, zero new dependencies) and counterexample regression suite | [#211](https://github.com/star-boy-95/opengams/issues/211), [#116](https://github.com/star-boy-95/opengams/issues/116) |
 | Reversible Scaling & Presolve | 0.8.2 | Extract bounded objective scaling, radix-2 units, and structurally proven affine report peeling / invariant pinning; controlled retirement of legacy heuristics | [#211](https://github.com/star-boy-95/opengams/issues/211) |
-| Speed | after 0.8.0 | Data and equation building as fast as GAMS (target: 30 seconds or less for the baseline), plus the `v0.4` → `v0.8` parity & speed report | [#92](https://github.com/star-boy-95/opengams/issues/92), [#93](https://github.com/star-boy-95/opengams/issues/93), [#101](https://github.com/star-boy-95/opengams/issues/101) |
+| Speed | after 0.8.0 | Data and equation building as fast as GAMS (target: 30 seconds or less for the baseline), plus follow-up equation-reuse optimizations (`v0.4` → `v0.8` report published in `#101`) | [#92](https://github.com/star-boy-95/opengams/issues/92), [#93](https://github.com/star-boy-95/opengams/issues/93), [#101](https://github.com/star-boy-95/opengams/issues/101) |
 | M12 | 0.9.0 | OpenGAMS in the browser, without installation and without internet (pure-Rust directed-rounding enclosure backend + measured fallback solver) | [#102](https://github.com/star-boy-95/opengams/issues/102), [#103](https://github.com/star-boy-95/opengams/issues/103), [#36](https://github.com/star-boy-95/opengams/issues/36) |
 
 On computers without a ready-made Rust package, `pip install opengams` still works, with the Python engine. No milestone may weaken the checks of the results.
+
+### `v0.4` → `v0.8` Speed & Parity Trajectory (MANAGE-WB Ghana, 2015–2050)
+
+End-to-end wall-clock progression for MANAGE-WB Ghana (`gtapSamV6.gms` data, 36-year `run.gms` baseline with 39 solves, and the full `opengams manage run` suite of 114 solves including `none` and `numtest`) on a 16-core Linux server (`OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1` for `v0.8.0` runs; single-run aggregate timings only — no private MANAGE/GTAP data or local paths are included). Commercial GAMS wall-clock times are intentionally not benchmarked because OpenGAMS is clean-room and uses no GAMS licence; commercial-GAMS parity is measured against the published GAMS 55.2 reference values [below](#reference-values-gams-552-ghana-gtap-9) and the 70 public models with published GAMS listings in [CORPUS_SWEEP.md](CORPUS_SWEEP.md).
+
+| Release & Engine | Baseline (`run.gms`, 39 solves) | Full suite `-j 1` (114 solves) | Full suite `-j 2` | Peak RSS (`-j 1` suite) | Accuracy & Parity Summary |
+|---|---:|---:|---:|---:|---|
+| `v0.4.1` (Python) | 4 min 3 s (243 s) | 10 min 23 s (623 s) | — | — | Meets all M5 reference tolerances (`rgdpmp` `6e-16`, `gdpmp` `6.6e-5`) |
+| `v0.5.0` (Python) | 4 min 6 s (246 s) | 10 min 23 s (623 s) | 7 min 19 s (439 s) | — | Identical economic results |
+| `v0.5.1` (Python) | 4 min 19 s (259 s) | 10 min 25 s (625 s) | 7 min 18 s (438 s) | — | Identical economic results |
+| `v0.6.0` (Python) | 2 min 22 s (142 s) | 6 min 20 s (380 s) | 4 min 22 s (262 s) | — | Economic results agree to ≥ 10 digits; early stop on infeasible `m_ghginv` |
+| `v0.7.0` (Python) | 3 min 45 s (225 s) | — | — | — | Exact-slope `CNS` check added; all 114 solves match `0.6.5` |
+| `v0.7.0` (Rust, opt-in) | 34–36 s | — | — | — | All 114 solves match `0.6.5` ([`crates/PARITY.md`](../crates/PARITY.md): `manage` 4/4 equal) |
+| `v0.7.1` (Python) | 3 min 4 s (184 s) | — | — | — | NumPy `CNS` check; identical results |
+| `v0.8.0` (Python fallback) | 2 min 7 s (127 s) | 5 min 58 s (358 s) | — | 1,440 MiB | 36/36 simulation years `SOLVED` (0 primal violations); `m_ghginv` flagged `DO_NOT_USE` |
+| **`v0.8.0` (Rust default)** | **1 min 20 s (80 s)** | **3 min 38 s (218 s)** | **2 min 41 s (161 s)** | **918 MiB** | **36/36 simulation years `SOLVED` (0 primal violations); agrees with Python & M5** |
+
+Per-step breakdown of the clean `v0.8.0` (`40aa8a08`) Ghana 2015–2050 runs on the same 16-core Linux server:
+
+- **`v0.8.0` Rust default (`-j 1`):** `data` `3.9 s` (1 solve) + `baseline` `80.7 s` (39 solves) + `scenario:none` `56.8 s` (37 solves) + `scenario:numtest` `75.1 s` (37 solves) = **218.3 s (3 min 38 s)** total including reports/checks, **918 MiB** peak RSS.
+- **`v0.8.0` Rust default (`-j 2`):** `data` `3.7 s` + `baseline` `80.0 s` + parallel `scenario:none` (`56.3 s`) / `scenario:numtest` (`75.4 s`) = **160.8 s (2 min 41 s)** total (**3.9× faster** than `v0.4.1` sequential and **2.7× faster** than `v0.5.0` `-j 2`), **934 MiB** peak RSS.
+- **`v0.8.0` Python fallback (`-j 1`):** `data` `8.1 s` + `baseline` `126.7 s` + `scenario:none` `105.5 s` + `scenario:numtest` `113.7 s` = **358.5 s (5 min 58 s)** total, **1,440 MiB** peak RSS (**1.64× slower** and **1.57× higher peak RSS** than `v0.8.0` Rust).
+- **Why `v0.8.0` Rust baseline (`80 s`) is slower than `v0.7.0` Rust (`34–36 s`):** as documented in [RUST_ENGINE.md](RUST_ENGINE.md#whom-it-helps), `0.8.0` added stricter post-solve checks, unit-independent optimum refinement, and longer infeasible-model retries (affecting the infeasible auxiliary `m_ghginv` sub-model and yearly `CNS` solves). Reaching the `≤ 30 s` baseline target without weakening verification remains tracked in [#92](https://github.com/star-boy-95/opengams/issues/92) and [#93](https://github.com/star-boy-95/opengams/issues/93).
+
+Public benchmarks (47-repo / 304-program corpus sweep, built-in 7-model multi-solver matrix, and the 9,200-equation × 3-year synthetic `CNS` benchmark — **5.5× faster** and **2.2× lower peak RSS** in `v0.8.0` Rust vs Python) and single-command reproduction instructions are documented in [CORPUS_SWEEP.md](CORPUS_SWEEP.md).
 
 ### M9: speed of 0.6.0
 
